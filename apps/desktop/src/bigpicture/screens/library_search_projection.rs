@@ -265,7 +265,10 @@ impl Visit {
             Source::Library => owner.account != 0 || owner.demo,
             Source::Store => owner.can_read_store(),
         };
-        eligible && !query.is_empty() && key.app != 0 && key.generation == self.generation
+        let query_eligible = !query.is_empty()
+            || (key.source == Source::Library && owner.account != 0 && !owner.demo
+                && self.library_count.is_some_and(|count| count > 0));
+        eligible && query_eligible && key.app != 0 && key.generation == self.generation
             && key.attempt == self.key(key.source, key.app).attempt
             && self.scope.shows(key.source)
             && self.owner.as_ref() == Some(owner) && self.query == query
@@ -519,6 +522,24 @@ mod tests {
         assert_eq!(view.scope, Scope::All);
         assert_eq!(view.sync(other.clone(), "", 2, 3, false), (true, false));
         assert!(!view.current(view.key(Source::Library, 42), &other, "", 2));
+    }
+
+    #[test]
+    fn search_blank_owned_rows_require_current_projection_and_never_allow_store() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "", 1, 1, false);
+        let lib = view.key(Source::Library, 42);
+        assert!(!view.current(lib, &who, "", 1));
+        view.set_source_count(Source::Library, Some(1));
+        assert!(view.current(lib, &who, "", 1));
+        assert!(!view.current(view.key(Source::Store, 42), &who, "", 1));
+        view.remember_focus(FocusAnchor::Row(lib));
+        assert_eq!(view.focus_anchor(), Some(FocusAnchor::Row(lib)));
+        let other = owner(8, "english");
+        view.sync(other.clone(), "", 1, 1, false);
+        assert!(!view.current(lib, &other, "", 1));
+        assert_eq!(view.focus_anchor(), None);
     }
 
     #[test]

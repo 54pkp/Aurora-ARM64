@@ -11,16 +11,14 @@ use projection::{
 
 use super::{
     BigPicture, ChatTarget, Frame, Page, global_library_hits_verified, library_search, shelf_hit,
-    steam_views_scale, store_tile_discount, store_tile_price, with_library, with_store,
+    store_tile_discount, store_tile_price, with_library, with_store,
 };
 use crate::bigpicture::focus::Place;
-use crate::bigpicture::input::Press;
 use crate::bigpicture::paint;
 use crate::bigpicture::steam_skin::SpPalette;
 use crate::bigpicture::steam_skin_store_extra;
 use crate::bigpicture::steam_skin_views as ssv;
 use crate::bigpicture::steam_ui::chrome::top_search_id;
-use crate::bigpicture::steam_ui::glyphs::{self, GlyphStyle, SteamGlyph};
 use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button};
 use crate::bigpicture::system::family_pin::RestrictedSurface;
 use crate::builtin::store::Store;
@@ -43,6 +41,29 @@ enum SearchTab {
     Tools,
 }
 
+// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges
+#[inline]
+fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
+    let labels = match token {
+        "#AppHub_Nav_All" => ["All", "\u{5168}\u{90e8}", "\u{412}\u{441}\u{435}", "Toutes", "Todo"],
+        "#EventCalendar_GameSource_library" => ["Library", "\u{5e93}", "\u{411}\u{438}\u{431}\u{43b}\u{438}\u{43e}\u{442}\u{435}\u{43a}\u{430}", "Biblioth\u{e8}que", "Biblioteca"],
+        "#ServerBrowser_Friends" => ["Friends", "\u{597d}\u{53cb}", "\u{414}\u{440}\u{443}\u{437}\u{44c}\u{44f}", "Contacts", "Amigos"],
+        "#StoreLink_Label" => ["Store", "\u{5546}\u{5e97}", "\u{41c}\u{430}\u{433}\u{430}\u{437}\u{438}\u{43d}", "Magasin", "Tienda"],
+        "#AppType_4" => ["Tools", "\u{5de5}\u{5177}", "\u{418}\u{43d}\u{441}\u{442}\u{440}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{44b}", "Outils", "Herramientas"],
+        "#EventCalendar_GameSource_inLibrary" => ["In Library", "\u{5728}\u{5e93}\u{4e2d}", "\u{412} \u{431}\u{438}\u{431}\u{43b}\u{438}\u{43e}\u{442}\u{435}\u{43a}\u{435}", "Dans votre biblioth\u{e8}que", "En la biblioteca"],
+        _ => return fallback.into(),
+    };
+    let index = match i18n::language().steam_name() {
+        "english" => 0,
+        "schinese" => 1,
+        "russian" => 2,
+        "french" => 3,
+        "spanish" => 4,
+        _ => return fallback.into(),
+    };
+    labels[index].into()
+}
+
 impl SearchTab {
     const ALL: [Self; 5] = [
         Self::All,
@@ -52,13 +73,13 @@ impl SearchTab {
         Self::Tools,
     ];
 
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Self::All => t!("All"),
-            Self::Library => t!("Library"),
-            Self::Friends => t!("Friends"),
-            Self::Store => t!("Store"),
-            Self::Tools => t!("Tools"),
+            Self::All => re5_steam_loc_or("#AppHub_Nav_All", t!("All")),
+            Self::Library => re5_steam_loc_or("#EventCalendar_GameSource_library", t!("Library")),
+            Self::Friends => re5_steam_loc_or("#ServerBrowser_Friends", t!("Friends")),
+            Self::Store => re5_steam_loc_or("#StoreLink_Label", t!("Store")),
+            Self::Tools => re5_steam_loc_or("#AppType_4", t!("Tools")),
         }
     }
 
@@ -149,8 +170,6 @@ struct FriendSearchHit {
 enum UnifiedCard<'a> {
     Library {
         id: AppId,
-        title: &'a str,
-        is_tool: bool,
     },
     Friend(&'a FriendSearchHit),
     Store(&'a store::Item),
@@ -252,7 +271,7 @@ fn count_idle_library(
     }
     let mut counts = IdleLibraryCounts::default();
     for row in crate::builtin::entries(state, local) {
-        if row.app_id == 0 || visibility.hidden.contains(&row.app_id) {
+        if row.app_id == 0 || row.owned.is_none() || visibility.hidden.contains(&row.app_id) {
             continue;
         }
         if is_tool_app(state, row.app_id, row.name) {
@@ -262,6 +281,57 @@ fn count_idle_library(
         }
     }
     Some(counts)
+}
+
+// Cache the actual owned projection independently from per-tab counts. The
+// account, collection revision, and player history revision invalidate it.
+#[derive(Clone)]
+struct CachedIdleRows {
+    visibility: LibraryVisibility,
+    revisions: (u64, u64, u64),
+    rows: LibraryHits,
+}
+
+fn idle_rows(state: &client::State, local: &local::LocalState, proof: &LibraryVisibility) -> Option<LibraryHits> {
+    if state.steam_id == 0 || state.steam_id != proof.owner || state.apps.is_none() {
+        return None;
+    }
+    let history: std::collections::HashMap<_, _> = state.player_games
+        .get(&state.steam_id)
+        .and_then(|res| res.as_ref().ok())
+        .into_iter()
+        .flatten()
+        .map(|g| (g.app_id, (g.last_played.unwrap_or(0), g.playtime_minutes)))
+        .collect();
+    let mut rows: Vec<_> = crate::builtin::entries(state, local).into_iter()
+        .filter(|row| row.app_id != 0 && row.owned.is_some() && !proof.hidden.contains(&row.app_id))
+        .map(|row| {
+            let (played, minutes) = history.get(&row.app_id).copied().unwrap_or_default();
+            let last = row.installed.and_then(|game| game.last_played).unwrap_or(0).max(played);
+            ((std::cmp::Reverse(last), std::cmp::Reverse(minutes), row.app_id),
+             (row.app_id, row.name.to_owned(), row.installed.is_some()))
+        })
+        .collect();
+    rows.sort_unstable_by_key(|(rank, _)| *rank);
+    Some(std::sync::Arc::new(rows.into_iter().map(|(_, row)| row).collect()))
+}
+
+fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibility) -> Option<LibraryHits> {
+    if owner.demo || owner.account == 0 || owner.account != f.app.state.steam_id {
+        return None;
+    }
+    let revisions = (f.app.apps_rev, f.app.local_rev, f.app.player_games_rev);
+    let id = Id::unique("re5-search-owned-idle");
+    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedIdleRows>(id))
+        && cached.visibility == visibility && cached.revisions == revisions
+    {
+        return Some(cached.rows);
+    }
+    let rows = idle_rows(&f.app.state, &f.app.local, &visibility)?;
+    ui.ctx().data_mut(|d| d.insert_temp(id, CachedIdleRows {
+        visibility, revisions, rows: rows.clone(),
+    }));
+    Some(rows)
 }
 
 fn count_idle_friends(state: &client::State) -> Option<usize> {
@@ -309,8 +379,12 @@ fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame) -> SearchCounts {
 }
 
 fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit> {
+    search_friend_rows(state, raw_query, false)
+}
+
+fn search_friend_rows(state: &client::State, raw_query: &str, allow_idle: bool) -> Vec<FriendSearchHit> {
     let q = library_search::Query::new(raw_query);
-    if q.is_empty() {
+    if q.is_empty() && !allow_idle {
         return Vec::new();
     }
     state
@@ -319,7 +393,7 @@ fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit
         .filter(|fr| {
             let display = fr.display_name();
             let game = fr.game_name.as_deref().unwrap_or("");
-            q.matches(&display)
+            (allow_idle && q.is_empty()) || q.matches(&display)
                 || q.matches(&fr.name)
                 || fr.nickname.as_deref().is_some_and(|n| q.matches(n))
                 || (!game.is_empty() && q.matches(game))
@@ -425,15 +499,19 @@ impl Entry {
         ui: &mut Ui,
         f: &mut Frame,
         top: f32,
-        mut y: f32,
+        _y: f32,
         browse: bool,
         search_store: impl FnOnce(&mut Store, &extensions::Ctx, &str, bool)
             -> Option<Result<Vec<store::Item>, String>>,
     ) -> f32 {
-        let s = steam_views_scale(bp, ui, f);
-        let pad = (ssv::SEARCH_GRID_PAD_X_CSS * s).min(f.view.width() * 0.12);
-        let left = f.view.left() + pad;
-        let content = (f.view.width() - 2.0 * pad).max(1.0);
+        // SteamOS design coordinates: 1353.5 CSS-wide viewport, independent
+        // of accessibility floors / legacy native frame scale.
+        let viewport = ui.ctx().content_rect();
+        let s = viewport.width() / 1353.5;
+        if !s.is_finite() || s <= 0.0 { return 0.0; }
+        let origin_y = viewport.top() - (f.view.top() - top);
+        let left = viewport.left() + 38.0 * s;
+        let content = (viewport.width() - 76.0 * s).max(1.0);
         let query = bp.query.trim().to_owned();
         let query_empty = query.is_empty();
         let pill_counts = search_pill_counts(
@@ -442,47 +520,20 @@ impl Entry {
             || self.ext.filtered_counts(&self.visit),
         );
         let epoch = bp.query_changed.to_bits();
-        let pill_font = w::font_bold(12.5 * s);
+        let pill_font = w::font_bold(12.0 * s);
         let p = ui.painter().clone();
+        let labels = SearchTab::ALL.map(SearchTab::label);
+        let count_text = re5_count_text(pill_counts);
         let pill_widths: [f32; 5] = std::array::from_fn(|i| {
-            let tab = SearchTab::ALL[i];
-            let label = tab.label();
-            let label_w = paint::text_width(&p, label, pill_font.clone());
-            let count_w = pill_counts[i].map_or(0.0, |n| {
-                6.0 * s + paint::text_width(&p, &n.to_string(), pill_font.clone())
-            });
-            (label_w + count_w + 28.0 * s).max(60.0 * s)
+            paint::text_width(&p, &labels[i], pill_font.clone()) +
+                paint::text_width(&p, &count_text[i], pill_font.clone()) + 30.0 * s
         });
         let pill_bounds = Rect::from_min_size(
-            pos2(left, y),
-            vec2(content, ssv::SEARCH_PILL_HEIGHT_CSS * s),
+            pos2(left, origin_y + 52.0 * s), vec2(content, 34.0 * s),
         );
-        let pills_layout = ssv::layout_centered_search_pills(pill_bounds, &pill_widths, s);
+        let pill_rects = re5_pill_layout(pill_bounds, pill_widths, s);
         if !bp.search_osk_open {
             bp.preferred = Some(tab_focus_id(self.ext.tab));
-        }
-
-        let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
-        let family = bp.active_glyph_family(pad_mode);
-        if let Some(lb_rect) = pills_layout.lb_rect {
-            glyphs::paint_glyph(
-                &p,
-                lb_rect,
-                SteamGlyph::from_press(Press::Lb, family),
-                family,
-                GlyphStyle::TabFlank,
-                s,
-            );
-        }
-        if let Some(rb_rect) = pills_layout.rb_rect {
-            glyphs::paint_glyph(
-                &p,
-                rb_rect,
-                SteamGlyph::from_press(Press::Rb, family),
-                family,
-                GlyphStyle::TabFlank,
-                s,
-            );
         }
 
         let mut next_tab = if browse && self.accepts_inputs() {
@@ -493,18 +544,18 @@ impl Entry {
         // Paint-only under the OSK. Do not register a background focus item
         // (even a disabled egui widget still reaches Focus::item).
         for (i, tab) in SearchTab::ALL.into_iter().enumerate() {
-            let pill_rect = pills_layout.pills[i];
+            let pill_rect = pill_rects[i];
             let hit = shelf_hit(browse, || {
                 bp.focus.item(ui, tab_focus_id(tab), pill_rect, ui.clip_rect(), Place::Page)
             });
             if hit.focused {
                 bp.focus.hide_ring();
             }
-            ssv::paint_search_category_pill(
+            re5_paint_pill(
                 &p,
                 pill_rect,
-                tab.label(),
-                pill_counts[i],
+                &labels[i],
+                &count_text[i],
                 tab == self.ext.tab,
                 hit.focused,
                 s,
@@ -525,11 +576,9 @@ impl Entry {
         let previous_anchor = self.visit.focus_anchor();
         let mut focus_candidates: [Option<FocusAnchor>; 2] = [None, None];
         let mut counts_changed = false;
-        y = pills_layout.bottom + 18.0 * s;
+        let mut y = origin_y + 104.0 * s;
 
-        if query_empty {
-            notice(ui, left, s, &mut y, t!("Type a game's name"), false);
-        } else {
+        {
             // 1. Evaluate verified Library & Tools partition (in-memory, fast).
             let visibility = library_visibility(&self.owner, f);
             let visibility_ready = visibility.is_some();
@@ -538,7 +587,9 @@ impl Entry {
                 visibility_ready,
                 catalog_complete,
                 self.owner.online,
-                || visibility.and_then(|proof| global_library_hits_verified(bp, ui, f, &query, proof)),
+                || visibility.and_then(|proof| if query_empty {
+                    cached_idle_rows(&self.owner, ui, f, proof)
+                } else { global_library_hits_verified(bp, ui, f, &query, proof) }),
                 |hits| hits.is_empty(),
             );
             let lib_partial = lib_rows.partial_status();
@@ -588,15 +639,21 @@ impl Entry {
             };
 
             // 2. Evaluate real Friends matches from `f.app.state.friends` / `personas`.
-            let friend_hits = search_friends(&f.app.state, &query);
-            if self.ext.friends_count != Some(friend_hits.len()) {
-                self.ext.friends_count = Some(friend_hits.len());
+            let friend_ready = !self.owner.demo && self.owner.account == f.app.state.steam_id
+                && count_idle_friends(&f.app.state).is_some();
+            let friend_hits = if friend_ready {
+                if query_empty { search_friend_rows(&f.app.state, &query, true) }
+                else { search_friends(&f.app.state, &query) }
+            } else { Vec::new() };
+            let friend_count = friend_ready.then_some(friend_hits.len());
+            if self.ext.friends_count != friend_count {
+                self.ext.friends_count = friend_count;
                 counts_changed = true;
             }
 
-            // 3. Poll Store when the active tab displays Store results (`All` or `Store`).
+            // 3. Poll the exact typed Store query for live counts on every tab.
             let store_rows: Option<Projection<Vec<store::Item>>> =
-                if matches!(self.ext.tab, SearchTab::All | SearchTab::Store) {
+                if !query_empty {
                     let fresh = self.visit.fresh_store_slot();
                     let submitted = bp.submitted == query;
                     let (polled, rows) = store_source(self.owner.can_read_store(), || {
@@ -635,27 +692,27 @@ impl Entry {
             match self.ext.tab {
                 SearchTab::All => {
                     let mut seen_apps = std::collections::HashSet::with_capacity(lib_games.len() + lib_tools.len());
-                    for (id, title) in &lib_games {
+                    for (id, _) in &lib_games {
                         seen_apps.insert(*id);
-                        cards.push(UnifiedCard::Library { id: *id, title, is_tool: false });
+                        cards.push(UnifiedCard::Library { id: *id });
                     }
                     for fr in &friend_hits {
                         cards.push(UnifiedCard::Friend(fr));
                     }
                     for item in store_items {
-                        if !seen_apps.contains(&item.app_id) {
+                        if !lib_tools.iter().any(|(id, _)| *id == item.app_id) && seen_apps.insert(item.app_id) {
                             cards.push(UnifiedCard::Store(item));
                         }
                     }
-                    for (id, title) in &lib_tools {
+                    for (id, _) in &lib_tools {
                         if seen_apps.insert(*id) {
-                            cards.push(UnifiedCard::Library { id: *id, title, is_tool: true });
+                            cards.push(UnifiedCard::Library { id: *id });
                         }
                     }
                 }
                 SearchTab::Library => {
-                    for (id, title) in &lib_games {
-                        cards.push(UnifiedCard::Library { id: *id, title, is_tool: false });
+                    for (id, _) in &lib_games {
+                        cards.push(UnifiedCard::Library { id: *id });
                     }
                 }
                 SearchTab::Friends => {
@@ -669,19 +726,19 @@ impl Entry {
                     }
                 }
                 SearchTab::Tools => {
-                    for (id, title) in &lib_tools {
-                        cards.push(UnifiedCard::Library { id: *id, title, is_tool: true });
+                    for (id, _) in &lib_tools {
+                        cards.push(UnifiedCard::Library { id: *id });
                     }
                 }
             }
 
             // 5. Paint continuous 7-column `172×80.5` horizontal card grid.
             if !cards.is_empty() {
-                let grid = ssv::layout_search_results_grid(left, y, content, cards.len(), s);
+                let grid = re5_grid_layout(left, y, cards.len(), s);
                 let clip = ui.clip_rect();
                 for (item, card) in cards.iter().zip(grid.cards.iter()) {
                     match *item {
-                        UnifiedCard::Library { id, title, is_tool } => {
+                        UnifiedCard::Library { id } => {
                             let identity = self.visit.key(Source::Library, id);
                             let anchor = FocusAnchor::Row(identity);
                             let hit = shelf_hit(browse, || {
@@ -699,12 +756,11 @@ impl Entry {
                                 if !w::paint_cover(ui, card.art_rect, &model::art::header(id), CornerRadius::ZERO) {
                                     paint::skeleton(ui, &f.t, card.art_rect, CornerRadius::ZERO);
                                 }
-                                ssv::paint_search_landscape_card(
+                                re5_paint_status(
                                     &p,
                                     card,
-                                    title,
-                                    Some(if is_tool { icons::GEAR } else { icons::BOOKS }),
-                                    if is_tool { t!("Tools") } else { t!("In library") },
+                                    Some(icons::GRID),
+                                    &re5_steam_loc_or("#EventCalendar_GameSource_inLibrary", t!("In library")),
                                     hit.focused,
                                     s,
                                 );
@@ -758,10 +814,9 @@ impl Entry {
                                     fr.accent,
                                     tw,
                                 );
-                                ssv::paint_search_landscape_card(
+                                re5_paint_status(
                                     &p,
                                     card,
-                                    &fr.name,
                                     Some(icons::USER),
                                     &fr.status,
                                     hit.focused,
@@ -822,12 +877,12 @@ impl Entry {
                                         steam_skin_store_extra::DISCOUNT_BADGE_TEXT,
                                     );
                                 }
-                                ssv::paint_search_landscape_card(
+                                let owned_label = re5_steam_loc_or("#EventCalendar_GameSource_inLibrary", t!("In library"));
+                                re5_paint_status(
                                     &p,
                                     card,
-                                    &store_item.name,
-                                    owned.then_some(icons::BOOKS).or(Some(icons::STORE)),
-                                    if owned { t!("In library") } else { price.as_str() },
+                                    owned.then_some(icons::GRID),
+                                    if owned { owned_label.as_str() } else { price.as_str() },
                                     hit.focused,
                                     s,
                                 );
@@ -847,7 +902,8 @@ impl Entry {
                 // Empty / status notices for the active tab when zero unified cards exist.
                 match self.ext.tab {
                     SearchTab::Friends => {
-                        notice(ui, left, s, &mut y, t!("No friends to show"), false);
+                        notice(ui, left, s, &mut y,
+                            if friend_ready { t!("No friends to show") } else { t!("Unavailable") }, false);
                     }
                     SearchTab::Library => match lib_rows {
                         Projection::Ready(_) | Projection::Partial(_, _) | Projection::Empty => {
@@ -862,7 +918,9 @@ impl Entry {
                         status => status_notice(ui, left, s, &mut y, status, false),
                     },
                     SearchTab::Store => {
-                        if let Some(status) = store_rows.as_ref() {
+                        if query_empty {
+                            notice(ui, left, s, &mut y, t!("Store unavailable"), false);
+                        } else if let Some(status) = store_rows.as_ref() {
                             match status {
                                 Projection::Error(_) => {
                                     notice(ui, left, s, &mut y, t!("The store didn't load"), true);
@@ -890,7 +948,9 @@ impl Entry {
             {
                 partial_notice(ui, left, s, &mut y, status, false);
             }
-            if let Some(store_ref) = store_rows.as_ref() {
+            if matches!(self.ext.tab, SearchTab::All | SearchTab::Store)
+                && let Some(store_ref) = store_rows.as_ref()
+            {
                 if let Some(status) = store_ref.partial_status() {
                     partial_notice(ui, left, s, &mut y, status, true);
                 }
@@ -994,6 +1054,74 @@ impl Entry {
             && !bp.search_osk_open
             && bp.query_changed.to_bits() == epoch
             && self.visit.current(key, &owner(bp, f), bp.query.trim(), epoch)
+    }
+}
+
+const RE5_STATUS_INK: Color32 = Color32::from_rgb(0x8B, 0x92, 0x9A);
+
+fn re5_count_text(counts: [Option<usize>; 5]) -> [String; 5] {
+    std::array::from_fn(|i| match counts[i] {
+        Some(n) if i == 0 && counts[1..].iter().any(Option::is_none) => format!("{n}+"),
+        Some(n) => n.to_string(),
+        None => "\u{2014}".into(),
+    })
+}
+
+fn re5_pill_layout(bounds: Rect, widths: [f32; 5], s: f32) -> [Rect; 5] {
+    let gap = 8.0 * s;
+    let sum: f32 = widths.iter().sum();
+    let fit = ((bounds.width() - 4.0 * gap) / sum.max(1.0)).clamp(0.0, 1.0);
+    let mut x = bounds.center().x - (sum * fit + 4.0 * gap) * 0.5;
+    widths.map(|w| {
+        let rect = Rect::from_min_size(pos2(x, bounds.top()), vec2(w * fit, 34.0 * s));
+        x = rect.right() + gap;
+        rect
+    })
+}
+
+fn re5_paint_pill(p: &egui::Painter, rect: Rect, label: &str, count: &str, active: bool, focused: bool, s: f32) {
+    let (bg, ink) = if focused {
+        (ssv::STEAM_FOCUS_RING, ssv::STEAM_TEXT_ON_FOCUS)
+    } else if active {
+        (Color32::from_white_alpha(38), ssv::STEAM_TEXT_PRIMARY)
+    } else {
+        (Color32::TRANSPARENT, ssv::STEAM_TEXT_MUTED)
+    };
+    p.rect_filled(rect, paint::radius(17.0 * s), bg);
+    let font = w::font_bold(12.0 * s);
+    let cw = paint::text_width(p, count, font.clone());
+    let gap = 6.0 * s;
+    let lw = paint::text_width(p, label, font.clone())
+        .min((rect.width() - 24.0 * s - cw - gap).max(0.0));
+    let x = rect.center().x - (lw + gap + cw) * 0.5;
+    paint::line(p, pos2(x, rect.center().y), Align2::LEFT_CENTER, label, font.clone(), ink, lw.max(1.0));
+    paint::line(p, pos2(x + lw + gap, rect.center().y), Align2::LEFT_CENTER, count, font, RE5_STATUS_INK, cw + 2.0);
+}
+
+fn re5_grid_layout(left: f32, top: f32, count: usize, s: f32) -> ssv::SearchGridLayout {
+    const X: [f32; 7] = [0.0, 184.0, 368.5, 552.5, 737.0, 921.0, 1105.5];
+    let cards: Vec<_> = (0..count).map(|i| {
+        let pos = pos2(left + X[i % 7] * s, top + (i / 7) as f32 * 140.0 * s);
+        let art_rect = Rect::from_min_size(pos, vec2(172.0 * s, 80.5 * s));
+        let caption_rect = Rect::from_min_size(pos + vec2(0.0, 86.5 * s), vec2(172.0 * s, 22.0 * s));
+        ssv::SearchCardLayout { container: art_rect.union(caption_rect), art_rect, caption_rect }
+    }).collect();
+    let bottom = cards.last().map_or(top, |card| card.container.bottom());
+    ssv::SearchGridLayout { #[cfg(test)] columns: 7, cards, bottom }
+}
+
+fn re5_paint_status(p: &egui::Painter, card: &ssv::SearchCardLayout, icon: Option<&str>, status: &str, focused: bool, s: f32) {
+    let rect = card.caption_rect;
+    let mut x = rect.left();
+    if let Some(icon) = icon {
+        p.text(pos2(x + 8.0 * s, rect.center().y), Align2::CENTER_CENTER, icon, w::font(16.0 * s), RE5_STATUS_INK);
+        x += 25.5 * s;
+    }
+    paint::line(p, pos2(x, rect.center().y), Align2::LEFT_CENTER, status, w::font_bold(12.0 * s),
+        RE5_STATUS_INK, (rect.right() - x).max(1.0));
+    if focused {
+        p.rect_stroke(card.art_rect, CornerRadius::ZERO,
+            egui::Stroke::new(2.0 * s, ssv::STEAM_FOCUS_RING), egui::StrokeKind::Outside);
     }
 }
 
@@ -1196,5 +1324,38 @@ mod search_idle_count_tests {
         assert_eq!(search_pill_counts(false, || panic!("idle scan during typing"), filtered),
             [Some(3), Some(1), None, Some(2), Some(0)]);
         assert_eq!(search_pill_counts(true, SearchCounts::default, filtered), [None; 5]);
+    }
+}
+
+#[cfg(test)]
+mod re5_search_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn re5_search_exact_css_grid_and_tabs() {
+        for s in [0.5, 1.0, 1.42, 2.0] {
+            let grid = re5_grid_layout(38.0*s, 104.0*s, 15, s);
+            for (i,x) in [38.0,222.0,406.5,590.5,775.0,959.0,1143.5].into_iter().enumerate() {
+                assert!((grid.cards[i].art_rect.left()/s-x).abs()<0.01);
+                assert!((grid.cards[i].art_rect.width()/s-172.0).abs()<0.01);
+                assert!((grid.cards[i].art_rect.height()/s-80.5).abs()<0.01);
+                assert!((grid.cards[i].caption_rect.height()/s-22.0).abs()<0.01);
+                assert!((grid.cards[i].caption_rect.top()/s-190.5).abs()<0.01);
+            }
+            assert!((grid.cards[7].art_rect.top()/s-244.0).abs()<0.01);
+            let bounds=Rect::from_min_size(pos2(38.0*s,52.0*s),vec2(1277.5*s,34.0*s));
+            let pills=re5_pill_layout(bounds,[95.0*s;5],s);
+            assert!((pills[0].top()/s-52.0).abs()<0.01);
+            assert!((pills[4].bottom()/s-86.0).abs()<0.01);
+            assert!(((pills[0].left()+pills[4].right())/2.0-bounds.center().x).abs()<0.01);
+        }
+    }
+
+    #[test]
+    fn re5_search_unknown_count_is_not_zero() {
+        let txt=re5_count_text([Some(8),Some(5),Some(2),None,Some(1)]);
+        assert_eq!(txt, ["8+","5","2","\u{2014}","1"]);
+        let txt=re5_count_text([Some(0),Some(0),Some(0),Some(0),Some(0)]);
+        assert_eq!(txt, ["0","0","0","0","0"]);
     }
 }
