@@ -701,9 +701,7 @@ fn steam_page_footer_prompts(
                     hints.push((Press::Start, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))));
                 }
                 hints.push((Press::A, t!("Select").into()));
-                // consume_steam_home_back swallows B on the upper carousel. Until
-                // Back has a real route, don't advertise a non-working action.
-                hints.push((Press::QuickAccess, t!("Quick Access").into()));
+                hints.push((Press::B, i18n::steam_loc_or("#ActionButtonLabelBack", back_label)));
             }
             HomeFooter::LowerTabs => {
                 // Separate hit rects for each shoulder, a single label for the pair.
@@ -731,12 +729,14 @@ fn steam_page_footer_prompts(
                         hints.push((Press::Y, y));
                     }
                 } else {
-                    // Describe live dispatch: Library consumes Start before the page
-                    // receives Y (OpenSearch). Never relabel an input that still differs.
                     hints.push((Press::X, i18n::steam_loc_or("#Library_FilteredBy_None", t!("Filters"))));
-                    hints.push((Press::Y, t!("Search").into()));
-                    hints.push((Press::Start, t!("Sort").into()));
+                    hints.push((Press::Y, i18n::steam_loc_or("#Library_SortCollectionBy", t!("Sort by"))));
+                    hints.push((Press::Start, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))));
                 }
+            }
+            Page::Tab(Tab::Downloads) if x_hint.is_none() => {
+                if let Some(label) = y_hint { hints.push((Press::Y, label)); }
+                hints.push((Press::Start, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))));
             }
             Page::Game(_) => {
                 hints.push((Press::Start, t!("Options").into()));
@@ -775,13 +775,17 @@ fn steam_page_footer_prompts(
     hints
 }
 
-/// A on the real device pill opens the same Downloads settings as Y. Other
-/// rows own their actions in the Downloads renderer; don't guess from titles.
-fn downloads_focused_footer(hints: &mut [(Press, String)], focused: Option<Id>) {
-    if focused == Some(Id::unique("bp-dl-manage-downloads"))
+/// Replace only with the live action supplied by the Downloads renderer.
+fn downloads_focused_footer(hints: &mut Vec<(Press, String)>, focused: screens::DownloadFooter) {
+    hints.retain(|(p, _)| match p {
+        Press::Start => focused.options && !focused.menu,
+        Press::Y => !focused.menu,
+        _ => true,
+    });
+    if let Some(primary) = focused.primary && !focused.menu
         && let Some((_, label)) = hints.iter_mut().find(|(press, _)| *press == Press::A)
     {
-        *label = t!("Manage Downloads").into();
+        *label = primary;
     }
 }
 
@@ -1288,7 +1292,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let command = |key| match key {
             Key::Menu => ("Home", t!("Menu"), Some(Press::Guide)),
             Key::Filter => ("F3", t!("Filters"), Some(Press::X)),
-            Key::Sort => ("F4", t!("Sort by"), Some(Press::Start)),
+            Key::Sort => ("F4", t!("Sort by"), Some(Press::Y)),
             Key::Options => ("F9", t!("Options"), (!library).then_some(Press::Start)),
             Key::Select => ("Enter", t!("Select"), Some(Press::A)),
             Key::Back => ("Esc", t!("Back"), Some(Press::B)),
@@ -1378,10 +1382,9 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer(&bp.focus)),
     );
     let mut hints = hints;
-    if matches!(page, Page::Tab(Tab::Downloads)) && !drawer_open && !modal_open
-        && bp.focus.current_place() == Some(Place::Page)
+    if matches!(page, Page::Tab(Tab::Downloads)) && !bp.in_game() && !drawer_open && !modal_open
     {
-        downloads_focused_footer(&mut hints, bp.focus.current);
+        downloads_focused_footer(&mut hints, screens::download_footer(ui, f.app.state.steam_id, bp.focus.current));
     }
     let high_contrast = chrome_high_contrast(bp);
     let group = resolve_header_group(bp, ui, &page, false);
@@ -1871,7 +1874,7 @@ mod tests {
     }
 
     #[test]
-    fn w20_odin_home_options_badge_does_not_turn_into_a_fictitious_back_action() {
+    fn w108_odin_home_options_badge_and_live_back_have_separate_hit_targets() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -1882,7 +1885,7 @@ mod tests {
             Some(HomeFooter::Carousel { options: true }),
         );
         assert_eq!(hints.iter().map(|(press, _)| *press).collect::<Vec<_>>(),
-            [Press::Guide, Press::Start, Press::A, Press::QuickAccess]);
+            [Press::Guide, Press::Start, Press::A, Press::B]);
         for (family, odin, home, expected_arrow) in [
             (GlyphFamily::Xbox, Some(PageChrome::Home), true, true),
             (GlyphFamily::Xbox, None, true, false),
@@ -2551,8 +2554,8 @@ mod tests {
             SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::HomeIcon }
         );
         for (region, want_presses, click) in [
-            (HomeFooter::Carousel { options: true }, vec![Press::Guide, Press::Start, Press::A, Press::QuickAccess], Press::Start),
-            (HomeFooter::Carousel { options: false }, vec![Press::Guide, Press::A, Press::QuickAccess], Press::A),
+            (HomeFooter::Carousel { options: true }, vec![Press::Guide, Press::Start, Press::A, Press::B], Press::Start),
+            (HomeFooter::Carousel { options: false }, vec![Press::Guide, Press::A, Press::B], Press::A),
             (HomeFooter::LowerTabs, vec![Press::Guide, Press::Lb, Press::Rb, Press::A, Press::B], Press::B),
         ] {
             let hints = steam_page_footer_prompts(
@@ -2569,8 +2572,7 @@ mod tests {
             };
             let out = frame(vec![]);
             let shapes = collect_shapes(&out.shapes);
-            for forbidden in [t!("Manage"), t!("Back")] {
-                // Back to top is a separate, working action and not a generic Back hint.
+            for forbidden in [t!("Manage"), t!("Quick Access")] {
                 let label = forbidden.to_uppercase();
                 assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
                     if text.galley.job.text == label)));
@@ -2823,8 +2825,8 @@ mod tests {
             ]
         );
         assert_eq!(lib[1].1, i18n::steam_loc_or("#Library_FilteredBy_None", t!("Filters")));
-        assert_eq!(lib[2].1, t!("Search"));
-        assert_eq!(lib[3].1, t!("Sort"));
+        assert_eq!(lib[2].1, i18n::steam_loc_or("#Library_SortCollectionBy", t!("Sort by")));
+        assert_eq!(lib[3].1, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options")));
 
         // Game Detail footer: Menu, Options, Select, Back, Quick Access.
         let detail = steam_page_footer_prompts(
@@ -2863,17 +2865,23 @@ mod tests {
     }
 
     fn check_downloads_footer_prompts() {
-        let x = t!("Options");
-        let y = t!("Manage Downloads");
-        let mut footer = steam_page_footer_prompts(&Page::Tab(Tab::Downloads), false, false,
-            false, (Some(x.into()), Some(y.into())), t!("Back"), None);
-        assert_eq!(footer, vec![(Press::Guide, t!("Menu").into()), (Press::X, x.into()),
-            (Press::Y, y.into()), (Press::A, t!("Select").into()),
-            (Press::B, i18n::steam_loc_or("#ActionButtonLabelBack", t!("Back")))]);
-        downloads_focused_footer(&mut footer, None);
-        assert_eq!(footer[3].1, t!("Select"));
-        downloads_focused_footer(&mut footer, Some(Id::unique("bp-dl-manage-downloads")));
-        assert_eq!(footer[3], (Press::A, y.into()));
+        let y = i18n::steam_loc_or("#Downloads_ChangeDevice", t!("Manage Downloads"));
+        let base = steam_page_footer_prompts(&Page::Tab(Tab::Downloads), false, false,
+            false, (None, Some(y.clone())), t!("Back"), None);
+        assert_eq!(base, vec![(Press::Guide, t!("Menu").into()), (Press::Y, y),
+            (Press::Start, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))),
+            (Press::A, t!("Select").into()), (Press::B, i18n::steam_loc_or("#ActionButtonLabelBack", t!("Back")))]);
+        let mut row = base.clone();
+        let now = i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now");
+        downloads_focused_footer(&mut row, screens::DownloadFooter { primary: Some(now.clone()), options: true, menu: false });
+        assert_eq!(row[3], (Press::A, now));
+        let mut empty = base.clone();
+        downloads_focused_footer(&mut empty, Default::default());
+        assert!(!empty.iter().any(|(p,_)| *p == Press::Start));
+        assert_eq!(empty[2].1, t!("Select"));
+        let mut covered = base;
+        downloads_focused_footer(&mut covered, screens::DownloadFooter { primary: None, options: true, menu: true });
+        assert!(!covered.iter().any(|(p,_)| matches!(p, Press::Y | Press::Start)));
     }
 
     #[test]

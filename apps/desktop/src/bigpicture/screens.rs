@@ -203,6 +203,7 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
         } else {
             SteamMediaOverlay::SelectGame.footer_label()
         }),
+        Page::Tab(Tab::Downloads) if steam_skin && !bp.in_game() => None,
         Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Options").into()),
         Page::HiddenGames(_) if steam_skin => Some(t!("Options").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -238,6 +239,7 @@ pub fn y_hint(bp: &BigPicture) -> Option<String> {
         Page::Tab(Tab::Home) if bp.home_manage.is_some_and(|(_, key, _)| bp.focus.current == Some(key)) => Some(t!("Manage").into()),
         #[cfg(target_os = "linux")]
         Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(SteamMediaOverlay::Filter.footer_label()),
+        Page::Tab(Tab::Downloads) if steam_skin && !bp.in_game() => Some(i18n::steam_loc_or("#Downloads_ChangeDevice", t!("Manage Downloads"))),
         Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Manage Downloads").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(..) if steam_skin && !bp.library_search_open => {
@@ -3794,6 +3796,15 @@ pub(crate) fn apply_library_action(
         }
         LibraryAction::ToggleFilterDrawer => {
             bp.toggle_library_filter_drawer(f.now);
+        }
+        LibraryAction::OpenSort | LibraryAction::LibraryOptions => {
+            if bp.page() == Page::Tab(Tab::Library) && bp.should_route_start_to_page(&bp.page()) && !bp.library_search_open {
+                use super::steam_ui::library::LibraryFilterDrawerState;
+                bp.library_filter_drawer = Some(if matches!(action, LibraryAction::OpenSort) {
+                    LibraryFilterDrawerState::sort_menu(f.now)
+                } else { LibraryFilterDrawerState::options_menu(f.now) });
+                bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenModal);
+            }
         }
         LibraryAction::OpenSearch => {
             bp.focus.pause_frame();
@@ -10664,6 +10675,35 @@ struct Re5DownloadMenu {
     last_seen: u64,
 }
 
+/// The renderer publishes only this frame's real row/control, scoped to its owner.
+#[derive(Clone, Default)]
+pub(super) struct DownloadFooter {
+    pub(super) primary: Option<String>,
+    pub(super) options: bool,
+    pub(super) menu: bool,
+}
+
+pub(super) fn download_footer(ui: &Ui, owner: model::SteamId, focus: Option<Id>) -> DownloadFooter {
+    let key = Id::unique(("bp-download-footer", owner));
+    ui.data(|d| d.get_temp::<(u64, Option<Id>, DownloadFooter)>(key))
+        .filter(|(frame, id, _)| *frame == ui.ctx().cumulative_frame_nr() && *id == focus)
+        .map(|(_, _, footer)| footer).unwrap_or_default()
+}
+
+pub(super) fn close_download_options_on_back(bp: &mut BigPicture, ctx: &egui::Context, owner: model::SteamId) -> bool {
+    if !bp.is_steam_skin() || bp.in_game() || bp.page() != Page::Tab(Tab::Downloads) { return false; }
+    let key = Id::unique(("bp-re5-download-options", owner, false));
+    let frame = ctx.cumulative_frame_nr();
+    let Some(menu) = ctx.data_mut(|d| {
+        let open = d.get_temp::<Re5DownloadMenu>(key);
+        d.remove::<Re5DownloadMenu>(key);
+        open
+    }).filter(|menu| frame.saturating_sub(menu.last_seen) <= 1) else { return false };
+    bp.focus.current = Some(menu.target);
+    bp.focus.by_pointer = false;
+    true
+}
+
 #[derive(Clone, Copy)]
 struct Re5DownloadRowLayout {
     row: Rect,
@@ -10757,8 +10797,7 @@ fn downloads_vertical_target(
 }
 
 fn re5_download_row_opens_options(row: &Re5DownloadRow, activate: bool, options: bool) -> bool {
-    !row.options.is_empty() && (options || (activate && (row.primary.is_none()
-        || row.options.iter().any(|(action, _)| matches!(action, Re5DownloadAction::Stop(..))))))
+    !row.options.is_empty() && (options || (activate && row.primary.is_none()))
 }
 
 fn re5_download_pill(bp: &mut BigPicture, ui: &Ui, f: &Frame, origin: egui::Pos2, width: f32, s: f32, browse: bool) {
@@ -10890,7 +10929,8 @@ fn re5_download_menu(
         p.with_clip_rect(detail_rect.intersect(clip)).galley(detail_rect.left_top() + vec2(14.0 * s, 4.0 * s), detail, detail_ink);
     }
     let fresh = menu.opened == ui.ctx().cumulative_frame_nr();
-    let mut close = !ui.is_enabled() || (!fresh && (f.x || shell.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape))));
+    let menu_key = if bp.in_game() { f.x } else { f.start };
+    let mut close = !ui.is_enabled() || (!fresh && (menu_key || shell.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape))));
     let mut choice = None;
     let high_contrast = is_high_contrast(bp);
     for (i, (action, label)) in std::iter::once((None, t!("Back")))
@@ -10972,7 +11012,8 @@ fn steam_downloads(
     let mut menu = ui.ctx().data(|d| d.get_temp::<Re5DownloadMenu>(menu_key))
         .filter(|m| ui.is_enabled() && frame.saturating_sub(m.last_seen) <= 1);
     let browse = ui.is_enabled() && menu.is_none();
-    let request_options = f.x || ui.input(|i| i.key_pressed(egui::Key::F9));
+    let page_options = if bp.in_game() { f.x } else { f.start };
+    let request_options = page_options || ui.input(|i| i.key_pressed(egui::Key::F9));
     let mut hero_row = None;
     let mut hero_aliases = None;
     let pill_key = Id::unique("bp-dl-manage-downloads");
@@ -11153,9 +11194,13 @@ fn steam_downloads(
         let mut row = Re5DownloadRow::new(update_view.with((*id, path)), Some(*id), name,
             re5_download_update_status(f, *size, *required));
         row.glyph = icons::DOWNLOAD;
-        row.primary = Some((Re5DownloadAction::Update(i), i18n::steam_loc_or("#Button_Update", t!("Update"))));
+        // A fresh/reconnected view or an offline account cannot queue this update yet.
+        // Keep A as Select (review options) instead of advertising a gated download.
+        if update_armed {
+            row.primary = Some((Re5DownloadAction::Update(i), i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", t!("Update"))));
+        }
         row.option(Re5DownloadAction::Details(*id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
-        if updates.len() > 1 { row.option(Re5DownloadAction::UpdateAll, t!("Update all")); }
+        if update_armed && updates.len() > 1 { row.option(Re5DownloadAction::UpdateAll, t!("Update all")); }
         if f.app.prefs.auto_updates {
             scheduled.push(row);
         } else {
@@ -11183,8 +11228,8 @@ fn steam_downloads(
         if failed { unscheduled.push(row); } else { history.push(row); }
     }
 
-    // A on a cancellable queue row opens the same options as X; retain any
-    // original non-destructive primary action as a selectable menu entry.
+    // The contextual primary also remains available inside the explicit options menu.
+    // Cancel/remove are secondary only; A on a row without a primary opens its menu.
     for row in &mut upcoming {
         if row.options.iter().any(|(action, _)| matches!(action, Re5DownloadAction::Stop(..)))
             && let Some((action, label)) = row.primary.clone()
@@ -11282,6 +11327,28 @@ fn steam_downloads(
         if let Some(menu) = menu { data.insert_temp(menu_key, menu); }
         else { data.remove::<Re5DownloadMenu>(menu_key); }
     });
+    if !bp.in_game() {
+        let ready = re5_download_commands_ready(bp, ui, f);
+        let mut footer = DownloadFooter { menu: menu.is_some(), ..Default::default() };
+        if menu.is_none() && let Some(id) = bp.focus.current {
+            if let Some(row) = groups.iter().flatten().find(|row| row.key == id) {
+                footer.options = !row.options.is_empty();
+                if let Some((act, label)) = &row.primary
+                    && ready && (!matches!(act, Re5DownloadAction::Update(_)) || update_armed)
+                {
+                    footer.primary = Some(label.clone());
+                }
+            } else if id == pill_key {
+                footer.primary = Some(i18n::steam_loc_or("#Downloads_ChangeDevice", t!("Manage Downloads")));
+            } else if let Some((hero, pause, cancel)) = hero_aliases {
+                footer.options = id == hero || id == pause || id == cancel;
+                if ready && (id == pause || id == cancel) {
+                    footer.primary = Some(if id == pause { t!("Pause") } else { t!("Cancel download") }.into());
+                }
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(Id::unique(("bp-download-footer", owner)), (frame, bp.focus.current, footer)));
+    }
     if let Some(action) = chosen.filter(|_| re5_download_commands_ready(bp, ui, f)) {
         match action {
             Re5DownloadAction::Details(id) => open_game(bp, f, id),
@@ -11325,6 +11392,40 @@ fn steam_downloads(
 #[cfg(test)]
 mod re5_download_tests {
     use super::*;
+
+    #[test]
+    fn w108_downloads_footer_rejects_stale_focus_frame_or_other_owner_and_back_stays_in_page() {
+        let ctx = egui::Context::default();
+        let row = Id::unique(("queue", 7));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Downloads;
+        bp.stack.clear();
+        for first in [true, false] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                if first {
+                    let key = Id::unique(("bp-download-footer", 7_u64));
+                    ui.data_mut(|d| d.insert_temp(key, (frame, Some(row), DownloadFooter {
+                        primary: Some("now".into()), options: true, menu: false,
+                    })));
+                    assert_eq!(download_footer(ui, 7, Some(row)).primary.as_deref(), Some("now"));
+                    assert!(download_footer(ui, 8, Some(row)).primary.is_none());
+                    assert!(download_footer(ui, 7, Some(Id::NULL)).primary.is_none());
+                    ui.data_mut(|d| d.insert_temp(Id::unique(("bp-re5-download-options", 7_u64, false)),
+                        Re5DownloadMenu { target: row, opened: frame, last_seen: frame }));
+                    assert!(!close_download_options_on_back(&mut bp, ui.ctx(), 8));
+                } else {
+                    assert!(download_footer(ui, 7, Some(row)).primary.is_none());
+                    assert!(close_download_options_on_back(&mut bp, ui.ctx(), 7));
+                    assert_eq!(bp.page(), Page::Tab(Tab::Downloads));
+                    assert_eq!(bp.focus.current, Some(row));
+                    assert!(!close_download_options_on_back(&mut bp, ui.ctx(), 7));
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn re5_downloads_row_action_tokens_resolve_without_raw_hash_tokens() {
@@ -11395,7 +11496,10 @@ mod re5_download_tests {
         row.option(Re5DownloadAction::Details(212681), "Game details");
         row.option(Re5DownloadAction::Stop(212681, true, false), "Remove");
         row.primary = Some((Re5DownloadAction::Move(1, 0), "Download now".into()));
-        assert!(re5_download_row_opens_options(&row, true, false));
+        assert!(!re5_download_row_opens_options(&row, true, false), "A must use the available non-destructive primary");
+        assert!(re5_download_row_opens_options(&row, true, true), "explicit Options wins over a simultaneous A");
+        row.primary = None;
+        assert!(re5_download_row_opens_options(&row, true, false), "no primary: select the menu, never cancel implicitly");
         assert!(re5_download_row_opens_options(&row, false, true));
         assert!(!re5_download_row_opens_options(&row, false, false));
 

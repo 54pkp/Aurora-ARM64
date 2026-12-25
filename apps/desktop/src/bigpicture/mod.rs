@@ -774,11 +774,11 @@ impl BigPicture {
         }
     }
 
-    /// Consume the Library `☰` opening frame before the base grid gets any A/D-pad,
+    /// Consume the Library `Y` opening frame before the base grid gets any A/D-pad,
     /// LB/RB or pointer actions. The overlay begins reading the existing sort on paint.
     fn consume_library_sort_open(&mut self, page: &Page, presses: &[(Press, bool)], now: f64) -> bool {
         if *page != Page::Tab(Tab::Library) || self.library_search_open || !self.should_route_start_to_page(page)
-            || !presses.iter().any(|(press, _)| matches!(press, Press::Start))
+            || !presses.iter().any(|(press, _)| matches!(press, Press::Y))
             || presses.iter().any(|(press, _)| matches!(press, Press::Guide | Press::QuickAccess))
         {
             return false;
@@ -2778,14 +2778,15 @@ impl BigPicture {
         if !self.is_steam_home_page() {
             return false;
         }
-        if self.steam_home_navigation.footer(&self.focus) == steam_ui::home::HomeFooter::LowerTabs {
-            let first = self.steam_home_navigation.first_focus.unwrap_or_else(top_search_id);
+        // Only a painted navigation model can identify the real first item.
+        let first = self.steam_home_navigation.first_focus.or_else(||
+            (self.steam_home_navigation.footer(&self.focus) == steam_ui::home::HomeFooter::LowerTabs).then(top_search_id));
+        if let Some(first) = first {
             *self.scroller("page") = Scroller::default();
             *self.scroller("steam-home-carousel") = Scroller::default();
             self.focus.current = Some(first);
             self.focus.by_pointer = false;
         }
-        // The upper carousel has no Back action. Guide alone opens the menu.
         true
     }
 
@@ -2866,7 +2867,7 @@ impl BigPicture {
             && !self.osk_open()
             && !self.launch_dialog
             && match page {
-                Page::Tab(Tab::Home) => true,
+                Page::Tab(Tab::Home | Tab::Downloads) => true,
                 Page::Tab(Tab::Library) => self.shortcut_picker.is_none(),
                 Page::Game(_) => true,
                 _ => false,
@@ -3236,7 +3237,10 @@ impl BigPicture {
             for &(key, press) in Self::footer_bindings(&page) {
                 if input::take_footer_key(&ctx, key) {
                     self.gap6_keyboard_edge();
-                    presses.push((press, true));
+                    // F4 remains the keyboard sort shortcut. Its legacy virtual Start
+                    // binding is not the physical controller's new context-menu button.
+                    let routed = if page == Page::Tab(Tab::Library) && key == egui::Key::F4 { Press::Y } else { press };
+                    presses.push((routed, true));
                 }
             }
         }
@@ -3462,7 +3466,8 @@ impl BigPicture {
                         break;
                     }
                     Press::B => {
-                        if self.consume_steam_home_back() || settings::consume_active_settings_back(self) {
+                        if self.consume_steam_home_back() || settings::consume_active_settings_back(self)
+                            || screens::close_download_options_on_back(self, &ctx, app.state.steam_id) {
                             // Drop every old-frame action including a duplicate Back.
                             // Do not replay movement or activation on the newly exposed parent.
                             press = false;
@@ -6792,12 +6797,14 @@ mod layout_tests {
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
         assert!(!bp.should_route_start_to_page(&Page::Game(570)));
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
+        assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Downloads)));
 
         // SteamGameMode non-ingame: Home, Library and Game route Start to the page.
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
         assert!(bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
         assert!(bp.should_route_start_to_page(&Page::Game(570)));
         assert!(bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
+        assert!(bp.should_route_start_to_page(&Page::Tab(Tab::Downloads)));
         // Other pages still open Left Main Menu.
         assert!(!bp.should_route_start_to_page(&Page::Settings));
         assert!(!bp.should_route_start_to_page(&Page::GameManage(570)));
@@ -6811,42 +6818,65 @@ mod layout_tests {
         // In-game drawer: Press::Start stays mapped to Menu.
         bp.surface = PictureSurface::Drawer;
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
+        assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Downloads)));
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
         assert!(!bp.should_route_start_to_page(&Page::Game(570)));
     }
 
     #[test]
-    fn w07_library_start_is_exclusive_and_never_opens_a_sort_dialog_in_aurora_default() {
+    fn chrome_home_back_restores_live_first_item_and_scroll_only_on_steam() {
+        for skin in steam_skin_switch::ActiveSkin::ALL {
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(skin);
+            bp.tab = Tab::Home;
+            bp.stack.clear();
+            let first = Id::unique("first-painted");
+            let other = Id::unique("later-painted");
+            bp.steam_home_navigation.first_focus = Some(first);
+            bp.focus.current = Some(other);
+            bp.scroller("page").pos = 73.0;
+            bp.scroller("steam-home-carousel").target = 140.0;
+            let steam = skin.is_steam_game_mode();
+            assert_eq!(bp.consume_steam_home_back(), steam);
+            assert_eq!(bp.focus.current, Some(if steam { first } else { other }));
+            assert_eq!(bp.scroller("page").pos, if steam { 0.0 } else { 73.0 });
+            assert_eq!(bp.scroller("steam-home-carousel").target, if steam { 0.0 } else { 140.0 });
+        }
+    }
+
+    #[test]
+    fn w108_library_sort_y_is_exclusive_and_never_opens_a_sort_dialog_in_aurora_default() {
         use focus_arbitrator::ForegroundLayer;
         let mut bp = BigPicture::default();
         bp.tab = Tab::Library;
         bp.stack.clear();
         let page = Page::Tab(Tab::Library);
         let source = Id::unique(("bp-lib", 570u32));
-        let start = [(Press::Start, false)];
+        let sort = [(Press::Y, false)];
         bp.focus.current = Some(source);
         bp.library_sort = LibrarySort::Playtime;
 
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
-        assert!(!bp.consume_library_sort_open(&page, &start, 1.0));
+        assert!(!bp.consume_library_sort_open(&page, &sort, 1.0));
         assert!(bp.library_filter_drawer.is_none());
 
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
-        assert!(!bp.consume_library_sort_open(&Page::Game(570), &start, 2.0));
-        assert!(!bp.consume_library_sort_open(&page, &[start[0], (Press::Guide, false)], 2.0));
+        assert!(!bp.consume_library_sort_open(&Page::Game(570), &sort, 2.0));
+        assert!(!bp.consume_library_sort_open(&page, &[sort[0], (Press::Guide, false)], 2.0));
         bp.library_search_open = true;
-        assert!(!bp.consume_library_sort_open(&page, &start, 2.0));
+        assert!(!bp.consume_library_sort_open(&page, &sort, 2.0));
         bp.library_search_open = false;
         bp.toggle_library_filter_drawer(2.0);
-        assert!(!bp.consume_library_sort_open(&page, &start, 3.0));
+        assert!(!bp.consume_library_sort_open(&page, &sort, 3.0));
         assert!(!bp.library_filter_drawer.as_ref().unwrap().is_sort_menu());
         bp.close_library_filter_drawer();
 
-        assert!(bp.consume_library_sort_open(&page, &start, 4.0));
+        assert!(!bp.consume_library_sort_open(&page, &[(Press::Start, false)], 4.0));
+        assert!(bp.consume_library_sort_open(&page, &sort, 4.0));
         assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::ModalDialog);
         assert_eq!(bp.focus.current, Some(source));
         assert_eq!(bp.library_sort, LibrarySort::Playtime);
-        assert!(bp.library_filter_drawer.as_mut().unwrap().handle_press(Press::Start, 4.1));
+        assert!(bp.library_filter_drawer.as_mut().unwrap().handle_press(Press::Y, 4.1));
         bp.close_library_filter_drawer();
         assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::LauncherBase);
         assert_eq!(bp.focus.current, Some(source));

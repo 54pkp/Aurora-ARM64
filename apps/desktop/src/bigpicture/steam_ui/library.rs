@@ -14,7 +14,7 @@
 //!   SteamOS search bar strictly while `search_open || !search_query.is_empty()`.
 //! - Gamepad shortcuts: `LB`/`RB` step visible tabs, `X` toggles the `348px` right
 //!   Slide-Over Filter & Sort Drawer (`LibraryFilterDrawerState` / `draw_filter_drawer`),
-//!   `Y` opens inline Search + OSK; the host sends `☰` to the separate Sort By dialog.
+//!   `Y` opens Sort By; `☰` opens options for the current card or the Library.
 //! - Two-pass `2:3` cover grid (5 cols at the narrow reference; 6 in a wide standard-scale view; 2px radius,
 //!   `1.04x` focus zoom + 4-stage `.FocusRing` + sheen + minimal `16px` pure-vector
 //!   bottom-right badges). No text over painted cover art; an empty poster shows its title.
@@ -387,6 +387,8 @@ pub(crate) enum LibraryAction {
     ClearShortcutCover(usize),
     OpenImportShortcuts,
     ToggleFilterDrawer,
+    OpenSort,
+    LibraryOptions,
     OpenSearch,
     CloseSearch,
     UpdateSearchQuery(String),
@@ -405,9 +407,10 @@ pub(crate) enum LibraryAction {
 enum LibraryOverlayView {
     Filters,
     Sort,
+    Options,
 }
 
-/// State for the exclusive Library overlay slot: `X` opens Filters, `☰` opens Sort.
+/// State for the exclusive Library overlay slot: `X` opens Filters, `Y` opens Sort and `☰` opens Options.
 /// Each instance has its own focus and scroll; the library grid remains paused.
 pub(crate) struct LibraryFilterDrawerState {
     pub focus: Focus,
@@ -444,13 +447,21 @@ impl LibraryFilterDrawerState {
         Self { view: LibraryOverlayView::Sort, focus: Focus::default(), ..Self::new(now) }
     }
 
+    pub(crate) fn options_menu(now: f64) -> Self {
+        Self { view: LibraryOverlayView::Options, focus: Focus::default(), ..Self::new(now) }
+    }
+
     pub(crate) fn is_sort_menu(&self) -> bool {
         self.view == LibraryOverlayView::Sort
     }
 
     pub(crate) fn cancels(&self, press: Press) -> bool {
         matches!(press, Press::B)
-            || if self.is_sort_menu() { matches!(press, Press::Start) } else { matches!(press, Press::X) }
+            || match self.view {
+                LibraryOverlayView::Filters => press == Press::X,
+                LibraryOverlayView::Sort => matches!(press, Press::Y | Press::Start),
+                LibraryOverlayView::Options => press == Press::Start,
+            }
     }
 
     /// Handle overlay-exclusive controller/keyboard presses and report cancellation.
@@ -852,9 +863,10 @@ pub(crate) fn draw(
             if f.app.demo { &[] } else { rows.as_slice() }
         },
     });
-    let options_requested = !covered && !model.search_open && super::super::handoff::focused(ui.ctx())
-        && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
-    if options_requested {
+    let options_available = !covered && !model.search_open && super::super::handoff::focused(ui.ctx());
+    let keyboard_options = options_available && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
+    let page_options = steam_layout && options_available && f.start;
+    if keyboard_options {
         bp.gap6_keyboard_edge();
     }
     let (height, action) = draw_inner(
@@ -911,10 +923,11 @@ pub(crate) fn draw(
     }
     // Focus::begin clears the current registrations; only this paint's visible
     // cards (now registered by draw_inner) are valid targets for this F9 edge.
-    (height, action.or_else(|| {
-        options_requested.then(|| painted_options_card(model, &bp.focus, ui.clip_rect()))
-            .flatten().map(LibraryAction::GameOptions)
-    }))
+    let options = if (page_options || keyboard_options) && !bp.focus.moved {
+        painted_options_card(model, &bp.focus, ui.clip_rect()).map(LibraryAction::GameOptions)
+            .or_else(|| page_options.then_some(LibraryAction::LibraryOptions))
+    } else { None };
+    (height, options.or(action))
 }
 
 fn draw_inner(
@@ -950,7 +963,7 @@ fn draw_inner(
         .position(|&t| t == model.active_tab)
         .unwrap_or(0);
 
-    // 2. Page shortcuts; the host owns `☰` before the grid receives input.
+    // 2. Page shortcuts. The live host consumes the Y opening frame before grid activation.
     let mut action: Option<LibraryAction> = None;
     if !model.search_open {
         if input.lb && !input.rb {
@@ -966,7 +979,7 @@ fn draw_inner(
         } else if input.x {
             action = Some(LibraryAction::ToggleFilterDrawer);
         } else if input.y {
-            action = Some(LibraryAction::OpenSearch);
+            action = Some(LibraryAction::OpenSort);
         }
     }
 
@@ -3061,7 +3074,7 @@ fn draw_empty_state(
     (bottom, action)
 }
 
-// ---------- `☰` Library Sort Menu ----------
+// ---------- Library Sort Menu ----------
 
 // Same-machine official o-35 shows ten rows, each mapped to its own data key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3676,6 +3689,40 @@ fn draw_sort_menu(
     (action, selected)
 }
 
+/// Start on a tab or the empty shelf never borrows an unrelated game's AppId.
+fn draw_library_options(
+    state: &mut LibraryFilterDrawerState, ui: &Ui, screen: Rect, scale: f32,
+) -> (Option<LibraryAction>, bool) {
+    if !primitives::rect_is_finite(screen) { return (None, false); }
+    let s = primitives::sanitize_scale(scale);
+    let entries = [
+        (t!("Search").to_owned(), LibraryAction::OpenSearch),
+        (i18n::steam_loc_or("#Library_FilteredBy_None", t!("Filters")), LibraryAction::ToggleFilterDrawer),
+        (i18n::steam_loc_or("#Library_SortCollectionBy", t!("Sort by")), LibraryAction::OpenSort),
+    ];
+    let card = Rect::from_center_size(screen.center(), vec2((320.0 * s).min(screen.width()), (227.0 * s).min(screen.height())));
+    let title = i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"));
+    let shell = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(&title), s);
+    if shell.dismissed_outside { return (None, true); }
+    let clip = shell.content_rect.intersect(ui.clip_rect());
+    if !clip.is_positive() { return (None, false); }
+    let row_h = (clip.height() / entries.len() as f32).min(48.0 * s);
+    let dir = state.dir.take();
+    let activate = std::mem::take(&mut state.press) && dir.is_none() && state.focus.current.is_some();
+    state.focus.begin_drawer(ui, dir, activate, |_| false, true);
+    let key = Id::unique("bp-steam-library-options");
+    let mut selected = None;
+    for (index, (label, action)) in entries.into_iter().enumerate() {
+        let rect = Rect::from_min_size(clip.min + vec2(0.0, index as f32 * row_h), vec2(clip.width(), row_h));
+        let hit = primitives::sp_button(ui, &mut state.focus, key.with(index), rect, clip, None, &label,
+            SpButtonKind::Neutral, None, s);
+        if hit.activated && !state.focus.moved { selected = Some(action); }
+    }
+    state.focus.end(&[key.with(0usize)], key.with(0usize));
+    let close = selected.is_some();
+    (selected, close)
+}
+
 /// Draw the host's currently active Library overlay and return a pure intent.
 pub(crate) fn draw_library_overlay(
     state: &mut LibraryFilterDrawerState,
@@ -3686,6 +3733,9 @@ pub(crate) fn draw_library_overlay(
     model: &LibraryModel,
     _allow_gap16: bool,
 ) -> (Option<LibraryAction>, bool) {
+    if state.view == LibraryOverlayView::Options {
+        return draw_library_options(state, ui, screen, scale);
+    }
     if state.is_sort_menu() {
         draw_sort_menu(state, ui, screen, scale, model.sort_mode, true)
     } else {
@@ -6095,7 +6145,7 @@ mod tests {
                 bp.stack.clear();
                 let opener = model.games[0].focus_id;
                 bp.focus.current = Some(opener);
-                let opened = bp.consume_library_sort_open(&page, &[(Press::Start, false)], 1.0);
+                let opened = bp.consume_library_sort_open(&page, &[(Press::Y, false)], 1.0);
                 assert_eq!(opened, skin.is_steam_game_mode());
                 if let Some(state) = bp.library_filter_drawer.as_mut() {
                     let (action, close, _) = w07_sort_frame(&ctx, state, screen, zoom, &model, vec![]);
@@ -6181,6 +6231,22 @@ mod tests {
         });
         out.textures_delta.clear();
         (result.0, result.1, flatten_clipped_shapes(&out.shapes))
+    }
+
+    #[test]
+    fn w108_library_context_without_card_offers_real_library_actions() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let model = sample_model(LibraryTab::AllGames);
+        let mut menu = LibraryFilterDrawerState::options_menu(1.0);
+        assert!(menu.cancels(Press::Start) && menu.cancels(Press::B));
+        assert!(!menu.handle_press(Press::A, 1.0));
+        let (action, close, _) = w07_sort_frame(&ctx, &mut menu, screen, 1.0, &model, vec![]);
+        assert_eq!((action, close), (None, false), "no activation on the opening frame");
+        assert!(!menu.handle_press(Press::A, 1.2));
+        let (action, close, _) = w07_sort_frame(&ctx, &mut menu, screen, 1.0, &model, vec![]);
+        assert_eq!((action, close), (Some(LibraryAction::OpenSearch), true));
     }
 
     #[test]
@@ -7372,7 +7438,7 @@ mod tests {
         let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
         let original_rect = bp.focus.focused().unwrap().0;
         let source = Page::Tab(Tab::Library);
-        let opening = [(Press::A, false), (Press::Start, false)];
+        let opening = [(Press::A, false), (Press::Y, false)];
         assert!(bp.consume_library_sort_open(&source, &opening, 1.0));
         bp.focus.pause_frame();
         let state = bp.library_filter_drawer.as_mut().unwrap();
@@ -7386,7 +7452,7 @@ mod tests {
         assert_eq!(bp.focus.current, Some(id));
         assert_eq!(bp.focus.focused().unwrap().0, original_rect);
 
-        assert!(bp.consume_library_sort_open(&source, &[(Press::Start, false)], 3.0));
+        assert!(bp.consume_library_sort_open(&source, &[(Press::Y, false)], 3.0));
         bp.focus.pause_frame();
         let state = bp.library_filter_drawer.as_mut().unwrap();
         let _ = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
@@ -7461,7 +7527,7 @@ mod tests {
         );
         assert_eq!(
             run_shortcut(Box::new(|i| i.y = true)),
-            Some(LibraryAction::OpenSearch)
+            Some(LibraryAction::OpenSort)
         );
 
         // Slide-over 348px Filter Drawer lifecycle: B & X close, A toggles focused Deck Verified.
