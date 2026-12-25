@@ -3381,6 +3381,7 @@ enum ManualAppFailure {
     Unavailable,
     TimedOut,
     WrongApp,
+    MalformedMetadata,
 }
 
 enum ManualAppOutcome {
@@ -3406,6 +3407,64 @@ struct ManualAppReceipt {
 struct PendingManualApp {
     ticket: ManualAppTicket,
     request: crate::download::InstallRequest,
+}
+
+// Separate the shape of current metadata from entitlement, storage/release
+// approval, and DLC membership. A locked branch is an authorization wait, not
+// malformed metadata, even if its build or manifests are not yet disclosed.
+fn manual_metadata_failure(req: &crate::download::InstallRequest, app: &OwnedApp) -> Option<ManualAppFailure> {
+    if req.app_id == 0 || app.app_id != req.app_id {
+        return Some(ManualAppFailure::WrongApp);
+    }
+    if app.name.trim().is_empty() || crate::download::install_folder_name(app).is_err()
+        || req.branch.is_empty() || req.branch.trim() != req.branch {
+        return Some(ManualAppFailure::MalformedMetadata);
+    }
+    let mut branches = app.branches.iter().filter(|b| b.name == req.branch);
+    let Some(branch) = branches.next() else { return Some(ManualAppFailure::MalformedMetadata); };
+    if branches.next().is_some() {
+        return Some(ManualAppFailure::MalformedMetadata);
+    }
+    if branch.password {
+        return None;
+    }
+    if branch.build_id == 0 || !app.depots.iter().any(|d| d.id != 0 && d.dlc_app.is_none()
+        && !d.shared_install && !d.low_violence && d.is_global_realm()
+        && d.manifest(&req.branch).is_some_and(|(gid, _)| gid != 0)) {
+        return Some(ManualAppFailure::MalformedMetadata);
+    }
+    None
+}
+
+// This is the production bounded worker loop. The injected transport hooks
+// also allow deterministic offline regression tests of both attempts.
+async fn fetch_manual_appinfo<F, Fut>(
+    req: &crate::download::InstallRequest,
+    connected: impl Fn() -> bool,
+    mut fetch: F,
+    retry_delay: Duration,
+) -> ManualAppOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<OwnedApp>>,
+{
+    let mut failure = ManualAppFailure::Unavailable;
+    for attempt in 0..2 {
+        if attempt != 0 { tokio::time::sleep(retry_delay).await; }
+        if !connected() { return ManualAppOutcome::Interrupted; }
+        let reply = tokio::time::timeout(Duration::from_secs(30), fetch()).await;
+        // Losing authentication/transport never authorizes a terminal failure.
+        if !connected() { return ManualAppOutcome::Interrupted; }
+        failure = match reply {
+            Ok(Some(app)) => match manual_metadata_failure(req, &app) {
+                None => return ManualAppOutcome::Metadata(app),
+                Some(reason) => reason,
+            },
+            Ok(None) => ManualAppFailure::Unavailable,
+            Err(_) => ManualAppFailure::TimedOut,
+        };
+    }
+    ManualAppOutcome::Exhausted(failure)
 }
 
 // Unlike a new human click, a delayed worker receipt has no permission to
@@ -3505,19 +3564,23 @@ impl ManualDownloadCatalog {
     }
 
     fn finish(&mut self,ticket:ManualAppTicket,app:Option<OwnedApp>)->bool {
-        if self.pending_request(ticket).is_none(){return false;}
+        let Some(request) = self.pending_request(ticket) else { return false; };
+        let app = app.filter(|a| manual_metadata_failure(request, a).is_none());
         self.pending=None;
         let _=self.worker.take();
-        if let Some(app)=app.filter(|a|a.app_id==ticket.app_id) {
+        if let Some(app)=app {
             self.metadata.insert(ticket.app_id,app);
         }
         true
     }
 
     fn finish_outcome(&mut self,ticket:ManualAppTicket,outcome:ManualAppOutcome)->Option<ManualAppCompletion> {
+        let request = self.pending_request(ticket)?;
         let (app,completion)=match outcome {
-            ManualAppOutcome::Metadata(app) if app.app_id==ticket.app_id => (Some(app),ManualAppCompletion::Metadata),
-            ManualAppOutcome::Metadata(_) => (None,ManualAppCompletion::Exhausted(ManualAppFailure::WrongApp)),
+            ManualAppOutcome::Metadata(app) => match manual_metadata_failure(request, &app) {
+                None => (Some(app), ManualAppCompletion::Metadata),
+                Some(reason) => (None, ManualAppCompletion::Exhausted(reason)),
+            },
             ManualAppOutcome::Exhausted(failure) => (None,ManualAppCompletion::Exhausted(failure)),
             ManualAppOutcome::Interrupted => (None,ManualAppCompletion::Interrupted),
         };
@@ -3557,14 +3620,8 @@ impl ManualDownloadCatalog {
         let membership=self.membership.as_ref()?;
         if !membership.owned.contains(&req.app_id){return None;}
         let app=self.metadata.get(&req.app_id)?;
-        let mut branches=app.branches.iter().filter(|b|b.name==req.branch);
-        let exact_branch=branches.next().filter(|b|b.build_id!=0 && !b.password
-            && !req.branch.is_empty() && req.branch.trim()==req.branch).is_some() && branches.next().is_none();
-        if app.app_id!=req.app_id || app.name.trim().is_empty()
-            || crate::download::install_folder_name(app).is_err() || !exact_branch
-            || !app.depots.iter().any(|d|d.id!=0 && d.dlc_app.is_none() && !d.shared_install
-                && !d.low_violence && d.is_global_realm()
-                && d.manifest(&req.branch).is_some_and(|(gid,_)|gid!=0))
+        if manual_metadata_failure(req, app).is_some()
+            || app.branches.iter().any(|b| b.name == req.branch && b.password)
             || (!membership.complete && app.depots.iter().filter_map(|d|d.dlc_app)
                 .any(|id|!membership.owned.contains(&id)) && !fresh())
         {return None;}
@@ -3850,9 +3907,123 @@ mod w106_manual_download_catalog_tests {
         assert!(c.ready(&req).is_some());
     }
 
-    #[cfg(all(target_os="linux",target_arch="aarch64"))]
     #[test]
-    fn w112_manual_metadata_failure_held_replays_without_auto_retry_or_old_work_order_mutation() {
+    fn w113_manual_metadata_shape_rejects_bad_branch_and_base_depot() {
+        let req = request(3029110);
+        let good = app(req.app_id);
+        assert_eq!(manual_metadata_failure(&req, &good), None);
+        let mut missing_branch = good.clone();
+        missing_branch.branches.clear();
+        let mut wrong_branch = good.clone();
+        wrong_branch.branches[0].name = "beta".into();
+        let mut duplicate_branch = good.clone();
+        duplicate_branch.branches.push(good.branches[0].clone());
+        let mut zero_build = good.clone();
+        zero_build.branches[0].build_id = 0;
+        let mut no_depots = good.clone();
+        no_depots.depots.clear();
+        let mut dlc_only = good.clone();
+        dlc_only.depots[0].dlc_app = Some(42);
+        let mut zero_manifest = good.clone();
+        zero_manifest.depots[0].manifests = vec![("public".into(), 0, 4096)];
+        for bad in [missing_branch, wrong_branch, duplicate_branch, zero_build, no_depots, dlc_only, zero_manifest] {
+            assert_eq!(manual_metadata_failure(&req, &bad), Some(ManualAppFailure::MalformedMetadata));
+        }
+        assert_eq!(manual_metadata_failure(&req, &app(99)), Some(ManualAppFailure::WrongApp));
+    }
+
+    #[tokio::test]
+    async fn w113_manual_metadata_bad_some_retries_good_some_and_has_bounded_exhaustion() {
+        use std::{collections::VecDeque, future::ready};
+        let req = request(3029110);
+        let mut bad = app(req.app_id);
+        bad.branches.clear();
+        let mut bad_depot = app(req.app_id);
+        bad_depot.depots.clear();
+        let mut replies = VecDeque::from([Some(bad.clone()), Some(app(req.app_id))]);
+        let outcome = fetch_manual_appinfo(&req, || true, || ready(replies.pop_front().unwrap()), Duration::ZERO).await;
+        assert!(matches!(&outcome, ManualAppOutcome::Metadata(a) if a.app_id == req.app_id));
+        assert!(replies.is_empty());
+
+        let mut c = ManualDownloadCatalog::default();
+        c.begin(scope());
+        let ticket = c.request(&req).unwrap();
+        assert_eq!(c.finish_outcome(ticket, outcome), Some(ManualAppCompletion::Metadata));
+        assert!(c.ready(&req).is_none()); // entitlement not yet proved
+        assert!(c.membership(scope(), HashSet::from([req.app_id]), true));
+        assert!(c.ready(&req).is_some());
+
+        c.cancel(req.app_id);
+        let ticket = c.request(&req).unwrap();
+        let mut replies = VecDeque::from([Some(bad), Some(bad_depot)]);
+        let outcome = fetch_manual_appinfo(&req, || true, || ready(replies.pop_front().unwrap()), Duration::ZERO).await;
+        assert!(replies.is_empty());
+        assert_eq!(c.finish_outcome(ticket, outcome),
+            Some(ManualAppCompletion::Exhausted(ManualAppFailure::MalformedMetadata)));
+        assert!(!c.metadata.contains_key(&req.app_id));
+        assert!(c.ready(&req).is_none());
+
+        // A late completion cannot pollute a re-admitted explicit request.
+        c.cancel(req.app_id);
+        let replacement = c.request(&req).unwrap();
+        assert_eq!(c.finish_outcome(ticket, ManualAppOutcome::Metadata(app(req.app_id))), None);
+        assert!(c.pending_request(replacement).is_some());
+        // Independently reject an injected malformed success at the receipt boundary.
+        let mut malformed = app(req.app_id);
+        malformed.depots.clear();
+        assert_eq!(c.finish_outcome(replacement, ManualAppOutcome::Metadata(malformed)),
+            Some(ManualAppCompletion::Exhausted(ManualAppFailure::MalformedMetadata)));
+        assert!(c.metadata.is_empty());
+    }
+
+    #[tokio::test]
+    async fn w113_manual_metadata_auth_wait_and_disconnect_are_not_exhaustion() {
+        use std::{cell::Cell, future::ready};
+        let req = request(3029110);
+        let mut locked = app(req.app_id);
+        locked.branches[0].password = true;
+        locked.branches[0].build_id = 0;
+        locked.depots.clear();
+        assert_eq!(manual_metadata_failure(&req, &locked), None);
+        let mut calls = 0;
+        let outcome = fetch_manual_appinfo(&req, || true, || {
+            calls += 1;
+            ready(Some(locked.clone()))
+        }, Duration::ZERO).await;
+        assert_eq!(calls, 1);
+        let mut c = ManualDownloadCatalog::default();
+        c.begin(scope());
+        let ticket = c.request(&req).unwrap();
+        assert_eq!(c.finish_outcome(ticket, outcome), Some(ManualAppCompletion::Metadata));
+        assert!(c.membership(scope(), HashSet::from([req.app_id]), true));
+        assert!(c.ready(&req).is_none()); // locked beta cannot dispatch
+
+        // A structurally valid partial DLC membership stays a distinct wait.
+        c.cancel(req.app_id);
+        let ticket = c.request(&req).unwrap();
+        let mut with_dlc = app(req.app_id);
+        with_dlc.depots.push(model::DepotInfo { id: 42, dlc_app: Some(99), ..Default::default() });
+        assert_eq!(c.finish_outcome(ticket, ManualAppOutcome::Metadata(with_dlc)), Some(ManualAppCompletion::Metadata));
+        assert!(c.membership(scope(), HashSet::from([req.app_id]), false));
+        assert!(c.ready_with_fresh(&req, || false).is_none());
+        assert!(c.ready_with_fresh(&req, || true).is_some()); // existing checked-fresh exception
+
+        let connected = Cell::new(true);
+        let mut calls = 0;
+        let outcome = fetch_manual_appinfo(&req, || connected.get(), || {
+            calls += 1;
+            connected.set(false);
+            let mut bad = app(req.app_id);
+            bad.depots.clear();
+            ready(Some(bad))
+        }, Duration::ZERO).await;
+        assert_eq!(calls, 1);
+        assert!(matches!(outcome, ManualAppOutcome::Interrupted));
+    }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    #[tokio::test]
+    async fn w112_manual_metadata_failure_held_replays_without_auto_retry_or_old_work_order_mutation() {
         use crate::download::held::{Queue,Reason};
         use std::collections::VecDeque;
         // Synthetic records only: construct checked-kind identity in memory,
@@ -3881,8 +4052,23 @@ mod w106_manual_download_catalog_tests {
         assert_eq!(c.receipt_index(first,scope.owner,scope.generation,Link::Online,true,false,&manual,&queue),None);
         c.cancel(req.app_id);
         let current=c.request(&req).unwrap();
+        assert!(c.membership(scope, HashSet::from([req.app_id]), true));
+        let mut no_branch=app(req.app_id);
+        no_branch.branches.clear();
+        let mut no_depot=app(req.app_id);
+        no_depot.depots.clear();
+        let mut replies=VecDeque::from([Some(no_branch), Some(no_depot)]);
+        let outcome=fetch_manual_appinfo(&req, || true,
+            || std::future::ready(replies.pop_front().unwrap()), Duration::ZERO).await;
+        assert!(replies.is_empty());
+        assert_eq!(c.receipt_index(current,scope.owner,scope.generation,Link::Online,false,false,&manual,&queue),None);
+        assert_eq!(c.receipt_index(first,scope.owner,scope.generation,Link::Online,true,false,&manual,&queue),None);
+        assert_eq!(held.rows.len(),1); // stale/disconnected receipts may not hold
         assert_eq!(c.receipt_index(current,scope.owner,scope.generation,Link::Online,true,false,&manual,&queue),Some(0));
+        assert_eq!(c.finish_outcome(current,outcome),
+            Some(ManualAppCompletion::Exhausted(ManualAppFailure::MalformedMetadata)));
         let before=req.clone();
+        c.cancel(req.app_id);
         hold_manual_metadata_failure(&mut held,req,MANUAL_METADATA_FAILURE_MESSAGE);
         assert_eq!(held.rows.len(),2);
         assert_eq!(held.rows[0].ticket,old_ticket);
@@ -8467,28 +8653,15 @@ impl Online {
                     { true }
                 })
             .find_map(|req|catalog.request(req)) else{return;};
+        let Some(request) = catalog.pending_request(ticket).cloned() else { return; };
         let (conn,tx)=(self.conn.clone(),self.manual_app_tx.clone());
         catalog.worker=Some(tokio::spawn(async move {
             // Bounded per-queue-request, no persistent polling or public-info
             // fallback. Future catalog turns can admit a new attempt.
             let connected=|| !conn.is_closed() && conn.is_logged_on() && conn.steam_id()==ticket.scope.owner;
-            let mut outcome=ManualAppOutcome::Interrupted;
-            for attempt in 0..2 {
-                if attempt!=0 {tokio::time::sleep(Duration::from_secs(1)).await;}
-                if !connected(){outcome=ManualAppOutcome::Interrupted;break;}
-                let reply=tokio::time::timeout(Duration::from_secs(30),
-                    pics::targeted_download_app(&conn,ticket.scope.owner,ticket.app_id)).await;
-                // Lost authentication/transport is not a terminal app failure,
-                // even if an RPC timeout/None raced with disconnect.
-                if !connected(){outcome=ManualAppOutcome::Interrupted;break;}
-                outcome=match reply {
-                    Ok(Some(app)) if app.app_id==ticket.app_id=>ManualAppOutcome::Metadata(app),
-                    Ok(Some(_))=>ManualAppOutcome::Exhausted(ManualAppFailure::WrongApp),
-                    Ok(None)=>ManualAppOutcome::Exhausted(ManualAppFailure::Unavailable),
-                    Err(_)=>ManualAppOutcome::Exhausted(ManualAppFailure::TimedOut),
-                };
-                if matches!(&outcome,ManualAppOutcome::Metadata(_)){break;}
-            }
+            let outcome = fetch_manual_appinfo(&request, connected,
+                || pics::targeted_download_app(&conn,ticket.scope.owner,ticket.app_id),
+                Duration::from_secs(1)).await;
             let _=tx.send(ManualAppReceipt{ticket,outcome});
         }));
     }
