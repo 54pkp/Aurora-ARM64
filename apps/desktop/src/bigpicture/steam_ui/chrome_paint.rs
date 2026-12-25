@@ -11,8 +11,7 @@ pub(super) fn home_css_unit(scale: f32) -> f32 {
 /// (`ui_text_scale_pct == 100`, non-high-contrast). Eliminates `user_scale=1.3`
 /// double-inflation (`71 -> 57px` header / `71 -> 59px` footer on 1080p) without
 /// ever shrinking smaller desktop scales or compact viewports.
-#[allow(dead_code, reason = "used by native chrome.rs; included by steam-ui-headless")]
-pub(super) fn steam_launcher_css_scale(
+pub fn steam_launcher_css_scale(
     screen: Rect,
     scale: f32,
     pixels_per_point: f32,
@@ -24,8 +23,8 @@ pub(super) fn steam_launcher_css_scale(
     {
         return s;
     }
-    let unit = (screen.width() / 1920.0).min(screen.height() / 1080.0);
-    let reference_css = (unit * 1.42).max(pixels_per_point.recip());
+    // egui screen.width() is already logical points: do not apply DPR twice.
+    let reference_css = (screen.width() / 1353.5).max(pixels_per_point.recip());
     s.min(reference_css)
 }
 
@@ -61,8 +60,7 @@ pub(crate) fn footer_height(screen: Rect, scale: f32) -> f32 {
 /// Unified SteamOS `.BasicFooter` height (`41.5 CSS px * css_scale`, ~59px on 1080p)
 /// shared between `chrome.rs` and `menu.rs` so the Left Menu drawer bottom edge meets
 /// the translucent footer with zero gap or overlap.
-#[allow(dead_code, reason = "used by native chrome.rs and menu.rs; included by steam-ui-headless")]
-pub(crate) fn standard_launcher_footer_height(screen: Rect, css_scale: f32) -> f32 {
+pub fn standard_launcher_footer_height(screen: Rect, css_scale: f32) -> f32 {
     let s = primitives::sanitize_scale(css_scale);
     let natural = 41.5 * s;
     let base = if screen.width() <= 720.0 { natural.max(paint::MIN_HIT_TARGET_PX) } else { natural };
@@ -96,6 +94,7 @@ impl UserPresence {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TopBarLayout {
+    live: Option<Re5Cells>,
     status_unit: f32,
     pub bar_rect: Rect,
     pub search_rect: Rect,
@@ -205,7 +204,6 @@ impl ChromeAppearance {
         }
     }
 
-    #[allow(dead_code, reason = "used by native chrome.rs and shared headless glue")]
     fn ordinary_launcher_main_menu() -> Self {
         Self {
             page: None,
@@ -311,7 +309,7 @@ fn compute_top_bar_layout(
     let s = primitives::sanitize_scale(scale);
     let safe_screen=screen;
     if !primitives::rect_is_finite(screen) {
-        return TopBarLayout {status_unit:s,bar_rect:Rect::NOTHING,search_rect:Rect::NOTHING,
+        return TopBarLayout {live:None,status_unit:s,bar_rect:Rect::NOTHING,search_rect:Rect::NOTHING,
             download_rect:None,bell_rect:Rect::NOTHING,recording_rect:None,bt_rect:None,
             wifi_rect:Rect::NOTHING,battery_rect:None,clock_rect:Rect::NOTHING,avatar_rect:Rect::NOTHING};
     }
@@ -419,6 +417,7 @@ fn compute_top_bar_layout(
     ).intersect(bar_rect);
 
     TopBarLayout {
+        live: None,
         status_unit:s,
         bar_rect,
         search_rect,
@@ -432,6 +431,97 @@ fn compute_top_bar_layout(
         avatar_rect,
     }
 }
+
+/// Read-only frame evidence. A false/unknown predicate gets no rectangle, no ink and no input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Re5Left { Browser, Title, Expanded, Icon, Hidden }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Re5Indicators {
+    controller: bool, download: bool, settings: bool, support: bool, bell: bool,
+    chat: bool, recording: bool, party: bool, battery: bool, avatar: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Re5Cells {
+    left: Re5Left, controller: Option<Rect>, settings: Option<Rect>,
+    support: Option<Rect>, chat: Option<Rect>, party: Option<Rect>,
+}
+
+/// Allocate from the trailing edge in reverse presentation order. Do not leave a stub
+/// or gap for a missing indicator, including the notification bell. Both hit-testing
+/// and painting use these exact cells. The left field yields to a crowded cluster.
+fn re5_header_layout(screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators) -> TopBarLayout {
+    let s = primitives::sanitize_scale(scale);
+    let mut out = TopBarLayout { live:None,status_unit:s,bar_rect:Rect::NOTHING,search_rect:Rect::NOTHING,
+        download_rect:None,bell_rect:Rect::NOTHING,recording_rect:None,bt_rect:None,
+        wifi_rect:Rect::NOTHING,battery_rect:None,clock_rect:Rect::NOTHING,avatar_rect:Rect::NOTHING };
+    if !primitives::rect_is_finite(screen) { return out; }
+    let bar = Rect::from_min_size(screen.min, vec2(screen.width(),header_height(screen,s)));
+    out.bar_rect=bar;
+    let widths = [38.0, 38.0, 72.0, 38.0, 38.0, 38.0, 38.0, 28.0, 38.0, 38.0, 48.0, 86.0, 42.0];
+    let shown = [left == Re5Left::Icon, flags.controller, flags.download, flags.settings,
+        flags.support, flags.bell, flags.chat, flags.recording, flags.party, true,
+        flags.battery, true, flags.avatar];
+    let width: f32 = 20.0 + widths.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum::<f32>();
+    let css = primitives::sanitize_scale(scale).min(bar.width()/width).min(bar.height()/32.0);
+    let mut x = bar.right() - 20.0 * css;
+    let mut cell = |i: usize| {
+        if !shown[i] { return None; }
+        let right = x;
+        x -= widths[i] * css;
+        Some(Rect::from_min_max(pos2(x, bar.top()), pos2(right, bar.bottom())))
+    };
+    out.avatar_rect = cell(12).map(|r| Rect::from_center_size(pos2(r.right()-16.0*css, bar.center().y), vec2(32.0,32.0)*css)).unwrap_or(Rect::NOTHING);
+    out.clock_rect = cell(11).unwrap();
+    out.battery_rect = cell(10);
+    out.wifi_rect = cell(9).unwrap();
+    let party = cell(8);
+    out.recording_rect = cell(7);
+    let chat = cell(6);
+    out.bell_rect = cell(5).unwrap_or(Rect::NOTHING);
+    let support = cell(4);
+    let settings = cell(3);
+    out.download_rect = cell(2);
+    let controller = cell(1);
+    let icon = cell(0);
+    out.bt_rect = None;
+    out.search_rect = match left {
+        Re5Left::Icon => icon.unwrap(),
+        Re5Left::Hidden => Rect::NOTHING,
+        _ => Rect::from_min_max(bar.min, pos2(x.min(bar.left()+1069.5*css).max(bar.left()),bar.bottom())),
+    };
+    out.status_unit = css;
+    out.live = Some(Re5Cells { left, controller, settings, support, chat, party });
+    out
+}
+
+    #[cfg(test)]
+    #[test]
+    fn re5_optional_cells_take_no_space_and_never_steal_another_hit() {
+        let screen=Rect::from_min_size(pos2(17.0,5.0),vec2(1353.5,761.5));
+        let base=re5_header_layout(screen,1.0,Re5Left::Icon,Re5Indicators{avatar:true,..Default::default()});
+        assert!(!base.bell_rect.is_positive() && base.download_rect.is_none());
+        assert_eq!(base.search_rect.right(),base.wifi_rect.left());
+        assert_eq!(base.search_rect.width(),38.0);
+        assert_eq!(screen.right()-base.avatar_rect.right(),20.0);
+        assert_eq!(base.avatar_rect.size(),vec2(32.0,32.0));
+        let flags=Re5Indicators{controller:true, download:true, settings:true,support:true,bell:true,
+            chat:true,recording:true,party:true,battery:true,avatar:true};
+        let all=re5_header_layout(screen,1.0,Re5Left::Icon,flags);
+        let c=all.live.unwrap();
+        let cells=[all.search_rect,c.controller.unwrap(),all.download_rect.unwrap(),c.settings.unwrap(),c.support.unwrap(),
+            all.bell_rect,c.chat.unwrap(),all.recording_rect.unwrap(),c.party.unwrap(),all.wifi_rect,
+            all.battery_rect.unwrap(),all.clock_rect,all.avatar_rect];
+        assert!(cells.windows(2).all(|pair|pair[0].right() <= pair[1].left()));
+        assert!(cells.iter().all(|r|screen.contains_rect(*r)));
+        let only_bell=re5_header_layout(screen,1.0,Re5Left::Icon,Re5Indicators{bell:true,avatar:true,..Default::default()});
+        assert_eq!(base.search_rect.left()-only_bell.search_rect.left(),38.0);
+        let expanded=re5_header_layout(screen,1.0,Re5Left::Expanded,Re5Indicators::default());
+        assert_eq!(expanded.search_rect.width(),1069.5);
+        assert_eq!(expanded.search_rect.height(),40.0);
+        assert!(!re5_header_layout(screen,1.0,Re5Left::Hidden,flags).search_rect.is_positive());
+    }
 
 // home.topbar.default.layout.json /nodes/13: avatar image 32 CSS px.
 // Keep the focus/hit slot and trailing reservation; every SteamGameMode route
@@ -604,14 +694,6 @@ fn paint_solid_top_gear(p: &Painter, center: Pos2, css: f32, ink: Color32) {
     p.add(egui::Shape::mesh(mesh));
 }
 
-fn paint_home_top_settings(p: &Painter, marks: HomeTopMarks, focused: bool) {
-    if focused {
-        p.rect_filled(marks.settings, primitives::corner_radius(4.0 * marks.css), SpPalette::FOCUS_BG);
-    }
-    let ink = if focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
-    paint_solid_top_gear(p, marks.settings.center(), marks.css, ink);
-}
-
 #[cfg(test)]
 #[test]
 fn home_top_controls_keep_known_positions_and_reserve_live_status_space() {
@@ -669,7 +751,52 @@ fn paint_top_bar_with_home_marks(
 
     // 2. Left Search / Title container and uncovered Home (or Left Menu over Home) Settings shortcut.
     let home_marks = home_marks.filter(|_| is_home_header || appearance.launcher_main_menu);
-    if let Some((marks, _)) = home_marks.filter(|_| !state.search_focused && state.page_title.is_none()) {
+    if let Some(live) = layout.live {
+        match live.left {
+            Re5Left::Icon => {
+                if state.search_focused {
+                    p.rect_filled(layout.search_rect, CornerRadius::ZERO, SpPalette::FOCUS_BG);
+                }
+                let cell = layout.search_rect;
+                let ink = if state.search_focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+                let c = cell.center() - vec2(1.7, 1.7)*s;
+                let pen = Stroke::new(2.0*s, ink);
+                p.circle_stroke(c, 5.6*s, pen);
+                p.line_segment([c+vec2(3.9,3.9)*s,c+vec2(9.4,9.4)*s],pen);
+            }
+            Re5Left::Expanded => {
+                if !appearance.search_page_input && !state.search_focused {
+                    p.rect_filled(layout.search_rect, CornerRadius::ZERO, Color32::from_black_alpha(60));
+                }
+                paint_search_bar(p, layout.search_rect, appearance.search_page_input || state.search_focused,
+                    state.search_placeholder, None, s, false, appearance);
+            }
+            Re5Left::Title | Re5Left::Browser => {
+                if let Some(label) = state.page_title {
+                    paint::line(p,layout.search_rect.left_center()+vec2(16.0*s,0.0),Align2::LEFT_CENTER,
+                        label,w::font_medium(16.0*s),SpPalette::HIGH_EMPHASIS,(layout.search_rect.width()-16.0*s).max(1.0));
+                }
+            }
+            Re5Left::Hidden => {}
+        }
+        for (cell, glyph) in [(live.controller, icons::CONTROLLER), (live.support, "!")] {
+            if let Some(r) = cell {
+                p.text(r.center(), Align2::CENTER_CENTER, glyph, w::font(18.0*s), SpPalette::HIGH_EMPHASIS);
+            }
+        }
+        if let Some(r) = live.party {
+            // Two distinct people; no private pictogram dependency in the modal renderer.
+            for (dx,dy) in [(-3.5_f32,0.0_f32),(3.5,1.0)] {
+                let c=r.center()+vec2(dx,dy)*s;
+                p.circle_filled(c-vec2(0.0,3.0)*s,2.7*s,SpPalette::HIGH_EMPHASIS);
+                p.rect_filled(Rect::from_center_size(c+vec2(0.0,3.0)*s,vec2(7.0,4.0)*s),2.0,SpPalette::HIGH_EMPHASIS);
+            }
+        }
+        if let Some(r) = live.settings {
+            paint_solid_top_gear(p, r.center(), s, SpPalette::HIGH_EMPHASIS);
+            p.circle_filled(r.center()+vec2(7.0,-7.0)*s, 2.5*s, SpPalette::BATTERY_LOW_YELLOW);
+        }
+    } else if let Some((marks, _)) = home_marks.filter(|_| !state.search_focused && state.page_title.is_none()) {
         paint_home_top_search(p, marks);
     } else if appearance.two_column_rail && !opaque && !state.search_focused
         && state.page_title.is_none()
@@ -698,9 +825,7 @@ fn paint_top_bar_with_home_marks(
         );
     }
 
-    if let Some((marks, focused)) = home_marks {
-        paint_home_top_settings(p, marks, focused);
-    }
+    // A reference position alone never establishes an update alert.
 
     // 3. Optional Download progress capsule.
     if let (Some(dl_rect), Some((progress, label))) = (layout.download_rect, state.download_summary)
@@ -710,7 +835,7 @@ fn paint_top_bar_with_home_marks(
     }
 
     // 4. Notification bell cell (unconditionally solid 18px SteamOS silhouette).
-    if layout.bell_rect.is_positive() {
+    if state.unread_notifications > 0 && layout.bell_rect.is_positive() {
         paint_bell_cell(p, layout.bell_rect, state.unread_notifications, state.bell_focused, s);
     }
 
@@ -750,7 +875,7 @@ fn paint_top_bar_with_home_marks(
             pos2(cell.left() + pad_x, cell.top()),
             pos2((cell.right() - pad_x).max(cell.left() + pad_x + 1.0), cell.bottom()),
         );
-        let mut font: FontId = w::font_medium(16.0 * home_css_unit(s));
+        let mut font: FontId = w::font_medium(16.0 * if layout.live.is_some() { s } else { home_css_unit(s) });
         // Keep the complete localized clock (including AM/PM) in its own
         // cell at fractional scale; do not elide digits or steal avatar space.
         let ink = SpPalette::HIGH_EMPHASIS;
@@ -1202,12 +1327,15 @@ fn paint_avatar_fallback(p: &Painter, rect: Rect, initials: &str, s: f32) {
     }
 }
 
-#[allow(dead_code, reason = "called by tools/steam-ui-headless/src/scene.rs")]
 fn paint_avatar_presence_border(
     p: &Painter, rect: Rect, presence: UserPresence, s: f32, odin: bool,
 ) {
+    if odin {
+        paint_top_avatar_presence(p, rect, p.clip_rect(), presence);
+        return;
+    }
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-    let border_w = if odin { s.clamp(1.0, 2.0) } else { (2.0 * s).clamp(1.0, 3.0) };
+    let border_w = (2.0 * s).clamp(1.0, 3.0);
     p.rect_stroke(
         rect,
         r_sm,
@@ -1302,7 +1430,7 @@ fn launcher_main_menu_uses_modern_status_cluster_zero_wattage_and_dynamic_glyphs
     assert!(mode.unified_footer());
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
     let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
-    assert!((scale - 1.42).abs() < 1e-4);
+    assert!((scale - screen.width() / 1353.5).abs() < 1e-4);
     let layout = compute_top_bar_layout(screen, scale, false, false, false, true, mode);
     let home = compute_top_bar_layout(screen, scale, false, false, false, true, Some(PageChrome::Home));
     assert_eq!(layout, home);

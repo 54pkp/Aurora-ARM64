@@ -68,8 +68,7 @@ pub(crate) fn sp_gradient_divider(p: &Painter, rect: Rect, peak_color: Color32) 
 
 /// Paint the official `sp.css` `.BasicFooter` 4-stop top hairline
 /// (`transparent 0% -> peak_color 25% -> peak_color 75% -> transparent 100%`).
-#[allow(dead_code, reason = "shared by chrome_paint.rs across desktop and headless")]
-pub(crate) fn sp_footer_hairline(p: &Painter, rect: Rect, peak_color: Color32) {
+pub fn sp_footer_hairline(p: &Painter, rect: Rect, peak_color: Color32) {
     if !rect_is_finite(rect) || peak_color.a() == 0 {
         return;
     }
