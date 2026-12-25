@@ -10,8 +10,10 @@ use crate::bigpicture::steam_ui::{
     chrome::{self, FooterPrompt},
     game_menus::{SteamGlyphFamily as GlyphFamily, active_pad_swap_face_ink},
     glyphs::SteamGlyph,
-    modal_backdrop_gl,
+    modals::zoo,
 };
+#[cfg(test)]
+use crate::bigpicture::steam_ui::modal_backdrop_gl;
 use client::Command;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Sense, Stroke, StrokeKind, pos2, vec2};
 use i18n::t;
@@ -488,10 +490,42 @@ impl FailureAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FailureButtonRects {
+    retry: Option<egui::Rect>,
+    close: Option<egui::Rect>,
+}
+impl FailureButtonRects {
+    fn complete(self, retryable: bool) -> bool {
+        self.close.is_some() && (!retryable || self.retry.is_some())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FailureButtons {
+    rects: FailureButtonRects,
+    selected_visible: bool,
+    clicked: Option<FailureAction>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FailureGeometry {
+    identity: egui::Id,
+    frame: u64,
+    buttons: FailureButtonRects,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct FailureFocus {
     selected: FailureAction,
     opened_frame: Option<u64>,
+    // Separate from the shared D01 pointer/readiness gate: a keyboard
+    // Enter/Space that began before review must not repeat across it.
+    confirm_key_held: bool,
+    confirm_key_release_frame: Option<u64>,
+    pointer_held: bool,
+    pointer_release_frame: Option<u64>,
+    geometry: Option<FailureGeometry>,
 }
 
 impl FailureFocus {
@@ -507,6 +541,44 @@ impl FailureFocus {
         if back { Some(FailureAction::Close) }
         else if armed && accept { Some(self.selected) }
         else { None }
+    }
+
+    fn steam_geometry_stable(
+        &mut self, frame: u64, identity: egui::Id, buttons: FailureButtonRects,
+        retryable: bool, painted: bool,
+    ) -> bool {
+        let complete = painted && buttons.complete(retryable);
+        // D01 credits the prior complete pass separately; also require its
+        // actual button hit boxes, not just the shell, to match this frame.
+        let stable = complete && self.geometry.is_some_and(|prior|
+            prior.identity == identity && prior.frame.checked_add(1) == Some(frame)
+                && prior.buttons == buttons);
+        self.geometry = complete.then_some(FailureGeometry { identity, frame, buttons });
+        stable
+    }
+
+    fn steam_confirm_allowed(
+        &mut self, frame: u64, presented: bool, key_down: bool, key_released: bool,
+        pointer_down: bool, pointer_released: bool,
+    ) -> bool {
+        let retiring = !presented || self.confirm_key_held || self.pointer_held
+            || self.confirm_key_release_frame == Some(frame) || self.pointer_release_frame == Some(frame);
+        if retiring && key_down {
+            self.confirm_key_held = true;
+        }
+        if retiring && pointer_down {
+            self.pointer_held = true;
+        }
+        if !key_down && (self.confirm_key_held || (retiring && key_released)) {
+            self.confirm_key_held = false;
+            self.confirm_key_release_frame = Some(frame);
+        }
+        if !pointer_down && (self.pointer_held || (retiring && pointer_released)) {
+            self.pointer_held = false;
+            self.pointer_release_frame = Some(frame);
+        }
+        presented && !self.confirm_key_held && !self.pointer_held
+            && self.confirm_key_release_frame != Some(frame) && self.pointer_release_frame != Some(frame)
     }
 }
 
@@ -555,32 +627,45 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let policy = nav_policy(app, ctx);
     let screen = ctx.content_rect();
     let s = app.bigpicture.compute_scale(ctx, screen, app.prefs.bigpicture_scale);
-    let card_w = (screen.width() - 64.0 * s).clamp(300.0, 540.0 * s);
+    let card_w = (screen.width() - 64.0 * s).max(1.0).min((540.0 * s).max(300.0));
     let app_id = *app_id;
     let name = name.clone();
+    let instance = app.launch_popup.as_ref().expect("checked failure popup").instance;
     let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
     let (headline, guidance) = format_launch_failure_for_stage(error, preformatted, zh_cn);
     let focused = crate::bigpicture::handoff::focused(ctx);
     let pad = app.bigpicture.take_launch_failure_pad();
     let retryable = retry_library_launch(app, app_id, false, &mut Vec::new());
-    let (direction, accept, back) = if focused {
-        ctx.input_mut(|i| {
-            let left = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
-            let right = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
-            let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-            let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-            let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-            (if left { -1 } else if right { 1 } else { pad.0 }, pad.1 || enter || space, dismiss || esc)
-        })
-    } else { (0, false, false) };
-    let failure = &mut app.launch_popup.as_mut().expect("checked failure popup").failure_focus;
+    let (pointer_down, pointer_released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
+    let (direction, accept, back, key_fresh, key_down, key_released) = ctx.input_mut(|i| {
+        let key_down = i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space);
+        let key_released = i.key_released(egui::Key::Enter) || i.key_released(egui::Key::Space);
+        if !focused {
+            return (0, false, false, false, key_down, key_released);
+        }
+        let fresh = i.events.iter().any(|event| matches!(event, egui::Event::Key {
+            key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: false, modifiers, ..
+        } if modifiers.matches_logically(egui::Modifiers::NONE)));
+        let left = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+        let right = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+        let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+        let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        (if left { -1 } else if right { 1 } else { pad.0 },
+            pad.1 || enter || space, dismiss || esc, fresh, key_down, key_released)
+    });
+    // Steam's positive action can only be decided after its gated card and
+    // actual visible buttons are painted. Back is still immediate.
+    let mut failure = app.launch_popup.as_ref().expect("checked failure popup").failure_focus;
     let previous = failure.selected;
-    let mut action = failure.step(ctx.cumulative_frame_nr(), retryable, direction, accept, back);
+    let frame = ctx.cumulative_frame_nr();
+    let mut action = failure.step(frame, retryable, direction, !steam_skin && accept, back);
     let selected = failure.selected;
     if selected != previous {
         nav_sound::play_with_policy(Cue::FocusMove, policy);
     }
-    let mut buttons = |ui: &mut egui::Ui, pal: Option<&SteamModalPalette>| {
+    let buttons = |ui: &mut egui::Ui, pal: Option<&SteamModalPalette>, card: Option<egui::Rect>| {
+        let mut result = FailureButtons::default();
         ui.horizontal_wrapped(|ui| {
             for item in [FailureAction::Retry, FailureAction::Close] {
                 if item == FailureAction::Retry && !retryable { continue; }
@@ -590,42 +675,124 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                     Some(p) => steam_pill_button(ui, p, label, false, selected, true, s),
                     None => popup_pill_button(ui, &t, label, false, selected, true, s),
                 };
-                if selected {
-                    crate::bigpicture::record_launch_failure_focus(app, ui, &response, item == FailureAction::Retry);
-                }
-                if focused && action.is_none() && response.clicked() {
-                    action = Some(item);
+                let visible = card.is_none_or(|card| {
+                    card.contains_rect(response.rect) && screen.contains_rect(response.rect)
+                        && ui.clip_rect().contains_rect(response.rect) && ui.is_visible() && ui.is_enabled()
+                });
+                if visible {
+                    match item {
+                        FailureAction::Retry => result.rects.retry = Some(response.rect),
+                        FailureAction::Close => result.rects.close = Some(response.rect),
+                    }
+                    if selected {
+                        result.selected_visible = true;
+                        crate::bigpicture::record_launch_failure_focus(app, ui, &response, item == FailureAction::Retry);
+                    }
+                    if focused && if card.is_some() {
+                        response.clicked_by(egui::PointerButton::Primary)
+                    } else { response.clicked() } {
+                        result.clicked = Some(item);
+                    }
                 }
             }
         });
+        result
     };
-    let modal_id = egui::Id::unique(("bp-launch-failure", app_id));
-    let modal = if steam_skin {
-        let pal = SteamModalPalette::steam_deck();
-        let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
-        show_steam_d01_failure_modal(ctx, modal_id, screen, card_w, css_s, &pal, |ui| {
-            ui.label(w::text_bold(&name, (20.0 * s).max(18.0), pal.header_text));
-            ui.add_space(6.0 * s);
-            ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.destructive_accent)).wrap());
-            if let Some(guide) = &guidance {
-                ui.add_space(10.0 * s);
-                egui::Frame::new()
-                    .fill(pal.warning_surface)
-                    .stroke(Stroke::new(1.0, pal.card_border))
-                    .corner_radius(CornerRadius::same(2))
-                    .inner_margin(Margin::symmetric(
-                        (12.0 * s).round().clamp(8.0, 20.0) as i8,
-                        (10.0 * s).round().clamp(6.0, 16.0) as i8,
-                    ))
-                    .show(ui, |ui| {
-                        ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), pal.body_text)).wrap());
-                    });
+    let modal_id = egui::Id::unique(("bp-launch-failure", app_id, instance));
+    if steam_skin {
+        if screen.is_finite() && screen.is_positive() && s.is_finite() && s > 0.0 {
+            let pal = SteamModalPalette::steam_deck();
+            let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
+            let layout = steam_failure_layout(
+                ctx, screen, card_w, css_s, s, retryable, &name, &headline, guidance.as_deref(), &pal,
+            );
+            // A replacement popup, different localized copy or Retry
+            // availability, owner, DPI, or measured card must earn its own
+            // complete presentation. Don't accept a click at an old point.
+            let rect_key = |r: egui::Rect| [
+                r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits(),
+            ];
+            let identity = modal_id.with((
+                app.state.steam_id, &name, &headline, guidance.as_deref(), retryable,
+                (i18n::language().code(), t!("Retry"), t!("Close")),
+                rect_key(screen), rect_key(layout.card), s.to_bits(), css_s.to_bits(),
+                (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits()),
+            ));
+            let reduced = crate::bigpicture::is_reduced_motion_ctx(ctx)
+                || app.prefs.bigpicture_instant_menus;
+            let (buttons, outside, ready) = show_steam_d01_failure_modal(
+                ctx, modal_id, identity, screen, layout.card, css_s, focused, !reduced, |ui, shown, _ready| {
+                    let inner = shown.shrink(layout.pad);
+                    let footer = egui::Rect::from_min_max(
+                        pos2(inner.left(), (inner.bottom() - layout.footer_h).max(inner.top())),
+                        inner.max,
+                    );
+                    let body = egui::Rect::from_min_max(
+                        inner.min, pos2(inner.right(), (footer.top() - layout.gap).max(inner.top())),
+                    );
+                    if body.is_positive() {
+                        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body)
+                            .layout(Layout::top_down(Align::Min)));
+                        body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
+                        body_ui.set_width(body.width());
+                        egui::ScrollArea::vertical().max_height(body.height())
+                            .auto_shrink([false, false]).show(&mut body_ui, |ui| {
+                                ui.add(egui::Label::new(w::text_bold(&name, (20.0 * s).max(18.0), pal.header_text)).wrap());
+                                ui.add_space(6.0 * s);
+                                ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.destructive_accent)).wrap());
+                                if let Some(guide) = &guidance {
+                                    ui.add_space(10.0 * s);
+                                    egui::Frame::new().fill(pal.warning_surface)
+                                        .stroke(Stroke::new(1.0, pal.card_border))
+                                        .corner_radius(CornerRadius::same(2))
+                                        .inner_margin(Margin::symmetric(
+                                            (12.0 * s).round().clamp(8.0,20.0) as i8,
+                                            (10.0 * s).round().clamp(6.0,16.0) as i8,
+                                        ))
+                                        .show(ui, |ui| {
+                                            ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), pal.body_text)).wrap());
+                                        });
+                                }
+                            });
+                    }
+                    if !footer.is_positive() {
+                        return FailureButtons::default();
+                    }
+                    let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(footer)
+                        .layout(Layout::top_down(Align::Min)));
+                    footer_ui.set_clip_rect(footer.intersect(ui.clip_rect()));
+                    footer_ui.set_width(footer.width());
+                    buttons(&mut footer_ui, Some(&pal), Some(shown))
+                },
+            );
+            let stable = failure.steam_geometry_stable(
+                frame, identity, buttons.rects, retryable, focused && !ctx.will_discard(),
+            );
+            if ready && !stable && buttons.rects.complete(retryable) && !pointer_down && !key_down {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
-            ui.add_space(14.0 * s);
-            buttons(ui, Some(&pal));
-        })
+            let ready = failure.steam_confirm_allowed(
+                frame, ready && stable && focused, key_down, key_released, pointer_down, pointer_released,
+            );
+            // A transient direction+A batch is not a deliberate confirmation
+            // of the newly selected button. Don't retain any blocked edge.
+            if action.is_none() && ready {
+                if outside {
+                    action = Some(FailureAction::Close);
+                } else if direction == 0 && buttons.selected_visible && (pad.1 || key_fresh) {
+                    action = Some(selected);
+                } else if let Some(clicked) = buttons.clicked {
+                    action = Some(clicked);
+                }
+            }
+        } else {
+            failure.geometry = None;
+            let _ = failure.steam_confirm_allowed(
+                frame, false, key_down, key_released, pointer_down, pointer_released,
+            );
+        }
     } else {
-        w::modal(ctx, modal_id).show(ctx, |ui| {
+        let modal = w::modal(ctx, modal_id).show(ctx, |ui| {
             ui.set_width(card_w);
             ui.label(w::text_bold(&name, (20.0 * s).max(18.0), t.text));
             ui.add_space(6.0 * s);
@@ -635,10 +802,15 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), t.text_dim)).wrap());
             }
             ui.add_space(14.0 * s);
-            buttons(ui, None);
-        })
-    };
-    if focused && modal.should_close() { action = Some(FailureAction::Close); }
+            buttons(ui, None, None)
+        });
+        if focused && modal.should_close() {
+            action = Some(FailureAction::Close);
+        } else if action.is_none() {
+            action = modal.inner.clicked;
+        }
+    }
+    app.launch_popup.as_mut().expect("checked failure popup").failure_focus = failure;
     let Some(action) = action else { return };
     app.launch_popup = None;
     match action {
@@ -810,47 +982,103 @@ struct ProgressPresentation {
     swap_face_ink: bool,
 }
 
-/// Official `SteamGameMode` `D01` centered modal wrapper for launch failures:
-/// `rgba(0, 0, 0, 0.85) + blur(3px)` backdrop, crisp `#23262E` card with `2px`
-/// corners, and subtle elevation shadow (zero Aurora cyan ring or triangle-`A`).
+/// Explicit, measured D01 wrapper for launch failures. The shared gate paints
+/// one veil and translates the actual card, so ink and hit boxes agree.
 fn show_steam_d01_failure_modal<R>(
     ctx: &egui::Context,
     modal_id: egui::Id,
+    identity: egui::Id,
     screen: egui::Rect,
-    card_w: f32,
+    card: egui::Rect,
     css_s: f32,
-    pal: &SteamModalPalette,
-    content: impl FnOnce(&mut egui::Ui) -> R,
-) -> egui::ModalResponse<R> {
-    let backdrop_layer = egui::LayerId::new(egui::Order::Middle, modal_id.with("d01-backdrop"));
-    let backdrop_painter = ctx.layer_painter(backdrop_layer);
-    modal_backdrop_gl::paint_dialog_backdrop(&backdrop_painter, screen, css_s, 1.0);
-    let drop = egui::Shadow {
-        offset: [0, (6.0 * css_s).clamp(0.0, 127.0) as i8],
-        blur: (24.0 * css_s).clamp(1.0, 255.0) as u8,
-        spread: 0,
-        color: Color32::from_rgba_unmultiplied(0, 0, 0, 150),
-    };
-    egui::Modal::new(modal_id)
+    focused: bool,
+    allow_motion: bool,
+    content: impl FnOnce(&mut egui::Ui, egui::Rect, bool) -> R,
+) -> (R, bool, bool) {
+    let layer = egui::LayerId::new(egui::Order::Foreground, modal_id);
+    let response = egui::Modal::new(modal_id)
         .area(
             egui::Area::new(modal_id)
-                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fixed_pos(screen.min)
+                .default_size(screen.size())
                 .order(egui::Order::Foreground)
+                .constrain(false)
+                .movable(false)
                 .fade_in(false),
         )
         .backdrop_color(Color32::TRANSPARENT)
-        .frame(
-            egui::Frame::new()
-                .fill(pal.card_surface)
-                .stroke(Stroke::new(1.0, pal.card_border))
-                .corner_radius(CornerRadius::same(2))
-                .shadow(drop)
-                .inner_margin(Margin::same((24.0 * css_s).round().clamp(16.0, 36.0) as i8)),
-        )
+        .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
-            ui.set_width(card_w);
-            content(ui)
-        })
+            ui.set_min_size(screen.size());
+            ui.set_clip_rect(screen);
+            let topmost = ctx.memory(|m| m.top_modal_layer() == Some(layer));
+            if !ui.is_visible() {
+                // A brand-new Area may do an invisible sizing pass. Do not
+                // give the shared entrance clock a static/settled visit for
+                // this non-presentation. The visible pass starts at t=0.
+                return (content(ui, card, false), false, false);
+            }
+            let (shown, chrome, entrance) = zoo::paint_d01_entrance_gated(
+                ui, screen, card, css_s, focused && topmost, identity, allow_motion, 1.0,
+            );
+            let ready = entrance.confirmation_allowed()
+                && screen.contains_rect(shown) && ui.clip_rect().contains_rect(shown)
+                && !ctx.will_discard();
+            let outcome = content(ui, shown, ready);
+            // The guard records the actual completed card/rows (not just
+            // the outer shell); never give credit to a sizing/discarded pass.
+            drop(entrance);
+            (outcome, chrome.dismissed_outside, ready)
+        });
+    let (outcome, outside, ready) = response.inner;
+    (outcome, outside && response.is_top_modal, ready && response.is_top_modal)
+}
+
+/// Exact visual size is derived from the real localized failure copy.
+/// A long message gets a scrollable body, not an offscreen affirmative row.
+struct SteamFailureLayout {
+    card: egui::Rect,
+    pad: f32,
+    footer_h: f32,
+    gap: f32,
+}
+
+fn steam_failure_layout(
+    ctx: &egui::Context, screen: egui::Rect, inner_width: f32,
+    css_s: f32, s: f32, retryable: bool, name: &str, headline: &str, guidance: Option<&str>,
+    pal: &SteamModalPalette,
+) -> SteamFailureLayout {
+    let pad = (24.0 * css_s).clamp(16.0, 36.0);
+    let width = (inner_width + 2.0 * pad).min((screen.width() - 16.0 * css_s).max(1.0));
+    let pad = pad.min(width * 0.2).min((screen.height() * 0.15).max(0.0));
+    let inner = (width - 2.0 * pad).max(1.0);
+    // Layout only; this painter is not used to submit any shapes.
+    let p = ctx.layer_painter(egui::LayerId::background());
+    let wrapped_height = |text: &str, size: f32, bold: bool, color: Color32, width: f32| {
+        p.layout(text.to_owned(), if bold { w::font_bold(size) } else { w::font(size) }, color, width.max(1.0)).size().y
+    };
+    let mut body = wrapped_height(name, (20.0 * s).max(18.0), true, pal.header_text, inner)
+        + 6.0 * s + wrapped_height(headline, (15.5 * s).max(14.5), false, pal.destructive_accent, inner)
+        + 8.0 * s;
+    let guide_pad = (12.0 * s).round().clamp(8.0, 20.0);
+    if let Some(guide) = guidance {
+        body += 10.0 * s + 2.0 * (10.0 * s).round().clamp(6.0, 16.0) + wrapped_height(
+            guide, (14.0 * s).max(13.0), false, pal.body_text, inner - 2.0 * guide_pad,
+        ) + 4.0 * s;
+    }
+    let font = w::font_bold((15.0 * s).max(14.0));
+    let button_width = |label: &str| {
+        (p.layout_no_wrap(label.to_owned(), font.clone(), pal.button_text).size().x + 36.0 * s)
+            .max(112.0 * s)
+    };
+    let spacing = ctx.style().spacing.item_spacing;
+    let two_rows = retryable && button_width(t!("Retry")) + spacing.x + button_width(t!("Close")) > inner;
+    let button_h = (48.0 * s).max(48.0);
+    let footer_h = button_h + if two_rows { button_h + spacing.y } else { 0.0 };
+    let gap = 14.0 * s;
+    let height = (2.0 * pad + body + gap + footer_h)
+        .min((screen.height() - 16.0 * css_s).max(1.0));
+    SteamFailureLayout { card: egui::Rect::from_center_size(screen.center(), vec2(width, height)), pad, footer_h, gap }
 }
 
 /// Official `MainPanelAppRunning` (`sp.js` `mod 23644`) input handler:
@@ -890,6 +1118,25 @@ fn handle_steam_launch_input(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchSpinner {
+    Hidden,
+    Static,
+    Animated,
+}
+
+fn launch_spinner_policy(
+    preparing: bool, reduced_motion: bool, visible: bool, focused: bool, eco: bool,
+) -> LaunchSpinner {
+    if !preparing || reduced_motion || !visible {
+        LaunchSpinner::Hidden
+    } else if !focused || eco {
+        LaunchSpinner::Static
+    } else {
+        LaunchSpinner::Animated
+    }
+}
+
 /// Paint a clean smooth SteamOS circular loading spinner ring (`sp.css` `img.Medium`
 /// `140 CSS px`, zero Aurora triangle-`A` shapes) centered in `stage_rect`.
 fn paint_steamos_launch_spinner(
@@ -897,14 +1144,15 @@ fn paint_steamos_launch_spinner(
     stage_rect: egui::Rect,
     css_s: f32,
     now: f64,
-    reduced_motion: bool,
-) {
-    if !stage_rect.is_finite() || !stage_rect.is_positive() {
-        return;
+    motion: LaunchSpinner,
+) -> bool {
+    if motion == LaunchSpinner::Hidden || !stage_rect.is_finite() || !stage_rect.is_positive()
+        || !p.clip_rect().intersect(stage_rect).is_positive() {
+        return false;
     }
     let min_side = stage_rect.width().min(stage_rect.height());
     if min_side < 24.0 {
-        return;
+        return false;
     }
     let diameter = (140.0 * css_s).min(min_side * 0.42).max(24.0);
     let radius = diameter * 0.36;
@@ -921,7 +1169,7 @@ fn paint_steamos_launch_spinner(
     // Smooth rotating luminous Steam-blue-to-white sweep arc.
     const SEGMENTS: usize = 44;
     const SWEEP_RAD: f32 = std::f32::consts::TAU * (260.0 / 360.0);
-    let head_angle = if reduced_motion {
+    let head_angle = if motion != LaunchSpinner::Animated || !now.is_finite() {
         -std::f32::consts::FRAC_PI_2
     } else {
         let turns = (now.rem_euclid(1.2) / 1.2) as f32;
@@ -944,6 +1192,7 @@ fn paint_steamos_launch_spinner(
         prev = next;
     }
     p.circle_filled(prev, stroke_w * 0.5, Color32::WHITE);
+    motion == LaunchSpinner::Animated && now.is_finite()
 }
 
 /// Official `SteamGameMode` `MainPanelAppRunning` (`sp.js` `mod 23644` + `mod 76387`):
@@ -1003,6 +1252,9 @@ fn paint_steam_launch_stage(
 
     let now = ctx.input(|i| i.time);
     let mut action = None;
+    let mut animate_visible_spinner = false;
+    let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+    let eco = zoo::motion_low_power();
     egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id)))
         .fixed_pos(screen.min)
         .default_size(screen.size())
@@ -1016,9 +1268,15 @@ fn paint_steam_launch_stage(
                 let p = ui.painter().with_clip_rect(full_rect);
                 // Full-screen #0E141B stage covering top bar (`HeaderStore` GroupD).
                 p.rect_filled(full_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
-                if preparing {
-                    paint_steamos_launch_spinner(&p, stage_rect, css_s, now, presentation.reduced_motion);
-                }
+                let visible = !minimized && ui.is_visible() && ui.is_rect_visible(stage_rect);
+                let spinner = launch_spinner_policy(
+                    preparing, presentation.reduced_motion, visible, focused, eco,
+                );
+                animate_visible_spinner = paint_steamos_launch_spinner(&p, stage_rect, css_s, now, spinner);
+                // Official Um (mod 23644) invokes Hu.j (mod 76387) with
+                // showFooter/doneLoading ONLY: LoadingStatus renders the
+                // supplied children, which are absent here. Do not invent
+                // a label, phase or percentage not present in this route.
                 let hit_rects = chrome::paint_footer_chrome(&p, footer_rect, &prompts, family, css_s, false);
                 if focused && can_cancel {
                     if let Some((_, item_rect)) = hit_rects.iter().find(|(idx, _)| *idx == 1) {
@@ -1044,7 +1302,7 @@ fn paint_steam_launch_stage(
             });
         });
 
-    if preparing && !presentation.reduced_motion {
+    if animate_visible_spinner {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
     action
@@ -1467,7 +1725,7 @@ mod tests {
                                 Preparation::Local,
                                 ProgressPresentation {
                                     scale: 1.0,
-                                    reduced_motion: true,
+                                    reduced_motion: false,
                                     focused_action: Some(ProgressAction::Close),
                                     glyph_family: family,
                                     swap_face_ink: false,
@@ -1535,6 +1793,18 @@ mod tests {
             }
         }
 
+        // Reduced motion must hide (not freeze) the official SpinnerLoader.
+        let mut reduced_out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                let _ = progress_card_scaled(&ctx, &theme, &popup, Preparation::Local,
+                    ProgressPresentation { scale: 1.0, reduced_motion: true,
+                        focused_action: Some(ProgressAction::Close),
+                        glyph_family: GlyphFamily::SteamDeck, swap_face_ink: false });
+            });
+        reduced_out.textures_delta.clear();
+        let (_, circles, _, _) = collect_shapes_and_texts(&reduced_out.shapes);
+        assert!(!circles.iter().any(|c| c.radius > 20.0 && c.stroke.width > 1.0));
+
         // Non-cancellable launch (Preparation::Steam) hides #Button_AbortGame.
         let mut out_steam = None;
         for _ in 0..2 {
@@ -1599,6 +1869,57 @@ mod tests {
     }
 
     #[test]
+    fn w112_launch_spinner_reduced_done_occluded_eco_unfocused_policy() {
+        use LaunchSpinner::*;
+        assert_eq!(launch_spinner_policy(true, false, true, true, false), Animated);
+        assert_eq!(launch_spinner_policy(true, false, true, false, false), Static);
+        assert_eq!(launch_spinner_policy(true, false, true, true, true), Static);
+        assert_eq!(launch_spinner_policy(true, true, true, true, false), Hidden);
+        assert_eq!(launch_spinner_policy(false, false, true, true, false), Hidden);
+        assert_eq!(launch_spinner_policy(true, false, false, true, false), Hidden);
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(pos2(10.0,10.0), vec2(600.0,400.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(rect);
+            assert!(!paint_steamos_launch_spinner(&p, rect, 1.0, 1.0, Hidden));
+            assert!(!paint_steamos_launch_spinner(&p, rect, 1.0, 1.0, Static));
+            assert!(paint_steamos_launch_spinner(&p, rect, 1.0, 1.0, Animated));
+            let offscreen = rect.translate(vec2(2000.0,0.0));
+            assert!(!paint_steamos_launch_spinner(&p, offscreen, 1.0, 1.0, Animated));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w112_launch_failure_requires_prior_aligned_buttons_and_fresh_gesture() {
+        let mut focus = FailureFocus::default();
+        let id = egui::Id::new("failure-instance-a");
+        let rect = egui::Rect::from_min_size(pos2(20.0,20.0),vec2(100.0,48.0));
+        let buttons = FailureButtonRects { retry: Some(rect), close: Some(rect.translate(vec2(120.0,0.0))) };
+        // First gate never accepts; actual row identities must agree across
+        // consecutive rendered frames, and same-pass/replacement is fail closed.
+        assert!(!focus.steam_geometry_stable(10,id,buttons,true,true));
+        assert!(focus.steam_geometry_stable(11,id,buttons,true,true));
+        assert!(!focus.steam_geometry_stable(11,id,buttons,true,true));
+        let shifted = FailureButtonRects { retry: Some(rect.translate(vec2(4.0,0.0))), ..buttons };
+        assert!(!focus.steam_geometry_stable(12,id,shifted,true,true));
+        assert!(focus.steam_geometry_stable(13,id,shifted,true,true));
+        assert!(!focus.steam_geometry_stable(14,id.with("new"),shifted,true,true));
+        assert!(!focus.steam_geometry_stable(15,id.with("new"),FailureButtonRects::default(),true,true));
+        assert!(!focus.steam_geometry_stable(16,id.with("new"),shifted,true,false));
+
+        // A blocked held gesture must not cross into the newly ready card.
+        assert!(!focus.steam_confirm_allowed(20,false,true,false,true,false));
+        assert!(!focus.steam_confirm_allowed(21,true,true,false,true,false));
+        assert!(!focus.steam_confirm_allowed(22,true,false,true,true,false));
+        assert!(!focus.steam_confirm_allowed(23,true,false,false,false,true));
+        assert!(!focus.steam_confirm_allowed(23,true,false,false,false,false));
+        assert!(focus.steam_confirm_allowed(24,true,false,false,false,false));
+        // Back is immediate and wins even if an A accompanies it.
+        assert_eq!(focus.step(25,true,-1,true,true),Some(FailureAction::Close));
+    }
+
+    #[test]
     fn re8_steam_launch_b_and_escape_cancel_local_launch_cleanly() {
         let ctx = egui::Context::default();
         // Gamepad B cancels when can_cancel == true, closes when false.
@@ -1658,12 +1979,15 @@ mod tests {
                     let _ = show_steam_d01_failure_modal(
                         &ctx,
                         egui::Id::unique("re8-test-failure"),
+                        egui::Id::new("re8-test-failure-content"),
                         screen,
-                        480.0,
+                        egui::Rect::from_center_size(screen.center(), vec2(528.0, 200.0)),
                         1.0,
-                        &pal,
-                        |ui| {
-                            let _ = steam_pill_button(ui, &pal, t!("Close"), false, true, true, 1.0);
+                        true,
+                        false,
+                        |ui, shown, _| {
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(shown.shrink(24.0)));
+                            let _ = steam_pill_button(&mut child, &pal, t!("Close"), false, true, true, 1.0);
                         },
                     );
                 },
