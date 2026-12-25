@@ -359,6 +359,330 @@ pub(crate) fn paint_home_deck_badge(p: &Painter, rect: Rect, glyph: SteamGlyph, 
     true
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SteamSvgPath {
+    pub(super) d: &'static str,
+    pub(super) even_odd: bool,
+}
+#[derive(Clone, Copy)]
+pub(super) struct SteamSvg {
+    pub(super) name: &'static str,
+    pub(super) view: [f32; 2],
+    pub(super) paths: &'static [SteamSvgPath],
+}
+// Same bounded, pure-Rust cubic flattening and AA mask pattern as the
+// official OSK utility SVG painter. The captured paths have only absolute
+// M/L/H/V/C/Z commands, except the case-insensitive close-path command.
+pub(super) fn parse_steam_svg_edges(d: &str) -> Option<Vec<(f32, f32, f32, f32)>> {
+    let bytes = d.as_bytes();
+    let mut i = 0usize;
+    let skip_sep = |i: &mut usize| {
+        while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') {
+            *i += 1;
+        }
+    };
+    let next_num = |i: &mut usize| -> Option<f32> {
+        skip_sep(i);
+        let start = *i;
+        if *i < bytes.len() && matches!(bytes[*i], b'+' | b'-') {
+            *i += 1;
+        }
+        let mut saw_digit = false;
+        while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+            saw_digit = true;
+            *i += 1;
+        }
+        if *i < bytes.len() && bytes[*i] == b'.' {
+            *i += 1;
+            while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+                saw_digit = true;
+                *i += 1;
+            }
+        }
+        if !saw_digit {
+            *i = start;
+            return None;
+        }
+        d[start..*i].parse::<f32>().ok()
+    };
+    let mut edges = Vec::new();
+    let mut push_edge = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        if (y1 - y0).abs() > 1e-6 {
+            edges.push((x0, y0, x1, y1));
+        }
+    };
+    let mut cmd = 0u8;
+    let (mut cx, mut cy) = (0.0f32, 0.0f32);
+    let (mut sx, mut sy) = (0.0f32, 0.0f32);
+    loop {
+        skip_sep(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            cmd = bytes[i];
+            i += 1;
+        }
+        match cmd {
+            b'M' => {
+                let (Some(x), Some(y)) = (next_num(&mut i), next_num(&mut i)) else { return None };
+                cx = x; cy = y; sx = x; sy = y;
+                cmd = b'L';
+            }
+            b'L' => {
+                let (Some(x), Some(y)) = (next_num(&mut i), next_num(&mut i)) else { return None };
+                push_edge(cx, cy, x, y);
+                cx = x; cy = y;
+            }
+            b'H' => {
+                let Some(x) = next_num(&mut i) else { return None };
+                push_edge(cx, cy, x, cy);
+                cx = x;
+            }
+            b'V' => {
+                let Some(y) = next_num(&mut i) else { return None };
+                push_edge(cx, cy, cx, y);
+                cy = y;
+            }
+            b'C' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
+                    next_num(&mut i), next_num(&mut i), next_num(&mut i),
+                    next_num(&mut i), next_num(&mut i), next_num(&mut i),
+                ) else { return None };
+                let (x0, y0) = (cx, cy);
+                let (mut px, mut py) = (x0, y0);
+                const STEPS: usize = 16;
+                for step in 1..=STEPS {
+                    let t = step as f32 / STEPS as f32;
+                    let mt = 1.0 - t;
+                    let nx = mt * mt * mt * x0 + 3.0 * mt * mt * t * x1 + 3.0 * mt * t * t * x2 + t * t * t * x3;
+                    let ny = mt * mt * mt * y0 + 3.0 * mt * mt * t * y1 + 3.0 * mt * t * t * y2 + t * t * t * y3;
+                    push_edge(px, py, nx, ny);
+                    px = nx; py = ny;
+                }
+                cx = x3; cy = y3;
+            }
+            b'Z' | b'z' => {
+                push_edge(cx, cy, sx, sy);
+                cx = sx; cy = sy;
+                cmd = 0;
+            }
+            _ => return None,
+        }
+    }
+    Some(edges)
+}
+
+pub(super) fn rasterize_steam_svg_mask(svg: SteamSvg, dim: usize) -> Option<egui::ColorImage> {
+    let layers = svg.paths.iter().map(|path| {
+        Some((parse_steam_svg_edges(path.d)?, path.even_odd))
+    }).collect::<Option<Vec<_>>>()?;
+    let mut rgba = vec![0_u8; dim * dim * 4];
+    let extent = svg.view[0].max(svg.view[1]);
+    let offset = [(extent - svg.view[0]) / 2.0, (extent - svg.view[1]) / 2.0];
+    let scale = extent / dim as f32;
+    for py in 0..dim {
+        let y_lo = py as f32 * scale - offset[1];
+        let y_hi = (py + 1) as f32 * scale - offset[1];
+        let rows: Vec<_> = layers.iter().map(|(edges, even_odd)| {
+            (edges.iter().filter(|&&(_, y0, _, y1)| {
+                y0.min(y1) <= y_hi && y0.max(y1) >= y_lo
+            }).collect::<Vec<_>>(), *even_odd)
+        }).collect();
+        for px in 0..dim {
+            let mut hits = 0_u32;
+            for sy in 0..4 {
+                let y = (py as f32 + (sy as f32 + 0.5) * 0.25) * scale - offset[1];
+                if !(0.0..svg.view[1]).contains(&y) { continue; }
+                for sx in 0..4 {
+                    let x = (px as f32 + (sx as f32 + 0.5) * 0.25) * scale - offset[0];
+                    if !(0.0..svg.view[0]).contains(&x) { continue; }
+                    // Each original path is one layer; multiple paths are unioned.
+                    // Nonzero winding is SVG's default; parity is used only when
+                    // the source explicitly specifies the evenodd rule.
+                    let inside = rows.iter().any(|(edges, even_odd)| {
+                        let mut winding = 0_i32;
+                        for &&(x0,y0,x1,y1) in edges {
+                            if (y0 > y) != (y1 > y)
+                                && x < x0 + (y - y0) * (x1 - x0) / (y1 - y0)
+                            {
+                                winding += if y1 > y0 { 1 } else { -1 };
+                            }
+                        }
+                        if *even_odd { winding % 2 != 0 } else { winding != 0 }
+                    });
+                    hits += u32::from(inside);
+                }
+            }
+            if hits > 0 {
+                let off = (py * dim + px) * 4;
+                rgba[off..off+4].copy_from_slice(&[255,255,255,((hits * 255 + 8) / 16) as u8]);
+            }
+        }
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied([dim, dim], &rgba))
+}
+
+const STEAM_SVG_MASK_DIM: usize = 96;
+#[derive(Clone, Copy)]
+pub(super) struct SvgMaskRun {
+    x0: usize,
+    x1: usize,
+    y: usize,
+    alpha: u8,
+}
+
+pub(super) fn cached_steam_svg_mask(ctx: &egui::Context, svg: SteamSvg) -> Option<Arc<Vec<SvgMaskRun>>> {
+    let key = egui::Id::unique(("steam-official-svg-coverage", svg.name));
+    if let Some(runs) = ctx.data(|d| d.get_temp::<Arc<Vec<SvgMaskRun>>>(key)) {
+        return Some(runs);
+    }
+    let dim = STEAM_SVG_MASK_DIM;
+    let image = rasterize_steam_svg_mask(svg, dim)?;
+    let mut runs = Vec::new();
+    for y in 0..dim {
+        let mut x0 = 0;
+        while x0 < dim {
+            let alpha = image.pixels[y * dim + x0].a();
+            let mut x1 = x0 + 1;
+            while x1 < dim && image.pixels[y * dim + x1].a() == alpha { x1 += 1; }
+            if alpha != 0 { runs.push(SvgMaskRun { x0, x1, y, alpha }); }
+            x0 = x1;
+        }
+    }
+    let runs = Arc::new(runs);
+    ctx.data_mut(|d| d.insert_temp(key, runs.clone()));
+    Some(runs)
+}
+
+pub(super) fn paint_steam_svg_mask(p: &Painter, rect: Rect, svg: SteamSvg, ink: Color32) -> bool {
+    if !rect_is_finite(rect) { return false; }
+    let Some(runs) = cached_steam_svg_mask(p.ctx(), svg) else { return false; };
+    // This is the same AA coverage as the mask texture. Submit it through one
+    // white-atlas mesh, not a newly allocated GPU image: the shared headless
+    // single-frame fixture rejects unplanned texture uploads. All holes remain
+    // transparent, and production and Lane C share these exact vertices.
+    let scale = rect.size() / STEAM_SVG_MASK_DIM as f32;
+    let mut mesh = egui::Mesh::default();
+    for &SvgMaskRun { x0, x1, y, alpha } in runs.iter() {
+        let r = Rect::from_min_max(
+            rect.min + vec2(x0 as f32 * scale.x, y as f32 * scale.y),
+            rect.min + vec2(x1 as f32 * scale.x, (y+1) as f32 * scale.y),
+        );
+        mesh.add_colored_rect(r, ink.gamma_multiply(f32::from(alpha) / 255.0));
+    }
+    p.add(Shape::mesh(mesh));
+    true
+}
+
+
+// Official light asset variants read from the local installed Steam
+// controller_base/images/api/light directory, identified by the captured
+// SteamInputGlyph filenames. Each original SVG path is kept exact; the
+// source white silhouette and dark lettering are rendered as two masks.
+fn official_osk_svgs(glyph: SteamGlyph, family: GlyphFamily) -> Option<(SteamSvg, SteamSvg)> {
+    Some(match glyph {
+        // sd_r2.svg SHA-256 62a3dc325fa06807944ac4e63ec8a7bcb09482b3acba857ef452689bee0d91fa
+        SteamGlyph::Rt if family == GlyphFamily::SteamDeck => (
+            SteamSvg { name: "sd_r2.svg-light-base", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M25.333 30.444C29.015 30.444 32 27.503 32 22.594C32 22.594 31.444 18.371 31.25 16.625C31.084 15.132 30.75 13.156 31.156 8.687C31.268 7.458 32 3.778 32 3.778C32 2.796 31.403 2 30.667 2H1.334C0.598 2 0 2.796 0 3.778V28.666C0 29.648 0.598 30.444 1.334 30.444H25.333Z", even_odd: false },
+            ] },
+            SteamSvg { name: "sd_r2.svg-light-letter", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M15.352 22.4444H12.744L10.488 18.6684H10.216H8.55195V22.4444H6.19995V11.2444H10.392C11.928 11.2444 13.0586 11.5537 13.784 12.1724C14.5093 12.7804 14.872 13.6337 14.872 14.7324C14.872 15.5964 14.68 16.3164 14.296 16.8924C13.9226 17.4684 13.3946 17.9057 12.712 18.2044L15.352 22.4444ZM8.55195 13.2444V16.6524H10.392C11.0106 16.6524 11.4906 16.4977 11.832 16.1884C12.184 15.8684 12.36 15.431 12.36 14.8764C12.36 14.3324 12.1893 13.927 11.848 13.6604C11.5173 13.383 10.984 13.2444 10.248 13.2444H8.55195Z", even_odd: false },
+                SteamSvgPath { d: "M19.9726 20.4124H25.3646V22.4444H16.9966V20.4924L20.2286 17.8044L20.5006 17.5644C20.9913 17.1484 21.3646 16.8124 21.6206 16.5564C21.8873 16.3004 22.1006 16.0284 22.2606 15.7404C22.4206 15.4524 22.5006 15.1377 22.5006 14.7964C22.5006 14.2417 22.298 13.8257 21.8926 13.5484C21.498 13.2604 20.986 13.1164 20.3566 13.1164C19.8873 13.1164 19.4286 13.191 18.9806 13.3404C18.5433 13.4897 18.1593 13.6764 17.8286 13.9004L17.0286 12.1724C17.5193 11.831 18.0793 11.559 18.7086 11.3564C19.3486 11.1537 20.0313 11.0524 20.7566 11.0524C22.0473 11.0524 23.082 11.335 23.8606 11.9004C24.6393 12.4657 25.0286 13.271 25.0286 14.3164C25.0286 15.0844 24.8046 15.783 24.3566 16.4124C23.9086 17.031 23.2206 17.7244 22.2926 18.4924L19.9726 20.4124Z", even_odd: false },
+            ] },
+        ),
+        // sd_l2.svg SHA-256 2520e6f7e4230e33bd8b27e42b3b5ed8d5685b2e90829667f91ac38f297abd33
+        SteamGlyph::Lt if family == GlyphFamily::SteamDeck => (
+            SteamSvg { name: "sd_l2.svg-light-base", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M6.667 30.444C2.985 30.444 0 27.503 0 22.594C0 22.594 0.556 18.371 0.75 16.625C0.916 15.132 1.25 13.156 0.844 8.687C0.732 7.458 0 3.778 0 3.778C0 2.796 0.597 2 1.333 2H30.666C31.402 2 32 2.796 32 3.778V28.666C32 29.648 31.402 30.444 30.666 30.444H6.667Z", even_odd: false },
+            ] },
+            SteamSvg { name: "sd_l2.svg-light-letter", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M15.8086 22.4444H8.28857V11.2444H10.6406V20.3324H15.8086V22.4444Z", even_odd: false },
+                SteamSvgPath { d: "M20.4519 20.4124H25.8439V22.4444H17.4759V20.4924L20.7079 17.8044L20.9799 17.5644C21.4706 17.1484 21.8439 16.8124 22.0999 16.5564C22.3666 16.3004 22.5799 16.0284 22.7399 15.7404C22.8999 15.4524 22.9799 15.1378 22.9799 14.7964C22.9799 14.2418 22.7772 13.8258 22.3719 13.5484C21.9772 13.2604 21.4652 13.1164 20.8359 13.1164C20.3666 13.1164 19.9079 13.1911 19.4599 13.3404C19.0226 13.4898 18.6386 13.6764 18.3079 13.9004L17.5079 12.1724C17.9986 11.8311 18.5586 11.5591 19.1879 11.3564C19.8279 11.1538 20.5106 11.0524 21.2359 11.0524C22.5266 11.0524 23.5612 11.3351 24.3399 11.9004C25.1186 12.4658 25.5079 13.2711 25.5079 14.3164C25.5079 15.0844 25.2839 15.7831 24.8359 16.4124C24.3879 17.0311 23.6999 17.7244 22.7719 18.4924L20.4519 20.4124Z", even_odd: false },
+            ] },
+        ),
+        // shared_l3.svg SHA-256 82195d2215675309708625063d240a7df6b6f523facf1121b659a1c8b9868b64
+        SteamGlyph::L3 if matches!(family, GlyphFamily::SteamDeck | GlyphFamily::Xbox) => (
+            SteamSvg { name: "shared_l3.svg-light-base", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M16 6.22225L10.6667 0.888916H21.3333L16 6.22225ZM4.91852 8.00003C2.18423 8.00003 0 10.2593 0 13.0059C0 15.7525 2.18423 18.0117 4.91852 18.0117H6.04444V28.4445H24.1778H25.9556V18.0117H27.0815C29.8158 18.0117 32 15.7525 32 13.0059C32 10.2593 29.8158 8.00003 27.0815 8.00003H4.91852Z", even_odd: true },
+            ] },
+            SteamSvg { name: "shared_l3.svg-light-letter", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M15.4366 23.7254H10.1843V16.2221H12.0387V22.0532H15.4366V23.7254Z", even_odd: false },
+                SteamSvgPath { d: "M18.7393 16.0399C19.654 16.0399 20.3436 16.2186 20.8081 16.5759C21.2726 16.9332 21.5048 17.3941 21.5048 17.9586C21.5048 18.323 21.3976 18.6482 21.1833 18.934C20.9689 19.2199 20.658 19.4485 20.2507 19.62V19.6629C20.7295 19.7629 21.1082 19.9666 21.3869 20.2739C21.6728 20.5812 21.8157 20.9956 21.8157 21.5173C21.8157 21.9961 21.6763 22.4177 21.3976 22.7821C21.1189 23.1394 20.7402 23.4181 20.2614 23.6182C19.7898 23.8111 19.2681 23.9076 18.6965 23.9076C18.1391 23.9076 17.6103 23.8326 17.1101 23.6825C16.6099 23.5324 16.1918 23.3181 15.856 23.0394L16.617 21.6673C17.1315 22.1175 17.7675 22.3426 18.525 22.3426C18.9394 22.3426 19.261 22.2605 19.4897 22.0961C19.7255 21.9246 19.8434 21.6888 19.8434 21.3886C19.8434 20.8027 19.4075 20.5097 18.5357 20.5097H17.4852V19.1377H18.4071C18.7715 19.1377 19.0538 19.0734 19.2539 18.9447C19.4611 18.809 19.5647 18.6196 19.5647 18.3766C19.5647 18.148 19.4611 17.9622 19.2539 17.8193C19.0538 17.6763 18.7715 17.6049 18.4071 17.6049C18.1141 17.6049 17.8247 17.6549 17.5388 17.7549C17.253 17.8478 16.9993 17.9765 16.7778 18.1408L16.006 16.951C16.3776 16.6509 16.7957 16.4258 17.2601 16.2757C17.7318 16.1185 18.2248 16.0399 18.7393 16.0399Z", even_odd: false },
+            ] },
+        ),
+        // shared_button_x.svg SHA-256 9b6aec90400b09bd31a92bee3a0b923cad0b4156cd084554f575020e3ba68376
+        SteamGlyph::FaceX if matches!(family, GlyphFamily::SteamDeck | GlyphFamily::Xbox) => (
+            SteamSvg { name: "shared_button_x.svg-light-base", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M30.5 16C30.5 24.0081 24.0081 30.5 16 30.5C7.99187 30.5 1.5 24.0081 1.5 16C1.5 7.99187 7.99187 1.5 16 1.5C24.0081 1.5 30.5 7.99187 30.5 16Z", even_odd: false },
+            ] },
+            SteamSvg { name: "shared_button_x.svg-light-letter", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M18.5059 9H22.0775L17.3538 15.4221L22.5 22.5H19.0436L15.8944 17.5821L12.8796 22.5H9.5L14.2814 15.5186L9.69202 9H13.1677L15.8368 13.3393L18.5059 9Z", even_odd: false },
+            ] },
+        ),
+        // shared_button_y.svg SHA-256 f554a4eb82711f9bc11227c78f8be43ed9a056fc6f5c66a4f5214cac46f41c61
+        SteamGlyph::FaceY if matches!(family, GlyphFamily::SteamDeck | GlyphFamily::Xbox) => (
+            SteamSvg { name: "shared_button_y.svg-light-base", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M30.5 16C30.5 24.0081 24.0081 30.5 16 30.5C7.99187 30.5 1.5 24.0081 1.5 16C1.5 7.99187 7.99187 1.5 16 1.5C24.0081 1.5 30.5 7.99187 30.5 16Z", even_odd: false },
+            ] },
+            SteamSvg { name: "shared_button_y.svg-light-letter", view: [32.0, 32.0], paths: &[
+                SteamSvgPath { d: "M17.3817 22.5H14.6183V17.1193L10 9H13.2177L16.0946 14.4L18.9905 9H22L17.3817 17.1386V22.5Z", even_odd: false },
+            ] },
+        ),
+        _ => return None,
+    })
+}
+
+pub(crate) fn paint_official_osk_badge(
+    p: &Painter, rect: Rect, glyph: SteamGlyph, family: GlyphFamily, inverted: bool,
+) -> bool {
+    let Some((base, letters)) = official_osk_svgs(glyph, family) else { return false; };
+    if !rect_is_finite(rect) { return false; }
+    let side = rect.width().min(rect.height());
+    let rect = Rect::from_center_size(rect.center(), vec2(side, side));
+    let dark = Color32::from_rgb(0x0e, 0x14, 0x1b);
+    let (base_ink, text_ink) = if inverted { (dark, Color32::WHITE) } else { (Color32::WHITE, dark) };
+    paint_steam_svg_mask(p, rect, base, base_ink)
+        && paint_steam_svg_mask(p, rect, letters, text_ink)
+}
+
+#[cfg(test)]
+#[test]
+fn official_osk_light_svg_masks_cover_all_five_named_assets_and_keep_family_semantics() {
+    let family = GlyphFamily::SteamDeck;
+    let mut masks = Vec::new();
+    for glyph in [SteamGlyph::Rt, SteamGlyph::Lt, SteamGlyph::L3, SteamGlyph::FaceX, SteamGlyph::FaceY] {
+        let (base, letters) = official_osk_svgs(glyph, family).unwrap();
+        let base = rasterize_steam_svg_mask(base, 96).unwrap();
+        let letters = rasterize_steam_svg_mask(letters, 96).unwrap();
+        assert!(base.pixels.iter().any(|p| p.a() == 255));
+        assert!(base.pixels.iter().any(|p| p.a() == 0));
+        assert!(letters.pixels.iter().any(|p| p.a() == 255));
+        // Every painted letter pixel lies within the official silhouette.
+        assert!(base.pixels.iter().zip(letters.pixels.iter()).all(|(b,t)| t.a() == 0 || b.a() > 0));
+        assert!(masks.iter().all(|previous: &egui::ColorImage| previous.pixels != letters.pixels));
+        masks.push(letters);
+    }
+    assert!(official_osk_svgs(SteamGlyph::Lt, GlyphFamily::Xbox).is_none());
+    assert!(official_osk_svgs(SteamGlyph::Rt, GlyphFamily::PlayStation).is_none());
+    assert!(official_osk_svgs(SteamGlyph::FaceX, GlyphFamily::Nintendo).is_none());
+    assert!(official_osk_svgs(SteamGlyph::FaceY, GlyphFamily::Xbox).is_some());
+    let ctx = egui::Context::default();
+    let r = Rect::from_center_size(pos2(40.,40.), vec2(28.,28.));
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        assert!(paint_official_osk_badge(ui.painter(), r, SteamGlyph::Rt, family, false));
+    });
+    out.textures_delta.clear();
+    let meshes = out.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::Mesh(mesh) if mesh.vertices.iter().all(|v| r.contains(v.pos)) => Some(mesh),
+        _ => None
+    }).collect::<Vec<_>>();
+    assert_eq!(meshes.len(), 2);
+    assert!(meshes[0].vertices.iter().any(|v| v.color == Color32::WHITE));
+    assert!(meshes[1].vertices.iter().any(|v| v.color == Color32::from_rgb(0x0e,0x14,0x1b)));
+}
+
 /// Paint `glyph` strictly inside `rect` using vector `egui::Painter` primitives.
 /// Guards non-finite/degenerate `rect` and `scale`.
 pub(crate) fn paint_glyph(

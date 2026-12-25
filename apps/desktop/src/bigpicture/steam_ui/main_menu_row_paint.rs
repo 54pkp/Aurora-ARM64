@@ -1,6 +1,11 @@
 //! Production main-menu row and backdrop pixels, without input registration.
 use super::{SpMetrics, SpPalette, SpTypography, icons, paint, primitives, w};
-use egui::{Align2, Color32, CornerRadius, Mesh, Painter, Rect, Shape, Stroke, Vec2, pos2, vec2};
+use super::glyphs::{SteamSvg, SteamSvgPath, paint_steam_svg_mask};
+use egui::{Align2, Color32, CornerRadius, Painter, Rect, Vec2, pos2, vec2};
+#[cfg(test)]
+use egui::Shape;
+#[cfg(test)]
+use super::glyphs::{parse_steam_svg_edges, rasterize_steam_svg_mask};
 
 /// SteamOS D02 `BackgroundGlass` `darkblur` constants (`sp.css` mod 136):
 /// `rgba(0, 0, 0, 0.70)` dim paired with `8 CSS px` (`σ ≈ 11.36px` at `1.42×`)
@@ -74,202 +79,55 @@ pub(super) fn menu_label_top(top: f32, height: f32, measured_h: f32) -> f32 {
     top + ((height - measured_h) * 0.5).max(0.0)
 }
 
-/// Crisp filled SteamOS vector glyphs for the 8 permanent Left Main Menu rows,
-/// replacing thin outline Phosphor strokes with scale-independent geometry.
-fn paint_steam_main_menu_icon(
-    p: &Painter,
-    rect: Rect,
-    icon: &str,
-    fg: Color32,
-    cutout_bg: Color32,
-) -> bool {
+// Exact, locally captured inline icon art from Steam UI module 69385. The
+// MainTabs call sites select Home, Library, Store, Friends, MediaGallery,
+// Download, Settings and Power respectively. Source SHA-256 (sp.js):
+// 692083495994d2b2cf686effd89c11fa987aefa45787cbfa212627c37eda9c7a
+// Preserve each path's fill rule and its original viewBox; the MediaGallery
+// (18 x 14) is centered in the 20-CSS-pixel square via SVG meet semantics.
+fn menu_svg(icon: &str) -> Option<SteamSvg> {
+    Some(match icon {
+        icons::HOUSE => SteamSvg { name: "Home", view: [36.0, 36.0], paths: &[
+            SteamSvgPath { d: "M32 15V32H22V22H14V32H4V15L18 3L32 15Z", even_odd: true },
+        ] },
+        icons::BOOKS => SteamSvg { name: "Library", view: [36.0, 36.0], paths: &[
+            SteamSvgPath { d: "M16 4H4V16H16V4Z", even_odd: false },
+            SteamSvgPath { d: "M16 20H4V32H16V20Z", even_odd: false },
+            SteamSvgPath { d: "M32 4H20V16H32V4Z", even_odd: false },
+            SteamSvgPath { d: "M32 20H20V32H32V20Z", even_odd: false },
+        ] },
+        icons::STORE => SteamSvg { name: "Store", view: [36.0, 36.0], paths: &[
+            SteamSvgPath { d: "M33.78 19.22L19.22 33.78L4 18.56V4H18.56L33.78 19.22Z", even_odd: true },
+        ] },
+        icons::USERS => SteamSvg { name: "Friends", view: [36.0, 36.0], paths: &[
+            SteamSvgPath { d: "M18 26V31H2V26C2 23.8783 2.84285 21.8434 4.34315 20.3431C5.84344 18.8429 7.87827 18 10 18C12.1217 18 14.1566 18.8429 15.6569 20.3431C17.1571 21.8434 18 23.8783 18 26ZM10 15C10.89 15 11.76 14.7361 12.5001 14.2416C13.2401 13.7471 13.8169 13.0443 14.1575 12.2221C14.4981 11.3998 14.5872 10.495 14.4135 9.6221C14.2399 8.74918 13.8113 7.94736 13.182 7.31802C12.5526 6.68868 11.7508 6.2601 10.8779 6.08647C10.005 5.91283 9.10019 6.00195 8.27792 6.34254C7.45566 6.68314 6.75285 7.25991 6.25839 7.99994C5.76392 8.73996 5.5 9.60999 5.5 10.5C5.49868 11.0913 5.61418 11.6771 5.83986 12.2236C6.06554 12.7702 6.39695 13.2668 6.81508 13.6849C7.23321 14.103 7.72981 14.4345 8.27637 14.6601C8.82293 14.8858 9.40868 15.0013 10 15ZM31.66 18.34C30.8643 17.5434 29.9094 16.9238 28.8578 16.5216C27.8062 16.1194 26.6815 15.9437 25.5574 16.006C24.4332 16.0683 23.3348 16.3672 22.3341 16.8831C21.3334 17.399 20.4528 18.1204 19.75 19C21.2201 21.0373 22.0077 23.4877 22 26V29H34V24C34.0008 22.9491 33.7946 21.9084 33.3931 20.9372C32.9916 19.966 32.4027 19.0835 31.66 18.34ZM26 13C26.89 13 27.76 12.7361 28.5001 12.2416C29.2401 11.7471 29.8169 11.0443 30.1575 10.2221C30.4981 9.39981 30.5872 8.49501 30.4135 7.6221C30.2399 6.74918 29.8113 5.94736 29.182 5.31802C28.5526 4.68868 27.7508 4.2601 26.8779 4.08647C26.005 3.91283 25.1002 4.00195 24.2779 4.34254C23.4557 4.68314 22.7529 5.25991 22.2584 5.99994C21.7639 6.73996 21.5 7.60999 21.5 8.5C21.4987 9.09132 21.6142 9.67708 21.8399 10.2236C22.0655 10.7702 22.397 11.2668 22.8151 11.6849C23.2332 12.103 23.7298 12.4345 24.2764 12.6601C24.8229 12.8858 25.4087 13.0013 26 13Z", even_odd: false },
+        ] },
+        icons::IMAGE => SteamSvg { name: "MediaGallery", view: [18.0, 14.0], paths: &[
+            SteamSvgPath { d: "M0.111115 0.361084V13.6944H17.8889V0.361084H0.111115ZM12.8889 2.58331C13.2185 2.58331 13.5408 2.68105 13.8148 2.86419C14.0889 3.04733 14.3025 3.30762 14.4287 3.61217C14.5548 3.91671 14.5878 4.25182 14.5235 4.57512C14.4592 4.89843 14.3005 5.1954 14.0674 5.42848C13.8343 5.66157 13.5373 5.82031 13.214 5.88462C12.8907 5.94892 12.5556 5.91592 12.2511 5.78977C11.9465 5.66363 11.6862 5.45001 11.5031 5.17592C11.32 4.90184 11.2222 4.57961 11.2222 4.24997C11.2222 3.80795 11.3978 3.38402 11.7104 3.07146C12.0229 2.7589 12.4469 2.58331 12.8889 2.58331V2.58331ZM11.7778 11.4722H2.33334L7.05556 5.36108L9.77778 8.88331L11.2222 7.02775L14.6778 11.4722H11.7778Z", even_odd: false },
+        ] },
+        icons::DOWNLOAD => SteamSvg { name: "Download", view: [36.0, 36.0], paths: &[
+            SteamSvgPath { d: "M29 23V27H7V23H2V32H34V23H29Z", even_odd: true },
+            SteamSvgPath { d: "M20 14.1716L24.5858 9.58578L27.4142 12.4142L18 21.8284L8.58582 12.4142L11.4142 9.58578L16 14.1715V2H20V14.1716Z", even_odd: false },
+        ] },
+        icons::GEAR => SteamSvg { name: "Settings", view: [36.0, 36.0], paths: &[
+            SteamSvgPath { d: "M33 20.38V15.62L29.07 14.9C28.8121 14.015 28.453 13.1628 28 12.36L30.27 9.08L26.92 5.71L23.64 8C22.8372 7.54696 21.985 7.18793 21.1 6.93L20.38 3H15.62L14.9 6.93C14.015 7.18793 13.1628 7.54696 12.36 8L9.08 5.71L5.71 9.08L8 12.36C7.54696 13.1628 7.18793 14.015 6.93 14.9L3 15.62V20.38L6.93 21.1C7.18793 21.985 7.54696 22.8372 8 23.64L5.71 26.92L9.08 30.29L12.36 28C13.1637 28.4461 14.0159 28.7984 14.9 29.05L15.62 33H20.38L21.1 29.07C21.985 28.8121 22.8372 28.453 23.64 28L26.92 30.27L30.29 26.9L28 23.64C28.4461 22.8363 28.7984 21.9841 29.05 21.1L33 20.38ZM18 23C17.0111 23 16.0444 22.7068 15.2221 22.1573C14.3999 21.6079 13.759 20.827 13.3806 19.9134C13.0022 18.9998 12.9031 17.9945 13.0961 17.0245C13.289 16.0546 13.7652 15.1637 14.4645 14.4645C15.1637 13.7652 16.0546 13.289 17.0245 13.0961C17.9945 12.9031 18.9998 13.0022 19.9134 13.3806C20.827 13.759 21.6079 14.3999 22.1573 15.2221C22.7068 16.0444 23 17.0111 23 18C23 18.6566 22.8707 19.3068 22.6194 19.9134C22.3681 20.52 21.9998 21.0712 21.5355 21.5355C21.0712 21.9998 20.52 22.3681 19.9134 22.6194C19.3068 22.8707 18.6566 23 18 23Z", even_odd: false },
+        ] },
+        icons::POWER => SteamSvg { name: "Power", view: [36.0, 36.0], paths: &[
+            SteamSvgPath { d: "M33 18C33.0014 20.7047 32.2715 23.3594 30.8875 25.6832C29.5035 28.0069 27.517 29.9133 25.1382 31.2004C22.7594 32.4875 20.0769 33.1075 17.3746 32.9947C14.6722 32.8819 12.0507 32.0406 9.7874 30.5597C7.52413 29.0789 5.70334 27.0137 4.5178 24.5827C3.33226 22.1517 2.82607 19.4454 3.05281 16.7502C3.27955 14.0551 4.2308 11.4714 5.80584 9.2726C7.38089 7.07385 9.52113 5.34187 12 4.26V8.79C10.0125 10.0834 8.49624 11.9845 7.67712 14.2098C6.85801 16.4351 6.77992 18.8655 7.45451 21.1388C8.12909 23.4121 9.52023 25.4066 11.4206 26.8249C13.3209 28.2433 15.6287 29.0095 18 29.0095C20.3713 29.0095 22.6791 28.2433 24.5794 26.8249C26.4798 25.4066 27.8709 23.4121 28.5455 21.1388C29.2201 18.8655 29.142 16.4351 28.3229 14.2098C27.5038 11.9845 25.9875 10.0834 24 8.79V4.26C26.6738 5.42694 28.9493 7.34824 30.5478 9.78866C32.1463 12.2291 32.9985 15.0827 33 18ZM20 1H16V15H20V1Z", even_odd: false },
+        ] },
+        _ => return None,
+    })
+}
+
+
+fn paint_steam_main_menu_icon(p: &Painter, rect: Rect, icon: &str, fg: Color32) -> bool {
     let side = rect.width().min(rect.height());
-    if !side.is_finite() || side <= 1.0 {
+    if !rect.is_finite() || !side.is_finite() || side <= 1.0 {
         return false;
     }
-    let u = side / 20.0;
-    let origin = rect.center() - Vec2::splat(side * 0.5);
-    let pt = |x: f32, y: f32| origin + vec2(x, y) * u;
-    let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pt(x0, y0), pt(x1, y1));
-
-    match icon {
-        icons::HOUSE => {
-            // Solid pitched-roof house with genuinely transparent doorway built as
-            // one seamless non-overlapping mesh (calibrated to SteamOS 20×20 menu SVG).
-            let mut mesh = Mesh::default();
-            let v = |m: &mut Mesh, x: f32, y: f32| -> u32 {
-                let idx = m.vertices.len() as u32;
-                m.colored_vertex(pt(x, y), fg);
-                idx
-            };
-            // Roof triangle: apex (10.0, 1.72), eaves (2.10, 8.55) & (17.90, 8.55)
-            let apex = v(&mut mesh, 10.0, 1.72);
-            let eave_l = v(&mut mesh, 2.10, 8.55);
-            let eave_r = v(&mut mesh, 17.90, 8.55);
-            mesh.add_triangle(apex, eave_r, eave_l);
-            // Upper fascia above doorway: y = 8.55..12.20
-            let mid_l = v(&mut mesh, 2.10, 12.20);
-            let door_tl = v(&mut mesh, 7.65, 12.20);
-            let door_tr = v(&mut mesh, 12.35, 12.20);
-            let mid_r = v(&mut mesh, 17.90, 12.20);
-            mesh.add_triangle(eave_l, eave_r, mid_r);
-            mesh.add_triangle(eave_l, mid_r, mid_l);
-            // Left leg: x = 2.10..7.65, y = 12.20..17.95
-            let bot_l = v(&mut mesh, 2.10, 17.95);
-            let door_bl = v(&mut mesh, 7.65, 17.95);
-            mesh.add_triangle(mid_l, door_tl, door_bl);
-            mesh.add_triangle(mid_l, door_bl, bot_l);
-            // Right leg: x = 12.35..17.90, y = 12.20..17.95
-            let door_br = v(&mut mesh, 12.35, 17.95);
-            let bot_r = v(&mut mesh, 17.90, 17.95);
-            mesh.add_triangle(door_tr, mid_r, bot_r);
-            mesh.add_triangle(door_tr, bot_r, door_br);
-            p.add(Shape::mesh(mesh));
-            true
-        }
-        icons::BOOKS => {
-            // 2x2 solid tile grid (SteamOS Library 36×36 SVG: 4..16 & 20..32 -> 2.25..8.85 & 11.15..17.75u).
-            for (x0, x1) in [(2.25, 8.85), (11.15, 17.75)] {
-                for (y0, y1) in [(2.25, 8.85), (11.15, 17.75)] {
-                    p.rect_filled(r(x0, y0, x1, y1), CornerRadius::ZERO, fg);
-                }
-            }
-            true
-        }
-        icons::STORE => {
-            // Solid 45-degree tilted tag pentagon (SteamOS Store glyph).
-            p.add(Shape::convex_polygon(
-                vec![
-                    pt(2.15, 2.15),
-                    pt(10.35, 2.15),
-                    pt(18.35, 10.15),
-                    pt(10.25, 18.25),
-                    pt(2.15, 10.15),
-                ],
-                fg,
-                Stroke::NONE,
-            ));
-            true
-        }
-        icons::USERS => {
-            // Two clearly separated solid person silhouettes (foreground left, slightly raised right
-            // with a clean vertical breathing gap between shoulders matching SteamOS Friends glyph).
-            let mut left_pts = Vec::with_capacity(16);
-            left_pts.push(pt(1.15, 16.50));
-            for i in 0..=12 {
-                let a = std::f32::consts::PI * (1.0 - i as f32 / 12.0);
-                left_pts.push(pt(5.65 + 4.50 * a.cos(), 13.70 - 4.00 * a.sin()));
-            }
-            left_pts.push(pt(10.15, 16.50));
-            p.circle_filled(pt(5.50, 5.55), 2.42 * u, fg);
-            p.add(Shape::convex_polygon(left_pts, fg, Stroke::NONE));
-
-            let mut right_pts = Vec::with_capacity(16);
-            right_pts.push(pt(11.75, 15.55));
-            right_pts.push(pt(11.75, 11.80));
-            for i in 0..=10 {
-                let t = i as f32 / 10.0;
-                // Smooth arch from left cutout (11.55, 9.85) over crown (14.40, 8.70) to right shoulder (18.75, 13.10)
-                let a = (138.0_f32 - 138.0 * t).to_radians();
-                right_pts.push(pt(14.35 + 4.40 * a.cos(), 12.80 - 4.10 * a.sin()));
-            }
-            right_pts.push(pt(18.75, 15.55));
-            p.circle_filled(pt(14.35, 4.40), 2.42 * u, fg);
-            p.add(Shape::convex_polygon(right_pts, fg, Stroke::NONE));
-            true
-        }
-        icons::IMAGE => {
-            // Solid full-width 4:3 landscape frame centered vertically (y=2.75..17.65u)
-            // with mountain & sun cutouts calibrated to SteamOS Media glyph.
-            p.rect_filled(r(0.15, 2.75, 19.85, 17.65), CornerRadius::ZERO, fg);
-            p.add(Shape::convex_polygon(
-                vec![pt(2.55, 15.30), pt(7.65, 9.25), pt(12.65, 15.30)],
-                cutout_bg,
-                Stroke::NONE,
-            ));
-            p.add(Shape::convex_polygon(
-                vec![pt(9.95, 15.30), pt(13.35, 11.45), pt(16.75, 15.30)],
-                cutout_bg,
-                Stroke::NONE,
-            ));
-            p.circle_filled(pt(14.35, 7.15), 1.55 * u, cutout_bg);
-            true
-        }
-        icons::DOWNLOAD => {
-            // Crisp downward arrow (2.1u stem + 45-degree V chevron) above U-shaped tray.
-            p.rect_filled(r(8.95, 1.15, 11.05, 10.45), CornerRadius::ZERO, fg);
-            let sw = (2.00 * u).max(1.4);
-            p.add(Shape::line(
-                vec![pt(6.00, 6.10), pt(10.00, 10.30), pt(14.00, 6.10)],
-                Stroke::new(sw, fg),
-            ));
-            p.rect_filled(r(1.15, 15.20, 18.85, 17.70), CornerRadius::ZERO, fg);
-            p.rect_filled(r(1.15, 12.90, 3.75, 15.20), CornerRadius::ZERO, fg);
-            p.rect_filled(r(16.25, 12.90, 18.85, 15.20), CornerRadius::ZERO, fg);
-            true
-        }
-        icons::GEAR => {
-            // Solid 8-tooth cogwheel built with a genuinely transparent annular hub.
-            let c = pt(10.0, 10.0);
-            let r_in = 2.95 * u;
-            let r_out = 6.55 * u;
-            const SEGS: usize = 20;
-            let mut mesh = Mesh::default();
-            for i in 0..SEGS {
-                let a = std::f32::consts::TAU * i as f32 / SEGS as f32;
-                let (sin, cos) = a.sin_cos();
-                mesh.colored_vertex(c + vec2(cos, sin) * r_in, fg);
-                mesh.colored_vertex(c + vec2(cos, sin) * r_out, fg);
-            }
-            for i in 0..SEGS {
-                let next = (i + 1) % SEGS;
-                let i0 = (2 * i) as u32;
-                let o0 = i0 + 1;
-                let i1 = (2 * next) as u32;
-                let o1 = i1 + 1;
-                mesh.add_triangle(i0, o0, o1);
-                mesh.add_triangle(i0, o1, i1);
-            }
-            let r_tooth_in = 5.90 * u;
-            let r_tooth_out = 8.45 * u;
-            let hw_in = 1.75 * u;
-            let hw_out = 1.40 * u;
-            for k in 0..8 {
-                let a = std::f32::consts::FRAC_PI_4 * k as f32;
-                let (sin, cos) = a.sin_cos();
-                let dir = vec2(cos, sin);
-                let perp = vec2(-sin, cos);
-                let base = mesh.vertices.len() as u32;
-                mesh.colored_vertex(c + dir * r_tooth_in - perp * hw_in, fg);
-                mesh.colored_vertex(c + dir * r_tooth_out - perp * hw_out, fg);
-                mesh.colored_vertex(c + dir * r_tooth_out + perp * hw_out, fg);
-                mesh.colored_vertex(c + dir * r_tooth_in + perp * hw_in, fg);
-                mesh.add_triangle(base, base + 1, base + 2);
-                mesh.add_triangle(base, base + 2, base + 3);
-            }
-            p.add(Shape::mesh(mesh));
-            true
-        }
-        icons::POWER => {
-            // Crisp open circular arc (2.15u stroke, 7.25u radius) + top vertical stem.
-            let c = pt(10.0, 10.05);
-            let rad = 7.25 * u;
-            let sw = (2.15 * u).max(1.4);
-            let start = -59.0_f32.to_radians();
-            let end = 239.0_f32.to_radians();
-            const STEPS: usize = 28;
-            let arc: Vec<_> = (0..=STEPS)
-                .map(|i| {
-                    let a = start + (end - start) * (i as f32 / STEPS as f32);
-                    c + vec2(a.cos(), a.sin()) * rad
-                })
-                .collect();
-            p.add(Shape::line(arc, Stroke::new(sw, fg)));
-            p.rect_filled(r(8.90, 0.45, 11.10, 8.05), CornerRadius::ZERO, fg);
-            true
-        }
-        _ => false,
-    }
+    let Some(svg) = menu_svg(icon) else { return false; };
+    let square = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    paint_steam_svg_mask(p, square, svg, fg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -301,7 +159,7 @@ pub(super) fn paint_main_menu_row_face(
     // - Inactive route + focused: rgba(255, 255, 255, 0.10) (#272C32 on #0E141B)
     // - High-contrast: solid #ffffff; Destructive: #de3618.
     let base_bg = SpPalette::GREYNEUTRAL_2;
-    let (row_fill, cutout_bg) = if focused {
+    let (row_fill, _cutout_bg) = if focused {
         if high_contrast {
             (Some(SpPalette::FOCUS_BG), SpPalette::FOCUS_BG)
         } else if danger {
@@ -402,7 +260,7 @@ pub(super) fn paint_main_menu_row_face(
     let icon_cx = rect.left() + pad_left + 10.0 * s + 0.5 * s * focus_t;
     let icon_size = SpMetrics::MAIN_MENU_ICON_SIZE * s * content_scale;
     let icon_rect = Rect::from_center_size(pos2(icon_cx, optical_cy), Vec2::splat(icon_size));
-    if !paint_icon(icon_rect) && !paint_steam_main_menu_icon(p, icon_rect, icon, fg, cutout_bg) {
+    if !paint_icon(icon_rect) && !paint_steam_main_menu_icon(p, icon_rect, icon, fg) {
         p.text(
             pos2(icon_cx, optical_cy),
             Align2::CENTER_CENTER,
@@ -525,6 +383,61 @@ mod dark_tint_tests {
     use super::*;
 
     #[test]
+    fn official_main_menu_masks_are_nonempty_distinct_and_have_transparent_holes() {
+        let all = [icons::HOUSE, icons::BOOKS, icons::STORE, icons::USERS,
+            icons::IMAGE, icons::DOWNLOAD, icons::GEAR, icons::POWER];
+        let mut masks = Vec::new();
+        for icon in all {
+            let svg = menu_svg(icon).unwrap();
+            let img = rasterize_steam_svg_mask(svg, 96).unwrap();
+            assert!(img.pixels.iter().any(|p| p.a() == 255));
+            assert!(img.pixels.iter().any(|p| p.a() == 0));
+            assert!(img.pixels.iter().any(|p| p.a() > 0 && p.a() < 255));
+            assert!(masks.iter().all(|prior: &egui::ColorImage| prior.pixels != img.pixels));
+            masks.push(img);
+        }
+        let alpha = |mask: &egui::ColorImage, x: usize, y: usize| mask.pixels[y * 96 + x].a();
+        // The original Home path has an actual doorway, not painted-over
+        // background. The exact gear has a transparent bore and solid housing.
+        assert_eq!(alpha(&masks[0], 48, 76), 0);
+        assert_eq!(alpha(&masks[0], 22, 76), 255);
+        assert_eq!(alpha(&masks[6], 48, 48), 0);
+        assert_eq!(alpha(&masks[6], 48, 24), 255);
+        // MediaGallery's 18×14 aspect ratio is centered and its sun is a cutout.
+        assert_eq!(alpha(&masks[4], 48, 2), 0);
+        assert_eq!(alpha(&masks[4], 48, 93), 0);
+        assert_eq!(alpha(&masks[4], 68, 33), 0);
+        assert!(menu_svg("not-a-root-icon").is_none());
+        assert!(parse_steam_svg_edges("M1 2 Q3 4 5 6").is_none());
+    }
+
+    #[test]
+    fn official_main_menu_mask_reuses_cpu_cache_and_preserves_tint_and_placement() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_center_size(pos2(40.0, 40.0), vec2(20.0, 30.0));
+        let mut before = None;
+        for fg in [Color32::WHITE, Color32::BLACK] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(paint_steam_main_menu_icon(ui.painter(), rect, icons::HOUSE, fg));
+                let runs = super::super::glyphs::cached_steam_svg_mask(ui.ctx(), menu_svg(icons::HOUSE).unwrap()).unwrap();
+                if let Some(old) = &before {
+                    assert!(std::sync::Arc::ptr_eq(old, &runs));
+                } else {
+                    before = Some(runs);
+                }
+            });
+            out.textures_delta.clear();
+            let mesh = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == fg) => Some(mesh),
+                _ => None,
+            }).expect("SVG coverage mesh");
+            assert!(mesh.vertices.iter().all(|v| rect.contains(v.pos)));
+            assert!(mesh.vertices.iter().all(|v| (30.0..=50.0).contains(&v.pos.y)));
+            assert_eq!(mesh.texture_id, egui::TextureId::default());
+        }
+    }
+
+    #[test]
     fn launcher_dark_tint_is_clipped_and_has_no_hidden_veil() {
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
         let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(800.0, 560.0));
@@ -605,7 +518,7 @@ mod dark_tint_tests {
         assert!(!active_out.shapes.iter().any(|s| matches!(&s.shape,
             Shape::Text(t) if t.galley.job.text == icons::HOUSE)));
 
-        // 2. Inactive + focused row ("Settings") uses sharp r=0 + 10% white (#272C32 on #0E141B) + solid gear mesh.
+        // 2. Inactive + focused row ("Settings") uses sharp r=0 + 10% white (#272C32 on #0E141B) + official gear SVG mask.
         let mut settings_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_main_menu_row_face(
                 ui.painter(), row, MenuPane::Root, 1.0, "Settings", "", icons::GEAR,
@@ -620,7 +533,7 @@ mod dark_tint_tests {
         assert!(!settings_out.shapes.iter().any(|s| matches!(&s.shape,
             Shape::Text(t) if t.galley.job.text == icons::GEAR)));
 
-        // 3. All 8 permanent Left Main Menu icons render as crisp vector shapes (zero Phosphor text fallback).
+        // 3. All 8 permanent Left Main Menu icons render as cached SVG masks (zero Phosphor text fallback).
         let all_icons = [
             icons::HOUSE,
             icons::BOOKS,

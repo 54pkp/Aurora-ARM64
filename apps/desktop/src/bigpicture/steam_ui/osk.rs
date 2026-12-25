@@ -302,7 +302,10 @@ pub(crate) fn paint_host_cap(
                 vec2(badge_dim, badge_dim),
             )
         };
-        paint_glyph(&p, box_rect, remap_face(glyph, family, swapped_ab), family, glyph_style, s);
+        let glyph = remap_face(glyph, family, swapped_ab);
+        if !ordinary_reference || !super::glyphs::paint_official_osk_badge(&p, box_rect, glyph, family, focused) {
+            paint_glyph(&p, box_rect, glyph, family, glyph_style, s);
+        }
     }
     let ordinary_character = ordinary_reference && single && matches!(cap.kind, SteamOskKeyKind::Character);
     let spacebar_caption = ordinary_reference && action_placement == SteamOskActionPlacement::Spacebar;
