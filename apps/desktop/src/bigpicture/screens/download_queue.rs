@@ -542,6 +542,8 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         let back_rect = egui::Rect::from_min_size(pos2(left, btn_top), egui::vec2(btn_w, btn_h));
         let accept_rect = egui::Rect::from_min_size(pos2(back_rect.right() + btn_gap, btn_top), egui::vec2(btn_w, btn_h));
         let clip = card.intersect(ui.clip_rect());
+        super::super::qa_state::record_focus_label(back, back_rect, t!("Cancel"));
+        super::super::qa_state::record_focus_label(accept, accept_rect, label);
         let keep = sp_button(ui, &mut bp.focus, back, back_rect, clip, None, t!("Cancel"), SpButtonKind::Neutral, None, s);
         let focused = bp.focus.current == Some(accept);
         let cancel = sp_button(ui, &mut bp.focus, accept, accept_rect, clip, Some(icons::TRASH), label, SpButtonKind::Danger, None, s);
@@ -634,10 +636,12 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         .max(paint::pill_width(ui, true, label, s))
         .max(layout.button_min_w)
         .min(width);
-    let keep = button(bp, ui, f, back, pos2(left, y), btn_w, None, back_label, Kind::Primary, None).1;
+    let (back_rect, keep) = button(bp, ui, f, back, pos2(left, y), btn_w, None, back_label, Kind::Primary, None);
+    super::super::qa_state::record_focus_label(back, back_rect, back_label);
     y += layout.button_step;
     let focused = bp.focus.current == Some(accept);
-    let cancel = button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None).1;
+    let (accept_rect, cancel) = button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None);
+    super::super::qa_state::record_focus_label(accept, accept_rect, label);
     let clicked = cancel.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     match cancel_decision(first, bp.focus.moved, keep.activated, cancel.activated, focused, clicked) {
         Some(CancelDecision::Dismiss) => { bp.back(f.now); }
@@ -721,7 +725,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
         let row_h = (ssv::DOWNLOADS_ROW_HEIGHT_CSS * vs).max(min_row_height(vs));
         let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, row_h));
         let rl = ssv::layout_download_queue_row(rect, vs);
-        let hit = bp.focus.item(ui, key, rect, ui.clip_rect(), super::Place::Page);
+        let hit = super::downloads_focus_item(&mut bp.focus, ui, key, rect, ui.clip_rect(), &name);
         let p = ui.painter().clone();
         let row_bg = if hit.focused { ssv::STEAM_SURFACE_HOVER } else { ssv::STEAM_SURFACE_ELEVATED };
         p.rect_filled(rect, egui::CornerRadius::ZERO, row_bg);
@@ -773,6 +777,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     } else {
         let row_h = min_row_height(f.s);
         let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, row_h));
+        super::super::qa_state::record_focus_label(key, rect, &name);
         let activated = super::compact_row(bp, ui, f, key, rect, icon, &name, label).activated;
         *y = rect.bottom() + 10.0 * f.s;
         activated

@@ -10651,6 +10651,37 @@ fn re5_download_first_section_y(origin_y: f32, s: f32) -> f32 {
     origin_y + (240.0 + 17.0) * s
 }
 
+fn downloads_focus_item(
+    focus: &mut super::focus::Focus, ui: &Ui, id: Id, rect: Rect, clip: Rect, label: &str,
+) -> Hit {
+    super::qa_state::record_focus_label(id, rect, label);
+    focus.item(ui, id, rect, clip, Place::Page)
+}
+
+// Reading-order navigation prevents a narrow device pill or a far-right hero
+// button from skipping an upcoming full-width row in favour of a later row.
+// Horizontal navigation remains geometric (including the hero action buttons).
+fn downloads_vertical_target(
+    order: &[Id], source: Option<Id>, hero_aliases: Option<(Id, Id, Id)>, dir: Option<super::focus::Dir>,
+) -> Option<Id> {
+    use super::focus::Dir;
+    let mut source = source?;
+    if let Some((hero, pause, cancel)) = hero_aliases {
+        if source == pause || source == cancel { source = hero; }
+    }
+    let i = order.iter().position(|id| *id == source)?;
+    match dir? {
+        Dir::Down => order.get(i + 1).copied(),
+        Dir::Up => i.checked_sub(1).and_then(|i| order.get(i)).copied(),
+        _ => None,
+    }
+}
+
+fn re5_download_row_opens_options(row: &Re5DownloadRow, activate: bool, options: bool) -> bool {
+    !row.options.is_empty() && (options || (activate && (row.primary.is_none()
+        || row.options.iter().any(|(action, _)| matches!(action, Re5DownloadAction::Stop(..))))))
+}
+
 fn re5_download_pill(bp: &mut BigPicture, ui: &Ui, f: &Frame, origin: egui::Pos2, width: f32, s: f32, browse: bool) {
     let p = ui.painter();
     let label = i18n::steam_loc_or("#Downloads_ManageDownloadsFor", "MANAGING DOWNLOADS FOR");
@@ -10661,7 +10692,7 @@ fn re5_download_pill(bp: &mut BigPicture, ui: &Ui, f: &Frame, origin: egui::Pos2
         .max(140.0 * s).min((width - 20.0 * s).max(0.0));
     let rect = re5_download_pill_rect(origin, pill_w, s);
     let key = Id::unique("bp-dl-manage-downloads");
-    let hit = browse.then(|| bp.focus.item(ui, key, rect, ui.clip_rect(), Place::Page));
+    let hit = browse.then(|| downloads_focus_item(&mut bp.focus, ui, key, rect, ui.clip_rect(), &format!("{label} {device}")));
     if hit.as_ref().is_some_and(|h| h.focused) {
         bp.focus.hide_ring();
         p.rect_stroke(rect, paint::radius(5.0 * s), egui::Stroke::new(2.0 * s, Color32::WHITE), egui::StrokeKind::Outside);
@@ -10716,7 +10747,7 @@ fn re5_download_row(
     bp: &mut BigPicture, ui: &Ui, layout: Re5DownloadRowLayout,
     row: &Re5DownloadRow, s: f32, browse: bool, request_options: bool,
 ) -> (bool, bool) {
-    let hit = browse.then(|| bp.focus.item(ui, row.key, layout.row, ui.clip_rect(), Place::Page));
+    let hit = browse.then(|| downloads_focus_item(&mut bp.focus, ui, row.key, layout.row, ui.clip_rect(), &row.title));
     let focused = hit.as_ref().is_some_and(|h| h.focused);
     let activated = hit.as_ref().is_some_and(|h| h.activated) && !bp.focus.moved;
     let right_clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(egui::Response::secondary_clicked);
@@ -10788,7 +10819,7 @@ fn re5_download_menu(
     {
         let id = row.key.with(("options", i, menu.opened));
         let r = Rect::from_min_size(pos2(card.left(), card.top() + header_h + detail_h + i as f32 * h), vec2(card.width(), h));
-        let hit = bp.focus.item(ui, id, r, clip, Place::Page);
+        let hit = downloads_focus_item(&mut bp.focus, ui, id, r, clip, label);
         if i == 0 { bp.preferred = Some(id); }
         if hit.focused { bp.focus.hide_ring(); }
         // Fail closed if the full review location cannot fit this viewport.
@@ -10862,6 +10893,10 @@ fn steam_downloads(
     let mut menu = ui.ctx().data(|d| d.get_temp::<Re5DownloadMenu>(menu_key))
         .filter(|m| ui.is_enabled() && frame.saturating_sub(m.last_seen) <= 1);
     let browse = ui.is_enabled() && menu.is_none();
+    let request_options = f.x || ui.input(|i| i.key_pressed(egui::Key::F9));
+    let mut hero_row = None;
+    let mut hero_aliases = None;
+    let pill_key = Id::unique("bp-dl-manage-downloads");
     re5_download_pill(bp, ui, f, bounds.min, width, s, browse);
     if !matches!(bp.page(), Page::Tab(Tab::Downloads)) {
         return f.view.height();
@@ -10895,19 +10930,40 @@ fn steam_downloads(
             let title = re5_download_title(f, id);
             let eta_text = active_rate_text(f.app, f.actions, d, online);
             let view = ssv::ActiveDownloadView {
-                title, subtitle: i18n::tr_dyn(d.activity()), progress: d.fraction(),
+                title: title.clone(), subtitle: i18n::tr_dyn(d.activity()), progress: d.fraction(),
                 paused: false, size_text: format!("{} / {}", ui::bytes(done), ui::bytes(total)), eta_text,
             };
             let mut focused = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let hero_key = Id::unique(("bp-re5-dl-hero", owner, id, f.app.state.held.worker().filter(|(app, _)| *app == id)));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let hero_key = Id::unique(("bp-re5-dl-hero", owner, id));
+            let pause_id = Id::unique(("bp-dl-pause", id));
+            let cancel_id = Id::unique(("bp-dl-cancel", id, false));
+            let mut row = Re5DownloadRow::new(hero_key, Some(id), title, view.subtitle.clone());
+            row.option(Re5DownloadAction::Details(id), t!("Game details"));
             if controls {
-                let pause_id = Id::unique(("bp-dl-pause", id));
-                let cancel_id = Id::unique(("bp-dl-cancel", id, false));
+                row.option(Re5DownloadAction::Stop(id, false, false), t!("Cancel download"));
+            }
+            // The art/title region is its own row target; do not overlap the
+            // existing Pause and Cancel buttons or change their direct actions.
+            let hero_rect = hero.art_rect.union(hero.title_rect).union(hero.progress_bar);
+            let mut hero_options = false;
+            let mut hero_focused = false;
+            if browse && hero_rect.is_positive() {
+                let hit = downloads_focus_item(&mut bp.focus, ui, hero_key, hero_rect, ui.clip_rect(), &row.title);
+                bp.preferred = Some(hero_key);
+                hero_focused = hit.focused;
+                hero_options = !bp.focus.moved && (hit.activated || (hit.focused && request_options)
+                    || hit.response.as_ref().is_some_and(egui::Response::secondary_clicked));
+            }
+            if controls {
                 if browse {
-                    let pause = bp.focus.item(ui, pause_id, hero.pause_resume_btn, ui.clip_rect(), Place::Page);
-                    let cancel = bp.focus.item(ui, cancel_id, hero.cancel_btn, ui.clip_rect(), Place::Page);
-                    bp.preferred = Some(pause_id);
+                    let pause = downloads_focus_item(&mut bp.focus, ui, pause_id, hero.pause_resume_btn, ui.clip_rect(), t!("Pause"));
+                    let cancel = downloads_focus_item(&mut bp.focus, ui, cancel_id, hero.cancel_btn, ui.clip_rect(), t!("Cancel download"));
                     focused = if pause.focused { Some(0) } else if cancel.focused { Some(1) } else { None };
-                    if re5_download_commands_ready(bp, ui, f) {
+                    hero_options |= !bp.focus.moved && request_options && focused.is_some();
+                    if !hero_options && re5_download_commands_ready(bp, ui, f) {
                         if pause.activated {
                             f.app.client.send(Command::PauseDownload { app_id: id });
                         } else if cancel.activated {
@@ -10919,9 +10975,22 @@ fn steam_downloads(
                 hero.pause_resume_btn = Rect::ZERO;
                 hero.cancel_btn = Rect::ZERO;
             }
+            if hero_options {
+                menu = Some(Re5DownloadMenu { target: hero_key, opened: frame, last_seen: frame });
+                bp.focus.current = Some(hero_key.with(("options", 0usize, frame)));
+                bp.focus.by_pointer = false;
+                ui.ctx().request_repaint();
+            }
+            hero_aliases = Some((hero_key, pause_id, cancel_id));
+            hero_row = Some(row);
             if focused.is_some() { bp.focus.hide_ring(); }
             ssv::paint_active_download_hero(&p, &hero, &view, focused, s);
             let _ = w::paint_cover(ui, hero.art_rect, &art::header(id), egui::CornerRadius::ZERO);
+            if hero_focused {
+                bp.focus.hide_ring();
+                p.rect_stroke(hero_rect, paint::radius(4.0 * s),
+                    egui::Stroke::new(2.0 * s, Color32::WHITE), egui::StrokeKind::Outside);
+            }
             bp.bg_want = bp.bg_want.or(Some(id));
             y = hero.container.bottom() + 18.0 * s;
         }
@@ -11035,11 +11104,31 @@ fn steam_downloads(
         if failed { unscheduled.push(row); } else { history.push(row); }
     }
 
+    // A on a cancellable queue row opens the same options as X; retain any
+    // original non-destructive primary action as a selectable menu entry.
+    for row in &mut upcoming {
+        if row.options.iter().any(|(action, _)| matches!(action, Re5DownloadAction::Stop(..)))
+            && let Some((action, label)) = row.primary.clone()
+            && !row.options.iter().any(|(existing, _)| *existing == action)
+        {
+            row.options.insert(0, (action, label));
+        }
+    }
     let groups = [upcoming, scheduled, unscheduled, history];
+    if browse && menu.is_none() {
+        let order: Vec<_> = std::iter::once(pill_key)
+            .chain(hero_aliases.map(|(hero, _, _)| hero))
+            .chain(groups.iter().flatten().map(|row| row.key)).collect();
+        if let Some(target) = downloads_vertical_target(&order, bp.focus.direction_source_id(), hero_aliases, bp.focus.last_dir)
+            && bp.focus.current != Some(target)
+        {
+            bp.focus.redirect_direction(target);
+            ui.ctx().request_repaint();
+        }
+    }
     let mut chosen = None;
-    let mut menu_row = None;
+    let mut menu_row = hero_row.as_ref().filter(|row| menu.is_some_and(|m| m.target == row.key));
     let mut preferred = false;
-    let request_options = f.x || ui.input(|i| i.key_pressed(egui::Key::F9));
     for (i, rows) in groups.iter().enumerate() {
         let (token, fallback) = RE5_DOWNLOADS_GROUPS[i];
         let label = i18n::steam_loc_or(token, fallback);
@@ -11071,14 +11160,12 @@ fn steam_downloads(
             if row_browse && bp.focus.current == Some(row.key) && (i == 1 || i == 2) && matches!(row.primary, Some((Re5DownloadAction::Update(0), _))) {
                 reveal_first_update(bp, ui, f, top, hdr, layout.row, row.key);
             }
-            if options || (activate && row.primary.is_none()) {
-                if !row.options.is_empty() {
-                    let new = Re5DownloadMenu { target: row.key, opened: frame, last_seen: frame };
-                    bp.focus.current = Some(row.key.with(("options", 0usize, frame)));
-                    bp.focus.by_pointer = false;
-                    menu = Some(new);
-                    ui.ctx().request_repaint();
-                }
+            if re5_download_row_opens_options(row, activate, options) {
+                let new = Re5DownloadMenu { target: row.key, opened: frame, last_seen: frame };
+                bp.focus.current = Some(row.key.with(("options", 0usize, frame)));
+                bp.focus.by_pointer = false;
+                menu = Some(new);
+                ui.ctx().request_repaint();
             } else if activate {
                 chosen = row.primary.as_ref().map(|(action, _)| *action);
             }
@@ -11103,6 +11190,13 @@ fn steam_downloads(
             menu = Some(open);
         }
     } else {
+        if menu.is_some() {
+            // The queue/worker identity can vanish on reconnect or promotion.
+            // Recover on the next frame instead of retaining an orphaned option.
+            bp.focus.current = None;
+            bp.focus.by_pointer = false;
+            ui.ctx().request_repaint();
+        }
         menu = None;
     }
     ui.ctx().data_mut(|data| {
@@ -11170,6 +11264,90 @@ mod re5_download_tests {
                 assert!(!label.is_empty() && !label.starts_with('#'));
             }
         }
+    }
+
+    #[test]
+    fn downloads_l0811_order_and_focus_labels_reach_cancel_options() {
+        use super::super::focus::{Dir, Focus};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 760.0));
+        let pill = Id::unique("bp-dl-manage-downloads");
+        let hero = Id::unique(("bp-re5-dl-hero", 1_u64, 212680_u32));
+        let pause = Id::unique(("bp-dl-pause", 212680_u32));
+        let cancel = Id::unique(("bp-dl-cancel", 212680_u32, false));
+        let queue = Id::unique(("bp-re5-dl-queue", 1_u64, 212681_u32));
+        let scheduled = Id::unique("downloads-test-scheduled");
+        let order = [pill, hero, queue, scheduled];
+        let aliases = Some((hero, pause, cancel));
+        let fields = [
+            (pill, re5_download_pill_rect(screen.min, 140.0, 1.0), "This Device"),
+            (hero, Rect::from_min_size(pos2(24.0, 350.0), vec2(680.0, 80.0)), "FTL"),
+            (pause, Rect::from_min_size(pos2(1030.0, 360.0), vec2(96.0, 44.0)), "Pause"),
+            (cancel, Rect::from_min_size(pos2(1150.0, 360.0), vec2(96.0, 44.0)), "Cancel download"),
+            (queue, re5_download_row_layout(0.0, screen.width(), 480.0, 1.0).row, "Queued game"),
+            (scheduled, re5_download_row_layout(0.0, screen.width(), 583.0, 1.0).row, "Scheduled game"),
+        ];
+        let mut focus = Focus::default();
+        focus.current = Some(pill);
+        for (dir, expected) in [
+            (None, pill), (Some(Dir::Down), hero), (Some(Dir::Down), queue),
+            (Some(Dir::Down), scheduled), (Some(Dir::Up), queue), (Some(Dir::Up), hero),
+            (Some(Dir::Up), pill),
+        ] {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                super::super::qa_state::begin_explicit_labels(true);
+                focus.begin(ui, dir, false);
+                if let Some(target) = downloads_vertical_target(&order, focus.direction_source_id(), aliases, dir) {
+                    focus.redirect_direction(target);
+                }
+                for (key, rect, label) in fields {
+                    downloads_focus_item(&mut focus, ui, key, rect, screen, label);
+                    assert_eq!(super::super::qa_state::lookup_explicit_label(Some(key), rect).as_deref(), Some(label));
+                }
+                assert_eq!(focus.current, Some(expected));
+                assert!(focus.focused().is_some());
+                super::super::qa_state::begin_explicit_labels(false);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(downloads_vertical_target(&order, Some(cancel), aliases, Some(Dir::Down)), Some(queue));
+
+        let mut row = Re5DownloadRow::new(queue, Some(212681), "Queued game".into(), "Queued".into());
+        row.option(Re5DownloadAction::Details(212681), "Game details");
+        row.option(Re5DownloadAction::Stop(212681, true, false), "Remove");
+        row.primary = Some((Re5DownloadAction::Move(1, 0), "Download now".into()));
+        assert!(re5_download_row_opens_options(&row, true, false));
+        assert!(re5_download_row_opens_options(&row, false, true));
+        assert!(!re5_download_row_opens_options(&row, false, false));
+
+        // Active cancellation menu registration is the same focus/QA path.
+        let mut row = Re5DownloadRow::new(hero, Some(212680), "FTL".into(), "Downloading".into());
+        row.option(Re5DownloadAction::Details(212680), "Game details");
+        row.option(Re5DownloadAction::Stop(212680, false, false), "Cancel download");
+        let opened = 1_u64;
+        let back = hero.with(("options", 0usize, opened));
+        let cancel_option = hero.with(("options", 2usize, opened));
+        focus = Focus::default();
+        focus.current = Some(back);
+        for dir in [None, Some(Dir::Down), Some(Dir::Down)] {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                super::super::qa_state::begin_explicit_labels(true);
+                focus.begin(ui, dir, false);
+                for (i, label) in std::iter::once("Back").chain(row.options.iter().map(|(_, label)| label.as_str())).enumerate() {
+                    let id = hero.with(("options", i, opened));
+                    let rect = Rect::from_min_size(pos2(100.0, 120.0 + i as f32 * 46.0), vec2(600.0, 46.0));
+                    downloads_focus_item(&mut focus, ui, id, rect, screen, label);
+                }
+                if focus.current == Some(cancel_option) {
+                    let (rect, _) = focus.focused().unwrap();
+                    assert_eq!(super::super::qa_state::lookup_explicit_label(focus.current, rect).as_deref(), Some("Cancel download"));
+                }
+                super::super::qa_state::begin_explicit_labels(false);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(focus.current, Some(cancel_option));
+        eprintln!("L08.11 static device pill ID=0x{:016x}", pill.value());
     }
 
     #[test]
@@ -11388,6 +11566,20 @@ mod re5_download_tests {
 
 
 
+#[allow(clippy::too_many_arguments)]
+fn downloads_button(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, at: egui::Pos2, min_w: f32,
+    icon: Option<&str>, label: &str, kind: Kind, progress: Option<f32>,
+) -> (Rect, Hit) {
+    let (rect, hit) = button(bp, ui, f, id, at, min_w, icon, label, kind, progress);
+    let qa_label = if label.is_empty() {
+        if icon == Some(icons::CARET_UP) { t!("Move up") }
+        else if icon == Some(icons::CARET_DOWN) { t!("Move down") }
+        else { t!("Options") }
+    } else { label };
+    super::qa_state::record_focus_label(id, rect, qa_label);
+    (rect, hit)
+}
+
 fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + DOWNLOADS_INSET * s;
@@ -11492,7 +11684,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let pause_btn_w = paint::pill_width(ui, true, pause_label, s).max(170.0 * s);
             let pause_id = Id::unique(("bp-dl-pause", id));
             let at = pos2(cancel_x - 14.0 * s - pause_btn_w, card.center().y - 36.0 * s);
-            let (_, hit) = button(bp, &c, f, pause_id, at, pause_btn_w, Some(pause_icon), pause_label, Kind::Primary, None);
+            let (_, hit) = downloads_button(bp, &c, f, pause_id, at, pause_btn_w, Some(pause_icon), pause_label, Kind::Primary, None);
             if n == 0 {
                 bp.preferred = Some(pause_id);
             }
@@ -11500,7 +11692,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 f.app.client.send(if d.paused { Command::ResumeDownload { app_id: id } } else { Command::PauseDownload { app_id: id } });
             }
         }
-        let (_, cancel) = button(bp, &c, f, Id::unique(("bp-dl-cancel", id, d.verifying())), pos2(cancel_x, card.center().y - 36.0 * s), cancel_w, Some(icons::X), cancel_label, Kind::Secondary, None);
+        let (_, cancel) = downloads_button(bp, &c, f, Id::unique(("bp-dl-cancel", id, d.verifying())), pos2(cancel_x, card.center().y - 36.0 * s), cancel_w, Some(icons::X), cancel_label, Kind::Secondary, None);
         if cancel.activated {
             cancel_transfer(bp, ui, f, id, d.verifying());
         }
@@ -11521,7 +11713,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         if let Some(message) = held_ui::warning(held) {
             y = paint::wrapped(&p, pos2(left, y), message, w::font(22.0 * s), f.t.away, width, 4).bottom() + 14.0 * s;
             if held.unsaved && !held.unreadable {
-                let (r, hit) = button(bp, ui, f, Id::unique("bp-save-downloads"), pos2(left, y), 170.0 * s,
+                let (r, hit) = downloads_button(bp, ui, f, Id::unique("bp-save-downloads"), pos2(left, y), 170.0 * s,
                     Some(icons::REFRESH), t!("Retry saving"), Kind::Secondary, None);
                 if hit.activated { f.app.client.send(Command::RetryQueueSave); }
                 y = r.bottom() + 14.0 * s;
@@ -11609,7 +11801,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 bp.preferred = Some(downloads_queue_default_focus(queue.len(), n, *id));
             }
             if let Some((x, w)) = up_x {
-                let (_, up_hit) = button(bp, ui, f, Id::unique(("bp-q-up", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_UP), "", Kind::Secondary, None);
+                let (_, up_hit) = downloads_button(bp, ui, f, Id::unique(("bp-q-up", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_UP), "", Kind::Secondary, None);
                 if up_hit.activated {
                     let mut next = queue.clone();
                     next.swap(n - 1, n);
@@ -11617,7 +11809,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 }
             }
             if let Some((x, w)) = dn_x {
-                let (_, dn_hit) = button(bp, ui, f, Id::unique(("bp-q-down", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_DOWN), "", Kind::Secondary, None);
+                let (_, dn_hit) = downloads_button(bp, ui, f, Id::unique(("bp-q-down", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_DOWN), "", Kind::Secondary, None);
                 if dn_hit.activated {
                     let mut next = queue.clone();
                     next.swap(n, n + 1);
@@ -11625,12 +11817,12 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 }
             }
             if let Some((x, w, open_label)) = open_x {
-                let (_, open_hit) = button(bp, ui, f, Id::unique(("bp-q-open", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::INFO), open_label, Kind::Primary, None);
+                let (_, open_hit) = downloads_button(bp, ui, f, Id::unique(("bp-q-open", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::INFO), open_label, Kind::Primary, None);
                 if open_hit.activated {
                     open_game(bp, f, *id);
                 }
             }
-            let (_, rm_hit) = button(bp, ui, f, Id::unique(("bp-q-remove", *id)), pos2(rm_x, row.center().y - 36.0 * s), rm_w, Some(icons::TRASH), rm_label, Kind::Secondary, None);
+            let (_, rm_hit) = downloads_button(bp, ui, f, Id::unique(("bp-q-remove", *id)), pos2(rm_x, row.center().y - 36.0 * s), rm_w, Some(icons::TRASH), rm_label, Kind::Secondary, None);
             if rm_hit.activated {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 download_queue::review(bp, ui, f, *id, true);
@@ -11660,7 +11852,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let all_id = view.with("all");
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let all_id = Id::unique("bp-dl-update-all");
-            let (all_rect, all_hit) = button(bp, ui, f, all_id, pos2(left, y), 0.0, Some(icons::DOWNLOAD), t!("Update all"), Kind::Primary, None);
+            let (all_rect, all_hit) = downloads_button(bp, ui, f, all_id, pos2(left, y), 0.0, Some(icons::DOWNLOAD), t!("Update all"), Kind::Primary, None);
             if updates_first && all_hit.focused {
                 reveal_first_update(bp, ui, f, top, update_heading, all_rect, all_id);
             }
@@ -11698,7 +11890,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, status, w::font(18.0 * s), f.t.away);
             let upd_label = t!("Update");
             let upd_w = paint::pill_width(ui, true, upd_label, s);
-            let (button_rect, hit) = button(bp, ui, f, row_id, pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
+            let (button_rect, hit) = downloads_button(bp, ui, f, row_id, pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
             if updates_first && n == 0 && hit.focused {
                 reveal_first_update(bp, ui, f, top, update_heading, button_rect, row_id);
             }
@@ -11735,7 +11927,9 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 icons::CHECK
             };
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 62.0 * s));
-            if compact_row(bp, ui, f, Id::unique(("bp-dl-done", d.app_id)), rect, icon, &name, status).activated {
+            let key = Id::unique(("bp-dl-done", d.app_id));
+            super::qa_state::record_focus_label(key, rect, &name);
+            if compact_row(bp, ui, f, key, rect, icon, &name, status).activated {
                 open_game(bp, f, d.app_id);
             }
             y += 70.0 * s;
