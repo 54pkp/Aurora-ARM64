@@ -355,6 +355,7 @@ const OFFLINE: &[(&str, [&str; 5])] = &[
     ("LibraryTab_RemotePlay", ["Great For Remote Play", "超适合远程畅玩", "Отлично с Remote Play", "Parfaits pour Steam Remote Play", "Perfectos para Remote Play"]),
     ("LibraryTab_Soundtracks", ["Soundtracks", "原声音轨", "Cаундтреки", "Bandes-son", "Bandas sonoras"]),
     ("LibraryTab_SteamOSCompatibleGames", ["SteamOS Compatible", "兼容 SteamOS", "Поддерживаются на SteamOS", "Compatible avec SteamOS", "Compatibles con SteamOS"]),
+    ("Library_FilteredBy_None", ["Filter", "筛选条件", "Фильтровать", "Filtre", "Filtrar"]),
     ("MainTabsDownload", ["Downloads", "下载", "Загрузки", "Téléchargements", "Descargas"]),
     ("MainTabsMedia", ["Media", "媒体", "Медиа", "Médias", "Multimedia"]),
     ("MediaManager_AppFilterChange_Footer", ["Change Game", "更改游戏", "Изменить игру", "Changer de jeu", "Cambiar juego"]),

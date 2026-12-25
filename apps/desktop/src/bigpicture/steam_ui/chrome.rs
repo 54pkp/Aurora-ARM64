@@ -647,10 +647,10 @@ fn steam_media_footer_prompts_inner(
     (x_hint, y_hint): (Option<String>, Option<String>),
     back_label: &str,
 ) -> Vec<(Press, String)> {
-    let mut hints: Vec<(Press, String)> = Vec::with_capacity(7);
+    let mut hints: Vec<(Press, String)> = Vec::with_capacity(6);
+    let show_options = x_hint.is_some() || y_hint.is_some();
     if !drawer_open && !modal_open {
         hints.push((Press::Guide, t!("Menu").into()));
-        let show_options = x_hint.is_some() || y_hint.is_some();
         if let Some(x) = x_hint {
             hints.push((Press::X, x));
         }
@@ -671,7 +671,8 @@ fn steam_media_footer_prompts_inner(
         back_label.into()
     };
     hints.push((Press::B, b_label));
-    if !drawer_open && !modal_open {
+    // The grid owns all five right-hand actions. Keep other media states unchanged.
+    if !drawer_open && !modal_open && !show_options {
         hints.push((Press::QuickAccess, t!("Quick Access").into()));
     }
     hints
@@ -697,9 +698,11 @@ fn steam_page_footer_prompts(
         match home {
             HomeFooter::Carousel { options } => {
                 if options {
-                    hints.push((Press::Start, t!("Options").into()));
+                    hints.push((Press::Start, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))));
                 }
                 hints.push((Press::A, t!("Select").into()));
+                // consume_steam_home_back swallows B on the upper carousel. Until
+                // Back has a real route, don't advertise a non-working action.
                 hints.push((Press::QuickAccess, t!("Quick Access").into()));
             }
             HomeFooter::LowerTabs => {
@@ -728,9 +731,11 @@ fn steam_page_footer_prompts(
                         hints.push((Press::Y, y));
                     }
                 } else {
-                    hints.push((Press::Start, t!("Sort").into()));
-                    hints.push((Press::X, t!("Filters").into()));
+                    // Describe live dispatch: Library consumes Start before the page
+                    // receives Y (OpenSearch). Never relabel an input that still differs.
+                    hints.push((Press::X, i18n::steam_loc_or("#Library_FilteredBy_None", t!("Filters"))));
                     hints.push((Press::Y, t!("Search").into()));
+                    hints.push((Press::Start, t!("Sort").into()));
                 }
             }
             Page::Game(_) => {
@@ -756,13 +761,28 @@ fn steam_page_footer_prompts(
         }
     }
 
+    let list_footer = !drawer_open && !modal_open
+        && (matches!(page, Page::Tab(Tab::Downloads))
+            || (matches!(page, Page::Tab(Tab::Library)) && !shortcut_picker_open));
     hints.push((Press::A, t!("Select").into()));
-    hints.push((Press::B, back_label.into()));
+    hints.push((Press::B, if list_footer {
+        i18n::steam_loc_or("#ActionButtonLabelBack", back_label)
+    } else { back_label.into() }));
 
-    if !drawer_open && !modal_open && !matches!(page, Page::Settings) && !is_properties {
+    if !list_footer && !drawer_open && !modal_open && !matches!(page, Page::Settings) && !is_properties {
         hints.push((Press::QuickAccess, t!("Quick Access").into()));
     }
     hints
+}
+
+/// A on the real device pill opens the same Downloads settings as Y. Other
+/// rows own their actions in the Downloads renderer; don't guess from titles.
+fn downloads_focused_footer(hints: &mut [(Press, String)], focused: Option<Id>) {
+    if focused == Some(Id::unique("bp-dl-manage-downloads"))
+        && let Some((_, label)) = hints.iter_mut().find(|(press, _)| *press == Press::A)
+    {
+        *label = t!("Manage Downloads").into();
+    }
 }
 
 fn launcher_detail_interface_contrast(
@@ -1358,6 +1378,11 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer(&bp.focus)),
     );
     let mut hints = hints;
+    if matches!(page, Page::Tab(Tab::Downloads)) && !drawer_open && !modal_open
+        && bp.focus.current_place() == Some(Place::Page)
+    {
+        downloads_focused_footer(&mut hints, bp.focus.current);
+    }
     let high_contrast = chrome_high_contrast(bp);
     let group = resolve_header_group(bp, ui, &page, false);
     if overlay_shows_menu_prompt(bp, group, high_contrast)
@@ -2523,6 +2548,7 @@ mod tests {
         );
         for (region, want_presses, click) in [
             (HomeFooter::Carousel { options: true }, vec![Press::Guide, Press::Start, Press::A, Press::QuickAccess], Press::Start),
+            (HomeFooter::Carousel { options: false }, vec![Press::Guide, Press::A, Press::QuickAccess], Press::A),
             (HomeFooter::LowerTabs, vec![Press::Guide, Press::Lb, Press::Rb, Press::A, Press::B], Press::B),
         ] {
             let hints = steam_page_footer_prompts(
@@ -2766,7 +2792,7 @@ mod tests {
                 .is_opaque_backdrop(false)
         );
 
-        // Library footer: Menu, Sort, Filters, Search, Select, Back, Quick Access.
+        // Only actual controls; no appended QuickAccess on the ordinary Library grid.
         let lib = steam_page_footer_prompts(
             &Page::Tab(Tab::Library),
             false,
@@ -2781,17 +2807,16 @@ mod tests {
             lib_presses,
             vec![
                 Press::Guide,
-                Press::Start,
                 Press::X,
                 Press::Y,
+                Press::Start,
                 Press::A,
                 Press::B,
-                Press::QuickAccess,
             ]
         );
-        assert_eq!(lib[1].1, t!("Sort"));
-        assert_eq!(lib[2].1, t!("Filters"));
-        assert_eq!(lib[3].1, t!("Search"));
+        assert_eq!(lib[1].1, i18n::steam_loc_or("#Library_FilteredBy_None", t!("Filters")));
+        assert_eq!(lib[2].1, t!("Search"));
+        assert_eq!(lib[3].1, t!("Sort"));
 
         // Game Detail footer: Menu, Options, Select, Back, Quick Access.
         let detail = steam_page_footer_prompts(
@@ -2825,6 +2850,21 @@ mod tests {
     }
 
     #[test]
+    fn w108_downloads_footer_keeps_bound_actions_and_does_not_append_quick_access() {
+        let x = t!("Options");
+        let y = t!("Manage Downloads");
+        let mut footer = steam_page_footer_prompts(&Page::Tab(Tab::Downloads), false, false,
+            false, (Some(x.into()), Some(y.into())), t!("Back"), None);
+        assert_eq!(footer, vec![(Press::Guide, t!("Menu").into()), (Press::X, x.into()),
+            (Press::Y, y.into()), (Press::A, t!("Select").into()),
+            (Press::B, i18n::steam_loc_or("#ActionButtonLabelBack", t!("Back")))]);
+        downloads_focused_footer(&mut footer, None);
+        assert_eq!(footer[3].1, t!("Select"));
+        downloads_focused_footer(&mut footer, Some(Id::unique("bp-dl-manage-downloads")));
+        assert_eq!(footer[3], (Press::A, y.into()));
+    }
+
+    #[test]
     fn w103_media_footer_emits_select_game_filter_options_and_localized_back() {
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
             let expected = vec![
@@ -2834,7 +2874,6 @@ mod tests {
                 (Press::Start, "选项".into()),
                 (Press::A, "选择".into()),
                 (Press::B, "返回".into()),
-                (Press::QuickAccess, t!("Quick Access").into()),
             ];
             let media = steam_media_footer_prompts_inner(
                 false,
