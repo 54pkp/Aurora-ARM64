@@ -276,7 +276,8 @@ pub(crate) fn paint_host_cap_with_shine(
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
-    let clip = rect.intersect(panel_painter.clip_rect());
+    let panel_clip = panel_painter.clip_rect();
+    let clip = rect.intersect(panel_clip);
     if !clip.is_positive() {
         return;
     }
