@@ -23,6 +23,24 @@ struct NewsRequests {
 fn news_requests_id() -> egui::Id { egui::Id::unique("aurora.library.news.requests") }
 fn news_scope_id() -> egui::Id { egui::Id::unique("aurora.library.news.account-region") }
 
+#[cfg(test)]
+#[derive(Clone)]
+struct TestNewsFlushBatch {
+    account: u64,
+    country: String,
+    language: &'static str,
+    events: Vec<(AppId, EventsSlot)>,
+    players: Vec<(AppId, PlayersSlot)>,
+}
+
+#[cfg(test)]
+type TestNewsFlushSink = Arc<Mutex<Vec<TestNewsFlushBatch>>>;
+
+#[cfg(test)]
+fn test_news_flush_sink_id() -> egui::Id {
+    egui::Id::unique("aurora.library.news.test-flush-sink")
+}
+
 fn news_country(account_country: &str) -> &str {
     let value = account_country.trim();
     if value.is_empty() { "us" } else { value }
@@ -64,7 +82,7 @@ impl Library {
         }
     }
 
-    fn bind_news_language(&mut self, language: &'static str) {
+    pub(super) fn bind_news_language(&mut self, language: &'static str) {
         if self.news_language == language { return; }
         if !self.news_language.is_empty() {
             // A row number in a different localized feed may identify a different post.
@@ -72,7 +90,12 @@ impl Library {
         }
         self.news_language = language;
         // Old workers retain only their detached slot, including after A -> B -> A.
-        self.events.clear();
+        if !self.events.is_empty() {
+            self.events.clear();
+            if let Some(ctx) = &self.egui {
+                ctx.request_repaint();
+            }
+        }
     }
 
     /// A game's news (shared, not copied: the page asks every frame).
@@ -109,7 +132,7 @@ impl Library {
         *self.players[&id].1.lock().unwrap()
     }
 
-    fn flush_news_requests(&mut self, account: u64, account_country: &str) {
+    pub(super) fn flush_news_requests(&mut self, account: u64, account_country: &str) {
         let (Some(rt), Some(ctx)) = (self.rt.clone(), self.egui.clone()) else { return };
         let country = news_country(account_country);
         let (changed, jobs) = ctx.data_mut(|d| {
@@ -126,9 +149,26 @@ impl Library {
             return;
         }
         if jobs.events.is_empty() && jobs.players.is_empty() { return; }
+        let live_events: Vec<_> = jobs.events.into_iter()
+            .filter(|(id, out)| self.events.get(id).is_some_and(|slot| Arc::ptr_eq(slot, out)))
+            .collect();
+        let live_players: Vec<_> = jobs.players.into_iter()
+            .filter(|(id, out)| self.players.get(id).is_some_and(|(_, slot)| Arc::ptr_eq(slot, out)))
+            .collect();
+        if live_events.is_empty() && live_players.is_empty() { return; }
+        #[cfg(test)]
+        if let Some(sink) = ctx.data(|d| d.get_temp::<TestNewsFlushSink>(test_news_flush_sink_id())) {
+            sink.lock().unwrap().push(TestNewsFlushBatch {
+                account,
+                country: country.to_owned(),
+                language: self.news_language,
+                events: live_events,
+                players: live_players,
+            });
+            return;
+        }
         let api = store::StoreClient::new(country, self.news_language);
-        for (id, out) in jobs.events {
-            if !self.events.get(&id).is_some_and(|slot| Arc::ptr_eq(slot, &out)) { continue; }
+        for (id, out) in live_events {
             let (api, repaint) = (api.clone(), ctx.clone());
             rt.spawn(async move {
                 let items = api.events(id, 12).await.unwrap_or_else(|e| {
@@ -139,8 +179,7 @@ impl Library {
                 repaint.request_repaint();
             });
         }
-        for (id, out) in jobs.players {
-            if !self.players.get(&id).is_some_and(|(_, slot)| Arc::ptr_eq(slot, &out)) { continue; }
+        for (id, out) in live_players {
             let (api, repaint) = (api.clone(), ctx.clone());
             rt.spawn(async move {
                 match api.current_players(id).await {
@@ -341,4 +380,196 @@ fn news_reader_tracks_page_changes_but_allows_other_titles() {
     assert!(lib.reader.is_none());
     assert_eq!(display_title("  ", "更新"), "更新");
     assert_eq!(display_title("  Patch  ", "Update"), "Patch");
+}
+
+#[cfg(test)]
+fn sample_news_event(gid: &str, title: &str, time: u64) -> GameEvent {
+    GameEvent {
+        gid: gid.to_owned(),
+        title: title.to_owned(),
+        kind: EventKind::MajorUpdate,
+        time,
+        capsule: None,
+        header: None,
+        body: Vec::new(),
+        summary: String::new(),
+        votes_up: 0,
+        comments: 0,
+    }
+}
+
+#[test]
+fn library_news_tick_flushes_detail_requests_when_online_and_deduplicates() {
+    use extensions::Extension;
+
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let egui_ctx = egui::Context::default();
+    let sink: TestNewsFlushSink = Arc::new(Mutex::new(Vec::new()));
+    egui_ctx.data_mut(|d| d.insert_temp(test_news_flush_sink_id(), sink.clone()));
+
+    let mut lib = Library {
+        rt: Some(rt.handle().clone()),
+        egui: Some(egui_ctx.clone()),
+        ..Default::default()
+    };
+
+    // Game Mode queues single-app Detail news without ever rendering Desktop reader().
+    let (posts, loading) = lib.detail_news_posts(553420);
+    assert!(posts.is_empty() && loading);
+    // Repeated reads for the same app while in-flight must not duplicate queued jobs.
+    let (posts2, loading2) = lib.whats_new_posts(&[553420]);
+    assert!(posts2.is_empty() && loading2);
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = client::Client::from_sender(tx);
+    let local = local::LocalState::default();
+    let theme = Theme::default();
+    let mut registry = extensions::Registry::default();
+    let mut actions = Vec::new();
+
+    // Signed out, demo, and offline sessions must not flush network news jobs.
+    let mut state = client::State::default();
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.tick(&mut ctx);
+    }
+    assert!(sink.lock().unwrap().is_empty(), "signed-out tick must not flush");
+
+    state.phase = client::state::Phase::LoggedIn;
+    state.steam_id = 76561198000000001;
+    state.account = "demo".into();
+    state.country = "CN".into();
+    state.link = client::Link::Online;
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.tick(&mut ctx);
+    }
+    assert!(sink.lock().unwrap().is_empty(), "demo tick must not flush");
+
+    state.account = "player".into();
+    state.link = client::Link::Offline;
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.tick(&mut ctx);
+    }
+    assert!(sink.lock().unwrap().is_empty(), "offline tick must not flush");
+
+    // Once signed in and online, Library::tick flushes the queued single-app Detail job once.
+    state.link = client::Link::Online;
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.tick(&mut ctx);
+    }
+    {
+        let batches = sink.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].account, state.steam_id);
+        assert_eq!(batches[0].country, "CN");
+        assert_eq!(batches[0].language, i18n::language().steam_name());
+        assert_eq!(batches[0].events.len(), 1);
+        assert_eq!(batches[0].events[0].0, 553420);
+        assert!(batches[0].players.is_empty());
+    }
+
+    // Subsequent ticks must not re-flush or duplicate in-flight jobs.
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.tick(&mut ctx);
+    }
+    assert_eq!(sink.lock().unwrap().len(), 1);
+
+    // Switching accounts clears cached slots without flushing stale jobs.
+    state.steam_id = 76561198000000002;
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.tick(&mut ctx);
+    }
+    assert!(lib.events.is_empty());
+    assert_eq!(sink.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn library_news_detail_lifts_age_cutoff_while_home_whats_new_preserves_it() {
+    use extensions::Extension;
+
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let egui_ctx = egui::Context::default();
+    let sink: TestNewsFlushSink = Arc::new(Mutex::new(Vec::new()));
+    egui_ctx.data_mut(|d| d.insert_temp(test_news_flush_sink_id(), sink.clone()));
+
+    let mut lib = Library {
+        rt: Some(rt.handle().clone()),
+        egui: Some(egui_ctx),
+        ..Default::default()
+    };
+
+    let _ = lib.detail_news_posts(553420);
+    let _ = lib.detail_news_posts(440);
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = client::Client::from_sender(tx);
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.steam_id = 76561198000000009;
+    state.account = "player".into();
+    state.country = "US".into();
+    state.link = client::Link::Online;
+    let local = local::LocalState::default();
+    let theme = Theme::default();
+    let mut registry = extensions::Registry::default();
+    let mut actions = Vec::new();
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.tick(&mut ctx);
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_800_000_000);
+    let old_time = now.saturating_sub(400 * 86_400);
+    let fresh_time = now.saturating_sub(3_600);
+
+    let batches = sink.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].events.len(), 2);
+    for (app_id, slot) in &batches[0].events {
+        let items = if *app_id == 553420 {
+            vec![sample_news_event("gid-tunic-old", "Anniversary Update", old_time)]
+        } else {
+            vec![
+                sample_news_event("gid-tf2-fresh", "Recent Patch", fresh_time),
+                sample_news_event("gid-tf2-old", "Legacy Update", old_time),
+            ]
+        };
+        *slot.lock().unwrap() = Some(Arc::new(items));
+    }
+    drop(batches);
+
+    // Single-app Detail queries retain announcements older than 45 days.
+    let (detail_posts, detail_loading) = lib.detail_news_posts(553420);
+    assert!(!detail_loading);
+    assert_eq!(detail_posts.len(), 1);
+    assert_eq!(detail_posts[0].2.gid, "gid-tunic-old");
+
+    let (single_posts, single_loading) = lib.whats_new_posts(&[553420]);
+    assert!(!single_loading);
+    assert_eq!(single_posts.len(), 1);
+    assert_eq!(single_posts[0].2.gid, "gid-tunic-old");
+
+    // Multi-app What's New home feed still enforces the 45-day DEFAULT_MAX_AGE_SECS cutoff.
+    let (home_posts, home_loading) = lib.whats_new_posts(&[553420, 440]);
+    assert!(!home_loading);
+    assert_eq!(home_posts.len(), 1);
+    assert_eq!(home_posts[0].0, 440);
+    assert_eq!(home_posts[0].2.gid, "gid-tf2-fresh");
+
+    // Desktop home What's New explicitly preserves the 45-day cutoff even for one app.
+    let (desktop_home, desktop_loading) = lib.whats_new_posts_with_limit(
+        &[553420],
+        super::whats_new::DEFAULT_PER_APP,
+        super::whats_new::DEFAULT_MAX_AGE_SECS,
+    );
+    assert!(!desktop_loading);
+    assert!(desktop_home.is_empty());
 }

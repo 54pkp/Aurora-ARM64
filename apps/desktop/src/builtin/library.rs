@@ -1666,6 +1666,10 @@ impl Extension for Library {
     fn tick(&mut self, ctx: &mut Ctx) {
         self.finish_uninstalls(ctx);
         self.sync_plugin_shortcuts_for_ctx(ctx, false);
+        if crate::offline_ui::session_owner(ctx.state).is_some() && ctx.state.online() {
+            self.bind_news_language(i18n::language().steam_name());
+            self.flush_news_requests(ctx.state.steam_id, &ctx.state.country);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some((owner, deadline)) = self.deferred_update {
             // Wall clock includes time spent asleep. A backward jump can
@@ -2101,7 +2105,11 @@ impl Library {
             return;
         }
         let ids: Vec<_> = recent.iter().map(|g| g.0).collect();
-        let (posts, loading) = self.whats_new_posts(&ids);
+        let (posts, loading) = self.whats_new_posts_with_limit(
+            &ids,
+            whats_new::DEFAULT_PER_APP,
+            whats_new::DEFAULT_MAX_AGE_SECS,
+        );
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         if posts.is_empty() && !loading {
             return;
@@ -5640,7 +5648,11 @@ impl Library {
             }
         }
         ids.truncate(15);
-        let (posts, loading) = self.whats_new_posts(&ids);
+        let (posts, loading) = self.whats_new_posts_with_limit(
+            &ids,
+            whats_new::DEFAULT_PER_APP,
+            whats_new::DEFAULT_MAX_AGE_SECS,
+        );
 
         egui::ScrollArea::vertical().id_salt("lib-news-feed").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(22.0);
@@ -6000,14 +6012,23 @@ impl Library {
     }
 
     /// Recent news for Big Picture and the desktop library.
+    /// Single-app Detail queries (`ids.len() == 1`) lift the 45-day home cutoff
+    /// so older games' official announcements still appear on their Detail page.
     pub(crate) fn whats_new_posts(&mut self, ids: &[AppId]) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
-        self.whats_new_posts_with_limit(ids, whats_new::DEFAULT_PER_APP)
+        let max_age_secs = if ids.len() == 1 { 0 } else { whats_new::DEFAULT_MAX_AGE_SECS };
+        self.whats_new_posts_with_limit(ids, whats_new::DEFAULT_PER_APP, max_age_secs)
+    }
+
+    /// Official news posts for a single game's Detail page (no 45-day age cutoff).
+    pub(crate) fn detail_news_posts(&mut self, id: AppId) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
+        self.whats_new_posts_with_limit(&[id], whats_new::DEFAULT_PER_APP, 0)
     }
 
     fn whats_new_posts_with_limit(
         &mut self,
         ids: &[AppId],
         per_app: usize,
+        max_age_secs: u64,
     ) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
         let unique_ids = whats_new::candidate_apps(
             ids.iter().copied(),
@@ -6032,7 +6053,7 @@ impl Library {
             active_locale,
             now,
             per_app,
-            whats_new::DEFAULT_MAX_AGE_SECS,
+            max_age_secs,
         );
         (posts, loading)
     }
@@ -7924,7 +7945,7 @@ impl crate::theme_renderer::LibraryHost for Library {
         }
         let account_recent = themed_recent_games(ctx);
         let ids: Vec<AppId> = account_recent.iter().map(|(id, _, _)| *id).collect();
-        let (posts, loading) = self.whats_new_posts_with_limit(&ids, 1);
+        let (posts, loading) = self.whats_new_posts_with_limit(&ids, 1, whats_new::DEFAULT_MAX_AGE_SECS);
         if posts.is_empty() && !loading {
             return;
         }

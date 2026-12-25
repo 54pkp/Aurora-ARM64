@@ -728,7 +728,7 @@ pub(crate) fn draw(
         .then(|| re5_social(&f.app.state,model.app_id));
     if let Some(social)=social.as_mut(){
         social.news_times=super::super::screens::with_library(f.app,f.actions,|lib,_| {
-            let (posts,_)=lib.whats_new_posts(&[model.app_id]);
+            let (posts,_)=lib.detail_news_posts(model.app_id);
             posts.into_iter().map(|(_,index,event)|(index,(event.title,event.time))).collect()
         }).unwrap_or_default();
     }
@@ -2299,8 +2299,34 @@ fn re5_friend_avatar(ui: &Ui, p: &Painter, row: &Re5Friend, art: Rect, clip: Rec
     }
 }
 
-fn re5_history_groups(ui: &Ui, area: Rect, clip: Rect, social: &Re5Social,
-    show_title: bool, s: f32) -> f32 {
+fn detail_friends_recent_id(app_id: AppId) -> Id {
+    Id::unique(("re5-detail-friends-recent", app_id))
+}
+
+fn detail_friends_previous_id(app_id: AppId) -> Id {
+    Id::unique(("re5-detail-friends-previous", app_id))
+}
+
+fn detail_friends_wishlist_id(app_id: AppId) -> Id {
+    Id::unique(("re5-detail-friends-wishlist", app_id))
+}
+
+fn paint_re5_history_focus_frame(p: &Painter, rect: Rect, clip: Rect, s: f32) {
+    let ring = rect.expand(SpMetrics::FOCUS_RING_OFFSET * s);
+    if !ring.intersects(clip) {
+        return;
+    }
+    p.rect_stroke(
+        ring,
+        CornerRadius::ZERO,
+        Stroke::new((1.5 * s).clamp(1.5, 3.0), SpPalette::FOCUS_BG.gamma_multiply(0.60)),
+        StrokeKind::Middle,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn re5_history_groups(bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_id: AppId,
+    social: &Re5Social, show_title: bool, s: f32) -> f32 {
     if social.recent.is_empty() && social.previous.is_empty() && social.wishlist.is_empty() {
         return 0.0;
     }
@@ -2309,6 +2335,7 @@ fn re5_history_groups(ui: &Ui, area: Rect, clip: Rect, social: &Re5Social,
     let width = area.width();
     let mut y = area.top();
     let bg = Color32::from_rgba_unmultiplied(61,68,80,89);
+    let focus_lift = Color32::from_rgba_unmultiplied(172,178,201,64);
     let meta = Color32::from_rgb(139,146,154);
     if show_title {
         paint_detail_stock_friends_heading(&p, Rect::from_min_size(pos2(left,y),vec2(width,22.0*s)), t!("Friends"), s);
@@ -2323,7 +2350,14 @@ fn re5_history_groups(ui: &Ui, area: Rect, clip: Rect, social: &Re5Social,
             Rect::from_min_size(pos2(left,y),vec2(width,1.0)), social.recent.len(), s);
         if let Some(last) = cards.last() {
             let panel = Rect::from_min_max(pos2(left,y),pos2(area.right(),last.bottom()+10.0*s));
-            if panel.intersects(clip) { p.rect_filled(panel, 0, bg); }
+            let hit = bp.focus.item(ui, detail_friends_recent_id(app_id), panel, clip, super::super::focus::Place::Page);
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            if panel.intersects(clip) {
+                let fill = if hit.focused { w::mix(bg, focus_lift, (hit.glow * 0.25).clamp(0.0, 0.25)) } else { bg };
+                p.rect_filled(panel, 0, fill);
+            }
             for (card, friend) in cards.iter().zip(&social.recent) {
                 if !card.intersects(clip) { continue; }
                 let side = (36.0*s).min(card.width().max(0.0));
@@ -2338,32 +2372,47 @@ fn re5_history_groups(ui: &Ui, area: Rect, clip: Rect, social: &Re5Social,
                 paint::line(&pp,pos2(x,card.center().y+10.0*s),Align2::LEFT_CENTER,&time,
                     w::font(12.0*s),meta,remaining);
             }
+            if hit.focused {
+                paint_re5_history_focus_frame(&p, panel, clip, s);
+            }
             y = panel.bottom()+18.0*s;
         }
     }
     let both = !social.previous.is_empty() && !social.wishlist.is_empty();
     let col_w = if both {(width-24.0*s).max(0.0)*0.5} else {width};
     let mut columns = 0;
-    for (rows,label) in [(&social.previous,i18n::steam_loc_or("#AppDetails_FriendsPlayed_Short","Played previously")),
-                         (&social.wishlist,i18n::steam_loc_or("#AppDetails_FriendsWishlisted_Short","On their wishlist"))] {
+    for (id, rows, token, fallback) in [
+        (detail_friends_previous_id(app_id), &social.previous, "#AppDetails_FriendsPlayed_Short", "Played previously"),
+        (detail_friends_wishlist_id(app_id), &social.wishlist, "#AppDetails_FriendsWishlisted_Short", "On their wishlist"),
+    ] {
         if rows.is_empty() { continue; }
         let x = left + if columns == 0 {0.0} else {col_w+24.0*s};
         columns += 1;
+        let label = i18n::steam_loc_or(token, fallback);
         paint::line(&p,pos2(x,y+11.0*s),Align2::LEFT_CENTER,&label,w::font(14.0*s),meta,col_w);
         let band = Rect::from_min_size(pos2(x,y+22.0*s),vec2(col_w,52.0*s));
-        if !band.intersects(clip) { continue; }
-        let pp = p.with_clip_rect(clip.intersect(band));
-        pp.rect_filled(band,0,bg);
-        let cap = (((col_w-20.0*s)/(40.0*s)).floor() as usize).max(1);
-        let shown = if rows.len()>cap {cap.saturating_sub(1)} else {rows.len()};
-        for (i,friend) in rows.iter().take(shown).enumerate() {
-            let art = Rect::from_min_size(pos2(x+(10.0+40.0*i as f32)*s,band.top()+10.0*s),vec2(32.0*s,32.0*s));
-            re5_friend_avatar(ui,&pp,friend,art,clip,s);
+        let hit = bp.focus.item(ui, id, band, clip, super::super::focus::Place::Page);
+        if hit.focused {
+            bp.focus.hide_ring();
         }
-        if shown<rows.len() {
-            let tail = Rect::from_min_size(pos2(x+(10.0+40.0*shown as f32)*s,band.top()+10.0*s),vec2(32.0*s,32.0*s));
-            paint::line(&pp,tail.center(),Align2::CENTER_CENTER,&format!("+{}",rows.len()-shown),
-                w::font(14.0*s),meta,tail.width());
+        if band.intersects(clip) {
+            let pp = p.with_clip_rect(clip.intersect(band));
+            let fill = if hit.focused { w::mix(bg, focus_lift, (hit.glow * 0.25).clamp(0.0, 0.25)) } else { bg };
+            pp.rect_filled(band,0,fill);
+            let cap = (((col_w-20.0*s)/(40.0*s)).floor() as usize).max(1);
+            let shown = if rows.len()>cap {cap.saturating_sub(1)} else {rows.len()};
+            for (i,friend) in rows.iter().take(shown).enumerate() {
+                let art = Rect::from_min_size(pos2(x+(10.0+40.0*i as f32)*s,band.top()+10.0*s),vec2(32.0*s,32.0*s));
+                re5_friend_avatar(ui,&pp,friend,art,clip,s);
+            }
+            if shown<rows.len() {
+                let tail = Rect::from_min_size(pos2(x+(10.0+40.0*shown as f32)*s,band.top()+10.0*s),vec2(32.0*s,32.0*s));
+                paint::line(&pp,tail.center(),Align2::CENTER_CENTER,&format!("+{}",rows.len()-shown),
+                    w::font(14.0*s),meta,tail.width());
+            }
+        }
+        if hit.focused {
+            paint_re5_history_focus_frame(&p, band, clip, s);
         }
     }
     if columns>0 { y+=92.0*s; }
@@ -2463,8 +2512,8 @@ fn draw_activity_tab(
     }
 
     if stock_friends_heading && let Some(social) = social {
-        y += re5_history_groups(ui,Rect::from_min_size(pos2(left,y),vec2(width,1.0)),
-            clip,social,social.in_game.is_empty(),s);
+        y += re5_history_groups(bp, ui, Rect::from_min_size(pos2(left,y),vec2(width,1.0)),
+            clip, model.app_id, social, social.in_game.is_empty(), s);
     }
 
     // In the native timeline use SteamOS's 18px medium white section heading
@@ -6083,5 +6132,139 @@ mod tests {
         assert!(shapes.iter().any(|sh| matches!(sh, Shape::Text(ts)
             if ts.galley.job.text == t!("Compatibility")
                 && ts.galley.job.sections.first().is_some_and(|s| s.format.color == SpPalette::HIGH_EMPHASIS))));
+    }
+
+    #[test]
+    fn re5_history_groups_registers_focusable_strips_only_when_populated() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let area = Rect::from_min_size(pos2(54.0, 200.0), vec2(1812.0, 1.0));
+        let app_id = 553420;
+        let friend = |name: &str, mins| Re5Friend { name: name.into(), avatar: None, recent_minutes: mins };
+
+        // Empty social data registers 0 focus items and contributes 0 height.
+        let mut bp = BigPicture::default();
+        let mut h = -1.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            h = re5_history_groups(&mut bp, ui, area, screen, app_id, &Re5Social::default(), true, 1.42);
+        });
+        out.textures_delta.clear();
+        assert_eq!(h, 0.0);
+        assert!(!bp.focus.exists(detail_friends_recent_id(app_id)));
+        assert!(!bp.focus.exists(detail_friends_previous_id(app_id)));
+        assert!(!bp.focus.exists(detail_friends_wishlist_id(app_id)));
+
+        // Previous-only and wishlist-only register only their own strip.
+        for (has_prev, has_wish) in [(true, false), (false, true)] {
+            let mut bp = BigPicture::default();
+            let social = Re5Social {
+                previous: if has_prev { vec![friend("PrevFriend", 0)] } else { Vec::new() },
+                wishlist: if has_wish { vec![friend("WishFriend", 0)] } else { Vec::new() },
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let _ = re5_history_groups(&mut bp, ui, area, screen, app_id, &social, true, 1.42);
+            });
+            out.textures_delta.clear();
+            assert!(!bp.focus.exists(detail_friends_recent_id(app_id)));
+            assert_eq!(bp.focus.exists(detail_friends_previous_id(app_id)), has_prev);
+            assert_eq!(bp.focus.exists(detail_friends_wishlist_id(app_id)), has_wish);
+        }
+
+        // Populated recent + previous + wishlist register all 3 (even when below the fold)
+        // and paint a crisp SteamOS white focus border when focused.
+        let social = Re5Social {
+            recent: vec![friend("RecentFriend", 115)],
+            previous: vec![friend("PrevFriendA", 0), friend("PrevFriendB", 0)],
+            wishlist: vec![friend("WishFriendA", 0)],
+            ..Default::default()
+        };
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(detail_friends_previous_id(app_id));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            let _ = re5_history_groups(&mut bp, ui, area, screen, app_id, &social, true, 1.42);
+        });
+        out.textures_delta.clear();
+        assert!(bp.focus.exists(detail_friends_recent_id(app_id)));
+        assert!(bp.focus.exists(detail_friends_previous_id(app_id)));
+        assert!(bp.focus.exists(detail_friends_wishlist_id(app_id)));
+        assert_eq!(bp.focus.current_place(), Some(super::super::super::focus::Place::Page));
+        let shapes = flatten_clipped_shapes(&out.shapes);
+        assert!(shapes.iter().any(|sh| matches!(sh, Shape::Rect(r)
+            if r.stroke.width > 0.0 && r.stroke.color == SpPalette::FOCUS_BG.gamma_multiply(0.60))));
+
+        // Off-screen below the clip fold still registers focusable strips so D-pad DOWN reaches them.
+        let mut bp_offscreen = BigPicture::default();
+        let below_fold = Rect::from_min_size(pos2(54.0, 1400.0), vec2(1812.0, 1.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp_offscreen.focus.begin(ui, None, false);
+            let _ = re5_history_groups(&mut bp_offscreen, ui, below_fold, screen, app_id, &social, true, 1.42);
+        });
+        out.textures_delta.clear();
+        assert!(bp_offscreen.focus.exists(detail_friends_recent_id(app_id)));
+        assert!(bp_offscreen.focus.exists(detail_friends_previous_id(app_id)));
+        assert!(bp_offscreen.focus.exists(detail_friends_wishlist_id(app_id)));
+    }
+
+    #[test]
+    fn re5_detail_activity_dpad_steps_through_history_strips_before_status_and_news() {
+        use super::super::super::focus::Dir;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 56.8), pos2(1920.0, 1021.0));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = 553420;
+        model.has_community_news_page = true;
+        model.friends_playing.clear();
+        model.activities = vec![DetailActivityItem {
+            title: "Official Anniversary Patch".into(),
+            subtitle: "2024-03-16".into(),
+            open_news_index: Some(0),
+            image: None,
+        }];
+        let friend = |name: &str, mins| Re5Friend { name: name.into(), avatar: None, recent_minutes: mins };
+        let social = Re5Social {
+            recent: vec![friend("RecentFriend", 115)],
+            previous: vec![friend("PrevFriend", 0)],
+            wishlist: vec![friend("WishFriend", 0)],
+            ..Default::default()
+        };
+
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(detail_play_id(model.app_id));
+        let mut step = |dir: Option<Dir>| {
+            let mut open_share = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, dir, false);
+                let _ = draw_inner(&mut bp, ui, DetailDrawInput {
+                    view, top: view.top(), scale: 1.76, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                    interface_high_contrast: Some(false), steam_launcher: true,
+                    standard_text_scale: true, steam_art: None,
+                    store_shots: Vec::new(), social: Some(&social),
+                    share: Some(&mut open_share), family_shared: true,
+                }, &model);
+            });
+            out.textures_delta.clear();
+            bp.focus.current
+        };
+
+        // Initial registration on Play CTA.
+        assert_eq!(step(None), Some(detail_play_id(model.app_id)));
+        // DOWN steps cleanly through Recent -> Previous -> (RIGHT Wishlist / LEFT Previous) -> Status -> Latest News -> News Card.
+        assert_eq!(step(Some(Dir::Down)), Some(detail_friends_recent_id(model.app_id)));
+        assert_eq!(step(Some(Dir::Down)), Some(detail_friends_previous_id(model.app_id)));
+        assert_eq!(step(Some(Dir::Right)), Some(detail_friends_wishlist_id(model.app_id)));
+        assert_eq!(step(Some(Dir::Left)), Some(detail_friends_previous_id(model.app_id)));
+        assert_eq!(step(Some(Dir::Down)), Some(status_editor_id(model.app_id)));
+        assert_eq!(step(Some(Dir::Down)), Some(Id::unique(("bp-steam-detail-activity-news", model.app_id))));
+        assert_eq!(step(Some(Dir::Down)), Some(Id::unique(("bp-steam-detail-activity-post", model.app_id, 0usize))));
     }
 }
