@@ -10,7 +10,7 @@
 //!   and tail `GoToLibrary` (`2:3`) tile.
 //! - Keep artwork free of UI text; an unloaded capsule shows a clipped, single-line game name
 //!   instead. Unfocused cards have no label beneath. Two-pass paint draws the focused card last above neighbors
-//!   with `.CarouselCapsuleBackgroundGlow`, up to 1.04x zoom (1.025x on the Odin featured card), sheen, `.FocusRing`, and a
+//!   with `.CarouselCapsuleBackgroundGlow`, up to 1.04x zoom (1.025x on legacy Odin featured cards; the calibrated wide card already has its final CSS size), sheen, `.FocusRing`, and a
 //!   `52px` `.CarouselGameLabelWrapper` strictly beneath the focused game card only.
 //! - Centered lower 3-tab strip (`What's New` / `Friends` / `Recommended`) flanked by
 //!   vector `[LB]` / `[RB]` badges switching natively via `Frame::{lb, rb}` or activation.
@@ -348,12 +348,15 @@ enum HomeCaptionStyle {
 #[derive(Clone, Copy)]
 enum HomeCapsuleArt {
     Featured,
+    CalibratedFeatured,
     Portrait,
     OdinPortrait,
 }
 
-fn home_capsule_art(featured: bool, odin_resting: bool) -> HomeCapsuleArt {
-    if featured {
+fn home_capsule_art(featured: bool, odin_resting: bool, calibrated: bool) -> HomeCapsuleArt {
+    if featured && calibrated {
+        HomeCapsuleArt::CalibratedFeatured
+    } else if featured {
         HomeCapsuleArt::Featured
     } else if odin_resting {
         HomeCapsuleArt::OdinPortrait
@@ -575,7 +578,8 @@ fn draw_inner_calibrated(
     }
 
     let carousel_pos = bp.scroller("steam-home-carousel").pos;
-    let layout = if let Some(css) = calibrated_css.filter(|_| input.odin_recents) {
+    let calibrated_layout = calibrated_css.filter(|_| input.odin_recents);
+    let layout = if let Some(css) = calibrated_layout {
         compute_home_carousel_layout_calibrated(
             ui.ctx().content_rect(),
             view,
@@ -690,7 +694,10 @@ fn draw_inner_calibrated(
     let odin_resting = home_visuals_enabled(bp, ui) && !show_heading;
     let news_heading = news_unit.filter(|_| view.top() - top <= 1.0);
     let density = ui.ctx().pixels_per_point();
-    let measured_card_rect = |rect| if news_heading.is_some() {
+    // For the calibrated wide card the CSS layout is the art box itself;
+    // neither focus animation nor a news-strip pixel adjustment may move it.
+    let measured_card_rect = |rect, featured| if news_heading.is_some()
+        && !(featured && calibrated_layout.is_some()) {
         home_scene_paint::snap_measured_card_origin(rect, density)
     } else { rect };
     let mut measured_header = None;
@@ -771,9 +778,9 @@ fn draw_inner_calibrated(
             let max_glow = if card_layout.is_featured_wide { 0.35 } else { 0.50 };
             let shown = paint_carousel_game_capsule_with_art(
                 ui,
-                measured_card_rect(card_layout.rect),
+                measured_card_rect(card_layout.rect, card_layout.is_featured_wide),
                 card,
-                home_capsule_art(card_layout.is_featured_wide, odin_resting),
+                home_capsule_art(card_layout.is_featured_wide, odin_resting, calibrated_layout.is_some()),
                 hit,
                 SpCapsuleStyle {
                     glow_alpha: glow_t * max_glow,
@@ -815,18 +822,18 @@ fn draw_inner_calibrated(
                 ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
             };
             let odin_featured = input.odin_recents && card_layout.is_featured_wide;
-            let calibrated_resting = calibrated_css.is_some() && odin_resting;
-            // Calibrated 1.42x layout already sizes card 0 to its exact settled
-            // focused bounds (`[26.5, 406.0, 480.5, 224.5]` CSS, 4.5 CSS gap to
-            // card 1); do not apply an extra 1.025x zoom that overlaps card 1.
-            let art_rect = if odin_featured && !calibrated_resting {
+            let calibrated_resting = calibrated_layout.is_some() && odin_resting;
+            // Calibrated layout already owns the full featured art box at
+            // 480.5 × 224.5 CSS. The dedicated art mode below also cancels
+            // the shared painter's focus zoom, including intermediate frames.
+            let art_rect = if odin_featured && calibrated_layout.is_none() {
                 odin_featured_painter_rect(
                     card_layout.rect, hit.glow, paint::is_reduced_motion_ctx(ui.ctx()),
                 )
             } else {
                 card_layout.rect
             };
-            let painted_target = measured_card_rect(art_rect);
+            let painted_target = measured_card_rect(art_rect, card_layout.is_featured_wide);
             if odin_resting && (card_layout.is_featured_wide || calibrated_resting) {
                 home_scene_paint::paint_featured_card_shadow(ui.painter(), painted_target, layout_css);
             }
@@ -834,7 +841,7 @@ fn draw_inner_calibrated(
                 ui,
                 painted_target,
                 card,
-                home_capsule_art(card_layout.is_featured_wide, odin_resting),
+                home_capsule_art(card_layout.is_featured_wide, odin_resting, calibrated_layout.is_some()),
                 hit,
                 SpCapsuleStyle {
                     glow_alpha: glow_t * max_glow,
@@ -874,7 +881,9 @@ fn draw_inner_calibrated(
                 // Save the paint anchor for the focused capsule glow (M03 portrait
                 // or M04 featured header) regardless of whether news items have
                 // loaded yet; final focus is verified after lower regions register.
-                let snap_back = if news_heading.is_some() && density.is_finite() && density > 0.0 {
+                let snapped = news_heading.is_some()
+                    && !(card_layout.is_featured_wide && calibrated_layout.is_some());
+                let snap_back = if snapped && density.is_finite() && density > 0.0 {
                     1.0 / density
                 } else {
                     0.0
@@ -1977,6 +1986,22 @@ fn odin_featured_painter_rect(rect: Rect, glow: f32, reduced_motion: bool) -> Re
     Rect::from_center_size(rect.center(), rect.size() * (reference_zoom / common_zoom))
 }
 
+/// The calibrated layout already describes the full CSS artwork box. Reuse
+/// the common painter's exact easing and compensate its geometric transform
+/// without changing the Hit (focus elevation/glow/sheen) or hit-test geometry.
+fn calibrated_featured_painter_rect(rect: Rect, glow: f32, reduced_motion: bool) -> Rect {
+    if !primitives::rect_is_finite(rect) || reduced_motion || !glow.is_finite() || glow <= 0.0 {
+        return rect;
+    }
+    let shown = primitives::sp_capsule_card_rect(rect, glow, false);
+    let zoom = shown.width() / rect.width();
+    if zoom.is_finite() && zoom > 1.0 {
+        Rect::from_center_size(rect.center(), rect.size() / zoom)
+    } else {
+        rect
+    }
+}
+
 fn paint_odin_featured_focus(p: &Painter, shown: Rect, s: f32) -> bool {
     let clip = p.clip_rect().intersect(shown);
     if !primitives::rect_is_finite(shown) || !clip.is_positive() {
@@ -2014,14 +2039,18 @@ fn paint_carousel_game_capsule_with_art(
 ) -> Rect {
     let placeholder = |p: &Painter, shown: Rect| paint_home_capsule_placeholder(p, shown, &card.title, s);
     match art_mode {
-        HomeCapsuleArt::Featured => {
-            // The wide card owns the Header slot via the localized/local
-            // header chain. A missing Header stays a title placeholder,
-            // never cropping a Hero or a portrait.
+        HomeCapsuleArt::Featured | HomeCapsuleArt::CalibratedFeatured => {
+            // Keep the true CSS size for source-density selection. Only the
+            // paint input is pre-compensated; every decoration sees the final box.
             let urls = gap15::header_urls(ui, portrait_art, card.app_id, rect);
             let refs: Vec<_> = urls.iter().map(String::as_str).collect();
+            let paint_rect = if matches!(art_mode, HomeCapsuleArt::CalibratedFeatured) {
+                calibrated_featured_painter_rect(rect, hit.glow, paint::is_reduced_motion_ctx(ui.ctx()))
+            } else {
+                rect
+            };
             primitives::sp_capsule_card_with_placeholder(
-                ui, rect, &refs, hit, style, s, placeholder,
+                ui, paint_rect, &refs, hit, style, s, placeholder,
             )
         }
         // Request the Steam portrait through its usual sized-image/cache path.
@@ -5286,6 +5315,41 @@ mod tests {
     }
 
     #[test]
+    fn w102_calibrated_featured_card_keeps_css_bounds_through_shared_painter() {
+        let ctx = egui::Context::default();
+        let card = sample_home_model(HomeTab::WhatsNew).carousel.remove(0);
+        for (width, height, scroll) in [(1920.0, 1080.0, 0.0), (1280.0, 720.0, 30.0), (2560.0, 1440.0, 19.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let css = width / 1353.5;
+            let view = Rect::from_min_max(pos2(0.0, 40.0 * css), pos2(width,height - 41.5 * css));
+            let layout = compute_home_carousel_layout_calibrated(screen, view, view.top()-scroll, 3, 0.0, css);
+            let rect = layout.cards[0].rect;
+            assert!((rect.width()/css - 480.5).abs() < 0.001);
+            assert!((rect.height()/css - 224.5).abs() < 0.001);
+            for reduced in [false, true] {
+                paint::set_reduced_motion_ctx(&ctx, reduced);
+                for glow in [0.0, 0.25, 0.75, 1.0] {
+                    let hit = Hit { focused: glow > 0.0, activated: false, glow, response: None };
+                    let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        ui.set_clip_rect(view);
+                        let shown = paint_carousel_game_capsule_with_art(
+                            ui, rect, &card, home_capsule_art(true, true, true), &hit,
+                            SpCapsuleStyle { glow_alpha: 0.35 * glow, sheen_e: 0.5, ring_sample: None },
+                            css, None,
+                        );
+                        assert!(shown.min.distance(rect.min) < 0.001 && shown.max.distance(rect.max) < 0.001,
+                            "CSS={rect:?}, painted={shown:?}, glow={glow}, reduced={reduced}");
+                        assert!(shown.right() < layout.cards[1].rect.left(), "neighbor gap must survive focus animation");
+                    });
+                    drop(out);
+                }
+            }
+        }
+        assert!(matches!(home_capsule_art(true, true, false), HomeCapsuleArt::Featured));
+        assert!(matches!(home_capsule_art(false, true, true), HomeCapsuleArt::OdinPortrait));
+    }
+
+    #[test]
     fn w16_odin_caption_scope_keeps_startup_scrolled_and_other_modes() {
         let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0));
         assert!(gamepad_recents_enabled(view, 1.0, true, true, false, || false));
@@ -6775,7 +6839,7 @@ mod tests {
                                     ui,
                                     rect,
                                     &card,
-                                    home_capsule_art(featured, false),
+                                    home_capsule_art(featured, false, false),
                                     &hit,
                                     SpCapsuleStyle::default(),
                                     1.0,
