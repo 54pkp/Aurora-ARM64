@@ -317,12 +317,15 @@ pub fn image_state(ui: &Ui, url: &str) -> ImageState {
     load(ui, url, Vec2::splat(64.0), false).0
 }
 
-/// Draw a remote image covering `rect` (center-cropped). False while loading.
+/// Draw a remote image covering `rect` (center-cropped). True only when ready.
 pub fn paint_cover(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> bool {
     paint_cover_state(ui, rect, url, radius) == ImageState::Ready
 }
 
-fn paint_cover_state(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> ImageState {
+/// Draw a center-cropped cover and return the state from that same load.
+/// Loading is distinct from permanent Missing (including an empty URL);
+/// callers can choose their placeholder without a second image lookup.
+pub fn paint_cover_state(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> ImageState {
     let (state, texture) = load(ui, url, rect.size(), true);
     if let Some(texture) = texture {
         paint_cover_texture(ui, rect, texture, radius);
@@ -672,6 +675,100 @@ mod cover_frost_tests {
             assert!(tex.is_none());
         });
         bare_out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w114_paint_cover_state_pending_then_ready_and_missing_uses_one_poll_per_paint() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
+        use egui::load::{SizeHint, SizedTexture, TextureLoader};
+
+        // This loader intercepts every fixture URI; no HTTP/bytes loader,
+        // external texture resource or renderer is needed.
+        const DYNAMIC: &str = "https://cdn.example/w114/state.jpg";
+        const LEGACY: &str = "https://cdn.example/w114/legacy.jpg";
+        const MISSING: &str = "https://cdn.example/w114/missing.jpg";
+        const LEGACY_MISSING: &str = "https://cdn.example/w114/legacy-missing.jpg";
+        struct TransitionLoader {
+            ready: AtomicBool,
+            calls: Mutex<Vec<String>>,
+            forgets: AtomicUsize,
+        }
+        impl TextureLoader for TransitionLoader {
+            fn id(&self) -> &str { "w114-paint-cover-state-test" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.lock().unwrap().push(uri.to_owned());
+                let base = parse_sized(uri).map_or(uri, |(u, ..)| u);
+                if base == MISSING || base == LEGACY_MISSING {
+                    return Err(LoadError::Loading("HTTP 404 Not Found".into()));
+                }
+                if base != DYNAMIC && base != LEGACY {
+                    return Err(LoadError::NotSupported);
+                }
+                if self.ready.load(Ordering::Acquire) {
+                    Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(egui::TextureId::User(114), vec2(300.0, 450.0)),
+                    })
+                } else {
+                    Ok(TexturePoll::Pending { size: None })
+                }
+            }
+            fn forget(&self, _: &str) { self.forgets.fetch_add(1, Ordering::Relaxed); }
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let ctx = egui::Context::default();
+        let loader = Arc::new(TransitionLoader {
+            ready: AtomicBool::new(false), calls: Mutex::new(Vec::new()),
+            forgets: AtomicUsize::new(0),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let rect = Rect::from_min_size(pos2(15.0, 15.0), vec2(281.0, 421.5));
+
+        // The same URI and rectangle is first Pending, then becomes Ready
+        // on a later egui frame, with no forget/retry or double lookup.
+        for (ready, expected) in [(false, ImageState::Loading), (true, ImageState::Ready)] {
+            loader.ready.store(ready, Ordering::Release);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let expected_uri = sized_url(DYNAMIC, rect.size() * ui.ctx().pixels_per_point(), true);
+                let before = loader.calls.lock().unwrap().len();
+                assert_eq!(paint_cover_state(ui, rect, DYNAMIC, CornerRadius::ZERO), expected);
+                assert_eq!(&loader.calls.lock().unwrap()[before..], &[expected_uri]);
+
+                // The existing bool API is equivalent, in a separate fixture
+                // URI so that each check exercises exactly one loader poll.
+                let legacy_uri = sized_url(LEGACY, rect.size() * ui.ctx().pixels_per_point(), true);
+                let before = loader.calls.lock().unwrap().len();
+                assert_eq!(paint_cover(ui, rect, LEGACY, CornerRadius::ZERO), ready);
+                assert_eq!(&loader.calls.lock().unwrap()[before..], &[legacy_uri]);
+            });
+            out.textures_delta.clear();
+        }
+
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let uri = sized_url(MISSING, rect.size() * ui.ctx().pixels_per_point(), true);
+            let before = loader.calls.lock().unwrap().len();
+            assert_eq!(paint_cover_state(ui, rect, MISSING, CornerRadius::ZERO), ImageState::Missing);
+            assert_eq!(&loader.calls.lock().unwrap()[before..], &[uri]);
+
+            let legacy_uri = sized_url(LEGACY_MISSING, rect.size() * ui.ctx().pixels_per_point(), true);
+            let before = loader.calls.lock().unwrap().len();
+            assert!(!paint_cover(ui, rect, LEGACY_MISSING, CornerRadius::ZERO));
+            assert_eq!(&loader.calls.lock().unwrap()[before..], &[legacy_uri]);
+
+            // Empty URL is a permanent miss without invoking any loader.
+            let before = loader.calls.lock().unwrap().len();
+            assert_eq!(paint_cover_state(ui, rect, "", CornerRadius::ZERO), ImageState::Missing);
+            assert_eq!(loader.calls.lock().unwrap().len(), before);
+        });
+        out.textures_delta.clear();
+        assert_eq!(loader.forgets.load(Ordering::Relaxed), 0);
+        let calls = loader.calls.lock().unwrap();
+        let dynamic: Vec<_> = calls.iter().filter(|uri| {
+            parse_sized(uri).is_some_and(|(base, ..)| base == DYNAMIC)
+        }).collect();
+        assert!(dynamic.len() >= 2);
+        assert!(dynamic.iter().all(|uri| *uri == dynamic[0]));
     }
 }
 
