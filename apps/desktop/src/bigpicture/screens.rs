@@ -10638,22 +10638,28 @@ fn paint_re5_download_art(
 ) {
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_rgb(14, 20, 27));
-    if !paint_cover() && rect.is_positive() && !title.trim().is_empty() {
+    let title = title.trim();
+    if !paint_cover() && rect.is_positive() && !title.is_empty() {
         // A missing/loading cover has no pixels to display. Draw the actual
         // row title, not a guessed name or replacement art. Do not obscure
         // a successfully decoded image, even if that artwork is dark.
         let ink = Color32::WHITE;
         let inset = (8.0 * s).min(rect.width() * 0.15);
+        let v_inset = (4.0 * s).min(rect.height() * 0.15);
+        let inner = rect.shrink2(vec2(inset, v_inset));
+        if !inner.is_positive() {
+            return;
+        }
         let mut job = egui::text::LayoutJob::simple(
             title.to_owned(), w::font_semibold(13.0 * s), ink,
-            (rect.width() - 2.0 * inset).max(1.0),
+            inner.width().max(1.0),
         );
         job.halign = egui::Align::Center;
         job.wrap.max_rows = 2;
         job.wrap.break_anywhere = true;
         job.wrap.overflow_character = Some('…');
         let galley = p.layout_job(job);
-        paint::line_galley(&p, rect.center(), Align2::CENTER_CENTER, title, galley, ink);
+        paint::line_galley(&p, inner.center(), Align2::CENTER_CENTER, title, galley, ink);
     }
 }
 
@@ -11145,29 +11151,69 @@ mod re5_download_tests {
     #[test]
     fn re5_download_art_title_only_when_cover_unavailable_and_clipped() {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
-        let rect = re5_download_row_layout(0.0, screen.width(), 500.0, 1.42).art;
-        let title = "A long local game title that wraps or elides inside the header";
-        for ready in [false, true] {
-            let ctx = egui::Context::default();
-            let mut calls = 0;
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                paint_re5_download_art(ui, rect, title, 1.42, || { calls += 1; ready });
-            });
-            output.textures_delta.clear();
-            assert_eq!(calls, 1);
-            let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text == title =>
-                    Some((shape.clip_rect, text.galley.size(), text.galley.rows.len())),
-                _ => None,
-            }).collect();
-            if ready {
-                assert!(texts.is_empty(), "ready dark cover must not acquire title overlay");
-            } else {
-                assert_eq!(texts.len(), 1);
-                let (clip, size, rows) = texts[0];
-                assert_eq!(clip, rect);
-                assert!(size.x <= rect.width() && size.y <= rect.height());
-                assert!(rows > 0 && rows <= 2);
+        let cases = [
+            (1.0_f32, Rect::from_min_size(pos2(40.0, 200.0), vec2(193.0, 90.0))),
+            (1.42_f32, re5_download_row_layout(0.0, screen.width(), 500.0, 1.42).art),
+        ];
+        let titles = [
+            "SAMPLE TITLE",
+            "A long local game title that wraps or elides inside the header",
+            "本地测试游戏标题：多行自动换行居中显示验证示例",
+            "测试标题／SAMPLELIGHT",
+        ];
+        for (s, rect) in cases {
+            let inset = (8.0 * s).min(rect.width() * 0.15);
+            let v_inset = (4.0 * s).min(rect.height() * 0.15);
+            let inner = rect.shrink2(vec2(inset, v_inset));
+            for title in titles {
+                for ready in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut calls = 0;
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        paint_re5_download_art(ui, rect, title, s, || { calls += 1; ready });
+                    });
+                    output.textures_delta.clear();
+                    assert_eq!(calls, 1);
+                    let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == title => {
+                            let logical = text.galley.rect.translate(text.pos.to_vec2());
+                            let visual = text.visual_bounding_rect();
+                            Some((shape.clip_rect, logical, visual, text.galley.rows.len()))
+                        }
+                        _ => None,
+                    }).collect();
+                    if ready {
+                        assert!(texts.is_empty(), "ready dark cover must not acquire title overlay");
+                    } else {
+                        assert_eq!(texts.len(), 1);
+                        let (clip, logical, visual, rows) = texts[0];
+                        assert_eq!(clip, rect);
+                        assert!(rows > 0 && rows <= 2, "rows={rows} for {title:?}");
+                        // Logical galley box must stay strictly centered and inside the inset bounds
+                        // (regression guard against halign=Center + Align2::CENTER_CENTER double-shift).
+                        assert!(
+                            logical.left() >= inner.left() - 0.5 && logical.right() <= inner.right() + 0.5,
+                            "logical x out of inner bounds for {title:?} (s={s}): logical={logical:?}, inner={inner:?}"
+                        );
+                        assert!(
+                            logical.top() >= inner.top() - 0.5 && logical.bottom() <= inner.bottom() + 0.5,
+                            "logical y out of inner bounds for {title:?} (s={s}): logical={logical:?}, inner={inner:?}"
+                        );
+                        assert!(
+                            (logical.center().x - rect.center().x).abs() <= 0.5
+                                && (logical.center().y - rect.center().y).abs() <= 0.5,
+                            "logical center drifted for {title:?} (s={s}): logical={logical:?}, rect={rect:?}"
+                        );
+                        // Rendered glyph ink bounds must never clip against rect.
+                        if visual.is_positive() {
+                            assert!(
+                                visual.left() >= rect.left() && visual.right() <= rect.right()
+                                    && visual.top() >= rect.top() && visual.bottom() <= rect.bottom(),
+                                "visual bounds clipped rect for {title:?} (s={s}): visual={visual:?}, rect={rect:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

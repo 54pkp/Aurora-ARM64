@@ -414,8 +414,9 @@ pub(super) fn line_galley(
     galley: std::sync::Arc<egui::Galley>, color: Color32,
 ) -> Rect {
     let rect = align.anchor_size(pos, galley.size());
+    let origin = rect.min - galley.rect.min.to_vec2();
     qa_record(p, rect, text);
-    p.galley(rect.min, galley, color);
+    p.galley(origin, galley, color);
     rect
 }
 
