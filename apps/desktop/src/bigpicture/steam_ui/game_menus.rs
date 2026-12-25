@@ -1120,6 +1120,20 @@ fn cached_gear_rows(ui: &Ui, model: &GameGearMenuModel, view: GearMenuView) -> s
     entry
 }
 
+#[inline]
+fn record_qa_focus_label(id: Id, rect: Rect, clip: Rect, focused: bool, label: &str) {
+    let qa_rect = if clip.is_positive() {
+        rect.intersect(clip)
+    } else {
+        rect
+    };
+    if qa_rect.is_positive() {
+        super::super::qa_state::record_focus_label(id, qa_rect, label);
+    } else if focused && rect.is_positive() {
+        super::super::qa_state::record_focus_label(id, rect, label);
+    }
+}
+
 pub(crate) fn draw_gear_menu(
     state: &mut GameGearMenuState,
     ui: &mut Ui,
@@ -1327,6 +1341,7 @@ pub(crate) fn draw_gear_menu(
         }
         let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         let hit = state.focus.item(&body_ui, id, rect, body_clip, Place::Page);
+        record_qa_focus_label(id, rect, body_clip, hit.focused, &row.label);
         if hit.focused {
             state.focus.hide_ring();
         }
@@ -1980,7 +1995,9 @@ fn paint_properties_d01_dropdown(
             y += gap_h;
         }
         let row_rect = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), row_h));
-        let hit = focus.item(ui, properties_dropdown_option_id(title, idx), row_rect, list_clip, Place::Page);
+        let opt_id = properties_dropdown_option_id(title, idx);
+        let hit = focus.item(ui, opt_id, row_rect, list_clip, Place::Page);
+        record_qa_focus_label(opt_id, row_rect, list_clip, hit.focused, opt);
         if hit.focused {
             focus.hide_ring();
         }
@@ -2033,6 +2050,7 @@ fn paint_properties_d01_dropdown(
         y += gap_h;
         let row_rect = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), row_h));
         let hit = focus.item(ui, cancel_id, row_rect, list_clip, Place::Page);
+        record_qa_focus_label(cancel_id, row_rect, list_clip, hit.focused, t!("Cancel"));
         if hit.focused {
             focus.hide_ring();
         }
@@ -2365,7 +2383,11 @@ fn paint_properties_left_rail(
         let hit = if locked_tab {
             // Keep the category marker, not a second focusable target under a review.
             focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
-        } else { focus.item(ui, tab_id, rect, clip, Place::Bar) };
+        } else {
+            let hit = focus.item(ui, tab_id, rect, clip, Place::Bar);
+            record_qa_focus_label(tab_id, rect, clip, hit.focused, tab.label());
+            hit
+        };
         // The rail has consumed A: entering the form must not submit its first row.
         if enter_on_a && hit.activated {
             focus.set_first_page_entry(true);
@@ -2446,6 +2468,8 @@ fn wide_version_header(ui: &Ui, clip: Rect, x: f32, wdt: f32, form: WideBody) {
 fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
     branch: &model::Branch, status: Option<&str>, selected: bool, index: usize, s: f32) -> bool {
     let hit = focus.item(ui, id, rect, clip, Place::Page);
+    let name = if branch.name == "public" { t!("Default public version") } else { &branch.name };
+    record_qa_focus_label(id, rect, clip, hit.focused, name);
     if let Some(resp) = hit.response { resp.on_hover_cursor(egui::CursorIcon::PointingHand); }
     let p = ui.painter().with_clip_rect(clip.intersect(rect));
     let alt = Color32::from_rgb(44, 48, 58);
@@ -2475,7 +2499,6 @@ fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
     }
     let x = rect.left() + 40.0 * s;
     let max_text = (rect.width() * 0.71 - 40.0 * s).max(1.0);
-    let name = if branch.name == "public" { t!("Default public version") } else { &branch.name };
     let sub = match (branch.description.is_empty(), status) {
         (true, label) => label.unwrap_or_default().to_owned(),
         (false, None) => branch.description.clone(),
@@ -2505,6 +2528,7 @@ fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, 
     let well = Rect::from_min_max(pos2(x + inset, well_y), pos2(card.right() - inset, well_y + well_h));
     let p = ui.painter().with_clip_rect(clip);
     let hit = focus.item(ui, id, well, clip, Place::Page);
+    record_qa_focus_label(id, well, clip, hit.focused, label);
     if let Some(resp) = hit.response { resp.on_hover_cursor(egui::CursorIcon::PointingHand); }
     let card_fill = if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
     p.rect_filled(card, primitives::corner_radius(2.0 * s), card_fill);
@@ -2559,6 +2583,7 @@ fn paint_properties_card_toggle(
     label: &str, sub: Option<&str>, on: bool, s: f32,
 ) -> bool {
     let hit = focus.item(ui, id, rect, clip, Place::Page);
+    record_qa_focus_label(id, rect, clip, hit.focused, label);
     if hit.focused {
         focus.hide_ring();
     }
@@ -2615,6 +2640,7 @@ fn paint_properties_card_dropdown(
     label: &str, sub: Option<&str>, value: &str, s: f32,
 ) -> bool {
     let hit = focus.item(ui, id, rect, clip, Place::Page);
+    record_qa_focus_label(id, rect, clip, hit.focused, label);
     if hit.focused {
         focus.hide_ring();
     }
@@ -2678,6 +2704,7 @@ fn paint_properties_card_action(
     label: &str, sub: Option<&str>, btn_label: Option<&str>, danger: bool, s: f32,
 ) -> bool {
     let hit = focus.item(ui, id, rect, clip, Place::Page);
+    record_qa_focus_label(id, rect, clip, hit.focused, label);
     if hit.focused {
         focus.hide_ring();
     }
@@ -2769,6 +2796,7 @@ fn paint_property_language(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, value: &str, s: f32,
 ) -> PropertyLanguageHit {
     let hit = focus.item(ui, id, rect, clip, Place::Page);
+    record_qa_focus_label(id, rect, clip, hit.focused, t!("Language"));
     let primary_clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     if let Some(response) = hit.response {
         response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -3106,10 +3134,13 @@ fn paint_launch_preview_section_inner(
         } else {
             let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
             y += row_h + 6.0 * s;
-            primitives::sp_row_action(
-                ui, focus, Id::unique(("bp-manage-reset-compat", id)), r, clip,
+            let reset_id = Id::unique(("bp-manage-reset-compat", id));
+            let hit = primitives::sp_row_action(
+                ui, focus, reset_id, r, clip,
                 t!("Reset compatibility preference"), None, Some(tool), false, s,
-            ).activated
+            );
+            record_qa_focus_label(reset_id, r, clip, hit.focused, t!("Reset compatibility preference"));
+            hit.activated
         };
         if reset_act {
             action = LaunchPreviewAction::ResetCompat;
@@ -3132,6 +3163,7 @@ fn paint_launch_preview_section_inner(
                 ui, focus, refresh_id, r, clip,
                 t!("Refresh launch preview without starting"), None, None, false, s,
             );
+            record_qa_focus_label(refresh_id, r, clip, hit.focused, t!("Refresh launch preview without starting"));
             y += row_h + 6.0 * s;
             (hit.activated, hit.focused)
         };
@@ -4770,15 +4802,21 @@ fn draw_properties_inner(
                     }
                     y += card_single_h + 14.0 * s;
                 } else {
-                    if primitives::sp_row_action(ui,&mut bp.focus,opener,Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
-                        clip,t!("Compatibility tool"),None,Some(&summary),false,s).activated && !busy {
+                    let compat_rect = Rect::from_min_size(pos2(left,y),vec2(width,row_h));
+                    let compat_hit = primitives::sp_row_action(ui,&mut bp.focus,opener,compat_rect,
+                        clip,t!("Compatibility tool"),None,Some(&summary),false,s);
+                    record_qa_focus_label(opener, compat_rect, clip, compat_hit.focused, t!("Compatibility tool"));
+                    if compat_hit.activated && !busy {
                         bp.manage.gap5_tools = Some(manage::gap5_tool_choices(bp,f.app.state.steam_id,id,installed.as_ref(),app,show_all));
                         ui.ctx().request_repaint();
                     }
                     y += row_h;
                     let show_all_label = t!("Show all compatibility tools");
-                    if primitives::sp_row_toggle(ui,&mut bp.focus,all_key,Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
-                        clip,show_all_label,None,show_all,s).activated {
+                    let all_rect = Rect::from_min_size(pos2(left,y),vec2(width,row_h));
+                    let all_hit = primitives::sp_row_toggle(ui,&mut bp.focus,all_key,all_rect,
+                        clip,show_all_label,None,show_all,s);
+                    record_qa_focus_label(all_key, all_rect, clip, all_hit.focused, show_all_label);
+                    if all_hit.activated {
                         ui.ctx().data_mut(|d| d.insert_temp(all_key,!show_all));
                         ui.ctx().request_repaint();
                     }
@@ -10083,6 +10121,269 @@ mod tests {
                 ost_texts.iter().all(|s| !s.contains(forbidden)),
                 "Soundtrack Properties must NEVER expose `{forbidden}`"
             );
+        }
+    }
+
+    #[test]
+    fn w97_gear_menu_rows_emit_exact_qa_focused_labels() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let drawer = Rect::from_min_max(screen.min, pos2(screen.right(), 719.5));
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut model = sample_game_gear_model(false, true);
+                model.detail_gear = true;
+                let expected_rows = build_gear_menu_rows(&model, GearMenuView::Root);
+                assert!(expected_rows.len() >= 3);
+
+                let mut state = GameGearMenuState::new(model.app_id, 0.0);
+                crate::bigpicture::qa_state::begin_explicit_labels(true);
+
+                // Step through every row in GearMenuView::Root and verify focused_label never drops to None.
+                for (step, expected) in expected_rows.iter().enumerate() {
+                    if step > 0 {
+                        state.pending_dir = Some(Dir::Down);
+                    }
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(1.0 + step as f64 * 0.05),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            assert_eq!(
+                                draw_gear_menu(&mut state, ui, drawer, 1.0, 1.0 + step as f64 * 0.05, 0.0, &model),
+                                (None, false)
+                            );
+                        },
+                    );
+                    out.textures_delta.clear();
+                    let (focused_rect, _) = state.focus.focused().expect("focused gear menu row rect");
+                    let label = crate::bigpicture::qa_state::lookup_explicit_label(
+                        state.focus.current,
+                        focused_rect,
+                    );
+                    assert_eq!(
+                        label.as_deref(),
+                        Some(expected.label.as_str()),
+                        "gear root row {step} ({lang:?})"
+                    );
+                }
+
+                // Manage submenu also records exact localized row labels.
+                let manage_rows = build_gear_menu_rows(&model, GearMenuView::Manage);
+                state.view = GearMenuView::Manage;
+                state.focus.current = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(2.0),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        assert_eq!(
+                            draw_gear_menu(&mut state, ui, drawer, 1.0, 2.0, 0.0, &model),
+                            (None, false)
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                let (manage_rect, _) = state.focus.focused().expect("focused manage row rect");
+                let manage_label = crate::bigpicture::qa_state::lookup_explicit_label(
+                    state.focus.current,
+                    manage_rect,
+                );
+                assert_eq!(
+                    manage_label.as_deref(),
+                    Some(manage_rows[0].label.as_str()),
+                    "gear manage first row ({lang:?})"
+                );
+
+                // When QA capture is disabled, lookup returns None.
+                crate::bigpicture::qa_state::begin_explicit_labels(false);
+                assert_eq!(
+                    crate::bigpicture::qa_state::lookup_explicit_label(state.focus.current, manage_rect),
+                    None
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn w97_properties_rail_controls_and_d01_dropdown_emit_exact_qa_focused_labels() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 719.5));
+        let layout = compute_properties_layout(drawer, 1.0);
+        let app_id: AppId = 3405340;
+        let compat_tool_id = Id::unique(("bp-manage-compat-tool", app_id));
+        let reset_compat_id = Id::unique(("bp-manage-reset-compat", app_id));
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                paint::set_reduced_motion_ctx(&ctx, true);
+
+                // Part A: GameManage left rail + Compatibility controls (`bp-manage-compat-tool` & `bp-manage-reset-compat`).
+                let mut focus = Focus::default();
+                focus.current = Some(GamePropertiesTab::Compatibility.id());
+                crate::bigpicture::qa_state::begin_explicit_labels(true);
+                let mut out_props = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        focus.begin(ui, None, false);
+                        let _ = paint_properties_left_rail(
+                            ui,
+                            &mut focus,
+                            layout,
+                            (app_id, "Megabonk"),
+                            GamePropertiesTab::Compatibility,
+                            &GamePropertiesTab::ALL,
+                            false,
+                            (1.0, 1.0),
+                            RailProfile::OdinWide,
+                        );
+                        let left = layout.content_rect.left() + 36.0;
+                        let width = layout.content_rect.width() - 72.0;
+                        let tool_rect = Rect::from_min_size(pos2(left, drawer.top() + 24.0), vec2(width, 64.0));
+                        let _ = paint_properties_card_dropdown(
+                            ui,
+                            &mut focus,
+                            compat_tool_id,
+                            tool_rect,
+                            layout.content_rect,
+                            t!("Compatibility tool"),
+                            None,
+                            "Proton Experimental",
+                            1.0,
+                        );
+                        let _ = paint_launch_preview_section(
+                            ui,
+                            &mut focus,
+                            left,
+                            width,
+                            tool_rect.bottom() + 12.0,
+                            app_id,
+                            "Proton Experimental + FEX",
+                            Some("Proton 9.0"),
+                            true,
+                            1.0,
+                        );
+                        focus.end(&[GamePropertiesTab::Compatibility.id()], GamePropertiesTab::Compatibility.id());
+                    },
+                );
+                out_props.textures_delta.clear();
+
+                let (rail_rect, _) = focus.focused().expect("focused Compatibility rail tab");
+                assert_eq!(
+                    crate::bigpicture::qa_state::lookup_explicit_label(focus.current, rail_rect).as_deref(),
+                    Some(GamePropertiesTab::Compatibility.label()),
+                    "Compatibility left-rail tab ({lang:?})"
+                );
+                let compat_rect = ctx.read_response(compat_tool_id).expect("bp-manage-compat-tool").interact_rect;
+                assert_eq!(
+                    crate::bigpicture::qa_state::lookup_explicit_label(Some(compat_tool_id), compat_rect).as_deref(),
+                    Some(t!("Compatibility tool")),
+                    "bp-manage-compat-tool ({lang:?})"
+                );
+                let reset_rect = ctx.read_response(reset_compat_id).expect("bp-manage-reset-compat").interact_rect;
+                assert_eq!(
+                    crate::bigpicture::qa_state::lookup_explicit_label(Some(reset_compat_id), reset_rect).as_deref(),
+                    Some(t!("Reset compatibility preference")),
+                    "bp-manage-reset-compat ({lang:?})"
+                );
+
+                // Part B: Compatibility D01 dropdown (trailing Cancel in `options`, `last_is_cancel = true`).
+                let compat_opts = [t!("Automatic"), "Proton Experimental", "GE-Proton9-25", t!("Cancel")];
+                let mut dd_focus = Focus::default();
+                crate::bigpicture::qa_state::begin_explicit_labels(true);
+                let mut out_dd = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        dd_focus.begin(ui, None, false);
+                        let outcome = paint_properties_d01_dropdown(
+                            ui,
+                            &mut dd_focus,
+                            viewport,
+                            drawer,
+                            t!("Compatibility tool"),
+                            &compat_opts,
+                            1,
+                            false,
+                            true,
+                            1.0,
+                        );
+                        assert!(matches!(outcome, SpDropdownOutcome::Open));
+                    },
+                );
+                out_dd.textures_delta.clear();
+
+                let (dd_focused_rect, _) = dd_focus.focused().expect("focused D01 compat option");
+                assert_eq!(
+                    crate::bigpicture::qa_state::lookup_explicit_label(dd_focus.current, dd_focused_rect).as_deref(),
+                    Some("Proton Experimental"),
+                    "focused D01 compat option ({lang:?})"
+                );
+                for (idx, expected) in compat_opts.iter().enumerate() {
+                    let opt_id = properties_dropdown_option_id(t!("Compatibility tool"), idx);
+                    let opt_rect = ctx.read_response(opt_id).expect("D01 compat option rect").interact_rect;
+                    assert_eq!(
+                        crate::bigpicture::qa_state::lookup_explicit_label(Some(opt_id), opt_rect).as_deref(),
+                        Some(*expected),
+                        "D01 compat option {idx} ({lang:?})"
+                    );
+                }
+
+                // Part C: Properties D01 dropdown with `append_cancel = true` resolves Cancel row too.
+                let res_opts = ["Default", "1920x1080"];
+                let cancel_id = properties_dropdown_cancel_id("Maximum game resolution");
+                let mut res_focus = Focus::default();
+                res_focus.current = Some(cancel_id);
+                crate::bigpicture::qa_state::begin_explicit_labels(true);
+                let mut out_res = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        res_focus.begin(ui, None, false);
+                        let outcome = paint_properties_d01_dropdown(
+                            ui,
+                            &mut res_focus,
+                            viewport,
+                            drawer,
+                            "Maximum game resolution",
+                            &res_opts,
+                            0,
+                            true,
+                            false,
+                            1.0,
+                        );
+                        assert!(matches!(outcome, SpDropdownOutcome::Open));
+                    },
+                );
+                out_res.textures_delta.clear();
+                let (cancel_rect, _) = res_focus.focused().expect("focused D01 Cancel row");
+                assert_eq!(
+                    crate::bigpicture::qa_state::lookup_explicit_label(res_focus.current, cancel_rect).as_deref(),
+                    Some(t!("Cancel")),
+                    "D01 appended Cancel row ({lang:?})"
+                );
+
+                // When QA capture is disabled, lookup returns None.
+                crate::bigpicture::qa_state::begin_explicit_labels(false);
+                assert_eq!(
+                    crate::bigpicture::qa_state::lookup_explicit_label(res_focus.current, cancel_rect),
+                    None
+                );
+            });
         }
     }
 }
