@@ -10,28 +10,28 @@ const WASH_SIGMA_CSS: f32 = 8.0;
 /// Official SteamOS 1080p OSK reference DPR (`1353.5 × 761.5 CSS → 1920 × 1080 px`).
 pub(crate) const OSK_REFERENCE_DPR: f32 = 1.42;
 /// Centered OSK shell width in CSS px (`tb1d3.osk.*` & `osk.default`: `x = 35..1319 CSS`).
-pub(crate) const OSK_PANEL_WIDTH_CSS: f32 = 1284.0;
-/// Inner key row width in CSS px (`1284 - pad_left(1) - pad_right(3)`).
-pub(crate) const OSK_INNER_ROW_WIDTH_CSS: f32 = 1280.0;
+pub(crate) const OSK_PANEL_WIDTH_CSS: f32 = 1280.0;
+/// Inner key row width in CSS px (`1280 - pad_left(1) - pad_right(3)`).
+pub(crate) const OSK_INNER_ROW_WIDTH_CSS: f32 = 1276.0;
 /// Shell padding `[top, right, bottom, left]` in CSS px from `tb1d3.osk.*.layout.json`.
 pub(crate) const OSK_SHELL_PAD_TOP_CSS: f32 = 3.0;
 pub(crate) const OSK_SHELL_PAD_RIGHT_CSS: f32 = 3.0;
 pub(crate) const OSK_SHELL_PAD_BOTTOM_CSS: f32 = 1.0;
 pub(crate) const OSK_SHELL_PAD_LEFT_CSS: f32 = 1.0;
 /// Uniform inter-key seam in CSS px (`#23262E` panel color showing between caps).
-pub(crate) const OSK_KEY_GAP_CSS: f32 = 3.0;
+pub(crate) const OSK_KEY_GAP_CSS: f32 = 2.0;
 /// Painted keycap height in CSS px (`44.0 CSS = 62.48 px` at `1.42×`).
 pub(crate) const OSK_KEY_HEIGHT_CSS: f32 = 44.0;
-/// Full key row pitch in CSS px (`44.0 + 3.0 = 47.0 CSS = 66.74 px` at `1.42×`).
-pub(crate) const OSK_ROW_PITCH_CSS: f32 = 47.0;
+/// Full key row pitch in CSS px (`44.0 + 2.0 = 46.0 CSS = 65.32 px` at `1.42×`).
+pub(crate) const OSK_ROW_PITCH_CSS: f32 = 46.0;
 /// Standard SteamOS keycap corner radius (`r = 0` square caps).
 pub(crate) const OSK_KEY_RADIUS_CSS: f32 = 0.0;
 /// Standard 5-row English OSK height in CSS px (`osk.default`, `tb1d3.osk.shift`).
-pub(crate) const OSK_STANDARD_HEIGHT_CSS: f32 = 239.0;
+pub(crate) const OSK_STANDARD_HEIGHT_CSS: f32 = 232.0;
 /// Top candidate / preview strip height in CSS px (`osk.zh-pinyin`, `tb1d3.osk.symbols*`).
-pub(crate) const OSK_CANDIDATE_BAR_HEIGHT_CSS: f32 = 24.0;
-/// 5-row OSK height with `24 CSS` Chinese candidate / preview bar (`239 + 24 = 263 CSS`).
-pub(crate) const OSK_WITH_CANDIDATE_HEIGHT_CSS: f32 = 263.0;
+pub(crate) const OSK_CANDIDATE_BAR_HEIGHT_CSS: f32 = 28.0;
+/// 5-row OSK height with `28 CSS` Chinese candidate / preview bar (`232 + 28 = 260 CSS`).
+pub(crate) const OSK_WITH_CANDIDATE_HEIGHT_CSS: f32 = 260.0;
 /// Emoji picker panel height in CSS px (`tb1d3.osk.emoji`: 47 cat + 3×44 grid + 47 bottom + 4 pad).
 pub(crate) const OSK_EMOJI_PANEL_HEIGHT_CSS: f32 = 230.0;
 /// OSK panel shell & inter-key seam color (`#23262E`).
@@ -94,8 +94,8 @@ pub(crate) fn steam_osk_single_css_scale(
     s.min(reference_css)
 }
 
-/// Compute exact `TB-1d-3` SteamOS OSK shell, `24 CSS` candidate bar, and
-/// 5 key rows (`h = 44 CSS`, `gap = 3 CSS`, `w = 1284 CSS`, `#23262E`).
+/// Compute exact `TB-1d-3` SteamOS OSK shell, `28 CSS` candidate bar, and
+/// 5 key rows (`h = 44 CSS`, `gap = 2 CSS`, `w = 1280 CSS`, `#23262E`).
 pub(crate) fn layout_steam_osk_panel(
     screen: Rect,
     scale: f32,
@@ -151,9 +151,9 @@ pub(crate) fn layout_steam_osk_panel(
         SteamOskPanelMode::Standard | SteamOskPanelMode::Emoji => (None, inner_rect.top()),
     };
 
-    let cap_inset_l = 3.0 * s;
+    let cap_inset_l = 0.0;
     let cap_inset_r = 0.0 * s;
-    let cap_inset_t = 1.75 * s;
+    let cap_inset_t = 0.0;
     let cap_w = (inner_w - cap_inset_l - cap_inset_r).max(0.0);
     let rows = std::array::from_fn(|i| {
         let y = rows_top + i as f32 * row_pitch + cap_inset_t;
@@ -177,7 +177,7 @@ pub(crate) fn layout_steam_osk_panel(
 }
 
 /// Paint the `TB-1d-3` OSK outer gutters (`rgba(0,0,0,0.70)`) and centered
-/// `1284 CSS` `#23262E` `r = 0` shell backing.
+/// `1280 CSS` `#23262E` `r = 0` shell backing.
 pub(crate) fn paint_steam_osk_shell(p: &Painter, screen: Rect, layout: &SteamOskPanelLayout) {
     if !screen.is_finite()
         || !layout.outer_band.is_finite()
@@ -306,32 +306,32 @@ mod tests {
     }
 
     #[test]
-    fn tb1d3_osk_shell_geometry_matches_1284_css_and_single_142_scale() {
+    fn re5_osk_shell_geometry_matches_1280_css_and_single_142_scale() {
         // 1353.5x761.5 CSS @ 1.0 (DPR 1.42 applied at rasterizer)
         let css_vp = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 761.5));
         let std_lay = layout_steam_osk_panel(css_vp, 1.0, SteamOskPanelMode::Standard, false);
-        assert!((std_lay.shell_rect.width() - 1284.0).abs() < 1e-3);
-        assert!((std_lay.shell_rect.height() - 239.0).abs() < 1e-3);
-        assert!((std_lay.shell_rect.top() - 522.5).abs() < 1e-3);
-        assert!((std_lay.inner_rect.width() - 1280.0).abs() < 1e-3);
+        assert!((std_lay.shell_rect.width() - 1280.0).abs() < 1e-3);
+        assert!((std_lay.shell_rect.height() - 232.0).abs() < 1e-3);
+        assert!((std_lay.shell_rect.top() - 529.5).abs() < 1e-3);
+        assert!((std_lay.inner_rect.width() - 1276.0).abs() < 1e-3);
         assert!((std_lay.key_height - 44.0).abs() < 1e-3);
-        assert!((std_lay.key_gap - 3.0).abs() < 1e-3);
+        assert!((std_lay.key_gap - 2.0).abs() < 1e-3);
         assert!(std_lay.candidate_bar.is_none());
         for row in std_lay.rows {
             assert!((row.height() - 44.0).abs() < 1e-3);
         }
         for pair in std_lay.rows.windows(2) {
-            assert!((pair[1].top() - pair[0].bottom() - 3.0).abs() < 1e-3);
+            assert!((pair[1].top() - pair[0].bottom() - 2.0).abs() < 1e-3);
         }
 
-        // Chinese Pinyin / Symbols with 24 CSS top candidate bar -> 263 CSS total
+        // Chinese Pinyin / Symbols with 28 CSS top candidate bar -> 263 CSS total
         let zh_lay = layout_steam_osk_panel(css_vp, 1.0, SteamOskPanelMode::WithCandidateBar, false);
-        assert!((zh_lay.shell_rect.height() - 263.0).abs() < 1e-3);
-        assert!((zh_lay.shell_rect.top() - 498.5).abs() < 1e-3);
-        let cand = zh_lay.candidate_bar.expect("24 CSS candidate bar");
-        assert!((cand.height() - 24.0).abs() < 1e-3);
-        assert!((cand.width() - 1280.0).abs() < 1e-3);
-        assert!((cand.top() - 501.5).abs() < 1e-3);
+        assert!((zh_lay.shell_rect.height() - 260.0).abs() < 1e-3);
+        assert!((zh_lay.shell_rect.top() - 501.5).abs() < 1e-3);
+        let cand = zh_lay.candidate_bar.expect("28 CSS candidate bar");
+        assert!((cand.height() - 28.0).abs() < 1e-3);
+        assert!((cand.width() - 1276.0).abs() < 1e-3);
+        assert!((cand.top() - 504.5).abs() < 1e-3);
 
         // Emoji mode -> 230 CSS total
         let emoji_lay = layout_steam_osk_panel(css_vp, 1.0, SteamOskPanelMode::Emoji, false);
@@ -343,9 +343,9 @@ mod tests {
         let s = steam_osk_single_css_scale(odin, 1.7665, 1.0);
         assert!((s - 1.42).abs() < 1e-4);
         let px_lay = layout_steam_osk_panel(odin, s, SteamOskPanelMode::Standard, false);
-        assert!((px_lay.shell_rect.width() - 1284.0 * 1.42).abs() < 0.1);
+        assert!((px_lay.shell_rect.width() - 1280.0 * 1.42).abs() < 0.1);
         assert!((px_lay.key_height - 44.0 * 1.42).abs() < 0.1);
-        assert!((px_lay.key_gap - 3.0 * 1.42).abs() < 0.1);
+        assert!((px_lay.key_gap - 2.0 * 1.42).abs() < 0.1);
 
         // Paint shell verifies #23262E r=0 backing and flanking gutters
         let ctx = Context::default();

@@ -1657,7 +1657,7 @@ enum KeyOp {
     ToggleMasterBar,
     ToggleCtrl,
     ToggleAlt,
-    ToggleFnPage,
+    ToggleUtilityPage,
 }
 
 impl KeyOp {
@@ -1676,6 +1676,7 @@ enum CapStyle {
     ActiveModifier,
     Accent,
     Utility,
+    UtilityIcon(steam_osk::SteamOskUtilityIcon),
 }
 
 struct RenderedCap {
@@ -1770,6 +1771,16 @@ struct SteamOskGeometry {
 impl SteamOskGeometry {
     fn measure(s: f32, state: &OskState) -> Self {
         let k = (if s.is_finite() && s > 0.0 { s } else { 1.0 }) * state.prefs.scale_factor();
+        let exact = state.theme_preset == OskThemePreset::SteamDeckDefault;
+        if exact && state.steam_extra_page != SteamExtraPage::Emoji {
+            let key = (OSK_KEY_HEIGHT_CSS * k).max(paint::MIN_HIT_TARGET_PX);
+            let candidate = if state.pinyin_enabled && !state.pinyin.is_empty() { 28.0 * k } else { 0.0 };
+            let candidate_hit = if candidate > 0.0 { candidate.max(paint::MIN_HIT_TARGET_PX) } else { 0.0 };
+            let row_gap = 2.0 * k;
+            return Self { total: 5.0 * key + 4.0 * row_gap + 4.0*k + candidate_hit,
+                key, utility: 0.0, row_gap, top: 3.0*k, bottom: k,
+                candidate_ink: candidate, candidate_hit, scale: k };
+        }
         let key = (OSK_KEY_HEIGHT_CSS * k).max(paint::MIN_HIT_TARGET_PX);
         let composing = state.pinyin_enabled && !state.pinyin.is_empty();
         let candidate_ink = if composing { 28.0 * k } else { 0.0 };
@@ -1786,17 +1797,16 @@ impl SteamOskGeometry {
         let top = gutters * (top_weight / 19.0);
         let bottom = gutters * (bottom_weight / 19.0);
         let row_gap = (gutters - top - bottom) / 4.0;
-        let utility = if state.master_bar { key } else { 0.0 };
+        let utility = 0.0;
         let emoji_shell = state.steam_extra_page == SteamExtraPage::Emoji
             && state.theme_preset == OskThemePreset::SteamDeckDefault
-            && !state.master_bar
             && !composing;
         let total = if emoji_shell {
             (EMOJI_PANEL_HEIGHT_CSS * k)
                 .max(2.0 * EMOJI_CATEGORY_BAR_HEIGHT_CSS * k + 3.0 * key + 4.0 * k)
         } else {
             5.0 * key + gutters + candidate_hit
-                + if state.master_bar { utility + row_gap * 1.2 } else { 0.0 }
+
         };
         Self { total, key, utility, row_gap, top, bottom, candidate_ink, candidate_hit, scale: k }
     }
@@ -1885,21 +1895,6 @@ fn steam_osk_cells(left: f32, y: f32, width: f32, height: f32, gap: f32,
         x = right + gap;
         r
     }).collect()
-}
-
-// Add a direct entry only by sharing Space's spare width. The existing
-// Emoji -> Symbols tab stays reachable on narrower panels.
-fn steam_symbols_entry_cells(space: Rect, gap: f32, peer_width: f32) -> Option<(Rect, Rect)> {
-    let min = paint::MIN_HIT_TARGET_PX;
-    let available = space.width() - gap - min;
-    if space.height() < min || available < min {
-        return None;
-    }
-    let cut = space.left() + peer_width.clamp(min, available);
-    Some((
-        Rect::from_min_max(space.min, pos2(cut, space.bottom())),
-        Rect::from_min_max(pos2(cut + gap, space.top()), space.max),
-    ))
 }
 
 fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f32, f32) {
@@ -2052,6 +2047,28 @@ pub fn overlay_height(screen: Rect, s: f32, state: &OskState) -> f32 {
 
 fn first_char(s: &str) -> char {
     s.chars().next().unwrap_or(' ')
+}
+
+// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges
+#[inline]
+fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
+    use i18n::Lang::*;
+    let localized = match (token, i18n::language()) {
+        ("#Key_Backspace", French) => "Retour arr.",
+        ("#Key_Backspace", Spanish) => "Retroceso",
+        ("#Key_Caps", French) => "Verr.",
+        ("#Key_Caps", Spanish) => "Mayús",
+        ("#Key_Enter", French) => "Entrée",
+        ("#Key_Enter", Spanish) => "Intro",
+        ("#Key_Shift", French) => "Maj",
+        ("#Key_Shift", Spanish) => "Mayús",
+        ("#Key_Paste", SimplifiedChinese) => "粘贴",
+        ("#Key_Paste", Russian) => "Вставить",
+        ("#Key_Paste", French) => "Coller",
+        ("#Key_Paste", Spanish) => "Pegar",
+        _ => fallback,
+    };
+    localized.to_owned()
 }
 
 fn key_legends<'a>(base: &'a str, shifted: &'a str, shift: bool, caps: bool) -> (&'a str, &'a str) {
@@ -2437,7 +2454,7 @@ fn draw_panel(
     armed: bool,
 ) -> Vec<OverlayAction> {
     let (grid_left, grid_w, bottom_pad, gap_x) = if let Some(g) = steam_metrics {
-        (panel.left() + g.scale, (panel.width() - 4.0 * g.scale).max(0.0), g.bottom, 3.0 * g.scale)
+        (panel.left() + g.scale, (panel.width() - 4.0 * g.scale).max(0.0), g.bottom, 2.0 * g.scale)
     } else {
         let w = (panel.width() - (28.0 * s).clamp(16.0, 48.0)).min(1680.0 * s).max(0.0);
         (panel.center().x - w * 0.5, w, pad_y, gap)
@@ -2724,7 +2741,7 @@ fn draw_panel(
     }
 
     // Optional Master-Keyboard utility / F1..F12 bar.
-    if state.master_bar {
+    if state.master_bar && !steam_skin {
         paint_master_row(
             state,
             &panel_ui,
@@ -2762,6 +2779,12 @@ fn draw_panel(
         Some(t!("Pick 1st"))
     };
     let next_lang_hint = state.next_layout_short_label();
+    let multi_ime = state.allowed_layout_cycle().len() > 1;
+    let steam_backspace = re5_steam_loc_or("#Key_Backspace", "Backspace");
+    let steam_caps = re5_steam_loc_or("#Key_Caps", "Caps");
+    let steam_enter = re5_steam_loc_or("#Key_Enter", "Enter");
+    let steam_shift = re5_steam_loc_or("#Key_Shift", "Shift");
+    let steam_paste = re5_steam_loc_or("#Key_Paste", "Paste");
 
     // Register & paint calibrated Steam Emoji category bar before creating `push_cap`
     // so `state`, `caps`, `op_triggered`, and `pointer_down_cap` have disjoint borrows.
@@ -2907,13 +2930,13 @@ fn draw_panel(
             push_cap(page.tab_id(), tabs[i], label, None, None, style, KeyOp::SteamPage(page), None, None);
         }
         push_cap(
-            Id::unique(("bp-osk-k", 0usize, 13usize)), tabs[2], t!("Delete"), None, Some("X"),
+            Id::unique(("bp-osk-k", 0usize, 13usize)), tabs[2], &steam_backspace, None, Some("X"),
             CapStyle::Modifier, KeyOp::Action(OverlayAction::Backspace), None, None,
         );
         // Submit through the same owner path as the main keyboard, with
         // a page-specific touch ID so a press cannot migrate between tabs.
         push_cap(
-            extra_page.done_id(), tabs[3], go_label, None, Some("R2"),
+            extra_page.done_id(), tabs[3], &steam_enter, None, Some("R2"),
             CapStyle::Modifier, KeyOp::Action(OverlayAction::Submit), None, None,
         );
         y += key_h + gap;
@@ -2976,7 +2999,7 @@ fn draw_panel(
         push_cap(
             Id::unique(("bp-osk-k", 0usize, 13usize)),
             x0[13],
-            t!("Delete"),
+            if steam_skin { &steam_backspace } else { t!("Delete") },
             None,
             Some("X"),
             CapStyle::Modifier,
@@ -2995,15 +3018,18 @@ fn draw_panel(
         push_cap(
             Id::unique(("bp-osk-k", 1usize, 0usize)),
             x1[0],
-            if draft { t!("End") } else if shift { "⇧ Tab" } else { "Tab" },
+            if steam_skin { "Tab" } else if draft { t!("End") } else if shift { "⇧ Tab" } else { "Tab" },
             None,
             None,
             if shift { CapStyle::ActiveModifier } else { CapStyle::Modifier },
-            KeyOp::Action(if draft { OverlayAction::End } else { OverlayAction::Tab }),
+            KeyOp::Action(if draft && !steam_skin { OverlayAction::End } else { OverlayAction::Tab }),
             (!draft).then_some(KeyOp::Action(OverlayAction::BackTab)),
             (!draft).then_some("⇧ Tab"),
         );
         for (ci, (lo, hi, _)) in r1.iter().enumerate() {
+            let (lo, hi) = if steam_skin && pinyin_enabled {
+                match ci { 10 => ("「", "『"), 11 => ("」", "』"), 12 => ("、", "、"), _ => (*lo, *hi) }
+            } else { (*lo, *hi) };
             let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
             let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
             let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
@@ -3022,7 +3048,7 @@ fn draw_panel(
         push_cap(
             Id::unique(("bp-osk-k", 2usize, 0usize)),
             x2[0],
-            t!("Caps"),
+            if steam_skin { &steam_caps } else { t!("Caps") },
             None,
             Some("L3"),
             if caps_lock { CapStyle::ActiveModifier } else { CapStyle::Modifier },
@@ -3040,7 +3066,7 @@ fn draw_panel(
         push_cap(
             submit_key_id(),
             x2[12],
-            commit_label.unwrap_or(go_label),
+            if steam_skin { &steam_enter } else { commit_label.unwrap_or(go_label) },
             None,
             Some("R2"),
             if steam_skin && preset == OskThemePreset::SteamDeckDefault && !composing {
@@ -3068,28 +3094,68 @@ fn draw_panel(
         } else {
             CapStyle::Modifier
         };
-        push_cap(Id::unique(("bp-osk-k", 3usize, 0usize)), x3[0], "Shift", None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
+        push_cap(Id::unique(("bp-osk-k", 3usize, 0usize)), x3[0], if steam_skin { &steam_shift } else { "Shift" }, None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
         for (ci, (lo, hi)) in r3.iter().enumerate() {
+            let (lo, hi) = if steam_skin && pinyin_enabled {
+                match ci { 7 => ("，", "<"), 8 => ("。", ">"), 9 => ("？", "/"), _ => (*lo, *hi) }
+            } else { (*lo, *hi) };
             let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
             let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
             let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
             let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
             push_cap(Id::unique(("bp-osk-k", 3usize, ci + 1)), x3[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
         }
-        push_cap(Id::unique(("bp-osk-k", 3usize, 11usize)), x3[11], "Shift", None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
+        push_cap(Id::unique(("bp-osk-k", 3usize, 11usize)), x3[11], if steam_skin { &steam_shift } else { "Shift" }, None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
         y += key_h + gap;
 
         Id::unique(("bp-osk-k", 2usize, 5usize))
     };
 
     // Row 4: Fn (1.2) + EN/RU (1.2) + Emoji (1.3) + Space (4.9, Y) + Left (1.1, LB) + Right (1.1, RB) + Paste (2.1) + Hide (2.3, B)
-    if !painted_steam_emoji_panel {
+    if !painted_steam_emoji_panel && steam_skin {
+        use steam_osk::SteamOskUtilityIcon as Icon;
+        let fixed = if multi_ime {
+            vec![(0, 0.082), (1, 0.082), (3, 0.07), (4, 0.07), (5, 0.082), (6, 0.082)]
+        } else {
+            vec![(0, 0.082), (2, 0.07), (3, 0.07), (4, 0.082), (5, 0.082)]
+        };
+        let columns = row(y, key_h, &vec![1.0; if multi_ime { 7 } else { 6 }], &fixed);
+        let space_idx = if multi_ime { 2 } else { 1 };
+        let extra = if in_steam_extra { KeyOp::SteamPage(SteamExtraPage::Keyboard) }
+            else if steam_extra_pages { KeyOp::SteamPage(SteamExtraPage::Emoji) } else { KeyOp::ToggleEmoji };
+        push_cap(SteamExtraPage::Emoji.entry_id(), columns[0], "", None, None,
+            CapStyle::UtilityIcon(Icon::Emoji), extra, None, None);
+        if multi_ime {
+            push_cap(Id::unique(("bp-osk-k", 4usize, 1usize)), columns[1], "", None, None,
+                CapStyle::UtilityIcon(Icon::Globe), KeyOp::ToggleLang, None, None);
+        }
+        push_cap(Id::unique(("bp-osk-k", 4usize, 2usize)), columns[space_idx], "", None, Some("Y"),
+            CapStyle::Char, KeyOp::Action(OverlayAction::Char(' ')), None, None);
+        for (column, id, top_icon, bottom_icon, up, horizontal) in [
+            (space_idx+1, 3usize, Icon::ArrowUp, Icon::ArrowLeft, OverlayAction::PageUp, OverlayAction::CaretLeft),
+            (space_idx+2, 4usize, Icon::ArrowDown, Icon::ArrowRight, OverlayAction::PageDown, OverlayAction::CaretRight),
+        ] {
+            let cell = columns[column];
+            let seam = gap_x.min(cell.height() * 0.25);
+            let top = Rect::from_min_max(cell.min, pos2(cell.right(), cell.center().y - seam * 0.5));
+            let bottom = Rect::from_min_max(pos2(cell.left(), cell.center().y + seam * 0.5), cell.max);
+            push_cap(Id::unique(("bp-osk-vertical", id)), top, "", None, None,
+                CapStyle::UtilityIcon(top_icon), KeyOp::Action(up), None, None);
+            push_cap(Id::unique(("bp-osk-k", 4usize, id)), bottom, "", None, None,
+                CapStyle::UtilityIcon(bottom_icon), KeyOp::Action(horizontal), None, None);
+        }
+        push_cap(Id::unique(("bp-osk-k", 4usize, 5usize)), columns[space_idx+3], &steam_paste, None, None,
+            CapStyle::Modifier, KeyOp::Action(OverlayAction::Paste), None, None);
+        push_cap(Id::unique(("bp-osk-k", 4usize, 6usize)), columns[space_idx+4], "", None, None,
+            CapStyle::UtilityIcon(Icon::DismissKeyboard),
+            if back_to_keyboard { KeyOp::SteamPage(SteamExtraPage::Keyboard) } else { KeyOp::Action(OverlayAction::Hide) }, None, None);
+    } else if !painted_steam_emoji_panel {
     let w4 = [1.2, 1.2, 1.3, 4.9, 1.1, 1.1, 2.1, 2.3];
     let x4 = row(y, key_h, &w4, &[(0, 0.082), (1, 0.082), (2, 0.07), (4, 0.07), (5, 0.07), (6, 0.094), (7, 0.117)]);
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 0usize)),
         x4[0],
-        if draft { t!("Line start") } else { "Fn" },
+        if draft { t!("Line start") } else { "Tools" },
         None,
         None,
         if master_bar { CapStyle::ActiveModifier } else { CapStyle::Utility },
@@ -3121,16 +3187,7 @@ fn draw_panel(
         None,
         None,
     );
-    let mut space = x4[3];
-    if steam_extra_pages && !in_steam_extra
-        && let Some((symbols, remaining)) = steam_symbols_entry_cells(space, gap_x, x4[2].width())
-    {
-        push_cap(
-            SteamExtraPage::Symbols.entry_id(), symbols, "123", None, None,
-            CapStyle::Modifier, KeyOp::SteamPage(SteamExtraPage::Symbols), None, None,
-        );
-        space = remaining;
-    }
+    let space = x4[3];
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 2usize)),
         space,
@@ -3760,7 +3817,7 @@ fn draw_panel(
             }
             KeyOp::ToggleCtrl => state.ctrl = !state.ctrl,
             KeyOp::ToggleAlt => state.alt = !state.alt,
-            KeyOp::ToggleFnPage => state.fn_keys_page = !state.fn_keys_page,
+            KeyOp::ToggleUtilityPage => state.fn_keys_page = !state.fn_keys_page,
         }
         // The caller may change text fields immediately after applying this
         // action. Do not replay additional releases into the next field.
@@ -3809,7 +3866,7 @@ fn paint_master_row(
             ("Del", CapStyle::Utility, KeyOp::Action(OverlayAction::ForwardDelete)),
             ("All", CapStyle::Utility, KeyOp::Action(OverlayAction::SelectAll)),
             (t!("Copy"), CapStyle::Utility, KeyOp::Action(OverlayAction::Copy)),
-            ("F1-F12", CapStyle::Modifier, KeyOp::ToggleFnPage),
+            ("F1-F12", CapStyle::Modifier, KeyOp::ToggleUtilityPage),
         ];
         let weights = [1.0; 11];
         let rects = row_rects(left, y, width, h, gap, &weights);
@@ -3825,7 +3882,7 @@ fn paint_master_row(
         let rects = row_rects(left, y, width, h, gap, &weights);
         let items: Vec<(String, CapStyle, KeyOp)> = std::iter::once(("Esc".to_string(), CapStyle::Utility, KeyOp::Action(OverlayAction::Escape)))
             .chain((1u8..=12).map(|n| (format!("F{n}"), CapStyle::Utility, KeyOp::Action(OverlayAction::FunctionKey(n)))))
-            .chain(std::iter::once(("Fn".to_string(), CapStyle::ActiveModifier, KeyOp::ToggleFnPage)))
+            .chain(std::iter::once(("Tools".to_string(), CapStyle::ActiveModifier, KeyOp::ToggleUtilityPage)))
             .collect();
         for (i, (label, style, op)) in items.into_iter().enumerate() {
             let id = Id::unique(("bp-osk-m", 1usize, i));
@@ -3877,6 +3934,7 @@ fn steam_osk_key_kind(style: CapStyle) -> steam_osk::SteamOskKeyKind {
         CapStyle::Char => Kind::Character,
         CapStyle::ExtraCharacter(fallback) => Kind::ExtraCharacter(fallback),
         CapStyle::Modifier | CapStyle::Utility => Kind::Modifier,
+        CapStyle::UtilityIcon(icon) => Kind::UtilityIcon(icon),
         CapStyle::OneShotShift => Kind::OneShotShift,
         CapStyle::ActiveModifier | CapStyle::Accent => Kind::ToggleOn,
     }
@@ -3985,7 +4043,7 @@ fn paint_key_cap_with_face(
             effective_colors.key_secondary_text = Color32::from_white_alpha(STEAM_OSK_SHIFT_LABEL_ALPHA);
             let shift_state = if matches!(style, CapStyle::OneShotShift) {
                 Some(SteamOskShiftVisual::OneShot)
-            } else if primary == "Shift" {
+            } else if matches!(hint, Some(SteamGlyph::Lt)) {
                 Some(if matches!(style, CapStyle::ActiveModifier) {
                     SteamOskShiftVisual::Locked
                 } else {
@@ -4036,7 +4094,7 @@ fn paint_key_cap_with_face(
         } else {
             match style {
                 CapStyle::Char | CapStyle::ExtraCharacter(_) => osk_colors.key_idle,
-                CapStyle::Modifier | CapStyle::Utility => osk_colors.key_modifier,
+                CapStyle::Modifier | CapStyle::Utility | CapStyle::UtilityIcon(_) => osk_colors.key_modifier,
                 CapStyle::OneShotShift => osk_colors.key_oneshot_shift,
                 CapStyle::ActiveModifier | CapStyle::Accent => osk_colors.key_accent,
             }
@@ -4053,7 +4111,7 @@ fn paint_key_cap_with_face(
         let base = match style {
             CapStyle::Char | CapStyle::ExtraCharacter(_) => w::mix(t.raised, Color32::from_rgb(36, 44, 58), 0.55),
             CapStyle::Modifier => w::mix(t.surface, Color32::from_rgb(24, 30, 42), 0.65),
-            CapStyle::Utility => w::mix(t.surface, Color32::from_rgb(20, 26, 36), 0.72),
+            CapStyle::Utility | CapStyle::UtilityIcon(_) => w::mix(t.surface, Color32::from_rgb(20, 26, 36), 0.72),
             CapStyle::OneShotShift | CapStyle::ActiveModifier => w::mix(t.raised, t.accent, 0.36),
             CapStyle::Accent => t.accent,
         };
@@ -6571,29 +6629,28 @@ mod tests {
         assert!(render(&mut state, 1.0, OskInput::default()).is_empty());
 
         let hit = |id| state.last_caps.iter().find(|(cap, _)| *cap == id).unwrap().1;
-        let symbols = hit(Symbols.entry_id());
         let space = hit(Id::unique(("bp-osk-k", 4usize, 2usize)));
-        assert!(hit(Emoji.entry_id()).right() < symbols.left() && symbols.right() < space.left());
-        assert!(symbols.width() >= paint::MIN_HIT_TARGET_PX && space.width() >= paint::MIN_HIT_TARGET_PX);
-
-        state.focus.current = Some(Symbols.entry_id());
+        assert!(hit(Emoji.entry_id()).right() < space.left());
+        assert!(space.width() >= paint::MIN_HIT_TARGET_PX);
+        assert!(!state.focus.exists(Symbols.entry_id()));
+        state.focus.current = Some(Emoji.entry_id());
         assert!(render(&mut state, 1.1, OskInput { confirm: true, rt: true, ..Default::default() }).is_empty());
-        assert_eq!((state.steam_extra_page, state.focus.current), (Symbols, Some(Symbols.tab_id())));
+        assert_eq!((state.steam_extra_page, state.focus.current), (Emoji, Some(Emoji.tab_id())));
         assert!(state.last_caps.is_empty());
         assert_no_pending_input(&state);
 
         assert!(render(&mut state, 1.2, OskInput::default()).is_empty());
-        state.focus.current = Some(Emoji.tab_id());
+        state.focus.current = Some(Symbols.tab_id());
         assert!(render(&mut state, 1.3, confirm()).is_empty());
-        assert_eq!((state.steam_extra_page, state.focus.current), (Emoji, Some(Emoji.tab_id())));
+        assert_eq!((state.steam_extra_page, state.focus.current), (Symbols, Some(Symbols.tab_id())));
         assert!(render(&mut state, 1.4, OskInput::default()).is_empty());
-        assert!(state.focus.exists(Emoji.done_id()));
-        assert!(!state.focus.exists(Symbols.done_id()));
-        state.focus.current = Some(Emoji.done_id());
+        assert!(state.focus.exists(Symbols.done_id()));
+        assert!(!state.focus.exists(Emoji.done_id()));
+        state.focus.current = Some(Symbols.done_id());
         assert!(render(&mut state, 1.5, OskInput { back: true, rt: true, ..Default::default() }).is_empty());
-        assert_eq!((state.steam_extra_page, state.focus.current), (Keyboard, Some(Symbols.entry_id())));
+        assert_eq!((state.steam_extra_page, state.focus.current), (Keyboard, Some(Emoji.entry_id())));
         assert!(render(&mut state, 1.6, OskInput::default()).is_empty());
-        assert_eq!(state.focus.current, Some(Symbols.entry_id()));
+        assert_eq!(state.focus.current, Some(Emoji.entry_id()));
         assert_eq!((state.active_target, state.caret), (Some(owner), 5));
     }
 
@@ -6677,19 +6734,18 @@ mod tests {
     }
 
     #[test]
-    fn w52ac_steam_symbol_entry_respects_touch_floor_and_legacy_skin() {
-        use SteamExtraPage::{Emoji, Symbols};
-
+    fn re5_steam_bottom_row_respects_touch_floor_and_legacy_skin() {
         let floor = paint::MIN_HIT_TARGET_PX;
-        let gap = 3.0;
-        let area = |width| Rect::from_min_size(pos2(10.0, 25.0), vec2(width, floor));
-        assert!(steam_symbols_entry_cells(area(2.0 * floor + gap - 0.5), gap, 80.0).is_none());
-        for width in [2.0 * floor + gap, 180.0, 460.0] {
-            let (symbol, space) = steam_symbols_entry_cells(area(width), gap, 80.0).unwrap();
-            assert!(symbol.width() >= floor && space.width() >= floor);
-            assert_eq!(space.left() - symbol.right(), gap);
+        for (width, n, space_idx, fixed) in [
+            (1276.0, 7usize, 2usize, vec![(0,0.082),(1,0.082),(3,0.07),(4,0.07),(5,0.082),(6,0.082)]),
+            (1276.0, 6usize, 1usize, vec![(0,0.082),(2,0.07),(3,0.07),(4,0.082),(5,0.082)]),
+        ] {
+            let caps = steam_osk_cells(10.0, 25.0, width, floor, 2.0, &vec![1.0;n], &fixed);
+            assert_eq!(caps.len(), n);
+            assert!(caps.iter().all(|r| r.width() >= floor));
+            assert!(caps.windows(2).all(|w| (w[1].left() - w[0].right() - 2.0).abs() < 0.01));
+            assert!(caps[space_idx].width() > caps[0].width());
         }
-
         let ctx = egui::Context::default();
         let mut legacy = OskState { instant_menus: true, ..Default::default() };
         assert!(m5_run_real_overlay(&ctx, &mut legacy, 1.0, OskInput::default(), true).is_empty());
@@ -7322,9 +7378,9 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
             super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
         let en = SteamOskGeometry::measure(1.0, &state);
-        assert!((en.total - 239.0).abs() < 0.001);
-        assert!((en.key - 44.0).abs() < 0.001 && (en.row_gap - 3.0).abs() < 0.001);
-        assert!((en.top - 4.5).abs() < 0.001 && (en.bottom - 2.5).abs() < 0.001);
+        assert!((en.total - 232.0).abs() < 0.001);
+        assert!((en.key - 44.0).abs() < 0.001 && (en.row_gap - 2.0).abs() < 0.001);
+        assert!((en.top - 3.0).abs() < 0.001 && (en.bottom - 1.0).abs() < 0.001);
         let weights = [1.0; 14];
         let first = steam_osk_cells(0.0, 0.0, 1276.0, en.key, 3.0,
             &weights, &[(0, 0.033), (13, 0.117)]);
@@ -7338,7 +7394,7 @@ mod tests {
         assert_eq!(SteamOskGeometry::measure(1.0, &state).total, en.total);
         state.pinyin.push('n');
         let zh = SteamOskGeometry::measure(1.0, &state);
-        assert!((zh.total - 267.0).abs() < 0.001);
+        assert!((zh.total - 276.0).abs() < 0.001);
         assert_eq!((zh.candidate_ink, zh.candidate_hit, zh.key), (28.0, 44.0, 44.0));
         for top in [true, false] {
             let panel = zh.panel(screen, top);
@@ -7496,7 +7552,7 @@ mod tests {
             state.apply_preferences(OskPreferences { scale_pct: pct, ..Default::default() });
             state.master_bar = true;
             let g = SteamOskGeometry::measure(1.0, &state);
-            assert!(g.total > prev && g.key >= 44.0 && g.utility >= 44.0);
+            assert!(g.total > prev && g.key >= 44.0 && g.utility == 0.0);
             prev = g.total;
             let p = g.panel(screen, false);
             assert_eq!(p.center().x, screen.center().x);

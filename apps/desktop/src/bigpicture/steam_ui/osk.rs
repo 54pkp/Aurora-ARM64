@@ -42,6 +42,7 @@ pub(crate) enum SteamOskKeyKind {
     Modifier,
     OneShotShift,
     ToggleOn,
+    UtilityIcon(SteamOskUtilityIcon),
 }
 
 pub(crate) struct SteamOskHostKey<'a> {
@@ -102,7 +103,7 @@ fn cap_colors(
     }
     let (fill, ink, secondary) = match kind {
         SteamOskKeyKind::Character | SteamOskKeyKind::ExtraCharacter(_) => (colors.key_idle, colors.key_text, colors.key_secondary_text),
-        SteamOskKeyKind::Modifier => (colors.key_modifier, colors.key_text, colors.key_secondary_text),
+        SteamOskKeyKind::Modifier | SteamOskKeyKind::UtilityIcon(_) => (colors.key_modifier, colors.key_text, colors.key_secondary_text),
         SteamOskKeyKind::OneShotShift => (
             if colors.reference_action_label {
                 SpOskPalette::SHELL
@@ -222,6 +223,10 @@ pub(crate) fn paint_host_cap(
     // (0 blue border pixels across all 6 golden captures). Non-default presets & IME keep stroke.
     if focused && !ordinary_reference {
         p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
+    }
+    if let SteamOskKeyKind::UtilityIcon(icon) = cap.kind {
+        paint_steam_osk_utility_icon(&p, rect, icon, ink, s);
+        return;
     }
     if let SteamOskKeyKind::ExtraCharacter(fallback) = cap.kind {
         extra_paint::paint_label(&p, rect, cap.label, fallback, s, ink, w::font_semibold(14.0).family);
