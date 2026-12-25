@@ -579,7 +579,7 @@ pub struct QuickAccess {
     perf_profile: perf_profile::Panel,
     perf_status: perf_status::Panel,
     recording_notice: Option<String>,
-    mic_level_pct: u8,
+    mic_level_pct: Option<u8>,
     auto_scale_ui: bool,
     opened: f64,
     closing: Option<f64>,
@@ -667,7 +667,7 @@ impl QuickAccess {
             perf_profile: perf_profile::Panel::default(),
             perf_status: perf_status::Panel::default(),
             recording_notice: None,
-            mic_level_pct: 77,
+            mic_level_pct: None,
             auto_scale_ui: true,
             opened: now,
             closing: None,
@@ -4152,6 +4152,28 @@ fn steam_radio_toggle_allowed(disables_wifi: bool, ssh_active: bool) -> bool {
     !(disables_wifi && ssh_active)
 }
 
+/// Synchronize the drawer's cached microphone gain with real live provider
+/// readings. Never fabricates a synthetic fallback level when the backend
+/// reports `None`; displays `Some(0)` while muted when a live mic exists.
+fn resolve_microphone_pct(
+    cached: &mut Option<u8>,
+    live_pct: Option<u8>,
+    mic_muted: bool,
+    can_set_mic: bool,
+) -> Option<u8> {
+    if let Some(live) = live_pct {
+        *cached = Some(live.min(100));
+    } else if !can_set_mic {
+        *cached = None;
+    }
+    let effective = live_pct.map(|v| v.min(100)).or(*cached);
+    if mic_muted {
+        effective.map(|_| 0).or_else(|| can_set_mic.then_some(0))
+    } else {
+        effective
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn steam_quick_settings_rows(
     rows: &mut DrawerRows<'_>,
@@ -4163,7 +4185,7 @@ fn steam_quick_settings_rows(
     allow_partial_bottom: bool,
     standard_ui_scale: bool,
     night_mode: &mut NightModeConfig,
-    mic_level_pct: &mut u8,
+    mic_level_pct: &mut Option<u8>,
     auto_scale_ui: &mut bool,
 ) -> bool {
     use quick_settings::{QuickSettingsSectionIntent, QuickSettingsSectionsModel};
@@ -4171,28 +4193,55 @@ fn steam_quick_settings_rows(
     let ctx = rows.ui.ctx().clone();
     let sys = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (airplane_mode, wifi_enabled, mic_muted, can_set_brightness, can_set_volume) = (
+    let (
+        airplane_mode,
+        wifi_enabled,
+        mic_live_pct,
+        mic_muted,
+        can_set_brightness,
+        can_set_volume,
+        can_set_mic,
+    ) = (
         sys.airplane_mode_is_on().unwrap_or(false),
         !sys.wifi_known_disconnected(),
-        sys.controls.mic_muted.unwrap_or(false),
+        if f.app.demo || sys.controls.unavailable {
+            None
+        } else {
+            sys.mic_volume_percent.or(sys.controls.mic_volume_pct)
+        },
+        !f.app.demo
+            && !sys.controls.unavailable
+            && (sys.mic_muted || sys.controls.mic_muted.unwrap_or(false)),
         !f.app.demo && !sys.controls.unavailable && sys.can_set_brightness && sys.controls.light.is_some(),
         !f.app.demo && !sys.controls.unavailable && sys.can_set_volume && sys.controls.current.is_some(),
+        !f.app.demo && !sys.controls.unavailable && sys.can_set_mic && sys.controls.mic_source_id.is_some(),
     );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let (airplane_mode, wifi_enabled, mic_muted, can_set_brightness, can_set_volume) = (
+    let (
+        airplane_mode,
+        wifi_enabled,
+        mic_live_pct,
+        mic_muted,
+        can_set_brightness,
+        can_set_volume,
+        can_set_mic,
+    ) = (
         false,
         f.app.state.online(),
-        false,
+        sys.mic_volume_percent,
+        sys.mic_muted,
         sys.can_set_brightness && sys.brightness_percent.is_some(),
         sys.can_set_volume && sys.volume_percent.is_some(),
+        sys.can_set_mic && sys.mic_volume_percent.is_some(),
     );
+    let microphone_pct = resolve_microphone_pct(mic_level_pct, mic_live_pct, mic_muted, can_set_mic);
     let model = QuickSettingsSectionsModel {
         brightness_pct: sys.brightness_percent.unwrap_or(50).min(100),
         can_set_brightness,
         volume_pct: sys.volume_percent.unwrap_or(0).min(100),
         volume_muted: sys.volume_muted,
         can_set_volume,
-        microphone_pct: Some(if mic_muted { 0 } else { (*mic_level_pct).min(100) }),
+        microphone_pct,
         airplane_mode,
         wifi_enabled,
         bluetooth_enabled: sys.bluetooth_active(),
@@ -4251,32 +4300,24 @@ fn steam_quick_settings_rows(
             }
         }
         QuickSettingsSectionIntent::SetMicrophone(pct) => {
-            *mic_level_pct = pct.min(100);
-            play_sound(bp, f, Cue::FocusMove);
+            let clamped = pct.min(100);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !f.app.demo
                 && !bp.sys_status.controls.unavailable
-                && !bp.sys_status.controls.pending_mixer
                 && let Some(source_id) = bp.sys_status.controls.mic_source_id.clone()
             {
-                if pct == 0 {
-                    bp.system.set_mic_mute(&source_id, true, &ctx);
-                } else {
-                    if bp.sys_status.controls.mic_muted == Some(true) {
-                        bp.system.set_mic_mute(&source_id, false, &ctx);
-                    }
-                    if let Ok(cmd) =
-                        super::system::audio_mixer::set_source_gain_clamped(&source_id, u16::from(pct))
-                    {
-                        let wake = ctx.clone();
-                        let _ = f.app._rt.spawn_blocking(move || {
-                            let _ = std::process::Command::new(&cmd.program).args(&cmd.args).status();
-                            wake.request_repaint();
-                        });
-                    }
-                }
+                *mic_level_pct = Some(clamped);
+                play_sound(bp, f, Cue::FocusMove);
+                bp.system.set_mic_gain(&source_id, clamped, &ctx);
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if bp.sys_status.can_set_mic {
+                *mic_level_pct = Some(clamped);
+                play_sound(bp, f, Cue::FocusMove);
+                bp.system.set_mic_volume(clamped, Some(ctx.clone()));
+                ctx.request_repaint();
+            }
         }
         QuickSettingsSectionIntent::ToggleAirplaneMode(desired) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7973,4 +8014,89 @@ fn w105_decky_sticky_header_dpad_down_up_and_scroll_reveal() {
         "pinned sticky header BACK at deep scroll must target 0.0, got {}",
         state.scroll.target
     );
+}
+
+#[cfg(test)]
+#[test]
+fn w105_qam_mic_level_never_fabricates_77_and_tracks_live_provider_state() {
+    use super::steam_skin_switch::ActiveSkin;
+    use quick_settings::QuickSettingsSectionsModel;
+
+    // 1. Fresh QuickAccess drawer must NOT fabricate hardcoded 77%.
+    let mut drawer = QuickAccess::new(0.0, Section::System);
+    assert_eq!(drawer.mic_level_pct, None);
+    assert_ne!(drawer.mic_level_pct, Some(77));
+
+    // 2. Unavailable provider stays None (never invents a fallback value).
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, None, false, false), None);
+    assert_eq!(drawer.mic_level_pct, None);
+
+    // 3. Live provider reading (e.g. parsed from wpctl/pactl) populates and clamps cleanly.
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(64), false, true), Some(64));
+    assert_eq!(drawer.mic_level_pct, Some(64));
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(135), false, true), Some(100));
+    assert_eq!(drawer.mic_level_pct, Some(100));
+
+    // 4. Muted live source displays 0 while keeping underlying live gain in cache.
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(64), true, true), Some(0));
+    assert_eq!(drawer.mic_level_pct, Some(64));
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(64), false, true), Some(64));
+
+    // 5. Muted live source without explicit gain reading still reflects 0 when controllable.
+    let mut unknown_muted = None;
+    assert_eq!(resolve_microphone_pct(&mut unknown_muted, None, true, true), Some(0));
+
+    // 6. Disconnected / unavailable mic clears stale cached value to None.
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, None, false, false), None);
+    assert_eq!(drawer.mic_level_pct, None);
+
+    // 7. Quick Settings 4-section layout renders cleanly with microphone_pct == None.
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 41.5 * 1.42));
+    let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
+    let model = QuickSettingsSectionsModel {
+        brightness_pct: 50,
+        can_set_brightness: true,
+        volume_pct: 35,
+        volume_muted: false,
+        can_set_volume: true,
+        microphone_pct: None,
+        airplane_mode: false,
+        wifi_enabled: true,
+        bluetooth_enabled: false,
+        night_mode: false,
+        auto_scale_ui: true,
+    };
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    let mut focus = Focus::default();
+    let mut end_y = 0.0;
+    let start_y = layout.panel_rect.top() + qam::panel_paint::BODY_TOP_CSS * s;
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+        let body = clipped_child(ui, layout.viewport, layout.viewport);
+        focus.begin(&body, None, false);
+        let (y_after, intent) = quick_settings::draw_quick_settings_sections(
+            &body,
+            &mut focus,
+            None,
+            0,
+            layout.content_pane,
+            layout.viewport,
+            start_y,
+            s,
+            true,
+            false,
+            Place::Page,
+            &model,
+        );
+        assert_eq!(intent, None);
+        end_y = y_after;
+    });
+    out.textures_delta.clear();
+    assert!(end_y <= layout.viewport.bottom(), "end_y={end_y} must stay inside viewport");
+    assert!(!focus.exists(qa_id("microphone")), "unavailable mic must not render fake slider");
+    for key in ["brightness", "volume", "system-airplane", "system-wifi", "system-bluetooth", "night-mode", "auto-scale-ui"] {
+        assert!(focus.exists(qa_id(key)), "remaining control `{key}` must stay focusable");
+    }
 }

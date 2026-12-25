@@ -3,8 +3,9 @@ use super::{
     Target, WifiSnapshot,
 };
 use super::super::audio_mixer::{
-    AppAudioStream, parse_pactl_list_cards_bluetooth, parse_pactl_list_sink_inputs,
-    parse_wpctl_status, set_card_profile, set_default_source, set_stream_mute,
+    AppAudioStream, WpctlStatusSnapshot, parse_pactl_list_cards_bluetooth,
+    parse_pactl_list_sink_inputs, parse_wpctl_status, set_card_profile, set_default_source,
+    set_stream_mute,
 };
 use super::super::net_diag::{
     self, WifiSecurity, build_nmcli_add_profile_args, build_nmcli_connect_open_args,
@@ -21,6 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT: &str = "@DEFAULT_AUDIO_SINK@";
+const DEFAULT_SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
+const DEFAULT_PULSE_SOURCE: &str = "@DEFAULT_SOURCE@";
 const LIMIT: u64 = 512 * 1024;
 const SYSFS_LIMIT: usize = 8 * 1024;
 const PROC_NET_LIMIT: usize = 512 * 1024;
@@ -812,6 +815,10 @@ fn sane_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
+fn valid_mic_source_id(source_id: &str) -> bool {
+    matches!(source_id, DEFAULT_SOURCE | DEFAULT_PULSE_SOURCE) || sane_name(source_id)
+}
+
 fn sane_port(port: &str) -> bool {
     !port.trim().is_empty()
         && port.len() <= 255
@@ -1255,16 +1262,60 @@ impl<E: Executor> Host<E> {
         Radios { wifi, bluetooth, airplane_mode, ssh_active }
     }
 
+    fn read_default_mic(
+        &mut self,
+        wpctl_snap: Option<&WpctlStatusSnapshot>,
+    ) -> (Option<String>, Option<u8>, Option<bool>) {
+        if let Some(src) = wpctl_snap.and_then(|s| s.sources.iter().find(|src| src.is_default)) {
+            let id = src.id.clone();
+            if let Some(vol) = src.volume_pct {
+                return (Some(id), Some(vol.min(100)), Some(src.muted));
+            }
+            if let Some((vol, muted)) = self
+                .exec
+                .command("wpctl", &["get-volume", &id])
+                .as_deref()
+                .and_then(wire_levels)
+            {
+                return (Some(id), Some(vol.min(100) as u8), Some(muted));
+            }
+            return (Some(id), None, Some(src.muted));
+        }
+        if let Some((vol, muted)) = self
+            .exec
+            .command("wpctl", &["get-volume", DEFAULT_SOURCE])
+            .as_deref()
+            .and_then(wire_levels)
+        {
+            return (
+                Some(DEFAULT_SOURCE.to_owned()),
+                Some(vol.min(100) as u8),
+                Some(muted),
+            );
+        }
+        if let Some(vol) = self
+            .exec
+            .command("pactl", &["get-source-volume", DEFAULT_PULSE_SOURCE])
+            .as_deref()
+            .and_then(super::super::parse_pactl_volume)
+        {
+            let muted = self
+                .exec
+                .command("pactl", &["get-source-mute", DEFAULT_PULSE_SOURCE])
+                .as_deref()
+                .and_then(super::super::parse_pactl_mute);
+            return (Some(DEFAULT_PULSE_SOURCE.to_owned()), Some(vol.min(100)), muted);
+        }
+        (None, None, None)
+    }
+
     fn read_mixer_snapshot(&mut self) -> MixerSnapshot {
         let wpctl_snap = self
             .exec
             .command("wpctl", &["status"])
             .as_deref()
             .map(parse_wpctl_status);
-        let (mic_source_id, mic_muted) = wpctl_snap
-            .as_ref()
-            .and_then(|s| s.sources.iter().find(|src| src.is_default))
-            .map_or((None, None), |src| (Some(src.id.clone()), Some(src.muted)));
+        let (mic_source_id, mic_volume_pct, mic_muted) = self.read_default_mic(wpctl_snap.as_ref());
 
         let mut streams = self
             .exec
@@ -1298,7 +1349,14 @@ impl<E: Executor> Host<E> {
             .as_deref()
             .map(parse_pactl_list_cards_bluetooth)
             .unwrap_or_default();
-        MixerSnapshot { streams, stream_backend, mic_source_id, mic_muted, bt_audio_cards }
+        MixerSnapshot {
+            streams,
+            stream_backend,
+            mic_source_id,
+            mic_volume_pct,
+            mic_muted,
+            bt_audio_cards,
+        }
     }
 
     fn write_bt_card_profile(&mut self, card_name: &str, profile_name: &str) -> bool {
@@ -1447,14 +1505,44 @@ impl<E: Executor> Host<E> {
     }
 
     fn write_mic_mute(&mut self, source_id: &str, muted: bool) -> bool {
-        if !sane_name(source_id) {
+        if !valid_mic_source_id(source_id) {
             return false;
         }
         let flag = if muted { "1" } else { "0" };
-        if source_id.bytes().all(|b| b.is_ascii_digit()) {
+        if source_id == DEFAULT_SOURCE || source_id.bytes().all(|b| b.is_ascii_digit()) {
             self.exec.command("wpctl", &["set-mute", source_id, flag]).is_some()
         } else {
             self.exec.command("pactl", &["set-source-mute", source_id, flag]).is_some()
+        }
+    }
+
+    fn write_mic_gain(&mut self, source_id: &str, volume_pct: u8) -> bool {
+        if !valid_mic_source_id(source_id) {
+            return false;
+        }
+        let pct = volume_pct.min(100);
+        let pct_arg = format!("{pct}%");
+        let mute_flag = if pct == 0 { "1" } else { "0" };
+        if source_id == DEFAULT_SOURCE || source_id.bytes().all(|b| b.is_ascii_digit()) {
+            let vol_ok = self
+                .exec
+                .command("wpctl", &["set-volume", source_id, &pct_arg])
+                .is_some();
+            let mute_ok = self
+                .exec
+                .command("wpctl", &["set-mute", source_id, mute_flag])
+                .is_some();
+            vol_ok && mute_ok
+        } else {
+            let vol_ok = self
+                .exec
+                .command("pactl", &["set-source-volume", source_id, &pct_arg])
+                .is_some();
+            let mute_ok = self
+                .exec
+                .command("pactl", &["set-source-mute", source_id, mute_flag])
+                .is_some();
+            vol_ok && mute_ok
         }
     }
 
@@ -1776,6 +1864,9 @@ impl<E: Executor> Backend for Host<E> {
     }
     fn set_mic_mute(&mut self, source_id: &str, muted: bool) -> bool {
         self.write_mic_mute(source_id, muted)
+    }
+    fn set_mic_gain(&mut self, source_id: &str, volume_pct: u8) -> bool {
+        self.write_mic_gain(source_id, volume_pct)
     }
     fn set_default_source(&mut self, source_id: &str) -> bool {
         self.write_default_source(source_id)

@@ -10030,14 +10030,23 @@ pub(super) fn store_auto_query(q: &str) -> bool {
         0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x2fa1f | 0x30000..=0x323af)
 }
 
-fn debounce_store_query(submitted: &mut String, query: &str, elapsed: f64) {
+const STORE_DEBOUNCE_SECS: f64 = 0.6;
+
+fn debounce_store_query(submitted: &mut String, query: &str, elapsed: f64) -> Option<std::time::Duration> {
     if submitted.as_str() == query {
-        return;
+        return None;
     }
     // Never present the old title's tiles as choices for different text.
     submitted.clear();
-    if elapsed >= 0.6 && store_auto_query(query) {
+    if !store_auto_query(query) {
+        return None;
+    }
+    let elapsed = if elapsed.is_finite() { elapsed.max(0.0) } else { 0.0 };
+    if elapsed >= STORE_DEBOUNCE_SECS {
         submitted.push_str(query);
+        None
+    } else {
+        Some(std::time::Duration::from_secs_f64((STORE_DEBOUNCE_SECS - elapsed).max(0.01)))
     }
 }
 
@@ -10200,6 +10209,43 @@ mod store_search_tests {
         debounce_store_query(&mut last, "vv", 0.9);
         assert_eq!(last, "vv");
     }
+
+    #[test]
+    fn debounce_schedules_repaint_wake_until_elapsed_and_clears_after_dispatch() {
+        let mut submitted = String::from("Portal");
+        // Pending auto-query must clear stale results and request a wake for the remaining window.
+        let wait = debounce_store_query(&mut submitted, "tunic", 0.1)
+            .expect("pending store_auto_query must schedule a repaint wake");
+        assert!(submitted.is_empty());
+        assert!((wait.as_secs_f64() - 0.5).abs() < 1e-6);
+
+        // Passing the returned wake to egui must schedule a bounded viewport repaint.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().request_repaint_after(wait);
+        });
+        out.textures_delta.clear();
+        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(delay <= std::time::Duration::from_millis(600), "expected <=600ms wake, got {delay:?}");
+
+        // Near-boundary elapsed clamps to >= 10ms, and negative/NaN elapsed safely wait 600ms.
+        let near = debounce_store_query(&mut submitted, "tunic", 0.599).expect("near boundary wake");
+        assert_eq!(near, std::time::Duration::from_millis(10));
+        let neg = debounce_store_query(&mut submitted, "tunic", -0.25).expect("negative elapsed wake");
+        assert_eq!(neg, std::time::Duration::from_millis(600));
+        let nan = debounce_store_query(&mut submitted, "tunic", f64::NAN).expect("NaN elapsed wake");
+        assert_eq!(nan, std::time::Duration::from_millis(600));
+
+        // Once 0.6s has elapsed, dispatch submits the query and needs no further debounce wake.
+        assert_eq!(debounce_store_query(&mut submitted, "tunic", 0.6), None);
+        assert_eq!(submitted, "tunic");
+        assert_eq!(debounce_store_query(&mut submitted, "tunic", 0.65), None);
+
+        // Non-auto queries (empty / single Latin letter) clear stale state without spurious wakes.
+        assert_eq!(debounce_store_query(&mut submitted, "t", 0.1), None);
+        assert!(submitted.is_empty());
+        assert_eq!(debounce_store_query(&mut submitted, "", 0.0), None);
+    }
 }
 
 fn global_hit_id(store: bool, id: AppId) -> Id {
@@ -10216,8 +10262,11 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let steam_skin = is_steam_skin(ui.ctx());
-    // Search a moment after typing stops.
-    debounce_store_query(&mut bp.submitted, bp.query.trim(), f.now - bp.query_changed);
+    // Search a moment after typing stops; schedule an on-demand repaint wake so
+    // Wayland/egui wakes up at t = 0.6s to dispatch Store suggestions cleanly.
+    if let Some(wait) = debounce_store_query(&mut bp.submitted, bp.query.trim(), f.now - bp.query_changed) {
+        ui.ctx().request_repaint_after(wait);
+    }
 
     if steam_skin {
         // Align with `tb1d1.search.all`: reuse the persistent `<Header>` expanded search input

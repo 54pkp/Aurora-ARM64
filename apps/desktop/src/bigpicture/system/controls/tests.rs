@@ -1664,3 +1664,88 @@ fn a_named_source_write_is_not_a_confirmed_switch() {
     script.push("pactl get-default-source", Some("internal_mic"));
     assert!(!Backend::set_default_source(&mut script.host(), "usb_mic"));
 }
+
+#[test]
+fn mixer_snapshot_reads_live_mic_gain_from_wpctl_status_without_extra_probe() {
+    let mut script = Script::default();
+    script.push(
+        "wpctl status",
+        Some("Audio\n ├─ Sources:\n │  * 55. Built-in Mic [vol: 0.64]\n"),
+    );
+    script.push("pactl list sink-inputs", Some(""));
+    script.push("pactl list cards", Some(""));
+    let mut host = script.host();
+    let snap = Backend::mixer_snapshot(&mut host);
+    assert_eq!(snap.mic_source_id.as_deref(), Some("55"));
+    assert_eq!(snap.mic_volume_pct, Some(64));
+    assert_eq!(snap.mic_muted, Some(false));
+    assert!(host.exec.0.is_empty());
+}
+
+#[test]
+fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
+    // 1. Default source in wpctl status without [vol:] falls back to `wpctl get-volume <id>`.
+    let mut script = Script::default();
+    script.push(
+        "wpctl status",
+        Some("Audio\n ├─ Sources:\n │  * 55. Built-in Mic\n"),
+    );
+    script.push("wpctl get-volume 55", Some("Volume: 0.82 [MUTED]\n"));
+    script.push("pactl list sink-inputs", Some(""));
+    script.push("pactl list cards", Some(""));
+    let mut host = script.host();
+    let snap = Backend::mixer_snapshot(&mut host);
+    assert_eq!(snap.mic_source_id.as_deref(), Some("55"));
+    assert_eq!(snap.mic_volume_pct, Some(82));
+    assert_eq!(snap.mic_muted, Some(true));
+    assert!(host.exec.0.is_empty());
+
+    // 2. No wpctl status/get-volume falls back to pactl @DEFAULT_SOURCE@.
+    let mut pulse = Script::default();
+    pulse.push("wpctl status", None);
+    pulse.push("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", None);
+    pulse.push(
+        "pactl get-source-volume @DEFAULT_SOURCE@",
+        Some("Volume: mono: 32768 /  50% / -18.06 dB\n"),
+    );
+    pulse.push("pactl get-source-mute @DEFAULT_SOURCE@", Some("Mute: no\n"));
+    pulse.push("pactl list sink-inputs", Some(""));
+    pulse.push("pactl list cards", Some(""));
+    let mut host = pulse.host();
+    let snap = Backend::mixer_snapshot(&mut host);
+    assert_eq!(snap.mic_source_id.as_deref(), Some("@DEFAULT_SOURCE@"));
+    assert_eq!(snap.mic_volume_pct, Some(50));
+    assert_eq!(snap.mic_muted, Some(false));
+    assert!(host.exec.0.is_empty());
+
+    // 3. Unavailable hardware returns None (never invents 77).
+    let mut none = Script::default();
+    none.push("wpctl status", None);
+    none.push("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", None);
+    none.push("pactl get-source-volume @DEFAULT_SOURCE@", None);
+    none.push("pactl list sink-inputs", None);
+    none.push("pactl list cards", None);
+    let mut host = none.host();
+    let snap = Backend::mixer_snapshot(&mut host);
+    assert_eq!(snap.mic_source_id, None);
+    assert_eq!(snap.mic_volume_pct, None);
+    assert_eq!(snap.mic_muted, None);
+    assert!(host.exec.0.is_empty());
+}
+
+#[test]
+fn set_mic_gain_writes_wpctl_or_pactl_and_syncs_mute() {
+    let mut script = Script::default();
+    script.push("wpctl set-volume 55 45%", Some(""));
+    script.push("wpctl set-mute 55 0", Some(""));
+    script.push("wpctl set-volume 55 0%", Some(""));
+    script.push("wpctl set-mute 55 1", Some(""));
+    script.push("pactl set-source-volume @DEFAULT_SOURCE@ 80%", Some(""));
+    script.push("pactl set-source-mute @DEFAULT_SOURCE@ 0", Some(""));
+    let mut host = script.host();
+    assert!(Backend::set_mic_gain(&mut host, "55", 45));
+    assert!(Backend::set_mic_gain(&mut host, "55", 0));
+    assert!(Backend::set_mic_gain(&mut host, "@DEFAULT_SOURCE@", 80));
+    assert!(!Backend::set_mic_gain(&mut host, "--bad-flag", 50));
+    assert!(host.exec.0.is_empty());
+}

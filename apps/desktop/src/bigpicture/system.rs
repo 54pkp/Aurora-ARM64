@@ -112,12 +112,18 @@ pub struct SystemStatus {
     pub volume_percent: Option<u8>,
     /// Master output mute state.
     pub volume_muted: bool,
+    /// Default capture source (microphone) input gain 0..=100 if readable.
+    pub mic_volume_percent: Option<u8>,
+    /// Default capture source (microphone) mute state.
+    pub mic_muted: bool,
     /// Display backlight brightness 0..=100 if readable.
     pub brightness_percent: Option<u8>,
     /// Whether the current host exposes writable backlight controls.
     pub can_set_brightness: bool,
     /// Whether the current host exposes volume controls.
     pub can_set_volume: bool,
+    /// Whether the current host exposes microphone input gain controls.
+    pub can_set_mic: bool,
     /// Short display/session description (e.g. "Gamescope", "Wayland", "X11", "Windows").
     pub session_label: String,
     /// True when running on Steam Deck hardware or a SteamOS/Gamescope handheld session.
@@ -135,6 +141,9 @@ struct SharedAudio {
     pre_mute_volume: Option<u8>,
     volume_muted: bool,
     can_control: bool,
+    mic_volume_percent: Option<u8>,
+    mic_muted: bool,
+    can_control_mic: bool,
     last_refresh: Option<Instant>,
 }
 
@@ -144,6 +153,7 @@ struct PendingControls {
     refresh_audio: bool,
     set_volume: Option<u8>,
     set_mute: Option<bool>,
+    set_mic_volume: Option<u8>,
     set_brightness: Option<(Option<std::path::PathBuf>, u8)>,
     ctx: Option<egui::Context>,
     shutdown: bool,
@@ -162,13 +172,14 @@ impl ControlWorker {
         let _ = std::thread::Builder::new()
             .name("bp-sys-ctrl".into())
             .spawn(move || loop {
-                let (refresh, vol, mute, bright, ctx) = {
+                let (refresh, vol, mute, mic_vol, bright, ctx) = {
                     let (lock, cv) = &*worker_q;
                     let mut st = lock.lock().unwrap();
                     while !st.shutdown
                         && !st.refresh_audio
                         && st.set_volume.is_none()
                         && st.set_mute.is_none()
+                        && st.set_mic_volume.is_none()
                         && st.set_brightness.is_none()
                     {
                         st = cv.wait(st).unwrap();
@@ -179,9 +190,10 @@ impl ControlWorker {
                     let refresh = std::mem::take(&mut st.refresh_audio);
                     let vol = st.set_volume.take();
                     let mute = st.set_mute.take();
+                    let mic_vol = st.set_mic_volume.take();
                     let bright = st.set_brightness.take();
                     let ctx = st.ctx.take();
-                    (refresh, vol, mute, bright, ctx)
+                    (refresh, vol, mute, mic_vol, bright, ctx)
                 };
 
                 if let Some((dir, pct)) = bright {
@@ -192,6 +204,9 @@ impl ControlWorker {
                 }
                 if let Some(muted) = mute {
                     linux_set_mute(muted);
+                }
+                if let Some(pct) = mic_vol {
+                    linux_set_mic_volume(pct);
                 }
                 if refresh || vol.is_some() || mute.is_some() {
                     let result = linux_read_volume();
@@ -218,6 +233,30 @@ impl ControlWorker {
                             }
                             None => {
                                 shared.can_control = false;
+                            }
+                        }
+                        shared.last_refresh = Some(Instant::now());
+                    }
+                }
+                if refresh || mic_vol.is_some() {
+                    let mic_result = linux_read_mic_volume();
+                    let newer_mic_pending = {
+                        let st = worker_q.0.lock().unwrap();
+                        st.set_mic_volume.is_some()
+                    };
+                    if !newer_mic_pending
+                        && let Ok(mut shared) = audio.lock()
+                    {
+                        match mic_result {
+                            Some((v, m)) => {
+                                shared.mic_volume_percent = Some(v.min(100));
+                                shared.mic_muted = m;
+                                shared.can_control_mic = true;
+                            }
+                            None => {
+                                shared.mic_volume_percent = None;
+                                shared.mic_muted = false;
+                                shared.can_control_mic = false;
                             }
                         }
                         shared.last_refresh = Some(Instant::now());
@@ -334,9 +373,12 @@ impl SystemMonitor {
             battery_charging: self.battery_charging,
             volume_percent: audio.volume_percent,
             volume_muted: audio.volume_muted,
+            mic_volume_percent: audio.mic_volume_percent,
+            mic_muted: audio.mic_muted,
             brightness_percent: self.brightness_percent,
             can_set_brightness: self.can_set_brightness,
             can_set_volume: audio.can_control,
+            can_set_mic: audio.can_control_mic,
             session_label: self.session_label.clone(),
             is_steam_deck: self.is_steam_deck,
             has_touchscreen: self.has_touchscreen(),
@@ -405,6 +447,26 @@ impl SystemMonitor {
         {
             let _ = (target_muted, restore_vol, ctx);
         }
+    }
+
+    /// Adjust default microphone input gain to `percent` (0..=100), coalesced on the control worker.
+    pub fn set_mic_volume(&mut self, percent: u8, ctx: Option<egui::Context>) {
+        let clamped = percent.min(100);
+        if let Ok(mut audio) = self.audio.lock() {
+            audio.mic_volume_percent = Some(clamped);
+            audio.mic_muted = clamped == 0;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.worker().update(|st| {
+                st.set_mic_volume = Some(clamped);
+                if let Some(c) = ctx {
+                    st.ctx = Some(c);
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ctx;
     }
 
     /// Adjust display backlight brightness (5..=100), coalesced on the control worker.
@@ -1024,7 +1086,57 @@ fn linux_set_mute(muted: bool) {
     }
 }
 
-/// Parse `wpctl get-volume @DEFAULT_AUDIO_SINK@` output, e.g. `"Volume: 0.72 [MUTED]"`.
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+fn linux_read_mic_volume() -> Option<(u8, bool)> {
+    if let Ok(out) = std::process::Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+        .output()
+        && out.status.success()
+        && let Some(parsed) = parse_wpctl_volume(&String::from_utf8_lossy(&out.stdout))
+    {
+        return Some(parsed);
+    }
+    if let Ok(vol_out) = std::process::Command::new("pactl")
+        .args(["get-source-volume", "@DEFAULT_SOURCE@"])
+        .output()
+        && vol_out.status.success()
+        && let Some(vol) = parse_pactl_volume(&String::from_utf8_lossy(&vol_out.stdout))
+    {
+        let muted = std::process::Command::new("pactl")
+            .args(["get-source-mute", "@DEFAULT_SOURCE@"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_pactl_mute(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or(false);
+        return Some((vol, muted));
+    }
+    None
+}
+
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+fn linux_set_mic_volume(percent: u8) {
+    let pct = percent.min(100);
+    let mute_flag = if pct == 0 { "1" } else { "0" };
+    let ok = std::process::Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SOURCE@", &format!("{pct}%")])
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        let _ = std::process::Command::new("wpctl")
+            .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", mute_flag])
+            .status();
+        return;
+    }
+    let _ = std::process::Command::new("pactl")
+        .args(["set-source-volume", "@DEFAULT_SOURCE@", &format!("{pct}%")])
+        .status();
+    let _ = std::process::Command::new("pactl")
+        .args(["set-source-mute", "@DEFAULT_SOURCE@", mute_flag])
+        .status();
+}
+
+/// Parse `wpctl get-volume @DEFAULT_AUDIO_SINK@` / `@DEFAULT_AUDIO_SOURCE@` output, e.g. `"Volume: 0.72 [MUTED]"`.
 #[cfg(any(all(target_os = "linux", not(target_arch = "aarch64")), test))]
 pub(crate) fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
     let line = output.lines().next()?.trim();
@@ -1039,8 +1151,8 @@ pub(crate) fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
     Some((pct, muted))
 }
 
-/// Parse `pactl get-sink-volume @DEFAULT_SINK@` output, e.g. `"Volume: front-left: 45875 /  70% / -9.3 dB"`.
-#[cfg(any(all(target_os = "linux", not(target_arch = "aarch64")), test))]
+/// Parse `pactl get-sink-volume` / `get-source-volume` output, e.g. `"Volume: front-left: 45875 /  70% / -9.3 dB"`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_pactl_volume(output: &str) -> Option<u8> {
     for token in output.split_whitespace() {
         if let Some(num) = token.strip_suffix('%')
@@ -1050,6 +1162,20 @@ pub(crate) fn parse_pactl_volume(output: &str) -> Option<u8> {
         }
     }
     None
+}
+
+/// Parse `pactl get-sink-mute` / `get-source-mute` output (e.g. `"Mute: yes"` or `"Mute: no"`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_pactl_mute(output: &str) -> Option<bool> {
+    let line = output.lines().next()?.trim();
+    let val = line.strip_prefix("Mute:")?.trim();
+    if val.eq_ignore_ascii_case("yes") {
+        Some(true)
+    } else if val.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Toggle mute while preserving the exact prior non-zero volume percentage.
@@ -1570,5 +1696,39 @@ mod tests {
             assert!(!audio.volume_muted);
             assert_eq!(audio.volume_percent, Some(73));
         }
+    }
+
+    #[test]
+    fn mic_source_parsers_handle_wpctl_pactl_muted_clamped_and_unavailable() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.64\n"), Some((64, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.64 [MUTED]\n"), Some((64, true)));
+        assert_eq!(parse_wpctl_volume("Volume: 1.35\n"), Some((100, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.00 [MUTED]\n"), Some((0, true)));
+        assert_eq!(parse_wpctl_volume("Node not found\n"), None);
+
+        assert_eq!(
+            parse_pactl_volume("Volume: mono: 52429 /  80% / -5.81 dB\n"),
+            Some(80)
+        );
+        assert_eq!(
+            parse_pactl_volume("Volume: front-left: 98304 / 150% / 10.57 dB\n"),
+            Some(100)
+        );
+        assert_eq!(parse_pactl_volume("Connection failure: Connection refused\n"), None);
+
+        assert_eq!(parse_pactl_mute("Mute: yes\n"), Some(true));
+        assert_eq!(parse_pactl_mute("Mute: no\n"), Some(false));
+        assert_eq!(parse_pactl_mute("Mute: maybe\n"), None);
+        assert_eq!(parse_pactl_mute(""), None);
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn default_system_status_has_no_fabricated_mic_level() {
+        let mut monitor = SystemMonitor::default();
+        let status = monitor.snapshot(false, None);
+        assert_eq!(status.mic_volume_percent, None);
+        assert!(!status.mic_muted);
+        assert!(!status.can_set_mic);
     }
 }

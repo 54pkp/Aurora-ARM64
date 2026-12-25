@@ -219,6 +219,7 @@ pub struct Controls {
     pub app_streams: Vec<AppAudioStream>,
     pub(in crate::bigpicture) app_stream_backend: Option<StreamBackend>,
     pub mic_source_id: Option<String>,
+    pub mic_volume_pct: Option<u8>,
     pub mic_muted: Option<bool>,
     pub pending_mixer: bool,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
@@ -234,6 +235,7 @@ pub(super) struct MixerSnapshot {
     pub streams: Vec<AppAudioStream>,
     pub stream_backend: Option<StreamBackend>,
     pub mic_source_id: Option<String>,
+    pub mic_volume_pct: Option<u8>,
     pub mic_muted: Option<bool>,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
 }
@@ -276,6 +278,10 @@ enum MixerRequest {
     MicMute {
         source_id: String,
         muted: bool,
+    },
+    MicGain {
+        source_id: String,
+        volume_pct: u8,
     },
     DefaultSource {
         source_id: String,
@@ -389,6 +395,9 @@ trait Backend {
         false
     }
     fn set_mic_mute(&mut self, _source_id: &str, _muted: bool) -> bool {
+        false
+    }
+    fn set_mic_gain(&mut self, _source_id: &str, _volume_pct: u8) -> bool {
         false
     }
     fn set_default_source(&mut self, _source_id: &str) -> bool {
@@ -1184,7 +1193,12 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
                     backend.set_stream_mute(stream_id, *muted)
                 }
                 MixerRequest::MicMute { source_id, muted } => {
+                    backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
                     backend.set_mic_mute(source_id, *muted)
+                }
+                MixerRequest::MicGain { source_id, volume_pct } => {
+                    backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
+                    backend.set_mic_gain(source_id, *volume_pct)
                 }
                 MixerRequest::DefaultSource { source_id } => {
                     backend.set_default_source(source_id)
@@ -1196,9 +1210,14 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
             };
             report.mixer_error = Some(!ok);
             if running() {
-                if matches!(req, MixerRequest::QamStreamVolume { .. }) {
+                if matches!(
+                    req,
+                    MixerRequest::QamStreamVolume { .. }
+                        | MixerRequest::MicMute { .. }
+                        | MixerRequest::MicGain { .. }
+                ) {
                     // Give the already-existing published refresh its own budget.
-                    // A timed-out identity read must not clear Mic/cards by
+                    // A timed-out write/identity read must not clear Mic/cards by
                     // reusing its exhausted deadline.
                     backend.begin(Instant::now() + Duration::from_millis(900));
                 }
@@ -1684,8 +1703,12 @@ impl State {
             state.app_streams = m.streams.clone();
             state.app_stream_backend = m.stream_backend;
             state.mic_source_id = m.mic_source_id.clone();
+            state.mic_volume_pct = m.mic_volume_pct.map(|v| v.min(100));
             state.mic_muted = m.mic_muted;
             state.bt_audio_cards = m.bt_audio_cards.clone();
+            status.mic_volume_percent = m.mic_volume_pct.map(|v| v.min(100));
+            status.mic_muted = m.mic_muted.unwrap_or(false);
+            status.can_set_mic = m.mic_source_id.is_some() && !self.unavailable;
         }
         if let Some(w) = &self.report.wifi {
             state.wifi_networks = w.networks.clone();
@@ -1721,6 +1744,21 @@ impl State {
                 // Project the reachable quantized level so coarse panels do not bounce on readback.
                 status.brightness_percent = Some(key.quantized_percent(*pct));
                 state.pending_light = true;
+            }
+            if let Some(MixerRequest::MicGain { source_id, volume_pct }) = &job.mixer
+                && state.mic_source_id.as_deref() == Some(source_id.as_str())
+            {
+                let clamped = (*volume_pct).min(100);
+                state.mic_volume_pct = Some(clamped);
+                state.mic_muted = Some(clamped == 0);
+                status.mic_volume_percent = Some(clamped);
+                status.mic_muted = clamped == 0;
+            }
+            if let Some(MixerRequest::MicMute { source_id, muted }) = &job.mixer
+                && state.mic_source_id.as_deref() == Some(source_id.as_str())
+            {
+                state.mic_muted = Some(*muted);
+                status.mic_muted = *muted;
             }
         }
         status
@@ -2157,6 +2195,23 @@ impl SystemMonitor {
                 mixer.mic_muted = Some(muted);
             }
             s.queued.mixer = Some(MixerRequest::MicMute { source_id, muted });
+        });
+    }
+
+    pub fn set_mic_gain(&mut self, source_id: &str, volume_pct: u8, ctx: &egui::Context) {
+        let source_id = source_id.to_owned();
+        let clamped = volume_pct.min(100);
+        self.update(Some(ctx), |s| {
+            if let Some(mixer) = s.report.mixer.as_mut()
+                && mixer.mic_source_id.as_deref() == Some(source_id.as_str())
+            {
+                mixer.mic_volume_pct = Some(clamped);
+                mixer.mic_muted = Some(clamped == 0);
+            }
+            s.queued.mixer = Some(MixerRequest::MicGain {
+                source_id,
+                volume_pct: clamped,
+            });
         });
     }
 
