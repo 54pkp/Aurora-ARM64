@@ -1,8 +1,8 @@
 //! SteamOS Game Mode 1:1 Home Screen (`sp.js` `mod 20566` / `mod 39287` / `mod 62645`).
 //!
 //! Empirical Odin 3 / Steam Deck specifications enforced here:
-//! - Full-bleed art from the focused game's Hero slot with Steam BigArt's
-//!   opacity mask. Non-game focus and suppressed Home use the plain canvas.
+//! - Full-bleed art from the last selected game's Hero slot with Steam BigArt's
+//!   opacity mask. Non-game focus holds the current scene without stealing focus.
 //!   The Top Bar keeps its separate scroll-fade and the Hero cache is bounded.
 //! - Recent Games carousel: first card strictly `460:215` (`1.5 * 460/215 * portrait_w`),
 //!   subsequent cards strictly `2:3` (`172 × 258px` at `1280px` logical width), uniform
@@ -61,24 +61,27 @@ impl HomeBackdropLru {
     }
 }
 
+fn clear_home_backdrop_cache(ctx: &egui::Context, active: Option<&str>, keep: Option<&str>) {
+    let id = Id::unique("steam-home-backdrop-lru");
+    let old = ctx.data_mut(|d| d.remove_temp::<HomeBackdropLru>(id));
+    if let Some(old) = old {
+        for uri in old.0 {
+            if Some(uri.as_str()) != keep {
+                ctx.forget_image(&uri);
+            }
+        }
+    } else if let Some(old) = active.filter(|uri| Some(*uri) != keep) {
+        ctx.forget_image(old);
+    }
+}
 fn sync_home_backdrop(ctx: &egui::Context, active: &mut Option<String>, next: Option<String>) {
     let id = Id::unique("steam-home-backdrop-lru");
-    if next.is_some() && active.as_deref() == next.as_deref() {
+    if next.is_some() && active.as_deref() == next.as_deref()
+        && ctx.data(|d| d.get_temp::<HomeBackdropLru>(id)).is_some() {
         return;
     }
     if active.is_none() || next.is_none() {
-        // Leaving Home can clear the active URI outside this module. Drop that session's
-        // bookkeeping on return; never forget a URI which was just drawn in this frame.
-        let old = ctx.data_mut(|d| d.remove_temp::<HomeBackdropLru>(id));
-        if let Some(old) = old {
-            for uri in old.0 {
-                if Some(uri.as_str()) != next.as_deref() {
-                    ctx.forget_image(&uri);
-                }
-            }
-        } else if let Some(old) = active.as_deref() {
-            ctx.forget_image(old);
-        }
+        clear_home_backdrop_cache(ctx, active.as_deref(), next.as_deref());
     }
     if let Some(uri) = next.as_deref() {
         let evicted = ctx.data_mut(|d| d.get_temp_mut_or_default::<HomeBackdropLru>(id).touch(uri));
@@ -348,6 +351,7 @@ struct HomeDrawInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HomeBackdropStyle {
     Off,
+    Suspended,
     Live,
 }
 
@@ -465,11 +469,10 @@ pub(crate) fn draw(
         lb |= left;
         rb |= right;
     }
-    let backdrop = if !f.app.prefs.bp_home_large_art || covered || bp.launch_dialog
-        || bp.shortcut_picker.is_some()
-        || high_contrast
-    {
+    let backdrop = if !f.app.prefs.bp_home_large_art || high_contrast {
         HomeBackdropStyle::Off
+    } else if covered || bp.launch_dialog || bp.shortcut_picker.is_some() {
+        HomeBackdropStyle::Suspended
     } else {
         HomeBackdropStyle::Live
     };
@@ -698,8 +701,8 @@ fn draw_inner_calibrated(
         view, full_top, ui.ctx().content_rect().height(), layout_css,
     );
     // Reserve the layer now but bind the image after the lower Home regions
-    // have registered pointer focus too. A tab hover must not paint a stale
-    // game Hero for one frame, nor replace it with the first card's art.
+    // register focus. Non-card focus holds the last selected game's Hero;
+    // only genuine card focus changes selection.
     let hero_slot = (backdrop == HomeBackdropStyle::Live && home_visuals_enabled(bp, ui)
         && primitives::rect_is_finite(hero.intersect(clip))).then(|| {
         let painter = ui.painter().with_clip_rect(hero);
@@ -989,34 +992,41 @@ fn draw_inner_calibrated(
     };
     let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit, calibrated_css, portrait_art);
     let mut glow_bound = false;
-    let mut hero_requested = false;
-    let uri = hero_slot.and_then(|(painter, slot)| {
-        let focus = bp.focus.current?;
-        let index = model.carousel.iter().position(|card| card.focus_id == focus && card.app_id != 0)?;
-        let app = model.carousel[index].app_id;
-        hero_requested = true;
-        let glow = measured_header
-            .filter(|(owner, ..)| *owner == app)
-            .and_then(|(_, featured, origin, card_rect)| {
-                live_capsule_glow(ui, app, featured, origin, layout_css, portrait_art, card_rect)
-            });
-        glow_bound = glow.is_some();
-        let moving = !input.reduced_motion && ui.is_enabled() && ui.opacity() >= 0.99
+    let uri = if backdrop == HomeBackdropStyle::Off {
+        hero_motion::clear(ui.ctx());
+        None
+    } else {
+        let focused_index = bp.focus.current.and_then(|focus|
+            model.carousel.iter().position(|card| card.focus_id == focus && card.app_id != 0));
+        let visible = hero_slot.is_some();
+        let moving = visible && focused_index.is_some() && !input.reduced_motion
+            && ui.is_enabled() && ui.opacity() >= 0.99
             && !home_covered(bp) && !home_under_drawer(bp) && !bp.launch_dialog
             && bp.shortcut_picker.is_none() && super::super::handoff::focused(ui.ctx())
             && !hero_motion::power_saver();
         let mut shapes = Vec::with_capacity(3);
-        let uri = hero_motion::paint(ui, hero, &model.carousel, index, portrait_art,
-            input.now, layout_css, moving, bp.home_backdrop.is_none(), &mut shapes);
-        shapes.extend(glow);
-        match shapes.len() {
-            0 => {}
-            1 => { painter.set(slot, shapes.pop().expect("one Home backdrop shape")); }
-            _ => { painter.set(slot, egui::Shape::Vec(shapes)); }
+        // A covered page cannot retarget the background to some drawer focus.
+        let selected_focus = focused_index.filter(|_| ui.is_enabled() && backdrop == HomeBackdropStyle::Live);
+        let uri = hero_motion::paint(ui, hero, &model.carousel, selected_focus, portrait_art,
+            input.now, layout_css, visible, moving, bp.page_since.to_bits(), &mut shapes);
+        if let Some((painter, slot)) = hero_slot {
+            // Capsule glow remains a card-focus affordance, independent of the
+            // persistent Hero. Do not render a glow under tab/header focus.
+            let glow = selected_focus.map(|i| model.carousel[i].app_id)
+                .and_then(|app| measured_header.filter(|(owner, ..)| *owner == app))
+                .and_then(|(app, featured, origin, card_rect)| {
+                    live_capsule_glow(ui, app, featured, origin, layout_css, portrait_art, card_rect)
+                });
+            glow_bound = glow.is_some();
+            shapes.extend(glow);
+            match shapes.len() {
+                0 => {}
+                1 => { painter.set(slot, shapes.pop().expect("one Home backdrop shape")); }
+                _ => { painter.set(slot, egui::Shape::Vec(shapes)); }
+            }
         }
         uri
-    });
-    if !hero_requested { hero_motion::clear(ui.ctx()); }
+    };
     if !glow_bound { clear_home_header_glow(ui.ctx()); }
     sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, uri);
     result
@@ -4164,7 +4174,7 @@ mod tests {
             let mut meshes=Vec::new();
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),time:Some(t),..Default::default()},|ui|{
                 ui.set_clip_rect(rect);let mut shapes=Vec::new();
-                let _=hero_motion::paint(ui,rect,&model.carousel,i,None,t,1.0,moving,false,&mut shapes);
+                let _=hero_motion::paint(ui,rect,&model.carousel,Some(i),None,t,1.0,true,moving,0,&mut shapes);
                 for shape in shapes {if let egui::Shape::Mesh(m)=shape{meshes.push(m);}}
             });
             out.textures_delta.clear();
@@ -4182,6 +4192,75 @@ mod tests {
         let(end,_)=run(1,1.6,true);assert_eq!(end.len(),1);assert_eq!(end[0].texture_id,egui::TextureId::Managed(201));
         let(_,back)=run(0,2.0,true);assert_eq!(back,[urls[0].clone()],"no negative preload index");
         let(frozen,calls)=run(1,3.0,false);assert_eq!(frozen.len(),1);assert_eq!(frozen[0].texture_id,egui::TextureId::Managed(201));assert_eq!(calls,[urls[1].clone()]);
+    }
+
+    #[test]
+    fn w112_hero_non_card_focus_freezes_and_resets_on_owner_or_visit_change() {
+        let model = sample_home_model(HomeTab::Friends);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 400.0));
+        let urls: Vec<_> = model.carousel.iter().map(|c|
+            home_hero_uri(&art::hero(c.app_id), rect.size(), 1.0)).collect();
+        let loader = Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(n, uri)|
+                (uri.clone(), HeroTestState::Ready(300 + n as u64))).collect()),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        // Relative fixture root bypasses private filesystem and network probes.
+        let run = |focus: Option<usize>, t, visible, owner, visit| {
+            loader.calls.lock().unwrap().clear();
+            let mut meshes = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(rect), time: Some(t), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(rect);
+                    let mut shapes = Vec::new();
+                    let _ = hero_motion::paint(ui, rect, &model.carousel, focus,
+                        Some((std::path::Path::new("fixture"), rt.handle(), owner)),
+                        t, 1.0, visible, true, visit, &mut shapes);
+                    meshes = shapes.into_iter().filter_map(|s| match s {
+                        Shape::Mesh(m) => Some(m), _ => None,
+                    }).collect();
+                },
+            );
+            out.textures_delta.clear();
+            (meshes, loader.calls.lock().unwrap().clone())
+        };
+        let (initial, calls) = run(None, 0.0, true, 7, 1);
+        assert_eq!(initial[0].texture_id, egui::TextureId::Managed(300));
+        assert!(!calls.is_empty() && calls.iter().all(|uri| uri == &urls[0]));
+        run(Some(1), 1.0, true, 7, 1);
+        let (focused, _) = run(Some(1), 8.0, true, 7, 1);
+        assert_eq!(focused[0].texture_id, egui::TextureId::Managed(301));
+        let (held, calls) = run(None, 10.0, true, 7, 1);
+        assert!(calls.is_empty());
+        assert_eq!(held[0].vertices, focused[0].vertices, "exact frozen mask and UV");
+        let (hidden, calls) = run(None, 20.0, false, 7, 1);
+        assert!(hidden.is_empty() && calls.is_empty());
+        let (returned, calls) = run(None, 40.0, true, 7, 1);
+        assert!(calls.is_empty());
+        assert_eq!(returned[0].vertices, held[0].vertices);
+        let (resumed, _) = run(Some(1), 40.5, true, 7, 1);
+        assert_eq!(resumed[0].vertices, held[0].vertices, "resume excludes the paused wall time");
+        let (switched, calls) = run(None, 41.0, true, 8, 1);
+        assert_eq!(switched[0].texture_id, egui::TextureId::Managed(300));
+        assert!(!calls.is_empty() && calls.iter().all(|uri| uri == &urls[0]));
+        run(Some(1), 42.0, true, 8, 1);
+        run(Some(1), 43.0, true, 8, 1);
+        let (new_visit, _) = run(None, 44.0, true, 8, 2);
+        assert_eq!(new_visit[0].texture_id, egui::TextureId::Managed(300));
+        run(Some(1), 45.0, true, 8, 2);
+        run(Some(1), 46.0, true, 8, 2);
+        // A real frame without Home is unmount, even when the next visit
+        // carries the same owner and visit value.
+        let _ = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(rect), time: Some(47.0), ..Default::default() },
+            |_| {},
+        );
+        let (reopened, _) = run(None, 48.0, true, 8, 2);
+        assert_eq!(reopened[0].texture_id, egui::TextureId::Managed(300));
     }
 
     #[test]
@@ -4436,7 +4515,9 @@ mod tests {
         let order = [0, 11, COUNT, 1, 10, 2, 9, 3, 8, 4, 7, 5, 6, COUNT, 0];
         assert!((0..=COUNT).all(|index| order.contains(&index)));
         let mut now = 0.0;
+        let mut retained_index = 0;
         for index in order {
+            if index != COUNT { retained_index = index; }
             let focus = if index == COUNT { go_to_library_id() }
                 else { model.carousel[index].focus_id };
             for settled in [false, true] {
@@ -4478,12 +4559,13 @@ mod tests {
                 assert_eq!(bp.focus.current, Some(focus));
                 let expected_uri = match state {
                     Some(HeroTestState::Ready(_) | HeroTestState::Pending) => Some(urls[index].as_str()),
+                    None if index == COUNT => Some(urls[retained_index].as_str()),
                     _ => None,
                 };
                 assert_eq!(bp.home_backdrop.as_deref(), expected_uri);
                 let calls = loader.calls.lock().unwrap();
                 if index == COUNT {
-                    assert!(calls.is_empty(), "GoToLibrary has no Hero");
+                    assert!(calls.is_empty(), "GoToLibrary must retain the last Hero without new requests");
                 } else {
                     assert!(!calls.is_empty() && calls.iter().all(|uri| uri == &urls[index]),
                         "only the selected game's Hero may be requested");
@@ -4501,9 +4583,10 @@ mod tests {
                 }).collect();
                 let expected_texture = match state {
                     Some(HeroTestState::Ready(id)) => vec![id],
+                    None if index == COUNT => vec![TEXTURE_BASE + retained_index as u64],
                     _ => vec![],
                 };
-                assert_eq!(painted, expected_texture, "no stale visible Hero at index {index}");
+                assert_eq!(painted, expected_texture, "selected or retained visible Hero at index {index}");
                 if settled {
                     let (entry_pos, exit_pos, clip, ppp, registered, hit, cached_before, cached_inside) =
                         frame_geometry.expect("geometry from the settled draw pass");
@@ -4620,7 +4703,7 @@ mod tests {
     }
 
     #[test]
-    fn home_non_game_suppressed_or_missing_focus_never_paints_a_fallback() {
+    fn home_non_game_retains_selection_but_suppressed_or_missing_art_does_not_paint() {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -4640,11 +4723,11 @@ mod tests {
         ctx.add_texture_loader(loader.clone());
         for (i, (focus, style, enabled, state, requested, paints)) in [
             (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), true, true),
-            (Some(go_to_library_id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false),
-            (Some(super::super::chrome::top_search_id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false),
-            (Some(HomeTab::WhatsNew.id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false),
-            (None, HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false),
-            (Some(model.carousel[2].focus_id), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false),
+            (Some(go_to_library_id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
+            (Some(super::super::chrome::top_search_id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
+            (Some(HomeTab::WhatsNew.id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
+            (None, HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
+            (Some(model.carousel[2].focus_id), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
             (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Missing, true, false),
             (Some(game), HomeBackdropStyle::Off, true, HeroTestState::Ready(700), false, false),
             (Some(game), HomeBackdropStyle::Live, false, HeroTestState::Ready(700), false, false),
@@ -4800,7 +4883,7 @@ mod tests {
     }
 
     #[test]
-    fn home_tab_hover_clears_hero_in_the_same_frame() {
+    fn home_tab_hover_retains_hero_in_the_same_frame_without_prefetch() {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -4840,8 +4923,9 @@ mod tests {
         let mut second = draw(&mut bp, 2.0, pointer);
         second.textures_delta.clear();
         assert_eq!(bp.focus.current, Some(tab));
-        assert!(bp.home_backdrop.is_none() && loader.calls.lock().unwrap().is_empty());
-        assert!(!second.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
+        assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
+        assert!(loader.calls.lock().unwrap().is_empty());
+        assert!(second.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.texture_id == egui::TextureId::Managed(810))));
     }
 
@@ -4920,7 +5004,7 @@ mod tests {
     }
 
     #[test]
-    fn w18_home_draw_loses_the_hero_when_focus_moves_to_the_header() {
+    fn w112_home_draw_retains_the_hero_when_focus_moves_to_the_header() {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -4956,8 +5040,9 @@ mod tests {
         bp.focus.current = Some(header);
         let mut second = draw(&mut bp, 2.0);
         second.textures_delta.clear();
-        assert!(bp.home_backdrop.is_none() && loader.calls.lock().unwrap().is_empty());
-        assert!(!second.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
+        assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
+        assert!(loader.calls.lock().unwrap().is_empty());
+        assert!(second.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.texture_id == egui::TextureId::Managed(810))));
     }
 

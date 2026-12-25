@@ -29,7 +29,12 @@ struct Art {
 #[derive(Clone, Default)]
 struct Scene {
     scope: Option<Id>,
+    seen: Option<(egui::ViewportId, u64)>,
     selection: Option<(AppId, usize)>,
+    // The last sampled motion time is held while focus is outside the carousel.
+    sample_time: Option<f64>,
+    paused_at: Option<f64>,
+    sampled_motion: bool,
     direction: i8,
     focused_at: f64,
     active: Option<Art>,
@@ -48,6 +53,37 @@ pub(super) fn clear(ctx: &Context) {
     if let Some(uri) = state.and_then(|s| s.preloaded) {
         ctx.forget_image(&uri);
     }
+}
+
+/// Home can unmount without drawing another Home frame. A single end-of-pass
+/// observer releases owner-scoped art when that viewport no longer draws Home.
+/// The observer itself never requests a repaint.
+fn mark_home_pass(ctx: &Context) {
+    let marker = Id::unique("steam-home-bigart-lifecycle-installed");
+    if ctx.data(|d| d.get_temp::<bool>(marker)).unwrap_or(false) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(marker, true));
+    ctx.on_end_pass(
+        "steam-home-bigart-lifecycle",
+        std::sync::Arc::new(|ui| {
+            let ctx = ui.ctx();
+            if ctx.will_discard() {
+                return;
+            }
+            let viewport = ctx.viewport_id();
+            let pass = ctx.cumulative_pass_nr();
+            let absent = ctx.data(|d| {
+                d.get_temp::<Scene>(key())
+                    .and_then(|s| s.seen)
+                    .is_some_and(|(owner, seen)| owner == viewport && seen != pass)
+            });
+            if absent {
+                clear(ctx);
+                super::clear_home_backdrop_cache(ctx, None, None);
+            }
+        }),
+    );
 }
 
 // CSS ease is x(t)=Bezier(.25,.25), y(t)=Bezier(.1,1).
@@ -105,6 +141,32 @@ fn art_mesh(
 }
 
 impl Scene {
+    fn index(&self, cards: &[HomeCarouselCard], focus: Option<usize>) -> Option<usize> {
+        focus
+            .filter(|&i| cards.get(i).is_some_and(|c| c.app_id != 0))
+            .or_else(|| {
+                self.selection
+                    .and_then(|(id, _)| cards.iter().position(|card| card.app_id == id && id != 0))
+            })
+            .or_else(|| cards.iter().position(|card| card.app_id != 0))
+    }
+
+    fn clock(&mut self, now: f64, hold: bool) -> f64 {
+        if hold {
+            let held = *self
+                .paused_at
+                .get_or_insert(self.sample_time.unwrap_or(now));
+            return held;
+        }
+        if let Some(held) = self.paused_at.take() {
+            let pause = (now - held).max(0.0);
+            self.focused_at += pause;
+            self.transition_at += pause;
+        }
+        self.sample_time = Some(now);
+        now
+    }
+
     fn select(&mut self, id: AppId, index: usize, now: f64) {
         if self.selection.is_some_and(|(app, _)| app == id) {
             self.selection = Some((id, index));
@@ -235,46 +297,98 @@ pub(super) fn paint(
     ui: &Ui,
     rect: Rect,
     cards: &[HomeCarouselCard],
-    index: usize,
+    focused_index: Option<usize>,
     sources: Option<gap15::PortraitArt<'_>>,
     now: f64,
     css: f32,
+    visible: bool,
     moving: bool,
-    fresh: bool,
+    visit: u64,
     shapes: &mut Vec<egui::Shape>,
 ) -> Option<String> {
+    let ctx = ui.ctx();
     let clip = ui.clip_rect();
-    if !primitives::rect_is_finite(rect.intersect(clip)) {
-        clear(ui.ctx());
-        return None;
-    }
-    let app = cards.get(index)?.app_id;
-    let scope = Id::new(sources.map(|(root, _, account)| (root, account)));
-    let mut scene = ui
-        .ctx()
+    let visible = visible && primitives::rect_is_finite(rect.intersect(clip));
+    let scope = Id::new((
+        ctx.viewport_id(),
+        visit,
+        sources.map(|(root, _, account)| (root, account)),
+    ));
+    mark_home_pass(ctx);
+    let mut scene = ctx
         .data_mut(|d| d.remove_temp::<Scene>(key()))
         .unwrap_or_default();
-    if scene.scope != Some(scope) || fresh && scene.active.is_some() {
+    if scene.scope != Some(scope) {
         if let Some(uri) = scene.preloaded.take() {
-            ui.ctx().forget_image(&uri);
+            ctx.forget_image(&uri);
         }
+        custom::clear(ctx);
+        super::clear_home_backdrop_cache(ctx, None, None);
         scene = Scene {
             scope: Some(scope),
             ..Default::default()
         };
     }
-    let now = if now.is_finite() { now } else { 0.0 };
+    scene.seen = Some((ctx.viewport_id(), ctx.cumulative_pass_nr()));
+    let Some(index) = scene.index(cards, focused_index) else {
+        if let Some(uri) = scene.preloaded.take() {
+            ctx.forget_image(&uri);
+        }
+        clear(ctx);
+        return None;
+    };
+    let app = cards[index].app_id;
+    // The model can change while Home remains mounted. A removed game is no
+    // longer eligible, even as an outgoing image held during a pending load.
+    let still_listed = |id: AppId| cards.iter().any(|c| c.app_id != 0 && c.app_id == id);
+    if scene.active.as_ref().is_some_and(|a| !still_listed(a.app)) {
+        scene.active = None;
+    }
+    if scene
+        .inactive
+        .as_ref()
+        .is_some_and(|a| !still_listed(a.app))
+    {
+        scene.inactive = None;
+    }
+    let hold = focused_index.is_none() || !visible;
+    let now = scene.clock(if now.is_finite() { now } else { 0.0 }, hold);
+    let same_selection = scene.selection.is_some_and(|(old, _)| old == app);
     scene.select(app, index, now);
+    if !visible {
+        // Keep selection across scrolling below the Hero, don't load or draw.
+        let uri = scene.active.as_ref().map(|art| art.uri.clone());
+        ctx.data_mut(|d| d.insert_temp(key(), scene));
+        return uri;
+    }
     let elapsed = (now - scene.focused_at).max(0.0);
-    let (current, picked, pending) = poll(
-        ui,
-        rect,
-        sources,
-        app,
-        elapsed.min(2.0 * PERIOD),
-        moving && elapsed < 2.0 * PERIOD,
-    );
-    scene.present(current, pending, now, moving);
+    let moving = moving && !hold;
+    // Non-card focus preserves the last decoded frame and its transform. If
+    // this visit has yet to load the selected art, only that art may be polled.
+    let frozen_resident =
+        hold && same_selection && scene.active.as_ref().is_some_and(|a| a.app == app);
+    let picked = if frozen_resident {
+        scene.active.as_ref().map(|a| a.uri.clone())
+    } else {
+        let (current, picked, pending) = poll(
+            ui,
+            rect,
+            sources,
+            app,
+            elapsed.min(2.0 * PERIOD),
+            moving && elapsed < 2.0 * PERIOD,
+        );
+        if !(hold && pending && current.is_none()) {
+            scene.present(current, pending, now, moving);
+            if hold {
+                scene.sampled_motion = false;
+            }
+        }
+        picked
+    };
+    if !hold {
+        scene.sampled_motion = moving;
+    }
     let mut p = 1.0;
     if let Some(old) = scene.inactive.as_ref() {
         p = crate::bigpicture::ui_motion::cubic_bezier_steam_focus(
@@ -294,7 +408,7 @@ pub(super) fn paint(
         }
     }
     if let Some(active) = scene.active.as_ref() {
-        let z = if !moving {
+        let z = if !scene.sampled_motion {
             1.0
         } else if active.app != app {
             scene.previous_zoom
@@ -314,8 +428,12 @@ pub(super) fn paint(
             shapes.push(egui::Shape::mesh(mesh));
             if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
                 crate::bigpicture::qa_cover::hero(
-                    active.app, scene.inactive.as_ref().map(|old| old.app), z,
-                    scene.direction, p, dx * (1.0 - p) / css,
+                    active.app,
+                    scene.inactive.as_ref().map(|old| old.app),
+                    z,
+                    scene.direction,
+                    p,
+                    dx * (1.0 - p) / css,
                 );
             }
         }
