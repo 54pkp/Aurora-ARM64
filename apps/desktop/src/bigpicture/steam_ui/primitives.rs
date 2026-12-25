@@ -36,7 +36,7 @@ use super::super::input::Press;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::ui_motion::{self, SteamFocusRingSample};
-use super::gap15::CardArtProbe;
+use super::library::gap15::CardArtProbe;
 use super::glyphs::SteamGlyph;
 
 #[inline]
@@ -3014,7 +3014,7 @@ mod tests {
 
         let root_a = std::env::temp_dir().join("w112-steam-a");
         let root_b = std::env::temp_dir().join("w112-steam-b");
-        let source = super::super::gap15::card_art_source;
+        let source = super::super::library::gap15::card_art_source;
         let english_a = source(Some(&root_a), "english");
         let run_scoped = |account: u32, glow: f32, urls: &[&str], pending: bool, origin: Id, kind| {
             let hit = Hit { focused: glow > 0.5, glow, activated: false, response: None };

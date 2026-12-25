@@ -680,18 +680,18 @@ pub(in super::super) enum CardArtProbe {
 }
 
 impl CardArtProbe {
-    pub(super) fn source(self) -> Id {
+    pub(in super::super) fn source(self) -> Id {
         match self { Self::Pending(source) | Self::Checked(source) => source }
     }
 
-    pub(super) fn is_pending(self) -> bool {
+    pub(in super::super) fn is_pending(self) -> bool {
         matches!(self, Self::Pending(_))
     }
 }
 
 // No slot, density or geometry here: Header and Portrait may retain one another
 // within a source. None is the remote-only route, distinct from every Steam root.
-pub(super) fn card_art_source(root: Option<&Path>, language: &str) -> Id {
+pub(in super::super) fn card_art_source(root: Option<&Path>, language: &str) -> Id {
     Id::new(("steam-card-resident-source", root, language))
 }
 

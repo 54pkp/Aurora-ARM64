@@ -15644,7 +15644,7 @@ mod compatibility_tests {
 mod inventory_focus_tests {
     use super::{
         InventoryControlAction, InventoryTarget, MarketTab, activate_inventory_control, build_inventory_controls,
-        draw_inventory_focus_strip, inventory_item_chip_layout, parse_inventory_arg,
+        draw_inventory_focus_strip, inventory_item_chip_layout, is_steam_skin, parse_inventory_arg,
     };
     use super::super::focus::{Dir, Focus, Place};
     use super::super::{BigPicture, Page};
