@@ -801,27 +801,27 @@ mod tests {
         let rows = build_idle_menu_rows(&model);
         assert_eq!(rows.len(), 8, "idle main menu must have strictly 8 focusable rows");
 
-        let expected: [(&str, &str, &str, MainMenuTarget); 8] = [
-            ("home", icons::HOUSE, t!("Home"), MainMenuTarget::Tab(Tab::Home)),
-            ("library", icons::BOOKS, t!("Library"), MainMenuTarget::Tab(Tab::Library)),
-            ("store", icons::STORE, t!("Store"), MainMenuTarget::Tab(Tab::Store)),
-            ("friends", icons::USERS, t!("Friends & Chat"), MainMenuTarget::Tab(Tab::Friends)),
-            ("media", icons::IMAGE, t!("Media"), MainMenuTarget::Media),
-            ("downloads", icons::DOWNLOAD, t!("Downloads"), MainMenuTarget::Tab(Tab::Downloads)),
-            ("settings", icons::GEAR, t!("Settings"), MainMenuTarget::Settings),
-            ("power", icons::POWER, t!("Power"), MainMenuTarget::Power),
+        let expected: [(&str, &str, &str, &str, MainMenuTarget); 8] = [
+            ("home", icons::HOUSE, "#Menu_Home", t!("Home"), MainMenuTarget::Tab(Tab::Home)),
+            ("library", icons::BOOKS, "#StartPage_Library", t!("Library"), MainMenuTarget::Tab(Tab::Library)),
+            ("store", icons::STORE, "#StartPage_Store", t!("Store"), MainMenuTarget::Tab(Tab::Store)),
+            ("friends", icons::USERS, "#Menu_FriendsChat", t!("Friends & Chat"), MainMenuTarget::Tab(Tab::Friends)),
+            ("media", icons::IMAGE, "#MainTabsMedia", t!("Media"), MainMenuTarget::Media),
+            ("downloads", icons::DOWNLOAD, "#MainTabsDownload", t!("Downloads"), MainMenuTarget::Tab(Tab::Downloads)),
+            ("settings", icons::GEAR, "#Menu_Settings", t!("Settings"), MainMenuTarget::Settings),
+            ("power", icons::POWER, "#Menu_Power", t!("Power"), MainMenuTarget::Power),
         ];
 
-        for (idx, (row, (key, icon, label, target))) in rows.iter().zip(expected.iter()).enumerate() {
+        for (idx, (row, (key, icon, token, fallback, target))) in rows.iter().zip(expected.iter()).enumerate() {
             assert_eq!(row.id, main_menu_item_id(key), "row {idx} id mismatch");
             assert_eq!(row.icon, *icon, "row {idx} icon mismatch");
-            assert_eq!(row.label, *label, "row {idx} label mismatch");
+            assert_eq!(row.label, i18n::steam_loc_or(token, fallback), "row {idx} Valve token {token}");
             assert_eq!(row.target, *target, "row {idx} target mismatch");
             assert!(!row.danger, "idle row {idx} must not be marked danger");
         }
 
         // Item 5 is strictly "Media" / "媒体", NEVER "Screenshots" / "截图".
-        assert_eq!(rows[4].label, t!("Media"));
+        assert_eq!(rows[4].label, i18n::steam_loc_or("#MainTabsMedia", t!("Media")));
         assert!(!rows[4].label.eq_ignore_ascii_case("Screenshots"));
         assert_ne!(rows[4].label, "截图");
 
@@ -1329,6 +1329,35 @@ mod tests {
                         egui::Shape::Rect(r) if r.rect == expected_bounds && r.fill == egui::Color32::from_black_alpha(179)))
                     .unwrap_or_else(|| panic!("missing 0.70 black dim on route={route:?}, idle_grid={use_idle_grid}"));
                 assert!(cb_idx < dim_idx, "blur must precede 0.70 dim on route={route:?}");
+
+                // The shared footer keeps its measured height; its entire last 57
+                // physical pixels must receive one disjoint glass layer, not a
+                // second body dim or an opaque cutoff.
+                let footer = Rect::from_min_max(
+                    pos2(full.left(), expected_bounds.bottom()), full.max,
+                );
+                let foot57 = Rect::from_min_max(pos2(full.left(), full.bottom() - 57.0), full.max);
+                assert!(footer.contains_rect(foot57));
+                assert!(!footer.intersect(expected_bounds).is_positive());
+                let footer_blurs: Vec<_> = out.shapes.iter().enumerate().filter_map(|(idx, shape)| {
+                    matches!(&shape.shape, egui::Shape::Callback(cb) if cb.rect == footer)
+                        .then_some((idx, shape.clip_rect))
+                }).collect();
+                let footer_dims: Vec<_> = out.shapes.iter().enumerate().filter_map(|(idx, shape)| {
+                    match &shape.shape {
+                        egui::Shape::Rect(r) if r.rect == footer => Some((idx, r.fill, shape.clip_rect)),
+                        _ => None,
+                    }
+                }).collect();
+                assert_eq!(footer_blurs.len(), 1);
+                assert_eq!(footer_dims.len(), 1);
+                let (blur_idx, blur_clip) = footer_blurs[0];
+                let (footer_idx, fill, footer_clip) = footer_dims[0];
+                assert_eq!(blur_clip, footer);
+                assert_eq!(footer_clip, footer);
+                assert_eq!(fill, egui::Color32::from_black_alpha(179));
+                assert!(blur_idx < footer_idx);
+                assert!(((1.0 - f32::from(fill.a()) / 255.0) - 0.30).abs() <= 1.0 / 255.0);
                 if !use_idle_grid {
                     assert_eq!(expected_exp, expected_exposed);
                 }
