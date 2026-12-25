@@ -145,6 +145,34 @@ pub(super) fn prefix(install_dir: &Path, app_id: u32) -> Result<std::path::PathB
     if app_id == 0 {
         return Err(NO_OPTION.into());
     }
+    let private = private_play_root(app_id)?;
+    prefix_for_root(install_dir, app_id, private.as_deref())
+}
+
+/// Ask the verified store scope; a failed lookup is never ordinary mode.
+pub(super) fn private_play_root(app_id: u32) -> Result<Option<PathBuf>, String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let root = crate::store::qa_play_root(app_id).map_err(|e| format!("Private Play root: {e}"))?;
+        if crate::store::qa_play_active() && root.is_none() {
+            return Err(PRIVATE_PLAY.into());
+        }
+        if root.is_some() {
+            check_private_inherited(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))?;
+        }
+        Ok(root)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = app_id; Ok(None) }
+}
+
+pub(super) const PRIVATE_PLAY: &str = "Private QA Play could not verify its isolated game paths; launch stopped.";
+
+pub(super) fn prefix_for_root(install_dir: &Path, app_id: u32, private: Option<&Path>) -> Result<PathBuf, String> {
+    if app_id == 0 { return Err(NO_OPTION.into()); }
+    if let Some(root) = private {
+        return private_prefix(root, app_id);
+    }
     let data = local::compat::compat_data(install_dir, app_id).ok_or(PREFIX)?;
     // The outer app directory may be healthy while its actual Wine prefix
     // is a file or a dangling link to a disconnected second library.
@@ -158,6 +186,94 @@ pub(super) fn prefix(install_dir: &Path, app_id: u32) -> Result<std::path::PathB
     }
     check_existing_prefix(&pfx)?;
     Ok(data)
+}
+
+// Store owns the exclusive root and its precreated children. Never accept
+// linked replacements (including a link that still has a valid target).
+pub(super) fn private_entry(root: &Path, path: &Path, dir: bool, optional: bool) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let base = std::fs::symlink_metadata(root).map_err(|_| PRIVATE_PLAY)?;
+    if !base.is_dir() || !root.is_absolute() || !path.starts_with(root)
+        || std::fs::canonicalize(root).ok().as_deref() != Some(root) {
+        return Err(PRIVATE_PLAY.into());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.dev() == base.dev() && m.uid() == base.uid()
+            && (if dir { m.is_dir() } else { m.is_file() && m.nlink() == 1 })
+            && std::fs::canonicalize(path).ok().as_deref() == Some(path) => Ok(()),
+        Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(PRIVATE_PLAY.into()),
+    }
+}
+
+fn private_prefix(root: &Path, app_id: u32) -> Result<PathBuf, String> {
+    let parent = root.join("compatdata");
+    let data = parent.join(app_id.to_string());
+    let pfx = data.join("pfx");
+    private_entry(root, &parent, true, false)?;
+    for path in [&data, &pfx, &pfx.join("drive_c"), &pfx.join("drive_c/users")] {
+        private_entry(root, path, true, true)?;
+    }
+    for name in ["user.reg", "system.reg", "userdef.reg"] {
+        private_entry(root, &pfx.join(name), false, true)?;
+    }
+    check_existing_prefix(&pfx)?;
+    Ok(data)
+}
+
+const PRIVATE_DIR_ENV: &[(&str, &str)] = &[
+    ("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
+    ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache"), ("TMPDIR", "tmp"),
+    ("STEAM_COMPAT_CLIENT_INSTALL_PATH", "client-shim"),
+];
+
+pub(super) fn pin_private_env(cmd: &mut Command, root: &Path, app_id: u32, data: &Path) -> Result<(), String> {
+    if data != private_prefix(root, app_id)? { return Err(PRIVATE_PLAY.into()); }
+    for &(key, subdir) in PRIVATE_DIR_ENV {
+        let path = root.join(subdir);
+        private_entry(root, &path, true, false)?;
+        cmd.env(key, path);
+    }
+    cmd.env("STEAM_COMPAT_DATA_PATH", data);
+    verify_private_env(cmd, root, app_id)
+}
+
+// Wrappers copy process settings. Never spawn a command that lost a binding
+// while it was being prepared. Do not modify the parent environment.
+pub(super) fn verify_private_env(cmd: &Command, root: &Path, app_id: u32) -> Result<(), String> {
+    let bound = |key: &str, path: &Path| cmd.get_envs().any(|(k, v)| k == OsStr::new(key) && v == Some(path.as_os_str()));
+    let data = private_prefix(root, app_id)?;
+    private_entry(root, &data, true, false)?;
+    if !bound("STEAM_COMPAT_DATA_PATH", &data) { return Err(PRIVATE_PLAY.into()); }
+    for &(key, subdir) in PRIVATE_DIR_ENV {
+        let path = root.join(subdir);
+        private_entry(root, &path, true, false)?;
+        if !bound(key, &path) { return Err(PRIVATE_PLAY.into()); }
+    }
+    Ok(())
+}
+
+// This opt-in path supports the unmodified installed-game command only.
+// Refuse arbitrary game arguments as well as env overrides and wrappers;
+// do not parse or loosen the normal wrapper policy.
+pub(super) fn private_options(raw: &str, opts: &super::UserOptions, has_connect: bool) -> Result<(), String> {
+    if !matches!(raw.trim(), "" | "%command%") || has_connect || !opts.wrapper.is_empty()
+        || !opts.env.is_empty() || !opts.args.is_empty() {
+        return Err("Private QA Play does not accept custom launch options, plugin wrappers or remote arguments.".into());
+    }
+    Ok(())
+}
+
+// Inherited ordinary desktop HOME/XDG values are replaced in the child.
+// Extra mounts, explicit prefix/loader providers and redirected log sinks
+// have no reviewed meaning in the strictly scoped private Play.
+fn check_private_inherited(is_set: impl Fn(&str) -> bool) -> Result<(), String> {
+    for key in ["PRESSURE_VESSEL_FILESYSTEMS_RW", "STEAM_COMPAT_MOUNTS",
+        "STEAM_COMPAT_TOOL_PATHS", "STEAM_COMPAT_LIBRARY_PATHS", "WINEPREFIX",
+        "WINELOADER", "WINESERVER", "WINEDLLPATH", "PROTON_LOG_DIR", "STEAMINRUST_STEAMCLIENT_LOG"] {
+        if is_set(key) { return Err(format!("Private QA Play refuses the inherited {key} override.")); }
+    }
+    Ok(())
 }
 
 // A new prefix may have none of these entries. Reject only positive evidence
@@ -741,6 +857,74 @@ pub(super) fn diagnose_launch_error(error: &str) -> super::runtime_config::Launc
 mod tests {
     use super::*;
     use std::fs;
+
+    fn private_test_root() -> (tempfile::TempDir, PathBuf) {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(fixture.path()).unwrap().join("private");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("compatdata")).unwrap();
+        for &(_, dir) in PRIVATE_DIR_ENV { fs::create_dir(root.join(dir)).unwrap(); }
+        (fixture, root)
+    }
+
+    #[test]
+    fn private_prefix_probe_never_falls_back_to_an_existing_library_prefix() {
+        let (fixture, root) = private_test_root();
+        let library = fixture.path().join("steamapps");
+        let game = library.join("common/OwnedGame");
+        let real = library.join("compatdata/42");
+        fs::create_dir_all(real.join("pfx")).unwrap();
+        fs::write(real.join("pfx/user.reg"), b"real registry").unwrap();
+        assert_eq!(prefix_for_root(&game, 42, None).unwrap(), real);
+        assert_eq!(prefix_for_root(&game, 42, Some(&root)).unwrap(), root.join("compatdata/42"));
+        assert!(!root.join("compatdata/42").exists()); // probe only
+        assert!(prefix_for_root(&game, 42, Some(&root.join("absent"))).is_err());
+        std::os::unix::fs::symlink(&real, root.join("compatdata/42")).unwrap();
+        assert!(prefix_for_root(&game, 42, Some(&root)).is_err());
+        assert_eq!(fs::read(real.join("pfx/user.reg")).unwrap(), b"real registry");
+    }
+
+    #[test]
+    fn private_registry_hardlinks_are_refused() {
+        let (fixture, root) = private_test_root();
+        let real = fixture.path().join("existing-user.reg");
+        fs::write(&real, b"shared registry").unwrap();
+        let pfx = root.join("compatdata/7/pfx");
+        fs::create_dir_all(&pfx).unwrap();
+        fs::hard_link(&real, pfx.join("user.reg")).unwrap();
+        assert!(private_prefix(&root, 7).is_err());
+        assert_eq!(fs::read(real).unwrap(), b"shared registry");
+    }
+
+    #[test]
+    fn private_helper_and_game_env_are_child_only_and_rechecked_after_wrap() {
+        let (_fixture, root) = private_test_root();
+        let data = root.join("compatdata/7");
+        fs::create_dir(&data).unwrap();
+        let mut cmd = Command::new("fixture-never-spawn");
+        pin_private_env(&mut cmd, &root, 7, &data).unwrap();
+        for &(key, dir) in PRIVATE_DIR_ENV {
+            assert!(cmd.get_envs().any(|(k, v)| k == OsStr::new(key) && v == Some(root.join(dir).as_os_str())));
+        }
+        assert!(verify_private_env(&cmd, &root, 8).is_err());
+        cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", "/elsewhere");
+        assert!(verify_private_env(&cmd, &root, 7).is_err());
+        assert!(pin_private_env(&mut cmd, &root, 7, &root.join("compatdata/8")).is_err());
+    }
+
+    #[test]
+    fn private_play_rejects_custom_options_and_unreviewed_inherited_overrides() {
+        let ordinary = super::super::UserOptions::parse("HOME=/redirect %command%");
+        assert!(private_options("", &ordinary, false).is_err());
+        for raw in ["wrapper %command%", "--arbitrary", "WINEPREFIX=/outside %command%", "env -u HOME %command%"] {
+            assert!(private_options(raw, &super::super::UserOptions::parse(raw), false).is_err());
+        }
+        let empty = super::super::UserOptions::default();
+        assert!(private_options("", &empty, true).is_err());
+        assert!(private_options("%command%", &empty, false).is_ok());
+        assert!(check_private_inherited(|k| k == "PRESSURE_VESSEL_FILESYSTEMS_RW").is_err());
+        assert!(check_private_inherited(|_| false).is_ok());
+    }
 
     #[test]
     fn metadata_errors_do_not_recommend_reinstalling_an_unreadable_tool() {

@@ -30,6 +30,11 @@ impl LaunchMode {
     /// Check before preparing a game. The spawn paths repeat this check on
     /// the very options they use, even if a caller bypasses the session.
     pub(crate) fn validate_saved_options(&self, args: &LaunchArgs) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if crate::store::qa_play_active() {
+            if self != &Self::Aurora { return Err(odin_launch::PRIVATE_PLAY.into()); }
+            return odin_launch::private_options(&args.user, &args.prepared_options()?, !args.connect.trim().is_empty());
+        }
         if STANDALONE_ARM && matches!(self, Self::NoSteam { .. } | Self::Aurora) {
             args.prepared_options()?;
         }
@@ -56,7 +61,12 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
 pub(crate) fn checked_mode_for_launch(
     app: &OwnedApp, install_dir: &Path, controller: u8, online: bool,
 ) -> Result<LaunchMode, String> {
-    checked_mode_with_host(app, install_dir, controller, online && headless_host_available() && !official_steam_open())
+    let mode = checked_mode_with_host(app, install_dir, controller, online && headless_host_available() && !official_steam_open())?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if odin_launch::private_play_root(app.app_id)?.is_some() && mode != LaunchMode::Aurora {
+        return Err(odin_launch::PRIVATE_PLAY.into());
+    }
+    Ok(mode)
 }
 
 fn checked_mode_with_host(
@@ -1281,6 +1291,10 @@ pub fn spawn(
     _account_id: u32, _steam_root: Option<&Path>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] vela_npusr: Option<VelaNpusr>,
 ) -> Result<Child, String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if odin_launch::private_play_root(app.app_id)?.is_some() {
+        return Err(odin_launch::PRIVATE_PLAY.into()); // NoSteam is not a fallback for private Play.
+    }
     let connect = safe_connect_args(&args.connect)?;
     let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1701,6 +1715,8 @@ pub fn spawn_with_steamclient(
     pads: Option<&str>, overlay: Option<(u16, &str)>, ignore_physical_pads: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] vela_npusr: Option<VelaNpusr>,
 ) -> Result<Child, String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let private = odin_launch::private_play_root(app.app_id)?;
     let connect = safe_connect_args(&args.connect)?;
     let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1748,6 +1764,10 @@ pub fn spawn_with_steamclient(
                 cmd.env(runtime_config::ENV_ARM_GUEST_STEAMCLIENT, "1");
             }
             let knows = prefix_knows_client(app, install_dir);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if private.is_some() && !knows {
+                return Err("Private QA prefix initialization is incomplete; not launching the game.".into());
+            }
             if knows || STANDALONE_ARM {
                 if !knows {
                     tracing::warn!(
@@ -1813,6 +1833,12 @@ pub fn spawn_with_steamclient(
         // `STEAMINRUST_IPC` so Windows `steamclient{32,64}.dll` does not also
         // hook DXGI/D3D11 and contend for the same overlay socket.
         cmd.env(crate::ipc::protocol::ENV_IPC, strip_ipc_overlay_port(ipc_env));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(root) = private.as_deref() {
+        if odin_launch::private_play_root(app.app_id)?.as_deref() != Some(root) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        linux::verify_private_shim_files(root)?;
+        odin_launch::verify_private_env(&cmd, root, app.app_id)?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
@@ -2646,6 +2672,9 @@ fn command(
 ) -> Result<Command, String> {
     #[cfg(not(windows))]
     {
+        if odin_launch::private_play_root(app.app_id)?.is_some() {
+            odin_launch::private_options(user_launch_options, opts, !connect.is_empty())?;
+        }
         let plan = linux::plan(app, install_dir)?;
         plan.preflight(install_dir, user_launch_options)?;
         let mut cmd = plan.command(app, install_dir)?;
@@ -5358,6 +5387,10 @@ pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command
         ],
     )?;
     cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", shim);
+    if let Some(private) = odin_launch::private_play_root(app.app_id).ok()? {
+        linux::verify_private_shim_files(&private).ok()?;
+        odin_launch::verify_private_env(&cmd, &private, app.app_id).ok()?;
+    }
     Some(cmd)
 }
 
@@ -5668,6 +5701,9 @@ mod linux {
         {
             if super::STANDALONE_ARM {
                 odin_launch::validate(o, install_dir)?;
+                if odin_launch::private_play_root(app.app_id)?.is_some() {
+                    return Err(odin_launch::PRIVATE_PLAY.into()); // no native/private-shim fallback
+                }
             }
             return Ok(Plan { option: o.clone(), tool: None, steam_root: root, runtime: None });
         }
@@ -5689,7 +5725,11 @@ mod linux {
         }
         let runtime = runtime_for(&tool, &root)?;
         if super::STANDALONE_ARM {
-            odin_launch::prefix(install_dir, app.app_id)?;
+            let private = odin_launch::private_play_root(app.app_id)?;
+            if private.is_some() && (!tool.is_arm64() || tool.runtime_app != Some(4185400) || runtime.is_none()) {
+                return Err(odin_launch::RUNTIME.into());
+            }
+            odin_launch::prefix_for_root(install_dir, app.app_id, private.as_deref())?;
         }
         Ok(Plan { option: windows.clone(), tool: Some(tool), steam_root: Some(root), runtime })
     }
@@ -6199,16 +6239,13 @@ mod linux {
     /// launch, and the game's steam_api loads them from there. A later
     /// launch through Steam itself copies Valve's back.
     pub fn client_shim(root: &Path, app_id: model::AppId) -> Result<PathBuf, String> {
+        // A private Play never even resolves the normal shared proton-steam directory.
+        if let Some(private) = odin_launch::private_play_root(app_id)? {
+            return private_client_shim(&private);
+        }
         let dir = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().join("proton-steam");
         if super::STANDALONE_ARM {
-            let pair = super::arm_guest_steamclient_pair()
-                .or_else(|| {
-                    (!super::runtime_config::arm_guest_env_opted_out())
-                        .then(super::runtime_config::verified_guest_pair)
-                        .flatten()
-                        .map(|(dll32, dll64)| super::ArmGuestSteamclientPair { dll32, dll64 })
-                })
-                .ok_or_else(|| "Aurora ARM64 guest steamclient DLL pair is unavailable or invalid".to_string())?;
+            let pair = arm_shim_pair()?;
             return client_shim_arm_in(root, &dir, &pair);
         }
         let compat = dir.join("legacycompat");
@@ -6230,6 +6267,112 @@ mod linux {
             }
         }
         Ok(dir)
+    }
+
+    fn arm_shim_pair() -> Result<super::ArmGuestSteamclientPair, String> {
+        super::arm_guest_steamclient_pair()
+            .or_else(|| {
+                (!super::runtime_config::arm_guest_env_opted_out())
+                    .then(super::runtime_config::verified_guest_pair)
+                    .flatten()
+                    .map(|(dll32, dll64)| super::ArmGuestSteamclientPair { dll32, dll64 })
+            })
+            .ok_or_else(|| "Aurora ARM64 guest steamclient DLL pair is unavailable or invalid".into())
+    }
+
+    // Do not link even entries of the empty private source. A concurrent
+    // addition must not be imported; output allows only the two regular DLLs.
+    fn private_shim_dirs(private: &Path) -> Result<(PathBuf, PathBuf), String> {
+        let source = private.join("client-source");
+        let shim = private.join("client-shim");
+        let legacy = shim.join("legacycompat");
+        for d in [&source, &shim] { odin_launch::private_entry(private, d, true, false)?; }
+        let entries = |dir: &Path| std::fs::read_dir(dir).map_err(|_| odin_launch::PRIVATE_PLAY);
+        if entries(&source)?.next().is_some() { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        for entry in entries(&shim)? {
+            if entry.map_err(|_| odin_launch::PRIVATE_PLAY)?.file_name() != "legacycompat" {
+                return Err(odin_launch::PRIVATE_PLAY.into());
+            }
+            odin_launch::private_entry(private, &legacy, true, false)?;
+            for dll in entries(&legacy)? {
+                let dll = dll.map_err(|_| odin_launch::PRIVATE_PLAY)?;
+                if !matches!(dll.file_name().to_str(), Some("steamclient.dll" | "steamclient64.dll")) {
+                    return Err(odin_launch::PRIVATE_PLAY.into());
+                }
+                odin_launch::private_entry(private, &dll.path(), false, false)?;
+            }
+        }
+        Ok((shim, legacy))
+    }
+
+    pub(super) fn verify_private_shim_files(private: &Path) -> Result<(), String> {
+        let (_, legacy) = private_shim_dirs(private)?;
+        for (name, is64) in [("steamclient.dll", false), ("steamclient64.dll", true)] {
+            let path = legacy.join(name);
+            odin_launch::private_entry(private, &path, false, false)?;
+            if !super::valid_pe_dll_file(&path, is64) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        }
+        Ok(())
+    }
+
+    fn private_client_shim(private: &Path) -> Result<PathBuf, String> {
+        // Use the ordinary approved guest provider and validated staging, not
+        // a real Steam root, a per-user shared shim, or the host legacy DLLs.
+        let pair = arm_shim_pair()?;
+        let (shim, legacy) = private_shim_dirs(private)?;
+        if !super::valid_pe_dll_file(&pair.dll64, true) || !super::valid_pe_dll_file(&pair.dll32, false) {
+            return Err("Aurora ARM64 guest steamclient DLL pair is unavailable or invalid".into());
+        }
+        make_private_dir(&legacy)?;
+        odin_launch::private_entry(private, &legacy, true, false)?;
+        stage_validated_dll(&pair.dll64, &legacy, "steamclient64.dll", true)?;
+        stage_validated_dll(&pair.dll32, &legacy, "steamclient.dll", false)?;
+        verify_private_shim_files(private)?;
+        Ok(shim)
+    }
+
+    #[cfg(test)]
+    mod private_shim_tests {
+        use super::*;
+        use std::fs;
+
+        #[test]
+        fn empty_source_and_only_expected_regular_shim_files_are_required() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let source = root.join("client-source");
+            let shim = root.join("client-shim");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&shim).unwrap();
+            assert_eq!(private_shim_dirs(&root).unwrap(), (shim.clone(), shim.join("legacycompat")));
+            fs::create_dir(source.join("steamapps")).unwrap();
+            assert!(private_shim_dirs(&root).is_err());
+            assert!(!shim.join("steamapps").exists());
+        }
+
+        #[test]
+        fn private_shim_never_accepts_a_shared_legacy_directory_or_extra_entry() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            fs::create_dir(root.join("client-source")).unwrap();
+            let shim = root.join("client-shim");
+            fs::create_dir(&shim).unwrap();
+            let other = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(other.path(), shim.join("legacycompat")).unwrap();
+            assert!(private_shim_dirs(&root).is_err());
+            assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+        }
+    }
+
+    // Only a fixed child under a prevalidated, store-owned directory. No
+    // recursive mkdir, permissions change, cleanup or fallback on failure.
+    fn make_private_dir(path: &Path) -> Result<(), String> {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => Err(odin_launch::PRIVATE_PLAY.into()),
+        }
     }
 
     /// Fail-closed ARM64 client shim staging: requires a complete, validated
@@ -6386,20 +6529,30 @@ mod linux {
 
         /// A pending installer can outlive a removable library or runtime.
         /// Re-check before the first write and never change the selected tool.
-        fn prepare_prefix(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path) -> Result<PathBuf, String> {
+        fn prepare_prefix(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
             if super::STANDALONE_ARM {
                 odin_launch::validate(&self.option, install_dir)?;
                 odin_launch::check_tool_script(&tool.script(), self.runtime.is_none())?;
                 if let Some(entry) = self.runtime.as_deref() {
                     check_runtime_entry(entry)?;
                 }
-                let data = odin_launch::prefix(install_dir, app.app_id)?;
-                std::fs::create_dir_all(&data).map_err(|_| odin_launch::PREFIX)?;
-                return Ok(data);
+                let private = odin_launch::private_play_root(app.app_id)?;
+                let data = odin_launch::prefix_for_root(install_dir, app.app_id, private.as_deref())?;
+                if let Some(root) = &private {
+                    if !tool.is_arm64() || tool.runtime_app != Some(4185400) || self.runtime.is_none() {
+                        return Err(odin_launch::RUNTIME.into());
+                    }
+                    private_client_shim(root)?;
+                    make_private_dir(&data)?;
+                    odin_launch::private_entry(root, &data, true, false)?;
+                } else {
+                    std::fs::create_dir_all(&data).map_err(|_| odin_launch::PREFIX)?;
+                }
+                return Ok((data, private));
             }
             let data = compat::compat_data(install_dir, app.app_id).unwrap_or_else(|| install_dir.join("compatdata"));
             let _ = std::fs::create_dir_all(&data);
-            Ok(data)
+            Ok((data, None))
         }
 
         /// `program args…` inside the game's Proton prefix (install scripts:
@@ -6408,7 +6561,7 @@ mod linux {
         pub fn in_prefix(&self, app: &OwnedApp, install_dir: &Path, program: &str, args: &[String]) -> Option<Command> {
             let tool = self.tool.as_ref()?;
             let root = self.steam_root.clone().unwrap_or_default();
-            let data = self.prepare_prefix(tool, app, install_dir).ok()?;
+            let (data, private) = self.prepare_prefix(tool, app, install_dir).ok()?;
             let mut cmd = super::build_compat_tool_command(
                 tool,
                 self.runtime.as_deref(),
@@ -6427,6 +6580,9 @@ mod linux {
                 library,
                 app.app_id,
             );
+            if let Some(private) = private {
+                odin_launch::pin_private_env(&mut cmd, &private, app.app_id, &data).ok()?;
+            }
             cmd.env("SteamAppId", app.app_id.to_string())
                 .current_dir(install_dir);
             Some(cmd)
@@ -6470,7 +6626,7 @@ mod linux {
             tracing::info!("launching {} ({}) {}", app.name, exe.display(), self.describe());
             cmd.current_dir(cwd).env("SteamAppId", &id).env("SteamGameId", &id).env("SteamOverlayGameId", &id);
             // Like Steam: the driver reads and writes the game's shader cache.
-            crate::shaders::apply_env(&mut cmd, install_dir, app.app_id);
+            crate::shaders::apply_env(&mut cmd, install_dir, app.app_id).map_err(|e| format!("shader cache: {e}"))?;
             // Its own process group, so stopping the game stops everything it started.
             cmd.process_group(0);
             Ok(cmd)
@@ -6480,7 +6636,7 @@ mod linux {
         /// container when the tool asks for one (how Steam runs it).
         fn proton(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path, exe: &Path) -> Result<Command, String> {
             let root = self.steam_root.clone().unwrap_or_default();
-            let data = self.prepare_prefix(tool, app, install_dir)?;
+            let (data, private) = self.prepare_prefix(tool, app, install_dir)?;
             let launch_args = split_args(&self.option.arguments);
             let mut cmd = super::build_compat_tool_command(
                 tool,
@@ -6500,6 +6656,9 @@ mod linux {
                 library,
                 app.app_id,
             );
+            if let Some(private) = private {
+                odin_launch::pin_private_env(&mut cmd, &private, app.app_id, &data)?;
+            }
             Ok(cmd)
         }
     }
