@@ -147,6 +147,7 @@ struct FriendSearchHit {
 enum UnifiedCard<'a> {
     Library {
         id: AppId,
+        title: &'a str,
     },
     Friend(&'a FriendSearchHit),
     Store(&'a store::Item),
@@ -669,9 +670,9 @@ impl Entry {
             match self.ext.tab {
                 SearchTab::All => {
                     let mut seen_apps = std::collections::HashSet::with_capacity(lib_games.len() + lib_tools.len());
-                    for (id, _) in &lib_games {
+                    for (id, title) in &lib_games {
                         seen_apps.insert(*id);
-                        cards.push(UnifiedCard::Library { id: *id });
+                        cards.push(UnifiedCard::Library { id: *id, title });
                     }
                     for fr in &friend_hits {
                         cards.push(UnifiedCard::Friend(fr));
@@ -681,15 +682,15 @@ impl Entry {
                             cards.push(UnifiedCard::Store(item));
                         }
                     }
-                    for (id, _) in &lib_tools {
+                    for (id, title) in &lib_tools {
                         if seen_apps.insert(*id) {
-                            cards.push(UnifiedCard::Library { id: *id });
+                            cards.push(UnifiedCard::Library { id: *id, title });
                         }
                     }
                 }
                 SearchTab::Library => {
-                    for (id, _) in &lib_games {
-                        cards.push(UnifiedCard::Library { id: *id });
+                    for (id, title) in &lib_games {
+                        cards.push(UnifiedCard::Library { id: *id, title });
                     }
                 }
                 SearchTab::Friends => {
@@ -703,8 +704,8 @@ impl Entry {
                     }
                 }
                 SearchTab::Tools => {
-                    for (id, _) in &lib_tools {
-                        cards.push(UnifiedCard::Library { id: *id });
+                    for (id, title) in &lib_tools {
+                        cards.push(UnifiedCard::Library { id: *id, title });
                     }
                 }
             }
@@ -715,7 +716,7 @@ impl Entry {
                 let clip = ui.clip_rect();
                 for (item, card) in cards.iter().zip(grid.cards.iter()) {
                     match *item {
-                        UnifiedCard::Library { id } => {
+                        UnifiedCard::Library { id, title } => {
                             let identity = self.visit.key(Source::Library, id);
                             let anchor = FocusAnchor::Row(identity);
                             let hit = shelf_hit(browse, || {
@@ -729,14 +730,13 @@ impl Entry {
                                 bp.bg_want = Some(id);
                             }
                             if card.container.intersects(clip) {
-                                p.rect_filled(card.art_rect, CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
-                                if !w::paint_cover(ui, card.art_rect, &model::art::header(id), CornerRadius::ZERO) {
-                                    paint::skeleton(ui, &f.t, card.art_rect, CornerRadius::ZERO);
-                                }
+                                re5_paint_game_art(&p, card.art_rect, title, s, || {
+                                    w::paint_cover(ui, card.art_rect, &model::art::header(id), CornerRadius::ZERO)
+                                });
                                 re5_paint_status(
                                     &p,
                                     card,
-                                    Some(icons::GRID),
+                                    Some(SearchStatusIcon::Library),
                                     &i18n::steam_loc_or("#EventCalendar_GameSource_inLibrary", t!("In library")),
                                     hit.focused,
                                     s,
@@ -794,7 +794,7 @@ impl Entry {
                                 re5_paint_status(
                                     &p,
                                     card,
-                                    Some(icons::USER),
+                                    Some(SearchStatusIcon::Friend),
                                     &fr.status,
                                     hit.focused,
                                     s,
@@ -832,10 +832,9 @@ impl Entry {
                                     .as_ref()
                                     .is_some_and(|a| a.contains_key(&store_item.app_id));
                                 let price = store_tile_price(owned, &store_item.price);
-                                p.rect_filled(card.art_rect, CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
-                                if !w::paint_cover(ui, card.art_rect, store_item.header.as_str(), CornerRadius::ZERO) {
-                                    paint::skeleton(ui, &f.t, card.art_rect, CornerRadius::ZERO);
-                                }
+                                re5_paint_game_art(&p, card.art_rect, &store_item.name, s, || {
+                                    w::paint_cover(ui, card.art_rect, store_item.header.as_str(), CornerRadius::ZERO)
+                                });
                                 if let Some(discount) = store_tile_discount(owned, &store_item.price) {
                                     let badge = Rect::from_min_size(
                                         card.art_rect.right_bottom() - vec2(52.0 * s, 22.0 * s),
@@ -858,7 +857,7 @@ impl Entry {
                                 re5_paint_status(
                                     &p,
                                     card,
-                                    owned.then_some(icons::GRID),
+                                    owned.then_some(SearchStatusIcon::Library),
                                     if owned { owned_label.as_str() } else { price.as_str() },
                                     hit.focused,
                                     s,
@@ -1087,11 +1086,65 @@ fn re5_grid_layout(left: f32, top: f32, count: usize, s: f32) -> ssv::SearchGrid
     ssv::SearchGridLayout { #[cfg(test)] columns: 7, cards, bottom }
 }
 
-fn re5_paint_status(p: &egui::Painter, card: &ssv::SearchCardLayout, icon: Option<&str>, status: &str, focused: bool, s: f32) {
+// Render only the title of this result; never borrow another game's artwork.
+fn re5_paint_game_art(
+    p: &egui::Painter, art: Rect, title: &str, s: f32, draw_cover: impl FnOnce() -> bool,
+) {
+    p.rect_filled(art, CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
+    if draw_cover() {
+        return;
+    }
+    let inner = art.shrink(8.0 * s);
+    if !inner.is_positive() {
+        return;
+    }
+    let title = title.trim();
+    let text = if title.is_empty() { t!("Unknown game") } else { title };
+    let ink = Color32::from_rgb(0xDC, 0xE1, 0xE8);
+    let label = p.with_clip_rect(inner);
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(), w::font_semibold(14.0 * s), ink, (inner.width() - 4.0 * s).max(1.0),
+    );
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('\u{2026}');
+    job.halign = egui::Align::Center;
+    let galley = label.layout_job(job);
+    // Include font overhangs and snap the ink, not just its logical box, to pixels.
+    let bounds = if galley.mesh_bounds.is_positive() { galley.mesh_bounds } else { galley.rect };
+    let origin = inner.center() - bounds.center().to_vec2();
+    let ppp = p.pixels_per_point();
+    let pos = pos2((origin.x * ppp).round() / ppp, (origin.y * ppp).round() / ppp);
+    label.galley(pos, galley, ink);
+}
+
+enum SearchStatusIcon { Library, Friend }
+
+// The reference is four filled 7 CSS px cells with a 2 CSS px gutter.
+fn re5_library_icon_cells(caption: Rect, s: f32, ppp: f32) -> [Rect; 4] {
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let start = pos2(snap(caption.left()), snap(caption.center().y - 8.0 * s));
+    let side = snap(7.0 * s);
+    let stride = snap(16.0 * s) - side;
+    std::array::from_fn(|i| Rect::from_min_size(
+        start + vec2((i % 2) as f32, (i / 2) as f32) * stride, vec2(side, side),
+    ))
+}
+
+fn re5_paint_status(p: &egui::Painter, card: &ssv::SearchCardLayout, icon: Option<SearchStatusIcon>, status: &str, focused: bool, s: f32) {
     let rect = card.caption_rect;
     let mut x = rect.left();
     if let Some(icon) = icon {
-        p.text(pos2(x + 8.0 * s, rect.center().y), Align2::CENTER_CENTER, icon, w::font(16.0 * s), RE5_STATUS_INK);
+        match icon {
+            SearchStatusIcon::Library => {
+                for cell in re5_library_icon_cells(rect, s, p.pixels_per_point()) {
+                    p.rect_filled(cell, CornerRadius::ZERO, RE5_STATUS_INK);
+                }
+            }
+            SearchStatusIcon::Friend => {
+                p.text(pos2(x + 8.0 * s, rect.center().y), Align2::CENTER_CENTER,
+                    icons::USER, w::font(16.0 * s), RE5_STATUS_INK);
+            }
+        }
         x += 25.5 * s;
     }
     paint::line(p, pos2(x, rect.center().y), Align2::LEFT_CENTER, status, w::font_bold(12.0 * s),
@@ -1325,6 +1378,72 @@ mod re5_search_geometry_tests {
             assert!((pills[0].top()/s-52.0).abs()<0.01);
             assert!((pills[4].bottom()/s-86.0).abs()<0.01);
             assert!(((pills[0].left()+pills[4].right())/2.0-bounds.center().x).abs()<0.01);
+        }
+    }
+
+    fn search_paint_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font_semibold(14.0), w::font_bold(12.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    #[test]
+    fn search_unloaded_header_paints_only_its_real_title_clipped_and_ellipsized() {
+        let ctx = search_paint_context();
+        let art = Rect::from_min_size(pos2(38., 104.), vec2(172., 80.5));
+        let title = "A very long real library title ".repeat(8);
+        for ready in [false, true] {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                re5_paint_game_art(ui.painter(), art, &title, 1.0, || ready);
+            });
+            out.textures_delta.clear();
+            let text: Vec<_> = out.shapes.iter().filter_map(|shape| {
+                if let egui::Shape::Text(t) = &shape.shape { Some((t, shape.clip_rect)) } else { None }
+            }).collect();
+            if ready {
+                assert!(text.is_empty(), "never put a title over a ready header");
+            } else {
+                assert_eq!(text.len(), 1);
+                let (t, clip) = text[0];
+                assert_eq!(t.galley.job.text, title.trim());
+                assert_eq!(t.galley.job.sections[0].format.color, Color32::from_rgb(0xDC, 0xE1, 0xE8));
+                assert_eq!(t.galley.job.wrap.max_rows, 2);
+                assert_eq!(t.galley.job.wrap.overflow_character, Some('\u{2026}'));
+                assert!(t.galley.elided && t.galley.rows.len() == 2);
+                assert!(t.galley.num_vertices > 0, "the title must produce visible ink");
+                assert_eq!(clip, art.shrink(8.0));
+                assert!(clip.expand(1.0).contains_rect(t.visual_bounding_rect()), "clip={clip:?}, ink={:?}", t.visual_bounding_rect());
+            }
+        }
+    }
+
+    #[test]
+    fn search_library_icon_is_four_solid_cells_in_a_16_css_square() {
+        for s in [1.0, 1.42, 2.0] {
+            let card = re5_grid_layout(38.0*s, 104.0*s, 1, s).cards.remove(0);
+            let cells = re5_library_icon_cells(card.caption_rect, s, 1.0);
+            let ctx = search_paint_context();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                re5_paint_status(ui.painter(), &card, Some(SearchStatusIcon::Library), "In library", false, s);
+            });
+            out.textures_delta.clear();
+            for cell in cells {
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                    if r.rect == cell && r.fill == RE5_STATUS_INK && r.stroke.is_empty())));
+            }
+            let bounds = cells[0].union(cells[3]);
+            assert!((bounds.width() - (16.*s).round()).abs() < 0.001);
+            assert!((bounds.height() - (16.*s).round()).abs() < 0.001);
+            assert!((cells[1].left() - cells[0].right() - ((16.*s).round() - 2.*(7.*s).round())).abs() < 0.001);
+            if s == 1.42 {
+                assert_eq!((bounds.left().round(), bounds.top().round(), bounds.right().round(), bounds.bottom().round()),
+                    (54., 275., 77., 298.));
+            }
         }
     }
 
