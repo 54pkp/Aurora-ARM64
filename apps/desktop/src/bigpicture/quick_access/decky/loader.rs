@@ -842,6 +842,33 @@ mod tests {
     }
 
     #[test]
+    fn rpc_reply_preserve_order_across_json_roundtrip() {
+        // RPC dictionaries are ordered data: the frontend must see the exact
+        // backend insertion order, including a subsequent user reorder.
+        for (body, expected) in [
+            (
+                r#"{"z_local":"local://1","b_url":"http://1","a_new":"http://2"}"#,
+                ["z_local", "b_url", "a_new"],
+            ),
+            (
+                r#"{"b_url":"http://1","z_local":"local://1","a_new":"http://2"}"#,
+                ["b_url", "z_local", "a_new"],
+            ),
+        ] {
+            let envelope = format!(r#"{{"type":1,"id":7,"result":{body}}}"#);
+            let result = reply(&envelope, 7).expect("matching reply").expect("RPC success");
+            let keys = |value: &Value| {
+                value.as_object().expect("dictionary").keys().cloned().collect::<Vec<_>>()
+            };
+            assert_eq!(keys(&result), expected);
+            let encoded = serde_json::to_string(&result).expect("serialize reply dictionary");
+            assert_eq!(encoded, body);
+            let decoded: Value = serde_json::from_str(&encoded).expect("roundtrip dictionary");
+            assert_eq!(keys(&decoded), expected);
+        }
+    }
+
+    #[test]
     fn ws_payload_limit_is_8mib_and_semver_3x_is_accepted() {
         assert_eq!(LIMIT, 8 * 1024 * 1024);
         for ok in ["v3.3.1", "3.3.1", "v3.3.2", "3.4.0", "v3.0.0", "V3.9.12-beta.1", "3.3.1+build.4"] {
