@@ -665,10 +665,50 @@ fn read_selected_game_art(root: &Path, uri: &str, kind: CachedArtwork) -> Option
 /// probe (`pending = true`) from a completed probe so callers paint a clean dark
 /// matte (or retain a resident texture) during `Loading` instead of flashing
 /// white missing-title text.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in super::super) struct CardArtLookup {
     pub urls: Vec<String>,
-    pub pending: bool,
+    pub pending: CardArtProbe,
+}
+
+/// Preserve the resolver's source even when there are no candidate URLs yet.
+/// Both Home and Library forward this value unchanged to the shared painter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum CardArtProbe {
+    Pending(Id),
+    Checked(Id),
+}
+
+impl CardArtProbe {
+    pub(super) fn source(self) -> Id {
+        match self { Self::Pending(source) | Self::Checked(source) => source }
+    }
+
+    pub(super) fn is_pending(self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+}
+
+// No slot, density or geometry here: Header and Portrait may retain one another
+// within a source. None is the remote-only route, distinct from every Steam root.
+pub(super) fn card_art_source(root: Option<&Path>, language: &str) -> Id {
+    Id::new(("steam-card-resident-source", root, language))
+}
+
+impl CardArtLookup {
+    fn waiting(source: Id) -> Self {
+        Self { urls: Vec::new(), pending: CardArtProbe::Pending(source) }
+    }
+
+    fn checked(source: Id, urls: Vec<String>) -> Self {
+        Self { urls, pending: CardArtProbe::Checked(source) }
+    }
+}
+
+impl Default for CardArtLookup {
+    fn default() -> Self {
+        Self::checked(card_art_source(None, steam_artwork_language()), Vec::new())
+    }
 }
 
 /// Shared portrait-only order for Steam Home and Library: a verified local
@@ -676,14 +716,14 @@ pub(in super::super) struct CardArtLookup {
 pub(in super::super) fn portrait_art(
     ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, base_rect: Rect,
 ) -> CardArtLookup {
-    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Portrait, false)
+    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Portrait, false, steam_artwork_language())
 }
 
 /// Featured landscape art: only the same game's validated header, local first.
 pub(in super::super) fn header_art(
     ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, base_rect: Rect,
 ) -> CardArtLookup {
-    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Header, false)
+    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Header, false, steam_artwork_language())
 }
 
 /// Prefetch variant of [`portrait_art`] allowing offscreen adjacent carousel slots
@@ -691,7 +731,7 @@ pub(in super::super) fn header_art(
 pub(in super::super) fn prefetch_portrait_urls(
     ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, base_rect: Rect,
 ) -> CardArtLookup {
-    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Portrait, true)
+    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Portrait, true, steam_artwork_language())
 }
 
 /// Prefetch variant of [`header_art`] allowing offscreen adjacent carousel slots
@@ -699,7 +739,7 @@ pub(in super::super) fn prefetch_portrait_urls(
 pub(in super::super) fn prefetch_header_urls(
     ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, base_rect: Rect,
 ) -> CardArtLookup {
-    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Header, true)
+    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Header, true, steam_artwork_language())
 }
 
 /// Shared portrait-only URL list (backwards-compatible wrapper over [`portrait_art`]).
@@ -718,25 +758,26 @@ pub(in super::super) fn header_urls(
 
 fn card_art_lookup(
     ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, rect: Rect,
-    kind: CachedArtwork, allow_offscreen: bool,
+    kind: CachedArtwork, allow_offscreen: bool, lang: &'static str,
 ) -> CardArtLookup {
+    let art = art.filter(|(root, ..)| root.is_absolute());
+    let source = card_art_source(art.map(|(root, ..)| root), lang);
     if app == 0 {
-        return CardArtLookup { urls: Vec::new(), pending: false };
+        return CardArtLookup::checked(source, Vec::new());
     }
-    let lang = steam_artwork_language();
     // All Game Mode cards share the same density key, including prefetch,
     // fresh viewports and the first frame before the skin is published.
     let prefer_2x = true;
     let remote = match kind {
         CachedArtwork::Header => model::art::header_for_locale(app, lang, prefer_2x),
         CachedArtwork::Portrait => model::art::capsule_for_locale(app, lang, prefer_2x),
-        CachedArtwork::Hero => return CardArtLookup { urls: Vec::new(), pending: false },
+        CachedArtwork::Hero => return CardArtLookup::checked(source, Vec::new()),
     };
-    let Some((root, runtime, account)) = art.filter(|(root, ..)| root.is_absolute()) else {
-        return CardArtLookup { urls: vec![remote], pending: false };
+    let Some((root, runtime, account)) = art else {
+        return CardArtLookup::checked(source, vec![remote]);
     };
     if !allow_offscreen && !rect.intersect(ui.clip_rect()).is_positive() {
-        return CardArtLookup { urls: Vec::new(), pending: true };
+        return CardArtLookup::waiting(source);
     }
     // The production context has no general file URL loader. Admit only
     // same-app, same-slot bytes for both card shapes, not merely portraits.
@@ -748,25 +789,25 @@ fn card_art_lookup(
     type Entry = (Instant, Lookup);
     let key = Id::new(("steam-card-art", kind.slot(), root, account, app, lang, prefer_2x, &remote));
     let mut rejected = match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
-        Some((_, Lookup::Pending)) => return CardArtLookup { urls: Vec::new(), pending: true },
+        Some((_, Lookup::Pending)) => return CardArtLookup::waiting(source),
         Some((_, Lookup::Checked(Some(local), mut rejected))) => {
             match egui::Image::new(local.as_str()).load_for_size(ui.ctx(), rect.size()) {
                 // A resident or decoding texture does not need another source
                 // read just because the compressed-source LRU evicted it.
-                Ok(_) => return CardArtLookup { urls: vec![local, remote], pending: false },
+                Ok(_) => return CardArtLookup::checked(source, vec![local, remote]),
                 Err(_) if loader.contains(&local) => rejected.push(local),
                 Err(_) => {} // Lost source, not a decoder failure. Re-admit it.
             }
             rejected
         }
         Some((_, Lookup::Checked(None, _))) => {
-            return CardArtLookup { urls: vec![remote], pending: false };
+            return CardArtLookup::checked(source, vec![remote]);
         }
         None => Vec::new(),
     };
     if rejected.len() >= MAX_FAILED_CARD_ART {
         ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(None, rejected))));
-        return CardArtLookup { urls: vec![remote], pending: false };
+        return CardArtLookup::checked(source, vec![remote]);
     }
     let throttle = ui.data_mut(|d| {
         d.get_temp_mut_or_insert_with(Id::new(("steam-card-art-workers", kind.slot())), || {
@@ -774,7 +815,7 @@ fn card_art_lookup(
         }).clone()
     });
     let Ok(permit) = throttle.try_acquire_owned() else {
-        return CardArtLookup { urls: Vec::new(), pending: true };
+        return CardArtLookup::waiting(source);
     };
     ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Pending)));
     let root = root.to_owned();
@@ -795,7 +836,7 @@ fn card_art_lookup(
         drop(permit);
         ctx.request_repaint();
     });
-    CardArtLookup { urls: Vec::new(), pending: true }
+    CardArtLookup::waiting(source)
 }
 
 /// Only this game's Hero slot, never another game, a capsule, or account art.
@@ -863,31 +904,26 @@ pub(super) fn album_cover_lookup(
     id: model::AppId,
     rect: Rect,
 ) -> CardArtLookup {
-    if !scene.grid.album || !scene.steam_root.is_absolute() || id == 0 {
-        return CardArtLookup { urls: Vec::new(), pending: false };
+    let (root, runtime): ArtRoot<'_> = (scene.steam_root, scene.runtime);
+    let lang = steam_artwork_language();
+    let source = card_art_source(Some(root), lang);
+    if !scene.grid.album || !root.is_absolute() || id == 0 {
+        return CardArtLookup::checked(source, Vec::new());
     }
     if !rect.intersect(ui.clip_rect()).is_positive() {
-        return CardArtLookup { urls: Vec::new(), pending: true };
-    }
-    resolve_album_art(ui, (scene.steam_root, scene.runtime), id, scene.installed)
-}
-
-fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, installs: &[model::InstalledGame]) -> CardArtLookup {
-    if !root.is_absolute() || id == 0 {
-        return CardArtLookup { urls: Vec::new(), pending: false };
+        return CardArtLookup::waiting(source);
     }
     #[derive(Clone)]
     enum AlbumLookup { Pending, Checked(Option<String>) }
     type Entry = (Instant, AlbumLookup);
-    let lang = steam_artwork_language();
     let key = Id::new(("aurora-library-local-art", root, id, lang));
     if let Some((_, state)) = ui
         .data(|d| d.get_temp::<Entry>(key))
         .filter(|(when, _)| when.elapsed() < Duration::from_secs(180))
     {
         return match state {
-            AlbumLookup::Pending => CardArtLookup { urls: Vec::new(), pending: true },
-            AlbumLookup::Checked(url) => CardArtLookup { urls: url.into_iter().collect(), pending: false },
+            AlbumLookup::Pending => CardArtLookup::waiting(source),
+            AlbumLookup::Checked(url) => CardArtLookup::checked(source, url.into_iter().collect()),
         };
     }
     let throttle = ui.data_mut(|d| {
@@ -897,11 +933,11 @@ fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, in
         .clone()
     });
     let Ok(permit) = throttle.try_acquire_owned() else {
-        return CardArtLookup { urls: Vec::new(), pending: true };
+        return CardArtLookup::waiting(source);
     };
     ui.data_mut(|d| d.insert_temp(key, (Instant::now(), AlbumLookup::Pending)));
     let root = root.to_owned();
-    let installs: Vec<_> = installs.iter().filter(|g| g.app_id == id).cloned().collect();
+    let installs: Vec<_> = scene.installed.iter().filter(|g| g.app_id == id).cloned().collect();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
         let url = album_file(&root, id, &installs)
@@ -911,11 +947,46 @@ fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, in
         drop(permit);
         ctx.request_repaint();
     });
-    CardArtLookup { urls: Vec::new(), pending: true }
+    CardArtLookup::waiting(source)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w112_interleaved_card_lookups_keep_their_own_source_even_without_urls() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        // These absolute paths are identity fixtures only: offscreen calls return
+        // before any disk probe. A prefetch or another card cannot replace A's scope.
+        let a = std::env::temp_dir().join("w112-steam-a");
+        let b = std::env::temp_dir().join("w112-steam-b");
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let off = screen.translate(egui::vec2(500.0, 0.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(screen);
+            // Pass the same captured languages as the production wrappers; do not
+            // mutate global UI/IPC language while other tests may be running.
+            let lookup = |root: Option<&Path>, kind, lang| {
+                let art = root.map(|path| (path, runtime.handle(), 7));
+                card_art_lookup(ui, art, 42, off, kind, false, lang)
+            };
+            let portrait_a = lookup(Some(&a), CachedArtwork::Portrait, "english");
+            let portrait_b = lookup(Some(&b), CachedArtwork::Portrait, "english");
+            let header_a = lookup(Some(&a), CachedArtwork::Header, "english");
+            let localized_a = lookup(Some(&a), CachedArtwork::Portrait, "schinese");
+            let remote = lookup(None, CachedArtwork::Portrait, "english");
+            for lookup in [&portrait_a, &portrait_b, &header_a, &localized_a] {
+                assert!(lookup.urls.is_empty() && lookup.pending.is_pending());
+            }
+            assert!(!remote.pending.is_pending());
+            assert_eq!(portrait_a.pending, header_a.pending);
+            assert_ne!(portrait_a.pending.source(), portrait_b.pending.source());
+            assert_ne!(portrait_a.pending.source(), localized_a.pending.source());
+            assert_ne!(portrait_a.pending.source(), remote.pending.source());
+        });
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn responsive_shelves_keep_focus_on_the_ragged_last_row() {
         use super::*;
@@ -2018,7 +2089,7 @@ mod tests {
                 },
             );
             out.textures_delta.clear();
-            assert!(!unfocused_lookup.pending && !zoomed_lookup.pending);
+            assert!(!unfocused_lookup.pending.is_pending() && !zoomed_lookup.pending.is_pending());
             assert_eq!(unfocused_lookup.urls, zoomed_lookup.urls, "ppp={ppp} must keep identical URL across 281px->310px");
             let chain = model::art::candidate_urls(&unfocused_lookup.urls[0]).unwrap();
             assert!(
@@ -2059,7 +2130,7 @@ mod tests {
                 },
             );
             out.textures_delta.clear();
-            if res.pending {
+            if res.pending.is_pending() {
                 saw_pending = true;
                 assert!(res.urls.is_empty(), "Lookup::Pending must report empty urls + pending=true");
             } else {
@@ -2081,7 +2152,7 @@ mod tests {
             },
         );
         out2.textures_delta.clear();
-        assert!(!zoomed_res.pending, "281px -> 310px zoom must NEVER re-enter Lookup::Pending");
+        assert!(!zoomed_res.pending.is_pending(), "281px -> 310px zoom must NEVER re-enter Lookup::Pending");
         assert_eq!(zoomed_res.urls, settled.urls);
 
         model::art::replace_catalog(std::iter::once((app, &[][..])), || "english");

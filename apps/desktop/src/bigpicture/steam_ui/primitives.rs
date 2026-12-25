@@ -36,6 +36,7 @@ use super::super::input::Press;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::ui_motion::{self, SteamFocusRingSample};
+use super::gap15::CardArtProbe;
 use super::glyphs::SteamGlyph;
 
 #[inline]
@@ -594,8 +595,8 @@ pub(super) struct CapsuleCoverMeta {
     /// Invariant unzoomed card size used to compute the `#sir-fit=` texture URI
     /// bucket so focus zoom (`1.0x -> 1.04x`) never alters cache keys.
     pub request_size: Vec2,
-    /// True while an upstream local disk probe (`gap15`) is pending or throttled.
-    pub upstream_pending: bool,
+    /// Carries both the actual source and whether its local probe is still pending.
+    pub upstream_pending: CardArtProbe,
 }
 
 #[derive(Clone, Copy)]
@@ -607,19 +608,38 @@ pub(super) enum CapsuleArtTreatment {
     DimmedLibrarySort,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ResidentCoverKey {
+    account: u32,
+    app_id: u32,
+    kind: CapsuleCoverKind,
+    source: Id,
+}
+
+impl CapsuleCoverMeta {
+    fn resident_key(self) -> ResidentCoverKey {
+        ResidentCoverKey {
+            account: self.account,
+            app_id: self.app_id,
+            kind: self.kind,
+            source: self.upstream_pending.source(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ResidentCoverEntry {
     texture: egui::load::SizedTexture,
     uri_hint: String,
 }
 
-/// Bounded account-scoped LRU retaining previously painted GPU textures so
+/// Bounded account, root and language-scoped LRU retaining painted GPU textures so
 /// transient `Lookup::Pending` / `TexturePoll::Pending` frames keep showing
 /// resident art instead of flashing black or white title text.
 #[derive(Default)]
 struct ResidentCoverCache {
     entries: egui::mutex::Mutex<
-        std::collections::VecDeque<((u32, u32, CapsuleCoverKind), ResidentCoverEntry)>,
+        std::collections::VecDeque<(ResidentCoverKey, ResidentCoverEntry)>,
     >,
 }
 
@@ -628,16 +648,13 @@ impl ResidentCoverCache {
 
     fn record(
         &self,
-        account: u32,
-        app_id: u32,
-        kind: CapsuleCoverKind,
+        key: ResidentCoverKey,
         texture: egui::load::SizedTexture,
         uri_hint: String,
     ) {
-        if app_id == 0 {
+        if key.app_id == 0 {
             return;
         }
-        let key = (account, app_id, kind);
         let mut entries = self.entries.lock();
         entries.retain(|(k, _)| *k != key);
         while entries.len() >= Self::MAX_ENTRIES {
@@ -646,22 +663,19 @@ impl ResidentCoverCache {
         entries.push_back((key, ResidentCoverEntry { texture, uri_hint }));
     }
 
-    fn remove(&self, account: u32, app_id: u32, kind: CapsuleCoverKind) {
-        if app_id == 0 {
+    fn remove(&self, key: ResidentCoverKey) {
+        if key.app_id == 0 {
             return;
         }
-        let key = (account, app_id, kind);
         self.entries.lock().retain(|(k, _)| *k != key);
     }
 
     fn lookup_live(
         &self,
         ctx: &egui::Context,
-        account: u32,
-        app_id: u32,
-        kind: CapsuleCoverKind,
+        key: ResidentCoverKey,
     ) -> Option<(egui::load::SizedTexture, bool)> {
-        if app_id == 0 {
+        if key.app_id == 0 {
             return None;
         }
         let is_live = |tex: &egui::load::SizedTexture| match tex.id {
@@ -669,8 +683,7 @@ impl ResidentCoverCache {
             egui::TextureId::User(_) => true,
         };
         let mut entries = self.entries.lock();
-        let exact_key = (account, app_id, kind);
-        if let Some(pos) = entries.iter().position(|(k, _)| *k == exact_key) {
+        if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
             let tex = entries[pos].1.texture;
             if is_live(&tex) {
                 if let Some(entry) = entries.remove(pos) {
@@ -680,8 +693,8 @@ impl ResidentCoverCache {
             }
             entries.remove(pos);
         }
-        if let Some(alt_kind) = kind.fallback_kind() {
-            let alt_key = (account, app_id, alt_kind);
+        if let Some(alt_kind) = key.kind.fallback_kind() {
+            let alt_key = ResidentCoverKey { kind: alt_kind, ..key };
             if let Some(pos) = entries.iter().position(|(k, _)| *k == alt_key) {
                 let tex = entries[pos].1.texture;
                 if is_live(&tex) {
@@ -849,7 +862,7 @@ fn paint_capsule_card(
         }
     };
 
-    let (status, resolved) = if meta.is_some_and(|m| m.upstream_pending) && urls.is_empty() {
+    let (status, resolved) = if meta.is_some_and(|m| m.upstream_pending.is_pending()) && urls.is_empty() {
         (w::CoverStatus::Loading, None)
     } else if urls.is_empty() {
         (w::CoverStatus::Missing, None)
@@ -866,7 +879,7 @@ fn paint_capsule_card(
     let exact_loaded = match (status, resolved) {
         (w::CoverStatus::Ready, Some((texture, uri_hint))) => {
             if let Some(m) = meta {
-                resident_cover_cache(ui).record(m.account, m.app_id, m.kind, texture, uri_hint);
+                resident_cover_cache(ui).record(m.resident_key(), texture, uri_hint);
             }
             if paint_texture(texture, true) {
                 true
@@ -877,7 +890,7 @@ fn paint_capsule_card(
         }
         (w::CoverStatus::Loading, _) | (w::CoverStatus::Ready, None) => {
             let retained = meta.and_then(|m| {
-                resident_cover_cache(ui).lookup_live(ui.ctx(), m.account, m.app_id, m.kind)
+                resident_cover_cache(ui).lookup_live(ui.ctx(), m.resident_key())
             });
             if let Some((texture, exact_aspect)) = retained && paint_texture(texture, exact_aspect) {
                 resident = true;
@@ -890,7 +903,7 @@ fn paint_capsule_card(
         }
         (w::CoverStatus::Missing, _) => {
             if let Some(m) = meta {
-                resident_cover_cache(ui).remove(m.account, m.app_id, m.kind);
+                resident_cover_cache(ui).remove(m.resident_key());
             }
             paint_unloaded_capsule_background(p, shown, cr);
             placeholder(p, shown);
@@ -2999,14 +3012,18 @@ mod tests {
             })
         };
 
-        let run_card = |account: u32, glow: f32, urls: &[&str], upstream_pending: bool| {
+        let root_a = std::env::temp_dir().join("w112-steam-a");
+        let root_b = std::env::temp_dir().join("w112-steam-b");
+        let source = super::super::gap15::card_art_source;
+        let english_a = source(Some(&root_a), "english");
+        let run_scoped = |account: u32, glow: f32, urls: &[&str], pending: bool, origin: Id, kind| {
             let hit = Hit { focused: glow > 0.5, glow, activated: false, response: None };
             let meta = CapsuleCoverMeta {
                 account,
                 app_id: 4200,
-                kind: CapsuleCoverKind::Portrait,
+                kind,
                 request_size: resting.size(),
-                upstream_pending,
+                upstream_pending: if pending { CardArtProbe::Pending(origin) } else { CardArtProbe::Checked(origin) },
             };
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 sp_capsule_card_with_meta(
@@ -3032,6 +3049,10 @@ mod tests {
             });
             out.textures_delta.clear();
             out.shapes
+        };
+
+        let run_card = |account, glow, urls: &[&str], pending| {
+            run_scoped(account, glow, urls, pending, english_a, CapsuleCoverKind::Portrait)
         };
 
         // Frame 1: Cold Pending -> dark matte ONLY (0 title glyphs, 0 texture).
@@ -3063,6 +3084,27 @@ mod tests {
         let f5b = run_card(7, 1.0, &[], true);
         assert!(has_tex(&f5a, egui::TextureId::User(501)) && !has_title(&f5a), "TexturePoll::Pending must retain resident cover");
         assert!(has_tex(&f5b, egui::TextureId::User(501)) && !has_title(&f5b), "Lookup::Pending must retain resident cover");
+
+        // Same-source Header may retain the Portrait during a dual-aspect switch.
+        let header = run_scoped(7, 1.0, &[], true, english_a, CapsuleCoverKind::Header);
+        assert!(has_tex(&header, egui::TextureId::User(501)) && !has_title(&header));
+        // An empty upstream lookup cannot be identified by URL. Isolate both the
+        // exact Portrait and fallback Header paths, for both pending stages.
+        for origin in [source(Some(&root_a), "schinese"), source(Some(&root_b), "english"), source(None, "english")] {
+            for kind in [CapsuleCoverKind::Portrait, CapsuleCoverKind::Header] {
+                for (urls, pending) in [(&[][..], true), (&[url][..], false)] {
+                    let cold = run_scoped(7, 1.0, urls, pending, origin, kind);
+                    assert!(!has_tex(&cold, egui::TextureId::User(501)), "another source's resident art leaked");
+                    assert!(!has_title(&cold), "cold Loading must stay matte, even after a source switch");
+                }
+            }
+        }
+        // Missing in root B must not erase root A's warm entry on return.
+        loader.phase.store(MISSING, Ordering::Relaxed);
+        let missing_b = run_scoped(7, 1.0, &[url], false, source(Some(&root_b), "english"), CapsuleCoverKind::Portrait);
+        assert!(has_title(&missing_b));
+        loader.phase.store(PENDING, Ordering::Relaxed);
+        assert!(has_tex(&run_card(7, 1.0, &[], true), egui::TextureId::User(501)));
 
         // Frame 6: Different account (account=8) MUST NOT inherit account 7's resident cover!
         let f6 = run_card(8, 0.0, &[url], false);
