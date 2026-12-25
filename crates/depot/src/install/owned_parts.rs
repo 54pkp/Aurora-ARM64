@@ -965,6 +965,56 @@ mod tests {
     }
 
     #[test]
+    fn steampipe_zero_file_resumes_and_commits_then_verifies_as_intact() {
+        use crate::manifest::audit::{EMPTY_SHA1, ZERO_SHA1};
+        example("resumable-empty", |dir| {
+            let open = || {
+                let root = dir.to_owned();
+                Parts::resumable(777, vec![(100, 1)], "1111222233334444".into(),
+                    move || Ok(File::open(&root)?))
+            };
+            let mut zero = entry("empty", b"");
+            zero.sha = ZERO_SHA1.to_vec();
+            let plan = Arc::new(zero.clone());
+            let dest = dir.join("empty");
+            let progress = Progress::default();
+
+            let first = open();
+            first.begin(dir).unwrap();
+            assert!(!first.intact(&dest, &plan, &progress, false).unwrap());
+            assert!(first.allocate(0, "empty", plan.clone()).unwrap().is_empty());
+            let part = first.planned(dir, 0);
+            let before = inspect(&part).unwrap().unwrap();
+            assert_eq!(before.len, 0);
+            first.flush_journal();
+            drop(first);
+
+            let resumed = open();
+            resumed.begin(dir).unwrap();
+            assert!(!resumed.intact(&dest, &plan, &progress, false).unwrap());
+            assert!(resumed.allocate(0, "empty", plan.clone()).unwrap().is_empty());
+            let after = inspect(&part).unwrap().unwrap();
+            assert_eq!((after.file, after.len), (before.file, 0));
+            resumed.commit(&progress, 1).unwrap();
+            resumed.cleanup();
+            assert!(!part.exists());
+            assert_eq!(fs::metadata(&dest).unwrap().len(), 0);
+            assert_eq!(fs::read(&dest).unwrap(), b"");
+
+            let verify = open();
+            assert!(verify.intact(&dest, &zero, &progress, true).unwrap());
+            let canonical = super::super::FileEntry { sha: EMPTY_SHA1.to_vec(), ..zero.clone() };
+            assert!(open().intact(&dest, &canonical, &progress, true).unwrap());
+            let wrong = super::super::FileEntry { sha: vec![0x11; 20], ..zero.clone() };
+            assert!(open().intact(&dest, &wrong, &progress, true).is_err());
+            fs::write(&dest, b"x").unwrap();
+            assert!(!open().intact(&dest, &zero, &progress, false).unwrap());
+            assert_eq!(fs::read(&dest).unwrap(), b"x");
+            fs::remove_file(dest).unwrap();
+        });
+    }
+
+    #[test]
     fn short_resumable_stage_reuses_only_intact_chunks_before_extending() {
         example("resumable-short", |dir| {
             let open = || {

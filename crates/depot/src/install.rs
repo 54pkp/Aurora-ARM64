@@ -211,17 +211,40 @@ fn verify_existing_part_chunks(file: &mut File, entry: &FileEntry, progress: &Pr
     Ok(verified)
 }
 
-fn sha1_file_with_buf(path: &Path, buf: &mut [u8]) -> Option<Vec<u8>> {
+fn sha1_file_with_buf(path: &Path, expected_len: u64, buf: &mut [u8]) -> Option<[u8; 20]> {
+    if buf.is_empty() {
+        return None;
+    }
     let mut f = fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || is_symlink_or_reparse(&meta) || meta.len() != expected_len {
+        return None;
+    }
     let mut h = Sha1::new();
+    let mut remaining = expected_len;
     loop {
+        // Always probe EOF, even when the expected size or remaining is zero.
         let n = f.read(buf).ok()?;
         if n == 0 {
             break;
         }
+        remaining = remaining.checked_sub(n as u64)?;
         h.update(&buf[..n]);
     }
-    Some(h.finalize().to_vec())
+    if remaining != 0 || f.metadata().ok()?.len() != expected_len {
+        return None;
+    }
+    Some(h.finalize().into())
+}
+
+fn same_manifest_digest(old: &FileEntry, new: &FileEntry) -> bool {
+    use crate::manifest::audit::{EMPTY_SHA1, file_digest_matches};
+    // Keep the existing digest-equality protection. Add equivalence only for
+    // two properly encoded empty entries; never normalize a nonempty digest.
+    (new.sha.len() == 20 && old.sha == new.sha)
+        || (old.size == 0 && new.size == 0 && old.chunks.is_empty() && new.chunks.is_empty()
+            && file_digest_matches(0, &old.sha, &EMPTY_SHA1)
+            && file_digest_matches(0, &new.sha, &EMPTY_SHA1))
 }
 
 fn part_path(p: &Path) -> PathBuf {
@@ -534,8 +557,13 @@ async fn install_inner(
                 if !selected.insert(fkey.clone()) {
                     return Err(Error::Format("duplicate file in depot manifest".into()));
                 }
+                // The empty-file encoding must be valid before the existing-
+                // file fast path, including installs without an owned stage.
+                if f.size == 0 {
+                    crate::manifest::audit::verify_layout(f)?;
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if stage.is_some() {
+                if stage.is_some() && f.size != 0 {
                     crate::manifest::audit::verify_layout(f)?;
                 }
                 progress_plan.disk_total.fetch_add(f.size, Ordering::Relaxed);
@@ -543,14 +571,15 @@ async fn install_inner(
                 // A cached manifest identifies expected content, not the bytes currently on disk.
                 let physical_len = fs::symlink_metadata(&path).ok()
                     .filter(|m| !is_symlink_or_reparse(m) && m.is_file()).map(|m| m.len());
-                let same_as_old = old_files.get(&fkey).is_some_and(|o| f.sha.len() == 20 && o.sha == f.sha);
+                let same_as_old = old_files.get(&fkey).is_some_and(|o| same_manifest_digest(o, f));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let checked = stage.as_ref().map(|parts| parts.intact(&path, f, &progress_plan, same_as_old)).transpose()?;
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let checked: Option<bool> = None;
                 if checked.unwrap_or_else(|| {
                     physical_len == Some(f.size) && f.sha.len() == 20
-                        && sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| h == f.sha)
+                        && sha1_file_with_buf(&path, f.size, &mut hash_buf)
+                            .is_some_and(|h| crate::manifest::audit::file_digest_matches(f.size, &f.sha, &h))
                 }) {
                     report.skipped += 1;
                     skipped_rels.push(f.name.clone());
@@ -1399,6 +1428,67 @@ mod security_tests {
             executable: true,
             link: None,
         }
+    }
+
+    #[tokio::test]
+    async fn steampipe_empty_files_install_and_skip_both_valid_digest_encodings() {
+        use crate::manifest::audit::{EMPTY_SHA1, ZERO_SHA1};
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("aurora-empty-file-{}-{nonce}", std::process::id()));
+        // Exclusive synthetic directory only. No recursive cleanup.
+        fs::create_dir(&dir).unwrap();
+        let steam = FileEntry { sha: ZERO_SHA1.to_vec(), executable: false, ..empty_file("steam") };
+        let legacy = FileEntry { executable: false, ..empty_file("legacy") };
+        let manifest = |files| Manifest { depot: 1, gid: 1, files, ..Default::default() };
+        let make_job = |files, old| DepotJob { depot: 1, manifest: manifest(files), key: vec![0; 32], old };
+        let cdn = Arc::new(Cdn::new(vec![]));
+        let first = install(cdn.clone(), &dir, vec![make_job(vec![steam.clone(), legacy.clone()], None)],
+            Arc::new(Progress::default())).await.unwrap();
+        assert_eq!((first.files, first.skipped), (2, 0));
+        assert_eq!(fs::read(dir.join("steam")).unwrap(), b"");
+        assert_eq!(fs::read(dir.join("legacy")).unwrap(), b"");
+        assert!(!dir.join("steam.sirpart").exists());
+        assert!(!dir.join("legacy.sirpart").exists());
+
+        let steam_canonical = FileEntry { sha: EMPTY_SHA1.to_vec(), ..steam.clone() };
+        let legacy_sentinel = FileEntry { sha: ZERO_SHA1.to_vec(), ..legacy.clone() };
+        assert!(same_manifest_digest(&steam, &steam_canonical));
+        assert!(same_manifest_digest(&legacy, &legacy_sentinel));
+        let nonempty = FileEntry { size: 1, ..steam.clone() };
+        assert!(!same_manifest_digest(&nonempty, &steam_canonical));
+        assert!(!same_manifest_digest(&steam, &FileEntry { sha: vec![0x11; 20], ..steam.clone() }));
+        let second = install(cdn.clone(), &dir,
+            vec![make_job(vec![steam_canonical, legacy_sentinel], Some(manifest(vec![steam.clone(), legacy.clone()])))],
+            Arc::new(Progress::default())).await.unwrap();
+        assert_eq!((second.files, second.skipped), (2, 2));
+
+        // The existing-file fast path must reject malformed empty metadata
+        // even when the installed bytes are exactly empty.
+        let invalid_chunk = Chunk { sha: EMPTY_SHA1.to_vec(), size: 0, offset: 0, compressed: 0 };
+        for invalid in [
+            FileEntry { sha: vec![0x11; 20], ..steam.clone() },
+            FileEntry { sha: vec![0; 19], ..steam.clone() },
+            FileEntry { chunks: vec![invalid_chunk], ..steam.clone() },
+        ] {
+            let res = install(cdn.clone(), &dir, vec![make_job(vec![invalid], None)],
+                Arc::new(Progress::default())).await;
+            assert!(matches!(res, Err(Error::Format(_))));
+            assert_eq!(fs::read(dir.join("steam")).unwrap(), b"");
+            assert!(!dir.join("steam.sirpart").exists());
+        }
+        let path = dir.join("steam");
+        let mut buf = [0; 8];
+        assert_eq!(sha1_file_with_buf(&path, 0, &mut buf), Some(EMPTY_SHA1));
+        fs::write(&path, b"x").unwrap();
+        assert!(sha1_file_with_buf(&path, 0, &mut buf).is_none());
+        assert!(sha1_file_with_buf(&path, 2, &mut buf).is_none());
+        assert!(sha1_file_with_buf(&path, 1, &mut []).is_none());
+        let one_sha: [u8; 20] = Sha1::digest(b"x").into();
+        assert_eq!(sha1_file_with_buf(&path, 1, &mut buf), Some(one_sha));
+        fs::remove_file(path).unwrap();
+        fs::remove_file(dir.join("legacy")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
