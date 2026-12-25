@@ -522,15 +522,45 @@ fn home_top_marks(bar: Rect, css: f32, available_right: f32) -> Option<HomeTopMa
 }
 
 fn paint_home_top_search(p: &Painter, marks: HomeTopMarks) {
-    let s = marks.css;
+    paint_steam_top_search_glyph(p, marks.search, marks.css);
+}
+
+fn paint_steam_top_search_glyph(p: &Painter, rect: Rect, s: f32) {
     paint_home_search_mark(
         p,
-        marks.search.center() - vec2(0.8 * s, 0.45 * s),
+        rect.center() - vec2(0.8 * s, 0.45 * s),
         4.75 * s,
         2.45 * s,
         3.55 * s,
         6.95 * s,
     );
+}
+
+/// The Settings header reserves six CSS px before the status cells. The
+/// reference mark ends eight CSS px before those cells, leaving two px within
+/// the search slot. Size it against the actual slot, not a fixed screen x.
+fn settings_header_search_mark(slot: Rect, scale: f32) -> Option<(Rect, f32)> {
+    if !slot.is_finite() || !slot.is_positive() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let css = scale.min(slot.height() / 18.0).min(slot.width() / 20.0);
+    let size = vec2(18.0, 18.0) * css;
+    let corner = pos2(slot.right() - 20.0 * css, slot.center().y - size.y * 0.5);
+    Some((Rect::from_min_size(corner, size), css))
+}
+
+#[cfg(test)]
+#[test]
+fn w98_settings_header_search_tracks_the_actual_slot_and_stays_inside_it() {
+    let normal = Rect::from_min_size(pos2(40.0, 0.0), vec2(1034.0, 40.0));
+    let (mark, css) = settings_header_search_mark(normal, 1.0).unwrap();
+    assert_eq!(css, 1.0);
+    assert_eq!(mark, Rect::from_min_size(pos2(1054.0, 11.0), vec2(18.0, 18.0)));
+    let narrow = Rect::from_min_size(pos2(8.0, 10.0), vec2(13.0, 14.0));
+    let (mark, css) = settings_header_search_mark(narrow, 1.4).unwrap();
+    assert!(css < 1.0 && mark.width() > 0.0);
+    assert!(narrow.expand(1e-3).contains_rect(mark));
+    assert!(settings_header_search_mark(Rect::NOTHING, 1.4).is_none());
 }
 
 fn paint_solid_top_gear(p: &Painter, center: Pos2, css: f32, ink: Color32) {
@@ -641,8 +671,13 @@ fn paint_top_bar_with_home_marks(
     let home_marks = home_marks.filter(|_| is_home_header || appearance.launcher_main_menu);
     if let Some((marks, _)) = home_marks.filter(|_| !state.search_focused && state.page_title.is_none()) {
         paint_home_top_search(p, marks);
+    } else if appearance.two_column_rail && !opaque && !state.search_focused
+        && state.page_title.is_none()
+        && let Some((mark, css)) = settings_header_search_mark(layout.search_rect, s)
+    {
+        paint_steam_top_search_glyph(&p.with_clip_rect(layout.search_rect), mark, css);
     } else if layout.search_rect.is_positive()
-        && (is_home_header || appearance.launcher_drawer() || (appearance.two_column_rail && !opaque))
+        && (is_home_header || appearance.launcher_drawer())
         && !state.search_focused && state.page_title.is_none()
     {
         let slot = layout.search_rect;
@@ -1368,9 +1403,14 @@ fn footer_safe_inset(width: f32, s: f32, home: bool) -> f32 {
 // inset once so it is not charged twice. No changes to keyboard bindings.
 fn home_controller_footer_geometry(width: f32, s: f32, item_inset: f32) -> (f32, f32, f32) {
     let unit = primitives::sanitize_scale(home_css_unit(s));
+    let (inset, gap) = footer_legend_spacing(width, unit, item_inset);
+    (unit, inset, gap)
+}
+
+fn footer_legend_spacing(width: f32, unit: f32, item_inset: f32) -> (f32, f32) {
     let inset = (width * 0.014 + (12.0 - item_inset) * unit)
         .clamp(8.0 * unit, (width * 0.08).max(8.0 * unit));
-    (unit, inset, (16.0 - 2.0 * item_inset).max(0.0) * unit)
+    (inset, (16.0 - 2.0 * item_inset).max(0.0) * unit)
 }
 
 /// Pure painter for the `40px` SteamOS `.BasicFooter` / `.QuickAccessFooter`:
@@ -1501,8 +1541,15 @@ fn paint_footer_chrome_with_material(
     let measured_controller = unified
         && (appearance.launcher_drawer() || appearance.overlay_suppressed || !opaque)
         && family != GlyphFamily::Keyboard;
+    let measured_settings_keyboard = appearance.two_column_rail && !opaque
+        && family == GlyphFamily::Keyboard;
     let (s, pad_x, item_gap) = if measured_controller {
         home_controller_footer_geometry(bar_rect.width(), glyph_scale, item_inset)
+    } else if measured_settings_keyboard {
+        // Use the same safe-edge rule as the measured keyboard cap leader
+        // without shrinking keycap text or changing any actions/hit mapping.
+        let (inset, gap) = footer_legend_spacing(bar_rect.width(), glyph_scale, item_inset);
+        (glyph_scale, inset, gap)
     } else {
         (glyph_scale, footer_safe_inset(bar_rect.width(), s, unified || (home && !opaque)),
             if unified { 16.0 * glyph_scale } else { 12.0 * glyph_scale })
@@ -1518,7 +1565,8 @@ fn paint_footer_chrome_with_material(
     // Home /nodes/74..82: footer center 740.25 CSS, caption/face glyphs
     // center 741 CSS. Preserve the reserved footer and scale the ink offset
     // once with the same unit as the horizontal intervals.
-    let cy = bar_rect.center().y + if measured_controller { 0.75 * s } else { 0.0 };
+    let cy = bar_rect.center().y
+        + if measured_controller || measured_settings_keyboard { 0.75 * s } else { 0.0 };
     let flash_radius = primitives::corner_radius(SpMetrics::RADIUS_MD * s);
     let clipped = p.with_clip_rect(inner);
     let mut hit_rects = Vec::with_capacity(prompts.len());

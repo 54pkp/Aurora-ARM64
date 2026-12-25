@@ -228,18 +228,30 @@ pub(crate) fn rail_label_inset(rail_width: f32, viewport_width: f32, scale: f32)
 /// Paint a Settings group separator with the caller's measured center and
 /// thickness. Group membership, scrolling and hit areas remain caller-owned.
 pub(crate) fn paint_rail_divider(p: &Painter, rail: Rect, y: f32, inset: f32, thickness: f32) {
+    if !rail.is_finite() || !rail.is_positive()
+        || !y.is_finite() || !inset.is_finite() || inset < 0.0
+        || !thickness.is_finite() || thickness <= 0.0
+    {
+        return;
+    }
     let ppp = p.ctx().pixels_per_point();
     let (top, bottom) = if thickness <= 1.05 && ppp.is_finite() && ppp > 1.0 {
         let py = (y * ppp).floor();
         (py / ppp, (py + 1.0) / ppp)
     } else {
-        (y - thickness * 0.5, y + thickness * 0.5)
+        // Native standard launcher passes the CSS ruler (1.42 at 1080p),
+        // whereas fractional-DPR capture passes one logical unit. The line
+        // should not gain thickness when native has already resolved its DPR.
+        let h = if ppp == 1.0 && thickness <= 1.42 { thickness.min(1.0) } else { thickness };
+        (y - h * 0.5, y + h * 0.5)
     };
     let line = Rect::from_min_max(
         pos2(rail.left() + inset, top),
         pos2(rail.right() - inset, bottom),
-    );
-    p.rect_filled(line, CornerRadius::ZERO, SpPalette::FIELD_SEPARATOR);
+    ).intersect(rail);
+    if line.is_positive() && line.intersects(p.clip_rect()) {
+        p.rect_filled(line, CornerRadius::ZERO, SpPalette::FIELD_SEPARATOR);
+    }
 }
 
 pub(crate) fn columns(screen: Rect, rail_width: f32) -> (Rect, Rect) {
@@ -533,7 +545,9 @@ pub(crate) fn launcher_category_content(
     let cy = row.center().y;
     // Align egui's 22 CSS px line-box glyph metrics with Chromium/SteamOS flex
     // half-leading so CJK and Latin category captions sit at the measured center.
-    let label_cy = cy - 0.90 * ink_scale;
+    // The active reference's 24 CSS px box places the caption ink one
+    // framebuffer row above the old geometric centering; retain idle ink.
+    let label_cy = cy - if hot { 1.55 } else { 0.90 } * ink_scale;
     LauncherCategoryContent {
         icon: Rect::from_min_size(pos2(left, cy - 10.0 * ink_scale), vec2(20.0, 20.0) * ink_scale),
         label: Rect::from_min_max(pos2(label_left, label_cy - 11.0 * ink_scale), pos2(label_right, label_cy + 11.0 * ink_scale)),
@@ -1597,6 +1611,8 @@ fn measured_category_descendants_follow_inner_flex_and_explicit_line_box() {
     assert!((hot.icon.left() - 30.0).abs() < 0.2);
     assert!((hot.label.left() - 69.5).abs() < 0.2);
     assert!((hot.label.height() - 24.2).abs() < 0.001);
+    assert!((idle.label.center().y - 60.10).abs() < 0.01);
+    assert!((hot.label.center().y - 101.295).abs() < 0.01);
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         for content in [idle, hot] {
@@ -1953,6 +1969,27 @@ fn footer_seam_blur_applies_only_to_footer_strip_and_rail_divider_snaps_to_physi
     }).expect("rail divider rect");
     assert!((div.top() * 1.42 - 307.0).abs() < 0.01);
     assert!((div.bottom() * 1.42 - 308.0).abs() < 0.01);
+}
+
+#[test]
+fn w98_reference_rail_rule_is_one_native_pixel_and_ignores_invalid_ranges() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let rail = Rect::from_min_max(pos2(0.0, 57.0), pos2(384.0, 1022.0));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        paint_rail_divider(ui.painter(), rail, 307.43, 44.0, 1.42);
+        paint_rail_divider(ui.painter(), rail, 307.43, 200.0, 1.42);
+        paint_rail_divider(ui.painter(), rail, f32::NAN, 44.0, 1.42);
+    });
+    out.textures_delta.clear();
+    let rules = out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.fill == SpPalette::FIELD_SEPARATOR => Some(r.rect),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].width(), 296.0);
+    assert!((rules[0].height() - 1.0).abs() < 0.001);
+    assert!((rules[0].center().y - 307.43).abs() < 0.001);
 }
 
 #[test]

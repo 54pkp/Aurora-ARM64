@@ -2477,7 +2477,9 @@ mod columns {
                 let (header_rect, title_scale) = if let Some(m) = shell {
                     (
                         Rect::from_min_size(
-                            pos2(layout.content_x, layout.header_top),
+                            // Align the calibrated Chromium line-box ink without
+                            // moving the title/row ruler, divider or first focus target.
+                            pos2(layout.content_x, layout.header_top - 2.5 * m.rail_scale),
                             vec2(layout.content_w, super::settings_paint::CALIBRATED_HEADER_HEIGHT_CSS * m.rail_scale),
                         ),
                         m.rail_scale,
