@@ -356,7 +356,7 @@ pub fn persona_from_proto(f: &c_msg_client_persona_state::Friend) -> Persona {
         state: f.persona_state.map(PersonaState::from_u32).unwrap_or_default(),
         game_app_id,
         game_name: f.game_name.clone().filter(|s| !s.is_empty()),
-        rich_status: f.rich_presence.iter().find(|kv| kv.key() == "status").map(|kv| kv.value().trim().to_string()).filter(|s| !s.is_empty() && !s.starts_with('#')),
+        rich_status: f.rich_presence.iter().find(|kv| kv.key() == "status").map(|kv| kv.value().trim().to_string()).filter(|s| !s.is_empty()),
         connect: f.rich_presence.iter().find(|kv| kv.key() == "connect").map(|kv| kv.value().trim().to_string()).filter(|c| !c.is_empty()),
         server: match (f.game_server_ip.unwrap_or(0), f.game_server_port.unwrap_or(0)) {
             (ip, port) if ip != 0 && port != 0 => Some(format!("{}:{port}", std::net::Ipv4Addr::from(ip))),
@@ -1111,6 +1111,24 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persona_retains_rich_presence_token_for_localization() {
+        use c_msg_client_persona_state::{Friend, friend::Kv};
+        for (wire, expected) in [
+            (" #Status_InMatch ", Some("#Status_InMatch")),
+            (" In a match ", Some("In a match")),
+            ("   ", None),
+        ] {
+            let persona = persona_from_proto(&Friend {
+                game_played_app_id: Some(440),
+                rich_presence: vec![Kv { key: Some("status".into()), value: Some(wire.into()) }],
+                ..Default::default()
+            });
+            assert_eq!(persona.game_app_id, Some(440));
+            assert_eq!(persona.rich_status.as_deref(), expected);
+        }
+    }
 
     #[test]
     fn voice_roster_and_invite_targets_are_room_typed() {
