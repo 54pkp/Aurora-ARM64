@@ -61,6 +61,12 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
 pub(crate) fn checked_mode_for_launch(
     app: &OwnedApp, install_dir: &Path, controller: u8, online: bool,
 ) -> Result<LaunchMode, String> {
+    // In private QA Play, reject every other AppID before probing the
+    // install or external host. Keep the existing post-plan revalidation.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if crate::store::qa_play_active() && odin_launch::private_play_root(app.app_id)?.is_none() {
+        return Err(odin_launch::PRIVATE_PLAY.into());
+    }
     let mode = checked_mode_with_host(app, install_dir, controller, online && headless_host_available() && !official_steam_open())?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if odin_launch::private_play_root(app.app_id)?.is_some() && mode != LaunchMode::Aurora {
@@ -1991,10 +1997,22 @@ fn validate_shortcut_args(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+// These launch routes cannot prove the selected private game identity or
+// contain all writes in its private root. The mode is the verified store
+// scope, not an AppID/shortcut argument (even if that argument matches).
+fn refuse_private_external_launch(private_play: bool) -> Result<(), String> {
+    if private_play {
+        Err("Private QA Play only supports the verified Aurora game launch; external launch stopped.".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn spawn_non_steam_inner(
     exe: &str, args: &str, steam_app_id: Option<u32>, start_dir: &str,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] wrappers: &GamePluginWrappers,
 ) -> Result<Option<Child>, String> {
+    refuse_private_external_launch(crate::store::qa_play_active())?;
     let trimmed = shortcut_path_text(exe)?;
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://")
@@ -3684,6 +3702,8 @@ pub fn handoff_failure_notice_zh(
 /// Steam starts in its own offline mode (if it isn't running already).
 /// Errors are for the player to read.
 pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offline: bool, started: impl FnOnce()) -> Result<Option<(u32, u64)>, String> {
+    // Before swapping DLLs, restoring login settings or requesting Steam.
+    refuse_private_external_launch(crate::store::qa_play_active())?;
     let connect = safe_connect_args(&args.connect)?;
     swap_restore_now();
     // However this ends, Steam's sign-in settings go back once it closes.
@@ -4066,6 +4086,8 @@ pub(crate) fn run_through_host_cancellable(
     use std::io::{BufRead, BufReader, Write};
     use std::sync::mpsc;
 
+    // Before looking up the real Steam root or synchronizing library VDFs.
+    refuse_private_external_launch(crate::store::qa_play_active())?;
     let connect = safe_connect_args(&args.connect)?;
     let bin = steamhost_bin().ok_or("the steamhost helper is missing")?;
     let root = local::find_steam_root().ok_or("no Steam install found for the headless host")?;
@@ -4248,6 +4270,8 @@ fn spawn_for_host(
     ignore_physical_pads: bool,
     generation: Option<&LaunchGeneration>,
 ) -> Result<Child, String> {
+    // Guard the internal host-game entry too; it is not a private launcher.
+    refuse_private_external_launch(crate::store::qa_play_active())?;
     let opts = UserOptions::parse(user_args);
     let mut cmd = command(app, install_dir, &opts, connect, 0, user_args)?;
     let id = app.app_id.to_string();
@@ -7178,6 +7202,23 @@ mod win {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w114_private_qa_external_gate_is_fail_closed() {
+        // Same first gate shared by shortcut, official Steam and host entry
+        // points. No command construction, environment mutation, real path
+        // reads or child process needed. A shortcut-derived AppID is not
+        // evidence of the selected owned private game.
+        let result = super::refuse_private_external_launch(true);
+        assert_eq!(result.unwrap_err(),
+            "Private QA Play only supports the verified Aurora game launch; external launch stopped.");
+    }
+
+    #[test]
+    fn w114_external_gate_does_not_restrict_ordinary_launch() {
+        // The existing normal admission/validation continues after this gate.
+        assert!(super::refuse_private_external_launch(false).is_ok());
+    }
+
     #[test]
     fn ordinary_diagnoses_keep_six_fault_classes_separate_on_any_host() {
         use super::runtime_config::OrdinaryLaunchFault::*;
