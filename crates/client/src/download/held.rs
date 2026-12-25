@@ -313,6 +313,7 @@ impl Queue {
             // No catalog-wide release proof yet. Keep a previously pinned
             // release, but do not mint or carry a dismissed-release retry.
             target.retry=None;
+            target.pending_retry=self.dismissed.get(&req.app_id).map(|mark|mark.row_id);
         }
         if let Some(mark) = self.dismissed.get(&req.app_id) {
             if self.catalog_ready && frozen(req).is_some() {
@@ -320,6 +321,15 @@ impl Queue {
             }
         }
         true
+    }
+
+    /// Re-select an existing queued request without changing its destination,
+    /// frozen release or preferences. A later cancellation revokes this consent.
+    pub(crate) fn note_manual(&self, req: &mut InstallRequest) {
+        if let Some(target)=req.target.as_mut() {
+            target.retry=None;
+            target.pending_retry=self.dismissed.get(&req.app_id).map(|mark|mark.row_id);
+        }
     }
 
     fn suppress(&mut self, app_id: AppId, release: Option<Release>) {
@@ -362,6 +372,7 @@ impl Queue {
         if let Some(target) = &mut req.target {
             target.release = release;
             target.retry = None;
+            target.pending_retry = None;
         }
     }
 
@@ -399,7 +410,7 @@ impl Queue {
     /// Only the session's explicit manual path may call this, after accepting
     /// complete per-app metadata and current owned package membership for the
     /// same owner/connection/queue request. It never grants global readiness,
-    /// revives a held request, or synthesizes a skipped-release retry ticket.
+    /// revives a held request, or resets an existing frozen release.
     pub(crate) fn dispatch_manual_current(&mut self, req: &mut InstallRequest, app: &model::OwnedApp) -> bool {
         if self.has(req.app_id) {return false;}
         let now=Release::lookup(&req.branch,&app.branches);
@@ -411,9 +422,19 @@ impl Queue {
         // A depot may reuse public files on a known beta, but a missing
         // or locked beta must not install public files under that beta name.
         if req.branch != "public" && now.is_none() { return false; }
-        if !ready || req.app_id != app.app_id || !self.allowed(req, now.as_ref(), true, ready) {
-            return false;
+        if !ready || req.app_id != app.app_id { return false; }
+        if let Some(target)=req.target.as_mut() {
+            if let Some(expected)=target.pending_retry.take() {
+                let Some(release)=now.as_ref() else {return false};
+                if !self.dismissed.get(&req.app_id).is_some_and(|mark|mark.row_id==expected)
+                    || target.release.as_ref().is_some_and(|pinned|pinned!=release) {
+                    return false;
+                }
+                target.release=Some(release.clone());
+                target.retry=Some(expected);
+            }
         }
+        if !self.allowed(req, now.as_ref(), true, ready) {return false;}
         if let Some(target) = &mut req.target { target.release = now; }
         // The worker now owns this install. A confirmation opened before dispatch
         // cannot remove/requeue this job, even if the same page is still displayed.
@@ -886,11 +907,31 @@ mod tests {
         q.dismiss(&req);
         let mut fresh_request=request("public");
         assert!(q.admit_manual(&mut fresh_request,None));
-        assert!(!q.dispatch_manual_current(&mut fresh_request,&old)); // no retry ticket minted from stale request
+        // A cancellation after the explicit click revokes the pending consent.
+        q.dismiss(&req);
+        assert!(!q.dispatch_manual_current(&mut fresh_request,&old));
         q.hold(req,Reason::Saved);
         assert!(!q.dispatch_manual_current(&mut request("public"),&current)); // held review is still required
         assert!(!q.catalog_ready);
         assert!(q.worker().is_none());
+    }
+
+    #[test]
+    fn w109_manual_late_metadata_spends_only_the_marker_seen_at_selection() {
+        let old=app("public",7);
+        let mut q=Queue::default();
+        let mut req=request("public");
+        q.dismiss(&req);
+        assert!(q.admit_manual(&mut req,None));
+        assert!(req.target.as_ref().unwrap().retry.is_none());
+        assert!(q.skip_auto(req.app_id,None));
+        assert!(!q.dispatch(&mut request("public"),&old));
+        assert!(q.dispatch_manual_current(&mut req,&old));
+        let target=req.target.as_ref().unwrap();
+        assert_eq!(target.release, Release::lookup("public",&old.branches));
+        assert_eq!(target.retry,Some(q.dismissed[&req.app_id].row_id));
+        assert!(!q.catalog_ready);
+        assert!(q.skip_auto(req.app_id,target.release.as_ref()));
     }
 
     #[test]

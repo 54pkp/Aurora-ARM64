@@ -17,6 +17,10 @@ pub struct Target {
     pub(crate) release: Option<super::auto_guard::Release>,
     #[serde(skip)]
     pub(crate) retry: Option<u64>,
+    // Captured only by a human install command. This is not a dispatch ticket:
+    // dispatch still needs owner-scoped current metadata and the same marker.
+    #[serde(skip)]
+    pub(crate) pending_retry: Option<u64>,
 }
 
 impl Target {
@@ -73,7 +77,7 @@ impl Target {
             return Err(StorageError::LibraryChanged);
         }
         // Reviewing storage is not permission to revive a previously dismissed release.
-        let candidate = Self { library, retry: None, ..old.clone() };
+        let candidate = Self { library, retry: None, pending_retry: None, ..old.clone() };
         candidate.check(request.app_id)?;
         Ok(candidate)
     }
@@ -81,7 +85,7 @@ impl Target {
 
     pub fn new(library: LibraryId, app: &OwnedApp) -> Result<Self, StorageError> {
         let folder = super::install_folder_name(app).map_err(|_| StorageError::UnsafeDirectory)?;
-        let target = Self { library, folder, update: false, release: None, retry: None };
+        let target = Self { library, folder, update: false, release: None, retry: None, pending_retry: None };
         target.check(app.app_id)?;
         Ok(target)
     }
@@ -93,9 +97,20 @@ impl Target {
         if game.install_dir != game.library.join("steamapps/common").join(folder) {
             return Err(StorageError::UnsafeDirectory);
         }
-        let target = Self { library, folder: folder.to_owned(), update: true, release: None, retry: None };
+        let target = Self { library, folder: folder.to_owned(), update: true, release: None, retry: None, pending_retry: None };
         target.check(game.app_id)?;
         Ok(target)
+    }
+
+    pub(crate) fn same_selection(&self, other: &Self) -> bool {
+        self.library == other.library && self.folder == other.folder && self.update == other.update
+            && (other.release.is_none() || self.release == other.release)
+    }
+
+    /// An incomplete negative DLC receipt is harmless only on the verified,
+    /// explicitly fresh destination. The worker rechecks it before any disk use.
+    pub(crate) fn checked_fresh(&self, req: &InstallRequest) -> bool {
+        !self.update && self.verify_no_fallback(req).is_ok() && self.check(req.app_id).is_ok()
     }
 
     pub fn folder(&self) -> &str {
