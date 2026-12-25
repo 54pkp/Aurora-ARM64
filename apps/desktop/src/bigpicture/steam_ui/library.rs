@@ -4735,6 +4735,93 @@ mod tests {
     }
 
     #[test]
+    fn w115_library_painter_preserves_cdn_then_generated_portrait_chain() {
+        use egui::load::{LoadError, SizeHint, TextureLoadResult, TextureLoader, TexturePoll};
+        use std::sync::{Arc, Mutex};
+
+        // Record the actual sized request from the production Library painter.
+        // No network loader or real user artwork: expand the recorded URI with
+        // the same model API used by the production image cache.
+        struct Requests(Mutex<Vec<String>>);
+        impl TextureLoader for Requests {
+            fn id(&self) -> &str { "w115-library-portrait-request-recorder" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint)
+                -> TextureLoadResult
+            {
+                let request = uri.strip_prefix(crate::image_cache::CACHED_ART_PREFIX).unwrap_or(uri);
+                let Some((url, ..)) = w::parse_sized(request) else {
+                    return Err(LoadError::NotSupported);
+                };
+                if !url.starts_with("https://") {
+                    return Err(LoadError::NotSupported);
+                }
+                self.0.lock().unwrap().push(request.to_owned());
+                Ok(TexturePoll::Pending { size: None })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let mut item = sample_model(LibraryTab::AllGames).games.remove(0);
+        let app = 4_290_199; // private synthetic fixture, not a real account's app catalog
+        item.app_id = app;
+        item.title = "W115 synthetic pending portrait".to_owned();
+        let lang = client::ipc::preferred_steam_ui_language()
+            .unwrap_or_else(|| i18n::language().steam_name());
+        let path = format!("{}/library_capsule_{lang}_2x.jpg", "a".repeat(40));
+        let catalog = [art::CatalogPath {
+            language: lang.to_owned(), path: path.clone(), double_density: true,
+            store_asset_mtime: Some(115),
+        }];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let card = Rect::from_min_size(pos2(30.0, 40.0), vec2(120.0, 180.0));
+        let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
+
+        for localized in [false, true] {
+            let paths = if localized { catalog.as_slice() } else { &[] };
+            art::replace_catalog(std::iter::once((app, paths)), || "english");
+            let ctx = egui::Context::default();
+            let recorder = Arc::new(Requests(Mutex::new(Vec::new())));
+            ctx.add_texture_loader(recorder.clone());
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                assert_eq!(paint_game_capsule(
+                    ui, card, &item, &hit,
+                    LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: false, dimmed_sort_backdrop: false },
+                    SpCapsuleStyle::default(), 1.0,
+                ), card);
+            });
+            output.textures_delta.clear();
+            let calls = recorder.0.lock().unwrap();
+            assert!(!calls.is_empty(), "Library must actually request portrait art");
+            for request in calls.iter() {
+                let (url, cover, ..) = w::parse_sized(request).expect("sized portrait request");
+                assert!(cover);
+                let (slot, chain) = art::candidate_urls_with_slot(url).expect("model same-slot chain");
+                assert_eq!(slot, "library_600x900.jpg");
+                assert!(chain.len() >= 4, "{chain:?}");
+                assert!(chain.iter().all(|source| source.contains(&format!("/apps/{app}/"))
+                    && !source.contains("/header") && !source.contains("library_hero")), "{chain:?}");
+                if localized {
+                    assert!(chain[0].ends_with(&format!("/{path}?t=115")), "{chain:?}");
+                } else {
+                    assert!(chain[0].ends_with("/library_600x900.jpg"), "{chain:?}");
+                }
+                let tail = &chain[chain.len() - 3..];
+                assert_eq!(tail[0], format!("https://cdn.akamai.steamstatic.com/steam/apps/{app}/library_600x900.jpg"));
+                assert_eq!(tail[1], art::portrait_fallback(app));
+                assert_eq!(tail[2], format!("https://cdn.akamai.steamstatic.com/steam/apps/{app}/portrait.png?v=2"));
+            }
+            assert!(!flatten_clipped_shapes(&output.shapes).iter().any(|shape|
+                matches!(shape, Shape::Text(t) if t.galley.text() == item.title)));
+        }
+        art::replace_catalog(std::iter::once((app, &[][..])), || "english");
+    }
+
+    #[test]
     fn tb0_library_paints_real_owner_and_localized_dense_portrait_textures() {
         use std::time::{Duration, Instant};
 
