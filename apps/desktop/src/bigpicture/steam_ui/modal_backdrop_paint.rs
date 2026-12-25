@@ -9,15 +9,15 @@ const D01_BLUR_CSS_PX: f32 = 3.0;
 /// Verified SteamOS `<BackgroundGlass>` `.darkblur` dim factor (`rgba(0,0,0,0.70)`).
 pub(crate) const BACKGROUND_GLASS_DIM: f32 = 0.70;
 /// Official SteamOS `<BackgroundGlass>` `.Blur` (`backdrop-filter: blur(8px)`) used by Left Main Menu.
-#[allow(dead_code, reason = "shared by main_menu BackgroundGlass and unit tests")]
+#[cfg(test)]
 pub(crate) const BACKGROUND_GLASS_BLUR_CSS_PX: f32 = 8.0;
 // QA109/QA113 calibrated launcher QAM Gaussian sigma shared uniformly across all 7 QAM tabs.
 const QAM_BLUR_SIGMA_CSS_PX: f32 = 6.0;
 // Keep the larger halo budget for launcher side drawers on high-DPI surfaces.
 const BASE_RADIUS: usize = 48;
-const MAX_RADIUS: usize = 96;
-#[allow(dead_code, reason = "GPU transport uses the paired taps; CPU raster uses full taps")]
-pub(crate) const MAX_PAIRS: usize = MAX_RADIUS / 2 + 1;
+// Keep the software kernel bounded by the same paired-tap capacity as Glow.
+pub(crate) const MAX_PAIRS: usize = 49;
+const MAX_RADIUS: usize = (MAX_PAIRS - 1) * 2;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BackdropBlur {
@@ -26,14 +26,14 @@ pub(crate) struct BackdropBlur {
 }
 
 impl BackdropBlur {
-    #[allow(dead_code, reason = "used by Glow blur transport and unit tests")]
     pub(crate) fn sigma_points(self) -> f32 { self.sigma_points }
 
     pub(crate) fn kernel(self, pixels_per_point: f32) -> Option<BlurKernel> {
+        let sigma_points = self.sigma_points();
         if self.launcher_qam {
-            BlurKernel::launcher_qam(self.sigma_points, pixels_per_point)
+            BlurKernel::launcher_qam(sigma_points, pixels_per_point)
         } else {
-            BlurKernel::new(self.sigma_points, pixels_per_point)
+            BlurKernel::new(sigma_points, pixels_per_point)
         }
     }
 }
@@ -215,8 +215,8 @@ pub(crate) fn paint_background_glass_footer_dim(
     }
 }
 
-/// Grow a bottom-left GL scissor by the kernel's input halo, clamped to the live framebuffer.
-#[allow(dead_code, reason = "shared native transport geometry and offline regression")]
+/// Grow a framebuffer rectangle by a symmetric halo, clamped to the frame.
+/// The caller's pixel origin can be bottom-left (Glow) or top-left (software).
 pub(crate) fn expand_scissor([x, y, dx, dy]: [i32; 4], [w, h]: [i32; 2], px: i32, py: i32) -> [i32; 4] {
     let (l, b) = ((x - px).max(0), (y - py).max(0));
     [l, b, (x + dx).saturating_add(px).min(w) - l, (y + dy).saturating_add(py).min(h) - b]
@@ -306,8 +306,15 @@ pub(crate) fn blur_rgba8(
     if x0 >= x1 || y0 >= y1 {
         return false;
     }
-    let top = y0.saturating_sub(kernel.radius);
-    let bottom = (y1 + kernel.radius).min(height);
+    // The validated nonempty frame has at most 16,777,216 pixels, so both
+    // dimensions and all clipped coordinates fit the shared i32 geometry.
+    let [_, top, _, halo_height] = expand_scissor(
+        [x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32],
+        [width as i32, height as i32],
+        0,
+        kernel.radius.min(height) as i32,
+    );
+    let (top, bottom) = (top as usize, (top + halo_height) as usize);
     let stride = (x1 - x0) * 4;
     let mut tmp = vec![0u8; (bottom - top) * stride];
     for y in top..bottom {
@@ -518,6 +525,21 @@ mod tests {
         let rows = expand_scissor([31, 17, 134, 65], [250, 100], 1, pad);
         assert_eq!(rows, [30, 0, 136, 100]);
         assert_eq!(expand_scissor(rows, [250, 100], pad, 1), [0, 0, 203, 100]);
+        for height in 1usize..=20 {
+            for y0 in 0..height {
+                for y1 in y0 + 1..=height {
+                    for halo in [0usize, 1, 3, 9, MAX_RADIUS] {
+                        let [left, top, width, span] = expand_scissor(
+                            [4, y0 as i32, 7, (y1 - y0) as i32],
+                            [17, height as i32], 0, halo.min(height) as i32,
+                        );
+                        assert_eq!((left, width), (4, 7));
+                        assert_eq!(top as usize, y0.saturating_sub(halo));
+                        assert_eq!((top + span) as usize, (y1 + halo).min(height));
+                    }
+                }
+            }
+        }
         for (sigma, ppp) in [(3.0, 1.0), (3.0, 1.42), (8.0, 1.42)] {
             let k = BlurKernel::new(sigma, ppp).unwrap();
             assert_eq!(k.radius, (3.0_f32 * sigma * ppp).ceil() as usize);
@@ -661,11 +683,11 @@ fn w94_b6_background_glass_footer_band_is_disjoint_and_never_double_darkens() {
 mod qam_panel_paint;
 
 #[cfg(test)]
-#[allow(dead_code, unused_imports, reason = "shared production Chrome painter verified without raw chrome RGB splicing")]
+#[allow(dead_code, reason = "shared production Chrome painter verified without raw chrome RGB splicing")]
 #[path = "."]
 mod shared_chrome {
     use egui::{
-        Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Stroke,
+        Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke,
         StrokeKind, pos2, vec2,
     };
 

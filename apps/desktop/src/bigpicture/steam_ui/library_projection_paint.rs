@@ -74,30 +74,18 @@ pub(crate) fn paint_passive_library_projection(
     gallery::paint_recent_heading(&p, screen.min, unit, projection.heading);
     for (index, card) in projection.cards.into_iter().enumerate() {
         let Some(texture) = card else { continue };
+        if !texture.size.x.is_finite()
+            || !texture.size.y.is_finite()
+            || texture.size.x <= 0.0
+            || texture.size.y <= texture.size.x
+        {
+            continue;
+        }
         let rect = gallery::captured_card_rect(screen.min, unit, index, false);
-        let _ = paint_staged_portrait(&p, rect, unit, dpr, texture);
+        paint_measured_resting_shadow(&p, rect, CornerRadius::ZERO, unit);
+        // Keep raster and UV identical to the native resting-art painter.
+        paint_measured_resting_art(&p, rect, texture, dpr);
     }
-}
-
-#[allow(dead_code)]
-fn paint_staged_portrait(
-    p: &Painter,
-    rect: Rect,
-    unit: f32,
-    dpr: f32,
-    texture: SizedTexture,
-) -> bool {
-    if !texture.size.x.is_finite()
-        || !texture.size.y.is_finite()
-        || texture.size.x <= 0.0
-        || texture.size.y <= texture.size.x
-    {
-        return false;
-    }
-    paint_measured_resting_shadow(p, rect, CornerRadius::ZERO, unit);
-    // Raster and UV both come from the native resting-art painter. No
-    // placeholder, unbound texture, date, focus or other decorations.
-    paint_measured_resting_art(p, rect, texture, dpr)
 }
 
 #[cfg(test)]
@@ -110,6 +98,11 @@ mod tests {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.0));
         let rect = gallery::captured_card_rect(view.min, 1.0, 7, false);
         assert_eq!([rect.left(), rect.top()], [264.0, 448.5]);
+        use gallery::RecentRailCategory as C;
+        let tabs = [
+            C::SteamOsCompatible, C::AllGames, C::Installed, C::Favorites,
+            C::Collections, C::NonSteam, C::Soundtracks,
+        ].map(|category| gallery::RailTab { category, label: "Tab", count: None });
         for (size, admitted) in [
             (vec2(20.0, 30.0), true),
             (vec2(30.0, 20.0), false),
@@ -124,15 +117,21 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    assert_eq!(
-                        paint_staged_portrait(
-                            ui.painter(),
-                            rect,
-                            1.0,
-                            1.42,
-                            SizedTexture::new(id, size)
-                        ),
-                        admitted
+                    let mut cards = [None; 12];
+                    cards[7] = Some(SizedTexture::new(id, size));
+                    paint_passive_library_projection(
+                        ui.painter(),
+                        view,
+                        1.0,
+                        1.42,
+                        PassiveLibraryProjection {
+                            tabs,
+                            active: 2,
+                            family: GlyphFamily::SteamDeck,
+                            flanks: [SteamGlyph::Lb, SteamGlyph::Rb],
+                            heading: "Recent",
+                            cards,
+                        },
                     );
                 },
             );
@@ -142,6 +141,9 @@ mod tests {
                 _ => None,
             });
             assert_eq!(mesh.is_some(), admitted);
+            if let Some(mesh) = mesh {
+                assert!(mesh.vertices.iter().all(|v| rect.expand(1.0).contains(v.pos)));
+            }
         }
     }
 

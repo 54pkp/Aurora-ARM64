@@ -506,7 +506,7 @@ fn draw_inner(bp: &mut BigPicture, ui: &mut Ui, input: HomeDrawInput, model: &Ho
     draw_inner_with_art(bp, ui, input, model, HomeBackdropStyle::Off, None, None)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn draw_inner_with_art(
     bp: &mut BigPicture,
     ui: &mut Ui,
