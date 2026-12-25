@@ -2665,7 +2665,7 @@ impl BigPicture {
         }
         let reduced_motion = paint::is_reduced_motion_ctx(ctx);
         ctx.data_mut(|d| {
-            d.insert_temp(Id::unique("aurora_active_skin"), self.skin.active_skin());
+            d.insert_temp(Id::unique(steam_skin_switch::ACTIVE_SKIN_CTX_KEY), self.skin.active_skin());
             let rm_key = Id::unique("aurora_decky_live_reduced_motion");
             let hc_key = Id::unique("aurora_decky_live_high_contrast");
             let sc_key = Id::unique("aurora_decky_live_scale_pct");

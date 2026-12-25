@@ -312,6 +312,12 @@ pub(super) fn paint(
             p,
         ) {
             shapes.push(egui::Shape::mesh(mesh));
+            if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
+                crate::bigpicture::qa_cover::hero(
+                    active.app, scene.inactive.as_ref().map(|old| old.app), z,
+                    scene.direction, p, dx * (1.0 - p) / css,
+                );
+            }
         }
         if moving && ((active.app == app && elapsed < 2.0 * PERIOD) || scene.inactive.is_some()) {
             ui.ctx().request_repaint_after(FRAME);

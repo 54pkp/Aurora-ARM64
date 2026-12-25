@@ -8,10 +8,6 @@ pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
 /// Minimum pointer/touch hit target width for Choice row step arrows (`>= 46.0 * s`).
 pub(crate) const CHOICE_ARROW_HIT_WIDTH: f32 = 48.0;
 
-pub(super) fn skin_preference_path() -> Option<PathBuf> {
-    SkinPreferenceStore::default_path()
-}
-
 /// The switcher migrates disk preferences on startup. A new viewport follows the
 /// same frame-zero rule as paint, not a stale per-page value or a second disk read.
 pub(crate) fn current_active_skin(ctx: &egui::Context, settings: &mut SettingsState) -> ActiveSkin {

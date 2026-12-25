@@ -5,9 +5,44 @@ use egui::{Painter, Rect, Shape};
 use std::cell::Cell;
 use ui::widgets::CoverStatus;
 
+#[derive(Clone, Copy, serde::Serialize)]
+pub(super) struct Hero {
+    active_id: Option<u32>,
+    previous_id: Option<u32>,
+    scale: f32,
+    direction: i8,
+    alpha: f32,
+    slide_css_px: f32,
+}
+
+/// Record parameters actually passed to the active Hero mesh on this paint.
+/// Never retain local app IDs, paths, asset names or account identifiers.
+pub(super) fn hero(
+    active: u32,
+    previous: Option<u32>,
+    scale: f32,
+    direction: i8,
+    alpha: f32,
+    slide_css_px: f32,
+) {
+    let mut frame = FRAME.get();
+    let public = |id: &u32| (1..0x8000_0000).contains(id);
+    frame.hero = Some(Hero {
+        active_id: Some(active).filter(public),
+        previous_id: previous.filter(public),
+        scale,
+        direction,
+        alpha,
+        slide_css_px,
+    });
+    FRAME.set(frame);
+}
+
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(super) struct Report {
     route: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hero: Option<Hero>,
     paint_count: u64,
     card_count: u64,
     ready_count: u64,
@@ -45,6 +80,7 @@ pub(super) fn finish(tab: super::Tab) -> Option<Report> {
     };
     let mut total = cell.get();
     total.route = route;
+    total.hero = frame.hero.filter(|_| tab == super::Tab::Home);
     total.paint_count += 1;
     total.card_count += frame.card_count;
     total.ready_count += frame.ready_count;
