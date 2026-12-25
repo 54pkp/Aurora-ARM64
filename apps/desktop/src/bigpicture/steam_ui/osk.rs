@@ -414,14 +414,15 @@ pub(crate) fn paint_host_cap_with_shine(
     // captions, not Enter's 12px medium. Use the host kind/shortcut so localized
     // Shift and Caps work unchanged; the Emoji Delete cap also carries FaceX.
     let idle_edit_caption = ordinary_reference && !focused && !touched
-        && matches!(cap.kind, SteamOskKeyKind::Modifier) && cap.secondary_label.is_none()
-        && match cap.badge {
-            Some(SteamGlyph::Lt | SteamGlyph::L3) => true,
-            Some(SteamGlyph::FaceX) => cap.label == i18n::steam_loc_or("#Key_Backspace", "Backspace"),
-            None => cap.label == "Tab",
-            _ => false,
-        };
-    let font = |size| if ordinary_character || spacebar_caption || idle_edit_caption { w::font(size) }
+        && idle_reference_modifier_key(&cap, i18n::steam_loc_or);
+    // Heavy maps Proportional and Medium to bold. Use the theme's dedicated
+    // 400-weight family only for these idle edits. Bare font contexts/headless
+    // fixtures may not register it: never request an unknown named family.
+    let regular = idle_edit_caption.then(ui::theme::regular)
+        .filter(|family| p.fonts_mut(|fonts| fonts.families().contains(family)));
+    let font = |size| if idle_edit_caption {
+            regular.as_ref().map(|family| egui::FontId::new(size, family.clone())).unwrap_or_else(|| w::font(size))
+        } else if ordinary_character || spacebar_caption { w::font(size) }
         else if shift_bold { w::font_bold(size) }
         else if medium { w::font_medium(size) } else { w::font_semibold(size) };
     if !single || legend > 0.0 {
@@ -449,6 +450,20 @@ pub(crate) fn paint_host_cap_with_shine(
                 cap.label, font(size), ink);
         }
     }
+}
+
+// The two ordinary keyboard layouts share these action captions. Semantic
+// shortcut/kind tests preserve translated Shift/Caps, while the FaceX label
+// distinguishes Backspace from Emoji Delete. Paste has no shortcut badge;
+// compare the exact Steam-localized caption, like Backspace, never guessed text.
+fn idle_reference_modifier_key(cap: &SteamOskHostKey<'_>, localize: impl Fn(&str, &str) -> String) -> bool {
+    matches!(cap.kind, SteamOskKeyKind::Modifier) && cap.secondary_label.is_none()
+        && match cap.badge {
+            Some(SteamGlyph::Lt | SteamGlyph::L3) => true,
+            Some(SteamGlyph::FaceX) => cap.label == localize("#Key_Backspace", "Backspace"),
+            None => cap.label == "Tab" || cap.label == localize("#Key_Paste", "Paste"),
+            _ => false,
+        }
 }
 
 /// Steam KeyboardExtendedRow: five ordinary key rows remain unchanged.
@@ -769,6 +784,7 @@ mod tests {
         let default = OskSkinColors::default();
         let contrast = OskSkinColors::for_preset(OskThemePreset::HighContrast);
         let backspace = i18n::steam_loc_or("#Key_Backspace", "Backspace");
+        let paste = i18n::steam_loc_or("#Key_Paste", "Paste");
         let lt = Some(SteamGlyph::Lt);
         let l3 = Some(SteamGlyph::L3);
         let x = Some(SteamGlyph::FaceX);
@@ -777,6 +793,7 @@ mod tests {
             ("Shift", Modifier, lt, true, false, false, false, &default, w::font(12.0)),
             ("Shift", Modifier, lt, false, false, false, false, &default, w::font(12.0)),
             ("Tab", Modifier, None, true, false, false, false, &default, w::font(12.0)),
+            (paste.as_str(), Modifier, None, false, false, false, false, &default, w::font(12.0)),
             ("Caps", Modifier, l3, true, false, false, false, &default, w::font(12.0)),
             (backspace.as_str(), Modifier, x, false, false, false, false, &default, w::font(12.0)),
             ("Enter", Modifier, rt, false, false, false, false, &default, w::font_medium(12.0)),
@@ -805,6 +822,157 @@ mod tests {
             });
             assert_eq!(painted, Some(&expected), "{label} left={left} focused={focused} touched={touched}");
         }
+    }
+
+    #[test]
+    fn w114_osk_idle_modifier_caption_matches_english_and_zh_pinyin_layouts() {
+        use SteamOskKeyKind::{Modifier, OneShotShift, ToggleOn, Character};
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            let localize = |token: &str, fallback: &str| i18n::steam_loc_for_lang(lang, token, fallback);
+            let backspace=localize("#Key_Backspace","Backspace");
+            let paste=localize("#Key_Paste","Paste");
+            let shift=localize("#Key_Shift","Shift");
+            let caps=localize("#Key_Caps","Caps");
+            let enter=localize("#Key_Enter","Enter");
+            let lt=Some(SteamGlyph::Lt);
+            let l3=Some(SteamGlyph::L3);
+            let x=Some(SteamGlyph::FaceX);
+            let rt=Some(SteamGlyph::Rt);
+            for (label,kind,badge,secondary,want) in [
+                (shift.as_str(),Modifier,lt,None,true),
+                (caps.as_str(),Modifier,l3,None,true),
+                (backspace.as_str(),Modifier,x,None,true),
+                ("Tab",Modifier,None,None,true),
+                (paste.as_str(),Modifier,None,None,true),
+                (enter.as_str(),Modifier,rt,None,false),
+                (enter.as_str(),ToggleOn,rt,None,false), // composing Pinyin Enter
+                (shift.as_str(),OneShotShift,lt,None,false),
+                (caps.as_str(),ToggleOn,l3,None,false),
+                ("Delete",Modifier,x,None,false),
+                ("Ctrl",Modifier,None,None,false),
+                ("Tab",Modifier,None,Some("Hint"),false),
+                ("q",Character,None,None,false),
+            ] {
+                let cap=SteamOskHostKey{label,secondary_label:secondary,badge,kind,compact_ime_face:false};
+                assert_eq!(idle_reference_modifier_key(&cap,localize),want,"{lang:?} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn w114_osk_heavy_theme_paints_only_idle_edits_with_true_regular_family() {
+        use SteamOskKeyKind::{Character, Modifier, OneShotShift, ToggleOn};
+        use super::super::super::osk_prefs::OskThemePreset;
+        let ctx=egui::Context::default();
+        ui::install_fonts_for_theme(&ctx,false,ui::WeightPreset::Heavy,None);
+        let default=OskSkinColors::default();
+        let other=OskSkinColors::for_preset(OskThemePreset::HighContrast);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,480.0));
+        let regular=ui::theme::regular();
+        let regular_font=egui::FontId::new(12.0,regular.clone());
+        let backspace=i18n::steam_loc_or("#Key_Backspace","Backspace");
+        let paste=i18n::steam_loc_or("#Key_Paste","Paste");
+        let enter=i18n::steam_loc_or("#Key_Enter","Enter");
+        let lt=Some(SteamGlyph::Lt);
+        let l3=Some(SteamGlyph::L3);
+        let x=Some(SteamGlyph::FaceX);
+        let rt=Some(SteamGlyph::Rt);
+        for (label,kind,badge,compact,focused,touched,colors,expected) in [
+            ("Shift",Modifier,lt,false,false,false,&default,regular_font.clone()),
+            ("Caps",Modifier,l3,false,false,false,&default,regular_font.clone()),
+            ("Tab",Modifier,None,false,false,false,&default,regular_font.clone()),
+            (backspace.as_str(),Modifier,x,false,false,false,&default,regular_font.clone()),
+            (paste.as_str(),Modifier,None,false,false,false,&default,regular_font.clone()),
+            (enter.as_str(),Modifier,rt,false,false,false,&default,w::font_medium(12.0)),
+            (enter.as_str(),ToggleOn,rt,false,false,false,&default,w::font_semibold(14.0)), // Pinyin composing
+            ("Shift",OneShotShift,lt,false,false,false,&default,w::font_bold(12.0)),
+            ("Caps",ToggleOn,l3,false,false,false,&default,w::font_bold(12.0)),
+            ("Shift",Modifier,lt,false,true,false,&default,w::font_medium(12.0)),
+            ("Shift",Modifier,lt,false,false,true,&default,w::font_medium(12.0)),
+            ("Shift",Modifier,lt,true,false,false,&default,w::font_medium(12.0)),
+            ("Shift",Modifier,lt,false,false,false,&other,w::font_semibold(14.0)),
+            ("Delete",Modifier,x,false,false,false,&default,w::font_medium(12.0)),
+            ("q",Character,None,false,false,false,&default,w::font(16.0)),
+        ] {
+            let rect=Rect::from_min_size(pos2(40.0,200.0),vec2(192.0,if compact {24.0}else{44.0}));
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|egui_ui| {
+                let p=egui_ui.painter();
+                p.fonts_mut(|fonts| {
+                    let defs=fonts.definitions();
+                    assert_eq!(defs.families[&regular].first().map(String::as_str),Some("inter-regular"));
+                    assert!(defs.font_data.contains_key("inter-regular"));
+                    assert_eq!(defs.families[&w::font(12.0).family].first().map(String::as_str),Some("geist-bold"));
+                    assert_eq!(defs.families[&w::font_medium(12.0).family].first().map(String::as_str),Some("geist-bold"));
+                });
+                // Evidence at the reference 1.42x font size: compare real
+                // galley advances for the two measured Latin captions, not
+                // a fake FontId alias or a change to cap geometry/size.
+                if label=="Shift" && expected==regular_font {
+                    let sizes=|font:egui::FontId| ["Shift","Backspace"].into_iter().map(|word|
+                        p.layout_no_wrap(word.to_owned(),font.clone(),Color32::WHITE).size().x).sum::<f32>();
+                    let fine=sizes(egui::FontId::new(12.0*OSK_REFERENCE_DPR,regular.clone()));
+                    let heavy=sizes(w::font_medium(12.0*OSK_REFERENCE_DPR));
+                    assert!(fine.is_finite() && heavy.is_finite() && fine>0.0 && fine<heavy,
+                        "real edit-caption total advance {fine} vs Heavy {heavy}");
+                }
+                paint_host_cap(p,rect,SteamOskHostKey{label,secondary_label:None,badge,kind,compact_ime_face:compact},
+                    colors,focused,touched,None,false,1.0);
+            });
+            out.textures_delta.clear();
+            let painted=out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text()==label=>t.galley.job.sections.first().map(|section|&section.format.font_id),
+                _=>None,
+            });
+            assert_eq!(painted,Some(&expected),"{label} compact={compact} focused={focused} touched={touched}");
+        }
+    }
+
+    #[test]
+    fn w114_osk_idle_named_family_falls_back_in_bare_egui_context() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,240.0));
+        let rect=Rect::from_min_size(pos2(24.0,100.0),vec2(192.0,44.0));
+        // No install_fonts_for_theme or synthetic named-family registration.
+        // The idle action previously used plain Proportional, so this must
+        // remain safe even in an otherwise untouched context.
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|egui_ui| {
+            let p=egui_ui.painter();
+            assert!(!p.fonts_mut(|f|f.families().contains(&ui::theme::regular())));
+            paint_host_cap(p,rect,SteamOskHostKey{label:"Tab",secondary_label:None,badge:None,kind:SteamOskKeyKind::Modifier,compact_ime_face:false},
+                &OskSkinColors::default(),false,false,None,false,1.0);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Tab"
+            && t.galley.job.sections.first().is_some_and(|section|section.format.font_id==w::font(12.0)))));
+    }
+
+    #[test]
+    fn w114_osk_regular_family_retains_configured_custom_primary() {
+        let source=egui::Context::default();
+        ui::install_fonts_for_theme(&source,false,ui::WeightPreset::Heavy,None);
+        let mut bundled=None;
+        let mut source_out=source.run_ui(egui::RawInput::default(),|egui_ui| {
+            bundled=Some(egui_ui.painter().fonts_mut(|f|f.definitions().font_data["inter-bold"].bytes().to_vec()));
+        });
+        source_out.textures_delta.clear();
+        // Use only existing in-memory bundled bytes as a synthetic custom
+        // font (no external assets, paths or global font changes).
+        let custom=ui::CustomFonts{regular:bundled,..Default::default()};
+        let ctx=egui::Context::default();
+        ui::install_fonts_for_theme(&ctx,false,ui::WeightPreset::Heavy,Some(&custom));
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,240.0));
+        let rect=Rect::from_min_size(pos2(24.0,100.0),vec2(192.0,44.0));
+        let family=ui::theme::regular();
+        let expected=egui::FontId::new(12.0,family.clone());
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|egui_ui| {
+            let p=egui_ui.painter();
+            p.fonts_mut(|f|assert_eq!(f.definitions().families[&family].first().map(String::as_str),Some("custom-regular")));
+            paint_host_cap(p,rect,SteamOskHostKey{label:"Tab",secondary_label:None,badge:None,kind:SteamOskKeyKind::Modifier,compact_ime_face:false},
+                &OskSkinColors::default(),false,false,None,false,1.0);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Tab"
+            && t.galley.job.sections.first().is_some_and(|section|section.format.font_id==expected))));
     }
 
     #[test]
