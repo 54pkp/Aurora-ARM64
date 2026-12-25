@@ -204,14 +204,8 @@ pub(super) fn toggle(
         pos2(r.right() - 34.0 * s, r.center().y),
         vec2(40.0 * s, 24.0 * s),
     );
-    let t = ui.ctx().animate_bool_with_time(
-        id.with("sp-toggle"),
-        on,
-        if paint::is_reduced_motion_ctx(ui.ctx()) {
-            0.0
-        } else {
-            0.14
-        },
+    let t = mt38_direct_toggle_phase(
+        ui, id.with("sp-toggle"), track, p.clip_rect(), on, false,
     );
     if let Some(halo) = switch_halo(track, s, hit.focused) {
         p.rect_filled(

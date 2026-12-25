@@ -1456,9 +1456,14 @@ mod row_renderer {
                         }
                         if steam_skin {
                             let geom = steam_skin_settings::settings_toggle_geometry(shown, control_scale, note_geometry);
+                            // A locked row stays static and retires any in-flight visual
+                            // phase, without changing its existing action/permission gate.
+                            let switch_secs = if reduced_motion || !enabled { 0.0 } else { SpMotion::TOGGLE_SECS };
+                            let anim_t = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
+                                &child, id.with("sp-switch"), geom.track, q.clip_rect(),
+                                on, switch_secs <= 0.0,
+                            );
                             if enabled {
-                                let switch_secs = if reduced_motion { 0.0 } else { SpMotion::TOGGLE_SECS };
-                                let anim_t = child.ctx().animate_bool_with_time(id.with("sp-switch"), on, switch_secs);
                                 primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, control_scale);
                             } else {
                                 steam_skin_settings::paint_locked_settings_toggle(&q, geom.track, on);
