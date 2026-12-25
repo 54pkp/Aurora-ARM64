@@ -11,6 +11,8 @@ pub mod webui {
     include!(concat!(env!("OUT_DIR"), "/webui/_.rs"));
 }
 
+pub mod user_news;
+
 pub use prost::Message;
 
 /// Steam's "no job" sentinel used in `jobid_source` / `jobid_target`.

@@ -704,7 +704,9 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
         | Command::PostComment { steam_id, .. } | Command::DeleteComment { steam_id, .. }
         | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. } =>
             Some(CommunityTarget::Profile(*steam_id)),
-        Command::ClearAliases | Command::ResolveProfileUrl { .. } => Some(CommunityTarget::Viewer),
+        Command::ClearAliases | Command::ResolveProfileUrl { .. }
+        | Command::LoadFriendsGameplayInfo { .. } | Command::LoadAppUserNews { .. }
+        | Command::PostStatusToFriends { .. } => Some(CommunityTarget::Viewer),
         _ => None,
     }
 }
@@ -5879,6 +5881,15 @@ async fn online(
                 }
                 Some(Command::CartRemove { line_item_id, ticket }) => {
                     if st.cart.begin(st.link, &ticket, true, sink) { st.cart_remove(line_item_id); }
+                }
+                Some(Command::LoadFriendsGameplayInfo { app_id }) => {
+                    if st.live_social() { tokio::spawn(crate::detail_social::load_friends(conn.clone(),st.me,app_id,chat_sink.clone())); }
+                }
+                Some(Command::LoadAppUserNews { app_id,language }) => {
+                    if st.live_social() { tokio::spawn(crate::detail_social::load_news(conn.clone(),st.me,app_id,language,chat_sink.clone())); }
+                }
+                Some(Command::PostStatusToFriends { app_id,status_text,language }) => {
+                    if st.live_social() { tokio::spawn(crate::detail_social::post_status(conn.clone(),st.me,app_id,status_text,language,st.refresh_token.clone(),st.web.clone(),chat_sink.clone())); }
                 }
                 Some(Command::Hub(req)) => {
                     let (conn, me) = (conn.clone(), st.me);

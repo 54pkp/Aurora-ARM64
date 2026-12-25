@@ -176,66 +176,141 @@ struct Re5Friend {
     recent_minutes: u64,
 }
 
-#[derive(Default)]
-struct Re5Social {
-    recent: Vec<Re5Friend>,
-    previous: Vec<Re5Friend>,
-    // No typed other-account wishlist has been exposed by the client yet.
-    // Never infer wishlist membership from free-text activity or own wishlist.
-    wishlist: Vec<Re5Friend>,
-    activity: Vec<DetailActivityItem>,
+struct Re5Activity {
+    item: DetailActivityItem,
+    time: u64,
+    avatar: Option<String>,
 }
 
-fn re5_text(en: &str, zh: &str) -> String {
-    (if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }).to_owned()
+#[derive(Default)]
+struct Re5Social {
+    in_game: Vec<DetailFriendPlaying>,
+    recent: Vec<Re5Friend>,
+    previous: Vec<Re5Friend>,
+    wishlist: Vec<Re5Friend>,
+    activity: Vec<Re5Activity>,
+    news_times: std::collections::HashMap<usize,(String,u64)>,
+    game_icon: Option<String>,
+    software: bool,
+    post_feedback: Option<bool>,
+}
+
+fn detail_language() -> &'static str {
+    client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name())
+}
+
+/// Owner and app binding are checked on every submit; a retired draft cannot
+/// publish on another account. This text is never used as a QA label.
+#[derive(Default)]
+pub(crate) struct DetailStatusDraft {
+    pub(crate) owner: model::SteamId,
+    pub(crate) app_id: AppId,
+    pub(crate) text: String,
+    pub(crate) language: String,
+}
+impl DetailStatusDraft {
+    pub(crate) fn into_command(self,current_owner:model::SteamId) -> Option<client::Command> {
+        let text=self.text.trim();
+        (current_owner!=0 && current_owner==self.owner && self.app_id!=0 && !text.is_empty() && text.chars().count()<=1000)
+            .then(||client::Command::PostStatusToFriends{app_id:self.app_id,status_text:text.to_owned(),language:self.language})
+    }
+}
+pub(crate) fn status_editor_id(app_id:AppId)->Id {Id::unique(("re5-detail-share",app_id))}
+
+fn local_activity_time(unix:u64)->u64 {
+    #[cfg(target_os="linux")]
+    {
+        let Ok(clock)=libc::time_t::try_from(unix) else{return unix;};
+        let mut tm=std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: localtime_r writes only the caller-owned initialized result on success.
+        let offset=unsafe{if libc::localtime_r(&clock,tm.as_mut_ptr()).is_null(){0}else{tm.assume_init().tm_gmtoff as i64}};
+        return unix.checked_add_signed(offset).unwrap_or(unix);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        // The OS resolves the DST rule for the event timestamp even when this
+        // process is not currently in that rule. No registry edits or I/O.
+        #[link(name="kernel32")]
+        unsafe extern "system" {
+            fn SystemTimeToTzSpecificLocalTimeEx(zone:*const std::ffi::c_void, utc:*const SYSTEMTIME, local:*mut SYSTEMTIME)->i32;
+        }
+        let (year,month,day)=ui::calendar_date(unix);
+        let Ok(year)=u16::try_from(year) else{return unix;};
+        let wall=unix%86400;
+        let utc=SYSTEMTIME{wYear:year,wMonth:month as u16,wDay:day as u16,wDayOfWeek:0,wHour:(wall/3600) as u16,wMinute:(wall/60%60) as u16,wSecond:(wall%60) as u16,wMilliseconds:0};
+        let mut local=std::mem::MaybeUninit::<SYSTEMTIME>::uninit();
+        // SAFETY: utc is initialized, and the OS writes local on a nonzero return.
+        let result=unsafe{if SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(),&utc,local.as_mut_ptr())==0{return unix;}local.assume_init()};
+        for delta in [-1_i64,0,1] {
+            let Some(daytime)=(unix/86400*86400).checked_add_signed(delta*86400) else{continue;};
+            if ui::calendar_date(daytime)==(i64::from(result.wYear),u32::from(result.wMonth),u32::from(result.wDay)) {
+                return daytime+u64::from(result.wHour)*3600+u64::from(result.wMinute)*60+u64::from(result.wSecond);
+            }
+        }
+        unix
+    }
+    #[cfg(not(any(target_os="linux",windows)))]
+    { unix }
+}
+
+fn activity_title(kind:&model::detail_social::AppUserNewsKind, game:&str,time:u64)->String {
+    use model::detail_social::AppUserNewsKind::*;
+    match kind {
+        PlayedGameFirstTime=>i18n::steam_loc_args("#AppActivity_PlayedGameFirstTime","played %1$s for the first time",&[game]),
+        ReceivedNewGame=>i18n::steam_loc_args("#AppActivity_ReceivedNewGame","added %1$s thing to their library",&["1"]),
+        AddedGameToWishlist=>i18n::steam_loc_args("#AppActivity_AddedGameToWishlist","added %1$s to their %2$s",&[game,&i18n::steam_loc_or("#AppActivity_Wishlist","wishlist")]),
+        AchievementUnlocked(names)=>{
+            let label=i18n::steam_loc_args("#AppActivity_AchievedRollupAlt","earned achievements in %1$s",&[game]);
+            if names.is_empty(){label}else{format!("{} · {}",label,names.join(", "))}
+        }
+        RecommendedGame=>i18n::steam_loc_or("#AppActivity_RecommendedGame","reviewed this game"),
+        UserStatus(text)=>{
+            let wall=local_activity_time(time)%86400;
+            let label=i18n::steam_loc_args("#AppActivity_UserStatus_Time","posted a status update at %1$s",&[&format!("{:02}:{:02}",wall/3600,wall/60%60)]);
+            format!("{} · {}",label,text)
+        }
+    }
 }
 
 fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
+    use model::detail_social::FriendGameplay;
     let mut result = Re5Social::default();
-    if app_id == 0 || !state.online() || crate::offline_ui::session_owner(state).is_none() {
-        return result;
-    }
-    let visible_friend = |id: model::SteamId| {
-        id != 0 && state.friends.get(&id) == Some(&model::Relationship::Friend)
-            && state.personas.get(&id).is_some_and(|p| !matches!(p.state,
-                model::PersonaState::Offline | model::PersonaState::Invisible))
+    if app_id == 0 || !state.online() || crate::offline_ui::session_owner(state).is_none() { return result; }
+    let visible_friend=|id|id!=0 && state.friends.get(&id)==Some(&model::Relationship::Friend);
+    let friend_row=|row:&FriendGameplay| {
+        if !visible_friend(row.steam_id){return None;}
+        let p=state.personas.get(&row.steam_id)?;
+        if p.name.trim().is_empty(){return None;}
+        let name=p.nickname.as_deref().filter(|n|!n.trim().is_empty()).unwrap_or(&p.name).to_owned();
+        Some(Re5Friend{name,avatar:DetailFriendPlaying::from_cached(p).avatar,recent_minutes:u64::from(row.minutes_played)})
     };
-    // Bounded, viewer-scoped cache: iterate only existing profile results (32
-    // entries), never clone the entire friend list or launch new fan-out reads.
-    let mut games_cache: Vec<_> = state.player_games.iter().collect();
-    games_cache.sort_by_key(|(id, _)| **id);
-    for (id, games) in games_cache {
-        if !visible_friend(*id) { continue; }
-        let Some(p) = state.personas.get(id) else { continue; };
-        if p.game_app_id == Some(app_id) && p.in_game() { continue; }
-        // An absent/private/error record is not evidence of prior play.
-        let Ok(games) = games else { continue };
-        let Some(game) = games.iter().find(|g| g.app_id == app_id) else { continue };
-        if p.name.trim().is_empty() { continue; }
-        let name = p.nickname.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&p.name).to_owned();
-        let row = Re5Friend { name, avatar: DetailFriendPlaying::from_cached(p).avatar,
-            recent_minutes: game.playtime_2weeks };
-        if game.playtime_2weeks > 0 {
-            result.recent.push(row);
-        } else if game.playtime_minutes > 0 {
-            result.previous.push(row);
-        }
+    if let Some(Some(Ok(groups)))=state.friends_gameplay.get(&app_id){
+        let mut seen=std::collections::HashSet::new();
+        for row in &groups.in_game {if let Some(p)=friend_row(row).filter(|_|seen.insert(row.steam_id)) {
+            result.in_game.push(DetailFriendPlaying{name:p.name,in_game_now:true,avatar:p.avatar});
+        }}
+        for row in &groups.played_recently {if let Some(p)=friend_row(row).filter(|_|seen.insert(row.steam_id)){result.recent.push(p);}}
+        for row in &groups.played_ever {if let Some(p)=friend_row(row).filter(|_|seen.insert(row.steam_id)){result.previous.push(p);}}
+        let mut wishlist=std::collections::HashSet::new();
+        for row in &groups.in_wishlist {if let Some(p)=friend_row(row).filter(|_|wishlist.insert(row.steam_id)){result.wishlist.push(p);}}
+        result.recent.sort_by_key(|p|std::cmp::Reverse(p.recent_minutes));
     }
-    result.recent.sort_by_key(|row| std::cmp::Reverse(row.recent_minutes));
-    let mut posts: Vec<_> = state.hub.activity.values().flatten().flat_map(|feed| &feed.posts)
-        .filter(|p| p.app_id == app_id && visible_friend(p.author))
-        .collect();
-    posts.sort_by(|a,b| b.time.cmp(&a.time).then_with(|| a.author.cmp(&b.author))
-        .then_with(|| a.url.cmp(&b.url)).then_with(|| a.title.cmp(&b.title)));
-    let mut seen = std::collections::BTreeSet::new();
-    for post in posts {
-        if !seen.insert((post.author, post.time, &post.url, &post.action, &post.title, &post.text)) { continue; }
-        let body = [&post.action, &post.title, &post.text].into_iter().find(|t| !t.trim().is_empty());
-        let Some(body) = body else { continue; };
-        let title: String = format!("{} · {}", post.author_name, body).chars().take(240).collect();
-        let subtitle = if post.time > 0 { ui::date(post.time) } else { post.when.clone() };
-        result.activity.push(DetailActivityItem { title, subtitle, open_news_index: None, image: None });
-        if result.activity.len() >= 12 { break; }
+    let app=state.apps.as_ref().and_then(|a|a.get(&app_id));
+    result.software=app.is_some_and(|a|matches!(a.kind.as_str(),"application"|"tool"));
+    result.game_icon=app.and_then(|a|a.icon.as_deref()).filter(|h|valid_avatar_hash(h)).map(|h|art::icon(app_id,h));
+    result.post_feedback=state.detail_status_posted.get(&app_id).map(Result::is_ok);
+    let game=state.app_name(app_id).filter(|n|!n.is_empty()).unwrap_or("");
+    if let Some(Some(Ok(news)))=state.app_user_news.get(&(app_id,detail_language().to_owned())) {
+        for n in news.iter().filter(|n|n.app_id==app_id && (visible_friend(n.actor)||n.actor==state.steam_id)).take(20){
+            let persona=state.personas.get(&n.actor);
+            let name=if n.actor==state.steam_id {state.persona_name.as_str()}else{persona.map(|p|p.nickname.as_deref().filter(|x|!x.trim().is_empty()).unwrap_or(&p.name)).unwrap_or("")};
+            if name.trim().is_empty(){continue;}
+            let avatar=persona.and_then(|p|DetailFriendPlaying::from_cached(p).avatar);
+            let action=activity_title(&n.kind,game,n.time);
+            result.activity.push(Re5Activity{item:DetailActivityItem{title:format!("{} {}",name,action.trim()).chars().take(1100).collect(),subtitle:ui::date(local_activity_time(n.time)),open_news_index:None,image:None},time:n.time,avatar});
+        }
+        result.activity.sort_by_key(|e|std::cmp::Reverse(e.time));
     }
     result
 }
@@ -555,10 +630,8 @@ pub(crate) fn draw(
     let steam_launcher = steam_surface && !bp.in_game();
     let standard_text_scale = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100;
     let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, steam_surface);
-    // The client has a real storefront gallery and a separate local media
-    // library, but no public user-submission feed. Never relabel store media
-    // as a community submission. Only ask the existing, age-filtered store
-    // path while actually viewing the native Community tab.
+    // The existing age-filtered store gallery is shown as store media only;
+    // the account's typed UserNews stream belongs to the separate Activity tab.
     let store_shots = if model.active_tab == DetailTab::Community && steam_launcher
         && !model.is_soundtrack && !f.app.demo && model.app_id != 0
         && interface_high_contrast == Some(false) && super::gap2_wide(f.view, f.s) {
@@ -573,11 +646,21 @@ pub(crate) fn draw(
         .and_then(|app| app.logo_anchor);
     let personal = !f.app.demo && !model.is_soundtrack && model.app_id != 0
         && f.app.state.online() && crate::offline_ui::session_owner(&f.app.state).is_some();
-    let social = (personal && model.active_tab == DetailTab::Activity)
+    if personal && steam_launcher {
+        for command in f.app.state.request_detail_social(model.app_id,detail_language()) {
+            f.app.client.send(command);
+        }
+    }
+    let mut social = (personal && steam_launcher && model.active_tab == DetailTab::Activity)
         .then(|| re5_social(&f.app.state,model.app_id));
+    if let Some(social)=social.as_mut(){
+        social.news_times=super::super::screens::with_library(f.app,f.actions,|lib,_| {
+            let (posts,_)=lib.whats_new_posts(&[model.app_id]);
+            posts.into_iter().map(|(_,index,event)|(index,(event.title,event.time))).collect()
+        }).unwrap_or_default();
+    }
     let family_shared = personal && client::family::inspect(&f.app.state,model.app_id).is_borrowed();
-    let mut share_requested = false;
-    let result = draw_inner(
+    draw_inner(
         bp,
         ui,
         DetailDrawInput {
@@ -597,16 +680,13 @@ pub(crate) fn draw(
                 f.app._rt.handle(),
             )),
             store_shots, social: social.as_ref(),
-            share: personal.then_some(&mut share_requested), family_shared,
+            // The native Page::Game OSK owner route is coordinated separately.
+            // Until it is wired, do not expose an actionable share surface
+            // which would route away from the Detail page.
+            share: None, family_shared,
         },
         model,
-    );
-    // The existing Community composer owns the posting receipt and pending
-    // mutation. An activation only opens it; no hidden submission or fake success.
-    if share_requested && result.1.is_none() && bp.game_gear_menu.is_none() && personal {
-        bp.open(super::super::Page::Embedded(crate::builtin::community_home::PAGE.into(),Some("friends".into())),f.now);
-    }
-    result
+    )
 }
 
 fn detail_action_header_height(screen: Rect, view: Rect, frame_scale: f32, calibrated: bool) -> f32 {
@@ -830,7 +910,7 @@ fn draw_inner(
     // between the action buttons and the selected, rounded label.
     let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
     if input.family_shared && style.native_rail {
-        let note = i18n::steam_loc_or("#FamilyGroup_GameAvailable", &re5_text("From your Steam Family library", "来自您的 Steam 家庭库"));
+        let note = i18n::steam_loc_or("#FamilyGroup_GameAvailable", "From your Steam Family library");
         let row = Rect::from_min_size(pos2(view.left()+38.0*s,layout.play_btn_rect.bottom()+4.0*s),vec2((view.width()-76.0*s).max(0.0),22.0*s));
         if row.intersects(clip) {
             paint::line(ui.painter(),pos2(row.left(),row.center().y),Align2::LEFT_CENTER,&note,
@@ -2127,8 +2207,8 @@ fn re5_history_groups(ui: &Ui, area: Rect, clip: Rect, social: &Re5Social,
         y += 32.0*s;
     }
     if !social.recent.is_empty() {
-        let title = re5_text(&format!("{} friends played recently", social.recent.len()),
-            &format!("{} 位好友最近玩过", social.recent.len()));
+        let count=social.recent.len().to_string();
+        let title = i18n::steam_loc_args("#AppDetails_FriendsPlayedRecently","%1$s friend has played recently",&[&count]);
         paint::line(&p, pos2(left,y+11.0*s), Align2::LEFT_CENTER, &title, w::font(14.0*s), meta, width);
         y += 22.0*s;
         let cards = super::detail_body_paint::detail_friend_card_rects(
@@ -2146,8 +2226,7 @@ fn re5_history_groups(ui: &Ui, area: Rect, clip: Rect, social: &Re5Social,
                 let pp = p.with_clip_rect(clip.intersect(*card));
                 paint::line(&pp,pos2(x,card.center().y-8.0*s),Align2::LEFT_CENTER,&friend.name,
                     w::font_medium(15.0*s),SpPalette::HIGH_EMPHASIS,remaining);
-                let time = re5_text(&format!("{} minutes in the last two weeks",friend.recent_minutes),
-                    &format!("最近游戏时间：{} 分钟",friend.recent_minutes));
+                let time = ui::playtime(friend.recent_minutes);
                 paint::line(&pp,pos2(x,card.center().y+10.0*s),Align2::LEFT_CENTER,&time,
                     w::font(12.0*s),meta,remaining);
             }
@@ -2157,8 +2236,8 @@ fn re5_history_groups(ui: &Ui, area: Rect, clip: Rect, social: &Re5Social,
     let both = !social.previous.is_empty() && !social.wishlist.is_empty();
     let col_w = if both {(width-24.0*s).max(0.0)*0.5} else {width};
     let mut columns = 0;
-    for (rows,label) in [(&social.previous,re5_text("Played previously","之前玩过")),
-                         (&social.wishlist,re5_text("In wishlist","愿望单中有"))] {
+    for (rows,label) in [(&social.previous,i18n::steam_loc_or("#AppDetails_FriendsPlayed_Short","Played previously")),
+                         (&social.wishlist,i18n::steam_loc_or("#AppDetails_FriendsWishlisted_Short","On their wishlist"))] {
         if rows.is_empty() { continue; }
         let x = left + if columns == 0 {0.0} else {col_w+24.0*s};
         columns += 1;
@@ -2241,7 +2320,11 @@ fn draw_activity_tab(
 
     // The stock social block paints only proven rows; no section when unknown or empty.
     if stock_friends_heading {
-        let friends: Vec<_> = model.friends_playing.iter().map(|friend| DetailFriendCard {
+        let native_friends=social.map_or(model.friends_playing.as_slice(),|data|data.in_game.as_slice());
+        let playing_label=if social.is_some() {
+            i18n::steam_loc_args("#AppDetails_FriendsInGameNow","%1$s friend is playing right now",&[&native_friends.len().to_string()])
+        } else { t!("Playing now").to_owned() };
+        let friends: Vec<_> = native_friends.iter().map(|friend| DetailFriendCard {
             name: &friend.name,
             in_game_now: friend.in_game_now,
             avatar: friend.avatar.as_deref(),
@@ -2250,7 +2333,7 @@ fn draw_activity_tab(
         y += paint_detail_activity_friends(
             ui.painter(), friends_area, clip, &friends,
             DetailFriendSectionText {
-                friends: t!("Friends"), playing_now: t!("Playing now"), in_game: t!("In-Game"),
+                friends: t!("Friends"), playing_now: &playing_label, in_game: t!("In-Game"),
             },
             s, |url, art| w::cover_texture_first(ui, art, &[*url]),
         );
@@ -2273,7 +2356,7 @@ fn draw_activity_tab(
 
     if stock_friends_heading && let Some(social) = social {
         y += re5_history_groups(ui,Rect::from_min_size(pos2(left,y),vec2(width,1.0)),
-            clip,social,model.friends_playing.is_empty(),s);
+            clip,social,social.in_game.is_empty(),s);
     }
 
     // In the native timeline use SteamOS's 18px medium white section heading
@@ -2303,17 +2386,22 @@ fn draw_activity_tab(
 
     if stock_friends_heading && let Some(share) = share {
         let rect=Rect::from_min_size(pos2(left,y),vec2(width,44.0*s));
-        let hit=bp.focus.item(ui,Id::unique(("re5-detail-share",model.app_id)),rect,clip,
+        let hit=bp.focus.item(ui,status_editor_id(model.app_id),rect,clip,
             super::super::focus::Place::Page);
         if rect.intersects(clip) {
             let p=ui.painter().with_clip_rect(clip.intersect(rect));
             p.rect_filled(rect,0,Color32::from_rgba_unmultiplied(61,68,80,89));
             paint::line(&p,pos2(left+12.0*s,rect.center().y),Align2::LEFT_CENTER,
-                &re5_text("Tell your friends about this game...","将此游戏介绍给您的好友..."),
+                &i18n::steam_loc_or(if social.is_some_and(|s|s.software){"#AppActivity_StatusUpdate_Software_Post"}else{"#AppActivity_StatusUpdate_Post"},"Say something about this game to your friends..."),
                 w::font(14.0*s),Color32::from_rgb(139,146,154),(width-24.0*s).max(0.0));
         }
         if hit.activated && action.is_none() { *share=true; }
         y+=56.0*s;
+        if let Some(posted)=social.and_then(|s|s.post_feedback){
+            let label=if posted{t!("Status posted")}else{t!("Posting status updates is unavailable right now")};
+            paint::line(ui.painter(),pos2(left,y+10.0*s),Align2::LEFT_CENTER,label,w::font(14.0*s),SpPalette::HIGH_EMPHASIS,width);
+            y+=24.0*s;
+        }
     }
     let news_link = |bp: &mut BigPicture, y| {
         if stock_friends_heading {
@@ -2321,7 +2409,7 @@ fn draw_activity_tab(
             let hit=bp.focus.item(ui,Id::unique(("bp-steam-detail-activity-news",model.app_id)),rect,clip,super::super::focus::Place::Page);
             if rect.intersects(clip) {
                 let p=ui.painter().with_clip_rect(clip.intersect(rect));
-                paint::line(&p,rect.right_center(),Align2::RIGHT_CENTER,&re5_text("View latest news","查看最新新闻"),
+                paint::line(&p,rect.right_center(),Align2::RIGHT_CENTER,&i18n::steam_loc_or("#AppActivity_ViewLatestNews","View Latest News"),
                     w::font(14.0*s),SpPalette::HIGH_EMPHASIS,rect.width());
             }
             return hit.activated;
@@ -2349,10 +2437,18 @@ fn draw_activity_tab(
     let mut previous_news = None;
     // Register all model-provided posts in page coordinates, including those outside today's clip.
     // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
-    let mut last_date=None;
-    let additional=social.into_iter().flat_map(|s|s.activity.iter());
-    for (idx, (from_friend,item)) in model.activities.iter().map(|item|(false,item))
-        .chain(additional.map(|item|(true,item))).enumerate() {
+    let mut timeline:Vec<_>=model.activities.iter().map(|item| {
+        let time=item.open_news_index.and_then(|idx|social.and_then(|s|s.news_times.get(&idx))).filter(|(title,_)|title==&item.title).map(|(_,t)|*t);
+        (false,item,time,None::<&str>)
+    }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r|(true,&r.item,Some(r.time),r.avatar.as_deref()))).collect();
+    if social.is_some(){
+        timeline.sort_by(|a,b| {
+            let timeless=|x:&(bool,&DetailActivityItem,Option<u64>,Option<&str>)|!x.0 && x.1.open_news_index.is_none();
+            timeless(b).cmp(&timeless(a)).then_with(||b.2.cmp(&a.2))
+        });
+    }
+    let mut last_native_date:Option<String>=None;
+    for (idx, (from_friend,item,time,avatar)) in timeline.into_iter().enumerate() {
         if let Some(u) = demo_unit {
             let id = item.open_news_index.map(|_| Id::unique(("bp-steam-detail-activity-post",model.app_id,idx)));
             let context = super::gap14::activity_context(&item.subtitle, id.is_some(), &mut previous_news);
@@ -2362,14 +2458,15 @@ fn draw_activity_tab(
             y += h;
             continue;
         }
-        let sub = (!item.subtitle.is_empty()).then_some(item.subtitle.as_str());
-        if stock_friends_heading && (sub!=last_date || (!from_friend && item.open_news_index.is_none())) {
+        let native_date=time.map(|t|ui::date(local_activity_time(t)));
+        let sub = native_date.as_deref().or_else(||(!item.subtitle.is_empty()).then_some(item.subtitle.as_str()));
+        if stock_friends_heading && (sub!=last_native_date.as_deref() || (!from_friend && item.open_news_index.is_none())) {
             if let Some(date_hdr)=sub {
                 let hdr=Rect::from_min_size(pos2(left,y),vec2(width,21.0*s));
                 paint_detail_activity_date_header(ui.painter(),hdr,date_hdr,s);
                 y=hdr.bottom()+4.0*s;
             }
-            last_date=sub;
+            last_native_date=sub.map(str::to_owned);
         }
         if let Some(news_idx) = item.open_news_index {
             if gap2 && let Some(url) = item.image.as_deref().filter(|url| !url.is_empty()) {
@@ -2449,15 +2546,26 @@ fn draw_activity_tab(
             if card_rect.intersects(clip) {
                 let p = ui.painter().with_clip_rect(clip.intersect(card_rect));
                 let ink = paint_detail_activity_event_surface(&p, card_rect, false, 0.0);
-                paint::line(
-                    &p,
-                    pos2(card_rect.left() + 12.0 * s, card_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    &item.title,
-                    w::font(15.0 * s),
-                    ink,
-                    (card_rect.width() - 24.0 * s).max(1.0),
-                );
+                let mut text_left=card_rect.left()+12.0*s;
+                let mut text_right=card_rect.right()-12.0*s;
+                if from_friend {
+                    if let Some(url)=avatar {
+                        let photo=Rect::from_center_size(pos2(text_left+16.0*s,card_rect.center().y),vec2(32.0*s,32.0*s));
+                        if let Some(tex)=w::cover_texture_first(ui,photo,&[url]) {
+                            p.image(tex.id,photo,Rect::from_min_max(Pos2::ZERO,pos2(1.0,1.0)),Color32::WHITE);
+                        }
+                        text_left=photo.right()+10.0*s;
+                    }
+                    if let Some(url)=social.and_then(|social|social.game_icon.as_deref()) {
+                        let art=Rect::from_center_size(pos2(text_right-14.0*s,card_rect.center().y),vec2(28.0*s,28.0*s));
+                        if let Some(tex)=w::cover_texture_first(ui,art,&[url]) {
+                            p.image(tex.id,art,Rect::from_min_max(Pos2::ZERO,pos2(1.0,1.0)),Color32::WHITE);
+                        }
+                        text_right=art.left()-8.0*s;
+                    }
+                }
+                paint::line(&p,pos2(text_left,card_rect.center().y),Align2::LEFT_CENTER,&item.title,
+                    w::font(15.0*s),ink,(text_right-text_left).max(1.0));
             }
             y += card_h + 12.0 * s;
         } else {
@@ -3065,49 +3173,57 @@ fn draw_game_info_tab(
 mod tests {
     #[test]
     fn re5_detail_social_uses_only_real_viewer_scoped_friend_data() {
-        let mut state = client::State::default();
-        state.phase = client::state::Phase::LoggedIn;
-        state.account = "fixture-owner".into();
-        state.steam_id = 100;
-        state.link = client::Link::Online;
-        let app_id = 12;
-        for (id, presence, relationship, playing, recent, total) in [
-            (2, model::PersonaState::Online, model::Relationship::Friend, None, 18, 40),
-            (3, model::PersonaState::Online, model::Relationship::Friend, None, 0, 60),
-            (4, model::PersonaState::Invisible, model::Relationship::Friend, None, 12, 80),
-            (5, model::PersonaState::Online, model::Relationship::Friend, Some(app_id), 12, 80),
-            (6, model::PersonaState::Online, model::Relationship::Blocked, None, 22, 60),
-            (7, model::PersonaState::Online, model::Relationship::Friend, None, 0, 0),
-        ] {
-            state.friends.insert(id, relationship);
-            state.personas.insert(id, model::Persona { steam_id: id, name: format!("Friend {id}"),
-                state: presence, game_app_id: playing, ..Default::default() });
-            state.player_games.insert(id, Ok(vec![model::PlayerGame { app_id,
-                playtime_2weeks: recent, playtime_minutes: total, ..Default::default() }]));
+        use model::detail_social::{AppUserNewsEvent,AppUserNewsKind,FriendGameplay,FriendsGameplayInfo};
+        let mut state=client::State::default();
+        state.phase=client::state::Phase::LoggedIn;state.account="fixture-owner".into();state.steam_id=100;state.link=client::Link::Online;
+        let app_id=12;
+        for (id,presence,relationship) in [(2,model::PersonaState::Online,model::Relationship::Friend),
+            (3,model::PersonaState::Offline,model::Relationship::Friend),(4,model::PersonaState::Invisible,model::Relationship::Friend),
+            (5,model::PersonaState::Online,model::Relationship::Friend),(6,model::PersonaState::Online,model::Relationship::Blocked),
+            (7,model::PersonaState::Offline,model::Relationship::Friend)] {
+            state.friends.insert(id,relationship);
+            state.personas.insert(id,model::Persona{steam_id:id,name:format!("Friend {id}"),state:presence,..Default::default()});
         }
-        state.hub.activity.insert(0, Ok(client::feed::Feed {
-            posts: vec![client::feed::Post { author: 2, author_name: "Friend 2".into(),
-                app_id, action: "played".into(), time: 1700000000, ..Default::default() },
-                client::feed::Post { author: 6, author_name: "Blocked".into(),
-                    app_id, action: "played".into(), time: 1700000000, ..Default::default() },
-                client::feed::Post { author: 2, author_name: "Friend 2".into(),
-                    app_id: 99, action: "unrelated".into(), time: 1700000000, ..Default::default() }],
-            ..Default::default()
-        }));
-        let result = re5_social(&state, app_id);
-        assert_eq!(result.recent.len(), 1);
-        assert_eq!(result.recent[0].name, "Friend 2");
-        assert_eq!(result.recent[0].recent_minutes, 18);
-        assert_eq!(result.previous.len(), 1);
-        assert_eq!(result.previous[0].name, "Friend 3");
-        assert!(result.wishlist.is_empty());
-        assert_eq!(result.activity.len(), 1);
-        assert!(result.activity[0].title.contains("Friend 2"));
-        assert!(!result.activity[0].subtitle.is_empty());
-        state.account = "demo".into();
-        let unavailable = re5_social(&state, app_id);
-        assert!(unavailable.recent.is_empty() && unavailable.previous.is_empty() &&
-            unavailable.wishlist.is_empty() && unavailable.activity.is_empty());
+        let f=|id,mins|FriendGameplay{steam_id:id,minutes_played:mins,minutes_played_forever:120};
+        assert!(re5_social(&state,app_id).recent.is_empty());
+        state.friends_gameplay.insert(app_id,Some(Ok(FriendsGameplayInfo{in_game:vec![f(5,20)],played_recently:vec![f(2,18),f(4,12),f(5,20),f(6,22)],played_ever:vec![f(3,0),f(4,12)],in_wishlist:vec![f(7,0),f(6,0)],..Default::default()})));
+        let n=|actor,app_id|AppUserNewsEvent{actor,app_id,time:1700000000,kind:AppUserNewsKind::PlayedGameFirstTime};
+        state.app_user_news.insert((app_id,detail_language().to_owned()),Some(Ok(vec![n(4,app_id),n(6,app_id),n(2,99)])));
+        let result=re5_social(&state,app_id);
+        assert_eq!(result.in_game.len(),1);assert_eq!(result.recent.len(),2);assert_eq!(result.recent[0].recent_minutes,18);
+        assert_eq!(result.previous[0].name,"Friend 3");assert_eq!(result.wishlist[0].name,"Friend 7");
+        assert_eq!(result.activity.len(),1);assert!(result.activity[0].item.title.contains("Friend 4"));
+        state.account="demo".into();let unavailable=re5_social(&state,app_id);
+        assert!(unavailable.in_game.is_empty() && unavailable.recent.is_empty() && unavailable.previous.is_empty() && unavailable.wishlist.is_empty() && unavailable.activity.is_empty());
+    }
+
+    #[test]
+    fn w103_detail_reads_deduplicate_and_retire_on_account_or_transport_change() {
+        use client::{Command,Event,Link};
+        let mut state=client::State::default();
+        assert!(state.request_detail_social(12,"schinese").is_empty());
+        state.apply(&Event::LoggedIn{steam_id:100,account:"fixture".into()});
+        let first=state.request_detail_social(12,"schinese");
+        assert!(matches!(first.as_slice(),[Command::LoadFriendsGameplayInfo{app_id:12},Command::LoadAppUserNews{app_id:12,language}] if language=="schinese"));
+        assert!(state.request_detail_social(12,"schinese").is_empty());
+        assert!(matches!(state.request_detail_social(12,"french").as_slice(),[Command::LoadAppUserNews{app_id:12,language}] if language=="french"));
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&Event::DetailFriendsGameplay{owner:100,app_id:12,result:Ok(Default::default())});
+        assert!(!state.friends_gameplay.contains_key(&12));
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(state.request_detail_social(12,"schinese").len(),2);
+        state.apply(&Event::LoggedIn{steam_id:101,account:"another".into()});
+        state.apply(&Event::DetailFriendsGameplay{owner:100,app_id:12,result:Ok(Default::default())});
+        assert!(!state.friends_gameplay.contains_key(&12));
+        assert_eq!(state.request_detail_social(12,"schinese").len(),2);
+    }
+
+    #[test]
+    fn w103_status_draft_only_submits_nonempty_to_same_owner_and_app() {
+        let new=|owner,text:&str|DetailStatusDraft{owner,app_id:12,text:text.into(),language:"schinese".into()};
+        assert!(new(100,"   ").into_command(100).is_none());
+        assert!(new(100,"synthetic text").into_command(101).is_none());
+        assert!(matches!(new(100,"  synthetic text  ").into_command(100),Some(client::Command::PostStatusToFriends{app_id:12,status_text,language}) if status_text=="synthetic text" && language=="schinese"));
     }
 
     #[test]
@@ -3711,6 +3827,7 @@ mod tests {
             });
             out.textures_delta.clear();
             assert_eq!(result, None);
+            assert!(!bp.focus.exists(status_editor_id(model.app_id)),"no share action without a native editor bridge");
             let shapes = flatten_clipped_shapes(&out.shapes);
             let matching = |label: &str, font: egui::FontId| {
                 shapes.iter().filter(|shape| matches!(shape, Shape::Text(t)

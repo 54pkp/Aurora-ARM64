@@ -484,6 +484,9 @@ pub enum Command {
     CartModify { line_item_id: u64, gift: bool, gift_to: Option<SteamId>, ticket: Arc<()> },
     CartRemove { line_item_id: u64, ticket: Arc<()> },
     /// Community pages: Workshop items, guides, discussions, hub, achievements.
+    LoadFriendsGameplayInfo { app_id: AppId },
+    LoadAppUserNews { app_id: AppId, language: String },
+    PostStatusToFriends { app_id: AppId, status_text: String, language: String },
     Hub(hub::Request),
     /// Reply to a game's `ISteamUtils::ShowGamepadTextInput` or
     /// `ShowFloatingGamepadTextInput` request (`714` / `738`).
@@ -716,6 +719,9 @@ impl std::fmt::Debug for Command {
             Command::CartAdd { .. } => f.write_str("CartAdd"),
             Command::CartModify { .. } => f.write_str("CartModify"),
             Command::CartRemove { .. } => f.write_str("CartRemove"),
+            Command::LoadFriendsGameplayInfo { app_id } => f.debug_struct("LoadFriendsGameplayInfo").field("app_id",app_id).finish(),
+            Command::LoadAppUserNews { app_id,language } => f.debug_struct("LoadAppUserNews").field("app_id",app_id).field("language",language).finish(),
+            Command::PostStatusToFriends { app_id,.. } => f.debug_struct("PostStatusToFriends").field("app_id",app_id).finish_non_exhaustive(),
             Command::Hub(hub::Request::PostStatus { app_id, .. }) => f.debug_struct("HubPostStatus").field("app_id", app_id).finish_non_exhaustive(),
             Command::Hub(req) => f.debug_tuple("Hub").field(req).finish(),
             Command::LogOut => f.write_str("LogOut"),
@@ -986,6 +992,9 @@ pub enum Event {
     Error(String),
     /// Answer to a [`Command::Hub`] request.
     Hub(hub::Response),
+    DetailFriendsGameplay { owner: SteamId, app_id: AppId, result: Result<model::detail_social::FriendsGameplayInfo,String> },
+    DetailUserNews { owner: SteamId, app_id: AppId, language: String, result: Result<Vec<model::detail_social::AppUserNewsEvent>,String> },
+    DetailStatusPosted { owner: SteamId, app_id: AppId, result: Result<(),String> },
 }
 
 /// How the client is connected to Steam right now.
@@ -1382,3 +1391,5 @@ pub fn preferences_revision() -> u64 {
 fn preferences_changed() {
     PREFERENCES_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
+
+mod detail_social;

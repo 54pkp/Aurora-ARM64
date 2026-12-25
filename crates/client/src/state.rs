@@ -164,6 +164,10 @@ pub struct State {
     pub guard_error: Option<String>,
     /// Community pages loaded so far (Workshop items, guides, discussions).
     pub hub: crate::hub::Cache,
+    /// Connection-scoped bounded Detail results; None marks a pending read.
+    pub friends_gameplay: crate::read_cache::ReadCache<AppId, Option<Result<model::detail_social::FriendsGameplayInfo,String>>,32>,
+    pub app_user_news: crate::read_cache::ReadCache<(AppId,String), Option<Result<Vec<model::detail_social::AppUserNewsEvent>,String>>,32>,
+    pub detail_status_posted: crate::read_cache::ReadCache<AppId, Result<(),String>,32>,
     /// Online, offline mode, or reconnecting.
     pub link: crate::Link,
     /// Play time recorded while not connected: game -> (seconds in all,
@@ -235,7 +239,35 @@ impl State {
 
     // Viewer-specific caches are not authoritative offline, even when their
     // keys name a friend, room, or profile rather than the current viewer.
+    fn retire_detail_social(&mut self) {
+        self.friends_gameplay.clear();
+        self.app_user_news.clear();
+        self.detail_status_posted.clear();
+    }
+
+    /// Once per cached app and language; reconnect or account change invalidates pending reads.
+    pub fn request_detail_social(&mut self, app_id:AppId, lang:&str) -> Vec<crate::Command> {
+        if app_id==0 || self.phase!=Phase::LoggedIn || self.steam_id==0 || self.account=="demo" || !self.online() {return Vec::new();}
+        let lang=i18n::Lang::from_code(lang).map(|l|l.steam_name().to_owned()).unwrap_or_else(crate::detail_social::active_language);
+        let mut commands=Vec::new();
+        if !self.friends_gameplay.contains_key(&app_id) {
+            self.friends_gameplay.insert(app_id,None);
+            commands.push(crate::Command::LoadFriendsGameplayInfo{app_id});
+        }
+        let key=(app_id,lang.clone());
+        if !self.app_user_news.contains_key(&key) {
+            self.app_user_news.insert(key,None);
+            commands.push(crate::Command::LoadAppUserNews{app_id,language:lang});
+        }
+        commands
+    }
+
+    fn accepts_detail(&self, owner:SteamId, app_id:AppId)->bool {
+        self.online() && self.phase==Phase::LoggedIn && owner!=0 && self.steam_id==owner && self.account!="demo" && app_id!=0
+    }
+
     fn retire_private_social(&mut self) {
+        self.retire_detail_social();
         self.family = None;
         self.family_running = None;
         self.family_action = None;
@@ -291,6 +323,7 @@ impl State {
                 };
             }
             Event::LoggedIn { steam_id, account } => {
+                self.retire_detail_social();
                 self.notification_access = None;
                 self.cloud_pending_owned.clear();
                 self.inventory_access = None;
@@ -1127,6 +1160,15 @@ impl State {
                 self.launch_modes.insert(*app_id, mode.clone());
             }
             Event::Hub(r) => self.hub.apply(r),
+            Event::DetailFriendsGameplay { owner,app_id,result } => {
+                if self.accepts_detail(*owner,*app_id) { self.friends_gameplay.insert(*app_id,Some(result.clone())); }
+            }
+            Event::DetailUserNews { owner,app_id,language,result } => {
+                if self.accepts_detail(*owner,*app_id) { self.app_user_news.insert((*app_id,language.clone()),Some(result.clone())); }
+            }
+            Event::DetailStatusPosted { owner,app_id,result } => {
+                if self.accepts_detail(*owner,*app_id) {self.detail_status_posted.insert(*app_id,result.clone());}
+            }
             Event::ConnectionError { message, .. } => {
                 *self = State {
                     last_error: Some(message.clone()),
@@ -1136,6 +1178,7 @@ impl State {
             }
             Event::Link(l) => {
                 if self.online() && *l != crate::Link::Online {
+                    self.retire_detail_social();
                     retire_presence(self.steam_id, self.personas.values_mut());
                     self.typing.clear();
                     self.group_member_search.clear();

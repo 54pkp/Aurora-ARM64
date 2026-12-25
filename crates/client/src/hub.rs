@@ -614,7 +614,7 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
             out(Response::Thread { key, result });
         }
         Request::News { app_id, count } => {
-            out(Response::News { app_id, result: news(app_id, count).await });
+            out(Response::News { app_id, result: news(app_id, count, &crate::detail_social::active_language()).await });
         }
         Request::Achievements { steam_id, app_id, language } => {
             let result = achievements(&conn, steam_id, app_id, &language).await;
@@ -897,10 +897,10 @@ async fn file_comments(web: &Web, file_id: u64, creator: SteamId, start: u32) ->
     Ok(model::Comments { items: crate::social::parse_comments(html), total })
 }
 
-async fn news(app_id: AppId, count: u32) -> Result<Vec<News>, String> {
+async fn news(app_id: AppId, count: u32, language: &str) -> Result<Vec<News>, String> {
     let v: serde_json::Value = crate::http()
         .get("https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/")
-        .query(&[("appid", app_id.to_string()), ("count", count.to_string()), ("maxlength", "0".into()), ("format", "json".into())])
+        .query(&[("appid", app_id.to_string()), ("count", count.to_string()), ("maxlength", "0".into()), ("format", "json".into()), ("l", language.to_owned())])
         .send()
         .await
         .map_err(|e| e.to_string())?

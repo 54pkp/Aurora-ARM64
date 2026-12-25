@@ -4748,3 +4748,5 @@ pub fn contains_ignore_case(text: &str, lowercase_query: &str) -> bool {
         text.to_lowercase().contains(lowercase_query)
     }
 }
+
+pub mod detail_social;
