@@ -74,7 +74,7 @@ fn main() -> eframe::Result {
             if isolated && first != std::ffi::OsStr::new("--odin-default-zh-cn") {
                 return Err(qa_scope_error());
             }
-            if client::odin_uri::handle_invocation(raw_args.iter().cloned(), |notice| {
+            if !isolated && client::odin_uri::handle_invocation(raw_args.iter().cloned(), |notice| {
                 let _ = links::forward_to_running(notice, None);
             }) {
                 return Ok(());
@@ -155,15 +155,14 @@ fn main() -> eframe::Result {
         client::store::begin_qa_transfers(seed, transfers.as_deref(), cloud.as_deref())
             .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
     }
-    // `--separate` runs a second copy (for previews and testing).
-    let separate = preview.is_some() || flags.separate;
-    if !separate {
+    // A validated QA queue belongs only to this process. Never dispatch
+    // this start to a resident, unisolated instance or apply its updates.
+    if let Some(request) = flags.primary_start_request(preview.is_some(), isolated) {
         // A `steam://` link (or a plain second launch) goes to the running copy.
         #[cfg(target_os = "linux")]
         let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
         #[cfg(not(target_os = "linux"))]
         let activation_token: Option<String> = None;
-        let request = flags.forward_request(preview.is_some());
         if links::forward_to_running(request, activation_token.as_deref()) {
             return Ok(());
         }
@@ -386,6 +385,10 @@ impl StartupFlags {
         }
         flags.big_picture_request = links::big_picture_request(args.iter().filter_map(|a| a.to_str()));
         flags
+    }
+
+    fn primary_start_request(&self, preview_active: bool, isolated: bool) -> Option<&str> {
+        (!preview_active && !self.separate && !isolated).then(|| self.forward_request(false))
     }
 
     fn forward_request<'a>(&'a self, preview_active: bool) -> &'a str {
@@ -747,6 +750,19 @@ mod startup_flag_tests {
         assert_eq!(flags, StartupFlags::default());
         assert_eq!(flags.forward_request(false), "show");
         assert_eq!(flags.forward_request(true), "show");
+    }
+
+    #[test]
+    fn w113_isolated_launch_skips_primary_forwarding_and_pending_update() {
+        for args in [&[][..], &["--bigpicture"][..], &["steam://rungameid/570"][..]] {
+            let flags = StartupFlags::parse(&os_args(args));
+            assert_eq!(flags.primary_start_request(false, false), Some(flags.forward_request(false)));
+            assert_eq!(flags.primary_start_request(false, true), None);
+            assert_eq!(flags.primary_start_request(true, false), None);
+        }
+        let separate = StartupFlags::parse(&os_args(&["--separate", "steam://open/downloads"]));
+        assert_eq!(separate.primary_start_request(false, false), None);
+        assert_eq!(separate.steam_link.as_deref(), Some("steam://open/downloads"));
     }
 
     #[test]

@@ -2786,6 +2786,10 @@ fn steam_handoff_exit_never_infers_cloud_sync_success() {
 /// Keep the launch data in the session. The UI can only answer an existing request.
 struct PendingHandoff {
     id: u64,
+    // Same monotonic source as queued Odin cancellation commands. Request
+    // IDs alone do not order a delayed B against a replacement dialog.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    opened: u64,
     dir: std::path::PathBuf,
     args: crate::LaunchArgs,
     reason: String,
@@ -2822,7 +2826,12 @@ impl Handoffs {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let std::collections::hash_map::Entry::Vacant(slot) = self.pending.entry(app_id) else { return None };
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        slot.insert(PendingHandoff { id, dir: dir.to_owned(), args: args.clone(), reason: reason.into(), by_preference });
+        slot.insert(PendingHandoff {
+            id,
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            opened: odin_stop::order(),
+            dir: dir.to_owned(), args: args.clone(), reason: reason.into(), by_preference,
+        });
         Some(Event::SteamHandoffRequested { app_id, request_id: id, reason: reason.into(), by_preference })
     }
 
@@ -2850,10 +2859,62 @@ impl Handoffs {
         Some(removed.id)
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn cancel_launch(&mut self, preparations: &mut odin_stop::Preparations, app_id: AppId, issued: u64) -> Option<u64> {
+        if self.pending.get(&app_id).is_some_and(|p| p.opened == 0 || issued <= p.opened) {
+            return None;
+        }
+        // A legitimate pending dialog may have outlived its preparation.
+        // Retire only this dialog in that case, without touching a worker.
+        if preparations.turn(app_id).is_none() {
+            self.cancel(app_id);
+            return None;
+        }
+        let turn = preparations.cancel(app_id, issued)?;
+        self.cancel(app_id);
+        Some(turn)
+    }
+
     fn invalidate(&mut self) {
         self.pending.clear();
         self.retired.clear();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w113_handoff_replacement_rejects_older_cancel_but_allows_current_dialog_without_worker() {
+    let mut q = Handoffs::default();
+    let mut preparations = odin_stop::Preparations::default();
+    let request = |q: &mut Handoffs| {
+        let Some(Event::SteamHandoffRequested { request_id, .. }) =
+            q.request(42, std::path::Path::new("/games"), &crate::LaunchArgs::default(), "fixture", false)
+            else { panic!("expected pending handoff") };
+        request_id
+    };
+    let prior = request(&mut q);
+    let old_cancel = odin_stop::order();
+    assert_eq!(q.cancel(42), Some(prior));
+    preparations.begin(42, 17, odin_stop::order());
+    let between = odin_stop::order();
+    let current = request(&mut q);
+    for stale in [0, old_cancel, between] {
+        assert_eq!(q.cancel_launch(&mut preparations, 42, stale), None);
+        assert_eq!(preparations.turn(42), Some(17));
+        assert_eq!(q.pending[&42].id, current);
+        assert!(!q.is_retired(current));
+    }
+    assert_eq!(q.cancel_launch(&mut preparations, 42, odin_stop::order()), Some(17));
+    assert!(q.is_retired(current));
+    let without_worker = request(&mut q);
+    assert_eq!(q.cancel_launch(&mut preparations, 42, old_cancel), None);
+    assert_eq!(q.pending[&42].id, without_worker);
+    assert_eq!(q.cancel_launch(&mut preparations, 42, odin_stop::order()), None);
+    assert!(q.is_retired(without_worker));
+    assert!(q.is_empty());
+    preparations.begin(42, 18, odin_stop::order());
+    assert_eq!(q.cancel_launch(&mut preparations, 42, old_cancel), None);
+    assert_eq!(q.cancel_launch(&mut preparations, 42, odin_stop::order()), Some(18));
 }
 
 #[cfg(test)]
@@ -3530,6 +3591,28 @@ fn allow_new_automatic_work(requested: bool, isolated: bool) -> bool {
 
 fn launch_workshop_enabled(sync: bool, link: Link, running: bool, isolated: bool) -> bool {
     allow_new_automatic_work(sync, isolated) && link == Link::Online && !running
+}
+
+fn check_qa_launch_route(mode: &crate::LaunchMode, isolated: bool) -> Result<(), String> {
+    if isolated && !matches!(mode, crate::LaunchMode::Aurora | crate::LaunchMode::NoSteam { .. }) {
+        return Err("This game requires an external Steam client, unavailable during isolated QA.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn w113_isolated_launch_rejects_external_steam_without_changing_the_route() {
+    use crate::LaunchMode::*;
+    for mode in [OfficialSteam { anti_cheat: "fixture".into() },
+        HeadlessHost { steam_drm: true }, HeadlessHost { steam_drm: false }] {
+        assert!(check_qa_launch_route(&mode, false).is_ok());
+        assert!(check_qa_launch_route(&mode, true).is_err());
+    }
+    for mode in [Aurora, NoSteam { reason: "fixture".into() }] {
+        assert!(check_qa_launch_route(&mode, false).is_ok());
+        assert!(check_qa_launch_route(&mode, true).is_ok());
+    }
 }
 
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -6098,8 +6181,7 @@ async fn online(
                 Some(Command::CancelLaunch { app_id } | Command::StopGame { app_id })
                     if !st.stop_routes.contains_key(&app_id) =>
                 {
-                    st.handoffs.cancel(app_id);
-                    let Some(turn) = preparations.cancel(app_id, issued) else { continue };
+                    let Some(turn) = st.handoffs.cancel_launch(&mut preparations, app_id, issued) else { continue };
                     // Revoke only this launch tail. Background installs and sync
                     // must settle normally. Skipping shaders alone still plays.
                     if let Some(cancel) = st.shader_jobs.get(&app_id) {
@@ -9569,6 +9651,9 @@ impl Online {
         crate::installscript::odin_install::check(app.app_id)?;
         let mode = launch::checked_mode_for_launch(app, dir, args.controller, self.link == Link::Online)?;
         mode.validate_saved_options(args)?;
+        // Check again on every re-resolution including a handoff answer.
+        // An external client cannot share this process's QA isolation.
+        check_qa_launch_route(&mode, store::qa_transfers_active())?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&mode, crate::LaunchMode::NoSteam { .. } | crate::LaunchMode::Aurora) {
             crate::odin_uri::ensure_profile(app.app_id)?;
