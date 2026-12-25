@@ -22,7 +22,7 @@ use crate::bigpicture::system::accessibility::fixed_label;
 use client::compat::{
     ActiveSession, CompatToolEntry, CompatWriteAction, CompatWriteContext, CompatWriteError,
     CompatWritePlan, ToolChoice, ToolHealth, WritePolicy, confine_compat_tool_dir_shallow,
-    confine_compat_tool_path, find_installed_tool,
+    find_installed_tool,
     inspect_tool_selection, is_valid_dir_name, is_valid_tool_name, pick_fallback_tool,
     plan_compat_write, verified_compat_tools_dir,
 };
@@ -739,13 +739,10 @@ fn parse_remove(task: &Map<String, Value>) -> Result<CompatWriteAction, TaskPars
         {
             return Err(TaskParseError::Malformed);
         }
-        if let Some(flavor) = body.get("flavor") {
-            let Some(flavor_str) = flavor.as_str() else {
-                return Err(TaskParseError::Malformed);
-            };
-            if !protocol::FLAVORS.contains(&flavor_str) {
-                return Err(TaskParseError::Malformed);
-            }
+        match body.get("flavor") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(flavor_str)) if protocol::FLAVORS.contains(&flavor_str.as_str()) => {}
+            Some(_) => return Err(TaskParseError::Malformed),
         }
         let tool = steam_tool_val
             .as_object()
@@ -1420,7 +1417,7 @@ pub(super) fn can_remove_compat_tool(
             message: t!("Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed.", tool = safe_label),
         });
     };
-    let target = match confine_compat_tool_path(steam_root, dir_name) {
+    let target = match confine_compat_tool_dir_shallow(steam_root, dir_name) {
         Ok(target) if target.exists => target,
         _ => {
             return Err(CompatToolRemovalBlocked {
@@ -3098,6 +3095,81 @@ mod tests {
         assert_eq!(
             find_compat_vdf_tool_dir(&root, "Luxtorpeda", Some("Luxtorpeda"), Some("v76.2.0")),
             Some(("Luxtorpedav76.2.0".into(), "Luxtorpedav76.2.0".into()))
+        );
+    }
+
+    #[test]
+    fn can_remove_compat_tool_allows_real_proton_with_internal_symlinks_when_unpinned_and_blocks_pinned_or_active() {
+        let (_tmp, root, compat) = setup_root();
+        let ge_dir = compat.join("GE-Proton11-19-aarch64");
+        let lib_dir = ge_dir.join("files/lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(ge_dir.join("proton"), b"#!/usr/bin/env python3\n").unwrap();
+        fs::write(
+            ge_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton11-19-aarch64" { "install_path" "." "display_name" "GE-Proton11-19-aarch64" } } }"#,
+        )
+        .unwrap();
+        fs::write(lib_dir.join("libvkd3d.so.1"), b"elf").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("libvkd3d.so.1", lib_dir.join("libvkd3d.so")).unwrap();
+
+        let mut ctx = test_ctx(root.clone(), WritePolicy::PermissionGated, ActiveSession::idle());
+        ctx.installed.push(CompatToolEntry {
+            name: "GE-Proton11-19-aarch64".into(),
+            display: "GE-Proton11-19-aarch64".into(),
+            dir: Some(ge_dir.clone()),
+            valve_managed: false,
+        });
+
+        let uninstall_json = json!({
+            "type": "Task",
+            "task": {
+                "type": "UninstallCompatibilityTool",
+                "uninstall": {
+                    "flavor": "Unknown",
+                    "steam_compatibility_tool": {
+                        "flavor": "Unknown",
+                        "display_name": "GE-Proton11-19-aarch64",
+                        "requires_restart": false,
+                        "used_by_games": [],
+                        "github_release": null
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        // Pinned to Katana ZERO (460950) -> blocked fail-closed.
+        ctx.per_app.insert(460950, "GE-Proton11-19-aarch64".into());
+        assert_eq!(
+            can_remove_compat_tool(&ctx, "GE-Proton11-19-aarch64", "GE-Proton11-19-aarch64")
+                .unwrap_err()
+                .reason,
+            RemovalBlockReason::PinnedAsActive {
+                affects_global_default: false,
+                pinned_apps: vec![460950],
+            }
+        );
+        assert!(matches!(
+            validate_task(&ctx, &uninstall_json),
+            Err(TaskValidationError::Policy(CompatWriteError::ActiveToolInUse { .. }))
+        ));
+
+        // Reset app pin -> allowed cleanly even with internal `.so` symlinks.
+        ctx.per_app.remove(&460950);
+        let approval = can_remove_compat_tool(&ctx, "GE-Proton11-19-aarch64", "GE-Proton11-19-aarch64")
+            .expect("unpinned idle GE-Proton with internal symlinks must be removable");
+        assert_eq!(approval.tool_name, "GE-Proton11-19-aarch64");
+        assert_eq!(approval.dir_name, "GE-Proton11-19-aarch64");
+        let plan = validate_task(&ctx, &uninstall_json)
+            .expect("real Wine Cellar 0.1.7 UninstallCompatibilityTool must validate cleanly");
+        assert_eq!(
+            plan.action,
+            CompatWriteAction::RemoveTool {
+                tool_name: "GE-Proton11-19-aarch64".into(),
+                dir_name: "GE-Proton11-19-aarch64".into(),
+            }
         );
     }
 }

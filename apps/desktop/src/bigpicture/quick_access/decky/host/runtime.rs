@@ -4326,6 +4326,12 @@ async fn serve<'a>(
                                     dst.insert("runtime".to_owned(), json!({"running": running}));
                                 }
                             }
+                            if let Some(tx) = &bridge_cmd {
+                                let _ = tx.try_send(BridgeCommand::UpdateRuntime {
+                                    runtime: info.get("runtime").cloned(),
+                                    game: info.get("game").cloned(),
+                                });
+                            }
                             for sub_id in transition.dropped_subs {
                                 retire_bridge(Some(sub_id), &mut bridge_cmd, &mut bridge_out, &mut bridge_task, &mut bridge_view);
                                 send(

@@ -900,11 +900,15 @@ pub fn confine_compat_tool_path(
     }
 }
 
-/// Shallow read-only confinement for `<steam_root>/compatibilitytools.d/<dir_name>`.
+/// Shallow non-symlink confinement for `<steam_root>/compatibilitytools.d/<dir_name>`.
 /// Verifies `steam_root`, `compatibilitytools.d`, and the direct child tool directory
 /// are all non-symlink directories whose canonical parent is `compat_root`, without
-/// recursively rejecting legitimate symlinks (e.g. `.so` links) or large file trees
-/// inside real Proton installations. Destructive removal must continue using
+/// recursively rejecting legitimate internal symlinks (e.g. `.so` links) or large
+/// file trees (> 8,192 entries) inside real Proton / GE-Proton installations.
+/// Used for read-only discovery, non-overwrite existence checks, and confined
+/// non-following removal (`plan_compat_write(RemoveTool)` + `execute_confined_remove`,
+/// where `fs::remove_dir_all` uses `O_NOFOLLOW`/`unlinkat` on Unix and non-following
+/// removal on Windows). Overwriting into an existing tool directory continues using
 /// [`confine_compat_tool_path`].
 pub fn confine_compat_tool_dir_shallow(
     steam_root: &Path,
@@ -1373,7 +1377,11 @@ pub fn plan_compat_write(
                 .steam_root
                 .as_deref()
                 .ok_or(CompatWriteError::UnverifiedCompatRoot)?;
-            let target = confine_compat_tool_path(steam_root, &dir_name)?;
+            let target = if overwrite {
+                confine_compat_tool_path(steam_root, &dir_name)?
+            } else {
+                confine_compat_tool_dir_shallow(steam_root, &dir_name)?
+            };
             if target.exists && !overwrite {
                 return Err(CompatWriteError::ToolAlreadyExists(dir_name));
             }
@@ -1434,7 +1442,7 @@ pub fn plan_compat_write(
                 .steam_root
                 .as_deref()
                 .ok_or(CompatWriteError::UnverifiedCompatRoot)?;
-            let target = confine_compat_tool_path(steam_root, &dir_name)?;
+            let target = confine_compat_tool_dir_shallow(steam_root, &dir_name)?;
             if !target.exists {
                 let fallback = pick_fallback_tool(&ctx.installed, Some(&tool_name));
                 let notice = build_fallback_notice(
@@ -1635,7 +1643,7 @@ pub fn execute_confined_remove(
             method: plan.permission_method(),
         });
     };
-    let target = confine_compat_tool_path(steam_root, dir_name)?;
+    let target = confine_compat_tool_dir_shallow(steam_root, dir_name)?;
     if !target.exists {
         let notice = build_fallback_notice(
             tool_name,
@@ -1665,6 +1673,11 @@ pub fn execute_confined_remove(
                 .to_owned(),
         });
     }
+    // `steam_root`, `compatibilitytools.d`, and `target.path` are all verified
+    // non-symlink directories immediately above, and Rust's `remove_dir_all`
+    // uses `O_NOFOLLOW`/`unlinkat` on Unix (and non-following removal on
+    // Windows) so internal Proton `.so`/Wine symlinks are unlinked without
+    // ever descending into or deleting any target outside `target.path`.
     fs::remove_dir_all(&target.path).map_err(|e| CompatWriteError::IoFailed(e.to_string()))?;
     Ok(plan.fallback_notice.clone())
 }
@@ -2045,6 +2058,109 @@ mod tests {
         // With exact approval and idle session, confined removal succeeds.
         execute_confined_remove(&plan, &approval, &ActiveSession::idle(), &root).unwrap();
         assert!(!compat.join("GE-Proton10-34").exists());
+    }
+
+    #[test]
+    fn confined_remove_handles_proton_internal_symlinks_and_large_trees_without_following_symlinks() {
+        let (_tmp, root, compat) = setup_steam_root();
+        let ge_dir = compat.join("GE-Proton11-19-aarch64");
+        let lib_dir = ge_dir.join("files/lib");
+        let share_dir = ge_dir.join("files/share/wine/nls");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&share_dir).unwrap();
+        fs::write(ge_dir.join("proton"), b"#!/usr/bin/env python3\n").unwrap();
+        let real_so = lib_dir.join("libvkd3d.so.1");
+        fs::write(&real_so, b"elf").unwrap();
+
+        let outside = root.parent().unwrap().join("outside_sentinel");
+        fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("keep.txt");
+        fs::write(&sentinel, b"do-not-delete").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Legitimate internal `.so` symlink inside a real Proton build.
+            symlink("libvkd3d.so.1", lib_dir.join("libvkd3d.so")).unwrap();
+            // Even an external symlink inside the tool dir must NEVER be followed on removal.
+            symlink(&outside, ge_dir.join("files/share/external_link")).unwrap();
+            // Direct top-level symlink inside compatibilitytools.d must still fail closed.
+            symlink(&outside, compat.join("SymlinkTool")).unwrap();
+        }
+
+        // Exceed `MAX_WALK_ENTRIES` (8192) to mirror real Proton file counts (~15k+ files).
+        for bucket in 0..84 {
+            let sub = share_dir.join(format!("b{bucket:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for item in 0..100 {
+                fs::write(sub.join(format!("f{item:02}")), b"").unwrap();
+            }
+        }
+
+        let mut installed = sample_tools(&compat);
+        installed.push(CompatToolEntry {
+            name: "GE-Proton11-19-aarch64".into(),
+            display: "GE-Proton11-19-aarch64".into(),
+            dir: Some(ge_dir.clone()),
+            valve_managed: false,
+        });
+        let ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed,
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active: ActiveSession::idle(),
+        };
+
+        // Non-overwrite install against an existing real Proton dir reports ToolAlreadyExists.
+        assert_eq!(
+            plan_compat_write(
+                &ctx,
+                CompatWriteAction::InstallTool {
+                    flavor: "ProtonGE".into(),
+                    tag: "GE-Proton11-19-aarch64".into(),
+                    dir_name: "GE-Proton11-19-aarch64".into(),
+                    release_url: "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton11-19".into(),
+                    overwrite: false,
+                }
+            ),
+            Err(CompatWriteError::ToolAlreadyExists(
+                "GE-Proton11-19-aarch64".into()
+            ))
+        );
+
+        #[cfg(unix)]
+        assert_eq!(
+            plan_compat_write(
+                &ctx,
+                CompatWriteAction::RemoveTool {
+                    tool_name: "SymlinkTool".into(),
+                    dir_name: "SymlinkTool".into(),
+                }
+            ),
+            Err(CompatWriteError::SymlinkRejected)
+        );
+
+        let plan = plan_compat_write(
+            &ctx,
+            CompatWriteAction::RemoveTool {
+                tool_name: "GE-Proton11-19-aarch64".into(),
+                dir_name: "GE-Proton11-19-aarch64".into(),
+            },
+        )
+        .expect("real Proton directory with internal symlinks and >8192 files must plan cleanly");
+        let approval = WriteApproval::for_plan(&plan);
+        execute_confined_remove(&plan, &approval, &ActiveSession::idle(), &root)
+            .expect("confined removal must delete real Proton directory cleanly");
+
+        assert!(!ge_dir.exists(), "target Proton directory must be removed");
+        assert!(compat.join("GE-Proton10-34").is_dir(), "sibling tool must remain intact");
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"do-not-delete",
+            "removal must never follow symlinks outside the confined tool directory"
+        );
     }
 
     #[test]

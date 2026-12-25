@@ -93,6 +93,7 @@ pub(in super::super) enum BridgeCommand {
     Close { id: u64 },
     Decide { allow: bool },
     Remember,
+    UpdateRuntime { runtime: Option<Value>, game: Option<Value> },
 }
 
 pub(in super::super) enum BridgeOutput {
@@ -150,6 +151,13 @@ pub(in super::super) struct ManagerConfig {
     root: bool,
     write_policy: WritePolicy,
     write_context: Option<CompatWriteContext>,
+    /// Latest host-verified `{runtime, game}` snapshot for recomputing live
+    /// active-tool protection as games launch/exit while the panel stays open.
+    runtime_snapshot: Option<Value>,
+    /// True in production (`prepare_for`) so each write validation refreshes
+    /// live `client::app_protons()`, `client::proton_override()`, and on-disk
+    /// compatibility tools before planning; false in isolated fixture tests.
+    live_host_context: bool,
     /// Default (non-strict) product mode: the host issues a fresh plan-bound
     /// `ReviewedWrite` for each validated Wine Cellar `Task`. Strict consent
     /// leaves this false and keeps the legacy read-only gate.
@@ -270,6 +278,8 @@ fn prepare_for(
             root: plugin.root,
             write_policy: WritePolicy::ReadOnly,
             write_context: None,
+            runtime_snapshot: None,
+            live_host_context: false,
             default_write_consent: false,
         });
     };
@@ -314,12 +324,13 @@ fn prepare_for(
         let policy = wine_cellar::default_write_policy(gate.fixture, gate.bridge_ok);
         (policy, policy)
     };
+    let runtime_snapshot = build_runtime_snapshot(info.get("runtime").cloned(), info.get("game").cloned());
     let write_context = (planning_policy == WritePolicy::PermissionGated).then(|| {
         let per_app = client::app_protons();
         let global_default = client::proton_override();
         let installed = wine_cellar::installed_tools(tools.as_ref(), steam_root.as_deref());
         let active = wine_cellar::active_session_from_snapshot(
-            info,
+            &runtime_snapshot,
             &installed,
             global_default.as_deref(),
             &per_app,
@@ -348,8 +359,39 @@ fn prepare_for(
         root: plugin.root,
         write_policy,
         write_context,
+        runtime_snapshot: Some(runtime_snapshot),
+        live_host_context: true,
         default_write_consent: !strict_consent && write_policy == WritePolicy::PermissionGated,
     })
+}
+
+fn build_runtime_snapshot(runtime: Option<Value>, game: Option<Value>) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(rt) = runtime {
+        map.insert("runtime".into(), rt);
+    }
+    if let Some(g) = game {
+        map.insert("game".into(), g);
+    }
+    Value::Object(map)
+}
+
+fn merge_installed_tools(
+    existing: &mut Vec<client::compat::CompatToolEntry>,
+    live: Vec<client::compat::CompatToolEntry>,
+) {
+    for entry in live {
+        if let Some(slot) = existing
+            .iter_mut()
+            .find(|old| old.name.eq_ignore_ascii_case(&entry.name))
+        {
+            if slot.dir.is_none() && entry.dir.is_some() {
+                *slot = entry;
+            }
+        } else {
+            existing.push(entry);
+        }
+    }
 }
 
 /// Decide whether this plugin gets a local bridge. On real Odin 3 sessions the
@@ -487,6 +529,7 @@ struct Manager {
     events: mpsc::Sender<Notice>,
     open_window: Instant,
     opens: u32,
+    last_write_rejected: bool,
 }
 
 pub(in super::super) fn start(
@@ -517,6 +560,7 @@ pub(in super::super) fn start(
         events,
         open_window: Instant::now(),
         opens: 0,
+        last_write_rejected: false,
     };
     tokio::spawn(async move { manager.run(commands, conn_rx, revocations).await })
 }
@@ -574,7 +618,27 @@ impl Manager {
             BridgeCommand::Close { id } => self.close_handle(id, false).await,
             BridgeCommand::Decide { allow } => self.decide(allow).await,
             BridgeCommand::Remember => self.remember().await,
+            BridgeCommand::UpdateRuntime { runtime, game } => {
+                self.update_runtime(runtime, game);
+            }
         }
+    }
+
+    fn update_runtime(&mut self, runtime: Option<Value>, game: Option<Value>) {
+        let snapshot = build_runtime_snapshot(runtime, game);
+        if let Some(ctx) = self.config.write_context.as_mut() {
+            if self.config.live_host_context {
+                ctx.per_app = client::app_protons();
+                ctx.global_default = client::proton_override();
+            }
+            ctx.active = wine_cellar::active_session_from_snapshot(
+                &snapshot,
+                &ctx.installed,
+                ctx.global_default.as_deref(),
+                &ctx.per_app,
+            );
+        }
+        self.config.runtime_snapshot = Some(snapshot);
     }
 
     async fn event(&mut self, event: ConnEvent) {
@@ -608,6 +672,7 @@ impl Manager {
                     if !self.health.on_connected(Instant::now()){
                         self.close_handle(id,true).await;return;
                     }
+                    self.last_write_rejected = false;
                     let _ = self.output.send(BridgeOutput::Page(page_open(id))).await;
                     let _ = self.output.send(BridgeOutput::Status(status)).await;
                 } else if let Some(tx) = self.senders.remove(&id) {
@@ -1125,14 +1190,7 @@ impl Manager {
         };
         let mut candidates = ctx.installed.clone();
         if let Some(root) = ctx.steam_root.as_deref() {
-            for live in wine_cellar::installed_tools(None, Some(root)) {
-                if !candidates
-                    .iter()
-                    .any(|existing| existing.name.eq_ignore_ascii_case(&live.name))
-                {
-                    candidates.push(live);
-                }
-            }
+            merge_installed_tools(&mut candidates, wine_cellar::installed_tools(None, Some(root)));
         }
         let matched = candidates.iter().find(|entry| {
             !entry.valve_managed
@@ -1204,18 +1262,29 @@ impl Manager {
         let Some(mut ctx) = self.config.write_context.clone() else {
             return Ok(None);
         };
+        let live_host_context = self.config.live_host_context;
+        let runtime_snapshot = self.config.runtime_snapshot.clone();
         let request = data.to_owned();
         let Ok((ctx, planned)) = tokio::task::spawn_blocking(move || {
             if let Some(root) = ctx.steam_root.as_deref() {
-                for live in wine_cellar::installed_tools(None, Some(root)) {
-                    if !ctx
-                        .installed
-                        .iter()
-                        .any(|existing| existing.name.eq_ignore_ascii_case(&live.name))
-                    {
-                        ctx.installed.push(live);
-                    }
+                let live = wine_cellar::installed_tools(None, Some(root));
+                if live_host_context {
+                    ctx.installed = live;
+                } else {
+                    merge_installed_tools(&mut ctx.installed, live);
                 }
+            }
+            if live_host_context {
+                ctx.per_app = client::app_protons();
+                ctx.global_default = client::proton_override();
+            }
+            if let Some(snap) = runtime_snapshot.as_ref() {
+                ctx.active = wine_cellar::active_session_from_snapshot(
+                    snap,
+                    &ctx.installed,
+                    ctx.global_default.as_deref(),
+                    &ctx.per_app,
+                );
             }
             let planned = wine_cellar::validate_task(&ctx, &request);
             (ctx, planned)
@@ -1226,6 +1295,7 @@ impl Manager {
                 CompatWriteError::UnverifiedCompatRoot,
             ));
         };
+        self.config.write_context = Some(ctx.clone());
         let plan = planned?;
         let key = wine_cellar::grant_key(declaration, &plan);
         Ok(Some(ReviewedWrite {
@@ -1238,23 +1308,62 @@ impl Manager {
         }))
     }
 
+    async fn clear_stale_write_rejection(&mut self) {
+        if !self.last_write_rejected {
+            return;
+        }
+        self.last_write_rejected = false;
+        let status = if self.auth == Auth::Saved {
+            BridgeStatus::AuthorizedSaved
+        } else {
+            BridgeStatus::AuthorizedOnce
+        };
+        let _ = self.output.send(BridgeOutput::Status(status)).await;
+    }
+
     /// Same page-visible classification as the write handler's validation.
     async fn report_write_validation_error(&mut self, id: u64, err: TaskValidationError) {
+        let reason: &'static str = match &err {
+            TaskValidationError::Parse(TaskParseError::Oversize) => "parse_oversize",
+            TaskValidationError::Parse(TaskParseError::Malformed) => "parse_malformed",
+            TaskValidationError::Parse(TaskParseError::UnsupportedTask) => "parse_unsupported",
+            TaskValidationError::Policy(CompatWriteError::ReadOnlyRejected) => "read_only",
+            TaskValidationError::Policy(CompatWriteError::MissingTool(_)) => "missing_tool",
+            TaskValidationError::Policy(CompatWriteError::ActiveToolInUse { .. }) => "active_tool_in_use",
+            TaskValidationError::Policy(CompatWriteError::SymlinkRejected) => "symlink_rejected",
+            TaskValidationError::Policy(CompatWriteError::PathOutsideCompatDir) => "path_outside_compat_dir",
+            TaskValidationError::Policy(CompatWriteError::ProtectedSystemTool(_)) => "protected_system_tool",
+            TaskValidationError::Policy(CompatWriteError::UnverifiedCompatRoot) => "unverified_compat_root",
+            TaskValidationError::Policy(CompatWriteError::ToolAlreadyExists(_)) => "tool_already_exists",
+            TaskValidationError::Policy(CompatWriteError::IoFailed(_)) => "io_failed",
+            TaskValidationError::Policy(_) => "policy_rejected",
+        };
+        tracing::warn!(
+            target: "aurora-decky-bridge",
+            stage = "write_validate",
+            handle = id,
+            reason,
+            "rejected Wine Cellar write task"
+        );
         match err {
             TaskValidationError::Parse(TaskParseError::Oversize) => {
                 self.fail_handle(id, BridgeStatus::ProtocolError).await;
             }
             TaskValidationError::Parse(_) => {
+                self.last_write_rejected = true;
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
             }
             TaskValidationError::Policy(CompatWriteError::ReadOnlyRejected) => {
+                self.last_write_rejected = true;
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             }
             TaskValidationError::Policy(CompatWriteError::MissingTool(_)) => {
                 // Do not return fallback settings to a plugin from a failed plan.
+                self.last_write_rejected = true;
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
             }
             TaskValidationError::Policy(_) => {
+                self.last_write_rejected = true;
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
             }
         }
@@ -1375,9 +1484,11 @@ impl Manager {
                             ctx.per_app = client::app_protons();
                             ctx.global_default = client::proton_override();
                         }
+                        self.clear_stale_write_rejection().await;
                         self.send_page_notice(id, &plan.disclosure()).await;
                     }
                     Err(err) => {
+                        self.last_write_rejected = true;
                         self.send_page_notice(id, &err.to_string()).await;
                         let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
                     }
@@ -1388,6 +1499,7 @@ impl Manager {
                 dir_name,
             } => {
                 let Some(steam_root) = reviewed.fresh.steam_root.clone() else {
+                    self.last_write_rejected = true;
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     return;
                 };
@@ -1415,17 +1527,37 @@ impl Manager {
                                     .as_deref()
                                     .is_some_and(|d| d.eq_ignore_ascii_case(&removed_dir))
                         });
+                        self.clear_stale_write_rejection().await;
                         if let Some(fallback) = notice {
                             self.send_page_notice(id, &fallback.message).await;
                         } else {
                             self.send_page_notice(id, &plan.disclosure()).await;
                         }
+                        // Refresh wine-cask's state using a host-rebuilt read-only
+                        // RequestState (never forwarding the page's Task frame) so
+                        // the Dashboard UI immediately drops the uninstalled tool.
+                        if self.config.live_host_context
+                            && let Some(root) = self.config.steam_root.clone()
+                            && let Some(sender) = self.senders.get(&id).cloned()
+                        {
+                            let live = tokio::task::spawn_blocking(move || {
+                                wine_cellar::compat_tools_snapshot(None, Some(&root))
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(text) = request_state_payload(live.as_ref()) {
+                                let _ = sender.try_send(ConnCommand::Send(text));
+                            }
+                        }
                     }
                     Err(CompatWriteError::MissingTool(notice)) => {
+                        self.last_write_rejected = true;
                         self.send_page_notice(id, &notice.message).await;
                         let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     }
                     Err(err) => {
+                        self.last_write_rejected = true;
                         self.send_page_notice(id, &err.to_string()).await;
                         let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
                     }
@@ -1454,6 +1586,7 @@ impl Manager {
                     &plan,
                     validated_release.as_ref(),
                 ) else {
+                    self.last_write_rejected = true;
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
                     return;
                 };
@@ -1464,6 +1597,8 @@ impl Manager {
                 if sender.try_send(ConnCommand::Send(rebuilt)).is_err() {
                     self.close_handle(id, true).await;
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::Disconnected)).await;
+                } else {
+                    self.clear_stale_write_rejection().await;
                 }
             }
         }
@@ -2131,6 +2266,8 @@ mod tests {
             root: false,
             write_policy,
             write_context,
+            runtime_snapshot: None,
+            live_host_context: false,
             default_write_consent: false,
         };
         let mut handles = BTreeMap::new();
@@ -2166,6 +2303,7 @@ mod tests {
             events: events_tx,
             open_window: Instant::now(),
             opens: 0,
+            last_write_rejected: false,
         };
         (manager, out_rx)
     }
@@ -3554,6 +3692,217 @@ mod tests {
         };
         let notice: Value = serde_json::from_str(notice_page["data"].as_str().unwrap()).unwrap();
         assert_eq!(notice["type"], "Notification");
+    }
+
+    #[tokio::test]
+    async fn qa_agy066_p05b01_real_proton_uninstall_refreshes_pins_and_handles_internal_symlinks() {
+        const KATANA_ZERO_APPID: u32 = 460950;
+        struct ProtonStateGuard {
+            prev_app_entry: Option<String>,
+            prev_global: Option<String>,
+        }
+        impl Drop for ProtonStateGuard {
+            fn drop(&mut self) {
+                let mut map = client::app_protons();
+                match &self.prev_app_entry {
+                    Some(v) => {
+                        map.insert(KATANA_ZERO_APPID, v.clone());
+                    }
+                    None => {
+                        map.remove(&KATANA_ZERO_APPID);
+                    }
+                }
+                client::set_app_protons(map);
+                client::set_proton_override(self.prev_global.clone());
+            }
+        }
+        static PROTON_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _lock = PROTON_TEST_LOCK.lock().await;
+        let _guard = ProtonStateGuard {
+            prev_app_entry: client::app_protons().get(&KATANA_ZERO_APPID).cloned(),
+            prev_global: client::proton_override(),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("steam");
+        let compat = root.join("compatibilitytools.d");
+        let sibling = compat.join("GE-Proton10-34");
+        let ge_dir = compat.join("GE-Proton11-19-aarch64");
+        let lib_dir = ge_dir.join("files/lib");
+        let share_dir = ge_dir.join("files/share/wine/nls");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&share_dir).unwrap();
+        fs::write(sibling.join("proton"), b"#!/bin/sh\n").unwrap();
+        fs::write(
+            sibling.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton10-34" { "install_path" "." "display_name" "GE-Proton10-34" } } }"#,
+        )
+        .unwrap();
+        fs::write(ge_dir.join("proton"), b"#!/usr/bin/env python3\n").unwrap();
+        fs::write(
+            ge_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton11-19-aarch64" { "install_path" "." "display_name" "GE-Proton11-19-aarch64" } } }"#,
+        )
+        .unwrap();
+        fs::write(lib_dir.join("libvkd3d.so.1"), b"elf").unwrap();
+
+        let outside = tmp.path().join("outside_sentinel");
+        fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("keep.txt");
+        fs::write(&sentinel, b"must-survive").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("libvkd3d.so.1", lib_dir.join("libvkd3d.so")).unwrap();
+            symlink(&outside, ge_dir.join("files/share/external_link")).unwrap();
+        }
+        // Exceed MAX_WALK_ENTRIES (8192) to match real GE-Proton installations.
+        for bucket in 0..84 {
+            let sub = share_dir.join(format!("b{bucket:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for item in 0..100 {
+                fs::write(sub.join(format!("f{item:02}")), b"").unwrap();
+            }
+        }
+
+        // Start with Katana ZERO (460950) pinned to GE-Proton11-19-aarch64.
+        if client::proton_override()
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case("GE-Proton11-19-aarch64"))
+        {
+            client::set_proton_override(None);
+        }
+        let mut pinned_map = client::app_protons();
+        pinned_map.insert(KATANA_ZERO_APPID, "GE-Proton11-19-aarch64".to_owned());
+        client::set_app_protons(pinned_map);
+
+        let ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed: wine_cellar::installed_tools(None, Some(&root)),
+            global_default: client::proton_override(),
+            per_app: client::app_protons(),
+            active: ActiveSession::idle(),
+        };
+        let (mut manager, mut out) = test_manager(WritePolicy::PermissionGated, Some(ctx));
+        manager.config.steam_root = Some(root.clone());
+        manager.config.live_host_context = true;
+        manager.config.runtime_snapshot = Some(json!({
+            "runtime": {"running": false},
+            "game": null
+        }));
+        manager.config.default_write_consent = true;
+        manager.last_identity = Some(super::BackendIdentity::fixture(2000, 4242));
+        manager.readonly_verifier_fixture = Some(confirmed_fixture_result);
+        let (events_tx, _events_rx_keepalive) = mpsc::channel(8);
+        manager.events = events_tx;
+        let (peer, mut forwarded) = mpsc::channel(4);
+        manager.senders.insert(1, peer);
+
+        // Real Wine Cellar 0.1.7 Dashboard UninstallCompatibilityTool frame for GE-Proton11-19-aarch64.
+        let wc_uninstall = json!({
+            "type": "Task",
+            "task": {
+                "type": "UninstallCompatibilityTool",
+                "uninstall": {
+                    "flavor": "Unknown",
+                    "steam_compatibility_tool": {
+                        "flavor": "Unknown",
+                        "display_name": "GE-Proton11-19-aarch64",
+                        "requires_restart": false,
+                        "used_by_games": [],
+                        "github_release": null
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        // 1. While Katana ZERO (460950) is pinned -> MUST fail closed!
+        manager.send(1, wc_uninstall.clone()).await;
+        assert!(ge_dir.is_dir(), "pinned tool must NOT be removed");
+        assert!(matches!(
+            out.try_recv(),
+            Ok(BridgeOutput::Status(BridgeStatus::MessageRejected))
+        ));
+        assert!(forwarded.try_recv().is_err());
+
+        // 2. While Katana ZERO (460950) is actively running (even after unpinning) -> MUST fail closed!
+        manager
+            .command(super::BridgeCommand::UpdateRuntime {
+                runtime: Some(json!({"running": true})),
+                game: Some(json!({
+                    "appid": KATANA_ZERO_APPID,
+                    "display_name": "Katana ZERO",
+                    "compat_tool": "GE-Proton11-19-aarch64"
+                })),
+            })
+            .await;
+        let mut reset_map = client::app_protons();
+        reset_map.remove(&KATANA_ZERO_APPID);
+        client::set_app_protons(reset_map);
+        manager.send(1, wc_uninstall.clone()).await;
+        assert!(ge_dir.is_dir(), "actively running tool must NOT be removed");
+        assert!(matches!(
+            out.try_recv(),
+            Ok(BridgeOutput::Status(BridgeStatus::MessageRejected))
+        ));
+        assert!(forwarded.try_recv().is_err());
+
+        // 3. Game exits & app 460950 stays reset -> uninstall MUST succeed with ZERO MessageRejected!
+        manager
+            .command(super::BridgeCommand::UpdateRuntime {
+                runtime: Some(json!({"running": false})),
+                game: Some(Value::Null),
+            })
+            .await;
+        manager.send(1, wc_uninstall).await;
+
+        assert!(!ge_dir.exists(), "confined GE-Proton11-19-aarch64 directory must be removed");
+        assert!(sibling.is_dir(), "unrelated sibling tool GE-Proton10-34 must remain intact");
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"must-survive",
+            "symlink targets outside compatibilitytools.d must never be touched"
+        );
+
+        // Stale MessageRejected banner is cleared with AuthorizedOnce, followed by the host notice.
+        let mut saw_authorized = false;
+        let mut saw_notice = false;
+        while let Ok(msg) = out.try_recv() {
+            match msg {
+                BridgeOutput::Status(BridgeStatus::AuthorizedOnce) => saw_authorized = true,
+                BridgeOutput::Status(BridgeStatus::MessageRejected) => {
+                    panic!("successful uninstall must not emit MessageRejected")
+                }
+                BridgeOutput::Page(page) => {
+                    let envelope: Value = serde_json::from_str(page["data"].as_str().unwrap()).unwrap();
+                    assert_eq!(envelope["type"], json!("Notification"));
+                    assert!(envelope["notification"].as_str().unwrap().contains("GE-Proton11-19-aarch64"));
+                    saw_notice = true;
+                }
+                BridgeOutput::Status(other) => {
+                    panic!("unexpected status after uninstall: {other:?}")
+                }
+                _ => panic!("unexpected non-page output after uninstall"),
+            }
+        }
+        assert!(saw_authorized, "stale write rejection status must clear upon success");
+        assert!(saw_notice, "uninstall confirmation notification must be sent");
+
+        // Backend NEVER receives the raw UninstallCompatibilityTool task — only a
+        // host-rebuilt read-only RequestState reflecting the updated tool catalog.
+        let Ok(super::ConnCommand::Send(refresh_json)) = forwarded.try_recv() else {
+            panic!("expected host-rebuilt RequestState to refresh wine-cask Dashboard UI");
+        };
+        let refresh: Value = serde_json::from_str(&refresh_json).unwrap();
+        assert_eq!(refresh["type"], json!("RequestState"));
+        let tools = refresh["available_compat_tools"].as_array().unwrap();
+        assert!(tools.iter().all(|t| t["strToolName"] != json!("GE-Proton11-19-aarch64")));
+        assert!(tools.iter().any(|t| t["strToolName"] == json!("GE-Proton10-34")));
+        assert!(forwarded.try_recv().is_err());
     }
 }
 
