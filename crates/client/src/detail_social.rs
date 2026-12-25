@@ -10,6 +10,8 @@ use proto::user_news::{GetUserNewsRequest, GetUserNewsResponse, UserNewsEvent};
 
 const MAX_FRIENDS: usize = 256;
 const NEWS_COUNT: u32 = 20;
+// SteamUI UserNews.GetUserNews#1, official filter bit flags (not wire eventtype IDs).
+const NEWS_FILTER_FLAGS: u32 = 2 | 4 | 128 | 256 | 512 | 1024 | 4096 | 131072;
 const MAX_STATUS_CHARS: usize = 1000;
 
 pub(crate) fn active_language() -> String {
@@ -74,9 +76,13 @@ fn basic_kind(event:&UserNewsEvent, names:&std::collections::HashMap<String,Stri
     }
 }
 
+fn user_news_request(app_id:AppId, language:&str) -> GetUserNewsRequest {
+    GetUserNewsRequest { count:Some(NEWS_COUNT), starttime:Some(0), endtime:Some(0), language:Some(language.to_owned()), filterflags:Some(NEWS_FILTER_FLAGS), filterappid:Some(app_id) }
+}
+
 async fn user_news(conn:&Connection, owner:SteamId, app_id:AppId, language:&str) -> Result<Vec<AppUserNewsEvent>,String> {
     if app_id == 0 || !authenticated(conn,owner) { return Err("Detail session unavailable".into()); }
-    let req=GetUserNewsRequest { count:Some(NEWS_COUNT), starttime:Some(0), endtime:Some(0), language:Some(language.to_owned()), filterflags:Some(2 | 4 | 128 | 256 | 4096), filterappid:Some(app_id) };
+    let req=user_news_request(app_id,language);
     let response=conn.call::<_,GetUserNewsResponse>("UserNews.GetUserNews#1", &req).await.map_err(|e|e.to_string())?;
     let names:std::collections::HashMap<_,_> = response.achievement_display_data.into_iter().filter(|r|r.appid==Some(app_id)).flat_map(|r|r.achievements).take(512).filter_map(|r|Some((r.name?,r.display_name?.chars().take(160).collect()))).collect();
     let mut news=Vec::new();
@@ -148,6 +154,14 @@ mod tests {
         assert!(!fallback_allowed(&net::Error::Timeout));
         assert!(!fallback_allowed(&net::Error::Disconnected));
         assert!(!fallback_allowed(&net::Error::EResult(2,"unknown outcome".into())));
+    }
+    #[test] fn w105_detail_social_news_request_has_complete_official_filter() {
+        let req=user_news_request(70300,"schinese");
+        assert_eq!(req.filterflags,Some(0x21786));
+        assert_eq!(req.filterappid,Some(70300));
+        assert_eq!(req.language.as_deref(),Some("schinese"));
+        assert_eq!(req.count,Some(NEWS_COUNT));
+        assert_eq!((req.starttime,req.endtime),(Some(0),Some(0)));
     }
     #[test] fn w103_typed_news_filters_app_and_rejects_unknown_kind() {
         let mut e=UserNewsEvent{gameid:Some(70300),eventtype:Some(30),..Default::default()};

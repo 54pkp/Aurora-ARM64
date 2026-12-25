@@ -180,6 +180,8 @@ struct Re5Activity {
     item: DetailActivityItem,
     time: u64,
     avatar: Option<String>,
+    // UTF-8 boundary at the actual localized game-name argument.
+    inline_game_at: Option<usize>,
 }
 
 #[derive(Default)]
@@ -254,6 +256,27 @@ fn local_activity_time(unix:u64)->u64 {
     { unix }
 }
 
+// Use the same local-calendar conversion for both the event and the current
+// date; the current year is the user's local year, not UTC's.
+fn activity_calendar_date(local_event:u64, local_now:Option<u64>) -> String {
+    let (year,month,day)=ui::calendar_date(local_event);
+    let include_year=local_now.is_none_or(|now|ui::calendar_date(now).0!=year);
+    super::library::format_recent_calendar_date(year,month,day,include_year)
+}
+
+fn activity_now() -> Option<u64> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
+        .map(|d|local_activity_time(d.as_secs()))
+}
+
+fn activity_date(unix:u64, local_now:Option<u64>) -> String {
+    activity_calendar_date(local_activity_time(unix),local_now)
+}
+
+fn recent_playtime_minutes(minutes:u64) -> String {
+    i18n::steam_loc_args("#Playtime_TwoWeeks_Minutes","%1$s mins played recently",&[&minutes.to_string()])
+}
+
 fn activity_title(kind:&model::detail_social::AppUserNewsKind, game:&str,time:u64)->String {
     use model::detail_social::AppUserNewsKind::*;
     match kind {
@@ -271,6 +294,32 @@ fn activity_title(kind:&model::detail_social::AppUserNewsKind, game:&str,time:u6
             format!("{} · {}",label,text)
         }
     }
+}
+
+fn activity_row_title(kind:&model::detail_social::AppUserNewsKind, name:&str, game:&str,time:u64) -> (String,Option<usize>) {
+    use model::detail_social::AppUserNewsKind::*;
+    let action=activity_title(kind,game,time);
+    let title=format!("{} {}",name,action.trim()).chars().take(1100).collect::<String>();
+    // Only events with a real game-name parameter can have inline game art.
+    // Locate the parameter using the very same localized template; do not
+    // mistake an actor/name or user-supplied status mentioning the game for it.
+    let inline_game_at=if !game.is_empty() && matches!(kind,PlayedGameFirstTime|AddedGameToWishlist|AchievementUnlocked(_)) {
+        const MARKER:&str="\u{e000}";
+        let template=activity_title(kind,MARKER,time);
+        template.trim().split_once(MARKER).and_then(|(before,after)| {
+            if after.contains(MARKER) || format!("{before}{game}{after}")!=action.trim() {return None;}
+            let at=name.len()+1+before.len();
+            title.get(at..).filter(|suffix|suffix.starts_with(game)).map(|_|at)
+        })
+    }else{None};
+    (title,inline_game_at)
+}
+
+fn inline_activity_icon_rect(left:f32,right:f32,y:f32,prefix_width:f32,s:f32)->Option<Rect> {
+    let x=left+prefix_width+4.0*s;
+    // Keep room for at least a few visible title pixels. Otherwise preserve
+    // the original single text run rather than forcing the icon off-screen.
+    (x+28.0*s+4.0*s+12.0*s<=right).then(||Rect::from_min_size(pos2(x,y-14.0*s),vec2(28.0*s,28.0*s)))
 }
 
 fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
@@ -302,13 +351,14 @@ fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
     result.post_feedback=state.detail_status_posted.get(&app_id).map(Result::is_ok);
     let game=state.app_name(app_id).filter(|n|!n.is_empty()).unwrap_or("");
     if let Some(Some(Ok(news)))=state.app_user_news.get(&(app_id,detail_language().to_owned())) {
+        let now=activity_now();
         for n in news.iter().filter(|n|n.app_id==app_id && (visible_friend(n.actor)||n.actor==state.steam_id)).take(20){
             let persona=state.personas.get(&n.actor);
             let name=if n.actor==state.steam_id {state.persona_name.as_str()}else{persona.map(|p|p.nickname.as_deref().filter(|x|!x.trim().is_empty()).unwrap_or(&p.name)).unwrap_or("")};
             if name.trim().is_empty(){continue;}
             let avatar=persona.and_then(|p|DetailFriendPlaying::from_cached(p).avatar);
-            let action=activity_title(&n.kind,game,n.time);
-            result.activity.push(Re5Activity{item:DetailActivityItem{title:format!("{} {}",name,action.trim()).chars().take(1100).collect(),subtitle:ui::date(local_activity_time(n.time)),open_news_index:None,image:None},time:n.time,avatar});
+            let (title,inline_game_at)=activity_row_title(&n.kind,name,game,n.time);
+            result.activity.push(Re5Activity{item:DetailActivityItem{title,subtitle:activity_date(n.time,now),open_news_index:None,image:None},time:n.time,avatar,inline_game_at});
         }
         result.activity.sort_by_key(|e|std::cmp::Reverse(e.time));
     }
@@ -2267,7 +2317,7 @@ fn re5_history_groups(ui: &Ui, area: Rect, clip: Rect, social: &Re5Social,
                 let pp = p.with_clip_rect(clip.intersect(*card));
                 paint::line(&pp,pos2(x,card.center().y-8.0*s),Align2::LEFT_CENTER,&friend.name,
                     w::font_medium(15.0*s),SpPalette::HIGH_EMPHASIS,remaining);
-                let time = ui::playtime(friend.recent_minutes);
+                let time = recent_playtime_minutes(friend.recent_minutes);
                 paint::line(&pp,pos2(x,card.center().y+10.0*s),Align2::LEFT_CENTER,&time,
                     w::font(12.0*s),meta,remaining);
             }
@@ -2480,16 +2530,17 @@ fn draw_activity_tab(
     // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
     let mut timeline:Vec<_>=model.activities.iter().map(|item| {
         let time=item.open_news_index.and_then(|idx|social.and_then(|s|s.news_times.get(&idx))).filter(|(title,_)|title==&item.title).map(|(_,t)|*t);
-        (false,item,time,None::<&str>)
-    }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r|(true,&r.item,Some(r.time),r.avatar.as_deref()))).collect();
+        (false,item,time,None::<&str>,None)
+    }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r|(true,&r.item,Some(r.time),r.avatar.as_deref(),r.inline_game_at))).collect();
     if social.is_some(){
         timeline.sort_by(|a,b| {
-            let timeless=|x:&(bool,&DetailActivityItem,Option<u64>,Option<&str>)|!x.0 && x.1.open_news_index.is_none();
+            let timeless=|x:&(bool,&DetailActivityItem,Option<u64>,Option<&str>,Option<usize>)|!x.0 && x.1.open_news_index.is_none();
             timeless(b).cmp(&timeless(a)).then_with(||b.2.cmp(&a.2))
         });
     }
     let mut last_native_date:Option<String>=None;
-    for (idx, (from_friend,item,time,avatar)) in timeline.into_iter().enumerate() {
+    let now=activity_now();
+    for (idx, (from_friend,item,time,avatar,inline_game_at)) in timeline.into_iter().enumerate() {
         if let Some(u) = demo_unit {
             let id = item.open_news_index.map(|_| Id::unique(("bp-steam-detail-activity-post",model.app_id,idx)));
             let context = super::gap14::activity_context(&item.subtitle, id.is_some(), &mut previous_news);
@@ -2499,7 +2550,7 @@ fn draw_activity_tab(
             y += h;
             continue;
         }
-        let native_date=time.map(|t|ui::date(local_activity_time(t)));
+        let native_date=time.map(|t|activity_date(t,now));
         let sub = native_date.as_deref().or_else(||(!item.subtitle.is_empty()).then_some(item.subtitle.as_str()));
         if stock_friends_heading && (sub!=last_native_date.as_deref() || (!from_friend && item.open_news_index.is_none())) {
             if let Some(date_hdr)=sub {
@@ -2588,7 +2639,7 @@ fn draw_activity_tab(
                 let p = ui.painter().with_clip_rect(clip.intersect(card_rect));
                 let ink = paint_detail_activity_event_surface(&p, card_rect, false, 0.0);
                 let mut text_left=card_rect.left()+12.0*s;
-                let mut text_right=card_rect.right()-12.0*s;
+                let text_right=card_rect.right()-12.0*s;
                 if from_friend {
                     if let Some(url)=avatar {
                         let photo=Rect::from_center_size(pos2(text_left+16.0*s,card_rect.center().y),vec2(32.0*s,32.0*s));
@@ -2597,16 +2648,32 @@ fn draw_activity_tab(
                         }
                         text_left=photo.right()+10.0*s;
                     }
-                    if let Some(url)=social.and_then(|social|social.game_icon.as_deref()) {
-                        let art=Rect::from_center_size(pos2(text_right-14.0*s,card_rect.center().y),vec2(28.0*s,28.0*s));
-                        if let Some(tex)=w::cover_texture_first(ui,art,&[url]) {
-                            p.image(tex.id,art,Rect::from_min_max(Pos2::ZERO,pos2(1.0,1.0)),Color32::WHITE);
-                        }
-                        text_right=art.left()-8.0*s;
+                }
+                let font=w::font(15.0*s);
+                let mut painted_inline=false;
+                if from_friend
+                    && let Some(at)=inline_game_at
+                    && let (Some(prefix),Some(suffix))=(item.title.get(..at),item.title.get(at..))
+                    && let Some(url)=social.and_then(|social|social.game_icon.as_deref())
+                {
+                    let prefix=prefix.trim_end();
+                    let prefix_width=paint::text_width(&p,prefix,font.clone());
+                    if let Some(art)=inline_activity_icon_rect(text_left,text_right,card_rect.center().y,prefix_width,s)
+                        && let Some(tex)=w::cover_texture_first(ui,art,&[url])
+                    {
+                        paint::line(&p,pos2(text_left,card_rect.center().y),Align2::LEFT_CENTER,prefix,
+                            font.clone(),ink,prefix_width+1.0);
+                        p.image(tex.id,art,Rect::from_min_max(Pos2::ZERO,pos2(1.0,1.0)),Color32::WHITE);
+                        let x=art.right()+4.0*s;
+                        paint::line(&p,pos2(x,card_rect.center().y),Align2::LEFT_CENTER,suffix,
+                            font.clone(),ink,(text_right-x).max(1.0));
+                        painted_inline=true;
                     }
                 }
-                paint::line(&p,pos2(text_left,card_rect.center().y),Align2::LEFT_CENTER,&item.title,
-                    w::font(15.0*s),ink,(text_right-text_left).max(1.0));
+                if !painted_inline {
+                    paint::line(&p,pos2(text_left,card_rect.center().y),Align2::LEFT_CENTER,&item.title,
+                        font,ink,(text_right-text_left).max(1.0));
+                }
             }
             y += card_h + 12.0 * s;
         } else {
@@ -3212,6 +3279,56 @@ fn draw_game_info_tab(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w105_detail_recent_playtime_preserves_exact_minutes_and_official_token() {
+        // Source: official #Playtime_TwoWeeks_Minutes; not generic rounded hours.
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert_eq!(recent_playtime_minutes(115), "最近游戏时间：115 分钟");
+            assert_eq!(recent_playtime_minutes(0), "最近游戏时间：0 分钟");
+        });
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(recent_playtime_minutes(115), "115 mins played recently");
+        });
+    }
+
+    #[test]
+    fn w105_detail_activity_heading_omits_only_current_local_year() {
+        let date=1_797_379_200; // local 2026-12-16
+        let now=date+3*86_400;
+        let previous=1_767_225_599; // local 2025-12-31 23:59:59
+        let next_year=previous+1+365*86_400;
+        assert_eq!(ui::calendar_date(date),(2026,12,16));
+        assert_eq!(ui::calendar_date(next_year),(2027,1,1));
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert_eq!(activity_calendar_date(date,Some(now)),"12月16日");
+            assert_eq!(activity_calendar_date(previous,Some(now)),"2025年12月31日");
+            assert_eq!(activity_calendar_date(date,Some(next_year)),"2026年12月16日");
+            assert_eq!(activity_calendar_date(date,None),"2026年12月16日");
+        });
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(activity_calendar_date(date,Some(now)),"16 Dec");
+            assert_eq!(activity_calendar_date(previous,Some(now)),"31 Dec 2025");
+        });
+    }
+
+    #[test]
+    fn w105_detail_activity_icon_is_inline_at_localized_game_argument() {
+        use model::detail_social::AppUserNewsKind::*;
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let (title,at)=activity_row_title(&PlayedGameFirstTime,"TUNIC fan","TUNIC",1);
+            let at=at.expect("official game parameter");
+            assert_eq!(&title[..at],"TUNIC fan played ");
+            assert!(title[at..].starts_with("TUNIC"));
+            assert_eq!(activity_row_title(&UserStatus("TUNIC".into()),"TUNIC fan","TUNIC",1).1,None);
+        });
+        // 28x28 at the text prefix, not at the opposite edge of a wider card.
+        let a=inline_activity_icon_rect(40.0,600.0,100.0,80.0,1.0).unwrap();
+        let b=inline_activity_icon_rect(40.0,800.0,100.0,80.0,1.0).unwrap();
+        assert_eq!(a,b);
+        assert_eq!((a.left(),a.width(),a.height()),(124.0,28.0,28.0));
+        assert!(inline_activity_icon_rect(40.0,150.0,100.0,80.0,1.0).is_none());
+    }
+
     #[test]
     fn re5_detail_social_uses_only_real_viewer_scoped_friend_data() {
         use model::detail_social::{AppUserNewsEvent,AppUserNewsKind,FriendGameplay,FriendsGameplayInfo};
