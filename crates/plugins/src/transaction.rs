@@ -1,25 +1,23 @@
-//! Fail-closed, cross-platform atomic plugin lifecycle transactions
-//! (`P09b.06` staged install/update/migration + `P09b.08` verified rollback).
+//! Portable, explicitly rooted plugin package transactions.
 //!
-//! Security & durability invariants:
-//! - Staging work dirs, backups, and `state.json` live in a private
-//!   `staging_root` strictly disjoint from `plugins_root`, so plugin scanners
-//!   never observe partial trees.
-//! - Every staged entry, source tree, live directory, and backup tree rejects
-//!   path traversal (`..`, absolute paths, drive letters, backslashes, NUL),
-//!   symlinks, Windows reparse points/junctions, hardlinks (`nlink != 1` on
-//!   Unix), and oversized or deep trees.
-//! - Decky `plugin.json`, `package.json`, and `dist/index.js` are strictly
-//!   validated before any live mutation, and `Odin3 NPU Power` (or any
-//!   NPU-targeting identifier) is permanently read-only locked.
-//! - All directory updates use atomic sibling swap with compensating rollback:
-//!   any failure during staging, copy, migration, swap, post-swap verification,
-//!   or durable `state.json` persistence restores the exact pre-transaction
-//!   bytes of both plugin and settings trees and leaves zero partial state in
-//!   `staging_root/work/`.
+//! Prepare a directory with [`TransactionStore::stage_package`] and a digest
+//! obtained independently of that directory. Review [`StagedTransaction::preview`]
+//! before consuming the handle. Dropping it cancels private staging. Updates
+//! can migrate a verified copy of settings; rolling back that backup requires
+//! the settings directory. A disk receipt is not a loader or grant receipt.
+//!
+//! This process-local store is for exclusively owned roots on the same volume.
+//! It uses multiple renames with compensating rollback, **not** a single atomic
+//! exchange or a crash journal. Do not instantiate it over the live Decky
+//! manager's roots: that manager owns its file lock, state schema, grants and
+//! runtime readback. In particular, a Loader acknowledgement must not invoke a
+//! second disk writer. [`is_npu_locked`] is a side-effect-free policy check.
 
+use super::is_symlink_or_reparse;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -27,9 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const ODIN3_NPU_POWER: &str = "Odin3 NPU Power";
-pub const STATE_FORMAT_VERSION: u32 = 1;
-pub const TREE_DIGEST_DOMAIN: &[u8] = b"aurora.decky.stage.tree.v1\0";
+const ODIN3_NPU_POWER: &str = "Odin3 NPU Power";
+const STATE_FORMAT_VERSION: u32 = 1;
+const TREE_DIGEST_DOMAIN: &[u8] = b"aurora.decky.stage.tree.v1\0";
 
 const STATE_FILE: &str = "state.json";
 const WORK_DIR: &str = "work";
@@ -118,6 +116,14 @@ pub enum TransactionOp {
     Uninstall,
 }
 
+/// Only operations that accept a new package tree. Rollback identity always
+/// comes from the recorded backup, never caller-supplied package bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageChange {
+    Install,
+    Update,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageIdentity {
@@ -170,7 +176,7 @@ pub struct TransactionState {
 }
 
 impl TransactionState {
-    pub fn empty() -> Self {
+    fn empty() -> Self {
         Self {
             format: STATE_FORMAT_VERSION,
             plugins: BTreeMap::new(),
@@ -192,7 +198,7 @@ pub struct TransactionPreview {
 }
 
 impl TransactionPreview {
-    pub fn touches_protected_package(&self) -> bool {
+    fn touches_protected_package(&self) -> bool {
         is_npu_locked(&self.plugin_name)
             || is_npu_locked(&self.dir_name)
             || is_npu_locked(&self.target.name)
@@ -214,10 +220,25 @@ pub struct TransactionCommit {
     pub grant_epoch: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Both counters of a reviewed local disk record. Not a Loader or grant receipt.
+/// Partial counter checks are deliberately not representable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedPrecondition {
-    pub transition_count: Option<u64>,
-    pub grant_epoch: Option<u64>,
+    pub transition_count: u64,
+    pub grant_epoch: u64,
+}
+
+impl From<&PluginTransactionRecord> for ExpectedPrecondition {
+    fn from(record: &PluginTransactionRecord) -> Self {
+        Self { transition_count: record.transition_count, grant_epoch: record.grant_epoch }
+    }
+}
+
+impl TransactionCommit {
+    /// Pair to pass back to `stage_rollback` when reviewing this exact update.
+    pub fn generation(&self) -> ExpectedPrecondition {
+        ExpectedPrecondition { transition_count: self.transition_count, grant_epoch: self.grant_epoch }
+    }
 }
 
 #[derive(Deserialize)]
@@ -279,7 +300,7 @@ fn displayable(s: &str) -> bool {
 /// Validate a single safe plugin folder name strictly against traversal,
 /// hidden names, drive prefixes, backslashes, NUL/control characters, and
 /// trailing Windows space/dot quirks.
-pub fn validate_dir_name(name: &str) -> Result<(), TransactionError> {
+fn validate_dir_name(name: &str) -> Result<(), TransactionError> {
     if name.is_empty()
         || name.len() > MAX_DIR_NAME_BYTES
         || name == "."
@@ -307,7 +328,8 @@ pub fn validate_dir_name(name: &str) -> Result<(), TransactionError> {
 /// Validate a relative POSIX path inside a staged plugin archive or tree.
 /// Rejects empty paths, leading slashes, backslashes, drive colons, NUL/control
 /// chars, `.` or `..` segments, empty segments, and excessive nesting depth.
-pub fn validate_rel_path(rel: &str) -> Result<Vec<String>, TransactionError> {
+#[cfg(test)]
+fn validate_rel_path(rel: &str) -> Result<Vec<String>, TransactionError> {
     if rel.is_empty()
         || rel.starts_with('/')
         || rel.ends_with('/')
@@ -360,21 +382,6 @@ fn validate_sha256_hex(digest: &str) -> Result<String, TransactionError> {
         });
     }
     Ok(lower)
-}
-
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
 }
 
 fn map_io_err(path: &Path, err: io::Error) -> TransactionError {
@@ -592,7 +599,7 @@ impl TreeScan {
 
 /// Compute the domain-separated canonical SHA-256 digest, file count, and total
 /// byte size of a directory tree without following symlinks or reparse points.
-pub fn canonical_tree_sha256(dir: &Path) -> Result<(String, usize, u64), TransactionError> {
+fn canonical_tree_sha256(dir: &Path) -> Result<(String, usize, u64), TransactionError> {
     check_plain_dir(dir)?;
     let mut scan = TreeScan::default();
     let mut prefix = Vec::new();
@@ -615,7 +622,7 @@ pub fn canonical_tree_sha256(dir: &Path) -> Result<(String, usize, u64), Transac
 /// Inspect and strictly validate a Decky plugin directory (`plugin.json`,
 /// `package.json`, `dist/index.js`, NPU redline lock, symlink/reparse guards,
 /// and canonical SHA-256 tree digest).
-pub fn inspect_package_dir(dir: &Path) -> Result<PackageIdentity, TransactionError> {
+fn inspect_package_dir(dir: &Path) -> Result<PackageIdentity, TransactionError> {
     check_plain_dir(dir)?;
 
     let manifest_bytes =
@@ -1026,6 +1033,7 @@ fn copy_verified_package_tree(
     Ok(readback)
 }
 
+#[cfg(test)]
 fn write_verified_entries_tree(
     entries: &[(&str, &[u8])],
     dst: &Path,
@@ -1360,30 +1368,34 @@ impl TransactionStore {
         })
     }
 
-    /// Standard Decky layout: `<homebrew_root>/plugins` and `<homebrew_root>/.aurora-stage`.
-    pub fn for_homebrew(homebrew_root: &Path) -> Result<Self, TransactionError> {
+    /// Fixture-only Decky layout: `<homebrew_root>/plugins` and `<homebrew_root>/.aurora-stage`.
+    #[cfg(test)]
+    fn for_homebrew(homebrew_root: &Path) -> Result<Self, TransactionError> {
         Self::new(
             homebrew_root.join("plugins"),
             homebrew_root.join(".aurora-stage"),
         )
     }
 
-    pub fn plugins_root(&self) -> &Path {
+    #[cfg(test)]
+    fn plugins_root(&self) -> &Path {
         &self.plugins_root
     }
 
-    pub fn staging_root(&self) -> &Path {
+    #[cfg(test)]
+    fn staging_root(&self) -> &Path {
         &self.staging_root
     }
 
-    pub fn work_dir(&self) -> PathBuf {
+    fn work_dir(&self) -> PathBuf {
         self.staging_root.join(WORK_DIR)
     }
 
-    pub fn backups_dir(&self) -> PathBuf {
+    fn backups_dir(&self) -> PathBuf {
         self.staging_root.join(BACKUPS_DIR)
     }
 
+    /// Read the recorded disk state; this performs no Loader or grant readback.
     pub fn load_state(&self) -> Result<TransactionState, TransactionError> {
         let _guard = TX_LOCK
             .lock()
@@ -1395,183 +1407,81 @@ impl TransactionStore {
         load_state_from_root(&self.staging_root)
     }
 
-    /// Stage an install from an existing verified source directory on disk.
-    pub fn stage_install(
-        &self,
-        source_dir: &Path,
-        dir_name: &str,
-        expected_sha256: Option<&str>,
+    /// Prepare and verify an install or update without changing live files.
+    /// `expected_sha256` must come from the reviewed/trusted package identity.
+    pub fn stage_package(
+        &self, change: PackageChange, source_dir: &Path, dir_name: &str, expected_sha256: &str,
+    ) -> Result<StagedTransaction, TransactionError> {
+        self.prepare_package(change, source_dir, dir_name, Some(expected_sha256))
+    }
+
+    fn prepare_package(
+        &self, change: PackageChange, source_dir: &Path, dir_name: &str, expected_sha256: Option<&str>,
     ) -> Result<StagedTransaction, TransactionError> {
         validate_dir_name(dir_name)?;
         if is_npu_locked(dir_name) {
             return Err(TransactionError::ReadOnlyLocked);
         }
-        let expected_digest = expected_sha256.map(validate_sha256_hex).transpose()?;
-
-        let _guard = TX_LOCK
-            .lock()
+        let digest = expected_sha256.map(validate_sha256_hex).transpose()?;
+        let _guard = TX_LOCK.lock()
             .map_err(|_| TransactionError::PreconditionChanged("lock poisoned".into()))?;
         ensure_private_layout(&self.staging_root)?;
         check_dir_writable(&self.plugins_root)?;
-
         let state = load_state_from_root(&self.staging_root)?;
-        let source_identity = inspect_package_dir(source_dir)?;
-        if let Some(exp) = &expected_digest
-            && &source_identity.sha256 != exp
-        {
-            return Err(TransactionError::ChecksumMismatch {
-                expected: exp.clone(),
-                actual: source_identity.sha256,
-            });
-        }
-        if is_npu_locked(&source_identity.name) {
-            return Err(TransactionError::ReadOnlyLocked);
-        }
-
-        let live_dir = self.plugins_root.join(dir_name);
-        if fs::symlink_metadata(&live_dir).is_ok() {
-            return Err(TransactionError::AlreadyInstalled(dir_name.to_owned()));
-        }
-        ensure_no_duplicate_name(&self.plugins_root, &source_identity.name, None)?;
-
-        let staged_dir = self.work_dir().join(unique_token("install"));
-        let verified = copy_verified_package_tree(source_dir, &staged_dir, &source_identity)?;
-        let expected_transition = state
-            .plugins
-            .get(&verified.name)
-            .map(|r| r.transition_count);
-
-        Ok(StagedTransaction {
-            store: self.clone(),
-            preview: TransactionPreview {
-                op: TransactionOp::Install,
-                plugin_name: verified.name.clone(),
-                dir_name: dir_name.to_owned(),
-                current: None,
-                target: verified.clone(),
-                will_create_backup: false,
-                will_invalidate_grants: true,
-                requests_root: verified.root,
-                root_escalated: verified.root,
-            },
-            staged_dir: Some(staged_dir),
-            backup_id: None,
-            expected_transition,
-            expected_grant_epoch: None,
-        })
-    }
-
-    /// Stage an install directly from in-memory `(relative_path, bytes)` entries,
-    /// enforcing strict path-traversal rejection and manifest validation.
-    pub fn stage_install_entries(
-        &self,
-        entries: &[(&str, &[u8])],
-        dir_name: &str,
-        expected_sha256: Option<&str>,
-    ) -> Result<StagedTransaction, TransactionError> {
-        validate_dir_name(dir_name)?;
-        if is_npu_locked(dir_name) {
-            return Err(TransactionError::ReadOnlyLocked);
-        }
-        ensure_private_layout(&self.staging_root)?;
-        let unpacked = self.work_dir().join(unique_token("unpack"));
-        let _guard = DirGuard::new(unpacked.clone());
-        write_verified_entries_tree(entries, &unpacked)?;
-        self.stage_install(&unpacked, dir_name, expected_sha256)
-    }
-
-    /// Stage an atomic update of an already installed plugin directory.
-    pub fn stage_update(
-        &self,
-        source_dir: &Path,
-        dir_name: &str,
-        expected_sha256: Option<&str>,
-    ) -> Result<StagedTransaction, TransactionError> {
-        validate_dir_name(dir_name)?;
-        if is_npu_locked(dir_name) {
-            return Err(TransactionError::ReadOnlyLocked);
-        }
-        let expected_digest = expected_sha256.map(validate_sha256_hex).transpose()?;
-
-        let _guard = TX_LOCK
-            .lock()
-            .map_err(|_| TransactionError::PreconditionChanged("lock poisoned".into()))?;
-        ensure_private_layout(&self.staging_root)?;
-        check_dir_writable(&self.plugins_root)?;
-
-        let state = load_state_from_root(&self.staging_root)?;
-        let live_dir = self.plugins_root.join(dir_name);
-        match fs::symlink_metadata(&live_dir) {
-            Ok(meta) => {
+        let live = self.plugins_root.join(dir_name);
+        let current = match (change, fs::symlink_metadata(&live)) {
+            (PackageChange::Install, Ok(_)) => return Err(TransactionError::AlreadyInstalled(dir_name.into())),
+            (PackageChange::Install, Err(e)) if e.kind() == ErrorKind::NotFound => None,
+            (PackageChange::Update, Err(e)) if e.kind() == ErrorKind::NotFound =>
+                return Err(TransactionError::NotInstalled(dir_name.into())),
+            (_, Err(e)) => return Err(map_io_err(&live, e)),
+            (PackageChange::Update, Ok(meta)) => {
                 if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                    return Err(TransactionError::UnsafeFileType(
-                        "live plugin directory".into(),
-                    ));
+                    return Err(TransactionError::UnsafeFileType("live plugin directory".into()));
                 }
+                check_live_not_npu_locked(&live)?;
+                check_dir_writable(&live)?;
+                Some(inspect_package_dir(&live)?)
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(TransactionError::NotInstalled(dir_name.to_owned()));
+        };
+        let source = inspect_package_dir(source_dir)?;
+        if let Some(expected) = digest && expected != source.sha256 {
+            return Err(TransactionError::ChecksumMismatch { expected, actual: source.sha256 });
+        }
+        if let Some(old) = &current {
+            if old.name != source.name {
+                return Err(TransactionError::PluginIdentityMismatch { expected: old.name.clone(), actual: source.name });
             }
-            Err(e) => return Err(map_io_err(&live_dir, e)),
+            if old == &source {
+                return Err(TransactionError::NoChange);
+            }
         }
-        check_live_not_npu_locked(&live_dir)?;
-        check_dir_writable(&live_dir)?;
-
-        let live_identity = inspect_package_dir(&live_dir)?;
-        let source_identity = inspect_package_dir(source_dir)?;
-        if let Some(exp) = &expected_digest
-            && &source_identity.sha256 != exp
-        {
-            return Err(TransactionError::ChecksumMismatch {
-                expected: exp.clone(),
-                actual: source_identity.sha256,
-            });
-        }
-        if source_identity.name != live_identity.name {
-            return Err(TransactionError::PluginIdentityMismatch {
-                expected: live_identity.name,
-                actual: source_identity.name,
-            });
-        }
-        if source_identity == live_identity {
-            return Err(TransactionError::NoChange);
-        }
-        ensure_no_duplicate_name(&self.plugins_root, &source_identity.name, Some(dir_name))?;
-
-        let staged_dir = self.work_dir().join(unique_token("update"));
-        let verified = copy_verified_package_tree(source_dir, &staged_dir, &source_identity)?;
-        let expected_transition = state
-            .plugins
-            .get(&verified.name)
-            .map(|r| r.transition_count);
-        let root_escalated = verified.root && !live_identity.root;
-
+        ensure_no_duplicate_name(&self.plugins_root, &source.name, current.as_ref().map(|_| dir_name))?;
+        let (op, prefix) = match change {
+            PackageChange::Install => (TransactionOp::Install, "install"),
+            PackageChange::Update => (TransactionOp::Update, "update"),
+        };
+        let path = self.work_dir().join(unique_token(prefix));
+        let target = copy_verified_package_tree(source_dir, &path, &source)?;
+        let record = state.plugins.get(&target.name);
         Ok(StagedTransaction {
-            store: self.clone(),
+            store: self.clone(), staged_dir: Some(path), backup_id: None,
+            expected_generation: record.map(ExpectedPrecondition::from),
             preview: TransactionPreview {
-                op: TransactionOp::Update,
-                plugin_name: verified.name.clone(),
-                dir_name: dir_name.to_owned(),
-                current: Some(live_identity),
-                target: verified.clone(),
-                will_create_backup: true,
-                will_invalidate_grants: true,
-                requests_root: verified.root,
-                root_escalated,
+                op, plugin_name: target.name.clone(), dir_name: dir_name.to_owned(),
+                will_create_backup: current.is_some(), will_invalidate_grants: true,
+                requests_root: target.root,
+                root_escalated: target.root && !current.as_ref().is_some_and(|old| old.root),
+                current, target,
             },
-            staged_dir: Some(staged_dir),
-            backup_id: None,
-            expected_transition,
-            expected_grant_epoch: None,
         })
     }
 
-    /// Stage an update directly from in-memory `(relative_path, bytes)` entries.
-    pub fn stage_update_entries(
-        &self,
-        entries: &[(&str, &[u8])],
-        dir_name: &str,
-        expected_sha256: Option<&str>,
+    // Fault-injection fixtures can supply unpacked entries or omit a digest.
+    // The production API accepts neither shortcut.
+    #[cfg(test)]
+    fn stage_entries(
+        &self, change: PackageChange, entries: &[(&str, &[u8])], dir_name: &str, digest: Option<&str>,
     ) -> Result<StagedTransaction, TransactionError> {
         validate_dir_name(dir_name)?;
         if is_npu_locked(dir_name) {
@@ -1581,10 +1491,11 @@ impl TransactionStore {
         let unpacked = self.work_dir().join(unique_token("unpack"));
         let _guard = DirGuard::new(unpacked.clone());
         write_verified_entries_tree(entries, &unpacked)?;
-        self.stage_update(&unpacked, dir_name, expected_sha256)
+        self.prepare_package(change, &unpacked, dir_name, digest)
     }
 
-    /// Stage a verified rollback (`P09b.08`) from the plugin's recorded backup.
+    /// Prepare the recorded backup and bind it to the current transition and grant epoch.
+    /// A backup containing companion settings must use `commit_with_settings`.
     pub fn stage_rollback(
         &self,
         plugin_name: &str,
@@ -1610,23 +1521,11 @@ impl TransactionStore {
             .plugins
             .get(plugin_name)
             .ok_or(TransactionError::NoRollbackBackup)?;
-        if let Some(pre) = expected {
-            if let Some(want_tx) = pre.transition_count
-                && record.transition_count != want_tx
-            {
-                return Err(TransactionError::PreconditionChanged(format!(
-                    "expected transition_count {want_tx}, found {}",
-                    record.transition_count
-                )));
-            }
-            if let Some(want_epoch) = pre.grant_epoch
-                && record.grant_epoch != want_epoch
-            {
-                return Err(TransactionError::PreconditionChanged(format!(
-                    "expected grant_epoch {want_epoch}, found {}",
-                    record.grant_epoch
-                )));
-            }
+        let generation = ExpectedPrecondition::from(record);
+        if expected.is_some_and(|reviewed| reviewed != generation) {
+            return Err(TransactionError::PreconditionChanged(
+                "reviewed transition or grant epoch changed before rollback".into(),
+            ));
         }
         let backup = record
             .backup
@@ -1701,8 +1600,7 @@ impl TransactionStore {
             },
             staged_dir: Some(staged_dir),
             backup_id: Some(backup.backup_id.clone()),
-            expected_transition: Some(record.transition_count),
-            expected_grant_epoch: expected.and_then(|e| e.grant_epoch),
+            expected_generation: Some(generation),
         })
     }
 
@@ -1750,10 +1648,7 @@ impl TransactionStore {
             });
         }
 
-        let expected_transition = state
-            .plugins
-            .get(plugin_name)
-            .map(|r| r.transition_count);
+        let expected_generation = state.plugins.get(plugin_name).map(ExpectedPrecondition::from);
         let requests_root = live_identity.root;
         Ok(StagedTransaction {
             store: self.clone(),
@@ -1770,8 +1665,7 @@ impl TransactionStore {
             },
             staged_dir: None,
             backup_id: None,
-            expected_transition,
-            expected_grant_epoch: None,
+            expected_generation,
         })
     }
 }
@@ -1783,8 +1677,7 @@ pub struct StagedTransaction {
     preview: TransactionPreview,
     staged_dir: Option<PathBuf>,
     backup_id: Option<String>,
-    expected_transition: Option<u64>,
-    expected_grant_epoch: Option<u64>,
+    expected_generation: Option<ExpectedPrecondition>,
 }
 
 impl Drop for StagedTransaction {
@@ -1796,6 +1689,7 @@ impl Drop for StagedTransaction {
 }
 
 impl StagedTransaction {
+    /// The reviewed disk operation; this is not authorization or a runtime receipt.
     pub fn preview(&self) -> &TransactionPreview {
         &self.preview
     }
@@ -1805,14 +1699,15 @@ impl StagedTransaction {
         drop(self);
     }
 
-    /// Commit the staged transaction without a companion settings tree.
+    /// Commit without settings. Reject a rollback whose recorded backup includes settings.
     pub fn commit(self) -> Result<TransactionCommit, TransactionError> {
         self.commit_internal(None::<(&Path, fn(&Path) -> Result<(), String>)>)
     }
 
     /// Commit an `Update` (with lossless settings backup + atomic staged
     /// migration) or a `Rollback` (restoring both plugin and settings backup
-    /// trees atomically). Any failure compensates BOTH trees byte-for-byte.
+    /// trees). Errors after publication trigger compensation; recovery failure
+    /// is reported separately. The callback receives only the private copy.
     pub fn commit_with_settings<F>(
         self,
         settings_dir: &Path,
@@ -1844,16 +1739,9 @@ impl StagedTransaction {
 
         let mut state = load_state_from_root(&self.store.staging_root)?;
         let existing_record = state.plugins.get(&self.preview.plugin_name);
-        if existing_record.map(|r| r.transition_count) != self.expected_transition {
+        if existing_record.map(ExpectedPrecondition::from) != self.expected_generation {
             return Err(TransactionError::PreconditionChanged(
-                "plugin transition_count changed since staging".into(),
-            ));
-        }
-        if let Some(want_epoch) = self.expected_grant_epoch
-            && existing_record.map(|r| r.grant_epoch) != Some(want_epoch)
-        {
-            return Err(TransactionError::PreconditionChanged(
-                "plugin grant_epoch changed since staging".into(),
+                "plugin transition or grant epoch changed since staging".into(),
             ));
         }
         let transition_count = existing_record
@@ -2081,6 +1969,11 @@ impl StagedTransaction {
                     .and_then(|r| r.backup.as_ref())
                     .ok_or(TransactionError::NoRollbackBackup)?
                     .clone();
+                if existing_backup.settings.is_some() && settings_ctx.is_none() {
+                    return Err(TransactionError::PreconditionChanged(
+                        "rollback requires the companion settings directory".into(),
+                    ));
+                }
                 if existing_backup.backup_id != expected_backup_id
                     || existing_backup.identity != staged_identity
                 {
@@ -2503,7 +2396,8 @@ impl Sha256Hasher {
     }
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
+#[cfg(test)]
+fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256Hasher::new();
     h.update(data);
     hex_lower(&h.finalize())
@@ -2772,6 +2666,30 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_package_requires_digest_and_rechecks_grant_epoch_before_update() {
+        let env = TempSandbox::new("review-generation");
+        let store = env.store();
+        let v1 = env.source_dir("v1"); let v2 = env.source_dir("v2");
+        write_decky_plugin(&v1, "Vela", "1.0.0", 1, &[]);
+        write_decky_plugin(&v2, "Vela", "2.0.0", 1, &[]);
+        let id = inspect_package_dir(&v1).unwrap();
+        for bad in ["", &"0".repeat(64)] {
+            assert!(matches!(store.stage_package(PackageChange::Install, &v1, "Vela", bad),
+                Err(TransactionError::ChecksumMismatch { .. })));
+        }
+        store.stage_package(PackageChange::Install, &v1, "Vela", &id.sha256).unwrap().commit().unwrap();
+        let next = inspect_package_dir(&v2).unwrap();
+        let staged = store.stage_package(PackageChange::Update, &v2, "Vela", &next.sha256).unwrap();
+        let mut state = store.load_state().unwrap();
+        state.plugins.get_mut("Vela").unwrap().grant_epoch += 1;
+        save_state_atomic(store.staging_root(), &state).unwrap();
+        assert!(matches!(staged.commit(), Err(TransactionError::PreconditionChanged(_))));
+        assert_eq!(inspect_package_dir(&store.plugins_root().join("Vela")).unwrap(), id);
+        assert_eq!(store.load_state().unwrap(), state);
+        assert_work_dir_empty(&store);
+    }
+
+    #[test]
     fn p09b06_install_update_lossless_migration_and_p09b08_exact_byte_rollback() {
         let box_env = TempSandbox::new("e2e");
         let store = box_env.store();
@@ -2786,7 +2704,7 @@ mod tests {
 
         // 1. Install Vela 0.25.1 atomically.
         let staged_install = store
-            .stage_install(&src_v1, "Vela", Some(&v1_id.sha256))
+            .stage_package(PackageChange::Install, &src_v1, "Vela", &v1_id.sha256)
             .unwrap();
         assert_eq!(staged_install.preview().op, TransactionOp::Install);
         let install_commit = staged_install.commit().unwrap();
@@ -2801,7 +2719,7 @@ mod tests {
 
         // 2. Cancel an update before commit -> ZERO live writes & ZERO staging leftovers.
         let cancelled = store
-            .stage_update(&src_v2, "Vela", Some(&v2_id.sha256))
+            .stage_package(PackageChange::Update, &src_v2, "Vela", &v2_id.sha256)
             .unwrap();
         assert_eq!(cancelled.preview().op, TransactionOp::Update);
         assert!(cancelled.preview().will_create_backup);
@@ -2815,7 +2733,7 @@ mod tests {
 
         // 3. Commit update 0.25.1 -> 0.32.1 with lossless settings migration v1 -> v2.
         let staged_update = store
-            .stage_update(&src_v2, "Vela", Some(&v2_id.sha256))
+            .stage_package(PackageChange::Update, &src_v2, "Vela", &v2_id.sha256)
             .unwrap();
         let update_commit = staged_update
             .commit_with_settings(&box_env.settings_dir(), migrate_vela_v1_to_v2)
@@ -2847,13 +2765,24 @@ mod tests {
             baseline_settings_bytes["live/553420.json"]
         );
 
+        // A package-only rollback must not consume the companion settings backup.
+        let updated_plugin = snapshot_exact_bytes(&live_vela);
+        let updated_settings = snapshot_exact_bytes(&box_env.settings_dir());
+        let updated_state = store.load_state().unwrap();
+        assert!(matches!(store.stage_rollback("Vela", None).unwrap().commit(),
+            Err(TransactionError::PreconditionChanged(_))));
+        assert_eq!(snapshot_exact_bytes(&live_vela), updated_plugin);
+        assert_eq!(snapshot_exact_bytes(&box_env.settings_dir()), updated_settings);
+        assert_eq!(store.load_state().unwrap(), updated_state);
+        assert_work_dir_empty(&store);
+
         // 4. Stale precondition rejected fail-closed before rollback.
         let stale_err = store
             .stage_rollback(
                 "Vela",
                 Some(ExpectedPrecondition {
-                    transition_count: Some(1),
-                    grant_epoch: Some(2),
+                    transition_count: 1,
+                    grant_epoch: 2,
                 }),
             )
             .err()
@@ -2864,10 +2793,7 @@ mod tests {
         let staged_rb = store
             .stage_rollback(
                 "Vela",
-                Some(ExpectedPrecondition {
-                    transition_count: Some(2),
-                    grant_epoch: Some(2),
-                }),
+                Some(update_commit.generation()),
             )
             .unwrap();
         let rb_commit = staged_rb
@@ -2903,14 +2829,14 @@ mod tests {
         write_decky_plugin(&src_v2, "Vela", "0.32.1", 1, &[]);
         seed_vela_v1_settings(&box_env.settings_dir());
 
-        store.stage_install(&src_v1, "Vela", None).unwrap().commit().unwrap();
+        store.prepare_package(PackageChange::Install, &src_v1, "Vela", None).unwrap().commit().unwrap();
         let live_vela = store.plugins_root().join("Vela");
         let before_v1 = snapshot_exact_bytes(&live_vela);
 
         // 1. Wrong expected SHA-256 on update fails before touching live or state.
         let bad_sha = "0".repeat(64);
         let err = store
-            .stage_update(&src_v2, "Vela", Some(&bad_sha))
+            .prepare_package(PackageChange::Update, &src_v2, "Vela", Some(&bad_sha))
             .err()
             .expect("mismatched checksum must fail");
         assert!(matches!(err, TransactionError::ChecksumMismatch { .. }));
@@ -2919,7 +2845,7 @@ mod tests {
 
         // Perform legitimate update with settings backup.
         let up = store
-            .stage_update(&src_v2, "Vela", None)
+            .prepare_package(PackageChange::Update, &src_v2, "Vela", None)
             .unwrap()
             .commit_with_settings(&box_env.settings_dir(), migrate_vela_v1_to_v2)
             .unwrap();
@@ -2982,7 +2908,7 @@ mod tests {
         write_decky_plugin(&src_v1, "Vela", "0.25.1", 1, &[]);
         write_decky_plugin(&src_v2, "Vela", "0.32.1", 1, &[]);
 
-        store.stage_install(&src_v1, "Vela", None).unwrap().commit().unwrap();
+        store.prepare_package(PackageChange::Install, &src_v1, "Vela", None).unwrap().commit().unwrap();
         let live_vela = store.plugins_root().join("Vela");
         let baseline_bytes = snapshot_exact_bytes(&live_vela);
         let baseline_state = store.load_state().unwrap();
@@ -2990,7 +2916,7 @@ mod tests {
         // 1. Permission error: read-only live plugin directory rejected before mutation.
         set_dir_readonly(&live_vela, true);
         let perm_err = store
-            .stage_update(&src_v2, "Vela", None)
+            .prepare_package(PackageChange::Update, &src_v2, "Vela", None)
             .err()
             .expect("read-only live plugin dir must fail");
         set_dir_readonly(&live_vela, false);
@@ -3007,7 +2933,7 @@ mod tests {
             let _fault = FaultGuard::set(|f| {
                 f.fail_copy_after_files = Some(2);
             });
-            store.stage_update(&src_v2, "Vela", None).err()
+            store.prepare_package(PackageChange::Update, &src_v2, "Vela", None).err()
         };
         assert!(
             matches!(copy_err, Some(TransactionError::InterruptedCopy(_))),
@@ -3024,7 +2950,7 @@ mod tests {
         let store = box_env.store();
         let src_v1 = box_env.source_dir("vela-v1");
         write_decky_plugin(&src_v1, "Vela", "0.25.1", 1, &[]);
-        store.stage_install(&src_v1, "Vela", None).unwrap().commit().unwrap();
+        store.prepare_package(PackageChange::Install, &src_v1, "Vela", None).unwrap().commit().unwrap();
         let live_vela = store.plugins_root().join("Vela");
         let baseline_bytes = snapshot_exact_bytes(&live_vela);
         let baseline_state = store.load_state().unwrap();
@@ -3034,7 +2960,7 @@ mod tests {
         write_decky_plugin(&bad_json, "Vela", "0.32.1", 1, &[]);
         fs::write(bad_json.join("plugin.json"), b"{not valid json").unwrap();
         assert!(matches!(
-            store.stage_update(&bad_json, "Vela", None).err(),
+            store.prepare_package(PackageChange::Update, &bad_json, "Vela", None).err(),
             Some(TransactionError::InvalidManifest(_))
         ));
 
@@ -3042,7 +2968,7 @@ mod tests {
         let bad_api = box_env.source_dir("bad-api");
         write_decky_plugin(&bad_api, "Vela", "0.32.1", 99, &[]);
         assert!(matches!(
-            store.stage_update(&bad_api, "Vela", None).err(),
+            store.prepare_package(PackageChange::Update, &bad_api, "Vela", None).err(),
             Some(TransactionError::InvalidManifest(_))
         ));
 
@@ -3051,7 +2977,7 @@ mod tests {
         write_decky_plugin(&no_dist, "Vela", "0.32.1", 1, &[]);
         fs::remove_file(no_dist.join("dist/index.js")).unwrap();
         assert!(matches!(
-            store.stage_update(&no_dist, "Vela", None).err(),
+            store.prepare_package(PackageChange::Update, &no_dist, "Vela", None).err(),
             Some(TransactionError::InvalidManifest(_))
         ));
 
@@ -3060,7 +2986,7 @@ mod tests {
         write_decky_plugin(&empty_dist, "Vela", "0.32.1", 1, &[]);
         fs::write(empty_dist.join("dist/index.js"), b"   \n\t").unwrap();
         assert!(matches!(
-            store.stage_update(&empty_dist, "Vela", None).err(),
+            store.prepare_package(PackageChange::Update, &empty_dist, "Vela", None).err(),
             Some(TransactionError::InvalidManifest(_))
         ));
 
@@ -3068,7 +2994,7 @@ mod tests {
         let wrong_plugin = box_env.source_dir("wrong-plugin");
         write_decky_plugin(&wrong_plugin, "DifferentPlugin", "1.0.0", 1, &[]);
         assert!(matches!(
-            store.stage_update(&wrong_plugin, "Vela", None).err(),
+            store.prepare_package(PackageChange::Update, &wrong_plugin, "Vela", None).err(),
             Some(TransactionError::PluginIdentityMismatch { .. })
         ));
 
@@ -3076,7 +3002,7 @@ mod tests {
         let npu_src = box_env.source_dir("npu-src");
         write_decky_plugin(&npu_src, "Odin3 NPU Power", "0.2.0", 1, &[]);
         assert_eq!(
-            store.stage_install(&npu_src, "Odin3NpuPower", None).err(),
+            store.prepare_package(PackageChange::Install, &npu_src, "Odin3NpuPower", None).err(),
             Some(TransactionError::ReadOnlyLocked)
         );
         assert_eq!(
@@ -3108,7 +3034,7 @@ mod tests {
         write_decky_plugin(&src_v2, "Vela", "0.32.1", 1, &[]);
         seed_vela_v1_settings(&box_env.settings_dir());
 
-        store.stage_install(&src_v1, "Vela", None).unwrap().commit().unwrap();
+        store.prepare_package(PackageChange::Install, &src_v1, "Vela", None).unwrap().commit().unwrap();
         let live_vela = store.plugins_root().join("Vela");
         let baseline_plugin = snapshot_exact_bytes(&live_vela);
         let baseline_settings = snapshot_exact_bytes(&box_env.settings_dir());
@@ -3116,7 +3042,7 @@ mod tests {
 
         // Case A: Migration fails midway after mutating staged settings -> zero live mutation!
         let mig_err = store
-            .stage_update(&src_v2, "Vela", None)
+            .prepare_package(PackageChange::Update, &src_v2, "Vela", None)
             .unwrap()
             .commit_with_settings(&box_env.settings_dir(), |staged_settings| {
                 fs::write(staged_settings.join("ui_settings.json"), b"{partial").unwrap();
@@ -3135,7 +3061,7 @@ mod tests {
         let swap_err = {
             let _fault = FaultGuard::set(|f| f.fail_rename_to_live = true);
             store
-                .stage_update(&src_v2, "Vela", None)
+                .prepare_package(PackageChange::Update, &src_v2, "Vela", None)
                 .unwrap()
                 .commit_with_settings(&box_env.settings_dir(), migrate_vela_v1_to_v2)
                 .err()
@@ -3151,7 +3077,7 @@ mod tests {
         let verify_err = {
             let _fault = FaultGuard::set(|f| f.fail_post_swap_verify = true);
             store
-                .stage_update(&src_v2, "Vela", None)
+                .prepare_package(PackageChange::Update, &src_v2, "Vela", None)
                 .unwrap()
                 .commit_with_settings(&box_env.settings_dir(), migrate_vela_v1_to_v2)
                 .err()
@@ -3167,7 +3093,7 @@ mod tests {
         let save_err = {
             let _fault = FaultGuard::set(|f| f.fail_state_save = true);
             store
-                .stage_update(&src_v2, "Vela", None)
+                .prepare_package(PackageChange::Update, &src_v2, "Vela", None)
                 .unwrap()
                 .commit_with_settings(&box_env.settings_dir(), migrate_vela_v1_to_v2)
                 .err()
@@ -3181,7 +3107,7 @@ mod tests {
 
         // Now succeed cleanly, then inject state.json save failure DURING rollback!
         store
-            .stage_update(&src_v2, "Vela", None)
+            .prepare_package(PackageChange::Update, &src_v2, "Vela", None)
             .unwrap()
             .commit_with_settings(&box_env.settings_dir(), migrate_vela_v1_to_v2)
             .unwrap();
@@ -3256,7 +3182,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    store.stage_install(&src_v1, bad_dir, None).err(),
+                    store.prepare_package(PackageChange::Install, &src_v1, bad_dir, None).err(),
                     Some(TransactionError::PathTraversal(_))
                 ),
                 "bad dir_name {bad_dir:?} must fail with PathTraversal"
@@ -3288,7 +3214,7 @@ mod tests {
                 (bad_rel, b"pwn"),
             ];
             let err = store
-                .stage_install_entries(entries, "SafePlug", None)
+                .stage_entries(PackageChange::Install, entries, "SafePlug", None)
                 .err()
                 .unwrap_or_else(|| panic!("bad entry path {bad_rel:?} must fail"));
             assert!(
@@ -3306,7 +3232,7 @@ mod tests {
             ("dist/index.js", valid_js),
         ];
         assert!(matches!(
-            store.stage_install_entries(dup_entries, "SafePlug", None).err(),
+            store.stage_entries(PackageChange::Install, dup_entries, "SafePlug", None).err(),
             Some(TransactionError::PathTraversal(_))
         ));
 
@@ -3317,7 +3243,7 @@ mod tests {
             ("dist/index.js", valid_js),
         ];
         let commit = store
-            .stage_install_entries(good_entries, "SafePlug", None)
+            .stage_entries(PackageChange::Install, good_entries, "SafePlug", None)
             .unwrap()
             .commit()
             .unwrap();
@@ -3334,7 +3260,7 @@ mod tests {
         ];
         assert!(matches!(
             store
-                .stage_update_entries(bad_update_entries, "SafePlug", None)
+                .stage_entries(PackageChange::Update, bad_update_entries, "SafePlug", None)
                 .err(),
             Some(TransactionError::PathTraversal(_))
         ));
@@ -3345,7 +3271,7 @@ mod tests {
             ("dist/index.js", b"export const OK = 2;\n"),
         ];
         let up_commit = store
-            .stage_update_entries(good_update_entries, "SafePlug", None)
+            .stage_entries(PackageChange::Update, good_update_entries, "SafePlug", None)
             .unwrap()
             .commit()
             .unwrap();
@@ -3364,7 +3290,7 @@ mod tests {
             std::os::unix::fs::symlink(outside.join("secret.txt"), sym_src.join("leak.txt"))
                 .unwrap();
             assert!(matches!(
-                store.stage_install(&sym_src, "SymPlug", None).err(),
+                store.prepare_package(PackageChange::Install, &sym_src, "SymPlug", None).err(),
                 Some(TransactionError::UnsafeFileType(_))
             ));
         }
@@ -3386,7 +3312,7 @@ mod tests {
                 String::from_utf8_lossy(&status.stderr)
             );
             let err = store
-                .stage_install(&junc_src, "JuncPlug", None)
+                .prepare_package(PackageChange::Install, &junc_src, "JuncPlug", None)
                 .err()
                 .expect("Windows junction inside plugin source must be rejected");
             assert!(
@@ -3408,8 +3334,8 @@ mod tests {
         write_decky_plugin(&src_v1, "Vela", "0.25.1", 1, &[]);
         write_decky_plugin(&src_v2, "Vela", "0.32.1", 1, &[]);
 
-        store.stage_install(&src_v1, "Vela", None).unwrap().commit().unwrap();
-        store.stage_update(&src_v2, "Vela", None).unwrap().commit().unwrap();
+        store.prepare_package(PackageChange::Install, &src_v1, "Vela", None).unwrap().commit().unwrap();
+        store.prepare_package(PackageChange::Update, &src_v2, "Vela", None).unwrap().commit().unwrap();
         let live_vela = store.plugins_root().join("Vela");
         let v2_bytes = snapshot_exact_bytes(&live_vela);
 
