@@ -6741,12 +6741,22 @@ mod tests {
     // transport in a child instead of mutating process-wide config in other tests.
     #[test]
     fn wave7_draw_properties_multiframe() {
+        run_properties_frames_fixture(false);
+    }
+
+    #[test]
+    fn w105_general_cloud_real_multiframe() {
+        run_properties_frames_fixture(true);
+    }
+
+    fn run_properties_frames_fixture(cloud_only: bool) {
         const CHILD: &str = "AURORA_WAVE7_PROPERTIES_TEST_CHILD";
         const DONE: &str = "WAVE7_REAL_PROPERTIES_FRAMES_OK";
         if std::env::var_os(CHILD).is_none() {
             let home = tempfile::tempdir().unwrap();
             let module = module_path!().split_once("::").unwrap().1;
-            let test = format!("{module}::wave7_draw_properties_multiframe");
+            let fixture = if cloud_only { "w105_general_cloud_real_multiframe" } else { "wave7_draw_properties_multiframe" };
+            let test = format!("{module}::{fixture}");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             // libtest accepts the preview flags as --skip operands. SteamApp
             // and begin_demo_preview still see each flag as a separate argv.
@@ -6759,7 +6769,8 @@ mod tests {
             }
             let out = command.output().unwrap();
             let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success() && stdout.contains(DONE),
+            assert!(out.status.success() && stdout.contains(DONE)
+                && (!cloud_only || stdout.contains("W105_REAL_GENERAL_CLOUD_TRAVERSAL_OK")),
                 "isolated Properties fixture did not finish: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
             return;
         }
@@ -6783,9 +6794,10 @@ mod tests {
         app.local.steam_root = profile.path().to_owned();
 
         for (id, name, installed) in [(70300, "VVVVVV", true), (29, "BC-29", false)] {
+            if cloud_only && !installed { continue; }
             app.state.apps = Some([(id, model::OwnedApp {
                 app_id: id, name: name.into(), kind: "game".into(),
-                supported_languages: vec!["english".into(), "schinese".into()],
+                supported_languages: if cloud_only { vec!["english".into(), "schinese".into()] } else { vec![] },
                 cloud: Some(Default::default()), ..Default::default()
             })].into_iter().collect());
             app.local.games.clear();
@@ -6805,7 +6817,7 @@ mod tests {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { app.local.installations = app.local.games.clone(); }
-            if installed { wave21b_review_and_shortcut_cancel(&mut app, id); }
+            if installed && !cloud_only { wave21b_review_and_shortcut_cancel(&mut app, id); }
             let mut bp = BigPicture::default();
             let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
@@ -6820,14 +6832,15 @@ mod tests {
             // Reopened rail: no previous registered rectangle at all.
             let first = scene.enter(general, false, installed);
             assert!(scene.bp.focus.direction_source().is_none());
-            if installed {
+            if cloud_only {
                 // Actual General page, initially compact, then down through
                 // every available normal Properties row. No A, no sync, no
                 // toggle. The isolated demo client never sends live cloud I/O.
                 scene.w105_general_cloud_traversal();
-            } else {
-                scene.down_and_back(general, first);
+                println!("{DONE}");
+                return;
             }
+            scene.down_and_back(general, first);
             // Normal registered frame, both Right and A.
             scene.frame(None, false, 0);
             scene.enter(general, false, installed);
@@ -7099,7 +7112,11 @@ mod tests {
                 assert!(!self.frame(Some(Dir::Down), false, 0), "Down must reveal the real expanded form");
                 self.w105_assert_row(row, label);
             }
-            assert!(self.scroll.target > 0.0, "offscreen cloud actions must reveal");
+            self.frame(None, false, 0);
+            self.w105_assert_row(sync, t!("Sync now"));
+            let (row, _) = self.bp.focus.focused().expect("visible Sync row");
+            assert!(row.top() >= 76.0 && row.bottom() <= 1008.0,
+                "cloud actions must be visible after the actual reveal: {row:?}");
             // Reverse without activating, then Left always returns to the rail.
             for &(row, label) in rows[..rows.len()-1].iter().rev() {
                 self.frame(Some(Dir::Up), false, 0);
