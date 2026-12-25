@@ -25,6 +25,14 @@ impl View {
     }
 }
 
+/// One observed 1 -> 0 edge of a known game. The fresh tree must still
+/// prove this exact container and process generation before layout may change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StackingDrop {
+    pub(super) view: View,
+    started: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Process {
     scope: String,
@@ -389,6 +397,72 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
 
     pub(super) fn has_real_game_windows(&self) -> bool {
         self.mapped.values().any(|w| !w.placeholder && !w.process.console)
+    }
+
+    /// Called before event_inner consumes the previous fullscreen state.
+    /// A duplicate zero, unknown view, global fullscreen, ordinary focus,
+    /// transient or recycled PID cannot claim a new layout repair.
+    pub(super) fn stacking_drop(&self,event:&Value)->Option<StackingDrop> {
+        let node=&event["container"];
+        if event["change"]!="fullscreen_mode" || node["fullscreen_mode"]!=0
+            || node["type"].as_str().is_some_and(|t|t!="con")
+            || node["shell"].as_str().is_some_and(|s|!matches!(s,"xdg_shell"|"xwayland"))
+            || floating_surface(node) || is_transient_or_placeholder_focus(node)
+        {return None;}
+        let view=View::from(node)?;
+        let w=self.owned_parked_game(view)?;
+        let app=launch_unit_id(w.process.scope.rsplit('/').next()?,self.launcher)?;
+        if !w.fullscreen || Self::effective_role(w)!=Some(SurfaceRole::Main)
+            || steam_app_id(node).is_some_and(|id|id!=app)
+        {return None;}
+        Some(StackingDrop{view,started:w.process.started})
+    }
+
+    /// Layout-only SW05 authorization: no requirement that the game owns
+    /// keyboard focus (a layer-shell drawer can own it). The mapped game must
+    /// be visible in the exact Odin game workspace, with only our launcher or
+    /// same-launch companions there. Foreign desktop workspaces are untouched.
+    pub(super) fn stacking_drop_workspace<'a>(&self,tree:&'a Value,drop:StackingDrop)
+        ->Option<(&'a Value,&'a Value)> {
+        let game=drop.view;
+        let w=self.owned_parked_game(game)?;
+        if w.process.started!=drop.started {return None;}
+        let ws=unique_game_workspace(tree,game)?;
+        if ws["name"]!="1" || !matches!(ws["output"].as_str(),Some("DSI-1"|"HEADLESS-1"))
+            || ws["visible"]==false || size(&ws["rect"])!=Some((1920,1080))
+        {return None;}
+        // Only the tiled subtree may be changed; a moved/floating view isn't
+        // a justification to alter the destination or the previously seen ws.
+        fn tiled(node:&Value,game:View)->Option<&Value>{
+            if View::from(node)==Some(game){return Some(node);}
+            node["nodes"].as_array()?.iter().find_map(|child|tiled(child,game))
+        }
+        let node=tiled(ws,game)?;
+        if node["visible"]!=true || node["fullscreen_mode"]!=0 || node["type"]!="con"
+            || floating_surface(node) || node["sticky"]==true
+            || owned_role(node,&w.process,self.launcher)!=Some(SurfaceRole::Main)
+        {return None;}
+        let app=launch_unit_id(w.process.scope.rsplit('/').next()?,self.launcher)?;
+        let mut valid=true;
+        let mut seen=std::collections::HashSet::new();
+        visit_scene(ws,None,&mut |_,other| {
+            let Some(view)=View::from(other) else {valid=false;return;};
+            if !seen.insert(view.id) || other["fullscreen_mode"]==2 || other["sticky"]==true {
+                valid=false;return;
+            }
+            if view==game {return;}
+            if view.pid==self.launcher {
+                valid &= other["shell"]=="xdg_shell" && other["app_id"]==self.launcher_app_id();
+                return;
+            }
+            let process=if self.mapped.contains_key(&view.id) {
+                self.still_owned(view).map(|known| known.process.clone())
+            }else{(self.identify)(view.pid)};
+            valid &= process.is_some_and(|p|p.scope==w.process.scope)
+                && steam_app_id(other).is_none_or(|id|id==app)
+                && matches!(other["shell"].as_str(),Some("xdg_shell"|"xwayland"));
+        });
+        valid.then_some((ws,node))
     }
 
     /// Only a new mapping or a fullscreen transition during that mapping's
