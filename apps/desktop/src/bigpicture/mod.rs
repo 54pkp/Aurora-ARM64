@@ -42,6 +42,7 @@ pub(crate) mod osk_prefs;
 #[cfg(target_os = "linux")]
 pub(crate) mod web_input;
 mod paint;
+mod qa_cover;
 pub(crate) use steam_skin_switch::is_steam_skin_ctx;
 pub(crate) mod perf_hud_layout;
 pub(crate) mod pin_modal;
@@ -2515,6 +2516,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         bp.workshop.qa_frame(true);
         let capture = qa_state::may_capture(&bp);
+        qa_cover::begin();
         paint::qa_begin_frame(capture);
         qa_state::begin_explicit_labels(capture);
         let title_id = match bp.stack.last() {
@@ -7277,7 +7279,7 @@ mod qa_state {
     }
     fn update_running(latest: &mut Option<Snapshot>, running_game: Option<Game>) {
         // Before the first paint, no UI is known. In particular, do not fabricate focus or a page.
-        let s = latest.get_or_insert_with(|| Snapshot { search: SearchReport::default(), screen: "Unknown", tab: None, focused_id: None,
+        let s = latest.get_or_insert_with(|| Snapshot { cover_paint: None, search: SearchReport::default(), screen: "Unknown", tab: None, focused_id: None,
             focused_label: None, modal: None, online: false, osk_language: None, osk_preedit_len: None,
             decky_plugin: None, running_game: None,
             #[cfg(target_os = "linux")]
@@ -7398,6 +7400,8 @@ mod qa_state {
     struct Snapshot {
         #[serde(flatten)]
         search: SearchReport,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cover_paint: Option<super::qa_cover::Report>,
         screen:&'static str,tab:Option<String>,focused_id:Option<String>,focused_label:Option<String>,
         modal:Option<&'static str>,online:bool,osk_language:Option<&'static str>,
         osk_preedit_len:Option<usize>,decky_plugin:Option<String>,running_game:Option<Game>,
@@ -7473,7 +7477,7 @@ mod qa_state {
         ).is_none());
     }
     pub(super) fn login(ctx:&egui::Context) {
-        if ui_enabled(ctx) {submit(Snapshot {search: SearchReport::default(), screen:"Login",tab:None,focused_id:None,focused_label:None,
+        if ui_enabled(ctx) {submit(Snapshot {cover_paint: None, search: SearchReport::default(), screen:"Login",tab:None,focused_id:None,focused_label:None,
             modal:None,online:false,osk_language:None,osk_preedit_len:None,decky_plugin:None,running_game:None,
             #[cfg(target_os = "linux")]
             decky_management:None},None,ctx);}
@@ -7649,7 +7653,7 @@ mod qa_state {
             .map(|f| (Some(f.tab), f.id.map(|id| format!("0x{:016x}", id.value())), f.label, f.plugin))
             .unwrap_or_default();
         Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot {
-            search: SearchReport::default(), screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
+            cover_paint: None, search: SearchReport::default(), screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
             online: state.online(), osk_language: None, osk_preedit_len: None,
             decky_plugin, running_game: game(state),
             #[cfg(target_os = "linux")]
@@ -7703,7 +7707,7 @@ mod qa_state {
                 let (focused_id, focused_label) = focused.map(|(id, label)|
                     (Some(format!("0x{:016x}", id.value())), Some(label))).unwrap_or_default();
                 Snapshot {
-                    search: SearchReport::default(), screen, tab: None, focused_id, focused_label,
+                    cover_paint: None, search: SearchReport::default(), screen, tab: None, focused_id, focused_label,
                     modal: Some(modal), online: state.online(), osk_language: osk.map(|x| x.0),
                     osk_preedit_len: osk.map(|x| x.1), decky_plugin: None, running_game: game(state),
                     #[cfg(target_os = "linux")] decky_management: None,
@@ -7847,7 +7851,7 @@ mod qa_state {
             .unwrap_or_else(|| label.to_owned());
         paint::qa_begin_frame(false);
         submit(Snapshot {
-            search: SearchReport::default(), screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
+            cover_paint: None, search: SearchReport::default(), screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
             focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
             modal: Some("launch_failure"), online: app.state.online(), osk_language: None,
             osk_preedit_len: None, decky_plugin: None, running_game: game(&app.state),
@@ -7881,8 +7885,12 @@ mod qa_state {
             && app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Failed { .. })) {
             return;
         }
-        submit(snapshot_for_page(bp, &app.state, ctx, page, modal, may_capture(bp)),
-            Some(LayerEpoch::of(&app.state)),ctx);
+        let capture = may_capture(bp);
+        let mut snapshot = snapshot_for_page(bp, &app.state, ctx, page, modal, capture);
+        if capture && modal.is_none() && let Page::Tab(tab) = page {
+            snapshot.cover_paint = super::qa_cover::finish(*tab);
+        }
+        submit(snapshot, Some(LayerEpoch::of(&app.state)), ctx);
     }
 
     // Shared page projection. Private surfaces never consult painter strings. The layer
@@ -7926,7 +7934,7 @@ mod qa_state {
             Some((code, action)) => (Some(code.to_owned()), Some(action.to_owned())),
             None => (focused_id, label),
         };
-        Snapshot {search: search_report(bp, page, modal), screen:screen(page),tab,focused_id,
+        Snapshot {cover_paint: None, search: search_report(bp, page, modal), screen:screen(page),tab,focused_id,
             focused_label:label,modal,online:state.online(),osk_language:osk_language(bp,modal),
             osk_preedit_len:osk_preedit_len(bp,modal),decky_plugin,running_game,
             #[cfg(target_os = "linux")]
@@ -8013,7 +8021,7 @@ mod qa_state {
 
         #[test]
         fn event_updates_only_game_even_without_a_subsequent_frame() {
-            let mut latest = Some(Snapshot { search: SearchReport::default(), screen: "GameManage", tab: Some("Installed Files".into()),
+            let mut latest = Some(Snapshot { cover_paint: None, search: SearchReport::default(), screen: "GameManage", tab: Some("Installed Files".into()),
                 focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None, online: false,
                 osk_language: None, osk_preedit_len: None,
                 decky_plugin: None, running_game: None,
@@ -8039,7 +8047,7 @@ mod qa_state {
 
         fn candidate(label: &str, plugin: Option<&str>) -> LayerFrame {
             LayerFrame { epoch: PLAYING, snapshot: Snapshot {
-                search: SearchReport::default(), screen: "InGameQam",
+                cover_paint: None, search: SearchReport::default(), screen: "InGameQam",
                 tab: Some(if plugin.is_some() { "Decky" } else { "System" }.to_owned()),
                 focused_id: Some("0xaa".to_owned()),
                 focused_label: Some(label.to_owned()),

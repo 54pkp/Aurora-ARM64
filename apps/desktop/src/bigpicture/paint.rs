@@ -181,6 +181,11 @@ thread_local! {
     static QA_MENU_CONTROLS: std::cell::RefCell<Vec<(egui::Id, Rect, Option<String>)>> = const { std::cell::RefCell::new(Vec::new()) };
     static QA_GAME_TITLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
+#[inline]
+pub(super) fn qa_paint_enabled() -> bool {
+    QA_PAINT_ON.with(|v| v.get())
+}
+
 pub(super) fn qa_begin_frame(enabled: bool) {
     let was=QA_PAINT_ON.with(|v|v.replace(enabled));
     if was || enabled {QA_MENU_CONTROLS.with(|v| v.borrow_mut().clear());QA_PAINT.with(|v|v.borrow_mut().clear());QA_GAME_TITLE.with(|v|*v.borrow_mut()=None);}

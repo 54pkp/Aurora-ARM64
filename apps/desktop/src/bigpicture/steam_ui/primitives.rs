@@ -857,6 +857,12 @@ fn paint_capsule_card(
         w::cover_texture_first_with_uri(ui, request_size, urls)
     };
 
+    // In QA only, inspect actual clipped paint output (including accidental
+    // fallback text during loading), independent of placeholder control flow.
+    let probe = if paint::qa_paint_enabled() {
+        meta.and_then(|m| super::super::qa_cover::Probe::start(p, shown, m.app_id, hit.focused))
+    } else { None };
+    let mut resident = false;
     let exact_loaded = match (status, resolved) {
         (w::CoverStatus::Ready, Some((texture, uri_hint))) => {
             if let Some(m) = meta {
@@ -874,6 +880,7 @@ fn paint_capsule_card(
                 resident_cover_cache(ui).lookup_live(ui.ctx(), m.account, m.app_id, m.kind)
             });
             if let Some((texture, exact_aspect)) = retained && paint_texture(texture, exact_aspect) {
+                resident = true;
                 exact_aspect
             } else {
                 // Cold frame 1 Loading: clean dark matte ONLY — never flash white title text!
@@ -890,6 +897,10 @@ fn paint_capsule_card(
             false
         }
     };
+
+    if let Some(probe) = probe {
+        probe.record(p, status, resident);
+    }
 
     // 4. Match the lighter edge of stable Odin poster art without
     // changing default/animation/placeholder edges on other calls.

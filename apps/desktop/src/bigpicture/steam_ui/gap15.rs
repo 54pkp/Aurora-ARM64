@@ -671,28 +671,6 @@ pub(in super::super) struct CardArtLookup {
     pub pending: bool,
 }
 
-fn card_prefer_2x(ui: &Ui, kind: CachedArtwork, base_rect: Rect) -> bool {
-    if matches!(kind, CachedArtwork::Hero) {
-        return false;
-    }
-    // Under SteamGameMode (or >= 1.25x DPR such as Odin 3 1080p 1.42x), lock
-    // `prefer_2x = true` consistently regardless of focus zoom so 281px -> 310px
-    // focus transitions never flip density tiers or trigger `Lookup::Pending`.
-    if super::super::super::paint::is_steam_skin_ctx(ui.ctx()) || ui.pixels_per_point() >= 1.25 {
-        return true;
-    }
-    let drawn_w_px = if base_rect.is_finite() && base_rect.is_positive() {
-        base_rect.width() * ui.pixels_per_point()
-    } else {
-        0.0
-    };
-    match kind {
-        CachedArtwork::Header => drawn_w_px > 460.0,
-        CachedArtwork::Portrait => drawn_w_px > 300.0,
-        CachedArtwork::Hero => false,
-    }
-}
-
 /// Shared portrait-only order for Steam Home and Library: a verified local
 /// portrait first, then the language-aware CDN/sized-image cache.
 pub(in super::super) fn portrait_art(
@@ -746,7 +724,9 @@ fn card_art_lookup(
         return CardArtLookup { urls: Vec::new(), pending: false };
     }
     let lang = steam_artwork_language();
-    let prefer_2x = card_prefer_2x(ui, kind, rect);
+    // All Game Mode cards share the same density key, including prefetch,
+    // fresh viewports and the first frame before the skin is published.
+    let prefer_2x = true;
     let remote = match kind {
         CachedArtwork::Header => model::art::header_for_locale(app, lang, prefer_2x),
         CachedArtwork::Portrait => model::art::capsule_for_locale(app, lang, prefer_2x),
@@ -1908,7 +1888,7 @@ mod tests {
     }
 
     #[test]
-    fn w92_header_urls_prefer_2x_when_drawn_pixel_width_exceeds_460px_at_odin_1080p() {
+    fn w112_game_mode_uses_one_density_across_header_and_portrait_sizes() {
         let header_app = 4_012_052_921;
         let portrait_app = 4_012_052_922;
         let header_rows = [
@@ -1955,11 +1935,11 @@ mod tests {
             |ui| {
                 // Odin 3 1080p featured Home card 0 (`682×319 px` @ 1.0 ppp) exceeds 460px 1× header.
                 featured_urls = header_urls(ui, None, header_app, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(682.0, 319.0)));
-                // Small header (`300×140 px`) stays on 1× tier.
+                // Small header (`300×140 px`) keeps the same 2× tier.
                 small_header_urls = header_urls(ui, None, header_app, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 140.0)));
                 // Odin 3 1080p Home portrait card (`207×312 px`) fits within 300px 1× portrait.
                 portrait_207_urls = portrait_urls(ui, None, portrait_app, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(207.0, 312.0)));
-                // Large portrait (`360×540 px`) upgrades to 2× portrait.
+                // Large portrait (`360×540 px`) uses the same 2× portrait.
                 portrait_360_urls = portrait_urls(ui, None, portrait_app, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 540.0)));
             },
         );
@@ -1979,18 +1959,18 @@ mod tests {
             "682px wide featured Home card must prioritize 2x header candidate: {featured_chain:?}"
         );
         assert!(
-            small_chain[0].ends_with("/h1/header.jpg?t=92"),
-            "300px wide header at 1x ppp should prioritize 1x tier: {small_chain:?}"
+            small_chain[0].ends_with("/h2/header_2x.jpg?t=92"),
+            "300px wide header at 1x ppp must prioritize the same 2x tier: {small_chain:?}"
         );
         let p207_chain = model::art::candidate_urls(&portrait_207_urls[0]).unwrap();
         let p360_chain = model::art::candidate_urls(&portrait_360_urls[0]).unwrap();
         assert!(
-            p207_chain[0].ends_with("/p1/library_600x900.jpg?t=92"),
-            "207px portrait at 1x ppp stays on 1x tier: {p207_chain:?}"
+            p207_chain[0].ends_with("/p2/library_600x900_2x.jpg?t=92"),
+            "207px portrait at 1x ppp stays on the 2x tier: {p207_chain:?}"
         );
         assert!(
             p360_chain[0].ends_with("/p2/library_600x900_2x.jpg?t=92"),
-            "360px portrait exceeds 300px 1x natural width and upgrades to 2x: {p360_chain:?}"
+            "360px portrait keeps the same 2x tier: {p360_chain:?}"
         );
     }
 
