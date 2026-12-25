@@ -14,7 +14,8 @@ use super::steam_ui::{glyphs::SteamGlyph, osk as steam_osk};
 // Production hookups into calibrated 1:1 `osk_wash_paint` (`steam_osk::wash`)
 // and `osk_extra_paint` (`steam_osk`) painters.
 use steam_osk::wash::{
-    OSK_KEY_HEIGHT_CSS, OSK_PANEL_WIDTH_CSS, SteamOskPanelMode, layout_steam_osk_panel,
+    OSK_KEY_HEIGHT_CSS, OSK_PANEL_WIDTH_CSS, OSK_ROW_GAP_CSS, OSK_FIRST_FACE_TOP_CSS,
+    OSK_LAST_FACE_BOTTOM_CSS, SteamOskPanelMode, layout_steam_osk_panel,
     paint_steam_osk_shell, steam_osk_single_css_scale,
 };
 use steam_osk::{
@@ -1797,9 +1798,11 @@ impl SteamOskGeometry {
             let key = (OSK_KEY_HEIGHT_CSS * k).max(paint::MIN_HIT_TARGET_PX);
             let candidate = if state.pinyin_enabled && !state.pinyin.is_empty() { 28.0 * k } else { 0.0 };
             let candidate_hit = if candidate > 0.0 { candidate.max(paint::MIN_HIT_TARGET_PX) } else { 0.0 };
-            let row_gap = 2.0 * k;
-            return Self { total: 5.0 * key + 4.0 * row_gap + 4.0*k + candidate_hit,
-                key, utility: 0.0, row_gap, top: 3.0*k, bottom: k,
+            let row_gap = OSK_ROW_GAP_CSS * k;
+            let top = OSK_FIRST_FACE_TOP_CSS * k;
+            let bottom = OSK_LAST_FACE_BOTTOM_CSS * k;
+            return Self { total: 5.0 * key + 4.0 * row_gap + top + bottom + candidate_hit,
+                key, utility: 0.0, row_gap, top, bottom,
                 candidate_ink: candidate, candidate_hit, scale: k };
         }
         let key = (OSK_KEY_HEIGHT_CSS * k).max(paint::MIN_HIT_TARGET_PX);
@@ -3114,12 +3117,18 @@ fn draw_panel(
         push_cap(Id::unique(("bp-osk-k", 3usize, 0usize)), x3[0], if steam_skin { &steam_shift } else { "Shift" }, None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
         for (ci, (lo, hi)) in r3.iter().enumerate() {
             let (lo, hi) = if steam_skin && pinyin_enabled {
-                match ci { 7 => ("，", "<"), 8 => ("。", ">"), 9 => ("？", "/"), _ => (*lo, *hi) }
+                match ci { 7 => ("，", "<"), 8 => ("。", ">"), 9 => ("/", "?"), _ => (*lo, *hi) }
             } else { (*lo, *hi) };
             let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
             let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
-            let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
-            let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
+            // Valve's Pinyin key face uses ASCII "?", even though this IME's
+            // shifted punctuation must insert the Chinese fullwidth form.
+            let input_char = |label: &str| {
+                if steam_skin && pinyin_enabled && ci == 9 && label == "?" { '？' }
+                else { first_char(label) }
+            };
+            let op = KeyOp::Action(OverlayAction::Char(input_char(prim)));
+            let sec_op = (sec != prim).then(|| KeyOp::Action(OverlayAction::Char(input_char(sec))));
             push_cap(Id::unique(("bp-osk-k", 3usize, ci + 1)), x3[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
         }
         push_cap(Id::unique(("bp-osk-k", 3usize, 11usize)), x3[11], if steam_skin { &steam_shift } else { "Shift" }, None, Some("L2"), shift_style, KeyOp::ToggleShift, None, None);
@@ -7496,6 +7505,58 @@ mod tests {
     }
 
     #[test]
+    fn w108_osk_pinyin_slash_cap_taps_emit_slash_then_shifted_fullwidth_question() {
+        let ctx = m5_steam_context();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [w::font_medium(12.0).family, w::font_semibold(12.0).family, w::font_bold(12.0).family] {
+            fonts.families.insert(family, proportional.clone());
+        }
+        ctx.set_fonts(fonts);
+        let mut state = OskState::local_draft();
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+            ..Default::default()
+        });
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.allow_pinyin(true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let mut text = String::new();
+        let mut frame = |state: &mut OskState, at, events, mut input| {
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(at), events, ..Default::default()
+            }, |ui| actions.extend(draw_overlay(state, ui, &Theme::default(), 1.0, screen, at,
+                "Search", std::mem::take(&mut input))));
+            out.textures_delta.clear();
+            for a in actions {
+                assert!(matches!(a, OverlayAction::Char('/' | '？')));
+                apply_overlay_action(state, &mut text, a, None, false);
+            }
+        };
+        frame(&mut state, 1.0, vec![], OskInput::default());
+        state.allow_pinyin(true);
+        frame(&mut state, 1.25, vec![], OskInput::default());
+        for (step, shifted) in [(0.0, false), (0.4, true)] {
+            if shifted {
+                frame(&mut state, 1.3 + step, vec![], OskInput { lt: true, ..Default::default() });
+            }
+            assert_eq!(state.shift, shifted);
+            assert!(state.pinyin_enabled);
+            let pos = state.last_caps.iter().find(|(id, _)|
+                *id == Id::unique(("bp-osk-k", 3usize, 10usize))).unwrap().1.center();
+            for (delta, pressed) in [(0.0, true), (0.05, false)] {
+                let events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }];
+                frame(&mut state, 1.34 + step + delta, events, OskInput::default());
+            }
+        }
+        assert_eq!(text, "/？");
+    }
+
+    #[test]
     fn w06_steam_osk_inset_uses_only_visible_preedit_and_keeps_targets_disjoint() {
         let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(1280.0, 720.0));
         let mut state = OskState::default();
@@ -7504,9 +7565,9 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
             super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
         let en = SteamOskGeometry::measure(1.0, &state);
-        assert!((en.total - 232.0).abs() < 0.001);
-        assert!((en.key - 44.0).abs() < 0.001 && (en.row_gap - 2.0).abs() < 0.001);
-        assert!((en.top - 3.0).abs() < 0.001 && (en.bottom - 1.0).abs() < 0.001);
+        assert!((en.total - 239.0).abs() < 0.001);
+        assert!((en.key - 44.0).abs() < 0.001 && (en.row_gap - 3.0).abs() < 0.001);
+        assert!((en.top - 4.0).abs() < 0.001 && (en.bottom - 3.0).abs() < 0.001);
         let weights = [1.0; 14];
         let first = steam_osk_cells(0.0, 0.0, 1276.0, en.key, 3.0,
             &weights, &[(0, 0.033), (13, 0.117)]);
@@ -7520,7 +7581,7 @@ mod tests {
         assert_eq!(SteamOskGeometry::measure(1.0, &state).total, en.total);
         state.pinyin.push('n');
         let zh = SteamOskGeometry::measure(1.0, &state);
-        assert!((zh.total - 276.0).abs() < 0.001);
+        assert!((zh.total - 283.0).abs() < 0.001);
         assert_eq!((zh.candidate_ink, zh.candidate_hit, zh.key), (28.0, 44.0, 44.0));
         for top in [true, false] {
             let panel = zh.panel(screen, top);
