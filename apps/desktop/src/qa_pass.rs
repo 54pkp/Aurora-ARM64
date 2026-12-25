@@ -85,7 +85,7 @@ mod tests {
         install(&ctx);
         assert_eq!(take(&ctx), None);
         let mut observed = Vec::new();
-        let out = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let c = ui.ctx();
             observed.push(c.cumulative_pass_nr());
             let first = c.current_pass_index() == 0;
@@ -95,6 +95,7 @@ mod tests {
             assert_eq!(c.will_discard(), first);
             assert_eq!(take(c), None);
         });
+        out.textures_delta.clear();
         assert_eq!(out.platform_output.num_completed_passes, 2);
         assert_eq!(observed.len(), 2);
         let colors: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -108,9 +109,9 @@ mod tests {
         let _ = ctx.run_logic(&Default::default(), |_| {});
         assert_eq!(take(&ctx), None);
         // If a paint was never swapped, a later paint replaces, not replays, it.
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         let mut next = None;
-        let _ = ctx.run_ui(Default::default(), |ui| next = Some(ui.ctx().cumulative_pass_nr()));
+        ctx.run_ui(Default::default(), |ui| next = Some(ui.ctx().cumulative_pass_nr())).textures_delta.clear();
         assert!(next.is_some());
         assert_eq!(take(&ctx), next);
     }

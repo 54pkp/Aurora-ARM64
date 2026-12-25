@@ -2049,7 +2049,7 @@ mod re5_search_geometry_tests {
         let ctx = search_paint_context();
         let art = Rect::from_min_size(pos2(38., 104.), vec2(172., 80.5));
         let mut qa = SearchCoverCounts::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             qa = SearchCoverCounts::default();
             // Deliberately misbehaving cover painter: the counter must see
             // emitted text, not simply infer zero from the Loading enum.
@@ -2063,6 +2063,7 @@ mod re5_search_geometry_tests {
                 w::ImageState::Missing
             });
         });
+        out.textures_delta.clear();
         assert_eq!((qa.loading_count, qa.missing_count, qa.title_count, qa.title_during_loading_count), (1, 0, 1, 1));
     }
 
