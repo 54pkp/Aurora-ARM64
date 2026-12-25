@@ -7274,13 +7274,72 @@ mod qa_state {
         #[serde(skip_serializing_if = "Option::is_none")]
         decky_management: Option<super::quick_access::ManagementTelemetry>,
     }
+    // Management renders into the Context's temporary store. Closing QAM does
+    // not paint its page again, so the cache may still describe an open route.
+    // Only publish it while the owning QAM is the visible modal, and discard
+    // stale metadata when it closes, before a later QAM visit can reuse it.
+    #[cfg(any(test, target_os = "linux"))]
+    fn visible_decky_management<T: Clone + Send + Sync + 'static>(
+        bp: &BigPicture, modal: Option<&str>, ctx: &egui::Context, key: egui::Id,
+    ) -> Option<T> {
+        if bp.quick_access.is_none() || modal != Some("quick_access") {
+            ctx.data_mut(|d| d.remove::<T>(key));
+            return None;
+        }
+        ctx.data(|d| d.get_temp::<T>(key))
+    }
+
     #[cfg(target_os = "linux")]
-    fn decky_management(ctx: &egui::Context) -> Option<super::quick_access::ManagementTelemetry> {
-        ctx.data(|d| {
-            d.get_temp::<super::quick_access::ManagementTelemetry>(egui::Id::unique(
-                super::quick_access::QA_DECKY_MANAGEMENT_TELEMETRY_CTX_KEY,
-            ))
-        })
+    fn decky_management(
+        bp: &BigPicture, modal: Option<&str>, ctx: &egui::Context,
+    ) -> Option<super::quick_access::ManagementTelemetry> {
+        visible_decky_management(bp, modal, ctx, egui::Id::unique(
+            super::quick_access::QA_DECKY_MANAGEMENT_TELEMETRY_CTX_KEY,
+        ))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn qa_state_closing_qam_discards_decky_management() {
+        use super::quick_access::{QuickAccess, Section};
+
+        let ctx = egui::Context::default();
+        let key = egui::Id::unique("qa_decky_management_lifetime_test");
+        let page = Page::Tab(Tab::Home);
+        let mut bp = BigPicture::default();
+        #[cfg(target_os = "linux")]
+        let section = Section::Decky;
+        // The Windows harness has no Decky section; the same QAM lifetime
+        // projection still gets the exact synthetic management cache record.
+        #[cfg(not(target_os = "linux"))]
+        let section = Section::System;
+        bp.quick_access = Some(QuickAccess::new(0.0, section));
+        let management = serde_json::json!({"open": true, "route": "catalog_list"});
+        ctx.data_mut(|d| d.insert_temp(key, management.clone()));
+        let read = |bp: &BigPicture| {
+            visible_decky_management::<serde_json::Value>(bp, modal(bp, &page), &ctx, key)
+        };
+        assert_eq!(modal(&bp, &page), Some("quick_access"));
+        assert_eq!(read(&bp), Some(management.clone()));
+
+        // No management render runs after this close; the cached open record
+        // is deliberately still present before the root projection runs.
+        bp.quick_access = None;
+        assert!(modal(&bp, &page).is_none());
+        assert_eq!(ctx.data(|d| d.get_temp::<serde_json::Value>(key)), Some(management.clone()));
+        assert!(read(&bp).is_none());
+        assert!(ctx.data(|d| d.get_temp::<serde_json::Value>(key)).is_none());
+
+        // Reopening QAM alone cannot resurrect the previous visit's route.
+        bp.quick_access = Some(QuickAccess::new(1.0, section));
+        assert!(read(&bp).is_none());
+        // A new actual management publication can still be exported.
+        ctx.data_mut(|d| d.insert_temp(key, management));
+        assert!(read(&bp).is_some());
+        // A higher-priority modal cannot expose the cached management route.
+        assert!(visible_decky_management::<serde_json::Value>(
+            &bp, Some("pin_modal"), &ctx, key,
+        ).is_none());
     }
     pub(super) fn login(ctx:&egui::Context) {
         if ui_enabled(ctx) {submit(Snapshot{screen:"Login",tab:None,focused_id:None,focused_label:None,
@@ -7655,7 +7714,7 @@ mod qa_state {
         submit(Snapshot{screen:screen(page),tab,focused_id,
             focused_label:label,modal,decky_plugin,running_game,
             #[cfg(target_os = "linux")]
-            decky_management: decky_management(ctx)},Some(LayerEpoch::of(&app.state)),ctx);
+            decky_management: decky_management(bp, modal, ctx)},Some(LayerEpoch::of(&app.state)),ctx);
     }
     #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
     mod workshop_qa_tests {
