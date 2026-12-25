@@ -94,6 +94,19 @@ pub(crate) fn steam_osk_single_css_scale(
     s.min(reference_css)
 }
 
+/// All six utility columns on the official multi-language bottom row have
+/// the same 108 CSS px outer pitch (osk.default and osk.zh-pinyin sidecars).
+/// Express that pitch relative to the shell width, then subtract the actual
+/// renderer seam; the existing host flex algorithm allocates the remaining
+/// width to Space while preserving touch floors and narrow-screen behavior.
+pub(crate) fn steam_osk_bottom_utility_fraction(row_width: f32, gap: f32) -> f32 {
+    if !row_width.is_finite() || row_width <= 0.0 || !gap.is_finite() {
+        return 0.0;
+    }
+    const UTILITY_PITCH_CSS: f32 = 108.0;
+    (UTILITY_PITCH_CSS / OSK_PANEL_WIDTH_CSS - gap.max(0.0) / row_width).max(0.0)
+}
+
 /// Compute exact `TB-1d-3` SteamOS OSK shell, `28 CSS` candidate bar, and
 /// 5 key rows (`h = 44 CSS`, `gap = 2 CSS`, `w = 1280 CSS`, `#23262E`).
 pub(crate) fn layout_steam_osk_panel(
@@ -303,6 +316,36 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w103_bottom_utility_pitch_matches_official_dom_in_both_layouts() {
+        // The same seven-slot row occurs in official QWERTY and Pinyin.
+        for mode in [SteamOskPanelMode::Standard, SteamOskPanelMode::WithCandidateBar] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+            let layout = layout_steam_osk_panel(screen, 1.42, mode, false);
+            let row = layout.rows[4];
+            let gap = layout.key_gap;
+            let fraction = steam_osk_bottom_utility_fraction(row.width(), gap);
+            let pitch = row.width() * fraction + gap;
+            assert!((pitch / row.width() - 108.0 / 1280.0).abs() < 1e-5);
+            // Four equal utility pitches to the right of Space. Its official
+            // face ends at CSS x=883 (1253.86 physical), within the shell seam.
+            assert!((row.right() - 4.0 * pitch - 883.0 * 1.42).abs() < 3.0);
+            let css_fraction = steam_osk_bottom_utility_fraction(1276.0, 2.0);
+            assert!((fraction - css_fraction).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn w103_bottom_utility_fraction_is_finite_for_narrow_or_invalid_viewports() {
+        for (width, gap) in [(0.0, 2.0), (-1.0, 2.0), (f32::NAN, 2.0),
+            (100.0, f32::NAN), (1.0, 2.0), (100.0, 100.0)] {
+            assert_eq!(steam_osk_bottom_utility_fraction(width, gap), 0.0);
+        }
+        assert_eq!(steam_osk_bottom_utility_fraction(100.0, -1.0), 108.0 / 1280.0);
+        let fraction = steam_osk_bottom_utility_fraction(320.0, 2.0);
+        assert!(fraction > 0.0 && fraction < 108.0 / 1280.0);
     }
 
     #[test]

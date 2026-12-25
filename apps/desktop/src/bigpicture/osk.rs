@@ -601,6 +601,15 @@ impl OskState {
         }
     }
 
+    /// Static layout identity only. Never expose preedit or field contents.
+    pub(super) fn qa_language(&self) -> &'static str {
+        match self.current_language() {
+            OskInputLanguage::EnUsQwerty => "EnUsQwerty",
+            OskInputLanguage::ZhCnPinyin => "ZhCnPinyin",
+            OskInputLanguage::RuRu => "RuRu",
+        }
+    }
+
     fn set_active_layout(&mut self, lang: OskInputLanguage) {
         match lang {
             OskInputLanguage::ZhCnPinyin if self.chinese_layout => {
@@ -1902,6 +1911,12 @@ fn steam_osk_cells(left: f32, y: f32, width: f32, height: f32, gap: f32,
     }).collect()
 }
 
+fn steam_bottom_fixed_columns(width: f32, gap: f32, multi_ime: bool) -> Vec<(usize, f32)> {
+    let utility = steam_osk::wash::steam_osk_bottom_utility_fraction(width, gap);
+    let (n, space_idx) = if multi_ime { (7, 2) } else { (6, 1) };
+    (0..n).filter(|&i| i != space_idx).map(|i| (i, utility)).collect()
+}
+
 fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f32, f32) {
     let scale_mul = state.prefs.scale_factor();
     let eff_s = s * scale_mul;
@@ -3051,14 +3066,12 @@ fn draw_panel(
             let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
             push_cap(Id::unique(("bp-osk-k", 2usize, ci + 1)), x2[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
         }
-        let submit_label = if let Some(commit) = commit_label {
-            commit
-        } else if !go_label.trim().is_empty() && !go_label.eq_ignore_ascii_case("enter") {
-            go_label
-        } else if steam_skin {
+        // A Steam key legend describes the key, not the owner's action. IME
+        // composition still controls Submit dispatch and accent, not its caption.
+        let submit_label = if steam_skin {
             &steam_enter
         } else {
-            go_label
+            commit_label.unwrap_or(go_label)
         };
         push_cap(
             submit_key_id(),
@@ -3111,11 +3124,7 @@ fn draw_panel(
     // Row 4: Fn (1.2) + EN/RU (1.2) + Emoji (1.3) + Space (4.9, Y) + Left (1.1, LB) + Right (1.1, RB) + Paste (2.1) + Hide (2.3, B)
     if !painted_steam_emoji_panel && steam_skin {
         use steam_osk::SteamOskUtilityIcon as Icon;
-        let fixed = if multi_ime {
-            vec![(0, 0.082), (1, 0.082), (3, 0.07), (4, 0.07), (5, 0.082), (6, 0.082)]
-        } else {
-            vec![(0, 0.082), (2, 0.07), (3, 0.07), (4, 0.082), (5, 0.082)]
-        };
+        let fixed = steam_bottom_fixed_columns(grid_w, gap_x, multi_ime);
         let columns = row(y, key_h, &vec![1.0; if multi_ime { 7 } else { 6 }], &fixed);
         let space_idx = if multi_ime { 2 } else { 1 };
         let extra = if in_steam_extra { KeyOp::SteamPage(SteamExtraPage::Keyboard) }
@@ -3918,11 +3927,15 @@ fn find_key_at(caps: &[RenderedCap], pos: Pos2) -> Option<&RenderedCap> {
 /// Active toggles and Pinyin candidate #1 (`CapStyle::ActiveModifier` / `CapStyle::Accent`)
 /// render on `#1A9FFF` (`key_accent`) and MUST use [`SpOskPalette::DARK_TEXT`] (`#0E141B`,
 /// `>= 6.8:1` WCAG AA) rather than white (`2.82:1`).
-// The overlay's existing controller legends are the generic Xbox-like
-// fallback, not an assertion about the connected hardware. A/B preference
-// is applied separately exactly once by the Steam painter.
-fn steam_osk_family() -> paint::GlyphFamily {
-    paint::GlyphFamily::from_controller_hint(true, false, None)
+// OSK trigger legends are fixed L2/R2 in the Steam reference. Reuse the
+// vector trigger painter's L2/R2 variant for these two badges only;
+// other controller legends and their A/B preference remain unchanged.
+fn steam_osk_family(hint: Option<SteamGlyph>) -> paint::GlyphFamily {
+    if matches!(hint, Some(SteamGlyph::Lt | SteamGlyph::Rt)) {
+        paint::GlyphFamily::PlayStation
+    } else {
+        paint::GlyphFamily::from_controller_hint(true, false, None)
+    }
 }
 
 fn steam_osk_key_kind(style: CapStyle) -> steam_osk::SteamOskKeyKind {
@@ -4076,7 +4089,7 @@ fn paint_key_cap_with_face(
             &ui.painter().with_clip_rect(key_clip), shown,
             steam_osk::SteamOskHostKey { label: primary, secondary_label: secondary,
                 badge: hint, kind: steam_osk_key_kind(style), compact_ime_face: fixed_ime_face },
-            &effective_colors, hit.focused, ptr_down, Some(steam_osk_family()),
+            &effective_colors, hit.focused, ptr_down, Some(steam_osk_family(hint)),
             super::input::swapped_ab(), s,
         );
         return (activated, ptr_down);
@@ -6734,10 +6747,11 @@ mod tests {
     fn re5_steam_bottom_row_respects_touch_floor_and_legacy_skin() {
         use SteamExtraPage::{Emoji, Symbols};
         let floor = paint::MIN_HIT_TARGET_PX;
-        for (width, n, space_idx, fixed) in [
-            (1276.0, 7usize, 2usize, vec![(0,0.082),(1,0.082),(3,0.07),(4,0.07),(5,0.082),(6,0.082)]),
-            (1276.0, 6usize, 1usize, vec![(0,0.082),(2,0.07),(3,0.07),(4,0.082),(5,0.082)]),
+        for (width, n, space_idx, multi_ime) in [
+            (1276.0, 7usize, 2usize, true),
+            (1276.0, 6usize, 1usize, false),
         ] {
+            let fixed = steam_bottom_fixed_columns(width, 2.0, multi_ime);
             let caps = steam_osk_cells(10.0, 25.0, width, floor, 2.0, &vec![1.0;n], &fixed);
             assert_eq!(caps.len(), n);
             assert!(caps.iter().all(|r| r.width() >= floor));
@@ -6754,6 +6768,41 @@ mod tests {
         assert!(m5_run_real_overlay(&ctx, &mut legacy, 1.2, OskInput::default(), true).is_empty());
         assert!(legacy.focus.exists(Id::unique(("bp-osk-emoji", 0usize, 0usize))));
         assert!(!legacy.focus.exists(Emoji.done_id()));
+    }
+
+    #[test]
+    fn w103_steam_real_bottom_row_space_edge_matches_reference_1080p() {
+        let ctx = m5_steam_context();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [w::font_medium(12.0).family, w::font_semibold(12.0).family, w::font_bold(12.0).family] {
+            fonts.families.insert(family, proportional.clone());
+        }
+        ctx.set_fonts(fonts);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut state = OskState::local_draft();
+        state.apply_preferences(OskPreferences::default());
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.allow_pinyin(true);
+        for (i, language) in [OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin].into_iter().enumerate() {
+            state.set_active_layout(language);
+            let t = 1.0 + i as f64;
+            let mut frame = |now| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), ..Default::default()
+                }, |ui| { assert!(draw_overlay(&mut state, ui, &Theme::default(), 1.42, screen, now, "Search", OskInput::default()).is_empty()); });
+                out.textures_delta.clear();
+            };
+            frame(t);
+            frame(t + 0.25);
+            let space = state.last_caps.iter().find(|(id, _)| *id == Id::unique(("bp-osk-k", 4usize, 2usize))).unwrap().1;
+            let dismiss = state.last_caps.iter().find(|(id, _)| *id == Id::unique(("bp-osk-k", 4usize, 6usize))).unwrap().1;
+            eprintln!("w103 {language:?} production Space right={:.2}px, dismiss right={:.2}px", space.right(), dismiss.right());
+            assert!((space.right() - 883.0 * 1.42).abs() < 3.0, "actual 1080p Space: {space:?}");
+            assert!(space.width() > 4.0 * dismiss.width());
+            assert!(state.focus.exists(Id::unique(("bp-osk-k", 4usize, 1usize))));
+        }
     }
 
     #[test]
@@ -7238,6 +7287,7 @@ mod tests {
 
         // Search uses the overlay painter, separate from inline Continue.
         let ctx = context(true);
+        let steam_enter = i18n::steam_loc_or("#Key_Enter", "Enter");
         let mut state = OskState::local_draft();
         state.apply_preferences(OskPreferences::default());
         state.instant_menus = true;
@@ -7281,9 +7331,9 @@ mod tests {
         );
         assert!(
             !painted_shapes(&sizing).iter().any(|(_, shape)|
-                matches!(shape, egui::Shape::Text(text) if text.galley.job.text == "Search")
+                matches!(shape, egui::Shape::Text(text) if text.galley.job.text == steam_enter)
             ),
-            "Search must not paint a key label during the sizing frame"
+            "Enter must not paint a key label during the sizing frame"
         );
         let overlay = search_frame(&mut state, 1.25, OskInput::default(), &[]);
         let visible =
@@ -7294,11 +7344,16 @@ mod tests {
         );
         let (_, fill, ink) = shown_key(
             &overlay,
-            "Search",
+            &steam_enter,
             "Steam Search overlay first visible frame",
         );
         assert_ne!(state.focus.current, Some(submit_key_id()));
         assert_eq!((fill, ink), (Color32::BLACK, Color32::WHITE));
+        // Check actual clipped vector badge text from production painting.
+        shown_key(&overlay, "R2", "Steam Enter trigger");
+        shown_key(&overlay, "L2", "Steam Shift trigger");
+        assert!(!painted_shapes(&overlay).iter().any(|(_, shape)|
+            matches!(shape, egui::Shape::Text(text) if matches!(text.galley.job.text.as_str(), "RT" | "LT" | "Search"))));
 
         // Use the real overlay's preceding key and D-pad navigation, not a
         // palette helper or a frame with a manually focused submit button.
@@ -7309,7 +7364,7 @@ mod tests {
             &mut state, 1.30, OskInput { dir: Some(Dir::Right), ..Default::default() }, &[],
         );
         assert_eq!(state.focus.current, Some(submit_key_id()));
-        let (_, fill, ink) = shown_key(&focused, "Search", "Steam Search overlay focused");
+        let (_, fill, ink) = shown_key(&focused, &steam_enter, "Steam Search overlay focused");
         assert_eq!((fill, ink), (Color32::WHITE, SpOskPalette::DARK_TEXT));
         search_frame(
             &mut state, 1.35, OskInput { rt: true, ..Default::default() }, &[OverlayAction::Submit],
@@ -7321,7 +7376,7 @@ mod tests {
             state.apply_preferences(OskPreferences { theme: preset, ..Default::default() });
             state.focus.current = Some(preceding);
             let idle = search_frame(&mut state, 1.4 + 0.05 * index as f64, OskInput::default(), &[]);
-            let (_, fill, ink) = shown_key(&idle, "Search", &format!("{preset:?} overlay idle"));
+            let (_, fill, ink) = shown_key(&idle, &steam_enter, &format!("{preset:?} overlay idle"));
             assert_eq!((fill, ink), (OskSkinColors::for_preset(preset).key_accent, SpOskPalette::DARK_TEXT));
         }
 
@@ -7333,8 +7388,39 @@ mod tests {
         assert!(!state.pinyin.candidates().is_empty());
         state.focus.current = Some(preceding);
         let composing = search_frame(&mut state, 1.6, OskInput::default(), &[]);
-        let (_, fill, ink) = shown_key(&composing, t!("Pick 1st"), "Steam overlay composing");
+        let (_, fill, ink) = shown_key(&composing, &steam_enter, "Steam overlay composing");
         assert_eq!((fill, ink), (OskSkinColors::default().key_accent, SpOskPalette::DARK_TEXT));
+        shown_key(&composing, "R2", "Steam composing Enter trigger");
+        shown_key(&composing, "L2", "Steam composing Shift trigger");
+
+        // Owner captions are retained only in AuroraDefault. The same real
+        // painting path must label Steam Enter regardless of its destination.
+        for steam in [true, false] {
+            let ctx = context(steam);
+            let mut state = OskState::local_draft();
+            state.apply_preferences(OskPreferences::default());
+            state.instant_menus = true;
+            state.nav_sounds = false;
+            state.allow_pinyin(false);
+            for (i, owner) in ["Send", "Save", "Search"].into_iter().enumerate() {
+                let mut frame = |now| {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(now), ..Default::default()
+                    }, |ui| { assert!(draw_overlay(&mut state, ui, &theme, 1.0, screen, now, owner, OskInput::default()).is_empty()); });
+                    out.textures_delta.clear();
+                    out
+                };
+                let t = 2.0 + i as f64;
+                let _ = frame(t);
+                let visible = frame(t + 0.25);
+                let expected = if steam { steam_enter.as_str() } else { owner };
+                shown_key(&visible, expected, "owner-independent Steam / legacy Aurora caption");
+                if steam {
+                    shown_key(&visible, "R2", "Steam trigger");
+                    shown_key(&visible, "L2", "Steam trigger");
+                }
+            }
+        }
     }
 
     #[test]
@@ -7489,7 +7575,7 @@ mod tests {
         state.allow_pinyin(true);
         let guide = aurora_default_pinyin_hint(true, "Done", super::super::input::swapped_ab());
         let empty = sample(&mut state, 1.25);
-        assert!(empty.iter().any(|(s, _)| s == "Done"), "require a visible keyboard");
+        assert!(empty.iter().any(|(s, _)| s == &i18n::steam_loc_or("#Key_Enter", "Enter")), "require a visible keyboard");
         assert!(!empty.iter().any(|(s, _)| s == t!("Pinyin · v = ü") || s == &guide));
         assert!(!state.last_caps.iter().any(|(id, _)| *id == first));
 
