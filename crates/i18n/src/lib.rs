@@ -12,6 +12,9 @@
 //! [`Lang`] variant. Tests check that every `t!` string in the app has an
 //! entry in every language, with the same `{placeholders}`.
 
+mod steam_loc;
+pub use steam_loc::{steam_loc, steam_loc_or, steam_loc_upper, steam_loc_args, steam_loc_for_lang};
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
