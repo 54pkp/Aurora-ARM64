@@ -150,10 +150,12 @@ class Results(unittest.TestCase):
         self.assertIn(missing, self.check("aurora", fixture(set(names) - {missing}), 1))
 
     def test_failed_truncated_duplicate_and_zero(self):
-        one = gate.REQUIRED["local"]
-        good = fixture(one)
-        for stream in (fixture([]), good + good, fixture(one * 2), good.split(b"test result")[0],
-                       good.replace(b"... ok", b"... FAILED"), good.replace(b"1 passed", b"2 passed"),
+        required = gate.REQUIRED["local"]
+        good = fixture(required)
+        wrong_count = good.replace(f"{len(required)} passed".encode(), f"{len(required)+1} passed".encode())
+        self.assertNotEqual(good, wrong_count)
+        for stream in (fixture([]), good + good, fixture(required * 2), good.split(b"test result")[0],
+                       good.replace(b"... ok", b"... FAILED"), wrong_count,
                        good.replace(b"result: ok", b"result: FAILED"), good + b"private-marker\xff"):
             self.check("local", stream, 1)
 

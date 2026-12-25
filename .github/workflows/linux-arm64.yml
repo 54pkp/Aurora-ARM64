@@ -616,7 +616,7 @@ jobs:
             shortcuts::tests:: steam_settings::tests:: \
             deleted_documents_slot known_documents_slot canonical_root_does_not_fold windows_cloud_keys_match \
             deleted_slot_without_snapshot empty_queue_proof launch::odin_binding::tests:: launch::odin_wrapper::tests:: \
-            regions::tests:: localized_tool_labels_do_not_override manifest::audit::tests:: \
+            regions::tests:: localized_tool_labels_do_not_override manifest::audit::tests:: steampipe_ w112_ \
             selected_copy_tests:: launch_cancellation_never_stops_another_game tracks_game_launching_and_playing_transitions store_error_preserves_active_local_preparation \
             launch_step_cancel_and_drop_return_one_failed_receipt skipped_file_replaced_during_download \
             same_size_is_not rejects_gaps_overlap incomplete_or_wrong_second cancelled_or_interrupted_run \

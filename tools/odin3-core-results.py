@@ -10,9 +10,18 @@ REQUIRED = {
         "events::news_locale_prefers_interface_then_english_and_handles_sparse_images"
     ],
     "local": [
+        "manage::w112_zero_byte_digest_requires_exact_empty_content",
+        "manage::w112_only_equivalent_zero_byte_overlaps_are_deduplicated",
+        "manage::tests::w112_manifest_zero_byte_records_must_be_explicit_and_chunkless",
+        "manage::tests::w112_verify_steam_zero_byte_manifest_and_reject_nonempty_or_bad_digest",
         "manage::tests::restore_rollback_leaves_replaced_public_names_untouched"
     ],
     "depot": [
+        "manifest::tests::steampipe_empty_regular_files_require_an_explicit_size_before_projection",
+        "manifest::audit::tests::steampipe_empty_digest_requires_exact_eof_and_a_valid_regular_chunkless_layout",
+        "manifest::audit::tests::steampipe_zero_sentinel_is_never_a_nonempty_digest",
+        "install::security_tests::steampipe_empty_files_install_and_skip_both_valid_digest_encodings",
+        "install::owned_parts::tests::steampipe_zero_file_resumes_and_commits_then_verifies_as_intact",
         "install::owned_parts::tests::lost_media_and_changed_destination_fail_before_publication"
     ],
     "net": [
