@@ -2534,6 +2534,10 @@ mod tests {
 
     #[test]
     fn steam_home_footer_paints_separate_carousel_and_lower_tab_prompts() {
+        crate::builtin::with_language(i18n::Lang::English, check_home_carousel_and_tabs);
+    }
+
+    fn check_home_carousel_and_tabs() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -2777,6 +2781,10 @@ mod tests {
 
     #[test]
     fn m3_chrome_opacity_and_library_detail_properties_footer_prompts_exact() {
+        crate::builtin::with_language(i18n::Lang::English, check_m3_chrome_footer_prompts);
+    }
+
+    fn check_m3_chrome_footer_prompts() {
         // Group A (ScrollFade): transparent unless high-contrast. Group B (OpaqueBlack) & Group C overlays: opaque.
         assert!(!SteamHeaderGroup::for_route(&Page::GameManage(570)).is_opaque_backdrop(false));
         assert!(SteamHeaderGroup::for_route(&Page::GameManage(570)).is_opaque_backdrop(true));
@@ -2851,6 +2859,10 @@ mod tests {
 
     #[test]
     fn w108_downloads_footer_keeps_bound_actions_and_does_not_append_quick_access() {
+        crate::builtin::with_language(i18n::Lang::English, check_downloads_footer_prompts);
+    }
+
+    fn check_downloads_footer_prompts() {
         let x = t!("Options");
         let y = t!("Manage Downloads");
         let mut footer = steam_page_footer_prompts(&Page::Tab(Tab::Downloads), false, false,
