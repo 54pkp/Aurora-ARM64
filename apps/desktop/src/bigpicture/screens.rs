@@ -10632,6 +10632,26 @@ const RE5_DOWNLOADS_GROUPS: [(&str, &str); 4] = [
     ("#Downloads_Section_Completed", "Completed"),
 ];
 
+// The first four sections contain transfers. The final, unnumbered section is
+// local automatic-update policy; it stays reachable even with no jobs.
+fn re5_download_heading(index: usize, rows: &[Re5DownloadRow]) -> (String, Option<usize>) {
+    let Some(&(token, fallback)) = RE5_DOWNLOADS_GROUPS.get(index) else {
+        debug_assert_eq!(index, RE5_DOWNLOADS_GROUPS.len());
+        return (t!("Automatic updates").to_owned(), None);
+    };
+    let count = if index == 2 { rows.iter().filter(|r| r.app.is_some()).count() } else { rows.len() };
+    if index == 2 && count == 0 && !rows.is_empty() {
+        // A persistence warning must not create a phantom unscheduled transfer.
+        return (t!("Downloads on hold").to_owned(), None);
+    }
+    (i18n::steam_loc_or(token, fallback), Some(count))
+}
+
+fn re5_pending_row_icon(active: bool, has_primary: bool) -> super::steam_skin_views::DownloadActionIcon {
+    use super::steam_skin_views::DownloadActionIcon as Icon;
+    if !active && !has_primary { Icon::Inspect } else { Icon::DownloadTray }
+}
+
 fn re5_download_is_active(d: &model::DownloadStatus) -> bool {
     use model::DownloadPhase::{Checking, Downloading, Finishing, Preparing};
     !d.paused && matches!(d.phase, Preparing | Checking | Downloading | Finishing)
@@ -11358,11 +11378,60 @@ fn re5_held_download_row_icon(
     for action in actions {
         match action {
             Action::Review if retry_review => return Icon::Reload,
-            Action::Review | Action::Confirm | Action::AskEnable | Action::Enable => icon = Icon::DownloadTray,
+            Action::Review | Action::Confirm => icon = Icon::DownloadTray,
             _ => {}
         }
     }
     icon
+}
+
+// Short summaries for the narrow status column; the menu retains the full translated detail.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn re5_held_summaries(lang: i18n::Lang) -> (&'static str, &'static str) {
+    use i18n::Lang::*;
+    match lang {
+        English => ("Version changed; review needed", "Skipped automatic updates"),
+        SimplifiedChinese => ("版本变更，待复核", "已跳过的自动更新"),
+        French => ("Version modifiée : à vérifier", "Mises à jour automatiques ignorées"),
+        Spanish => ("Versión cambiada: revisar", "Actualizaciones automáticas omitidas"),
+        Russian => ("Версия изменилась: нужна проверка", "Пропущенные автообновления"),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn re5_push_held_card(
+    jobs: &mut Vec<Re5DownloadRow>, policies: &mut Vec<Re5DownloadRow>, mut row: Re5DownloadRow,
+    job_status: Option<(String, bool)>, retry_review: bool, ticket: u64,
+    buttons: impl IntoIterator<Item = (client::download::held::Action, &'static str)>,
+) {
+    use super::steam_skin_views::DownloadActionIcon as Icon;
+    for (action, label) in buttons {
+        row.option(Re5DownloadAction::Held(ticket, action), label);
+    }
+    if let Some((text, error)) = job_status {
+        row.right_status = Re5DownloadRightStatus::Text { text, error };
+        row.icon = re5_held_download_row_icon(retry_review, row.options.iter().filter_map(|(action, _)| {
+            if let Re5DownloadAction::Held(_, a) = action { Some(*a) } else { None }
+        }));
+        jobs.push(row);
+    } else {
+        row.right_status = Re5DownloadRightStatus::Text {
+            text: re5_held_summaries(i18n::language()).1.to_owned(), error: false,
+        };
+        row.icon = Icon::Inspect;
+        policies.push(row);
+    }
+}
+
+// Do not substitute a fresh ticket (or another card for the same app) for a selection.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn re5_held_menu_command(
+    row: Option<&Re5DownloadRow>, ticket: u64, action: client::download::held::Action,
+    visit: u64, current_visit: u64,
+) -> Option<client::Command> {
+    (visit == current_visit && row?.options.iter().any(|(available, _)| {
+        *available == Re5DownloadAction::Held(ticket, action)
+    })).then_some(client::Command::HeldDownload { ticket, visit, action })
 }
 
 type Re5DownloadUpdate = (AppId, String, u64, std::path::PathBuf, bool);
@@ -11554,6 +11623,10 @@ fn steam_downloads(
     let mut y = re5_download_first_section_y(bounds.top(), s);
 
     let [mut upcoming, scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut skip_policies = Vec::new();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let skip_policies = Vec::new();
     // Skip the selected AppID, never an unconditional slice: the live worker normally already left the pending list.
     for (n, &id) in queue.iter().enumerate() {
         if active_download.is_some_and(|d| d.app_id == id) {
@@ -11564,7 +11637,6 @@ fn steam_downloads(
         let meta = re5_download_pure_bytes_subtitle(done, total);
         let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-queue", owner, id)), Some(id),
             re5_download_title(f, id), meta);
-        row.icon = ssv::DownloadActionIcon::DownloadTray;
         if let Some(d) = status_opt.filter(|d| re5_paused_transfer(d) && d.download_total > 0) {
             row.right_status = Re5DownloadRightStatus::PausedBar {
                 label: i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
@@ -11580,6 +11652,7 @@ fn steam_downloads(
             row.primary = Some((Re5DownloadAction::Move(n, 0), i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now")));
             row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
         }
+        row.icon = re5_pending_row_icon(active_download.is_some(), row.primary.is_some());
         if n + 1 < queue.len() { row.option(Re5DownloadAction::Move(n, n + 1), t!("Move down")); }
         row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
         row.option(Re5DownloadAction::Stop(id, true, false), &i18n::steam_loc_or("#Downloads_RemoveFromQueue_Tooltip", t!("Remove")));
@@ -11638,12 +11711,12 @@ fn steam_downloads(
         use crate::builtin::downloads::held_ui;
         let held = &f.app.state.held;
         for card in held_ui::cards(&f.app.state, visit.id) {
-            let entry = held.rows.iter().find(|r| r.row_id == card.row_id);
-            let id = entry.map(|r| r.request.app_id)
-                .or_else(|| held.skipped().find(|r| r.row_id == card.row_id).map(|r| r.app_id));
-            let title = id.map(|id| re5_download_title(f, id)).unwrap_or_else(|| t!("Downloads on hold").to_owned());
+            let (id, entry) = match card.source {
+                held_ui::CardSource::Transfer(r) => (r.request.app_id, Some(r)),
+                held_ui::CardSource::SkipPolicy(id) => (id, None),
+            };
             let mut row = Re5DownloadRow::new(re5_held_row_key(owner, visit.id, card.row_id),
-                id, title, String::new());
+                Some(id), re5_download_title(f, id), String::new());
             use client::download::held::{Action as HeldAction, Reason};
             let failure = entry.is_some_and(|r| matches!(&r.reason,
                 Reason::Transfer(_) | Reason::Storage(_) | Reason::PausedFailure(_)));
@@ -11652,14 +11725,14 @@ fn steam_downloads(
                     crate::builtin::downloads::cancelled_result(raw),
                 _ => false,
             });
-            row.right_status = Re5DownloadRightStatus::Text {
-                text: match entry.map(|r| &r.reason) {
-                    Some(Reason::Paused) => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
-                    Some(reason) if failure => held_ui::hold_reason(reason),
-                    _ => t!("Downloads on hold").to_owned(),
-                },
-                error: failure && !canceled,
-            };
+            let job_status = entry.map(|r| {
+                let text = match &r.reason {
+                    Reason::Paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
+                    Reason::ReleaseChanged => re5_held_summaries(i18n::language()).0.to_owned(),
+                    reason => held_ui::hold_reason(reason),
+                };
+                (text, failure && !canceled)
+            });
             // Only advertise an existing, current human Review capability.
             // The next selection still opens the ordinary menu; Confirm is
             // never a row primary. The session retains all F14/volume checks.
@@ -11682,11 +11755,10 @@ fn steam_downloads(
             // Unavailable/deletion-only rows do not offer a phantom retry.
             let buttons = card.buttons.into_iter().filter(|(action, _)| {
                 !failure || retry_review || !matches!(action, HeldAction::Review | HeldAction::Confirm)
-            }).collect::<Vec<_>>();
-            row.icon = re5_held_download_row_icon(retry_review, buttons.iter().map(|(action, _)| *action));
+            });
             row.detail = Some(format!("{}\n{}", card.detail, card.location));
-            for (action, label) in buttons { row.option(Re5DownloadAction::Held(card.ticket, action), label); }
-            unscheduled.push(row);
+            re5_push_held_card(&mut unscheduled, &mut skip_policies, row, job_status,
+                retry_review, card.ticket, buttons);
         }
         if let Some(message) = held_ui::warning(held) {
             let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-queue-warning", owner)), None,
@@ -11808,8 +11880,8 @@ fn steam_downloads(
             row.options.insert(0, (action, label));
         }
     }
-    let mut groups = [upcoming, scheduled, unscheduled, history];
-    for row in groups.iter_mut().flatten() {
+    let mut groups = [upcoming, scheduled, unscheduled, history, skip_policies];
+    for row in groups[..RE5_DOWNLOADS_GROUPS.len()].iter_mut().flatten() {
         // Only the same app's explicit PICS SteamOS category may set this badge:
         // Deck Verified, controller support, OS depots and missing data are not proof.
         row.steam_os_compatible = row.app.and_then(|id| f.app.state.apps.as_ref()?.get(&id))
@@ -11853,8 +11925,7 @@ fn steam_downloads(
         if !ssv::download_section_visible(i, rows.len()) {
             continue;
         }
-        let (token, fallback) = RE5_DOWNLOADS_GROUPS[i];
-        let label = i18n::steam_loc_or(token, fallback);
+        let (label, count) = re5_download_heading(i, rows);
         let right_label = if i == 0 { policy.map(|(enabled, window)| re5_schedule_header(enabled, window)) } else { None };
         let hdr = Rect::from_min_size(pos2(page_x, y), vec2(page_w, 25.0 * s));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11879,7 +11950,7 @@ fn steam_downloads(
                 pos2(hdr.right() - btn_w, hdr.center().y - btn_h * 0.5),
                 vec2(btn_w, btn_h),
             );
-            ssv::paint_download_section_header_reserved(&p, hdr, &label, Some(rows.len()), None, btn_w, s);
+            ssv::paint_download_section_header_reserved(&p, hdr, &label, count, None, btn_w, s);
             let btn_browse = browse && chosen.is_none() && menu.is_none();
             let hit = btn_browse.then(|| downloads_focus_item(&mut bp.focus, ui, remove_all_key, btn_rect, ui.clip_rect(), &clear_lbl));
             let btn_focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -11891,7 +11962,7 @@ fn steam_downloads(
                 chosen = Some(Re5DownloadAction::ClearCompleted);
             }
         } else {
-            ssv::paint_download_section_header_reserved(&p, hdr, &label, Some(rows.len()), right_label.as_deref(), 0.0, s);
+            ssv::paint_download_section_header_reserved(&p, hdr, &label, count, right_label.as_deref(), 0.0, s);
         }
         y = hdr.bottom() + 10.0 * s;
         if i == 0 && rows.is_empty() {
@@ -12009,7 +12080,9 @@ fn steam_downloads(
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Re5DownloadAction::Held(ticket, action) => {
-                visit.send(Command::HeldDownload { ticket, visit: visit.id, action }, |cmd| f.app.client.send(cmd));
+                if let Some(cmd) = re5_held_menu_command(menu_row, ticket, action, visit.id, f.app.state.held.visit()) {
+                    visit.send(cmd, |cmd| f.app.client.send(cmd));
+                }
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Re5DownloadAction::RetrySave => f.app.client.send(Command::RetryQueueSave),
@@ -12431,6 +12504,69 @@ mod re5_download_tests {
         assert!(!re5_schedule_header(true, None).contains(":00"));
     }
 
+    #[test]
+    fn w112_idle_queue_head_does_not_offer_a_second_start() {
+        use super::super::steam_skin_views::DownloadActionIcon as Icon;
+        assert_eq!(re5_pending_row_icon(false, false), Icon::Inspect);
+        assert_eq!(re5_pending_row_icon(false, true), Icon::DownloadTray);
+        assert_eq!(re5_pending_row_icon(true, true), Icon::DownloadTray);
+        assert_eq!(re5_held_summaries(i18n::Lang::SimplifiedChinese), ("版本变更，待复核", "已跳过的自动更新"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w112_held_jobs_and_skip_keep_independent_rows_counts_and_tickets() {
+        use client::download::held::Action;
+        use super::super::steam_skin_views::{download_section_visible, DownloadActionIcon as Icon};
+        let visit = 17;
+        let app = 340580;
+        let row = |id| Re5DownloadRow::new(re5_held_row_key(7, visit, id), Some(app), "Game".into(), String::new());
+        let (mut jobs, mut policies) = (Vec::new(), Vec::new());
+
+        // A policy alone is visible without creating an Unscheduled section or a transfer count.
+        re5_push_held_card(&mut jobs, &mut policies, row(90), None, false, 900,
+            [(Action::AskEnable, "Resume automatic updates")]);
+        assert!(!download_section_visible(2, jobs.len()));
+        assert!(download_section_visible(4, policies.len()));
+        assert_eq!(re5_download_heading(4, &policies).1, None);
+        assert_eq!(policies[0].icon, Icon::Inspect);
+        assert!(policies[0].primary.is_none());
+        assert!(matches!(&policies[0].right_status, Re5DownloadRightStatus::Text { text, error: false }
+            if text == re5_held_summaries(i18n::language()).1));
+
+        let version = re5_held_summaries(i18n::language()).0;
+        re5_push_held_card(&mut jobs, &mut policies, row(41), Some((version.into(), false)), false,
+            410, [(Action::Review, "Review location")]);
+        assert_eq!(re5_download_heading(2, &jobs).1, Some(1)); // QA074: version + skip_auto
+        assert_eq!(policies.len(), 1);
+        assert!(matches!(&jobs[0].right_status, Re5DownloadRightStatus::Text { text, error: false } if text == version));
+        re5_push_held_card(&mut jobs, &mut policies, row(42), Some(("Paused".into(), false)), false,
+            420, [(Action::Review, "Review location")]);
+        assert_eq!(re5_download_heading(2, &jobs).1, Some(2));
+        assert_eq!(jobs[0].app, jobs[1].app);
+        assert_eq!(jobs[0].app, policies[0].app);
+        assert_ne!(jobs[0].key, jobs[1].key);
+        assert_ne!(jobs[0].key, policies[0].key);
+        assert!(re5_held_menu_command(Some(&jobs[0]), 410, Action::Review, visit, visit).is_some());
+        assert!(re5_held_menu_command(Some(&jobs[1]), 420, Action::Review, visit, visit).is_some());
+        assert!(re5_held_menu_command(Some(&jobs[1]), 410, Action::Review, visit, visit).is_none());
+        assert!(re5_held_menu_command(Some(&policies[0]), 410, Action::Review, visit, visit).is_none());
+        assert!(re5_held_menu_command(Some(&policies[0]), 900, Action::Enable, visit, visit).is_none());
+
+        // The same stable focus row after AskEnable carries a fresh ticket, not a job command.
+        let mut confirming = Vec::new();
+        re5_push_held_card(&mut jobs, &mut confirming, row(90), None, false, 901,
+            [(Action::Back, "Back"), (Action::Enable, "Resume automatic updates")]);
+        let current = Some(&confirming[0]);
+        assert_eq!(confirming[0].key, policies[0].key);
+        assert!(re5_held_menu_command(current, 900, Action::Enable, visit, visit).is_none());
+        assert!(re5_held_menu_command(current, 901, Action::Enable, visit, visit + 1).is_none());
+        assert!(re5_held_menu_command(current, 901, Action::Confirm, visit, visit).is_none());
+        assert!(matches!(re5_held_menu_command(current, 901, Action::Enable, visit, visit),
+            Some(client::Command::HeldDownload { ticket: 901, visit: 17, action: Action::Enable })));
+        assert_eq!(jobs.len(), 2);
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn re5_held_download_row_icon_matches_the_actual_human_capability() {
@@ -12440,7 +12576,8 @@ mod re5_download_tests {
         assert_eq!(re5_held_download_row_icon(false, [Action::Review]), Icon::DownloadTray);
         assert_eq!(re5_held_download_row_icon(true, [Action::Back, Action::Confirm]), Icon::DownloadTray);
         assert_eq!(re5_held_download_row_icon(true, [Action::Reconnect { generation: 1 }]), Icon::Inspect);
-        assert_eq!(re5_held_download_row_icon(false, [Action::AskEnable]), Icon::DownloadTray);
+        assert_eq!(re5_held_download_row_icon(false, [Action::AskEnable]), Icon::Inspect);
+        assert_eq!(re5_held_download_row_icon(false, [Action::Back, Action::Enable]), Icon::Inspect);
         assert_eq!(re5_held_download_row_icon(true, [Action::AskRemove]), Icon::Inspect);
         assert_eq!(re5_held_download_row_icon(true, [Action::Back, Action::Remove]), Icon::Inspect);
         assert_eq!(re5_held_download_row_icon(true, []), Icon::Inspect);

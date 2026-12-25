@@ -1914,7 +1914,15 @@ pub(crate) mod held_ui {
         assert_eq!(accepted, 1);
     }
 
-    pub(crate) struct View {
+    /// Presentation source, independent of AppID, label text and the current menu step.
+    #[derive(Clone, Copy)]
+    pub(crate) enum CardSource<'a> {
+        Transfer(&'a Row),
+        SkipPolicy(model::AppId),
+    }
+
+    pub(crate) struct View<'a> {
+        pub source: CardSource<'a>,
         pub ticket: u64,
         pub row_id: u64,
         pub title: String,
@@ -1975,7 +1983,7 @@ pub(crate) mod held_ui {
         assert_eq!(failure_detail("   "), t!("The last download did not finish."));
     }
 
-    fn view(state: &client::State, row: &Row, visit: u64) -> View {
+    fn view<'a>(state: &client::State, row: &'a Row, visit: u64) -> View<'a> {
         let req = &row.request;
         let title = format!("{}  #{}", state.app_name(req.app_id).unwrap_or_default(), req.app_id);
         let mut location = req.library.display().to_string();
@@ -2006,10 +2014,10 @@ pub(crate) mod held_ui {
         let detail = if row.commit_failed {
             format!("{}  {}", t!("Could not save. The task is still on hold. Try again."), detail)
         } else { detail };
-        View { title, detail, location, buttons, ticket: row.ticket, row_id: row.row_id }
+        View { source: CardSource::Transfer(row), title, detail, location, buttons, ticket: row.ticket, row_id: row.row_id }
     }
 
-    pub(crate) fn cards(state: &client::State, visit: u64) -> impl Iterator<Item = View> + '_ {
+    pub(crate) fn cards(state: &client::State, visit: u64) -> impl Iterator<Item = View<'_>> + '_ {
         let held = &state.held;
         let rows = held.rows.iter().map(move |row| view(state, row, visit));
         let skipped = held.skipped().map(move |item| {
@@ -2029,7 +2037,7 @@ pub(crate) mod held_ui {
             };
             let detail = if item.commit_failed { format!("{}  {}", t!("Could not save. The task is still on hold. Try again."), detail) }
                 else { detail.to_owned() };
-            View { title, detail, location, buttons, ticket: item.ticket, row_id: item.row_id }
+            View { source: CardSource::SkipPolicy(item.app_id), title, detail, location, buttons, ticket: item.ticket, row_id: item.row_id }
         });
         rows.chain(skipped)
     }
