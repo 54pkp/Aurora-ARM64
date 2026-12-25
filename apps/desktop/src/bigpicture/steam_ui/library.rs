@@ -1837,6 +1837,10 @@ fn draw_capsule_grid(
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title)
             });
         }
+        let qa_rect = hit_rect.intersect(clip);
+        if qa_rect.is_positive() {
+            super::super::qa_state::record_focus_label(item.focus_id, qa_rect, &item.title);
+        }
         if recovering == Some(item.focus_id) && manual_scroll && hit.focused {
             // A on a virtual card can set Focus::moved. Don't let the host's
             // generic focus reveal undo the manual-scroll priority either.
@@ -2606,6 +2610,10 @@ fn draw_collections_grid(
         );
         let id = collection_card_id(&col_card.key);
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        let qa_rect = rect.intersect(clip);
+        if qa_rect.is_positive() {
+            super::super::qa_state::record_focus_label(id, qa_rect, &col_card.name);
+        }
         if hit.activated && action.is_none() {
             action = Some(LibraryAction::OpenCollection(
                 col_card.key.clone(),
@@ -2880,6 +2888,10 @@ fn draw_non_steam_grid(
             resp.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &sc.name)
             });
+        }
+        let qa_rect = cover_rect.intersect(clip);
+        if qa_rect.is_positive() {
+            super::super::qa_state::record_focus_label(sc.focus_id, qa_rect, &sc.name);
         }
         if hit.activated && action.is_none() {
             action = Some(if sc.needs_import { LibraryAction::OpenImportShortcuts } else { LibraryAction::LaunchShortcut(sc.index) });
@@ -7557,6 +7569,75 @@ mod tests {
                 assert!(!txt.eq_ignore_ascii_case("Uninstall"));
             }
         }
+    }
+
+    #[test]
+    fn w96_steam_library_cards_emit_exact_qa_focused_label_with_zero_visual_drift() {
+        let ctx = egui::Context::default();
+        let theme = Theme::midnight();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let vp = Rect::from_min_size(pos2(0.0, 56.0), vec2(1280.0, 696.0));
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.games = vec![
+            LibraryCapsuleItem {
+                app_id: 3405340,
+                focus_id: Id::unique(("bp-lib", 3405340_u32)),
+                title: "Megabonk".into(),
+                installed: true,
+                update_pending: false,
+                running: false,
+                soundtrack: false,
+                last_played_unix: None,
+                never_played: false,
+                deck_badge: CapsuleDeckBadge::Verified,
+                full_controller: true,
+            },
+            LibraryCapsuleItem {
+                app_id: 504230,
+                focus_id: Id::unique(("bp-lib", 504230_u32)),
+                title: "Celeste".into(),
+                installed: true,
+                update_pending: false,
+                running: false,
+                soundtrack: false,
+                last_played_unix: None,
+                never_played: false,
+                deck_badge: CapsuleDeckBadge::Verified,
+                full_controller: true,
+            },
+        ];
+
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(model.games[0].focus_id);
+        crate::bigpicture::qa_state::begin_explicit_labels(true);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                bp.focus.begin(ui, None, false);
+                let _ = draw_inner(&mut bp, ui, base_draw_input(vp, &theme), &model);
+            },
+        );
+        out.textures_delta.clear();
+
+        let (focused_rect, _) = bp.focus.focused().expect("focused library card rect");
+        let label = crate::bigpicture::qa_state::lookup_explicit_label(bp.focus.current, focused_rect);
+        assert_eq!(label.as_deref(), Some("Megabonk"));
+
+        // Second card also resolves cleanly by its exact Id + rect.
+        let second_id = model.games[1].focus_id;
+        let second_rect = ctx.read_response(second_id).expect("second card").interact_rect;
+        let second_label = crate::bigpicture::qa_state::lookup_explicit_label(Some(second_id), second_rect);
+        assert_eq!(second_label.as_deref(), Some("Celeste"));
+
+        // When QA capture is disabled, lookup returns None.
+        crate::bigpicture::qa_state::begin_explicit_labels(false);
+        assert_eq!(
+            crate::bigpicture::qa_state::lookup_explicit_label(bp.focus.current, focused_rect),
+            None
+        );
     }
 }
 

@@ -1693,7 +1693,16 @@ impl Host {
             });
         }
         let status = super::power_view_badge(self.read_only, view_read_only);
-        let back_clicked = rows.button(qa_id("decky-back"), icons::BACK, name, status, false);
+        let back_id = qa_id("decky-back");
+        let back_clicked = rows.button(back_id, icons::BACK, name, status, false);
+        if let Some(resp) = rows.ui.ctx().read_response(back_id) {
+            let qa_rect = if rows.clip.is_positive() {
+                resp.interact_rect.intersect(rows.clip)
+            } else {
+                resp.interact_rect
+            };
+            crate::bigpicture::qa_state::record_focus_label(back_id, qa_rect, name);
+        }
         if self.loopback_view.is_some() {
             if let Some(view) = self.loopback_view.as_mut()
                 && view.show(rows.ui.ctx(), rows.theme, rows.s, rows.active) == LoopbackAction::Close
@@ -3433,6 +3442,73 @@ mod tests {
             loading_shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(_))),
             "Steam loading state must paint the fallback texture mesh"
         );
+    }
+
+    #[test]
+    fn w96_steam_decky_inner_back_button_emits_exact_qa_focused_label() {
+        use super::super::super::super::focus::{Focus, Place};
+        use super::super::inventory::Status;
+
+        let plugin = Plugin {
+            name: "Vela".into(),
+            version: Some("0.25.1".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("0.25.1".into()),
+        };
+        for (lang, expected) in [
+            (i18n::Lang::SimplifiedChinese, "返回"),
+            (i18n::Lang::English, "Back"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let (mut host, _events, _input) = harness();
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                    );
+                });
+                let theme = ui::Theme::default();
+                let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 720.0));
+                let mut focus = Focus::default();
+                focus.current = Some(qa_id("decky-back"));
+
+                crate::bigpicture::qa_state::begin_explicit_labels(true);
+                paint::qa_begin_frame(true);
+                let mut back_rect = None;
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_clip_rect(viewport);
+                        focus.begin_drawer(ui, None, false, |_| false, false);
+                        let mut rows = DrawerRows {
+                            ui,
+                            theme: &theme,
+                            focus: &mut focus,
+                            clip: viewport,
+                            span: egui::Rangef::new(0.0, 420.0),
+                            y: 0.0,
+                            s: 1.0,
+                            active: true,
+                            place: Place::Page,
+                            open_style: false,
+                        };
+                        let _ = host.show(&mut rows, &plugin);
+                        back_rect = ui.ctx().read_response(qa_id("decky-back")).map(|r| r.interact_rect);
+                    },
+                );
+                let rect = back_rect.expect("decky-back rect");
+                let label = crate::bigpicture::qa_state::lookup_explicit_label(Some(qa_id("decky-back")), rect);
+                assert_eq!(label.as_deref(), Some(expected), "decky-back label ({lang:?})");
+                paint::qa_begin_frame(false);
+                crate::bigpicture::qa_state::begin_explicit_labels(false);
+            });
+        }
     }
 }
 

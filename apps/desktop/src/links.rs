@@ -176,6 +176,17 @@ pub fn in_app(url: &str) -> Option<(String, Option<String>)> {
         if command.eq_ignore_ascii_case("openurl") && validate_http_url(target).is_some() {
             return in_app(target);
         }
+        if command.eq_ignore_ascii_case("open") || command.eq_ignore_ascii_case("nav") {
+            let mut parts = target.trim_end_matches('/').split('/');
+            if let (Some(section), Some(sub), Some(raw_id), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && section.eq_ignore_ascii_case("games")
+                && sub.eq_ignore_ascii_case("details")
+            {
+                let id = raw_id.parse::<u32>().ok().filter(|&id| id != 0)?;
+                return Some(("library".into(), Some(id.to_string())));
+            }
+        }
         return None;
     }
     let scheme_len = if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
@@ -1240,9 +1251,40 @@ mod tests {
     fn recognizes_supported_game_links_for_the_overlay() {
         assert!(is_aurora_link("steam://store/620"));
         assert!(is_aurora_link("steam://open/downloads"));
+        assert!(is_aurora_link("steam://open/games/details/3405340"));
         assert!(is_aurora_link("https://store.steampowered.com/app/620/"));
         assert!(!is_aurora_link("steam://unknown"));
         assert!(!is_aurora_link("https://example.org/"));
+    }
+
+    #[test]
+    fn w96_open_games_details_deep_links_resolve_to_game_detail_for_steam_and_non_steam_appids() {
+        assert_eq!(
+            in_app("steam://open/games/details/3405340"),
+            Some(("library".into(), Some("3405340".into())))
+        );
+        assert_eq!(
+            in_app("steam://open/games/details/3405340/"),
+            Some(("library".into(), Some("3405340".into())))
+        );
+        assert_eq!(
+            in_app("\"STEAM://NAV/GAMES/DETAILS/2147483649\""),
+            Some(("library".into(), Some("2147483649".into())))
+        );
+        assert_eq!(
+            route_external_link("steam://open/games/details/3405340"),
+            ExternalRoute::InAppPage {
+                page: "library".into(),
+                arg: Some("3405340".into()),
+            }
+        );
+        assert!(is_allowed_payload("steam://open/games/details/3405340"));
+        // Plain Library root link stays Tab::Library, and malformed/zero details never produce a bogus AppId.
+        assert_eq!(in_app("steam://open/games"), None);
+        assert_eq!(parse("steam://open/games"), Some(Link::Page("library")));
+        assert_eq!(in_app("steam://open/games/details/0"), None);
+        assert_eq!(in_app("steam://open/games/details/not-a-number"), None);
+        assert_eq!(in_app("steam://open/games/details/3405340/extra"), None);
     }
 
     #[test]

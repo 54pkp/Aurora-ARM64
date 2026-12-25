@@ -1443,6 +1443,14 @@ pub(super) fn with_steam_decky_header<T>(
             resp.on_hover_text(t!("Back"));
         }
         if header_visible && bar.intersects(rows.clip) {
+            let qa_rect = if rows.clip.is_positive() { back_rect.intersect(rows.clip) } else { back_rect };
+            let back_qa_label = if i18n::language() == i18n::Lang::SimplifiedChinese {
+                "返回"
+            } else {
+                t!("Back")
+            };
+            paint::qa_record_control(rows.ui.painter(), qa_rect, t!("Back"));
+            crate::bigpicture::qa_state::record_focus_label(back_id, qa_rect, back_qa_label);
             paint_icon_btn(rows.ui.painter(), back_rect, hit.glow, icons::ARROW_LEFT, false, false);
         }
         back_activated = hit.activated;
@@ -1472,6 +1480,16 @@ pub(super) fn with_steam_decky_header<T>(
             resp.on_hover_text(act.tooltip);
         }
         if header_visible && bar.intersects(rows.clip) {
+            let qa_rect = if rows.clip.is_positive() { rect.intersect(rows.clip) } else { rect };
+            let qa_label = if act.tooltip == t!("Decky Store") {
+                t!("Store")
+            } else {
+                act.tooltip
+            };
+            if !qa_label.is_empty() {
+                paint::qa_record_control(rows.ui.painter(), qa_rect, qa_label);
+                crate::bigpicture::qa_state::record_focus_label(act.id, qa_rect, qa_label);
+            }
             paint_icon_btn(rows.ui.painter(), rect, hit.glow, act.glyph, act.dimmed, act.warning_dot);
         }
         if hit.activated && action_activated.is_none() {
@@ -1595,6 +1613,10 @@ fn steam_muted_footer_row(
     };
 
     if rect.intersects(rows.clip) {
+        if clickable {
+            let qa_rect = if rows.clip.is_positive() { rect.intersect(rows.clip) } else { rect };
+            crate::bigpicture::qa_state::record_focus_label(id, qa_rect, label);
+        }
         let p = rows.ui.painter();
         let ink = if focused {
             crate::bigpicture::steam_ui::modals::zoo::paint_zoo_focus_ring(
@@ -1979,11 +2001,14 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMe
     rows.y = r.bottom() + STEAM_PLUGIN_ROW_GAP * s;
 
     let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
-    let hit = rows.focus.item(rows.ui, plugin_id(plugin), r, clip, rows.place);
+    let id = plugin_id(plugin);
+    let hit = rows.focus.item(rows.ui, id, r, clip, rows.place);
     if hit.focused {
         rows.focus.hide_ring();
     }
     if r.intersects(rows.clip) {
+        let qa_rect = if rows.clip.is_positive() { r.intersect(rows.clip) } else { r };
+        crate::bigpicture::qa_state::record_focus_label(id, qa_rect, &plugin.name);
         let p = rows.ui.painter();
         if hit.focused {
             zoo::paint_zoo_focus_ring(p, r, zoo::ZooFocusStyle::WhiteInversionMenuRow, s);
@@ -2042,8 +2067,11 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMe
 fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, steam_picker: bool, item: &mut RowMetrics) -> bool {
     if steam_picker { return steam_plugin_row(rows, plugin, item); }
     let r = rows.next_rect(70.0);
-    let hit = rows.tile(plugin_id(plugin), r);
+    let id = plugin_id(plugin);
+    let hit = rows.tile(id, r);
     if r.intersects(rows.clip) {
+        let qa_rect = if rows.clip.is_positive() { r.intersect(rows.clip) } else { r };
+        crate::bigpicture::qa_state::record_focus_label(id, qa_rect, &plugin.name);
         let s = rows.s;
         let p = rows.ui.painter();
         let quarantined = *item.quarantined.get_or_insert_with(|| management::plugin_is_quarantined(&plugin.name));
@@ -5796,6 +5824,102 @@ mod tests {
                 assert!(!should_surface_status_toast("已取消"));
                 assert!(should_surface_status_toast(t!("Synced to Aurora local shelf")));
                 assert!(should_surface_status_toast(t!("Install decision sent to Decky Loader")));
+            });
+        }
+    }
+
+    #[test]
+    fn w96_steam_decky_root_header_icons_and_plugin_rows_emit_exact_qa_focused_labels() {
+        use super::super::super::focus::{Focus, Place};
+
+        let plugin_names = [
+            "Odin3 NPU Power",
+            "Vela",
+            "LSFG-VK + SGSR",
+            "Armada Emulation",
+            "Armada Control",
+            "Armada Store",
+            "Decky Clash ARM64",
+            "Wine Cellar",
+        ];
+        let installed = Inventory {
+            plugins: plugin_names.iter().map(|name| loaded_plugin(name)).collect(),
+            ..Default::default()
+        };
+
+        for (lang, exp_refresh, exp_store, exp_manage) in [
+            (i18n::Lang::SimplifiedChinese, "刷新", "商店", "管理插件"),
+            (i18n::Lang::English, "Refresh", "Store", "Manage plugins"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let ctx = wave10_test_context();
+                let theme = ui::Theme::default();
+                let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(420.0, 720.0));
+                let mut focus = Focus::default();
+                let mut row_cache = std::collections::HashMap::new();
+
+                crate::bigpicture::qa_state::begin_explicit_labels(true);
+                paint::qa_begin_frame(true);
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_clip_rect(viewport);
+                        focus.begin_drawer(ui, None, false, |_| false, false);
+                        let mut rows = DrawerRows {
+                            ui,
+                            theme: &theme,
+                            focus: &mut focus,
+                            clip: viewport,
+                            span: egui::Rangef::new(0.0, 420.0),
+                            y: 0.0,
+                            s: 1.0,
+                            active: true,
+                            place: Place::Page,
+                            open_style: false,
+                        };
+                        let _ = render_picker_body(
+                            &mut rows,
+                            &installed,
+                            true,
+                            false,
+                            None,
+                            &[],
+                            &mut row_cache,
+                            true,
+                            true,
+                            false,
+                            true,
+                            false,
+                        );
+                    },
+                );
+
+                // Every Decky root header icon button resolves to its exact localized QA label.
+                for (key, expected) in [
+                    ("decky-refresh", exp_refresh),
+                    ("decky-store", exp_store),
+                    ("decky-manage", exp_manage),
+                ] {
+                    let id = qa_id(key);
+                    let rect = ctx.read_response(id).expect(key).interact_rect;
+                    let label = crate::bigpicture::qa_state::lookup_explicit_label(Some(id), rect);
+                    assert_eq!(label.as_deref(), Some(expected), "header icon {key} ({lang:?})");
+                    assert_eq!(paint::qa_lookup_label(rect).as_deref(), Some(expected));
+                }
+
+                // Every Steam Decky plugin row resolves to its exact plugin.name.
+                for plugin in &installed.plugins {
+                    let id = plugin_id(plugin);
+                    let rect = ctx.read_response(id).expect(&plugin.name).interact_rect;
+                    let label = crate::bigpicture::qa_state::lookup_explicit_label(Some(id), rect);
+                    assert_eq!(label.as_deref(), Some(plugin.name.as_str()), "plugin row {}", plugin.name);
+                }
+
+                paint::qa_begin_frame(false);
+                crate::bigpicture::qa_state::begin_explicit_labels(false);
             });
         }
     }

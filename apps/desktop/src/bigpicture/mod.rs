@@ -2505,7 +2505,9 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     if qa {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         bp.workshop.qa_frame(true);
-        paint::qa_begin_frame(qa_state::may_capture(&bp));
+        let capture = qa_state::may_capture(&bp);
+        paint::qa_begin_frame(capture);
+        qa_state::begin_explicit_labels(capture);
         let title_id = match bp.stack.last() {
             Some(Page::Game(id)|Page::StoreApp(id)|Page::GameManage(id)) => Some(*id),
             _ => app.state.playing,
@@ -2518,6 +2520,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         bp.workshop.qa_frame(false);
         paint::qa_begin_frame(false);
+        qa_state::begin_explicit_labels(false);
     }
     if bp.active {
         let plan = bp.active_color_pass_plan(ui.ctx());
@@ -5497,6 +5500,25 @@ mod guide_tests {
     }
 
     #[test]
+    fn w96_steam_open_games_details_navigates_to_game_detail_not_library_tab() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, tab: Tab::Home, ..Default::default() };
+
+        // Steam AppId deep-link: steam://open/games/details/3405340 -> Page::Game(3405340)
+        let (page, arg) = crate::links::in_app("steam://open/games/details/3405340")
+            .expect("steam://open/games/details/3405340 must route in-app");
+        assert!(bp.navigate(&ctx, &page, arg.as_deref()));
+        assert_eq!(bp.page(), Page::Game(3405340));
+
+        // Non-Steam shortcut AppId (>= 0x8000_0000) deep-link -> Page::Game(shortcut_id)
+        let shortcut_id: AppId = 0x8000_0001;
+        let (ns_page, ns_arg) = crate::links::in_app(&format!("steam://open/games/details/{shortcut_id}"))
+            .expect("non-steam details deep-link must route in-app");
+        assert!(bp.navigate(&ctx, &ns_page, ns_arg.as_deref()));
+        assert_eq!(bp.page(), Page::Game(shortcut_id));
+    }
+
+    #[test]
     fn desktop_handoff_retires_the_embedded_page_and_pending_scroll() {
         let ctx = egui::Context::default();
         for (page, arg) in [("settings", "security"), ("support", "ticket:1"), ("library", "add")] {
@@ -7334,11 +7356,66 @@ mod qa_state {
         plugin: Option<String>,
     }
 
+    thread_local! {
+        static QA_EXPLICIT_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static QA_EXPLICIT_LABELS: std::cell::RefCell<Vec<(egui::Id, egui::Rect, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(in crate::bigpicture) fn begin_explicit_labels(enabled: bool) {
+        let was = QA_EXPLICIT_ON.with(|v| v.replace(enabled));
+        if was || enabled {
+            QA_EXPLICIT_LABELS.with(|v| v.borrow_mut().clear());
+        }
+    }
+
+    pub(in crate::bigpicture) fn record_focus_label(id: egui::Id, rect: egui::Rect, label: &str) {
+        if !QA_EXPLICIT_ON.with(|v| v.get()) || !rect.is_positive() {
+            return;
+        }
+        let Some(clean) = qa_text::label(label, 120) else {
+            return;
+        };
+        QA_EXPLICIT_LABELS.with(|v| {
+            let mut items = v.borrow_mut();
+            if items.len() < 512 {
+                items.push((id, rect, clean));
+            }
+        });
+    }
+
+    pub(in crate::bigpicture) fn lookup_explicit_label(id: Option<egui::Id>, rect: egui::Rect) -> Option<String> {
+        if !QA_EXPLICIT_ON.with(|v| v.get()) || !rect.is_positive() {
+            return None;
+        }
+        QA_EXPLICIT_LABELS.with(|v| {
+            let items = v.borrow();
+            if let Some(target_id) = id
+                && let Some((_, _, label)) = items.iter().rev().find(|(k, r, _)| *k == target_id && r.intersects(rect))
+            {
+                return Some(label.clone());
+            }
+            items
+                .iter()
+                .rev()
+                .filter(|(_, r, _)| rect.contains(r.center()) || r.contains(rect.center()))
+                .min_by(|(_, a, _), (_, b, _)| {
+                    a.center()
+                        .distance_sq(rect.center())
+                        .total_cmp(&b.center().distance_sq(rect.center()))
+                })
+                .map(|(_, _, label)| label.clone())
+        })
+    }
+
     fn label_at(rect: egui::Rect, state: &client::State) -> Option<String> {
         paint::qa_lookup_label(rect).or_else(|| {
             let id = paint::qa_lookup_catalog(rect)?;
             qa_text::label(state.app_name(id)?, 120)
         })
+    }
+
+    fn label_for(id: Option<egui::Id>, rect: egui::Rect, state: &client::State) -> Option<String> {
+        lookup_explicit_label(id, rect).or_else(|| label_at(rect, state))
     }
 
     fn qam_fields(q: &super::quick_access::QuickAccess, state: &client::State) -> QamFields {
@@ -7350,7 +7427,7 @@ mod qa_state {
         QamFields {
             tab: tab.unwrap_or_else(|| format!("{section:?}")),
             id,
-            label: text.or_else(|| rect.and_then(|r| label_at(r, state))),
+            label: text.or_else(|| rect.and_then(|r| label_for(id, r, state))),
             plugin,
         }
     }
@@ -7387,7 +7464,10 @@ mod qa_state {
             match TARGET.get() {
                 Some(Some(_)) => {
                     let capture = layer_metadata_allowed(bp);
-                    if capture { paint::qa_begin_frame(true); }
+                    if capture {
+                        paint::qa_begin_frame(true);
+                        begin_explicit_labels(true);
+                    }
                     Some(Self(capture))
                 }
                 None => {
@@ -7403,7 +7483,10 @@ mod qa_state {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     impl Drop for LayerLabels {
         fn drop(&mut self) {
-            if self.0 { paint::qa_begin_frame(false); }
+            if self.0 {
+                paint::qa_begin_frame(false);
+                begin_explicit_labels(false);
+            }
         }
     }
 
@@ -7556,7 +7639,7 @@ mod qa_state {
             if modal == Some("left_menu") {
                 label = id.zip(rect).and_then(|(i, r)| paint::qa_menu_label(i, r));
             } else if label.is_none() {
-                label = rect.and_then(|r| label_at(r, &app.state));
+                label = rect.and_then(|r| label_for(id, r, &app.state));
             }
         }
         // No account names/IDs, notifications, page parameters, text buffers or URLs enter the snapshot.
