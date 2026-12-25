@@ -222,6 +222,41 @@ enum UnifiedCard<'a> {
     },
     Friend(&'a FriendSearchHit),
     Store(&'a store::Item),
+    GoToStore(projection::StoreRetryKey),
+}
+
+fn append_store_more(cards: &mut Vec<UnifiedCard<'_>>, tab: SearchTab, visit: &Visit) {
+    if matches!(tab, SearchTab::All | SearchTab::Store) && let Some(key) = visit.store_more_key() {
+        cards.push(UnifiedCard::GoToStore(key));
+    }
+}
+
+fn open_store_more(bp: &mut BigPicture, visit: &mut Visit, key: projection::StoreRetryKey,
+    owner: &Owner, now: f64) -> bool {
+    let query = bp.query.trim();
+    if bp.page() != Page::Search || bp.search_osk_open || bp.submitted != query
+        || !visit.more_current(key, owner, query, bp.query_changed.to_bits()) {
+        return false;
+    }
+    let page = Page::Embedded("store".into(), Some(format!("search:{query}")));
+    visit.remember_focus(FocusAnchor::StoreMore(key));
+    // Even the same term is a new activation: the Store extension may have
+    // navigated within its previous embedded visit.
+    bp.embedded = None;
+    bp.open(page, now);
+    true
+}
+
+fn projected_store_stage<T>(waiting_for_locale: bool, rows: &Projection<T>)
+    -> crate::bigpicture::qa_state::SearchStoreStage {
+    use crate::bigpicture::qa_state::SearchStoreStage as Stage;
+    match rows {
+        Projection::Loading if waiting_for_locale => Stage::LocaleWait,
+        Projection::Loading | Projection::Partial(_, PartialStatus::Loading) => Stage::Loading,
+        Projection::Ready(_) | Projection::Empty => Stage::Ready,
+        Projection::Error(_) => Stage::Failed,
+        Projection::Unavailable | Projection::Partial(_, PartialStatus::Offline) => Stage::Unavailable,
+    }
 }
 
 fn key() -> Id {
@@ -244,6 +279,7 @@ fn focus_id(anchor: FocusAnchor) -> Id {
     match anchor {
         FocusAnchor::Row(key) => Id::unique(("bp-search-row", key)),
         FocusAnchor::Retry(key) => Id::unique(("bp-search-store-retry", key)),
+        FocusAnchor::StoreMore(key) => Id::unique(("bp-search-store-more", key)),
     }
 }
 
@@ -413,31 +449,70 @@ fn count_idle_library(
 struct CachedIdleRows {
     visibility: LibraryVisibility,
     revisions: (u64, u64, u64),
+    sort_path: Option<std::path::PathBuf>,
+    sort_stamp: Option<(u64, std::time::SystemTime)>,
+    checked: std::time::Instant,
     rows: LibraryHits,
 }
 
-fn idle_rows(state: &client::State, local: &local::LocalState, proof: &LibraryVisibility) -> Option<LibraryHits> {
+type SortOverrides = std::collections::HashMap<AppId, String>;
+const SORT_CACHE_LIMIT: u64 = 4 * 1024 * 1024;
+
+// Steam AppStore.GetCustomSortAs reads the decimal AppID's "sa" from
+// user-config namespace 3. Its disk envelope is a list of [key, entry]
+// pairs; entry.value itself is serialized JSON. Never look at another user.
+fn sort_cache_path(root: &std::path::Path, owner: SteamId) -> Option<std::path::PathBuf> {
+    (owner != 0 && root.is_absolute()).then(|| root.join("userdata")
+        .join(model::account_id(owner).to_string()).join("config/cloud-storage-namespace-3.json"))
+}
+
+fn parse_sort_overrides(bytes: &[u8]) -> SortOverrides {
+    let mut out = SortOverrides::new();
+    let Ok(serde_json::Value::Array(entries)) = serde_json::from_slice(bytes) else { return out; };
+    for pair in entries {
+        let Some([key, entry]) = pair.as_array().map(Vec::as_slice) else { continue; };
+        let Some(key) = key.as_str() else { continue; };
+        let Some(id) = key.parse::<AppId>().ok().filter(|id| *id != 0) else { continue; };
+        if entry.get("key").and_then(|k| k.as_str()) != Some(key) { continue; }
+        out.remove(&id);
+        if entry.get("is_deleted").is_some_and(|v| v.as_bool() != Some(false)) { continue; }
+        let Some(raw) = entry.get("value").and_then(|v| v.as_str()) else { continue; };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else { continue; };
+        if let Some(sort_as) = value.get("sa").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()) {
+            out.insert(id, sort_as.to_owned());
+        }
+    }
+    out
+}
+
+fn sort_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_file() && meta.len() <= SORT_CACHE_LIMIT).then_some((meta.len(), meta.modified().ok()?))
+}
+
+fn read_sort_overrides(path: &std::path::Path) -> Option<SortOverrides> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(SORT_CACHE_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= SORT_CACHE_LIMIT).then(|| parse_sort_overrides(&bytes))
+}
+
+fn idle_rows(state: &client::State, local: &local::LocalState, proof: &LibraryVisibility,
+    overrides: &SortOverrides) -> Option<LibraryHits> {
     if state.steam_id == 0 || state.steam_id != proof.owner || state.apps.is_none() {
         return None;
     }
-    let history: std::collections::HashMap<_, _> = state.player_games
-        .get(&state.steam_id)
-        .and_then(|res| res.as_ref().ok())
-        .into_iter()
-        .flatten()
-        .map(|g| (g.app_id, (g.last_played.unwrap_or(0), g.playtime_minutes)))
-        .collect();
     let mut rows: Vec<_> = crate::builtin::entries(state, local).into_iter()
         .filter(|row| row.app_id != 0 && row.owned.is_some() && !proof.hidden.contains(&row.app_id))
-        .map(|row| {
-            let (played, minutes) = history.get(&row.app_id).copied().unwrap_or_default();
-            let last = row.installed.and_then(|game| game.last_played).unwrap_or(0).max(played);
-            ((std::cmp::Reverse(last), std::cmp::Reverse(minutes), row.app_id),
-             (row.app_id, row.name.to_owned(), row.installed.is_some()))
-        })
+        .map(|row| (row.app_id, row.name.to_owned(), row.installed.is_some()))
         .collect();
-    rows.sort_unstable_by_key(|(rank, _)| *rank);
-    Some(std::sync::Arc::new(rows.into_iter().map(|(_, row)| row).collect()))
+    rows.sort_unstable_by(|a, b| {
+        let ka = overrides.get(&a.0).unwrap_or(&a.1);
+        let kb = overrides.get(&b.0).unwrap_or(&b.1);
+        crate::bigpicture::search_rank::cmp_normalized(ka, kb).then_with(|| a.0.cmp(&b.0))
+    });
+    Some(std::sync::Arc::new(rows))
 }
 
 fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibility) -> Option<LibraryHits> {
@@ -446,14 +521,21 @@ fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibi
     }
     let revisions = (f.app.apps_rev, f.app.local_rev, f.app.player_games_rev);
     let id = Id::unique("re5-search-owned-idle");
-    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedIdleRows>(id))
-        && cached.visibility == visibility && cached.revisions == revisions
-    {
-        return Some(cached.rows);
+    let path = sort_cache_path(&f.app.local.steam_root, owner.account);
+    let now = std::time::Instant::now();
+    let cached = ui.ctx().data(|d| d.get_temp::<CachedIdleRows>(id)).filter(|v|
+        v.visibility == visibility && v.revisions == revisions && v.sort_path == path);
+    // Avoid filesystem access on every frame of the idle page.
+    if let Some(ref v) = cached && now.duration_since(v.checked).as_secs() < 2 {
+        return Some(v.rows.clone());
     }
-    let rows = idle_rows(&f.app.state, &f.app.local, &visibility)?;
+    let stamp = path.as_deref().and_then(sort_stamp);
+    let rows = if let Some(v) = cached.filter(|v| v.sort_stamp == stamp) { v.rows } else {
+        let overrides = stamp.and(path.as_deref()).and_then(read_sort_overrides).unwrap_or_default();
+        idle_rows(&f.app.state, &f.app.local, &visibility, &overrides)?
+    };
     ui.ctx().data_mut(|d| d.insert_temp(id, CachedIdleRows {
-        visibility, revisions, rows: rows.clone(),
+        visibility, revisions, sort_path: path, sort_stamp: stamp, checked: now, rows: rows.clone(),
     }));
     Some(rows)
 }
@@ -826,8 +908,9 @@ impl Entry {
                                 return (false, Projection::Loading);
                             }
                             let result = search_store(st, cx, &query, fresh);
-                            stage = Stage::from_response(self.owner.country.is_some(), result.as_ref());
+                            let waiting_for_locale = result.is_none() && self.owner.country.is_none();
                             let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
+                            stage = projected_store_stage(waiting_for_locale, &rows);
                             total = server_total;
                             (true, rows)
                         })
@@ -894,6 +977,8 @@ impl Entry {
                     }
                 }
             }
+
+            append_store_more(&mut cards, self.ext.tab, &self.visit);
 
             // 5. Paint continuous 7-column `172×80.5` horizontal card grid.
             if !cards.is_empty() {
@@ -994,6 +1079,28 @@ impl Entry {
                                 bp.open(Page::Chat(ChatTarget::Friend(fr.steam_id)), f.now);
                                 self.save(ui);
                                 return grid.bottom - top + 24.0 * s;
+                            }
+                        }
+                        UnifiedCard::GoToStore(key) => {
+                            let anchor = FocusAnchor::StoreMore(key);
+                            let hit = shelf_hit(browse, || {
+                                bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                            });
+                            if browse && bp.focus.current == Some(focus_id(anchor)) {
+                                focus_candidates[1] = Some(anchor);
+                            }
+                            if hit.focused { bp.focus.hide_ring(); }
+                            if card.container.intersects(clip) {
+                                let label = i18n::steam_loc("#GamepadHome_GoToStore");
+                                re5_paint_game_art(&p, card.art_rect, &label, s, || false);
+                                re5_paint_status(&p, card, None, "", hit.focused, s);
+                            }
+                            if activate && hit.activated {
+                                let current_owner = owner(bp, f);
+                                if open_store_more(bp, &mut self.visit, key, &current_owner, f.now) {
+                                    self.save(ui);
+                                    return grid.bottom - top + 24.0 * s;
+                                }
                             }
                         }
                         UnifiedCard::Store(store_item) => {
@@ -1548,6 +1655,112 @@ mod search_idle_count_tests {
             [Some(3), Some(1), None, Some(2), Some(0)]);
         let unknown = search_pill_counts(true, || SearchCounts::idle(None, None, None), filtered);
         assert_eq!(unknown, [Some(0), None, None, Some(0), None]);
+    }
+
+    #[test]
+    fn library_search_idle_uses_account_sort_as_not_recent_while_typed_search_still_ranks() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.apps = Some([(8, "Portal", "game"), (5, "Portal Test", "game"),
+            (3, "Portal Tools", "tool"), (17, "Hide me", "game"), (13, "aa", "game")]
+            .into_iter().map(|(app_id, name, kind)| (app_id, model::OwnedApp {
+                app_id, name: name.into(), kind: kind.into(), ..Default::default()
+            })).collect());
+        state.apply(&client::Event::PlayerGames { steam_id: 7, result: Ok(vec![
+            model::PlayerGame { app_id: 8, playtime_minutes: 999, last_played: Some(999), ..Default::default() },
+        ]) });
+        let envelope = serde_json::json!([
+            ["8", {"key":"8","timestamp":1,"value":"{\"sa\":\"ZZ\"}"}],
+            ["5", {"key":"5","timestamp":1,"value":"{\"sa\":\" aa \"}"}],
+            ["3", {"key":"3","timestamp":1,"value":"{\"sa\":\"ＡＡ\"}"}],
+            ["13", {"key":"13","timestamp":1,"is_deleted":true,"value":"{\"sa\":\"Z\"}"}],
+            ["22", {"key":"23","timestamp":1,"value":"{\"sa\":\"not ours\"}"}]
+        ]);
+        let overrides = parse_sort_overrides(&serde_json::to_vec(&envelope).unwrap());
+        assert_eq!(overrides.len(), 3);
+        let local = local::LocalState::default();
+        let proof = LibraryVisibility::new(7, 1, [17].into_iter().collect());
+        let rows = idle_rows(&state, &local, &proof, &overrides).unwrap();
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [3, 5, 13, 8]);
+        assert!(is_tool_app(&state, rows[0].0, &rows[0].1));
+        assert!(idle_rows(&state, &local, &LibraryVisibility::new(9, 1, Default::default()), &overrides).is_none());
+        let mut typed: Vec<_> = rows.iter().filter(|r| r.1.contains("Portal")).cloned().collect();
+        library_search::rank_filtered_entries("portal", &mut typed, |r| (r.0, r.1.as_str(), r.2, 0));
+        assert_eq!(typed[0].0, 8, "typed exact match beats the idle override");
+        let cache = sort_cache_path(&std::env::temp_dir(), 7).unwrap();
+        assert!(cache.ends_with("userdata/7/config/cloud-storage-namespace-3.json"));
+    }
+
+    #[test]
+    fn library_search_store_more_boundaries_use_total_and_actual_store_route_with_current_query() {
+        let query = "search:tunic & 雪";
+        let owner = Owner { account: 7, language: "english", country: Some("us".into()), online: true,
+            demo: false, store_allowed: true };
+        let mut visit = Visit::default();
+        visit.sync(owner.clone(), query, 1.0_f64.to_bits(), 1, false);
+        visit.observe_store(true, &Projection::<()>::Loading);
+        for total in [None, Some(18), Some(19), Some(54)] {
+            visit.set_source_count(Source::Store, total);
+            for tab in SearchTab::WITH_HIDDEN {
+                visit.scope = tab.projection_scope();
+                let mut cards = Vec::new();
+                append_store_more(&mut cards, tab, &visit);
+                let expected = matches!(tab, SearchTab::All | SearchTab::Store) && total.is_some_and(|n| n >= 19);
+                assert_eq!(cards.len(), usize::from(expected), "{tab:?} total={total:?}");
+                if expected { assert!(matches!(cards.as_slice(), [UnifiedCard::GoToStore(_)])); }
+            }
+        }
+        visit.scope = Scope::All;
+        let key = visit.store_more_key().unwrap();
+        let mut bp = BigPicture::default();
+        bp.open(Page::Search, 1.0);
+        bp.search_osk_open = false;
+        bp.query = format!("  {query}  ");
+        bp.submitted = query.into();
+        bp.query_changed = 2.0;
+        assert!(!open_store_more(&mut bp, &mut visit, key, &owner, 3.0), "stale edit");
+        bp.query_changed = 1.0;
+        let mut denied = owner.clone(); denied.store_allowed = false;
+        assert!(!open_store_more(&mut bp, &mut visit, key, &denied, 3.0), "PIN restriction");
+        bp.embedded = Some(("store".into(), Some(format!("search:{query}"))));
+        assert!(open_store_more(&mut bp, &mut visit, key, &owner, 3.0));
+        assert!(bp.embedded.is_none(), "returning to the same term must forward again");
+        let Page::Embedded(page, arg) = bp.page() else { panic!("expected native Store search destination") };
+        // Use precisely the registry callback that the real embedded page drives.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut registry = extensions::Registry::default();
+        registry.register(Store::new(rt.handle().clone(), egui::Context::default()));
+        registry.navigate(&page, arg.as_deref());
+        let state = client::State::default();
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut actions = Vec::new();
+        let env = extensions::Env { state: &state, local: &local, theme: &theme, zoom: 1.0, client: &client, actions: &mut actions };
+        assert_eq!(registry.with_ext::<Store,_>("store", env, |s,_| s.current_search_query().map(str::to_owned)).flatten().as_deref(), Some(query));
+        visit.sync(owner, "", 3, 1, false);
+        visit.store_polled();
+        visit.set_source_count(Source::Store, Some(54));
+        assert!(visit.store_more_key().is_none());
+    }
+
+    #[test]
+    fn library_search_stage_waits_until_every_visible_suggestion_is_classified() {
+        use crate::bigpicture::qa_state::SearchStoreStage as Stage;
+        let item = |app_id| store::Item { app_id, name: "Title".into(), header: String::new(),
+            large: None, price: Default::default(), windows: false };
+        let page = || Some(Ok(store::query::SearchPage { items: vec![item(1),item(2)], store_total: Some(54), ..Default::default() }));
+        for (classification, expected) in [
+            ([None,None], Stage::Loading), ([Some(true),None], Stage::Loading),
+            ([Some(true),Some(false)], Stage::Ready), ([Some(false),Some(false)], Stage::Ready),
+        ] {
+            let (rows, total) = counted_store_projection(page(), |id| classification[(id-1) as usize]);
+            assert_eq!(total, Some(54));
+            assert_eq!(projected_store_stage(false, &rows), expected);
+        }
+        assert_eq!(projected_store_stage(true, &Projection::<()>::Loading), Stage::LocaleWait);
+        assert_eq!(projected_store_stage(false, &Projection::<()>::Error("offline".into())), Stage::Failed);
     }
 
     #[test]

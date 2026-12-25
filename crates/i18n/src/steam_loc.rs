@@ -338,6 +338,7 @@ const OFFLINE: &[(&str, [&str; 5])] = &[
     ("GameAction_Install", ["Install", "安装", "Установить", "Installer", "Instalar"]),
     ("GameAction_Manage", ["Manage", "管理", "Управление", "Gérer", "Administrar"]),
     ("GameAction_Play", ["Play", "开始游戏", "Играть", "Jouer", "Jugar"]),
+    ("GamepadHome_GoToStore", ["View more in the Store", "在商店中查看更多内容", "Ещё в магазине", "En voir + dans le magasin", "Ver más en la tienda"]),
     ("Generic_ViewInLibrary", ["View in Library", "在库中查看", "Показать в библиотеке", "Voir dans la bibliothèque", "Ver en la biblioteca"]),
     ("Key_Backspace", ["Backspace", "Backspace", "Backspace", "Retour arr.", "Retroceso"]),
     ("Key_Caps", ["Caps", "Caps", "Caps", "Verr.", "Mayús"]),

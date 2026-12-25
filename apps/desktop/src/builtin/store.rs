@@ -611,6 +611,11 @@ impl Store {
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
     /// user's content preferences, `None` = not known yet (show a placeholder).
     fn safe(&mut self, id: AppId) -> Option<bool> {
+        // No descriptor can exclude an item in an empty filter. With exclusions
+        // active, only an explicitly allowed app may bypass local classification.
+        if self.allowed.contains(&id) || self.hidden.is_empty() {
+            return Some(true);
+        }
         if let Some(ids) = self.ratings.lock().unwrap().get(&id) {
             return Some(!ids.iter().any(|d| self.hidden.contains(d)));
         }
@@ -632,9 +637,8 @@ impl Store {
             match api.browse(&ids).await {
                 Ok(items) => {
                     let mut m = out.lock().unwrap();
-                    for id in &ids {
-                        m.insert(*id, Vec::new());
-                    }
+                    // An omitted classification is unknown, not an empty
+                    // descriptor list. Never release it under active filters.
                     for i in items {
                         m.insert(i.app_id, i.content_descriptors);
                     }
@@ -673,6 +677,11 @@ impl Store {
             self.nav_out = Some(view_arg(&view));
         }
         self.view = view;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_search_query(&self) -> Option<&str> {
+        if let View::Search(q) = &self.view { Some(q) } else { None }
     }
 
     pub(super) fn start_search(&mut self, q: String) {
@@ -1129,7 +1138,7 @@ impl Extension for Store {
         self.nav_out = None;
         match arg {
             Some(a) if a.starts_with("section:") => self.open(View::Section(a.trim_start_matches("section:").to_string())),
-            Some(a) if a.starts_with("search:") => self.start_search(a.trim_start_matches("search:").to_string()),
+            Some(a) if a.starts_with("search:") => self.start_search(a["search:".len()..].to_owned()),
             Some(a) if a.starts_with("developer:") || a.starts_with("publisher:") => {
                 let (kind, name) = a.split_once(':').unwrap_or_default();
                 self.open_creator(kind, name);
@@ -2758,6 +2767,36 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let store = super::Store::new(rt.handle().clone(), egui::Context::default());
         (rt, store)
+    }
+
+    #[test]
+    fn library_search_empty_filter_does_not_starve_suggestions_and_active_filter_fails_closed() {
+        let (_rt, mut store) = offline_store();
+        store.hidden.clear();
+        // Start with an actual completed SearchSuggestions slot. Server totals
+        // and an explicit excluded-descriptor scope are not per-item proof.
+        let current = |excluded: Vec<u32>| {
+            let item = store::Item { app_id: 42, name: "Result".into(), price: Default::default(),
+                header: String::new(), large: None, windows: false };
+            let page = store::query::SearchPage { items: vec![item], store_total: Some(54), ..Default::default() };
+            ("portal".into(), excluded, super::Shared::new(std::sync::Mutex::new(super::Load::Ready(page))))
+        };
+        store.tv_search = Some(current(vec![]));
+        let page = store.search_page_for("portal", vec![], false).unwrap().unwrap();
+        assert_eq!(page.store_total, Some(54));
+        assert_eq!(store.shown(page.items[0].app_id), Some(true));
+        assert!(store.ratings_pending.is_empty() && !*store.ratings_busy.lock().unwrap());
+        store.hidden.insert(3);
+        store.tv_search = Some(current(vec![3]));
+        let filtered = store.search_page_for("portal", vec![3], false).unwrap().unwrap();
+        assert_eq!(store.safe(filtered.items[0].app_id), None);
+        assert_eq!(store.ratings_pending, [42]);
+        store.ratings.lock().unwrap().insert(42, vec![3]);
+        assert_eq!(store.safe(42), Some(false));
+        store.ratings.lock().unwrap().insert(43, vec![1]);
+        assert_eq!(store.safe(43), Some(true));
+        store.allowed.insert(42);
+        assert_eq!(store.safe(42), Some(true));
     }
 
     #[test]

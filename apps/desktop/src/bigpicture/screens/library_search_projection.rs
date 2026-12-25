@@ -82,6 +82,7 @@ pub(super) struct StoreRetryKey {
 pub(super) enum FocusAnchor {
     Row(RowKey),
     Retry(StoreRetryKey),
+    StoreMore(StoreRetryKey),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -173,6 +174,19 @@ impl Visit {
             .then_some(StoreRetryKey { generation: self.generation, attempt: self.store_attempt })
     }
 
+    // The overflow action belongs to the response, not to a particular app.
+    pub(super) fn store_more_key(&self) -> Option<StoreRetryKey> {
+        (self.store_issued && !self.store_failed && !self.query.trim().is_empty()
+            && self.scope.shows(Source::Store) && self.store_count.is_some_and(|n| n >= 19)
+            && self.owner.as_ref().is_some_and(Owner::can_read_store))
+            .then_some(StoreRetryKey { generation: self.generation, attempt: self.store_attempt })
+    }
+
+    pub(super) fn more_current(&self, key: StoreRetryKey, owner: &Owner, query: &str, epoch: u64) -> bool {
+        self.store_more_key() == Some(key) && self.owner.as_ref() == Some(owner)
+            && self.query == query && self.edit_epoch == epoch
+    }
+
     fn retire_store_slot(&mut self) {
         self.store_issued = false;
         self.store_failed = false;
@@ -253,6 +267,7 @@ impl Visit {
             FocusAnchor::Row(key) => self.owner.as_ref().is_some_and(|owner|
                 self.current(key, owner, &self.query, self.edit_epoch)),
             FocusAnchor::Retry(key) => self.store_retry_key() == Some(key),
+            FocusAnchor::StoreMore(key) => self.store_more_key() == Some(key),
         }
     }
 
