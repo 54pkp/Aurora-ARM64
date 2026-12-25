@@ -824,7 +824,7 @@ fn show_steam_d01_failure_modal<R>(
 ) -> egui::ModalResponse<R> {
     let backdrop_layer = egui::LayerId::new(egui::Order::Middle, modal_id.with("d01-backdrop"));
     let backdrop_painter = ctx.layer_painter(backdrop_layer);
-    modal_backdrop_gl::paint_power_backdrop(&backdrop_painter, screen, css_s, 1.0, true);
+    modal_backdrop_gl::paint_dialog_backdrop(&backdrop_painter, screen, css_s, 1.0);
     let drop = egui::Shadow {
         offset: [0, (6.0 * css_s).clamp(0.0, 127.0) as i8],
         blur: (24.0 * css_s).clamp(1.0, 255.0) as u8,
@@ -1647,6 +1647,7 @@ mod tests {
     #[test]
     fn re8_steam_failure_modal_uses_d01_backdrop_23262e_card_and_white_focus_button() {
         let ctx = egui::Context::default();
+        let _backdrop = modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
         let pal = SteamModalPalette::steam_deck();
         let mut last_out = None;
@@ -1670,7 +1671,11 @@ mod tests {
             out.textures_delta.clear();
             last_out = Some(out);
         }
-        let (rects, _, _, _) = collect_shapes_and_texts(&last_out.unwrap().shapes);
+        let out = last_out.unwrap();
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+            egui::Shape::Callback(cb) if cb.rect == screen
+                && cb.callback.is::<eframe::egui_glow::CallbackFn>())).count(), 1);
+        let (rects, _, _, _) = collect_shapes_and_texts(&out.shapes);
         // D01 rgba(0,0,0,0.85) backdrop veil.
         assert!(
             rects.iter().any(|r| r.fill == Color32::from_black_alpha(217)

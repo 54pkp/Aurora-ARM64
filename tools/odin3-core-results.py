@@ -51,6 +51,8 @@ REQUIRED = {
         "bigpicture::steam_ui::home::hero_motion::tests::w112_hero_stops_after_two_cycles_and_keeps_bottom_left_anchor",
         "bigpicture::steam_ui::home::tests::w112_hero_three_nodes_waits_then_crossfades_and_suppresses_hidden_preload",
         "bigpicture::steam_ui::modals::tests::w112_d01_confirm_and_pin_submit_one_real_blur_before_one_veil",
+        "launch_popup::tests::re8_steam_failure_modal_uses_d01_backdrop_23262e_card_and_white_focus_button",
+        "odin_sway::ipc::tests::w112_sw08_only_an_empty_focused_workspace_can_be_primed_and_ack_is_not_proof",
         "odin_sway::ipc::tests::w112_sw05_drop_gate_requires_real_previous_mode_exact_game_and_workspace",
         "odin_sway::ipc::tests::w112_sw05_observer_layout_only_after_drop_and_readback_no_duplicate",
         "odin_sway::ipc::tests::w112_sw05_rejected_or_bad_geometry_ack_is_not_verified_and_never_retried",
