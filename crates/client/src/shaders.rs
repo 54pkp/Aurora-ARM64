@@ -12,7 +12,7 @@
 //! databases with the same environment, so the driver stores the compiled
 //! pipelines where the game will look for them.
 
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,9 +31,36 @@ pub fn precompile() -> bool {
     PRECOMPILE.load(Ordering::Relaxed)
 }
 
-/// `<library>/steamapps/shadercache/<app>` for a game installed in
-/// `<library>/steamapps/common/<dir>`.
+fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "invalid private shader cache")
+}
+
+// Only store's authenticated process/app scope can select a private root.
+// An active scope without a matching generation is never the ordinary route.
+fn checked_root(active: bool, root: io::Result<Option<PathBuf>>, app_id: model::AppId) -> io::Result<Option<PathBuf>> {
+    match (active, root?) {
+        (false, None) => Ok(None),
+        (true, Some(root)) if app_id != 0 && root.is_absolute() && root.file_name().is_some()
+            && root.to_str().is_some() && !root.starts_with("/proc") && !root.starts_with("/dev/fd")
+            && !root.components().any(|c| c == std::path::Component::ParentDir) => Ok(Some(root)),
+        _ => Err(denied()),
+    }
+}
+
+fn play_root(app_id: model::AppId) -> io::Result<Option<PathBuf>> {
+    checked_root(crate::store::qa_play_active(), crate::store::qa_play_root(app_id), app_id)
+}
+
+/// Location only. In explicit private play the install path is never consulted.
 pub fn cache_dir(install_dir: &Path, app_id: model::AppId) -> Option<PathBuf> {
+    match play_root(app_id).ok()? {
+        Some(root) => Some(root.join("shadercache").join(app_id.to_string())),
+        None => library_cache_dir(install_dir, app_id),
+    }
+}
+
+/// Ordinary Steam behavior for a game installed in `<library>/steamapps/common/<dir>`.
+fn library_cache_dir(install_dir: &Path, app_id: model::AppId) -> Option<PathBuf> {
     if !ARM_HOST {
         let steamapps = install_dir.parent()?.parent()?;
         return Some(steamapps.join("shadercache").join(app_id.to_string()));
@@ -100,22 +127,105 @@ fn arm_env(cache: &Path) -> Vec<(&'static str, String)> {
     arm_defaults(cache, |key| std::env::var_os(key).is_some())
 }
 
-/// Point a game at its shader cache, like Steam does. Variables the player
-/// set themselves are kept.
-pub fn apply_env(cmd: &mut Command, install_dir: &Path, app_id: model::AppId) {
-    let Some(cache) = cache_dir(install_dir, app_id) else { return };
+// The producer pins the private generation and pre-creates shadercache/ (0700).
+// Create only fixed children relative to checked descriptors; never mkdir_all
+// through a pathname supplied by a game/library. A used/aliased tree is not a
+// fresh launch: reject it rather than pruning, repairing or reusing it.
+#[cfg(target_os = "linux")]
+fn prepare_private(root: &Path, app_id: model::AppId) -> io::Result<PathBuf> {
+    use rustix::fs::{openat2, mkdirat, Mode, OFlags, ResolveFlags, CWD};
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::from_bits_truncate(0o700);
+    let beneath = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
+    // SAFETY: geteuid takes no arguments, and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let owned = |file: File| -> io::Result<File> {
+        let meta = file.metadata()?;
+        if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o7777 == 0o700 {
+            Ok(file)
+        } else {
+            Err(denied())
+        }
+    };
+    let child = |parent: &File, name: &str, create: bool| -> io::Result<File> {
+        if create {
+            match mkdirat(parent, name, mode) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        owned(openat2(parent, name, flags, Mode::empty(), beneath)?.into())
+    };
+    let open_root = || -> io::Result<File> {
+        owned(openat2(CWD, root, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)?.into())
+    };
+    // /proc/self/fd here is for parent-only reads, never exported to the game.
+    let entries = |file: &File| std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let root_fd = open_root()?;
+    let shaders = child(&root_fd, "shadercache", false)?;
+    let id = app_id.to_string();
+    let app = child(&shaders, &id, true)?;
+    for entry in entries(&app)? {
+        let name = entry?.file_name();
+        if name != "nvidiav1" && name != "DXVK_state_cache" { return Err(denied()); }
+    }
+    for name in ["nvidiav1", "DXVK_state_cache"] {
+        let dir = child(&app, name, true)?;
+        if entries(&dir)?.next().transpose()?.is_some() { return Err(denied()); }
+    }
+    let current = child(&child(&open_root()?, "shadercache", false)?, &id, false)?;
+    let (pinned, named) = (app.metadata()?, current.metadata()?);
+    if (pinned.dev(), pinned.ino()) != (named.dev(), named.ino()) { return Err(denied()); }
+    Ok(root.join("shadercache").join(id))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_private(_: &Path, _: model::AppId) -> io::Result<PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn private_env(cmd: &mut Command, cache: &Path) {
+    // Ordinary play respects inherited overrides. Explicit QA must overwrite
+    // the parent AND values already applied to this Command, including aliases.
+    cmd.envs(env_vars(cache))
+        .env("DXVK_SHADER_CACHE_PATH", cache.join("DXVK_state_cache"))
+        .env("VKD3D_SHADER_CACHE_PATH", cache)
+        .env("FOSSILIZE_DUMP_PATH", cache.join("fossilize"))
+        .env_remove("FOSSILIZE_DUMP_PATH_OVERRIDE")
+        .env_remove("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS")
+        .env_remove("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST")
+        .env_remove("VKD3D_SHADER_CACHE_PATH_READ_ONLY");
+}
+
+/// Point a game at its shader cache. Callers must propagate errors before
+/// starting the command. Ordinary play retains the player's overrides.
+pub fn apply_env(cmd: &mut Command, install_dir: &Path, app_id: model::AppId) -> io::Result<()> {
+    apply_for_root(cmd, install_dir, app_id, play_root(app_id))
+}
+
+fn apply_for_root(cmd: &mut Command, install_dir: &Path, app_id: model::AppId, root: io::Result<Option<PathBuf>>) -> io::Result<()> {
+    if let Some(root) = root? {
+        private_env(cmd, &prepare_private(&root, app_id)?);
+        return Ok(());
+    }
+    let Some(cache) = library_cache_dir(install_dir, app_id) else { return Ok(()) };
     // The NVIDIA driver only writes into folders that exist.
     let _ = std::fs::create_dir_all(cache.join("nvidiav1"));
     let _ = std::fs::create_dir_all(cache.join("DXVK_state_cache"));
     if ARM_HOST {
         cmd.envs(arm_env(&cache));
-        return;
+        return Ok(());
     }
     for (k, v) in env_vars(&cache) {
         if std::env::var_os(k).is_none() {
             cmd.env(k, v);
         }
     }
+    Ok(())
 }
 
 /// Shaders a game has that weren't compiled yet for this GPU driver.
@@ -228,12 +338,21 @@ fn replayer() -> Option<PathBuf> {
     Some(path)
 }
 
+// No replay in explicit QA: the private tree has no downloaded FOZs. Never
+// scan the real library, run a host replayer, or read/write a shared .done.
+fn ordinary_replay(root: io::Result<Option<PathBuf>>) -> io::Result<()> {
+    match root? {
+        None => Ok(()),
+        Some(_) => Err(io::Error::new(io::ErrorKind::PermissionDenied, "shader replay disabled for private QA")),
+    }
+}
+
 /// The game's shaders, if there are some to compile before it starts.
 pub fn pending(install_dir: &Path, app_id: model::AppId) -> Option<Pending> {
-    if !precompile() {
+    if !precompile() || ordinary_replay(play_root(app_id)).is_err() {
         return None;
     }
-    let cache = cache_dir(install_dir, app_id)?;
+    let cache = library_cache_dir(install_dir, app_id)?;
     // On ARM64 missing native tools are common. Avoid scanning the library
     // in that case. Other hosts keep their original lazy tool lookup.
     let tool = if ARM_HOST { Some(replayer()?) } else { None };
@@ -261,6 +380,8 @@ fn overall(line: &str) -> Option<(u32, u32)> {
 /// (without remembering it as done) when `cancel` is set. Pipelines already
 /// in the driver's cache go fast, so a skipped run picks up where it was.
 pub fn compile(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMut(u32, u32)) -> Result<(), String> {
+    // Recheck even if a Pending was built before selection of the QA scope.
+    ordinary_replay(play_root(p.app_id)).map_err(|e| e.to_string())?;
     // A queued job may have been skipped or disabled before it started.
     if ARM_HOST && (cancel.load(Ordering::Relaxed) || !precompile()) {
         return Ok(());
@@ -317,6 +438,7 @@ pub fn compile(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMut(u32, u
     if !status.success() {
         tracing::warn!("fossilize_replay for {} ended with {status}", p.app_id);
     }
+    ordinary_replay(play_root(p.app_id)).map_err(|e| e.to_string())?;
     let done = done_file(p.app_id);
     if let Some(dir) = done.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -381,6 +503,75 @@ mod tests {
             bad[offset] = value;
             assert!(!arm64_replayer(&bad, 0o755), "offset {offset}");
         }
+    }
+
+    #[test]
+    fn private_selection_never_downgrades_an_invalid_scope_to_the_library() {
+        let root = || PathBuf::from("/tmp/generation");
+        assert!(checked_root(false, Ok(None), 42).unwrap().is_none());
+        assert_eq!(checked_root(true, Ok(Some(root())), 42).unwrap(), Some(root()));
+        assert!(checked_root(true, Ok(None), 42).is_err());
+        assert!(checked_root(false, Ok(Some(root())), 42).is_err());
+        assert!(checked_root(true, Ok(Some(root())), 0).is_err());
+        assert!(checked_root(true, Err(denied()), 42).is_err());
+        for bad in ["relative", "/", "/proc/self/fd/7", "/tmp/a/../b"] {
+            assert!(checked_root(true, Ok(Some(bad.into())), 42).is_err());
+        }
+        assert!(ordinary_replay(Ok(None)).is_ok());
+        assert!(ordinary_replay(Ok(Some(root()))).is_err());
+        assert!(ordinary_replay(Err(denied())).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_cache_replaces_overrides_and_does_not_touch_the_library() {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = |path: &Path| std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        let root = tmp.path().join("private");
+        let apps = tmp.path().join("real/steamapps");
+        let game = apps.join("common/Game");
+        std::fs::create_dir_all(&game).unwrap();
+        dir(&root);
+        let mut cmd = Command::new("not-executed");
+        // Missing pre-created shadercache, failed provider, symlinked shadercache.
+        assert!(apply_for_root(&mut cmd, &game, 42, Ok(Some(root.clone()))).is_err());
+        assert!(apply_for_root(&mut cmd, &game, 42, Err(denied())).is_err());
+        symlink(&apps, root.join("shadercache")).unwrap();
+        assert!(apply_for_root(&mut cmd, &game, 42, Ok(Some(root.clone()))).is_err());
+        assert!(!apps.join("42").exists());
+        assert!(!apps.join("shadercache").exists());
+
+        let clean = tmp.path().join("clean");
+        dir(&clean);
+        dir(&clean.join("shadercache"));
+        let cache = clean.join("shadercache/42");
+        let mut cmd = Command::new("not-executed");
+        for key in ["STEAM_COMPAT_SHADER_PATH", "__GL_SHADER_DISK_CACHE_PATH", "MESA_SHADER_CACHE_DIR",
+            "MESA_GLSL_CACHE_DIR", "DXVK_STATE_CACHE_PATH", "DXVK_SHADER_CACHE_PATH",
+            "VKD3D_SHADER_CACHE_PATH", "FOSSILIZE_DUMP_PATH", "FOSSILIZE_DUMP_PATH_OVERRIDE"] {
+            cmd.env(key, &apps);
+        }
+        apply_for_root(&mut cmd, &game, 42, Ok(Some(clean.clone()))).unwrap();
+        let get = |key: &str| cmd.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v);
+        for (key, wanted) in [
+            ("STEAM_COMPAT_SHADER_PATH", cache.clone()), ("MESA_SHADER_CACHE_DIR", cache.clone()),
+            ("MESA_GLSL_CACHE_DIR", cache.clone()), ("VKD3D_SHADER_CACHE_PATH", cache.clone()),
+            ("__GL_SHADER_DISK_CACHE_PATH", cache.join("nvidiav1")),
+            ("DXVK_STATE_CACHE_PATH", cache.join("DXVK_state_cache")),
+            ("DXVK_SHADER_CACHE_PATH", cache.join("DXVK_state_cache")),
+            ("FOSSILIZE_DUMP_PATH", cache.join("fossilize")),
+        ] {
+            assert_eq!(get(key), Some(wanted.as_os_str()), "{key}");
+        }
+        assert!(get("FOSSILIZE_DUMP_PATH_OVERRIDE").is_none());
+        assert!(cache.join("nvidiav1").is_dir());
+        assert!(cache.join("DXVK_state_cache").is_dir());
+        // Reuse for plan assembly only while the private cache is still fresh.
+        assert!(prepare_private(&clean, 42).is_ok());
+        symlink(&apps, cache.join("DXVK_state_cache/alias")).unwrap();
+        assert!(prepare_private(&clean, 42).is_err());
+        assert!(!apps.join("shadercache").exists());
     }
 
     #[test]
