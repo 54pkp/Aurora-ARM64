@@ -2237,9 +2237,10 @@ fn steam_search_placeholder_uses_css_style_at_every_scale() {
         for text in ["Search for games or profiles...", "搜索游戏或个人资料……"] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 80.0));
             let bar = Rect::from_min_size(Pos2::ZERO, vec2(540.0 * css, 40.0 * css));
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_steam_search_placeholder(ui.painter(), bar, 42.0 * css, text, css, SpPalette::GREYNEUTRAL_11);
             });
+            out.textures_delta.clear();
             let ink = out.shapes.iter().find_map(|x| match &x.shape {
                 egui::Shape::Text(t) if t.galley.job.text == text => Some(t),
                 _ => None,
