@@ -403,6 +403,74 @@ fn show_recents_heading(odin_recents: bool, ready: bool, scroll: f32) -> bool {
     !odin_recents || !ready || !scroll.is_finite() || scroll > 1.0
 }
 
+// Independent delayed caption track; never tied to image or Hero loading.
+#[derive(Clone, Copy)]
+struct HomeLabelMotion {
+    page_epoch: u64,
+    focus: Option<Id>,
+    started: Option<f64>,
+}
+
+impl HomeLabelMotion {
+    fn sample(&mut self, page_epoch: u64, focus: Option<Id>, now: f64, moving: bool)
+        -> (f32, Option<std::time::Duration>)
+    {
+        let changed = self.focus != focus;
+        if self.page_epoch != page_epoch || !moving || focus.is_none() || !now.is_finite() {
+            *self = Self { page_epoch, focus, started: None };
+        } else if changed {
+            self.focus = focus;
+            self.started = Some(now);
+        }
+        let Some(started) = self.started else {
+            return (if focus.is_some() { 1.0 } else { 0.0 }, None);
+        };
+        let elapsed = now - started;
+        const DELAY: f64 = SpMotion::CAROUSEL_LABEL_DELAY_SECS as f64;
+        const DURATION: f64 = 0.500;
+        if elapsed < 0.0 || elapsed >= DELAY + DURATION {
+            self.started = None;
+            return (1.0, None);
+        }
+        if elapsed < DELAY {
+            return (0.0, Some(std::time::Duration::from_secs_f64(DELAY - elapsed)));
+        }
+        let alpha = super::super::ui_motion::cubic_bezier_steam_focus(
+            ((elapsed - DELAY) / DURATION) as f32,
+        );
+        (alpha, Some(std::time::Duration::from_secs_f64(
+            (DELAY + DURATION - elapsed).min(1.0 / 30.0),
+        )))
+    }
+}
+
+#[cfg(test)]
+mod carousel_label_motion_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_caption_is_bounded_and_retargets_without_background_frames() {
+        let a = Id::new("a");
+        let b = Id::new("b");
+        let mut m = HomeLabelMotion { page_epoch: 1, focus: Some(a), started: None };
+        assert_eq!(m.sample(1, Some(a), 0.0, true), (1.0, None));
+        let (alpha, next) = m.sample(1, Some(b), 1.0, true);
+        assert_eq!(alpha, 0.0);
+        assert!((next.unwrap().as_secs_f64() - 0.14).abs() < 1e-6);
+        assert_eq!(m.sample(1, Some(b), 1.139, true).0, 0.0);
+        let (alpha, next) = m.sample(1, Some(b), 1.39, true);
+        assert!((alpha - super::super::super::ui_motion::cubic_bezier_steam_focus(0.5)).abs() < 1e-5);
+        assert!(next.is_some());
+        assert_eq!(m.sample(1, Some(b), 1.641, true), (1.0, None));
+        assert_eq!(m.sample(1, Some(a), 2.0, true).0, 0.0);
+        assert_eq!(m.sample(1, Some(a), 2.1, false), (1.0, None));
+        assert_eq!(m.sample(1, Some(a), 2.2, true), (1.0, None));
+        assert_eq!(m.sample(1, None, 2.3, true), (0.0, None));
+        assert_eq!(m.sample(1, Some(b), 2.4, true).0, 0.0);
+        assert_eq!(m.sample(2, Some(b), 2.5, true), (1.0, None));
+    }
+}
+
 // Ordinary side drawers pause page input, but do not replace its visual scene.
 fn home_covered(bp: &BigPicture) -> bool {
     bp.in_game() || bp.osk_open() || bp.library_filter_drawer.is_some()
@@ -614,6 +682,8 @@ fn draw_inner_calibrated(
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
     if model.carousel.is_empty() {
+        ui.ctx().data_mut(|data| data.insert_temp(Id::unique("steam-home-carousel-caption-motion"),
+            HomeLabelMotion { page_epoch: bp.page_since.to_bits(), focus: None, started: None }));
         hero_motion::clear(ui.ctx());
         clear_home_header_glow(ui.ctx());
         sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, None);
@@ -764,11 +834,9 @@ fn draw_inner_calibrated(
     } else {
         SpMotion::CAROUSEL_GLOW_SECS
     };
-    let label_dur = if input.reduced_motion {
-        0.0
-    } else {
-        SpMotion::CAROUSEL_LABEL_DELAY_SECS
-    };
+    // A single caption belongs to the final focus after all Home regions
+    // register. No off-screen per-card animation or repaint work.
+    let mut caption_target = None;
 
     // Pass 1: Paint all unfocused cards first, with no label beneath them.
     let mut focused_entry: Option<usize> = None;
@@ -776,12 +844,6 @@ fn draw_inner_calibrated(
         if hit.focused {
             focused_entry = Some(idx);
             continue;
-        }
-        if !card_layout.is_go_to_library {
-            // Seed label animation state to `0.0` while unfocused so focus entry animates cleanly.
-            let _ = ui
-                .ctx()
-                .animate_bool_with_time(focus_id.with("sp-carousel-label"), false, label_dur);
         }
         if card_layout.rect.right() < clip.left() - 60.0 * s
             || card_layout.rect.left() > clip.right() + 60.0 * s
@@ -935,41 +997,24 @@ fn draw_inner_calibrated(
                 bp.focus.ring_around_clipped(shown, SpMetrics::RADIUS_SM * s, clip.intersect(view));
             }
 
-            let label_t = if input.reduced_motion {
-                1.0
-            } else {
-                ui.ctx()
-                    .animate_bool_with_time(focus_id.with("sp-carousel-label"), true, label_dur)
-                    .clamp(0.0, 1.0)
-            };
-            if label_t > 0.01 {
-                let caption = if calibrated_resting {
-                    if odin_featured {
-                        HomeCaptionStyle::OdinCalibratedFeatured(shown)
-                    } else {
-                        HomeCaptionStyle::OdinCalibratedPortrait(shown)
-                    }
-                } else if odin_resting {
-                    if odin_featured {
-                        HomeCaptionStyle::OdinFeatured(shown)
-                    } else {
-                        HomeCaptionStyle::OdinPortrait(shown)
-                    }
-                } else if input.odin_recents {
-                    HomeCaptionStyle::Odin
+            let caption = if calibrated_resting {
+                if odin_featured {
+                    HomeCaptionStyle::OdinCalibratedFeatured(shown)
                 } else {
-                    HomeCaptionStyle::Legacy
-                };
-                paint_focused_carousel_label(
-                    ui.painter(),
-                    layout.label_band_rect,
-                    card_layout.rect,
-                    card,
-                    label_t,
-                    calibrated_css.unwrap_or(s),
-                    caption,
-                );
-            }
+                    HomeCaptionStyle::OdinCalibratedPortrait(shown)
+                }
+            } else if odin_resting {
+                if odin_featured {
+                    HomeCaptionStyle::OdinFeatured(shown)
+                } else {
+                    HomeCaptionStyle::OdinPortrait(shown)
+                }
+            } else if input.odin_recents {
+                HomeCaptionStyle::Odin
+            } else {
+                HomeCaptionStyle::Legacy
+            };
+            caption_target = Some((*focus_id, card_layout.index, card_layout.rect, caption));
         }
     }
 
@@ -991,6 +1036,38 @@ fn draw_inner_calibrated(
         layout.label_band_rect.bottom() + LOWER_TABS_GAP * s
     };
     let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit, calibrated_css, portrait_art);
+    // The lower strip may steal focus in this very pass. Never animate or
+    // draw a stale carousel label as a result of registration order.
+    let caption_target = caption_target.filter(|(id, ..)| bp.focus.current == Some(*id));
+    let focus = caption_target.map(|(id, ..)| id);
+    let label_visible = caption_target.is_some_and(|(_, _, card_rect, _)| {
+        card_rect.intersect(clip).is_positive() && layout.label_band_rect.intersect(clip).is_positive()
+    });
+    let moving = label_visible && !input.reduced_motion
+        && ui.is_enabled() && ui.opacity() >= 0.99
+        && !home_covered(bp) && !home_under_drawer(bp) && !bp.launch_dialog
+        && bp.shortcut_picker.is_none() && super::super::handoff::focused(ui.ctx())
+        && !hero_motion::power_saver();
+    let page_epoch = bp.page_since.to_bits();
+    let (label_t, repaint) = ui.ctx().data_mut(|data| {
+        let key = Id::unique("steam-home-carousel-caption-motion");
+        let mut motion = data.get_temp::<HomeLabelMotion>(key)
+            .unwrap_or(HomeLabelMotion { page_epoch, focus, started: None });
+        let sample = motion.sample(page_epoch, focus, input.now, moving);
+        data.insert_temp(key, motion);
+        sample
+    });
+    if let Some(after) = repaint {
+        ui.ctx().request_repaint_after(after);
+    }
+    if label_visible && label_t > 0.0
+        && let Some((_, index, rect, caption)) = caption_target
+    {
+        paint_focused_carousel_label(
+            ui.painter(), layout.label_band_rect, rect, &model.carousel[index],
+            label_t, calibrated_css.unwrap_or(s), caption,
+        );
+    }
     let mut glow_bound = false;
     let uri = if backdrop == HomeBackdropStyle::Off {
         hero_motion::clear(ui.ctx());
@@ -2302,7 +2379,7 @@ fn paint_focused_carousel_label(
     s: f32,
     style: HomeCaptionStyle,
 ) {
-    if !primitives::rect_is_finite(label_band_rect) || alpha <= 0.01 {
+    if !primitives::rect_is_finite(label_band_rect) || !alpha.is_finite() || alpha <= 0.0 {
         return;
     }
     let odin_recents = !matches!(style, HomeCaptionStyle::Legacy);
@@ -2322,7 +2399,9 @@ fn paint_focused_carousel_label(
     };
     let visible_band = label_band_rect.intersect(p.clip_rect());
     if !primitives::rect_is_finite(visible_band) { return; }
-    let lift_y = (1.0 - alpha) * 4.0 * s;
+    // Official +4 -> -4 CSS translation, expressed relative to the
+    // already-calibrated settled (-4) baseline so existing geometry stays exact.
+    let lift_y = (1.0 - alpha.clamp(0.0, 1.0)) * 8.0 * s;
     let (clip, x, max_w) = featured.or(portrait).unwrap_or_else(|| {
         let band = visible_band;
         let min_label_w = 240.0 * s;
