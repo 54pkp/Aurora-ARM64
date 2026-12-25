@@ -38,32 +38,63 @@ export function setQaFocusReporter(fn) {
   qaGeneration++; qaQueued = false; qaText = qaTab = undefined;
 }
 const qaPrivate = /(?:\b(?:account|profile|chat|message|username|email|contact|authentication|credential)\b)|账号|帳號|聊天|邮件|郵件|password|passphrase|passcode|(?:\bpin\b)|activation|product[-_ ]?key|one[-_ ]?time|secret|token|steam[-_ ]?guard|recovery[-_ ]?code|密码|口令|激活|验证码|密钥|парол|contrase[ñn]a|mot de passe/i;
+const qaSensitive = "input[type=password],[data-private],[data-sensitive],[data-decky-secret]";
+const qaExcluded = "input,textarea,select,[contenteditable],[data-private],[data-sensitive],[data-decky-secret],.dfl-description";
+function sanitizeQaText(raw, limit) {
+  if (!raw) return "";
+  if (raw.length > 2048 || qaPrivate.test(raw) ||
+      /(?:\S+@\S+|[a-z][a-z0-9+.-]*:\/\/|www\.|[A-Z0-9]{5}(?:-[A-Z0-9]{5}){2,}|(?:^|\s)\d{4,8}(?:\s|$))/i.test(raw)) return null;
+  return [...raw.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ").trim()].slice(0, limit).join("");
+}
+// Read only visible label text. Never descend into a form, private subtree,
+// description, or nested field. An incomplete traversal is not an identity.
+function visibleTextOf(el, limit) {
+  if (!el || el.closest(qaExcluded) || !available(el)) return "";
+  const stack = [el];
+  let raw = "", count = 0;
+  while (stack.length) {
+    if (++count > 128) return null;
+    const n = stack.pop();
+    if (n.nodeType === 3) {
+      raw += n.nodeValue ?? "";
+      if (raw.length > 2048) return null;
+    } else if (n.nodeType === 1 && !n.matches(qaExcluded) && available(n) &&
+               (n === el || !n.matches(".dfl-field"))) {
+      const kids = n.childNodes ?? n.children;
+      if (kids.length + stack.length > 128 - count) return null;
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+  }
+  return sanitizeQaText(raw, limit);
+}
 function qaLabel(node, limit) {
-  if (!node || !available(node) || node.closest("input,textarea,select,[contenteditable],[data-private],[data-sensitive]")) return null;
-  if (node.querySelector("input,textarea,select,[contenteditable],[data-private],[data-sensitive]")) return null;
+  if (!node || !available(node) || node.closest(qaExcluded)) return null;
+  const field = node.closest(".dfl-field");
+  const isField = node === field && node.tabIndex >= 0;
   const role = node.getAttribute("role");
-  if (!["BUTTON","A","LABEL"].includes(node.tagName) &&
+  if (!isField && !["BUTTON","A","LABEL"].includes(node.tagName) &&
       !["button","tab","menuitem","switch","checkbox","radio","slider","option"].includes(role)) return null;
-  for (let p=node;p;p=p.parentElement) {
+  for (let p = node; p; p = p.parentElement) {
     for (const attr of ["aria-label","id","name","autocomplete","type"]) {
       if (qaPrivate.test(p.getAttribute?.(attr) ?? "")) return null;
     }
   }
-  let label = node.getAttribute("aria-label") ?? "";
-  if (!label) {
-    // textContent on a container includes invisible descendants and editable
-    // text. Walk only visible text leaves of this confirmed control.
-    const stack = [node]; let count = 0;
-    while (stack.length && count++ < 64 && label.length < 512) {
-      const n=stack.pop();
-      if (n.nodeType===3) { label+=(n.nodeValue ?? "").slice(0,512-label.length); continue; }
-      if (n.nodeType!==1 || !available(n)) continue;
-      const kids=n.childNodes ?? n.children ?? [];
-      for(let i=Math.min(kids.length,64)-1;i>=0;i--) stack.push(kids[i]);
-    }
+  if (field?.querySelector(qaSensitive) ||
+      (!isField && node.querySelector("input,textarea,select,[contenteditable]," + qaSensitive))) return null;
+  let fieldLabel = "";
+  if (field) {
+    const labelEl = Array.from(field.querySelectorAll(".dfl-label")).find(el => el.closest(".dfl-field") === field);
+    fieldLabel = visibleTextOf(labelEl, limit);
+    if (isField || fieldLabel === null) return fieldLabel || null;
   }
-  if (!label || label.length>2048 || qaPrivate.test(label) || /(?:\S+@\S+|https?:\/\/|[A-Z0-9]{5}(?:-[A-Z0-9]{5}){2,}|(?:^|\s)\d{4,8}(?:\s|$))/i.test(label)) return null;
-  return [...label.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g," ").trim()].slice(0,limit).join("") || null;
+  const aria = node.getAttribute("aria-label");
+  const own = aria ? sanitizeQaText(aria, limit) : visibleTextOf(node, limit);
+  if (own === null) return null; // a rejected label is not an icon-only action
+  if (!fieldLabel || own === fieldLabel || own.startsWith(fieldLabel + " · ")) return own || null;
+  if (own) return sanitizeQaText(fieldLabel + " · " + own, limit);
+  const controls = candidates(field).filter(el => el.closest(".dfl-field") === field);
+  const slot = controls.indexOf(node) + 1;
+  return slot ? sanitizeQaText(fieldLabel + " · #" + slot, limit) : null;
 }
 export function reportQaFocus() {
   if (!qaReporter || qaQueued) return;
@@ -480,13 +511,40 @@ export function back() {
   return true;
 }
 
-// Apply relaxed geometry only to direct siblings in an explicit horizontal flow.
-function horizontalFlow(from) {
-  const parent = from.parentElement;
-  if (!parent) return null;
-  if (parent.matches("[data-decky-flow=row],[data-decky-flow=horizontal],[role=tablist]")) return parent;
-  const {display, flexDirection} = getComputedStyle(parent);
-  return display === "flex" && (flexDirection === "row" || flexDirection === "row-reverse") ? parent : null;
+const rowStop = "[role=tabpanel],.dfl-body,.dfl-section,.dfl-modal";
+function singleLineField(node) {
+  return node?.matches(".dfl-field") && !node.matches(".dfl-below");
+}
+// A group can wrap each control in its own element. Select the innermost row
+// rather than requiring direct siblings or looking through a neighboring field.
+function horizontalScope(from, root, items, grid) {
+  const field = from.closest(".dfl-field");
+  if (field === from) return;
+  for (let el = from.parentElement; el && root.contains(el); el = el.parentElement) {
+    if (el === grid || el.matches(rowStop)) break;
+    const declared = el.matches("[data-decky-flow=row],[data-decky-flow=horizontal],[role=tablist]");
+    const {display, flexDirection, flexWrap} = getComputedStyle(el);
+    const flexRow = ["flex", "inline-flex"].includes(display) &&
+      (!flexDirection || flexDirection === "row" || flexDirection === "row-reverse");
+    // WebKit provides the computed wrap value. Without layout information use
+    // the conservative geometric line fallback, never assume separate lines align.
+    const nowrap = flexRow && flexWrap === "nowrap";
+    const fieldRow = el === field && singleLineField(field) &&
+      items.filter(n => n !== field && n.closest(".dfl-field") === field).length >= 2;
+    if (declared || nowrap || (flexRow && !flexWrap) || fieldRow)
+      return {el, singleLine: nowrap || singleLineField(field)};
+    if (el === field || el === root) break;
+  }
+}
+function rowOf(node, root) {
+  let row, field;
+  for (let el = node; el && root.contains(el); el = el.parentElement) {
+    if (el.matches(rowStop)) break;
+    if (el.matches(".dfl-row,.dfl-reorderable-item")) row = el;
+    if (!field && el.matches(".dfl-field")) field = el;
+    if (el === root) break;
+  }
+  return row ?? field;
 }
 
 // Scope two-dimensional navigation to the nearest declared/CSS grid. A
@@ -557,43 +615,58 @@ function neighbor(root, from, key) {
   };
   const a = rectOf(from);
   const items = candidates(root), grid = gridOf(from, root, gridCache);
-  if (grid) {
+  const field = from.closest(".dfl-field");
+  const flow = horizontal && horizontalScope(from, root, items, grid);
+  const nestedField = horizontal && grid && field && field !== grid && grid.contains(field);
+  if (grid && !flow && !nestedField) {
     const peer = gridPeer(items, root, grid, from, axis, positive, gridCache, rectOf);
     if (peer || horizontal) return peer;
     // Only leave the grid when there is no further visible row.
   }
-  const field = !horizontal && from.closest(".dfl-field");
-  const flow = horizontal && horizontalFlow(from);
-  const fallback = [];
-  let best, distance = Infinity;
+  const fromRow = !horizontal && !grid && rowOf(from, root);
+  let best, distance = Infinity, bestStep = Infinity, fallback, fallbackStep = Infinity;
   for (const node of items) {
-    if (grid && grid.contains(node)) continue;
+    if (grid && !flow && !nestedField && grid.contains(node)) continue;
     if (node === from || node.contains(from) || from.contains(node)) continue;
+    if (flow && !flow.el.contains(node)) continue;
+    if (horizontal && field && node.closest(".dfl-field") !== field) continue;
+    if (!horizontal && !grid && singleLineField(field) && node.closest(".dfl-field") === field) continue;
     const b = rectOf(node);
     const gap = positive ? b[start] - a[end] : a[start] - b[end];
     const cross = Math.max(a[low] - b[high], b[low] - a[high], 0);
     const center = Math.abs(a[low] + a[high] - b[low] - b[high]) / 2;
-    const sameFlow = flow && node.parentElement === flow;
-    if (sameFlow) {
+    if (flow) {
       const step = (b.left + b.right - a.left - a.right) * (positive ? 0.5 : -0.5);
-      if (!(step > 0) || cross > 4) continue;
-      // Heavily overlapping controls need a center-ordered fallback, but
-      // never jump to another flex line or move backwards in a reversed row.
-      if (center <= Math.max(4, Math.min(a.height, b.height) / 2)) fallback.push({node, step});
+      if (step <= 0 || (!flow.singleLine && cross > 4)) continue;
+      // If facing edges overlap heavily, choose by visual advance, not DOM
+      // order. A wrapped line with a small inter-line gap still isn't a peer.
+      if ((flow.singleLine || center <= Math.max(4, Math.min(a.height, b.height) / 2)) &&
+          step < fallbackStep) { fallback = node; fallbackStep = step; }
+      if (gap >= -6 && (gap < distance || (gap === distance && step < bestStep))) {
+        best = node; distance = gap; bestStep = step;
+      }
+      continue;
     }
-    if (gap < (sameFlow ? -6 : -2) || (horizontal && cross > (sameFlow ? 4 : 0))) continue;
-    // In a vertical settings list, adjacent rows can align their controls
-    // to opposite edges. Use lateral distance only to break same-row ties.
     const lateral = cross * 3 + center * 0.12;
-    const row = field && node.closest(".dfl-field");
-    const siblings = row && row !== field && row.parentElement === field.parentElement;
-    const score = gap + (siblings ? lateral / (1 + lateral) : lateral);
-    if (score < distance) {
-      distance = score;
-      best = node;
+    const row = fromRow && rowOf(node, root);
+    let advance = gap, tie = lateral;
+    if (row && row !== fromRow) {
+      const r = rectOf(fromRow), s = rectOf(row);
+      const rowGap = positive ? s.top - r.bottom : r.top - s.bottom;
+      if (rowGap >= -4) {
+        // Rank by row bounds, not the offset of a small control inside it.
+        advance = Math.max(0, rowGap);
+        tie = lateral / (1 + lateral);
+      } else if (Math.min(r.right, s.right) > Math.max(r.left, s.left)) {
+        if ((s.top + s.bottom - r.top - r.bottom) * (positive ? 1 : -1) < -4) continue;
+        tie = lateral / (1 + lateral);
+      }
     }
+    if (advance < -2 || (horizontal && cross > 0)) continue;
+    const score = advance + tie;
+    if (score < distance) { distance = score; best = node; }
   }
-  return best ?? fallback.sort((x, y) => x.step - y.step)[0]?.node;
+  return best ?? fallback;
 }
 
 function scroll(node, delta, horizontal = false) {

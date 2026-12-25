@@ -2724,6 +2724,110 @@ test("wrapped grid chooses a nearby ragged row before a farther aligned card and
   move("right"); assert.equal(active(),c); move("down"); assert.equal(active(),d);
 });
 
+// Post-layout rectangles: exercise the production React fields and move()
+// without relying on the synthetic DOM to lay out CSS or inherit styles.
+function re5Box(el, left, top, width, height) {
+  el.getBoundingClientRect = () => ({left, top, right:left + width, bottom:top + height, width, height});
+}
+
+test("mixed-width fields step one row at a time and horizontal focus cannot leave its row", t => {
+  const {api, h, mount, document, active, move} = setup(t);
+  const button = id => h("span", {key:id}, h(api.DialogButton, {id}, id));
+  mount(h(api.DialogBody, null,
+    h(api.PanelSectionRow, {id:"r1"}, h(api.Field, {label:"Row one"},
+      h("div", {style:{display:"inline-flex", flexDirection:"row-reverse", flexWrap:"nowrap"}},
+        button("firstIcon"), button("firstText")))),
+    h(api.Field, {id:"r2", label:"Row two"}, button("onlyIcon")),
+    h("div", {id:"r3", className:"dfl-reorderable-item"}, h(api.Field, {label:"Row three"},
+      button("lastText"), button("lastIcon"))),
+    h("button", {id:"unrelated"}, "Outside this list")));
+  const el = id => document.querySelector("[id=" + id + "]");
+  for (const [id, x, y, w, h] of [
+    ["r1",0,0,340,56], ["firstText",20,0,140,20], ["firstIcon",285,27,30,26],
+    ["r2",0,64,340,34], ["onlyIcon",286,65,30,29],
+    ["r3",0,112,340,59], ["lastText",18,113,130,24], ["lastIcon",285,143,30,25],
+    ["unrelated",350,64,40,30],
+  ]) re5Box(el(id),x,y,w,h);
+  el("firstText").focus();
+  const at = (key, id) => { move(key); assert.equal(active().getAttribute("id"), id, key); };
+  at("right","firstIcon"); at("right","firstIcon"); at("left","firstText");
+  at("down","onlyIcon"); at("left","onlyIcon"); at("right","onlyIcon");
+  at("down","lastIcon"); at("left","lastText"); at("left","lastText"); at("right","lastIcon");
+  at("up","onlyIcon"); at("up","firstIcon");
+});
+
+test("an inner row keeps its horizontal edge inside a surrounding two-dimensional grid", t => {
+  const {api, h, mount, document, move, active} = setup(t);
+  mount(h("div", {role:"grid"},
+    h(api.Field, {label:"Paired"},
+      h("span", {style:{display:"inline-flex",flexDirection:"row",flexWrap:"nowrap"}},
+        h(api.DialogButton, {id:"g1"}, "First"), h(api.DialogButton, {id:"g2"}, "Second"))),
+    h(api.Field, {label:"Single"}, h(api.DialogButton, {id:"g3"}, "Other"))));
+  const [a,b,c] = document.querySelectorAll("button");
+  [a,b,c].forEach((n,i)=>re5Box(n,120*i,0,100,32));
+  a.focus(); move("right"); assert.equal(active(),b); move("right"); assert.equal(active(),b);
+  c.focus(); move("left"); assert.equal(active(),c);
+});
+
+test("vertical field navigation crosses a full-width wrapper without skipping an offset row", t => {
+  const {api, h, mount, document, active, move} = setup(t);
+  mount(h(api.DialogBody, null,
+    h("div", null, h(api.ToggleField, {label:"Wide toggle", value:true})),
+    h(api.Field, {label:"Next row"}, h(api.DialogButton, {id:"near"}, "Near")),
+    h(api.PanelSectionRow, null, h(api.Field, {label:"Last row"}, h(api.DialogButton, {id:"far"}, "Far")))));
+  const [toggle, near, far] = document.querySelectorAll("button");
+  for (const [index,n] of [toggle,near,far].entries()) {
+    const y=index*45;
+    re5Box(n.closest(".dfl-row") ?? n.closest(".dfl-field"),0,y,400,36);
+    re5Box(n,index===1?0:340,y+2,48,30);
+  }
+  assert.equal(active(),toggle); move("down"); assert.equal(active(),near);
+  move("down"); assert.equal(active(),far); move("up"); assert.equal(active(),near);
+  move("up"); assert.equal(active(),toggle);
+});
+
+test("QA focus identifies only the current field, its usable control slot, and permitted visible labels", async t => {
+  const {api, h, mount, document, setQaFocusReporter, reportQaFocus} = setup(t);
+  const icon = id => h(api.DialogButton, {id}, h("svg",null,h("path",{d:"M0 0h10"})));
+  mount(h("section", null,
+    h(api.Field, {id:"sort", focusable:true, label:"Row A", description:"https://private.invalid/a"},
+      h(api.DialogButton, {id:"edit"}, "更新"), icon("more")),
+    h(api.Field, {label:"Row B"}, h("button", {disabled:true}, "Ignored"), icon("single")),
+    h(api.ButtonItem, {id:"btn", label:"Quality"}, "High"),
+    h(api.ToggleField, {label:"Night mode", value:true}),
+    h(api.DropdownItem, {id:"pick", label:"Theme", selectedOption:1, rgOptions:[{label:"Moon",data:1}]}),
+    h(api.Field, {label:"Outer"}, h(api.Field, {label:"Inner"}, icon("nested"))),
+    h(api.Field, {label:"https://private.invalid/no"}, h("button",{id:"badRow"},"Apply")),
+    h(api.Field, {label:"Nominal"}, h("button",{id:"badButton","aria-label":"secret passcode"},"Apply")),
+    h(api.Field, {label:"Hidden input"}, h("input",{type:"password",readOnly:true}), icon("privateIcon")),
+    h(api.Field, {label:"Hidden marker"}, h("span",{"data-decky-secret":true},"invisible"), icon("marked")),
+    h("button",{id:"outside"},"Standalone")));
+  const byId = id => document.querySelector("[id=" + id + "]");
+  const desc = document.querySelector(".dfl-description").firstChild;
+  const saved = Object.getOwnPropertyDescriptor(desc,"nodeValue");
+  Object.defineProperty(desc,"nodeValue",{configurable:true,get(){throw Error("description must not be read");}});
+  t.after(()=>Object.defineProperty(desc,"nodeValue",saved));
+  // Mount and focus are silent while local QA is off, even if reading a
+  // field label would throw. No hidden or private value is ever serialized.
+  const label = document.querySelector(".dfl-label").firstChild;
+  const original = Object.getOwnPropertyDescriptor(label,"nodeValue");
+  Object.defineProperty(label,"nodeValue",{configurable:true,get(){throw Error("QA is off");}});
+  byId("more").focus(); reportQaFocus(); await settle();
+  Object.defineProperty(label,"nodeValue",original);
+  const packets=[]; setQaFocusReporter(p=>packets.push({...p}));
+  const check = async (node, expected) => {
+    node.focus(); reportQaFocus(); await settle(); assert.equal(packets.at(-1).activeText,expected);
+  };
+  await check(byId("edit"),"Row A · 更新"); await check(byId("more"),"Row A · #2");
+  await check(byId("single"),"Row B · #1"); await check(byId("sort"),"Row A");
+  await check(byId("btn"),"Quality · High"); await check(document.querySelector("[role=switch]"),"Night mode");
+  assert.equal(byId("pick").getAttribute("aria-label"),"Theme · Moon");
+  await check(byId("pick"),"Theme · Moon"); await check(byId("nested"),"Inner · #1");
+  await check(byId("badRow"),null); await check(byId("badButton"),null);
+  await check(byId("privateIcon"),null); await check(byId("marked"),null);
+  await check(byId("outside"),"Standalone");
+});
+
 test("opt-in QA focus is deduplicated, bounded and never reads editable or hidden text", async t => {
   const {h,mount,document,setQaFocusReporter,reportQaFocus}=setup(t);
   const received=[];
