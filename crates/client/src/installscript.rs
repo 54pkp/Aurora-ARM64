@@ -47,8 +47,177 @@ enum Kind {
     Run(Vec<(PathBuf, String)>),
 }
 
+const QA_SCRIPT_PRESENT: &str = "Private QA play stopped: this game declares or contains an install script. Required installation steps cannot be skipped.";
+const QA_SCRIPT_UNKNOWN: &str = "Private QA play stopped: could not prove this installation has no install scripts.";
+const QA_SCRIPT_SCOPE: &str = "Private QA play stopped: the private play scope could not be verified for this game.";
+
+/// Before `pending`: only permit private QA play when the exact scoped app
+/// has no script declaration and a read-only discovery can prove absence.
+/// `None` from `pending` is NOT a substitute for this Result.
+pub(crate) fn qa_play_check(app: &OwnedApp, install_dir: &Path) -> Result<(), String> {
+    qa_play_check_scope(crate::store::qa_play_active(), crate::store::qa_play_root(app.app_id), app, install_dir)
+}
+
+fn qa_play_check_scope(active: bool, scope: std::io::Result<Option<PathBuf>>, app: &OwnedApp,
+    install_dir: &Path) -> Result<(), String> {
+    match scope.map_err(|_| QA_SCRIPT_SCOPE.to_owned())? {
+        None if !active => return Ok(()), // Ordinary play: never scan or change the existing script path.
+        Some(root) if active && root.is_absolute() && app.app_id != 0 => {}
+        _ => return Err(QA_SCRIPT_SCOPE.to_owned()),
+    }
+    // Even empty/invalid/dangling declarations are not evidence of absence.
+    if app.install_script.is_some() { return Err(QA_SCRIPT_PRESENT.to_owned()); }
+    #[cfg(target_os = "linux")]
+    { qa_script_discovery::check(install_dir) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = install_dir; Err(QA_SCRIPT_UNKNOWN.to_owned()) }
+}
+
+// The private QA scope is supported only on Linux. Never traverse through
+// links/nested mounts or rely on the permissive normal discovery (`walk`
+// flattens read errors and `is_script` samples only the first 256 bytes).
+#[cfg(target_os = "linux")]
+mod qa_script_discovery {
+    use super::{QA_SCRIPT_PRESENT,QA_SCRIPT_UNKNOWN};
+    use rustix::fs::{Mode,OFlags,ResolveFlags,open,openat,openat2};
+    use std::fs::{self,File,Metadata,OpenOptions};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
+    use std::path::{Component,Path,PathBuf};
+
+    // Bounds are conservative rejection limits, never permission to truncate
+    // discovery and call the remaining game script-free.
+    const MAX_DEPTH: usize = 64;
+    const MAX_ENTRIES: usize = 100_000;
+    const MAX_VDF: u64 = 2 * 1024 * 1024;
+    const MAX_VDF_TOTAL: u64 = 32 * 1024 * 1024;
+
+    fn unknown<T>(_: T) -> String { QA_SCRIPT_UNKNOWN.to_owned() }
+
+    fn fd_path(file: &File) -> PathBuf { PathBuf::from(format!("/proc/self/fd/{}",file.as_raw_fd())) }
+
+    // Every ancestor is opened without following a symlink. The actual game
+    // library can itself be a mount: only *nested* mount crossings inside the
+    // selected installation are rejected by child().
+    fn root(dir: &Path) -> Result<File,String> {
+        let flags=OFlags::PATH|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC;
+        let mut parts=dir.components();
+        if parts.next()!=Some(Component::RootDir) { return Err(unknown(())); }
+        let mut current=File::from(open("/",flags,Mode::empty()).map_err(unknown)?);
+        let mut count=0;
+        for part in parts {
+            let Component::Normal(name)=part else {return Err(unknown(()))};
+            current=File::from(openat(&current,name,flags,Mode::empty()).map_err(unknown)?);
+            count+=1;
+        }
+        if count==0 {return Err(unknown(()));}
+        Ok(current)
+    }
+
+    fn child(parent:&File,name:&std::ffi::OsStr)->Result<File,String> {
+        openat2(parent,name,OFlags::PATH|OFlags::NOFOLLOW|OFlags::CLOEXEC,Mode::empty(),
+            ResolveFlags::BENEATH|ResolveFlags::NO_SYMLINKS|ResolveFlags::NO_XDEV)
+            .map(File::from).map_err(unknown)
+    }
+
+    fn unchanged(before:&Metadata,after:&Metadata)->bool {
+        before.dev()==after.dev() && before.ino()==after.ino() && before.mode()==after.mode()
+            && before.len()==after.len() && before.mtime()==after.mtime() && before.mtime_nsec()==after.mtime_nsec()
+            && before.ctime()==after.ctime() && before.ctime_nsec()==after.ctime_nsec()
+            && before.nlink()==after.nlink()
+    }
+
+    fn named_script(name:&str)->bool {
+        // A script-like name alone is sufficient to deny, even if the entry
+        // is a directory, link, unreadable, or has an unexpected extension.
+        let compact:String=name.chars().filter(|c|c.is_ascii_alphanumeric()).map(|c|c.to_ascii_lowercase()).collect();
+        compact.contains("installscript")
+    }
+
+    fn inspect_vdf(file:&File,before:&Metadata,remaining:&mut u64)->Result<(),String> {
+        if !before.is_file() || before.nlink()!=1 || before.len()>MAX_VDF || before.len()>*remaining {
+            return Err(unknown(()));
+        }
+        // Reopen the pinned regular object via our own descriptor, never by
+        // its game-controlled path. NONBLOCK prevents a special-file hang.
+        let mut read=OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK|libc::O_CLOEXEC)
+            .open(fd_path(file)).map_err(unknown)?;
+        if !unchanged(before,&read.metadata().map_err(unknown)?) {return Err(unknown(()));}
+        let mut data=Vec::new();
+        (&mut read).take(MAX_VDF.min(*remaining)+1).read_to_end(&mut data).map_err(unknown)?;
+        if data.len() as u64!=before.len() || !unchanged(before,&read.metadata().map_err(unknown)?) {
+            return Err(unknown(()));
+        }
+        *remaining-=data.len() as u64;
+        inspect_text(&data)
+    }
+
+    pub(super) fn inspect_text(data:&[u8])->Result<(),String> {
+        let text=std::str::from_utf8(data).map_err(unknown)?.trim_start_matches('\u{feff}');
+        let lower=text.to_ascii_lowercase();
+        // Includes, conditionals and embedded NULs may make a parser's
+        // apparent empty result ambiguous. Do not resolve external files.
+        if lower.contains("installscript") {return Err(QA_SCRIPT_PRESENT.to_owned());}
+        if text.trim().is_empty() || text.contains('\0') || lower.contains("#include")
+            || lower.contains("#base") || text.contains('[') || text.contains(']') {
+            return Err(unknown(()));
+        }
+        let parsed=vdf::parse(text).map_err(unknown)?;
+        if parsed.0.is_empty() {return Err(unknown(()));}
+        fn script(obj:&vdf::Obj)->bool {
+            obj.iter().any(|(key,value)|key.eq_ignore_ascii_case("installscript") || value.as_obj().is_some_and(script))
+        }
+        if script(&parsed) {return Err(QA_SCRIPT_PRESENT.to_owned());}
+        Ok(())
+    }
+
+    fn walk(dir:&File,depth:usize,entries:&mut usize,remaining:&mut u64)->Result<(),String> {
+        if depth>MAX_DEPTH {return Err(unknown(()));}
+        let before=dir.metadata().map_err(unknown)?;
+        if !before.is_dir() {return Err(unknown(()));}
+        for entry in fs::read_dir(fd_path(dir)).map_err(unknown)? {
+            let entry=entry.map_err(unknown)?;
+            *entries+=1;
+            if *entries>MAX_ENTRIES {return Err(unknown(()));}
+            let os=entry.file_name();
+            let name=os.to_str().ok_or_else(||unknown(()))?;
+            if named_script(name) {return Err(QA_SCRIPT_PRESENT.to_owned());}
+            let vdf_name=Path::new(name).extension().is_some_and(|ext|ext.eq_ignore_ascii_case("vdf"));
+            let file=child(dir,&os)?;
+            let meta=file.metadata().map_err(unknown)?;
+            if meta.is_dir() {
+                if vdf_name {return Err(unknown(()));}
+                walk(&file,depth+1,entries,remaining)?;
+            } else if meta.is_file() {
+                if vdf_name {inspect_vdf(&file,&meta,remaining)?;}
+            } else {
+                return Err(unknown(())); // links, FIFOs, sockets, devices: unknown even with ordinary-looking names
+            }
+            let latest=child(dir,&os)?.metadata().map_err(unknown)?;
+            if !unchanged(&meta,&latest) {return Err(unknown(()));}
+        }
+        if !unchanged(&before,&dir.metadata().map_err(unknown)?) {return Err(unknown(()));}
+        Ok(())
+    }
+
+    pub(super) fn check(install_dir:&Path)->Result<(),String> {
+        let dir=root(install_dir)?;
+        let before=dir.metadata().map_err(unknown)?;
+        let mut entries=0;
+        let mut remaining=MAX_VDF_TOTAL;
+        walk(&dir,0,&mut entries,&mut remaining)?;
+        if !unchanged(&before,&root(install_dir)?.metadata().map_err(unknown)?) {return Err(unknown(()));}
+        Ok(())
+    }
+}
+
 /// Steps still to do before `app` starts, or `None`.
 pub fn pending(app: &OwnedApp, install_dir: &Path) -> Option<Pending> {
+    // The launch caller MUST propagate qa_play_check first. A private scope
+    // never probes in_prefix, reads real registry/completion state or runs
+    // install scripts. A required script is a hard launch error, not TRIED.
+    if crate::store::qa_play_active() {return None;}
     let mut tried = TRIED.lock().unwrap();
     if tried.contains(&app.app_id) {
         return None;
@@ -628,6 +797,85 @@ mod elevated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w114_private_qa_scope_and_declared_script_fail_closed_without_probing() {
+        let absent=Path::new("not-an-installed-game");
+        let root=if cfg!(windows) {PathBuf::from(r"C:\synthetic-qa-scope")} else {PathBuf::from("/synthetic-qa-scope")};
+        let mut app=OwnedApp {app_id:12345,install_script:Some("required.vdf".to_owned()),..Default::default()};
+        // In ordinary mode the existence of an install script or absent path
+        // cannot change the old path: the old pending logic remains in charge.
+        assert_eq!(qa_play_check_scope(false,Ok(None),&app,absent),Ok(()));
+        assert_eq!(qa_play_check_scope(true,Ok(None),&app,absent),Err(QA_SCRIPT_SCOPE.to_owned()));
+        assert_eq!(qa_play_check_scope(false,Ok(Some(root.clone())),&app,absent),Err(QA_SCRIPT_SCOPE.to_owned()));
+        assert_eq!(qa_play_check_scope(true,Err(std::io::ErrorKind::PermissionDenied.into()),&app,absent),Err(QA_SCRIPT_SCOPE.to_owned()));
+        assert_eq!(qa_play_check_scope(true,Ok(Some(PathBuf::from("relative"))),&app,absent),Err(QA_SCRIPT_SCOPE.to_owned()));
+        for declared in ["required.vdf","","../unknown","missing/file.vdf"] {
+            app.install_script=Some(declared.into());
+            assert_eq!(qa_play_check_scope(true,Ok(Some(root.clone())),&app,absent),Err(QA_SCRIPT_PRESENT.to_owned()));
+        }
+        app.app_id=0;
+        assert_eq!(qa_play_check_scope(true,Ok(Some(root)),&app,absent),Err(QA_SCRIPT_SCOPE.to_owned()));
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w114_private_qa_script_discovery_scans_all_vdfs_without_side_effects() {
+        let fixture=tempfile::tempdir().unwrap();
+        let dir=std::fs::canonicalize(fixture.path()).unwrap();
+        let nested=dir.join("a/b/c/d/e");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("game.bin"),b"synthetic, not a program").unwrap();
+        let ordinary=br#""settings" { "language" "english" }"#;
+        std::fs::write(nested.join("settings.VDF"),ordinary).unwrap();
+        let app=OwnedApp {app_id:12345,..Default::default()};
+        let private=dir.join("not-created-scope");
+        assert_eq!(qa_play_check_scope(true,Ok(Some(private.clone())),&app,&dir),Ok(()));
+        assert!(!private.exists()); // the detector neither creates a prefix nor completion markers
+        assert_eq!(std::fs::read(nested.join("settings.VDF")).unwrap(),ordinary);
+        let late=format!("// {}\n\"InStAlLsCrIpT\" {{}}", "x".repeat(512));
+        std::fs::write(nested.join("other.vdf"),late).unwrap();
+        assert_eq!(qa_play_check_scope(true,Ok(Some(private)),&app,&dir),Err(QA_SCRIPT_PRESENT.to_owned()));
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w114_private_qa_discovery_rejects_script_dirs_links_unknown_vdf_and_bounds() {
+        use std::os::unix::fs::symlink;
+        let fixture=tempfile::tempdir().unwrap();
+        let dir=std::fs::canonicalize(fixture.path()).unwrap();
+        let named=dir.join("named"); std::fs::create_dir_all(named.join("Install_Script.VdF")).unwrap();
+        assert_eq!(qa_script_discovery::check(&named),Err(QA_SCRIPT_PRESENT.to_owned()));
+        let vd=dir.join("vdf-dir"); std::fs::create_dir_all(vd.join("ordinary.VDF")).unwrap();
+        assert_eq!(qa_script_discovery::check(&vd),Err(QA_SCRIPT_UNKNOWN.to_owned()));
+        let outside=dir.join("other-fixture"); std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("not-script.vdf"),br#""settings" {}"#).unwrap();
+        let linked=dir.join("linked"); std::fs::create_dir(&linked).unwrap();
+        symlink(&outside,linked.join("ordinary-directory")).unwrap();
+        assert_eq!(qa_script_discovery::check(&linked),Err(QA_SCRIPT_UNKNOWN.to_owned()));
+        let dangling=dir.join("dangling"); std::fs::create_dir(&dangling).unwrap();
+        symlink(dir.join("missing"),dangling.join("ordinary.vdf")).unwrap();
+        assert_eq!(qa_script_discovery::check(&dangling),Err(QA_SCRIPT_UNKNOWN.to_owned()));
+        let alias=dir.join("root-alias"); symlink(&outside,&alias).unwrap();
+        assert_eq!(qa_script_discovery::check(&alias),Err(QA_SCRIPT_UNKNOWN.to_owned()));
+        let malformed=dir.join("malformed"); std::fs::create_dir(&malformed).unwrap();
+        std::fs::write(malformed.join("unknown.vdf"),[0xff,0x00]).unwrap();
+        assert_eq!(qa_script_discovery::check(&malformed),Err(QA_SCRIPT_UNKNOWN.to_owned()));
+        let too_big=dir.join("oversized"); std::fs::create_dir(&too_big).unwrap();
+        let file=std::fs::File::create(too_big.join("unknown.vdf")).unwrap(); file.set_len(3*1024*1024).unwrap();
+        assert_eq!(qa_script_discovery::check(&too_big),Err(QA_SCRIPT_UNKNOWN.to_owned()));
+        assert_eq!(qa_script_discovery::check(&dir.join("missing-installation")),Err(QA_SCRIPT_UNKNOWN.to_owned()));
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w114_private_qa_vdf_uncertainty_is_not_a_negative_proof() {
+        for unknown in [b"".as_slice(),b"\"broken\" {",b"#base \"elsewhere.vdf\"",b"\"settings\" {} [unfinished",b"\"settings\" {\"x\" \"\0\"}"] {
+            assert_eq!(qa_script_discovery::inspect_text(unknown),Err(QA_SCRIPT_UNKNOWN.to_owned()));
+        }
+        assert_eq!(qa_script_discovery::inspect_text(b"// comment\n\"INSTALLSCRIPT\" {}"),Err(QA_SCRIPT_PRESENT.to_owned()));
+        assert_eq!(qa_script_discovery::inspect_text(b"\"settings\" {\"name\" \"ok\"}"),Ok(()));
+    }
 
     #[test]
     fn expands_and_maps_install_dir() {
