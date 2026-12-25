@@ -1936,20 +1936,12 @@ fn build_main_menu_model(
         can_switch_windows,
     });
 
-    let online_friends = state
-        .friends
-        .iter()
-        .filter(|(id, relation)| {
-            **relation == model::Relationship::Friend
-                && state.personas.get(id).is_some_and(friend_is_online)
-        })
-        .count();
-
     MainMenuModel {
         active_route,
         running_game,
-        online_friends,
-        active_downloads: active_download_count(state),
+        // No verified update provider is available at this boundary yet.
+        // Never derive a client/system update from game downloads.
+        settings_update_pending: false,
     }
 }
 
@@ -3132,8 +3124,7 @@ mod power_tests {
         let model = MainMenuModel {
             active_route: MainMenuRoute::Home,
             running_game: None,
-            online_friends: 0,
-            active_downloads: 0,
+            settings_update_pending: false,
         };
         let paint = |menu: &mut Menu, now| {
             let Some((extent, _)) = drawer_position(
@@ -3967,7 +3958,7 @@ mod power_tests {
                 app_id, name: "Anonymous game".into(), icon_uri: None,
                 in_game: true, notes_available: false, can_switch_windows: false,
             }),
-            online_friends: 0, active_downloads: 0,
+            settings_update_pending: false,
         };
         let mut menu = Menu::new(0.0);
         menu.nav_sounds = false;
@@ -4061,8 +4052,7 @@ mod power_tests {
         let model = steam_ui::main_menu::MainMenuModel {
             active_route: steam_ui::main_menu::MainMenuRoute::Home,
             running_game: None,
-            online_friends: 2,
-            active_downloads: 1,
+            settings_update_pending: true,
         };
         let rows = steam_ui::main_menu::build_idle_menu_rows(&model);
         assert_eq!(rows.len(), 8);

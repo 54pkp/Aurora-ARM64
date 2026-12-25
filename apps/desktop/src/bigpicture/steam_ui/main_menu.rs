@@ -69,7 +69,7 @@ pub(crate) struct MainMenuRow {
     pub id: Id,
     pub icon: &'static str,
     pub label: String,
-    pub badge: String,
+    pub end_mark: &'static str,
     pub active_route: bool,
     pub danger: bool,
     pub target: MainMenuTarget,
@@ -92,8 +92,7 @@ pub(crate) struct MainMenuRunningGame {
 pub(crate) struct MainMenuModel {
     pub active_route: MainMenuRoute,
     pub running_game: Option<MainMenuRunningGame>,
-    pub online_friends: usize,
-    pub active_downloads: usize,
+    pub settings_update_pending: bool,
 }
 
 /// Pure geometry metrics for the `240px` Left Steam Main Menu drawer.
@@ -208,27 +207,24 @@ impl IdleLauncherGrid {
     }
 }
 
+// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges
+#[inline]
+fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
+    debug_assert!(token.starts_with('#'));
+    fallback.to_owned()
+}
+
 /// Build the exact 8 permanent idle SteamOS Left Main Menu rows in official order:
 /// `[Home, Library, Store, Friends & Chat, Media, Downloads, Settings, Power]`.
 /// Guaranteed ZERO top profile header row and ZERO bottom "Exit Big Picture" row.
 pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
-    let friends_badge = if model.online_friends > 0 {
-        model.online_friends.to_string()
-    } else {
-        String::new()
-    };
-    let downloads_badge = if model.active_downloads > 0 {
-        model.active_downloads.to_string()
-    } else {
-        String::new()
-    };
 
     [
         MainMenuRow {
             id: main_menu_item_id("home"),
             icon: icons::HOUSE,
-            label: t!("Home").to_owned(),
-            badge: String::new(),
+            label: re5_steam_loc_or("#Menu_Home", t!("Home")),
+            end_mark: "",
             active_route: model.active_route == MainMenuRoute::Home,
             danger: false,
             target: MainMenuTarget::Tab(Tab::Home),
@@ -236,8 +232,8 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("library"),
             icon: icons::BOOKS,
-            label: t!("Library").to_owned(),
-            badge: String::new(),
+            label: re5_steam_loc_or("#StartPage_Library", t!("Library")),
+            end_mark: "",
             active_route: model.active_route == MainMenuRoute::Library,
             danger: false,
             target: MainMenuTarget::Tab(Tab::Library),
@@ -245,8 +241,8 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("store"),
             icon: icons::STORE,
-            label: t!("Store").to_owned(),
-            badge: String::new(),
+            label: re5_steam_loc_or("#StartPage_Store", t!("Store")),
+            end_mark: "",
             active_route: model.active_route == MainMenuRoute::Store,
             danger: false,
             target: MainMenuTarget::Tab(Tab::Store),
@@ -254,8 +250,8 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("friends"),
             icon: icons::USERS,
-            label: t!("Friends & Chat").to_owned(),
-            badge: friends_badge,
+            label: re5_steam_loc_or("#Menu_FriendsChat", t!("Friends & Chat")),
+            end_mark: "",
             active_route: model.active_route == MainMenuRoute::Friends,
             danger: false,
             target: MainMenuTarget::Tab(Tab::Friends),
@@ -263,8 +259,8 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("media"),
             icon: icons::IMAGE,
-            label: t!("Media").to_owned(),
-            badge: String::new(),
+            label: re5_steam_loc_or("#MainTabsMedia", t!("Media")),
+            end_mark: "",
             active_route: model.active_route == MainMenuRoute::Media,
             danger: false,
             target: MainMenuTarget::Media,
@@ -272,8 +268,8 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("downloads"),
             icon: icons::DOWNLOAD,
-            label: t!("Downloads").to_owned(),
-            badge: downloads_badge,
+            label: re5_steam_loc_or("#MainTabsDownload", t!("Downloads")),
+            end_mark: "",
             active_route: model.active_route == MainMenuRoute::Downloads,
             danger: false,
             target: MainMenuTarget::Tab(Tab::Downloads),
@@ -281,8 +277,8 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("settings"),
             icon: icons::GEAR,
-            label: t!("Settings").to_owned(),
-            badge: String::new(),
+            label: re5_steam_loc_or("#Menu_Settings", t!("Settings")),
+            end_mark: if model.settings_update_pending { "!" } else { "" },
             active_route: model.active_route == MainMenuRoute::Settings,
             danger: false,
             target: MainMenuTarget::Settings,
@@ -290,8 +286,8 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("power"),
             icon: icons::POWER,
-            label: t!("Power").to_owned(),
-            badge: String::new(),
+            label: re5_steam_loc_or("#Menu_Power", t!("Power")),
+            end_mark: "",
             active_route: false,
             danger: false,
             target: MainMenuTarget::Power,
@@ -307,7 +303,7 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
     let mut add = |key: &str, icon: &'static str, label: &str, target, danger| {
         rows.push(MainMenuRow {
             id: main_menu_item_id(key), icon, label: label.to_owned(),
-            badge: String::new(), active_route: false, danger, target,
+            end_mark: "", active_route: false, danger, target,
         });
     };
     // Outside the in-game surface, Leave would exit Big Picture, not resume.
@@ -351,7 +347,7 @@ fn running_game_entry(running: &MainMenuRunningGame, opened: bool) -> MainMenuRo
         } else {
             running.name.clone()
         },
-        badge: icons::CARET_RIGHT.to_owned(),
+        end_mark: icons::CARET_RIGHT,
         active_route: opened,
         danger: false,
         target: MainMenuTarget::OpenRunningGame(running.app_id),
@@ -413,7 +409,7 @@ fn paint_menu_row(
         paint::qa_record_menu_control(p, row.id, rect.intersect(body_clip), label);
     }
     paint_main_menu_row_face(
-        p, rect, pane, s, &row.label, &row.badge, row.icon, row.danger,
+        p, rect, pane, s, &row.label, row.end_mark, row.icon, row.danger,
         row.active_route, matches!(row.target, MainMenuTarget::OpenRunningGame(_)),
         focused, glow, high_contrast, content_scale,
         |icon_rect| icon_uri.is_some_and(|uri| w::paint_cover(ui, icon_rect, uri, CornerRadius::ZERO)),
@@ -758,8 +754,7 @@ mod tests {
         MainMenuModel {
             active_route,
             running_game: None,
-            online_friends: 4,
-            active_downloads: 2,
+            settings_update_pending: false,
         }
     }
 
@@ -843,9 +838,13 @@ mod tests {
         let other_rows = build_idle_menu_rows(&sample_idle_model(MainMenuRoute::Other));
         assert_eq!(other_rows.iter().filter(|r| r.active_route).count(), 0);
 
-        // Badges reflect online friends and active downloads.
-        assert_eq!(rows[3].badge, "4");
-        assert_eq!(rows[5].badge, "2");
+        // Idle rows never carry social or download counts. Only the Settings
+        // row can carry a pending system/client update mark.
+        assert!(rows.iter().all(|row| row.end_mark.is_empty()));
+        let pending = MainMenuModel { settings_update_pending: true, ..model };
+        let rows_pending = build_idle_menu_rows(&pending);
+        assert_eq!(rows_pending.iter().filter(|row| !row.end_mark.is_empty()).count(), 1);
+        assert_eq!(rows_pending[6].end_mark, "!");
 
         // INSTANT-FAIL REDLINE: ZERO "Exit Big Picture" / "leave" row and ZERO "user-header" profile row.
         assert!(rows.iter().all(|r| r.id != main_menu_item_id("leave")));
@@ -904,7 +903,7 @@ mod tests {
                         assert!(t.galley.elided);
                         assert_eq!(t.galley.rows.len(), 1);
                         title_right = Some(sh.clip_rect.right());
-                    } else if t.galley.job.text == entry.badge {
+                    } else if t.galley.job.text == entry.end_mark {
                         caret_left = Some(t.pos.x);
                     }
                 }
@@ -1044,7 +1043,7 @@ mod tests {
 
         let shapes = collect_shapes(&out1.shapes);
         let mut saw_media = false;
-        let mut saw_friends_badge = false;
+        let mut saw_friends = false;
         for shape in &shapes {
             if let egui::Shape::Text(text) = shape {
                 let s = text.galley.job.text.trim();
@@ -1059,16 +1058,12 @@ mod tests {
                     saw_media = true;
                     assert!((text.pos.x - 60.0).abs() <= 1.0, "30px left inset, then icon/gap");
                 }
-                if s == "4" {
-                    saw_friends_badge = true;
-                    let right = text.pos.x + text.galley.size().x;
-                    // Wave 25's menu_trailing_inset yields the 50px trailing gutter down to
-                    // 6px when a label needs room, keeping the badge within [190, 234]px.
-                    assert!(
-                        right >= 190.0 - 1.0 && right <= 234.0 + 1.0,
-                        "badge right edge {right} escaped [190, 234]px trailing inset band"
-                    );
+                if s == t!("Friends & Chat") {
+                    saw_friends = true;
                 }
+                assert!(!s.chars().all(|c| c.is_ascii_digit()) || s.is_empty(),
+                    "forbidden numeric counter painted: {s}");
+                assert_ne!(s, "!", "no update mark without verified pending state");
                 assert!(
                     text.pos.y >= 40.0 - 1e-3 && text.pos.y <= 680.0 + 1e-3,
                     "menu text `{s}` at y={} escaped 40px top/bottom chrome bounds",
@@ -1076,7 +1071,7 @@ mod tests {
                 );
             }
         }
-        assert!(saw_friends_badge, "online friends count must still be painted");
+        assert!(saw_friends, "Friends & Chat row must still be painted");
         assert!(saw_media, "Left Steam Main Menu must render `Media` item");
 
         // Frame 2: `A` press on focused `home` activates `Tab::Home`.
@@ -1163,6 +1158,21 @@ mod tests {
         );
         out4.textures_delta.clear();
         assert_eq!(target_library, Some(MainMenuTarget::Tab(Tab::Library)));
+    }
+
+    #[test]
+    fn main_menu_reference_scene_geometry_is_exact_at_142dpr() {
+        let s = 1.42;
+        // Reference viewport height is 763 CSS; its menu ends at CSS y=722.5.
+        let drawer = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 722.5) * s);
+        let layout = compute_main_menu_layout(drawer, s, false);
+        assert!((layout.width / s - 240.0).abs() < 0.01);
+        assert!((layout.bounds.top() / s - 40.0).abs() < 0.01);
+        assert!((layout.bounds.height() / s - 682.5).abs() < 0.01);
+        assert!((layout.row_height / s - 48.0).abs() < 0.01);
+        assert_eq!(SpPalette::GREYNEUTRAL_2, egui::Color32::from_rgb(14, 20, 27));
+        assert_eq!(SpPalette::GREYNEUTRAL_12, egui::Color32::from_rgb(184, 188, 191));
+        assert_eq!(SpPalette::BLUE_8, egui::Color32::from_rgb(26, 159, 255));
     }
 
     #[test]

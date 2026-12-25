@@ -6,11 +6,9 @@ use egui::{Align2, Color32, CornerRadius, Mesh, Painter, Rect, Shape, Stroke, Ve
 /// `rgba(0, 0, 0, 0.70)` dim paired with `8 CSS px` (`σ ≈ 11.36px` at `1.42×`)
 /// right-hand Gaussian backdrop blur matching `home.steam-menu.{home,settings}.png`.
 pub(crate) const LAUNCHER_BACKDROP_DIM: f32 = 0.70;
-#[allow(dead_code, reason = "consumed by native main_menu and shared headless backdrop glue")]
 pub(crate) const LAUNCHER_BACKDROP_BLUR_CSS_PX: f32 = 8.0;
 
 /// Exposed right-hand launcher canvas to the right of the sliding Left Menu panel.
-#[allow(dead_code, reason = "consumed by native main_menu and shared headless backdrop glue")]
 pub(crate) fn launcher_exposed_backdrop_rect(bounds: Rect, panel_right: f32) -> Rect {
     if !primitives::rect_is_finite(bounds) || !panel_right.is_finite() {
         return Rect::NOTHING;
@@ -281,7 +279,7 @@ pub(super) fn paint_main_menu_row_face(
     pane: MenuPane,
     s: f32,
     label: &str,
-    badge: &str,
+    end_mark: &str,
     icon: &str,
     danger: bool,
     active_route: bool,
@@ -383,13 +381,13 @@ pub(super) fn paint_main_menu_row_face(
         SpPalette::GREYNEUTRAL_12
     };
 
-    let badge_fg = if focused && high_contrast {
-        SpPalette::FOCUS_INK
-    } else if focused {
-        SpPalette::HIGH_EMPHASIS
-    } else {
-        SpPalette::GREYNEUTRAL_12
-    };
+    // Only a running-game disclosure caret or the verified Settings update
+    // indicator is accepted at the shared desktop/headless paint boundary.
+    let settings_mark = matches!(pane, MenuPane::Root)
+        && !running_title && icon == icons::GEAR && end_mark == "!";
+    let disclosure = matches!(pane, MenuPane::Root)
+        && running_title && end_mark.chars().count() == 1
+        && end_mark.chars().all(|glyph| (0xe000..=0xf8ff).contains(&(glyph as u32)));
 
     let (pad_left, pad_right) = pane.row_insets(rect.width(), s);
     let cy = rect.center().y;
@@ -414,13 +412,15 @@ pub(super) fn paint_main_menu_row_face(
         );
     }
 
-    let badge_font = w::font_medium(SpTypography::ACTIVITY_META * s);
-    let badge_w = if badge.is_empty() {
-        0.0
+    let mark_font = w::font_medium(SpTypography::ACTIVITY_META * s);
+    let mark_w = if settings_mark {
+        (14.0 * s).min(rect.width() * 0.28)
+    } else if disclosure {
+        paint::text_width(p, end_mark, mark_font.clone()).min(rect.width() * 0.28)
     } else {
-        paint::text_width(p, badge, badge_font.clone()).min(rect.width() * 0.28)
+        0.0
     };
-    let badge_gap = if badge_w > 0.0 { 8.0 * s } else { 0.0 };
+    let mark_gap = if mark_w > 0.0 { 8.0 * s } else { 0.0 };
 
     // Keep a single icon/label column through the focus animation (x=60 idle, x=63.4 at 1.1x).
     let label_x = rect.left()
@@ -438,7 +438,7 @@ pub(super) fn paint_main_menu_row_face(
     };
     let size = SpTypography::MENU_ITEM * s * content_scale;
     let measured = paint::text_width(p, label, label_font(size));
-    let room = rect.right() - badge_w - badge_gap - label_x;
+    let room = rect.right() - mark_w - mark_gap - label_x;
     let pad_right = menu_trailing_inset(room, measured, pad_right, 6.0 * s);
     let width = (room - pad_right).max(1.0);
     let fitted = size * (width / measured.max(1.0)).clamp(0.84, 1.0);
@@ -487,22 +487,26 @@ pub(super) fn paint_main_menu_row_face(
         label_painter.galley(pos2(label_x, y), galley, fg);
     }
 
-    if badge_w > 0.0 {
+    if settings_mark && mark_w > 0.0 {
+        let center = pos2(rect.right() - pad_right - mark_w * 0.5, cy);
+        let radius = (mark_w * 0.5).min(rect.height() * 0.25);
+        p.circle_filled(center, radius, SpPalette::BATTERY_LOW_YELLOW);
+        p.text(center, Align2::CENTER_CENTER, "!", w::font(radius * 1.6), SpPalette::GREYNEUTRAL_2);
+    } else if disclosure && mark_w > 0.0 {
         paint::line(
             p,
             pos2(rect.right() - pad_right, cy),
             Align2::RIGHT_CENTER,
-            badge,
-            badge_font,
-            badge_fg,
-            badge_w,
+            end_mark,
+            mark_font,
+            fg,
+            mark_w,
         );
     }
 }
 
 /// Subtle upward bottom shadow above the 40–41.5 CSS px footer (`sp.css` mod 18831:
 /// `box-shadow: 0px -4px 10px 0px rgba(0, 0, 0, 0.25)` on `.BottomMask`).
-#[allow(dead_code, reason = "consumed by native main_menu and shared headless backdrop glue")]
 pub(super) fn paint_main_menu_bottom_shadow(p: &Painter, panel: Rect, s: f32) {
     if !primitives::rect_is_finite(panel) || !panel.is_positive() {
         return;
@@ -542,6 +546,34 @@ mod dark_tint_tests {
             } else {
                 assert_eq!(fills, vec![(Color32::from_black_alpha(alpha), body.intersect(ancestor))]);
             }
+        }
+    }
+
+    #[test]
+    fn main_menu_row_never_paints_counts_and_only_settings_accepts_pending_mark() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let row = Rect::from_min_size(pos2(0.0, 100.0), vec2(240.0, 48.0) * 1.42);
+        for (icon, mark, label, expected) in [
+            (icons::USERS, "105", "Friends & Chat", false),
+            (icons::DOWNLOAD, "7", "Downloads", false),
+            (icons::USERS, "!", "Friends & Chat", false),
+            (icons::GEAR, "", "Settings", false),
+            (icons::GEAR, "!", "Settings", true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_main_menu_row_face(ui.painter(), row, MenuPane::Root, 1.42, label, mark,
+                    icon, false, false, false, false, 0.0, false, 1.0, |_| false);
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.job.text == label)));
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+                if c.fill == SpPalette::BATTERY_LOW_YELLOW)), expected);
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.job.text == "!")), expected);
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.job.text == "105" || t.galley.job.text == "7")));
         }
     }
 
