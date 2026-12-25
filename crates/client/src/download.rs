@@ -1520,6 +1520,14 @@ pub(crate) fn validate_install_library(req: &InstallRequest) -> Result<PathBuf, 
     Ok(steamapps.join("common"))
 }
 
+// Only a validated Cloud-only QA session can intentionally resume a saved
+// transfer in the real library. Transfer QA uses its isolated library and
+// private play is excluded from this policy; all other installs are unchanged.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn requires_existing_qa_resume(cloud: bool, transfer: bool, private_play: bool) -> bool {
+    cloud && !transfer && !private_play
+}
+
 /// Session-only entry point. Preserve typed storage failures until the job
 /// has been either removed or placed on hold.
 pub(crate) async fn run_tracked(
@@ -1785,7 +1793,7 @@ pub(crate) async fn run_tracked(
         let active = req.clone();
         let depot_gids: Vec<(u32, u64)> = jobs.iter().map(|j| (j.depot, j.manifest.gid)).collect();
         let manifest_hash = depot::install::manifest_hash_for_jobs(&jobs);
-        let parts = Arc::new(depot::install::owned_parts::Parts::resumable(
+        let parts = depot::install::owned_parts::Parts::resumable(
             req.app_id,
             depot_gids,
             manifest_hash,
@@ -1794,8 +1802,20 @@ pub(crate) async fn run_tracked(
                     .and_then(|p| p.game.ok_or(local::odin_storage::StorageError::GameMissing))
                     .map_err(|e| depot::Error::Io(std::io::Error::other(e)))
             },
-        ));
-        depot::install::install_recorded(cdn, &dir, jobs, progress, writer.clone(), parts, move |parts| odin::before_write(&check, parts)).await
+        );
+        // Use the already-validated, process-pinned Scope, never raw env flags.
+        // This opts into read-only stage/version checks before install preflight
+        // may create directories, and revalidation before resuming writes.
+        let parts = if requires_existing_qa_resume(
+            crate::store::qa_cloud_dir().is_some(),
+            crate::store::qa_transfer_dir().is_some(),
+            crate::store::qa_play_active(),
+        ) {
+            parts.require_existing_resume()
+        } else {
+            parts
+        };
+        depot::install::install_recorded(cdn, &dir, jobs, progress, writer.clone(), Arc::new(parts), move |parts| odin::before_write(&check, parts)).await
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let result = depot::install(cdn, &dir, jobs, progress).await;
@@ -2080,6 +2100,28 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w115_existing_stage_resume_only_for_cloud_without_transfer_or_play() {
+        // Exhaust all scope combinations (including invalid combinations
+        // defensively) with no environment changes or real library access.
+        for (cloud, transfer, private_play, expected) in [
+            (false, false, false, false), // Ordinary production.
+            (false, false, true, false),
+            (false, true, false, false),
+            (false, true, true, false),
+            (true, false, false, true), // Validated Cloud-only Saved resume.
+            (true, false, true, false), // Private play in cloud mode.
+            (true, true, false, false), // Transfer mode also has a cloud root.
+            (true, true, true, false),  // Transfer mode with private play.
+        ] {
+            assert_eq!(
+                requires_existing_qa_resume(cloud, transfer, private_play),
+                expected,
+                "cloud={cloud}, transfer={transfer}, private_play={private_play}"
+            );
+        }
+    }
 
     #[test]
     fn wave9_local_reuse_and_publication_never_inflate_network_rate() {
