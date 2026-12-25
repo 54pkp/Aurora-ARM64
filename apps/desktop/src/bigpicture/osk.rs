@@ -6986,17 +6986,33 @@ mod tests {
         state.instant_menus = true;
         state.nav_sounds = false;
         state.allow_pinyin(true);
-        for (i, language) in [OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin].into_iter().enumerate() {
+        for (i, (language, tag, composing)) in [
+            (OskInputLanguage::EnUsQwerty, "EnUsQwerty", false),
+            (OskInputLanguage::ZhCnPinyin, "ZhCnPinyin", false),
+            (OskInputLanguage::ZhCnPinyin, "ZhCnPinyin", true),
+        ].into_iter().enumerate() {
             state.set_active_layout(language);
+            if composing { preedit(&mut state, "da"); }
             let t = 1.0 + i as f64;
             let mut frame = |now| {
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(now), ..Default::default()
                 }, |ui| { assert!(draw_overlay(&mut state, ui, &Theme::default(), 1.42, screen, now, "Search", OskInput::default()).is_empty()); });
                 out.textures_delta.clear();
+                out
             };
             frame(t);
-            frame(t + 0.25);
+            let rendered = frame(t + 0.25);
+            assert_eq!(state.qa_language(), tag);
+            assert_eq!(state.qa_preedit_len(), if composing { 2 } else { 0 });
+            let candidate = state.last_caps.iter().find(|(id, _)| *id == Id::unique(("bp-osk-pinyin", 2usize)));
+            assert_eq!(candidate.is_some(), composing);
+            if let Some((_, hit)) = candidate {
+                let ink = rendered.shapes.iter().find(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.job.text == "打"))
+                    .expect("first real da candidate paints in the 1080p overlay");
+                assert!((ink.clip_rect.height() - 28.0 * 1.42).abs() < 0.10);
+                assert!(hit.contains_rect(ink.clip_rect));
+            }
             let space = state.last_caps.iter().find(|(id, _)| *id == Id::unique(("bp-osk-k", 4usize, 2usize))).unwrap().1;
             let dismiss = state.last_caps.iter().find(|(id, _)| *id == Id::unique(("bp-osk-k", 4usize, 6usize))).unwrap().1;
             eprintln!("w103 {language:?} production Space right={:.2}px, dismiss right={:.2}px", space.right(), dismiss.right());
