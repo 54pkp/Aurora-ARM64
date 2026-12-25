@@ -1174,7 +1174,7 @@ mod parked_ipc {
         };
         let tree_with = |nodes: Vec<Value>| {
             let mut home_ws = workspace(3, "1", "DSI-1", false, nodes, vec![]);
-            home_ws["layout"] = json!("stacking");
+            home_ws["layout"] = json!("stacked");
             root("DSI-1", "1", vec![home_ws, parked_ws()])
         };
 
@@ -1267,7 +1267,7 @@ mod parked_ipc {
 
         let make_ws = |nodes: Vec<Value>| {
             let mut ws = workspace(3, "1", "DSI-1", false, nodes, vec![]);
-            ws["layout"] = json!("stacking");
+            ws["layout"] = json!("stacked");
             ws
         };
 
@@ -1369,7 +1369,7 @@ mod parked_ipc {
         };
         let tree_with = |nodes: Vec<Value>| {
             let mut home_ws = workspace(3, "1", "DSI-1", false, nodes, vec![]);
-            home_ws["layout"] = json!("stacking");
+            home_ws["layout"] = json!("stacked");
             root("DSI-1", "1", vec![home_ws, parked_ws()])
         };
 
@@ -1470,7 +1470,7 @@ mod parked_ipc {
 
         let make_ws = |nodes: Vec<Value>| {
             let mut ws = workspace(3, "1", "DSI-1", false, nodes, vec![]);
-            ws["layout"] = json!("stacking");
+            ws["layout"] = json!("stacked");
             ws
         };
 
@@ -2129,7 +2129,7 @@ mod multi_window_promotion {
                 );
                 // Unmeasured tree must NOT pass presentation yet.
                 let unmeasured_tree = json!({
-                    "type": "workspace", "output": "DSI-1", "layout": "stacking",
+                    "type": "workspace", "output": "DSI-1", "layout": "stacked",
                     "rect": {"width": 1920, "height": 1080},
                     "nodes": [home_node(0, false), parent_fs.clone(), unmeasured.clone()],
                     "floating_nodes": []
@@ -2146,7 +2146,7 @@ mod multi_window_promotion {
                 let mut parent_unfocused_fs = parent_fs.clone();
                 parent_unfocused_fs["focused"] = json!(false);
                 let tree = json!({
-                    "type": "workspace", "output": "DSI-1", "layout": "stacking",
+                    "type": "workspace", "output": "DSI-1", "layout": "stacked",
                     "rect": {"width": 1920, "height": 1080},
                     "nodes": [home_node(0, false), parent_unfocused_fs.clone(), measured.clone()],
                     "floating_nodes": []
@@ -2159,7 +2159,7 @@ mod multi_window_promotion {
 
                 // Also succeeds when Aurora Home is parked on another workspace (home = None).
                 let parked_tree = json!({
-                    "type": "workspace", "output": "DSI-1", "layout": "stacking",
+                    "type": "workspace", "output": "DSI-1", "layout": "stacked",
                     "rect": {"width": 1920, "height": 1080},
                     "nodes": [parent_unfocused_fs, measured],
                     "floating_nodes": []
@@ -2176,7 +2176,7 @@ mod multi_window_promotion {
             let reason = watch.event(&json!({"change": "new", "container": child_measured}), now).unwrap();
             assert_eq!(reason, Reason::PromoteGameFullscreen { game: CHILD });
             let tree = json!({
-                "type": "workspace", "output": "DSI-1", "layout": "stacking",
+                "type": "workspace", "output": "DSI-1", "layout": "stacked",
                 "rect": {"width": 1920, "height": 1080},
                 "nodes": [home_node(0, false), parent_fs, child_measured],
                 "floating_nodes": []
@@ -2215,7 +2215,7 @@ mod multi_window_promotion {
         let why = watch.event(&json!({"change": "new", "container": child}), now).unwrap();
         assert_eq!(why, Reason::PromoteGameFullscreen { game: CHILD });
         let scene = json!({
-            "type": "workspace", "output": "DSI-1", "layout": "stacking",
+            "type": "workspace", "output": "DSI-1", "layout": "stacked",
             "rect": {"width": 1920, "height": 1080},
             "nodes": [home_node(0, false), parent_tiled.clone(), console.clone(), child.clone()],
             "floating_nodes": [dialog.clone(), tiny_helper.clone()]
@@ -2228,7 +2228,7 @@ mod multi_window_promotion {
         let reveal = watch.event(&json!({"change": "new", "container": small_launcher}), now).unwrap();
         assert_eq!(reveal, Reason::RevealGameWindow { game: View { id: 224, pid: 202 } });
         let with_launcher = json!({
-            "type": "workspace", "output": "DSI-1", "layout": "stacking",
+            "type": "workspace", "output": "DSI-1", "layout": "stacked",
             "rect": {"width": 1920, "height": 1080},
             "nodes": [home_node(0, false), parent_tiled.clone()],
             "floating_nodes": [small_launcher, dialog]
@@ -2249,7 +2249,7 @@ mod multi_window_promotion {
         let refocus = watch.event(&json!({"change": "focus", "container": child}), now).unwrap();
         assert_eq!(refocus, Reason::RefocusGame { game: CHILD });
         let refocus_scene = json!({
-            "type": "workspace", "output": "DSI-1", "layout": "stacking",
+            "type": "workspace", "output": "DSI-1", "layout": "stacked",
             "rect": {"width": 1920, "height": 1080},
             "nodes": [home_node(0, false), parent_tiled, child],
             "floating_nodes": []
@@ -2349,7 +2349,7 @@ mod multi_window_promotion {
         let mut parent_unfocused = parent_tiled.clone();
         parent_unfocused["focused"] = json!(false);
         let scene = json!({
-            "type": "workspace", "output": "DSI-1", "layout": "stacking",
+            "type": "workspace", "output": "DSI-1", "layout": "stacked",
             "rect": {"width": 1920, "height": 1080},
             "nodes": [home_node(0, false), parent_unfocused, child_tiled],
             "floating_nodes": []
@@ -2394,7 +2394,7 @@ mod multi_window_promotion {
         assert_eq!(refocus, Reason::RefocusGame { game: CHILD });
 
         let rich_scene = json!({
-            "type": "workspace", "output": "DSI-1", "layout": "stacking",
+            "type": "workspace", "output": "DSI-1", "layout": "stacked",
             "rect": {"width": 1920, "height": 1080},
             "nodes": [home_node(0, false), parent_tiled.clone(), console.clone(), child_tiled.clone()],
             "floating_nodes": [dialog.clone(), placeholder.clone()]

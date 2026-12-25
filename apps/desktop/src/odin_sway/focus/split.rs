@@ -357,7 +357,7 @@ fn park_scene(root: &Value) -> Option<&Value> {
         || home["output"] != "DSI-1"
         || home["urgent"] != false
         || rect(home)? != (0, 0, 1920, 1080)
-        || !matches!(home["layout"].as_str(), Some("splith" | "stacking" | "tabbed"))
+        || !matches!(home["layout"].as_str(), Some("splith" | "stacked" | "tabbed"))
     {
         return None;
     }
@@ -413,10 +413,23 @@ fn dialog(v: &Value) -> Option<View> {
         .then(|| View::from(v))?
 }
 
+// The workspace_layout policy may add a non-view stack around a tiled pair.
+// Only unwrap one unambiguous stack. Never treat split descendants as siblings.
+fn stacked_views(workspace: &Value) -> Option<&[Value]> {
+    let tiles = workspace["nodes"].as_array()?.as_slice();
+    if let [wrapper] = tiles
+        && wrapper["type"] == "con" && wrapper["layout"] == "stacked"
+        && !is_view(wrapper) && wrapper["floating_nodes"].as_array()?.is_empty()
+    {
+        return Some(wrapper["nodes"].as_array()?.as_slice());
+    }
+    Some(tiles)
+}
+
 fn sole_view(workspace: &Value, view: View) -> bool {
     workspace["type"] == "workspace"
         && workspace["floating_nodes"].as_array().is_some_and(Vec::is_empty)
-        && match workspace["nodes"].as_array().map(Vec::as_slice) {
+        && match stacked_views(workspace) {
             Some([only]) => is_view(only) && View::from(only) == Some(view),
             _ => false,
         }
@@ -468,13 +481,13 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             return None;
         }
         let home = park_scene(root)?;
-        let tiling = home["nodes"].as_array()?;
+        let tiling = stacked_views(home)?;
         let floating = home["floating_nodes"].as_array()?;
         if tiling.len() != 2 || floating.len() > MAX_DIALOGS {
             return None;
         }
         let (left, right) = (&tiling[0], &tiling[1]);
-        let stacked_layout = matches!(home["layout"].as_str(), Some("stacking" | "tabbed"));
+        let stacked_layout = matches!(home["layout"].as_str(), Some("stacked" | "tabbed"));
         let valid_rects = if stacked_layout {
             full_width_tile_rect(rect(left)?) && full_width_tile_rect(rect(right)?)
         } else {
@@ -636,8 +649,8 @@ impl Pair {
         {
             return None;
         }
-        let game = children(home)?.first()?;
-        let launcher = children(parked)?.first()?;
+        let game = stacked_views(home)?.first()?;
+        let launcher = stacked_views(parked)?.first()?;
         let game_rect = rect(game)?;
         let focus = focus(root)?;
         if !game_tile(game, self.game, &self.scope, self.launcher.pid)
@@ -1425,8 +1438,8 @@ mod tests {
         let now = Instant::now();
         let watch = ready(now);
         for (layout, y, height, ui_visible) in [
-            ("stacking", 0, 1080, false),
-            ("stacking", 24, 1056, false),
+            ("stacked", 0, 1080, false),
+            ("stacked", 24, 1056, false),
             ("tabbed", 24, 1056, true),
         ] {
             let mut tree = split(Some(GAME), vec![]);
@@ -1436,6 +1449,16 @@ mod tests {
             tree["nodes"][1]["nodes"][0]["nodes"][1]["rect"] = json!({"x": 0, "y": y, "width": 1920, "height": height});
             let pair = watch.split_pair(&tree, GAME, now).expect(layout);
             assert_eq!(pair.game(), GAME);
+            if layout == "stacked" {
+                let mut wrapped = tree.clone();
+                let ws = &mut wrapped["nodes"][1]["nodes"][0];
+                let children = ws["nodes"].take();
+                ws["nodes"] = json!([{"type":"con","id":1173,"layout":"stacked",
+                    "focused":false,"nodes":children,"floating_nodes":[]}]);
+                assert_eq!(watch.split_pair(&wrapped, GAME, now).unwrap().game(), GAME);
+                wrapped["nodes"][1]["nodes"][0]["nodes"][0]["layout"] = json!("splith");
+                assert_eq!(watch.split_pair(&wrapped, GAME, now), None);
+            }
 
             // Non-full-width rects are still rejected in stacking/tabbed layouts.
             let mut narrow = tree.clone();

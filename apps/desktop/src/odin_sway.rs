@@ -797,7 +797,7 @@ async fn run_drm_attempt(
             _ = intr.recv() => return Ok(()),
             _ = hup.recv() => return Ok(()),
             v = sway.wait() => return Err(format!("Sway exited connecting event socket: {}", v?).into()),
-            v = timeout(Duration::from_secs(3), ipc::Events::connect(&displays.ipc, pid)) => v??,
+            v = timeout(Duration::from_secs(3), ipc::Events::connect_for_launch(&displays.ipc, pid)) => v??,
         };
         let mut client = Command::new(root.join("launch-aurora"));
         client

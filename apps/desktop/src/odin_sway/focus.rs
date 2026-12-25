@@ -428,9 +428,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         let w=self.owned_parked_game(game)?;
         if w.process.started!=drop.started {return None;}
         let ws=unique_game_workspace(tree,game)?;
-        if ws["name"]!="1" || !matches!(ws["output"].as_str(),Some("DSI-1"|"HEADLESS-1"))
-            || ws["visible"]==false || size(&ws["rect"])!=Some((1920,1080))
-        {return None;}
+        if !std::ptr::eq(ws, super::ipc::active_workspace_one(tree)?) { return None; }
         // Only the tiled subtree may be changed; a moved/floating view isn't
         // a justification to alter the destination or the previously seen ws.
         fn tiled(node:&Value,game:View)->Option<&Value>{
