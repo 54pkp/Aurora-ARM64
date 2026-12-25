@@ -3250,7 +3250,7 @@ impl BigPicture {
         let nav_sounds = self.nav_sound_policy(app);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_nav_sound_policy"), nav_sounds));
         let had_user_input = !presses.is_empty();
-        let skin_dropdown_frame = settings::capture_skin_dropdown(
+        let settings_dropdown_frame = settings::capture_settings_dropdown(
             self, &ctx, &mut presses,
             !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog,
             handoff::focused(&ctx),
@@ -3619,7 +3619,7 @@ impl BigPicture {
         if matches!(self.page(), Page::Media(_)) && self.menu.is_none() && self.quick_access.is_none()
             && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog
             && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none() && self.shortcut_picker.is_none()
-            && !skin_dropdown_frame.blocks_background && !self.focus.current.is_some_and(is_bar_id)
+            && !settings_dropdown_frame.blocks_background && !self.focus.current.is_some_and(is_bar_id)
             && let Some(d @ (Dir::Left | Dir::Right)) = dir
         {
             let steam = self.is_steam_skin();
@@ -3642,7 +3642,7 @@ impl BigPicture {
             || self.game_gear_menu.is_some()
             || self.library_filter_drawer.is_some();
         let mut overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open
-            || skin_dropdown_frame.blocks_background;
+            || settings_dropdown_frame.blocks_background;
         let before = self.focus.current;
         if overlay_blocks_bg {
             self.focus.pause_frame();
@@ -4059,7 +4059,7 @@ impl BigPicture {
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
             let hints = f.app.prefs.bigpicture_hints;
             if settings::draw_settings_dropdown(
-                self, ui, &mut f, drawer_screen, &skin_dropdown_frame,
+                self, ui, &mut f, drawer_screen, &settings_dropdown_frame,
                 |bp| {
                     let pad_mode = bp.effective_pad_mode(hints);
                     steam_ui::chrome::draw_footer_items(
@@ -4074,7 +4074,7 @@ impl BigPicture {
                     self, &mut hint_ui, s, screen, pad_mode, now, &[(Press::B, t!("Back").into())],
                 );
             } else if !view_layout_frame {
-                if skin_dropdown_frame.blocks_background {
+                if settings_dropdown_frame.blocks_background {
                     hint_ui.disable();
                 }
                 self.hint_bar(&mut hint_ui, &mut f, screen);

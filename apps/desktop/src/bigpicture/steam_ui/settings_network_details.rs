@@ -320,12 +320,12 @@ mod tests {
 
     #[test]
     fn w27b_settings_skin_gate_and_wrapped_lines_follow_actual_width() {
-        use super::super::{ActiveSkin, apply_live_skin_with_path, enter_network_details};
+        use super::super::{ActiveSkin, enter_network_details};
         let ctx = egui::Context::default();
         for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
             let mut bp = BigPicture::default();
             bp.open_settings_at(INTERNET, 0.0);
-            apply_live_skin_with_path(&ctx, &mut bp.settings, skin, None);
+            bp.skin.set_skin(skin);
             bp.sync_skin_with_ctx(&ctx);
             assert_eq!(enter_network_details(&mut bp), skin.is_steam_game_mode());
         }

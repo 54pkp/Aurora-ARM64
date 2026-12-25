@@ -351,7 +351,7 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.stack.push(Page::Game(42));
         bp.open(Page::Controller(42), 1.0);
-        crate::bigpicture::settings::apply_live_skin_with_path(ctx, &mut bp.settings, skin, None);
+        bp.skin.set_skin(skin);
         bp.sync_skin_with_ctx(ctx);
         let opened = bp.page_since.to_bits();
         let scroll = bp.scroller("page");

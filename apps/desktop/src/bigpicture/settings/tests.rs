@@ -452,7 +452,7 @@ fn w12_closed_selector_matches_the_measured_steam_control_and_clips_text() {
 #[test]
 fn w15_aurora_extensions_use_a_compact_column_not_a_full_system_selector() {
     for key in [
-        "disp-refresh-rate", "disp-color-preset", "appearance-interface-skin",
+        "disp-refresh-rate", "disp-color-preset",
         "ctrl-global-virtual-target", "ctrl-global-face-layout",
     ] {
         for s in [0.65, 1.0, 1.8, 1.9, 2.0] {
@@ -594,7 +594,7 @@ fn steam_listed_settings_real_picker_selects_exact_option_and_discards_stale_sou
             |ui| {
                 let mut presses = bp.drain_pad_and_keys(&ctx, false);
                 let had_input = !presses.is_empty();
-                let route = capture_skin_dropdown(bp, &ctx, &mut presses, true, super::super::handoff::focused(&ctx));
+                let route = capture_settings_dropdown(bp, &ctx, &mut presses, true, super::super::handoff::focused(&ctx));
                 consumed = had_input && route.blocks_background && presses.is_empty();
                 let mut activated = false;
                 if !route.blocks_background {
@@ -707,7 +707,7 @@ fn m5_storage_top_apps_host_both_skins_keep_one_app_global_manage_and_return() {
         let ctx = egui::Context::default();
         let now = Instant::now();
         let (mut bp, mut roots) = virtual_storage_root(&ctx, now);
-        apply_live_skin_with_path(&ctx, &mut bp.settings, skin, None);
+        bp.skin.set_skin(skin);
         bp.sync_skin_with_ctx(&ctx);
         // Settings-row scroll is separate from the app-global Manage page's own scroll.
         bp.scroller("rows").pos = 27.0;
@@ -986,7 +986,7 @@ fn m5_bluetooth_overview_host_a_enters_and_one_b_restores_exact_root_state() {
     apply_bluetooth_transition_focus(&mut bp);
     assert_eq!(bp.focus.current, Some(bluetooth_overview::entry_id()));
 
-    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+    bp.skin.set_skin(ActiveSkin::AuroraDefault);
     bp.sync_skin_with_ctx(&ctx);
     assert!(settings_rows_for_skin(&bp, Vec::new(), false).is_empty());
     assert!(!enter_bluetooth_overview(&mut bp));
@@ -1319,7 +1319,7 @@ fn m5_network_details_host_draws_breadcrumb_routes_only_back_and_never_builds_ol
 
     // Default keeps every original root row, without the Steam-only entry.
     assert!(settings_rows_for_skin(&bp, Vec::new(), false).is_empty());
-    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+    bp.skin.set_skin(ActiveSkin::AuroraDefault);
     bp.sync_skin_with_ctx(&ctx);
     assert!(!enter_network_details(&mut bp));
 }
@@ -1361,7 +1361,7 @@ fn virtual_position_frame(
 ) {
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
     let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |ui| {
-        let frame = capture_skin_dropdown(bp, ctx, &mut presses, true, true);
+        let frame = capture_settings_dropdown(bp, ctx, &mut presses, true, true);
         assert!(presses.is_empty());
         resolve_osk_position_dropdown(bp, ui, screen, 1.0, &frame, |prefs| writes.push(prefs.position));
     });
@@ -1461,7 +1461,7 @@ fn m5_osk_position_host_back_escape_stale_and_default_never_commit_from_dropdown
         bp.back(1.0);
         assert!(!try_open_osk_position_row(&mut bp, &ctx, osk_position_dropdown::ROW_KEY, true, true));
         let mut old_input = vec![(Press::A, false), (Press::B, false)];
-        assert!(capture_skin_dropdown(&mut bp, &ctx, &mut old_input, true, true).blocks_background);
+        assert!(capture_settings_dropdown(&mut bp, &ctx, &mut old_input, true, true).blocks_background);
         assert!(old_input.is_empty());
     });
     out.textures_delta.clear();
@@ -1485,7 +1485,7 @@ fn m5_osk_position_host_back_escape_stale_and_default_never_commit_from_dropdown
     assert!(writes.is_empty(), "cancel and stale previews never reach persistence");
     assert_eq!(bp.scroller("rows").target, 53.0);
 
-    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+    bp.skin.set_skin(ActiveSkin::AuroraDefault);
     bp.sync_skin_with_ctx(&ctx);
     assert!(!try_open_osk_position_row(&mut bp, &ctx, osk_position_dropdown::ROW_KEY, true, true));
     assert!(matches!(osk_position_row(&bp.settings.osk_prefs, i18n::language()), Row::Choice { at_end: true, .. }));
@@ -1517,7 +1517,7 @@ fn virtual_osk_theme_frame(
 ) {
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
     let mut out = ctx.run_ui(egui::RawInput { events, focused, screen_rect: Some(screen), ..Default::default() }, |ui| {
-        let frame = capture_skin_dropdown(bp, ctx, &mut presses, true, focused);
+        let frame = capture_settings_dropdown(bp, ctx, &mut presses, true, focused);
         assert!(frame.blocks_background && presses.is_empty());
         resolve_osk_theme_dropdown(bp, ui, screen, 1.0, &frame, |prefs| writes.push(prefs.theme));
     });
@@ -1566,7 +1566,7 @@ fn m5_osk_theme_aurora_default_search_caps_follow_preset_and_restore_original() 
     use osk_position_dropdown::tests::{next_painted_q, warm_keyboard_area_once};
     let ctx = egui::Context::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
-    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+    bp.skin.set_skin(ActiveSkin::AuroraDefault);
     bp.sync_skin_with_ctx(&ctx);
     assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::AuroraDefault);
 
@@ -1626,7 +1626,7 @@ fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
         assert!(!try_open_osk_theme_row(&mut bp, &ctx, osk_position_dropdown::THEME_ROW_KEY, true, true));
         assert!(!try_open_osk_position_row(&mut bp, &ctx, osk_position_dropdown::ROW_KEY, true, true));
         let mut same_frame = vec![(Press::A, false)];
-        assert!(capture_skin_dropdown(&mut bp, &ctx, &mut same_frame, true, true).blocks_background);
+        assert!(capture_settings_dropdown(&mut bp, &ctx, &mut same_frame, true, true).blocks_background);
         assert!(same_frame.is_empty());
     });
     out.textures_delta.clear();
@@ -1653,60 +1653,19 @@ fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
     assert!(writes.is_empty());
     assert_eq!(bp.scroller("rows").target, 53.0);
 
-    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+    bp.skin.set_skin(ActiveSkin::AuroraDefault);
     bp.sync_skin_with_ctx(&ctx);
     assert!(!try_open_osk_theme_row(&mut bp, &ctx, osk_position_dropdown::THEME_ROW_KEY, true, true));
     assert!(matches!(osk_theme_row(&bp.settings.osk_prefs, i18n::language()), Row::Choice { at_end: true, .. }));
     assert_eq!(step_osk_theme(OskThemePreset::OdinDark, 2), original);
 }
 
-fn virtual_skin_host(ctx: &egui::Context) -> BigPicture {
-    let mut bp = BigPicture::default();
-    bp.open_settings_at(APPEARANCE, 0.0);
-    apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
-    bp.sync_skin_with_ctx(ctx);
-    bp.scroller("rows").pos = 22.0;
-    bp.scroller("rows").target = 22.0;
-    bp
-}
-
-fn virtual_skin_open(ctx: &egui::Context, bp: &mut BigPicture) {
-    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {
-        assert!(try_open_skin_row(bp, ctx, INTERFACE_SKIN, true, true));
-    });
-    frame.textures_delta.clear();
-}
-
-fn virtual_skin_frame(
-    ctx: &egui::Context,
-    bp: &mut BigPicture,
-    mut presses: Vec<(super::super::Press, bool)>,
-    events: Vec<egui::Event>,
-    observed_writes: &mut Vec<ActiveSkin>,
-) {
-    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-    let mut frame = ctx.run_ui(
-        egui::RawInput { events, screen_rect: Some(screen), ..Default::default() },
-        |ui| {
-            let input = capture_skin_dropdown(bp, ctx, &mut presses, true, true);
-            assert!(presses.is_empty());
-            resolve_skin_dropdown(bp, ui, screen, 1.0, &input, |bp, ctx, delta| {
-                step_interface_skin(ctx, &mut bp.settings, delta, |ctx, settings, skin| {
-                    observed_writes.push(skin);
-                    apply_live_skin_with_path(ctx, settings, skin, None);
-                });
-            });
-        },
-    );
-    frame.textures_delta.clear();
-}
-
 #[test]
-fn m5_settings_picker_host_paints_all_three_lists_and_routes_real_keyboard_frames() {
+fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_frames() {
     use super::super::{Press, steam_skin::SpPalette};
 
     #[derive(Clone, Copy, Debug)]
-    enum Case { Position, Theme, Skin }
+    enum Case { Position, Theme }
 
     fn visible_label(shape: &egui::Shape, clip: Rect, row: Rect, label: &str) -> bool {
         match shape {
@@ -1722,12 +1681,9 @@ fn m5_settings_picker_host_paints_all_three_lists_and_routes_real_keyboard_frame
     let lang = i18n::language();
     let token = SpPalette::MODAL_SCRIM_40;
     let scrim = egui::Color32::from_rgba_unmultiplied(token.r(), token.g(), token.b(), token.a());
-    for case in [Case::Position, Case::Theme, Case::Skin] {
+    for case in [Case::Position, Case::Theme] {
         let ctx = egui::Context::default();
-        let mut bp = match case {
-            Case::Position | Case::Theme => virtual_position_host(&ctx, OskPositionMode::DockBottom),
-            Case::Skin => virtual_skin_host(&ctx),
-        };
+        let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
         set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockBottom, |_| {});
         let (root, title, choices, from, to, direction) = match case {
             Case::Position => (
@@ -1738,14 +1694,9 @@ fn m5_settings_picker_host_paints_all_three_lists_and_routes_real_keyboard_frame
                 osk_position_dropdown::theme_root_focus_id(), t!("Keyboard theme"),
                 OskThemePreset::ALL.map(|item| item.display_name(lang)).to_vec(), 0, 1, egui::Key::ArrowDown,
             ),
-            Case::Skin => (
-                skin_dropdown::root_focus_id(), t!("Interface Skin"),
-                vec![t!("Aurora Default"), t!("Steam Game Mode")], 1, 0, egui::Key::ArrowUp,
-            ),
         };
 
         let mut osk_writes = Vec::new();
-        let mut skin_writes = Vec::new();
         let mut frame = |bp: &mut BigPicture, key: Option<egui::Key>, open: bool, visible: bool| {
             let mut footer = false;
             let events = key.into_iter().flat_map(|key| [true, false].map(|pressed| egui::Event::Key {
@@ -1755,7 +1706,7 @@ fn m5_settings_picker_host_paints_all_three_lists_and_routes_real_keyboard_frame
                 egui::RawInput { focused: true, screen_rect: Some(viewport), events, ..Default::default() },
                 |ui| {
                     let mut presses = bp.drain_pad_and_keys(&ctx, false);
-                    let input = capture_skin_dropdown(bp, &ctx, &mut presses, true, super::super::handoff::focused(&ctx));
+                    let input = capture_settings_dropdown(bp, &ctx, &mut presses, true, super::super::handoff::focused(&ctx));
                     if open {
                         assert!(!input.blocks_background);
                         assert!(presses.iter().any(|&(p, keyboard)| p == Press::A && keyboard));
@@ -1766,7 +1717,6 @@ fn m5_settings_picker_host_paints_all_three_lists_and_routes_real_keyboard_frame
                         let opened = match case {
                             Case::Position => try_open_osk_position_row(bp, &ctx, osk_position_dropdown::ROW_KEY, true, hit.activated),
                             Case::Theme => try_open_osk_theme_row(bp, &ctx, osk_position_dropdown::THEME_ROW_KEY, true, hit.activated),
-                            Case::Skin => try_open_skin_row(bp, &ctx, INTERFACE_SKIN, true, hit.activated),
                         };
                         assert!(opened && settings_dropdown_visible(bp), "{case:?}: picker owns opening frame");
                     } else {
@@ -1776,12 +1726,6 @@ fn m5_settings_picker_host_paints_all_three_lists_and_routes_real_keyboard_frame
                         draw_settings_dropdown_host(
                             bp, ui, modal_screen, 0.85, &input,
                             |_| footer = true,
-                            |bp, ctx, delta| {
-                                step_interface_skin(ctx, &mut bp.settings, delta, |ctx, store, skin| {
-                                    skin_writes.push(skin);
-                                    apply_live_skin_with_path(ctx, store, skin, None);
-                                });
-                            },
                             |prefs| osk_writes.push(prefs.clone()),
                         ),
                         visible, "{case:?}: foreground host ownership"
@@ -1836,16 +1780,12 @@ fn m5_settings_picker_host_paints_all_three_lists_and_routes_real_keyboard_frame
         assert_eq!(bp.focus.current, Some(root));
         match case {
             Case::Position => {
-                assert!(skin_writes.is_empty() && osk_writes.len() == 1);
+                assert_eq!(osk_writes.len(), 1);
                 assert_eq!(osk_writes[0].position, OskPositionMode::DockTop);
             }
             Case::Theme => {
-                assert!(skin_writes.is_empty() && osk_writes.len() == 1);
+                assert_eq!(osk_writes.len(), 1);
                 assert_eq!(osk_writes[0].theme, OskThemePreset::NightShift);
-            }
-            Case::Skin => {
-                assert!(osk_writes.is_empty());
-                assert_eq!(skin_writes, [ActiveSkin::AuroraDefault]);
             }
         }
     }
@@ -1865,92 +1805,6 @@ fn w183_settings_use_real_product_review_and_readonly_cloud_status() {
     assert!(matches!(hidden_manager_row(7, true), Row::Button { key, .. } if key == "manage-hidden-games"));
     assert!(matches!(hidden_manager_row(0, true), Row::Info { .. }));
     assert!(matches!(hidden_manager_row(7, false), Row::Info { .. }));
-}
-
-#[test]
-fn m5_interface_skin_host_real_back_and_escape_preserve_the_parent_and_scroll() {
-    use super::super::Press;
-    let ctx = egui::Context::default();
-    let mut bp = virtual_skin_host(&ctx);
-    let mut writes = Vec::new();
-    assert!(skin_dropdown_root(&bp));
-    virtual_skin_open(&ctx, &mut bp);
-    // Actual polled A/B batch, including a duplicate B, may not reach either layer.
-    virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::B, false), (Press::B, false)], vec![], &mut writes);
-    assert!(!skin_dropdown_open(&bp));
-    assert_eq!(bp.page(), Page::Settings);
-    assert_eq!(bp.focus.current, Some(skin_dropdown::root_focus_id()));
-
-    virtual_skin_open(&ctx, &mut bp);
-    let mut direct_back = ctx.run_ui(egui::RawInput::default(), |_| {
-        bp.back(1.0); // The other real Back path, outside the batch dispatcher.
-        assert!(!try_open_skin_row(&mut bp, &ctx, INTERFACE_SKIN, true, true));
-        let mut old_burst = vec![(Press::A, false), (Press::B, false)];
-        assert!(capture_skin_dropdown(&mut bp, &ctx, &mut old_burst, true, true).blocks_background);
-        assert!(old_burst.is_empty());
-    });
-    direct_back.textures_delta.clear();
-    assert!(!skin_dropdown_open(&bp));
-    assert_eq!(bp.page(), Page::Settings);
-
-    virtual_skin_open(&ctx, &mut bp);
-    let escape = egui::Event::Key {
-        key: egui::Key::Escape, physical_key: None, pressed: true,
-        repeat: false, modifiers: egui::Modifiers::NONE,
-    };
-    virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![escape], &mut writes);
-    assert!(!skin_dropdown_open(&bp));
-    assert!(writes.is_empty());
-    assert_eq!(bp.page(), Page::Settings);
-    assert_eq!(bp.scroller("rows").pos, 22.0);
-    assert_eq!(bp.scroller("rows").target, 22.0);
-    assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::SteamGameMode);
-    bp.back(2.0);
-    assert_ne!(bp.page(), Page::Settings);
-}
-
-#[test]
-fn m5_interface_skin_host_pointer_and_a_select_once_through_the_real_in_memory_transaction() {
-    use super::super::Press;
-    let ctx = egui::Context::default();
-    let mut bp = virtual_skin_host(&ctx);
-    let mut writes = Vec::new();
-    virtual_skin_open(&ctx, &mut bp);
-    virtual_skin_frame(&ctx, &mut bp, vec![], vec![], &mut writes);
-    let i = ActiveSkin::ALL.iter().position(|&skin| skin == ActiveSkin::AuroraDefault).unwrap();
-    let id = Id::unique(("sp-dropdown-opt", t!("Interface Skin"), i));
-    let pos = ctx.read_response(id).expect("real option response").rect.center();
-    let pointer = |pressed| vec![
-        egui::Event::PointerMoved(pos),
-        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
-            pressed, modifiers: egui::Modifiers::NONE },
-    ];
-    virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false)], pointer(true), &mut writes);
-    assert!(writes.is_empty());
-    virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::A, false)], pointer(false), &mut writes);
-    assert_eq!(writes, [ActiveSkin::AuroraDefault]);
-    assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::AuroraDefault);
-    assert!(!skin_dropdown_open(&bp));
-    assert_eq!(bp.page(), Page::Settings);
-    assert_eq!(bp.focus.current, Some(skin_dropdown::root_focus_id()));
-    bp.sync_skin_with_ctx(&ctx);
-    assert!(!try_open_skin_row(&mut bp, &ctx, INTERFACE_SKIN, true, true));
-}
-
-#[test]
-fn m5_interface_skin_host_invalidated_selection_cannot_apply_or_escape() {
-    use super::super::Press;
-    let ctx = egui::Context::default();
-    let mut bp = virtual_skin_host(&ctx);
-    let mut writes = Vec::new();
-    virtual_skin_open(&ctx, &mut bp);
-    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
-    // The stored live skin can change before the frame skin is synchronized.
-    virtual_skin_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], &mut writes);
-    assert!(writes.is_empty());
-    assert_eq!(bp.page(), Page::Settings);
-    assert!(!skin_dropdown_open(&bp));
-    assert_eq!(bp.focus.current, Some(skin_dropdown::root_focus_id()));
 }
 
 fn theme_id(key: &str) -> Id { Id::unique(("bp-set-row", APPEARANCE, key)) }
@@ -2830,78 +2684,21 @@ fn w27_controller_advanced_heading_cannot_escape_its_one_existing_entry() {
 }
 
 #[test]
-fn w28_customization_intro_matches_reference_card_pitch_without_new_items() {
+fn customization_cannot_route_a_legacy_skin_picker() {
     let ctx = egui::Context::default();
-    ui::install_fonts(&ctx);
-    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
-    let origin = pos2(510.0, 194.0);
-    let s = 430.0 / 240.0;
-    let title = "界面外观";
-    let note = "在这里切换界面皮肤，或选择 Aurora 的本机主题。";
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
-        let p = ui.painter().with_clip_rect(view);
-        let cs = steam_settings_control_scale(s, true);
-        let next = paint_steam_customization_intro(&p, origin, 1357.0, cs, title, note);
-        let card_h = steam_field_height(34.0, 25.0, true, s);
-        assert!((next - 304.0).abs() < 1.5, "first card {next}");
-        assert!((next + card_h + SettingsPageLayout::steam_settings_card_gap(s) - 437.0).abs() < 1.5);
-    });
-    out.textures_delta.clear();
-    let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) => Some((text.galley.job.text.as_str(), text.pos)),
-        _ => None,
-    }).collect::<Vec<_>>();
-    assert_eq!(texts.len(), 2, "only two text shapes; no fake action or preview");
-    assert_eq!(texts[0].0, title);
-    assert_eq!(texts[1].0, note);
-    assert!((texts[0].1.y - 207.3).abs() < 0.4 && texts[1].1.y > 255.0);
-    assert_eq!(texts[0].1.x, origin.x);
-    assert_eq!(texts[1].1.x, origin.x);
-}
-
-#[test]
-fn w28_customization_intro_wraps_before_the_original_row_at_small_width() {
-    let ctx = egui::Context::default();
-    ui::install_fonts(&ctx);
-    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
-    let panel = Rect::from_min_max(pos2(205.0, 42.0), pos2(350.0, 274.0));
-    let title = "界面外观";
-    let note = "在这里切换界面皮肤，或选择 Aurora 的本机主题。";
-    let mut next = 0.0;
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
-        let p = ui.painter().with_clip_rect(panel);
-        next = paint_steam_customization_intro(&p, panel.min, panel.width(), 1.4, title, note);
-        let outside = pos2(panel.left(), panel.bottom() + 8.0);
-        paint_steam_customization_intro(&p, outside, panel.width(), 1.4, "off screen", "off screen");
-    });
-    out.textures_delta.clear();
-    assert!(next > panel.top() + 58.0 * 1.4 && next < panel.bottom());
-    let mut seen = Vec::new();
-    for shape in &out.shapes {
-        if let egui::Shape::Text(text) = &shape.shape {
-            assert!(panel.contains_rect(shape.clip_rect));
-            assert!(shape.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
-            if text.galley.job.text == note {
-                assert!(text.galley.rows.len() > 1);
-                assert!(!text.galley.elided, "the supported note fits at this width");
-                assert!(text.pos.y + text.galley.size().y < next);
-            }
-            seen.push(text.galley.job.text.as_str());
-        }
-    }
-    assert_eq!(seen, [title, note]);
-}
-
-#[test]
-fn w28_customization_intro_respects_skin_section_child_and_exact_row_key() {
-    let key = skin_dropdown::ROW_KEY;
-    assert!(steam_customization_intro_visible(true, APPEARANCE, false, key));
-    assert!(!steam_customization_intro_visible(false, APPEARANCE, false, key));
-    assert!(!steam_customization_intro_visible(true, APPEARANCE, true, key));
-    assert!(!steam_customization_intro_visible(true, SYSTEM, false, key));
-    for other in ["theme-default", "theme-reload", "osk-theme", "family-pin"] {
-        assert!(!steam_customization_intro_visible(true, APPEARANCE, false, other));
-    }
+    let mut bp = BigPicture::default();
+    bp.open_settings_at(APPEARANCE, 0.0);
+    bp.sync_skin_with_ctx(&ctx);
+    let stale_id = theme_id(INTERFACE_SKIN);
+    bp.focus.current = Some(stale_id);
+    bp.settings.last_focus = Some(stale_id);
+    assert!(!settings_dropdown_uses_compact_column(INTERFACE_SKIN));
+    assert!(!settings_dropdown_open(&bp));
+    assert!(!settings_dropdown_visible(&bp));
+    assert!(!themed_rows(&bp, true).iter().any(|row| {
+        matches!(row, Row::Choice { key, .. } if key == INTERFACE_SKIN)
+    }));
+    assert!(bp.is_steam_skin());
 }
 
 #[test]
@@ -4144,7 +3941,7 @@ mod w195_gap4_settings {
                 if let Some(i)=target && let Some((_,at))=&sheet.opened {
                     sheet.focus.current=Some(row.with(("gap4-options",*at)).with(i));
                 }
-                let input=SkinDropdownFrame{confirm:target.is_some(),..Default::default()};
+                let input=SettingsDropdownFrame{confirm:target.is_some(),..Default::default()};
                 result=sheet.draw(ui,screen,1.8,&input,Some(1.0)).map(|(s,id,pick)|{
                     assert_eq!((s,id),(DISPLAY,row)); pick.map(|(_,index)|index)
                 });
@@ -4659,7 +4456,7 @@ fn settings_slim_zero_focus_loss_on_skin_switch_and_section_reentry() {
         }
         assert_eq!(bp.focus.current, Some(npu));
         for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
-            apply_live_skin_with_path(ctx, &mut bp.settings, skin, None);
+            bp.skin.set_skin(skin);
             bp.sync_skin_with_ctx(ctx);
             draw(ctx, app, &mut bp, None, &mut now);
             assert_eq!(bp.focus.current, Some(npu), "both skins must keep the same real status row");

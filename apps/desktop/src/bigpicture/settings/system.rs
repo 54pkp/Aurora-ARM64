@@ -2759,7 +2759,6 @@ pub(super) fn network_details_root(bp: &BigPicture) -> bool {
         && matches!(bp.page(), Page::Settings)
         && bp.settings.section == INTERNET
         && !bp.osk_open()
-        && !bp.settings.skin_dropdown.is_open()
         && !bp.settings.steam_theme_nav.is_open()
         && bp.settings.eject_confirm.is_none()
         && bp.settings.signout_guard.is_none();
@@ -2814,7 +2813,6 @@ pub(super) fn bluetooth_overview_scope(bp: &BigPicture) -> bool {
         && matches!(bp.page(), Page::Settings)
         && bp.settings.section == BLUETOOTH
         && !bp.osk_open()
-        && !bp.settings.skin_dropdown.is_open()
         && !bp.settings.steam_theme_nav.is_open()
         && bp.settings.eject_confirm.is_none()
         && bp.settings.signout_guard.is_none();

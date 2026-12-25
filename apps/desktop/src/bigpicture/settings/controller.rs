@@ -455,7 +455,7 @@ pub(super) fn controller_calibration_scope(bp: &BigPicture) -> bool {
     bp.is_steam_skin() && bp.page() == Page::Settings && bp.settings.section == CONTROLLER
         && !bp.in_game() && bp.playback == crate::bigpicture::Playback::Idle
         && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog
-        && !bp.osk_open() && !bp.settings.skin_dropdown.is_open()
+        && !bp.osk_open()
         && bp.settings.eject_confirm.is_none() && bp.settings.signout_guard.is_none()
 }
 
@@ -927,7 +927,7 @@ mod qam_reorder_tests {
             let ctx = egui::Context::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(CONTROLLER, 0.0);
-            apply_live_skin_with_path(&ctx, &mut bp.settings, skin, None);
+            bp.skin.set_skin(skin);
             bp.sync_skin_with_ctx(&ctx);
             let rows = controller_root_rows(&mut bp, &ctx, steam, &Default::default(),
                 &Default::default(), &Default::default());

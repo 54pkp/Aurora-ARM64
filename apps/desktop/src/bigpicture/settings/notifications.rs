@@ -271,30 +271,6 @@ pub(super) fn local_chat_notification_rows(popups: bool, hide_previews: bool, po
     ]
 }
 
-// Both the old Choice row and the Steam dropdown invoke this live step. The
-// callback gives offline tests the same transaction without persisting preferences.
-pub(super) fn step_interface_skin(
-    ctx: &egui::Context,
-    settings: &mut SettingsState,
-    delta: i32,
-    apply: impl FnOnce(&egui::Context, &mut SettingsState, ActiveSkin),
-) -> ActiveSkin {
-    let cur = current_active_skin(ctx, settings);
-    let index = ActiveSkin::ALL.iter().position(|s| *s == cur).unwrap_or(0);
-    let next = ActiveSkin::ALL[step_index(ActiveSkin::ALL.len(), index, delta, delta > 1)];
-    apply(ctx, settings, next);
-    next
-}
-
-pub(super) fn apply_interface_skin_step(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, delta: i32) {
-    let next = step_interface_skin(ctx, &mut bp.settings, delta, apply_live_skin);
-    let label = match next {
-        ActiveSkin::AuroraDefault => t!("Aurora Default"),
-        ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
-    };
-    f.actions.push(Action::Toast(format!("{}: {}", t!("Interface Skin"), label)));
-}
-
 pub(super) fn appearance_identity_and_theme_rows(
     _active_skin: ActiveSkin,
     themes_list: &[(Option<String>, String)],

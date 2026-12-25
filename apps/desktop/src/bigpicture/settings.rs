@@ -76,13 +76,15 @@ pub(crate) use notifications::{
     step_osk_trackpad_sensitivity_pct,
 };
 mod dropdowns;
+#[cfg(test)]
+pub(crate) use dropdowns::apply_live_skin_with_path;
 use dropdowns::*;
 pub(super) use dropdowns::{
-    skin_dropdown_open, consume_skin_dropdown_back, settings_dropdown_visible,
-    SkinDropdownFrame, capture_skin_dropdown, draw_settings_dropdown, consume_themes_back,
+    settings_dropdown_visible,
+    SettingsDropdownFrame, capture_settings_dropdown, draw_settings_dropdown, consume_themes_back,
 };
 pub(crate) use dropdowns::{
-    CHOICE_ARROW_HIT_WIDTH, current_active_skin, apply_live_skin, apply_live_skin_with_path,
+    CHOICE_ARROW_HIT_WIDTH, current_active_skin,
     choice_arrow_geometry, step_index, choice_value_max_width,
 };
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -177,8 +179,6 @@ use super::color_pass;
 use super::focus::{Dir, Focus, Hit, Place};
 #[path = "steam_ui/settings.rs"]
 mod steam_theme_nav;
-#[path = "steam_ui/settings_skin_dropdown.rs"]
-mod skin_dropdown;
 #[path = "steam_ui/settings_osk_position_dropdown.rs"]
 mod osk_position_dropdown;
 #[path = "steam_ui/settings_network_details.rs"]
@@ -352,7 +352,6 @@ pub struct SettingsState {
     /// Local to this launcher session; no OS clock, timezone or RTC writes.
     gap2_clock_zone: usize,
     steam_theme_nav: steam_theme_nav::Navigation,
-    skin_dropdown: skin_dropdown::SkinDropdown,
     osk_position_dropdown: osk_position_dropdown::PositionDropdown,
     osk_theme_dropdown: osk_position_dropdown::ThemeDropdown,
     listed_dropdown: ListedDropdown,
@@ -726,7 +725,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if system::wifi_back(bp) { return true; }
     }
-    (listed_dropdown_root(bp) && consume_listed_back(bp)) || consume_skin_dropdown_back(bp)
+    (listed_dropdown_root(bp) && consume_listed_back(bp))
         || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
         || close_storage_details(bp)
         || SettingsPageLayout::close_display_color_readout(bp)

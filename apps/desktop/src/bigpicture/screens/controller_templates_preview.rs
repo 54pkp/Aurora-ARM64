@@ -455,7 +455,7 @@ mod tests {
             assert_eq!(bp.focus.current, Some(opener_id(first.game)));
         }
         let mut bp = virtual_controller(&ctx, first.game);
-        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+        bp.skin.set_skin(ActiveSkin::AuroraDefault);
         bp.sync_skin_with_ctx(&ctx);
         frame(&ctx, |ui| {
             assert!(!open_from_hit(&mut bp, ui, first.clone(), view(), true));

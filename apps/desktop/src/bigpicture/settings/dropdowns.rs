@@ -30,17 +30,8 @@ pub(crate) fn current_active_skin(ctx: &egui::Context, settings: &mut SettingsSt
     settings.skin_store.active_skin()
 }
 
-/// Persist the chosen skin via [`SkinPreferenceStore`] and immediately push it into
-/// `ctx.data_mut` so the entire Big Picture UI switches on the very next frame.
-pub(crate) fn apply_live_skin(
-    ctx: &egui::Context,
-    settings: &mut SettingsState,
-    next_skin: ActiveSkin,
-) {
-    let path = skin_preference_path();
-    apply_live_skin_with_path(ctx, settings, next_skin, path.as_deref());
-}
-
+/// Explicit legacy fixtures may still exercise pre-migration contexts.
+#[cfg(test)]
 pub(crate) fn apply_live_skin_with_path(
     ctx: &egui::Context,
     settings: &mut SettingsState,
@@ -431,64 +422,10 @@ pub(super) fn paint_settings_wide_slider(
     track
 }
 
-pub(super) fn skin_dropdown_root(bp: &BigPicture) -> bool {
-    let root = bp.is_steam_skin()
-        && matches!(bp.page(), Page::Settings)
-        && bp.settings.section == APPEARANCE
-        && !bp.settings.steam_theme_nav.is_open()
-        && !bp.osk_open()
-        && bp.settings.eject_confirm.is_none()
-        && bp.settings.signout_guard.is_none();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let root = root && bp.settings.wifi_modal.is_none();
-    root
-}
-
-pub(in crate::bigpicture) fn skin_dropdown_open(bp: &BigPicture) -> bool {
-    skin_dropdown_root(bp) && bp.settings.skin_dropdown.is_open()
-}
-
-pub(super) fn restore_skin_row_focus(bp: &mut BigPicture) {
-    if matches!(bp.page(), Page::Settings)
-        && bp.settings.section == APPEARANCE
-        && !bp.settings.steam_theme_nav.is_open()
-    {
-        let id = skin_dropdown::root_focus_id();
-        bp.focus.current = Some(id);
-        bp.settings.last_focus = Some(id);
-        bp.settings.pending_step = None;
-    }
-}
-
-pub(super) fn try_open_skin_row(
-    bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
-) -> bool {
-    if key != skin_dropdown::ROW_KEY || !visible || !activated || !skin_dropdown_root(bp)
-        || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
-    {
-        return false;
-    }
-    let live = current_active_skin(ctx, &mut bp.settings);
-    let open = bp.settings.skin_dropdown.open(ctx, live);
-    if open {
-        restore_skin_row_focus(bp);
-    }
-    open
-}
-
-pub(in crate::bigpicture) fn consume_skin_dropdown_back(bp: &mut BigPicture) -> bool {
-    if !skin_dropdown_open(bp) || !bp.settings.skin_dropdown.cancel_from_host() {
-        return false;
-    }
-    restore_skin_row_focus(bp);
-    true
-}
-
 pub(super) fn osk_position_dropdown_root(bp: &BigPicture) -> bool {
     let root = bp.is_steam_skin()
         && matches!(bp.page(), Page::Settings)
         && bp.settings.section == KEYBOARD
-        && !bp.settings.skin_dropdown.is_open()
         && !bp.osk_open()
         && bp.menu.is_none()
         && bp.quick_access.is_none()
@@ -650,7 +587,7 @@ impl ListedDropdown {
     }
 
     pub(super) fn draw(
-        &mut self, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame, gap4_unit: Option<f32>,
+        &mut self, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame, gap4_unit: Option<f32>,
     ) -> Option<(usize, Id, Option<(StepAct, usize)>)> {
         let (origin, opened_frame) = self.opened.as_ref()?;
         let ctx = ui.ctx();
@@ -777,7 +714,7 @@ pub(super) fn settings_dropdown_uses_compact_column(key: &str) -> bool {
     matches!(key,
         "disp-refresh-rate" | "disp-color-preset"
         | "ctrl-global-virtual-target" | "ctrl-global-face-layout" | "ctrl-hints"
-        | "appearance-interface-skin" | "storage-default-drive" | "dl-speed" | "dl-region"
+        | "storage-default-drive" | "dl-speed" | "dl-region"
     )
 }
 
@@ -826,34 +763,6 @@ pub(super) fn settings_dropdown_box(rect: Rect, s: f32, cols: SettingsDropdownCo
         pos2(rect.left() + cols.selector_left, rect.center().y - h * 0.5),
         pos2(rect.left() + cols.selector_right, rect.center().y + h * 0.5),
     )
-}
-
-pub(super) fn steam_customization_intro_visible(
-    steam_launcher: bool, section: usize, themes_open: bool, key: &str,
-) -> bool {
-    steam_launcher && section == APPEARANCE && !themes_open && key == skin_dropdown::ROW_KEY
-}
-
-/// Use the reference launcher subsection spacing without presenting the
-/// reference's startup movies as an Aurora feature.
-pub(super) fn paint_steam_customization_intro(
-    p: &Painter, origin: egui::Pos2, width: f32, scale: f32, title: &str, description: &str,
-) -> f32 {
-    let s = primitives::sanitize_scale(scale);
-    let label = steam_skin_settings::COLOR_SETTING_LABEL;
-    let muted = steam_skin_settings::COLOR_SETTING_SECONDARY;
-    let heading = layout_wrapped(p, title, w::font(16.0 * s), label, width, 2);
-    let note = layout_wrapped(p, description, w::font(12.0 * s), muted, width, 5);
-    let heading_y = origin.y + 7.0 * s;
-    let note_y = heading_y + heading.size().y + 11.0 * s;
-    let next_y = (note_y + note.size().y + 3.0 * s).max(origin.y + 58.0 * s);
-    let clip = Rect::from_min_max(origin, pos2(origin.x + width, next_y)).intersect(p.clip_rect());
-    if clip.is_positive() {
-        let p = p.with_clip_rect(clip);
-        p.galley(pos2(origin.x, heading_y), heading, label);
-        p.galley(pos2(origin.x, note_y), note, muted);
-    }
-    next_y
 }
 
 pub(super) fn settings_compact_display_refresh(launcher_display: bool, listed_row: bool, key: &str) -> bool {
@@ -1003,20 +912,16 @@ pub(super) fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: 
 }
 
 pub(super) fn settings_dropdown_open(bp: &BigPicture) -> bool {
-    bp.settings.skin_dropdown.is_open() || bp.settings.osk_position_dropdown.is_open()
+    bp.settings.osk_position_dropdown.is_open()
         || bp.settings.osk_theme_dropdown.is_open() || bp.settings.listed_dropdown.is_open()
 }
 
 pub(super) enum VisibleSettingsDropdown {
-    Skin,
     KeyboardPosition,
     KeyboardTheme,
 }
 
 pub(super) fn visible_settings_dropdown(bp: &BigPicture) -> Option<VisibleSettingsDropdown> {
-    if skin_dropdown_open(bp) {
-        return Some(VisibleSettingsDropdown::Skin);
-    }
     if !osk_position_dropdown_root(bp) {
         return None;
     }
@@ -1035,26 +940,25 @@ pub(in crate::bigpicture) fn settings_dropdown_visible(bp: &BigPicture) -> bool 
 }
 
 pub(super) fn settings_dropdown_closed_this_frame(bp: &BigPicture, ctx: &egui::Context) -> bool {
-    bp.settings.skin_dropdown.closed_this_frame(ctx)
-        || bp.settings.osk_position_dropdown.closed_this_frame(ctx)
+    bp.settings.osk_position_dropdown.closed_this_frame(ctx)
         || bp.settings.osk_theme_dropdown.closed_this_frame(ctx)
         || bp.settings.listed_dropdown.closed_this_frame(ctx)
 }
 
 #[derive(Default)]
-pub(in crate::bigpicture) struct SkinDropdownFrame {
+pub(in crate::bigpicture) struct SettingsDropdownFrame {
     pub(in crate::bigpicture) blocks_background: bool,
     pub(super) dir: Option<Dir>,
     pub(super) confirm: bool,
 }
 
-pub(in crate::bigpicture) fn capture_skin_dropdown(
+pub(in crate::bigpicture) fn capture_settings_dropdown(
     bp: &mut BigPicture,
     ctx: &egui::Context,
     presses: &mut Vec<(crate::bigpicture::Press, bool)>,
     foreground: bool,
     focused: bool,
-) -> SkinDropdownFrame {
+) -> SettingsDropdownFrame {
     use crate::bigpicture::Press;
     if !settings_dropdown_open(bp) {
         // Direct Back can close before the polled batch is routed this frame.
@@ -1062,26 +966,25 @@ pub(in crate::bigpicture) fn capture_skin_dropdown(
             && settings_dropdown_closed_this_frame(bp, ctx)
         {
             presses.clear();
-            return SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
+            return SettingsDropdownFrame { blocks_background: true, ..SettingsDropdownFrame::default() };
         }
-        return SkinDropdownFrame::default();
+        return SettingsDropdownFrame::default();
     }
     if !foreground {
         // A higher-priority existing modal keeps its entire input batch.
-        bp.settings.skin_dropdown.clear();
         bp.settings.osk_position_dropdown.clear();
         bp.settings.osk_theme_dropdown.clear();
         bp.settings.listed_dropdown = ListedDropdown::default();
-        return SkinDropdownFrame::default();
+        return SettingsDropdownFrame::default();
     }
-    let mut frame = SkinDropdownFrame { blocks_background: true, ..SkinDropdownFrame::default() };
+    let mut frame = SettingsDropdownFrame { blocks_background: true, ..SettingsDropdownFrame::default() };
     let is_theme = bp.settings.osk_theme_dropdown.is_open();
     let is_position = bp.settings.osk_position_dropdown.is_open();
     let is_listed = bp.settings.listed_dropdown.is_open();
     let scope_valid = if is_listed {
         listed_dropdown_root(bp) && bp.settings.listed_dropdown.opened.as_ref()
             .is_some_and(|(origin, _)| origin.section == bp.settings.section)
-    } else if is_theme || is_position { osk_position_dropdown_root(bp) } else { skin_dropdown_root(bp) };
+    } else { osk_position_dropdown_root(bp) };
     if !scope_valid || !focused {
         if is_listed {
             consume_listed_back(bp);
@@ -1091,9 +994,6 @@ pub(in crate::bigpicture) fn capture_skin_dropdown(
         } else if is_position {
             bp.settings.osk_position_dropdown.cancel(ctx);
             restore_osk_position_row_focus(bp);
-        } else {
-            bp.settings.skin_dropdown.cancel(ctx);
-            restore_skin_row_focus(bp);
         }
     } else if ctx.input(|input| input.key_pressed(egui::Key::Escape))
         || presses.iter().any(|&(press, _)| press == Press::B)
@@ -1104,8 +1004,6 @@ pub(in crate::bigpicture) fn capture_skin_dropdown(
             consume_osk_theme_back(bp);
         } else if is_position {
             consume_osk_position_back(bp);
-        } else {
-            consume_skin_dropdown_back(bp);
         }
     } else {
         for &(press, _) in presses.iter() {
@@ -1120,34 +1018,8 @@ pub(in crate::bigpicture) fn capture_skin_dropdown(
     frame
 }
 
-pub(super) fn resolve_skin_dropdown(
-    bp: &mut BigPicture,
-    ui: &Ui,
-    screen: Rect,
-    scale: f32,
-    input: &SkinDropdownFrame,
-    apply: impl FnOnce(&mut BigPicture, &egui::Context, i32),
-) {
-    if !skin_dropdown_open(bp) {
-        return;
-    }
-    let ctx = ui.ctx();
-    let live = current_active_skin(ctx, &mut bp.settings);
-    match bp.settings.skin_dropdown.draw(ui, screen, scale, live, input.dir, input.confirm) {
-        skin_dropdown::Outcome::Selected(selection) => {
-            restore_skin_row_focus(bp);
-            let current = current_active_skin(ctx, &mut bp.settings);
-            if skin_dropdown_root(bp) && let Some(delta) = selection.delta_for(current) {
-                apply(bp, ctx, delta);
-            }
-        }
-        skin_dropdown::Outcome::Cancelled => restore_skin_row_focus(bp),
-        _ => {}
-    }
-}
-
 pub(super) fn resolve_osk_position_dropdown(
-    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame,
     save: impl FnOnce(&OskPreferences),
 ) {
     if !osk_position_dropdown_root(bp) || !bp.settings.osk_position_dropdown.is_open() {
@@ -1168,7 +1040,7 @@ pub(super) fn resolve_osk_position_dropdown(
 }
 
 pub(super) fn resolve_osk_theme_dropdown(
-    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame,
     save: impl FnOnce(&OskPreferences),
 ) {
     if !osk_position_dropdown_root(bp) || !bp.settings.osk_theme_dropdown.is_open() {
@@ -1188,7 +1060,7 @@ pub(super) fn resolve_osk_theme_dropdown(
 }
 
 pub(in crate::bigpicture) fn draw_settings_dropdown(
-    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SkinDropdownFrame,
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
 ) -> bool {
     if listed_dropdown_root(bp) && bp.settings.listed_dropdown.is_open() {
@@ -1205,33 +1077,23 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
         }
         return true;
     }
-    // Only one picker runs. Apply its skin delta before returning so the OSK
-    // saver can send errors directly to this frame without borrowing it twice.
-    let mut skin_delta = None;
-    let handled = draw_settings_dropdown_host(
+    draw_settings_dropdown_host(
         bp, ui, screen, f.s, input, draw_cancel_footer,
-        |_, _, delta| skin_delta = Some(delta),
         |prefs| persist_osk_prefs_or_toast(prefs, |a| f.actions.push(a)),
-    );
-    if let Some(delta) = skin_delta {
-        apply_interface_skin_step(bp, f, ui.ctx(), delta);
-    }
-    handled
+    )
 }
 
 /// Share the actual full-screen presentation gate with the isolated test
 /// host. Only side effects and footer ownership are supplied by the caller.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_settings_dropdown_host(
-    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SkinDropdownFrame,
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
-    apply_skin: impl FnOnce(&mut BigPicture, &egui::Context, i32),
     save_osk: impl FnOnce(&OskPreferences),
 ) -> bool {
     let Some(picker) = visible_settings_dropdown(bp) else { return false };
     draw_cancel_footer(bp);
     match picker {
-        VisibleSettingsDropdown::Skin => resolve_skin_dropdown(bp, ui, screen, scale, input, apply_skin),
         VisibleSettingsDropdown::KeyboardPosition => resolve_osk_position_dropdown(bp, ui, screen, scale, input, save_osk),
         VisibleSettingsDropdown::KeyboardTheme => resolve_osk_theme_dropdown(bp, ui, screen, scale, input, save_osk),
     }
@@ -1426,16 +1288,6 @@ pub(super) fn draw_choice(
         0.0
     };
     let slider_reserve = if slider_w > 0.0 { slider_w + 18.0 * s } else { 0.0 };
-    if steam_customization_intro_visible(steam_skin && steam_launcher, section,
-        bp.settings.steam_theme_nav.is_open(), &key)
-    {
-        // The original skin row remains the only item registered at
-        // this position. The shared cursor includes the intro when scrolling.
-        y = paint_steam_customization_intro(q, pos2(x, y), width, control_scale,
-            t!("Interface Appearance"),
-            t!("Change Aurora's interface skin or choose a local theme."));
-    }
-    let skin_row = steam_skin && key == skin_dropdown::ROW_KEY && skin_dropdown_root(bp);
     let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
     let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
     let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
@@ -1444,7 +1296,7 @@ pub(super) fn draw_choice(
     let mut note = note;
     let radio_note = (gap_style.is_some() && listed_row && section == GAME_RECORDING
         && key == "rec-mode" && !note.is_empty()).then(|| std::mem::take(&mut note));
-    let dropdown = skin_row || position_row || theme_row || listed_row;
+    let dropdown = position_row || theme_row || listed_row;
     let launcher_theme_row = theme_row && steam_launcher;
     let compact_refresh = settings_compact_display_refresh(
         steam_launcher && section == DISPLAY, listed_row, &key,
@@ -1460,9 +1312,7 @@ pub(super) fn draw_choice(
             let visible = measure(&value);
             // Fit to the available options, not just to the current
             // choice, so selecting another option doesn't reflow it.
-            if skin_row {
-                visible.max(measure(&t!("Aurora Default"))).max(measure(&t!("Steam Game Mode")))
-            } else if let Some(options) = &step.menu {
+            if let Some(options) = &step.menu {
                 options
                     .entries
                     .iter()
@@ -1588,8 +1438,6 @@ pub(super) fn draw_choice(
             try_open_osk_theme_row(bp, child.ctx(), &key, visible, hit.activated);
         } else if position_row {
             try_open_osk_position_row(bp, child.ctx(), &key, visible, hit.activated);
-        } else {
-            try_open_skin_row(bp, child.ctx(), &key, visible, hit.activated);
         }
         return (y, picked_step);
     }

@@ -2749,7 +2749,6 @@ mod page_session {
 
         pub(in crate::bigpicture) fn reset_themes_navigation(&mut self) {
             self.steam_theme_nav.clear();
-            self.skin_dropdown.clear();
             self.osk_position_dropdown.clear();
             self.osk_theme_dropdown.clear();
             self.listed_dropdown = ListedDropdown::default();

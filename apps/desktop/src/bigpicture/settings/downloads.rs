@@ -1265,7 +1265,7 @@ pub(super) fn storage_details_entry_row(receipt: Instant, entry: &StorageEntry, 
 
 pub(super) fn storage_details_scope(bp: &BigPicture) -> bool {
     let usable = bp.is_steam_skin() && matches!(bp.page(), Page::Settings) && bp.settings.section == STORAGE
-        && !bp.osk_open() && !bp.settings.skin_dropdown.is_open() && !bp.settings.network_details.is_open()
+        && !bp.osk_open() && !bp.settings.network_details.is_open()
         && !bp.settings.steam_theme_nav.is_open() && bp.settings.eject_confirm.is_none()
         && bp.settings.signout_guard.is_none();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
