@@ -77,6 +77,70 @@ fn inline_legend_gutter(width: f32, height: f32, scale: f32, has_legend: bool) -
     }
 }
 
+/// CSS animation-timing-function: ease (solve the x curve before sampling y).
+fn osk_css_ease(progress: f32) -> f32 {
+    if progress <= 0.0 || progress >= 1.0 {
+        return progress.clamp(0.0, 1.0);
+    }
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..16 {
+        let u = (lo + hi) * 0.5;
+        let v = 1.0 - u;
+        let x = 0.75 * v * v * u + 0.75 * v * u * u + u * u * u;
+        if x < progress { lo = u; } else { hi = u; }
+    }
+    let u = (lo + hi) * 0.5;
+    let v = 1.0 - u;
+    0.3 * v * v * u + 3.0 * v * u * u + u * u * u
+}
+
+pub(crate) const OSK_MOTION_SECS: f64 = 0.30;
+const OSK_ANIMATION_FRAME_SECS: f64 = 1.0 / 30.0;
+
+/// Bound the next frame to the stop time; never request one after the clip ends.
+pub(crate) fn osk_motion_tick(elapsed: f64) -> Option<std::time::Duration> {
+    (0.0..OSK_MOTION_SECS).contains(&elapsed).then(|| {
+        std::time::Duration::from_secs_f64(
+            (OSK_MOTION_SECS - elapsed).min(OSK_ANIMATION_FRAME_SECS),
+        )
+    })
+}
+
+/// MT-28: 40→240 CSS px at the dock edge, fully opaque at the 75% keyframe.
+/// Easing is evaluated separately over each property's keyframe interval.
+pub(crate) fn dock_appearance(elapsed: f64, instant: bool) -> (f32, f32) {
+    if instant || !elapsed.is_finite() {
+        return (1.0, 1.0);
+    }
+    let t = (elapsed / OSK_MOTION_SECS).clamp(0.0, 1.0) as f32;
+    (osk_css_ease(t), osk_css_ease((t / 0.75).min(1.0)))
+}
+
+fn key_shine_sample(elapsed: f64) -> Option<(f32, u8)> {
+    if !(0.0..OSK_MOTION_SECS).contains(&elapsed) {
+        return None;
+    }
+    let eased = osk_css_ease((elapsed / OSK_MOTION_SECS) as f32);
+    let alpha = (204.0 * (1.0 - eased)).round() as u8;
+    (alpha > 0).then_some((1.0 + 0.5 * eased, alpha))
+}
+
+/// MT-29: DefaultTheme's bounded white pseudo-element over the active cap.
+/// Paint only; the expanded ink never becomes part of the hit rectangle.
+pub(crate) fn paint_key_shine(p: &Painter, cap: Rect, elapsed: f64, scale: f32) -> bool {
+    if !rect_is_finite(cap) || !cap.intersect(p.clip_rect()).is_positive() {
+        return false;
+    }
+    let Some((growth, alpha)) = key_shine_sample(elapsed) else { return false; };
+    let expanded = Rect::from_center_size(cap.center(), cap.size() * growth);
+    p.rect_filled(
+        expanded,
+        paint::radius(6.0 * sanitize_scale(scale)),
+        Color32::from_white_alpha(alpha),
+    );
+    true
+}
+
 fn cap_colors(
     kind: SteamOskKeyKind, focused: bool, touched: bool, colors: &OskSkinColors,
 ) -> (Color32, Color32, Color32, GlyphStyle) {
@@ -193,15 +257,30 @@ pub(crate) fn paint_host_cap(
     swapped_ab: bool,
     scale: f32,
 ) {
+    paint_host_cap_with_shine(p, rect, cap, colors, focused, touched, family, swapped_ab, scale, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_host_cap_with_shine(
+    panel_painter: &Painter,
+    rect: Rect,
+    cap: SteamOskHostKey<'_>,
+    colors: &OskSkinColors,
+    focused: bool,
+    touched: bool,
+    family: Option<GlyphFamily>,
+    swapped_ab: bool,
+    scale: f32,
+    shine_elapsed: Option<f64>,
+) {
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
-    let panel_clip = p.clip_rect();
-    let clip = rect.intersect(panel_clip);
+    let clip = rect.intersect(panel_painter.clip_rect());
     if !clip.is_positive() {
         return;
     }
-    let p = p.with_clip_rect(clip);
+    let p = panel_painter.with_clip_rect(clip);
     let s = sanitize_scale(scale);
     let (fill, mut ink, secondary_ink, glyph_style) = cap_colors(cap.kind, focused, touched, colors);
     // Both standard Steam Default caps and the 24 CSS IME candidate strip are
@@ -219,6 +298,12 @@ pub(crate) fn paint_host_cap(
     let radius = if colors.reference_action_label { egui::CornerRadius::ZERO }
         else { paint::radius((6.0 * s).min(rect.height().min(rect.width()) * 0.22)) };
     p.rect_filled(rect, radius, fill);
+    if let Some(elapsed) = shine_elapsed {
+        // The panel clip allows the 150% halo but never draws it across
+        // the viewport. Keep ink above this source-over approximation of
+        // the reference CSS overlay blend so shortcuts remain readable.
+        paint_key_shine(panel_painter, rect, elapsed, s);
+    }
     // Standard SteamOS focused caps use solid #FFFFFF inversion without a blue stroke
     // (0 blue border pixels across all 6 golden captures). Non-default presets & IME keep stroke.
     if focused && !ordinary_reference {
@@ -512,6 +597,52 @@ pub(crate) fn paint_host_hints(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mt28_dock_fraction_and_opacity_follow_distinct_keyframes() {
+        assert_eq!(dock_appearance(0.0, false), (0.0, 0.0));
+        let (slide_mid, alpha_mid) = dock_appearance(0.15, false);
+        assert!((slide_mid - 0.8024).abs() < 0.001);
+        assert!(alpha_mid > slide_mid && alpha_mid < 1.0);
+        let (slide_75, alpha_75) = dock_appearance(OSK_MOTION_SECS * 0.75, false);
+        assert!(slide_75 < 1.0);
+        assert_eq!(alpha_75, 1.0);
+        assert_eq!(dock_appearance(OSK_MOTION_SECS, false), (1.0, 1.0));
+        assert_eq!(dock_appearance(0.0, true), (1.0, 1.0));
+        assert_eq!(dock_appearance(f64::NAN, false), (1.0, 1.0));
+        assert!((0.033..=0.034).contains(&osk_motion_tick(0.0).unwrap().as_secs_f64()));
+        assert!(osk_motion_tick(0.29).unwrap().as_secs_f64() < 0.011);
+        assert!(osk_motion_tick(OSK_MOTION_SECS).is_none());
+        assert!(osk_motion_tick(f64::NAN).is_none());
+    }
+
+    #[test]
+    fn mt29_key_shine_expands_and_fades_once_without_painting_offscreen() {
+        assert_eq!(key_shine_sample(0.0), Some((1.0, 204)));
+        let (growth, alpha) = key_shine_sample(0.15).unwrap();
+        assert!((growth - 1.4012).abs() < 0.001);
+        assert!(alpha > 0 && alpha < 204);
+        assert_eq!(key_shine_sample(OSK_MOTION_SECS), None);
+        assert_eq!(key_shine_sample(-0.01), None);
+        assert_eq!(key_shine_sample(f64::NAN), None);
+
+        let ctx = egui::Context::default();
+        let cap = Rect::from_min_size(pos2(80.0, 80.0), vec2(30.0, 40.0));
+        let clip = cap.expand(25.0);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().with_clip_rect(clip);
+            assert!(paint_key_shine(&painter, cap, 0.15, 1.0));
+            assert!(!paint_key_shine(&painter, cap.translate(vec2(200.0, 0.0)), 0.15, 1.0));
+            assert!(!paint_key_shine(&painter, cap, OSK_MOTION_SECS, 1.0));
+        });
+        output.textures_delta.clear();
+        let expected = Rect::from_center_size(cap.center(), cap.size() * growth);
+        let shapes = output.shapes.iter().filter(|item| item.clip_rect == clip && matches!(
+            &item.shape, egui::Shape::Rect(shape)
+                if shape.rect == expected && shape.fill == Color32::from_white_alpha(alpha)
+        )).count();
+        assert_eq!(shapes, 1);
+    }
 
     #[test]
     fn touched_cap_uses_reference_tokens_without_recoloring_other_states_or_presets() {
