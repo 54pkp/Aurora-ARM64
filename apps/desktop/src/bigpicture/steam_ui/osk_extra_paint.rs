@@ -90,19 +90,21 @@ pub(crate) fn steam_osk_label_anchor(
     scale: f32,
 ) -> (Pos2, Align2, Rect) {
     let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
-    let pad_x = 8.0 * s;
-    let pad_b = 7.25 * s;
+    // Keep the 12 CSS action-label line optically inside the visible cap.
+    let left_pad = (7.0 * s).min(rect.width() * 0.5);
+    let right_pad = (8.0 * s).min(rect.width() * 0.5);
+    let pad_b = (6.65 * s).min(rect.height() * 0.5);
     let badge_reserve = if has_badge { 28.0 * s } else { 0.0 };
     match placement {
         SteamOskActionPlacement::LeftModifier => {
-            let max_x = (rect.right() - badge_reserve).max(rect.left() + pad_x);
+            let max_x = (rect.right() - badge_reserve).max(rect.left() + left_pad);
             let clip = Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(max_x, rect.bottom()));
-            (pos2(rect.left() + pad_x, rect.bottom() - pad_b), Align2::LEFT_BOTTOM, clip)
+            (pos2(rect.left() + left_pad, rect.bottom() - pad_b), Align2::LEFT_BOTTOM, clip)
         }
         SteamOskActionPlacement::RightModifier => {
-            let min_x = (rect.left() + badge_reserve).min(rect.right() - pad_x);
+            let min_x = (rect.left() + badge_reserve).min(rect.right() - right_pad);
             let clip = Rect::from_min_max(pos2(min_x, rect.top()), pos2(rect.right(), rect.bottom()));
-            (pos2(rect.right() - pad_x, rect.bottom() - pad_b), Align2::RIGHT_BOTTOM, clip)
+            (pos2(rect.right() - right_pad, rect.bottom() - pad_b), Align2::RIGHT_BOTTOM, clip)
         }
         SteamOskActionPlacement::Spacebar => {
             let min_x = (rect.left() + badge_reserve).min(rect.right());
@@ -249,11 +251,17 @@ pub(crate) fn paint_steam_osk_utility_icon(
 }
 
 /// Paint one of the 13 geometric monochrome Emoji category icons matching `tb1d3.osk.emoji.png`.
-fn paint_emoji_category_icon(p: &Painter, rect: Rect, idx: usize, ink: Color32, scale: f32) {
+fn paint_emoji_category_icon(
+    p: &Painter,
+    rect: Rect,
+    idx: usize,
+    ink: Color32,
+    bg_hole: Color32,
+    scale: f32,
+) {
     let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
     let c = pos2(rect.center().x, rect.center().y - 0.7 * s);
     let stroke = egui::Stroke::new((2.1 * s).max(1.4), ink);
-    let bg_hole = if ink == Color32::WHITE { EMOJI_TAB_IDLE_BG } else { Color32::WHITE };
     match idx {
         0 => {
             // Recent clock (thick outline circle centerline r = 8.2 CSS + 12/4:30 hands)
@@ -592,12 +600,15 @@ pub(crate) fn layout_candidate_bar(
     let count = candidate_count.min(5);
     let mut candidate_rects = Vec::with_capacity(count);
     if count > 0 && slots_w > 0.0 {
-        let slot_w = ((slots_w - gap * (count - 1) as f32) / count as f32).max(0.0);
-        let mut sx = x;
+        let slot_gap = gap.min(slots_w / (2.0 * count as f32));
+        let slot_w = (slots_w - slot_gap * (count - 1) as f32) / count as f32;
         for i in 0..count {
-            let right = if i + 1 == count { slots_right } else { (sx + slot_w).min(slots_right) };
-            candidate_rects.push(Rect::from_min_max(pos2(sx, bar_rect.top()), pos2(right.max(sx), bar_rect.bottom())));
-            sx = right + gap;
+            let left = x + i as f32 * (slot_w + slot_gap);
+            let right = if i + 1 == count { slots_right } else { (left + slot_w).min(slots_right) };
+            candidate_rects.push(Rect::from_min_max(
+                pos2(left, bar_rect.top()),
+                pos2(right, bar_rect.bottom()),
+            ));
         }
     }
 
@@ -608,6 +619,60 @@ pub(crate) fn layout_candidate_bar(
         candidate_rects,
         next_btn,
         page_rect,
+    }
+}
+
+/// Fit IME ink to its cell, measuring the actual font mesh rather than
+/// slicing the first or last stroke of the candidate or paging label.
+fn paint_ime_line(
+    p: &Painter,
+    bounds: Rect,
+    anchor: Pos2,
+    align: Align2,
+    label: &str,
+    mut font: FontId,
+    ink: Color32,
+) {
+    let clip = p.clip_rect().intersect(bounds);
+    if !bounds.is_positive() || !clip.is_positive() || label.is_empty() {
+        return;
+    }
+    let min_size = (font.size * 0.54).max(7.0).min(font.size);
+    let paint_if_fits = |galley: Arc<Galley>| {
+        let pos = align.anchor_size(anchor, galley.size()).min;
+        let drawn = galley.mesh_bounds.translate(pos.to_vec2());
+        if drawn.is_finite() && drawn.is_positive() && bounds.contains_rect(drawn) {
+            p.with_clip_rect(clip).galley(pos, galley, ink);
+            true
+        } else {
+            false
+        }
+    };
+    loop {
+        if paint_if_fits(p.layout_no_wrap(label.to_owned(), font.clone(), ink)) {
+            return;
+        }
+        if font.size <= min_size {
+            break;
+        }
+        font.size = (font.size * 0.86).max(min_size);
+    }
+    // Leave the text/IME model unchanged; elide truly long labels visually
+    // rather than dropping them or painting partially clipped characters.
+    let left = anchor.x - bounds.left();
+    let right = bounds.right() - anchor.x;
+    let width = if align == Align2::LEFT_CENTER {
+        right
+    } else if align == Align2::RIGHT_CENTER {
+        left
+    } else {
+        2.0 * left.min(right)
+    };
+    if width > 2.0 {
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, width - 1.0);
+        job.wrap.max_rows = 1;
+        job.wrap.overflow_character = Some('\u{2026}');
+        paint_if_fits(p.layout_job(job));
     }
 }
 
@@ -655,9 +720,13 @@ pub(crate) fn paint_candidate_bar(
             } else {
                 FontFamily::Proportional
             };
+            // The 16 CSS reference uses different face metrics; the fitted
+            // 15.8 CSS substitute keeps the measured advance and full ink.
             let banner_font = FontId::new((15.8 * s).clamp(11.0, 24.0), banner_family);
-            p.text(
-                pos2(layout.bar_rect.center().x + 0.9 * s, layout.bar_rect.center().y - 0.8 * s),
+            paint_ime_line(
+                &p,
+                layout.bar_rect,
+                layout.bar_rect.center() + vec2(0.9 * s, 0.0),
                 Align2::CENTER_CENTER,
                 preedit,
                 banner_font,
@@ -668,8 +737,11 @@ pub(crate) fn paint_candidate_bar(
     }
 
     if !preedit.is_empty() && layout.preedit_rect.is_positive() {
-        p.with_clip_rect(layout.preedit_rect.intersect(clip)).text(
-            pos2(layout.preedit_rect.left() + 8.0 * s, layout.preedit_rect.center().y),
+        let inset = (8.0 * s).min(layout.preedit_rect.width() * 0.125);
+        paint_ime_line(
+            &p,
+            layout.preedit_rect,
+            pos2(layout.preedit_rect.left() + inset, layout.preedit_rect.center().y),
             Align2::LEFT_CENTER,
             preedit,
             preedit_font,
@@ -680,7 +752,9 @@ pub(crate) fn paint_candidate_bar(
     let can_prev = page > 1;
     let can_next = page_count > 0 && page < page_count;
     if layout.prev_btn.is_positive() {
-        p.with_clip_rect(layout.prev_btn.intersect(clip)).text(
+        paint_ime_line(
+            &p,
+            layout.prev_btn,
             layout.prev_btn.center(),
             Align2::CENTER_CENTER,
             "<",
@@ -689,7 +763,9 @@ pub(crate) fn paint_candidate_bar(
         );
     }
     if layout.next_btn.is_positive() {
-        p.with_clip_rect(layout.next_btn.intersect(clip)).text(
+        paint_ime_line(
+            &p,
+            layout.next_btn,
             layout.next_btn.center(),
             Align2::CENTER_CENTER,
             ">",
@@ -716,31 +792,36 @@ pub(crate) fn paint_candidate_bar(
         sp.rect_filled(*rect, CornerRadius::ZERO, bg);
         let num = format!("{}", idx + 1);
         let gutter = (16.0 * s).min(rect.width() * 0.25);
-        sp.text(
-            pos2(rect.left() + gutter * 0.5, rect.center().y),
+        let number_rect = Rect::from_min_max(rect.min, pos2(rect.left() + gutter, rect.bottom()));
+        paint_ime_line(
+            &sp,
+            number_rect,
+            number_rect.center(),
             Align2::CENTER_CENTER,
-            num,
+            &num,
             num_font.clone(),
             num_fg,
         );
-        let text_cx = rect.left() + gutter + (rect.width() - gutter) * 0.5;
-        let word_clip = Rect::from_min_max(pos2(rect.left() + gutter, rect.top()), rect.max).intersect(slot_clip);
-        if word_clip.is_positive() {
-            sp.with_clip_rect(word_clip).text(
-                pos2(text_cx, rect.center().y),
-                Align2::CENTER_CENTER,
-                *word,
-                cand_font.clone(),
-                fg,
-            );
-        }
+        let word_rect = Rect::from_min_max(pos2(number_rect.right(), rect.top()), rect.max);
+        paint_ime_line(
+            &sp,
+            word_rect,
+            word_rect.center(),
+            Align2::CENTER_CENTER,
+            word,
+            cand_font.clone(),
+            fg,
+        );
     }
 
     if page_count > 0 && layout.page_rect.is_positive() {
-        p.with_clip_rect(layout.page_rect.intersect(clip)).text(
-            pos2(layout.page_rect.right() - 6.0 * s, layout.page_rect.center().y),
+        let inset = (6.0 * s).min(layout.page_rect.width() * 0.125);
+        paint_ime_line(
+            &p,
+            layout.page_rect,
+            pos2(layout.page_rect.right() - inset, layout.page_rect.center().y),
             Align2::RIGHT_CENTER,
-            format!("{page}/{page_count}"),
+            &format!("{page}/{page_count}"),
             num_font,
             muted,
         );
@@ -876,7 +957,9 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
         } else {
             (col_pitch - gap).max(EMOJI_CELL_INK_W_CSS * s).min(col_pitch)
         };
-        let pad_x = if cols >= 16 { 15.0 * s } else { (col_pitch - cell_w) * 0.5 };
+        // 58/28 CSS gives the calibrated 15 CSS inset. Center within
+        // the actual column, including when a narrow viewport reduces pitch.
+        let pad_x = ((col_pitch - cell_w) * 0.5).max(0.0);
         let pad_y = ((row_pitch - cell_h) * 0.5).max(0.0);
         for r in 0..EMOJI_GRID_ROWS {
             for c in 0..cols {
@@ -969,7 +1052,10 @@ pub(crate) fn paint_emoji_panel_chrome(
             (EMOJI_TAB_IDLE_BG, Color32::WHITE)
         };
         p.rect_filled(tab_rect, CornerRadius::ZERO, fill);
-        paint_emoji_category_icon(&p, tab_rect, idx, ink, s);
+        let icon_s = s.min(tab_rect.width().min(tab_rect.height()) / 24.0);
+        if icon_s >= 0.5 {
+            paint_emoji_category_icon(&p, tab_rect, idx, ink, fill, icon_s);
+        }
     }
 }
 
@@ -1441,6 +1527,33 @@ mod tests {
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[0] && r.fill == STEAM_OSK_ACCENT_BLUE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[2] && r.fill == Color32::WHITE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "2/4")));
+    }
+
+    #[test]
+    fn w98_ime_ink_fits_its_cell_and_emoji_grid_stays_inside_narrow_panels() {
+        let ctx = text_only();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(512.0, 240.0));
+        let bar = Rect::from_min_size(pos2(32.0, 24.0), vec2(384.0, 24.0));
+        let layout = layout_candidate_bar(bar, 5, 1.0);
+        let labels = ["alpha", "bravo", "charlie", "delta", "echo"];
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_candidate_bar(ui.painter(), &layout, "preedit", &labels, 0, Some(2), 2, 4, 1.0);
+        });
+        out.textures_delta.clear();
+        for (word, slot) in labels.iter().zip(layout.candidate_rects.iter()) {
+            let (shape, ink) = out.shapes.iter().find_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else { return None; };
+                (t.galley.job.text == *word).then_some((s, t.galley.mesh_bounds.translate(t.pos.to_vec2())))
+            }).expect("visible whole candidate ink");
+            assert!(slot.contains_rect(ink));
+            assert!(shape.clip_rect.contains_rect(ink));
+        }
+        for cols in [8, 16, 22] {
+            let panel = Rect::from_min_size(pos2(4.0, 7.0), vec2(260.0, 230.0));
+            let emoji = layout_emoji_panel(panel, cols, 1.0);
+            assert_eq!(emoji.grid_cells.len(), 3 * cols);
+            assert!(emoji.grid_cells.iter().all(|cell| emoji.grid_rect.contains_rect(*cell)));
+        }
     }
 
     #[test]
