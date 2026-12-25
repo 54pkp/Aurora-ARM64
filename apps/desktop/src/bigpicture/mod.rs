@@ -3913,6 +3913,8 @@ impl BigPicture {
         }
         let height = screens::draw(self, &mut content, &mut f, pos);
         let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
+        let detail_reveal = steam_ui::detail::detail_reveal(&ctx, &painted_page, painted_focus_epoch)
+            .filter(|_| steam_skin && self.page_focus_frame_current(&painted_page, painted_focus_epoch));
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
         if let Some((start,live))=top_paint {
             if overlay_blocks_bg || !self.active || self.launch_dialog
@@ -3984,8 +3986,12 @@ impl BigPicture {
                 && !self.focus.current.is_some_and(is_bar_id) {
                 detail_edge_step(dir, moved, height, visible_h, s)
             } else { 0.0 };
+            let focused_id = self.focus.current;
             let sc = self.scroll.entry(key).or_default();
-            sc.target += detail_step;
+            sc.target += match (detail_reveal, focused_id, focused) {
+                (Some(g), Some(id), Some((r, Place::Page))) => g.edge_delta(sc.target, id, r, detail_step),
+                _ => detail_step,
+            };
             if wheel != 0.0 && ui.rect_contains_pointer(view) && !page_has_own_scroll {
                 sc.target -= wheel;
             }
@@ -3997,11 +4003,15 @@ impl BigPicture {
                 sc.reveal(top, top + field.height(), visible_h, 16.0 * s);
             }
             if !osk_active && !page_has_own_scroll && let (true, Some((r, Place::Page))) = (moved, focused) {
-                let top = r.top() - (view.top() - sc.pos);
-                sc.reveal(top, top + r.height(), view.height(), general_margin.unwrap_or(view.height() * 0.2));
-                // Near the start: show the very top (the page title, the hero).
-                if general_margin.is_none() && qa_reveal_may_snap_to_top(sc.target, top, r.height(), view.height(), s) {
-                    sc.target = 0.0;
+                if let (Some(g), Some(id)) = (detail_reveal, focused_id) {
+                    g.reveal(sc, id, r);
+                } else {
+                    let top = r.top() - (view.top() - sc.pos);
+                    sc.reveal(top, top + r.height(), view.height(), general_margin.unwrap_or(view.height() * 0.2));
+                    // Near the start: show the very top (the page title, the hero).
+                    if general_margin.is_none() && qa_reveal_may_snap_to_top(sc.target, top, r.height(), view.height(), s) {
+                        sc.target = 0.0;
+                    }
                 }
             }
             if moved && let Some(offset) = home_news_anchor { sc.target = offset; }
@@ -4046,10 +4056,16 @@ impl BigPicture {
             {
                 let key = format!("{}/page", self.page().key());
                 let sc = self.scroll.entry(key).or_default();
-                let top = r.top() - (view.top() - sc.pos);
-                sc.reveal(top, top + r.height(), view.height(), general_margin.unwrap_or(view.height() * 0.2));
-                if general_margin.is_none() && qa_reveal_may_snap_to_top(sc.target, top, r.height(), view.height(), s) {
-                    sc.target = 0.0;
+                if let (Some(g), Some(id)) = (detail_reveal, self.focus.current) {
+                    // sc.step above may already have moved pos. Geometry is
+                    // relative to the actual earlier paint, not this new pos.
+                    g.reveal(sc, id, r);
+                } else {
+                    let top = r.top() - (view.top() - sc.pos);
+                    sc.reveal(top, top + r.height(), view.height(), general_margin.unwrap_or(view.height() * 0.2));
+                    if general_margin.is_none() && qa_reveal_may_snap_to_top(sc.target, top, r.height(), view.height(), s) {
+                        sc.target = 0.0;
+                    }
                 }
                 sc.clamp(height, view.height());
                 ui.ctx().request_repaint();
@@ -4057,7 +4073,11 @@ impl BigPicture {
             if self.is_steam_skin() && self.page() == Page::Settings {
                 self.focus.hide_ring();
             }
-            self.focus.paint_ring(ui, &t, s, 12.0 * s, content.clip_rect());
+            let ring_clip = match (detail_reveal, self.focus.current) {
+                (Some(g), Some(id)) => content.clip_rect().intersect(g.ring_clip(id)),
+                _ => content.clip_rect(),
+            };
+            self.focus.paint_ring(ui, &t, s, 12.0 * s, ring_clip);
         }
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
         if self.menu.is_some() {

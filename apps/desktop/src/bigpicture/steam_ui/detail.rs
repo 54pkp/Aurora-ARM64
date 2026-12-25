@@ -824,11 +824,105 @@ fn detail_hero_paint_clip(page_clip: Rect, view: Rect, hero: Rect, header_h: f32
 fn detail_body_paint_clip(page_clip: Rect, view: Rect, steam_launcher: bool) -> Rect {
     if steam_launcher {
         page_clip.intersect(Rect::from_min_max(
-            pos2(page_clip.left(), view.top()), page_clip.max,
+            pos2(page_clip.left(), view.top()), pos2(page_clip.right(), view.bottom()),
         ))
     } else {
         page_clip
     }
+}
+
+/// Same-frame native Detail focus geometry. Keep the ordinary content extent;
+/// only the reveal coordinate system is narrowed by the fixed strip.
+#[derive(Clone, Copy)]
+pub(crate) struct DetailReveal {
+    app: AppId,
+    pass: u64,
+    viewport: egui::ViewportId,
+    epoch: u64,
+    foreground: Rect,
+    body: Rect,
+    // The strip may become pinned by the *target* scroll, not just the paint
+    // position. Reserve its exact painted height for lower-body reveals.
+    pinned_body_top: f32,
+    pinned: bool,
+    painted_scroll: f32,
+    scale: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevealRegion { Action, Tab, Body }
+
+impl DetailReveal {
+    fn region(self, id: Id) -> RevealRegion {
+        if DetailTab::ALL.into_iter().any(|tab| tab.id() == id) {
+            RevealRegion::Tab
+        } else if [
+            detail_play_id(self.app), detail_stop_id(self.app),
+            detail_favorite_id(self.app), detail_controller_id(self.app),
+            detail_gear_id(self.app),
+        ].contains(&id) {
+            RevealRegion::Action
+        } else {
+            RevealRegion::Body
+        }
+    }
+
+    pub(crate) fn ring_clip(self, id: Id) -> Rect {
+        if self.region(id) == RevealRegion::Body { self.body } else { self.foreground }
+    }
+
+    fn target_clip(self, id: Id) -> Rect {
+        let mut clip = self.ring_clip(id);
+        if self.region(id) == RevealRegion::Body {
+            clip.min.y = clip.top().max(self.pinned_body_top);
+        }
+        clip
+    }
+
+    pub(crate) fn reveal(self, sc: &mut super::super::focus::Scroller, id: Id, rect: Rect) {
+        // A pinned tab is already in view. Treating its fixed rect as flow
+        // content would scroll on a Left/Right focus move between the tabs.
+        if self.pinned && self.region(id) == RevealRegion::Tab { return; }
+        let clip = self.target_clip(id);
+        if !clip.is_positive() || !primitives::rect_is_finite(rect) { return; }
+        let top = rect.top() - clip.top() + self.painted_scroll;
+        if self.region(id) == RevealRegion::Body {
+            sc.reveal(top, top + rect.height(), clip.height(), 8.0 * self.scale);
+        } else {
+            // Preserve the existing native action-row and flowing-tab
+            // framing; only the occluded lower body needs the smaller margin.
+            sc.reveal(top, top + rect.height(), clip.height(), clip.height() * 0.2);
+            if super::super::qa_reveal_may_snap_to_top(sc.target, top, rect.height(), clip.height(), self.scale) {
+                sc.target = 0.0;
+            }
+        }
+    }
+
+    pub(crate) fn edge_delta(self, target: f32, id: Id, rect: Rect, delta: f32) -> f32 {
+        if self.region(id) != RevealRegion::Body || delta == 0.0 { return delta; }
+        let clip = self.target_clip(id);
+        if !clip.is_positive() || !primitives::rect_is_finite(rect) || !target.is_finite() {
+            return 0.0;
+        }
+        // At the last focus, preserve the visible row instead of scrolling it
+        // back under the strip/footer on a further D-pad repeat. Manual wheel
+        // and right-stick scrolling remain independent of this cap.
+        if rect.height() > clip.height() { return delta; }
+        if delta > 0.0 {
+            let max = self.painted_scroll + rect.top() - clip.top();
+            delta.min((max - target).max(0.0))
+        } else {
+            let min = self.painted_scroll + rect.bottom() - clip.bottom();
+            delta.max((min - target).min(0.0))
+        }
+    }
+}
+
+pub(crate) fn detail_reveal(ctx: &egui::Context, page: &super::super::Page, epoch: u64) -> Option<DetailReveal> {
+    let super::super::Page::Game(app) = page else { return None; };
+    ctx.data(|d| d.get_temp::<DetailReveal>(Id::unique("native-detail-reveal")))
+        .filter(|g| g.app == *app && g.pass == ctx.cumulative_pass_nr()
+            && g.viewport == ctx.viewport_id() && g.epoch == epoch)
 }
 
 fn detail_hero_ui(ui: &mut Ui, view: Rect, hero: Rect, header_h: f32) -> Ui {
@@ -1048,6 +1142,18 @@ fn draw_inner(
     };
     let (tab_bar_rect, body_clip) = gap2_strip_and_clip(natural_band, clip, view, sticky_tabs);
     let pinned = sticky_tabs && tab_bar_rect.top() > natural_band.top();
+    // Retire even an earlier pass for the same app when disabled/covered.
+    let reveal_key = Id::unique("native-detail-reveal");
+    ui.ctx().data_mut(|d| d.remove::<DetailReveal>(reveal_key));
+    if sticky_tabs && input.steam_launcher && !gear_owns_input && ui.is_enabled() {
+        let geometry = DetailReveal {
+            app: model.app_id, pass: ui.ctx().cumulative_pass_nr(), viewport: ui.ctx().viewport_id(),
+            epoch: bp.page_focus_epoch, foreground: clip, body: body_clip,
+            pinned_body_top: view.top() + natural_band.height(),
+            pinned, painted_scroll: view.top() - top, scale: s,
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(reveal_key, geometry));
+    }
     let band = Rect::from_min_max(pos2(view.left(), tab_bar_rect.top()), pos2(view.right(), tab_bar_rect.bottom()));
     let glass_visible = sticky_tabs && band.intersect(clip).is_positive()
         && ui.is_enabled() && ui.opacity() >= 0.999 && super::super::handoff::focused(ui.ctx());
@@ -4408,6 +4514,109 @@ mod tests {
         std::fs::create_dir_all(&hashed).unwrap();
         std::fs::write(hashed.join("library_hero_blur.jpg"), &modern).unwrap();
         assert_eq!(detail_real_blur_image(root, 553420).unwrap().size, [16, 6]);
+    }
+
+    #[test]
+    fn w115_detail_reveal_tracks_four_pinned_tab_hits_and_body_clip_from_real_draw() {
+        use super::super::super::{Page, focus::{Place, Scroller}};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 74.0), pos2(1920.0, 1008.0));
+        let mut bp = BigPicture::default();
+        let social = Re5Social {
+            recent: vec![Re5Friend { name: "Fixture friend".into(), avatar: None, recent_minutes: 15 }],
+            ..Default::default()
+        };
+        let mut model = sample_game_model(DetailTab::Activity);
+
+        for active in DetailTab::ALL {
+            model.active_tab = active;
+            bp.focus.current = Some(if active == DetailTab::Activity {
+                detail_friends_recent_id(model.app_id)
+            } else { active.id() });
+            let mut checked = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.begin(ui, None, false);
+                let painted_pos = 900.0;
+                let (height, _) = draw_inner(&mut bp, ui, DetailDrawInput {
+                    view, top: view.top() - painted_pos, scale: 1.8, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                    interface_high_contrast: Some(false), steam_launcher: true,
+                    standard_text_scale: true, steam_art: None, store_shots: Vec::new(),
+                    social: Some(&social), share: None, family_shared: false,
+                }, &model);
+                let page = Page::Game(model.app_id);
+                let g = detail_reveal(ui.ctx(), &page, bp.page_focus_epoch).expect("actual current native Detail paint");
+                assert!(g.pinned);
+                assert_eq!(g.foreground.top(), 74.0);
+                assert!(g.body.top() > g.foreground.top() && g.body.bottom() == view.bottom());
+                assert!((g.body.top() - g.pinned_body_top).abs() < 0.01);
+                assert!(detail_reveal(ui.ctx(), &Page::Game(model.app_id + 1), bp.page_focus_epoch).is_none());
+                assert!(detail_reveal(ui.ctx(), &page, bp.page_focus_epoch.wrapping_add(1)).is_none());
+                assert_eq!(ui.clip_rect(), screen);
+
+                for tab in DetailTab::ALL {
+                    let response = ui.ctx().read_response(tab.id()).expect("all four tabs are hit targets");
+                    let r = response.interact_rect;
+                    assert!(r.is_positive() && r.top() >= g.foreground.top() - 0.01
+                        && r.bottom() <= g.body.top() + 0.01, "pinned tab hit {tab:?} outside band: {r:?}");
+                    let mut sc = Scroller::default();
+                    sc.pos = painted_pos;
+                    sc.target = painted_pos;
+                    g.reveal(&mut sc, tab.id(), response.rect);
+                    assert_eq!(sc.target, painted_pos, "pinned tab focus must not scroll");
+                }
+                if active == DetailTab::Activity {
+                    let id = detail_friends_recent_id(model.app_id);
+                    let (r, Place::Page) = bp.focus.focused().expect("actual friends body focus") else { panic!("friends on page") };
+                    assert_eq!(g.ring_clip(id), g.body);
+                    let mut sc = Scroller::default();
+                    // The host may have already stepped current position after
+                    // painting. The actual focus geometry is still at 900.
+                    sc.pos = painted_pos - 24.0;
+                    sc.target = painted_pos;
+                    g.reveal(&mut sc, id, r);
+                    sc.clamp(height, view.height());
+                    let settled = r.translate(vec2(0.0, painted_pos - sc.target));
+                    assert!(settled.top() >= g.target_clip(id).top() - 0.01,
+                        "focus hidden under pinned strip: {settled:?}, {:?}", g.target_clip(id));
+                    assert!(settled.bottom() <= view.bottom() + 0.01);
+                    assert!(sc.target <= (height - view.height()).max(0.0));
+                }
+                checked = true;
+            });
+            out.textures_delta.clear();
+            assert!(checked);
+        }
+    }
+
+    #[test]
+    fn w115_detail_final_focus_edge_caps_at_body_not_outer_view() {
+        use super::super::super::focus::Scroller;
+        let view = Rect::from_min_max(pos2(0.0, 74.0), pos2(1920.0, 1008.0));
+        let body = Rect::from_min_max(pos2(0.0, 156.0), view.max);
+        let g = DetailReveal {
+            app: 1, pass: 0, viewport: egui::ViewportId::ROOT, epoch: 0,
+            foreground: view, body, pinned_body_top: body.top(), pinned: true,
+            painted_scroll: 400.0, scale: 1.42,
+        };
+        let id = Id::unique("last-detail-fixture");
+        let r = Rect::from_min_size(pos2(200.0, body.top() + 18.0), vec2(300.0, 80.0));
+        assert_eq!(g.edge_delta(400.0, id, r, 120.0), 18.0);
+        assert_eq!(g.edge_delta(418.0, id, r, 120.0), 0.0);
+        let mut sc = Scroller::default();
+        sc.pos = 420.0;
+        sc.target = 442.0;
+        g.reveal(&mut sc, id, r);
+        assert!(sc.target < 418.0);
+        // The action row is not incorrectly treated as being behind its
+        // following sticky band, and the unpinned future body reserves it.
+        assert_eq!(g.ring_clip(detail_play_id(1)), view);
+        let unpinned = DetailReveal { pinned: false, body: view, ..g };
+        assert_eq!(unpinned.ring_clip(id), view);
+        assert_eq!(unpinned.target_clip(id), body);
     }
 
     #[test]
