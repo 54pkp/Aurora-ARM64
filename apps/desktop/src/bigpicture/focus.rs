@@ -1014,9 +1014,70 @@ mod tests {
         }
     }
 
+    // A fresh, unpublished viewport is SteamGameMode; legacy expectations
+    // must explicitly select AuroraDefault rather than changing global defaults.
+    use super::super::steam_skin_switch::{ActiveSkin, publish_active_skin};
+
+    const RING_FIXTURE_SKINS: [Option<ActiveSkin>; 3] = [
+        Some(ActiveSkin::AuroraDefault),
+        Some(ActiveSkin::SteamGameMode),
+        None,
+    ];
+
+    fn ring_fixture_context(skin: Option<ActiveSkin>) -> egui::Context {
+        let ctx = egui::Context::default();
+        if let Some(skin) = skin {
+            publish_active_skin(&ctx, skin);
+        }
+        assert_eq!(
+            super::super::paint::is_steam_skin_ctx(&ctx),
+            skin != Some(ActiveSkin::AuroraDefault),
+        );
+        super::super::paint::set_reduced_motion_ctx(&ctx, false);
+        ctx
+    }
+
+    // Inspect actual egui output: a Steam animated white outline, not the six
+    // Aurora glow strokes. The initial flash must be on the drawn target,
+    // and neither the outline nor flash may escape its assigned clip.
+    fn assert_steam_focus_outline(
+        output: &egui::FullOutput,
+        focus: &Focus,
+        bounds: Rect,
+        clip: Rect,
+    ) {
+        let outlines: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some((shape.clip_rect, rect)),
+            _ => None,
+        }).collect();
+        assert_eq!(outlines.len(), 1);
+        let (ring_clip, outline) = outlines[0];
+        assert_eq!(ring_clip, clip);
+        assert_eq!(outline.rect.center(), bounds.center());
+        assert_eq!(outline.rect, bounds.expand(2.0));
+        let sample = focus.steam_ring_anim.sample();
+        assert!(sample.animating);
+        assert!(outline.stroke.width > 2.0 && outline.stroke.width <= 12.0);
+        assert_eq!(outline.stroke.width, sample.outline_width_px);
+        assert!(sample.outline_alpha > 0.0);
+        assert_eq!(outline.stroke.color, Color32::WHITE.gamma_multiply(sample.outline_alpha));
+        assert!(sample.flash_alpha > 0.0);
+        assert!(output.shapes.iter().any(|shape| {
+            shape.clip_rect == clip && matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.rect == bounds
+                    && rect.fill == Color32::WHITE.gamma_multiply(sample.flash_alpha))
+        }), "Steam ring flash must paint the actual target and share its clip");
+    }
+
     #[test]
     fn page_ring_tracks_the_drawn_bounds_and_respects_the_footer() {
-        let ctx = egui::Context::default();
+        for skin in RING_FIXTURE_SKINS {
+            page_ring_tracks_the_drawn_bounds_and_respects_the_footer_for_skin(skin);
+        }
+    }
+
+    fn page_ring_tracks_the_drawn_bounds_and_respects_the_footer_for_skin(skin: Option<ActiveSkin>) {
+        let ctx = ring_fixture_context(skin);
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 240.0));
         let content = Rect::from_min_max(screen.min, egui::pos2(300.0, 180.0));
         let id = Id::unique("scrolling-card");
@@ -1034,18 +1095,28 @@ mod tests {
                 egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some((shape.clip_rect, rect.rect)),
                 _ => None,
             }).collect();
-            assert_eq!(rectangles.len(), 6);
-            for (clip, rect) in &rectangles {
-                assert_eq!(*clip, content);
-                assert_eq!(rect.center(), bounds.center());
+            if skin == Some(ActiveSkin::AuroraDefault) {
+                assert_eq!(rectangles.len(), 6);
+                for (clip, rect) in &rectangles {
+                    assert_eq!(*clip, content);
+                    assert_eq!(rect.center(), bounds.center());
+                }
+                assert_eq!(rectangles.last().unwrap().1, bounds.expand(2.0));
+            } else {
+                assert_steam_focus_outline(&output, &focus, bounds, content);
             }
-            assert_eq!(rectangles.last().unwrap().1, bounds.expand(2.0));
         }
     }
 
     #[test]
     fn ring_around_clipped_respects_custom_container_clip() {
-        let ctx = egui::Context::default();
+        for skin in RING_FIXTURE_SKINS {
+            ring_around_clipped_respects_custom_container_clip_for_skin(skin);
+        }
+    }
+
+    fn ring_around_clipped_respects_custom_container_clip_for_skin(skin: Option<ActiveSkin>) {
+        let ctx = ring_fixture_context(skin);
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let drawer = Rect::from_min_max(egui::pos2(200.0, 20.0), egui::pos2(390.0, 220.0));
         let id = Id::unique("drawer-row");
@@ -1062,8 +1133,12 @@ mod tests {
             egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(shape.clip_rect),
             _ => None,
         }).collect();
-        assert_eq!(clips.len(), 6);
-        assert!(clips.iter().all(|c| *c == drawer));
+        if skin == Some(ActiveSkin::AuroraDefault) {
+            assert_eq!(clips.len(), 6);
+            assert!(clips.iter().all(|c| *c == drawer));
+        } else {
+            assert_steam_focus_outline(&output, &focus, bounds, drawer);
+        }
     }
 
     #[test]
@@ -1172,7 +1247,13 @@ mod tests {
 
     #[test]
     fn touch_tap_recovers_visible_gamepad_focus_on_very_next_directional_input() {
-        let ctx = egui::Context::default();
+        for skin in RING_FIXTURE_SKINS {
+            touch_tap_recovers_visible_gamepad_focus_on_very_next_directional_input_for_skin(skin);
+        }
+    }
+
+    fn touch_tap_recovers_visible_gamepad_focus_on_very_next_directional_input_for_skin(skin: Option<ActiveSkin>) {
+        let ctx = ring_fixture_context(skin);
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let top = Id::unique("touch-top");
         let bottom = Id::unique("touch-bottom");
@@ -1273,13 +1354,23 @@ mod tests {
             egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect.rect),
             _ => None,
         }).collect();
-        assert_eq!(ring_rects.len(), 6);
-        assert_eq!(ring_rects.last().unwrap().center(), bottom_rect.center());
+        if skin == Some(ActiveSkin::AuroraDefault) {
+            assert_eq!(ring_rects.len(), 6);
+            assert_eq!(ring_rects.last().unwrap().center(), bottom_rect.center());
+        } else {
+            assert_steam_focus_outline(&out, &focus, bottom_rect, screen);
+        }
     }
 
     #[test]
     fn stale_focus_after_touch_recovers_to_page_item_on_first_direction_and_clears_pointer_flag() {
-        let ctx = egui::Context::default();
+        for skin in RING_FIXTURE_SKINS {
+            stale_focus_after_touch_recovers_to_page_item_on_first_direction_and_clears_pointer_flag_for_skin(skin);
+        }
+    }
+
+    fn stale_focus_after_touch_recovers_to_page_item_on_first_direction_and_clears_pointer_flag_for_skin(skin: Option<ActiveSkin>) {
+        let ctx = ring_fixture_context(skin);
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let bar = Id::unique("top-bar-tab");
         let page = Id::unique("first-page-item");
@@ -1317,8 +1408,12 @@ mod tests {
             egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect.rect),
             _ => None,
         }).collect();
-        assert_eq!(ring_rects.len(), 6);
-        assert_eq!(ring_rects.last().unwrap().center(), page_rect.center());
+        if skin == Some(ActiveSkin::AuroraDefault) {
+            assert_eq!(ring_rects.len(), 6);
+            assert_eq!(ring_rects.last().unwrap().center(), page_rect.center());
+        } else {
+            assert_steam_focus_outline(&out, &focus, page_rect, screen);
+        }
     }
 
     #[test]

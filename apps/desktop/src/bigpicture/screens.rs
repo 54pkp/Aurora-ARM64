@@ -15819,16 +15819,21 @@ mod inventory_focus_tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let area = Rect::from_min_max(pos2(24.0, 98.0), pos2(1256.0, 680.0));
         let theme = ui::Theme::default();
-        for (steam_skin, qa_on, visible, expected) in [
-            (true, true, true, Some(cards[1].label.as_str())),
-            (true, true, false, None),
-            (true, false, true, None),
-            (false, true, true, None),
+        for (skin, qa_on, visible, expected) in [
+            (Some(ActiveSkin::SteamGameMode), true, true, Some(cards[1].label.as_str())),
+            (Some(ActiveSkin::SteamGameMode), true, false, None),
+            (Some(ActiveSkin::SteamGameMode), false, true, None),
+            (Some(ActiveSkin::AuroraDefault), true, true, None),
+            // An unpublished layer must already follow the Steam visibility/QA gates.
+            (None, true, true, Some(cards[1].label.as_str())),
+            (None, true, false, None),
+            (None, false, true, None),
         ] {
             let ctx = egui::Context::default();
-            if steam_skin {
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            if let Some(skin) = skin {
+                super::super::steam_skin_switch::publish_active_skin(&ctx, skin);
             }
+            assert_eq!(is_steam_skin(&ctx), skin != Some(ActiveSkin::AuroraDefault));
             let card_id = cards[1].id;
             let mut focus = Focus::default();
             focus.current = Some(card_id);
@@ -15975,13 +15980,12 @@ mod inventory_focus_tests {
         let area = Rect::from_min_max(pos2(24.0, 98.0), pos2(1256.0, 680.0));
         let theme = ui::Theme::default();
 
-        let run_stroke_count = |steam_skin: bool, focused: Id, with_ring: bool| -> usize {
+        let run_stroke_count = |skin: Option<ActiveSkin>, focused: Id, with_ring: bool| -> usize {
             let ctx = egui::Context::default();
-            if steam_skin {
-                ctx.data_mut(|d| {
-                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
-                });
+            if let Some(skin) = skin {
+                super::super::steam_skin_switch::publish_active_skin(&ctx, skin);
             }
+            assert_eq!(is_steam_skin(&ctx), skin != Some(ActiveSkin::AuroraDefault));
             let mut focus = Focus::default();
             focus.current = Some(focused);
             let mut out = ctx.run_ui(
@@ -16009,16 +16013,19 @@ mod inventory_focus_tests {
                 .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
                 .count()
         };
-        let ring_delta = |steam_skin: bool, focused: Id| -> usize {
-            run_stroke_count(steam_skin, focused, true)
-                .saturating_sub(run_stroke_count(steam_skin, focused, false))
+        let ring_delta = |skin: Option<ActiveSkin>, focused: Id| -> usize {
+            run_stroke_count(skin, focused, true)
+                .checked_sub(run_stroke_count(skin, focused, false))
+                .expect("outer-ring pass must not remove existing control strokes")
         };
 
-        assert_eq!(ring_delta(true, primary[0].id), 0);
-        assert_eq!(ring_delta(true, item_controls[0].id), 0);
-        assert!(ring_delta(true, bar_id) > 0);
-        assert!(ring_delta(false, primary[0].id) > 0);
-        assert!(ring_delta(false, item_controls[0].id) > 0);
+        for skin in [Some(ActiveSkin::SteamGameMode), None] {
+            assert_eq!(ring_delta(skin, primary[0].id), 0);
+            assert_eq!(ring_delta(skin, item_controls[0].id), 0);
+            assert!(ring_delta(skin, bar_id) > 0);
+        }
+        assert!(ring_delta(Some(ActiveSkin::AuroraDefault), primary[0].id) > 0);
+        assert!(ring_delta(Some(ActiveSkin::AuroraDefault), item_controls[0].id) > 0);
     }
 }
 
@@ -16607,14 +16614,14 @@ mod steam_skin_screens_tests {
         let row_id = Id::unique("sh5-test-row");
         let dl_id = Id::unique("sh5-test-dl-btn");
 
-        let measure = |steam_skin: bool, target: Id, kind: Kind, paint_ring: bool| -> (usize, bool) {
+        let measure = |skin: Option<ActiveSkin>, target: Id, kind: Kind, paint_ring: bool| -> (usize, bool) {
             let ctx = egui::Context::default();
-            if steam_skin {
-                ctx.data_mut(|d| {
-                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
-                });
+            if let Some(skin) = skin {
+                super::super::steam_skin_switch::publish_active_skin(&ctx, skin);
             }
+            assert_eq!(is_steam_skin(&ctx), skin != Some(ActiveSkin::AuroraDefault));
             let mut bp = BigPicture::default();
+            bp.skin.set_skin(skin.unwrap_or(ActiveSkin::SteamGameMode));
             bp.focus.current = Some(target);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -16640,39 +16647,41 @@ mod steam_skin_screens_tests {
             (strokes, has_white_fill)
         };
 
-        // SteamGameMode: zero outer focus-ring shapes emitted for EVERY button kind, compact_row, and download action btn.
-        for (name, kind, expect_white_bg) in [
-            ("Play", Kind::Play, false),
-            ("Primary", Kind::Primary, false),
-            ("Secondary", Kind::Secondary, true),
-            ("Danger", Kind::Danger, false),
-            ("Muted", Kind::Muted, true),
-        ] {
-            let (without_ring, has_white) = measure(true, btn_id, kind, false);
-            let (with_ring, _) = measure(true, btn_id, kind, true);
-            assert_eq!(with_ring - without_ring, 0, "SteamGameMode button({name}) must suppress focus.paint_ring");
-            if expect_white_bg {
-                assert!(has_white, "SteamGameMode focused button({name}) must paint #FFFFFF FOCUS_BG");
+        for skin in [Some(ActiveSkin::SteamGameMode), None] {
+            // SteamGameMode: zero outer focus-ring shapes emitted for EVERY button kind, compact_row, and download action btn.
+            for (name, kind, expect_white_bg) in [
+                ("Play", Kind::Play, false),
+                ("Primary", Kind::Primary, false),
+                ("Secondary", Kind::Secondary, true),
+                ("Danger", Kind::Danger, false),
+                ("Muted", Kind::Muted, true),
+            ] {
+                let (without_ring, has_white) = measure(skin, btn_id, kind, false);
+                let (with_ring, _) = measure(skin, btn_id, kind, true);
+                assert_eq!(with_ring - without_ring, 0, "SteamGameMode button({name}) must suppress focus.paint_ring");
+                if expect_white_bg {
+                    assert!(has_white, "SteamGameMode focused button({name}) must paint #FFFFFF FOCUS_BG");
+                }
             }
-        }
-        let (row_wo, row_white) = measure(true, row_id, Kind::Secondary, false);
-        let (row_w, _) = measure(true, row_id, Kind::Secondary, true);
-        assert_eq!(row_w - row_wo, 0, "SteamGameMode compact_row must suppress focus.paint_ring");
-        assert!(row_white, "SteamGameMode focused compact_row must paint #FFFFFF FOCUS_BG");
+            let (row_wo, row_white) = measure(skin, row_id, Kind::Secondary, false);
+            let (row_w, _) = measure(skin, row_id, Kind::Secondary, true);
+            assert_eq!(row_w - row_wo, 0, "SteamGameMode compact_row must suppress focus.paint_ring");
+            assert!(row_white, "SteamGameMode focused compact_row must paint #FFFFFF FOCUS_BG");
 
-        let (dl_wo, dl_white) = measure(true, dl_id, Kind::Secondary, false);
-        let (dl_w, _) = measure(true, dl_id, Kind::Secondary, true);
-        assert_eq!(dl_w - dl_wo, 0, "SteamGameMode re5_download_row must suppress focus.paint_ring");
-        assert!(dl_white, "SteamGameMode focused re5_download_row must paint #FFFFFF FOCUS_BG");
+            let (dl_wo, dl_white) = measure(skin, dl_id, Kind::Secondary, false);
+            let (dl_w, _) = measure(skin, dl_id, Kind::Secondary, true);
+            assert_eq!(dl_w - dl_wo, 0, "SteamGameMode re5_download_row must suppress focus.paint_ring");
+            assert!(dl_white, "SteamGameMode focused re5_download_row must paint #FFFFFF FOCUS_BG");
+        }
 
         // AuroraDefault: zero regression — outer focus ring is still emitted for button & compact_row.
         for (name, kind) in [("Play", Kind::Play), ("Primary", Kind::Primary), ("Secondary", Kind::Secondary), ("Danger", Kind::Danger)] {
-            let (without_ring, _) = measure(false, btn_id, kind, false);
-            let (with_ring, _) = measure(false, btn_id, kind, true);
+            let (without_ring, _) = measure(Some(ActiveSkin::AuroraDefault), btn_id, kind, false);
+            let (with_ring, _) = measure(Some(ActiveSkin::AuroraDefault), btn_id, kind, true);
             assert!(with_ring > without_ring, "AuroraDefault button({name}) must preserve focus.ring_around");
         }
-        let (arow_wo, _) = measure(false, row_id, Kind::Secondary, false);
-        let (arow_w, _) = measure(false, row_id, Kind::Secondary, true);
+        let (arow_wo, _) = measure(Some(ActiveSkin::AuroraDefault), row_id, Kind::Secondary, false);
+        let (arow_w, _) = measure(Some(ActiveSkin::AuroraDefault), row_id, Kind::Secondary, true);
         assert!(arow_w > arow_wo, "AuroraDefault compact_row must preserve focus.ring_around");
     }
 }
