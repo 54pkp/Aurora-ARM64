@@ -736,14 +736,36 @@ pub fn decode_queue(bytes: &[u8]) -> Option<Vec<PersistedDownload>> {
     Some(out)
 }
 
-/// The build an install or update downloads: the one asked for, else the
-/// one on disk (a Linux install stays Linux), else Windows.
+/// Default build platform for a fresh install: prefer `"linux"` when the app
+/// ships Linux depots and no Windows depots (e.g. Linux tools/runtimes/native-only
+/// titles); otherwise keep `"windows"` (Proton).
+pub fn default_platform(app: &OwnedApp) -> &'static str {
+    if has_build(app, "linux") && !has_build(app, "windows") {
+        "linux"
+    } else {
+        "windows"
+    }
+}
+
+/// The build an install or update downloads: the one asked for (falling back a
+/// stale persisted `"windows"` request to `"linux"` for Linux-only apps with no
+/// Windows build), else the one on disk (a Linux install stays Linux), else
+/// `default_platform`.
 pub fn platform_for<'a>(app: &OwnedApp, req: &'a InstallRequest, installed: &HashSet<u32>) -> &'a str {
     if !req.platform.is_empty() {
+        if req.platform == "windows" && has_build(app, "linux") && !has_build(app, "windows") {
+            return "linux";
+        }
         return &req.platform;
     }
     let on = |os: &str| app.depots.iter().any(|d| installed.contains(&d.id) && d.os.split(',').any(|o| o.trim() == os));
-    if on("linux") && !on("windows") { "linux" } else { "windows" }
+    if on("linux") && !on("windows") {
+        "linux"
+    } else if on("windows") {
+        "windows"
+    } else {
+        default_platform(app)
+    }
 }
 
 /// Does the game have its own depots for `os` (a build for that system)?
@@ -2428,6 +2450,87 @@ mod tests {
         assert_eq!(ids, vec![13]);
         assert_eq!(platform_for(&app, &req, &installed), "windows");
         assert!(has_build(&app, "linux") && has_build(&app, "windows") && !has_build(&app, "macos"));
+    }
+
+    #[test]
+    fn w110_default_platform_and_platform_for_resolve_linux_only_tools_and_preserve_windows_defaults() {
+        let depot = |id, os: &str| model::DepotInfo {
+            id,
+            os: os.into(),
+            manifests: vec![("public".into(), 1000 + id as u64, 4096)],
+            ..Default::default()
+        };
+        let mk_req = |app_id, platform: &str| InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
+            app_id,
+            library: ".".into(),
+            steam_root: ".".into(),
+            branch: "public".into(),
+            language: "english".into(),
+            skip_dlc: vec![],
+            add_dlc: vec![],
+            platform: platform.into(),
+        };
+        let empty = HashSet::new();
+
+        // Linux-only tool (e.g. Lepton 11 shape: only os="linux" depots, zero Windows depots).
+        let linux_only = OwnedApp {
+            app_id: 3029110,
+            kind: "tool".into(),
+            depots: vec![depot(3029111, "linux"), depot(3029112, "linux")],
+            ..Default::default()
+        };
+        assert_eq!(default_platform(&linux_only), "linux");
+        let fresh_req = mk_req(3029110, "");
+        assert_eq!(platform_for(&linux_only, &fresh_req, &empty), "linux");
+        assert_eq!(
+            pick_depots(&linux_only, &empty, &fresh_req, &empty).iter().map(|d| d.id).collect::<Vec<_>>(),
+            vec![3029111, 3029112]
+        );
+        // Stale persisted "windows" request falls back to "linux" instead of picking 0 depots.
+        let stale_win_req = mk_req(3029110, "windows");
+        assert_eq!(platform_for(&linux_only, &stale_win_req, &empty), "linux");
+        assert_eq!(
+            pick_depots(&linux_only, &empty, &stale_win_req, &empty).iter().map(|d| d.id).collect::<Vec<_>>(),
+            vec![3029111, 3029112]
+        );
+
+        // Linux + OS-agnostic tool (e.g. Proton Experimental shape: os="linux" + os="").
+        let linux_and_common = OwnedApp {
+            app_id: 1493710,
+            kind: "tool".into(),
+            depots: vec![depot(1493711, "linux"), depot(1493712, "")],
+            ..Default::default()
+        };
+        assert_eq!(default_platform(&linux_and_common), "linux");
+        assert_eq!(
+            pick_depots(&linux_and_common, &empty, &mk_req(1493710, "windows"), &empty)
+                .iter().map(|d| d.id).collect::<Vec<_>>(),
+            vec![1493711, 1493712]
+        );
+
+        // Windows-only app stays "windows".
+        let windows_only = OwnedApp {
+            app_id: 48000,
+            depots: vec![depot(48001, "windows")],
+            ..Default::default()
+        };
+        assert_eq!(default_platform(&windows_only), "windows");
+        assert_eq!(platform_for(&windows_only, &mk_req(48000, ""), &empty), "windows");
+        assert_eq!(platform_for(&windows_only, &mk_req(48000, "windows"), &empty), "windows");
+
+        // Dual-OS app still defaults to "windows" (Proton) and honors explicit "linux".
+        let dual_os = OwnedApp {
+            app_id: 212680,
+            depots: vec![depot(212681, "windows"), depot(212682, "linux")],
+            ..Default::default()
+        };
+        assert_eq!(default_platform(&dual_os), "windows");
+        assert_eq!(platform_for(&dual_os, &mk_req(212680, ""), &empty), "windows");
+        assert_eq!(platform_for(&dual_os, &mk_req(212680, "windows"), &empty), "windows");
+        assert_eq!(platform_for(&dual_os, &mk_req(212680, "linux"), &empty), "linux");
+        assert_eq!(platform_for(&dual_os, &mk_req(212680, ""), &HashSet::from([212682])), "linux");
     }
 
     #[test]

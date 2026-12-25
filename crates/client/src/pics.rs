@@ -591,13 +591,18 @@ fn reusable_cache(prior: Option<Cache>, language: &str, now: u64) -> Option<Cach
 }
 
 // Only positively resolved memberships of packages in this exact accepted
-// license list. An unknown/denied/missing package is *not* negative evidence
-// for any app or DLC, even when a catalog gap classifier treats it terminal.
+// license list. Every element in `licenses` already passed `session.rs`
+// (`eresult == OK && licenses.iter().all(|l| l.package_id.is_some())`), so
+// `id == 0` is an explicit Steam Comp Sub (SubID 0) from CM, never a missing
+// protobuf field. Still require positive PICS decoding (`cache.packages.get`)
+// and nonzero AppIDs (`*id != 0`). An unknown/denied/missing package is *not*
+// negative evidence for any app or DLC, even when a catalog gap classifier
+// treats it terminal.
 fn manual_membership(cache:&Cache,licenses:&[(u32,u64)]) -> (HashSet<AppId>,bool) {
-    let owned=licenses.iter().filter(|(id,_)|*id!=0)
+    let owned=licenses.iter()
         .filter_map(|(id,_)|cache.packages.get(id)).flatten().copied()
         .filter(|id|*id!=0).collect();
-    let complete=licenses.iter().all(|(id,_)|*id!=0 && cache.packages.contains_key(id));
+    let complete=licenses.iter().all(|(id,_)|cache.packages.contains_key(id));
     (owned,complete)
 }
 
@@ -788,7 +793,7 @@ fn diff_package_metadata_sweep(
     for (expected, replies) in batches {
         for resp in replies {
             for pkg in resp.packages {
-                let id = pkg.packageid();
+                let Some(id) = pkg.packageid else { continue };
                 if !expected.contains(&id) || pkg.missing_token() || conflicts.contains(&id) {
                     continue;
                 }
@@ -1645,7 +1650,7 @@ fn classify_package_info_replies(
                 }
             }
             for pkg in resp.packages {
-                let id = pkg.packageid();
+                let Some(id) = pkg.packageid else { continue };
                 if !expected.contains(&id) || conflicts.contains(&id) {
                     continue;
                 }
@@ -5646,6 +5651,66 @@ mod w106_manual_download_pics_tests {
         cache.packages.insert(2,vec![]); // explicit valid empty membership
         let (_,complete)=manual_membership(&cache,&[(1,0),(2,0)]);
         assert!(complete);
+    }
+
+    #[test]
+    fn w110_manual_membership_accepts_explicit_decoded_subid_zero_without_granting_unowned_apps() {
+        let mut cache = Cache::default();
+        // Package 0 in licenses before PICS decodes it: grants nothing and stays incomplete.
+        let (owned, complete) = manual_membership(&cache, &[(0, 0), (11010, 0)]);
+        assert!(owned.is_empty());
+        assert!(!complete);
+
+        // Positively decoded Steam Comp Sub (SubID 0) + licensed paid package 11010.
+        // AppID 0 inside a package buffer must still be filtered out.
+        cache.packages.insert(0, vec![0, 3029110, 1493710, 1628350]);
+        cache.packages.insert(11010, vec![48000]);
+        // Unlicensed stale package must never grant ownership.
+        cache.packages.insert(74780, vec![391540]);
+
+        let (owned, complete) = manual_membership(&cache, &[(0, 0), (11010, 0)]);
+        assert!(complete, "all licensed packages including SubID 0 are positively decoded");
+        assert!(owned.contains(&3029110), "SubID 0 grants Lepton 11 membership");
+        assert!(owned.contains(&1493710) && owned.contains(&1628350));
+        assert!(owned.contains(&48000));
+        assert!(!owned.contains(&0), "AppID 0 must always be filtered");
+        assert!(!owned.contains(&391540), "unlicensed paid app must stay unowned");
+        assert!(!owned.contains(&999999), "unknown unowned paid app must stay unowned");
+
+        // If SubID 0 is NOT in the accepted license list, cached package 0 grants nothing.
+        let (owned_without_sub0, complete_without_sub0) = manual_membership(&cache, &[(11010, 0)]);
+        assert!(complete_without_sub0);
+        assert_eq!(owned_without_sub0, HashSet::from([48000]));
+
+        // A malformed PICS reply missing `packageid` (`None`) must never spoof SubID 0,
+        // while an explicit `packageid: Some(0)` with a valid VDF buffer decodes cleanly.
+        let mut valid_sub0_buf = vec![1, 0, 0, 0];
+        valid_sub0_buf.extend_from_slice(b"\x000\x00\x00appids\x00\x010\x003029110\x00\x08\x08\x08");
+        let spoof_reply = CMsgClientPicsProductInfoResponse {
+            packages: vec![c_msg_client_pics_product_info_response::PackageInfo {
+                packageid: None,
+                change_number: Some(42),
+                buffer: Some(valid_sub0_buf.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (decoded, _, _, _) =
+            classify_package_info_replies(vec![(HashSet::from([0]), vec![spoof_reply])], &HashSet::new());
+        assert!(!decoded.contains_key(&0), "missing packageid field must not spoof SubID 0");
+
+        let legit_reply = CMsgClientPicsProductInfoResponse {
+            packages: vec![c_msg_client_pics_product_info_response::PackageInfo {
+                packageid: Some(0),
+                change_number: Some(42),
+                buffer: Some(valid_sub0_buf),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (decoded, _, _, _) =
+            classify_package_info_replies(vec![(HashSet::from([0]), vec![legit_reply])], &HashSet::new());
+        assert_eq!(decoded.get(&0), Some(&vec![3029110]));
     }
 
     #[test]

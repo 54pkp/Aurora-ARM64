@@ -4924,7 +4924,8 @@ impl Library {
                                 ui.scope(|ui| w::stat(ui, t, t!("Steam features"), mode)).response.on_hover_text(why);
                             }
                         } else if let Some(o) = &owned {
-                            let size: u64 = o.depots.iter().filter(|d| d.dlc_app.is_none() && (d.os.is_empty() || d.os.contains("windows"))).filter_map(|d| d.manifest("public").map(|m| m.1)).sum();
+                            let platform = client::download::default_platform(o);
+                            let size: u64 = o.depots.iter().filter(|d| d.dlc_app.is_none() && !d.shared_install && (d.os.is_empty() || d.os.split(',').any(|x| x.trim() == platform))).filter_map(|d| d.manifest("public").map(|m| m.1)).sum();
                             if size > 0 {
                                 w::stat(ui, t, t!("Download size"), &format!("≈ {}", ui::bytes(size)));
                             }
@@ -6769,6 +6770,7 @@ impl InstallDialog {
         }
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&app));
         let choose_platform = cfg!(not(windows)) && owned.is_some_and(|o| client::download::has_build(o, "linux") && client::download::has_build(o, "windows"));
+        let platform = owned.map(client::download::default_platform).unwrap_or("windows").into();
         // Pick the library with the most free space.
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let library = libraries.iter().max_by_key(|l| fs4_free(l).unwrap_or(0)).cloned().unwrap_or_default();
@@ -6779,7 +6781,7 @@ impl InstallDialog {
             picker: Default::default(),
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             libraries,
-            app, library, desktop: true, platform: "windows".into(), choose_platform
+            app, library, desktop: true, platform, choose_platform
         }
     }
 

@@ -326,6 +326,36 @@ async fn workshop_commands_and_replies_explicit_local_delete_requires_a_current_
     fixture.assert_siblings_preserved();
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn held_row_ready(
+    network: bool,
+    live_owner: bool,
+    link: Link,
+    catalog_fresh: bool,
+    app_known: bool,
+    occupied: bool,
+    queued: bool,
+    has_skip: bool,
+    blocked_reason: bool,
+) -> bool {
+    if link != Link::Online || occupied || queued {
+        return false;
+    }
+    if network {
+        // F14-3: automatic reconnect is never explicit manual intent and
+        // requires full catalog readiness plus owned app presence.
+        catalog_fresh && app_known
+    } else if catalog_fresh {
+        app_known
+    } else {
+        // Cold PICS explicit human Review -> Confirm on non-dismissed,
+        // non-ReleaseChanged held rows (e.g. Saved/Paused/Transfer): physical
+        // storage check + durable persist enqueue into owner-scoped
+        // manual_requests, leaving ownership and frozen==now proof to pump().
+        live_owner && !has_skip && !blocked_reason
+    }
+}
+
 // The session and integration tests enter through the same command handler.
 // Its only dispatch signal is a successful durable enqueue: neither a rejected
 // ticket nor a persisted storage error can inadvertently pump a waiting job.
@@ -338,7 +368,7 @@ fn handle_held_command(
     persist: impl FnOnce(&crate::download::held::Queue,
         &std::collections::VecDeque<crate::download::InstallRequest>) -> std::io::Result<()>,
 ) -> bool {
-    use crate::download::held::Action;
+    use crate::download::held::{Action, Reason};
     let Command::HeldDownload { ticket, visit, action } = cmd else { return false };
     if held.visit() != visit { return false; }
     let network = matches!(action, Action::Reconnect { .. });
@@ -349,14 +379,26 @@ fn handle_held_command(
         Action::Confirm if held.rows.iter().any(|r| r.reconnect_ticket() == Some(ticket)) => return false,
         other => other,
     };
+    let catalog_fresh = fresh && held.catalog_ready;
     let ready = held.rows.iter().find(|r| if network {
         action == Action::Confirm && r.reconnect_ticket() == Some(ticket)
     } else { r.ticket == ticket }).is_some_and(|row| {
         let id = row.request.app_id;
-        link == Link::Online && fresh && held.catalog_ready && apps.contains_key(&id)
-            && !occupied(id) && !queue.iter().any(|r| r.app_id == id)
+        held_row_ready(
+            network,
+            live_owner,
+            link,
+            catalog_fresh,
+            apps.contains_key(&id),
+            occupied(id),
+            queue.iter().any(|r| r.app_id == id),
+            held.has_skip(id),
+            matches!(row.reason, Reason::ReleaseChanged | Reason::Legacy),
+        )
     });
-    if ready && matches!(action, Action::Review | Action::Confirm) && !held.review_current(ticket, apps) { return false; }
+    if ready && catalog_fresh && matches!(action, Action::Review | Action::Confirm) && !held.review_current(ticket, apps) {
+        return false;
+    }
     let affected=held.rows.iter().find(|r|r.ticket==ticket || (network && r.reconnect_ticket()==Some(ticket)))
         .map(|r|r.request.app_id).or_else(||held.skipped().find(|r|r.ticket==ticket).map(|r|r.app_id));
     let old = (held.clone(), queue.clone());
@@ -374,12 +416,20 @@ fn handle_held_command(
     held.unsaved = false;
     if let Some(id)=affected {
         // Only a committed human action against this visit/ticket may mark an
-        // existing request. Enable without a queue is not a future install.
+        // existing request. Enable without a queue is not a future install,
+        // and held Confirm must never mint a dismissed-release retry receipt.
         if network || action==Action::Remove {
             manual.remove(&id);
         } else if live_owner && matches!(action,Action::Confirm|Action::Enable)
             && let Some(request)=queue.iter_mut().find(|r|r.app_id==id) {
-            held.note_manual(request);
+            if action == Action::Confirm {
+                if let Some(target) = request.target.as_mut() {
+                    target.retry = None;
+                    target.pending_retry = None;
+                }
+            } else {
+                held.note_manual(request);
+            }
             manual.insert(id);
         }
     }
@@ -603,6 +653,62 @@ mod w44_held_entry_tests {
         assert!(f.submit(reviewed, visit, Action::Confirm));
         assert!(f.manual.contains(&17)); // only after the confirmed request was persisted
         assert_eq!((f.pumps, f.pending.len()), (1, 1));
+    }
+
+    #[test]
+    fn w110_cold_pics_manual_confirm_enqueues_saved_row_while_reconnect_skip_and_release_changed_stay_held() {
+        // Cold PICS (!fresh, !catalog_ready): explicit Review -> Confirm on Reason::Saved
+        // physically verifies storage, persists, enqueues into manual_requests with no
+        // minted pending_retry, and lets dispatch_manual_current enforce release match.
+        let mut f = Fixture::new();
+        f.held.pin(&mut f.req, f.apps.get(&17));
+        f.fresh = false;
+        f.held.catalog_ready = false;
+        f.held.hold(f.req.clone(), Reason::Saved);
+        let visit = f.held.visit();
+        let initial = f.held.rows[0].ticket;
+        assert!(!f.submit(initial, visit, Action::Review));
+        assert!(matches!(f.held.rows[0].step(visit), Step::Review(_)));
+        let reviewed = f.held.rows[0].ticket;
+        assert!(f.submit(reviewed, visit, Action::Confirm));
+        assert!(f.manual.contains(&17));
+        assert_eq!((f.pumps, f.pending.len()), (1, 1));
+        let queued = f.pending.front().unwrap();
+        let target = queued.target.as_ref().unwrap();
+        assert!(target.retry.is_none() && target.pending_retry.is_none());
+        let mut req_for_dispatch = f.pending.pop_front().unwrap();
+        assert!(f.held.dispatch_manual_current(&mut req_for_dispatch, &f.apps[&17]));
+
+        // Reconnect (network == true) STILL fails closed when !fresh.
+        let mut net = Fixture::new();
+        let (g, key) = net.late();
+        net.fresh = false;
+        net.held.catalog_ready = false;
+        assert!(!net.retry(key, g));
+        assert!(net.pending.is_empty() && net.manual.is_empty() && net.pumps == 0);
+
+        // Dismissed/skipped app STILL fails closed on !fresh Review.
+        let mut skipped = Fixture::new();
+        skipped.held.dismiss(&skipped.req);
+        skipped.fresh = false;
+        skipped.held.catalog_ready = false;
+        skipped.held.hold(skipped.req.clone(), Reason::Saved);
+        let visit = skipped.held.visit();
+        let ticket = skipped.held.rows[0].ticket;
+        assert!(!skipped.submit(ticket, visit, Action::Review));
+        assert!(matches!(skipped.held.rows[0].step(visit), Step::Idle));
+        assert!(matches!(skipped.held.rows[0].reason, Reason::NotReady));
+
+        // Reason::ReleaseChanged STILL fails closed on !fresh Review.
+        let mut changed = Fixture::new();
+        changed.fresh = false;
+        changed.held.catalog_ready = false;
+        changed.held.hold(changed.req.clone(), Reason::ReleaseChanged);
+        let visit = changed.held.visit();
+        let ticket = changed.held.rows[0].ticket;
+        assert!(!changed.submit(ticket, visit, Action::Review));
+        assert!(matches!(changed.held.rows[0].step(visit), Step::Idle));
+        assert!(matches!(changed.held.rows[0].reason, Reason::NotReady));
     }
 }
 
@@ -3558,6 +3664,39 @@ mod w106_manual_download_catalog_tests {
         assert!(catalog.ready(&request(3029110)).is_none()); // withdrawn
         assert!(catalog.request(9999).is_none()); // authoritative absence
     }
+
+    #[test]
+    fn w110_cold_pics_held_gate_and_full_resolved_free_tool_acceptance() {
+        // Cold PICS explicit human Review/Confirm allowed for live owner on non-skipped, non-ReleaseChanged row.
+        assert!(held_row_ready(false, true, Link::Online, false, false, false, false, false, false));
+        // F14-3: Reconnect (network == true) must stay closed when !fresh.
+        assert!(!held_row_ready(true, true, Link::Online, false, true, false, false, false, false));
+        assert!(held_row_ready(true, true, Link::Online, true, true, false, false, false, false));
+        // Dismissed/skipped, ReleaseChanged/Legacy, non-live owner, offline, occupied, or already queued stay closed.
+        assert!(!held_row_ready(false, true, Link::Online, false, false, false, false, true, false));
+        assert!(!held_row_ready(false, true, Link::Online, false, false, false, false, false, true));
+        assert!(!held_row_ready(false, false, Link::Online, false, false, false, false, false, false));
+        assert!(!held_row_ready(false, true, Link::Offline, false, false, false, false, false, false));
+        assert!(!held_row_ready(false, true, Link::Online, false, false, true, false, false, false));
+        assert!(!held_row_ready(false, true, Link::Online, false, false, false, true, false, false));
+
+        // Full PICS Resolved ownership clears FreeToolGate only for the exact owner's resolved apps.
+        let mut gate = FreeToolGate::default();
+        let ticket = FreeToolTicket { owner: 76561198286290698, generation: 2, app_id: 3029110 };
+        gate.clicks.insert(3029110);
+        assert!(gate.begin(ticket));
+        let mut tool = app(3029110);
+        tool.kind = "tool".into();
+        assert!(gate.offer(ticket, Some(&tool)).is_some());
+        assert!(gate.reply(ticket, true));
+        assert!(gate.required.contains(&(ticket.owner, 3029110)));
+        gate.accept_owned(ticket.owner + 1, &HashSet::from([3029110]));
+        assert!(gate.required.contains(&(ticket.owner, 3029110)));
+        let resolved_apps: HashSet<AppId> = HashSet::from([48000, 3029110]);
+        gate.accept_owned(ticket.owner, &resolved_apps);
+        assert!(!gate.required.contains(&(ticket.owner, 3029110)));
+        assert!(!gate.active.contains_key(&3029110));
+    }
 }
 
 type CatalogKey = Vec<(u32, u64, u32)>; // package, token, acquisition time
@@ -6331,12 +6470,21 @@ async fn online(
                     let active_req = st.active_req.as_ref();
                     let live_owner=st.link==Link::Online && st.me!=0 && st.conn.steam_id()==st.me
                         && st.conn.is_logged_on() && !st.conn.is_closed();
+                    let was_confirm = matches!(
+                        cmd,
+                        Command::HeldDownload { action: crate::download::held::Action::Confirm, .. }
+                    );
                     let pump = handle_held_command(cmd, &mut st.held, &mut st.queue, &st.apps,
                         st.link, st.apps_fresh, st.auto_downloads, st.active.is_some() || active_req.is_some(),
                         &mut st.manual_requests, live_owner,
                         |id| storage_busy(storage, id) || st.running.contains_key(&id) || st.verifying.contains_key(&id)
                             || st.active.as_ref().is_some_and(|a| a.0 == id),
                         |held, queue| store::write_private(&path, &held.encode(active_req, paused, queue)?));
+                    if pump && live_owner && was_confirm
+                        && let Some(id) = st.queue.back().map(|r| r.app_id).filter(|id| st.manual_requests.contains(id))
+                    {
+                        st.free_tools.clicks.insert(id);
+                    }
                     st.free_tools.clicks.retain(|id|st.manual_requests.contains(id));
                     st.free_tools.active.retain(|id,_|st.manual_requests.contains(id));
                     if pump { st.pump(sink, &dl_tx); }
@@ -6657,6 +6805,7 @@ async fn online(
                 }
                 st.cache_gaps = std::sync::Arc::new(gaps);
                 st.apps = apps.iter().map(|a| (a.app_id, a.clone())).collect();
+                st.free_tools.accept_owned(st.me, &st.apps.keys().copied().collect());
                 sink(Event::Apps(apps));
                 // Installs queued while the saved library was showing go now.
                 if !st.apps_fresh {
