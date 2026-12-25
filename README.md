@@ -52,7 +52,7 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 
 ### Scenario acceptance
 
-**85/118 acceptance checks passed (72.0%).** 23 in development, 1 untested and 9 with known gaps.
+**90/118 acceptance checks passed (76.3%).** 20 in development, 1 untested and 7 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -63,10 +63,10 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | Game launch, overlay and cloud saves | 17 | 14 | 1 | 1 | 1 |
 | Controllers and in-game keyboard | 5 | 2 | 3 | 0 | 0 |
 | System controls, performance and suspend | 9 | 7 | 2 | 0 | 0 |
-| Store, social features and community | 8 | 4 | 4 | 0 | 0 |
-| Decky Loader and plugin UI host | 6 | 5 | 1 | 0 | 0 |
-| Plugin features and interoperability | 21 | 12 | 2 | 0 | 7 |
-| **Total** | 118 | 85 | 23 | 1 | 9 |
+| Store, social features and community | 8 | 5 | 3 | 0 | 0 |
+| Decky Loader and plugin UI host | 6 | 6 | 0 | 0 | 0 |
+| Plugin features and interoperability | 21 | 15 | 1 | 0 | 5 |
+| **Total** | 118 | 90 | 20 | 1 | 7 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. This retains the original verdict for each scenario, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 
