@@ -112,6 +112,15 @@ fn main() -> eframe::Result {
     if preview.is_some() {
         store::disable_for_preview().map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
     }
+    // Validate before single-instance forwarding, update checks or GUI startup.
+    // Hold any private QA file through eframe's last autosave.
+    let persistence = NativePersistence::select(
+        preview.as_ref().map(PreviewCleanup::path),
+        std::env::var_os("AURORA_PERSISTENCE_PATH").as_deref(),
+        cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("AURORA_QA_STATE_FILE").is_some_and(|p| !p.is_empty()),
+    ).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
     // `--separate` runs a second copy (for previews and testing).
     let separate = preview.is_some() || flags.separate;
     if !separate {
@@ -174,7 +183,7 @@ fn main() -> eframe::Result {
         // The app keeps the main window's geometry itself (app.rs): eframe's
         // copy would reopen the small sign-in window at the main size.
         persist_window: false,
-        persistence_path: preview.as_ref().map(|dir| dir.path().join("preview.ron")),
+        persistence_path: persistence.path(),
         ..Default::default()
     };
     // "SteamInRust" names the settings folder (and Wayland app id): kept so
@@ -185,6 +194,78 @@ fn main() -> eframe::Result {
         bigpicture::steam_ui::chrome::set_glow_backdrop_enabled(&cc.egui_ctx, cc.gl.as_deref());
         Ok(Box::new(app::SteamApp::new(cc, link)))
     }))
+}
+
+enum NativePersistence {
+    Default,
+    Preview(std::path::PathBuf),
+    #[cfg(target_os = "linux")]
+    OdinQa(std::fs::File),
+}
+
+impl NativePersistence {
+    fn select(
+        preview: Option<&std::path::Path>,
+        requested: Option<&std::ffi::OsStr>,
+        odin_qa: bool,
+    ) -> std::io::Result<Self> {
+        if let Some(dir) = preview {
+            return Ok(Self::Preview(dir.join("preview.ron")));
+        }
+        let Some(raw) = requested else { return Ok(Self::Default) };
+        let invalid = || std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied, "Invalid private Odin QA persistence target",
+        );
+        let id = raw.to_str().and_then(|p| p.strip_prefix("/tmp/agy-qa-"))
+            .and_then(|p| p.strip_suffix("/qa-app.ron")).ok_or_else(invalid)?;
+        if !odin_qa || id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+            return Err(invalid());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(invalid());
+        #[cfg(target_os = "linux")]
+        {
+            use std::{fs, os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}}};
+            // Pin every component. The only accepted parent is a direct child of /tmp.
+            // O_PATH checks type/owner before any regular I/O (e.g. never open a FIFO).
+            let pin = |path: &str, directory: bool| {
+                let flags = libc::O_PATH | libc::O_NOFOLLOW | if directory { libc::O_DIRECTORY } else { 0 };
+                fs::OpenOptions::new().read(true).custom_flags(flags).open(path)
+            };
+            // SAFETY: geteuid takes no arguments and has no error return.
+            let uid = unsafe { libc::geteuid() };
+            let tmp = pin("/tmp", true)?;
+            let dir = pin(&format!("/proc/self/fd/{}/agy-qa-{id}", tmp.as_raw_fd()), true)?;
+            let meta = dir.metadata()?;
+            if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
+                return Err(invalid());
+            }
+            let file = pin(&format!("/proc/self/fd/{}/qa-app.ron", dir.as_raw_fd()), false)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o7777 != 0o600
+                || meta.nlink() != 1 || meta.len() == 0 {
+                return Err(invalid());
+            }
+            // Require the pre-seeded copy to be readable and writable without truncating it.
+            let private = fs::OpenOptions::new().read(true).write(true)
+                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            Ok(Self::OdinQa(private))
+        }
+    }
+
+    fn path(&self) -> Option<std::path::PathBuf> {
+        match self {
+            Self::Default => None,
+            Self::Preview(path) => Some(path.clone()),
+            // Vendored eframe uses File::open/create in place. Returning the pinned
+            // inode prevents a later rename/symlink swap redirecting an autosave.
+            #[cfg(target_os = "linux")]
+            Self::OdinQa(file) => {
+                use std::os::fd::AsRawFd;
+                Some(format!("/proc/self/fd/{}", file.as_raw_fd()).into())
+            }
+        }
+    }
 }
 
 fn should_skip_boot_window_icon(
@@ -529,6 +610,65 @@ mod log_tests {
         assert!(super::open_log_file(&dir).is_none());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod odin_qa_persistence {
+    use super::NativePersistence;
+    use std::{ffi::OsStr, path::Path};
+
+    #[test]
+    fn normal_and_preview_paths_stay_independent_and_invalid_qa_never_falls_back() {
+        for enabled in [false, true] {
+            assert!(NativePersistence::select(None, None, enabled).unwrap().path().is_none());
+            let dir = Path::new("preview");
+            let preview = NativePersistence::select(Some(dir), Some(OsStr::new("")), enabled).unwrap();
+            assert_eq!(preview.path(), Some(dir.join("preview.ron")));
+        }
+        for bad in ["", "qa-app.ron", "/tmp/agy-qa-/qa-app.ron", "/tmp/agy-qa-x/app.ron",
+            "/tmp/agy-qa-x/../qa-app.ron", "/tmp/agy-qa-x/./qa-app.ron",
+            "/tmp/agy-qa-x//qa-app.ron", "/tmp/agy-qa-x/dir/qa-app.ron", "/home/user/qa-app.ron"] {
+            assert!(NativePersistence::select(None, Some(OsStr::new(bad)), true).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn requires_preseeded_private_copy_and_autosaves_follow_only_the_pinned_inode() {
+        use std::{fs, os::unix::fs::{PermissionsExt, symlink}};
+        let dir = tempfile::Builder::new().prefix("agy-qa-").tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("qa-app.ron");
+        let choose = || NativePersistence::select(None, Some(path.as_os_str()), true);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(choose().is_err() && !path.exists());
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(choose().is_err());
+        fs::write(&path, b"{}").unwrap();
+        assert!(NativePersistence::select(None, Some(path.as_os_str()), false).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(choose().is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(choose().is_err());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let selected = choose().unwrap();
+        let pinned = selected.path().unwrap();
+        assert_eq!(fs::read(&pinned).unwrap(), b"{}");
+        let original = dir.path().join("original.ron");
+        let outside = dir.path().join("untouched.ron");
+        fs::rename(&path, &original).unwrap();
+        fs::write(&outside, b"unchanged").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(choose().is_err());
+        fs::write(&pinned, b"saved").unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"saved");
+        assert_eq!(fs::read(&outside).unwrap(), b"unchanged");
+        fs::rename(&path, dir.path().join("symlink")).unwrap();
+        fs::hard_link(&outside, &path).unwrap();
+        assert!(choose().is_err());
     }
 }
 
