@@ -3034,7 +3034,7 @@ pub(crate) mod zoo {
     // -- 11. Production `D01` Centered Modal, `PagedSettingsDialog` Shell & Interactive `/zoo/*` Rows --
 
     /// Official `D01` `GamepadDialogOverlay` centered modal shell:
-    /// `rgba(0, 0, 0, 0.85) + blur(3px)` backdrop (`paint_power_backdrop` in normal mode,
+    /// `rgba(0, 0, 0, 0.85) + blur(3px)` backdrop (`paint_dialog_backdrop` in normal mode,
     /// `CONTEXT_MENU_SCRIM_ALPHA` in high contrast), `#0e141b` (`MODAL_DIALOG_BG`) surface,
     /// `2px #23262e` (`MODAL_DIALOG_BORDER_COLOR`) border, sharp `2px` radius, and
     /// outside-click dismissal hit strips.
@@ -3061,7 +3061,7 @@ pub(crate) mod zoo {
                 p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
             }
         } else {
-            super::super::modal_backdrop_gl::paint_power_backdrop(&p, screen, s, e, active);
+            super::super::modal_backdrop_gl::paint_dialog_backdrop(&p, screen, s, e);
         }
 
         let inside = card.intersect(screen);
@@ -4393,12 +4393,7 @@ mod tests {
 
     #[test]
     fn w112_d01_confirm_and_pin_submit_one_real_blur_before_one_veil() {
-        let ctx = egui::Context::default();
-        let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
-        // This is a paint-list test, never a GL invocation. The sampler's
-        // existing process opt-in stays authoritative, including for tests.
-        let enabled = std::env::var_os("AURORA_EXPERIMENTAL_POWER_BACKDROP").as_deref()
-            == Some(std::ffi::OsStr::new("1"));
+        // Check paint-list ordering and the no-Glow fallback, not GPU output.
         let bounds = screen();
         let spec = uninstall_confirm_spec(42, "Fixture", "72 MB", "fixture-copy".to_owned(), false);
         let pin = PinModalViewSpec {
@@ -4407,7 +4402,9 @@ mod tests {
             focused_cell: KeypadCell::Digit(5), locked_out: false,
             feedback: None, error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck,
         };
-        for view in 0..3 {
+        for (view, has_glow) in (0..3).flat_map(|v| [(v, true), (v, false)]) {
+            let ctx = egui::Context::default();
+            let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, has_glow);
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
@@ -4432,7 +4429,7 @@ mod tests {
             let veils: Vec<_> = shapes.iter().enumerate().filter_map(|(i, shape)| {
                 matches!(shape, egui::Shape::Rect(r) if r.rect == bounds && r.fill == Color32::from_black_alpha(217)).then_some(i)
             }).collect();
-            assert_eq!(callbacks.len(), usize::from(enabled), "view {view}: callback count");
+            assert_eq!(callbacks.len(), usize::from(has_glow), "view {view}: callback count");
             assert_eq!(veils.len(), 1, "view {view}: veil count");
             if let Some(&callback) = callbacks.first() {
                 assert!(callback < veils[0], "blur must sample the undimmed frame");

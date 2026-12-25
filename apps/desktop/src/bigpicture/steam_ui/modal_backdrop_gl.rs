@@ -189,6 +189,7 @@ fn summarize_probe(rgba: &[u8; PROBE_BYTES]) -> PixelProbe {
 #[derive(Clone, Copy)]
 enum Surface {
     Power,
+    Dialog,
     BackgroundGlass,
 }
 
@@ -301,6 +302,15 @@ pub(crate) fn paint_power_backdrop(
     });
 }
 
+/// A centered Game Mode dialog is visible before its input is armed. Sample
+/// the root once before its veil, using the launcher's existing Glow cache.
+/// The separate Power opt-in and QAM diagnostic probes stay surface-specific.
+pub(crate) fn paint_dialog_backdrop(p: &Painter, rect: Rect, scale: f32, extent: f32) {
+    shared::paint_power_backdrop(p, rect, scale, extent, |blur| {
+        same_frame_callback(p, Surface::Dialog, blur, false)
+    });
+}
+
 /// Unified outer `<BackgroundGlass>` `.darkblur` backdrop for launcher QAM
 /// across ALL 7 tabs (`Notifications`, `Friends`, `Settings`, `Performance`,
 /// `Media`, `Help`, `Decky`) and all Decky subpages (`sp.js` Mod 13434 / 70240).
@@ -344,6 +354,7 @@ fn same_frame_callback(
     settled: bool,
 ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
     let qam = surface.qam();
+    let launcher_capture = matches!(surface, Surface::BackgroundGlass | Surface::Dialog);
     let frame = qam.then(|| p.ctx().cumulative_frame_nr());
     if p.ctx().viewport_id() != ViewportId::ROOT {
         if let Some(frame) = frame {
@@ -373,7 +384,7 @@ fn same_frame_callback(
         let pass = match (kernel, state.lock()) {
             (Some(kernel), Ok(mut state)) => {
                 // Glow is drawing this window right now, before the veil/panel.
-                unsafe { state.paint(painter.gl(), info, &kernel, qam, probe.as_mut()) }
+                unsafe { state.paint(painter.gl(), info, &kernel, launcher_capture, probe.as_mut()) }
             }
             (None, _) => Pass::Kernel,
             (_, Err(_)) => Pass::Context,
