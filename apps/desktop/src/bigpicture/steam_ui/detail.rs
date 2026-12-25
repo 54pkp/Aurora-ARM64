@@ -637,6 +637,19 @@ fn detail_hero_paint_clip(page_clip: Rect, view: Rect, hero: Rect, header_h: f32
     hero.intersect(Rect::from_min_max(pos2(page_clip.left(), top), page_clip.max))
 }
 
+// The native launcher deliberately allows the hero/background to extend
+// behind the Header. The scrolled gameplay action row and body must never
+// inherit that full-bleed clip, even when the caller's clip starts at y=0.
+fn detail_body_paint_clip(page_clip: Rect, view: Rect, steam_launcher: bool) -> Rect {
+    if steam_launcher {
+        page_clip.intersect(Rect::from_min_max(
+            pos2(page_clip.left(), view.top()), page_clip.max,
+        ))
+    } else {
+        page_clip
+    }
+}
+
 fn detail_hero_ui(ui: &mut Ui, view: Rect, hero: Rect, header_h: f32) -> Ui {
     let clip = detail_hero_paint_clip(ui.clip_rect(), view, hero, header_h);
     super::super::menu::clipped_child(ui, hero, clip)
@@ -731,6 +744,13 @@ fn draw_inner(
     );
     let caption_below_cover = body.caption_below_cover;
     paint_detail_body_material(ui.painter(), layout.hero_rect, clip, body, style);
+
+    // Keep the full-bleed paint above, but clip every subsequent foreground
+    // painter (including the stats and unscrolled/pinned tab strip) and hit
+    // region to the reserved header boundary. Restore the caller's clip below.
+    let page_clip = ui.clip_rect();
+    let clip = detail_body_paint_clip(page_clip, view, input.steam_launcher);
+    ui.set_clip_rect(clip);
 
     // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
     let play_id = detail_play_id(model.app_id);
@@ -899,6 +919,7 @@ fn draw_inner(
     }
 
     let total_height = (panel_area.top() + panel_h - top + 36.0 * s).max(view.height());
+    ui.set_clip_rect(page_clip);
     if gear_owns_input {
         bp.focus.current = opener;
         bp.focus.hide_ring();
@@ -3843,6 +3864,55 @@ mod tests {
         std::fs::create_dir_all(&hashed).unwrap();
         std::fs::write(hashed.join("library_hero_blur.jpg"), &modern).unwrap();
         assert_eq!(detail_real_blur_image(root, 553420).unwrap().size, [16, 6]);
+    }
+
+    #[test]
+    fn w103_scrolled_detail_action_and_facts_never_paint_through_header() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 56.8), pos2(1920.0, 1020.0));
+        let mut bp = BigPicture::default();
+        let model = sample_game_model(DetailTab::Activity);
+        // Simulate the actual full-bleed caller: the action row straddles
+        // the reserved Header while the hero intentionally extends above it.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(screen);
+            bp.focus.begin(ui, None, false);
+            let _ = draw_inner(&mut bp, ui, DetailDrawInput {
+                view, top: view.top() - 490.0, scale: 1.8, lb: false, rb: false, start: false,
+                glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                interface_high_contrast: Some(false), steam_launcher: true,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family_shared: false,
+            }, &model);
+            assert_eq!(ui.clip_rect(), screen, "the foreground clip must not leak to the caller");
+            let hit = ui.ctx().read_response(detail_play_id(model.app_id)).unwrap();
+            assert!(hit.rect.bottom() > view.top() && hit.rect.top() >= view.top() - 0.01);
+            assert!(hit.interact_rect.top() >= view.top() - 0.01);
+        });
+        out.textures_delta.clear();
+        let mut play_clipped = false;
+        let mut facts_clipped = false;
+        for item in &out.shapes {
+            let mut flat = Vec::new();
+            collect_shapes(&item.shape, &mut flat);
+            for shape in flat {
+                if let Shape::Text(text) = shape {
+                    let label = text.galley.text();
+                    if label == t!("Play") {
+                        assert!(item.clip_rect.top() >= view.top() - 0.01, "Play leaks into Header");
+                        play_clipped = true;
+                    } else if label == model.play_time.as_str() {
+                        assert!(item.clip_rect.top() >= view.top() - 0.01, "stats leak into Header");
+                        facts_clipped = true;
+                    }
+                }
+            }
+        }
+        assert!(play_clipped && facts_clipped, "actual painted CTA and facts required");
+        // Preserve the non-launcher/AuroraDefault caller's clip contract.
+        assert_eq!(detail_body_paint_clip(screen, view, false), screen);
+        assert_eq!(detail_body_paint_clip(screen, view, true).top(), view.top());
     }
 
     #[test]
