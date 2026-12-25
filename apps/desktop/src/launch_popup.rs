@@ -850,6 +850,9 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     let frame = ctx.cumulative_frame_nr();
     let focused = crate::bigpicture::handoff::focused(ctx);
     let steam_skin = crate::bigpicture::is_steam_skin_ctx(ctx);
+    let preparation = if steam_skin {
+        steam_launch_preparation(preparation, app_id, app.state.playing)
+    } else { preparation };
     let pad_mode = app.bigpicture.effective_pad_mode(app.prefs.bigpicture_hints);
     let glyph_family = app.bigpicture.active_glyph_family(pad_mode);
     let swap_face_ink = active_pad_swap_face_ink(pad_mode);
@@ -902,7 +905,11 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     match action {
         Some(ProgressAction::Cancel) => {
             nav_sound::play_with_policy(Cue::Back, policy);
-            app.client.send(Command::cancel_launch(app_id));
+            // A started game's late B closes this stage only. The session
+            // also rejects a CancelLaunch after its own pending scope ends.
+            if !steam_skin || app.state.playing != Some(app_id) {
+                app.client.send(Command::cancel_launch(app_id));
+            }
             app.launch_popup = None;
         }
         Some(ProgressAction::Close) => {
@@ -1082,6 +1089,12 @@ fn steam_failure_layout(
 }
 
 /// Official `MainPanelAppRunning` (`sp.js` `mod 23644`) input handler:
+// A current running-game receipt outranks a stale local launch-preparation
+// marker for the Steam fullscreen abort affordance.
+fn steam_launch_preparation(preparation: Preparation, app_id: AppId, playing: Option<AppId>) -> Preparation {
+    if playing == Some(app_id) { Preparation::Pending } else { preparation }
+}
+
 /// `B` / `Escape` aborts the local launch (`#Button_AbortGame` -> `ProgressAction::Cancel`)
 /// when cancellable, or dismisses cleanly when cancellation is unavailable.
 /// Directional/confirm keys are consumed without mutating launcher state underneath.
@@ -1137,6 +1150,20 @@ fn launch_spinner_policy(
     }
 }
 
+// sp.css mod 33788: the ordinary Medium image is exactly 140x140 CSS
+// pixels in a centered flex container. Keep the viewport bound for very
+// small windows; do not apply the unrelated BigPictureBoot clamp.
+const STEAM_LAUNCH_SPINNER_CSS: f32 = 140.0;
+fn steam_launch_spinner_box(stage_rect: egui::Rect, css_s: f32) -> Option<egui::Rect> {
+    if !stage_rect.is_finite() || !stage_rect.is_positive() || !css_s.is_finite() || css_s <= 0.0 {
+        return None;
+    }
+    let min_side = stage_rect.width().min(stage_rect.height());
+    if min_side < 24.0 { return None; }
+    let side = (STEAM_LAUNCH_SPINNER_CSS * css_s).min(min_side);
+    Some(egui::Rect::from_center_size(stage_rect.center(), vec2(side, side)))
+}
+
 /// Paint a clean smooth SteamOS circular loading spinner ring (`sp.css` `img.Medium`
 /// `140 CSS px`, zero Aurora triangle-`A` shapes) centered in `stage_rect`.
 fn paint_steamos_launch_spinner(
@@ -1150,16 +1177,15 @@ fn paint_steamos_launch_spinner(
         || !p.clip_rect().intersect(stage_rect).is_positive() {
         return false;
     }
-    let min_side = stage_rect.width().min(stage_rect.height());
-    if min_side < 24.0 {
-        return false;
-    }
-    let diameter = (140.0 * css_s).min(min_side * 0.42).max(24.0);
+    let Some(spinner_box) = steam_launch_spinner_box(stage_rect, css_s) else { return false; };
+    let diameter = spinner_box.width();
+    // The self-drawn ring has its own ink inset within the CSS image box:
+    // this is not a claim to reproduce the official PNG pixel-for-pixel.
     let radius = diameter * 0.36;
-    let stroke_w = (diameter * 0.052).clamp(2.5, 9.0);
-    let center = stage_rect.center();
+    let stroke_w = (diameter * 0.052).clamp(2.5, 9.0).min(diameter * 0.20);
+    let center = spinner_box.center();
 
-    // Subtle circular track over #0E141B stage.
+    // Subtle circular track over the opaque black launch stage.
     p.circle_stroke(
         center,
         radius,
@@ -1196,7 +1222,7 @@ fn paint_steamos_launch_spinner(
 }
 
 /// Official `SteamGameMode` `MainPanelAppRunning` (`sp.js` `mod 23644` + `mod 76387`):
-/// Full-screen `#0E141B` dark stage covering `[0, 0, screen_w, screen_h]` (hiding top bar),
+/// Opaque full-screen `#000` launch stage covering the exact viewport (hiding top bar),
 /// centered smooth SteamOS spinner ring while `Stage::Launching` (zero Aurora triangle-`A`),
 /// and bottom `.BasicFooter` (`41.5 * css_s`) with dynamic controller `[Guide] Menu` and
 /// conditional `[B] Abort Game` (`#Button_AbortGame`) when `can_cancel == true`.
@@ -1264,10 +1290,12 @@ fn paint_steam_launch_stage(
         .movable(false)
         .show(ctx, |ui| {
             egui::Frame::NONE.show(ui, |ui| {
-                let (full_rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
-                let p = ui.painter().with_clip_rect(full_rect);
-                // Full-screen #0E141B stage covering top bar (`HeaderStore` GroupD).
-                p.rect_filled(full_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                let _ = ui.allocate_exact_size(screen.size(), Sense::hover());
+                let p = ui.painter().with_clip_rect(screen);
+                // ContainerBackground is #000 in sp.css mod 33788. Paint the
+                // exact viewport, not a themed panel/underlay; BasicFooter
+                // remains its normal translucent black over this opaque base.
+                p.rect_filled(screen, CornerRadius::ZERO, Color32::BLACK);
                 let visible = !minimized && ui.is_visible() && ui.is_rect_visible(stage_rect);
                 let spinner = launch_spinner_policy(
                     preparing, presentation.reduced_motion, visible, focused, eco,
@@ -1687,8 +1715,30 @@ mod tests {
         (rects, circles, paths, texts)
     }
 
+    // Inspect actual emitted paint commands rather than only comparing a
+    // palette enum. This proves the opaque base/clip, not final GPU pixels.
+    fn assert_launch_black_viewport(shapes: &[egui::epaint::ClippedShape], screen: egui::Rect) {
+        let mut stack: Vec<(&egui::Shape, egui::Rect)> = shapes.iter()
+            .map(|shape| (&shape.shape, shape.clip_rect)).collect();
+        let mut found = false;
+        while let Some((shape, clip)) = stack.pop() {
+            match shape {
+                egui::Shape::Vec(items) => stack.extend(items.iter().map(|item| (item, clip))),
+                egui::Shape::Rect(r) if r.rect.contains_rect(screen) && r.fill.a() > 0 => {
+                    assert_eq!(r.fill, Color32::BLACK,
+                        "no shared grey/D01 veil may cover the Steam launch viewport");
+                    if r.rect == screen && clip.contains_rect(screen) && r.corner_radius == CornerRadius::ZERO {
+                        found = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(found, "exact opaque #000 viewport with no clipped edges must be painted");
+    }
+
     #[test]
-    fn re8_steam_launch_stage_draws_fullscreen_0e141b_spinner_and_abort_footer_with_zero_triangle_a() {
+    fn re8_steam_launch_stage_draws_fullscreen_black_spinner_and_abort_footer_with_zero_triangle_a() {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -1744,13 +1794,9 @@ mod tests {
             let out = last_out.unwrap();
 
             let (rects, circles, paths, texts) = collect_shapes_and_texts(&out.shapes);
-            // Full-screen #0E141B stage covering entire viewport (hiding top bar).
-            assert!(
-                rects.iter().any(|r| r.fill == Color32::from_rgb(0x0e, 0x14, 0x1b)
-                    && (r.rect.width() - screen.width()).abs() < 1.0
-                    && (r.rect.height() - screen.height()).abs() < 1.0),
-                "expected full-screen #0E141B stage for {family:?}"
-            );
+            // Exact opaque black covers the entire screen; the shared grey
+            // neutral and D01 veil are explicit full-screen negatives.
+            assert_launch_black_viewport(&out.shapes, screen);
             // ZERO floating 480px Aurora card surface and ZERO Aurora triangle-A polyline shapes.
             assert!(
                 rects.iter().all(|r| r.fill != SteamModalPalette::steam_deck().card_surface),
@@ -1761,11 +1807,20 @@ mod tests {
                     || p.stroke.color != egui::epaint::ColorMode::Solid(Color32::WHITE)),
                 "SteamGameMode launch must not paint Aurora triangle-A polyline mark"
             );
-            // Smooth SteamOS circular spinner ring track + leading cap present.
-            assert!(
-                circles.iter().any(|c| c.radius > 20.0 && c.stroke.width > 1.0),
-                "expected centered smooth SteamOS spinner ring track"
-            );
+            // Actual ring track is centered in the 140 CSS Medium box
+            // in the stage above the BasicFooter. Do not conflate the box
+            // with the nontransparent pixels of the unavailable original PNG.
+            let track = circles.iter().find(|c| c.radius > 20.0 && c.stroke.width > 1.0)
+                .expect("expected centered smooth SteamOS spinner ring track");
+            let css_s = chrome::steam_launcher_css_scale(screen, 1.0, ctx.pixels_per_point());
+            let footer_h = chrome::standard_launcher_footer_height(screen, css_s);
+            let stage = egui::Rect::from_min_max(screen.min, pos2(screen.right(), screen.bottom() - footer_h));
+            let layout = steam_launch_spinner_box(stage, css_s).unwrap();
+            assert!((layout.width() - 140.0 * css_s).abs() < 0.01
+                && (layout.height() - 140.0 * css_s).abs() < 0.01);
+            assert!(track.center.distance(layout.center()) < 0.01);
+            assert!((track.radius - layout.width() * 0.36).abs() < 0.01);
+            assert!(track.radius + track.stroke.width * 0.5 <= layout.width() * 0.5);
             // Bottom .BasicFooter displays [Guide] Menu and [B] Abort Game (#Button_AbortGame),
             // never floating Close / Cancel pill buttons.
             assert!(
@@ -1802,6 +1857,7 @@ mod tests {
                         glyph_family: GlyphFamily::SteamDeck, swap_face_ink: false });
             });
         reduced_out.textures_delta.clear();
+        assert_launch_black_viewport(&reduced_out.shapes, screen);
         let (_, circles, _, _) = collect_shapes_and_texts(&reduced_out.shapes);
         assert!(!circles.iter().any(|c| c.radius > 20.0 && c.stroke.width > 1.0));
 
@@ -1829,7 +1885,9 @@ mod tests {
             out.textures_delta.clear();
             out_steam = Some(out);
         }
-        let (_, _, _, steam_texts) = collect_shapes_and_texts(&out_steam.unwrap().shapes);
+        let out_steam = out_steam.unwrap();
+        assert_launch_black_viewport(&out_steam.shapes, screen);
+        let (_, _, _, steam_texts) = collect_shapes_and_texts(&out_steam.shapes);
         assert!(
             steam_texts.iter().all(|s| !s.eq_ignore_ascii_case(&abort_label)),
             "non-cancellable launch must omit #Button_AbortGame: {steam_texts:?}"
@@ -1861,11 +1919,57 @@ mod tests {
             out.textures_delta.clear();
             out_running = Some(out);
         }
-        let (_, running_circles, _, _) = collect_shapes_and_texts(&out_running.unwrap().shapes);
+        let out_running = out_running.unwrap();
+        assert_launch_black_viewport(&out_running.shapes, screen);
+        let (_, running_circles, _, running_texts) = collect_shapes_and_texts(&out_running.shapes);
+        assert!(running_texts.iter().all(|s| !s.eq_ignore_ascii_case(&abort_label)),
+            "started game must never advertise Abort Game");
         assert!(
             running_circles.iter().all(|c| c.radius <= 20.0),
             "Stage::Running must hide the centered launch spinner"
         );
+    }
+
+    #[test]
+    fn w112_steam_launch_medium_box_is_centered_without_boot_clamp() {
+        for (stage, css_s) in [
+            (egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 720.0)), 1.0),
+            (egui::Rect::from_min_size(pos2(17.0, 31.0), vec2(1920.0, 1021.0)), 1.42),
+            // Valid small launcher viewport: unlike the old 42% cap, the
+            // ordinary CSS box is still 140px when it fits.
+            (egui::Rect::from_min_size(pos2(5.0, 9.0), vec2(360.0, 280.0)), 1.0),
+        ] {
+            let box_rect = steam_launch_spinner_box(stage, css_s).unwrap();
+            assert!(box_rect.center().distance(stage.center()) < 0.01);
+            assert!((box_rect.width() - 140.0 * css_s).abs() < 0.01);
+            assert!((box_rect.height() - 140.0 * css_s).abs() < 0.01);
+            assert!(stage.contains_rect(box_rect));
+        }
+        let tiny = egui::Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 60.0));
+        assert!(tiny.contains_rect(steam_launch_spinner_box(tiny, 1.0).unwrap()));
+        assert!(steam_launch_spinner_box(tiny, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn w112_started_game_late_b_is_close_even_if_old_local_preparation_lingers() {
+        let ctx = egui::Context::default();
+        let popup = LaunchPopup::new(42, "Synthetic game".into(), 1.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            // A same-AppID running receipt suppresses stale Local prep at
+            // the actual fullscreen input/painter caller.
+            let prep = steam_launch_preparation(Preparation::Local, popup.app_id, Some(42));
+            let can_cancel = matches!(popup.stage, Stage::Launching) && prep == Preparation::Local;
+            assert!(!can_cancel);
+            assert_eq!(handle_steam_launch_input(&ctx, can_cancel, true, Some((0, false, true))),
+                Some(ProgressAction::Close));
+            // Do not prevent legitimate cancellation of the current prep
+            // merely because another game has a running receipt.
+            let prep = steam_launch_preparation(Preparation::Local, popup.app_id, Some(7));
+            assert_eq!(prep, Preparation::Local);
+            assert_eq!(handle_steam_launch_input(&ctx, prep == Preparation::Local, true, Some((0, false, true))),
+                Some(ProgressAction::Cancel));
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -2013,6 +2117,8 @@ mod tests {
                 && (r.rect.width() - screen.width()).abs() < 1.0),
             "expected D01 rgba(0,0,0,0.85) backdrop"
         );
+        // The opaque launch-stage base must never replace the D01 veil.
+        assert!(rects.iter().all(|r| r.fill != Color32::BLACK || !r.rect.contains_rect(screen)));
         // GamepadDialogContent (sp.css:19,114,376,533) uses #23262E on
         // the 2px border and #0E141B for the interior of the same card.
         assert!(
@@ -2066,7 +2172,10 @@ mod tests {
             last_out = Some(out);
         }
         let (rects, _, _, texts) = collect_shapes_and_texts(&last_out.unwrap().shapes);
-        // AuroraDefault keeps floating card (NOT full-screen #0E141B stage) and Close/Cancel pills.
+        // AuroraDefault keeps its existing floating card, neither a full-
+        // screen neutral grey nor a black fullscreen Steam launch base.
+        assert!(rects.iter().all(|r| r.fill != Color32::BLACK || !r.rect.contains_rect(screen)));
+        // Legacy Close/Cancel pills remain present.
         assert!(
             rects.iter().all(|r| r.fill != Color32::from_rgb(0x0e, 0x14, 0x1b)
                 || r.rect.width() < screen.width() - 10.0),
