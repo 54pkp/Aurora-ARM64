@@ -600,16 +600,13 @@ fn paint_detail_playing_heading(p: &Painter, rect: Rect, label: &str, scale: f32
 }
 
 /// Draw the stock Detail Activity Friends section from the selected view's
-/// supplied rows and localized section heading. When `friends` is empty, renders
-/// the official SteamOS Friends section heading and empty translucent card band
-/// (`rgba(103, 112, 123, 0.20)`, `72px * s`) without fabricating any friend
-/// names, counts, statuses, or avatar requests.
+/// supplied rows and localized section heading. Empty data paints nothing.
 pub(super) fn paint_detail_activity_friends<A>(
     p: &Painter, area: Rect, clip: Rect, friends: &[DetailFriendCard<'_, A>],
     text: DetailFriendSectionText<'_>, s: f32,
     mut resolve_avatar: impl FnMut(&A, Rect) -> Option<egui::load::SizedTexture>,
 ) -> f32 {
-    if (friends.is_empty() && text.friends.is_empty())
+    if friends.is_empty()
         || !primitives::rect_is_finite(area)
         || !s.is_finite()
         || s <= 0.0
@@ -634,7 +631,7 @@ pub(super) fn paint_detail_activity_friends<A>(
     let cards = detail_friend_card_rects(cards_area, friends.len(), s);
     let panel_bottom = cards
         .last()
-        .map_or(cards_area.top() + 72.0 * s, |last| last.bottom() + 10.0 * s);
+        .map_or(cards_area.top(), |last| last.bottom() + 10.0 * s);
     let panel = snap_fractional_dpr_panel_rect(
         Rect::from_min_max(cards_area.min, pos2(area.right(), panel_bottom)),
         p.ctx().pixels_per_point(),
@@ -1196,7 +1193,7 @@ pub(super) fn paint_detail_sampled_wash(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DetailFooterMaterial {
     Retained,
-    #[allow(dead_code)] // Live Glow does not yet provide a pre-footer frame.
+    // Headless supplies the composed frame; live Glow retains its safe path.
     BlurredFrame,
 }
 
@@ -1234,7 +1231,7 @@ pub(crate) fn paint_detail_footer_material(
 /// CPU adapter for an already-composed, opaque frame. The desktop renderer
 /// cannot furnish one today; do not substitute a stale screenshot, upper
 /// Hero texture, or full-window readback from within production draw().
-#[allow(dead_code)] // Used by the render-only harness, not the live egui backend.
+// Used by the render-only harness, not the live egui backend.
 pub(crate) fn compose_detail_footer_rgba(
     rgba: &mut [u8], w: usize, h: usize, bar: Rect, pixels_per_point: f32,
 ) -> bool {
@@ -1372,7 +1369,7 @@ mod detail_material_tests {
     }
 
     #[test]
-    fn unbound_detail_friends_paint_section_shell_without_inventing_rows_or_assets() {
+    fn unbound_detail_friends_hide_section_without_inventing_rows_or_assets() {
         let ctx = friends_test_context();
         let view = Rect::from_min_max(Pos2::ZERO, pos2(620.0, 450.0));
         let bounds = Rect::from_min_size(pos2(20.0, 50.0), vec2(580.0, 1.0));
@@ -1381,20 +1378,17 @@ mod detail_material_tests {
                 ui.painter(), bounds, view, &[], friends_test_text(), 1.0,
                 |_, _| panic!("absent rows must not resolve assets"),
             );
-            assert_eq!(height, 144.0);
+            assert_eq!(height, 0.0);
         });
         frame.textures_delta.clear();
         let text: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t) => Some(t.galley.text()),
             _ => None,
         }).collect();
-        assert_eq!(text, vec!["Test friend list"]);
+        assert!(text.is_empty());
         assert!(!frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Mesh(_))));
-        let panel = frame.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20) => Some(r.rect),
-            _ => None,
-        }).expect("translucent Activity Friends card band");
-        assert_eq!(panel, Rect::from_min_size(pos2(20.0, 104.0), vec2(580.0, 72.0)));
+        assert!(!frame.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20))));
     }
 
     #[test]
