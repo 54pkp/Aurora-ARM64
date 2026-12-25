@@ -3,6 +3,8 @@
 
 mod app;
 mod perf_trace;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod qa_present;
 mod autoscroll;
 mod bigpicture;
 mod builtin;
@@ -226,9 +228,20 @@ fn main() -> eframe::Result {
     };
     // "SteamInRust" names the settings folder (and Wayland app id): kept so
     // existing settings carry over to Aurora.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let present_scope = qa_present::Run::for_session(
+        isolated && client::store::qa_transfers_active(),
+        std::env::var_os("AURORA_QA_PRESENT").as_deref(),
+        options.run_and_return,
+    );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let present = present_scope.as_ref();
     ui::native::run("SteamInRust", options, Box::new(move |cc| {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        odin_session::verify_window(cc)?;
+        {
+            odin_session::verify_window(cc)?;
+            if let Some(present) = present { present.install(cc); }
+        }
         bigpicture::steam_ui::chrome::set_glow_backdrop_enabled(&cc.egui_ctx, cc.gl.as_deref());
         Ok(Box::new(app::SteamApp::new(cc, link)))
     }))
@@ -635,6 +648,8 @@ fn init_logging() {
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_writer(std::sync::Mutex::new(f))
+            // Only the QA runner collecting the process trace should receive frame receipts.
+            .with_filter(tracing_subscriber::filter::filter_fn(|m| m.target() != "aurora::qa_present"))
     });
     tracing_subscriber::registry()
         .with(filter)
