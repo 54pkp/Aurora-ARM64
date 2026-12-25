@@ -2534,7 +2534,9 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     bp.guard_launcher(ui.ctx(), true, &app.state);
     let qa = qa_state::ui_enabled(ui.ctx());
     qa_state::begin_search_frame(qa);
+    qa_state::begin_downloads_frame(qa);
     if qa {
+        qa_state::retire_downloads_before_frame();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         bp.workshop.qa_frame(true);
         let capture = qa_state::may_capture(&bp);
@@ -2551,6 +2553,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     if qa {
         qa_state::publish_frame(&bp, app, ui.ctx());
         qa_state::begin_search_frame(false);
+        qa_state::begin_downloads_frame(false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         bp.workshop.qa_frame(false);
         paint::qa_begin_frame(false);
@@ -3901,6 +3904,11 @@ impl BigPicture {
             }
             (start,list.next_idx())
         }));
+        if qa_state::downloads_frame_enabled() {
+            qa_state::begin_downloads_draw(self, steam_skin && !overlay_blocks_bg && !top_block_body
+                && content.is_enabled() && content.is_visible() && content.is_rect_visible(page_view)
+                && content.opacity() >= 0.99 && handoff::focused(&ctx));
+        }
         let height = screens::draw(self, &mut content, &mut f, pos);
         let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
@@ -7462,6 +7470,15 @@ fn qa_reveal_may_snap_to_top(target: f32, top: f32, row_height: f32, view_height
     target < 0.35 * view_height && top + row_height + 24.0 * scale <= view_height
 }
 
+// Only the Downloads painter supplies these anonymous, observed group counts.
+// No report outside an admitted visible draw; absence is not an idle queue.
+pub(super) fn qa_downloads_observed(
+    active: bool, upcoming: usize, scheduled: usize, unscheduled: usize,
+    completed: usize, skip_policies: usize, has_warning: bool, paused: bool,
+) {
+    qa_state::record_downloads(active, upcoming, scheduled, unscheduled, completed, skip_policies, has_warning, paused);
+}
+
 pub(crate) fn qa_state_sync_running_game(state: &client::State, ctx: &egui::Context) {
     qa_state::sync_game(state, ctx);
 }
@@ -7561,7 +7578,7 @@ mod qa_state {
             }
             Ok(dir)
         }
-        fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        fn replace(path: &Path, bytes: &[u8], commit: impl FnOnce(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
             let target=validate(path).ok_or_else(reject)?;
             let parent=target.parent().ok_or_else(reject)?;
             let name=target.file_name().and_then(OsStr::to_str).ok_or_else(reject)?;
@@ -7589,16 +7606,22 @@ mod qa_state {
                     let a=_pinned.metadata()?;let b=fs::symlink_metadata(parent)?;
                     if a.dev()!=b.dev() || a.ino()!=b.ino() { return Err(reject()); }
                 }
-                fs::rename(&tmp,&dst)
+                commit(&tmp, &dst)
             })();
             if result.is_err() {let _=fs::remove_file(&tmp);}
             result
         }
-        pub(super) fn write_changed(path: &Path, json: String, last_json: &mut Option<String>) -> io::Result<bool> {
+        pub(super) fn write_changed_guarded(path: &Path, json: String, last_json: &mut Option<String>,
+            commit: impl FnOnce(&Path, &Path) -> io::Result<()>) -> io::Result<bool> {
             if last_json.as_ref()==Some(&json) {return Ok(false);}
-            replace(path,json.as_bytes())?;
+            replace(path, json.as_bytes(), commit)?;
             *last_json=Some(json);
             Ok(true)
+        }
+
+        #[cfg(test)]
+        pub(super) fn write_changed(path: &Path, json: String, last_json: &mut Option<String>) -> io::Result<bool> {
+            write_changed_guarded(path, json, last_json, |tmp, dst| fs::rename(tmp, dst))
         }
         #[cfg(test)]
         mod tests {
@@ -7770,13 +7793,25 @@ mod qa_state {
             self.layer.as_ref().map(|s| &s.frame.snapshot).or(self.root.as_ref())
         }
 
-        fn update_root(&mut self, snapshot: Snapshot, epoch: Option<LayerEpoch>) {
+        fn retire_downloads(&mut self) {
+            if let Some(root) = &mut self.root { root.downloads_state = None; }
+        }
+
+        fn downloads_current(&self, expected: Option<DownloadsReport>) -> bool {
+            self.visible().is_some_and(|s| s.downloads_state == expected)
+        }
+
+        fn update_root(&mut self, mut snapshot: Snapshot, epoch: Option<LayerEpoch>) {
             self.retire_stale_layer(epoch);
+            // A layer may own presentation even while the root is rendering.
+            if self.layer.is_some() { snapshot.downloads_state = None; }
             self.root = Some(snapshot);
         }
 
         fn game_changed(&mut self, epoch: LayerEpoch, running_game: Option<Game>) {
             self.retire_stale_layer(Some(epoch));
+            // Game/account events are not a Downloads paint receipt.
+            self.retire_downloads();
             update_running(&mut self.root, running_game);
         }
 
@@ -7791,11 +7826,14 @@ mod qa_state {
         fn remove_layer(&mut self, token: u64) -> bool {
             if !self.layer.as_ref().is_some_and(|s| s.token == token) { return false; }
             self.layer = None;
+            self.retire_downloads();
             true
         }
 
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        fn show_layer(&mut self, token: u64, frame: LayerFrame) {
+        fn show_layer(&mut self, token: u64, mut frame: LayerFrame) {
+            self.retire_downloads();
+            frame.snapshot.downloads_state = None;
             // If the launcher has never painted, retain only the known game
             // as a fallback when the drawer leaves. Never copy its QAM focus.
             if self.root.is_none() {
@@ -7825,7 +7863,17 @@ mod qa_state {
                     let latest = LATEST.lock().ok().and_then(|s| s.visible().cloned());
                     if let Some(current) = latest
                         && let Ok(json) = serde_json::to_string(&current) {
-                        let _ = qa_io::write_changed(path, json, &mut last_json);
+                        // Prepare/sync the temporary file asynchronously. Recheck
+                        // the anonymous report under the mailbox lock only at
+                        // rename, so a retired report cannot be published late.
+                        let expected = current.downloads_state;
+                        let _ = qa_io::write_changed_guarded(path, json, &mut last_json, |tmp, dst| {
+                            let latest = LATEST.lock().map_err(|_| std::io::ErrorKind::Interrupted)?;
+                            if !latest.downloads_current(expected) {
+                                return Err(std::io::ErrorKind::Interrupted.into());
+                            }
+                            std::fs::rename(tmp, dst)
+                        });
                     }
                 }
             }).ok()?;
@@ -7848,7 +7896,7 @@ mod qa_state {
     }
     fn update_running(latest: &mut Option<Snapshot>, running_game: Option<Game>) {
         // Before the first paint, no UI is known. In particular, do not fabricate focus or a page.
-        let s = latest.get_or_insert_with(|| Snapshot { osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: "Unknown", tab: None, focused_id: None,
+        let s = latest.get_or_insert_with(|| Snapshot { osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "Unknown", tab: None, focused_id: None,
             focused_label: None, modal: None, online: false, osk_language: None, osk_preedit_len: None,
             decky_plugin: None, running_game: None,
             #[cfg(target_os = "linux")]
@@ -7965,8 +8013,221 @@ mod qa_state {
         assert!(SEARCH_FRAME.get().is_none());
     }
 
+    // One frame, one actual painter observation. Never synthesize zero from
+    // an absent painter, from client state, or from the previous visit.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    struct DownloadsReport {
+        active: bool,
+        upcoming: usize,
+        scheduled: usize,
+        unscheduled: usize,
+        completed: usize,
+        skip_policies: usize,
+        has_warning: bool,
+        paused: bool,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct DownloadsStamp(u64, u64);
+
+    impl DownloadsStamp {
+        fn of(bp: &BigPicture) -> Self { Self(bp.page_focus_epoch, bp.page_since.to_bits()) }
+    }
+
+    thread_local! {
+        static DOWNLOADS_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static DOWNLOADS_DRAW: std::cell::Cell<Option<DownloadsStamp>> = const { std::cell::Cell::new(None) };
+        static DOWNLOADS_FRAME: std::cell::Cell<Option<(DownloadsStamp, DownloadsReport)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn begin_downloads_frame(enabled: bool) {
+        DOWNLOADS_ENABLED.set(enabled);
+        DOWNLOADS_DRAW.set(None);
+        DOWNLOADS_FRAME.set(None);
+    }
+
+    pub(super) fn downloads_frame_enabled() -> bool { DOWNLOADS_ENABLED.get() }
+
+    pub(super) fn retire_downloads_before_frame() {
+        // Invalidate any in-flight clone at the start of a new root pass.
+        // Normal completion submits the fresh frame; the omitted-launch-modal
+        // branch below explicitly wakes the writer even without a root submit.
+        if let Ok(mut latest) = LATEST.lock() { latest.retire_downloads(); }
+    }
+
+    fn downloads_visible(bp: &BigPicture, page: &Page, modal: Option<&str>) -> bool {
+        *page == Page::Tab(Tab::Downloads) && bp.active && !bp.in_game()
+            && modal.is_none() && !bp.is_lock_screen_active()
+            && !bp.chat_input_blocked && !bp.guide_chord_sheet && !bp.osk_open()
+    }
+
+    pub(super) fn begin_downloads_draw(bp: &BigPicture, visible_body: bool) {
+        if !DOWNLOADS_ENABLED.get() { return; }
+        DOWNLOADS_FRAME.set(None);
+        let page = bp.page();
+        DOWNLOADS_DRAW.set((visible_body && downloads_visible(bp, &page, modal(bp, &page)))
+            .then(|| DownloadsStamp::of(bp)));
+    }
+
+    pub(super) fn record_downloads(
+        active: bool, upcoming: usize, scheduled: usize, unscheduled: usize,
+        completed: usize, skip_policies: usize, has_warning: bool, paused: bool,
+    ) {
+        if !DOWNLOADS_ENABLED.get() { return; }
+        // Consume admission: duplicate observations cannot stand for a unique paint.
+        DOWNLOADS_FRAME.set(DOWNLOADS_DRAW.take().map(|stamp| (stamp, DownloadsReport {
+            active, upcoming, scheduled, unscheduled, completed, skip_policies, has_warning, paused,
+        })));
+    }
+
+    fn downloads_report(bp: &BigPicture, page: &Page, modal: Option<&str>, capture: bool) -> Option<DownloadsReport> {
+        let report = DOWNLOADS_FRAME.take();
+        DOWNLOADS_DRAW.set(None);
+        if !DOWNLOADS_ENABLED.get() || !capture || !downloads_visible(bp, page, modal) {
+            return None;
+        }
+        report.filter(|(stamp, _)| *stamp == DownloadsStamp::of(bp)).map(|(_, counts)| counts)
+    }
+
+    #[cfg(test)]
+    mod w114_downloads_observation_tests {
+        use super::*;
+
+        const PAGE: Page = Page::Tab(Tab::Downloads);
+        const NONEMPTY: DownloadsReport = DownloadsReport {
+            active: true, upcoming: 1, scheduled: 2, unscheduled: 3, completed: 4,
+            skip_policies: 5, has_warning: true, paused: false,
+        };
+        const EMPTY: DownloadsReport = DownloadsReport {
+            active: false, upcoming: 0, scheduled: 0, unscheduled: 0, completed: 0,
+            skip_policies: 0, has_warning: false, paused: false,
+        };
+
+        fn bp() -> BigPicture {
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.tab = Tab::Downloads;
+            bp
+        }
+
+        fn observe(bp: &BigPicture, report: DownloadsReport, visible: bool) {
+            begin_downloads_frame(true);
+            begin_downloads_draw(bp, visible);
+            // Same exact parent API used by screens.rs.
+            super::super::qa_downloads_observed(report.active, report.upcoming, report.scheduled,
+                report.unscheduled, report.completed, report.skip_policies, report.has_warning, report.paused);
+        }
+
+        fn snapshot(report: Option<DownloadsReport>) -> Snapshot {
+            Snapshot { downloads_state: report, osk_trigger: None, cover_paint: None,
+                search: SearchReport::default(), screen: "Tab", tab: Some("Downloads".into()),
+                focused_id: None, focused_label: None, modal: None, online: false,
+                osk_language: None, osk_preedit_len: None, decky_plugin: None, running_game: None,
+                #[cfg(target_os = "linux")]
+                decky_management: None }
+        }
+
+        #[test]
+        fn w114_downloads_absence_is_not_empty_and_eight_fields_are_exact() {
+            let bp = bp();
+            begin_downloads_frame(false);
+            begin_downloads_draw(&bp, true);
+            record_downloads(false, 0, 0, 0, 0, 0, false, false);
+            assert_eq!(downloads_report(&bp, &PAGE, None, true), None);
+
+            begin_downloads_frame(true); // A dropped/omitted draw.
+            assert_eq!(downloads_report(&bp, &PAGE, None, true), None);
+            assert!(serde_json::to_value(snapshot(None)).unwrap().get("downloads_state").is_none());
+
+            observe(&bp, EMPTY, true);
+            let empty = downloads_report(&bp, &PAGE, None, true);
+            assert_eq!(empty, Some(EMPTY));
+            assert_eq!(downloads_report(&bp, &PAGE, None, true), None); // consumed, never replayed
+            let json = serde_json::to_value(snapshot(empty)).unwrap();
+            assert_eq!(json["downloads_state"], serde_json::json!({
+                "active": false, "upcoming": 0, "scheduled": 0, "unscheduled": 0,
+                "completed": 0, "skip_policies": 0, "has_warning": false, "paused": false
+            }));
+
+            observe(&bp, NONEMPTY, true);
+            let json = serde_json::to_value(snapshot(downloads_report(&bp, &PAGE, None, true))).unwrap();
+            assert_eq!(json["downloads_state"], serde_json::json!({
+                "active": true, "upcoming": 1, "scheduled": 2, "unscheduled": 3,
+                "completed": 4, "skip_policies": 5, "has_warning": true, "paused": false
+            }));
+            begin_downloads_frame(false);
+        }
+
+        #[test]
+        fn w114_downloads_retires_hidden_duplicate_transition_and_private_receipts() {
+            use super::super::system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+            let mut bp = bp();
+            observe(&bp, EMPTY, false); // hidden/transitional paint
+            assert_eq!(downloads_report(&bp, &PAGE, None, true), None);
+            observe(&bp, EMPTY, true);
+            record_downloads(true, 1, 1, 1, 1, 1, true, true); // ambiguous double emission
+            assert_eq!(downloads_report(&bp, &PAGE, None, true), None);
+            observe(&bp, EMPTY, true);
+            bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+            assert_eq!(downloads_report(&bp, &PAGE, None, true), None);
+            observe(&bp, EMPTY, true);
+            bp.tab = Tab::Library;
+            assert_eq!(downloads_report(&bp, &Page::Tab(Tab::Library), None, true), None);
+            bp.tab = Tab::Downloads;
+            observe(&bp, EMPTY, true);
+            assert_eq!(downloads_report(&bp, &PAGE, Some("quick_access"), true), None);
+            observe(&bp, EMPTY, true);
+            assert_eq!(downloads_report(&bp, &PAGE, None, false), None);
+            observe(&bp, EMPTY, true);
+            bp.guide_chord_sheet = true;
+            assert_eq!(downloads_report(&bp, &PAGE, None, true), None);
+            bp.guide_chord_sheet = false;
+            observe(&bp, EMPTY, true);
+            let pin = PinCode::from_digits("1234").unwrap();
+            bp.pin_controller = Some(PinLockController::from_record(PinLockRecord::with_salt(
+                &pin, "abcdef0123456789", LockScreenPolicy::default())));
+            assert!(bp.is_lock_screen_active());
+            assert_eq!(downloads_report(&bp, &PAGE, None, true), None);
+            bp.pin_controller = None;
+            observe(&bp, EMPTY, true);
+            bp.active = false;
+            assert_eq!(downloads_report(&bp, &PAGE, None, true), None);
+            begin_downloads_frame(false);
+        }
+
+        #[test]
+        fn w114_downloads_async_and_layer_cannot_republish_retired_report() {
+            let epoch = LayerEpoch(1, true, 1);
+            let mut latest = Latest::default();
+            latest.update_root(snapshot(Some(EMPTY)), Some(epoch));
+            assert!(latest.downloads_current(Some(EMPTY)));
+            let clone = latest.visible().unwrap().clone();
+            latest.retire_downloads();
+            assert!(!latest.downloads_current(clone.downloads_state));
+            assert!(latest.downloads_current(None));
+
+            latest.update_root(snapshot(Some(NONEMPTY)), Some(epoch));
+            assert!(!latest.downloads_current(clone.downloads_state));
+            latest.game_changed(epoch, None);
+            assert!(latest.downloads_current(None));
+
+            latest.update_root(snapshot(Some(EMPTY)), Some(epoch));
+            let mut layer = snapshot(Some(NONEMPTY)); // even erroneous layer data is scrubbed
+            layer.modal = Some("quick_access");
+            latest.show_layer(8, LayerFrame { epoch, snapshot: layer });
+            assert!(latest.downloads_current(None));
+            latest.update_root(snapshot(Some(EMPTY)), Some(epoch));
+            assert!(latest.remove_layer(8));
+            assert!(latest.downloads_current(None)); // no resurrection behind the closed layer
+            latest.update_root(snapshot(Some(NONEMPTY)), Some(epoch));
+            assert!(latest.downloads_current(Some(NONEMPTY))); // only a fresh root paint re-arms
+        }
+    }
+
     #[derive(Clone, Serialize)]
     struct Snapshot {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        downloads_state: Option<DownloadsReport>,
         #[serde(flatten)]
         search: SearchReport,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -8048,7 +8309,7 @@ mod qa_state {
         ).is_none());
     }
     pub(super) fn login(ctx:&egui::Context) {
-        if ui_enabled(ctx) {submit(Snapshot {osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen:"Login",tab:None,focused_id:None,focused_label:None,
+        if ui_enabled(ctx) {submit(Snapshot {osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen:"Login",tab:None,focused_id:None,focused_label:None,
             modal:None,online:false,osk_language:None,osk_preedit_len:None,decky_plugin:None,running_game:None,
             #[cfg(target_os = "linux")]
             decky_management:None},None,ctx);}
@@ -8224,7 +8485,7 @@ mod qa_state {
             .map(|f| (Some(f.tab), f.id.map(|id| format!("0x{:016x}", id.value())), f.label, f.plugin))
             .unwrap_or_default();
         Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot {
-            osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
+            osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
             online: state.online(), osk_language: None, osk_preedit_len: None,
             decky_plugin, running_game: game(state),
             #[cfg(target_os = "linux")]
@@ -8281,7 +8542,7 @@ mod qa_state {
                 let (focused_id, focused_label) = focused.map(|(id, label)|
                     (Some(format!("0x{:016x}", id.value())), Some(label))).unwrap_or_default();
                 Snapshot {
-                    osk_trigger, cover_paint: None, search: SearchReport::default(), screen, tab: None, focused_id, focused_label,
+                    osk_trigger, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen, tab: None, focused_id, focused_label,
                     modal: Some(modal), online: state.online(), osk_language: osk.map(|x| x.0),
                     osk_preedit_len: osk.map(|x| x.1), decky_plugin: None, running_game: game(state),
                     #[cfg(target_os = "linux")] decky_management: None,
@@ -8425,7 +8686,7 @@ mod qa_state {
             .unwrap_or_else(|| label.to_owned());
         paint::qa_begin_frame(false);
         submit(Snapshot {
-            osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
+            osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
             focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
             modal: Some("launch_failure"), online: app.state.online(), osk_language: None,
             osk_preedit_len: None, decky_plugin: None, running_game: game(&app.state),
@@ -8457,10 +8718,13 @@ mod qa_state {
         // The later ROOT modal publishes its own actual focus after painting.
         if modal == Some("launch_dialog") && bp.failure_pad.is_some() && may_capture(bp)
             && app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Failed { .. })) {
+            let _ = downloads_report(bp, page, modal, false);
+            if let Some(writer) = writer(ctx) { let _ = writer.try_send(()); }
             return;
         }
         let capture = may_capture(bp);
         let mut snapshot = snapshot_for_page(bp, &app.state, ctx, page, modal, capture);
+        snapshot.downloads_state = downloads_report(bp, page, modal, capture);
         if capture && modal.is_none() && let Page::Tab(tab) = page {
             snapshot.cover_paint = super::qa_cover::finish(*tab);
         }
@@ -8508,7 +8772,7 @@ mod qa_state {
             Some((code, action)) => (Some(code.to_owned()), Some(action.to_owned())),
             None => (focused_id, label),
         };
-        Snapshot {osk_trigger: None, cover_paint: None, search: search_report(bp, page, modal), screen:screen(page),tab,focused_id,
+        Snapshot {osk_trigger: None, cover_paint: None, search: search_report(bp, page, modal), downloads_state: None, screen:screen(page),tab,focused_id,
             focused_label:label,modal,online:state.online(),osk_language:osk_language(bp,modal),
             osk_preedit_len:osk_preedit_len(bp,modal),decky_plugin,running_game,
             #[cfg(target_os = "linux")]
@@ -8595,7 +8859,7 @@ mod qa_state {
 
         #[test]
         fn event_updates_only_game_even_without_a_subsequent_frame() {
-            let mut latest = Some(Snapshot { osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: "GameManage", tab: Some("Installed Files".into()),
+            let mut latest = Some(Snapshot { osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "GameManage", tab: Some("Installed Files".into()),
                 focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None, online: false,
                 osk_language: None, osk_preedit_len: None,
                 decky_plugin: None, running_game: None,
@@ -8621,7 +8885,7 @@ mod qa_state {
 
         fn candidate(label: &str, plugin: Option<&str>) -> LayerFrame {
             LayerFrame { epoch: PLAYING, snapshot: Snapshot {
-                osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: "InGameQam",
+                osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "InGameQam",
                 tab: Some(if plugin.is_some() { "Decky" } else { "System" }.to_owned()),
                 focused_id: Some("0xaa".to_owned()),
                 focused_label: Some(label.to_owned()),
