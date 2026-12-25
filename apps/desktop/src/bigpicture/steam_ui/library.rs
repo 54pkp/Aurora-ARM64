@@ -470,6 +470,28 @@ fn library_tab_height(scale: f32, pinned_unit: Option<f32>) -> f32 {
         .max(paint::MIN_HIT_TARGET_PX)
 }
 
+// The measured rail shares the CSS origin used by the staged seven-tab painter.
+// DOM flow starts at 40 and ends at 98, before the 50.5 CSS px shelf lead.
+const RECENT_RAIL_START_CSS: f32 = 40.0;
+
+fn recent_rail_flow_height(css: f32) -> f32 {
+    ((98.0 - RECENT_RAIL_START_CSS) * css).max(paint::MIN_HIT_TARGET_PX)
+}
+
+fn recent_rail_reflow_rect(rect: Rect, css: f32, s: f32) -> Rect {
+    // Keep the responsive painter and its real labels, counts and focus IDs.
+    // Its Library style adds a small below-center bias if the pill is shorter
+    // than its rect. Cancel just that bias, without scaling text or hit targets.
+    let [_, y, _, h] = gallery_paint::TAB_RECT[0];
+    let height = h * css;
+    let visual_h = (36.0 * s).min(height);
+    let center_bias = (4.0 * s).min((height - visual_h) * 0.25);
+    Rect::from_min_size(
+        pos2(rect.left(), rect.top() + (y - RECENT_RAIL_START_CSS) * css - center_bias),
+        vec2(rect.width(), height),
+    )
+}
+
 // Reserve the larger tab treatment: the grid is measured before tab pinning is chosen.
 fn gallery_body_height(view: Rect, scale: f32) -> f32 {
     let unit = super::gap14::reference(view, 1.0, scale, true);
@@ -965,8 +987,10 @@ fn draw_inner(
     let content_w = (view.width() - 2.0 * page_gutter).max(1.0);
     let clip = ui.clip_rect();
 
-    // 3. `58px` Top Category Tab Bar flanked by `[LB]` / `[RB]` (`mod 62645`).
-    let tab_bar_h = library_tab_height(s, pinned_unit);
+    // 3. Top Category Tab Bar flanked by `[LB]` / `[RB]` (`mod 62645`).
+    // The measured shelf's first heading and card both start from this flow
+    // bottom, regardless of which painter can fit the live category list.
+    let tab_bar_h = measured.map_or_else(|| library_tab_height(s, pinned_unit), recent_rail_flow_height);
     let tab_top = top;
     let tab_bar_full = Rect::from_min_size(pos2(view.left(), tab_top), vec2(view.width(), tab_bar_h));
     let (shown_tabs, body_clip) = super::gap14::strip(tab_bar_full, view, clip, pinned_unit);
@@ -1013,7 +1037,7 @@ fn draw_inner(
     let clicked = if let Some((unit, tabs)) = measured_rail {
         let mut activated = None;
         let family = input.glyph_family;
-        let origin = pos2(view.left(), shown_tabs.top() - 40.0 * unit);
+        let origin = pos2(view.left(), shown_tabs.top() - RECENT_RAIL_START_CSS * unit);
         gallery_paint::paint_recent_rail(
             ui.painter(), origin, unit, tabs, active_tab_idx, family,
             [SteamGlyph::from_press(Press::Lb, family), SteamGlyph::from_press(Press::Rb, family)],
@@ -1029,8 +1053,9 @@ fn draw_inner(
         );
         activated
     } else {
+        let rect = measured.map_or(tab_bar_inner, |css| recent_rail_reflow_rect(tab_bar_inner, css, s));
         primitives::sp_library_tab_bar(
-            ui, &mut bp.focus, tab_bar_inner, clip, &tab_items,
+            ui, &mut bp.focus, rect, clip, &tab_items,
             active_tab_idx, input.glyph_family, s,
         )
     };
@@ -6272,6 +6297,77 @@ mod tests {
             near(first + rows.headings()[0].1 - view.top(), 121.25);
             near(rows.cells()[6].y - rows.cells()[0].y, 300.);
             assert!((2.0 * m.gutter + 6.0 * m.card_w + 5.0 * m.gap - width).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn w99_recent_rail_aligns_seven_and_eight_live_categories() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let css = screen.width() / gallery_paint::RECENT_REFERENCE_WIDTH;
+        let view = Rect::from_min_max(pos2(0.0, 40.0 * css), pos2(1920.0, 1020.0));
+        let theme = Theme::default();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let recent = t!("Recent");
+        let close = |actual: f32, target: f32, tolerance: f32| {
+            assert!((actual - target).abs() <= tolerance, "{actual} vs {target}");
+        };
+        let mut previous_heading = None;
+        for remote_play in [0, 19] {
+            let ctx = egui::Context::default();
+            let mut model = sample_model(LibraryTab::AllGames);
+            model.counts.remote_play = remote_play;
+            model.sort_mode = LibrarySortMode::Recent;
+            model.games[0].last_played_unix = Some(1_730_000_000);
+            model.games.truncate(1);
+            let tabs = model.counts.visible_tabs(model.active_tab);
+            assert_eq!(tabs.len(), if remote_play == 0 { 7 } else { 8 });
+            assert_eq!(shelf_metrics_for_model(view, 1.42, &model).cols, 6);
+            let grid = shelf_grid_for_model(view, 1.42, 1.0, &model);
+            assert_eq!(grid.installed_recent_css, Some(css));
+
+            let mut bp = BigPicture::default();
+            let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut page = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                page.set_clip_rect(view);
+                bp.focus.begin(&page, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.scale = 1.42;
+                input.wall_unix = model.games[0].last_played_unix;
+                input.gallery_contrast = Some(false);
+                input.strip_unit = Some(grid.u);
+                input.shelf = Some(gap15::Reference {
+                    grid, steam_root: std::path::Path::new(""), runtime: rt.handle(), installed: &[],
+                });
+                let (_, action) = draw_inner(&mut bp, &mut page, input, &model);
+                assert_eq!(action, None);
+                assert!(tabs.iter().all(|tab| bp.focus.exists(tab.id())));
+                assert_eq!(bp.focus.exists(LibraryTab::RemotePlay.id()), remote_play != 0);
+                let first = ctx.read_response(model.games[0].focus_id).unwrap().interact_rect;
+                close(first.top(), 148.5 * css, 1.0);
+            });
+
+            let shapes = flatten_clipped_shapes(&frame.shapes);
+            let pill = shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(r) if r.fill == SpPalette::SURFACE_TRANSLUCENT_15
+                    && r.rect.top() < 98.0 * css => Some(r.rect),
+                _ => None,
+            }).expect("active Library tab pill");
+            close(pill.top(), 52.0 * css, 1.0);
+            close(pill.bottom(), 86.0 * css, 1.0);
+            let heading = shapes.iter().find_map(|shape| match shape {
+                Shape::Text(text) if text.galley.text().eq_ignore_ascii_case(recent) => {
+                    Some(text.pos.y + text.galley.size().y * 0.5)
+                }
+                _ => None,
+            }).expect("first Recent section heading");
+            close(heading, 121.25 * css, 3.0);
+            if let Some(previous) = previous_heading {
+                close(heading, previous, 0.01);
+                assert!(shapes.iter().any(|shape|
+                    matches!(shape, Shape::Text(t) if t.galley.text() == "19" && t.pos.y < 98.0 * css)),
+                    "the eighth category's real count must remain visible");
+            }
+            previous_heading = Some(heading);
         }
     }
 
