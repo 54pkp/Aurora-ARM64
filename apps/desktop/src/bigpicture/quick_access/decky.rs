@@ -6036,6 +6036,7 @@ mod tests {
         let mut p08_rect = egui::Rect::NOTHING;
         let mut header_start_y = 0.0_f32;
         let mut body_clip_top = 0.0_f32;
+        let mut back_rect = None;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             ui.set_clip_rect(viewport);
             focus.begin_drawer(ui, None, false, |_| false, false);
@@ -6063,13 +6064,20 @@ mod tests {
             with_steam_decky_header(&mut rows, "w97-p08-header", spec, |body, _| {
                 body_clip_top = body.clip.top();
             });
+            // Read inside the pass before `end_pass()` swaps `this_pass` and `prev_pass`.
+            back_rect = ui.ctx().read_response(qa_id("decky-back")).map(|r| r.interact_rect);
         });
         out.textures_delta.clear();
 
         assert!(header_start_y >= p08_rect.bottom());
         assert!((body_clip_top - (header_start_y + STEAM_DECKY_HEADER_TOTAL)).abs() < 0.5);
-        let back_rect = ctx.read_response(qa_id("decky-back")).expect("decky-back").interact_rect;
-        assert!((back_rect.top() - header_start_y).abs() < 0.5);
+        let back_rect = back_rect.expect("decky-back");
+        assert!(
+            (back_rect.top() - header_start_y).abs() < 0.5,
+            "unscrolled decky-back top {} must match header_y {}",
+            back_rect.top(),
+            header_start_y
+        );
         for clipped in &out.shapes {
             if let egui::Shape::Rect(rect_shape) = &clipped.shape
                 && rect_shape.fill == renderer::presentation::STEAM_CANVAS_BG
@@ -6090,6 +6098,7 @@ mod tests {
         }
 
         // 2. Scrolled frame (`rows.y = -120.0`): sticky header still pins at `viewport.top()`.
+        let mut sticky_back = None;
         let mut out_scrolled = ctx.run_ui(
             egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
             |ui| {
@@ -6114,11 +6123,17 @@ mod tests {
                     actions: &[],
                 };
                 with_steam_decky_header(&mut rows, "w97-p08-header-scrolled", spec, |_, _| {});
+                sticky_back = ui.ctx().read_response(qa_id("decky-back")).map(|r| r.interact_rect);
             },
         );
         out_scrolled.textures_delta.clear();
-        let sticky_back = ctx.read_response(qa_id("decky-back")).expect("sticky decky-back").interact_rect;
-        assert!((sticky_back.top() - viewport.top()).abs() < 0.5);
+        let sticky_back = sticky_back.expect("sticky decky-back");
+        assert!(
+            (sticky_back.top() - viewport.top()).abs() < 0.5,
+            "sticky decky-back top {} must pin at viewport.top() {}",
+            sticky_back.top(),
+            viewport.top()
+        );
         assert!(out_scrolled.shapes.iter().any(|s| matches!(
             &s.shape,
             egui::Shape::Rect(r)
