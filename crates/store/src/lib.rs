@@ -383,12 +383,17 @@ impl StoreClient {
         })
     }
 
+    fn deck_compat_request(&self, id: AppId) -> Result<reqwest::RequestBuilder> {
+        Ok(self.http()?.get("https://store.steampowered.com/saleaction/ajaxgetdeckappcompatibilityreport")
+            .query(&[("nAppID", id.to_string()), ("l", self.language.clone())]))
+    }
+
     async fn deck_compat_with_cache(&self, id: AppId, max_age: std::time::Duration) -> SteamDeckCompat {
-        let Ok(http) = self.http() else {
+        let Ok(req) = self.deck_compat_request(id) else {
             return SteamDeckCompat::Unknown;
         };
-        let url = format!("https://store.steampowered.com/saleaction/ajaxgetdeckappcompatibilityreport?nAppID={id}");
-        match self.cached_json::<RawDeckReport>(http.get(&url), max_age).await {
+        // cached_json keys by URL: the locale naturally isolates localized reports.
+        match self.cached_json::<RawDeckReport>(req, max_age).await {
             Ok(report) => deck_compat_from_report(&report),
             Err(_) => SteamDeckCompat::Unknown,
         }
@@ -944,7 +949,45 @@ struct RawRecs {
 }
 
 #[cfg(test)]
+const TEST_STEAM_LANGUAGES: [&str; 5] = ["schinese", "english", "russian", "french", "spanish"];
+
+#[cfg(test)]
+fn test_locale_client(language: &str) -> StoreClient {
+    // Request building only: deliberately avoid the global transport and networking.
+    StoreClient {
+        transport: Some(reqwest::Client::builder().no_proxy().build().unwrap()),
+        country: "us".into(),
+        language: "unused-test-initial-locale".into(),
+    }.with_locale("CN", language)
+}
+
+#[cfg(test)]
+fn test_request_query(req: &reqwest::Request) -> std::collections::HashMap<String, String> {
+    let pairs: Vec<_> = req.url().query_pairs().into_owned().collect();
+    let result: std::collections::HashMap<_, _> = pairs.iter().cloned().collect();
+    assert_eq!(pairs.len(), result.len(), "duplicate query parameter");
+    result
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn deck_compatibility_request_has_locale_specific_cache_key() {
+        let mut urls = std::collections::HashSet::new();
+        for language in super::TEST_STEAM_LANGUAGES {
+            let api = super::test_locale_client(language);
+            let req = api.deck_compat_request(440).unwrap().build().unwrap();
+            assert_eq!(req.url().host_str(), Some("store.steampowered.com"));
+            assert_eq!(req.url().path(), "/saleaction/ajaxgetdeckappcompatibilityreport");
+            let q = super::test_request_query(&req);
+            assert_eq!(q.len(), 2);
+            assert_eq!(q["nAppID"], "440");
+            assert_eq!(q["l"], language);
+            assert!(urls.insert(req.url().to_string()));
+        }
+        assert_eq!(urls.len(), 5);
+    }
+
     #[test]
     fn discount_math() {
         assert_eq!(super::discount(2000, 1000), 50);

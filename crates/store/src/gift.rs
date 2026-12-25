@@ -53,13 +53,28 @@ fn parse_base_price(v: &serde_json::Value, app: AppId) -> Option<(u64, String)> 
 }
 
 impl StoreClient {
+    fn profile_country_request(&self, steam_id: u64) -> Result<reqwest::RequestBuilder> {
+        Ok(self.http()?.get(format!("https://steamcommunity.com/profiles/{steam_id}"))
+            .query(&[("l", self.language.as_str())]))
+    }
+
     /// The two-letter country on someone's public profile (its flag), if set.
     pub async fn profile_country(&self, steam_id: u64) -> Result<Option<String>> {
         if steam_id == 0 {
             return Ok(None);
         }
-        let html = self.http()?.get(format!("https://steamcommunity.com/profiles/{steam_id}")).send().await?.error_for_status()?.text().await?;
+        let html = self.profile_country_request(steam_id)?.send().await?.error_for_status()?.text().await?;
         Ok(parse_profile_country(&html))
+    }
+
+    fn base_price_request(&self, app: AppId, country: &str) -> Result<reqwest::RequestBuilder> {
+        Ok(self.http()?.get("https://store.steampowered.com/api/appdetails")
+            .query(&[
+                ("appids", app.to_string()),
+                ("cc", country.to_string()),
+                ("filters", "price_overview".to_string()),
+                ("l", self.language.clone()),
+            ]))
     }
 
     /// The game's price before discounts in a country: (cents, currency).
@@ -69,9 +84,7 @@ impl StoreClient {
             return Ok(None);
         }
         let v: serde_json::Value = self
-            .http()?
-            .get("https://store.steampowered.com/api/appdetails")
-            .query(&[("appids", app.to_string()), ("cc", country.to_string()), ("filters", "price_overview".to_string())])
+            .base_price_request(app, country)?
             .send()
             .await?
             .error_for_status()?
@@ -142,6 +155,29 @@ pub fn verdict(difference_percent: f64) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_gift_requests_use_locale_without_changing_the_price_region() {
+        for language in crate::TEST_STEAM_LANGUAGES {
+            let api = crate::test_locale_client(language);
+            let price = api.base_price_request(440, "jp").unwrap().build().unwrap();
+            assert_eq!(price.url().host_str(), Some("store.steampowered.com"));
+            assert_eq!(price.url().path(), "/api/appdetails");
+            let q = crate::test_request_query(&price);
+            assert_eq!(q.len(), 4);
+            assert_eq!(q["appids"], "440");
+            assert_eq!(q["cc"], "jp");
+            assert_eq!(q["filters"], "price_overview");
+            assert_eq!(q["l"], language);
+
+            let profile = api.profile_country_request(123).unwrap().build().unwrap();
+            assert_eq!(profile.url().host_str(), Some("steamcommunity.com"));
+            assert_eq!(profile.url().path(), "/profiles/123");
+            let q = crate::test_request_query(&profile);
+            assert_eq!(q.len(), 1);
+            assert_eq!(q["l"], language);
+        }
+    }
 
     #[test]
     fn ten_percent_rule() {

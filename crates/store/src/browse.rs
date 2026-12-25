@@ -77,35 +77,23 @@ impl StoreClient {
         Ok(resp.response.store_items.into_iter().map(BrowseInfo::from).collect())
     }
 
-    /// Localized names for all store tags.
+    /// Localized names for all store tags, in the current Steam language.
     pub async fn tag_names(&self) -> Result<HashMap<u32, String>> {
-        // In the interface language; English when Steam has no list for it
-        // (it answers an unknown language with an empty one) or the request
-        // fails, and English names fill any gaps.
-        let local = self.tag_list(&self.language).await;
-        if self.language == "english" {
-            return local;
-        }
-        let mut names = self.tag_list("english").await.unwrap_or_default();
-        match local {
-            Ok(l) => names.extend(l),
-            Err(e) if names.is_empty() => return Err(e),
-            Err(_) => {}
-        }
-        Ok(names)
-    }
-
-    async fn tag_list(&self, language: &str) -> Result<HashMap<u32, String>> {
+        // Keep an incomplete/empty localized result rather than make a second,
+        // hard-coded English request and mix languages in the store.
         let resp: Envelope<RawTags> = self
-            .http()?
-            .get(format!("{API}/IStoreService/GetTagList/v1/"))
-            .query(&[("language", language)])
+            .tag_request()?
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
         Ok(parse_tags(resp.response.tags))
+    }
+
+    fn tag_request(&self) -> Result<reqwest::RequestBuilder> {
+        Ok(self.http()?.get(format!("{API}/IStoreService/GetTagList/v1/"))
+            .query(&[("language", self.language.as_str())]))
     }
 
     /// How many people are playing a game on Steam right now (Steam's own
@@ -133,6 +121,16 @@ impl StoreClient {
         Ok(resp.response.player_count.filter(|_| resp.response.result == 1))
     }
 
+    fn news_request(&self, id: AppId, count: u32) -> Result<reqwest::RequestBuilder> {
+        Ok(self.http()?.get(format!("{API}/ISteamNews/GetNewsForApp/v2/"))
+            .query(&[
+                ("appid", id.to_string()),
+                ("count", count.to_string()),
+                ("maxlength", "400".into()),
+                ("l", self.language.clone()),
+            ]))
+    }
+
     /// Latest news and patch notes for a game.
     pub async fn news(&self, id: AppId, count: u32) -> Result<Vec<NewsItem>> {
         let count = count.min(MAX_NEWS_COUNT);
@@ -140,9 +138,7 @@ impl StoreClient {
             return Ok(Vec::new());
         }
         let resp: RawNewsEnvelope = self
-            .http()?
-            .get(format!("{API}/ISteamNews/GetNewsForApp/v2/"))
-            .query(&[("appid", id.to_string()), ("count", count.to_string()), ("maxlength", "400".into())])
+            .news_request(id, count)?
             .send()
             .await?
             .error_for_status()?
@@ -370,6 +366,27 @@ struct RawNewsItem {
 #[cfg(test)]
 mod tests {
     use super::{RawTag, parse_tags};
+
+    #[test]
+    fn steam_news_and_tags_use_the_configured_api_locale() {
+        for language in crate::TEST_STEAM_LANGUAGES {
+            let api = crate::test_locale_client(language);
+            let news = api.news_request(440, 17).unwrap().build().unwrap();
+            let q = crate::test_request_query(&news);
+            assert_eq!(news.url().host_str(), Some("api.steampowered.com"));
+            assert_eq!(news.url().path(), "/ISteamNews/GetNewsForApp/v2/");
+            assert_eq!(q.len(), 4);
+            assert_eq!(q["appid"], "440");
+            assert_eq!(q["count"], "17");
+            assert_eq!(q["maxlength"], "400");
+            assert_eq!(q["l"], language);
+            let tags = api.tag_request().unwrap().build().unwrap();
+            assert_eq!(tags.url().path(), "/IStoreService/GetTagList/v1/");
+            let q = crate::test_request_query(&tags);
+            assert_eq!(q.len(), 1);
+            assert_eq!(q["language"], language);
+        }
+    }
 
     #[test]
     fn strips_bbcode() {

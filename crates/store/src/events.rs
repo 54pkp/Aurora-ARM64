@@ -113,19 +113,52 @@ fn news_locale_prefers_interface_then_english_and_handles_sparse_images() {
     assert_eq!(event_image(&[], 6), None);
 }
 
+#[test]
+fn adjacent_partner_events_request_keeps_the_ordered_locale_list() {
+    let mut urls = std::collections::HashSet::new();
+    for (language, expected_index, expected_lang_list) in [
+        ("schinese", 6, "6_0"), ("english", 0, "0"), ("russian", 8, "8_0"),
+        ("french", 2, "2_0"), ("spanish", 5, "5_0"),
+    ] {
+        let api = crate::test_locale_client(language);
+        let (index, builder) = api.events_request(440, 12).unwrap();
+        let req = builder.build().unwrap();
+        let q = crate::test_request_query(&req);
+        assert_eq!(index, expected_index);
+        assert_eq!(req.url().host_str(), Some("store.steampowered.com"));
+        assert_eq!(req.url().path(), "/events/ajaxgetadjacentpartnerevents/");
+        assert_eq!(q.len(), 4);
+        assert_eq!(q["appid"], "440");
+        assert_eq!(q["count_before"], "0");
+        assert_eq!(q["count_after"], "12");
+        assert_eq!(q["lang_list"], expected_lang_list);
+        assert!(urls.insert(req.url().to_string()));
+    }
+}
+
 impl StoreClient {
+    fn events_request(&self, app: AppId, count: u32) -> Result<(usize, reqwest::RequestBuilder)> {
+        let (index, lang) = event_locale(&self.language);
+        let req = self.http()?
+            .get("https://store.steampowered.com/events/ajaxgetadjacentpartnerevents/")
+            .query(&[
+                ("appid", app.to_string()),
+                ("count_before", "0".into()),
+                ("count_after", count.to_string()),
+                ("lang_list", lang.into()),
+            ]);
+        Ok((index, req))
+    }
+
     /// Recent update posts for a game, newest first.
     pub async fn events(&self, app: AppId, count: u32) -> Result<Vec<GameEvent>> {
         let count = count.min(MAX_EVENTS_COUNT);
         if app == 0 || count == 0 {
             return Ok(Vec::new());
         }
-        let (index, lang) = event_locale(&self.language);
         // Saved for an hour: news doesn't change that often.
-        let req = self
-            .http()?
-            .get("https://store.steampowered.com/events/ajaxgetadjacentpartnerevents/")
-            .query(&[("appid", app.to_string()), ("count_before", "0".into()), ("count_after", count.to_string()), ("lang_list", lang.into())]);
+        // The request's lang_list also separates the cache entries by locale.
+        let (index, req) = self.events_request(app, count)?;
         let resp: serde_json::Value = self.cached_json(req, std::time::Duration::from_secs(60 * 60)).await?;
         // One post at a time, so a single odd one can't empty the feed.
         Ok(parse_events(&resp, index))
@@ -143,6 +176,8 @@ impl StoreClient {
         if unique.is_empty() {
             return Ok(Vec::new());
         }
+        // The legacy GetPublishedFileDetails API accepts itemcount/publishedfileids;
+        // the returned Workshop title is as authored, not a locale-selectable Store field.
         let mut form: Vec<(String, String)> = vec![("itemcount".into(), unique.len().to_string())];
         for (i, id) in unique.iter().enumerate() {
             form.push((format!("publishedfileids[{i}]"), id.to_string()));
