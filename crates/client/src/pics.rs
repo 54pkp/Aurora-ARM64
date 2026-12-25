@@ -380,6 +380,7 @@ impl Catalog {
             app_meta: BTreeMap::new(),
             others: BTreeSet::new(),
             terminal_rejections,
+            public_confirmation: None,
         };
         let gaps = Gaps::for_refresh(&cache, licenses, &previous.iter().copied().collect(), &HashSet::new());
         let checkpoint = (change_number != 0 && gaps.is_empty()).then_some(Checkpoint(cache));
@@ -6443,6 +6444,7 @@ mod cache_tests {
         let sha_d = [0xDDu8; 20];
         let mut cached = Cache {
             owner: 17,
+            public_confirmation: None,
             parse_version: PARSE_VERSION,
             language: "schinese".into(),
             app_version: "0.0.1-previous-release".into(),
