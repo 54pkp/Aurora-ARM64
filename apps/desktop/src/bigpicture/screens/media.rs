@@ -1416,11 +1416,14 @@ fn exact_local_cloud_candidate(album: &Album, scope: AppId, shot: &CloudShot, i:
 fn merged_cloud_shots(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
     items: &[client::hub::FileEntry], sort: SortOrder) -> (Vec<CloudShot>, std::collections::HashSet<usize>) {
     let mut matched_local = std::collections::HashSet::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut shots: Vec<_> = items.iter()
-        .filter_map(|item| CloudShot::from_entry(key, owner, scope, item))
-        .filter(|shot| seen.insert((shot.app_id, shot.file_id)))
-        .collect();
+    let mut records = std::collections::HashMap::<u64, Option<CloudShot>>::new();
+    for shot in items.iter().filter_map(|item| CloudShot::from_entry(key, owner, scope, item)) {
+        records.entry(shot.file_id).and_modify(|prior| {
+            if prior.as_ref() != Some(&shot) { *prior = None; }
+        }).or_insert(Some(shot));
+    }
+    // Same published ID with inconsistent app/metadata is not a selectable identity.
+    let mut shots: Vec<_> = records.into_values().flatten().collect();
     if let Some(album) = album {
         let paired: Vec<_> = shots.iter().map(|shot| {
             let mut matches = (0..album.names.len()).filter(|&i| exact_local_cloud_candidate(album, scope, shot, i));
@@ -1458,6 +1461,13 @@ fn cloud_texture(ctx: &egui::Context, url: Option<&str>) -> CardThumb {
         Ok(egui::load::TexturePoll::Pending { .. }) => CardThumb::Pending,
         Err(_) => CardThumb::Failed(CardThumbError::NoPreview),
     }
+}
+
+fn cloud_viewer_texture(ctx: &egui::Context, shot: &CloudShot) -> CardThumb {
+    let full = cloud_texture(ctx, shot.open_url());
+    if matches!(full, CardThumb::Failed(_)) && shot.preview.as_deref() != shot.open_url() {
+        cloud_texture(ctx, shot.preview.as_deref())
+    } else { full }
 }
 
 fn album_entry_app_id(album: &Album, index: usize, scope_id: AppId) -> Option<AppId> {
@@ -3252,7 +3262,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     p.rect_filled(area, egui::CornerRadius::ZERO, steam_skin_views::STEAM_BG_DEEP);
                 }
                 if let Some(shot) = &cloud {
-                    match cloud_texture(ui.ctx(), shot.open_url()) {
+                    match cloud_viewer_texture(ui.ctx(), shot) {
                         CardThumb::Ready(tex, size) => {
                             let [w, h] = fit(size, stage.width(), stage.height() - 32.0 * s);
                             let dst = Rect::from_center_size(stage.center(), vec2(w, h));
@@ -3735,9 +3745,6 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             cloud: Some(shot), thumb: None, recording_duration: None, index: 0 });
     }
     let page_items = page_items.as_slice();
-    let has_focused_cloud = page_items.iter().any(|row| row.cloud.is_some()
-        && bp.focus.current == Some(row.focus_id()));
-
     let pad_x = (steam_skin_views::MEDIA_GRID_PAD_X_CSS * scale).min(area.width() * 0.12);
     let view_mode = bp.media.view_mode;
     let viewport_top = match view_mode {
@@ -3955,9 +3962,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         tile_hit.focused,
                         scale,
                     );
+                    if row.cloud.is_some() { paint_card_status(&grid_p, tile.rect, thumb, scale); }
                     if browse && tile_hit.activated && !bp.focus.moved {
                         if let Some(shot) = &row.cloud {
-                            if same && bp.media.open_cloud_fullscreen(&mut bp.focus, shot) {
+                            if same && !bp.media.media_modal_open() && bp.media.open_cloud_fullscreen(&mut bp.focus, shot) {
                                 ui.ctx().request_repaint();
                                 return f.view.height();
                             }
@@ -4039,7 +4047,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                             paint_card_status(&grid_p, layout.thumb_rect, thumb, scale);
                             if browse && tile_hit.activated && !bp.focus.moved {
                                 if let Some(shot) = &row.cloud {
-                                    if same && bp.media.open_cloud_fullscreen(&mut bp.focus, shot) {
+                                    if same && !bp.media.media_modal_open() && bp.media.open_cloud_fullscreen(&mut bp.focus, shot) {
                                         ui.ctx().request_repaint();
                                         return f.view.height();
                                     }
@@ -4130,6 +4138,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
     // Footer & gamepad/keyboard overlay triggers:
     // X -> Select Game (D01), Y -> Filter/Sort/Tab/Grid-List (D01), Start/F9/Right-Click -> Options (D01).
+    let has_focused_cloud = page_items.iter().any(|row| row.cloud.is_some()
+        && bp.focus.current == Some(row.focus_id()));
     let f9_pressed = browse && ui.input(|i| i.key_pressed(egui::Key::F9));
     if let Some(idx) = open_options_for_tile {
         if idx != active_idx {
@@ -4853,7 +4863,9 @@ mod tests {
             &[exact, duplicate_metadata], SortOrder::Newest);
         assert_eq!(cloud.len(), 2);
         assert!(matched.is_empty());
-        assert!(merged_cloud_shots("owner/key", owner, 42, None, &[distinct], SortOrder::Newest).0.len() == 1);
+        assert!(merged_cloud_shots("owner/key", owner, 42, None, &[distinct.clone()], SortOrder::Newest).0.len() == 1);
+        let mut conflicting = distinct.clone(); conflicting.title = "other.png".into();
+        assert!(merged_cloud_shots("owner/key", owner, 42, None, &[distinct, conflicting], SortOrder::Newest).0.is_empty());
     }
 
     #[test]
