@@ -699,7 +699,7 @@ fn has_outline_glyphs(bytes: &[u8], index: u32) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-const LINUX_FONT_CACHE_FILE: &str = "linux-fonts-v3.tsv";
+const LINUX_FONT_CACHE_FILE: &str = "linux-fonts-v4.tsv";
 
 #[cfg(any(target_os = "linux", test))]
 const BITMAP_EMOJI_RASTERIZER_KEY: &str = "aurora::ui::bitmap_emoji";
@@ -1631,6 +1631,8 @@ mod linux_fonts {
                 &[
                     "noto/NotoSansArabic-Regular.ttf",
                     "truetype/noto/NotoSansArabic-Regular.ttf",
+                    "google-noto-vf/NotoSansArabic[wght].ttf",
+                    "google-droid-sans-fonts/DroidKufi-Regular.ttf",
                 ],
                 false,
                 false,
@@ -1640,6 +1642,8 @@ mod linux_fonts {
                 &[
                     "noto/NotoSansThai-Regular.ttf",
                     "truetype/noto/NotoSansThai-Regular.ttf",
+                    "google-noto-vf/NotoSansThai[wght].ttf",
+                    "google-droid-sans-fonts/DroidSansThai.ttf",
                 ],
                 false,
                 false,
@@ -1649,6 +1653,8 @@ mod linux_fonts {
                 &[
                     "noto/NotoSansDevanagari-Regular.ttf",
                     "truetype/noto/NotoSansDevanagari-Regular.ttf",
+                    "google-noto-vf/NotoSansDevanagari[wght].ttf",
+                    "google-droid-sans-fonts/DroidSansDevanagari-Regular.ttf",
                 ],
                 false,
                 false,
@@ -1658,11 +1664,13 @@ mod linux_fonts {
                 &[
                     "noto/NotoSansHebrew-Regular.ttf",
                     "truetype/noto/NotoSansHebrew-Regular.ttf",
+                    "google-noto-vf/NotoSansHebrew[wght].ttf",
+                    "google-droid-sans-fonts/DroidSansHebrew-Regular.ttf",
                 ],
                 false,
                 false,
             ),
-            // DejaVu Sans (broad Latin/Greek/Cyrillic/math fallback)
+            // DejaVu Sans / Noto Sans (broad Latin/Greek/Cyrillic/math fallback)
             (
                 &[
                     "TTF/DejaVuSans.ttf",
@@ -1670,6 +1678,9 @@ mod linux_fonts {
                     "dejavu-sans-fonts/DejaVuSans.ttf",
                     "dejavu/DejaVuSans.ttf",
                     "DejaVuSans.ttf",
+                    "google-noto/NotoSans-Regular.ttf",
+                    "google-noto-vf/NotoSans[wght].ttf",
+                    "google-droid-sans-fonts/DroidSans.ttf",
                 ],
                 false,
                 false,
@@ -1681,6 +1692,8 @@ mod linux_fonts {
                     "truetype/noto/NotoSansSymbols-Regular.ttf",
                     "google-noto-sans-symbols-fonts/NotoSansSymbols-Regular.ttf",
                     "google-noto-fonts/NotoSansSymbols-Regular.ttf",
+                    "google-noto-vf/NotoSansSymbols[wght].ttf",
+                    "google-noto/NotoSansSymbols-Regular.ttf",
                 ],
                 false,
                 false,
@@ -1693,11 +1706,14 @@ mod linux_fonts {
                     "google-noto-sans-symbols-2-fonts/NotoSansSymbols2-Regular.ttf",
                     "google-noto-sans-symbols2-fonts/NotoSansSymbols2-Regular.ttf",
                     "google-noto-fonts/NotoSansSymbols2-Regular.ttf",
+                    "google-noto-vf/NotoSansSymbols2-Regular.ttf",
+                    "google-noto-vf/NotoSansSymbols2[wght].ttf",
+                    "google-noto/NotoSansSymbols2-Regular.ttf",
                 ],
                 false,
                 false,
             ),
-            // FreeSans / Unifont (broad Unicode symbol fallback)
+            // FreeSans / Unifont / DroidSansFallbackFull (broad Unicode symbol/script fallback)
             (
                 &[
                     "gnu-free/FreeSans.ttf",
@@ -1705,6 +1721,7 @@ mod linux_fonts {
                     "freefont/FreeSans.ttf",
                     "unifont/unifont.ttf",
                     "truetype/unifont/unifont.ttf",
+                    "google-droid-sans-fonts/DroidSansFallbackFull.ttf",
                 ],
                 false,
                 false,
@@ -1952,6 +1969,7 @@ mod linux_fonts {
         ("notosanssymbols2", false),
         ("notosanssymbols", false),
         ("dejavusans", false),
+        ("droidsansfallbackfull", false),
         ("notoemoji", true),
         ("symbola", true),
         ("notocolrv1", true),
@@ -2852,8 +2870,48 @@ mod tests {
     }
 
     #[test]
-    fn linux_font_cache_file_is_v3() {
-        assert_eq!(LINUX_FONT_CACHE_FILE, "linux-fonts-v3.tsv");
+    fn linux_font_cache_file_is_v4() {
+        assert_eq!(LINUX_FONT_CACHE_FILE, "linux-fonts-v4.tsv");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w106_odin3_noto_vf_and_droid_fallback_paths_discovered_without_breaking_priority() {
+        let tmp = std::env::temp_dir().join(format!("aurora-odin3-fonts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let files = [
+            "google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+            "google-noto-vf/NotoSansArabic[wght].ttf",
+            "google-noto-vf/NotoSansThai[wght].ttf",
+            "google-noto-vf/NotoSansDevanagari[wght].ttf",
+            "google-noto-vf/NotoSansHebrew[wght].ttf",
+            "google-noto/NotoSans-Regular.ttf",
+            "google-noto-vf/NotoSansSymbols[wght].ttf",
+            "google-noto-vf/NotoSansSymbols2-Regular.ttf",
+            "google-droid-sans-fonts/DroidSansFallbackFull.ttf",
+            "google-noto-color-emoji-fonts/Noto-COLRv1.ttf",
+        ];
+        for rel in files {
+            let p = tmp.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"\x00\x01\x00\x00dummy-ttf").unwrap();
+        }
+        let (probed, has_cjk) = linux_fonts::probe_known_font_paths_in(&[tmp.clone()]);
+        assert!(has_cjk);
+        assert_eq!(probed.len(), files.len());
+        assert!(probed[0].path.ends_with("NotoSansCJK-Regular.ttc") && !probed[0].is_emoji);
+        assert!(probed.iter().any(|f| f.path.ends_with("DroidSansFallbackFull.ttf") && !f.is_emoji));
+        assert!(probed.iter().any(|f| f.path.ends_with("NotoSansArabic[wght].ttf") && !f.is_emoji));
+        assert!(probed.iter().any(|f| f.path.ends_with("NotoSansSymbols2-Regular.ttf") && !f.is_emoji));
+        assert!(probed.last().unwrap().path.ends_with("Noto-COLRv1.ttf") && probed.last().unwrap().is_emoji);
+        // Existing DejaVuSans priority must still beat NotoSans when both exist.
+        let dejavu = tmp.join("dejavu/DejaVuSans.ttf");
+        std::fs::create_dir_all(dejavu.parent().unwrap()).unwrap();
+        std::fs::write(&dejavu, b"\x00\x01\x00\x00dummy-ttf").unwrap();
+        let (probed_with_dejavu, _) = linux_fonts::probe_known_font_paths_in(&[tmp.clone()]);
+        assert!(probed_with_dejavu.iter().any(|f| f.path.ends_with("DejaVuSans.ttf")));
+        assert!(!probed_with_dejavu.iter().any(|f| f.path.ends_with("NotoSans-Regular.ttf")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
