@@ -11608,6 +11608,83 @@ fn re5_download_top_input(
     hit.focused
 }
 
+/// Only these tops have an app whose hero/input may be registered.
+/// Empty and Transition paint here and return no app capability.
+#[derive(Clone, Copy, Debug)]
+enum Re5DownloadHero<'a> {
+    Transfer(&'a model::DownloadStatus),
+    Pending(AppId),
+}
+
+fn re5_download_transition_label(lang: i18n::Lang) -> &'static str {
+    use i18n::Lang::*;
+    match lang {
+        English => "Getting download status…",
+        SimplifiedChinese => "正在获取下载状态…",
+        Russian => "Получение статуса загрузок…",
+        French => "Récupération de l’état des téléchargements…",
+        Spanish => "Obteniendo el estado de las descargas…",
+    }
+}
+
+fn paint_re5_download_top_base<'a>(
+    p: &egui::Painter, top_rect: Rect, top: Re5DownloadTop<'a>, s: f32, lang: i18n::Lang,
+) -> Option<Re5DownloadHero<'a>> {
+    use super::steam_skin_views as ssv;
+    match top {
+        Re5DownloadTop::Transfer(d) => Some(Re5DownloadHero::Transfer(d)),
+        Re5DownloadTop::Pending(id) => Some(Re5DownloadHero::Pending(id)),
+        Re5DownloadTop::Empty => {
+            // An actual empty model keeps the existing royal-blue HeroAndLogo.Empty.
+            ssv::paint_downloads_idle_top_section(p, top_rect, s);
+            None
+        }
+        Re5DownloadTop::Transition => {
+            // Receipts disagree or have not all arrived. Keep the 240 CSS px
+            // stage without claiming any app, rate, ETA, pause, or progress.
+            // No animation or new repaint timer.
+            let clip = top_rect.intersect(p.clip_rect());
+            if top_rect.is_positive() && s.is_finite() && s > 0.0
+                && [top_rect.left(), top_rect.right(), top_rect.top(), top_rect.bottom()]
+                    .into_iter().all(f32::is_finite)
+            {
+                if clip.is_positive() {
+                    let stage = p.with_clip_rect(clip);
+                    stage.rect_filled(top_rect, egui::CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
+                    let inset = (24.0 * s).min(top_rect.width() * 0.12);
+                    let label = top_rect.shrink2(vec2(inset, 0.0)).intersect(clip);
+                    if label.is_positive() {
+                        paint::line(&stage, pos2(label.left(), top_rect.center().y), Align2::LEFT_CENTER,
+                            re5_download_transition_label(lang), w::font(16.0 * s),
+                            Color32::from_white_alpha(160), label.width());
+                    }
+                }
+                // Shadow can still be visible just below a scrolled-out top.
+                ssv::paint_downloads_top_section_shadow(p, top_rect, s);
+            }
+            None
+        }
+    }
+}
+
+/// Preserve the existing empty-section geometry. An uncertain top must not
+/// also advertise an empty queue as if the entire model were settled.
+fn paint_re5_download_empty_upcoming(
+    p: &egui::Painter, top: Re5DownloadTop<'_>, page_x: f32, y: f32, page_w: f32, s: f32,
+) {
+    if !matches!(top, Re5DownloadTop::Transition) {
+        let empty = i18n::steam_loc_or("#Downloads_NoTransfers", "There are no downloads in the queue");
+        paint::line(p, pos2(page_x + 4.0 * s, y + 8.0 * s), Align2::LEFT_TOP,
+            &empty, w::font(16.0 * s), Color32::from_white_alpha(128), page_w);
+    }
+}
+
+fn re5_downloads_frame_observable(
+    top: Re5DownloadTop<'_>, browse: bool, options_open: bool, command_queued: bool,
+) -> bool {
+    top.can_observe() && re5_downloads_observable(browse, options_open, command_queued)
+}
+
 fn steam_downloads(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, active: &[model::DownloadStatus],
     queue: &[AppId], updates: &[Re5DownloadUpdate], completed: &[model::DownloadStatus],
@@ -11659,9 +11736,10 @@ fn steam_downloads(
     let mut hero_primary_label: Option<String> = None;
     let mut chosen: Option<Re5DownloadAction> = None;
 
-    // Unified single `240 CSS px` TopSection (`sp.js` mod 29558 + mod 11698):
-    // either Active `55% : 45%` Hero+Graph+3-Stats+Dual-Bars+36x36 SVG button, OR Idle royal-blue radial glow.
-    if let Some(d) = active_download {
+    // Unified 240 CSS px TopSection; only app-backed tops grant a hero
+    // focus/action row. Explicit Empty and neutral Transition paint separately.
+    let hero_top = paint_re5_download_top_base(&p, top_rect, top_item, s, i18n::language());
+    if let Some(Re5DownloadHero::Transfer(d)) = hero_top {
         let id = d.app_id;
         let online = f.app.state.online();
         let (net, disk) = bp_download_totals(std::slice::from_ref(d), online);
@@ -11750,7 +11828,7 @@ fn steam_downloads(
         hero_key_opt = Some(hero_key);
         hero_row = Some(row);
         bp.bg_want = bp.bg_want.or(Some(id));
-    } else if let Re5DownloadTop::Pending(id) = top_item {
+    } else if let Some(Re5DownloadHero::Pending(id)) = hero_top {
         let row = re5_download_pending_row(f, id, 0, queue.len(), true);
         re5_download_top_input(bp, ui, top_rect, &row, browse, request_options, frame, &mut menu, &mut chosen);
         let layout = ssv::layout_downloads_active_top_section(top_rect, false, false, false, false, s);
@@ -11765,9 +11843,6 @@ fn steam_downloads(
         ssv::paint_downloads_top_section_shadow(&p, top_rect, s);
         hero_key_opt = Some(row.key);
         hero_row = Some(row);
-    } else {
-        // Idle `HeroAndLogo.Empty`: half-width left royal-blue radial glow + TopSection shadow.
-        ssv::paint_downloads_idle_top_section(&p, top_rect, s);
     }
 
 
@@ -12089,9 +12164,7 @@ fn steam_downloads(
         }
         y = hdr.bottom() + 10.0 * s;
         if i == 0 && rows.is_empty() {
-            let empty = i18n::steam_loc_or("#Downloads_NoTransfers", "There are no downloads in the queue");
-            paint::line(&p, pos2(page_x + 4.0 * s, y + 8.0 * s), Align2::LEFT_TOP,
-                &empty, w::font(16.0 * s), Color32::from_white_alpha(128), page_w);
+            paint_re5_download_empty_upcoming(&p, top_item, page_x, y, page_w, s);
             y += 40.0 * s;
         }
         for row in rows {
@@ -12145,8 +12218,7 @@ fn steam_downloads(
     // At this point the page's own options menu has settled. Report from
     // the still-intact full groups, regardless of which rows were clipped.
     // Missing observation means unknown, not an empty model.
-    if top_item.can_observe()
-        && re5_downloads_observable(browse, menu.is_some(), chosen.is_some())
+    if re5_downloads_frame_observable(top_item, browse, menu.is_some(), chosen.is_some())
         && super::qa_state::qa_state_target().is_some()
     {
         let observation = re5_downloads_observation(active_download, &groups);
@@ -12648,6 +12720,117 @@ mod re5_download_tests {
         let ended = re5_download_top(&stale[1..], &pending, Re5DownloadWorker::Reported(None), |_| false);
         assert!(matches!(ended, Re5DownloadTop::Transition));
         assert!(re5_download_top(&[], &[], Re5DownloadWorker::Reported(None), |_| false).can_observe());
+    }
+
+    #[test]
+    fn w116_downloads_transition_paints_neutral_and_preserves_exact_empty_golden() {
+        use super::super::steam_skin_views as ssv;
+        use egui::Shape;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 520.0));
+        let top_rect = Rect::from_min_size(screen.min, vec2(screen.width(), ssv::DOWNLOADS_BANNER_HEIGHT_CSS));
+        let ctx = egui::Context::default();
+        let paint_top = |top: Re5DownloadTop<'_>, golden: bool| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                if golden {
+                    ssv::paint_downloads_idle_top_section(ui.painter(), top_rect, 1.0);
+                } else {
+                    result = paint_re5_download_top_base(ui.painter(), top_rect, top, 1.0, i18n::Lang::English);
+                }
+            });
+            out.textures_delta.clear();
+            assert!(result.is_none(), "unowned top must never grant input or an app hero");
+            out.shapes
+        };
+        let empty = re5_download_top(&[], &[], Re5DownloadWorker::Reported(None), |_| false);
+        let transition = re5_download_top(&[], &[], Re5DownloadWorker::Reported(Some(42)), |_| false);
+        assert_eq!(paint_top(empty, false), paint_top(empty, true), "the existing Empty artwork is unchanged");
+        let shapes = paint_top(transition, false);
+        assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+            if r.rect == top_rect && r.fill == ssv::STEAM_BG_DEEP)));
+        assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m) if m.vertices.len() == 6)));
+        assert!(!shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m) if m.vertices.len() > 6)),
+            "no idle radial glow or transfer graph");
+        let texts: Vec<_> = shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.job.text.as_str()), _ => None,
+        }).collect();
+        assert_eq!(texts, ["Getting download status…"]);
+        assert_eq!(re5_download_transition_label(i18n::Lang::SimplifiedChinese), "正在获取下载状态…");
+        for lang in i18n::Lang::ALL {
+            assert!(!re5_download_transition_label(lang).is_empty());
+        }
+        let render_upcoming = |top| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                paint_re5_download_empty_upcoming(ui.painter(), top, 24.0, 300.0, 852.0, 1.0);
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let label = i18n::steam_loc_or("#Downloads_NoTransfers", "There are no downloads in the queue");
+        assert!(render_upcoming(empty).iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == label)));
+        assert!(!render_upcoming(transition).iter().any(|s| matches!(&s.shape, Shape::Text(_))),
+            "uncertain top must not also claim a settled empty queue");
+        assert!(re5_downloads_frame_observable(empty, true, false, false));
+        assert!(!re5_downloads_frame_observable(transition, true, false, false));
+    }
+
+    #[test]
+    fn w116_downloads_transition_reacquires_hero_only_from_current_worker_and_real_receipt() {
+        use model::DownloadPhase::Downloading;
+        use egui::Shape;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 480.0));
+        let rect = Rect::from_min_size(screen.min, vec2(screen.width(), 240.0));
+        let job = |app_id, paused| model::DownloadStatus {
+            app_id, phase: Downloading, paused, downloaded: 24, download_total: 128, ..Default::default()
+        };
+        let late_old = job(42, false);
+        let current = job(77, false);
+        let paused = job(77, true);
+        let ambiguous = [late_old.clone(), current.clone()];
+        let paint_frame = |top: Re5DownloadTop<'_>, covered: bool, expected_hero: Option<AppId>| {
+            let mut observed = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                if covered { ui.disable(); }
+                observed = paint_re5_download_top_base(ui.painter(), rect, top, 1.0, i18n::Lang::English)
+                    .map(|hero| match hero {
+                        Re5DownloadHero::Transfer(d) => d.app_id,
+                        Re5DownloadHero::Pending(id) => id,
+                    });
+                if covered {
+                    assert!(!re5_downloads_frame_observable(top, ui.is_enabled(), false, false));
+                }
+            });
+            out.textures_delta.clear();
+            let is_transition = matches!(top, Re5DownloadTop::Transition);
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.job.text == "Getting download status…")), is_transition);
+            assert_eq!(observed, expected_hero);
+            if is_transition {
+                assert!(!re5_downloads_frame_observable(top, true, false, false));
+                assert!(top.app_id().is_none());
+                assert!(top.transfer().is_none());
+            }
+        };
+        paint_frame(re5_download_top(&[], &[], Re5DownloadWorker::Reported(Some(42)), |_| false), false, None);
+        paint_frame(re5_download_top(std::slice::from_ref(&late_old), &[], Re5DownloadWorker::Reported(Some(42)), |_| true), false, Some(42));
+        // Worker changes before the late progress for the prior app disappears.
+        paint_frame(re5_download_top(std::slice::from_ref(&late_old), &[], Re5DownloadWorker::Reported(Some(77)), |_| false), false, None);
+        paint_frame(re5_download_top(&ambiguous, &[], Re5DownloadWorker::Untracked, |_| true), false, None);
+        paint_frame(re5_download_top(std::slice::from_ref(&late_old), &[], Re5DownloadWorker::Reported(None), |_| false), true, None);
+        paint_frame(re5_download_top(std::slice::from_ref(&current), &[], Re5DownloadWorker::Reported(Some(77)), |_| true), true, Some(77));
+        let fresh = re5_download_top(std::slice::from_ref(&current), &[], Re5DownloadWorker::Reported(Some(77)), |_| true);
+        paint_frame(fresh, false, Some(77));
+        assert!(re5_downloads_frame_observable(fresh, true, false, false));
+        paint_frame(re5_download_top(std::slice::from_ref(&paused), &[], Re5DownloadWorker::Reported(Some(77)), |_| false), false, None);
+        paint_frame(re5_download_top(std::slice::from_ref(&paused), &[], Re5DownloadWorker::Reported(Some(77)), |_| true), false, Some(77));
+        let pending = re5_download_top(&[], &[91, 92], Re5DownloadWorker::Reported(None), |_| false);
+        paint_frame(pending, false, Some(91));
+        assert!(pending.transfer().is_none());
+        assert!(!re5_downloads_frame_observable(pending, true, false, false));
     }
 
     #[test]
