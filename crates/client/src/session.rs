@@ -5621,12 +5621,28 @@ async fn online(
             let mode = match app.map(|app| st.game_launch_mode(app, &install_dir, &args)).transpose() {
                 Ok(mode) => mode,
                 Err(e) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if store::qa_play_active() { preparations.finish(app_id); }
                     sink(Event::Error(e));
                     continue;
                 }
             };
             if let Err(e) = launch::safe_connect_args(&args.connect) {
                 sink(Event::Error(e));
+                continue;
+            }
+            // The isolated QA route must not infer that missing metadata or
+            // a failed script discovery means there is no install script.
+            // This is before pending(), which can otherwise prepare a real prefix.
+            let checked = match app {
+                Some(app) => crate::installscript::qa_play_check(app, &install_dir),
+                None if store::qa_play_active() => Err("Private QA play requires current game metadata.".into()),
+                None => Ok(()),
+            };
+            if let Err(reason) = checked {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                preparations.finish(app_id);
+                sink(Event::Error(reason));
                 continue;
             }
             if !st.running.contains_key(&app_id)
@@ -5795,6 +5811,8 @@ async fn online(
                     }
                     None => {
                         let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None).await;
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if store::qa_play_active() && !st.running.contains_key(&app_id) { preparations.finish(app_id); }
                     }
                 }
             }
@@ -5822,6 +5840,8 @@ async fn online(
                 let sync = match st.apps.get(&app_id).map(|app| st.game_launch_mode(app, &install_dir, &args)).transpose() {
                     Ok(mode) => mode.is_some_and(|m| m.uses_aurora_sync()),
                     Err(e) => {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if store::qa_play_active() { preparations.finish(app_id); }
                         sink(Event::Error(e));
                         continue;
                     }
@@ -7463,6 +7483,8 @@ async fn online(
                     continue;
                 }
                 let _ = st.launch(app_id, &dir, &args, sink, &exit_tx, None).await;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if store::qa_play_active() && !st.running.contains_key(&app_id) { preparations.finish(app_id); }
             }
             Some((turn, app_id, dir, args, source, error)) = ws_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7637,7 +7659,8 @@ async fn online(
                     continue;
                 }
                 // Played while not connected: keep the time here (Steam never saw it).
-                let offline_stop_published = if let Some((start, offline_mode)) = st.unconnected_play.remove(&app_id) {
+                let offline_stop_published = if let Some((start, offline_mode)) = st.unconnected_play.remove(&app_id)
+                    && !store::qa_play_active() {
                     offline::record_play(st.me, offline::PlaySession { app_id, start, seconds: unix_now().saturating_sub(start), offline: offline_mode, reported: false });
                     // Read back this owner's durable totals. Publish them adjacent to
                     // the stop notification, before cloud staging can suspend this turn.
@@ -9818,6 +9841,7 @@ impl Online {
     fn game_launch_mode(&self, app: &OwnedApp, dir: &std::path::Path, args: &crate::LaunchArgs) -> Result<crate::LaunchMode, String> {
         // Re-check at every boundary. A removable library or selected
         // compatibility tool can disappear while another async job runs.
+        let qa_client = qa_play_client_data(app.app_id)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         args.check_selected_copy(app.app_id, dir)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9827,6 +9851,12 @@ impl Online {
         // Check again on every re-resolution including a handoff answer.
         // An external client cannot share this process's QA isolation.
         check_qa_launch_route(&mode, store::qa_transfers_active())?;
+        if qa_client.is_some() {
+            // Fail rather than route around normal DRM/ownership/mode checks.
+            if !matches!(&mode, crate::LaunchMode::Aurora) {
+                return Err("Private QA play cannot use a different launch mode.".into());
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&mode, crate::LaunchMode::NoSteam { .. } | crate::LaunchMode::Aurora) {
             crate::odin_uri::ensure_profile(app.app_id)?;
@@ -9878,6 +9908,13 @@ impl Online {
                 return Ok(());
             }
         };
+        // A delayed setup/shader receipt is not proof that the installation
+        // still has no required scripts. Recheck just before the final launch
+        // (the earlier pre-pending check remains mandatory).
+        if store::qa_play_active() && let Err(reason)=crate::installscript::qa_play_check(app, dir) {
+            sink(Event::Error(reason));
+            return Ok(());
+        }
         // The route may have changed during preparation or while the dialog was
         // open. Never launch a different route based on a stale confirmation.
         if let crate::LaunchMode::OfficialSteam { anti_cheat } = &mode {
@@ -10217,7 +10254,7 @@ impl Online {
         self.refresh_active_throttle(sink);
         if self.link == Link::Online {
             let _ = games_played(&self.conn, Some(app_id));
-        } else {
+        } else if !store::qa_play_active() {
             // Steam won't see this; keep the time here.
             self.unconnected_play.insert(app_id, (unix_now(), self.link == Link::Offline));
         }
@@ -10229,6 +10266,28 @@ impl Online {
         use crate::ipc::protocol::{Reply, Request};
         let crate::ipc::Call { app_id, token, pid, req, reply } = call;
         let (conn, me) = (self.conn.clone(), self.me);
+        let qa_active = store::qa_play_active();
+        if qa_active && !qa_ipc_current(app_id, me, self.running.contains_key(&app_id), self.launch_tokens.get(&app_id).map(String::as_str), &token) {
+            let _ = reply.send(Reply::Err { message: "Private QA game session is no longer current.".into() });
+            return;
+        }
+        let private_client = match qa_play_client_data(app_id) {
+            Ok(root) => root,
+            Err(message) => { let _ = reply.send(Reply::Err { message }); return; }
+        };
+        let private = private_client.is_some();
+        if private && let Err(message) = qa_ipc_request_allowed(&req, app_id) {
+            if matches!(&req, Request::SteamDrm) {
+                _sink(Event::Error(message.into()));
+            }
+            let _ = reply.send(Reply::Err { message: message.into() });
+            return;
+        }
+        // The only route that gives a game its RemoteStorage/screenshots
+        // root, including Hello after reconnect. Ordinary mode keeps the
+        // exact previous fallback; private mode never evaluates it.
+        let normal_root=self.steam_root.clone();
+        let ipc_root=|| private_client.clone().unwrap_or_else(|| normal_root.clone().unwrap_or_else(|| store::config_dir().join("steam")));
         // An IPC call may have been dequeued just as its launch ended. Do not
         // send an old game's mutations over the current connection.
         if matches!(&req, Request::StoreStats { .. } | Request::LbUpload { .. } | Request::Inventory(_))
@@ -10254,12 +10313,12 @@ impl Online {
             Request::Hello if self.link != Link::Online => {
                 tracing::info!("game {app_id} (pid {pid}) connected to Aurora's steamclient (offline)");
                 mark_swap_loaded(token);
-                let mut session = self.ipc_session(app_id);
-                session.stats = offline::offline_view(&offline::load_stats(me, app_id));
+                let mut session = self.ipc_session(app_id, &ipc_root());
+                if !private { session.stats = offline::offline_view(&offline::load_stats(me, app_id)); }
                 let _ = reply.send(Reply::Hello(Box::new(session)));
             }
             Request::UserStats { steam_id } if self.link != Link::Online => {
-                let result = if steam_id == me { offline::offline_view(&offline::load_stats(me, app_id)).ok_or_else(|| "offline".to_string()) } else { Err("offline".into()) };
+                let result = if steam_id == me && !private { offline::offline_view(&offline::load_stats(me, app_id)).ok_or_else(|| "offline".to_string()) } else { Err("offline".into()) };
                 let _ = reply.send(Reply::Stats { result });
             }
             Request::StoreStats { stats, crc, reset } if self.link != Link::Online => {
@@ -10272,7 +10331,8 @@ impl Online {
             Request::Hello => {
                 tracing::info!("game {app_id} (pid {pid}) connected to Aurora's steamclient");
                 mark_swap_loaded(token);
-                let session = self.ipc_session(app_id);
+                let ipc_root=ipc_root();
+                let session = self.ipc_session(app_id, &ipc_root);
                 let language = session.game_language.clone();
                 tokio::spawn(async move {
                     let mut session = session;
@@ -10283,6 +10343,18 @@ impl Online {
                             .map(|r| r.player_level())
                     };
                     let (stats, level) = tokio::join!(crate::ipc::user_stats(&conn, app_id, me, &language), badges);
+                    if private {
+                        // The read-only live response is usable in memory, but
+                        // neither read an old shared offline cache nor write it.
+                        if !matches!(qa_play_client_data(app_id), Ok(Some(ref checked)) if checked == &ipc_root) {
+                            let _ = reply.send(Reply::Err { message: "Private QA client-data identity is no longer current.".into() });
+                            return;
+                        }
+                        session.stats = stats.ok();
+                        session.level = level.unwrap_or(0);
+                        let _ = reply.send(Reply::Hello(Box::new(session)));
+                        return;
+                    }
                     let mut cached = offline::load_stats(me, app_id);
                     match stats {
                         // Changes from an offline session not sent yet still count.
@@ -10304,14 +10376,14 @@ impl Online {
                 });
             }
             Request::UserStats { steam_id } => {
-                let language = self.ipc_session(app_id).game_language;
+                let language = self.ipc_session(app_id, &ipc_root()).game_language;
                 tokio::spawn(async move {
                     let result = crate::ipc::user_stats(&conn, app_id, steam_id, &language).await;
                     let _ = reply.send(Reply::Stats { result });
                 });
             }
             Request::StoreStats { stats, crc, reset } => {
-                let language = self.ipc_session(app_id).game_language;
+                let language = self.ipc_session(app_id, &ipc_root()).game_language;
                 tokio::spawn(async move {
                     let (eresult, mut next_crc, mut reverted) = crate::ipc::store_checked(&conn, app_id, me, &stats, crc, reset).await;
                     tracing::info!("game {app_id} stored {} stat(s): result {eresult}", stats.len());
@@ -10362,7 +10434,7 @@ impl Online {
                         emit_stored_achievements(_sink, app_id, unlocks);
                         // A toast is not proof for the library list. Publish a same-login
                         // authoritative read using the same ordering as polls and game exit.
-                        let language = reads.language(app_id).unwrap_or_else(|| self.ipc_session(app_id).game_language);
+                        let language = reads.language(app_id).unwrap_or_else(|| self.ipc_session(app_id, &ipc_root()).game_language);
                         let ordered = reads.begin(app_id, &language, false, _sink);
                         self.load_achievements(app_id, language, None, &ordered);
                     }
@@ -10700,14 +10772,20 @@ impl Online {
                 });
             }
             Request::FavoriteServers { history } => {
-                let root = self.steam_root.clone().unwrap_or_else(|| store::config_dir().join("steam"));
                 let account_id = model::account_id(self.me);
-                let lists = local::servers::load_lists(&root, account_id);
+                let ipc_root=ipc_root();
+                let lists = if private {
+                    match qa_server_lists(&ipc_root, account_id, app_id) {
+                        Ok(lists) => lists,
+                        Err(message) => { let _ = reply.send(Reply::Err { message }); return; }
+                    }
+                } else { local::servers::load_lists(&ipc_root, account_id) };
                 let src = if history { &lists.history } else { &lists.favorites };
                 let flag = if history { 2 } else { 1 };
                 let servers = src
                     .iter()
                     .filter_map(|s| {
+                        if private && s.app_id != app_id { return None; }
                         let (ip, port) = local::servers::parse_ipv4_port(&s.addr)?;
                         Some(crate::ipc::protocol::FavoriteServer {
                             app_id: s.app_id,
@@ -10722,7 +10800,9 @@ impl Online {
                 let _ = reply.send(Reply::FavoriteServers { servers });
             }
             Request::FavoriteServerAdd(srv) => {
-                let root = self.steam_root.clone().unwrap_or_else(|| store::config_dir().join("steam"));
+                // Private mutations were explicitly rejected above (the
+                // ordinary path-based writer cannot pin game-created parents).
+                let root = ipc_root();
                 let account_id = model::account_id(self.me);
                 let port = if srv.query_port != 0 { srv.query_port } else { srv.conn_port };
                 let addr = local::servers::format_ipv4_port(srv.ip, port);
@@ -10742,7 +10822,7 @@ impl Online {
                 let _ = reply.send(Reply::Ok);
             }
             Request::FavoriteServerRemove { app_id: _, ip, conn_port, query_port, flags } => {
-                let root = self.steam_root.clone().unwrap_or_else(|| store::config_dir().join("steam"));
+                let root = ipc_root();
                 let account_id = model::account_id(self.me);
                 let q_addr = local::servers::format_ipv4_port(ip, query_port);
                 let c_addr = local::servers::format_ipv4_port(ip, conn_port);
@@ -10830,7 +10910,7 @@ impl Online {
     }
 
     /// What a game learns about the player at start-up.
-    fn ipc_session(&self, app_id: AppId) -> crate::ipc::protocol::Session {
+    fn ipc_session(&self, app_id: AppId, steam_root: &std::path::Path) -> crate::ipc::protocol::Session {
         use crate::ipc::protocol::{Friend, Session};
         let install_dir = self.launched_dirs.get(&app_id).cloned().unwrap_or_default();
         let (language, beta, build_id) = crate::ipc::manifest_info(app_id, &install_dir);
@@ -10871,7 +10951,7 @@ impl Online {
                 })
                 .collect(),
             install_dir: install_dir.to_string_lossy().into_owned(),
-            steam_root: self.steam_root.clone().unwrap_or_else(|| store::config_dir().join("steam")).to_string_lossy().into_owned(),
+            steam_root: steam_root.to_string_lossy().into_owned(),
             build_id,
             beta,
             stats: None,
@@ -10881,6 +10961,193 @@ impl Online {
             steam_deck: odin_session,
         }
     }
+}
+
+// The store owns scope/identity admission. Never infer normal mode from a
+// missing private path, a wrong app or any resolver error.
+fn qa_client_data_path(active: bool, scope: std::io::Result<Option<std::path::PathBuf>>) -> Result<Option<std::path::PathBuf>, String> {
+    let denied = || "Private QA client-data scope could not be verified.".to_string();
+    match (active,scope.map_err(|_| denied())?) {
+        (false,None) => Ok(None),
+        (true,Some(root)) if root.is_absolute() && root.to_str().is_some()
+            && root.components().all(|c| !matches!(c,std::path::Component::ParentDir | std::path::Component::CurDir)) => {
+            Ok(Some(root.join("client-data")))
+        }
+        _ => Err(denied()),
+    }
+}
+
+fn qa_play_client_data(app_id: AppId) -> Result<Option<std::path::PathBuf>, String> {
+    let path = qa_client_data_path(store::qa_play_active(),store::qa_play_root(app_id))?;
+    if let Some(path)=path.as_ref() {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let denied=|| "Private QA client-data directory identity could not be verified.".to_string();
+            let parent=path.parent().ok_or_else(denied)?;
+            let base=std::fs::symlink_metadata(parent).map_err(|_|denied())?;
+            let data=std::fs::symlink_metadata(path).map_err(|_|denied())?;
+            if !base.is_dir() || !data.is_dir() || base.uid()!=unsafe{libc::geteuid()}
+                || data.uid()!=base.uid() || data.dev()!=base.dev() || data.mode()&0o7777!=0o700 {
+                return Err(denied());
+            }
+        }
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        { let _=path; return Err("Private QA client-data is unsupported on this platform.".into()); }
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod w114_private_qa_session_tests {
+    use super::*;
+    use crate::ipc::protocol::{FavoriteServer,InventoryOp,Request};
+    use std::{io,path::PathBuf};
+
+    fn private_fixture() -> PathBuf {
+        #[cfg(windows)]
+        { PathBuf::from(r"C:\qa-synthetic\one-game") }
+        #[cfg(not(windows))]
+        { PathBuf::from("/qa-synthetic/one-game") }
+    }
+
+    #[test]
+    fn w114_qa_ipc_scope_never_converts_wrong_app_missing_path_or_identity_failure_into_normal_root() {
+        let root=private_fixture();
+        assert_eq!(qa_client_data_path(false,Ok(None)),Ok(None));
+        assert_eq!(qa_client_data_path(true,Ok(Some(root.clone()))),Ok(Some(root.join("client-data"))));
+        assert!(qa_client_data_path(true,Ok(None)).is_err());
+        assert!(qa_client_data_path(false,Ok(Some(root.clone()))).is_err());
+        for active in [false,true] {
+            assert!(qa_client_data_path(active,Err(io::ErrorKind::PermissionDenied.into())).is_err());
+            assert!(qa_client_data_path(active,Err(io::ErrorKind::NotFound.into())).is_err());
+        }
+        for bad in [PathBuf::new(),PathBuf::from("relative/root"),root.join("..").join("real") ] {
+            assert!(qa_client_data_path(true,Ok(Some(bad))).is_err());
+        }
+        // Scope's expected-app rejection is an Err, not normal mode. No real
+        // root, userdata, environment setting, or file is read by this test.
+        let resolve=|id| if id==17 { Ok(Some(root.clone())) } else { Err(io::ErrorKind::PermissionDenied.into()) };
+        assert!(qa_client_data_path(true,resolve(17)).unwrap().is_some());
+        assert!(qa_client_data_path(true,resolve(18)).is_err());
+    }
+
+    #[test]
+    fn w114_qa_ipc_requires_current_running_game_owner_and_launch_token() {
+        assert!(qa_ipc_current(17,42,true,Some("current"),"current"));
+        assert!(!qa_ipc_current(0,42,true,Some("current"),"current"));
+        assert!(!qa_ipc_current(17,0,true,Some("current"),"current"));
+        assert!(!qa_ipc_current(17,42,false,Some("current"),"current"));
+        assert!(!qa_ipc_current(17,42,true,None,"current"));
+        assert!(!qa_ipc_current(17,42,true,Some("new"),"old"));
+        assert!(!qa_ipc_current(17,42,true,Some(""),""));
+    }
+
+    #[test]
+    fn w114_qa_ipc_allows_read_and_existing_auth_only_and_explicitly_denies_risky_mutations() {
+        let id=17;
+        assert!(qa_ipc_request_allowed(&Request::Hello,id).is_ok());
+        assert!(qa_ipc_request_allowed(&Request::FavoriteServers{history:true},id).is_ok());
+        assert!(qa_ipc_request_allowed(&Request::UserStats{steam_id:42},id).is_ok());
+        assert!(qa_ipc_request_allowed(&Request::AuthTicket{identity:String::new()},id).is_ok());
+        assert!(qa_ipc_request_allowed(&Request::BeginAuth{steam_id:42,ticket:vec![]},id).is_ok());
+        assert!(qa_ipc_request_allowed(&Request::Inventory(InventoryOp::All),id).is_ok());
+        assert!(qa_ipc_request_allowed(&Request::Inventory(InventoryOp::ByIds(vec![8])),id).is_ok());
+        assert!(qa_ipc_request_allowed(&Request::LbFind{name:"board".into(),create:false,sort:0,display:0},id).is_ok());
+        for request in [
+            Request::SteamDrm,
+            Request::StoreStats{stats:vec![(1,2)],crc:3,reset:false},
+            Request::AchievementsUnlocked{unlocks:vec![]},
+            Request::RichPresence{pairs:vec![]},
+            Request::Inventory(InventoryOp::Consume{item:1,quantity:1}),
+            Request::Inventory(InventoryOp::Promo(vec![])),
+            Request::LbFind{name:"board".into(),create:true,sort:0,display:0},
+            Request::LbUpload{lb:1,method:1,score:2,details:vec![]},
+            Request::UgcDownload{id:3}, Request::UgcDeleteItem{id:3},
+            Request::ItemDefs, Request::InputConfig, Request::InputLayout{known_revision:None},
+            Request::InputLayoutApplied{revision:1}, Request::GameInvite{friend:42,connect:String::new()},
+            Request::FavoriteServerAdd(FavoriteServer{app_id:id,..Default::default()}),
+            Request::FavoriteServerRemove{app_id:id,ip:1,conn_port:2,query_port:2,flags:1},
+            Request::Http{method:1,url:String::new(),headers:vec![],params:vec![],body:None,timeout_ms:10},
+        ] { assert!(qa_ipc_request_allowed(&request,id).is_err()); }
+        assert_eq!(qa_ipc_request_allowed(&Request::FavoriteServerAdd(FavoriteServer{app_id:18,..Default::default()}),id),
+            Err("Private QA server entry is for a different app."));
+        assert_eq!(qa_ipc_request_allowed(&Request::FavoriteServerRemove{app_id:18,ip:1,conn_port:2,query_port:2,flags:1},id),
+            Err("Private QA server entry is for a different app."));
+    }
+}
+
+fn qa_ipc_current(app_id: AppId, owner: SteamId, running: bool, expected: Option<&str>, token: &str) -> bool {
+    app_id!=0 && owner!=0 && running && !token.is_empty() && expected==Some(token)
+}
+
+// Exhaustive on purpose: a future game RPC needs an explicit QA review.
+// Preserve the original authorization requests; do not substitute success,
+// infer ownership, launch another route, upload or mutate shared state.
+fn qa_ipc_request_allowed(req: &crate::ipc::protocol::Request, app_id: AppId) -> Result<(), &'static str> {
+    use crate::ipc::protocol::{InventoryOp,Request::*};
+    const DENIED:&str="This game request is unavailable during private QA play.";
+    match req {
+        Hello | UserStats { .. } | CurrentPlayers | AuthTicket { .. } | AuthTicketWait { .. }
+        | CancelTicket { .. } | BeginAuth { .. } | EndAuth { .. } | EncryptedTicket { .. }
+        | NetworkingCert { .. } | Poll | LobbyList { .. } | LbFind { create:false,.. }
+        | LbEntries { .. } | GlobalPercentages | Avatar { .. } | UgcQuery(_) | UgcSubscribed
+        | UgcGetVote { .. } | Inventory(InventoryOp::All | InventoryOp::ByIds(_)) | PromoItems
+        | ServerList { .. } | FavoriteServers { .. } | FriendServers { .. }
+        | Overlay { .. } | TextInputOpen { .. } | TextInputDismiss { .. } => Ok(()),
+        // Ordinary server-history writers follow path parents created by the
+        // game. Do not use them under isolation or claim a write succeeded.
+        FavoriteServerAdd(srv) if srv.app_id!=app_id => Err("Private QA server entry is for a different app."),
+        FavoriteServerRemove { app_id: other,.. } if *other!=app_id => Err("Private QA server entry is for a different app."),
+        FavoriteServerAdd(_) | FavoriteServerRemove { .. } => Err("Private QA server-history writes are unavailable."),
+        SteamDrm => Err("Private QA play cannot switch to a DRM relaunch route. The game must use its normal authorized launch."),
+        StoreStats { .. } | AchievementsUnlocked { .. } | RichPresence { .. }
+        | LobbyCreate { .. } | LobbyJoin { .. } | LobbyLeave { .. } | LobbySetData { .. }
+        | LobbyRefresh { .. } | LobbyChat { .. } | LobbySetOwner { .. } | LobbyInvite { .. }
+        | Signal { .. } | LbFind { create:true,.. } | LbUpload { .. } | Http { .. }
+        | UgcSubscribe { .. } | UgcVote { .. } | UgcDownload { .. } | UgcCreateItem { .. }
+        | UgcUpdateItem(_) | UgcDeleteItem { .. } | Inventory(_) | ItemDefs
+        | PlayedWith { .. } | InputConfig | InputLayout { .. } | InputLayoutApplied { .. }
+        | GameInvite { .. } | Rendezvous { .. } => Err(DENIED),
+    }
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn qa_server_lists(root:&std::path::Path, account_id:u32, app_id:AppId) -> Result<local::servers::ServerBrowserLists,String> {
+    use rustix::{fs::{open,openat2,Mode,OFlags,ResolveFlags},io::Errno};
+    use std::{fs::File,io::Read,os::unix::fs::MetadataExt};
+    let denied=|| "Private QA server-history path could not be verified.".to_string();
+    if account_id==0 { return Err(denied()); }
+    // Pin the private parent, resolve only this relative path, no links or
+    // nested mount crossing. Unlike the normal load_lists(), fail on malformed
+    // or unexpected data rather than disguising errors as an empty browser.
+    let before=std::fs::symlink_metadata(root).map_err(|_|denied())?;
+    let directory=File::from(open(root,OFlags::RDONLY|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC,Mode::empty()).map_err(|_|denied())?);
+    let pinned=directory.metadata().map_err(|_|denied())?;
+    if !matches!(qa_play_client_data(app_id),Ok(Some(ref checked)) if checked.as_path()==root) {return Err(denied());}
+    let current=std::fs::symlink_metadata(root).map_err(|_|denied())?;
+    if !before.is_dir() || !pinned.is_dir() || !current.is_dir() || before.dev()!=pinned.dev() || before.ino()!=pinned.ino()
+        || current.dev()!=pinned.dev() || current.ino()!=pinned.ino() || pinned.uid()!=unsafe{libc::geteuid()}
+        || pinned.mode()&0o7777!=0o700 {return Err(denied());}
+    let relative=format!("userdata/{account_id}/7/remote/serverbrowser_hist.vdf");
+    let file=match openat2(&directory,relative.as_str(),OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,
+        Mode::empty(),ResolveFlags::BENEATH|ResolveFlags::NO_SYMLINKS|ResolveFlags::NO_XDEV) {
+        Ok(fd)=>File::from(fd),
+        Err(Errno::NOENT)=>return Ok(local::servers::ServerBrowserLists::default()),
+        Err(_)=>return Err(denied()),
+    };
+    const MAX:u64=4*1024*1024;
+    let meta=file.metadata().map_err(|_|denied())?;
+    if !meta.is_file() || meta.uid()!=pinned.uid() || meta.dev()!=pinned.dev() || meta.nlink()!=1 || meta.len()>MAX {return Err(denied());}
+    let mut bytes=String::new();
+    file.take(MAX+1).read_to_string(&mut bytes).map_err(|_|denied())?;
+    if bytes.len() as u64>MAX {return Err(denied());}
+    local::servers::parse_vdf(&bytes).map_err(|_|denied())
+}
+
+#[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+fn qa_server_lists(_root:&std::path::Path,_account_id:u32,_app_id:AppId) -> Result<local::servers::ServerBrowserLists,String> {
+    Err("Private QA server history is unsupported on this platform.".into())
 }
 
 /// Reset per-connection Cloud policy, pending reviews, and pooled HTTPS proxy
@@ -11005,7 +11272,7 @@ impl Online {
         self.from_offline = false;
         let now = unix_now();
         for app in self.running.keys() {
-            if !self.official.contains_key(app) && !self.pending_play.contains(app) {
+            if !store::qa_play_active() && !self.official.contains_key(app) && !self.pending_play.contains(app) {
                 self.unconnected_play.entry(*app).or_insert((now, offline_mode));
             }
         }
@@ -11367,6 +11634,7 @@ impl Online {
     /// Flush any currently running offline/disconnected game sessions into
     /// `playtime.json` (used on reconnect, logout, and shutdown).
     fn record_active_unconnected_play(&mut self) {
+        if store::qa_play_active() { return; }
         let now = unix_now();
         for (app_id, (start, offline_mode)) in std::mem::take(&mut self.unconnected_play) {
             offline::record_play(self.me, offline::PlaySession { app_id, start, seconds: now.saturating_sub(start), offline: offline_mode, reported: false });
@@ -11375,6 +11643,7 @@ impl Online {
 
     /// Back online: send play time and game stats recorded while offline.
     fn flush_offline(&self, sink: &Sink) {
+        if store::qa_play_active() { return; }
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
             let sessions = offline::play_sessions(me);
