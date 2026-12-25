@@ -15,7 +15,8 @@ REQUIRED = {
         "manage::tests::w112_manifest_zero_byte_records_must_be_explicit_and_chunkless",
         "manage::tests::w112_verify_steam_zero_byte_manifest_and_reject_nonempty_or_bad_digest",
         "manage::tests::restore_rollback_leaves_replaced_public_names_untouched",
-        "media_manager::tests::w115_media_payload_rejects_unassembled_segments_and_truncated_containers"
+        "media_manager::tests::w115_media_payload_rejects_unassembled_segments_and_truncated_containers",
+        "media_manager::tests::w116_media_payload_requires_indexed_or_fragment_samples_not_one_byte_mdat"
     ],
     "depot": [
         "install::owned_parts::tests::w115_exact_existing_resume_rehashes_and_commits",
@@ -136,6 +137,10 @@ REQUIRED = {
         "qa_present::tests::w115_sample_requires_the_advertised_clock_and_same_manager_lifetime",
         "qa_present::tests::w115_presented_may_precede_swap_return_but_not_the_before_sample",
         "qa_present::tests::opted_in_guest_binds_only_presentation_even_with_repeated_output_globals",
+        "bigpicture::steam_ui::detail::tests::w115_detail_reveal_tracks_four_pinned_tab_hits_and_body_clip_from_real_draw",
+        "bigpicture::steam_ui::detail::tests::w115_detail_final_focus_edge_caps_at_body_not_outer_view",
+        "bigpicture::screens::re5_download_tests::w116_downloads_transition_paints_neutral_and_preserves_exact_empty_golden",
+        "bigpicture::screens::re5_download_tests::w116_downloads_transition_reacquires_hero_only_from_current_worker_and_real_receipt",
         "bigpicture::steam_skin_views::tests::w115_re8_downloads_graph_wrapper_owns_mask_and_svg_units",
         "bigpicture::steam_skin_views::tests::w115_re8_downloads_paused_hero_uses_same_button_with_play_vector",
         "bigpicture::steam_ui::home::tests::w115_home_glow_waits_for_authoritative_art_and_rejects_wrong_aspect",
