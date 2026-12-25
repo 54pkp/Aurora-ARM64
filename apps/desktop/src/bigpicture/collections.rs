@@ -705,6 +705,31 @@ impl TechShelfReview {
     }
 }
 
+// The presentation guard must describe the exact modal and its hit geometry.
+// If the view is resized, re-clipped, or an editor moves around the OSK, a
+// previous frame at another position must not authorize a same-point click.
+fn collection_d01_identity(identity: Id, card: Rect, screen: Rect, clip: Rect, scale: f32) -> Id {
+    let bits = |r: Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+    identity.with((bits(card), bits(screen), bits(clip.intersect(screen)), scale.to_bits()))
+}
+
+// Keep real hit processing separate from dispatch. Focus::item consumes a
+// controller A even when a registered item is clipped; no blocked click or
+// confirm may be queued/replayed once the 500ms card is visible.
+fn collection_d01_positive(ui: &Ui, ready: bool, activated: bool, card: Rect, target: Rect, clip: Rect) -> bool {
+    let visible = clip.intersect(ui.clip_rect());
+    ready && activated && ui.is_enabled() && ui.is_visible()
+        && card.is_positive() && card.is_finite() && visible.contains_rect(card)
+        && target.is_positive() && target.is_finite() && visible.contains_rect(target)
+        && ui.is_rect_visible(target) && super::handoff::focused(ui.ctx())
+}
+
+fn drain_blocked_d01(focus: &mut super::focus::Focus, ready: bool) {
+    if !ready {
+        focus.take_press();
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, app: AppId) -> f32 {
     if f.app.demo || app == 0 || super::identity::viewer(&f.app.state) != Some(owner) {
         reset(bp);
@@ -754,7 +779,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
             let card_h = 220.0 * vs;
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-            let (card,_,_entrance)=zoo::paint_d01_entrance(ui,f.view,card,vs,!bp.library_search_open,Id::new((owner,app,bp.page_focus_epoch,"collection-error")),true);
+            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,"collection-error")), card, f.view, ui.clip_rect(), vs);
+            let active = ui.is_enabled() && !bp.library_search_open;
+            let (card,_,entrance) = zoo::paint_d01_entrance_gated(ui,f.view,card,vs,active,identity,true,1.0);
+            let ready = entrance.confirmation_allowed();
             let pad_in = 28.0 * vs;
             let inner_w = (card_w - pad_in * 2.0).max(160.0 * vs);
             let mut cy = card.top() + 24.0 * vs;
@@ -771,7 +799,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 bp.back(f.now);
                 return 0.0;
             }
-            if zoo::zoo_focus_button(ui, &mut bp.focus, item(10, 0), retry_r, clip, Some(icons::CHECK), t!("Try again"), zoo::ZooButtonState::PrimaryBlue, false, true, vs).activated && !bp.library_search_open {
+            let retry_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(10, 0), retry_r, clip, Some(icons::CHECK), t!("Try again"), zoo::ZooButtonState::PrimaryBlue, false, true, vs);
+            drain_blocked_d01(&mut bp.focus, ready);
+            if collection_d01_positive(ui, ready, retry_hit.activated, card, retry_r, clip.intersect(f.view)) && !bp.library_search_open {
                 bp.local_groups.retry();
                 ui.ctx().request_repaint();
                 return 0.0;
@@ -894,8 +924,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let menu_w = (300.0 * vs).min((screen.width() - 32.0 * vs).max(200.0));
                 let card_h = header_h + row_h * 4.0 + div_h * 3.0;
                 let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
-                let (card,chrome,_entrance)=zoo::paint_d01_entrance(ui,screen,card,vs,ui.is_enabled(),Id::new((owner,app,bp.page_focus_epoch,key,"collection-options")),true);
-                let mp = ui.painter().with_clip_rect(card.intersect(screen));
+                let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,key,*member,bp.local_groups.revision,"collection-options")), card, screen, ui.clip_rect(), vs);
+                let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,ui.is_enabled() && !bp.library_search_open,identity,true,1.0);
+                let ready = entrance.confirmation_allowed();
+                let clip = card.intersect(screen);
+                let mp = ui.painter().with_clip_rect(clip);
                 let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h));
                 mp.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);
                 super::paint::line(
@@ -927,42 +960,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let mut my = head_r.bottom() + div_h;
                 let mut close_opts = chrome.dismissed_outside
                     || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let mut intent = None;
                 for (code, label, div_after) in rows_spec {
                     let rid = item(code, key);
                     if code == 11 {
                         bp.preferred = Some(rid);
                     }
                     let r = Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h));
-                    let hit = bp.focus.item(ui, rid, r, card.intersect(screen), super::focus::Place::Page);
+                    let hit = bp.focus.item(ui, rid, r, clip, super::focus::Place::Page);
                     if hit.focused {
                         bp.focus.hide_ring();
                     }
                     zoo::paint_context_menu_row(&mp, r, label, hit.focused, true, high_contrast, vs);
                     if hit.activated && !bp.focus.moved {
-                        match code {
-                            11 => {
-                                edit = Some(Edit::Set(key, app, !member));
-                                close_opts = true;
-                            }
-                            5 => {
-                                bp.local_groups.mode = Mode::Rename(key);
-                                bp.local_groups.draft = name.clone();
-                                bp.osk.caret = name.chars().count();
-                                bp.focus.current = Some(item(1, 0));
-                                bp.focus.by_pointer = false;
-                                bp.library_search_open = true;
-                                bp.osk.reset_focus();
-                                ui.ctx().request_repaint();
-                            }
-                            6 => {
-                                bp.local_groups.mode = Mode::Delete(key);
-                                bp.focus.current = Some(item(0, 0));
-                                bp.focus.by_pointer = false;
-                                ui.ctx().request_repaint();
-                            }
-                            _ => {
-                                close_opts = true;
-                            }
+                        if code == 0 {
+                            close_opts = true;
+                        } else if !close_opts && intent.is_none()
+                            && collection_d01_positive(ui, ready, hit.activated, card, r, clip)
+                        {
+                            intent = Some(code);
                         }
                     }
                     my = r.bottom();
@@ -973,6 +989,34 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             Color32::BLACK,
                         );
                         my += div_h;
+                    }
+                }
+                drain_blocked_d01(&mut bp.focus, ready);
+                // Cancel/outside/Escape wins even if A and a pointer click
+                // arrive in the same frame, before any affirmative transition.
+                if !close_opts {
+                    match intent {
+                        Some(11) => {
+                            edit = Some(Edit::Set(key, app, !member));
+                            close_opts = true;
+                        }
+                        Some(5) => {
+                            bp.local_groups.mode = Mode::Rename(key);
+                            bp.local_groups.draft = name.clone();
+                            bp.osk.caret = name.chars().count();
+                            bp.focus.current = Some(item(1, 0));
+                            bp.focus.by_pointer = false;
+                            bp.library_search_open = true;
+                            bp.osk.reset_focus();
+                            ui.ctx().request_repaint();
+                        }
+                        Some(6) => {
+                            bp.local_groups.mode = Mode::Delete(key);
+                            bp.focus.current = Some(item(0, 0));
+                            bp.focus.by_pointer = false;
+                            ui.ctx().request_repaint();
+                        }
+                        _ => {}
                     }
                 }
                 if close_opts && bp.local_groups.mode == Mode::Options(key) {
@@ -990,7 +1034,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
             let card_h = 240.0 * vs;
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-            let (card,chrome,_entrance)=zoo::paint_d01_entrance(ui,ui.max_rect(),card,vs,!bp.library_search_open,Id::new((owner,app,bp.page_focus_epoch,key,"collection-delete")),true);
+            let screen = ui.max_rect();
+            let target_exists = groups.iter().any(|g| g.0 == key);
+            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,key,target_exists,bp.local_groups.revision,"collection-delete")), card, screen, ui.clip_rect(), vs);
+            let active = ui.is_enabled() && !bp.library_search_open;
+            let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,true,1.0);
+            let ready = entrance.confirmation_allowed();
             let pad_in = 28.0 * vs;
             let inner_w = (card_w - pad_in * 2.0).max(160.0 * vs);
             let mut cy = card.top() + 26.0 * vs;
@@ -1021,13 +1070,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let clip = card.intersect(ui.clip_rect());
             bp.preferred = Some(item(0, 0));
             let cancel_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), cancel_r, clip, Some(icons::CARET_LEFT), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs);
-            if (cancel_hit.activated || chrome.dismissed_outside) && !bp.library_search_open {
+            let canceled = (cancel_hit.activated || chrome.dismissed_outside) && !bp.library_search_open;
+            // Run the real hit even when no affirmative action is available.
+            let confirm_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(9, key), confirm_r, clip, Some(icons::X), t!("Confirm"), zoo::ZooButtonState::Idle, true, target_exists, vs);
+            drain_blocked_d01(&mut bp.focus, ready);
+            if canceled {
                 bp.local_groups.cancel();
                 ui.ctx().request_repaint();
-            }
-            if groups.iter().any(|g| g.0 == key)
-                && zoo::zoo_focus_button(ui, &mut bp.focus, item(9, key), confirm_r, clip, Some(icons::X), t!("Confirm"), zoo::ZooButtonState::Idle, true, true, vs).activated
-                && !bp.library_search_open
+            } else if target_exists && !bp.library_search_open
+                && collection_d01_positive(ui, ready, confirm_hit.activated, card, confirm_r, clip.intersect(screen))
             {
                 edit = Some(Edit::Delete(key));
             }
@@ -1048,7 +1099,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let field_h = (52.0 * vs).max(super::paint::MIN_HIT_TARGET_PX);
             let card_h = (26.0 * vs * 2.0 + 42.0 * vs + field_h + 18.0 * vs + btn_h).min((avail.height() - 16.0 * vs).max(190.0 * vs));
             let card = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
-            let (card,chrome,_entrance)=zoo::paint_d01_entrance(ui,ui.max_rect(),card,vs,!bp.library_search_open,Id::new((owner,app,bp.page_focus_epoch,"collection-editor")),!bp.library_search_open);
+            let screen = ui.max_rect();
+            let edit_target = if let Mode::Rename(key) = mode { Some(key) } else { None };
+            let valid_target = edit_target.is_none_or(|key| groups.iter().any(|g| g.0 == key));
+            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,edit_target,valid_target,bp.local_groups.revision,draft.trim().is_empty(),"collection-editor")), card, screen, ui.clip_rect(), vs);
+            let active = ui.is_enabled() && !bp.library_search_open;
+            let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,!bp.library_search_open,1.0);
+            let ready = entrance.confirmation_allowed();
             let pad_in = 28.0 * vs;
             let inner_w = (card_w - pad_in * 2.0).max(160.0 * vs);
             let mut cy = card.top() + 24.0 * vs;
@@ -1085,51 +1142,54 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 bp.osk.caret,
                 bp.osk.selected_all,
             );
-            if field_hit.activated && !bp.library_search_open {
-                bp.osk.caret = draft.chars().count();
-                bp.library_search_open = true;
-                bp.osk.reset_focus();
-                ui.ctx().request_repaint();
-            }
+            let field_requested = !bp.library_search_open
+                && collection_d01_positive(ui, ready, field_hit.activated, card, field_rect, clip.intersect(screen));
 
             let by = card.bottom() - 24.0 * vs - btn_h;
             let btn_gap = zoo::MODAL_BUTTON_ROW_GAP_CSS * vs;
             let btn_w = ((inner_w - btn_gap) * 0.5).max(80.0 * vs);
             let cancel_r = Rect::from_min_size(pos2(card.left() + pad_in, by), vec2(btn_w, btn_h));
             let save_r = Rect::from_min_size(pos2(cancel_r.right() + btn_gap, by), vec2(btn_w, btn_h));
+            let canceled;
             if let Mode::Rename(key) = mode {
-                if (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs).activated
-                    || chrome.dismissed_outside)
-                    && !bp.library_search_open
-                {
+                canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs).activated
+                    || chrome.dismissed_outside) && !bp.library_search_open;
+                let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip, Some(icons::CHECK), t!("Save collection name"), zoo::ZooButtonState::PrimaryBlue, false, valid_target, vs);
+                if canceled {
                     bp.local_groups.cancel();
                     bp.library_search_open = false;
                     ui.ctx().request_repaint();
-                }
-                if groups.iter().any(|g| g.0 == key)
-                    && zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip, Some(icons::CHECK), t!("Save collection name"), zoo::ZooButtonState::PrimaryBlue, false, true, vs).activated
-                    && !bp.library_search_open
+                } else if valid_target && !bp.library_search_open && !field_requested
+                    && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
                 {
                     edit = Some(Edit::Rename(key, &draft));
                 }
             } else {
-                if (zoo::zoo_focus_button(ui, &mut bp.focus, item(3, 0), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs).activated
-                    || chrome.dismissed_outside)
-                    && !bp.library_search_open
-                {
+                canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(3, 0), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs).activated
+                    || chrome.dismissed_outside) && !bp.library_search_open;
+                let nonempty = !draft.trim().is_empty();
+                let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(2, 0), save_r, clip, Some(icons::CHECK), t!("Create and add this game"), zoo::ZooButtonState::PrimaryBlue, false, nonempty, vs);
+                if canceled {
                     bp.local_groups.draft.clear();
                     bp.library_search_open = false;
                     bp.focus.current = Some(item(1, 0));
                     bp.focus.by_pointer = false;
                     ui.ctx().request_repaint();
-                }
-                if zoo::zoo_focus_button(ui, &mut bp.focus, item(2, 0), save_r, clip, Some(icons::CHECK), t!("Create and add this game"), zoo::ZooButtonState::PrimaryBlue, false, !draft.trim().is_empty(), vs).activated
-                    && !bp.library_search_open
-                    && !draft.trim().is_empty()
+                } else if nonempty && !bp.library_search_open && !field_requested
+                    && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
                 {
                     edit = Some(Edit::Create(&draft, app));
                 }
             }
+            // An outside/Cancel gesture wins over a simultaneous field or Save
+            // hit. The field handoff and Save cannot both run in one drain.
+            if field_requested && !canceled && edit.is_none() {
+                bp.osk.caret = draft.chars().count();
+                bp.library_search_open = true;
+                bp.osk.reset_focus();
+                ui.ctx().request_repaint();
+            }
+            drain_blocked_d01(&mut bp.focus, ready);
         }
 
         if let Some(edit) = edit {
@@ -1823,7 +1883,10 @@ fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut
         inactive_ui.disable();
         &inactive_ui
     };
-    let (shown,chrome,_entrance)=zoo::paint_d01_entrance(paint_ui,screen,card,scale,active,cancel_id,active);
+    let identity = collection_d01_identity(cancel_id, card, screen, paint_ui.clip_rect(), scale);
+    // Read-only preview has no affirmative action; retain its independent
+    // opening/held-pointer Cancel guard, including B/outside dismissal.
+    let (shown,chrome,_entrance)=zoo::paint_d01_entrance_gated(paint_ui,screen,card,scale,active,identity,active,1.0);
     let delta=shown.min-card.min;
     let (card,title,name,disabled,cancel)=(shown,title.translate(delta),name.translate(delta),disabled.translate(delta),cancel.translate(delta));
     let p = paint_ui.painter().with_clip_rect(card);
@@ -3175,6 +3238,138 @@ mod tests {
         assert_eq!(count_ring_shapes(true, true), 0);
         assert!(count_ring_shapes(false, true) > 0);
         assert!(count_ring_shapes(true, false) > 0);
+    }
+
+    #[derive(Debug)]
+    struct CollectionD01Frame {
+        ready: bool,
+        affirmative: bool,
+        cancel: bool,
+        shown: Rect,
+    }
+
+    fn collection_d01_frame(
+        ctx: &egui::Context,
+        focus: &mut super::super::focus::Focus,
+        base: Id,
+        screen: Rect,
+        card: Rect,
+        clip: Rect,
+        time: f64,
+        press: bool,
+        events: Vec<egui::Event>,
+        active: bool,
+    ) -> CollectionD01Frame {
+        let confirm_id = base.with("confirm");
+        let cancel_id = base.with("cancel");
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(time), events, focused: true, ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(clip);
+            focus.begin(ui, None, press);
+            let identity = collection_d01_identity(base, card, screen, ui.clip_rect(), 1.0);
+            let (shown, chrome, entrance) =
+                zoo::paint_d01_entrance_gated(ui, screen, card, 1.0, active, identity, true, 1.0);
+            let confirm = Rect::from_min_size(shown.left_bottom() + vec2(260.0, -68.0), vec2(200.0, 44.0));
+            let cancel = Rect::from_min_size(shown.left_bottom() + vec2(20.0, -68.0), vec2(200.0, 44.0));
+            let target_clip = shown.intersect(clip);
+            let cancel_hit = zoo::zoo_focus_button(ui, focus, cancel_id, cancel, target_clip, None,
+                "Cancel", zoo::ZooButtonState::Idle, false, true, 1.0);
+            let confirm_hit = zoo::zoo_focus_button(ui, focus, confirm_id, confirm, target_clip, None,
+                "Synthetic intent", zoo::ZooButtonState::Idle, false, true, 1.0);
+            let ready = entrance.confirmation_allowed();
+            let canceled = cancel_hit.activated || chrome.dismissed_outside;
+            let affirmative = !canceled && collection_d01_positive(ui, ready, confirm_hit.activated, shown, confirm, target_clip);
+            drain_blocked_d01(focus, ready);
+            result = Some(CollectionD01Frame { ready, affirmative, cancel: canceled, shown });
+        });
+        out.textures_delta.clear();
+        assert!(!focus.take_press(), "a blocked edge may not survive the draw");
+        result.expect("synthetic modal frame")
+    }
+
+    #[test]
+    fn w112_collection_d01_positive_requires_presented_500ms_or_reduced_frame() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let card = Rect::from_center_size(screen.center(), vec2(500.0, 220.0));
+        // Identical official guard and exact hit processing for each producer.
+        for (reduced, entry) in [false,true].into_iter().flat_map(|r| [ "retry", "options", "delete", "rename", "create", "field" ].map(move |e| (r,e))) {
+            let ctx = egui::Context::default();
+            super::super::paint::set_reduced_motion_ctx(&ctx, reduced);
+            let base = Id::new(("synthetic-collection-d01", entry));
+            let mut focus = super::super::focus::Focus::default();
+            focus.current = Some(base.with("confirm"));
+            let mut frame = |t, press| collection_d01_frame(&ctx, &mut focus, base, screen, card, screen, t, press, vec![], true);
+            let first = frame(1.0, true);
+            assert!(!first.ready && !first.affirmative);
+            if !reduced && !zoo::motion_low_power() {
+                assert!(first.shown.top() > card.top());
+                let middle = frame(1.25, true);
+                assert!(!middle.ready && !middle.affirmative);
+                let settled = frame(1.5, true);
+                assert_eq!(settled.shown, card);
+                assert!(!settled.ready && !settled.affirmative);
+            } else {
+                assert_eq!(first.shown, card);
+                assert!(!frame(1.25, false).affirmative);
+                assert!(!frame(1.5, false).affirmative);
+            }
+            assert!(!frame(1.516, false).affirmative, "old input must not replay");
+            let fresh = frame(1.532, true);
+            assert!(fresh.ready && fresh.affirmative);
+        }
+    }
+
+    #[test]
+    fn w112_collection_d01_held_and_shifted_same_point_pointer_requires_new_click() {
+        let ctx = egui::Context::default();
+        super::super::paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let card = Rect::from_center_size(screen.center(), vec2(500.0, 220.0));
+        let shifted = card.translate(vec2(12.0, 0.0));
+        let base = Id::new("synthetic-collection-same-point");
+        let pos = card.left_bottom() + vec2(340.0, -46.0);
+        let mut focus = super::super::focus::Focus::default();
+        focus.current = Some(base.with("confirm"));
+        let mut frame = |now, geometry, events| collection_d01_frame(&ctx, &mut focus, base, screen, geometry, screen, now, false, events, true);
+        assert!(!frame(1.0, card, vec![]).affirmative);
+        assert!(frame(1.1, card, vec![]).ready);
+        assert!(!frame(1.2, card, pointer_at(pos, true)).affirmative);
+        // Same ID and same physical pointer position, but the card moved.
+        assert!(!frame(1.3, shifted, vec![]).ready);
+        let release = frame(1.4, shifted, pointer_at(pos, false));
+        assert!(!release.ready && !release.affirmative);
+        let neutral = frame(1.5, shifted, vec![]);
+        assert!(!neutral.affirmative);
+        // No stored click becomes an action as the new geometry is presented.
+        assert!(!frame(1.6, shifted, pointer_at(pos, true)).affirmative);
+        let fresh = frame(1.7, shifted, pointer_at(pos, false));
+        assert!(fresh.ready && fresh.affirmative);
+    }
+
+    #[test]
+    fn w112_collection_d01_partial_clip_and_cancel_do_not_dispatch_affirmative() {
+        let ctx = egui::Context::default();
+        super::super::paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let card = Rect::from_center_size(screen.center(), vec2(500.0, 220.0));
+        let clip = Rect::from_min_max(screen.min, pos2(screen.center().x + 80.0, screen.bottom()));
+        let base = Id::new("synthetic-collection-clipped");
+        let mut focus = super::super::focus::Focus::default();
+        focus.current = Some(base.with("confirm"));
+        assert!(!collection_d01_frame(&ctx,&mut focus,base,screen,card,clip,1.0,true,vec![],true).affirmative);
+        assert!(!collection_d01_frame(&ctx,&mut focus,base,screen,card,clip,1.1,true,vec![],true).affirmative);
+        let returned = collection_d01_frame(&ctx,&mut focus,base,screen,card,screen,1.2,true,vec![],true);
+        assert!(!returned.ready && !returned.affirmative);
+        // B/cancel remains a nonaffirmative escape even on the first frame.
+        let cancel_visit = base.with("fresh-cancel");
+        focus.current = Some(cancel_visit.with("cancel"));
+        let canceled = collection_d01_frame(&ctx,&mut focus,cancel_visit,screen,card,screen,1.3,true,vec![],true);
+        assert!(!canceled.ready && canceled.cancel && !canceled.affirmative);
+        let mut local = Local { mode: Mode::Delete(7), ..Default::default() };
+        assert!(local.cancel()); // only transient local mode; never Shelf.apply
+        assert_eq!(local.mode, Mode::Browse);
     }
 
     #[test]
