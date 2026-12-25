@@ -243,6 +243,253 @@ pub(crate) fn build_odin3_sway_mode_cmd(rate: OdinRefreshRate) -> String {
     )
 }
 
+/// Return true when `path` resolves to an existing executable regular file.
+#[cfg(any(test, target_os = "linux"))]
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve the `swaymsg` binary path with injectable inputs for deterministic testing.
+///
+/// Priority order:
+/// 1. Explicit `AURORA_SWAYMSG` override (if executable)
+/// 2. Bundled sibling `<exe_dir>/libexec/sway-rotation/swaymsg` (QA `.aurora-qa-fast` & prod `/Aurora/`)
+/// 3. Bundled sibling `<exe_dir>/libexec/sway/swaymsg`
+/// 4. Sibling `<exe_dir>/swaymsg`
+/// 5. System `/usr/bin/swaymsg`
+/// 6. First executable `swaymsg` on `$PATH`
+/// 7. Bare `"swaymsg"` fallback
+#[cfg(any(test, target_os = "linux"))]
+fn resolve_swaymsg_bin_with(
+    env_override: Option<&std::ffi::OsStr>,
+    exe_dir: Option<&Path>,
+    system_bin: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(raw) = env_override
+        && !raw.is_empty()
+    {
+        let candidate = PathBuf::from(raw);
+        if is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+
+    if let Some(dir) = exe_dir {
+        for rel in [
+            "libexec/sway-rotation/swaymsg",
+            "libexec/sway/swaymsg",
+            "swaymsg",
+        ] {
+            let candidate = dir.join(rel);
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    if is_executable_file(system_bin) {
+        return system_bin.to_path_buf();
+    }
+
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join("swaymsg");
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from("swaymsg")
+}
+
+/// Resolve the `swaymsg` executable on Odin 3 where `swaymsg` is bundled under
+/// `<aurora_exe_dir>/libexec/sway-rotation/swaymsg` rather than `/usr/bin`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn resolve_swaymsg_bin() -> PathBuf {
+    let env_override = std::env::var_os("AURORA_SWAYMSG");
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    let path_env = std::env::var_os("PATH");
+    resolve_swaymsg_bin_with(
+        env_override.as_deref(),
+        exe_dir,
+        Path::new("/usr/bin/swaymsg"),
+        path_env.as_deref(),
+    )
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_sway_ipc_socket_pid(file_name: &str, uid: u32) -> Option<u32> {
+    let prefix = format!("sway-ipc.{uid}.");
+    let rest = file_name.strip_prefix(&prefix)?;
+    let pid_str = rest.strip_suffix(".sock")?;
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid_str.parse::<u32>().ok()
+}
+
+/// Resolve `SWAYSOCK` from the environment or fall back to scanning
+/// `<runtime_dir>/sway-ipc.<uid>.*.sock` for a live Sway IPC socket.
+#[cfg(any(test, target_os = "linux"))]
+fn resolve_swaysock_with(
+    env_swaysock: Option<&std::ffi::OsStr>,
+    runtime_dir: Option<&Path>,
+    uid: u32,
+    mut is_live_socket: impl FnMut(&Path, u32, u32) -> bool,
+) -> Option<PathBuf> {
+    if let Some(val) = env_swaysock
+        && !val.is_empty()
+    {
+        return Some(PathBuf::from(val));
+    }
+    let dir = runtime_dir?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_sway_ipc_socket_pid(name_str, uid) else {
+            continue;
+        };
+        let path = entry.path();
+        if !is_live_socket(&path, uid, pid) {
+            continue;
+        }
+        let mtime = std::fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        candidates.push((mtime, pid, path));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, _, path)| path)
+}
+
+#[cfg(target_os = "linux")]
+fn is_live_sway_ipc_socket(path: &Path, expected_uid: u32, expected_pid: u32) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::net::UnixStream;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_socket()
+        || meta.uid() != expected_uid
+    {
+        return false;
+    }
+    let Ok(stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` is an open Unix domain socket and `cred`/`len` point to valid storage.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    rc == 0
+        && len as usize == std::mem::size_of::<libc::ucred>()
+        && cred.uid == expected_uid
+        && cred.pid == expected_pid as libc::pid_t
+}
+
+/// Resolve the active Sway IPC socket from `SWAYSOCK`, falling back to scanning
+/// `$XDG_RUNTIME_DIR` / `/run/user/<uid>/sway-ipc.<uid>.*.sock` for a live socket.
+#[cfg(target_os = "linux")]
+fn resolve_swaysock() -> Option<PathBuf> {
+    let env_sock = std::env::var_os("SWAYSOCK");
+    // SAFETY: `geteuid` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let default_runtime = PathBuf::from(format!("/run/user/{uid}"));
+    let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Some(found) = resolve_swaysock_with(
+        env_sock.as_deref(),
+        xdg_runtime.as_deref().or(Some(default_runtime.as_path())),
+        uid,
+        is_live_sway_ipc_socket,
+    ) {
+        return Some(found);
+    }
+    if xdg_runtime
+        .as_deref()
+        .is_some_and(|dir| dir != default_runtime.as_path())
+    {
+        return resolve_swaysock_with(
+            None,
+            Some(default_runtime.as_path()),
+            uid,
+            is_live_sway_ipc_socket,
+        );
+    }
+    None
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn build_swaymsg_command(swaymsg_bin: &Path, swaysock: Option<&Path>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(swaymsg_bin);
+    if let Some(sock) = swaysock {
+        cmd.env("SWAYSOCK", sock);
+    }
+    cmd
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn build_sway_get_outputs_command(
+    swaymsg_bin: &Path,
+    swaysock: Option<&Path>,
+) -> std::process::Command {
+    let mut cmd = build_swaymsg_command(swaymsg_bin, swaysock);
+    cmd.args(["-t", "get_outputs", "-r"]);
+    cmd
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn build_sway_apply_mode_command(
+    swaymsg_bin: &Path,
+    swaysock: Option<&Path>,
+    mode_cmd: &str,
+) -> std::process::Command {
+    let mut cmd = build_swaymsg_command(swaymsg_bin, swaysock);
+    cmd.args(["-r", "--"]).arg(mode_cmd);
+    cmd
+}
+
 /// Backend interface for applying a discrete [`OdinRefreshRate`].
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) trait RefreshApplier {
@@ -273,6 +520,32 @@ impl SwayRefreshApplier {
     pub(crate) fn command_for(&self, rate: OdinRefreshRate) -> Result<String, &'static str> {
         build_sway_output_mode_cmd(&self.output_name, self.width, self.height, rate.as_hz())
     }
+
+    #[cfg(target_os = "linux")]
+    fn apply_rate_with_socket(
+        &self,
+        rate: OdinRefreshRate,
+        swaysock: Option<&Path>,
+    ) -> Result<(), &'static str> {
+        let cmd = self.command_for(rate)?;
+        let swaymsg = resolve_swaymsg_bin();
+        let reply = build_sway_apply_mode_command(&swaymsg, swaysock, &cmd)
+            .output()
+            .map_err(|err| {
+                tracing::warn!(
+                    swaymsg = %swaymsg.display(),
+                    swaysock = ?swaysock,
+                    error = %err,
+                    "failed to spawn swaymsg for panel refresh switch"
+                );
+                "failed to spawn swaymsg"
+            })?;
+        if reply.status.success() && sway_mode_accepted(&reply.stdout) {
+            Ok(())
+        } else {
+            Err("swaymsg rejected output mode command")
+        }
+    }
 }
 
 // swaymsg can exit successfully while returning a negative per-command receipt.
@@ -286,23 +559,14 @@ fn sway_mode_accepted(raw: &[u8]) -> bool {
 #[cfg(any(test, target_os = "linux"))]
 impl RefreshApplier for SwayRefreshApplier {
     fn apply_rate(&mut self, rate: OdinRefreshRate) -> Result<(), &'static str> {
-        let cmd = self.command_for(rate)?;
         #[cfg(target_os = "linux")]
         {
-            let reply = std::process::Command::new("swaymsg")
-                .args(["-r", "--"])
-                .arg(&cmd)
-                .output()
-                .map_err(|_| "failed to spawn swaymsg")?;
-            if reply.status.success() && sway_mode_accepted(&reply.stdout) {
-                Ok(())
-            } else {
-                Err("swaymsg rejected output mode command")
-            }
+            let swaysock = resolve_swaysock();
+            self.apply_rate_with_socket(rate, swaysock.as_deref())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = cmd;
+            let _ = self.command_for(rate)?;
             Err("sway output switching is only supported on Linux")
         }
     }
@@ -470,16 +734,24 @@ pub(crate) fn parse_kscreen_doctor_outputs_refresh(
 }
 
 /// Probe the live Odin 3 `DSI-1` refresh rate read-only via Sway `GET_OUTPUTS`
-/// when `SWAYSOCK` is set, or `kscreen-doctor -o` under Plasma/KWin.
+/// when a Sway IPC socket is active, or `kscreen-doctor -o` under Plasma/KWin.
 pub(crate) fn probe_live_odin3_refresh_rate() -> Option<OdinRefreshRate> {
     #[cfg(target_os = "linux")]
     {
-        let has_sway = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
-        if has_sway {
-            let output = std::process::Command::new("swaymsg")
-                .args(["-t", "get_outputs", "-r"])
-                .output()
-                .ok()?;
+        if let Some(swaysock) = resolve_swaysock() {
+            let swaymsg = resolve_swaymsg_bin();
+            let output = match build_sway_get_outputs_command(&swaymsg, Some(&swaysock)).output() {
+                Ok(out) => out,
+                Err(err) => {
+                    tracing::warn!(
+                        swaymsg = %swaymsg.display(),
+                        swaysock = %swaysock.display(),
+                        error = %err,
+                        "failed to spawn swaymsg for panel refresh probe"
+                    );
+                    return None;
+                }
+            };
             if output.status.success() {
                 let stdout = std::str::from_utf8(&output.stdout).ok()?;
                 return parse_sway_get_outputs_refresh(stdout, ODIN3_SWAY_OUTPUT);
@@ -502,13 +774,12 @@ pub(crate) fn probe_live_odin3_refresh_rate() -> Option<OdinRefreshRate> {
     }
 }
 
-/// Apply `rate` to Odin 3 `DSI-1` using Sway IPC when `SWAYSOCK` is set, or
+/// Apply `rate` to Odin 3 `DSI-1` using Sway IPC when a Sway IPC socket is active, or
 /// validated `kscreen-doctor` fallback when running under Plasma/KWin.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_odin3_refresh_rate(rate: OdinRefreshRate) -> Result<(), &'static str> {
-    let has_sway = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
-    if has_sway {
-        SwayRefreshApplier::odin3().apply_rate(rate)
+    if let Some(swaysock) = resolve_swaysock() {
+        SwayRefreshApplier::odin3().apply_rate_with_socket(rate, Some(&swaysock))
     } else {
         KScreenDoctorRefreshApplier::odin3().apply_rate(rate)
     }
@@ -1781,5 +2052,273 @@ mod w94_p02b05_refresh_tests {
             PanelCalibrationStatus::parse_json(cal_raw).expect("parse after switch"),
             cal_before
         );
+    }
+}
+
+#[cfg(test)]
+mod w96_swaymsg_path_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::ffi::OsStr;
+
+    fn write_dummy_exec(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        std::fs::write(path, b"#!/bin/sh\n").expect("write dummy binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod +x");
+        }
+    }
+
+    #[test]
+    fn w96_swaymsg_resolves_bundled_sibling_even_when_path_is_empty() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_sys = tmp.path().join("usr/bin/swaymsg");
+
+        // 1. QA fast-staging layout with PATH="" resolves bundled libexec/sway-rotation/swaymsg.
+        let qa_exe_dir = tmp
+            .path()
+            .join("Applications/.aurora-qa-fast/Aurora-Linux-aarch64");
+        let qa_swaymsg = qa_exe_dir.join("libexec/sway-rotation/swaymsg");
+        write_dummy_exec(&qa_swaymsg);
+        assert_eq!(
+            resolve_swaymsg_bin_with(None, Some(&qa_exe_dir), &missing_sys, Some(OsStr::new(""))),
+            qa_swaymsg
+        );
+
+        // 2. Production /Aurora/ layout with PATH="" resolves bundled libexec/sway-rotation/swaymsg.
+        let prod_exe_dir = tmp.path().join("Applications/Aurora");
+        let prod_rot = prod_exe_dir.join("libexec/sway-rotation/swaymsg");
+        let prod_stock = prod_exe_dir.join("libexec/sway/swaymsg");
+        let prod_flat = prod_exe_dir.join("swaymsg");
+        write_dummy_exec(&prod_rot);
+        write_dummy_exec(&prod_stock);
+        write_dummy_exec(&prod_flat);
+        assert_eq!(
+            resolve_swaymsg_bin_with(None, Some(&prod_exe_dir), &missing_sys, Some(OsStr::new(""))),
+            prod_rot
+        );
+
+        // 3. Explicit AURORA_SWAYMSG override wins when executable, and invalid override falls through.
+        let override_bin = tmp.path().join("override/custom-swaymsg");
+        write_dummy_exec(&override_bin);
+        assert_eq!(
+            resolve_swaymsg_bin_with(
+                Some(override_bin.as_os_str()),
+                Some(&prod_exe_dir),
+                &missing_sys,
+                Some(OsStr::new("")),
+            ),
+            override_bin
+        );
+        let missing_override = tmp.path().join("override/does-not-exist");
+        assert_eq!(
+            resolve_swaymsg_bin_with(
+                Some(missing_override.as_os_str()),
+                Some(&prod_exe_dir),
+                &missing_sys,
+                Some(OsStr::new("")),
+            ),
+            prod_rot
+        );
+
+        // 4. Priority fallback chain: libexec/sway-rotation -> libexec/sway -> <exe_dir>/swaymsg
+        //    -> /usr/bin/swaymsg -> $PATH -> bare "swaymsg".
+        std::fs::remove_file(&prod_rot).unwrap();
+        assert_eq!(
+            resolve_swaymsg_bin_with(None, Some(&prod_exe_dir), &missing_sys, Some(OsStr::new(""))),
+            prod_stock
+        );
+
+        std::fs::remove_file(&prod_stock).unwrap();
+        assert_eq!(
+            resolve_swaymsg_bin_with(None, Some(&prod_exe_dir), &missing_sys, Some(OsStr::new(""))),
+            prod_flat
+        );
+
+        std::fs::remove_file(&prod_flat).unwrap();
+        let path_dir = tmp.path().join("custom_path_bin");
+        let path_swaymsg = path_dir.join("swaymsg");
+        write_dummy_exec(&path_swaymsg);
+        let joined_path = std::env::join_paths([&path_dir]).expect("join PATH");
+
+        // System /usr/bin/swaymsg takes precedence over $PATH when present.
+        write_dummy_exec(&missing_sys);
+        assert_eq!(
+            resolve_swaymsg_bin_with(
+                None,
+                Some(&prod_exe_dir),
+                &missing_sys,
+                Some(joined_path.as_os_str()),
+            ),
+            missing_sys
+        );
+
+        // Removing /usr/bin/swaymsg falls back to $PATH.
+        std::fs::remove_file(&missing_sys).unwrap();
+        assert_eq!(
+            resolve_swaymsg_bin_with(
+                None,
+                Some(&prod_exe_dir),
+                &missing_sys,
+                Some(joined_path.as_os_str()),
+            ),
+            path_swaymsg
+        );
+
+        // With empty PATH and no files anywhere, falls back cleanly to bare "swaymsg".
+        assert_eq!(
+            resolve_swaymsg_bin_with(None, Some(&prod_exe_dir), &missing_sys, Some(OsStr::new(""))),
+            PathBuf::from("swaymsg")
+        );
+
+        // Smoke-check process-wide wrapper returns a non-empty path without panicking.
+        assert!(!resolve_swaymsg_bin().as_os_str().is_empty());
+    }
+
+    #[test]
+    fn w96_swaysock_inherits_env_and_falls_back_to_runtime_dir_scan() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run_dir = tmp.path().join("run_user_1000");
+        std::fs::create_dir_all(&run_dir).expect("create runtime dir");
+
+        let env_sock = run_dir.join("sway-ipc.1000.9001.sock");
+        // 1. Explicit SWAYSOCK env is inherited directly without scanning.
+        assert_eq!(
+            resolve_swaysock_with(
+                Some(env_sock.as_os_str()),
+                Some(&run_dir),
+                1000,
+                |_, _, _| panic!("must not scan runtime dir when SWAYSOCK env is set"),
+            ),
+            Some(env_sock)
+        );
+
+        // 2. When SWAYSOCK is missing or empty, scan for live sway-ipc.<uid>.*.sock entries,
+        //    ignoring other UIDs, malformed names, and stale sockets.
+        let other_uid = run_dir.join("sway-ipc.1001.5555.sock");
+        let malformed = run_dir.join("sway-ipc.1000.notapid.sock");
+        let unrelated = run_dir.join("wayland-0");
+        let stale_sock = run_dir.join("sway-ipc.1000.1234.sock");
+        let live_sock = run_dir.join("sway-ipc.1000.4242.sock");
+        for p in [&other_uid, &malformed, &unrelated, &stale_sock, &live_sock] {
+            std::fs::write(p, b"").expect("create fixture entry");
+        }
+
+        let found_missing_env =
+            resolve_swaysock_with(None, Some(&run_dir), 1000, |_, uid, pid| {
+                uid == 1000 && pid == 4242
+            });
+        assert_eq!(found_missing_env, Some(live_sock.clone()));
+
+        let found_empty_env =
+            resolve_swaysock_with(Some(OsStr::new("")), Some(&run_dir), 1000, |_, uid, pid| {
+                uid == 1000 && pid == 4242
+            });
+        assert_eq!(found_empty_env, Some(live_sock));
+
+        // 3. When only stale sockets exist (e.g. under Plasma/KWin), returns None so
+        //    kscreen-doctor fallback stays intact.
+        let none_live = resolve_swaysock_with(None, Some(&run_dir), 1000, |_, _, _| false);
+        assert_eq!(none_live, None);
+    }
+
+    #[test]
+    fn w96_swaymsg_dsi1_60_120hz_apply_and_readback_use_bundled_sibling_and_swaysock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exe_dir = tmp
+            .path()
+            .join("Applications/.aurora-qa-fast/Aurora-Linux-aarch64");
+        let bundled_swaymsg = exe_dir.join("libexec/sway-rotation/swaymsg");
+        write_dummy_exec(&bundled_swaymsg);
+
+        let run_dir = tmp.path().join("run_user_1000");
+        std::fs::create_dir_all(&run_dir).expect("create runtime dir");
+        let discovered_sock = run_dir.join("sway-ipc.1000.7777.sock");
+        std::fs::write(&discovered_sock, b"").expect("create sock fixture");
+
+        // Resolve bundled sibling with PATH="" and fallback SWAYSOCK with SWAYSOCK unset.
+        let swaymsg = resolve_swaymsg_bin_with(
+            None,
+            Some(&exe_dir),
+            &tmp.path().join("missing/usr/bin/swaymsg"),
+            Some(OsStr::new("")),
+        );
+        assert_eq!(swaymsg, bundled_swaymsg);
+        let swaysock = resolve_swaysock_with(None, Some(&run_dir), 1000, |_, uid, pid| {
+            uid == 1000 && pid == 7777
+        })
+        .expect("discovered SWAYSOCK");
+        assert_eq!(swaysock, discovered_sock);
+
+        // Verify live readback command (`swaymsg -t get_outputs -r`) uses resolved sibling & SWAYSOCK.
+        let probe_cmd = build_sway_get_outputs_command(&swaymsg, Some(&swaysock));
+        assert_eq!(probe_cmd.get_program(), bundled_swaymsg.as_os_str());
+        assert_eq!(
+            probe_cmd.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("-t"), OsStr::new("get_outputs"), OsStr::new("-r")]
+        );
+        assert!(probe_cmd
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("SWAYSOCK") && v == Some(swaysock.as_os_str())));
+
+        // Exercise full 60Hz -> 120Hz -> 60Hz DSI-1 apply + Sway GET_OUTPUTS readback cycle.
+        let applier = SwayRefreshApplier::odin3();
+        let store_path = tmp.path().join("panel_refresh.json");
+        let mut store = PanelRefreshStore::load_or_init_from_path(store_path.clone(), || {
+            Some(OdinRefreshRate::Hz120)
+        });
+        let live_mhz = Cell::new(120_088u32);
+
+        for target in [
+            OdinRefreshRate::Hz60,
+            OdinRefreshRate::Hz120,
+            OdinRefreshRate::Hz60,
+        ] {
+            let receipt = store
+                .apply_and_persist_with(
+                    PanelRefreshScope::Global,
+                    PanelRefreshRequest::Explicit(target),
+                    true,
+                    |rate| {
+                        let mode_cmd = applier.command_for(rate)?;
+                        let cmd = build_sway_apply_mode_command(&swaymsg, Some(&swaysock), &mode_cmd);
+                        assert_eq!(cmd.get_program(), bundled_swaymsg.as_os_str());
+                        assert_eq!(
+                            cmd.get_args().collect::<Vec<_>>(),
+                            vec![
+                                OsStr::new("-r"),
+                                OsStr::new("--"),
+                                OsStr::new(&format!("output DSI-1 mode 1080x1920@{}Hz", rate.as_hz())),
+                            ]
+                        );
+                        assert!(cmd.get_envs().any(|(k, v)| {
+                            k == OsStr::new("SWAYSOCK") && v == Some(swaysock.as_os_str())
+                        }));
+                        assert!(sway_mode_accepted(br#"[{"success":true}]"#));
+                        live_mhz.set(match rate {
+                            OdinRefreshRate::Hz60 => 60_090,
+                            OdinRefreshRate::Hz120 => 120_088,
+                        });
+                        Ok(())
+                    },
+                    || {
+                        let json = format!(
+                            r#"[{{"name":"DSI-1","active":true,"current_mode":{{"width":1080,"height":1920,"refresh":{}}}}}]"#,
+                            live_mhz.get()
+                        );
+                        parse_sway_get_outputs_refresh(&json, ODIN3_SWAY_OUTPUT)
+                    },
+                )
+                .expect("60/120Hz DSI-1 switch and readback must succeed");
+            assert_eq!(receipt.target, target);
+            assert_eq!(receipt.observed_live, Some(target));
+            assert!(receipt.persisted);
+            assert_eq!(read_config_from_path(&store_path).unwrap().baseline, target);
+        }
     }
 }
