@@ -69,6 +69,8 @@ REQUIRED = {
         "store::qa_transfers::tests::private_play_requires_an_exclusive_scope_and_keeps_both_queue_modes",
         "store::qa_transfers::tests::private_play_rejects_invalid_requests_and_stale_entries_before_creation",
         "store::qa_transfers::tests::private_play_revalidates_pins_and_never_disables_itself_on_error",
+        "store::qa_transfers::tests::w115_cloud_private_play_uses_the_locked_cloud_download_queue",
+        "store::qa_transfers::tests::w115_plain_cloud_and_transfers_keep_their_download_routes",
         "store::qa_transfers::tests::cloud_only_keeps_the_download_queue_and_rejects_even_empty_overrides",
         "store::qa_transfers::tests::cloud_only_rejects_wrong_seed_alias_and_permission_changes",
         "store::qa_transfers::tests::requires_matched_seed_empty_private_library_and_exclusive_queue",
