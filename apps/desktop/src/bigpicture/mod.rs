@@ -7399,6 +7399,8 @@ mod qa_state {
         (modal == Some("osk")).then(|| bp.osk.qa_preedit_len())
     }
     fn public_screen(page:&Page)->bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(page, Page::CancelDownload(..)) { return true; }
         matches!(page,Page::Tab(Tab::Home|Tab::Library|Tab::Store|Tab::Downloads)|Page::Game(_)|Page::GameManage(_)|
             Page::GameLanguage(_)|Page::Controller(_)|Page::Settings|Page::StoreApp(_)|Page::DiscoveryQueue(_)|Page::Install(_))
     }
