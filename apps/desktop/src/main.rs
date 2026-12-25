@@ -174,11 +174,13 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     }
-    let link = if preview.is_some() { None } else { flags.steam_link };
+    // An isolated process must not accept an argv Steam URI even locally:
+    // bypassing resident forwarding is not enough to prevent dispatch on login.
+    let link = flags.startup_link(preview.is_some(), isolated);
 
     init_logging();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let _uri_session = if preview.is_none() && client::odin_uri::enabled() {
+    let _uri_session = if instance_links_allowed(preview.is_some(), isolated) && client::odin_uri::enabled() {
         match links::begin_game_uri_session() {
             Ok(session) => Some(session),
             Err(_) => {
@@ -361,6 +363,13 @@ fn load_or_rasterize_window_icon(size: u32, cache_path: Option<&std::path::Path>
     icon
 }
 
+// Preview never participates in the global instance link interface. Both
+// explicitly validated QA scopes must likewise stay separate, even without
+// private play. Ordinary --separate only bypasses forwarding, as before.
+pub(crate) fn instance_links_allowed(preview_active: bool, isolated: bool) -> bool {
+    !preview_active && !isolated
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct StartupFlags {
     adwaita_helper: bool,
@@ -391,7 +400,11 @@ impl StartupFlags {
     }
 
     fn primary_start_request(&self, preview_active: bool, isolated: bool) -> Option<&str> {
-        (!preview_active && !self.separate && !isolated).then(|| self.forward_request(false))
+        (instance_links_allowed(preview_active, isolated) && !self.separate).then(|| self.forward_request(false))
+    }
+
+    fn startup_link(self, preview_active: bool, isolated: bool) -> Option<String> {
+        if instance_links_allowed(preview_active, isolated) { self.steam_link } else { None }
     }
 
     fn forward_request<'a>(&'a self, preview_active: bool) -> &'a str {
@@ -766,6 +779,34 @@ mod startup_flag_tests {
         let separate = StartupFlags::parse(&os_args(&["--separate", "steam://open/downloads"]));
         assert_eq!(separate.primary_start_request(false, false), None);
         assert_eq!(separate.steam_link.as_deref(), Some("steam://open/downloads"));
+    }
+
+    #[test]
+    fn w114_qa_link_ingress_disables_forwarding_startup_uri_and_registration_gate() {
+        for args in [
+            &["steam://rungameid/570"][..],
+            &["--bigpicture", "steam://install/570"][..],
+            &["--separate", "steam://open/downloads"][..],
+        ] {
+            for (preview, isolated) in [(false,true),(true,false),(true,true)] {
+                let flags=StartupFlags::parse(&os_args(args));
+                // Same predicate guards _uri_session; e.g. a transfer or
+                // cloud QA start cannot register even when odin_uri is enabled.
+                assert!(!super::instance_links_allowed(preview, isolated));
+                assert_eq!(flags.primary_start_request(preview, isolated),None);
+                assert_eq!(flags.startup_link(preview, isolated),None);
+            }
+            let flags=StartupFlags::parse(&os_args(args));
+            let expected=flags.steam_link.clone();
+            assert!(super::instance_links_allowed(false,false));
+            assert_eq!(flags.startup_link(false,false),expected);
+        }
+        // Non-URI command line controls survive the isolated parse; the BP
+        // constructor independently consumes them and normal forwarding still
+        // prioritizes a Steam link over a BP request.
+        let flags=StartupFlags::parse(&os_args(&["--bigpicture", "steam://rungameid/570"]));
+        assert_eq!(flags.big_picture_request,Some(links::BIG_PICTURE));
+        assert_eq!(flags.forward_request(false),"steam://rungameid/570");
     }
 
     #[test]

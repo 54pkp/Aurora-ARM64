@@ -1494,6 +1494,48 @@ fn content_language_filters_late_read_replies_only() {
     assert!(content_reply_matches(&Event::Hub(Response::Voted { file_id: 9, up: true, result: Ok(()) }), "schinese"));
 }
 
+fn instance_link_receiver(
+    preview_active: bool,
+    isolated: bool,
+    listen: impl FnOnce() -> std::sync::mpsc::Receiver<crate::links::LinkRequest>,
+) -> std::sync::mpsc::Receiver<crate::links::LinkRequest> {
+    if crate::instance_links_allowed(preview_active, isolated) {
+        listen()
+    } else {
+        // A closed local receiver cannot bind the shared port or write the
+        // production instance token. Do not invoke the listener at all.
+        std::sync::mpsc::channel().1
+    }
+}
+
+fn startup_pending_links(link: Option<String>, isolated: bool) -> Vec<String> {
+    if isolated { Vec::new() } else { link.into_iter().collect() }
+}
+
+#[cfg(test)]
+mod qa_uri_ingress_tests {
+    use super::*;
+    use std::sync::mpsc::{self, TryRecvError};
+
+    #[test]
+    fn w114_qa_and_preview_do_not_start_instance_listener_or_queue_startup_links() {
+        for (preview,isolated) in [(false,true),(true,false),(true,true)] {
+            let receiver=instance_link_receiver(preview,isolated,||panic!("must not start real listener"));
+            assert!(matches!(receiver.try_recv(),Err(TryRecvError::Disconnected)));
+        }
+        assert!(startup_pending_links(Some("steam://rungameid/570".into()),true).is_empty());
+        assert!(startup_pending_links(None,true).is_empty());
+        // Normal behavior uses the supplied receiver and preserves startup
+        // arguments without actually binding a socket or executing a URI.
+        let (sender,receiver)=mpsc::channel();
+        let receiver=instance_link_receiver(false,false,||receiver);
+        assert!(sender.send(crate::links::LinkRequest {arg:"steam://open/downloads".into(),activation_token:None}).is_ok());
+        let request=receiver.try_recv().unwrap();
+        assert_eq!(request.arg,"steam://open/downloads");
+        assert_eq!(startup_pending_links(Some(request.arg),false),vec!["steam://open/downloads".to_owned()]);
+    }
+}
+
 impl SteamApp {
     pub fn new(cc: &eframe::CreationContext<'_>, link: Option<String>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -1731,6 +1773,7 @@ impl SteamApp {
             bigpicture.enter(&cc.egui_ctx);
         }
         let (local_tx, local_rx) = mpsc::channel();
+        let isolated_links = client::store::qa_transfers_active();
         let mut app = Self {
             power_backdrop: crate::bigpicture::steam_ui::modal_backdrop_gl::PowerBackdrop::new(
                 &cc.egui_ctx,
@@ -1816,18 +1859,15 @@ impl SteamApp {
             flags,
             friends_window: Default::default(),
             client_wakes,
-            links: if client::store::preview_root().is_some() {
-                std::sync::mpsc::channel().1
-            } else {
-                crate::links::listen(cc.egui_ctx.clone())
-            },
+            links: instance_link_receiver(client::store::preview_root().is_some(), isolated_links,
+                || crate::links::listen(cc.egui_ctx.clone())),
             launch_progress: Default::default(),
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
             steam_handoffs: VecDeque::new(),
             web_fallback: None,
             steam_handoff_tracker: SteamHandoffTracker::default(),
-            pending_links: link.into_iter().collect(),
+            pending_links: startup_pending_links(link, isolated_links),
             hidden: false,
             tray_restore_retry_at: None,
             pending_memory_trim: 0,
@@ -3695,6 +3735,12 @@ impl SteamApp {
 
 
     fn handle_links(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
+        // Defense in depth: an isolated app must not dispatch a stale argv or
+        // listener request after sign-in, even if one entered a local queue.
+        if client::store::qa_transfers_active() {
+            self.pending_links.clear();
+            return;
+        }
         while let Ok(request) = self.links.try_recv() {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if request.arg == client::odin_uri::NOTICE {
@@ -3750,6 +3796,10 @@ impl SteamApp {
         use crate::builtin::hub::{HubTab, View};
         let accepts = self.overlay.accepts_game_request(app_id);
         if dialog == "url" {
+            // Game-originated URI requests are another external ingress path.
+            // In either explicit QA scope, never route them into launch/install
+            // commands or hand them to the host's registered URL handler.
+            if client::store::qa_transfers_active() { return; }
             if accepts && crate::links::is_aurora_link(target) {
                 self.overlay.open_for_game_request(ctx);
                 let mut routed = Vec::new();
