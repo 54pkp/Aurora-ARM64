@@ -7986,7 +7986,7 @@ mod tests {
             bp.focus.begin(ui, dir, accepted);
             let ready = prepare_uninstall_dialog(ctx, &mut bp.focus, game, owner, spec.cancel_id)
                 .expect("fixture still identifies the reviewed copy");
-            let outcome = super::super::modals::draw_confirm_modal(
+            let outcome = super::super::modals::draw_uninstall_confirm_modal(
                 ui, &mut bp.focus, &mut scroll, screen, 1.0, 1.0, 0.0, ready, &spec,
             );
             let intent = uninstall_dialog_intent(outcome, ready, bp.focus.last_dir, locked);
@@ -8128,14 +8128,25 @@ mod tests {
         // Losing window focus resets the modal back to Cancel; re-select Confirm before testing Locked.
         assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, Some(Dir::Right), false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, None, true, true, true, &mut dispatch).1,
+        // Changing locked changes the visible destructive style. Each change
+        // invalidates the old review, even if Confirm still has focus.
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, None, true, true, true, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(go)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, None, false, true, true, &mut dispatch).1,
+            UninstallDialogIntent::Stay);
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 7, None, true, true, true, &mut dispatch).1,
             UninstallDialogIntent::Locked);
         let mut swapped = game.clone();
         swapped.library = "w20-fixture-other-library".into();
         assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &swapped, 7, cancel), None);
         assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &game, 8, cancel), None);
         assert!(dispatch.is_empty());
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, None, true, true, false, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 8, None, true, true, false, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(go)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 9, None, false, true, false, &mut dispatch).1,
+            UninstallDialogIntent::Stay);
+        assert!(dispatch.is_empty(), "no delayed confirmation after unlocking");
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 10, None, true, true, false, &mut dispatch).1,
             UninstallDialogIntent::Submit);
         assert_eq!(dispatch, vec![(7, game.app_id, game.install_dir)]);
     }

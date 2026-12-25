@@ -2040,6 +2040,9 @@ fn w112_qam_body_pointer_press_during_slide_cannot_activate_on_release() {
         (vec![], true, false), // held across the aligned deadline
         (vec![pointer(false)], true, false), // release of the old touch is inert
         (vec![], true, false), // only this neutral aligned frame opens the gate
+        // show() requests this repaint when the gate opens. egui hit-tests
+        // against the previous pass, which had no enabled body hitboxes.
+        (vec![], true, false),
         (vec![pointer(true)], true, false),
         (vec![pointer(false)], true, true),
     ].into_iter().enumerate() {
@@ -2061,7 +2064,7 @@ fn w112_qam_body_pointer_press_during_slide_cannot_activate_on_release() {
             let clip = if active { body } else { Rect::NOTHING };
             let hit = focus.item(&child, id, row, clip, Place::Page);
             activated = hit.activated;
-            if blocked { assert!(hit.response.is_none()); }
+            assert_eq!(hit.response.is_some(), !blocked, "frame {i}: body hitbox");
             busy = child.input(|input| input.pointer.any_down() || input.pointer.any_pressed() || input.pointer.any_released());
         });
         out.textures_delta.clear();
