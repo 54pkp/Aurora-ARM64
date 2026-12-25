@@ -9,9 +9,10 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, atomic::Ordering};
+use std::sync::{Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
@@ -175,6 +176,171 @@ fn journal_matches_meta(text: &str, meta: &ResumableMeta) -> bool {
     trimmed.starts_with(&prefix) && trimmed.ends_with("]}")
 }
 
+// Strict private QA resumes only a complete, existing allocation plan. The
+// v1 writer uses compact, canonical JSON; compare its exact schema with the
+// current manifest plan rather than trusting a filename or a journal prefix.
+// The bitmap is checked for syntax/range, never used as proof of chunk bytes.
+struct ResumeFile {
+    rel: String,
+    size: u64,
+    chunks: usize,
+}
+
+fn exact_journal(text: &str, meta: &ResumableMeta, files: &[ResumeFile]) -> bool {
+    let prefix = format!(
+        "{{\"version\":1,\"app_id\":{},\"manifest_hash\":\"{}\",\"depots\":{},\"files\":[",
+        meta.app_id, json_escape(&meta.manifest_hash), format_depots_json(&meta.depots),
+    );
+    let Some(mut rest) = text.strip_prefix(&prefix) else { return false };
+    for (index, file) in files.iter().enumerate() {
+        let row = format!(
+            "{}{{\"index\":{index},\"rel\":\"{}\",\"size\":{},\"verified_chunks\":[",
+            if index == 0 { "" } else { "," },
+            json_escape(&file.rel), file.size,
+        );
+        let Some(body) = rest.strip_prefix(&row) else { return false };
+        let Some((bits, tail)) = body.split_once("]}") else { return false };
+        if !bits.is_empty() {
+            let mut prior = None;
+            for bit in bits.split(',') {
+                let Ok(n) = bit.parse::<usize>() else { return false };
+                if n >= file.chunks || n.to_string() != bit || prior.is_some_and(|p| p >= n) {
+                    return false;
+                }
+                prior = Some(n);
+            }
+        }
+        rest = tail;
+    }
+    rest == "]}"
+}
+
+// Open only a single known child below a pinned directory; NO_XDEV rejects
+// a bind-mounted substitute as well as NO_SYMLINKS rejecting path indirection.
+fn resume_open(parent: &File, name: &str, flags: rustix::fs::OFlags) -> Result<File> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    let file = openat2(
+        parent, name, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    ).map_err(io::Error::from)?;
+    Ok(File::from(file))
+}
+
+// Pin with O_PATH first so no FIFO/device or hard-linked file is opened for
+// I/O even if a name changed after a directory scan. Reopen that verified
+// regular inode, then recheck both its descriptor and its original name.
+fn resume_regular(parent: &File, name: &str, read: bool, write: bool) -> Result<File> {
+    let pinned = resume_open(parent, name, rustix::fs::OFlags::PATH)?;
+    let expected = stamp(pinned.metadata()?)?;
+    let path = fd(parent).join(name);
+    if inspect(&path)? != Some(expected) { return Err(changed()); }
+    let proc = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    let file = OpenOptions::new().read(read).write(write).open(proc)?;
+    if stamp(file.metadata()?)? != expected || inspect(&path)? != Some(expected) {
+        return Err(changed());
+    }
+    Ok(file)
+}
+
+fn unique_resume_stage(game: &File, name: &str, app_id: u32) -> Result<()> {
+    let prefix = format!(".aurora-stage-{app_id}-");
+    let before = directory_stamp(game)?;
+    let mut seen = false;
+    for item in fs::read_dir(fd(game))? {
+        let item = item?;
+        let child = item.file_name();
+        if child.as_bytes().starts_with(prefix.as_bytes()) {
+            if seen || child.as_bytes() != name.as_bytes() {
+                return Err(changed());
+            }
+            seen = true;
+        }
+    }
+    if !seen || directory_stamp(game)? != before { return Err(changed()); }
+    Ok(())
+}
+
+// Detect an insert/remove/rename during a directory enumeration itself.
+fn directory_stamp(dir: &File) -> Result<((u64, u64), (i64, i64), (i64, i64))> {
+    let m = dir.metadata()?;
+    if !m.is_dir() { return Err(changed()); }
+    Ok(((m.dev(), m.ino()), (m.ctime(), m.ctime_nsec()), (m.mtime(), m.mtime_nsec())))
+}
+
+#[derive(PartialEq, Eq)]
+struct ResumeSnapshot {
+    directory: ((u64, u64), (i64, i64), (i64, i64)),
+    journal: Stamp,
+    parts: Vec<Stamp>,
+}
+
+struct ResumePin {
+    stage: Stage,
+    snapshot: ResumeSnapshot,
+}
+
+// No writes, and no following an untrusted file even to parse the journal.
+// Require exact one-to-one allocation entries; a partial or ambiguous
+// allocation checkpoint is intentionally not eligible for this QA mode.
+fn inspect_resume(
+    stage: &Stage, name: &str, meta: &ResumableMeta, plan: &[ResumeFile],
+) -> Result<ResumeSnapshot> {
+    unique_resume_stage(&stage.game, name, meta.app_id)?;
+    let root = fd(&stage.game).join(name);
+    same_dir(&stage.private, &root)?;
+    let dir = fd(&stage.private);
+    let directory = directory_stamp(&stage.private)?;
+    let mut journal = resume_regular(&stage.private, "stage.json", true, false)?;
+    let journal_stamp = stamp(journal.metadata()?)?;
+    const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+    if journal_stamp.len > MAX_JOURNAL_BYTES || inspect(&dir.join("stage.json"))? != Some(journal_stamp) {
+        return Err(changed());
+    }
+    let mut text = String::new();
+    (&mut journal).take(MAX_JOURNAL_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 != journal_stamp.len || !exact_journal(&text, meta, plan) {
+        return Err(changed());
+    }
+
+    let mut parts = vec![None; plan.len()];
+    let mut saw_journal = false;
+    for item in fs::read_dir(&dir)? {
+        let name = item?.file_name();
+        let child = name.to_str().ok_or_else(changed)?;
+        if child == "stage.json" {
+            if saw_journal { return Err(changed()); }
+            saw_journal = true;
+            continue;
+        }
+        // Numeric names are the only part paths emitted by Parts. A tmp
+        // journal, foreign file, directory, link, or extra part is ambiguity.
+        let index = child.parse::<usize>().map_err(|_| changed())?;
+        if child != index.to_string() || index >= plan.len() || parts[index].is_some() {
+            return Err(changed());
+        }
+        let file = resume_regular(&stage.private, child, true, false)?;
+        let part = stamp(file.metadata()?)?;
+        if part.len > plan[index].size || inspect(&dir.join(child))? != Some(part) {
+            return Err(changed());
+        }
+        parts[index] = Some(part);
+    }
+    let parts = parts.into_iter().collect::<Option<Vec<_>>>().ok_or_else(changed)?;
+    if !saw_journal || stamp(journal.metadata()?)? != journal_stamp
+        || inspect(&dir.join("stage.json"))? != Some(journal_stamp)
+    {
+        return Err(changed());
+    }
+    // Recheck all names after the scan, under the already-held stage flock.
+    for (i, part) in parts.iter().enumerate() {
+        if inspect(&stage.part(i))? != Some(*part) { return Err(changed()); }
+    }
+    unique_resume_stage(&stage.game, name, meta.app_id)?;
+    same_dir(&stage.private, &root)?;
+    if directory_stamp(&stage.private)? != directory { return Err(changed()); }
+    Ok(ResumeSnapshot { directory, journal: journal_stamp, parts })
+}
+
 fn remove_stage_contents(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -209,6 +375,10 @@ fn cleanup_stale_app_stages(game_dir: &Path, app_id: u32, active_name: &str) {
 pub struct Parts {
     name: String,
     resumable: Option<ResumableMeta>,
+    strict_resume: bool,
+    resume_plan: Mutex<Vec<ResumeFile>>,
+    resume_pin: OnceLock<ResumePin>,
+    committed: AtomicBool,
     // Recheck the selected volume, install directory and original app at
     // each phase. The caller retains the original directory lock throughout.
     game: Box<dyn Fn() -> Result<File> + Send + Sync>,
@@ -225,6 +395,10 @@ impl Parts {
         Self {
             name: format!(".aurora-{nonce:016x}.sirpart"),
             resumable: None,
+            strict_resume: false,
+            resume_plan: Mutex::new(Vec::new()),
+            resume_pin: OnceLock::new(),
+            committed: AtomicBool::new(false),
             game: Box::new(game),
             stage: OnceLock::new(),
             entries: Mutex::new(Vec::new()),
@@ -251,12 +425,24 @@ impl Parts {
                 manifest_hash,
                 depots,
             }),
+            strict_resume: false,
+            resume_plan: Mutex::new(Vec::new()),
+            resume_pin: OnceLock::new(),
+            committed: AtomicBool::new(false),
             game: Box::new(game),
             stage: OnceLock::new(),
             entries: Mutex::new(Vec::new()),
             skipped: Mutex::new(Vec::new()),
             planned_files: Mutex::new(std::collections::VecDeque::new()),
         }
+    }
+
+    /// Opt in to recovery of this exact existing stage only; never create a
+    /// replacement or sweep another version. The caller selects this for
+    /// explicitly scoped private QA, not ordinary installs.
+    pub fn require_existing_resume(mut self) -> Self {
+        self.strict_resume = true;
+        self
     }
 
     pub fn stage_name(&self) -> &str {
@@ -280,6 +466,13 @@ impl Parts {
                 return Err(Error::Format("Local file differs from the unchanged manifest. Verify game files before retrying.".into()));
             }
         }
+        if self.strict_resume {
+            validate_layout(entry)?;
+            super::validate_rel_path(&entry.name)?;
+            self.resume_plan.lock().map_err(|_| changed())?.push(ResumeFile {
+                rel: entry.name.clone(), size: entry.size, chunks: entry.chunks.len(),
+            });
+        }
         self.planned_files.lock().map_err(|_| changed())?.push_back((entry.name.clone(), before));
         Ok(false)
     }
@@ -296,7 +489,47 @@ impl Parts {
         {
             return Err(changed());
         }
+        if self.strict_resume {
+            self.precheck_resume(writes)?;
+        }
         Ok(())
+    }
+
+    // This runs before the caller's preflight can create a directory or
+    // install marker. Pin and lock the existing stage through begin.
+    fn precheck_resume(&self, writes: usize) -> Result<()> {
+        use rustix::fs::OFlags;
+        let meta = self.resumable.as_ref().ok_or_else(changed)?;
+        if meta.app_id == 0 || meta.manifest_hash.len() != 16
+            || !meta.manifest_hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || meta.depots.is_empty()
+            || meta.depots.windows(2).any(|pair| pair[0].0 == pair[1].0)
+        {
+            return Err(changed());
+        }
+        let plan = self.resume_plan.lock().map_err(|_| changed())?;
+        if writes == 0 || plan.len() != writes || self.resume_pin.get().is_some() {
+            return Err(changed());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for file in plan.iter() {
+            let normalized = super::validate_rel_path(&file.rel)?;
+            if !seen.insert(normalized.to_string_lossy().to_lowercase()) {
+                return Err(changed());
+            }
+        }
+        let game = (self.game)()?;
+        unique_resume_stage(&game, &self.name, meta.app_id)?;
+        let private = resume_open(&game, &self.name, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        same_dir(&private, &fd(&game).join(&self.name))?;
+        rustix::fs::flock(&private, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|e| Error::Io(io::Error::from(e)))?;
+        let stage = Stage { game, private };
+        let snapshot = inspect_resume(&stage, &self.name, meta, &plan)?;
+        let live = (self.game)()?;
+        same_dir(&stage.game, &fd(&live))?;
+        same_dir(&stage.private, &fd(&live).join(&self.name))?;
+        self.resume_pin.set(ResumePin { stage, snapshot }).map_err(|_| changed())
     }
 
     pub(super) fn planned(&self, dir: &Path, index: usize) -> PathBuf {
@@ -308,6 +541,19 @@ impl Parts {
         same_dir(&game, dir)?;
         let game_fd = fd(&game);
         let root = game_fd.join(&self.name);
+        if self.strict_resume {
+            let meta = self.resumable.as_ref().ok_or_else(changed)?;
+            let pin = self.resume_pin.get().ok_or_else(changed)?;
+            same_dir(&pin.stage.game, &game_fd)?;
+            same_dir(&pin.stage.private, &root)?;
+            let plan = self.resume_plan.lock().map_err(|_| changed())?;
+            if inspect_resume(&pin.stage, &self.name, meta, &plan)? != pin.snapshot {
+                return Err(changed());
+            }
+            // Cloned descriptor retains the very same flock held from preflight.
+            let private = pin.stage.private.try_clone()?;
+            return self.stage.set(Stage { game, private }).map_err(|_| changed());
+        }
         if let Some(meta) = &self.resumable {
             // Manifest GID changed: clean up older deterministic stages for this app.
             cleanup_stale_app_stages(&game_fd, meta.app_id, &self.name);
@@ -359,6 +605,25 @@ impl Parts {
         let live = (self.game)()?;
         same_dir(&stage.game, &fd(&live))?;
         same_dir(&stage.private, &fd(&live).join(&self.name))?;
+        if self.strict_resume {
+            let pin = self.resume_pin.get().ok_or_else(changed)?;
+            let meta = self.resumable.as_ref().ok_or_else(changed)?;
+            unique_resume_stage(&stage.game, &self.name, meta.app_id)?;
+            if inspect(&fd(&stage.private).join("stage.json"))? != Some(pin.snapshot.journal) {
+                return Err(changed());
+            }
+        }
+        Ok(stage)
+    }
+
+    fn current_resume_before_write(&self) -> Result<&Stage> {
+        let stage = self.current()?;
+        if self.strict_resume {
+            let pin = self.resume_pin.get().ok_or_else(changed)?;
+            if directory_stamp(&stage.private)? != pin.snapshot.directory {
+                return Err(changed());
+            }
+        }
         Ok(stage)
     }
 
@@ -366,7 +631,7 @@ impl Parts {
         validate_layout(&entry)?;
         if rel != entry.name { return Err(changed()); }
         let size = entry.size;
-        let stage = self.stage.get().ok_or_else(changed)?;
+        let stage = if self.strict_resume { self.current_resume_before_write()? } else { self.stage.get().ok_or_else(changed)? };
         let mut entries = self.entries.lock().map_err(|_| changed())?;
         if entries.len() != index {
             return Err(changed());
@@ -383,8 +648,23 @@ impl Parts {
         let mut written = vec![false; entry.chunks.len()];
         let last = if self.resumable.is_some() {
             let existing = inspect(&part_path)?;
+            if self.strict_resume {
+                let pin = self.resume_pin.get().ok_or_else(changed)?;
+                let plan = self.resume_plan.lock().map_err(|_| changed())?;
+                let planned = plan.get(index).ok_or_else(changed)?;
+                if planned.rel != rel || planned.size != size || planned.chunks != entry.chunks.len()
+                    || existing != pin.snapshot.parts.get(index).copied()
+                    || existing.is_none_or(|m| m.len > size)
+                {
+                    return Err(changed());
+                }
+            }
             if let Some(expected) = existing.filter(|m| m.len <= size) {
-                let file = OpenOptions::new().read(true).write(true).open(&part_path)?;
+                let file = if self.strict_resume {
+                    resume_regular(&stage.private, &index.to_string(), true, true)?
+                } else {
+                    OpenOptions::new().read(true).write(true).open(&part_path)?
+                };
                 if stamp(file.metadata()?)? != expected {
                     return Err(changed());
                 }
@@ -397,8 +677,12 @@ impl Parts {
                     }
                     let len = c.size as usize;
                     buf.resize(len, 0);
-                    if file.read_exact_at(&mut buf, c.offset).is_ok()
-                        && Sha1::digest(&buf).as_slice() == c.sha.as_slice()
+                    let read_ok = match file.read_exact_at(&mut buf, c.offset) {
+                        Ok(()) => true,
+                        Err(e) if self.strict_resume => return Err(e.into()),
+                        Err(_) => false,
+                    };
+                    if read_ok && Sha1::digest(&buf).as_slice() == c.sha.as_slice()
                     {
                         written[ci] = true;
                     }
@@ -419,6 +703,11 @@ impl Parts {
                     extended
                 }
             } else {
+                if self.strict_resume {
+                    // Never remove oversized parts or create a missing one
+                    // in an explicitly existing-stage-only resume.
+                    return Err(changed());
+                }
                 if existing.is_some() {
                     let _ = fs::remove_file(&part_path);
                 }
@@ -452,6 +741,10 @@ impl Parts {
     /// Atomically persist `stage.json` recording depot GIDs and verified
     /// per-file chunk bitmaps so transient failures/pauses resume cleanly.
     pub fn flush_journal(&self) {
+        // The original journal remains authoritative for layout, and bytes
+        // are freshly SHA-1 checked at resume; an error/partial plan must
+        // never overwrite it or unlink stage.json.tmp in strict mode.
+        if self.strict_resume { return; }
         let Some(meta) = &self.resumable else { return };
         let Ok(stage) = self.current() else { return };
         let Ok(entries) = self.entries.lock() else { return };
@@ -507,8 +800,13 @@ impl Parts {
     }
 
     pub(super) fn open(&self, index: usize) -> Result<File> {
-        let path = self.stage.get().ok_or_else(changed)?.part(index);
-        let file = OpenOptions::new().write(true).open(&path)?;
+        let stage = if self.strict_resume { self.current_resume_before_write()? } else { self.stage.get().ok_or_else(changed)? };
+        let path = stage.part(index);
+        let file = if self.strict_resume {
+            resume_regular(&stage.private, &index.to_string(), false, true)?
+        } else {
+            OpenOptions::new().write(true).open(&path)?
+        };
         let m = stamp(file.metadata()?)?;
         if !inspect(&path)?.is_some_and(|n| n.file == m.file && n.len == m.len) {
             return Err(changed());
@@ -552,7 +850,7 @@ impl Parts {
             }
         };
         cancelled()?;
-        let stage = self.current()?;
+        let stage = self.current_resume_before_write()?;
         let mut entries = self.entries.lock().map_err(|_| changed())?;
         if entries.len() != count || !self.planned_files.lock().map_err(|_| changed())?.is_empty() {
             return Err(changed());
@@ -565,7 +863,11 @@ impl Parts {
             if item.published || item.written.contains(&false) || inspect(&part)? != Some(item.last) {
                 return Err(changed());
             }
-            let mut file = File::open(&part)?;
+            let mut file = if self.strict_resume {
+                resume_regular(&stage.private, &i.to_string(), true, false)?
+            } else {
+                File::open(&part)?
+            };
             if stamp(file.metadata()?)? != item.last { return Err(changed()); }
             let verified = verify_contents(&item.entry, Cancellable(&mut file, progress));
             cancelled()?;
@@ -588,7 +890,7 @@ impl Parts {
             cancelled()?;
             Self::validate(stage, i, item)?;
         }
-        self.current()?;
+        self.current_resume_before_write()?;
         cancelled()?;
         // One commit boundary, one atomic replacement per file. Once begun,
         // don't claim cancellation and leave a partially committed update.
@@ -619,6 +921,9 @@ impl Parts {
         destination?;
         source?;
         self.current()?;
+        if self.strict_resume {
+            self.committed.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -626,10 +931,35 @@ impl Parts {
     // directory, including a stage left over after power loss. On uncertainty
     // leave the affected item untouched.
     pub fn cleanup(&self) {
+        if self.strict_resume {
+            // install_recorded also calls cleanup after cancellation. Even
+            // after a partial publication/error preserve every remaining old
+            // part and the original journal. Only a successful commit may
+            // reach the pre-existing successful-stage cleanup operations.
+            if !self.committed.load(Ordering::Acquire) { return; }
+            let Ok(stage) = self.current() else { return };
+            let Some(meta) = &self.resumable else { return };
+            let Some(pin) = self.resume_pin.get() else { return };
+            let dir = fd(&stage.private);
+            if unique_resume_stage(&stage.game, &self.name, meta.app_id).is_err()
+                || !matches!(inspect(&dir.join("stage.json")), Ok(Some(m)) if m == pin.snapshot.journal)
+            {
+                return;
+            }
+            let Ok(mut names) = fs::read_dir(&dir) else { return };
+            if !matches!(names.next(), Some(Ok(e)) if e.file_name() == "stage.json")
+                || names.next().is_some()
+            {
+                return;
+            }
+            // Only proceed into the original cleanup for a fully published
+            // stage. In strict mode it never unlinks a part or tmp.
+        }
         let Ok(stage) = self.current() else { return };
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
+        if self.strict_resume && entries.iter().any(|item| !item.published) { return; }
         for (i, item) in entries.drain(..).enumerate() {
             if item.published {
                 continue;
@@ -641,8 +971,12 @@ impl Parts {
         }
         if self.resumable.is_some() {
             let dir = fd(&stage.private);
-            let _ = fs::remove_file(dir.join("stage.json"));
-            let _ = fs::remove_file(dir.join("stage.json.tmp"));
+            let result = fs::remove_file(dir.join("stage.json"));
+            if self.strict_resume {
+                if result.is_err() { return; }
+            } else {
+                let _ = fs::remove_file(dir.join("stage.json.tmp"));
+            }
         }
         let root = fd(&stage.game).join(&self.name);
         if same_dir(&stage.private, &root).is_ok() {
@@ -1120,6 +1454,249 @@ mod tests {
             assert!(!old_path.exists(), "manifest GID change must clean stale stage");
             new_stage.cleanup();
             fs::remove_file(dir.join("pak.bin")).unwrap();
+        });
+    }
+
+    const W115_HASH: &str = "1111222233334444";
+    const W115_JOURNAL: &str = "{\"version\":1,\"app_id\":777,\"manifest_hash\":\"1111222233334444\",\"depots\":[[100,1],[101,2]],\"files\":[{\"index\":0,\"rel\":\"pak.bin\",\"size\":6,\"verified_chunks\":[0]}]}";
+
+    fn w115_parts(dir: &Path, hash: &str, depots: Vec<(u32, u64)>) -> Parts {
+        let root = dir.to_owned();
+        Parts::resumable(777, depots, hash.into(), move || Ok(File::open(&root)?))
+            .require_existing_resume()
+    }
+
+    fn w115_obj(dir: &Path) -> Parts {
+        // The public builder's existing sort supplies canonical depot order.
+        w115_parts(dir, W115_HASH, vec![(101, 2), (100, 1)])
+    }
+
+    fn w115_plan(p: &Parts, dir: &Path) -> Result<()> {
+        assert!(!p.intact(&dir.join("pak.bin"), &entry("pak.bin", b"aaabbb"), &Progress::default(), false)?);
+        let mut report = super::super::Report::default();
+        report.files = 1;
+        p.check_plan(&report, 1)
+    }
+
+    fn w115_stage(dir: &Path) -> PathBuf {
+        let path = dir.join(w115_obj(dir).stage_name());
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("stage.json"), W115_JOURNAL).unwrap();
+        fs::write(path.join("0"), b"aaaBAD").unwrap();
+        path
+    }
+
+    fn w115_remove_fixture(path: &Path) {
+        // Only fixture files in the freshly-created synthetic root.
+        for name in ["stage.json", "0"] {
+            match fs::remove_file(path.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn w115_exact_existing_resume_rehashes_and_commits() {
+        example("w115-match", |dir| {
+            let path = w115_stage(dir);
+            let first = w115_obj(dir);
+            assert!(first.begin(dir).is_err(), "no unchecked begin");
+            w115_plan(&first, dir).unwrap();
+            first.begin(dir).unwrap();
+            let old = inspect(&path.join("0")).unwrap().unwrap();
+            let data = Arc::new(entry("pak.bin", b"aaabbb"));
+            assert_eq!(first.allocate(0, "pak.bin", data).unwrap(), [true, false]);
+            assert_eq!(inspect(&path.join("0")).unwrap(), Some(old));
+            first.flush_journal();
+            assert_eq!(fs::read(path.join("stage.json")).unwrap(), W115_JOURNAL.as_bytes());
+            let file = first.open(0).unwrap();
+            file.write_all_at(b"bbb", 3).unwrap();
+            first.check(0, &file, Some((3, 3))).unwrap();
+            drop(file);
+            first.commit(&Progress::default(), 1).unwrap();
+            first.cleanup();
+            assert_eq!(fs::read(dir.join("pak.bin")).unwrap(), b"aaabbb");
+            assert!(!path.exists());
+            fs::remove_file(dir.join("pak.bin")).unwrap();
+        });
+    }
+
+    #[test]
+    fn w115_missing_other_version_duplicate_and_lock_never_change_existing_bytes() {
+        example("w115-identity", |dir| {
+            let missing = w115_obj(dir);
+            assert!(w115_plan(&missing, dir).is_err());
+            missing.cleanup();
+            missing.flush_journal();
+            assert!(!dir.join(missing.stage_name()).exists());
+
+            let path = w115_stage(dir);
+            let other = w115_parts(dir, "aaaabbbbccccdddd", vec![(100, 11),(101, 2)]);
+            assert!(w115_plan(&other, dir).is_err());
+            assert!(!dir.join(other.stage_name()).exists());
+
+            let duplicate = dir.join(other.stage_name());
+            fs::create_dir(&duplicate).unwrap();
+            fs::write(duplicate.join("0"), b"keep older").unwrap();
+            assert!(w115_plan(&w115_obj(dir), dir).is_err());
+            assert_eq!(fs::read(duplicate.join("0")).unwrap(), b"keep older");
+            fs::remove_file(duplicate.join("0")).unwrap();
+            fs::remove_dir(duplicate).unwrap();
+
+            let first = w115_obj(dir);
+            w115_plan(&first, dir).unwrap(); // lock from preflight
+            let second = w115_obj(dir);
+            assert!(w115_plan(&second, dir).is_err());
+            second.cleanup();
+            second.flush_journal();
+            drop(first);
+            assert_eq!(fs::read(path.join("0")).unwrap(), b"aaaBAD");
+            assert_eq!(fs::read(path.join("stage.json")).unwrap(), W115_JOURNAL.as_bytes());
+            w115_remove_fixture(&path);
+        });
+    }
+
+    #[test]
+    fn w115_wrong_journal_or_path_index_size_and_bitmap_fail_closed() {
+        example("w115-journal", |dir| {
+            let path = w115_stage(dir);
+            let journal = path.join("stage.json");
+            for invalid in [
+                W115_JOURNAL.replace("\"app_id\":777", "\"app_id\":778"),
+                W115_JOURNAL.replace(W115_HASH, "aaaabbbbccccdddd"),
+                W115_JOURNAL.replace("[[100,1],[101,2]]", "[[101,2],[100,1]]"),
+                W115_JOURNAL.replace("[[100,1],[101,2]]", "[[100,1],[101,3]]"),
+                W115_JOURNAL.replace("[[100,1],[101,2]]", "[[100,1],[100,1]]"),
+                W115_JOURNAL.replace("\"index\":0", "\"index\":1"),
+                W115_JOURNAL.replace("pak.bin", "../outside"),
+                W115_JOURNAL.replace("\"size\":6", "\"size\":7"),
+                W115_JOURNAL.replace("[0]", "[0,0]"),
+                W115_JOURNAL.replace("[0]", "[1,0]"),
+                W115_JOURNAL.replace("[0]", "[2]"),
+                W115_JOURNAL.replace("[0]", "[00]"),
+                W115_JOURNAL.replace("[0]", "[0,\"bogus\"]"),
+                W115_JOURNAL.replace("\"index\":0,", "\"index\":0,\"extra\":true,"),
+                W115_JOURNAL.replace("\"files\":[{", "\"files\":[],\"more\":[{"),
+                format!("{W115_JOURNAL}junk"),
+                "{\"version\":1,\"app_id\":777".into(),
+            ] {
+                fs::write(&journal, invalid.as_bytes()).unwrap();
+                let p = w115_obj(dir);
+                assert!(w115_plan(&p, dir).is_err(), "{invalid}");
+                p.cleanup();
+                p.flush_journal();
+                assert_eq!(fs::read(&journal).unwrap(), invalid.as_bytes());
+                assert_eq!(fs::read(path.join("0")).unwrap(), b"aaaBAD");
+            }
+            fs::remove_file(&journal).unwrap();
+            assert!(w115_plan(&w115_obj(dir), dir).is_err());
+            assert!(!journal.exists());
+            assert_eq!(fs::read(path.join("0")).unwrap(), b"aaaBAD");
+            w115_remove_fixture(&path);
+        });
+    }
+
+    #[test]
+    fn w115_stage_journal_part_links_tmp_extra_and_oversized_are_rejected() {
+        use std::os::unix::fs::symlink;
+        example("w115-unsafe", |dir| {
+            let path = w115_stage(dir);
+            let external = dir.join("unrelated");
+            fs::write(&external, b"outside").unwrap();
+            for child in ["stage.json", "0"] {
+                let at = path.join(child);
+                let saved = fs::read(&at).unwrap();
+                fs::remove_file(&at).unwrap();
+                for hard in [false, true] {
+                    if hard { fs::hard_link(&external, &at).unwrap(); }
+                    else { symlink(&external, &at).unwrap(); }
+                    let p = w115_obj(dir);
+                    assert!(w115_plan(&p, dir).is_err());
+                    p.cleanup();
+                    p.flush_journal();
+                    assert_eq!(fs::read(&external).unwrap(), b"outside");
+                    fs::remove_file(&at).unwrap();
+                }
+                fs::write(&at, saved).unwrap();
+            }
+            for child in ["stage.json.tmp", "1", "00"] {
+                let at = path.join(child);
+                fs::write(&at, b"untouched").unwrap();
+                let p = w115_obj(dir);
+                assert!(w115_plan(&p, dir).is_err());
+                p.flush_journal();
+                p.cleanup();
+                assert_eq!(fs::read(&at).unwrap(), b"untouched");
+                fs::remove_file(&at).unwrap();
+            }
+            fs::write(path.join("0"), b"too long").unwrap();
+            assert!(w115_plan(&w115_obj(dir), dir).is_err());
+            assert_eq!(fs::read(path.join("0")).unwrap(), b"too long");
+            fs::remove_file(path.join("0")).unwrap();
+            assert!(w115_plan(&w115_obj(dir), dir).is_err());
+            assert!(!path.join("0").exists());
+
+            // Replace only our fixture directory with a link to our other
+            // synthetic directory; never follow or clean the target.
+            w115_remove_fixture(&path);
+            let outside = dir.join("other-dir");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("0"), b"other").unwrap();
+            symlink(&outside, &path).unwrap();
+            assert!(w115_plan(&w115_obj(dir), dir).is_err());
+            assert_eq!(fs::read(outside.join("0")).unwrap(), b"other");
+            fs::remove_file(&path).unwrap();
+            fs::remove_file(outside.join("0")).unwrap();
+            fs::remove_dir(outside).unwrap();
+            fs::remove_file(external).unwrap();
+        });
+    }
+
+    #[test]
+    fn w115_preflight_race_and_cancel_keep_original_journal_and_parts() {
+        example("w115-race", |dir| {
+            let path = w115_stage(dir);
+            let prior = w115_obj(dir);
+            w115_plan(&prior, dir).unwrap();
+            fs::write(path.join("0"), b"changed!").unwrap();
+            assert!(prior.begin(dir).is_err());
+            prior.cleanup();
+            prior.flush_journal();
+            assert_eq!(fs::read(path.join("0")).unwrap(), b"changed!");
+            assert_eq!(fs::read(path.join("stage.json")).unwrap(), W115_JOURNAL.as_bytes());
+            drop(prior);
+            fs::write(path.join("0"), b"aaaBAD").unwrap();
+
+            let race = w115_obj(dir);
+            w115_plan(&race, dir).unwrap();
+            race.begin(dir).unwrap();
+            fs::write(path.join("0"), b"too long").unwrap();
+            assert!(race.allocate(0, "pak.bin", Arc::new(entry("pak.bin", b"aaabbb"))).is_err());
+            race.flush_journal();
+            race.cleanup();
+            assert_eq!(fs::read(path.join("0")).unwrap(), b"too long");
+            assert_eq!(fs::read(path.join("stage.json")).unwrap(), W115_JOURNAL.as_bytes());
+            drop(race);
+            fs::write(path.join("0"), b"aaaBAD").unwrap();
+
+            let active = w115_obj(dir);
+            w115_plan(&active, dir).unwrap();
+            active.begin(dir).unwrap();
+            let plan = Arc::new(entry("pak.bin", b"aaabbb"));
+            assert_eq!(active.allocate(0, "pak.bin", plan).unwrap(), [true, false]);
+            let cancel = Progress::default();
+            cancel.cancel.store(true, Ordering::Release);
+            assert!(matches!(active.commit(&cancel, 1), Err(Error::Cancelled)));
+            active.cleanup();
+            active.flush_journal();
+            assert_eq!(fs::read(path.join("0")).unwrap(), b"aaaBAD");
+            assert_eq!(fs::read(path.join("stage.json")).unwrap(), W115_JOURNAL.as_bytes());
+            assert!(!dir.join("pak.bin").exists());
+            drop(active);
+            w115_remove_fixture(&path);
         });
     }
 
