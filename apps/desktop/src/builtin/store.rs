@@ -221,7 +221,7 @@ pub struct Store {
     cart_pending: bool,
     cart_browser: Option<Arc<()>>,
     /// Big Picture's search, kept apart from the store page's own.
-    tv_search: Option<(String, Shared<Vec<Item>>)>,
+    tv_search: Option<(String, Vec<u32>, Shared<store::query::SearchPage>)>,
     /// Bumped on locale reset, account switch, or offline transition so stale HTTP replies drop silently.
     fetch_epoch: Arc<AtomicU64>,
     /// Bumped when cart names, details, or content filters change.
@@ -575,7 +575,7 @@ impl Store {
         if self.search.as_ref().is_some_and(|(_, s)| is_loading(s)) {
             self.search = None;
         }
-        if self.tv_search.as_ref().is_some_and(|(_, s)| is_loading(s)) {
+        if self.tv_search.as_ref().is_some_and(|(_, _, s)| is_loading(s)) {
             self.tv_search = None;
         }
         if self.query.as_ref().is_some_and(|(_, _, s)| is_loading(s)) {
@@ -822,29 +822,51 @@ impl Store {
 
     /// The native view can retire an earlier generation even when the
     /// query text returns to the same value before debounce dispatches B.
+    /// Count and ranked items come from the same descriptor-scoped response.
     pub(crate) fn search_for_view(&mut self, ctx: &Ctx, query: &str, fresh: bool)
-        -> Option<Result<Vec<Item>, String>>
+        -> Option<Result<store::query::SearchPage, String>>
     {
+        // Retire immediately even when the account's country is temporarily
+        // unavailable. A later poll must not recover an old same-text slot.
         if fresh {
             self.tv_search = None;
         }
-        self.search_for(ctx, query)
+        if !self.sync_locale(ctx) {
+            return None;
+        }
+        let excluded = self.hidden.iter().copied().collect();
+        self.search_page_for(query, excluded, fresh)
     }
 
-    /// Search results for `query` (asked once per new query).
+    /// AuroraDefault's existing list-only API remains unfiltered at the HTTP
+    /// boundary; it continues to apply its own per-row visibility checks.
     pub(crate) fn search_for(&mut self, ctx: &Ctx, query: &str) -> Option<Result<Vec<Item>, String>> {
         if !self.sync_locale(ctx) {
             return None;
         }
-        if self.tv_search.as_ref().is_none_or(|(q, _)| q != query) {
-            let (api, q) = (self.api.clone(), query.to_string());
-            let slot = self.fetch(async move { api.search(&q).await });
-            self.tv_search = Some((query.to_string(), slot));
+        self.search_page_for(query, Vec::new(), false)
+            .map(|page| page.map(|page| page.items))
+    }
+
+    fn search_page_for(&mut self, query: &str, excluded: Vec<u32>, fresh: bool)
+        -> Option<Result<store::query::SearchPage, String>>
+    {
+        if fresh || self.tv_search.as_ref().is_none_or(|(q, old_excluded, _)| {
+            q != query || *old_excluded != excluded
+        }) {
+            let (api, q, filter) = (self.api.clone(), query.to_string(), excluded.clone());
+            let slot = self.fetch(async move {
+                if filter.is_empty() {
+                    api.search_with_total(&q).await
+                } else {
+                    // Never downgrade an explicitly filtered search to the legacy
+                    // unfiltered endpoint. The server count must match this scope.
+                    api.search_suggestions(&q, 50, &filter).await
+                }
+            });
+            self.tv_search = Some((query.to_string(), excluded, slot));
         }
-        let (q, slot) = self.tv_search.as_ref()?;
-        if q != query {
-            return None;
-        }
+        let (_, _, slot) = self.tv_search.as_ref()?;
         match &*slot.lock().unwrap() {
             Load::Loading => None,
             Load::Ready(v) => Some(Ok(v.clone())),
@@ -2736,6 +2758,29 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let store = super::Store::new(rt.handle().clone(), egui::Context::default());
         (rt, store)
+    }
+
+    #[test]
+    fn native_search_keeps_total_and_retires_old_filter_or_query_generation() {
+        let (_rt, mut store) = offline_store();
+        let page = store::query::SearchPage { store_total: Some(81), ..Default::default() };
+        let first = super::Shared::new(std::sync::Mutex::new(super::Load::Ready(page)));
+        store.tv_search = Some(("portal".into(), vec![3, 4], first.clone()));
+        assert_eq!(store.search_page_for("portal", vec![3, 4], false).unwrap().unwrap().store_total, Some(81));
+
+        // A changed descriptor scope cannot reuse the previous query's total.
+        assert!(store.search_page_for("portal", vec![4], false).is_none());
+        let (_, _, second) = store.tv_search.as_ref().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(second, &first));
+        *first.lock().unwrap() = super::Load::Ready(store::query::SearchPage {
+            store_total: Some(999), ..Default::default()
+        });
+        assert!(store.search_page_for("portal", vec![4], false).is_none());
+
+        // A -> B -> A during debounce still retires an earlier same-text slot.
+        let second = store.tv_search.as_ref().unwrap().2.clone();
+        assert!(store.search_page_for("portal", vec![4], true).is_none());
+        assert!(!std::sync::Arc::ptr_eq(&second, &store.tv_search.as_ref().unwrap().2));
     }
 
     #[test]

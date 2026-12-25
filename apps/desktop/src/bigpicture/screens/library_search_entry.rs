@@ -173,6 +173,12 @@ struct SearchCounts {
 }
 
 impl SearchCounts {
+    /// No remote Store search exists for a blank query: the count is known zero,
+    /// even when no account/library/friends snapshot is currently available.
+    fn idle(library: Option<usize>, friends: Option<usize>, tools: Option<usize>) -> Self {
+        Self { library, friends, store: Some(0), tools }
+    }
+
     fn pill_count(self, tab: SearchTab) -> Option<usize> {
         match tab {
             SearchTab::Library => self.library,
@@ -483,17 +489,29 @@ fn idle_library_counts(owner: &Owner, ui: &Ui, f: &mut Frame) -> Option<IdleLibr
 
 fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame) -> SearchCounts {
     if owner.demo || owner.account == 0 || owner.account != f.app.state.steam_id {
-        return SearchCounts::default();
+        return SearchCounts::idle(None, None, None);
     }
     let library = idle_library_counts(owner, ui, f);
-    SearchCounts {
-        library: library.map(|counts| counts.games),
-        friends: count_idle_friends(&f.app.state),
-        // There is no loaded idle Search Store projection. Never request
-        // a blank query or reuse matches/recommendations from another view.
-        store: None,
-        tools: library.map(|counts| counts.tools),
-    }
+    // Never request a blank query or reuse matches/recommendations from another view.
+    SearchCounts::idle(
+        library.map(|counts| counts.games),
+        count_idle_friends(&f.app.state),
+        library.map(|counts| counts.tools),
+    )
+}
+
+/// The server total is independent of the ranked (capped) result page and of
+/// individual rows' local visibility classification. Only the current success
+/// response can establish a total; never turn a missing total into items.len().
+fn counted_store_projection(
+    response: Option<Result<store::query::SearchPage, String>>,
+    shown: impl FnMut(AppId) -> Option<bool>,
+) -> (Projection<Vec<store::Item>>, Option<usize>) {
+    let total = response.as_ref().and_then(|result| result.as_ref().ok())
+        .and_then(|page| page.store_total).and_then(|total| usize::try_from(total).ok());
+    let rows = store_projection(response.map(|result| result.map(|page| page.items)),
+        |item| item.app_id, shown);
+    (rows, total)
 }
 
 fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit> {
@@ -620,7 +638,7 @@ impl Entry {
         _y: f32,
         browse: bool,
         search_store: impl FnOnce(&mut Store, &extensions::Ctx, &str, bool)
-            -> Option<Result<Vec<store::Item>, String>>,
+            -> Option<Result<store::query::SearchPage, String>>,
     ) -> f32 {
         // SteamOS design coordinates: 1353.5 CSS-wide viewport, independent
         // of accessibility floors / legacy native frame scale.
@@ -796,27 +814,20 @@ impl Entry {
                 if !query_empty {
                     let fresh = self.visit.fresh_store_slot();
                     let submitted = bp.submitted == query;
+                    let mut total = None;
                     let (polled, rows) = store_source(self.owner.can_read_store(), || {
                         with_store(f.app, f.actions, |st, cx| {
                             if !submitted {
                                 return (false, Projection::Loading);
                             }
                             let result = search_store(st, cx, &query, fresh);
-                            (true, store_projection(result, |item| item.app_id, |id| st.shown(id)))
+                            let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
+                            total = server_total;
+                            (true, rows)
                         })
                     });
                     self.visit.observe_store(polled, &rows);
-                    match &rows {
-                        Projection::Ready(items) | Projection::Partial(items, _) => {
-                            counts_changed |= self.visit.set_source_count(Source::Store, Some(items.len()));
-                        }
-                        Projection::Empty => {
-                            counts_changed |= self.visit.set_source_count(Source::Store, Some(0));
-                        }
-                        _ => {
-                            counts_changed |= self.visit.set_source_count(Source::Store, None);
-                        }
-                    }
+                    counts_changed |= self.visit.set_source_count(Source::Store, total);
                     Some(rows)
                 } else {
                     None
@@ -1520,14 +1531,44 @@ mod search_idle_count_tests {
     }
 
     #[test]
-    fn idle_search_pills_do_not_reuse_filtered_counts_or_invent_store_counts() {
-        let idle = || SearchCounts { library: Some(5), friends: Some(2), store: None, tools: Some(1) };
+    fn idle_search_pills_use_known_empty_store_without_reusing_filtered_counts() {
+        let idle = || SearchCounts::idle(Some(5), Some(2), Some(1));
         let filtered = || SearchCounts { library: Some(1), friends: None, store: Some(2), tools: Some(0) };
-        assert_eq!(search_pill_counts(true, idle, || panic!("stale filtered results")),
-            [Some(8), Some(5), Some(2), None, Some(1)]);
+        let counts = search_pill_counts(true, idle, || panic!("stale filtered results"));
+        assert_eq!(counts, [Some(8), Some(5), Some(2), Some(0), Some(1)]);
+        assert_eq!(re5_count_text(counts), ["8", "5", "2", "0", "1"]);
         assert_eq!(search_pill_counts(false, || panic!("idle scan during typing"), filtered),
             [Some(3), Some(1), None, Some(2), Some(0)]);
-        assert_eq!(search_pill_counts(true, SearchCounts::default, filtered), [None; 5]);
+        let unknown = search_pill_counts(true, || SearchCounts::idle(None, None, None), filtered);
+        assert_eq!(unknown, [Some(0), None, None, Some(0), None]);
+    }
+
+    #[test]
+    fn typed_search_count_is_current_server_total_not_rendered_page_size() {
+        let item = store::Item {
+            app_id: 42, name: "Test game".into(), header: String::new(), large: None,
+            price: store::Price::default(), windows: false,
+        };
+        let page = |total| store::query::SearchPage {
+            items: vec![item.clone()], store_total: total, ..Default::default()
+        };
+        let (rows, total) = counted_store_projection(Some(Ok(page(Some(81)))), |_| Some(true));
+        assert!(matches!(rows, Projection::Ready(items) if items.len() == 1));
+        assert_eq!(total, Some(81));
+        let counts = SearchCounts { library: Some(2), friends: Some(0), store: total, tools: Some(0) };
+        assert_eq!(re5_count_text(SearchTab::ALL.map(|tab| counts.pill_count(tab))), ["83","2","0","81","0"]);
+        // The server count remains available while exact row classification is pending.
+        let (rows, total) = counted_store_projection(Some(Ok(page(Some(81)))), |_| None);
+        assert!(matches!(rows, Projection::Loading));
+        assert_eq!(total, Some(81));
+        // Missing metadata, pending network, and actual failure never invent a zero.
+        assert_eq!(counted_store_projection(Some(Ok(page(None))), |_| Some(true)).1, None);
+        assert_eq!(counted_store_projection(None, |_| Some(true)).1, None);
+        assert_eq!(counted_store_projection(Some(Err("offline".into())), |_| Some(true)).1, None);
+        let empty = store::query::SearchPage { store_total: Some(0), ..Default::default() };
+        let (rows, total) = counted_store_projection(Some(Ok(empty)), |_| Some(true));
+        assert!(matches!(rows, Projection::Empty));
+        assert_eq!(total, Some(0));
     }
 }
 

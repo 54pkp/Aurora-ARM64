@@ -242,6 +242,9 @@ impl StoreClient {
 
     /// Never downgrade a descriptor-filtered lookup to an unfiltered endpoint.
     pub async fn search_suggestions(&self, term: &str, limit: u32, excluded: &[u32]) -> Result<SearchPage> {
+        if term.trim().is_empty() {
+            return Ok(SearchPage { store_total: Some(0), ..Default::default() });
+        }
         let Some(term) = crate::sanitize_search_term(term).filter(|_| limit > 0) else { return Ok(SearchPage::default()) };
         let envelope: Envelope = self.suggestions_request(term, limit, excluded)?
             .send().await?.error_for_status()?.json().await?;

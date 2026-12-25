@@ -37,6 +37,20 @@ pub(crate) fn top_search_id() -> Id {
     Id::unique("bp-top-search")
 }
 
+/// Register the actual clickable focus item and its static localized action.
+/// Never export the typed query (which may contain a private name or identifier).
+fn top_search_hit(focus: &mut super::super::focus::Focus, ui: &Ui, rect: Rect, clip: Rect)
+    -> super::super::focus::Hit
+{
+    let hit = focus.item(ui, top_search_id(), rect, clip, Place::Bar);
+    let label = t!("Search");
+    if let Some(response) = &hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+        super::super::qa_state::record_focus_label(top_search_id(), rect.intersect(clip), label);
+    }
+    hit
+}
+
 pub(crate) fn top_settings_id() -> Id {
     Id::unique("bp-steam-home-settings")
 }
@@ -937,7 +951,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut avatar_focused = false;
     if interactive {
         if layout.live.is_some_and(|cells| matches!(cells.left, Re5Left::Icon | Re5Left::Expanded)) {
-        let search_hit = bp.focus.item(ui, top_search_id(), layout.search_rect, screen, Place::Bar);
+        let search_hit = top_search_hit(&mut bp.focus, ui, layout.search_rect, screen);
         search_focused = search_hit.focused;
         if search_hit.focused {
             bp.focus.hide_ring();
@@ -2136,6 +2150,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn top_bar_search_focus_exports_nonempty_static_localized_label() {
+        let ctx = egui::Context::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let rect = Rect::from_min_size(pos2(16., 8.), vec2(180., 40.));
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        focus.current = Some(top_search_id());
+        crate::bigpicture::qa_state::begin_explicit_labels(true);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            focus.begin(ui, None, false);
+            let hit = top_search_hit(&mut focus, ui, rect, clip);
+            assert!(hit.focused && !hit.activated && hit.response.is_some());
+            focus.end(&[top_search_id()], top_search_id());
+            let (focused_rect, place) = focus.focused().expect("real Search focus registration");
+            assert_eq!(place, Place::Bar);
+            assert_eq!(focused_rect, rect);
+            let label = crate::bigpicture::qa_state::lookup_explicit_label(focus.current, focused_rect)
+                .expect("Search QA label");
+            assert!(!label.trim().is_empty());
+            assert_eq!(label, t!("Search"));
+        });
+        out.textures_delta.clear();
+        crate::bigpicture::qa_state::begin_explicit_labels(false);
+        assert!(crate::bigpicture::qa_state::lookup_explicit_label(Some(top_search_id()), rect).is_none());
     }
 
     #[test]

@@ -300,6 +300,10 @@ impl StoreClient {
     }
 
     pub async fn search_with_total(&self, term: &str) -> Result<query::SearchPage> {
+        // A blank query is a known empty Store result, not a not-yet-loaded page.
+        if term.trim().is_empty() {
+            return Ok(query::SearchPage { store_total: Some(0), ..Default::default() });
+        }
         let Some(term) = sanitize_search_term(term) else { return Ok(query::SearchPage::default()) };
         // Legacy callers never supplied descriptor preferences. The scoped API never
         // retries an explicitly filtered request against the unfiltered legacy service.
@@ -1373,6 +1377,11 @@ mod tests {
         assert!(offline.search("").await.unwrap().is_empty());
         assert!(offline.search("   \t\r\n  ").await.unwrap().is_empty());
         assert!(offline.search("\u{0000}\u{0007}").await.unwrap().is_empty());
+        // Count-aware blank versus invalid nonblank input must also stay distinct.
+        assert_eq!(offline.search_with_total("   ").await.unwrap().store_total, Some(0));
+        assert_eq!(offline.search_with_total("\u{0000}\u{0007}").await.unwrap().store_total, None);
+        assert_eq!(offline.search_suggestions("  ", 50, &[3, 4]).await.unwrap().store_total, Some(0));
+        assert_eq!(offline.search_suggestions("portal", 0, &[3, 4]).await.unwrap().store_total, None);
         // Non-empty search DOES hit transport and fails with OfflinePreview.
         assert!(matches!(offline.search("portal").await, Err(super::Error::OfflinePreview)));
 
