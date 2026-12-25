@@ -14,12 +14,11 @@ use std::{
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
-    protocol::{wl_callback, wl_output, wl_registry, wl_surface::WlSurface},
+    protocol::{wl_callback, wl_registry, wl_surface::WlSurface},
 };
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 
 const MAX_PENDING: usize = 32;
-const MAX_OUTPUTS: usize = 16;
 // This is an observation deadline measured in subsequent root swaps, not refreshes.
 const MISSING_AFTER_SUBMITS: u64 = 120;
 const TRACE_CAPACITY: usize = 256;
@@ -42,7 +41,7 @@ struct Timing {
 }
 
 // QA-only identity allocator: a second opt-in run on this retained event loop
-// must not recycle manager/output identities in the same process log. The
+// must not recycle manager identities in the same process log. The
 // caller still needs the same process/boot evidence; no OS identifiers are read.
 fn next_lifetime(counter: &AtomicU64) -> Option<u64> {
     counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?.checked_add(1)
@@ -75,47 +74,6 @@ fn sample_in(request: Option<Domain>, live: Option<Domain>, sample: impl FnOnce(
     sample(pinned.1)
 }
 
-// Never retain an arbitrary connector label. Name is compositor-scoped, not
-// proof that this corresponds to a DRM connector or a physical primary panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NamedOutput { generation: u64, is_dsi1: bool }
-
-#[derive(Clone, Copy, Default)]
-struct OutputName { pending: Option<bool>, committed: Option<bool>, invalid: bool }
-impl OutputName {
-    fn announce(&mut self, name: &str) {
-        if name.is_empty() { self.invalid = true; return; }
-        let b = name == "DSI-1";
-        if self.pending.is_some_and(|old| old != b) || self.committed.is_some_and(|old| old != b) {
-            self.invalid = true;
-        }
-        self.pending = Some(b);
-    }
-    fn done(&mut self) {
-        if let Some(b) = self.pending.take() { self.committed = Some(b); }
-    }
-    fn known(self) -> Option<bool> {
-        if self.invalid || self.pending.is_some() { None } else { self.committed }
-    }
-}
-struct BoundOutput { global: u32, generation: u64, proxy: wl_output::WlOutput, name: OutputName }
-
-#[derive(Clone, Copy, Default)]
-enum Witness { #[default] Unseen, Seen(NamedOutput), Ambiguous }
-impl Witness {
-    fn observe(&mut self, owned: NamedOutput) {
-        *self = match *self {
-            Self::Unseen => Self::Seen(owned),
-            Self::Seen(first) if first == owned => Self::Seen(first),
-            _ => Self::Ambiguous,
-        };
-    }
-    fn verified(self, start: Option<u64>, end: Option<u64>) -> Option<NamedOutput> {
-        if start? != end? { return None; }
-        match self { Self::Seen(tag) => Some(tag), _ => None }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Row {
     key: Key,
@@ -127,7 +85,6 @@ struct Row {
     manager_generation: Option<u64>,
     before_swap_ns: Option<u64>,
     after_swap_ns: Option<u64>,
-    named_output: Option<NamedOutput>,
     timing: Option<Timing>,
     late: bool,
 }
@@ -135,7 +92,7 @@ struct Row {
 impl Row {
     fn new(key: Key, outcome: &'static str) -> Self {
         Self { key, outcome, swap: None, clock: None, output: None, output_events: 0, manager_generation: None,
-            before_swap_ns: None, after_swap_ns: None, named_output: None, timing: None, late: false }
+            before_swap_ns: None, after_swap_ns: None, timing: None, late: false }
     }
 
     fn domain(&self) -> Option<Domain> { self.manager_generation.zip(self.clock) }
@@ -161,8 +118,8 @@ impl Row {
             manager_generation = ?self.manager_generation,
             before_swap_ns = ?self.before_swap_ns, after_swap_ns = ?self.after_swap_ns,
             clock_window_valid = ?self.clock_window_valid(),
-            output_generation = ?self.named_output.map(|o| o.generation),
-            compositor_output_name_is_dsi1 = ?self.named_output.map(|o| o.is_dsi1),
+            // No QA-owned output; preserve the schema without identifying a connector.
+            output_generation = ?None::<u64>, compositor_output_name_is_dsi1 = ?None::<bool>,
             physical_output_certified = false, "qa_root_present");
     }
 }
@@ -205,15 +162,11 @@ impl Sink {
 struct Entry {
     row: Row,
     missing: bool,
-    topology: Option<u64>,
-    witness: Witness,
 }
 struct State {
     sink: Sink,
     manager: Option<(u32, wp_presentation::WpPresentation)>,
     manager_generation: u64,
-    topology: Option<u64>,
-    outputs: Vec<BoundOutput>,
     enumerated: bool,
     clock: Option<u32>,
     pending: Vec<Entry>,
@@ -221,10 +174,6 @@ struct State {
 impl State {
     fn domain(&self) -> Option<Domain> {
         self.manager.as_ref().map(|_| self.manager_generation).zip(self.clock)
-    }
-    fn change_topology(&mut self) -> Option<u64> {
-        self.topology = self.topology.and_then(|n| n.checked_add(1));
-        self.topology
     }
     fn get(&mut self, seq: u64) -> Option<&mut Entry> {
         self.pending.iter_mut().find(|e| e.row.key.seq == seq)
@@ -243,10 +192,7 @@ impl State {
         let Some(i) = self.pending.iter().position(|e| e.row.key.seq == seq) else { return };
         let entry = self.pending.swap_remove(i);
         let outcome = terminal(entry.row.swap, presented.is_some());
-        let named_output = entry.witness.verified(entry.topology, self.topology)
-            .filter(|tag| outcome == "presented" && !entry.missing && self.outputs.iter().any(|o|
-                o.generation == tag.generation && o.proxy.is_alive() && o.name.known() == Some(tag.is_dsi1)));
-        self.sink.put(Row { outcome, named_output, timing: presented, late: entry.missing, ..entry.row });
+        self.sink.put(Row { outcome, timing: presented, late: entry.missing, ..entry.row });
     }
 }
 
@@ -261,49 +207,27 @@ fn terminal(swap: Option<bool>, presented: bool) -> &'static str {
     }
 }
 
+// A guest on winit's wl_display must not create another wl_output: the host
+// can receive that proxy in surface.enter and expects its own attached data.
+fn presentation_bind_version(interface: &str, version: u32) -> Option<u32> {
+    (interface == "wp_presentation" && version >= 1).then_some(1)
+}
+
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(s: &mut Self, reg: &wl_registry::WlRegistry, event: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         match event {
-            wl_registry::Event::Global { name, interface, version } if interface == "wp_presentation" && version >= 1 && s.manager.is_none() => {
+            wl_registry::Event::Global { name, interface, version } if s.manager.is_none() => {
+                let Some(version) = presentation_bind_version(&interface, version) else { return };
                 let Some(generation) = fresh_lifetime() else { return };
                 s.manager_generation = generation;
                 s.clock = None;
-                let manager = reg.bind::<wp_presentation::WpPresentation,_,_>(name, 1, qh, ());
+                let manager = reg.bind::<wp_presentation::WpPresentation,_,_>(name, version, qh, ());
                 s.manager = Some((name, manager));
-            }
-            wl_registry::Event::Global { name, interface, version } if interface == "wl_output" => {
-                if s.change_topology().is_none() { return; }
-                // Bind only our own observer on the already-borrowed display.
-                // v4 provides name + done; older/over-cap outputs stay unknown.
-                if version >= 4 && s.outputs.len() < MAX_OUTPUTS {
-                    let Some(generation) = fresh_lifetime() else { return };
-                    let proxy = reg.bind::<wl_output::WlOutput,_,_>(name, 4, qh, generation);
-                    s.outputs.push(BoundOutput { global: name, generation, proxy, name: OutputName::default() });
-                }
             }
             wl_registry::Event::GlobalRemove { name } if s.manager.as_ref().is_some_and(|(n,_)| *n == name) => {
                 if let Some((_, p)) = s.manager.take() { p.destroy(); }
                 s.clock = None;
             }
-            wl_registry::Event::GlobalRemove { name } => {
-                // Even an untracked/global-capacity removal can invalidate a join.
-                let _ = s.change_topology();
-                if let Some(i) = s.outputs.iter().position(|o| o.global == name) {
-                    let o = s.outputs.swap_remove(i);
-                    if o.proxy.is_alive() { o.proxy.release(); }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<wl_output::WlOutput, u64> for State {
-    fn event(s: &mut Self, proxy: &wl_output::WlOutput, event: wl_output::Event, generation: &u64, _: &Connection, _: &QueueHandle<Self>) {
-        let Some(o) = s.outputs.iter_mut().find(|o| o.generation == *generation && o.proxy.id() == proxy.id()) else { return };
-        match event {
-            wl_output::Event::Name { name } => o.name.announce(&name),
-            wl_output::Event::Done => o.name.done(),
             _ => {}
         }
     }
@@ -328,19 +252,13 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for State {
         use wp_presentation_feedback::Event;
         match event {
             Event::SyncOutput { output } => {
-                let object = output.id();
-                let raw_id = object.protocol_id();
+                // The event carries an existing host proxy. Keep its numeric ID only as
+                // a diagnostic: never read its user data, release it, or infer a name.
+                let raw_id = output.id().protocol_id();
                 let live = raw_id != 0 && output.is_alive();
-                // Compare full live backend ObjectIds, not protocol numbers. The
-                // protocol may also emit sync_output for winit's separate binding
-                // of this same output. Foreign aliases alone establish nothing.
-                let owned = s.outputs.iter().find(|o| o.proxy.is_alive() && o.proxy.id() == object)
-                    .map(|o| o.name.known().map(|is_dsi1| NamedOutput { generation: o.generation, is_dsi1 }));
                 if let Some(e) = s.get(*seq) {
                     if live { e.row.output.get_or_insert(raw_id); } // legacy diagnostic only
                     e.row.output_events = e.row.output_events.saturating_add(1);
-                    if !live || matches!(owned, Some(None)) { e.witness = Witness::Ambiguous; }
-                    else if let Some(Some(tag)) = owned { e.witness.observe(tag); }
                 }
             }
             Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, seq_hi, seq_lo, flags, .. } => {
@@ -426,7 +344,7 @@ impl Capture {
         if row.outcome == "requested" {
             // Sample inside the before hook, after preparing this request, not on the trace writer.
             row.before_swap_ns = sample_in(row.domain(), self.state.domain(), sample_clock);
-            self.state.pending.push(Entry { row, missing: false, topology: self.state.topology, witness: Witness::Unseen });
+            self.state.pending.push(Entry { row, missing: false });
         }
         self.current = Some(row);
         self.state.sink.put(row);
@@ -464,7 +382,6 @@ impl Capture {
             self.state.sink.put(Row { outcome: "missing_at_stop", ..e.row });
         }
         if let Some((_, manager)) = self.state.manager.take() { manager.destroy(); }
-        for o in self.state.outputs.drain(..) { if o.proxy.is_alive() { o.proxy.release(); } }
         // Never own, destroy, commit or configure the host surface/display.
     }
 }
@@ -518,7 +435,7 @@ impl Run {
         let _registry = conn.display().get_registry(&qh, ());
         let _async_registry_end = conn.display().sync(&qh, ());
         let cap = Capture { conn, queue, state: State { sink, manager: None, manager_generation: 0,
-            topology: Some(0), outputs: Vec::new(), enumerated: false, clock: None,
+            enumerated: false, clock: None,
             pending: Vec::with_capacity(MAX_PENDING) }, previous: None, generation: 0, last_seq: None, current: None, broken: false };
         *self.ack.borrow_mut() = Some(ack);
         CAPTURE.with(|c| *c.borrow_mut() = Some(cap));
@@ -572,12 +489,12 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         let mut state = State {
             sink: Sink { tx, lost: Arc::new(AtomicU64::new(0)) },
-            manager: None, manager_generation: 0, topology: Some(0), outputs: Vec::new(),
+            manager: None, manager_generation: 0,
             enumerated: true, clock: None, pending: Vec::new(),
         };
         let key = Key { seq: 11, pass: 28, paint_pass: Some(27), surface: Some(2) };
         state.pending.push(Entry { row: Row { clock: Some(1), swap: Some(true),
-            ..Row::new(key, "requested") }, missing: false, topology: Some(0), witness: Witness::Unseen });
+            ..Row::new(key, "requested") }, missing: false });
         state.missing_before(11 + MISSING_AFTER_SUBMITS - 1);
         assert!(rx.try_recv().is_err());
         state.missing_before(11 + MISSING_AFTER_SUBMITS);
@@ -632,41 +549,14 @@ mod tests {
         assert_eq!(row.clock_window_valid(), None);
     }
     #[test]
-    fn w115_output_name_needs_exact_compositor_label_and_completed_batch() {
-        let mut name = OutputName::default();
-        assert_eq!(name.known(), None);
-        name.announce("DSI-1");
-        assert_eq!(name.known(), None);
-        name.done();
-        assert_eq!(name.known(), Some(true));
-        name.announce("DSI-10");
-        name.done();
-        assert_eq!(name.known(), None);
-        let mut unnamed = OutputName::default();
-        unnamed.announce("");
-        unnamed.done();
-        assert_eq!(unnamed.known(), None);
-        for spelling in ["DSI-10", "dsi-1", "DSI-1 "] {
-            let mut other = OutputName::default();
-            other.announce(spelling);
-            other.done();
-            assert_eq!(other.known(), Some(false));
-        }
-    }
-    #[test]
-    fn w115_output_witness_rejects_foreign_only_reuse_topology_changes_and_conflict() {
-        let panel = NamedOutput { generation: 5, is_dsi1: true };
-        let mut w = Witness::Unseen;
-        assert_eq!(w.verified(Some(5), Some(5)), None);
-        w.observe(panel);
-        w.observe(panel); // repeat for the same lifetime, not a second screen
-        assert_eq!(w.verified(Some(5), Some(5)), Some(panel));
-        assert_eq!(w.verified(Some(5), Some(6)), None);
-        assert_eq!(w.verified(None, None), None);
-        w.observe(NamedOutput { generation: 6, ..panel });
-        assert_eq!(w.verified(Some(6), Some(6)), None);
-        w.observe(panel);
-        assert_eq!(w.verified(Some(5), Some(5)), None);
+    fn opted_in_guest_binds_only_presentation_even_with_repeated_output_globals() {
+        let one = Some(std::ffi::OsStr::new("1"));
+        assert!(Run::for_session(true, one, true).is_some());
+        let registry = [("wl_output", 4), ("wp_presentation", 0), ("wl_output", 1),
+            ("wp_presentation", 2), ("wl_output", u32::MAX), ("wl_compositor", 6)];
+        let binds: Vec<_> = registry.into_iter().filter_map(|(name, version)|
+            presentation_bind_version(name, version).map(|version| (name, version))).collect();
+        assert_eq!(binds, [("wp_presentation", 1)]);
     }
     #[test]
     fn saturated_sink_records_loss_instead_of_waiting() {
