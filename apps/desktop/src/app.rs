@@ -2180,6 +2180,14 @@ impl SteamApp {
         }
         self.toasts.retain(|t| t.until > now);
         self.client_wakes.deadline.starting_fifo_drain();
+        // Match the client observer's Probe::prepare session predicate. A
+        // GameStarted event on another session/route is not a verified Sway
+        // game-window receipt. Probe/fixture environments never use this path.
+        let private_odin_launch_ui = client::STANDALONE_ARM && self.bigpicture.active
+            && !self.demo && is_odin_session()
+            && std::env::var_os("AURORA_SWAY_PID").is_some()
+            && std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
+            && std::env::var_os("AURORA_WAYLAND_PROBE").is_none();
         while let Ok((e, family_received)) = self.events.try_recv() {
             if !content_reply_matches(&e, language) { continue; }
             let cancelling = self.login.cancelling;
@@ -2261,6 +2269,11 @@ impl SteamApp {
                 let worker = self.state.held.worker().filter(|(id, _)| *id == d.app_id);
                 self.resume_recovery.sleep_downloads.observe_progress(worker, d.paused);
             }
+            let window_start = if private_odin_launch_ui {
+                self.launch_progress.observe_window_start(&e, &self.state, self.launch_popup.as_ref())
+            } else {
+                crate::launch_popup::StartReceipt::Unmatched
+            };
             self.state.apply(&e);
             if prior_play_revision != self.state.playing_revision || prev_steam_id != self.state.steam_id {
                 self.client.observe_playing_revision(self.state.steam_id, self.state.playing_revision);
@@ -2397,6 +2410,39 @@ impl SteamApp {
                     }
                 }
                 Event::GameStarted { app_id } => {
+                    let progress_retired = if private_odin_launch_ui {
+                        crate::launch_popup::retire_verified_start(
+                            &mut self.launch_popup, &mut self.launch_progress, *app_id, window_start,
+                        )
+                    } else {
+                        None
+                    };
+                    // Only the exact retired popup may own the persisted launch
+                    // modal flag. Recheck live library/consent blockers too; a
+                    // newly opened conflict or handoff must never be hidden.
+                    if progress_retired == Some(true) {
+                        let env = Env {
+                            state: &self.state, local: &self.local, theme: &self.prefs.theme,
+                            zoom: self.prefs.zoom, client: &self.client, actions: &mut *actions,
+                        };
+                        let other_library_dialog = self.registry
+                            .with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| {
+                                lib.launch_dialog_pending_for(true) || lib.has_cloud_hold()
+                            }).unwrap_or(true);
+                        if self.bigpicture.launch_dialog && !other_library_dialog
+                            && !self.bigpicture.cloud_conflict.is_open()
+                            && !self.exiting && !self.confirm_exit
+                            && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty()
+                        {
+                            self.bigpicture.launch_dialog = false;
+                            self.bigpicture.sync_modal_focus_arbitration();
+                        }
+                    }
+                    if progress_retired.is_some() {
+                        // This event path works even when the game occludes
+                        // ROOT. Request redraw, but do not wait for a paint.
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
                     crate::bigpicture::qa_state_sync_running_game(&self.state, ctx);
                     self.bigpicture.apply_focus_event(
                         crate::bigpicture::focus_arbitrator::FocusEvent::GameStarted { app_id: *app_id },
@@ -2406,8 +2452,16 @@ impl SteamApp {
                         crate::overlay::retire_game(self, ctx, previous);
                     }
                     self.overlay.game_started(*app_id, client::app_overlay_enabled(*app_id));
-                    if let Some(p) = self.launch_popup.as_mut().filter(|p| p.app_id == *app_id) {
-                        p.stage = crate::launch_popup::Stage::Running(now);
+                    // Preserve desktop and matched external-route feedback.
+                    // An unmatched/duplicate Odin start must not turn a
+                    // different or newly replaced progress popup into a timed
+                    // Running popup (which would later disappear by paint).
+                    if !private_odin_launch_ui
+                        || window_start == crate::launch_popup::StartReceipt::MatchedExternalStart
+                    {
+                        if let Some(p) = self.launch_popup.as_mut().filter(|p| p.app_id == *app_id) {
+                            p.stage = crate::launch_popup::Stage::Running(now);
+                        }
                     }
                 }
                 Event::GameStopped { app_id } => {
@@ -5152,6 +5206,7 @@ impl eframe::App for SteamApp {
             && self.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
         let progress_pad = progress_owns_pad.then(|| self.bigpicture.take_launch_progress_pad());
         self.bigpicture.launch_dialog = launch_dialog || progress_owns_pad;
+        self.launch_progress.record_progress_modal(self.launch_popup.as_ref(), progress_owns_pad);
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
 

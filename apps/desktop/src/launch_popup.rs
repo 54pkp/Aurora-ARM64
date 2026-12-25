@@ -24,6 +24,36 @@ use ui::{icons, widgets as w};
 pub(crate) struct LaunchProgress {
     next_steam: Option<AppId>,
     current: Option<(AppId, Preparation)>,
+    // For the private Odin/Sway path, bind the producer's explicit
+    // LaunchMode -> GameLaunching pair to one visible popup instance.
+    window_mode: Option<PendingWindowStart>,
+    window_start: Option<PendingWindowStart>,
+    progress_modal_owner: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingWindowStart {
+    app_id: AppId,
+    account: model::SteamId,
+    playing_revision: u64,
+    popup_instance: u64,
+    local_observer: bool,
+}
+
+impl PendingWindowStart {
+    fn matches(self, state: &client::State, popup: Option<&LaunchPopup>) -> bool {
+        state.steam_id == self.account
+            && state.playing_revision == self.playing_revision
+            && popup.is_some_and(|p| p.app_id == self.app_id
+                && p.instance == self.popup_instance && matches!(p.stage, Stage::Launching))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartReceipt {
+    VerifiedGameWindow,
+    MatchedExternalStart,
+    Unmatched,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +64,87 @@ pub(crate) enum Preparation {
 }
 
 impl LaunchProgress {
+    /// Observe the exact client FIFO event *before* applying it to State.
+    /// Only the local Aurora/NoSteam launch route in the real private Odin
+    /// session uses Probe::wait -> LaunchUpdate::Started -> confirm_play;
+    /// desktop, official Steam and headless starts are not that witness.
+    pub(crate) fn observe_window_start(
+        &mut self, event: &client::Event, state: &client::State, popup: Option<&LaunchPopup>,
+    ) -> StartReceipt {
+        use client::{Event, LaunchMode};
+        self.window_mode = self.window_mode.filter(|b| b.matches(state, popup));
+        self.window_start = self.window_start.filter(|b| b.matches(state, popup));
+        match event {
+            Event::LaunchMode { app_id, mode } => {
+                self.window_start = None;
+                self.window_mode = popup.filter(|p| p.app_id == *app_id
+                    && matches!(p.stage, Stage::Launching)
+                    && state.steam_id != 0 && state.playing != Some(*app_id))
+                    .map(|p| PendingWindowStart {
+                        app_id: *app_id,
+                        account: state.steam_id,
+                        playing_revision: state.playing_revision,
+                        popup_instance: p.instance,
+                        local_observer: matches!(mode, LaunchMode::Aurora | LaunchMode::NoSteam { .. }),
+                    });
+            }
+            Event::GameLaunching { app_id } => {
+                // Preparation alone emits GameLaunching too. It is not a
+                // window-confirming local route until an explicit mode arrives.
+                self.window_start = self.window_mode.take().filter(|b| b.app_id == *app_id);
+            }
+            Event::GameStarted { app_id } => {
+                self.window_mode = None;
+                let matched = self.window_start.take().filter(|b| b.app_id == *app_id
+                    && state.launching == Some(*app_id) && state.playing != Some(*app_id));
+                return match matched {
+                    Some(b) if b.local_observer => StartReceipt::VerifiedGameWindow,
+                    Some(_) => StartReceipt::MatchedExternalStart,
+                    None => StartReceipt::Unmatched,
+                };
+            }
+            Event::GameStopped { app_id } => {
+                if self.window_start.is_some_and(|b| b.app_id == *app_id) {
+                    self.window_start = None;
+                }
+                self.window_mode = None;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::LaunchCancelled { app_id } => {
+                if self.window_start.is_some_and(|b| b.app_id == *app_id) {
+                    self.window_start = None;
+                }
+                self.window_mode = None;
+            }
+            Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_)
+            | Event::LoginCancelled | Event::ConnectionError { .. } => {
+                self.window_mode = None;
+                self.window_start = None;
+                self.progress_modal_owner = None;
+            }
+            Event::Error(_) | Event::AntiCheatWarning { .. } | Event::SteamHandoffRequested { .. } => {
+                self.window_mode = None;
+                self.window_start = None;
+            }
+            _ => { self.window_mode = None; }
+        }
+        StartReceipt::Unmatched
+    }
+
+    /// The last rendered composite modal flag can be cleared early only if
+    /// this exact progress popup actually owned it (not consent/failure/exit).
+    pub(crate) fn record_progress_modal(&mut self, popup: Option<&LaunchPopup>, owns: bool) {
+        self.progress_modal_owner = if owns { popup.map(|p| p.instance) } else { None };
+    }
+
+    pub(crate) fn take_owned_progress_modal(&mut self, popup: &LaunchPopup) -> bool {
+        if self.progress_modal_owner != Some(popup.instance) {
+            return false;
+        }
+        self.progress_modal_owner = None;
+        true
+    }
+
     pub(crate) fn observe(&mut self, event: &client::Event, launching: Option<AppId>) {
         use client::{Event, LaunchMode};
         self.current = self.current.filter(|(app, _)| Some(*app) == launching);
@@ -70,6 +181,8 @@ pub enum Stage {
 }
 
 pub struct LaunchPopup {
+    // Distinguish same-AppID retry/replacement even at the same frame time.
+    instance: u64,
     pub app_id: AppId,
     pub name: String,
     pub since: f64,
@@ -80,7 +193,10 @@ pub struct LaunchPopup {
 
 impl LaunchPopup {
     pub fn new(app_id: AppId, name: String, now: f64) -> Self {
+        static NEXT_INSTANCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         Self {
+            instance: NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             app_id,
             name,
             since: now,
@@ -89,6 +205,20 @@ impl LaunchPopup {
             failure_focus: FailureFocus::default(),
         }
     }
+}
+
+/// Return ownership of the composited progress modal, if any, while
+/// retiring the already verified matching popup synchronously.
+pub(crate) fn retire_verified_start(
+    popup: &mut Option<LaunchPopup>, progress: &mut LaunchProgress, app_id: AppId,
+    receipt: StartReceipt,
+) -> Option<bool> {
+    if receipt != StartReceipt::VerifiedGameWindow
+        || !popup.as_ref().is_some_and(|p| p.app_id == app_id && matches!(p.stage, Stage::Launching))
+    {
+        return None;
+    }
+    popup.take().map(|p| progress.take_owned_progress_modal(&p))
 }
 
 /// BP Play already issued the command. Do not launch twice or reset the focus/age
@@ -1108,6 +1238,89 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending_window(mode: client::LaunchMode) -> (LaunchProgress, client::State, Option<LaunchPopup>) {
+        use client::Event;
+        let mut progress = LaunchProgress::default();
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        let popup = Some(LaunchPopup::new(42, "Fixture".into(), 1.0));
+        for event in [Event::LaunchMode { app_id: 42, mode }, Event::GameLaunching { app_id: 42 }] {
+            assert_eq!(progress.observe_window_start(&event, &state, popup.as_ref()), StartReceipt::Unmatched);
+            state.apply(&event);
+        }
+        (progress, state, popup)
+    }
+
+    #[test]
+    fn verified_window_retires_exact_popup_without_paint_and_consumes_receipt() {
+        use client::{Event, LaunchMode};
+        for mode in [LaunchMode::Aurora, LaunchMode::NoSteam { reason: "fixture".into() }] {
+            for owns in [false, true] {
+                let (mut progress, mut state, mut popup) = pending_window(mode.clone());
+                progress.record_progress_modal(popup.as_ref(), owns);
+                let event = Event::GameStarted { app_id: 42 };
+                let receipt = progress.observe_window_start(&event, &state, popup.as_ref());
+                assert_eq!(receipt, StartReceipt::VerifiedGameWindow);
+                state.apply(&event);
+                assert_eq!(retire_verified_start(&mut popup, &mut progress, 42, receipt), Some(owns));
+                assert!(popup.is_none());
+                let duplicate = progress.observe_window_start(&event, &state, popup.as_ref());
+                assert_eq!(duplicate, StartReceipt::Unmatched);
+            }
+        }
+    }
+
+    #[test]
+    fn private_window_start_refuses_preparation_external_modes_and_wrong_app() {
+        use client::{Event, LaunchMode};
+        for mode in [LaunchMode::OfficialSteam { anti_cheat: "fixture".into() }, LaunchMode::HeadlessHost { steam_drm: false }] {
+            let (mut progress, state, mut popup) = pending_window(mode);
+            let receipt = progress.observe_window_start(&Event::GameStarted { app_id: 42 }, &state, popup.as_ref());
+            assert_eq!(receipt, StartReceipt::MatchedExternalStart);
+            assert_eq!(retire_verified_start(&mut popup, &mut progress, 42, receipt), None);
+            assert!(popup.is_some());
+        }
+        let (mut progress, mut state, mut popup) = pending_window(LaunchMode::Aurora);
+        let event = Event::GameLaunching { app_id: 42 };
+        progress.observe_window_start(&event, &state, popup.as_ref());
+        state.apply(&event);
+        assert_eq!(progress.observe_window_start(&Event::GameStarted { app_id: 42 }, &state, popup.as_ref()), StartReceipt::Unmatched);
+        let (mut progress, state, replacement) = pending_window(LaunchMode::Aurora);
+        popup = replacement;
+        let receipt = progress.observe_window_start(&Event::GameStarted { app_id: 7 }, &state, popup.as_ref());
+        assert_eq!(receipt, StartReceipt::Unmatched);
+        assert_eq!(retire_verified_start(&mut popup, &mut progress, 7, receipt), None);
+        assert_eq!(popup.as_ref().unwrap().app_id, 42);
+    }
+
+    #[test]
+    fn private_window_start_refuses_same_id_replacement_stale_account_revision_failure_and_cancel() {
+        use client::{Event, LaunchMode};
+        for change in 0..5 {
+            let (mut progress, mut state, mut popup) = pending_window(LaunchMode::Aurora);
+            progress.record_progress_modal(popup.as_ref(), true);
+            match change {
+                0 => popup = Some(LaunchPopup::new(42, "Replacement".into(), 1.0)),
+                1 => state.steam_id = 8,
+                2 => state.playing_revision = state.playing_revision.wrapping_add(1),
+                3 => popup.as_mut().unwrap().stage = Stage::Failed { message: "fixture".into(), preformatted: false },
+                _ => { progress.observe_window_start(&Event::Error("fixture".into()), &state, popup.as_ref()); }
+            }
+            let receipt = progress.observe_window_start(&Event::GameStarted { app_id: 42 }, &state, popup.as_ref());
+            assert_eq!(receipt, StartReceipt::Unmatched, "change {change}");
+            assert_eq!(retire_verified_start(&mut popup, &mut progress, 42, receipt), None);
+            assert!(popup.is_some());
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let (mut progress, mut state, popup) = pending_window(LaunchMode::Aurora);
+            let event = Event::LaunchCancelled { app_id: 42 };
+            progress.observe_window_start(&event, &state, popup.as_ref());
+            state.apply(&event);
+            assert_eq!(progress.observe_window_start(&Event::GameStarted { app_id: 42 }, &state, popup.as_ref()), StartReceipt::Unmatched);
+        }
+    }
 
     #[test]
     fn progress_only_offers_cancel_for_the_current_local_preparation() {

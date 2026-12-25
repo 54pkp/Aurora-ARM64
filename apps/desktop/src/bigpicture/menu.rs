@@ -153,6 +153,7 @@ impl View {
 struct Review {
     account: SteamId,
     playing: Option<AppId>,
+    playing_revision: u64,
     download_consent: Option<DownloadConsent>,
     power: Option<PowerReview>,
 }
@@ -207,6 +208,7 @@ fn review_snapshot(view: View, state: &client::State, power: &PowerStatus) -> (R
     let review = Review {
         account: state.steam_id,
         playing: state.playing,
+        playing_revision: state.playing_revision,
         download_consent: bound.then(|| DownloadConsent::capture(state)),
         power: power_review,
     };
@@ -623,7 +625,7 @@ impl Menu {
 
     // One draw separates a new prompt from confirmation. No idle timer.
     fn review(&mut self, state: &Review, in_game: bool) -> bool {
-        if self.view.confirm_id().is_none() {
+        if self.closing.is_some() || self.view.confirm_id().is_none() {
             return false;
         }
         let invalid = match self.view {
@@ -638,7 +640,8 @@ impl Menu {
             _ => in_game,
         };
         if invalid || self.reviewed.as_ref().is_some_and(|old|
-            old.account != state.account || old.playing != state.playing || old.power != state.power)
+            old.account != state.account || old.playing != state.playing || old.power != state.power
+                || (matches!(self.view, View::ConfirmStop(_)) && old.playing_revision != state.playing_revision))
         {
             self.blur();
             return false;
@@ -671,6 +674,25 @@ impl Menu {
         }
         self.reviewed = Some(state.clone());
         false
+    }
+
+    /// Called only after the shared confirmation/review gates accepted Stop.
+    /// Retire the matching drawer at dispatch, not on game/process exit.
+    fn confirmed_stop(&mut self, id: AppId, state: &client::State, now: f64, ready: bool) -> Option<Command> {
+        if !ready || self.closing.is_some() || self.view != View::ConfirmStop(id)
+            || state.playing != Some(id)
+            || !self.reviewed.as_ref().is_some_and(|r| r.account == state.steam_id
+                && r.playing == Some(id) && r.playing_revision == state.playing_revision)
+        {
+            return None;
+        }
+        self.closing = Some(now);
+        self.reviewed = None;
+        self.pad_target = None;
+        self.key_down = None;
+        self.key_requested = false;
+        self.press = false;
+        Some(Command::StopGame { app_id: id })
     }
 
     fn pointer_quarantined(&mut self, primary_down: bool, released: bool) -> bool {
@@ -1089,6 +1111,7 @@ pub(super) fn show_with_picture_scale(
     let action = action.filter(|_| active).filter(|action| {
         let expected = match action {
             MenuAction::System(kind) => View::ConfirmSystem(*kind),
+            MenuAction::Stop(id) => View::ConfirmStop(*id),
             MenuAction::ManagedDesktop => View::ConfirmDesktop,
             MenuAction::SignOut => View::ConfirmSignOut,
             MenuAction::Quit => View::ConfirmQuit,
@@ -1217,10 +1240,9 @@ pub(super) fn show_with_picture_scale(
             return;
         }
         Some(MenuAction::Stop(id)) => {
-            if f.app.state.playing == Some(id) {
-                f.app.client.send(Command::StopGame { app_id: id });
+            if let Some(command) = menu.confirmed_stop(id, &f.app.state, now, ready) {
+                f.app.client.send(command);
             }
-            menu.set_view(View::Main);
             ui.ctx().request_repaint();
         }
         Some(MenuAction::SignOut) => {
@@ -2666,6 +2688,7 @@ mod tests {
         let first_review = Review {
             account: 7,
             playing: None,
+            playing_revision: state.playing_revision,
             download_consent: Some(DownloadConsent::capture(&state)),
             power: None,
         };
@@ -2964,9 +2987,53 @@ mod power_tests {
     const STATE: Review = Review {
         account: 7,
         playing: Some(42),
+        playing_revision: 0,
         download_consent: None,
         power: None,
     };
+
+    #[test]
+    fn confirmed_stop_dispatch_retires_drawer_once_without_waiting_for_game_exit() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.playing = Some(42);
+        let power = PowerStatus::default();
+        let (review, _) = review_snapshot(View::ConfirmStop(42), &state, &power);
+        let mut menu = Menu::new(0.0);
+        menu.set_view(View::ConfirmStop(42));
+        assert!(!menu.review(&review, true));
+        assert!(menu.confirmed_stop(42, &state, 2.0, false).is_none());
+        assert!(menu.review(&review, true));
+        assert!(menu.permits_dispatch(View::ConfirmStop(42), &state, &power, true));
+        assert!(matches!(menu.confirmed_stop(42, &state, 2.0, true), Some(Command::StopGame { app_id: 42 })));
+        assert_eq!(menu.closing, Some(2.0));
+        assert_eq!(state.playing, Some(42));
+        assert!(menu.reviewed.is_none());
+        assert!(menu.confirmed_stop(42, &state, 2.1, true).is_none());
+    }
+
+    #[test]
+    fn confirmed_stop_never_dispatches_a_different_account_app_or_same_id_relaunch() {
+        for change in 0..3 {
+            let mut state = client::State::default();
+            state.steam_id = 7;
+            state.playing = Some(42);
+            let power = PowerStatus::default();
+            let (review, _) = review_snapshot(View::ConfirmStop(42), &state, &power);
+            let mut menu = Menu::new(0.0);
+            menu.set_view(View::ConfirmStop(42));
+            assert!(!menu.review(&review, true));
+            assert!(menu.review(&review, true));
+            match change {
+                0 => state.steam_id = 8,
+                1 => state.playing = Some(7),
+                _ => state.playing_revision = state.playing_revision.wrapping_add(1),
+            }
+            assert!(menu.confirmed_stop(42, &state, 2.0, true).is_none());
+            assert!(menu.closing.is_none());
+            assert!(!menu.permits_dispatch(View::ConfirmStop(42), &state, &power, true));
+        }
+    }
 
     fn fixture_consent(id: Option<AppId>) -> Option<DownloadConsent> {
         let mut state = client::State::default();
