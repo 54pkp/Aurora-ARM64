@@ -36,6 +36,9 @@ pub(super) mod gap16;
 #[path = "home_scene_paint.rs"]
 pub(super) mod home_scene_paint;
 
+#[path = "home_hero_motion.rs"]
+mod hero_motion;
+
 const MAX_BACKDROP_LRU: usize = 6;
 
 /// URI order only: the image loader still owns textures and can trim all of them on launch.
@@ -608,6 +611,7 @@ fn draw_inner_calibrated(
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
     if model.carousel.is_empty() {
+        hero_motion::clear(ui.ctx());
         clear_home_header_glow(ui.ctx());
         sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, None);
         if let Some(empty_action) = paint_empty_state(bp, ui, view, top, s, model.installed_ready)
@@ -985,20 +989,25 @@ fn draw_inner_calibrated(
     };
     let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit, calibrated_css, portrait_art);
     let mut glow_bound = false;
+    let mut hero_requested = false;
     let uri = hero_slot.and_then(|(painter, slot)| {
         let focus = bp.focus.current?;
-        let app = model.carousel.iter().find(|card| card.focus_id == focus && card.app_id != 0)?.app_id;
+        let index = model.carousel.iter().position(|card| card.focus_id == focus && card.app_id != 0)?;
+        let app = model.carousel[index].app_id;
+        hero_requested = true;
         let glow = measured_header
             .filter(|(owner, ..)| *owner == app)
             .and_then(|(_, featured, origin, card_rect)| {
                 live_capsule_glow(ui, app, featured, origin, layout_css, portrait_art, card_rect)
             });
         glow_bound = glow.is_some();
-        let urls = gap15::hero_urls(ui, portrait_art.map(|(root, rt, _)| (root, rt)), app);
-        let mut shapes = Vec::with_capacity(2);
-        let uri = paint_focused_home_hero(ui, hero, &urls, |mesh| {
-            shapes.push(egui::Shape::mesh(mesh));
-        });
+        let moving = !input.reduced_motion && ui.is_enabled() && ui.opacity() >= 0.99
+            && !home_covered(bp) && !home_under_drawer(bp) && !bp.launch_dialog
+            && bp.shortcut_picker.is_none() && super::super::handoff::focused(ui.ctx())
+            && !hero_motion::power_saver();
+        let mut shapes = Vec::with_capacity(3);
+        let uri = hero_motion::paint(ui, hero, &model.carousel, index, portrait_art,
+            input.now, layout_css, moving, bp.home_backdrop.is_none(), &mut shapes);
         shapes.extend(glow);
         match shapes.len() {
             0 => {}
@@ -1007,6 +1016,7 @@ fn draw_inner_calibrated(
         }
         uri
     });
+    if !hero_requested { hero_motion::clear(ui.ctx()); }
     if !glow_bound { clear_home_header_glow(ui.ctx()); }
     sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, uri);
     result
@@ -1893,6 +1903,7 @@ fn home_big_art_stage_height(viewport_height: f32, scale: f32) -> f32 {
         viewport_height, super::chrome::home_css_unit(primitives::sanitize_scale(scale)))
 }
 
+#[cfg(test)]
 fn home_hero_mesh(texture: egui::load::SizedTexture, rect: Rect, clip: Rect) -> Option<Mesh> {
     home_scene_paint::big_art_mesh(texture.id, texture.size, rect, rect, clip)
 }
@@ -1978,27 +1989,13 @@ fn home_hero_uri(url: &str, logical_size: egui::Vec2, pixels_per_point: f32) -> 
     w::sized_url(url, vec2(pixels.x.clamp(1.0, 2048.0), pixels.y.clamp(1.0, 1536.0)), false)
 }
 
+#[cfg(test)]
 fn paint_focused_home_hero(
     ui: &Ui, rect: Rect, urls: &[String], paint: impl FnOnce(Mesh),
 ) -> Option<String> {
-    let clip = ui.clip_rect();
-    if !primitives::rect_is_finite(rect.intersect(clip)) { return None; }
-    for url in urls {
-        // The full art box, not its intersection with the scroll clip,
-        // owns the request size; scrolling must not re-key the texture.
-        let uri = home_hero_uri(url, rect.size(), ui.ctx().pixels_per_point());
-        match ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
-            Ok(egui::load::TexturePoll::Ready { texture }) => {
-                if let Some(mesh) = home_hero_mesh(texture, rect, clip) {
-                    paint(mesh);
-                    return Some(uri);
-                }
-            }
-            Ok(egui::load::TexturePoll::Pending { .. }) => return Some(uri),
-            Err(_) => {} // Only try another Hero source for this same game.
-        }
-    }
-    None
+    let (texture, uri, _) = hero_motion::poll_urls(ui, rect, urls);
+    if let Some(mesh) = texture.and_then(|tex| home_hero_mesh(tex, rect, ui.clip_rect())) { paint(mesh); }
+    uri
 }
 
 /// Pre-compensate the shared painter without changing the actual card/focus
@@ -4151,6 +4148,40 @@ mod tests {
         fn forget(&self, _: &str) {}
         fn forget_all(&self) {}
         fn byte_size(&self) -> usize { 0 }
+    }
+
+
+    #[test]
+    fn w112_hero_three_nodes_waits_then_crossfades_and_suppresses_hidden_preload(){
+        let model=sample_home_model(HomeTab::WhatsNew);
+        let ctx=egui::Context::default();
+        let rect=Rect::from_min_size(Pos2::ZERO,vec2(960.0,400.0));
+        let urls:Vec<_>=model.carousel.iter().map(|c|home_hero_uri(&art::hero(c.app_id),rect.size(),1.0)).collect();
+        let loader=std::sync::Arc::new(HeroTestLoader{assets:std::sync::Mutex::new(urls.iter().enumerate().map(|(n,u)|(u.clone(),HeroTestState::Ready(200+n as u64))).collect()),calls:Default::default()});
+        ctx.add_texture_loader(loader.clone());
+        let run=|i:usize,t:f64,moving:bool| {
+            loader.calls.lock().unwrap().clear();
+            let mut meshes=Vec::new();
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),time:Some(t),..Default::default()},|ui|{
+                ui.set_clip_rect(rect);let mut shapes=Vec::new();
+                let _=hero_motion::paint(ui,rect,&model.carousel,i,None,t,1.0,moving,false,&mut shapes);
+                for shape in shapes {if let egui::Shape::Mesh(m)=shape{meshes.push(m);}}
+            });
+            out.textures_delta.clear();
+            (meshes,loader.calls.lock().unwrap().clone())
+        };
+        let(first,calls)=run(0,0.0,true);
+        assert_eq!(first.len(),1);assert_eq!(first[0].texture_id,egui::TextureId::Managed(200));assert!(calls.contains(&urls[1]));
+        loader.assets.lock().unwrap()[1].1=HeroTestState::Pending;
+        let(pending,_)=run(1,1.0,true);assert_eq!(pending.len(),1);assert_eq!(pending[0].texture_id,egui::TextureId::Managed(200));
+        loader.assets.lock().unwrap()[1].1=HeroTestState::Ready(201);
+        let(start,_)=run(1,1.1,true);assert_eq!(start.len(),1);assert_eq!(start[0].texture_id,egui::TextureId::Managed(200));
+        let(mid,_)=run(1,1.25,true);
+        assert_eq!(mid.iter().map(|m|m.texture_id).collect::<Vec<_>>(),[egui::TextureId::Managed(200),egui::TextureId::Managed(201)]);
+        assert!(mid.iter().all(|m|m.vertices.iter().map(|v|v.color.a()).max().is_some_and(|v|v>0 && v<255)));
+        let(end,_)=run(1,1.6,true);assert_eq!(end.len(),1);assert_eq!(end[0].texture_id,egui::TextureId::Managed(201));
+        let(_,back)=run(0,2.0,true);assert_eq!(back,[urls[0].clone()],"no negative preload index");
+        let(frozen,calls)=run(1,3.0,false);assert_eq!(frozen.len(),1);assert_eq!(frozen[0].texture_id,egui::TextureId::Managed(201));assert_eq!(calls,[urls[1].clone()]);
     }
 
     #[test]
