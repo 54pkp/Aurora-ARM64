@@ -46,6 +46,9 @@ pub(super) struct TerminalRejections {
     public_stub_observed: BTreeSet<AppId>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) denied_or_unknown_packages: BTreeSet<u32>,
+    // Wire-batch evidence only. Never deserialize, or accumulate in extend().
+    #[serde(skip)]
+    fresh_explicit_public_denied: BTreeSet<AppId>,
 }
 
 impl TerminalRejections {
@@ -74,6 +77,7 @@ impl TerminalRejections {
     // Only a usable positive library row or independently verified withdrawal
     // clears the protection. Re-fetching or another negative result does not.
     fn clear_public_stub(&mut self, id: &AppId) {
+        self.fresh_explicit_public_denied.remove(id);
         self.public_stub_denied.remove(id);
         self.public_stub_observed.remove(id);
     }
@@ -111,6 +115,7 @@ impl TerminalRejections {
     }
 
     fn remove(&mut self, id: &AppId) {
+        self.fresh_explicit_public_denied.remove(id);
         self.denied_missing_token.remove(id);
         self.inline_rejected.remove(id);
         if self.public_stub_denied.remove(id) {
@@ -143,6 +148,8 @@ impl TerminalRejections {
         self.denied_missing_token.retain(|id| keep(id));
         self.inline_rejected.retain(|id| keep(id));
         self.public_stub_denied.retain(|id| self.denied_missing_token.contains(id) || self.inline_rejected.contains(id));
+        self.fresh_explicit_public_denied.retain(|id| self.public_stub_denied.contains(id)
+            && self.denied_missing_token.contains(id));
     }
 
     fn retain_packages(&mut self, mut keep: impl FnMut(&u32) -> bool) {
@@ -206,9 +213,68 @@ struct Cache {
     /// Explicit server-side terminal rejections (denied_missing_token / inline_rejected / denied_or_unknown_packages).
     #[serde(default, skip_serializing_if = "TerminalRejections::is_serializable_empty")]
     terminal_rejections: TerminalRejections,
+    // This authenticated refresh only. Never persisted or reused across attempts.
+    #[serde(skip)]
+    public_confirmation: Option<PublicConfirmation>,
+}
+
+#[derive(Default)]
+struct PublicConfirmation {
+    main: HashSet<AppId>,
+    reconfirmed: HashSet<AppId>,
+    poisoned: HashSet<AppId>,
+    pending: HashSet<AppId>,
+}
+
+impl PublicConfirmation {
+    fn new(prior: &BTreeSet<AppId>) -> Self {
+        // Legacy persisted provenance conflates clean and dirty denials.
+        // It cannot be counted or laundered as a fresh witness.
+        Self { poisoned: prior.iter().copied().collect(), ..Default::default() }
+    }
+
+    fn begin(&mut self, ids: &[AppId], previous: &HashSet<AppId>) {
+        // Dropped futures/deadlines leave outstanding requests; a later
+        // batch must never launder such an incomplete receipt.
+        self.poisoned.extend(self.pending.drain());
+        for &id in ids {
+            if previous.contains(&id) {
+                self.reconfirmed.remove(&id);
+                self.pending.insert(id);
+            }
+        }
+    }
+
+    fn observe(&mut self, expected: &[AppId], terminal: &TerminalRejections, adaptive: bool) {
+        for id in expected {
+            if !self.pending.remove(id) { continue; }
+            if !terminal.fresh_explicit_public_denied.contains(id) {
+                self.poisoned.insert(*id);
+                self.main.remove(id);
+                self.reconfirmed.remove(id);
+            } else if !self.poisoned.contains(id) {
+                if adaptive {
+                    if self.main.contains(id) { self.reconfirmed.insert(*id); }
+                } else {
+                    self.main.insert(*id);
+                }
+            }
+        }
+    }
+
+    fn permits(&self, id: &AppId) -> bool {
+        self.main.contains(id) && self.reconfirmed.contains(id)
+            && !self.poisoned.contains(id) && !self.pending.contains(id)
+    }
 }
 
 impl Cache {
+    fn blocks_previous_settlement(&self, id: &AppId) -> bool {
+        self.terminal_rejections.has_public_stub(id)
+            && !(self.terminal_rejections.denied_missing_token.contains(id)
+                && self.public_confirmation.as_ref().is_some_and(|proof| proof.permits(id)))
+    }
+
     fn matches_language(&self, language: &str) -> bool {
         // Empty on pre-localization caches. Do not reuse untranslated names.
         !self.language.is_empty() && self.language == language
@@ -527,9 +593,9 @@ impl Gaps {
             if visible.contains(&id) || withdrawn.contains(&id) {
                 continue;
             }
-            if cache.terminal_rejections.has_public_stub(&id) {
-                // The new terminal stub classification is only catalog coverage
-                // for previously unseen apps; never retire a visible library row.
+            if cache.blocks_previous_settlement(&id) {
+                // Previously visible public stubs need independent current
+                // confirmation before entering the unchanged NO-WIPE gate.
                 public_stub_previous.insert(id);
                 unexplained.insert(id);
                 gaps.apps.insert(id);
@@ -693,7 +759,12 @@ pub(super) async fn resolve(
     if let Some(c) = &prior {
         previous.extend(c.apps.iter().map(|app| app.app_id));
     }
-    let base_cache = sweepable_cache(prior, language);
+    let authenticated = steam_id != 0 && conn.steam_id() == steam_id
+        && conn.is_logged_on() && !conn.is_closed();
+    let mut base_cache = sweepable_cache(prior, language);
+    if let Some(cache) = &mut base_cache {
+        cache.public_confirmation = authenticated.then(|| PublicConfirmation::new(&prior_public_stubs));
+    }
     let can_incremental = base_cache.as_ref().is_some_and(|c| is_incremental_window(c, now));
     let since = if can_incremental { base_cache.as_ref().map_or(0, |c| c.change_number) } else { 0 };
     let changes = changes_since(conn, since).await;
@@ -707,7 +778,7 @@ pub(super) async fn resolve(
             let (c, dirty_apps, kept_apps) = full_with_metadata_sweep(conn, licenses, c, language, &previous, &manual_membership_ready).await?;
             (c, format!("meta_data_only sweep ({dirty_apps} dirty, {kept_apps} unchanged)"))
         }
-        _ => (full(conn, licenses, language, &previous, prior_public_stubs, &manual_membership_ready).await?, "full refresh".to_string()),
+        _ => (full(conn, licenses, language, &previous, prior_public_stubs, authenticated, &manual_membership_ready).await?, "full refresh".to_string()),
     };
     let mut cache = cache;
     let withdrawn_before_retry = withdrawn_apps(&previous_packages, &cache.packages, licenses);
@@ -753,6 +824,10 @@ pub(super) async fn resolve(
         if let Ok(ch) = changes_since(conn, 0).await {
             current = ch.current_change_number();
         }
+    }
+    // Evidence belongs to this live authenticated connection only.
+    if conn.steam_id() != steam_id || !conn.is_logged_on() || conn.is_closed() {
+        cache.public_confirmation = None;
     }
     cache.owner = steam_id;
     cache.change_number = current;
@@ -818,7 +893,8 @@ async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsCh
 
 /// Everything, from scratch.
 async fn full(conn: &Connection, licenses: &[(u32, u64)], language: &str, previous: &HashSet<AppId>,
-    prior_public_stubs: BTreeSet<AppId>, membership:&(impl Fn(HashSet<AppId>,bool)+Sync)) -> Result<Cache> {
+    prior_public_stubs: BTreeSet<AppId>, authenticated: bool,
+    membership:&(impl Fn(HashSet<AppId>,bool)+Sync)) -> Result<Cache> {
     let pkg_reply = package_apps_detailed(conn, licenses).await?;
     let ids: BTreeSet<AppId> = pkg_reply.packages.values().flatten().copied().collect();
     tracing::info!(
@@ -829,6 +905,7 @@ async fn full(conn: &Connection, licenses: &[(u32, u64)], language: &str, previo
     );
     let mut cache = Cache {
         full_at: unix_now(),
+        public_confirmation: authenticated.then(|| PublicConfirmation::new(&prior_public_stubs)),
         terminal_rejections: TerminalRejections {
             public_stub_observed: prior_public_stubs,
             ..Default::default()
@@ -1351,7 +1428,7 @@ fn protected_licensed_previous(cache: &Cache, previous: &HashSet<AppId>) -> Hash
     let visible: HashSet<_> = cache.apps.iter().map(|app| app.app_id).collect();
     cache.packages.values().flatten().copied()
         .filter(|id| previous.contains(id) && !visible.contains(id)
-            && cache.terminal_rejections.has_public_stub(id))
+            && cache.blocks_previous_settlement(id))
         .collect()
 }
 
@@ -1386,7 +1463,7 @@ where
             .count();
         let pass = if !missing_apps.is_empty() {
             fetch_catalog_batches_counted_policy(cache, &missing_apps, previous, batch_size, parallel,
-                after_pkgs >= before_pkgs, &apps).await
+                (after_pkgs >= before_pkgs).then_some(1), true, &apps).await
         } else { CatalogPassStats::default() };
         let mut remaining = Gaps::from_cache(cache, licenses).apps;
         remaining.extend(protected_licensed_previous(cache, previous));
@@ -1505,14 +1582,14 @@ where
     F: Fn(Vec<AppId>) -> Fut + Send + Sync,
     Fut: std::future::Future<Output = Result<CatalogBatchReply>> + Send,
 {
-    // Initial full/incremental requests retain their existing budget and
-    // behavior; only the adaptive recovery wave gets the stall cutoff.
-    fetch_catalog_batches_counted_policy(cache,ids,previous,batch_size,parallel,false,apps).await;
+    // The main pass stops after two consecutive complete stalled windows,
+    // not a single fluctuation. Normal and isolated sessions share this path.
+    fetch_catalog_batches_counted_policy(cache,ids,previous,batch_size,parallel,Some(2),false,apps).await;
 }
 
 async fn fetch_catalog_batches_counted_policy<F, Fut>(
     cache: &mut Cache, ids: &[AppId], previous: &HashSet<AppId>,
-    batch_size: usize, parallel: usize, stop_stalled: bool, apps: F,
+    batch_size: usize, parallel: usize, stall_window_limit: Option<usize>, adaptive: bool, apps: F,
 ) -> CatalogPassStats
 where
     F: Fn(Vec<AppId>) -> Fut + Send + Sync,
@@ -1521,6 +1598,9 @@ where
     use futures_util::stream::{self, StreamExt};
     let batch_size = batch_size.max(1);
     let parallel = parallel.max(1);
+    if let Some(proof) = &mut cache.public_confirmation {
+        proof.begin(ids, previous);
+    }
     let chunks: Vec<_> = ids.chunks(batch_size).map(|chunk| chunk.to_vec()).collect();
     let total_batches = chunks.len();
     let batches = stream::iter(chunks.into_iter().map(move |chunk| {
@@ -1543,6 +1623,7 @@ where
     let mut window_requested = 0usize;
     let mut window_no_host = 0usize;
     let mut window_progress = false;
+    let mut consecutive_stalled_windows = 0usize;
     while let Some((chunk, result)) = batches.next().await {
         completed_batches += 1;
         window_batches += 1;
@@ -1562,6 +1643,9 @@ where
                 unknown.retain(|id| expected.contains(id) && !seen.contains(id));
                 terminal.retain(|id| expected.contains(id) && !seen.contains(id) && !unknown.contains(id));
                 terminal.public_stub_observed.retain(|id| expected.contains(id));
+                if let Some(proof) = &mut cache.public_confirmation {
+                    proof.observe(&chunk, &terminal, adaptive);
+                }
                 meta.retain(|id, _| expected.contains(id) && (seen.contains(id) || unknown.contains(id)));
                 let terminal_counts = terminal.counts();
                 terminal_totals.denied_missing_token += terminal_counts.denied_missing_token;
@@ -1579,8 +1663,16 @@ where
                 window_progress |= progressed;
                 record_catalog_apps_with_meta(cache, apps, unknown, terminal, meta, previous);
             }
-            Ok(Err(_)) => failures += 1,
+            Ok(Err(_)) => {
+                if let Some(proof) = &mut cache.public_confirmation {
+                    proof.observe(&chunk, &TerminalRejections::default(), adaptive);
+                }
+                failures += 1;
+            }
             Err(_) => {
+                if let Some(proof) = &mut cache.public_confirmation {
+                    proof.observe(&chunk, &TerminalRejections::default(), adaptive);
+                }
                 failures += 1;
                 timeouts += 1;
             }
@@ -1588,7 +1680,13 @@ where
         // Evaluate complete parallel windows, not the entire pass's latched
         // progress boolean: an early positive must not hide a later stall.
         if window_batches >= parallel || completed_batches == total_batches {
-            if stop_stalled && stalled_no_host(window_requested, window_no_host, window_progress) {
+            if stalled_no_host(window_requested, window_no_host, window_progress)
+                && (adaptive || window_batches == parallel) {
+                consecutive_stalled_windows += 1;
+            } else {
+                consecutive_stalled_windows = 0;
+            }
+            if stall_window_limit.is_some_and(|limit| consecutive_stalled_windows >= limit) {
                 pass.stopped_for_no_host = true;
                 break;
             }
@@ -1611,12 +1709,14 @@ where
 }
 
 async fn catalog_app_info_counted(conn: &Connection, ids: &[AppId], language: &str) -> Result<CatalogBatchReply> {
-    let (tokens, denied, mut token_counts) = app_tokens_with_denied(conn, ids).await?;
+    let owner = conn.steam_id();
+    let authenticated = owner != 0 && conn.is_logged_on() && !conn.is_closed();
+    let (tokens, denied, mut token_counts, clean_denied) = app_tokens_with_denied_evidence(conn, ids).await?;
     tracing::debug!(requested = ids.len(), ?token_counts,
         "PICS catalog access token coverage (no token values)");
     let replies = fetch_catalog_app_info_chunks(conn, ids, &tokens).await?;
     let http = pics_http();
-    let (apps, unknown, terminal, meta, retry_tokens, counts) = resolve_app_info_with_zero_token_retry(
+    let (apps, unknown, mut terminal, meta, retry_tokens, counts) = resolve_app_info_with_zero_token_retry(
         replies,
         &tokens,
         &denied,
@@ -1630,6 +1730,13 @@ async fn catalog_app_info_counted(conn: &Connection, ids: &[AppId], language: &s
         },
     )
     .await;
+    // Any credential row for this explicit denial (zero, incomplete,
+    // contradictory) disqualifies it. Inner retry merges cannot add witnesses.
+    if authenticated && conn.steam_id() == owner && conn.is_logged_on() && !conn.is_closed() {
+        terminal.fresh_explicit_public_denied.retain(|id| clean_denied.contains(id));
+    } else {
+        terminal.fresh_explicit_public_denied.clear();
+    }
     token_counts.merge(&retry_tokens);
     Ok(CatalogBatchReply { apps, unknown, terminal, meta, tokens: token_counts, counts })
 }
@@ -1991,8 +2098,31 @@ async fn package_apps_detailed(conn: &Connection, licenses: &[(u32, u64)]) -> Re
 async fn app_tokens_with_denied(
     conn: &Connection, ids: &[AppId],
 ) -> Result<(HashMap<AppId, u64>, HashSet<AppId>, TokenCounts)> {
+    let (tokens, denied, counts, _) = app_tokens_with_denied_evidence(conn, ids).await?;
+    Ok((tokens, denied, counts))
+}
+
+// Credential rows of any value (including missing or zero values) conflict
+// with an explicit denial receipt. An unidentifiable row taints the chunk.
+fn clean_explicit_token_denials(
+    denied: &HashSet<AppId>, credential_ids: impl IntoIterator<Item = Option<AppId>>,
+) -> HashSet<AppId> {
+    let mut clean = denied.clone();
+    for id in credential_ids {
+        match id {
+            Some(id) if id != 0 => { clean.remove(&id); }
+            _ => return HashSet::new(),
+        }
+    }
+    clean
+}
+
+async fn app_tokens_with_denied_evidence(
+    conn: &Connection, ids: &[AppId],
+) -> Result<(HashMap<AppId, u64>, HashSet<AppId>, TokenCounts, HashSet<AppId>)> {
     let mut out = HashMap::new();
     let mut all_denied = HashSet::new();
+    let mut clean_denied = HashSet::new();
     let mut counts = TokenCounts::default();
     for chunk in ids.chunks(500) {
         let resp: CMsgClientPicsAccessTokenResponse = pics_single_reply(conn,
@@ -2000,6 +2130,7 @@ async fn app_tokens_with_denied(
             &CMsgClientPicsAccessTokenRequest { appids: chunk.to_vec(), packageids: vec![] }).await?;
         let expected: HashSet<_> = chunk.iter().copied().collect();
         let mut denied: HashSet<_> = resp.app_denied_tokens.into_iter().filter(|id| expected.contains(id)).collect();
+        let clean_for_chunk = clean_explicit_token_denials(&denied, resp.app_access_tokens.iter().map(|token| token.appid));
         let mut conflicting = HashSet::new();
         for token in resp.app_access_tokens {
             let Some(id) = token.appid.filter(|id| expected.contains(id)) else { continue };
@@ -2016,13 +2147,14 @@ async fn app_tokens_with_denied(
         counts.requested += expected.len();
         counts.denied += denied.len();
         counts.conflicts += conflicting.len();
+        clean_denied.extend(clean_for_chunk.intersection(&denied).copied());
         all_denied.extend(denied);
         tracing::debug!(requested = expected.len(), denied = all_denied.len(), conflicts = conflicting.len(),
             "PICS token reply classification");
     }
     counts.present = out.len();
     counts.zero_tokens = out.values().filter(|&&v| v == 0).count();
-    Ok((out, all_denied, counts))
+    Ok((out, all_denied, counts, clean_denied))
 }
 
 async fn app_tokens(conn: &Connection, ids: &[AppId]) -> Result<HashMap<AppId, u64>> {
@@ -2543,6 +2675,10 @@ fn app_info_rows_with_policy(
     let mut denied_missing = BTreeSet::new();
     let mut unconfirmed_missing = HashSet::new();
     let mut public_body = HashSet::new();
+    let mut empty_missing = HashSet::new();
+    let mut metadata_rows = HashSet::new();
+    let mut public_body_hashes = HashMap::new();
+    let mut differing_public_bodies = HashSet::new();
     let mut full_missing = HashSet::new();
     let mut full_not_missing = HashSet::new();
     let mut malformed_missing = HashSet::new();
@@ -2561,6 +2697,8 @@ fn app_info_rows_with_policy(
             counts.metadata_packets += usize::from(metadata);
             if !metadata {
                 unknown.extend(resp.unknown_appids.into_iter().filter(|id| expected.contains(id)));
+            } else {
+                metadata_rows.extend(resp.unknown_appids.into_iter().filter(|id| expected.contains(id)));
             }
             let packet_host = resp.http_host.as_deref().filter(|h| !h.is_empty());
             let omitted = packet_host.is_none();
@@ -2574,7 +2712,9 @@ fn app_info_rows_with_policy(
                 let id = app.appid();
                 if id == 0 || !expected.contains(&id) { counts.foreign_rows += 1; continue; }
                 has_record.insert(id);
+                if metadata { metadata_rows.insert(id); }
                 counts.only_public += usize::from(app.only_public());
+                if for_catalog && app.only_public() { public_body.insert(id); }
                 let change_number = app.change_number();
                 if for_catalog && app.missing_token() {
                     counts.missing_token += 1;
@@ -2584,11 +2724,18 @@ fn app_info_rows_with_policy(
                             // Even malformed/public-body evidence stays out of normal
                             // ownership parsing and cannot be settled by a duplicate.
                             public_body.insert(id);
+                            let digest: [u8; 20] = Sha1::digest(buf).into();
+                            if public_body_hashes.insert(id, digest).is_some_and(|old| old != digest) {
+                                differing_public_bodies.insert(id);
+                            }
                             if !app.only_public() || !public_denial_body_matches(id, buf) {
                                 malformed_missing.insert(id);
                                 unconfirmed_missing.insert(id);
                                 continue;
                             }
+                        } else {
+                            empty_missing.insert(id);
+                            if app.only_public() { public_body.insert(id); }
                         }
                         if denied_tokens.contains(&id) {
                             denied_missing.insert(id);
@@ -2602,6 +2749,13 @@ fn app_info_rows_with_policy(
                     continue;
                 }
                 if !metadata { full_not_missing.insert(id); }
+                // A public-only row is not owned catalog metadata even when
+                // the server omitted or contradicted the missing bit.
+                if for_catalog && app.only_public() {
+                    public_body.insert(id);
+                    unconfirmed_missing.insert(id);
+                    continue;
+                }
                 let sha_opt = app.sha.filter(|sha| sha.len() == 20);
                 let body = (!metadata).then_some(app.buffer.as_deref()).flatten().filter(|b| !b.is_empty());
                 if let Some(buf) = body {
@@ -2668,6 +2822,13 @@ fn app_info_rows_with_policy(
         if !inline.contains(&id) && !has_remote.contains(&id) && !unknown.contains(&id) && !conflict.contains(&id) {
             terminal.insert_denied_missing_token(id);
             if public_body.contains(&id) { terminal.public_stub_denied.insert(id); }
+            // Only this final wire classification can emit evidence.
+            if denied_tokens.contains(&id) && public_body_hashes.contains_key(&id)
+                && !confirmed_zero_tokens.contains(&id) && !empty_missing.contains(&id)
+                && !metadata_rows.contains(&id) && !differing_public_bodies.contains(&id)
+                && !unconfirmed_missing.contains(&id) {
+                terminal.fresh_explicit_public_denied.insert(id);
+            }
             if zero_denied.contains(&id) { counts.zero_token_denied_missing_token += 1; }
         } else if !inline.contains(&id) && !has_remote.contains(&id) {
             unconfirmed_missing.insert(id);
@@ -3604,7 +3765,7 @@ mod tests {
         let ids: Vec<_> = (2..=1000).collect();
         let calls = AtomicUsize::new(0);
         let pass = fetch_catalog_batches_counted_policy(&mut cache,&ids,&HashSet::from([1]),
-            100,2,true, |chunk| {
+            100,2,Some(1),true, |chunk| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 async move {
                     let apps: Vec<_> = chunk.iter().copied().filter(|id| *id == 2).map(app).collect();
@@ -3617,6 +3778,288 @@ mod tests {
         assert!(calls.load(Ordering::SeqCst) <= 5, "early success must not mask the next blocked window");
         assert_eq!(cache.apps.len(),2);
         assert_eq!(Gaps::from_cache(&cache,&[(1,0)]).transient_missing_apps(),998);
+    }
+
+
+    fn w115_public_reply(
+        id: super::AppId, missing: Option<bool>, only_public: bool, body: Option<Vec<u8>>,
+        explicit: bool, zero: bool,
+    ) -> super::CatalogBatchReply {
+        use super::*;
+        use c_msg_client_pics_product_info_response::AppInfo;
+        let response = CMsgClientPicsProductInfoResponse { apps: vec![AppInfo {
+            appid: Some(id), missing_token: missing, only_public: Some(only_public),
+            buffer: body, ..Default::default()
+        }], ..Default::default() };
+        let denied = if explicit { HashSet::from([id]) } else { HashSet::new() };
+        let zeros = if zero { HashSet::from([id]) } else { HashSet::new() };
+        let (apps, locators, unknown, terminal, meta, _, counts) = app_info_rows_with_policy(
+            vec![(HashSet::from([id]), vec![response])], "english", true, &denied, &zeros);
+        assert!(locators.is_empty());
+        CatalogBatchReply { apps, unknown, terminal, meta, counts, ..Default::default() }
+    }
+
+    fn w115_body(id: super::AppId) -> Vec<u8> {
+        format!(r#""appinfo" {{ "appid" "{id}" "common" {{ "name" "Public fixture" "type" "Game" }} "depots" {{ "branches" {{ "public" {{ "buildid" "1" }} }} }} }}"#).into_bytes()
+    }
+
+    fn w115_clean(id: super::AppId) -> super::CatalogBatchReply {
+        w115_public_reply(id, Some(true), true, Some(w115_body(id)), true, false)
+    }
+
+    fn w115_cache(total: super::AppId) -> super::Cache {
+        use super::*;
+        Cache { packages: BTreeMap::from([(1, (1..=total).collect())]),
+            public_confirmation: Some(PublicConfirmation::new(&BTreeSet::new())),
+            ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn w115_21074_previous_two_public_three_inline_reconfirm_once() {
+        use super::*;
+        use super::cache_tests::app;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let previous: HashSet<AppId> = (1..=21_074).collect();
+        let ids: Vec<AppId> = (1..=21_468).collect();
+        let licenses = [(1, 0)];
+        let mut cache = w115_cache(21_468);
+        let reply = |chunk: Vec<AppId>| async move {
+            let mut rows = CatalogBatchReply::default();
+            for id in chunk {
+                match id {
+                    1..=21_069 => rows.apps.push(app(id)),
+                    21_070..=21_071 | 21_075..=21_276 => {
+                        let mut clean = w115_clean(id).terminal;
+                        rows.terminal.denied_missing_token.append(&mut clean.denied_missing_token);
+                        rows.terminal.public_stub_denied.append(&mut clean.public_stub_denied);
+                        rows.terminal.public_stub_observed.append(&mut clean.public_stub_observed);
+                        rows.terminal.fresh_explicit_public_denied.append(&mut clean.fresh_explicit_public_denied);
+                    }
+                    21_072..=21_074 => rows.terminal.insert_inline_rejected(id),
+                    _ => { rows.unknown.insert(id); }
+                }
+            }
+            Ok(rows)
+        };
+        fetch_catalog_batches_counted(&mut cache, &ids, &previous, 200, 4, &reply).await;
+        let gaps = Gaps::for_refresh(&cache, &licenses, &previous, &HashSet::new());
+        assert_eq!(gaps.apps, (21_070..=21_074).collect::<HashSet<_>>());
+        assert_eq!(gaps.unexplained_previous.len(), 5);
+        assert_eq!(gaps.terminal_rejections().denied_missing_token, 202);
+        assert_eq!(gaps.terminal_rejections().inline_rejected, 0);
+        cache.terminal_rejections.retain(|id| !gaps.apps.contains(id));
+        let calls = AtomicUsize::new(0);
+        retry_catalog_gaps_adaptive_detailed(&mut cache, &licenses, &previous, Duration::ZERO,
+            || false, |_| async { panic!("package already verified") }, |chunk| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(chunk, (21_070..=21_074).collect::<Vec<_>>());
+                reply(chunk)
+            }).await.unwrap();
+        let gaps = Gaps::for_refresh(&cache, &licenses, &previous, &HashSet::new());
+        assert!(gaps.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.apps.len(), 21_069);
+        assert_eq!(gaps.terminal_rejections().denied_missing_token, 204);
+        assert_eq!(gaps.terminal_rejections().inline_rejected, 3);
+        assert!(cache.apps.iter().all(|a| a.app_id <= 21_069));
+        let encoded = serde_json::to_string(&cache).unwrap();
+        assert!(!encoded.contains("public_confirmation") && !encoded.contains("fresh_explicit_public_denied"));
+        let decoded: Cache = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.public_confirmation.is_none());
+        assert!(!Gaps::for_refresh(&decoded, &licenses, &previous, &HashSet::new()).is_empty(),
+            "complete proof is not transferable into a new refresh");
+    }
+
+    #[tokio::test]
+    async fn w115_same_batch_and_legacy_cache_do_not_supply_second_witness() {
+        use super::*;
+        use super::cache_tests::app;
+        use c_msg_client_pics_product_info_response::AppInfo;
+        let previous: HashSet<AppId> = (1..=100).collect();
+        let mut cache = w115_cache(100);
+        cache.apps = (1..100).map(app).collect();
+        let reply = |_| async {
+            let row = AppInfo { appid: Some(100), missing_token: Some(true), only_public: Some(true),
+                buffer: Some(w115_body(100)), ..Default::default() };
+            let (apps, _, unknown, terminal, meta, _, counts) = app_info_rows_with_policy(
+                vec![(HashSet::from([100]), vec![CMsgClientPicsProductInfoResponse {
+                    apps: vec![row.clone(), row], ..Default::default()
+                }])], "english", true, &HashSet::from([100]), &HashSet::new());
+            assert_eq!(terminal.fresh_explicit_public_denied.len(), 1);
+            Ok(CatalogBatchReply { apps, unknown, terminal, meta, counts, ..Default::default() })
+        };
+        fetch_catalog_batches_counted(&mut cache, &[100], &previous, 1, 1, &reply).await;
+        assert!(cache.blocks_previous_settlement(&100));
+        assert!(!Gaps::for_refresh(&cache, &[(1,0)], &previous, &HashSet::new()).is_empty());
+        let encoded = serde_json::to_string(&cache).unwrap();
+        let mut decoded: Cache = serde_json::from_str(&encoded).unwrap();
+        let prior = decoded.terminal_rejections.public_stub_provenance();
+        decoded.public_confirmation = Some(PublicConfirmation::new(&prior));
+        decoded.terminal_rejections.retain(|id| *id != 100);
+        // Only a retry on a new refresh: even valid duplicated current rows cannot settle.
+        fetch_catalog_batches_counted_policy(&mut decoded, &[100], &previous, 1, 1, Some(1), true, &reply).await;
+        assert!(decoded.blocks_previous_settlement(&100));
+        assert!(!Gaps::for_refresh(&decoded, &[(1,0)], &previous, &HashSet::new()).is_empty());
+        // No authenticated refresh proof: equal wire batches still cannot retire the row.
+        cache.public_confirmation = None;
+        fetch_catalog_batches_counted_policy(&mut cache, &[100], &previous, 1, 1, Some(1), true, &reply).await;
+        assert!(cache.blocks_previous_settlement(&100));
+    }
+
+    #[tokio::test]
+    async fn w115_poisoned_or_missing_retry_cannot_be_laundered_by_clean_denials() {
+        use super::*;
+        use super::cache_tests::app;
+        let previous: HashSet<AppId> = (1..=100).collect();
+        // Cases: explicit empty, malformed, absent explicit denial, zero token,
+        // only_public without missing, and transport failure.
+        for variant in 0..7 {
+            let mut cache = w115_cache(100);
+            cache.apps = (1..100).map(app).collect();
+            fetch_catalog_batches_counted(&mut cache, &[100], &previous, 1, 1,
+                |_| async { Ok(w115_clean(100)) }).await;
+            cache.terminal_rejections.retain(|id| *id != 100);
+            fetch_catalog_batches_counted_policy(&mut cache, &[100], &previous, 1, 1, Some(1), true,
+                |_| async move {
+                    if variant == 6 { return Err(Error::Other("fixture transport failure".into())); }
+                    let reply = match variant {
+                        0 => w115_public_reply(100, Some(true), false, None, true, false),
+                        1 => w115_public_reply(100, Some(true), true, Some(w115_body(999)), true, false),
+                        2 => w115_public_reply(100, Some(true), true, Some(w115_body(100)), false, false),
+                        3 => w115_public_reply(100, Some(true), true, Some(w115_body(100)), false, true),
+                        4 => w115_public_reply(100, Some(false), true, Some(w115_body(100)), true, false),
+                        _ => w115_public_reply(100, None, true, Some(w115_body(100)), true, false),
+                    };
+                    assert!(reply.apps.is_empty() && reply.terminal.fresh_explicit_public_denied.is_empty());
+                    Ok(reply)
+                }).await;
+            for _ in 0..2 {
+                cache.terminal_rejections.retain(|id| *id != 100);
+                fetch_catalog_batches_counted_policy(&mut cache, &[100], &previous, 1, 1, Some(1), true,
+                    |_| async { Ok(w115_clean(100)) }).await;
+            }
+            assert!(cache.blocks_previous_settlement(&100), "variant {variant}");
+            let gaps = Gaps::for_refresh(&cache, &[(1,0)], &previous, &HashSet::new());
+            assert!(gaps.unexplained_previous.contains(&100) && !gaps.is_empty());
+        }
+        // A dirty first receipt cannot be replaced by two clean retries:
+        // a current clean MAIN receipt is a necessary condition.
+        let mut proof = PublicConfirmation::new(&BTreeSet::new());
+        proof.begin(&[100], &previous);
+        proof.observe(&[100], &w115_public_reply(100, Some(true), true, Some(w115_body(999)), true, false).terminal, false);
+        for _ in 0..2 {
+            proof.begin(&[100], &previous);
+            proof.observe(&[100], &w115_clean(100).terminal, true);
+        }
+        assert!(!proof.permits(&100));
+        // An unfinished network batch also poisons this refresh; no proof
+        // from an unobserved/cancelled future can be transferred.
+        let mut proof = PublicConfirmation::new(&BTreeSet::new());
+        proof.begin(&[100], &previous);
+        proof.observe(&[100], &w115_clean(100).terminal, false);
+        proof.begin(&[100], &previous);
+        proof.begin(&[100], &previous);
+        proof.observe(&[100], &w115_clean(100).terminal, true);
+        assert!(!proof.permits(&100));
+    }
+
+    #[test]
+    fn w115_contrary_duplicate_or_zero_token_does_not_emit_clean_wire_proof() {
+        use super::*;
+        use c_msg_client_pics_product_info_response::AppInfo;
+        let row = AppInfo { appid: Some(100), missing_token: Some(true), only_public: Some(true),
+            buffer: Some(w115_body(100)), ..Default::default() };
+        for other in [
+            AppInfo { appid: Some(100), missing_token: Some(true), ..Default::default() },
+            AppInfo { appid: Some(100), missing_token: Some(false), sha: Some(vec![1;20]), ..Default::default() },
+            AppInfo { appid: Some(100), missing_token: Some(true), only_public: Some(true),
+                buffer: Some(w115_body(999)), ..Default::default() },
+        ] {
+            let (_, _, _, terminal, _, _, _) = app_info_rows_with_policy(
+                vec![(HashSet::from([100]), vec![CMsgClientPicsProductInfoResponse {
+                    apps: vec![row.clone(), other], ..Default::default()
+                }])], "english", true, &HashSet::from([100]), &HashSet::new());
+            assert!(terminal.fresh_explicit_public_denied.is_empty());
+        }
+        assert!(w115_public_reply(100, Some(true), true, Some(w115_body(100)), true, true)
+            .terminal.fresh_explicit_public_denied.is_empty());
+        let mut accumulated = TerminalRejections::default();
+        accumulated.extend(&w115_clean(100).terminal);
+        accumulated.retain(|_| true);
+        assert!(accumulated.has_public_stub(&100) && accumulated.fresh_explicit_public_denied.is_empty());
+    }
+
+    #[test]
+    fn w115_explicit_credential_denial_rejects_zero_incomplete_or_conflicting_token_rows() {
+        use super::*;
+        let denied = HashSet::from([100, 101, 102, 103]);
+        assert_eq!(clean_explicit_token_denials(&denied, []), denied);
+        // A token row for each ID is sufficient to disqualify it regardless
+        // of whether its token field is zero, absent, or a contrary nonzero.
+        assert_eq!(clean_explicit_token_denials(&denied, [Some(100), Some(101), Some(102)]),
+            HashSet::from([103]));
+        assert!(clean_explicit_token_denials(&denied, [None]).is_empty());
+        assert!(clean_explicit_token_denials(&denied, [Some(0)]).is_empty());
+        assert_eq!(clean_explicit_token_denials(&denied, [Some(100), Some(100)]),
+            HashSet::from([101, 102, 103]));
+    }
+
+    #[tokio::test]
+    async fn w115_reconfirmed_rows_still_share_no_wipe_bound_and_nonempty_gate() {
+        use super::*;
+        use super::cache_tests::app;
+        for (total, lost, allowed) in [(100, 5, true), (100, 6, false), (5, 5, false)] {
+            let previous: HashSet<AppId> = (1..=total).collect();
+            let ids: Vec<AppId> = ((total-lost+1)..=total).collect();
+            let mut cache = w115_cache(total);
+            cache.apps = (1..=(total-lost)).map(app).collect();
+            let batch = |chunk: Vec<AppId>| async move {
+                let mut terminal = TerminalRejections::default();
+                for id in chunk {
+                    if id == total {
+                        terminal.insert_inline_rejected(id);
+                        continue;
+                    }
+                    let mut clean = w115_clean(id).terminal;
+                    terminal.denied_missing_token.append(&mut clean.denied_missing_token);
+                    terminal.public_stub_denied.append(&mut clean.public_stub_denied);
+                    terminal.public_stub_observed.append(&mut clean.public_stub_observed);
+                    terminal.fresh_explicit_public_denied.append(&mut clean.fresh_explicit_public_denied);
+                }
+                Ok(CatalogBatchReply { terminal, ..Default::default() })
+            };
+            fetch_catalog_batches_counted(&mut cache, &ids, &previous, 100, 2, &batch).await;
+            cache.terminal_rejections.retain(|id| !ids.contains(id));
+            fetch_catalog_batches_counted_policy(&mut cache, &ids, &previous, 100, 2, Some(1), true, &batch).await;
+            assert!(ids.iter().all(|id| !cache.blocks_previous_settlement(id)));
+            assert_eq!(Gaps::for_refresh(&cache, &[(1,0)], &previous, &HashSet::new()).is_empty(), allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn w115_main_two_complete_stalled_windows_reset_on_progress() {
+        use super::*;
+        use super::cache_tests::app;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut cache = w115_cache(12);
+        let ids: Vec<AppId> = (1..=12).collect();
+        let calls = AtomicUsize::new(0);
+        let pass = fetch_catalog_batches_counted_policy(&mut cache, &ids, &HashSet::new(),
+            1, 2, Some(2), false, |chunk| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let apps: Vec<_> = chunk.iter().copied().filter(|id| *id == 3).map(app).collect();
+                    let n = chunk.len() - apps.len();
+                    Ok(CatalogBatchReply { apps, counts: AppInfoCounts {
+                        no_host: n, distinct_no_host: n, ..Default::default()
+                    }, ..Default::default() })
+                }
+            }).await;
+        assert!(pass.made_progress && pass.stopped_for_no_host);
+        assert_eq!(pass.requested, 8, "stall, progress reset, stall, stall");
+        assert!(calls.load(Ordering::SeqCst) <= 10);
+        assert_eq!(cache.apps.len(), 1);
+        assert_eq!(Gaps::from_cache(&cache, &[(1,0)]).transient_missing_apps(), 11);
     }
 
     #[test]
