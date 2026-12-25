@@ -63,6 +63,36 @@ pub struct FileEntry {
     pub sha1: Vec<u8>,
 }
 
+// SteamPipe uses a 20-byte all-zero sentinel for a zero-length regular file.
+// Some legacy/synthetic manifests instead encode SHA-1 of the empty stream.
+const ZERO_SHA1: [u8; 20] = [0; 20];
+const EMPTY_SHA1: [u8; 20] = [
+    0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55,
+    0xbf, 0xef, 0x95, 0x60, 0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09,
+];
+
+fn valid_file_digest(size: u64, expected: &[u8]) -> bool {
+    if expected.len() != 20 {
+        return false;
+    }
+    if size == 0 {
+        expected == ZERO_SHA1.as_slice() || expected == EMPTY_SHA1.as_slice()
+    } else {
+        expected != ZERO_SHA1.as_slice()
+    }
+}
+
+/// Called only after the regular-file length check and successful exact EOF
+/// from verify_stream. The sentinel never substitutes for the actual digest.
+fn file_digest_matches(size: u64, expected: &[u8], actual: &[u8; 20]) -> bool {
+    valid_file_digest(size, expected)
+        && if size == 0 {
+            actual == &EMPTY_SHA1
+        } else {
+            actual.as_slice() == expected
+        }
+}
+
 const PAYLOAD_MAGIC: u32 = 0x71F6_17D0;
 const METADATA_MAGIC: u32 = 0x1F48_12BE;
 const SIGNATURE_MAGIC: u32 = 0x1B81_B817;
@@ -117,14 +147,30 @@ fn read_manifest_for(data: &[u8], expected: Option<(u32, u64)>) -> Result<Option
     }
     let payload = payload.ok_or("manifest has no file list")?;
     const DIRECTORY: u32 = 64;
-    Ok(Some(
-        payload
-            .mappings
-            .into_iter()
-            .filter(|m| m.flags() & DIRECTORY == 0 && m.linktarget().is_empty())
-            .map(|m| FileEntry { path: m.filename().replace('\\', "/"), size: m.size(), sha1: m.sha_content().to_vec() })
-            .collect(),
-    ))
+    const SYMLINK: u32 = 0x200;
+    let mut files = Vec::new();
+    for mapping in payload.mappings {
+        // Preserve the existing directory/link-target handling. The sentinel
+        // is defined only for an explicitly zero-length regular file.
+        if mapping.flags() & DIRECTORY != 0 || !mapping.linktarget().is_empty() {
+            continue;
+        }
+        let size = mapping.size();
+        if size == 0
+            && (mapping.size != Some(0) || !mapping.chunks.is_empty() || mapping.flags() & SYMLINK != 0)
+        {
+            return Err("Invalid zero-length regular file in depot manifest".into());
+        }
+        if !valid_file_digest(size, mapping.sha_content()) {
+            return Err("Invalid file digest in depot manifest".into());
+        }
+        files.push(FileEntry {
+            path: mapping.filename().replace('\\', "/"),
+            size,
+            sha1: mapping.sha_content().to_vec(),
+        });
+    }
+    Ok(Some(files))
 }
 
 /// Shared progress for a running verification.
@@ -225,6 +271,10 @@ fn verify_stream(
     progress: &Progress,
     mut digest: impl FnMut(&[u8]),
 ) -> bool {
+    // A zero-sized read buffer cannot establish EOF.
+    if buf.is_empty() {
+        return false;
+    }
     while !progress.cancel.load(Ordering::Relaxed) {
         let n = match reader.read(buf) {
             Ok(0) => return bytes == 0 && !progress.cancel.load(Ordering::Relaxed),
@@ -254,12 +304,43 @@ fn incomplete_stream_never_counts_as_verified() {
     let stream = &b"abc"[..];
     assert!(verify_stream(stream, 3, &mut buf, &p, |_| {}));
     assert!(verify_stream(&b""[..], 0, &mut buf, &p, |_| {}));
+    assert!(!verify_stream(&b"x"[..], 0, &mut buf, &p, |_| {}));
+    assert!(!verify_stream(Fault, 0, &mut buf, &p, |_| {}));
+    assert!(!verify_stream(&b"x"[..], 0, &mut [], &p, |_| {}));
     assert!(!verify_stream(stream, 2, &mut buf, &p, |_| {}));
     assert!(!verify_stream(stream, 4, &mut buf, &p, |_| {}));
     assert!(!verify_stream(stream.chain(Fault), 3, &mut buf, &p, |_| {}));
     assert!(!verify_stream(stream, 3, &mut buf, &p, |_| p
         .cancel
         .store(true, Ordering::Relaxed)));
+}
+
+#[test]
+fn w112_zero_byte_digest_requires_exact_empty_content() {
+    let empty_sha: [u8; 20] = Sha1::digest(b"").into();
+    let nonempty_sha: [u8; 20] = Sha1::digest(b"x").into();
+    assert_eq!(empty_sha, EMPTY_SHA1);
+    for expected in [ZERO_SHA1, EMPTY_SHA1] {
+        assert!(file_digest_matches(0, &expected, &empty_sha));
+        assert!(!file_digest_matches(0, &expected, &nonempty_sha));
+        assert!(!file_digest_matches(0, &expected, &ZERO_SHA1));
+        let mut buf = [0; 1];
+        let mut h = Sha1::new();
+        assert!(verify_stream(&b""[..], 0, &mut buf, &Progress::default(), |part| h.update(part)));
+        assert!(file_digest_matches(0, &expected, &h.finalize().into()));
+        assert!(!verify_stream(&b"x"[..], 0, &mut buf, &Progress::default(), |_| {}));
+    }
+    for bad in [&[][..], &[0; 19], &[0; 21], &[0x11; 20]] {
+        assert!(!file_digest_matches(0, bad, &empty_sha));
+    }
+    assert!(!file_digest_matches(1, &ZERO_SHA1, &nonempty_sha));
+    assert!(!file_digest_matches(1, &ZERO_SHA1, &ZERO_SHA1));
+    assert!(!file_digest_matches(1, &EMPTY_SHA1, &nonempty_sha));
+    assert!(file_digest_matches(1, &nonempty_sha, &nonempty_sha));
+    assert!(!file_digest_matches(1, &nonempty_sha, &empty_sha));
+    let cancelled = Progress::default();
+    cancelled.cancel.store(true, Ordering::Relaxed);
+    assert!(!verify_stream(&b""[..], 0, &mut [0; 1], &cancelled, |_| {}));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -472,7 +553,7 @@ impl ReviewedRetirement {
 // InstalledDepots can include retained DLC as well as this install's
 // depots. Its order cannot prove which differing payload won an overlap.
 fn verification_targets(files: &mut Vec<FileEntry>) -> bool {
-    if files.iter().any(|f| f.sha1.len() != 20) {
+    if files.iter().any(|f| !valid_file_digest(f.size, &f.sha1)) {
         return false;
     }
     let key = |f: &FileEntry| f.path.replace('\\', "/").to_lowercase();
@@ -482,7 +563,9 @@ fn verification_targets(files: &mut Vec<FileEntry>) -> bool {
         if key(a) != key(b) {
             return false;
         }
-        ambiguous |= a.path != b.path || a.size != b.size || a.sha1 != b.sha1;
+        // After the digest validation above, a same-size zero-byte overlap
+        // can differ only in the two accepted encodings of the empty stream.
+        ambiguous |= a.path != b.path || a.size != b.size || (a.size != 0 && a.sha1 != b.sha1);
         true
     });
     !ambiguous
@@ -498,6 +581,30 @@ fn verification_targets_require_unambiguous_overlaps() {
     for conflict in [entry("game/blob", 3, 2), entry("game/blob", 4, 1), entry("GAME\\Blob", 3, 1)] {
         assert!(!verification_targets(&mut vec![first.clone(), conflict]));
     }
+}
+
+#[test]
+fn w112_only_equivalent_zero_byte_overlaps_are_deduplicated() {
+    let entry = |path: &str, size, sha1: [u8; 20]| FileEntry {
+        path: path.into(), size, sha1: sha1.to_vec(),
+    };
+    let zero = entry("game/empty", 0, ZERO_SHA1);
+    let legacy = entry("game/empty", 0, EMPTY_SHA1);
+    for mut equivalent in [vec![zero.clone(), legacy.clone()], vec![legacy, zero.clone()]] {
+        assert!(verification_targets(&mut equivalent));
+        assert_eq!(equivalent.len(), 1);
+    }
+    for bad in [
+        entry("game/empty", 0, [0x11; 20]),
+        entry("game/empty", 1, [0x11; 20]),
+        entry("GAME/Empty", 0, EMPTY_SHA1),
+        entry("game/empty", 1, ZERO_SHA1),
+    ] {
+        assert!(!verification_targets(&mut vec![zero.clone(), bad]));
+    }
+    assert!(!verification_targets(&mut vec![FileEntry {
+        path: "game/empty".into(), size: 0, sha1: vec![0; 19],
+    }]));
 }
 
 /// Hash every file of every installed depot and compare with the manifests.
@@ -596,13 +703,14 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
             continue;
         }
         let mut hasher = Sha1::new();
-        if f.sha1.len() != 20 || !verify_stream(&mut file, f.size, &mut buf, progress, |part| hasher.update(part)) {
+        if !valid_file_digest(f.size, &f.sha1) || !verify_stream(&mut file, f.size, &mut buf, progress, |part| hasher.update(part)) {
             // Leave this file uncounted. odin_verify::classify reports Incomplete,
             // not corruption or success, if the manifest or read is incomplete.
             report.cancelled = progress.cancel.load(Ordering::Relaxed);
             break;
         }
-        if hasher.finalize().as_slice() == f.sha1.as_slice() {
+        let actual_sha: [u8; 20] = hasher.finalize().into();
+        if file_digest_matches(f.size, &f.sha1, &actual_sha) {
             report.ok += 1;
         } else {
             report.corrupt.push(f.path);
@@ -4349,18 +4457,20 @@ mod tests {
     }
 
     fn build_test_depot_manifest(depot: u32, gid: u64, entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let payload = proto::ContentManifestPayload {
-            mappings: entries
-                .iter()
-                .map(|(name, bytes)| proto::content_manifest_payload::FileMapping {
-                    filename: Some((*name).into()),
-                    size: Some(bytes.len() as u64),
-                    sha_content: Some(Sha1::digest(bytes).to_vec()),
-                    ..Default::default()
-                })
-                .collect(),
-        }
-        .encode_to_vec();
+        encode_test_depot_mappings(depot, gid, entries.iter().map(|(name, bytes)| {
+            proto::content_manifest_payload::FileMapping {
+                filename: Some((*name).into()),
+                size: Some(bytes.len() as u64),
+                sha_content: Some(Sha1::digest(bytes).to_vec()),
+                ..Default::default()
+            }
+        }).collect())
+    }
+
+    fn encode_test_depot_mappings(
+        depot: u32, gid: u64, mappings: Vec<proto::content_manifest_payload::FileMapping>,
+    ) -> Vec<u8> {
+        let payload = proto::ContentManifestPayload { mappings }.encode_to_vec();
         let meta = proto::ContentManifestMetadata {
             depot_id: Some(depot),
             gid_manifest: Some(gid),
@@ -4376,6 +4486,153 @@ mod tests {
         data.extend(meta);
         data.extend(END_MAGIC.to_le_bytes());
         data
+    }
+
+    fn zero_byte_mapping(name: &str, digest: [u8; 20]) -> proto::content_manifest_payload::FileMapping {
+        proto::content_manifest_payload::FileMapping {
+            filename: Some(name.into()), size: Some(0), sha_content: Some(digest.to_vec()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w112_manifest_zero_byte_records_must_be_explicit_and_chunkless() {
+        let zero = zero_byte_mapping("empty", ZERO_SHA1);
+        let legacy = zero_byte_mapping("legacy", EMPTY_SHA1);
+        for expected in [zero.clone(), legacy] {
+            let data = encode_test_depot_mappings(42, 9, vec![expected.clone()]);
+            let parsed = read_manifest_for(&data, Some((42, 9))).unwrap().unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].size, 0);
+            assert_eq!(parsed[0].sha1, expected.sha_content.unwrap());
+        }
+
+        let mut with_chunk = zero.clone();
+        with_chunk.chunks.push(Default::default());
+        let mut missing_size = zero.clone();
+        missing_size.size = None;
+        let mut missing_sha = zero.clone();
+        missing_sha.sha_content = None;
+        let mut wrong_len = zero.clone();
+        wrong_len.sha_content = Some(vec![0; 19]);
+        let mut too_long = zero.clone();
+        too_long.sha_content = Some(vec![0; 21]);
+        let mut nonzero_size = zero.clone();
+        nonzero_size.size = Some(1);
+        let mut malformed_link = zero.clone();
+        malformed_link.flags = Some(0x200);
+        for bad in [
+            with_chunk, missing_size, missing_sha, wrong_len, too_long, nonzero_size,
+            malformed_link, zero_byte_mapping("empty", [0x11; 20]),
+        ] {
+            let data = encode_test_depot_mappings(42, 9, vec![zero.clone(), bad]);
+            assert!(read_manifest_for(&data, Some((42, 9))).is_err());
+        }
+
+        // Neither the directory nor the real link is a verified regular file;
+        // preserve the existing exclusion of these mappings.
+        let mut dir = zero.clone();
+        dir.filename = Some("dir".into());
+        dir.flags = Some(64);
+        dir.sha_content = None;
+        let mut link = zero.clone();
+        link.filename = Some("link".into());
+        link.flags = Some(0x200);
+        link.linktarget = Some("empty".into());
+        let data = encode_test_depot_mappings(42, 9, vec![zero, dir, link]);
+        let parsed = read_manifest_for(&data, Some((42, 9))).unwrap().unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, "empty");
+    }
+
+    #[test]
+    fn w112_verify_steam_zero_byte_manifest_and_reject_nonempty_or_bad_digest() {
+        // Create a new, exclusive local temporary fixture. Never reuse, delete,
+        // or traverse pre-existing directories; no real game/Steam paths.
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "aurora-manage-w112-zero-{}-{nonce}", next_temp_tag()
+        ));
+        fs::create_dir(&root).unwrap();
+        let steam = root.join("steam");
+        let lib = root.join("library");
+        let depotcache = steam.join("depotcache");
+        let game_dir = lib.join("steamapps/common/ZeroVerifyFixture");
+        fs::create_dir_all(&depotcache).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("empty"), b"").unwrap();
+        fs::write(game_dir.join("legacy"), b"").unwrap();
+        fs::write(game_dir.join("payload.bin"), b"abc").unwrap();
+
+        let first = vec![
+            zero_byte_mapping("empty", ZERO_SHA1),
+            zero_byte_mapping("legacy", EMPTY_SHA1),
+            proto::content_manifest_payload::FileMapping {
+                filename: Some("payload.bin".into()), size: Some(3),
+                sha_content: Some(Sha1::digest(b"abc").to_vec()), ..Default::default()
+            },
+        ];
+        let p1 = depotcache.join("701_9999.manifest");
+        fs::write(&p1, encode_test_depot_mappings(701, 9999, first.clone())).unwrap();
+        // Identical file overlap with the alternate accepted encoding.
+        fs::write(depotcache.join("702_8888.manifest"), encode_test_depot_mappings(
+            702, 8888, vec![zero_byte_mapping("empty", EMPTY_SHA1)],
+        )).unwrap();
+        let acf = concat!(
+            "\"AppState\"\n{\n",
+            "\t\"appid\"\t\"700\"\n",
+            "\t\"name\"\t\"ZeroVerifyFixture\"\n",
+            "\t\"installdir\"\t\"ZeroVerifyFixture\"\n",
+            "\t\"StateFlags\"\t\"4\"\n",
+            "\t\"InstalledDepots\"\n\t{\n",
+            "\t\t\"701\"\t{ \"manifest\" \"9999\" \"size\" \"3\" }\n",
+            "\t\t\"702\"\t{ \"manifest\" \"8888\" \"size\" \"0\" }\n",
+            "\t}\n}\n",
+        );
+        fs::write(lib.join("steamapps/appmanifest_700.acf"), acf).unwrap();
+        let game = InstalledGame {
+            app_id: 700, name: "ZeroVerifyFixture".into(), install_dir: game_dir.clone(),
+            library: lib, size_on_disk: 3, last_updated: None, last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: InstallState::Installed,
+        };
+        let progress = Progress::default();
+        let report = verify(&steam, &game, &progress);
+        assert!(report.healthy());
+        assert_eq!((report.files, report.ok), (3, 3));
+        assert!(report.corrupt.is_empty() && report.missing.is_empty());
+        assert_eq!(progress.total_bytes.load(Ordering::Relaxed), 3);
+        assert_eq!(progress.done_bytes.load(Ordering::Relaxed), 3);
+
+        fs::write(game_dir.join("empty"), b"x").unwrap();
+        let report = verify(&steam, &game, &Progress::default());
+        assert!(!report.healthy());
+        assert_eq!((report.files, report.ok), (3, 2));
+        assert_eq!(report.corrupt, vec!["empty"]);
+        fs::write(game_dir.join("empty"), b"").unwrap();
+
+        fs::write(game_dir.join("payload.bin"), b"abd").unwrap();
+        let report = verify(&steam, &game, &Progress::default());
+        assert!(!report.healthy());
+        assert_eq!(report.corrupt, vec!["payload.bin"]);
+        fs::write(game_dir.join("payload.bin"), b"abc").unwrap();
+
+        // Even if another depot has a valid overlapping file, the malformed
+        // manifest cannot disappear silently or yield a healthy report.
+        let mut bad = first.clone();
+        bad[0].sha_content = Some(vec![0x11; 20]);
+        fs::write(&p1, encode_test_depot_mappings(701, 9999, bad)).unwrap();
+        let report = verify(&steam, &game, &Progress::default());
+        assert!(!report.healthy());
+        assert_eq!(report.unchecked_depots, vec![701]);
+
+        let mut bad = first.clone();
+        bad[2].sha_content = Some(ZERO_SHA1.to_vec());
+        fs::write(&p1, encode_test_depot_mappings(701, 9999, bad)).unwrap();
+        let report = verify(&steam, &game, &Progress::default());
+        assert!(!report.healthy());
+        assert_eq!(report.unchecked_depots, vec![701]);
+        fs::write(&p1, encode_test_depot_mappings(701, 9999, first)).unwrap();
+        assert!(verify(&steam, &game, &Progress::default()).healthy());
     }
 
     #[test]
