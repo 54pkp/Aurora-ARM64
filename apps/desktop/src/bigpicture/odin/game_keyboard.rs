@@ -2383,6 +2383,33 @@ mod tests {
     }
 
     #[test]
+    fn w98_g11_registered_shortcut_hotkey_commits_once_and_idle_is_not_a_target() {
+        use crate::bigpicture::{Playback, odin::{overlay_trigger, resolve_game_keyboard_owner}};
+        use crate::odin_sway::text_target::Owner;
+        use osk::OverlayAction::{Char, Submit};
+        let id = 0x8100_0042;
+        assert!(matches!(overlay_trigger(Press::ToggleOsk), Some(super::super::ChordTrigger::Keyboard)));
+        assert_eq!(resolve_game_keyboard_owner(false, Playback::Idle, true), None);
+        assert_eq!(resolve_game_keyboard_owner(false, Playback::Multiple, true), None);
+        let child = crate::builtin::library::RunningShortcut { launch_id: 3, pid: 101, app_id: Some(id) };
+        let tracked = Playback::resolve(None, &[child]);
+        assert_eq!(tracked, Playback::Shortcut { serial: 3, profile: Some(id) });
+        assert_eq!(resolve_game_keyboard_owner(false, tracked, false), None);
+        assert_eq!(resolve_game_keyboard_owner(false, tracked, true), Some(Owner::Game(id)));
+
+        // The hotkey drawer uses this editor rather than a Steamworks request.
+        // Simulate an active text target; no compositor, virtual input or device
+        // is used. A second frame must not deliver the same commit again.
+        let mut editor = Editor::for_game_layer();
+        editor.change(Status::Active);
+        editor.apply_actions(&[Char('\u{6253}'), Submit]);
+        let submission = editor.take_submission().expect("hotkey text submitted");
+        assert_eq!(submission.wayland_commit.as_deref(), Some("\u{6253}"));
+        assert!(submission.virtual_keyboard_commit.is_none() && submission.steamworks_reply.is_none());
+        assert!(editor.take_submission().is_none());
+    }
+
+    #[test]
     fn game_word_limit_rejects_partial_name_and_allows_correction() {
         use osk::OverlayAction::{Backspace, Char, Submit};
         let mut e = Editor::new();

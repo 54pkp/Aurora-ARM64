@@ -48,10 +48,10 @@ impl SteamApp {
     pub(super) fn route_odin_run(&mut self, ctx: &egui::Context, id: AppId, actions: &mut Vec<Action>) {
         if id == 0 || self.exiting || self.confirm_exit { return; }
         let picker = crate::bigpicture::needs_copy_picker(ctx, self, id);
-        if !self.demo && self.launch_popup.is_none() && !self.overlay.is_visible()
+        let idle = !self.demo && self.launch_popup.is_none() && !self.overlay.is_visible()
             && self.overlay.game.is_none()
-            && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty()
-            && let Some((game, volume)) = known_copy(&self.state, &self.local, id, picker, |game| {
+            && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty();
+        if idle && let Some((game, volume)) = known_copy(&self.state, &self.local, id, picker, |game| {
                 let volume = local::odin_storage::scanned_library(&game.library).ok()?;
                 volume.check_launch(&game.install_dir).ok()?;
                 Some(volume)
@@ -72,6 +72,23 @@ impl SteamApp {
                 });
                 return;
             }
+        }
+        if idle && crate::links::may_resolve_projected_run(&self.state, id,
+            !picker && self.local.incomplete_scans.is_empty()
+                && !self.local.installations.iter().chain(&self.local.games).any(|g| g.app_id == id))
+        {
+            let env = Env { state: &self.state, local: &self.local, theme: &self.prefs.theme,
+                zoom: self.prefs.zoom, client: &self.client, actions };
+            let handled = self.registry.with_ext::<Library, _>("library", env, |lib, cx| {
+                let Some(key) = crate::links::projected_run_key(lib, cx, id) else { return false; };
+                // The normal launcher owns prefix confirmation, rechecks the key
+                // and publishes RunningShortcut only when it has a real child.
+                if let Err(error) = lib.request_shortcut(key, ctx, cx) {
+                    cx.toast(crate::builtin::library::format_shortcut_error(&error));
+                }
+                true
+            }).unwrap_or(false);
+            if handled { return; }
         }
         // Only Big Picture has the per-visit copy picker. Do not interrupt a game
         // or redirect a request coming from its overlay to a new fullscreen UI.

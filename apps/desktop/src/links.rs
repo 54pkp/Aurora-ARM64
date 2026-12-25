@@ -422,6 +422,47 @@ pub fn parse(url: &str) -> Option<Link> {
     })
 }
 
+/// An external Run URI supplies an ID, never a program or launch arguments.
+/// Consider the account's projected non-Steam library only when it cannot
+/// collide with a Steam app/copy or interrupt an existing operation.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn may_resolve_projected_run(state: &client::State, id: u32, storage_clear: bool) -> bool {
+    id & (1 << 31) != 0 && storage_clear
+        && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0 && state.account != "demo"
+        && !matches!(state.link, client::Link::Reconnecting { .. })
+        && state.apps.as_ref().is_some_and(|apps| !apps.contains_key(&id))
+        && state.playing.is_none() && state.launching.is_none()
+        && !state.download_held(id) && !state.download_queue.contains(&id)
+        && !state.downloads.contains_key(&id) && !state.moving.contains_key(&id)
+        && !state.backing_up.contains_key(&id) && !state.install_script.contains_key(&id)
+        && !state.cloud_syncing.contains(&id) && !state.shader_compiling.contains_key(&id)
+        && !state.restoring.as_ref().is_some_and(|r| r.app_id == id)
+}
+
+// A protocol request may only use a unique, visible ID in the *current*
+// account's normal shortcut projection. Never take commands/paths from a URI
+// or dispatch the multifunction main button (which can stop/pause/install).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn projected_run_key(lib: &mut crate::builtin::library::Library, cx: &extensions::Ctx, id: u32) -> Option<egui::Id> {
+    let owner = cx.state.steam_id;
+    if lib.bp_shortcut_count_for(owner).is_none() || lib.launch_dialog_pending()
+        || !lib.running_shortcuts().is_empty()
+    {
+        return None;
+    }
+    // Refresh the same live rows used by Big Picture. These enforce VDF/user
+    // precedence and drop plugin records from a different account.
+    let rows = lib.shortcut_rows(cx);
+    if lib.imported_shortcut_names(owner).filter(|(app_id, _)| *app_id == id).take(2).count() != 1 {
+        return None;
+    }
+    let candidate = lib.resolve_shortcut_launch_by_app_id(id)?;
+    if candidate.steam_app_id != Some(id) { return None; }
+    let mut matching = rows.iter().filter(|row| row.key == candidate.key);
+    let row = matching.next()?;
+    (!row.running && matching.next().is_none()).then_some(row.key)
+}
+
 const LISTEN_TIMEOUT: Duration = Duration::from_millis(500);
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LINE_BYTES: u64 = 2048;
@@ -1214,6 +1255,78 @@ mod tests {
         assert!(in_app("https://steamcommunity.com/profiles/0/inventory").is_none());
         assert_ne!(in_app("https://steamcommunity.com/market/listings/753/item"), Some(("market".into(), None)));
         assert!(in_app("https://other.example/market").is_none());
+    }
+
+    #[test]
+    fn g11_run_uri_only_resolves_shortcuts_outside_the_known_steam_catalog() {
+        // Test the production parser and arbitration before any executable is resolved.
+        let id = 0x8100_0042;
+        let Some(Link::Run(requested)) = parse(&format!("steam://rungameid/{id}")) else { panic!("not a launch") };
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 17;
+        state.account = "fixture".into();
+        assert!(!may_resolve_projected_run(&state, requested, true)); // catalog unknown
+        state.apps = Some(Default::default());
+        assert!(may_resolve_projected_run(&state, requested, true));
+        assert!(!may_resolve_projected_run(&state, requested, false)); // copy/picker/partial scan
+        assert!(!may_resolve_projected_run(&state, 0, true));
+        assert!(!may_resolve_projected_run(&state, 42, true));
+        state.apps.as_mut().unwrap().insert(id, model::OwnedApp { app_id: id, ..Default::default() });
+        assert!(!may_resolve_projected_run(&state, requested, true)); // even a high-bit Steam row wins
+        state.apps.as_mut().unwrap().clear();
+        state.playing = Some(42);
+        assert!(!may_resolve_projected_run(&state, requested, true));
+        state.playing = None;
+        state.download_queue.push(id);
+        assert!(!may_resolve_projected_run(&state, requested, true));
+        state.download_queue.clear();
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 1 };
+        assert!(!may_resolve_projected_run(&state, requested, true));
+        state.link = client::Link::Offline;
+        assert!(may_resolve_projected_run(&state, requested, true)); // an established local account still works
+        state.steam_id = 0;
+        assert!(!may_resolve_projected_run(&state, requested, true));
+    }
+
+    #[test]
+    fn g11_run_uri_selects_current_projection_and_never_launches_an_unknown_or_foreign_shortcut() {
+        use crate::builtin::library::Library;
+        use extensions::{Ctx, Extension};
+        let id = 0x8110_0042;
+        let owner = model::account_to_steam_id(91);
+        let mut state = client::State::default();
+        let login = client::Event::LoggedIn { steam_id: owner, account: "fixture".into() };
+        state.apply(&login);
+        state.apps = Some(Default::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let local = local::LocalState { steam_root: tmp.path().to_owned(), ..Default::default() };
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut library = Library::default();
+        let mut cx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        library.on_event(&login, &mut cx);
+        // In a unit test the library does not read the production JSON root.
+        // Only the opaque row key is resolved; no program is executed.
+        let projected = local::shortcuts::Shortcut {
+            app_id: id, name: "Synthetic fixture".into(), exe: "/fixture/not-executed".into(),
+            start_dir: String::new(), launch_options: String::new(), icon: String::new(), hidden: false,
+        };
+        let origin = local::shortcuts::ShortcutOrigin::Plugin {
+            source_plugin: "Fixture plugin".into(), desktop_entry: String::new(),
+        };
+        library.apply_plugin_shortcuts_snapshot(owner, vec![(projected.clone(), origin.clone())]);
+        let Some(Link::Run(requested)) = parse(&format!("steam://rungameid/{id}")) else { panic!("not a launch") };
+        let expected_key = library.resolve_shortcut_launch_by_app_id(id).expect("fixture projected").key;
+        assert_eq!(projected_run_key(&mut library, &cx, requested), Some(expected_key));
+        assert_eq!(projected_run_key(&mut library, &cx, id + 1), None);
+        library.apply_plugin_shortcuts_snapshot(owner + 1, vec![(projected, origin)]);
+        assert_eq!(projected_run_key(&mut library, &cx, requested), None);
+        library.apply_plugin_shortcuts_snapshot(owner, Vec::new());
+        assert_eq!(projected_run_key(&mut library, &cx, requested), None);
     }
 
     #[test]
