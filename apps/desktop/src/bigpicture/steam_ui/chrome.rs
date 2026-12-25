@@ -1002,7 +1002,14 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     ) && matches!(page, Page::Settings)
         && !opaque
         && !focus_in_bar;
-    let bg_opacity = if uncovered_settings { 0.0 } else { raw_bg_opacity };
+    // Library draws its own continuous backplate and clips its scrolling grid
+    // below the header. At rest the CSS header and search wrapper are clear,
+    // so applying the generic half-black band here darkens the same material
+    // twice. Keep the focused header, overlays and high-contrast opaque path.
+    let uncovered_library = steam_skin
+        && matches!(page, Page::Tab(Tab::Library))
+        && !opaque && !suppressed && !focus_in_bar;
+    let bg_opacity = if uncovered_settings || uncovered_library { 0.0 } else { raw_bg_opacity };
 
     // A Steam login (including Ethernet) tells us nothing about the radio.
     // Unknown stays unknown on pages and platforms without a measurement.

@@ -765,9 +765,8 @@ fn paint_top_bar_with_home_marks(
                 p.line_segment([c+vec2(3.9,3.9)*s,c+vec2(9.4,9.4)*s],pen);
             }
             Re5Left::Expanded => {
-                if !appearance.search_page_input && !state.search_focused {
-                    p.rect_filled(layout.search_rect, CornerRadius::ZERO, Color32::from_black_alpha(60));
-                }
+                // sp.css UniversalSearch has a transparent resting wrapper; the
+                // header owns the backdrop. Never composite a second black wash.
                 paint_search_bar(p, layout.search_rect, appearance.search_page_input || state.search_focused,
                     state.search_placeholder, None, s, false, appearance);
             }
@@ -916,6 +915,29 @@ fn home_search_area(bar: Rect, search: Rect, home: bool) -> Rect {
     }
 }
 
+/// UniversalSearch input's CSS is 16px normal weight, zero letter spacing;
+/// input::placeholder supplies italic. Use the same regular family and scale
+/// for all locale strings, rather than fitting the measured Chinese width.
+fn paint_steam_search_placeholder(p: &Painter, rect: Rect, x: f32, text: &str, css: f32, ink: Color32) {
+    if text.is_empty() || rect.right() <= x + 1.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = rect.right() - x;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.append(text, 0.0, egui::TextFormat {
+        font_id: w::font(16.0 * css),
+        color: ink,
+        italics: true,
+        extra_letter_spacing: 0.0,
+        ..Default::default()
+    });
+    let galley = p.layout_job(job);
+    let pos = pos2(x, rect.center().y - galley.size().y * 0.5);
+    p.with_clip_rect(rect.intersect(p.clip_rect())).galley(pos, galley, ink);
+}
+
 fn paint_search_bar(
     p: &Painter,
     rect: Rect,
@@ -995,15 +1017,15 @@ fn paint_search_bar(
                     );
                 }
             } else {
-                paint::line(
-                    &tp,
-                    pos2(text_x, cy),
-                    Align2::LEFT_CENTER,
-                    placeholder,
-                    font,
-                    SpPalette::GREYNEUTRAL_10,
-                    max_w,
-                );
+                if inline_library {
+                    // The input's 2 CSS px side padding follows its 40px wrapper inset.
+                    paint_steam_search_placeholder(&tp, text_clip, text_x + 2.0 * s, placeholder, s, SpPalette::GREYNEUTRAL_10);
+                } else {
+                    paint::line(
+                        &tp, pos2(text_x, cy), Align2::LEFT_CENTER, placeholder,
+                        font, SpPalette::GREYNEUTRAL_10, max_w,
+                    );
+                }
                 if appearance.search_show_caret {
                     tp.vline(
                         text_x,
@@ -1012,6 +1034,8 @@ fn paint_search_bar(
                     );
                 }
             }
+        } else if inline_library {
+            paint_steam_search_placeholder(p, rect, text_x + 2.0 * s, placeholder, s, SpPalette::GREYNEUTRAL_11);
         } else {
             paint::line(
                 p,
@@ -1036,18 +1060,16 @@ fn paint_search_bar(
             3.55 * s,
             7.05 * s,
         );
-        let x = rect.left() + 40.0 * s;
-        if rect.right() > x + 1.0 {
-            let ink = if appearance.search_page_input && appearance.search_has_query {
-                SpPalette::HIGH_EMPHASIS
-            } else {
-                SpPalette::GREYNEUTRAL_11
-            };
+        let x = rect.left() + 42.0 * s; // 40 CSS wrapper padding + 2 CSS input padding.
+        if appearance.search_page_input && appearance.search_has_query {
+            // Typed input is not placeholder ink.
             paint::line(
                 &clipped, pos2(x, cy), Align2::LEFT_CENTER, placeholder,
-                w::font_medium(SpTypography::HEADER_SEARCH * s), ink,
-                rect.right() - x,
+                w::font_medium(SpTypography::HEADER_SEARCH * s), SpPalette::HIGH_EMPHASIS,
+                (rect.right() - x).max(1.0),
             );
+        } else {
+            paint_steam_search_placeholder(&clipped, rect, x, placeholder, s, SpPalette::GREYNEUTRAL_11);
         }
     } else {
         if let Some(title) = page_title
@@ -2203,6 +2225,31 @@ mod chrome_footer_material_tests {
                 SteamGlyph::Steam
             };
             assert_eq!(footer_glyph(menu, family, mode, false), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn steam_search_placeholder_uses_css_style_at_every_scale() {
+    let ctx = egui::Context::default();
+    for css in [0.8, 1.0, 1.42, 2.0] {
+        for text in ["Search for games or profiles...", "搜索游戏或个人资料……"] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 80.0));
+            let bar = Rect::from_min_size(Pos2::ZERO, vec2(540.0 * css, 40.0 * css));
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_steam_search_placeholder(ui.painter(), bar, 42.0 * css, text, css, SpPalette::GREYNEUTRAL_11);
+            });
+            let ink = out.shapes.iter().find_map(|x| match &x.shape {
+                egui::Shape::Text(t) if t.galley.job.text == text => Some(t),
+                _ => None,
+            }).expect("placeholder text");
+            let f = &ink.galley.job.sections[0].format;
+            assert!(f.italics);
+            assert_eq!(f.font_id, w::font(16.0 * css));
+            assert_eq!(f.extra_letter_spacing, 0.0);
+            assert_eq!(f.color, SpPalette::GREYNEUTRAL_11);
+            assert!((ink.pos.x - 42.0 * css).abs() < 0.001);
         }
     }
 }
