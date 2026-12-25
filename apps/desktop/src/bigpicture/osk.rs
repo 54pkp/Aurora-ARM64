@@ -122,6 +122,11 @@ impl SteamExtraPage {
     }
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn steam_symbols_tab_id() -> Id {
+    SteamExtraPage::Symbols.tab_id()
+}
+
 /// Extended accented character strip (`s_rgExtendedKeys` parity from SteamOS `virtualkeyboard.js`)
 /// for long-pressing accented Latin base keys (`a`, `e`, `i`, `o`, `u`, `c`, `n`, `s`, `y`, `z`).
 const fn extended_keys_for(base: char) -> Option<&'static [char]> {

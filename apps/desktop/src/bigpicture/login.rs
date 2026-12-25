@@ -2731,11 +2731,12 @@ mod login_focus_safety_tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_steam_form_container(ui.painter(), container, 1.0);
-            // Unified `.BasicFooter` height under SteamGameMode is 41.5 CSS px * 1.42 (~58.93px).
+            // Unified `.BasicFooter` height under SteamGameMode is 41.5 CSS px * (1920 / 1353.5) (~58.87px).
             let mut bp = BigPicture::default();
             bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
             let footer_h = super::super::steam_ui::chrome::reserved_footer_height(&mut bp, ui, screen, 1.77);
-            assert!((footer_h - 41.5 * 1.42).abs() < 0.05);
+            let expected_footer_h = 41.5 * (screen.width() / 1353.5);
+            assert!((footer_h - expected_footer_h).abs() < 0.05);
         });
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(r)

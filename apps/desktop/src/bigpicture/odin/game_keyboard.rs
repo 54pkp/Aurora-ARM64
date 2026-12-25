@@ -1420,22 +1420,23 @@ mod tests {
                 editor.osk.instant_menus = true;
                 editor.osk.nav_sounds = false;
                 let draft_h = if multiline { 168.0 } else { 92.0 };
+                let active_draft_h = if multiline { 160.0 } else { 92.0 };
 
                 let cold = w07_g11_draw(&ctx, &mut editor, screen, 1.0, vec![]);
                 assert_eq!(editor.osk.demo_composition().map(|(s, _)| s), Some(""));
-                w07_g11_draft_and_panel(&editor, &cold, screen, field, dock_top, 239.0, draft_h, false);
+                w07_g11_draft_and_panel(&editor, &cold, screen, field, dock_top, 232.0, draft_h, false);
                 let empty = w07_g11_draw(&ctx, &mut editor, screen, 1.2, vec![]);
-                w07_g11_draft_and_panel(&editor, &empty, screen, field, dock_top, 239.0, draft_h, true);
+                w07_g11_draft_and_panel(&editor, &empty, screen, field, dock_top, 232.0, draft_h, true);
 
                 editor.osk.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize))); // n
                 let _ = w07_g11_draw(&ctx, &mut editor, screen, 1.4, vec![Press::A]);
                 assert_eq!(editor.osk.demo_composition().map(|(s, _)| s), Some("n"));
                 let active = w07_g11_draw(&ctx, &mut editor, screen, 1.6, vec![]);
-                w07_g11_draft_and_panel(&editor, &active, screen, field, dock_top, 267.0, draft_h, true);
+                w07_g11_draft_and_panel(&editor, &active, screen, field, dock_top, 276.0, active_draft_h, true);
                 let _ = w07_g11_draw(&ctx, &mut editor, screen, 1.8, vec![Press::X]);
                 assert_eq!(editor.osk.demo_composition().map(|(s, _)| s), Some(""));
                 let empty_again = w07_g11_draw(&ctx, &mut editor, screen, 2.0, vec![]);
-                w07_g11_draft_and_panel(&editor, &empty_again, screen, field, dock_top, 239.0, draft_h, true);
+                w07_g11_draft_and_panel(&editor, &empty_again, screen, field, dock_top, 232.0, draft_h, true);
                 assert_eq!(editor.draft, draft);
                 assert!(editor.matches_steamworks_request(&key) && !editor.closed);
                 assert!(editor.take_submission().is_none());
@@ -1472,11 +1473,11 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(key_id, ActiveSkin::AuroraDefault));
         let _ = w07_g11_draw(&ctx, &mut editor, screen, 1.0, vec![]);
         let old = osk::overlay_height(screen, 1.0, &editor.osk);
-        assert!(old > 239.0);
+        assert!(old > 232.0);
         assert_eq!(osk::overlay_height_for_ctx(&ctx, screen, 1.0, &editor.osk), old);
         ctx.data_mut(|d| d.insert_temp(key_id, ActiveSkin::SteamGameMode));
         let steam = w07_g11_draw(&ctx, &mut editor, screen, 1.2, vec![]);
-        w07_g11_draft_and_panel(&editor, &steam, screen, field, true, 239.0, 92.0, true);
+        w07_g11_draft_and_panel(&editor, &steam, screen, field, true, 232.0, 92.0, true);
         ctx.data_mut(|d| d.insert_temp(key_id, ActiveSkin::AuroraDefault));
         let restored = w07_g11_draw(&ctx, &mut editor, screen, 1.4, vec![]);
         assert_eq!(osk::overlay_height_for_ctx(&ctx, screen, 1.0, &editor.osk), old);
@@ -1853,8 +1854,8 @@ mod tests {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         enum Origin { Callback, Hotkey, Recovered }
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
-        for (entry, transient) in ["bp-steam-osk-symbols-entry", "bp-osk-emoji-tab"].into_iter().flat_map(|entry| {
-            [Status::Waiting, Status::Busy, Status::Protected].map(|status| (entry, status))
+        for (symbols_page, transient) in [true, false].into_iter().flat_map(|symbols_page| {
+            [Status::Waiting, Status::Busy, Status::Protected].map(|status| (symbols_page, status))
         }) {
             for (hardware_back, origin) in [
                 (false, Origin::Callback), (true, Origin::Callback),
@@ -1901,11 +1902,18 @@ mod tests {
                 ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 6usize)));
                 w07_g11_draw(&ctx, &mut ed, screen, 1.2, vec![Press::A]);
                 assert_eq!(ed.draft, "h");
-                let page = Id::unique(entry);
-                assert!(ed.osk.focus.exists(page));
-                ed.osk.focus.current = Some(page);
+                let emoji_entry = Id::unique("bp-osk-emoji-tab");
+                assert!(ed.osk.focus.exists(emoji_entry));
+                ed.osk.focus.current = Some(emoji_entry);
                 w07_g11_draw(&ctx, &mut ed, screen, 1.4, vec![Press::A]);
                 w07_g11_draw(&ctx, &mut ed, screen, 1.6, vec![]);
+                if symbols_page {
+                    let sym_tab = osk::steam_symbols_tab_id();
+                    assert!(ed.osk.focus.exists(sym_tab));
+                    ed.osk.focus.current = Some(sym_tab);
+                    w07_g11_draw(&ctx, &mut ed, screen, 1.65, vec![Press::A]);
+                    w07_g11_draw(&ctx, &mut ed, screen, 1.7, vec![]);
+                }
                 // ABC must only navigate, never submit or discard this draft.
                 let abc = Id::unique("bp-osk-emoji-tab");
                 assert!(ed.osk.focus.exists(abc));
@@ -1914,9 +1922,16 @@ mod tests {
                 assert_eq!(ed.draft, "h");
                 assert!(ed.take_submission().is_none() && ed.label().is_some());
                 w07_g11_draw(&ctx, &mut ed, screen, 2.0, vec![]);
-                ed.osk.focus.current = Some(page);
+                ed.osk.focus.current = Some(emoji_entry);
                 w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::A]);
                 w07_g11_draw(&ctx, &mut ed, screen, 2.4, vec![]);
+                if symbols_page {
+                    let sym_tab = osk::steam_symbols_tab_id();
+                    assert!(ed.osk.focus.exists(sym_tab));
+                    ed.osk.focus.current = Some(sym_tab);
+                    w07_g11_draw(&ctx, &mut ed, screen, 2.45, vec![Press::A]);
+                    w07_g11_draw(&ctx, &mut ed, screen, 2.5, vec![]);
+                }
                 let cancel = Id::unique(("bp-osk-k", 4usize, 6usize));
                 assert!(ed.osk.focus.exists(cancel));
                 ed.osk.focus.current = Some(cancel);
@@ -2007,13 +2022,13 @@ mod tests {
         use OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
 
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
-        for (skin, language, entry) in [
+        for (skin, language, extra_page) in [
             (ActiveSkin::AuroraDefault, EnUsQwerty, None),
             (ActiveSkin::AuroraDefault, ZhCnPinyin, None),
             (ActiveSkin::SteamGameMode, EnUsQwerty, None),
             (ActiveSkin::SteamGameMode, ZhCnPinyin, None),
-            (ActiveSkin::SteamGameMode, EnUsQwerty, Some("bp-steam-osk-symbols-entry")),
-            (ActiveSkin::SteamGameMode, EnUsQwerty, Some("bp-osk-emoji-tab")),
+            (ActiveSkin::SteamGameMode, EnUsQwerty, Some(true)),
+            (ActiveSkin::SteamGameMode, EnUsQwerty, Some(false)),
         ] {
             for kind in [None, Some(false), Some(true)] {
                 let ctx = egui::Context::default();
@@ -2055,11 +2070,18 @@ mod tests {
                     w07_g11_draw(&ctx, &mut ed, screen, 1.4, vec![Press::A]);
                     assert!(ed.osk.composing());
                 }
-                if let Some(entry) = entry {
-                    let id = Id::unique(entry);
-                    assert!(ed.osk.focus.exists(id));
-                    ed.osk.focus.current = Some(id);
+                if let Some(symbols_page) = extra_page {
+                    let emoji_entry = Id::unique("bp-osk-emoji-tab");
+                    assert!(ed.osk.focus.exists(emoji_entry));
+                    ed.osk.focus.current = Some(emoji_entry);
                     w07_g11_draw(&ctx, &mut ed, screen, 1.4, vec![Press::A]);
+                    if symbols_page {
+                        w07_g11_draw(&ctx, &mut ed, screen, 1.45, vec![]);
+                        let sym_tab = osk::steam_symbols_tab_id();
+                        assert!(ed.osk.focus.exists(sym_tab));
+                        ed.osk.focus.current = Some(sym_tab);
+                        w07_g11_draw(&ctx, &mut ed, screen, 1.5, vec![Press::A]);
+                    }
                 }
                 w07_g11_draw(&ctx, &mut ed, screen, 1.6, vec![]);
                 let cancel_id = Id::unique(("bp-osk-k", 4usize, 6usize));
@@ -3859,7 +3881,7 @@ mod tests {
                         let osk_h = if std::ptr::eq(out, &composing) {
                             osk::overlay_height_for_ctx(&ctx, screen, host_s, &ed.osk)
                         } else {
-                            239.0 * expected_draft_s
+                            crate::bigpicture::steam_ui::osk::OSK_STANDARD_HEIGHT_CSS * expected_draft_s
                         };
                         let expected_panel_y = if expected_dock_top { screen.top() } else { screen.bottom() - osk_h };
                         let expected_panel_w = screen.width().min(crate::bigpicture::steam_ui::osk::OSK_PANEL_WIDTH_CSS * expected_draft_s);
