@@ -1420,23 +1420,23 @@ mod tests {
                 editor.osk.instant_menus = true;
                 editor.osk.nav_sounds = false;
                 let draft_h = if multiline { 168.0 } else { 92.0 };
-                let active_draft_h = if multiline { 160.0 } else { 92.0 };
+                let active_draft_h = if multiline { 153.0 } else { 92.0 };
 
                 let cold = w07_g11_draw(&ctx, &mut editor, screen, 1.0, vec![]);
                 assert_eq!(editor.osk.demo_composition().map(|(s, _)| s), Some(""));
-                w07_g11_draft_and_panel(&editor, &cold, screen, field, dock_top, 232.0, draft_h, false);
+                w07_g11_draft_and_panel(&editor, &cold, screen, field, dock_top, 239.0, draft_h, false);
                 let empty = w07_g11_draw(&ctx, &mut editor, screen, 1.2, vec![]);
-                w07_g11_draft_and_panel(&editor, &empty, screen, field, dock_top, 232.0, draft_h, true);
+                w07_g11_draft_and_panel(&editor, &empty, screen, field, dock_top, 239.0, draft_h, true);
 
                 editor.osk.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize))); // n
                 let _ = w07_g11_draw(&ctx, &mut editor, screen, 1.4, vec![Press::A]);
                 assert_eq!(editor.osk.demo_composition().map(|(s, _)| s), Some("n"));
                 let active = w07_g11_draw(&ctx, &mut editor, screen, 1.6, vec![]);
-                w07_g11_draft_and_panel(&editor, &active, screen, field, dock_top, 276.0, active_draft_h, true);
+                w07_g11_draft_and_panel(&editor, &active, screen, field, dock_top, 283.0, active_draft_h, true);
                 let _ = w07_g11_draw(&ctx, &mut editor, screen, 1.8, vec![Press::X]);
                 assert_eq!(editor.osk.demo_composition().map(|(s, _)| s), Some(""));
                 let empty_again = w07_g11_draw(&ctx, &mut editor, screen, 2.0, vec![]);
-                w07_g11_draft_and_panel(&editor, &empty_again, screen, field, dock_top, 232.0, draft_h, true);
+                w07_g11_draft_and_panel(&editor, &empty_again, screen, field, dock_top, 239.0, draft_h, true);
                 assert_eq!(editor.draft, draft);
                 assert!(editor.matches_steamworks_request(&key) && !editor.closed);
                 assert!(editor.take_submission().is_none());
@@ -1473,11 +1473,11 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(key_id, ActiveSkin::AuroraDefault));
         let _ = w07_g11_draw(&ctx, &mut editor, screen, 1.0, vec![]);
         let old = osk::overlay_height(screen, 1.0, &editor.osk);
-        assert!(old > 232.0);
+        assert!(old > 239.0);
         assert_eq!(osk::overlay_height_for_ctx(&ctx, screen, 1.0, &editor.osk), old);
         ctx.data_mut(|d| d.insert_temp(key_id, ActiveSkin::SteamGameMode));
         let steam = w07_g11_draw(&ctx, &mut editor, screen, 1.2, vec![]);
-        w07_g11_draft_and_panel(&editor, &steam, screen, field, true, 232.0, 92.0, true);
+        w07_g11_draft_and_panel(&editor, &steam, screen, field, true, 239.0, 92.0, true);
         ctx.data_mut(|d| d.insert_temp(key_id, ActiveSkin::AuroraDefault));
         let restored = w07_g11_draw(&ctx, &mut editor, screen, 1.4, vec![]);
         assert_eq!(osk::overlay_height_for_ctx(&ctx, screen, 1.0, &editor.osk), old);
