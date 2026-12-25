@@ -3298,6 +3298,7 @@ mod tests {
     #[test]
     fn w112_public_denial_cannot_certify_previous_visible_app_even_under_no_wipe_bound() {
         use super::*;
+        use super::cache_tests::app;
         let previous: HashSet<AppId>=(1..=200).collect();
         let licenses=[(1,0)];
         let mut terminal=TerminalRejections::default();
@@ -3341,6 +3342,7 @@ mod tests {
     #[tokio::test]
     async fn w112_adaptive_stalled_high_no_host_stops_before_full_wave_and_preserves_gaps() {
         use super::*;
+        use super::cache_tests::app;
         use std::sync::atomic::{AtomicUsize,Ordering};
         let ids:Vec<AppId>=(1..=1000).collect();
         let mut cache=Cache {packages:BTreeMap::from([(1,ids.clone())]),apps:vec![app(1)],..Default::default()};
@@ -3927,7 +3929,7 @@ mod tests {
 mod cache_tests {
     use super::*;
 
-    fn app(id: AppId) -> OwnedApp {
+    pub(super) fn app(id: AppId) -> OwnedApp {
         OwnedApp { app_id: id, kind: "game".into(), ..Default::default() }
     }
 
