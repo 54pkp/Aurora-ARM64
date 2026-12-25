@@ -47,6 +47,7 @@ use super::super::screens::library_search::LibrarySortMode;
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 use super::chrome;
+use super::content_transition::{self, BodyPaint};
 use super::glyphs::SteamGlyph;
 use super::library_backplate_paint as gallery_paint;
 use super::primitives::{self, SpButtonKind, SpCapsuleStyle};
@@ -743,6 +744,8 @@ struct LibraryDrawInput<'a> {
     sort_backdrop_contrast: Option<bool>,
     family_state: Option<&'a client::state::State>,
     remote_active_count: Option<usize>,
+    // Production-only MT-14 owner proof plus non-consuming interruption flag.
+    motion: Option<(Id, bool)>,
 }
 
 impl<'a> LibraryDrawInput<'a> {
@@ -869,6 +872,17 @@ pub(crate) fn draw(
     if keyboard_options {
         bp.gap6_keyboard_edge();
     }
+    let motion = (steam_layout && !covered && !reduced_motion && !model.search_open
+        && bp.slide.abs() < 0.001 && super::super::handoff::focused(ui.ctx()))
+        .then(|| {
+            let scope = Id::new(("mt14-library", f.app.state.steam_id, bp.page_since.to_bits(),
+                f.app.demo, &model.search_query));
+            let interrupt = bp.focus.moved
+                || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
+                || content_transition::pointer_or_key(ui.ctx())
+                || f.x || f.y || f.lt || f.rt || f.start || f.stick_scroll.abs() > 0.0;
+            (scope, interrupt)
+        });
     let (height, action) = draw_inner(
         bp,
         ui,
@@ -899,6 +913,7 @@ pub(crate) fn draw(
             sort_backdrop_contrast,
             family_state: (!covered && !f.app.demo).then_some(&f.app.state),
             remote_active_count: Some(remote_count),
+            motion,
         },
         model,
     );
@@ -1071,6 +1086,27 @@ fn draw_inner(
         &mut child
     } else { ui };
     let clip = ui.clip_rect();
+    // Snapshot only this body on the existing SelectTab edge. The outer
+    // screens.rs action is still the sole owner of selection and focus.
+    let switch = match action.as_ref() {
+        Some(LibraryAction::SelectTab(tab)) => visible_tabs.iter().position(|t| t == tab)
+            .map(|to| (*tab as u32, content_transition::direction(
+                active_tab_idx, to, visible_tabs.len(), input.lb, input.rb))),
+        _ => None,
+    };
+    let body_view = clip.intersect(Rect::from_min_max(
+        pos2(view.left(), shown_tabs.bottom()), view.right_bottom()));
+    let (transition, block_pointer) = BodyPaint::begin(ui, Id::new("mt14-library"), input.motion.map(|m| m.0), None,
+        view, body_view, input.now, model.active_tab as u32, switch,
+        input.motion.is_some_and(|m| m.1));
+    // Existing Focus retains its controller/semantic path. Only prevent the
+    // real pointer from clicking a static rect under previously shifted ink.
+    let mut settled_body;
+    let ui = if block_pointer {
+        settled_body = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).disabled());
+        settled_body.set_clip_rect(clip);
+        &mut settled_body
+    } else { ui };
     let collection_reference = input.strip_unit.filter(|_| model.active_tab == LibraryTab::Collections
         && model.drilled_collection.is_none() && !model.collections.is_empty());
     let recent_group = show_recent_gallery(model);
@@ -1223,6 +1259,9 @@ fn draw_inner(
 
     if action.is_none() {
         action = body_action;
+    }
+    if let Some(transition) = transition {
+        transition.finish(ui, action.as_ref().is_some_and(|a| !matches!(a, LibraryAction::SelectTab(_))));
     }
 
     // The last tile's hit rect ends at the unzoomed art/date. Keep the
@@ -5800,6 +5839,7 @@ mod tests {
             sort_backdrop_contrast: None,
             family_state: None,
             remote_active_count: None,
+            motion: None,
         }
     }
 
