@@ -14,7 +14,7 @@ Zero-obsolescence design:
     (while restoring `app.ron`/VDF/userdata bytes) and rolls back to `previous_verified_wave` (`N-1`)
     ONLY when candidate wave `N` crashes or fails a redline.
   - Sway `GET_TREE` anti-split-screen invariant gate (`assert_stacking_no_split_screen`): enforces
-    `workspace 1` `layout == "stacking"` and visible game/launcher `rect.width == 1920`.
+    `workspace 1` `layout == "stacked"` and visible game/launcher `rect.width == 1920`.
   - Idempotent transient systemd user unit recreation via `systemd-run --user` (handles `--collect`
     unload after `systemctl --user stop`, preventing `restart_rc=5`) and post-stop byte-for-byte
     `app.ron` restoration with post-restart SHA-256 verification.
@@ -753,18 +753,6 @@ def decide_post_qa_wave_action(
             "previous_verified_wave":prev,"rollback_triggered":hard,"reasons":reasons}
 
 
-def _find_sway_workspace(node, workspace_name):
-    if not isinstance(node, dict):
-        return None
-    if node.get("type") == "workspace" and str(node.get("name")) == str(workspace_name):
-        return node
-    for child in node.get("nodes") or ():
-        found = _find_sway_workspace(child, workspace_name)
-        if found is not None:
-            return found
-    return None
-
-
 def assert_stacking_no_split_screen(
     tree,
     *,
@@ -775,7 +763,7 @@ def assert_stacking_no_split_screen(
     require_visible_game=False,
 ):
     """Verify Sway `GET_TREE` anti-split-screen invariant (RE-8 Part E):
-      1. Workspace `1` MUST have `layout == "stacking"` (zero `splith`/`splitv`).
+      1. Workspace `1` MUST have `layout == "stacked"` (zero `splith`/`splitv`).
       2. Zero nested tiling split (`splith`/`splitv`) containers inside workspace `1`.
       3. Every visible tiling game (and launcher) container on workspace `1` MUST have
          `rect.width == 1920` (never half-screen `960x1080` split).
@@ -783,18 +771,35 @@ def assert_stacking_no_split_screen(
     """
     require(isinstance(tree, dict), "sway_tree.invalid_shape")
     require(positive(expected_width), "sway_tree.invalid_expected_width")
-    ws = _find_sway_workspace(tree, workspace_name)
-    if ws is None:
+    require(tree.get("type") == "root" and isinstance(tree.get("nodes"), list), "sway_tree.invalid_shape")
+    owners = []
+    for output in tree["nodes"]:
+        require(isinstance(output, dict) and isinstance(output.get("nodes", []), list), "sway_tree.invalid_shape")
+        if output.get("type") == "output":
+            owners.extend((output, child) for child in output.get("nodes", [])
+                          if isinstance(child, dict) and child.get("type") == "workspace"
+                          and child.get("name") == str(workspace_name))
+    if not owners:
         raise Blocked("sway_tree.workspace_1_missing", details={"workspace": str(workspace_name)})
 
+    require(len(owners) == 1, "sway_tree.ambiguous_workspace")
+    output, ws = owners[0]
+    require(output.get("name") == ws.get("output") == "DSI-1" and output.get("active") is True
+            and output.get("current_workspace") == str(workspace_name)
+            and ws.get("visible") is not False, "sway_tree.workspace_hidden")
+    expected_height = 1080 if expected_height is None else expected_height
+    rect = ws.get("rect")
+    require(isinstance(rect, dict) and all(type(rect.get(k)) is int and rect[k] == v for k, v in
+            (("x", 0), ("y", 0), ("width", expected_width), ("height", expected_height))),
+            "sway_tree.workspace_rect")
     ws_layout = ws.get("layout")
-    if ws_layout != "stacking":
+    if ws_layout != "stacked":
         raise Blocked(
             "sway_tree.workspace_not_stacking",
             details={
                 "workspace": str(workspace_name),
                 "layout": ws_layout,
-                "expected_layout": "stacking",
+                "expected_layout": "stacked",
             },
         )
 
@@ -802,12 +807,12 @@ def assert_stacking_no_split_screen(
     visible_launchers = []
 
     def walk_tiling(node):
-        if not isinstance(node, dict):
-            return
+        require(isinstance(node, dict) and node.get("type") == "con", "sway_tree.invalid_shape")
         children = node.get("nodes")
-        has_children = isinstance(children, list) and len(children) > 0
+        require(isinstance(children, list), "sway_tree.invalid_shape")
+        has_children = bool(children)
         if node.get("type") == "con":
-            if has_children and node.get("layout") in ("splith", "splitv"):
+            if has_children and node.get("layout") != "stacked":
                 raise Blocked(
                     "sway_tree.nested_split_container",
                     details={
@@ -829,7 +834,7 @@ def assert_stacking_no_split_screen(
                 # Ignore 1x1 hidden/helper placeholders (D04).
                 if width <= 1 and height <= 1:
                     return
-                if width != expected_width:
+                if width != expected_width or any(type(rect.get(k)) is not int or rect[k] != 0 for k in ("x", "y")):
                     raise Blocked(
                         "sway_tree.split_screen_detected",
                         details={
@@ -871,7 +876,8 @@ def assert_stacking_no_split_screen(
             for child in children:
                 walk_tiling(child)
 
-    for child in ws.get("nodes") or ():
+    require(isinstance(ws.get("nodes"), list), "sway_tree.invalid_shape")
+    for child in ws["nodes"]:
         walk_tiling(child)
 
     if require_visible_game and not visible_games:
@@ -884,6 +890,8 @@ def assert_stacking_no_split_screen(
         "ok": True,
         "workspace": str(workspace_name),
         "layout": ws_layout,
+        "output": output["name"], "active": output["active"], "current_workspace": output["current_workspace"],
+        "workspace_rect": dict(rect),
         "expected_width": expected_width,
         "visible_games": visible_games,
         "visible_launchers": visible_launchers,
@@ -1308,7 +1316,7 @@ def audit_s0_redlines(
             checks["sway_stacking"] = {
                 "status": "PASS",
                 "detail": (
-                    f"ws1=stacking width={sway_stacking_result['expected_width']} "
+                    f"ws1={sway_stacking_result['layout']} width={sway_stacking_result['expected_width']} "
                     f"games={len(sway_stacking_result['visible_games'])}"
                 ),
             }

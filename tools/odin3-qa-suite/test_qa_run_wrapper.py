@@ -1695,10 +1695,10 @@ class RollingWaveAndSwayStackingTests(unittest.TestCase):
             "nodes": [
                 {
                     "type": "output",
-                    "name": "DSI-1",
+                    "name": "DSI-1", "active": True, "current_workspace": "1",
                     "nodes": [
                         {
-                            "type": "workspace",
+                            "type": "workspace", "output": "DSI-1",
                             "name": "1",
                             "id": 3,
                             "layout": ws_layout,
@@ -1735,34 +1735,45 @@ class RollingWaveAndSwayStackingTests(unittest.TestCase):
         }
 
         # 1. Healthy stacking layout + full 1920px game passes cleanly (1x1 placeholder ignored).
-        healthy = self._make_sway_tree("stacking", [launcher_hidden, game_full, placeholder_1x1])
+        healthy = self._make_sway_tree("stacked", [launcher_hidden, game_full, placeholder_1x1])
         res = q.assert_stacking_no_split_screen(healthy, require_visible_game=True)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["layout"], "stacking")
+        self.assertEqual(res["layout"], "stacked")
         self.assertEqual(len(res["visible_games"]), 1)
         self.assertEqual(res["visible_games"][0]["rect"]["width"], 1920)
 
         # 2. splith / splitv workspace 1 HARD-FAILS immediately.
-        for bad_layout in ("splith", "splitv", None):
+        for bad_layout in ("splith", "splitv", "stacking", None):
             with self.subTest(bad_layout=bad_layout):
                 with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.workspace_not_stacking$"):
                     q.assert_stacking_no_split_screen(self._make_sway_tree(bad_layout, [game_full]))
+
+        # Raw Sway 1.12 output has no workspace.visible. A stacked child
+        # cannot compensate for a split root even with one full-size view.
+        wrapper = {"id": 1173, "type": "con", "layout": "stacked", "nodes": [game_full]}
+        with self.assertRaisesRegex(q.Blocked, "workspace_not_stacking"):
+            q.assert_stacking_no_split_screen(self._make_sway_tree("splith", [wrapper]))
+        strict = self._make_sway_tree("stacked", [wrapper])
+        self.assertTrue(q.assert_stacking_no_split_screen(strict, require_visible_game=True)["ok"])
+        strict["nodes"][0]["current_workspace"] = "2"
+        with self.assertRaisesRegex(q.Blocked, "workspace_hidden"):
+            q.assert_stacking_no_split_screen(strict)
 
         # 3. 960x1080 half-screen split game or launcher HARD-FAILS even if workspace says stacking.
         game_split = deepcopy(game_full)
         game_split["rect"]["width"] = 960
         with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.split_screen_detected$"):
-            q.assert_stacking_no_split_screen(self._make_sway_tree("stacking", [game_split]))
+            q.assert_stacking_no_split_screen(self._make_sway_tree("stacked", [game_split]))
 
         launcher_split = deepcopy(launcher_hidden)
         launcher_split["visible"] = True
         launcher_split["rect"]["width"] = 960
         with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.split_screen_detected$"):
-            q.assert_stacking_no_split_screen(self._make_sway_tree("stacking", [launcher_split, game_full]))
+            q.assert_stacking_no_split_screen(self._make_sway_tree("stacked", [launcher_split, game_full]))
 
         # 4. Nested split container inside stacking workspace 1 HARD-FAILS.
         nested_split = self._make_sway_tree(
-            "stacking",
+            "stacked",
             [{"type": "con", "id": 42, "layout": "splith", "nodes": [game_full], "floating_nodes": []}],
         )
         with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.nested_split_container$"):
@@ -1773,7 +1784,7 @@ class RollingWaveAndSwayStackingTests(unittest.TestCase):
         launcher_visible["visible"] = True
         with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.no_visible_game$"):
             q.assert_stacking_no_split_screen(
-                self._make_sway_tree("stacking", [launcher_visible]),
+                self._make_sway_tree("stacked", [launcher_visible]),
                 require_visible_game=True,
             )
 

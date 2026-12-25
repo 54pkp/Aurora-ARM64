@@ -40,6 +40,7 @@ def raw(obj):
 def state(meta, mapped, mtime, inode):
     screen,modal=s.MAP[meta["overlay"]] if mapped else ("Game",None)
     return {"blob":s.raw_blob(raw({"screen":screen,"modal":modal,
+                    **({"osk_trigger":"manual_toggle"} if screen=="InGameKeyboard" else {}),
                     "running_game":{"app_id":meta["target"]["app_id"],"name":"fixture"}}),s.MAX_STATE),
             "dev":5,"inode":inode,"mtime_ns":mtime}
 
@@ -51,8 +52,8 @@ def tree_for(meta):
           "window_properties":{"class":"fixture.exe"},"nodes":[],"floating_nodes":[]}
     launcher={"id":7,"pid":t["aurora_pid"],"type":"con","shell":"xdg_shell","visible":False,
               "focused":False,"app_id":"SteamInRust","rect":dict(s.RECT),"nodes":[],"floating_nodes":[]}
-    return {"id":1,"type":"root","nodes":[{"id":2,"type":"output","name":"DSI-1",
-            "nodes":[{"id":3,"type":"workspace","name":"1","layout":"stacking","visible":True,
+    return {"id":1,"type":"root","nodes":[{"id":2,"type":"output","name":"DSI-1","active":True,"current_workspace":"1",
+            "nodes":[{"id":3,"type":"workspace","name":"1","layout":"stacked","output":"DSI-1",
                       "rect":dict(s.RECT),"nodes":[game,launcher],"floating_nodes":[]}]}]}
 
 
@@ -106,6 +107,15 @@ class RawOverlayGateTests(unittest.TestCase):
                 self.assertFalse(result["window"]["focused"])
                 self.assertFalse(result["product_pass"])
                 self.assertEqual(result["tree_sha256"],s.digest(packet["tree"]["blob"]["raw"].encode()))
+    def test_chat_is_not_the_game_keyboard_even_with_a_real_game_running(self):
+        packet=packet_for(meta_for("osk",case="G11.02"))
+        for key in ("state_before_tree","state_after_tree"):
+            state=json.loads(packet[key]["blob"]["raw"])
+            state.update(screen="Chat",modal="osk")
+            set_blob(packet,key,state)
+        with self.assertRaisesRegex(s.GateError,"overlay_not_mapped"):
+            s.verify_receipt(packet)
+
     def test_closed_old_overlay_cannot_be_accepted_as_mapped(self):
         p=packet_for()
         raw_state={"screen":"Game","modal":None,"running_game":{"app_id":p["before"]["meta"]["target"]["app_id"]}}
@@ -115,6 +125,7 @@ class RawOverlayGateTests(unittest.TestCase):
             s.verify_receipt(p)
     def test_spinner_and_wrong_appid_fail_closed(self):
         for change,reason in (({"modal":"launch_dialog"},"spinner"),
+                              ({"osk_trigger":None},"unknown_osk_trigger"),
                               ({"running_game":None},"wrong_running"),
                               ({"running_game":{"app_id":999}},"wrong_running"),
                               ({"running_game":{"app_id":"2147483681"}},"wrong_running"),
@@ -153,7 +164,12 @@ class RawOverlayGateTests(unittest.TestCase):
             tree=json.loads(p["tree"]["blob"]["raw"]);ws=tree["nodes"][0]["nodes"][0]
             fn(ws,tree)
             set_blob(p,"tree",tree)
-        for fn,reason in ((lambda ws,t:ws.update(layout="splith"),"workspace_not_stacking"),
+        for fn,reason in ((lambda ws,t:ws.update(layout="stacking"),"workspace_not_stacking"),
+                          (lambda ws,t:t["nodes"][0].update(current_workspace="2"),"workspace_hidden"),
+                          (lambda ws,t:t["nodes"][0].update(active=False),"workspace_hidden"),
+                          (lambda ws,t:ws.update(output="HDMI-A-1"),"workspace_hidden"),
+                          (lambda ws,t:ws.update(layout="splith",nodes=[{"id":110+i,"type":"con","layout":"stacked","nodes":[c]} for i,c in enumerate(ws["nodes"])]),"workspace_not_stacking"),
+                          (lambda ws,t:ws.update(layout="splith"),"workspace_not_stacking"),
                           (lambda ws,t:ws.update(layout="splitv"),"workspace_not_stacking"),
                           (lambda ws,t:ws.update(name="2"),"workspace_1_missing"),
                           (lambda ws,t:ws.update(visible=False),"workspace_hidden"),

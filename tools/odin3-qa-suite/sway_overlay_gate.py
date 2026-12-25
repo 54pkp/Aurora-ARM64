@@ -190,6 +190,9 @@ def check_state(meta,row,*,mapped):
     if mapped:
         # Exact public layer state is emitted only on mapped/presented frame.
         require(got==expected,"sw08.overlay_not_mapped")
+        if meta["overlay"]=="osk":
+            require(state.get("osk_trigger") in ("manual_toggle","steamworks_modal","steamworks_floating"),
+                    "sw08.unknown_osk_trigger")
     else:
         require(got!=expected and state["screen"]!=expected[0] and state["modal"]!=expected[1],
                 "sw08.overlay_already_mapped_before_action")
@@ -222,23 +225,30 @@ def inspect_tree(tree,target):
     require(len(work)==1,"sw08.workspace_1_missing_or_ambiguous")
     require(target_occurrences==1,"sw08.target_container_missing")
     ws=work[0]
-    require(ws.get("layout")=="stacking","sw08.workspace_not_stacking")
-    require(ws.get("visible") is not False,"sw08.workspace_hidden")
+    # Sway 1.12 serializes the command "layout stacking" as "stacked".
+    # The output, not a synthesized workspace.visible flag, identifies the active workspace.
+    require(ws.get("layout")=="stacked","sw08.workspace_not_stacking")
+    owners=[o for o in tree["nodes"] if o.get("type")=="output"
+            and any(child is ws for child in o.get("nodes",[]))]
+    require(len(owners)==1 and owners[0].get("name")==ws.get("output")=="DSI-1"
+            and owners[0].get("active") is True and owners[0].get("current_workspace")=="1"
+            and ws.get("visible") is not False,"sw08.workspace_hidden")
+    output=owners[0]
     require(exact_rect(ws.get("rect")),"sw08.workspace_rect")
-    stack=list(ws.get("nodes",[]))+list(ws.get("floating_nodes",[]))
+    stack=[(child,True) for child in ws.get("nodes",[])]+[(child,False) for child in ws.get("floating_nodes",[])]
     selected=[];competing=[]
     while stack:
-        node=stack.pop()
+        node,tiled=stack.pop()
         children=list(node.get("nodes",[]))+list(node.get("floating_nodes",[]))
-        stack.extend(children)
-        if node.get("type") not in ("con","floating_con"):
-            continue
-        if children and node.get("layout") in ("splith","splitv"):
+        stack.extend((child,tiled) for child in node.get("nodes",[]))
+        stack.extend((child,False) for child in node.get("floating_nodes",[]))
+        require(node.get("type") in ("con","floating_con"),"sw08.bad_workspace_child")
+        if children and node.get("layout")!="stacked":
             raise GateError("sw08.nested_split")
         native=node.get("shell") in NATIVE
         target_node=node.get("id")==target["con_id"]
         if target_node:
-            require(not children and native and type(node.get("pid")) is int
+            require(tiled and node["type"]=="con" and not children and native and type(node.get("pid")) is int
                  and node["pid"]==target["pid"],"sw08.wrong_target_window")
             require(node.get("visible") is True,"sw08.target_not_visible")
             require(exact_rect(node.get("rect")),"sw08.target_rect")
@@ -259,8 +269,10 @@ def inspect_tree(tree,target):
     require(not competing,"sw08.competing_visible_window")
     # No focus=true requirement: Odin layer-shell intentionally steals input;
     # fullscreen_mode may become zero. Geometry and actual visibility are SSoT.
-    return {"con_id":target["con_id"],"pid":target["pid"],"rect":dict(RECT),
-            "focused":selected[0].get("focused") is True,"layout":"stacking"}
+    return {"con_id":target["con_id"],"pid":target["pid"],"rect":dict(selected[0]["rect"]),
+            "focused":selected[0].get("focused") is True,"layout":ws["layout"],
+            "workspace":ws["name"],"workspace_rect":dict(ws["rect"]),
+            "output":output["name"],"active":output["active"],"current_workspace":output["current_workspace"]}
 
 
 def read_proc(path,limit):
@@ -390,7 +402,7 @@ def verify_receipt(packet,*,expected=None):
          and before["wall_ns"]<=ws<=we and we-ws<=MAX_CAPTURE_NS,
          "sw08.stale_or_racing_capture")
     a=packet["state_before_tree"];b=packet["state_after_tree"]
-    check_state(meta,a,mapped=True);check_state(meta,b,mapped=True)
+    mapped=check_state(meta,a,mapped=True);check_state(meta,b,mapped=True)
     require(a==b and a["blob"]["sha256"]!=before["state"]["blob"]["sha256"]
          and a["mtime_ns"]>before["state"]["mtime_ns"] and before["wall_ns"]<=a["mtime_ns"]<=we,
          "sw08.state_not_fresh_or_drifted")
@@ -406,7 +418,8 @@ def verify_receipt(packet,*,expected=None):
     return {"status":"OVERLAY_GEOMETRY_VERIFIED","case":meta["case"],"event":meta["event"],
             "overlay":meta["overlay"],"target_appid":meta["target"]["app_id"],
             "tree_sha256":tree["blob"]["sha256"],"state_sha256":a["blob"]["sha256"],
-            "window":summary,"product_pass":False}
+            "window":summary,"product_pass":False,
+            **({"osk_trigger":mapped["osk_trigger"]} if meta["overlay"]=="osk" else {})}
 
 
 def check_expectations(cases,expectations):
