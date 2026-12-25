@@ -872,6 +872,19 @@ pub(crate) fn format_shortcut_error(error: &str) -> String {
 }
 
 pub(crate) fn format_generic_io_error(error: &str) -> String {
+    format_known_io_or(error, |trimmed| {
+        if contains_raw_path(trimmed) || trimmed.contains("://") {
+            tracing::warn!("Redacted raw path from IO error");
+            t!("Check your connection, game access and pending file operations.").into()
+        } else {
+            i18n::tr_dyn(trimmed)
+        }
+    })
+}
+
+/// Download summaries can provide a private fallback without losing the
+/// classification of known disk/permission/network errors.
+pub(super) fn format_known_io_or(error: &str, unknown: impl FnOnce(&str) -> String) -> String {
     let trimmed = error.trim();
     if trimmed.is_empty() {
         return t!("Something went wrong").into();
@@ -912,11 +925,8 @@ pub(crate) fn format_generic_io_error(error: &str) -> String {
         || lower.contains("enotdir")
     {
         t!("The selected storage device is unavailable.").into()
-    } else if contains_raw_path(trimmed) || trimmed.contains("://") {
-        tracing::warn!(error = %trimmed, "Redacted raw path from IO error");
-        t!("Check your connection, game access and pending file operations.").into()
     } else {
-        i18n::tr_dyn(trimmed)
+        unknown(trimmed)
     }
 }
 
@@ -9761,6 +9771,27 @@ impl Library {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn checked_copy(&self, game: &InstalledGame) -> bool {
         self.reports.get(&game.app_id).is_some_and(|report| report.applies_to(game))
+    }
+
+    /// Read the same saved per-game policy as the automatic queue. Do not
+    /// export a stale account's preferences or imply a per-copy start time.
+    pub(crate) fn download_update_mode(&self, owner: model::SteamId, id: AppId) -> Option<u8> {
+        (owner != 0 && self.account == Some(owner))
+            .then(|| self.games.get(&id).map_or(0, |g| g.auto_update))
+            .filter(|mode| *mode <= 2)
+    }
+
+    /// next_update_check arms a *library scan*, never a particular job. The
+    /// actual owner-bound deadline is useful, but must stay in the header.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn download_scan_wait(
+        &self, state: &client::State, now: std::time::SystemTime,
+    ) -> Option<std::time::Duration> {
+        let (owner, at) = self.deferred_update?;
+        if owner == 0 || owner != state.steam_id || self.account != Some(owner)
+            || !state.online() || !state.held.catalog_ready { return None; }
+        let wait = at.duration_since(now).ok()?;
+        (!wait.is_zero() && wait.as_secs() <= 3600).then_some(wait)
     }
 
     /// Per-game settings & state snapshot for Big Picture's Manage page.

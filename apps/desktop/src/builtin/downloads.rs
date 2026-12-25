@@ -305,6 +305,10 @@ fn record_rates(
 /// Translate raw download, network, HTTP/CDN, or filesystem error strings into
 /// localized, path-redacted user messages.
 pub(crate) fn format_download_error(error: &str) -> String {
+    format_download_error_with(error, super::library::format_generic_io_error)
+}
+
+fn format_download_error_with(error: &str, otherwise: impl FnOnce(&str) -> String) -> String {
     let trimmed = error.trim();
     if trimmed.is_empty() {
         return t!("The last download did not finish.").to_owned();
@@ -375,7 +379,7 @@ pub(crate) fn format_download_error(error: &str) -> String {
     {
         t!("Download failed due to a network or server error.").to_owned()
     } else {
-        super::library::format_generic_io_error(trimmed)
+        otherwise(trimmed)
     }
 }
 
@@ -1919,20 +1923,44 @@ pub(crate) mod held_ui {
         pub buttons: Vec<(Action, &'static str)>,
     }
 
+    /// Unknown backend details may contain a path, account name, or opaque
+    /// identifier. They are not user-facing reasons. Known failures retain
+    /// the existing localized, structured classification and safe parameters.
+    fn held_error(raw: &str) -> String {
+        super::format_download_error_with(raw, |value| {
+            super::super::library::format_known_io_or(value, |_| t!("The last download did not finish.").to_owned())
+        })
+    }
+
     pub(crate) fn hold_reason(reason: &Reason) -> String {
         match reason {
             Reason::Saved => t!("Waiting for the library or automatic downloads").to_string(),
             Reason::PausedFailure(reason) => {
                 let text = t!("Download failed while paused. Review before resuming.");
-                reason.as_ref().map_or_else(|| text.to_owned(), |r| format!("{}  {}", text, super::format_download_error(r)))
+                reason.as_ref().map_or_else(|| text.to_owned(), |r| format!("{}  {}", text, held_error(r)))
             }
             Reason::Paused => t!("Paused").to_string(),
             Reason::Legacy => t!("Original location unverified. Remove this task and choose a library again.").to_string(),
             Reason::ReleaseChanged => t!("Version changed or skipped. Check automatic updates or choose a new download.").to_string(),
             Reason::NotReady => t!("Check your connection, game access and pending file operations.").to_string(),
-            Reason::Storage(text) => super::format_download_error(text),
-            Reason::Transfer(text) => super::format_download_error(text),
+            Reason::Storage(text) | Reason::Transfer(text) => held_error(text),
         }
+    }
+
+    #[test]
+    fn w112_held_reason_keeps_known_errors_but_never_echoes_unknown_details() {
+        let secret = "opaque-custom-account-or-ticket-23873";
+        for reason in [
+            Reason::Transfer(secret.into()), Reason::Storage(secret.into()),
+            Reason::PausedFailure(Some(secret.into())),
+        ] {
+            let shown = hold_reason(&reason);
+            assert!(!shown.is_empty() && !shown.contains(secret));
+        }
+        assert_eq!(hold_reason(&Reason::Transfer("connection reset by peer".into())),
+            super::format_download_error("connection reset by peer"));
+        assert_eq!(hold_reason(&Reason::Storage("ENOSPC".into())),
+            super::format_download_error("ENOSPC"));
     }
 
     pub(crate) fn failure_detail(error: &str) -> String {
