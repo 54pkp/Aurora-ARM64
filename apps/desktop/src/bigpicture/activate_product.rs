@@ -592,10 +592,16 @@ pub(crate) fn show(
         (avail_rect.bottom() - 89.0*u - total_h*0.5).max(avail_rect.top()+total_h*0.5));
     let card = Rect::from_center_size(pos2(avail_rect.center().x,center_y), vec2(card_w, total_h));
     let card_r = paint::radius(18.0 * s);
+    let mut card = card;
+    let _entrance;
 
     // Full-screen scrim + card surface.
     let dismissed_outside = if steam_skin {
-        zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, armed && !osk_is_open).dismissed_outside
+        let (shown,chrome,entrance)=zoo::paint_d01_entrance(ui,screen,card,s,armed && !osk_is_open,
+            Id::new(("activate",owner,session.opened_frame)),window_focused && !osk_is_open);
+        card=shown;
+        _entrance=entrance;
+        chrome.dismissed_outside
     } else {
         let p = ui.painter();
         p.rect_filled(screen, 0.0, Color32::from_black_alpha(204));

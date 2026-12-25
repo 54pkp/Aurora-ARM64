@@ -673,7 +673,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     let preparation = app.launch_progress.for_app(app_id);
     let screen = ctx.content_rect();
     let s = app.bigpicture.compute_scale(ctx, screen, app.prefs.bigpicture_scale);
-    let reduced_motion = app.prefs.bigpicture_instant_menus;
+    let reduced_motion = crate::bigpicture::is_reduced_motion_ctx(ctx) || app.prefs.bigpicture_instant_menus;
     let policy = nav_policy(app, ctx);
     let frame = ctx.cumulative_frame_nr();
     let focused = crate::bigpicture::handoff::focused(ctx);

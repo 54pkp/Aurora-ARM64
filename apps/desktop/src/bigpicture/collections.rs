@@ -754,7 +754,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
             let card_h = 220.0 * vs;
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-            let _ = zoo::paint_d01_modal_shell(ui, f.view, card, 1.0, vs, !bp.library_search_open);
+            let (card,_,_entrance)=zoo::paint_d01_entrance(ui,f.view,card,vs,!bp.library_search_open,Id::new((owner,app,bp.page_focus_epoch,"collection-error")),true);
             let pad_in = 28.0 * vs;
             let inner_w = (card_w - pad_in * 2.0).max(160.0 * vs);
             let mut cy = card.top() + 24.0 * vs;
@@ -894,7 +894,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let menu_w = (300.0 * vs).min((screen.width() - 32.0 * vs).max(200.0));
                 let card_h = header_h + row_h * 4.0 + div_h * 3.0;
                 let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
-                let chrome = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, vs, ui.is_enabled());
+                let (card,chrome,_entrance)=zoo::paint_d01_entrance(ui,screen,card,vs,ui.is_enabled(),Id::new((owner,app,bp.page_focus_epoch,key,"collection-options")),true);
                 let mp = ui.painter().with_clip_rect(card.intersect(screen));
                 let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h));
                 mp.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);
@@ -990,7 +990,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
             let card_h = 240.0 * vs;
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-            let chrome = zoo::paint_d01_modal_shell(ui, ui.max_rect(), card, 1.0, vs, !bp.library_search_open);
+            let (card,chrome,_entrance)=zoo::paint_d01_entrance(ui,ui.max_rect(),card,vs,!bp.library_search_open,Id::new((owner,app,bp.page_focus_epoch,key,"collection-delete")),true);
             let pad_in = 28.0 * vs;
             let inner_w = (card_w - pad_in * 2.0).max(160.0 * vs);
             let mut cy = card.top() + 26.0 * vs;
@@ -1048,7 +1048,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let field_h = (52.0 * vs).max(super::paint::MIN_HIT_TARGET_PX);
             let card_h = (26.0 * vs * 2.0 + 42.0 * vs + field_h + 18.0 * vs + btn_h).min((avail.height() - 16.0 * vs).max(190.0 * vs));
             let card = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
-            let chrome = zoo::paint_d01_modal_shell(ui, ui.max_rect(), card, 1.0, vs, !bp.library_search_open);
+            let (card,chrome,_entrance)=zoo::paint_d01_entrance(ui,ui.max_rect(),card,vs,!bp.library_search_open,Id::new((owner,app,bp.page_focus_epoch,"collection-editor")),!bp.library_search_open);
             let pad_in = 28.0 * vs;
             let inner_w = (card_w - pad_in * 2.0).max(160.0 * vs);
             let mut cy = card.top() + 24.0 * vs;
@@ -1823,7 +1823,9 @@ fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut
         inactive_ui.disable();
         &inactive_ui
     };
-    let chrome = zoo::paint_d01_modal_shell(paint_ui, screen, card, 1.0, scale, active);
+    let (shown,chrome,_entrance)=zoo::paint_d01_entrance(paint_ui,screen,card,scale,active,cancel_id,active);
+    let delta=shown.min-card.min;
+    let (card,title,name,disabled,cancel)=(shown,title.translate(delta),name.translate(delta),disabled.translate(delta),cancel.translate(delta));
     let p = paint_ui.painter().with_clip_rect(card);
     let title_scale = (title.height() / 36.0).min(scale);
     super::paint::line(&p, title.left_center(), Align2::LEFT_CENTER, t!("New collection"),
@@ -2382,6 +2384,7 @@ mod tests {
         input: &mut PreviewInput, screen: Rect, time: f64, press: bool,
         events: Vec<egui::Event>, cancel_id: Id, enabled: bool, focused: bool) -> (bool, Vec<String>) {
         let mut outcome = None;
+        super::super::paint::set_reduced_motion_ctx(ctx,true);
         let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), time: Some(time), events, focused, ..Default::default()
         }, |ui| {

@@ -738,13 +738,15 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
     use super::super::steam_ui::modals::{confirm_card_width, zoo};
     let steam_skin = f.is_steam_skin();
     let view = f.view.intersect(ui.clip_rect());
+    let _entrance;
     let (mut left, mut width, mut y, dismissed_outside) = if steam_skin {
         let s = f.s;
         let card_w = confirm_card_width(f.view, s);
         let pad = (24.0 * s).min(card_w * 0.08);
         let card_h = (f.view.height() - 48.0 * s).clamp(240.0 * s, 520.0 * s);
         let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-        let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, ui.is_enabled());
+        let (card,chrome,entrance)=zoo::paint_d01_entrance(ui,view,card,s,ui.is_enabled(),Id::new((f.app.state.steam_id,id,bp.page_focus_epoch,"retirement")),true);
+        _entrance=entrance;
         let mut cy = card.top() + pad;
         let inner_w = (card.width() - 2.0 * pad).max(1.0);
         zoo::paint_zoo_section_heading(ui.painter(), card.left() + pad, &mut cy, inner_w, t!("Uninstall"), true, s);

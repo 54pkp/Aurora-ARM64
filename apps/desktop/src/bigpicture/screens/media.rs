@@ -2910,11 +2910,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
             let card_w = area.width().min(if steam_skin { 660.0 * s } else { 720.0 * s });
             let card_h = area.height().min(420.0 * s);
-            let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
+            let mut card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
             let mut dismissed_outside = false;
+            let _entrance;
             if steam_skin {
-                let chrome = zoo::paint_d01_modal_shell(ui, area, card, 1.0, s, ui.is_enabled());
-                dismissed_outside = chrome.dismissed_outside;
+                let (shown,chrome,entrance)=zoo::paint_d01_entrance(ui,area,card,s,ui.is_enabled(),
+                    Id::new((owner,id,bp.page_focus_epoch,std::mem::discriminant(&kind))),true);
+                card=shown;
+                _entrance=entrance;
+                dismissed_outside=chrome.dismissed_outside;
             }
             let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
             if !steam_skin {
@@ -4382,7 +4386,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let raw_body_h = row_h * rows.len() as f32 + div_h * div_count as f32;
         let card_h = (header_h + raw_body_h.min(max_body_h)).min(screen.height() - 32.0 * scale);
         let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
-        let chrome = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, scale, ui.is_enabled());
+        let (card,chrome,_entrance)=zoo::paint_d01_entrance(ui,screen,card,scale,ui.is_enabled(),steam_overlay_row_id(active_overlay,0),true);
         let mp = ui.painter().with_clip_rect(card.intersect(screen));
         let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h));
         mp.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);

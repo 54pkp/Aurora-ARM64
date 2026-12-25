@@ -44,6 +44,7 @@ pub(crate) mod web_input;
 mod paint;
 mod qa_cover;
 pub(crate) use steam_skin_switch::is_steam_skin_ctx;
+pub(crate) use paint::is_reduced_motion_ctx;
 pub(crate) mod perf_hud_layout;
 pub(crate) mod pin_modal;
 mod pinyin;
@@ -387,6 +388,7 @@ pub struct BigPicture {
     /// When the page changed, and from which side it slides in (-1, 0, 1).
     page_since: f64,
     slide: f32,
+    top_level_motion: TopLevelMotion,
     menu: Option<menu::Menu>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin: odin::GameMenu,
@@ -606,6 +608,7 @@ impl BigPicture {
                 Some(input::spawn(ctx.clone()))
             },
             slide: 0.0,
+            top_level_motion: TopLevelMotion::default(),
             skin: steam_skin_switch::SteamSkinSwitcher::load_default(),
             pin_controller: Some(system::family_pin::PinLockController::load_from_disk(
                 pin_modal::current_unix_secs(),
@@ -3717,7 +3720,7 @@ impl BigPicture {
         } else {
             ((scroll_pos - 12.0 * s) / (top_h * 0.85).max(1.0)).clamp(0.0, 1.0)
         };
-        let reduced_motion = app.prefs.bigpicture_instant_menus;
+        let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
         if reduced_motion {
             self.bar_hide = target_hide;
         } else {
@@ -3731,10 +3734,29 @@ impl BigPicture {
             }
         }
 
-        // Pages slide and fade in.
-        let e = motion_since(ui, self.page_since, 0.32, reduced_motion);
-        let dx = (1.0 - e) * 80.0 * s * self.slide;
-        let mut content = paint::faded(ui, screen, e.max(0.0));
+        // Steam TopLevelTransition paints the native page once at its real
+        // input geometry. The optional outgoing picture contains no handlers.
+        let top_elapsed=now-self.page_since;
+        let top_enabled=steam_skin && self.active && !self.in_game() && !overlay_blocks_bg
+            && !self.launch_dialog && self.game_gear_menu.is_none() && self.shortcut_picker.is_none()
+            && !self.guide_chord_sheet && ui.is_enabled() && ui.is_visible() && ui.is_rect_visible(view)
+            && handoff::focused(&ctx) && !reduced_motion && !app.exiting
+            && !self.settings.ensure_accessibility_loaded().high_contrast
+            && !steam_ui::modals::zoo::motion_low_power() && top_level_route(&self.page())
+            && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed());
+        let top_scope=top_enabled.then_some(TopLevelScope{
+            owner:(app.state.steam_id,app.state.phase==client::state::Phase::LoggedIn),
+            pane:view,pixels_per_point:ctx.pixels_per_point(),layer:ui.layer_id(),
+        });
+        self.top_level_motion.observe(top_scope,self.page_focus_epoch,ctx.cumulative_frame_nr(),top_elapsed);
+        let (top_exit,top_enter)=if self.top_level_motion.sliding {
+            top_level_poses(top_elapsed)
+        } else {(None,TopLevelPose::SETTLED)};
+        // Legacy Aurora retains its own slide. Steam keeps the exact same
+        // page/scroll/input coordinates and applies its CSS pose to paint.
+        let e=if steam_skin {top_enter.alpha} else {motion_since(ui,self.page_since,0.32,reduced_motion)};
+        let dx=if steam_skin {0.0} else {(1.0-e)*80.0*s*self.slide};
+        let mut content=paint::faded(ui,screen,if steam_skin {1.0} else {e.max(0.0)});
         if overlay_blocks_bg {
             content.disable();
         }
@@ -3786,9 +3808,56 @@ impl BigPicture {
         // Capture the actual painted visit after any input-time navigation.
         let painted_page = self.page();
         let painted_focus_epoch = self.page_focus_epoch;
+        let motion_layer=content.layer_id();
+        let top_paint=self.top_level_motion.scope.is_some().then(||ctx.graphics_mut(|g| {
+            let list=g.entry(motion_layer);
+            let start=list.next_idx();
+            if let Some(pose)=top_exit {
+                for saved in &self.top_level_motion.outgoing {
+                    let mut entry=saved.clone();
+                    top_level_pose_shape(&mut entry,screen,pose);
+                    if entry.clip_rect.is_positive() && !matches!(entry.shape,egui::Shape::Noop) {
+                        let idx=list.add(entry.clip_rect,entry.shape);
+                        list.mutate_shape(idx,|item|item.transform_after_tessellation=entry.transform_after_tessellation);
+                    }
+                }
+            }
+            (start,list.next_idx())
+        }));
         let height = screens::draw(self, &mut content, &mut f, pos);
         let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
+        if let Some((start,live))=top_paint {
+            if overlay_blocks_bg || !self.active || self.launch_dialog
+                || !self.page_focus_frame_current(&painted_page,painted_focus_epoch) {
+                // A draw-time navigation or new cover retires old visuals.
+                ctx.graphics_mut(|g| {
+                    let list=g.entry(motion_layer);
+                    for i in start.0..live.0 {
+                        list.mutate_shape(egui::layers::ShapeIdx(i),|s|s.shape=egui::Shape::Noop);
+                    }
+                });
+                self.top_level_motion=TopLevelMotion::default();
+            } else {
+                self.top_level_motion.painted=ctx.graphics_mut(|g| {
+                    let list=g.entry(motion_layer);
+                    let end=list.next_idx().0;
+                    if top_enter!=TopLevelPose::SETTLED {
+                        for i in live.0..end {
+                            list.mutate_shape(egui::layers::ShapeIdx(i),|s|top_level_pose_shape(s,screen,top_enter));
+                        }
+                    }
+                    if end.saturating_sub(start.0)>1024 { return Vec::new(); }
+                    list.all_entries().skip(start.0)
+                        .filter(|s| s.clip_rect.is_positive() && !matches!(s.shape,egui::Shape::Noop)
+                            && steam_ui::modals::zoo::native_shape_can_animate(&s.shape))
+                        .cloned().collect()
+                });
+                if self.top_level_motion.sliding && top_elapsed<0.8 {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64((0.8-top_elapsed).min(1.0/60.0).max(0.0)));
+                }
+            }
+        }
         if self.pin_controller.as_ref().map(|c| c.policy()) != pin_policy_before {
             self.persist_pin_controller();
         }
@@ -4136,7 +4205,8 @@ impl BigPicture {
                 self.active_glyph_family(pad_mode),
             );
         }
-        self.intro(ui, &t, screen, s, now, f.app.demo, f.app.prefs.bigpicture_instant_menus);
+        let intro_reduced_motion=paint::is_reduced_motion_ctx(ui.ctx());
+        self.intro(ui, &t, screen, s, now, f.app.demo, intro_reduced_motion);
 
         if self.quick_access.is_some() { self.level_hud.clear(); }
         if !self.in_game() {
@@ -4238,7 +4308,7 @@ impl BigPicture {
             }
         }
 
-        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+        let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
         if let Page::Game(id) | Page::GameManage(id) | Page::GameLanguage(id) = self.page() {
             let e = motion_since(ui, self.page_since, 0.7, reduced_motion);
             let rect = paint::grow(screen, 1.0 + (1.0 - e) * 0.04);
@@ -4578,7 +4648,7 @@ impl BigPicture {
         }
         // The selected tab's fill, underline and focus outline share one animation.
         let target = tabs[self.tab.index()].0;
-        let cur = if f.app.prefs.bigpicture_instant_menus {
+        let cur = if paint::is_reduced_motion_ctx(ui.ctx()) {
             target
         } else {
             let dt = ui.input(|i| i.stable_dt.min(0.1));
@@ -4801,6 +4871,125 @@ pub(crate) fn motion_duration(secs: f32, reduced_motion: bool) -> f32 {
         0.0
     } else {
         secs.max(0.0)
+    }
+}
+
+// MT01, TopLevelTransition (mod 26030). Only ordinary native, non-editor
+// launcher routes are eligible for an outgoing visual. No old private
+// dialogs, OSK, account settings, embedded browser, or chat are replayed.
+fn top_level_route(page: &Page) -> bool {
+    matches!(page, Page::Tab(Tab::Home | Tab::Library | Tab::Store)
+        | Page::Game(_) | Page::StoreApp(_) | Page::News(..))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TopLevelPose { scale: f32, alpha: f32 }
+impl TopLevelPose {
+    const SETTLED: Self=Self{scale:1.0,alpha:1.0};
+}
+
+fn top_level_poses(elapsed: f64) -> (Option<TopLevelPose>,TopLevelPose) {
+    use steam_ui::modals::zoo::css_motion_progress;
+    if !(0.0..0.8).contains(&elapsed) { return (None,TopLevelPose::SETTLED); }
+    if elapsed<0.2 {
+        let p=css_motion_progress((elapsed/0.2) as f32,0.6,0.0,1.0,1.0);
+        return (Some(TopLevelPose{scale:1.0-0.05*p,alpha:1.0-p}),
+            TopLevelPose{scale:0.95,alpha:0.0});
+    }
+    let p=css_motion_progress(((elapsed-0.2)/0.6) as f32,0.0,0.0,0.1,1.0);
+    (None,TopLevelPose{scale:0.95+0.05*p,alpha:p})
+}
+
+#[derive(Clone,Copy,PartialEq)]
+struct TopLevelScope {
+    owner: (SteamId,bool),
+    pane: Rect,
+    pixels_per_point: f32,
+    layer: egui::LayerId,
+}
+
+#[derive(Default)]
+struct TopLevelMotion {
+    scope: Option<TopLevelScope>,
+    epoch: u64,
+    frame: u64,
+    // One bounded last *displayed* paint, not a second execution of pages.
+    painted: Vec<egui::epaint::ClippedShape>,
+    outgoing: Vec<egui::epaint::ClippedShape>,
+    sliding: bool,
+}
+impl TopLevelMotion {
+    fn observe(&mut self,scope: Option<TopLevelScope>,epoch:u64,frame:u64,elapsed:f64) {
+        if scope.is_none() || scope!=self.scope || frame<self.frame || frame>self.frame.saturating_add(1) {
+            *self=Self{scope,epoch,frame,..Self::default()};
+            return;
+        }
+        self.frame=frame;
+        if self.epoch!=epoch {
+            self.epoch=epoch;
+            self.outgoing=std::mem::take(&mut self.painted);
+            self.sliding=!self.outgoing.is_empty();
+        }
+        if !(0.0..0.8).contains(&elapsed) {
+            self.sliding=false;
+            self.outgoing.clear();
+        } else if elapsed>=0.2 {
+            self.outgoing.clear();
+        }
+    }
+}
+
+#[test]
+fn w113_top_level_mt01_pose_scope_and_terminal_repaint_gate() {
+    let (old,new)=top_level_poses(0.0);
+    assert_eq!(old,Some(TopLevelPose::SETTLED));
+    assert_eq!(new,TopLevelPose{scale:0.95,alpha:0.0});
+    let (old,new)=top_level_poses(0.1);
+    assert!(old.unwrap().scale>0.95 && old.unwrap().alpha<1.0);
+    assert_eq!(new.alpha,0.0);
+    assert_eq!(top_level_poses(0.2).0,None);
+    let (_,new)=top_level_poses(0.5);
+    assert!(new.scale>0.95 && new.scale<1.0 && new.alpha>0.0 && new.alpha<1.0);
+    for t in [0.8,1.0,f64::NAN,-1.0] {
+        assert_eq!(top_level_poses(t),(None,TopLevelPose::SETTLED));
+    }
+    assert!(top_level_route(&Page::Tab(Tab::Home)));
+    assert!(!top_level_route(&Page::GameManage(42)));
+    assert!(!top_level_route(&Page::Settings));
+    assert!(!top_level_route(&Page::Search));
+    let pane=Rect::from_min_size(pos2(0.0,0.0),vec2(100.0,100.0));
+    let scope=TopLevelScope{owner:(1,true),pane,pixels_per_point:1.0,layer:egui::LayerId::new(egui::Order::Middle,Id::new("top-test"))};
+    let capture=||vec![egui::epaint::ClippedShape::new(pane,egui::Shape::rect_filled(pane,0.0,Color32::WHITE))];
+    let mut motion=TopLevelMotion::default();
+    motion.observe(Some(scope),1,1,1.0);
+    motion.painted=capture();
+    motion.observe(Some(scope),2,2,0.0);
+    assert!(motion.sliding && !motion.outgoing.is_empty());
+    motion.observe(Some(scope),2,3,0.2);
+    assert!(motion.sliding && motion.outgoing.is_empty());
+    motion.observe(Some(scope),2,4,0.8);
+    assert!(!motion.sliding);
+    motion.painted=capture();
+    motion.observe(None,2,5,0.3);
+    assert!(motion.painted.is_empty() && motion.outgoing.is_empty() && !motion.sliding);
+    motion.observe(Some(scope),2,6,0.4);
+    assert!(!motion.sliding);
+    motion.painted=capture();
+    let changed=TopLevelScope{owner:(2,true),..scope};
+    motion.observe(Some(changed),3,7,0.0);
+    assert!(!motion.sliding && motion.painted.is_empty() && motion.outgoing.is_empty());
+}
+
+fn top_level_pose_shape(entry:&mut egui::epaint::ClippedShape,screen:Rect,pose:TopLevelPose) {
+    use steam_ui::modals::zoo::{native_shape_can_animate,fade_native_shape};
+    if !native_shape_can_animate(&entry.shape) { return; }
+    fade_native_shape(&mut entry.shape,pose.alpha);
+    if pose.scale!=1.0 {
+        let tx=egui::emath::TSTransform{
+            scaling:pose.scale,translation:screen.center().to_vec2()*(1.0-pose.scale),
+        };
+        entry.clip_rect=tx.mul_rect(entry.clip_rect).intersect(screen);
+        entry.transform_after_tessellation=tx*entry.transform_after_tessellation;
     }
 }
 

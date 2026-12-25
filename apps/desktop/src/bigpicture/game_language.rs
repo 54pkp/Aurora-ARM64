@@ -615,7 +615,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let card_h = (pad * 2.0 + 38.0 * s + 52.0 * s + 116.0 * s + 20.0 * s + btn_h + if eligible { 0.0 } else { 44.0 * s })
             .min((f.view.height() - 32.0 * s).max(240.0 * s));
         let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-        let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, can_act);
+        let (card,chrome,_entrance)=zoo::paint_d01_entrance(ui,view,card,s,can_act,visit,true);
         let cx = card.left() + pad;
         let mut cy = card.top() + pad;
         zoo::paint_zoo_section_heading(ui.painter(), cx, &mut cy, inner_w, &t!("Update {game}?", game = title.as_str()), true, s);

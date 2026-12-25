@@ -1348,11 +1348,12 @@ pub(crate) fn draw_pin_modal(
         + cell_h
         + pad;
     let card = centered_card(screen, card_w, card_h, s);
+    let (card,chrome,_entrance) = zoo::paint_d01_entrance(ui,screen,card,s,ui.is_enabled(),
+        Id::new(("pin-modal",std::mem::discriminant(&spec.purpose),spec.confirm_second_stage)),true);
     let key_x = card.center().x - 0.5 * inner_w;
     let label_x = key_x;
     let label_width = inner_w;
     let dot_center = card.center().x;
-    let chrome = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, ui.is_enabled());
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
     let mut y = card.top() + pad;
@@ -3038,6 +3039,145 @@ pub(crate) mod zoo {
     /// `CONTEXT_MENU_SCRIM_ALPHA` in high contrast), `#0e141b` (`MODAL_DIALOG_BG`) surface,
     /// `2px #23262e` (`MODAL_DIALOG_BORDER_COLOR`) border, sharp `2px` radius, and
     /// outside-click dismissal hit strips.
+    // MT36: mod 2053; 500ms cubic-bezier(.16,.86,.43,.99).
+    // Only copy/transform this frame's card commands, never modal state or input.
+    pub(crate) fn css_motion_progress(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+        if !x.is_finite() || x >= 1.0 { return 1.0; }
+        if x <= 0.0 { return 0.0; }
+        fn axis(t: f32, p1: f32, p2: f32) -> f32 {
+            let s = 1.0 - t;
+            3.0 * s * s * t * p1 + 3.0 * s * t * t * p2 + t * t * t
+        }
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5;
+            if axis(mid,x1,x2) < x { lo = mid; } else { hi = mid; }
+        }
+        axis((lo + hi)*0.5,y1,y2)
+    }
+
+    pub(crate) fn motion_low_power() -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use crate::bigpicture::system::armada_power::{ArmadaPowerProfile,last_requested_profile};
+            if last_requested_profile() == Some(ArmadaPowerProfile::Eco) { return true; }
+        }
+        static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SOFTWARE.get_or_init(|| std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|s|
+            matches!(s.to_ascii_lowercase().as_str(),"1"|"true"|"yes"))
+            || std::env::var("GALLIUM_DRIVER").is_ok_and(|s| matches!(s.as_str(),"llvmpipe"|"softpipe")))
+    }
+
+    pub(crate) fn native_shape_can_animate(shape: &Shape) -> bool {
+        match shape {
+            Shape::Callback(_) => false,
+            Shape::Vec(items) => items.len() <= 64 && items.iter().all(native_shape_can_animate),
+            Shape::Mesh(mesh) => !matches!(mesh.texture_id, egui::TextureId::User(_)),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn fade_native_shape(shape: &mut Shape, alpha: f32) {
+        if !native_shape_can_animate(shape) || alpha >= 1.0 { return; }
+        if alpha <= 0.0 { *shape=Shape::Noop; return; }
+        match shape {
+            Shape::Vec(items) => { for item in items { fade_native_shape(item,alpha); } },
+            Shape::Text(text) => text.opacity_factor *= alpha,
+            _ => egui::epaint::shape_transform::adjust_colors(shape, move |color| {
+                if *color != Color32::PLACEHOLDER { *color=color.gamma_multiply(alpha); }
+            }),
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct EntranceVisit {
+        identity: Id,
+        frame: u64,
+        opened: f64,
+        settled: bool,
+    }
+
+    fn entrance_visit(previous: Option<EntranceVisit>, identity: Id, frame: u64, now: f64, enabled: bool)
+        -> (EntranceVisit, f32)
+    {
+        let mut visit = previous.filter(|v| v.identity == identity && frame >= v.frame
+            && frame <= v.frame.saturating_add(1) && now >= v.opened)
+            .unwrap_or(EntranceVisit { identity, frame, opened: now, settled: false });
+        visit.frame = frame;
+        visit.settled |= !enabled || !now.is_finite() || now - visit.opened >= 0.5;
+        let p = if visit.settled { 1.0 } else {
+            css_motion_progress(((now-visit.opened)/0.5) as f32,0.16,0.86,0.43,0.99)
+        };
+        (visit,p)
+    }
+
+    #[test]
+    fn w113_d01_entrance_clock_has_exact_deadline_and_never_restarts_after_cover() {
+        let key=Id::new("entrance-fixture");
+        let (first,p)=entrance_visit(None,key,10,1.0,true);
+        assert_eq!(p,0.0);
+        let (middle,p)=entrance_visit(Some(first),key,11,1.25,true);
+        assert!(p>0.5 && p<1.0);
+        let (settled,p)=entrance_visit(Some(middle),key,12,1.5,true);
+        assert_eq!(p,1.0);
+        assert!(settled.settled);
+        let (covered,p)=entrance_visit(Some(first),key,11,1.05,false);
+        assert_eq!(p,1.0);
+        assert_eq!(entrance_visit(Some(covered),key,12,1.10,true).1,1.0);
+        assert_eq!(entrance_visit(Some(first),key,14,1.10,true).1,0.0);
+        assert_eq!(entrance_visit(Some(first),Id::new("new-modal"),11,1.10,true).1,0.0);
+        assert_eq!(entrance_visit(None,key,20,f64::NAN,true).1,1.0);
+    }
+
+    // The guard dies in the caller's modal branch, after the actual card and
+    // rows are painted. The underlying backdrop stays a single full D01 veil.
+    pub(crate) struct D01EntrancePaint {
+        fade: Option<(egui::Context,egui::LayerId,egui::layers::ShapeIdx,f32)>,
+    }
+    impl Drop for D01EntrancePaint {
+        fn drop(&mut self) {
+            if let Some((ctx,layer,start,alpha)) = self.fade.take() {
+                ctx.graphics_mut(|graphics| {
+                    let list=graphics.entry(layer);
+                    let end=list.next_idx().0;
+                    for i in start.0..end {
+                        list.mutate_shape(egui::layers::ShapeIdx(i),|entry| fade_native_shape(&mut entry.shape,alpha));
+                    }
+                });
+            }
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn paint_d01_entrance(
+        ui: &Ui, screen: Rect, card: Rect, scale: f32, active: bool, identity: Id, allow_motion: bool,
+    ) -> (Rect,primitives::SpModalChrome,D01EntrancePaint) {
+        let location=std::panic::Location::caller();
+        let clock=Id::new(("d01-entrance", location.file(), location.line(), ui.layer_id()));
+        let ctx=ui.ctx();
+        let enabled=allow_motion && ui.is_enabled() && ui.is_visible() && ui.is_rect_visible(card)
+            && ui.opacity()>=0.99 && crate::bigpicture::handoff::focused(ctx)
+            && !crate::bigpicture::paint::is_reduced_motion_ctx(ctx) && !super::contrast_buttons(ui)
+            && !motion_low_power();
+        let frame=ctx.cumulative_frame_nr();
+        let now=ctx.input(|i| i.time);
+        let (visit,alpha)=ctx.data_mut(|d| {
+            let next=entrance_visit(d.get_temp(clock),identity,frame,now,enabled);
+            d.insert_temp(clock,next.0);
+            next
+        });
+        // Translate the actual card so controls, pointer hit testing and focus
+        // registration follow its visual position; do not re-run the modal.
+        let dy=(50.0*primitives::sanitize_scale(scale)*(1.0-alpha)).min((screen.bottom()-card.bottom()).max(0.0));
+        let card=card.translate(vec2(0.0,dy));
+        let (chrome,card_start)=paint_d01_shell_inner(ui,screen,card,1.0,scale,active,Some(identity));
+        let fade=if !visit.settled {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((0.5-(now-visit.opened)).min(1.0/60.0).max(0.0)));
+            card_start.map(|start|(ctx.clone(),ui.layer_id(),start,alpha))
+        } else { None };
+        (card,chrome,D01EntrancePaint{fade})
+    }
+
     pub(crate) fn paint_d01_modal_shell(
         ui: &Ui,
         screen: Rect,
@@ -3046,11 +3186,17 @@ pub(crate) mod zoo {
         scale: f32,
         active: bool,
     ) -> primitives::SpModalChrome {
+        paint_d01_shell_inner(ui,screen,card,extent,scale,active,None).0
+    }
+
+    fn paint_d01_shell_inner(
+        ui: &Ui, screen: Rect, card: Rect, extent: f32, scale: f32, active: bool, outside_identity: Option<Id>,
+    ) -> (primitives::SpModalChrome,Option<egui::layers::ShapeIdx>) {
         if !primitives::rect_is_finite(screen) || !primitives::rect_is_finite(card) {
-            return primitives::SpModalChrome {
+            return (primitives::SpModalChrome {
                 content_rect: Rect::ZERO,
                 dismissed_outside: false,
-            };
+            },None);
         }
         let s = primitives::sanitize_scale(scale);
         let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
@@ -3078,12 +3224,12 @@ pub(crate) mod zoo {
                     && ui
                         .interact(
                             strip,
-                            Id::unique((
+                            outside_identity.map_or_else(|| Id::unique((
                                 "zoo-d01-outside",
                                 card.min.x.to_bits(),
                                 card.min.y.to_bits(),
                                 idx,
-                            )),
+                            )), |id| Id::unique(("zoo-d01-outside-entry",id,idx))),
                             Sense::click(),
                         )
                         .clicked()
@@ -3093,6 +3239,7 @@ pub(crate) mod zoo {
             }
         }
 
+        let card_start = ui.ctx().graphics_mut(|g|g.entry(ui.layer_id()).next_idx());
         let cr = scale_radius(MODAL_DIALOG_RADIUS_CSS, s);
         let drop = Shadow {
             offset: [0, (6.0 * s).clamp(0.0, 127.0) as i8],
@@ -3108,10 +3255,10 @@ pub(crate) mod zoo {
             Stroke::new((MODAL_DIALOG_BORDER_CSS * s).max(1.0), MODAL_DIALOG_BORDER_COLOR),
             StrokeKind::Inside,
         );
-        primitives::SpModalChrome {
+        (primitives::SpModalChrome {
             content_rect: card,
             dismissed_outside,
-        }
+        },Some(card_start))
     }
 
     /// Paint a single line of text with one of the official `/zoo/type` styles.
@@ -4447,6 +4594,8 @@ mod tests {
         assert!(pin_error_shake_offset_px(0.05, false).abs() > 0.0);
 
         let ctx = egui::Context::default();
+        // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let numeric = PinModalViewSpec {
             purpose: PinModalPurpose::Unlock,
             confirm_second_stage: false,
@@ -4547,6 +4696,8 @@ mod tests {
                 (true, false, 6), (false, false, 4), (true, true, 4),
             ] {
                 let ctx = egui::Context::default();
+                // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
+                crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
                 let spec = PinModalViewSpec {
                     purpose: PinModalPurpose::Unlock,
                     confirm_second_stage: false,
@@ -4594,6 +4745,8 @@ mod tests {
     #[test]
     fn pin_cooldown_retains_cancel_focus_but_disables_confirmation() {
         let ctx = egui::Context::default();
+        // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         for (cell, pt, fill) in [
             (KeypadCell::Cancel, pos2(780.0, 547.0), SpPalette::FOCUS_BG),
             (KeypadCell::Confirm, pos2(640.0, 607.0), SpPalette::GREYNEUTRAL_5),
@@ -4633,6 +4786,8 @@ mod tests {
             (true, true, outside, true),
         ] {
             let ctx = egui::Context::default();
+            // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
             let spec = PinModalViewSpec {
                 purpose: PinModalPurpose::Unlock,
                 confirm_second_stage: false,
@@ -5600,6 +5755,7 @@ mod tests {
             error_shake_elapsed_secs: None,
             family: GlyphFamily::Xbox,
         };
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         for vp in [
             Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)),
             Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)),
