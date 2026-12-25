@@ -1204,6 +1204,7 @@ impl Drawer {
                 let theme = overlay_hud_theme(&app.prefs.theme, skin_before);
                 root.level_hud.paint_frame(ui.ctx(), &theme, hud_now, merged_rm, false, bp.is_steam_skin());
             }
+            let qa_front = bp.active && bp.playback != Playback::Idle && self.keyboard_focus != Some(false);
             if let Some(editor) = &mut self.editor {
                 if let Some(qa) = &mut bp.quick_access {
                     qa.capture_receipt_text(ui.ctx(), None);
@@ -1211,9 +1212,14 @@ impl Drawer {
                 let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
                 let editor_theme = super::steam_skin_switch::resolved_frame_theme(&app.prefs.theme, skin_before);
                 editor.frame(ui, screen, s, &editor_theme, now, &mut self.keys);
+                if qa_front && editor.qa_visible() && qa_state::LayerLabels::enabled(ui.ctx()) {
+                    let keys = editor.qa_public_keys().then(|| (editor.qa_language(), editor.qa_preedit_len()));
+                    qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Keyboard(keys), bp, &app.state, ui.ctx());
+                }
                 return;
             }
             if bp.surface == PictureSurface::Pages {
+                let painted = (qa_front && qa_state::LayerLabels::enabled(ui.ctx())).then(|| qa_state::page_witness(bp));
                 bp.queued.append(&mut self.keys);
                 // A drawer can vanish without a final frame. Keep the session's
                 // committed drafts on the launcher
@@ -1223,6 +1229,11 @@ impl Drawer {
                 bp.frame(app, ui, actions);
                 bp.drafts.cancel_confirmation();
                 std::mem::swap(&mut root.drafts, &mut bp.drafts);
+                if let Some(before) = painted {
+                    if before == qa_state::page_witness(bp) {
+                        qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Pages, bp, &app.state, ui.ctx());
+                    } else { ui.ctx().request_repaint(); }
+                }
                 return;
             }
             let receipt_owner = (!bp.chat_input_blocked && bp.menu.is_none() && !bp.pin_modal_open()
@@ -1312,9 +1323,13 @@ impl Drawer {
                 stick_scroll: 0.0,
             };
             if bp.menu.is_some() {
+                let qa_labels = qa_front.then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
                 menu::show(bp, ui, &mut frame, screen);
                 if let Some(revision) = bp.menu.as_ref().and_then(menu::Menu::switched_window_revision) {
                     self.switched_window_revision = Some(revision);
+                }
+                if qa_labels.is_some() && bp.menu.is_some() {
+                    qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Guide, bp, &frame.app.state, ui.ctx());
                 }
             }
             if bp.quick_access.is_some() {
@@ -1323,7 +1338,7 @@ impl Drawer {
                 quick_access::show(bp, ui, &mut frame, screen);
                 // Navigation may have closed the QAM or opened a Pages surface.
                 if qa_labels.is_some() && qa_qam_frontmost(bp, self.keyboard_focus) {
-                    qa_candidate = qa_state::layer_frame(bp, &app.state);
+                    qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Qam, bp, &app.state, ui.ctx());
                 }
                 drop(qa_labels);
             }
@@ -1405,7 +1420,9 @@ impl Drawer {
         });
         propagate_drawer_skin_back(&mut root.skin, bp.skin.active_skin(), skin_before);
         std::mem::swap(&mut bp.system, &mut root.system);
-        if bp.playback == Playback::Idle || self.editor.is_some() || !qa_qam_frontmost(bp, self.keyboard_focus) {
+        // A navigation/close/no-focus frame must not leave the last layer lease visible.
+        if transitioned || qa_candidate.is_none() || !bp.active
+            || bp.playback == Playback::Idle || self.keyboard_focus == Some(false) {
             self.qa_qam.clear();
             qa_candidate = None;
         }

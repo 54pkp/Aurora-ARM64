@@ -777,6 +777,14 @@ impl Editor {
         retire_input
     }
 
+    // Narrow QA boundary: the drawer cannot obtain a draft, candidate or preedit string.
+    pub(super) fn qa_language(&self) -> &'static str { self.osk.qa_language() }
+    pub(super) fn qa_preedit_len(&self) -> usize { self.osk.qa_preedit_len() }
+    pub(super) fn qa_visible(&self) -> bool { !self.closed && self.status != Status::Lost }
+    pub(super) fn qa_public_keys(&self) -> bool {
+        !self.closed && self.can_edit() && !self.is_password() && self.status != Status::Protected
+    }
+
     pub(super) fn label(&self) -> Option<&'static str> {
         if self.closed {
             return None;
@@ -1537,6 +1545,9 @@ mod tests {
             let _ = w07_g11_draw(&ctx, &mut editor, screen, 1.4 + 0.2 * i as f64, vec![Press::A]);
         }
         assert_eq!(editor.osk.demo_composition(), Some(("shi", 1)));
+        assert!(editor.qa_visible() && editor.qa_public_keys());
+        assert_eq!(editor.qa_language(), "ZhCnPinyin");
+        assert_eq!(editor.qa_preedit_len(), 3);
         let _ = w07_g11_draw(&ctx, &mut editor, screen, 2.0, vec![Press::Rb]);
         assert_eq!(editor.osk.demo_composition(), Some(("shi", 2)));
         assert_eq!(editor.draft, original);

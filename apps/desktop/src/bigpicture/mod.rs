@@ -7686,29 +7686,92 @@ mod qa_state {
         }})
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[derive(Clone, Copy)]
+    pub(super) enum DrawerView {
+        Keyboard(Option<(&'static str, usize)>), Guide, Pages, Qam,
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn drawer_frame(view: DrawerView, bp: &BigPicture, state: &client::State,
+        ctx: &egui::Context) -> Option<LayerFrame> {
+        use super::PictureSurface;
+        if !bp.active || bp.chat_input_blocked { return None; }
+        let private = bp.is_lock_screen_active() || bp.pin_modal_open() || bp.activate_product.is_open();
+        let snapshot = match view {
+            DrawerView::Qam => return layer_frame(bp, state),
+            DrawerView::Pages if bp.surface == PictureSurface::Pages => {
+                let page = bp.page();
+                let modal = modal(bp, &page);
+                let mut s = snapshot_for_page(bp, state, ctx, &page, modal, false);
+                // Never use painted profile/roster/chat text (or the game's invite label).
+                // This exact registered control is the sole positive witness on Friend.
+                let chat = egui::Id::unique(("bp-friend-act", "chat"));
+                if !private && matches!(page, Page::Friend(_)) && modal.is_none()
+                    && bp.focus.current == Some(chat)
+                    && bp.focus.focused().is_some_and(|(rect, place)|
+                        rect.is_positive() && place == super::focus::Place::Page)
+                {
+                    s.focused_id = Some(format!("0x{:016x}", chat.value()));
+                    s.focused_label = Some(i18n::t!("Send a message").to_owned());
+                }
+                s
+            }
+            DrawerView::Pages => return None,
+            v => {
+                let (screen, modal, osk, focused) = match v {
+                    DrawerView::Keyboard(keys) => ("InGameKeyboard", "osk", if private { None } else { keys }, None),
+                    DrawerView::Guide if bp.surface == PictureSurface::Drawer => {
+                        let focus = bp.menu.as_ref()?.focus();
+                        let item = (!private).then(|| focus.current.zip(focus.focused())).flatten()
+                            .and_then(|(id, (rect, _))| paint::qa_menu_label(id, rect).map(|label| (id, label)));
+                        ("InGameGuide", "left_menu", None, item)
+                    }
+                    _ => return None,
+                };
+                let (focused_id, focused_label) = focused.map(|(id, label)|
+                    (Some(format!("0x{:016x}", id.value())), Some(label))).unwrap_or_default();
+                Snapshot {
+                    search: SearchReport::default(), screen, tab: None, focused_id, focused_label,
+                    modal: Some(modal), online: state.online(), osk_language: osk.map(|x| x.0),
+                    osk_preedit_len: osk.map(|x| x.1), decky_plugin: None, running_game: game(state),
+                    #[cfg(target_os = "linux")] decky_management: None,
+                }
+            }
+        };
+        Some(LayerFrame {epoch: LayerEpoch::of(state), snapshot})
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) struct LayerLabels(bool);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn page_witness(bp: &BigPicture) -> (Page, Option<&'static str>) {
+        let page = bp.page();
+        let mode = modal(bp, &page);
+        (page, mode)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     impl LayerLabels {
-        pub(super) fn begin(ctx: &egui::Context, bp: &BigPicture) -> Option<Self> {
-            writer(ctx)?;
+        pub(super) fn enabled(ctx: &egui::Context) -> bool {
+            if writer(ctx).is_none() { return false; }
             match TARGET.get() {
-                Some(Some(_)) => {
-                    let capture = layer_metadata_allowed(bp);
-                    if capture {
-                        paint::qa_begin_frame(true);
-                        begin_explicit_labels(true);
-                    }
-                    Some(Self(capture))
-                }
+                Some(target) => target.is_some(),
                 None => {
-                    // The single writer can have been initialized by ROOT.
-                    // Its validation repaint must not be the only layer wake.
+                    // ROOT may have started validation; this layer needs its own wake.
                     ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                    None
+                    false
                 }
-                Some(None) => None,
             }
+        }
+        pub(super) fn begin(ctx: &egui::Context, bp: &BigPicture) -> Option<Self> {
+            if !Self::enabled(ctx) { return None; }
+            let capture = layer_metadata_allowed(bp) || (bp.menu.is_some()
+                && !bp.chat_input_blocked && !bp.is_lock_screen_active() && may_capture(bp));
+            if capture {
+                paint::qa_begin_frame(true);
+                begin_explicit_labels(true);
+            }
+            Some(Self(capture))
         }
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7847,10 +7910,18 @@ mod qa_state {
             && app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Failed { .. })) {
             return;
         }
+        submit(snapshot_for_page(bp, &app.state, ctx, page, modal, may_capture(bp)),
+            Some(LayerEpoch::of(&app.state)),ctx);
+    }
+
+    // Shared page projection. Private surfaces never consult painter strings. The layer
+    // uses a fresh, deliberately narrow focus witness for the Friend action below.
+    fn snapshot_for_page(bp: &BigPicture, state: &client::State, _ctx: &egui::Context,
+        page: &Page, modal: Option<&'static str>, capture: bool) -> Snapshot {
         let mut tab=Some(format!("{:?}",match page {Page::Tab(t)=>*t,_=>bp.tab}));
         let mut decky_plugin=None;
         let (mut id,mut rect,mut label)=(None,None,None);
-        if may_capture(bp) {
+        if capture {
             let focus=match modal {
                 Some("left_menu")=>bp.menu.as_ref().map(|m| m.focus()),
                 Some("game_gear_menu")=>bp.game_gear_menu.as_ref().map(|m|&m.focus),
@@ -7861,7 +7932,7 @@ mod qa_state {
             if let Some(f)=focus { id=f.current;rect=f.focused().map(|v|v.0); }
             if modal==Some("quick_access") {
                 if let Some(q)=bp.quick_access.as_ref() {
-                    let fields = qam_fields(q, &app.state);
+                    let fields = qam_fields(q, state);
                     tab = Some(fields.tab);
                     id = fields.id;
                     label = fields.label;
@@ -7871,11 +7942,11 @@ mod qa_state {
             if modal == Some("left_menu") {
                 label = id.zip(rect).and_then(|(i, r)| paint::qa_menu_label(i, r));
             } else if label.is_none() {
-                label = rect.and_then(|r| label_for(id, r, &app.state));
+                label = rect.and_then(|r| label_for(id, r, state));
             }
         }
         // No account names/IDs, notifications, page parameters, text buffers or URLs enter the snapshot.
-        let running_game = game(&app.state);
+        let running_game = game(state);
         let focused_id = id.map(|v| format!("0x{:016x}", v.value()));
         // Workshop remains outside may_capture / the general label lookup.
         // Only render-registered, static action codes enter this ROOT snapshot.
@@ -7884,11 +7955,11 @@ mod qa_state {
             Some((code, action)) => (Some(code.to_owned()), Some(action.to_owned())),
             None => (focused_id, label),
         };
-        submit(Snapshot {search: search_report(bp, page, modal), screen:screen(page),tab,focused_id,
-            focused_label:label,modal,online:app.state.online(),osk_language:osk_language(bp,modal),
+        Snapshot {search: search_report(bp, page, modal), screen:screen(page),tab,focused_id,
+            focused_label:label,modal,online:state.online(),osk_language:osk_language(bp,modal),
             osk_preedit_len:osk_preedit_len(bp,modal),decky_plugin,running_game,
             #[cfg(target_os = "linux")]
-            decky_management: decky_management(bp, modal, ctx)},Some(LayerEpoch::of(&app.state)),ctx);
+            decky_management: decky_management(bp, modal, _ctx)}
     }
     #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
     mod workshop_qa_tests {
@@ -8076,6 +8147,71 @@ mod qa_state {
             assert_eq!(fallback.running_game.as_ref().unwrap().app_id, 28);
             latest.game_changed(LayerEpoch(1, true, 6), None);
             assert!(latest.visible().unwrap().running_game.is_none());
+        }
+
+        #[test]
+        fn qa_state_odin_drawer_actual_variants_close_and_private_fields() {
+            use super::super::{ChatTarget, PictureSurface};
+            let state = client::State { playing: Some(27), ..Default::default() };
+            let mut bp = BigPicture::game_drawer();
+            let ctx = egui::Context::default();
+            let mut latest = Latest::default();
+            let mut present = |bp: &BigPicture, view| {
+                let frame = drawer_frame(view, bp, &state, &ctx).expect("visible drawer frame");
+                latest.show_layer(81, frame);
+                let json = serde_json::to_value(latest.visible()).unwrap();
+                assert_eq!(json["running_game"]["app_id"], 27);
+                assert!(!json.to_string().contains("private-draft"));
+                assert!(!json.to_string().contains("987654321"));
+                assert!(latest.remove_layer(81));
+                let closed = serde_json::to_value(latest.visible()).unwrap();
+                assert!(closed["modal"].is_null() && closed["focused_label"].is_null()
+                    && closed["osk_preedit_len"].is_null());
+                json
+            };
+            bp.query = "private-draft".into();
+            let j = present(&bp, DrawerView::Keyboard(Some(("ZhCnPinyin", 2))));
+            assert_eq!((&j["screen"], &j["modal"]), (&serde_json::json!("InGameKeyboard"), &serde_json::json!("osk")));
+            assert_eq!(j["osk_language"], "ZhCnPinyin");
+            assert_eq!(j["osk_preedit_len"], 2);
+            assert!(present(&bp, DrawerView::Keyboard(None))["osk_preedit_len"].is_null());
+            bp.open_menu(1.0);
+            let j = present(&bp, DrawerView::Guide);
+            assert_eq!(j["screen"], "InGameGuide");
+            assert_eq!(j["modal"], "left_menu");
+            assert!(j["focused_label"].is_null()); // no rendered static row
+            bp.menu = None;
+            bp.surface = PictureSurface::Pages;
+            bp.stack.push(Page::Tab(Tab::Friends));
+            assert_eq!(present(&bp, DrawerView::Pages)["tab"], "Friends");
+            bp.stack.push(Page::Friend(987654321));
+            let j = present(&bp, DrawerView::Pages);
+            assert_eq!(j["screen"], "Friend");
+            assert!(j["focused_label"].is_null());
+            let chat = egui::Id::unique(("bp-friend-act", "chat"));
+            let invite = egui::Id::unique(("bp-friend-act", "invite0"));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let row = ui.max_rect();
+                bp.focus.item(ui, chat, row, row, super::super::focus::Place::Page);
+                bp.focus.item(ui, invite, row, row, super::super::focus::Place::Page);
+            });
+            output.textures_delta.clear(); // Projection-only fixture; nothing is rendered.
+            bp.focus.current = Some(chat);
+            assert_eq!(present(&bp, DrawerView::Pages)["focused_label"], i18n::t!("Send a message").to_string());
+            bp.focus.current = Some(invite);
+            assert!(present(&bp, DrawerView::Pages)["focused_label"].is_null());
+            bp.stack.push(Page::Chat(ChatTarget::Friend(987654321)));
+            bp.chat_keys = true;
+            let j = present(&bp, DrawerView::Pages);
+            assert_eq!(j["screen"], "Chat");
+            assert_eq!(j["modal"], "osk");
+            assert!(j["osk_language"].is_string() && j["osk_preedit_len"].is_number());
+            bp.stack.clear(); bp.chat_keys = false;
+            bp.surface = PictureSurface::Drawer;
+            bp.quick_access = Some(QuickAccess::new(0.0, Section::System));
+            assert_eq!(present(&bp, DrawerView::Qam)["screen"], "InGameQam");
+            bp.chat_input_blocked = true;
+            assert!(drawer_frame(DrawerView::Guide, &bp, &state, &ctx).is_none());
         }
 
         #[test]
