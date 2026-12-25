@@ -1721,6 +1721,12 @@ pub fn spawn_with_steamclient(
     let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
+    // session's optional initializer cannot carry a construction error. Refuse
+    // an uninitialized private prefix before constructing the game command.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if private.is_some() && !prefix_knows_client(app, install_dir) {
+        return Err("Private QA prefix initialization is incomplete; not launching the game.".into());
+    }
     #[allow(unused_mut)]
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
     let id = app.app_id.to_string();
@@ -1838,7 +1844,10 @@ pub fn spawn_with_steamclient(
     if let Some(root) = private.as_deref() {
         if odin_launch::private_play_root(app.app_id)?.as_deref() != Some(root) { return Err(odin_launch::PRIVATE_PLAY.into()); }
         linux::verify_private_shim_files(root)?;
-        odin_launch::verify_private_env(&cmd, root, app.app_id)?;
+        // Re-read the selected plan (including the read-only input mounts)
+        // and check what survived the wrappers, not the pre-wrap Command.
+        let plan = linux::plan(app, install_dir)?;
+        linux::verify_private_child(&cmd, root, app.app_id, &plan.cwd(install_dir))?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
@@ -5366,18 +5375,32 @@ fn prefix_knows_client(app: &OwnedApp, install_dir: &Path) -> bool {
 /// that need Steam quit (Crab Game, Bloons TD 6, TUNIC). `None` when ready.
 #[cfg(not(windows))]
 pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command> {
-    if prefix_knows_client(app, install_dir) {
-        return None;
+    match checked_prefix_setup(app, install_dir) {
+        Ok(setup) => setup,
+        Err(reason) => {
+            if crate::store::qa_play_active() {
+                tracing::warn!(app_id = app.app_id, %reason, "private prefix setup refused");
+            }
+            None
+        }
     }
-    let plan = linux::plan(app, install_dir).ok()?;
+}
+
+#[cfg(not(windows))]
+fn checked_prefix_setup(app: &OwnedApp, install_dir: &Path) -> Result<Option<Command>, String> {
+    let private = odin_launch::private_play_root(app.app_id)?;
+    if prefix_knows_client(app, install_dir) {
+        return Ok(None);
+    }
+    let plan = linux::plan(app, install_dir)?;
     if !plan.uses_proton() {
-        return None;
+        return Ok(None);
     }
     // Our DLLs, copied into the prefix as on a real launch. Stage the shim
     // before touching the prefix so a missing/invalid ARM64 pair fails closed.
-    let root = local::find_steam_root()?;
-    let shim = linux::client_shim(&root, app.app_id).ok()?;
-    let mut cmd = plan.in_prefix(
+    let root = local::find_steam_root().ok_or(odin_launch::ROOT)?;
+    let shim = linux::client_shim(&root, app.app_id)?;
+    let mut cmd = plan.checked_in_prefix(
         app,
         install_dir,
         "cmd",
@@ -5387,11 +5410,11 @@ pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command
         ],
     )?;
     cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", shim);
-    if let Some(private) = odin_launch::private_play_root(app.app_id).ok()? {
-        linux::verify_private_shim_files(&private).ok()?;
-        odin_launch::verify_private_env(&cmd, &private, app.app_id).ok()?;
+    if let Some(private) = private {
+        linux::verify_private_shim_files(&private)?;
+        linux::verify_private_child(&cmd, &private, app.app_id, &private.join("tmp"))?;
     }
-    Some(cmd)
+    Ok(Some(cmd))
 }
 
 pub(crate) mod odin_helper;
@@ -5400,7 +5423,12 @@ pub(crate) mod odin_helper;
 /// process group belongs to the setup, including workers it starts.
 pub(crate) fn run_quietly(cmd: &mut Command, limit: Duration) -> Result<(), odin_helper::Failure> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    return odin_helper::run(cmd, limit);
+    {
+        if crate::store::qa_play_active() {
+            linux::verify_queued_private_setup(cmd).map_err(odin_helper::Failure::Command)?;
+        }
+        return odin_helper::run(cmd, limit);
+    }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     run_quietly_legacy(cmd, limit).map_err(odin_helper::Failure::Command)
 }
@@ -5726,8 +5754,9 @@ mod linux {
         let runtime = runtime_for(&tool, &root)?;
         if super::STANDALONE_ARM {
             let private = odin_launch::private_play_root(app.app_id)?;
-            if private.is_some() && (!tool.is_arm64() || tool.runtime_app != Some(4185400) || runtime.is_none()) {
-                return Err(odin_launch::RUNTIME.into());
+            if private.is_some() {
+                if !tool.is_arm64() || tool.runtime_app != Some(4185400) { return Err(odin_launch::RUNTIME.into()); }
+                private_inputs(install_dir, windows, &tool, runtime.as_deref())?;
             }
             odin_launch::prefix_for_root(install_dir, app.app_id, private.as_deref())?;
         }
@@ -5796,6 +5825,7 @@ mod linux {
 
     /// The command for a non-Steam game (see `super::spawn_non_steam`).
     pub fn non_steam(exe: &Path, args: &[String], raw_args: &str, steam_app_id: Option<u32>) -> Result<Command, String> {
+        if crate::store::qa_play_active() { return Err(odin_launch::PRIVATE_PLAY.into()); }
         use std::os::unix::process::CommandExt;
         let is_windows = is_windows_program(exe);
         // Use a shortcut's saved pin only when the caller supplied that
@@ -5880,6 +5910,140 @@ mod linux {
                 tracing::info!("{} wasn't executable; fixing that", exe.display());
                 let _ = std::fs::set_permissions(exe, std::fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2)));
             }
+        }
+    }
+
+    fn launch_cwd(dir: &Path, option: &LaunchOption) -> PathBuf {
+        if option.working_dir.is_empty() {
+            dir.join(normalize(&option.executable)).parent().unwrap_or(dir).to_path_buf()
+        } else {
+            dir.join(normalize(&option.working_dir))
+        }
+    }
+
+    // Check the kernel mount flag, not file mode bits (chmod is not isolation).
+    // This is a source-path preflight, NOT a sandbox for descendants or aliases.
+    #[cfg(target_os = "linux")]
+    fn private_read_only(path: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+        use rustix::fs::{open, Mode, OFlags};
+        let Ok(fd) = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) else { return false };
+        let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: fd is live; fstatvfs initializes the output only on success.
+        unsafe { libc::fstatvfs(fd.as_raw_fd(), info.as_mut_ptr()) == 0
+            && info.assume_init().f_flag & libc::ST_RDONLY != 0 }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn private_read_only(_: &Path) -> bool { false }
+
+    fn private_inputs(dir: &Path, option: &LaunchOption, tool: &CompatTool, runtime: Option<&Path>) -> Result<(), String> {
+        // The optional URI probe creates an app profile in XDG_RUNTIME_DIR,
+        // outside the sealed generation. Never invoke its writer for this mode.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if crate::odin_uri::enabled() { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        let entry = runtime.ok_or(odin_launch::RUNTIME)?;
+        let exe = dir.join(normalize(&option.executable));
+        let cwd = launch_cwd(dir, option);
+        let script = tool.script();
+        // Preserve the game's declared resource cwd, but never launch it in a
+        // writable real library. Neither a different game nor a remount is a fallback.
+        for path in [dir, &exe, &cwd, &tool.dir, &script, entry, entry.parent().ok_or(odin_launch::RUNTIME)?] {
+            if !path.is_absolute() || !private_read_only(path) {
+                return Err("Private QA Play requires verified read-only game, tool, runtime and working-directory mounts.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn pin_private_child(cmd: &mut Command, root: &Path, app_id: u32, data: &Path, install: &Path, cwd: &Path) -> Result<(), String> {
+        if odin_launch::private_play_root(app_id)?.as_deref() != Some(root) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        cmd.current_dir(cwd);
+        // Same fallible shader preparation for setup and game, before private
+        // env verification. No shader-directory work for ordinary helpers.
+        crate::shaders::apply_env(cmd, install, app_id).map_err(|e| format!("private shader cache: {e}"))?;
+        odin_launch::pin_private_env(cmd, root, app_id, data)?;
+        verify_private_child(cmd, root, app_id, cwd)
+    }
+
+    pub(super) fn verify_private_child(cmd: &Command, root: &Path, app_id: u32, cwd: &Path) -> Result<(), String> {
+        odin_launch::verify_private_env(cmd, root, app_id)?;
+        let cache = root.join("shadercache").join(app_id.to_string());
+        if cmd.get_current_dir() != Some(cwd) || !private_shader_bindings(cmd, &cache) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        Ok(())
+    }
+
+    // session may queue the initializer and attach other command settings.
+    // Revalidate at the last launch.rs boundary before the helper's spawn.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn verify_queued_private_setup(cmd: &Command) -> Result<(), String> {
+        use std::ffi::OsStr;
+        let val = |key: &str| cmd.get_envs().find(|(k, _)| *k == OsStr::new(key)).and_then(|(_, v)| v);
+        let id = val("SteamAppId").and_then(OsStr::to_str).and_then(|s| s.parse::<u32>().ok()).ok_or(odin_launch::PRIVATE_PLAY)?;
+        let root = odin_launch::private_play_root(id)?.ok_or(odin_launch::PRIVATE_PLAY)?;
+        let mut args = cmd.get_args();
+        if crate::odin_uri::enabled() || args.next() != Some(OsStr::new("--verb=waitforexitandrun"))
+            || args.next() != Some(OsStr::new("--")) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        let script = Path::new(args.next().ok_or(odin_launch::PRIVATE_PLAY)?);
+        let runtime = Path::new(cmd.get_program());
+        let install = Path::new(val("STEAM_COMPAT_INSTALL_PATH").ok_or(odin_launch::PRIVATE_PLAY)?);
+        for path in [install, script, runtime, runtime.parent().ok_or(odin_launch::RUNTIME)?] {
+            if !path.is_absolute() || !private_read_only(path) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        }
+        verify_private_shim_files(&root)?;
+        verify_private_child(cmd, &root, id, &root.join("tmp"))
+    }
+
+    fn private_shader_bindings(cmd: &Command, cache: &Path) -> bool {
+        use std::ffi::OsStr;
+        let bound = |key: &str, value: Option<&OsStr>| cmd.get_envs().any(|(k, v)| k == OsStr::new(key) && v == value);
+        for (key, suffix) in [("STEAM_COMPAT_SHADER_PATH", ""), ("MESA_SHADER_CACHE_DIR", ""), ("MESA_GLSL_CACHE_DIR", ""),
+            ("VKD3D_SHADER_CACHE_PATH", ""), ("__GL_SHADER_DISK_CACHE_PATH", "nvidiav1"),
+            ("DXVK_STATE_CACHE_PATH", "DXVK_state_cache"), ("DXVK_SHADER_CACHE_PATH", "DXVK_state_cache"),
+            ("FOSSILIZE_DUMP_PATH", "fossilize")] {
+            let value = if suffix.is_empty() { cache.to_owned() } else { cache.join(suffix) };
+            if !bound(key, Some(value.as_os_str())) { return false; }
+        }
+        ["FOSSILIZE_DUMP_PATH_OVERRIDE", "MESA_DISK_CACHE_READ_ONLY_FOZ_DBS",
+            "MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST", "VKD3D_SHADER_CACHE_PATH_READ_ONLY"]
+            .iter().all(|k| bound(k, None))
+    }
+
+    #[cfg(test)]
+    mod private_child_tests {
+        use super::*;
+
+        // Command inspection only; no game, driver or native tool is invoked.
+        #[test]
+        fn private_cache_must_be_explicit_after_wrapping() {
+            let cache = Path::new("/private/shadercache/1299360");
+            let mut c = Command::new("/fixture/proton");
+            assert!(!private_shader_bindings(&c, cache));
+            for key in ["STEAM_COMPAT_SHADER_PATH", "MESA_SHADER_CACHE_DIR", "MESA_GLSL_CACHE_DIR", "VKD3D_SHADER_CACHE_PATH"] {
+                c.env(key, cache);
+            }
+            c.env("__GL_SHADER_DISK_CACHE_PATH", cache.join("nvidiav1"))
+                .env("DXVK_STATE_CACHE_PATH", cache.join("DXVK_state_cache"))
+                .env("DXVK_SHADER_CACHE_PATH", cache.join("DXVK_state_cache"))
+                .env("FOSSILIZE_DUMP_PATH", cache.join("fossilize"));
+            for key in ["FOSSILIZE_DUMP_PATH_OVERRIDE", "MESA_DISK_CACHE_READ_ONLY_FOZ_DBS",
+                "MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST", "VKD3D_SHADER_CACHE_PATH_READ_ONLY"] {
+                c.env_remove(key);
+            }
+            assert!(private_shader_bindings(&c, cache));
+            c.env("DXVK_SHADER_CACHE_PATH", "/library");
+            assert!(!private_shader_bindings(&c, cache));
+            c.env("DXVK_SHADER_CACHE_PATH", cache.join("DXVK_state_cache"))
+                .env("FOSSILIZE_DUMP_PATH_OVERRIDE", "/library");
+            assert!(!private_shader_bindings(&c, cache));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_writable_real_cwd_or_missing_mount_is_not_read_only() {
+            let t = tempfile::tempdir().unwrap();
+            assert!(!private_read_only(t.path()));
+            assert!(!private_read_only(&t.path().join("missing")));
         }
     }
 
@@ -6542,6 +6706,7 @@ mod linux {
                     if !tool.is_arm64() || tool.runtime_app != Some(4185400) || self.runtime.is_none() {
                         return Err(odin_launch::RUNTIME.into());
                     }
+                    private_inputs(install_dir, &self.option, tool, self.runtime.as_deref())?;
                     private_client_shim(root)?;
                     make_private_dir(&data)?;
                     odin_launch::private_entry(root, &data, true, false)?;
@@ -6559,9 +6724,16 @@ mod linux {
         /// redistributables, anti-cheat setup, `reg import`). `None` for a
         /// native game.
         pub fn in_prefix(&self, app: &OwnedApp, install_dir: &Path, program: &str, args: &[String]) -> Option<Command> {
-            let tool = self.tool.as_ref()?;
+            // Install scripts are not supported in private Play. Only the
+            // fixed, internally generated prefix initializer enters this path.
+            if crate::store::qa_play_active() { return None; }
+            self.checked_in_prefix(app, install_dir, program, args).ok()
+        }
+
+        pub(super) fn checked_in_prefix(&self, app: &OwnedApp, install_dir: &Path, program: &str, args: &[String]) -> Result<Command, String> {
+            let tool = self.tool.as_ref().ok_or("not a Proton game")?;
             let root = self.steam_root.clone().unwrap_or_default();
-            let (data, private) = self.prepare_prefix(tool, app, install_dir).ok()?;
+            let (data, private) = self.prepare_prefix(tool, app, install_dir)?;
             let mut cmd = super::build_compat_tool_command(
                 tool,
                 self.runtime.as_deref(),
@@ -6581,11 +6753,13 @@ mod linux {
                 app.app_id,
             );
             if let Some(private) = private {
-                odin_launch::pin_private_env(&mut cmd, &private, app.app_id, &data).ok()?;
+                let cwd = private.join("tmp");
+                pin_private_child(&mut cmd, &private, app.app_id, &data, install_dir, &cwd)?;
+            } else {
+                cmd.current_dir(install_dir);
             }
-            cmd.env("SteamAppId", app.app_id.to_string())
-                .current_dir(install_dir);
-            Some(cmd)
+            cmd.env("SteamAppId", app.app_id.to_string());
+            Ok(cmd)
         }
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6604,11 +6778,20 @@ mod linux {
             }
         }
 
+        pub(super) fn cwd(&self, install_dir: &Path) -> PathBuf {
+            launch_cwd(install_dir, &self.option)
+        }
+
         pub fn command(&self, app: &OwnedApp, install_dir: &Path) -> Result<Command, String> {
             use std::os::unix::process::CommandExt;
             let o = &self.option;
             let exe = install_dir.join(normalize(&o.executable));
-            let cwd = if o.working_dir.is_empty() { exe.parent().unwrap_or(install_dir).to_path_buf() } else { install_dir.join(normalize(&o.working_dir)) };
+            let private = odin_launch::private_play_root(app.app_id)?;
+            if private.is_some() && self.tool.is_none() {
+                // No private native guest staging exists. Even a cached plan
+                // must not chmod the real executable or use the shared shim.
+                return Err(odin_launch::PRIVATE_PLAY.into());
+            }
             let id = app.app_id.to_string();
             let mut cmd = match &self.tool {
                 None => {
@@ -6624,9 +6807,11 @@ mod linux {
                 Some(tool) => self.proton(tool, app, install_dir, &exe)?,
             };
             tracing::info!("launching {} ({}) {}", app.name, exe.display(), self.describe());
-            cmd.current_dir(cwd).env("SteamAppId", &id).env("SteamGameId", &id).env("SteamOverlayGameId", &id);
-            // Like Steam: the driver reads and writes the game's shader cache.
-            crate::shaders::apply_env(&mut cmd, install_dir, app.app_id).map_err(|e| format!("shader cache: {e}"))?;
+            cmd.env("SteamAppId", &id).env("SteamGameId", &id).env("SteamOverlayGameId", &id);
+            if private.is_none() {
+                cmd.current_dir(self.cwd(install_dir));
+                crate::shaders::apply_env(&mut cmd, install_dir, app.app_id).map_err(|e| format!("shader cache: {e}"))?;
+            }
             // Its own process group, so stopping the game stops everything it started.
             cmd.process_group(0);
             Ok(cmd)
@@ -6657,7 +6842,7 @@ mod linux {
                 app.app_id,
             );
             if let Some(private) = private {
-                odin_launch::pin_private_env(&mut cmd, &private, app.app_id, &data)?;
+                pin_private_child(&mut cmd, &private, app.app_id, &data, install_dir, &self.cwd(install_dir))?;
             }
             Ok(cmd)
         }
