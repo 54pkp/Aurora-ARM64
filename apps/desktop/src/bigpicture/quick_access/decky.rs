@@ -503,28 +503,15 @@ impl Panel {
             f.app.state.steam_id,
             f.app.state.phase == client::state::Phase::LoggedIn,
         );
-        let active_skin = rows
-            .ui
-            .ctx()
-            .data(|d| {
-                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
-            })
-            .unwrap_or_default();
-        let steam_picker = matches!(
-            active_skin,
-            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode
-        );
         let ui_scale_pct = if f.app.prefs.bigpicture_scale.is_finite() && f.app.prefs.bigpicture_scale > 0.0 {
             (f.app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
         } else {
             100
         };
-        let visual_prefs = theme_bridge::DeckyVisualPrefs::from_active_skin(
-            active_skin,
-            f.app.prefs.bigpicture_instant_menus,
-            f.app.prefs.fps_high_contrast,
-            ui_scale_pct,
+        let visual_prefs = theme_bridge::DeckyVisualPrefs::from_ctx(
+            rows.ui.ctx(), f.app.prefs.bigpicture_instant_menus, ui_scale_pct,
         );
+        let steam_picker = visual_prefs.skin == theme_bridge::DeckySkinTheme::SteamGameMode;
         let live_lock_screen = rows
             .ui
             .ctx()
@@ -532,9 +519,12 @@ impl Panel {
             .unwrap_or(self.lock_screen_active);
         rows.ui.ctx().data_mut(|d| {
             d.insert_temp(Id::unique(native_modal::HUB_CTX_KEY), self.native_modals.clone());
-            let key = Id::unique("decky-visual-pref-key");
-            if d.get_temp::<theme_bridge::DeckyVisualPrefs>(key) != Some(visual_prefs) {
-                d.insert_temp(Id::unique(native_modal::LIVE_THEME_CTX_KEY), visual_prefs.render_css_variables());
+            let key = Id::unique(theme_bridge::VISUAL_PREF_CACHE_KEY);
+            let css_key = Id::unique(native_modal::LIVE_THEME_CTX_KEY);
+            if d.get_temp::<theme_bridge::DeckyVisualPrefs>(key) != Some(visual_prefs)
+                || d.get_temp_raw(egui::util::id_type_map::RawKey::new::<String>(css_key)).is_none()
+            {
+                d.insert_temp(css_key, visual_prefs.render_css_variables());
                 d.insert_temp(key, visual_prefs);
             }
             d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
@@ -1956,9 +1946,7 @@ fn with_review_heading<T>(
         if let Some(note) = guide { rows.note(note); }
         content(rows)
     };
-    let steam = rows.ui.ctx().data(|d| {
-        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
-    }).is_some_and(|skin| skin.is_steam_game_mode());
+    let steam = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(rows.ui.ctx());
     if !steam {
         rows.heading(heading);
         return content(rows);
@@ -2684,8 +2672,7 @@ impl TechPanel {
         if rows.button(qa_id("p08-refresh"), icons::LIST, t!("Refresh collection candidates"), "", false) {
             self.refresh(f,plugin);
         }
-        let steam = rows.ui.ctx().data(|d| d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(
-            Id::unique("aurora_active_skin")).is_some_and(|skin| skin.is_steam_game_mode()));
+        let steam = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(rows.ui.ctx());
         let mut footer_anchor = qa_id("p08-refresh");
         let mut saved = false;
         if let Some(preview) = self.preview.as_mut() {

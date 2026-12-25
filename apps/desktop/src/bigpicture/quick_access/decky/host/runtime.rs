@@ -12,7 +12,7 @@ use super::super::{
         self,
         standard::{self, Access, Approval, Session},
     },
-    native_modal, redaction, renderer, services, theme_bridge,
+    native_modal, redaction, renderer, services,
 };
 use super::{Action, Notice, Review, ReviewKind, shortcuts, t};
 use crate::bigpicture::system::process_guard;
@@ -1103,6 +1103,8 @@ pub(super) type FaultReportFn = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(super) struct RuntimeHooks {
+    /// Native presentation only; a standalone renderer fixture needs no skin service.
+    pub live_theme_css: Option<fn(&egui::Context) -> String>,
     pub consent: grants::ConsentMode,
     pub service_dispatch: Option<ServiceDispatchFn>,
     pub on_fault: Option<FaultReportFn>,
@@ -1121,35 +1123,12 @@ const MAX_LOOPBACK_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_COLLECTION_SYNC_APPIDS: usize = 4096;
 const MAX_COLLECTION_SYNC_NAME_CHARS: usize = 128;
 
-fn read_live_theme_and_lock(ctx: &egui::Context) -> (String, bool) {
-    let theme_css = ctx
-        .data(|d| d.get_temp::<String>(egui::Id::unique(native_modal::LIVE_THEME_CTX_KEY)))
-        .unwrap_or_else(|| {
-            let (skin, reduced_motion, high_contrast, scale_pct) = ctx.data(|d| {
-                let skin = d
-                    .get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique(
-                        "aurora_active_skin",
-                    ))
-                    .unwrap_or_default();
-                let reduced_motion = d
-                    .get_temp::<bool>(egui::Id::unique("aurora_decky_live_reduced_motion"))
-                    .unwrap_or(false);
-                let high_contrast = d
-                    .get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast"))
-                    .unwrap_or(false);
-                let scale_pct = d
-                    .get_temp::<u8>(egui::Id::unique("aurora_decky_live_scale_pct"))
-                    .unwrap_or(100_u8);
-                (skin, reduced_motion, high_contrast, scale_pct)
-            });
-            theme_bridge::DeckyVisualPrefs::from_active_skin(
-                skin,
-                reduced_motion,
-                high_contrast,
-                scale_pct.into(),
-            )
-            .render_css_variables()
-        });
+fn read_live_theme_and_lock(ctx: &egui::Context, read_css: Option<fn(&egui::Context) -> String>) -> (String, bool) {
+    let theme_css = match read_css {
+        Some(read) => read(ctx),
+        None => ctx.data(|d| d.get_temp::<String>(egui::Id::unique(native_modal::LIVE_THEME_CTX_KEY)))
+            .unwrap_or_default(),
+    };
     let lock_screen = ctx
         .data(|d| {
             d.get_temp::<bool>(egui::Id::unique(native_modal::LIVE_LOCK_CTX_KEY))
@@ -3807,8 +3786,10 @@ async fn run_inner(
         let shortcut_ctx = shortcuts::Context::for_view(
             owner, &plugin, fixture, !full_local_allow && (npu_locked || read_only),
         );
-        let (boot_theme_css, boot_lock_screen) = read_live_theme_and_lock(&client.ctx);
-        if !info.get("themeCss").is_some_and(Value::is_string) {
+        let (boot_theme_css, boot_lock_screen) = read_live_theme_and_lock(&client.ctx, hooks.live_theme_css);
+        // The panel snapshot may predate mounting this secondary layer. Use the
+        // current presentation only; lock and all host policy remain independent.
+        if hooks.live_theme_css.is_some() || !info.get("themeCss").is_some_and(Value::is_string) {
             info["themeCss"] = Value::String(boot_theme_css);
         }
         if !info.get("lockScreenActive").is_some_and(Value::is_boolean) {
@@ -6212,7 +6193,7 @@ async fn serve<'a>(
                 // Check revocation even during the mount window; no
                 // sample is emitted until the native view is mounted.
                 if !mounted && install_prompt_qa.is_none() { continue; }
-                let (next_css, next_lock) = read_live_theme_and_lock(&client.ctx);
+                let (next_css, next_lock) = read_live_theme_and_lock(&client.ctx, hooks.live_theme_css);
                 if next_lock || fence.closed {
                     if let Some(mut trace) = install_prompt_qa.take() {
                         trace.retire(if next_lock { "locked" } else { "fence_closed" });

@@ -432,13 +432,7 @@ impl Host {
             client::store::preview_root().is_some(),
             std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")),
         );
-        let steam_skin = rows
-            .ui
-            .ctx()
-            .data(|d| {
-                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
-            })
-            .is_some_and(|skin| skin.is_steam_game_mode());
+        let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(rows.ui.ctx());
         let size = if steam_skin {
             let panel_span = steam_plugin_panel_span(rows);
             let css_w = (panel_span.span() / rows.s).clamp(325., 768.);
@@ -490,6 +484,10 @@ impl Host {
             ctx: rows.ui.ctx().clone(),
         };
         let hooks = runtime::RuntimeHooks {
+            live_theme_css: Some(|ctx| {
+                let prefs = super::theme_bridge::DeckyVisualPrefs::from_ctx(ctx, false, 100);
+                prefs.css_for_ctx(ctx, egui::Id::unique(super::native_modal::LIVE_THEME_CTX_KEY))
+            }),
             consent,
             service_dispatch: Some(Arc::new(move |method: &str, args: &Value| {
                 match super::services::parse_host_action(method, args) {
@@ -1424,12 +1422,7 @@ impl Host {
                 }
             }
         }
-        let steam_skin = self
-            .ctx
-            .data(|d| {
-                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
-            })
-            .is_some_and(|skin| skin.is_steam_game_mode());
+        let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&self.ctx);
         let toast_key = egui::Id::unique(STEAM_LAST_TOAST_CTX_KEY);
         if steam_skin {
             let notice = self.steam_non_blocking_notice();
@@ -1585,13 +1578,7 @@ impl Host {
             }
             return self.review(rows, plugin);
         }
-        let steam_skin = rows
-            .ui
-            .ctx()
-            .data(|d| {
-                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
-            })
-            .is_some_and(|skin| skin.is_steam_game_mode());
+        let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(rows.ui.ctx());
         let view_read_only = self.view_read_only.load(Ordering::Relaxed);
         let name = if displayable(&plugin.name) { plugin.name.as_str() } else { t!("Unknown") };
         if steam_skin {

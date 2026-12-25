@@ -2064,7 +2064,7 @@ fn steam_advanced_sharpness_reveals_passive_tail_without_a_new_focus_target() {
         let anchor = if override_profile { reset } else { sharpness };
         let mut section = super::SectionState::default();
         for frame in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 section.focus.current = Some(anchor);
                 section.focus.begin(ui, None, false);
                 let origin = view.top() - section.scroll.pos;
@@ -2098,6 +2098,7 @@ fn steam_advanced_sharpness_reveals_passive_tail_without_a_new_focus_target() {
                     assert_eq!(rows.y, tail);
                 }
             });
+            out.textures_delta.clear(); // No renderer consumes this test frame.
         }
     }
 }
@@ -2303,7 +2304,7 @@ mod tests {
             if let Some(press) = press { drawer.input(&[(press, false)], time); }
             let pending = std::mem::take(&mut drawer.pending);
             let mut passes = 0;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
                 // An optional font/layout discard must not replay one physical press.
                 let first = passes == 0;
                 passes += 1;
@@ -2337,6 +2338,7 @@ mod tests {
                 }
                 focus.current = saved;
             });
+            out.textures_delta.clear(); // No renderer consumes this test frame.
             assert_eq!(panel.store.global, global);
         }
         assert!(panel.store.per_game[&553420].enabled);
@@ -2361,7 +2363,7 @@ mod tests {
             let theme = ui::Theme::daylight();
             let mut focus = Focus::default();
             let mut result = (None, 0);
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(item);
                 focus.begin(ui, None, confirm);
                 let mut rows = DrawerRows {
@@ -2374,6 +2376,7 @@ mod tests {
                 result.0 = qa_toggle(&mut rows, step, toggle, icons::TAG, "fixture", on);
                 result.1 = armada_power_choice(&mut rows, step, "fixture").0;
             });
+            out.textures_delta.clear(); // No renderer consumes this test frame.
             assert!(focus.was_steppable(toggle));
             result
         };
@@ -3506,7 +3509,7 @@ mod tests {
         let message = npu_read_only_notice("Odin3 NPU Power", "只读");
         assert_eq!(message.lines().nth(1), Some("/run/vela-npu/power/"));
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for width in [90.0, 145.0, 260.0] {
                 let galley = ui.painter().layout(message.clone(), egui::FontId::proportional(15.5), egui::Color32::WHITE, width);
                 assert!(galley.rows.len() >= 2);
@@ -3516,6 +3519,7 @@ mod tests {
                 }
             }
         });
+        out.textures_delta.clear(); // No renderer consumes this test frame.
     }
 
     #[test]
@@ -3577,7 +3581,7 @@ mod w21_timing_tests {
             let theme = ui::Theme::daylight();
             let mut focus = Focus::default();
             let rect = egui::Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,480.0));
-            let _out = ctx.run_ui(egui::RawInput {screen_rect:Some(rect),..Default::default()},|ui| {
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(rect),..Default::default()},|ui| {
                 focus.begin(ui,None,false);
                 let mut rows = DrawerRows {ui,theme:&theme,focus:&mut focus,clip:rect,
                     span:egui::Rangef::new(8.0,620.0),y:8.0,s:1.0,active:true,place:Place::Page,open_style:true};
@@ -3585,6 +3589,7 @@ mod w21_timing_tests {
                 assert!(rows.y>8.0);
                 assert!(rows.focus.current.is_none());
             });
+            out.textures_delta.clear(); // No renderer consumes this test frame.
         }
     }
 }

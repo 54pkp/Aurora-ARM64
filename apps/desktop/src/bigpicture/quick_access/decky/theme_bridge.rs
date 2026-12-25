@@ -6,6 +6,9 @@ use crate::bigpicture::steam_skin::SpPalette;
 use egui::Color32;
 use std::fmt::Write as _;
 
+/// Identifies the inputs used to generate the cached live WebView stylesheet.
+pub(super) const VISUAL_PREF_CACHE_KEY: &str = "decky-visual-pref-key";
+
 /// Minimum supported Decky plugin UI scale percentage.
 pub const MIN_UI_SCALE_PCT: u8 = 100;
 /// Maximum supported Decky plugin UI scale percentage.
@@ -15,9 +18,9 @@ pub const MAX_UI_SCALE_PCT: u8 = 150;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DeckySkinTheme {
     /// Aurora's native deep-teal and mint-cyan palette (`ui::Theme::aurora()`).
-    #[default]
     AuroraDefault,
     /// Valve Steam Deck Game Mode (`sp.css`) verified neutral-grey palette.
+    #[default]
     SteamGameMode,
 }
 
@@ -34,7 +37,7 @@ pub struct DeckyVisualPrefs {
 impl Default for DeckyVisualPrefs {
     fn default() -> Self {
         Self {
-            skin: DeckySkinTheme::AuroraDefault,
+            skin: DeckySkinTheme::default(),
             reduced_motion: false,
             high_contrast: false,
             ui_scale_pct: MIN_UI_SCALE_PCT,
@@ -71,6 +74,32 @@ impl DeckyVisualPrefs {
             ActiveSkin::SteamGameMode => DeckySkinTheme::SteamGameMode,
         };
         Self::new(theme, reduced_motion, high_contrast, ui_scale_pct)
+    }
+
+    /// Resolve a drawer or secondary WebView from the shell's skin authority and
+    /// merged accessibility snapshot. Frame zero must not briefly paint Aurora.
+    pub(super) fn from_ctx(ctx: &egui::Context, instant_menus: bool, fallback_scale: u8) -> Self {
+        let skin = if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
+            ActiveSkin::SteamGameMode
+        } else {
+            ActiveSkin::AuroraDefault
+        };
+        let fallback_motion = instant_menus || crate::bigpicture::paint::is_reduced_motion_ctx(ctx);
+        let (motion, contrast, scale) = ctx.data(|d| (
+            d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_reduced_motion")).unwrap_or(false) || fallback_motion,
+            d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false),
+            d.get_temp::<u8>(egui::Id::unique("aurora_decky_live_scale_pct")).unwrap_or(fallback_scale),
+        ));
+        Self::from_active_skin(skin, motion, contrast, scale)
+    }
+
+    /// A secondary layer can ask for CSS before the drawer repaints on a skin
+    /// change. Never serve a stylesheet generated for different preferences.
+    pub(super) fn css_for_ctx(self, ctx: &egui::Context, css_key: egui::Id) -> String {
+        ctx.data(|d| {
+            (d.get_temp::<Self>(egui::Id::unique(VISUAL_PREF_CACHE_KEY)) == Some(self))
+                .then(|| d.get_temp::<String>(css_key)).flatten()
+        }).unwrap_or_else(|| self.render_css_variables())
     }
 
     /// Renders the live `--gp*`, `--decky-*`, and `--dfl-*` CSS stylesheet
@@ -614,8 +643,41 @@ mod tests {
     }
 
     #[test]
-    fn aurora_default_binds_native_palette_cleanly() {
-        let prefs = DeckyVisualPrefs::default();
+    fn w112_frame_zero_css_rejects_stale_aurora_and_uses_live_visual_preferences() {
+        let ctx = egui::Context::default();
+        let skin_key = egui::Id::unique("aurora_active_skin");
+        let css_key = egui::Id::unique("test-live-decky-css");
+        let cache_key = egui::Id::unique(VISUAL_PREF_CACHE_KEY);
+        let aurora = DeckyVisualPrefs::new(DeckySkinTheme::AuroraDefault, false, false, 100);
+        ctx.data_mut(|d| {
+            d.insert_temp(cache_key, aurora);
+            d.insert_temp(css_key, aurora.render_css_variables());
+        });
+        let fresh = DeckyVisualPrefs::from_ctx(&ctx, false, 100);
+        assert_eq!(fresh, DeckyVisualPrefs::default());
+        assert_eq!(fresh.skin, DeckySkinTheme::SteamGameMode);
+        assert!(DeckyVisualPrefs::from_ctx(&ctx, true, 100).reduced_motion);
+        assert!(fresh.css_for_ctx(&ctx, css_key).contains("--decky-active-skin: steam-game-mode;"));
+        ctx.data_mut(|d| d.insert_temp(skin_key, ActiveSkin::AuroraDefault));
+        assert_eq!(DeckyVisualPrefs::from_ctx(&ctx, false, 100), aurora);
+        ctx.data_mut(|d| {
+            d.insert_temp(skin_key, ActiveSkin::SteamGameMode);
+            d.insert_temp(egui::Id::unique("aurora_decky_live_reduced_motion"), true);
+            d.insert_temp(egui::Id::unique("aurora_decky_live_high_contrast"), true);
+            d.insert_temp(egui::Id::unique("aurora_decky_live_scale_pct"), 125_u8);
+        });
+        let prefs = DeckyVisualPrefs::from_ctx(&ctx, false, 100);
+        assert_eq!(prefs, DeckyVisualPrefs::new(DeckySkinTheme::SteamGameMode, true, true, 125));
+        let css = prefs.css_for_ctx(&ctx, css_key);
+        for token in ["--decky-active-skin: steam-game-mode;", "--decky-contrast: more;",
+                      "font-size: 125%;", "transition-duration: 0ms !important;"] {
+            assert!(css.contains(token), "{token}");
+        }
+    }
+
+    #[test]
+    fn explicit_aurora_default_binds_native_palette_cleanly() {
+        let prefs = DeckyVisualPrefs::new(DeckySkinTheme::AuroraDefault, false, false, 100);
         assert_eq!(prefs.skin, DeckySkinTheme::AuroraDefault);
         assert_eq!(prefs.ui_scale_pct, 100);
 

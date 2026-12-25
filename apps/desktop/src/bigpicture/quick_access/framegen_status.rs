@@ -792,7 +792,7 @@ mod standalone_tests {
         use crate::bigpicture::perf_hud_layout::{HudObservation, publish_hud_observation};
         type Saved = ((egui::ViewportId, u64), Option<HudObservation>);
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             publish_hud_observation(ctx, Some(HudObservation { launch: (7, 1), native_mfps: None,
                 output_mfps: Some(99999), generated: Some(77), direct: Some(true), upscale: Default::default() }));
@@ -802,6 +802,7 @@ mod standalone_tests {
             // The standalone draw did not erase the other panel's own reading.
             assert_eq!(read(), Some(77));
         });
+        out.textures_delta.clear(); // No renderer consumes this test frame.
     }
 
     #[test]

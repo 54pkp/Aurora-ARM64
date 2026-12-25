@@ -41,6 +41,10 @@ pub(crate) mod chord_bridge;
 mod color;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod host_controls;
+// Exercise the same pure CSS bridge in host tests; the Decky runtime stays Linux-only.
+#[cfg(all(test, not(target_os = "linux")))]
+#[path = "quick_access/decky/theme_bridge.rs"]
+mod decky_theme_bridge_contract;
 #[cfg(target_os = "linux")]
 mod decky;
 #[cfg(target_os = "linux")]
@@ -215,12 +219,7 @@ fn toggle_night_mode(cfg: &mut NightModeConfig) {
     cfg.enabled = !cfg.enabled;
 }
 
-pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<super::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
-            == Some(super::steam_skin_switch::ActiveSkin::SteamGameMode)
-    })
-}
+pub(super) use crate::bigpicture::steam_skin_switch::is_steam_skin_ctx as is_steam_skin;
 
 pub(super) fn play_sound(bp: &BigPicture, f: &Frame<'_>, cue: Cue) {
     nav_sound::play_with_policy(
@@ -403,8 +402,7 @@ fn paint_steam_qam_scroll_fades(
 // Native Decky notes are not buttons. Associate their measured end with the
 // preceding action for this paint pass only, without registering a focus item.
 fn steam_footer_extent(rows: &mut DrawerRows<'_>, anchor: Id) {
-    if !rows.ui.ctx().data(|d| d.get_temp::<super::steam_skin_switch::ActiveSkin>(
-        Id::unique("aurora_active_skin")).is_some_and(|skin| skin.is_steam_game_mode())) {
+    if !is_steam_skin(rows.ui.ctx()) {
         return;
     }
     rows.ui.ctx().data_mut(|d| d.insert_temp(
@@ -637,7 +635,8 @@ impl QuickAccess {
             sections: Default::default(),
             help_state: SectionState::default(),
             help_active: false,
-            steam_mode: false,
+            // Input can arrive before the first paint publishes a context skin.
+            steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
             pending_sound: None,
             friend_cache: FriendRowsCache::default(),
             notification_preferences_open: false,
@@ -5838,6 +5837,7 @@ mod tests {
     #[test]
     fn decky_back_restores_the_selected_plugin_and_scroll_before_closing() {
         let mut drawer = QuickAccess::new(0.0, Section::System);
+        drawer.steam_mode = false; // Explicit legacy tab ordering for this regression fixture.
         drawer.tabs = SECTIONS;
         drawer.input(&[(Press::Lb, false)], 1.0);
         assert_eq!(drawer.section, Section::Decky);
@@ -5937,6 +5937,7 @@ mod tests {
     #[test]
     fn perf_status_leaves_dormant_on_tab_switch_and_close_with_zero_focus_trap() {
         let mut drawer = QuickAccess::new(0.0, Section::Performance);
+        drawer.steam_mode = false; // Explicit legacy tab ordering for this regression fixture.
         assert_eq!(drawer.perf_status.lifecycle(), perf_status::Lifecycle::Dormant);
 
         // Focus a read-only telemetry card; D-pad, LB/RB and B must never trap focus.
@@ -6043,6 +6044,7 @@ mod tests {
 #[test]
 fn arrows_switch_sections_only_when_a_tab_has_focus() {
     let mut drawer = QuickAccess::new(0.0, Section::System);
+    drawer.steam_mode = false; // Explicit legacy horizontal rail / retained focus fixture.
     drawer.sections[0].focus.current = Some(qa_id("volume"));
     drawer.input(&[(Press::Move(Dir::Right), false)], 1.0);
     assert_eq!(drawer.section, Section::System);
@@ -6062,6 +6064,7 @@ fn arrows_switch_sections_only_when_a_tab_has_focus() {
 #[test]
 fn reduced_motion_qam_collapses_animation_without_skipping_focus_restoration() {
     let mut drawer = QuickAccess::new(5.0, Section::System);
+    drawer.steam_mode = false; // Explicit legacy horizontal rail / retained focus fixture.
     // Opens immediately to full extent with animating=false under reduced motion.
     assert_eq!(drawer.position(5.0, true), Some((1.0, false)));
 
@@ -6128,10 +6131,10 @@ fn m4_qam_dnd_live_path_toggles_only_shared_flag_in_both_skins() {
 
 #[cfg(test)]
 #[test]
-fn steam_skin_detection_defaults_to_aurora_and_toggles_cleanly() {
+fn w112_qam_frame_zero_defaults_to_steam_and_explicit_skins_toggle_cleanly() {
     use super::steam_skin_switch::ActiveSkin;
     let ctx = egui::Context::default();
-    assert!(!is_steam_skin(&ctx));
+    assert!(is_steam_skin(&ctx));
     ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault));
     assert!(!is_steam_skin(&ctx));
     ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
@@ -6140,9 +6143,8 @@ fn steam_skin_detection_defaults_to_aurora_and_toggles_cleanly() {
 
 #[cfg(test)]
 #[test]
-fn steam_qam_rail_navigates_all_tabs_including_help_and_queues_nav_sounds() {
+fn w112_qam_rail_before_first_paint_navigates_all_tabs_and_queues_nav_sounds() {
     let mut drawer = QuickAccess::new(0.0, Section::System);
-    drawer.steam_mode = true;
     drawer.tabs = SECTIONS;
     assert_eq!(drawer.active_steam_tab(), SteamRailTab::Settings);
 
