@@ -28,7 +28,6 @@ pub(super) const DETAIL_GOLDEN_STATS_GAP_CSS: f32 = 16.0;
 /// Prevents `user_scale = 1.3` from double-inflating Detail by `1.315×`, while
 /// keeping `scale` unchanged for accessibility zoom, high-contrast, in-game
 /// overlay, and `AuroraDefault`.
-#[allow(dead_code)]
 pub(super) fn detail_reference_scale(
     screen: Rect,
     view: Rect,
@@ -256,7 +255,6 @@ pub(super) fn detail_hero_layout_scoped(
 /// Hero seam at `350.5 CSS px` (`y = 498px`), Play CTA `210×48 CSS px`
 /// (`298×68px`), right Controller/Gear squares `48×48 CSS px` (`68×68px`),
 /// and Logo slot `[26, 89.5, 436, 245.5] CSS px`.
-#[allow(dead_code)]
 pub(super) fn detail_hero_layout_golden(
     viewport: Rect,
     top_y: f32,
@@ -535,7 +533,6 @@ pub(super) fn paint_detail_stock_friends_heading(p: &Painter, rect: Rect, label:
 
 /// Official SteamOS Detail Activity date/section header (`scrolled1` Node 207:
 /// `14px` `#8b929a` label with a subtle bottom hairline).
-#[allow(dead_code)]
 pub(super) fn paint_detail_activity_date_header(p: &Painter, rect: Rect, label: &str, s: f32) {
     if label.is_empty() || !primitives::rect_is_finite(rect) || !rect.is_positive() {
         return;
@@ -562,7 +559,6 @@ pub(super) fn paint_detail_activity_date_header(p: &Painter, rect: Rect, label: 
 
 /// Official SteamOS Detail Activity feed event card surface (`scrolled1` Node 209:
 /// `rgba(172, 178, 201, 0.14)` fill = `SpPalette::ICON_BTN_BG`, crisp `0px` corners).
-#[allow(dead_code)]
 pub(super) fn paint_detail_activity_event_surface(
     p: &Painter,
     rect: Rect,

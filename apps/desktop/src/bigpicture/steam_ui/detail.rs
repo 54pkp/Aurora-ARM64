@@ -520,6 +520,29 @@ pub(crate) fn draw(
     )
 }
 
+fn detail_action_header_height(screen: Rect, view: Rect, frame_scale: f32, calibrated: bool) -> f32 {
+    // The view already excludes the reserved chrome. Recomputing its height
+    // from the raw page scale subtracts the standard launcher calibration a
+    // second time and places the Hero and action faces above their CSS anchors.
+    let reserved = view.top() - screen.top();
+    if calibrated && reserved.is_finite() && reserved >= 0.0 {
+        reserved
+    } else {
+        super::chrome::header_height(view, frame_scale)
+    }
+}
+
+fn detail_calibrated_activity_area(view: Rect, flow_strip: Rect, s: f32) -> Rect {
+    let area = detail_activity_body_area(flow_strip, s);
+    // BasicUI Activity uses full viewport width minus 38 CSS px on each
+    // side, not the centered max-width tab span inherited by other panels.
+    let gutter = 38.0 * s;
+    Rect::from_min_size(
+        pos2(view.left() + gutter, area.top()),
+        vec2(view.width() - 2.0 * gutter, area.height()),
+    )
+}
+
 fn detail_hero_paint_clip(page_clip: Rect, view: Rect, hero: Rect, header_h: f32) -> Rect {
     let top = (view.top() - header_h).max(page_clip.top() - header_h);
     hero.intersect(Rect::from_min_max(pos2(page_clip.left(), top), page_clip.max))
@@ -576,12 +599,13 @@ fn draw_inner(
         None
     };
 
-    // Use the frame header extent so hero_rect.top() always reaches screen y=0
-    // behind the transparent top bar even when frame_scale != 1.42.
-    let header_h = super::chrome::header_height(view, frame_scale);
+    // Anchor to the reserved header, leaving the existing page scroll offset
+    // in input.top. The fallback keeps the old overlay/accessibility geometry.
+    let calibrated = standard_142 && style.native_rail;
+    let header_h = detail_action_header_height(ui.max_rect(), view, frame_scale, calibrated);
     let show_stop_square =
         !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Running { .. });
-    let layout = if standard_142 && style.native_rail {
+    let layout = if calibrated {
         detail_hero_layout_golden(view, top, header_h, model.is_soundtrack, show_stop_square, s)
     } else if style.native_rail {
         let install = matches!(model.primary_cta, PrimaryCtaKind::Install) && !model.is_soundtrack
@@ -739,7 +763,11 @@ fn draw_inner(
     }
 
     // 5. Active Lower Tab Content.
-    let panel_area = detail_activity_body_area(flow_strip, s);
+    let panel_area = if calibrated && model.active_tab == DetailTab::Activity {
+        detail_calibrated_activity_area(view, flow_strip, s)
+    } else {
+        detail_activity_body_area(flow_strip, s)
+    };
     let body_ui = sticky_tabs.then(|| {
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
         body.set_clip_rect(body_clip);
@@ -2780,6 +2808,50 @@ fn draw_game_info_tab(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w99_detail_action_uses_reserved_chrome_and_activity_uses_css_gutter() {
+        let close = |actual: f32, expected: f32| {
+            assert!((actual - expected).abs() < 0.02, "{actual} != {expected}");
+        };
+        // The same physical 1080p frame in native points and in CSS viewport units.
+        for (ppp, frame_scale) in [(1.0, 1.76), (1.42, 1.3)] {
+            let screen = Rect::from_min_size(pos2(23.0, 17.0), vec2(1920.0 / ppp, 1080.0 / ppp));
+            let reserved = 56.8 / ppp;
+            let view = Rect::from_min_max(
+                pos2(screen.left(), screen.top() + reserved),
+                pos2(screen.right(), screen.bottom() - 59.0 / ppp),
+            );
+            let s = detail_reference_scale(screen, view, frame_scale, ppp, true);
+            let actual_header = detail_action_header_height(screen, view, frame_scale, true);
+            close(actual_header, reserved);
+            let old_header = super::super::chrome::header_height(view, frame_scale);
+            assert_eq!(
+                detail_action_header_height(screen, view, frame_scale, false),
+                old_header,
+            );
+            assert!(old_header > reserved);
+            let top = view.top();
+            let layout = detail_hero_layout_golden(view, top, actual_header, false, true, s);
+            close((layout.hero_rect.top() - screen.top()) * ppp, 0.0);
+            for rect in [Some(layout.play_btn_rect), layout.stop_btn_rect,
+                layout.icon_btn_rects[0], layout.icon_btn_rects[1]].into_iter().flatten() {
+                close((rect.top() - screen.top()) * ppp, 520.43);
+                close(rect.height() * ppp, 68.16);
+            }
+            let scrolled = detail_hero_layout_golden(view, top - 21.0, actual_header, false, true, s);
+            close(scrolled.play_btn_rect.top(), layout.play_btn_rect.top() - 21.0);
+            let (left, width) = super::super::tab_band_paint::detail_tab_content_span(view, s);
+            let strip = super::super::tab_band_paint::detail_tab_flow(
+                left, layout.action_row_rect.bottom() + 4.0 * s, width, s,
+            );
+            let activity = detail_calibrated_activity_area(view, strip, s);
+            close((left - screen.left()) * ppp, 179.0);
+            close((activity.left() - screen.left()) * ppp, 53.96);
+            close((screen.right() - activity.right()) * ppp, 53.96);
+            close((activity.top() - screen.top()) * ppp, 784.55);
+        }
+    }
+
     #[test]
     fn w194_install_and_gear_keep_live_hit_regions_below_center_cropped_hero() {
         let view=Rect::from_min_size(pos2(0.,72.),vec2(1920.,936.));
