@@ -10647,9 +10647,10 @@ fn re5_download_heading(index: usize, rows: &[Re5DownloadRow]) -> (String, Optio
     (i18n::steam_loc_or(token, fallback), Some(count))
 }
 
-fn re5_pending_row_icon(active: bool, has_primary: bool) -> super::steam_skin_views::DownloadActionIcon {
+fn re5_pending_row_icon(has_primary: bool) -> super::steam_skin_views::DownloadActionIcon {
     use super::steam_skin_views::DownloadActionIcon as Icon;
-    if !active && !has_primary { Icon::Inspect } else { Icon::DownloadTray }
+    // Another active transfer does not grant this pending row a primary action.
+    if has_primary { Icon::DownloadTray } else { Icon::Inspect }
 }
 
 fn re5_download_is_active(d: &model::DownloadStatus) -> bool {
@@ -11652,7 +11653,7 @@ fn steam_downloads(
             row.primary = Some((Re5DownloadAction::Move(n, 0), i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now")));
             row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
         }
-        row.icon = re5_pending_row_icon(active_download.is_some(), row.primary.is_some());
+        row.icon = re5_pending_row_icon(row.primary.is_some());
         if n + 1 < queue.len() { row.option(Re5DownloadAction::Move(n, n + 1), t!("Move down")); }
         row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
         row.option(Re5DownloadAction::Stop(id, true, false), &i18n::steam_loc_or("#Downloads_RemoveFromQueue_Tooltip", t!("Remove")));
@@ -12507,9 +12508,36 @@ mod re5_download_tests {
     #[test]
     fn w112_idle_queue_head_does_not_offer_a_second_start() {
         use super::super::steam_skin_views::DownloadActionIcon as Icon;
-        assert_eq!(re5_pending_row_icon(false, false), Icon::Inspect);
-        assert_eq!(re5_pending_row_icon(false, true), Icon::DownloadTray);
-        assert_eq!(re5_pending_row_icon(true, true), Icon::DownloadTray);
+        assert_eq!(re5_pending_row_icon(false), Icon::Inspect);
+        assert_eq!(re5_pending_row_icon(true), Icon::DownloadTray);
+        assert_eq!(re5_held_summaries(i18n::Lang::SimplifiedChinese), ("版本变更，待复核", "已跳过的自动更新"));
+    }
+
+    #[test]
+    fn w113_queue_head_without_primary_inspects_even_while_another_game_downloads() {
+        use super::super::steam_skin_views::DownloadActionIcon as Icon;
+        // X may be active; Y is pending[0], with no move-to-top action.
+        for active in [false, true] {
+            let mut row = Re5DownloadRow::new(Id::unique(("w113-pending", active)), Some(42), "Y".into(), String::new());
+            if active {
+                row.right_status = Re5DownloadRightStatus::Text {
+                    text: "Next".into(), error: false,
+                };
+            }
+            row.option(Re5DownloadAction::Details(42), "Details");
+            row.icon = re5_pending_row_icon(row.primary.is_some());
+            assert_eq!(row.icon, Icon::Inspect);
+            assert!(row.primary.is_none());
+            assert!(re5_download_row_opens_options(&row, true, false));
+            assert!(!re5_download_row_opens_options(&row, false, false));
+
+            // A later pending row has a real move-to-top action. A activates it.
+            row.primary = Some((Re5DownloadAction::Move(1, 0), "Download now".into()));
+            row.icon = re5_pending_row_icon(row.primary.is_some());
+            assert_eq!(row.icon, Icon::DownloadTray);
+            assert!(!re5_download_row_opens_options(&row, true, false));
+            assert_eq!(row.primary.as_ref().map(|(action, _)| *action), Some(Re5DownloadAction::Move(1, 0)));
+        }
         assert_eq!(re5_held_summaries(i18n::Lang::SimplifiedChinese), ("版本变更，待复核", "已跳过的自动更新"));
     }
 

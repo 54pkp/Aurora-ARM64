@@ -308,8 +308,26 @@ pub(crate) fn format_download_error(error: &str) -> String {
     format_download_error_with(error, super::library::format_generic_io_error)
 }
 
+// Exact fixed backend message (client/src/session.rs: MANUAL_METADATA_FAILURE_MESSAGE).
+// The client constant is private; never treat arbitrary matching substrings as trusted text.
+const MANUAL_METADATA_FAILURE_MESSAGE: &str = "Could not fetch current app metadata from Steam. Retry in Downloads.";
+
+fn manual_metadata_failure_text(lang: i18n::Lang) -> &'static str {
+    use i18n::Lang::*;
+    match lang {
+        English => MANUAL_METADATA_FAILURE_MESSAGE,
+        SimplifiedChinese => "无法从 Steam 获取当前应用元数据。请在下载页面重试。",
+        French => "Impossible de récupérer les métadonnées actuelles de l’application auprès de Steam. Réessayez dans Téléchargements.",
+        Spanish => "No se pudieron obtener los metadatos actuales de la aplicación desde Steam. Vuelve a intentarlo en Descargas.",
+        Russian => "Не удалось получить актуальные метаданные приложения из Steam. Повторите попытку в разделе загрузок.",
+    }
+}
+
 fn format_download_error_with(error: &str, otherwise: impl FnOnce(&str) -> String) -> String {
     let trimmed = error.trim();
+    if trimmed == MANUAL_METADATA_FAILURE_MESSAGE {
+        return manual_metadata_failure_text(i18n::language()).to_owned();
+    }
     if trimmed.is_empty() {
         return t!("The last download did not finish.").to_owned();
     }
@@ -1956,6 +1974,23 @@ pub(crate) mod held_ui {
     }
 
     #[test]
+    fn w113_held_metadata_failure_retains_localized_reason_and_redacts_near_matches() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let exact = super::MANUAL_METADATA_FAILURE_MESSAGE;
+            let shown = hold_reason(&Reason::Transfer(exact.into()));
+            assert_eq!(shown, "无法从 Steam 获取当前应用元数据。请在下载页面重试。");
+            let paused = hold_reason(&Reason::PausedFailure(Some(exact.into())));
+            assert!(paused.contains(shown.as_str()));
+            let secret = "opaque-custom-account-or-ticket-23873";
+            for raw in [format!("{exact} {secret}"), format!("{secret} {exact}")] {
+                let result = hold_reason(&Reason::Transfer(raw));
+                assert_eq!(result, t!("The last download did not finish."));
+                assert!(!result.contains(secret));
+            }
+        });
+    }
+
+    #[test]
     fn w112_held_reason_keeps_known_errors_but_never_echoes_unknown_details() {
         let secret = "opaque-custom-account-or-ticket-23873";
         for reason in [
@@ -2633,6 +2668,26 @@ mod download_policy_tests {
         let perm = format_download_error("Permission denied (os error 13): /run/media/sd/SteamLibrary");
         assert_eq!(perm, t!("File permission denied. Check folder access rights."));
         assert!(!perm.contains("/run/media"));
+    }
+
+    #[test]
+    fn w113_manual_metadata_failure_is_exact_and_localized_in_all_languages() {
+        use i18n::Lang::*;
+        let exact = MANUAL_METADATA_FAILURE_MESSAGE;
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let shown = format_download_error(exact);
+                assert_eq!(shown, manual_metadata_failure_text(lang));
+                assert_eq!(shown == exact, lang == English);
+                assert_ne!(shown, t!("The last download did not finish."));
+                assert_eq!(format_download_error(&format!("  {exact}  ")), shown);
+                // Only the entire fixed message gets the special mapping.
+                for near in [format!("prefix {exact}"), format!("{exact} suffix")] {
+                    assert_eq!(format_download_error_with(&near, |_| "fallback".into()), "fallback");
+                }
+            });
+        }
+        assert_eq!(manual_metadata_failure_text(SimplifiedChinese), "无法从 Steam 获取当前应用元数据。请在下载页面重试。");
     }
 
     #[test]
