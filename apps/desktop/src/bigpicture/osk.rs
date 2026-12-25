@@ -7982,6 +7982,55 @@ mod tests {
     }
 
     #[test]
+    fn g11_owned_steam_panel_matches_dock_geometry_and_opacity_at_150_percent() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for (opacity_pct, alpha) in [(92, 0.92), (100, 1.0)] {
+            for top in [false, true] {
+                let ctx = m5_steam_context();
+                let prefs = OskPreferences { opacity_pct, ..Default::default() };
+                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone()));
+                let mut state = OskState::owned_game_layer_draft();
+                state.apply_preferences(prefs);
+                let field = Rect::from_min_size(pos2(240.0, if top { 652.0 } else { 60.0 }), vec2(160.0, 28.0));
+                state.avoid_rect = Some(field);
+                let mut draw = |now| {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                    };
+                    let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                    viewport.native_pixels_per_point = Some(1.5);
+                    viewport.focused = Some(true);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        assert!(draw_overlay(&mut state, ui, &Theme::default(), 0.72, screen,
+                            now, "Done", OskInput::default()).is_empty());
+                    });
+                    out.textures_delta.clear();
+                    out
+                };
+                let _ = draw(1.0);
+                let shown = draw(2.0);
+                assert_eq!(shown.pixels_per_point, 1.5);
+                assert_eq!(dock_at_top(&state, screen), top);
+                let h = overlay_height_for_ctx(&ctx, screen, 0.72, &state);
+                let width = OSK_PANEL_WIDTH_CSS * 0.72;
+                let expected = Rect::from_min_size(
+                    pos2(screen.center().x - width * 0.5, if top { 0.0 } else { screen.bottom() - h }),
+                    vec2(width, h),
+                );
+                let fill = OskSkinColors::for_preset(state.theme_preset).shell_bg.gamma_multiply(alpha);
+                let panels: Vec<_> = shown.shapes.iter().filter_map(|shape| {
+                    let egui::Shape::Rect(r) = &shape.shape else { return None };
+                    (r.rect.width() > width * 0.9 && r.rect.height() > h * 0.9).then_some((r.rect, r.fill))
+                }).collect();
+                assert!(panels.iter().any(|(rect, color)| *color == fill
+                    && rect.min.distance(expected.min) < 0.05 && rect.max.distance(expected.max) < 0.05
+                    && !rect.intersect(field).is_positive()
+                ), "wanted {expected:?} {fill:?}, painted {panels:?}");
+            }
+        }
+    }
+
+    #[test]
     fn switch_layout_into_pinyin_clears_modifiers_and_composes_ceshi() {
         let mut state = OskState::owned_game_layer_draft();
         state.apply_preferences(OskPreferences {

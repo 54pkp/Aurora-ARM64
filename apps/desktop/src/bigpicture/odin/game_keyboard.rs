@@ -2335,6 +2335,11 @@ mod tests {
         ];
         for (origin, size, field, [left, top, right, bottom], dock_top) in cases {
             let ctx = egui::Context::default();
+            // This fixture uses stock opacity and must not inherit a user's
+            // stored preferences from the machine running the tests.
+            let prefs = OskPreferences::default();
+            assert_eq!(prefs.opacity_pct, 92);
+            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone()));
             let expected_field = Rect::from_min_max(
                 pos2(left as f32 / 1.5, top as f32 / 1.5),
                 pos2(right as f32 / 1.5, bottom as f32 / 1.5),
@@ -2390,14 +2395,18 @@ mod tests {
                 .expect("full-width draft must fit next to the keyboard");
             assert!(!bar.intersect(panel).is_positive());
             let colors = OskSkinColors::for_preset(editor.osk.theme_preset);
-            for band in [panel, bar] {
+            // Only the key panel receives the user's opacity setting. The
+            // independent draft bar is always painted at its palette opacity.
+            let panel_fill = colors.shell_bg.gamma_multiply(prefs.opacity_alpha());
+            assert_ne!(panel_fill, colors.shell_bg);
+            for (band, fill) in [(panel, panel_fill), (bar, colors.shell_bg)] {
                 assert!(band.height() > 30.0 && !band.intersect(expected_field).is_positive());
                 assert!(shown.shapes.iter().any(|shape| {
                     let egui::Shape::Rect(r) = &shape.shape else { return false };
-                    r.fill == colors.shell_bg && r.rect.min.distance(band.min) < 0.05
+                    r.fill == fill && r.rect.min.distance(band.min) < 0.05
                         && r.rect.max.distance(band.max) < 0.05
                         && !r.rect.intersect(expected_field).is_positive()
-                }), "missing painted keyboard or draft at {band:?}");
+                }), "missing painted keyboard or draft at {band:?} with fill {fill:?}");
             }
             let moved = FloatingPlacement { window_origin_px: [origin[0] + 1, origin[1]], ..placement };
             editor.draft = "unsent".into();
