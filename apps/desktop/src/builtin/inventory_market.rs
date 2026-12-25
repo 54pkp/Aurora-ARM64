@@ -2145,7 +2145,7 @@ mod write_tests {
         assert!(inv.pending_sell.is_none());
 
         inv.cancel_sell_draft();
-        let item = &state.inventories[&(7, 440, 2)].items[0];
+        let item = &state.inventories.get(&(7, 440, 2)).unwrap().items[0];
         let rules = state.market_fee_rules(440, &key.1).unwrap();
         inv.open_sell(&state, item, item.amount, 440, rules, rules.game_default, Some(Prefill::BelowAsk(115)), 23);
         let shortcut = inv.sell.as_ref().unwrap();
