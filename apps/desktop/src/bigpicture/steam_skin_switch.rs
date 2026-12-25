@@ -63,13 +63,21 @@ impl ActiveSkin {
     }
 }
 
+/// Key shared by the frame publisher and all secondary contexts.
+pub(crate) const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
+
+/// Publish an explicit choice; an unpublished context must resolve to Game Mode.
+pub(crate) fn publish_active_skin(ctx: &egui::Context, skin: ActiveSkin) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(ACTIVE_SKIN_CTX_KEY), skin));
+}
+
 /// Returns `true` when [`ActiveSkin::SteamGameMode`] is active in `ctx` temp storage.
 /// Missing temp storage (e.g. frame-0 on a fresh secondary/layer `egui::Context`
 /// before frame-1 sync) defaults to [`ActiveSkin::SteamGameMode`].
 #[inline]
 pub(crate) fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
-        d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))
+        d.get_temp::<ActiveSkin>(egui::Id::unique(ACTIVE_SKIN_CTX_KEY))
             .unwrap_or(ActiveSkin::SteamGameMode)
             .is_steam_game_mode()
     })

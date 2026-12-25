@@ -33,10 +33,7 @@ const STEAM_TEXT_PRIMARY: Color32 = SpPalette::HIGH_EMPHASIS;
 
 #[inline]
 fn is_steam_skin(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
-            == Some(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode)
-    })
+    crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx)
 }
 
 fn profile_presence_color(persona: &model::Persona, t: &Theme, steam_skin: bool) -> Color32 {
@@ -4319,6 +4316,10 @@ mod tests {
         assert_eq!(profile_presence_color(&offline, &theme, false), crate::shell::status_color(&theme, &offline));
 
         let ctx = egui::Context::default();
+        assert!(is_steam_skin(&ctx));
+        crate::bigpicture::steam_skin_switch::publish_active_skin(
+            &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
+        );
         assert!(!is_steam_skin(&ctx));
         ctx.data_mut(|d| {
             d.insert_temp(
@@ -4418,13 +4419,10 @@ mod tests {
 
         let measure = |steam_skin: bool| -> (Rect, usize, bool) {
             let ctx = egui::Context::default();
-            if steam_skin {
-                ctx.data_mut(|d| {
-                    d.insert_temp(
-                        Id::unique("aurora_active_skin"),
-                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
-                    );
-                });
+            if !steam_skin {
+                crate::bigpicture::steam_skin_switch::publish_active_skin(
+                    &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
+                );
             }
             let mut bp = BigPicture::default();
             bp.focus.current = Some(id);

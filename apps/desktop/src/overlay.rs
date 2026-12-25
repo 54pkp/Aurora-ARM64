@@ -5063,13 +5063,7 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
 }
 
 fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(
-            egui::Id::unique("aurora_active_skin"),
-        )
-        .unwrap_or(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode)
-        .is_steam_game_mode()
-    })
+    crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx)
 }
 
 fn is_steam_skin(app: &SteamApp, _ctx: &egui::Context) -> bool {
@@ -5082,9 +5076,7 @@ fn sync_overlay_active_skin_ctx(ctx: &egui::Context, steam_skin: bool) {
     } else {
         crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault
     };
-    ctx.data_mut(|d| {
-        d.insert_temp(egui::Id::unique("aurora_active_skin"), active_skin);
-    });
+    crate::bigpicture::steam_skin_switch::publish_active_skin(ctx, active_skin);
 }
 
 fn perf_hud_snapshot_for_overlay(

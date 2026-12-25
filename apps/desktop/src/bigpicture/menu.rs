@@ -3,6 +3,7 @@
 use super::focus::{Dir, Focus, Hit, Place, Scroller, ease};
 use super::input::Press;
 use super::steam_skin::SpMotion;
+#[cfg(test)]
 use super::steam_skin_switch::ActiveSkin;
 use super::steam_ui;
 use super::system::power::{
@@ -32,15 +33,7 @@ pub(super) enum DrawerEdge {
 /// (`ActiveSkin::SteamGameMode`) when missing so fresh layer contexts never
 /// fall back to `AuroraDefault` on frame 0.
 pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        if let Some(skin) = d.get_temp::<ActiveSkin>(Id::unique("aurora_active_skin")) {
-            return skin.is_steam_game_mode();
-        }
-        if let Some(skin) = d.get_temp::<ActiveSkin>(Id::NULL) {
-            return skin.is_steam_game_mode();
-        }
-        d.get_temp::<bool>(Id::unique("aurora_steam_skin_active")).unwrap_or(true)
-    })
+    crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx)
 }
 
 /// Single-1.42x SteamOS launcher overlay geometry shared by the Left Main Menu
@@ -2762,6 +2755,12 @@ mod tests {
     #[test]
     fn steam_skin_detection_defaults_to_steam_game_mode_and_tracks_active_skin() {
         let ctx = egui::Context::default();
+        assert!(is_steam_skin(&ctx));
+        // Retired aliases must never override a fresh context's canonical key.
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::NULL, ActiveSkin::AuroraDefault);
+            d.insert_temp(Id::unique("aurora_steam_skin_active"), false);
+        });
         assert!(is_steam_skin(&ctx));
 
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault));

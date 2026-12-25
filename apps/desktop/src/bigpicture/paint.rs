@@ -15,10 +15,7 @@ pub const MIN_HIT_TARGET_PX: f32 = 44.0;
 /// Returns `true` when `ActiveSkin::SteamGameMode` is active in `ctx` temp storage.
 #[inline]
 pub(crate) fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<super::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
-            .is_some_and(super::steam_skin_switch::ActiveSkin::is_steam_game_mode)
-    })
+    crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx)
 }
 
 /// Returns `true` when reduced-motion / instant-menus mode is active in `ctx` temp storage.
@@ -1301,12 +1298,7 @@ mod tests {
 
         // SteamGameMode uses SpPalette tokens.
         let steam_ctx = egui::Context::default();
-        steam_ctx.data_mut(|d| {
-            d.insert_temp(
-                egui::Id::unique("aurora_active_skin"),
-                super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
-            );
-        });
+        // No publication on frame zero: paint must already use the Steam palette.
         let mut steam_out = steam_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             skeleton(ui, &theme, skel_rect, CornerRadius::same(4));
             level_bar(ui.painter(), &theme, bar_rect, 0.5, true);
@@ -1325,6 +1317,9 @@ mod tests {
 
         // AuroraDefault remains untouched (uses Theme::nevko surface & 8px glyph radius).
         let aurora_ctx = egui::Context::default();
+        crate::bigpicture::steam_skin_switch::publish_active_skin(
+            &aurora_ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
+        );
         let mut aurora_out = aurora_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             skeleton(ui, &theme, skel_rect, CornerRadius::same(10));
             level_bar(ui.painter(), &theme, bar_rect, 0.5, true);

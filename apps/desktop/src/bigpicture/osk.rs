@@ -46,10 +46,7 @@ fn startup_osk_prefs() -> OskPreferences {
 
 #[inline]
 fn is_steam_skin(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<super::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
-            .is_some_and(|skin| skin.is_steam_game_mode())
-    })
+    crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx)
 }
 
 #[inline]
@@ -6773,6 +6770,9 @@ mod tests {
             assert!(caps[space_idx].width() > caps[0].width());
         }
         let ctx = egui::Context::default();
+        crate::bigpicture::steam_skin_switch::publish_active_skin(
+            &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
+        );
         let mut legacy = OskState { instant_menus: true, ..Default::default() };
         assert!(m5_run_real_overlay(&ctx, &mut legacy, 1.0, OskInput::default(), true).is_empty());
         assert!(!legacy.focus.exists(Symbols.entry_id()));
@@ -7603,6 +7603,9 @@ mod tests {
         state.pinyin.clear();
         assert_eq!(SteamOskGeometry::measure(1.0, &state).total, en.total);
         let legacy = egui::Context::default();
+        crate::bigpicture::steam_skin_switch::publish_active_skin(
+            &legacy, crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
+        );
         assert_eq!(overlay_height_for_ctx(&legacy, screen, 0.9, &state),
                    overlay_metrics(screen, 0.9, &state).0);
     }

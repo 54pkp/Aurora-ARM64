@@ -11,6 +11,7 @@ use super::super::focus::Focus;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpPalette};
 use super::super::steam_skin_controller::ControllerBindingSection;
+#[cfg(test)]
 use super::super::steam_skin_switch::ActiveSkin;
 use super::controller_overview_paint::{self as overview_paint, overview_layout};
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
@@ -197,16 +198,12 @@ pub(crate) fn overview_entry_focus(id: AppId, can_edit: bool, can_view: bool) ->
 }
 
 fn controller_standard_scale_eligible(ui: &Ui) -> bool {
-    ui.ctx().data(|d| {
-        let high_contrast = d
-            .get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast"))
-            .unwrap_or(false);
-        let aurora_default = matches!(
-            d.get_temp::<ActiveSkin>(Id::unique("aurora_active_skin")),
-            Some(ActiveSkin::AuroraDefault)
-        );
-        !high_contrast && !aurora_default
-    })
+    let ctx = ui.ctx();
+    crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx)
+        && !ctx.data(|d| {
+            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast"))
+                .unwrap_or(false)
+        })
 }
 
 fn controller_frame_scale(ui: &Ui, view: Rect, scale: f32) -> f32 {
@@ -1032,12 +1029,14 @@ mod tests {
             can_edit: false, can_view: true, can_open_input: false, can_open_calibration: true,
             rumble_enabled: true, quick: None,
         };
-        let measure_card_width = |high_contrast: bool, skin: ActiveSkin| {
+        let measure_card_width = |high_contrast: bool, skin: Option<ActiveSkin>| {
             let ctx = egui::Context::default();
             ctx.data_mut(|d| {
                 d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast);
                 d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 130_u8);
-                d.insert_temp(Id::unique("aurora_active_skin"), skin);
+                if let Some(skin) = skin {
+                    d.insert_temp(Id::unique("aurora_active_skin"), skin);
+                }
             });
             let mut focus = Focus::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -1053,13 +1052,14 @@ mod tests {
             }).expect("passive current-layout card")
         };
         // Standard Steam Game Mode on Odin 3 (user_scale=1.3, ui_text_scale_pct==100): single 1.42x (800*1.42=1136px).
-        let standard_w = measure_card_width(false, ActiveSkin::SteamGameMode);
+        let standard_w = measure_card_width(false, Some(ActiveSkin::SteamGameMode));
+        assert_eq!(measure_card_width(false, None), standard_w, "frame-zero controller scale");
         assert!((standard_w - 1136.0).abs() < 0.2, "expected 1136px, got {standard_w}");
         let hit = view_layout_hit_rect(view, view.top(), inflated);
         assert!((hit.width() - 525.4).abs() < 0.2, "expected 370*1.42=525.4px, got {}", hit.width());
         // High-contrast and AuroraDefault retain the caller's enlarged scale.
-        assert!(measure_card_width(true, ActiveSkin::SteamGameMode) > 1250.0);
-        assert!(measure_card_width(false, ActiveSkin::AuroraDefault) > 1250.0);
+        assert!(measure_card_width(true, Some(ActiveSkin::SteamGameMode)) > 1250.0);
+        assert!(measure_card_width(false, Some(ActiveSkin::AuroraDefault)) > 1250.0);
 
         // Calibration readback also uses single 1.42x (row width 800*1.42=1136px) and emits the passive deep row.
         let ctx = egui::Context::default();

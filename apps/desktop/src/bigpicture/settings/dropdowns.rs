@@ -2,7 +2,8 @@
 
 use super::*;
 
-pub(super) const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
+#[cfg(test)]
+pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
 
 /// Minimum pointer/touch hit target width for Choice row step arrows (`>= 46.0 * s`).
 pub(crate) const CHOICE_ARROW_HIT_WIDTH: f32 = 48.0;
@@ -11,23 +12,19 @@ pub(super) fn skin_preference_path() -> Option<PathBuf> {
     SkinPreferenceStore::default_path()
 }
 
-/// Resolve the active skin from live egui context temp data (falling back to
-/// the lazily loaded [`SkinPreferenceStore`]). Defaults to [`ActiveSkin::SteamGameMode`].
+/// The switcher migrates disk preferences on startup. A new viewport follows the
+/// same frame-zero rule as paint, not a stale per-page value or a second disk read.
 pub(crate) fn current_active_skin(ctx: &egui::Context, settings: &mut SettingsState) -> ActiveSkin {
-    if let Some(live) = ctx.data(|d| d.get_temp::<ActiveSkin>(Id::unique(ACTIVE_SKIN_CTX_KEY))) {
+    let live = if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
+        ActiveSkin::SteamGameMode
+    } else {
+        ActiveSkin::AuroraDefault
+    };
+    if !settings.skin_loaded || settings.skin_store.active_skin() != live {
         settings.skin_store.set_active_skin(live);
         settings.skin_loaded = true;
-        return live;
     }
-    if !settings.skin_loaded {
-        settings.skin_loaded = true;
-        if let Some(path) = skin_preference_path()
-            && let Ok(loaded) = SkinPreferenceStore::load_from_path(&path)
-        {
-            settings.skin_store = loaded;
-        }
-    }
-    settings.skin_store.active_skin()
+    live
 }
 
 /// Explicit legacy fixtures may still exercise pre-migration contexts.
@@ -43,7 +40,7 @@ pub(crate) fn apply_live_skin_with_path(
     if let Some(path) = path {
         let _ = settings.skin_store.save_to_path(path);
     }
-    ctx.data_mut(|d| d.insert_temp(Id::unique(ACTIVE_SKIN_CTX_KEY), next_skin));
+    crate::bigpicture::steam_skin_switch::publish_active_skin(ctx, next_skin);
     ctx.request_repaint();
 }
 
@@ -1507,4 +1504,16 @@ pub(super) fn draw_choice(
         picked_step = Some((step, ChoiceChange::Step(delta)));
     }
     (y, picked_step)
+}
+
+#[test]
+fn w112_settings_skin_uses_frame_context_not_a_stale_page_cache() {
+    let ctx = egui::Context::default();
+    let mut settings = SettingsState::default();
+    apply_live_skin_with_path(&ctx, &mut settings, ActiveSkin::AuroraDefault, None);
+    assert_eq!(current_active_skin(&ctx, &mut settings), ActiveSkin::AuroraDefault);
+    let new_viewport = egui::Context::default();
+    assert_eq!(current_active_skin(&new_viewport, &mut settings), ActiveSkin::SteamGameMode);
+    assert_eq!(settings.skin_store.active_skin(), ActiveSkin::SteamGameMode);
+    assert_eq!(current_active_skin(&ctx, &mut settings), ActiveSkin::AuroraDefault);
 }

@@ -461,7 +461,8 @@ fn w15_aurora_extensions_use_a_compact_column_not_a_full_system_selector() {
             assert_eq!(settings_dropdown_preferred_width(key, 240.0 * s, s), 205.0);
         }
     }
-    for key in ["gen-lang", "disp-acc-colorblind", "osk-position", "osk-theme", "future-dropdown"] {
+    // The retired interface-skin row is no longer registered as a compact extension.
+    for key in ["gen-lang", "disp-acc-colorblind", "osk-position", "osk-theme", INTERFACE_SKIN, "future-dropdown"] {
         assert_eq!(settings_dropdown_preferred_width(key, 50.0, 1.0), 250.0);
     }
     let r = Rect::from_min_size(pos2(510.0, 648.0), vec2(1357.0, 121.0));

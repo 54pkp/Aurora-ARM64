@@ -1,6 +1,7 @@
 use super::{Buttons, Device, MotionReason, View, details::{Sample, Section}};
 use crate::bigpicture::paint;
 use crate::bigpicture::steam_skin_settings;
+#[cfg(test)]
 use crate::bigpicture::steam_skin_switch::ActiveSkin;
 use client::pads::gyro::{CalibrationState, GyroBias};
 use client::{LiveInput, PadCalibration};
@@ -577,10 +578,7 @@ fn draw(
 ) -> ((bool, bool, bool), Option<Section>) {
     let gyro = controls.and_then(|actions| actions.gyro);
     let c = c.clamped();
-    let steam_skin = ui
-        .ctx()
-        .data(|d| d.get_temp::<ActiveSkin>(Id::unique("aurora_active_skin")))
-        .is_some_and(ActiveSkin::is_steam_game_mode);
+    let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
     let screen = ui.max_rect();
     let safe_w = if screen.width().is_finite() { screen.width().max(0.0) } else { 0.0 };
     let safe_h = if screen.height().is_finite() { screen.height().max(0.0) } else { 0.0 };
@@ -746,15 +744,18 @@ mod tests {
                 bias: GyroBias::default(), can_calibrate: true }),
             can_probe: true, probe_count: 2, probe_interval_ms: Some(600), receipt: super::super::ProbeReceipt::Unverified,
         };
-        for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+        for skin in [None, Some(ActiveSkin::AuroraDefault), Some(ActiveSkin::SteamGameMode)] {
             for (width, height, dpi) in [(1280., 720., 1.), (1280., 720., 1.5), (1920., 1080., 1.5)] {
                 let ctx = test_context();
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+                if let Some(skin) = skin {
+                    crate::bigpicture::steam_skin_switch::publish_active_skin(&ctx, skin);
+                }
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(width / dpi, height / dpi));
-                let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     assert_eq!(draw_with_gyro(ui, &Theme::default(), 1., &pad, &view,
                         PadCalibration::default(), false, false, Some(controls)), (false, false, false));
                 });
+                out.textures_delta.clear();
                 // Inspect registered interactions, not a second copy of the geometry formula.
                 let rects = ["calibrate-gyro-drift", "pad-test-vibration", "close-controller-test"]
                     .map(|id| ctx.read_response(Id::unique(id)).expect("live Canvas action").rect);
