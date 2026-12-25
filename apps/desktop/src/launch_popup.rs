@@ -1071,7 +1071,7 @@ fn steam_failure_layout(
         (p.layout_no_wrap(label.to_owned(), font.clone(), pal.button_text).size().x + 36.0 * s)
             .max(112.0 * s)
     };
-    let spacing = ctx.style().spacing.item_spacing;
+    let spacing = ctx.global_style().spacing.item_spacing;
     let two_rows = retryable && button_width(t!("Retry")) + spacing.x + button_width(t!("Close")) > inner;
     let button_h = (48.0 * s).max(48.0);
     let footer_h = button_h + if two_rows { button_h + spacing.y } else { 0.0 };
