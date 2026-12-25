@@ -566,11 +566,29 @@ impl DetailPaintStyle {
 type CtaPaint = (Option<&'static str>, String, SpButtonKind, Option<f32>);
 type FactPaint = (String, String, Option<f32>);
 
+struct DetailTabItem {
+    id: Id,
+    label: String,
+    count: Option<usize>,
+    unread_dot: bool,
+}
+
+impl DetailTabItem {
+    fn as_sp(&self) -> SpTabItem<'_> {
+        SpTabItem {
+            id: self.id,
+            label: self.label.as_str(),
+            count: self.count,
+            unread_dot: self.unread_dot,
+        }
+    }
+}
+
 struct DetailPaintModel {
     title: String,
     cta: CtaPaint,
     facts: Vec<FactPaint>,
-    tabs: [SpTabItem<'static>; 4],
+    tabs: [DetailTabItem; 4],
 }
 
 fn detail_paint_version(model: &GameDetailModel, view: Rect, style: DetailPaintStyle,
@@ -609,7 +627,7 @@ fn detail_paint_model(ui: &Ui, model: &GameDetailModel, view: Rect, style: Detai
     let built = std::sync::Arc::new(DetailPaintModel {
         title: model.name.clone(), cta: resolve_primary_cta(model),
         facts: detail_metadata_entries(model, style.native_rail, now),
-        tabs: detail_tab_items(model, style.native_rail, i18n::language() == i18n::Lang::SimplifiedChinese),
+        tabs: detail_tab_items(model, style.native_rail),
     });
     ui.ctx().data_mut(|d| d.insert_temp(slot, (version, built.clone())));
     built
@@ -660,7 +678,9 @@ pub(crate) fn draw(
         }).unwrap_or_default();
     }
     let family_shared = personal && client::family::inspect(&f.app.state,model.app_id).is_borrowed();
-    draw_inner(
+    let can_share = personal && f.app.state.online() && f.app.state.steam_id != 0;
+    let mut open_share = false;
+    let res = draw_inner(
         bp,
         ui,
         DetailDrawInput {
@@ -680,13 +700,21 @@ pub(crate) fn draw(
                 f.app._rt.handle(),
             )),
             store_shots, social: social.as_ref(),
-            // The native Page::Game OSK owner route is coordinated separately.
-            // Until it is wired, do not expose an actionable share surface
-            // which would route away from the Detail page.
-            share: None, family_shared,
+            share: can_share.then_some(&mut open_share), family_shared,
         },
         model,
-    )
+    );
+    if open_share && can_share {
+        bp.detail_status = Some(DetailStatusDraft {
+            owner: f.app.state.steam_id,
+            app_id: model.app_id,
+            text: String::new(),
+            language: detail_language().to_owned(),
+        });
+        bp.osk.reset_focus();
+        ui.ctx().request_repaint();
+    }
+    res
 }
 
 fn detail_action_header_height(screen: Rect, view: Rect, frame_scale: f32, calibrated: bool) -> f32 {
@@ -945,12 +973,18 @@ fn draw_inner(
 
 
     let compat_addon = detail_game_info_addon(model.compat_badge, model.is_soundtrack, style.native_rail);
+    let sp_tabs = [
+        prepared.tabs[0].as_sp(),
+        prepared.tabs[1].as_sp(),
+        prepared.tabs[2].as_sp(),
+        prepared.tabs[3].as_sp(),
+    ];
     if let Some(idx) = detail_tab_strip(
         ui,
         &mut bp.focus,
         tab_bar_rect,
         clip,
-        &prepared.tabs,
+        &sp_tabs,
         model.active_tab.index(),
         if style.native_rail { GlyphFamily::Keyboard } else { input.glyph_family },
         style,
@@ -1014,26 +1048,34 @@ fn draw_inner(
 /// On the native rail a cached post or achievement is not an unread flag.
 /// The real counts still appear in the existing properties/content.
 fn detail_tab_items(
-    model: &GameDetailModel, native_rail: bool, simplified_chinese: bool,
-) -> [SpTabItem<'static>; 4] {
+    model: &GameDetailModel, native_rail: bool,
+) -> [DetailTabItem; 4] {
     let reference = native_rail && !model.is_soundtrack;
-    DetailTab::ALL.map(|tab| SpTabItem {
-        id: tab.id(),
-        label: if reference && simplified_chinese && tab == DetailTab::Activity {
-            "活动"
+    DetailTab::ALL.map(|tab| {
+        let label = if reference {
+            match tab {
+                DetailTab::Activity => i18n::steam_loc_or("#AppDetails_Tab_Activity", tab.label()),
+                DetailTab::YourStuff => i18n::steam_loc_or("#AppDetails_Tab_YourStuff", tab.label()),
+                DetailTab::Community => i18n::steam_loc_or("#AppDetails_Tab_Community", tab.label()),
+                DetailTab::GameInfo => i18n::steam_loc_or("#AppDetails_Tab_GameInfo", tab.label()),
+            }
         } else {
-            tab.label()
-        },
-        count: match tab {
-            DetailTab::Activity if !reference && !model.is_soundtrack && !model.friends_playing.is_empty() => {
-                Some(model.friends_playing.len())
-            }
-            DetailTab::YourStuff if !reference && !model.is_soundtrack && model.achievements_total > 0 => {
-                Some(model.achievements_unlocked)
-            }
-            _ => None,
-        },
-        unread_dot: !reference && tab == DetailTab::Activity && !model.is_soundtrack && !model.activities.is_empty(),
+            tab.label().to_owned()
+        };
+        DetailTabItem {
+            id: tab.id(),
+            label,
+            count: match tab {
+                DetailTab::Activity if !reference && !model.is_soundtrack && !model.friends_playing.is_empty() => {
+                    Some(model.friends_playing.len())
+                }
+                DetailTab::YourStuff if !reference && !model.is_soundtrack && model.achievements_total > 0 => {
+                    Some(model.achievements_unlocked)
+                }
+                _ => None,
+            },
+            unread_dot: !reference && tab == DetailTab::Activity && !model.is_soundtrack && !model.activities.is_empty(),
+        }
     })
 }
 
@@ -1823,26 +1865,26 @@ pub(crate) fn detail_cloud_needs_attention(syncing: bool, conflict: bool, online
 }
 
 
-/// The native zh-CN rail omits the year only when it is the same UTC
-/// calendar year. Preserve the established full date for older history and
-/// all other locales; future/unknown history follows the existing fallback.
+/// Native rail formats last-played dates via the shared five-language calendar
+/// formatter, omitting the year when it matches the current calendar year.
 fn detail_last_played_date(
-    unix: u64, native: bool, now: Option<u64>, simplified_chinese: bool,
+    unix: u64, native: bool, now: Option<u64>,
 ) -> Option<String> {
     let now = now.filter(|&now| native && unix > 0 && unix <= now)?;
     let date = ui::calendar_date(unix);
     let today = ui::calendar_date(now);
     if date == today {
-        return Some(t!("Today").to_string());
+        return Some(i18n::steam_loc_or("#Time_Today", t!("Today")));
     }
-    if simplified_chinese && date.0 == today.0 {
-        return Some(format!("{}月{}日", date.1, date.2));
-    }
-    Some(ui::date(unix))
+    Some(super::library::format_recent_calendar_date(date.0, date.1, date.2, date.0 != today.0))
 }
 
-fn detail_last_played_label(native: bool, simplified_chinese: bool) -> &'static str {
-    if native && simplified_chinese { "最后运行日期" } else { t!("Last played") }
+fn detail_last_played_label(native: bool) -> String {
+    if native {
+        i18n::steam_loc_or("#AppDetails_SectionTitle_LastPlayed", t!("Last played"))
+    } else {
+        t!("Last played").to_owned()
+    }
 }
 
 fn detail_metadata_entries(
@@ -1867,10 +1909,9 @@ fn detail_metadata_entries(
                 None,
             ));
         }
-        let zh = i18n::language() == i18n::Lang::SimplifiedChinese;
-        let date = model.last_played_unix.and_then(|ts| detail_last_played_date(ts, native_rail, now_unix, zh));
+        let date = model.last_played_unix.and_then(|ts| detail_last_played_date(ts, native_rail, now_unix));
         if let Some(last) = date.or_else(|| (!model.last_played.is_empty()).then(|| model.last_played.clone())) {
-            entries.push((detail_last_played_label(native_rail, zh).to_uppercase(), last, None));
+            entries.push((detail_last_played_label(native_rail).to_uppercase(), last, None));
         }
         if !model.play_time.is_empty() {
             entries.push((
@@ -3649,12 +3690,17 @@ mod tests {
         model.activities = vec![DetailActivityItem {
             title: "Old activity fixture".into(), subtitle: String::new(), open_news_index: None, image: None,
         }];
-        let tabs = detail_tab_items(&model, true, true);
-        let compact = detail_tab_items(&model, false, true);
-        assert_eq!(tabs.map(|tab| tab.id), DetailTab::ALL.map(DetailTab::id));
-        assert_eq!(tabs[0].label, "活动");
+        let (tabs, compact) = crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let tabs = detail_tab_items(&model, true);
+            let compact = detail_tab_items(&model, false);
+            assert_eq!(tabs[0].label, "活动");
+            (tabs, compact)
+        });
+        assert_eq!(tabs.each_ref().map(|tab| tab.id), DetailTab::ALL.map(DetailTab::id));
         assert!(tabs.iter().all(|tab| tab.count.is_none() && !tab.unread_dot));
-        assert_eq!(detail_tab_items(&model, true, false)[0].label, DetailTab::Activity.label());
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(detail_tab_items(&model, true)[0].label, "Activity");
+        });
         assert_eq!(compact[0].count, Some(1));
         assert_eq!(compact[1].count, Some(1));
         assert_eq!(model.friends_playing.len(), 1);
@@ -3662,6 +3708,7 @@ mod tests {
         let badge = detail_game_info_addon(DetailCompatBadge::Verified, model.is_soundtrack, true).unwrap();
         assert_eq!(badge.index, DetailTab::GameInfo.index());
         let mut focus = Focus::default();
+        let sp_tabs = [tabs[0].as_sp(), tabs[1].as_sp(), tabs[2].as_sp(), tabs[3].as_sp()];
         let frame = |focus: &mut Focus, time, events| {
             let mut result = (None, Rect::NOTHING);
             let mut out = ctx.run_ui(egui::RawInput {
@@ -3671,7 +3718,7 @@ mod tests {
                 let style = DetailPaintStyle::for_frame(ui, 1.8, Some(false))
                     .with_odin_rail(true, false, view, Some(false));
                 let live_addon = detail_game_info_addon(DetailCompatBadge::Verified, model.is_soundtrack, true);
-                result.0 = detail_tab_strip(ui, focus, strip, view, &tabs, 0, GlyphFamily::Keyboard, style, live_addon);
+                result.0 = detail_tab_strip(ui, focus, strip, view, &sp_tabs, 0, GlyphFamily::Keyboard, style, live_addon);
                 for tab in &tabs {
                     let rect = ui.ctx().read_response(tab.id).expect("real tab hit").interact_rect;
                     assert!(rect.width() >= paint::MIN_HIT_TARGET_PX && rect.height() >= paint::MIN_HIT_TARGET_PX);
@@ -3697,18 +3744,22 @@ mod tests {
     fn w27_odin_detail_history_compacts_only_current_year_cn() {
         let last = 1_797_465_600; // 2026-12-17 00:00 UTC
         let now = last + 3 * 86_400;
-        assert_eq!(ui::calendar_date(last), (2026, 12, 17));
-        assert_eq!(detail_last_played_date(last, true, Some(now), true).as_deref(), Some("12月17日"));
-        assert_eq!(detail_last_played_label(true, true), "最后运行日期");
-        assert_eq!(detail_last_played_date(last, true, Some(now), false), Some(ui::date(last)));
         let previous = 1_767_225_599; // 2025-12-31 23:59 UTC
-        assert_eq!(detail_last_played_date(previous, true, Some(now), true), Some(ui::date(previous)));
-        assert_eq!(detail_last_played_date(last, false, Some(now), true), None);
-        assert_eq!(detail_last_played_date(now + 1, true, Some(now), true), None);
-        assert_eq!(detail_last_played_date(0, true, Some(now), true), None);
-        assert_eq!(detail_last_played_date(last, true, None, true), None);
-        assert_eq!(detail_last_played_label(false, true), t!("Last played"));
-        assert_eq!(detail_last_played_label(true, false), t!("Last played"));
+        assert_eq!(ui::calendar_date(last), (2026, 12, 17));
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert_eq!(detail_last_played_date(last, true, Some(now)).as_deref(), Some("12月17日"));
+            assert_eq!(detail_last_played_label(true), "最后运行日期");
+            assert_eq!(detail_last_played_date(previous, true, Some(now)).as_deref(), Some("2025年12月31日"));
+            assert_eq!(detail_last_played_date(last, false, Some(now)), None);
+            assert_eq!(detail_last_played_date(now + 1, true, Some(now)), None);
+            assert_eq!(detail_last_played_date(0, true, Some(now)), None);
+            assert_eq!(detail_last_played_date(last, true, None), None);
+            assert_eq!(detail_last_played_label(false), t!("Last played"));
+        });
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(detail_last_played_date(last, true, Some(now)).as_deref(), Some("17 Dec"));
+            assert_eq!(detail_last_played_label(true), "Last Played");
+        });
     }
 
 
@@ -4048,8 +4099,8 @@ mod tests {
         let now_unix = 1_797_465_600 + 3600;
         model.last_played_unix = Some(1_797_465_600);
         assert_eq!(
-            detail_last_played_date(1_797_465_600, true, Some(now_unix), true).as_deref(),
-            Some(t!("Today")),
+            detail_last_played_date(1_797_465_600, true, Some(now_unix)).as_deref(),
+            Some(i18n::steam_loc_or("#Time_Today", t!("Today")).as_str()),
         );
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(view);

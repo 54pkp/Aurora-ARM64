@@ -1901,6 +1901,7 @@ pub(in crate::bigpicture) struct Gallery {
     pending_trim_stamp: Option<recording::TrimSourceStamp>,
     pending_clip_op: Option<oneshot::Receiver<Result<TrimCompletion, &'static str>>>,
     pending_playback: Option<PendingPlayback>,
+    cloud_asked: Option<String>,
     pub(in crate::bigpicture) step: i8,
 }
 
@@ -3688,6 +3689,36 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     }
 
     if same && !page_items.is_empty() { bp.media.card_thumbs.poll(ui.ctx()); }
+    let cloud_key = if !f.app.demo
+        && f.app.state.online()
+        && f.app.state.steam_id != 0
+        && matches!(bp.media.tab, MediaTab::All | MediaTab::Screenshots)
+    {
+        let filter = client::hub::UserFilter { app_id: id, ..Default::default() };
+        let lang = i18n::language().steam_name().to_owned();
+        let key = client::hub::localized_user_files_key(
+            f.app.state.steam_id,
+            client::hub::FileKind::Screenshots,
+            filter,
+            1,
+            &lang,
+        );
+        if !f.app.state.hub.files.contains_key(&key)
+            && bp.media.cloud_asked.as_deref() != Some(key.as_str())
+        {
+            bp.media.cloud_asked = Some(key.clone());
+            f.app.client.send(Command::Hub(client::hub::Request::UserFiles {
+                steam_id: f.app.state.steam_id,
+                kind: client::hub::FileKind::Screenshots,
+                filter,
+                page: 1,
+                language: lang,
+            }));
+        }
+        Some(key)
+    } else {
+        None
+    };
     let mut tile_play_origin: Option<Id> = None;
     let mut open_options_for_tile: Option<usize> = None;
     if !page_items.is_empty() {
@@ -3821,6 +3852,39 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     } else {
         let shot_id = shot_focus_id();
+        let cloud_items = cloud_key
+            .as_deref()
+            .and_then(|key| f.app.state.hub.files.get(key))
+            .and_then(|res| res.as_ref().ok())
+            .map(|page| page.items.as_slice())
+            .filter(|items| !items.is_empty());
+        if let Some(cloud_items) = cloud_items {
+            let tiles = steam_skin_views::layout_media_grid_direct(area, cloud_items.len().min(PAGE_SIZE), scale);
+            for (idx, (tile, item)) in tiles.iter().zip(cloud_items.iter()).enumerate() {
+                let tile_id = Id::unique(("media-cloud-tile", item.id, idx));
+                if browse && idx == 0 {
+                    bp.preferred = Some(tile_id);
+                }
+                let hit = shelf_hit(browse, || bp.focus.item(ui, tile_id, tile.rect, grid_clip, Place::Page));
+                if hit.focused {
+                    bp.focus.hide_ring();
+                }
+                if tile.rect.intersects(grid_clip) {
+                    grid_p.rect_filled(tile.rect, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+                    if let Some(url) = item.preview.as_deref().or(item.image.as_deref()) {
+                        let _ = w::paint_cover(ui, tile.rect, url, egui::CornerRadius::ZERO);
+                    }
+                    if hit.focused {
+                        grid_p.rect_stroke(
+                            tile.rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Stroke::new((2.0 * scale).max(1.5), SpPalette::FOCUS_BG),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+        } else {
         if browse {
             bp.preferred = Some(shot_id);
         }
@@ -3869,6 +3933,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             steam_skin_views::STEAM_TEXT_SECONDARY,
             (empty_rect.width() - 24.0 * scale).max(1.0),
         );
+        }
     }
 
     let mut toggle = false;

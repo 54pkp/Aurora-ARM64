@@ -239,6 +239,7 @@ pub enum Command {
     /// Fetch message history for a group chat channel (`before`: `(server_timestamp, ordinal)` for older messages).
     LoadGroupHistory { group_id: GroupChatId, chat_id: ChatRoomId, before: Option<(u32, u32)> },
     SendGroupMessage { group_id: GroupChatId, chat_id: ChatRoomId, text: String },
+    AckFriendMessage { friend: SteamId, timestamp: u32 },
     AckGroupMessage { group_id: GroupChatId, chat_id: ChatRoomId, timestamp: u32 },
     /// Create a new group chat with optional initial name and invited friends.
     CreateChatGroup { name: Option<String>, invitees: Vec<SteamId> },
@@ -576,6 +577,7 @@ impl std::fmt::Debug for Command {
             Command::OpenChatGroup { group_id } => f.debug_struct("OpenChatGroup").field("group_id", group_id).finish(),
             Command::LoadGroupHistory { group_id, chat_id, before } => f.debug_struct("LoadGroupHistory").field("group_id", group_id).field("chat_id", chat_id).field("before", before).finish(),
             Command::SendGroupMessage { group_id, chat_id, text } => f.debug_struct("SendGroupMessage").field("group_id", group_id).field("chat_id", chat_id).field("text", text).finish(),
+            Command::AckFriendMessage { friend, timestamp } => f.debug_struct("AckFriendMessage").field("friend", friend).field("timestamp", timestamp).finish(),
             Command::AckGroupMessage { group_id, chat_id, timestamp } => f.debug_struct("AckGroupMessage").field("group_id", group_id).field("chat_id", chat_id).field("timestamp", timestamp).finish(),
             Command::CreateChatGroup { name, invitees } => f.debug_struct("CreateChatGroup").field("name", name).field("invitees", invitees).finish(),
             Command::InviteToChatGroup { owner: _, group_id, chat_id, friend } => f.debug_struct("InviteToChatGroup").field("group_id", group_id).field("chat_id", chat_id).field("friend", friend).finish(),
@@ -845,6 +847,12 @@ pub enum Event {
     GroupMessageDeleted { group_id: GroupChatId, chat_id: ChatRoomId, messages: Vec<(u32, u32)> },
     GroupMessageReaction { group_id: GroupChatId, chat_id: ChatRoomId, timestamp: u32, ordinal: u32, reaction_type: i32, reaction: String, reactor: SteamId, is_add: bool },
     GroupAck { group_id: GroupChatId, chat_id: ChatRoomId, timestamp: u32 },
+    /// Unread direct-message session counts returned on connect.
+    UnreadFriendMessages(Vec<(SteamId, usize)>),
+    /// Direct-message read receipt confirmed locally or via multi-device echo.
+    FriendMessagesAcked { friend: SteamId, timestamp: u32 },
+    /// Localized rich presence status resolved for a friend's active game.
+    FriendRichPresence { steam_id: SteamId, app_id: AppId, rich_status: String },
     GroupMemberChanged { group_id: GroupChatId, member: ChatGroupMember, change: i32 },
     GroupRoomsChanged { group_id: GroupChatId, default_chat_id: ChatRoomId, rooms: Vec<ChatRoomChannel> },
     GroupInviteResolved { key: String, result: Result<GroupInviteInfo, String> },

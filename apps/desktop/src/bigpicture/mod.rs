@@ -486,6 +486,7 @@ pub struct BigPicture {
     query_changed: f64,
     submitted: String,
     pub(crate) search_osk_open: bool,
+    pub(crate) detail_status: Option<steam_ui::detail::DetailStatusDraft>,
     pub(crate) osk: osk::OskState,
     /// Draft text belongs to one signed-in user and conversation.
     drafts: chat_drafts::Drafts,
@@ -694,6 +695,7 @@ impl BigPicture {
         self.chat_emoticon_picker = false;
         self.library_search_open = false;
         self.search_osk_open = false;
+        self.detail_status = None;
         self.osk.reset_focus();
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -1168,6 +1170,7 @@ impl BigPicture {
         self.library_filter = None;
         self.submitted.clear();
         self.search_osk_open = false;
+        self.detail_status = None;
         self.library_query.clear();
         self.library_search_open = false;
         self.library_cache = None;
@@ -1337,6 +1340,7 @@ impl BigPicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.local_groups.discard_editor();
         self.manage.launch = None;
+        self.detail_status = None;
         self.manage.clear_uninstall_review();
         shortcuts::close_picker(self);
         self.settings.stop_input_test();
@@ -1404,6 +1408,7 @@ impl BigPicture {
         }
         let page = self.page();
         matches!(page, Page::GameManage(id) if self.manage.launch.as_ref().is_some_and(|edit| edit.app == id))
+            || matches!(page, Page::Game(id) if self.detail_status.as_ref().is_some_and(|d| d.app_id == id))
             || (page == Page::Search && self.search_osk_open)
             || (matches!(page, Page::Chat(_)) && self.chat_keys)
             || (page.library_field() && self.library_search_open)
@@ -1451,6 +1456,8 @@ impl BigPicture {
                 self.library_search_open = false;
                 true
             } else if matches!(page, Page::GameManage(_)) && self.manage.launch.take().is_some() {
+                true
+            } else if matches!(page, Page::Game(_)) && self.detail_status.take().is_some() {
                 true
             } else {
                 self.profile.close_osk(&page)
@@ -1613,6 +1620,7 @@ impl BigPicture {
         self.chat_nudge = 0.0;
         self.chat_edges = (false, false);
         self.manage.launch = None;
+        self.detail_status = None;
         self.manage.clear_uninstall_review();
         self.select_page();
         shortcuts::close_picker(self);
@@ -3125,7 +3133,8 @@ impl BigPicture {
         let typing = if activate_open {
             activate_typing && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         } else {
-            (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some())
+            (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some()
+                || matches!(page, Page::Game(id) if self.detail_status.as_ref().is_some_and(|d| d.app_id == id)))
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
         self.osk.allow_pinyin(!activate_open && i18n::language() == i18n::Lang::SimplifiedChinese);
@@ -4047,6 +4056,7 @@ impl BigPicture {
                     Page::Search | Page::ProfileGames(_) => t!("Search"),
                     Page::Chat(_) => t!("Send"),
                     Page::GameManage(_) => t!("Save"),
+                    Page::Game(_) => t!("Send"),
                     Page::Profile(_) => t!("Post comment"),
                     _ => t!("Done"),
                 }
@@ -4952,6 +4962,9 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
     }
     match page {
         Page::GameManage(id) if bp.manage.launch.is_some() => Some(Id::unique(("bp-launch-options", *id))),
+        Page::Game(id) if bp.detail_status.as_ref().is_some_and(|d| d.app_id == *id) => {
+            Some(steam_ui::detail::status_editor_id(*id))
+        }
         Page::Search => Some(Id::unique("bp-osk-search")),
         Page::Chat(target) => Some(Id::unique(("bp-osk-chat", target))),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4972,6 +4985,10 @@ fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut o
     }
     if let Page::GameManage(id) = page {
         let draft = bp.manage.launch.as_mut().filter(|edit| edit.app == *id)?;
+        return Some((&mut bp.osk, &mut draft.text));
+    }
+    if let Page::Game(id) = page {
+        let draft = bp.detail_status.as_mut().filter(|d| d.app_id == *id)?;
         return Some((&mut bp.osk, &mut draft.text));
     }
     let BigPicture { osk, query, drafts, library_query, profile, library_search_open, .. } = bp;
@@ -5049,6 +5066,14 @@ fn apply_field_overlay_action(
             }
             p if p.library_field() => bp.library_search_open = false,
             Page::Chat(target) => bp.drafts.request(*target),
+            Page::Game(id) => {
+                if let Some(draft) = bp.detail_status.take()
+                    && draft.app_id == *id
+                    && let Some(cmd) = draft.into_command(my_id)
+                {
+                    client.send(cmd);
+                }
+            }
             Page::Profile(raw_id) => {
                 let target = if *raw_id == 0 { my_id } else { *raw_id };
                 let trimmed = bp.profile.comment_draft.trim().to_string();
@@ -7353,6 +7378,7 @@ mod qa_state {
         if bp.pin_modal_open() {Some("pin_modal")}
         else if bp.activate_product.is_open() {Some("activate_product")}
         else if (matches!(page,Page::GameManage(id) if bp.manage.launch.as_ref().is_some_and(|v|v.app==*id))) ||
+            (matches!(page,Page::Game(id) if bp.detail_status.as_ref().is_some_and(|d|d.app_id==*id))) ||
             (matches!(page,Page::Search) && bp.search_osk_open) || (matches!(page,Page::Chat(_)) && bp.chat_keys) ||
             (page.library_field() && bp.library_search_open) || bp.profile.active_text_open(page) {Some("osk")}
         else if bp.shortcut_picker.is_some(){Some("shortcut_picker")}

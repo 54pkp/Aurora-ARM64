@@ -145,6 +145,9 @@ pub struct OwnedApp {
     /// Steam Deck: 0 unknown, 1 unsupported, 2 playable, 3 verified.
     #[serde(default)]
     pub deck: u8,
+    /// SteamOS compatibility (`common/steamos_compatibility/category`): 0 unknown, 1 unsupported, 2 compatible.
+    #[serde(default)]
+    pub steamos_compat: u8,
     /// The install script Steam runs on first launch, relative to the
     /// install folder (app info `extended/installscript`), when declared.
     #[serde(default)]

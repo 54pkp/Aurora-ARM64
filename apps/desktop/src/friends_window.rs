@@ -110,6 +110,15 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                 match act {
                     Action::MarkRead(id) => {
                         app.state.unread.remove(&id);
+                        if !app.demo && app.state.online() && id != 0 {
+                            let ts = app
+                                .state
+                                .chats
+                                .get(&id)
+                                .and_then(|msgs| msgs.last())
+                                .map_or(0, |m| m.time as u32);
+                            app.client.send(client::Command::AckFriendMessage { friend: id, timestamp: ts });
+                        }
                     }
                     Action::MarkGroupRead { group_id, chat_id } => {
                         if let Some(ts) = app.state.mark_group_read(group_id, chat_id) {

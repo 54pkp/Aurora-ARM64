@@ -1617,7 +1617,7 @@ mod tests {
                 state: BroadcastState::Loading(BroadcastLoad { reply, task }),
             });
             assert!(send.send(Err("queued".into())).is_ok());
-            let _ = ctx.run_ui(raw, |ui| home.broadcast_modal(ui, &theme));
+            ctx.run_ui(raw, |ui| home.broadcast_modal(ui, &theme)).textures_delta.clear();
             if mode < 2 {
                 assert!(home.broadcast_drawn);
                 let Some(BroadcastModal { state: BroadcastState::Loading(load), .. }) = &home.broadcast else {

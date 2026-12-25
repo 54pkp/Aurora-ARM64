@@ -198,7 +198,11 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
             }
         }
         #[cfg(target_os = "linux")]
-        Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(SteamMediaOverlay::SelectGame.footer_label()),
+        Page::Media(app_id) if steam_skin && !bp.media.overlay_open() => Some(if app_id != 0 {
+            i18n::steam_loc_or("#MediaManager_AppFilterChange_Footer", "Change Game")
+        } else {
+            SteamMediaOverlay::SelectGame.footer_label()
+        }),
         Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Options").into()),
         Page::HiddenGames(_) if steam_skin => Some(t!("Options").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -321,7 +325,7 @@ pub(super) fn draw_steam_library_collections_tab_bar(
     let gap = 8.0 * vs;
     let widths: [f32; 7] = std::array::from_fn(|i| {
         let lbl = TABS[i].label();
-        (paint::text_width(&p, lbl, font.clone()) + 28.0 * vs).max(54.0 * vs)
+        (paint::text_width(&p, &lbl, font.clone()) + 28.0 * vs).max(54.0 * vs)
     });
     let total_w: f32 = widths.iter().sum::<f32>() + gap * (TABS.len() - 1) as f32;
     let avail_left = lb_rect.right() + 12.0 * vs;
@@ -349,7 +353,8 @@ pub(super) fn draw_steam_library_collections_tab_bar(
         if hit.focused {
             bp.focus.hide_ring();
         }
-        ssv::paint_search_category_pill(&p, rect, tab.label(), None, is_active, hit.focused, vs);
+        let tab_label = tab.label();
+        ssv::paint_search_category_pill(&p, rect, &tab_label, None, is_active, hit.focused, vs);
         if active && hit.activated && !is_active {
             picked_tab = Some(tab);
         }
@@ -1404,6 +1409,17 @@ fn is_great_on_deck_rating(deck: u8) -> bool {
     matches!(deck, 2 | 3)
 }
 
+/// SteamOS compatibility check: explicit PICS `steamos_compatibility/category`
+/// (`2` = Compatible, `1` = Unsupported) takes precedence; when unknown (`0`),
+/// fall back to Steam Deck Playable/Verified.
+fn is_steamos_compatible_app(app: &model::OwnedApp) -> bool {
+    match app.steamos_compat {
+        2 => true,
+        1 => false,
+        _ => is_great_on_deck_rating(app.deck),
+    }
+}
+
 /// PICS supplies lowercase kinds. Keep local-only installations with unknown type
 /// accessible offline, but never count known tools, videos or applications as games.
 fn game_kind(kind: Option<&str>) -> bool {
@@ -1441,7 +1457,7 @@ fn matches_steam_library_filter(
 ) -> bool {
     if !filter.extra.catalog_matches(app.map_or(&[][..], |o| o.categories.as_slice()),
         app.map_or(&[][..], |o| o.supported_languages.as_slice())) { return false; }
-    if great_on_deck && !app.is_some_and(|o| is_great_on_deck_rating(o.deck)) {
+    if great_on_deck && !app.is_some_and(is_steamos_compatible_app) {
         return false;
     }
     let mut tags: Vec<&str> = Vec::new();
@@ -2175,9 +2191,8 @@ fn build_home_model(
         }));
         if f.app.prefs.bp_home_store_recommendations
             && let Some(recs) = &f.app.state.store_recs
-            && let Some((_, ids)) = recs.queues.iter().find(|(key, _)| key == "friends")
         {
-            for &id in ids {
+            for &(id, _) in &recs.friends {
                 if id == 0 || hidden.contains(&id)
                     || popular.iter().any(|c: &HomeRecommendedCard| c.app_id == id)
                 { continue; }
@@ -2237,6 +2252,23 @@ fn apply_home_action(
     }
 }
 
+fn maybe_request_home_store_recs(ctx: &egui::Context, app: &mut SteamApp) {
+    if app.demo || !app.prefs.bp_home_store_recommendations || !app.state.online() || app.state.store_recs.is_some() {
+        return;
+    }
+    let owner = app.state.steam_id;
+    if owner == 0 {
+        return;
+    }
+    let language = i18n::language().steam_name();
+    let key = Id::unique("bp-home-store-recs-requested");
+    let already = ctx.data(|d| d.get_temp::<(u64, &'static str)>(key)) == Some((owner, language));
+    if !already {
+        ctx.data_mut(|d| d.insert_temp(key, (owner, language)));
+        app.client.send(Command::LoadStoreRecommendations { language: language.into() });
+    }
+}
+
 fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let mut manage = None;
     let s = f.s;
@@ -2246,6 +2278,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let installed = folders.ready.get();
     let recent = cached_recent_games(ui, f.app, &hidden);
     if bp.is_steam_skin() {
+        maybe_request_home_store_recs(ui.ctx(), f.app);
         // Steam Home uses the Options menu, not the Aurora shelf's Y shortcut.
         bp.home_manage = None;
         let updates_only = f.app.prefs.bp_home_updates_only && !bp.in_game();
@@ -3527,7 +3560,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
             if favorites.contains(&e.app_id) {
                 counts.favorites += 1;
             }
-            if e.owned.is_some_and(|o| is_great_on_deck_rating(o.deck)) {
+            if e.owned.is_some_and(is_steamos_compatible_app) {
                 counts.great_on_deck += 1;
             }
             if remote_apps.contains(&e.app_id) {
@@ -3548,7 +3581,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
         // Determine tab membership.
         let in_tab = match active_tab {
             LibraryTab::GreatOnDeck => {
-                game && e.owned.is_some_and(|o| is_great_on_deck_rating(o.deck))
+                game && e.owned.is_some_and(is_steamos_compatible_app)
             }
             LibraryTab::AllGames => game,
             LibraryTab::Installed => game && game_installed,
@@ -4637,6 +4670,25 @@ fn social_presence_does_not_use_hidden_or_reconnecting_personas() {
     assert!(!visible_friend(&p));
 }
 
+fn format_developer_publisher(details: &store::Details) -> String {
+    let devs: Vec<&str> = details.developers.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let pubs: Vec<&str> = details.publishers.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    match (devs.is_empty(), pubs.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => devs.join(", "),
+        (true, false) => pubs.join(", "),
+        (false, false) => {
+            let dev_s = devs.join(", ");
+            let pub_s = pubs.join(", ");
+            if dev_s.eq_ignore_ascii_case(&pub_s) {
+                dev_s
+            } else {
+                format!("{dev_s} · {pub_s}")
+            }
+        }
+    }
+}
+
 pub(crate) fn build_game_detail_model(
     bp: &mut BigPicture,
     _ui: &Ui,
@@ -4916,16 +4968,22 @@ pub(crate) fn build_game_detail_model(
             _ => t!("Use the default settings").to_string(),
         }
     };
-    let developer_publisher = owned_app
-        .map(|a| {
-            let genre_names: Vec<&str> =
-                a.genres.iter().filter_map(|&g| steam_genre_name(g)).collect();
-            if genre_names.is_empty() {
-                a.kind.clone()
+    let store_online = f.app.state.online();
+    let store_details = if !f.app.demo && (store_online || bp.steam_detail_tab == super::steam_ui::detail::DetailTab::GameInfo) {
+        with_store(f.app, f.actions, |store, _| {
+            if store_online {
+                store.details_result(id).and_then(Result::ok)
             } else {
-                genre_names.join(" · ")
+                store.cached_details(id)
             }
         })
+        .flatten()
+    } else {
+        None
+    };
+    let developer_publisher = store_details
+        .as_deref()
+        .map(format_developer_publisher)
         .unwrap_or_default();
 
     GameDetailModel {
@@ -7611,6 +7669,9 @@ fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
     let width = f.view.width() - 2.0 * f.pad;
     let mut y = top + 16.0 * s;
     let _steam_skin = paint_steam_viewport_bg(ui, f, top);
+    if !f.app.demo && let Some(auto_load) = f.app.state.cart_load(false) {
+        f.app.client.send(auto_load);
+    }
     heading(ui, f, &mut y, t!("Your cart"));
     let note = Store::cart_note(&f.app.state);
     y = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 12.0 * s;
@@ -7681,15 +7742,26 @@ fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
     }
     y += 104.0 * s;
     let titles = with_store(f.app, f.actions, |store, _| store.cart_titles()).unwrap_or_default();
-    if let Some(lines) = &f.app.state.cart {
+    if let Some(lines) = f.app.state.cart.clone() {
         if lines.is_empty() && (f.app.demo || f.app.state.cart_ticket().is_some()) {
             heading(ui, f, &mut y, t!("Your cart is empty"));
         }
+        let ticket = (!f.app.demo && !bp.in_game()).then(|| f.app.state.cart_ticket()).flatten();
         for (i, line) in lines.iter().enumerate() {
-            let label = Store::cart_label(line, &titles);
+            let label = Store::cart_label(&line, &titles);
             let price = crate::builtin::localized_price_label(line.price.trim());
-            let rect = Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
+            let rm_w = if ticket.is_some() { paint::pill_width(ui, true, t!("Remove"), s) + 14.0 * s } else { 0.0 };
+            let rect = Rect::from_min_size(pos2(left, y), vec2((width - rm_w).max(160.0 * s), 70.0 * s));
             compact_row(bp, ui, f, Id::unique(("bp-cart-row", i)), rect, icons::CART, &label, &price);
+            if let Some(ticket) = ticket.as_ref() {
+                let (_, rm_hit) = button(
+                    bp, ui, f, Id::unique(("bp-cart-rm", line.line_item_id, i)),
+                    pos2(rect.right() + 14.0 * s, y), 0.0, Some(icons::X), t!("Remove"), Kind::Secondary, None,
+                );
+                if rm_hit.activated {
+                    f.app.client.send(Command::CartRemove { line_item_id: line.line_item_id, ticket: ticket.clone() });
+                }
+            }
             y += 82.0 * s;
         }
     }
@@ -9018,11 +9090,30 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             f.app.client.send(Command::RequestFreeLicense { app_id: id });
         }
     } else {
-        let label = store_app_buy_label(details.as_deref());
+        if !f.app.demo && let Some(load) = f.app.state.cart_load(false) {
+            f.app.client.send(load);
+        }
+        let pkg_id = details.as_deref().and_then(|d| d.package_id).filter(|&p| p != 0);
+        let in_cart = pkg_id.is_some_and(|pkg| {
+            f.app.state.cart.as_ref().is_some_and(|c| c.iter().any(|l| l.package_id == pkg))
+        });
+        let cart_ticket = (!f.app.demo && !bp.in_game()).then(|| f.app.state.cart_ticket()).flatten();
+        let label = if in_cart {
+            t!("In cart").to_string()
+        } else {
+            store_app_buy_label(details.as_deref())
+        };
         let (r, hit) = button(bp, ui, f, main_id, pos2(x, y), 280.0 * s, Some(icons::CART), &label, Kind::Primary, None);
         if hit.activated {
-            // Show regional, currency/fee, and no-automatic-purchase pre-confirmation before leaving Big Picture.
-            start_store_review(bp, ui, &f.app.state, StoreHandoff::StoreAppPurchase(id));
+            if in_cart {
+                bp.open(Page::Cart, f.now);
+            } else if let (Some(package_id), Some(ticket)) = (pkg_id, cart_ticket) {
+                f.app.client.send(Command::CartAdd { package_id, gift: false, gift_to: None, ticket });
+                bp.open(Page::Cart, f.now);
+            } else {
+                // Show regional, currency/fee, and no-automatic-purchase pre-confirmation before leaving Big Picture.
+                start_store_review(bp, ui, &f.app.state, StoreHandoff::StoreAppPurchase(id));
+            }
             ui.ctx().request_repaint();
         }
         let x = r.right() + 20.0 * s;
@@ -10784,7 +10875,7 @@ fn steam_downloads(
         return f.view.height();
     }
 
-    let [mut upcoming, scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
+    let [mut upcoming, mut scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
     for (n, &id) in queue.iter().enumerate() {
         let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-queue", owner, id)), Some(id),
             re5_download_title(f, id), t!("Queued · position {n}", n = n + 1));
@@ -10862,7 +10953,11 @@ fn steam_downloads(
         row.primary = Some((Re5DownloadAction::Update(i), t!("Update").to_string()));
         row.option(Re5DownloadAction::Details(*id), t!("Game details"));
         if updates.len() > 1 { row.option(Re5DownloadAction::UpdateAll, t!("Update all")); }
-        unscheduled.push(row);
+        if f.app.prefs.auto_updates {
+            scheduled.push(row);
+        } else {
+            unscheduled.push(row);
+        }
     }
     for d in completed {
         let id = d.app_id;
@@ -10893,8 +10988,14 @@ fn steam_downloads(
     for (i, rows) in groups.iter().enumerate() {
         let (token, fallback) = RE5_DOWNLOADS_GROUPS[i];
         let label = i18n::steam_loc_or(token, fallback);
-        let right_label = (i == 0 && f.app.prefs.auto_updates)
-            .then(|| i18n::steam_loc_or("#Downloads_AutoUpdates_Enabled", "Auto-updates enabled"));
+        let right_label = (i == 0).then(|| {
+            if f.app.prefs.auto_updates {
+                i18n::steam_loc_or("#Downloads_AutoUpdates_Enabled", "Auto-updates enabled")
+            } else {
+                let fallback = i18n::steam_loc_or("#Downloads_State_UpdatesDiabled", "Auto-updates disabled");
+                i18n::steam_loc_or("#Downloads_AutoUpdates_Disabled", &fallback)
+            }
+        });
         let hdr = Rect::from_min_size(pos2(page_x, y), vec2(page_w, 25.0 * s));
         ssv::paint_download_section_header(&p, hdr, &label, Some(rows.len()), right_label.as_deref(), s);
         y = hdr.bottom() + 10.0 * s;
@@ -10912,7 +11013,7 @@ fn steam_downloads(
                 bp.preferred = Some(row.key);
                 preferred = true;
             }
-            if row_browse && bp.focus.current == Some(row.key) && i == 2 && matches!(row.primary, Some((Re5DownloadAction::Update(0), _))) {
+            if row_browse && bp.focus.current == Some(row.key) && (i == 1 || i == 2) && matches!(row.primary, Some((Re5DownloadAction::Update(0), _))) {
                 reveal_first_update(bp, ui, f, top, hdr, layout.row, row.key);
             }
             if options || (activate && row.primary.is_none()) {
@@ -14894,6 +14995,7 @@ mod steam_skin_screens_tests {
             categories,
             genres: Vec::new(),
             deck,
+            steamos_compat: 0,
             install_script: None,
             logo_anchor: None,
             library_sort: Default::default(),
@@ -14906,6 +15008,17 @@ mod steam_skin_screens_tests {
         assert!(is_great_on_deck_rating(3));
         assert!(is_great_on_deck_rating(2));
         assert!(!is_great_on_deck_rating(0));
+        assert!(is_steamos_compatible_app(&model::OwnedApp { deck: 0, steamos_compat: 2, ..Default::default() }));
+        assert!(!is_steamos_compatible_app(&model::OwnedApp { deck: 3, steamos_compat: 1, ..Default::default() }));
+        assert!(is_steamos_compatible_app(&verified));
+        assert!(!is_steamos_compatible_app(&unsupported));
+        let mut details = store::Details::default();
+        assert_eq!(format_developer_publisher(&details), "");
+        details.developers = vec!["Valve".into()];
+        details.publishers = vec!["Valve".into()];
+        assert_eq!(format_developer_publisher(&details), "Valve");
+        details.publishers = vec!["Publisher Co".into()];
+        assert_eq!(format_developer_publisher(&details), "Valve · Publisher Co");
 
         let default_filter = LibraryFilterState::default();
         assert!(matches_steam_library_filter(&default_filter, true, Some(&verified), true, false));

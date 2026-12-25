@@ -912,6 +912,24 @@ impl State {
                     advance_group_ack(ch, *timestamp);
                 }
             }
+            Event::UnreadFriendMessages(rows) => {
+                for &(friend, count) in rows {
+                    if friend != 0 && count > 0 {
+                        let entry = self.unread.entry(friend).or_default();
+                        *entry = (*entry).max(count);
+                    }
+                }
+            }
+            Event::FriendMessagesAcked { friend, .. } => {
+                self.unread.remove(friend);
+            }
+            Event::FriendRichPresence { steam_id, app_id, rich_status } => {
+                if let Some(p) = self.personas.get_mut(steam_id)
+                    && p.game_app_id == Some(*app_id)
+                {
+                    p.rich_status = Some(rich_status.clone());
+                }
+            }
             Event::GroupMemberChanged { group_id, member, change } => {
                 if let Some(g) = self.chat_groups.get_mut(group_id) {
                     // 2 = Parted, 3 = Kicked, 10 = Banned

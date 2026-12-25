@@ -368,6 +368,14 @@ impl Store {
         self.details_result(id).and_then(Result::ok)
     }
 
+    pub(crate) fn cached_details(&self, id: AppId) -> Option<Arc<Details>> {
+        let slot = self.details.get(&id)?;
+        match &*slot.lock().unwrap() {
+            Load::Ready(d) if d.app_id == id => Some(d.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn details_result(&mut self, id: AppId) -> Option<Result<Arc<Details>, String>> {
         self.touch(id);
         if !self.details.contains_key(&id) {

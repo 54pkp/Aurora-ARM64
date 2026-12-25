@@ -2885,6 +2885,8 @@ struct Online {
     profile_read: Option<login_events::LoginEvents>,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
+    family_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    rich_presence: std::sync::Arc<tokio::sync::Mutex<crate::rich_presence::RichPresenceCache>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_since: u64,
     inbox: Inbox,
@@ -4157,6 +4159,8 @@ async fn online(
         profile_events: login_events::LoginEvents::new(sink),
         profile_read: None,
         family_events: login_events::LoginEvents::new(sink),
+        family_gate: family_gate.clone(),
+        rich_presence: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         family_since: download_login,
         inbox: Inbox::default(),
@@ -5139,6 +5143,25 @@ async fn online(
                         } else {
                             output(Event::ChatTextUnconfirmed);
                         }
+                    }
+                }
+                Some(Command::AckFriendMessage { friend, timestamp }) => {
+                    if friend != 0 {
+                        let ts = if timestamp > 0 {
+                            timestamp
+                        } else {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs() as u32)
+                        };
+                        let _ = st.conn.notify_service(
+                            "FriendMessages.AckMessage#1",
+                            &CFriendMessagesAckMessageNotification {
+                                steamid_partner: Some(friend),
+                                timestamp: Some(ts),
+                            },
+                        );
+                        sink(Event::FriendMessagesAcked { friend, timestamp: ts });
                     }
                 }
                 Some(Command::AckGroupMessage { group_id, chat_id, timestamp }) => crate::chat_groups::ack_message(&st.conn, group_id, chat_id, timestamp),
@@ -6681,7 +6704,32 @@ impl Online {
                         || (game64 && (f.game_lobby_id.is_some() || f.game_server_ip.is_some() || !f.rich_presence.is_empty()))
                     {
                         let status = f.rich_presence.iter().find(|kv| kv.key() == "status").map(|kv| kv.value().trim().to_string());
-                        entry.rich_status = status.filter(|s| !s.is_empty() && !s.starts_with('#'));
+                        if let Some(raw) = status.as_deref().filter(|s| s.starts_with('#')) {
+                            entry.rich_status = None;
+                            if let Some(app_id) = entry.game_app_id {
+                                let params: HashMap<String, String> = f
+                                    .rich_presence
+                                    .iter()
+                                    .map(|kv| (kv.key().to_owned(), kv.value().to_owned()))
+                                    .collect();
+                                let raw = raw.to_owned();
+                                let (conn, cache, sink_rp) = (self.conn.clone(), self.rich_presence.clone(), sink.clone());
+                                let language = crate::ipc::preferred_steam_ui_language().unwrap_or("english").to_owned();
+                                tokio::spawn(async move {
+                                    let tokens = {
+                                        let mut guard = cache.lock().await;
+                                        guard.fetch(&conn, app_id, &language).await
+                                    };
+                                    if let Some(tokens) = tokens
+                                        && let Some(resolved) = crate::rich_presence::resolve_rich_presence(&raw, &params, &tokens)
+                                    {
+                                        sink_rp(Event::FriendRichPresence { steam_id: id, app_id, rich_status: resolved });
+                                    }
+                                });
+                            }
+                        } else {
+                            entry.rich_status = status.filter(|s| !s.is_empty());
+                        }
                         // How to join them: server, lobby, or the game's own "connect" line.
                         entry.connect = f.rich_presence.iter().find(|kv| kv.key() == "connect").map(|kv| kv.value().trim().to_string()).filter(|c| !c.is_empty());
                         entry.server = match (f.game_server_ip.unwrap_or(0), f.game_server_port.unwrap_or(0)) {
@@ -6809,6 +6857,12 @@ impl Online {
                         }
                         2 => sink(Event::Typing { from: n.steamid_friend() }),
                         _ => {}
+                    }
+                } else if name.starts_with("FriendMessagesClient.NotifyAckMessageEcho") {
+                    let n: CFriendMessagesAckMessageNotification = p.body()?;
+                    let friend = n.steamid_partner();
+                    if friend != 0 {
+                        sink(Event::FriendMessagesAcked { friend, timestamp: n.timestamp() });
                     }
                 } else if name.starts_with("ChatRoomClient.") {
                     crate::chat_groups::handle_notification(&self.conn, self.me, &self.active_groups, &name, &p, sink)?;
@@ -9408,6 +9462,43 @@ impl Online {
         });
         self.load_notifications();
         crate::chat_groups::load_my_groups(self.conn.clone(), self.me, self.active_groups.clone(), sink.clone());
+        let (conn_fam, sink_fam, me_fam, family_gate) = (
+            self.conn.clone(),
+            self.family_events.events.clone(),
+            self.me,
+            self.family_gate.clone(),
+        );
+        let fam_lang = crate::ipc::preferred_steam_ui_language().unwrap_or("english").to_owned();
+        tokio::spawn(async move {
+            reload_family(&family_gate, &conn_fam, &sink_fam, me_fam, &fam_lang).await;
+        });
+        let (conn_msg, sink_msg, me_base) = (self.conn.clone(), sink.clone(), self.me & 0xFFFF_FFFF_0000_0000);
+        tokio::spawn(async move {
+            let req = CFriendsMessagesGetActiveMessageSessionsRequest {
+                only_sessions_with_messages: Some(true),
+                ..Default::default()
+            };
+            if let Ok(resp) = conn_msg
+                .call::<_, CFriendsMessagesGetActiveMessageSessionsResponse>(
+                    "FriendMessages.GetActiveMessageSessions#1",
+                    &req,
+                )
+                .await
+            {
+                let unread: Vec<(SteamId, usize)> = resp
+                    .message_sessions
+                    .iter()
+                    .filter_map(|s| {
+                        let account_id = s.accountid_friend();
+                        let count = s.unread_message_count() as usize;
+                        (account_id != 0 && count > 0).then(|| (me_base | u64::from(account_id), count))
+                    })
+                    .collect();
+                if !unread.is_empty() {
+                    sink_msg(Event::UnreadFriendMessages(unread));
+                }
+            }
+        });
     }
 
     /// Offline mode: the library and friends as they were at the last sign-in.

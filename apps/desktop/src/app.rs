@@ -3127,6 +3127,15 @@ impl SteamApp {
                 }
                 Action::MarkRead(id) => {
                     self.state.unread.remove(&id);
+                    if !self.demo && self.state.online() && id != 0 {
+                        let ts = self
+                            .state
+                            .chats
+                            .get(&id)
+                            .and_then(|msgs| msgs.last())
+                            .map_or(0, |m| m.time as u32);
+                        self.client.send(Command::AckFriendMessage { friend: id, timestamp: ts });
+                    }
                 }
                 Action::MarkGroupRead { group_id, chat_id } => {
                     if let Some(ts) = self.state.mark_group_read(group_id, chat_id) {

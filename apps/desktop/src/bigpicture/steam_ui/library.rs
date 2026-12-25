@@ -2201,7 +2201,7 @@ fn relative_recent_day(played: RecentCalendarDay, today: RecentCalendarDay) -> O
     else { None }
 }
 
-fn format_recent_calendar_date(year: i64, month: u32, day: u32, include_year: bool) -> String {
+pub(super) fn format_recent_calendar_date(year: i64, month: u32, day: u32, include_year: bool) -> String {
     let locale = recent_date_locale();
     let months = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"),
         t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
@@ -2415,9 +2415,13 @@ fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32, s
 /// a guessed count, and installation does not imply compatibility.
 fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleItem) -> gallery_paint::RecentBadgeState {
     let group_count = u8::try_from(item.family_copy_count(state)).ok().filter(|&n| n >= 2);
+    let steam_os_compatible = !item.soundtrack
+        && state
+            .and_then(|s| s.apps.as_ref()?.get(&item.app_id))
+            .is_some_and(|o| o.steamos_compat == 2);
     gallery_paint::RecentBadgeState {
         controller_full: !item.soundtrack && item.full_controller,
-        steam_os_compatible: false, // no live SteamOS-specific capability field
+        steam_os_compatible,
         group_count,
     }
 }
@@ -6305,7 +6309,12 @@ mod tests {
                 });
                 out.textures_delta.clear();
                 let shapes = flatten_clipped_shapes(&out.shapes);
-                let center = card.left_bottom() + vec2(15.75, -15.75);
+                let drawn_card = if focused {
+                    crate::bigpicture::steam_ui::library_material_paint::focused_compositor_rect(card, 1.0)
+                } else {
+                    card
+                };
+                let center = drawn_card.left_bottom() + vec2(15.75, -15.75);
                 assert_eq!(shapes.iter().filter(|shape| matches!(shape, egui::Shape::Circle(c)
                     if c.center.distance(center) < 0.1 && (c.radius - 11.75).abs() < 0.1)).count(), usize::from(expected.is_some()));
                 if let Some(count) = expected {
