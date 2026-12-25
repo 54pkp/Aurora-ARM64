@@ -14,11 +14,12 @@ use std::{
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
-    protocol::{wl_callback, wl_registry, wl_surface::WlSurface},
+    protocol::{wl_callback, wl_output, wl_registry, wl_surface::WlSurface},
 };
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 
 const MAX_PENDING: usize = 32;
+const MAX_OUTPUTS: usize = 16;
 // This is an observation deadline measured in subsequent root swaps, not refreshes.
 const MISSING_AFTER_SUBMITS: u64 = 120;
 const TRACE_CAPACITY: usize = 256;
@@ -40,6 +41,81 @@ struct Timing {
     flags: u32,
 }
 
+// QA-only identity allocator: a second opt-in run on this retained event loop
+// must not recycle manager/output identities in the same process log. The
+// caller still needs the same process/boot evidence; no OS identifiers are read.
+fn next_lifetime(counter: &AtomicU64) -> Option<u64> {
+    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?.checked_add(1)
+}
+fn fresh_lifetime() -> Option<u64> {
+    static QA_LIFETIME: AtomicU64 = AtomicU64::new(0);
+    next_lifetime(&QA_LIFETIME)
+}
+
+// A timestamp belongs to a ClockId *and* the lifetime that announced it.
+fn ns_parts(sec: u64, nanos: u32) -> Option<u64> {
+    if nanos >= 1_000_000_000 { return None; }
+    sec.checked_mul(1_000_000_000)?.checked_add(u64::from(nanos))
+}
+
+fn sample_clock(id: u32) -> Option<u64> {
+    // Negative FD-encoded clock IDs cannot be interpreted in this process.
+    let id = libc::clockid_t::try_from(id).ok()?;
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime initializes this local timespec only on success.
+    if unsafe { libc::clock_gettime(id, ts.as_mut_ptr()) } != 0 { return None; }
+    let ts = unsafe { ts.assume_init() };
+    ns_parts(u64::try_from(ts.tv_sec).ok()?, u32::try_from(ts.tv_nsec).ok()?)
+}
+
+type Domain = (u64, u32);
+fn sample_in(request: Option<Domain>, live: Option<Domain>, sample: impl FnOnce(u32) -> Option<u64>) -> Option<u64> {
+    let pinned = request?;
+    if Some(pinned) != live { return None; }
+    sample(pinned.1)
+}
+
+// Never retain an arbitrary connector label. Name is compositor-scoped, not
+// proof that this corresponds to a DRM connector or a physical primary panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NamedOutput { generation: u64, is_dsi1: bool }
+
+#[derive(Clone, Copy, Default)]
+struct OutputName { pending: Option<bool>, committed: Option<bool>, invalid: bool }
+impl OutputName {
+    fn announce(&mut self, name: &str) {
+        if name.is_empty() { self.invalid = true; return; }
+        let b = name == "DSI-1";
+        if self.pending.is_some_and(|old| old != b) || self.committed.is_some_and(|old| old != b) {
+            self.invalid = true;
+        }
+        self.pending = Some(b);
+    }
+    fn done(&mut self) {
+        if let Some(b) = self.pending.take() { self.committed = Some(b); }
+    }
+    fn known(self) -> Option<bool> {
+        if self.invalid || self.pending.is_some() { None } else { self.committed }
+    }
+}
+struct BoundOutput { global: u32, generation: u64, proxy: wl_output::WlOutput, name: OutputName }
+
+#[derive(Clone, Copy, Default)]
+enum Witness { #[default] Unseen, Seen(NamedOutput), Ambiguous }
+impl Witness {
+    fn observe(&mut self, owned: NamedOutput) {
+        *self = match *self {
+            Self::Unseen => Self::Seen(owned),
+            Self::Seen(first) if first == owned => Self::Seen(first),
+            _ => Self::Ambiguous,
+        };
+    }
+    fn verified(self, start: Option<u64>, end: Option<u64>) -> Option<NamedOutput> {
+        if start? != end? { return None; }
+        match self { Self::Seen(tag) => Some(tag), _ => None }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Row {
     key: Key,
@@ -48,15 +124,31 @@ struct Row {
     clock: Option<u32>,
     output: Option<u32>, // Connection-local wl_output object ID; never a connector name.
     output_events: u32,
+    manager_generation: Option<u64>,
+    before_swap_ns: Option<u64>,
+    after_swap_ns: Option<u64>,
+    named_output: Option<NamedOutput>,
     timing: Option<Timing>,
     late: bool,
 }
 
 impl Row {
     fn new(key: Key, outcome: &'static str) -> Self {
-        Self { key, outcome, swap: None, clock: None, output: None, output_events: 0, timing: None, late: false }
+        Self { key, outcome, swap: None, clock: None, output: None, output_events: 0, manager_generation: None,
+            before_swap_ns: None, after_swap_ns: None, named_output: None, timing: None, late: false }
     }
 
+    fn domain(&self) -> Option<Domain> { self.manager_generation.zip(self.clock) }
+    // Validation only: the compositor may scan out before the swap call returns.
+    // This is not input latency, a refresh guarantee, or a physical-panel claim.
+    fn clock_window_valid(&self) -> Option<bool> {
+        if self.outcome != "presented" || self.swap != Some(true) || self.late { return None; }
+        self.domain()?;
+        let timing = self.timing?;
+        let presented = ns_parts(timing.seconds, timing.nanos)?;
+        let before = self.before_swap_ns?;
+        Some(self.after_swap_ns? >= before && presented >= before)
+    }
     fn trace(self) {
         tracing::info!(target: "aurora::qa_present", submit_seq = self.key.seq,
             egui_pass = self.key.pass, paint_pass = ?self.key.paint_pass,
@@ -65,7 +157,13 @@ impl Row {
             sync_output_events = self.output_events, late = self.late,
             presented_sec = ?self.timing.map(|t| t.seconds), presented_nsec = ?self.timing.map(|t| t.nanos),
             refresh_ns = ?self.timing.map(|t| t.refresh_ns), refresh_seq = ?self.timing.map(|t| t.refresh_seq),
-            flags = ?self.timing.map(|t| t.flags), "qa_root_present");
+            flags = ?self.timing.map(|t| t.flags),
+            manager_generation = ?self.manager_generation,
+            before_swap_ns = ?self.before_swap_ns, after_swap_ns = ?self.after_swap_ns,
+            clock_window_valid = ?self.clock_window_valid(),
+            output_generation = ?self.named_output.map(|o| o.generation),
+            compositor_output_name_is_dsi1 = ?self.named_output.map(|o| o.is_dsi1),
+            physical_output_certified = false, "qa_root_present");
     }
 }
 
@@ -107,15 +205,27 @@ impl Sink {
 struct Entry {
     row: Row,
     missing: bool,
+    topology: Option<u64>,
+    witness: Witness,
 }
 struct State {
     sink: Sink,
     manager: Option<(u32, wp_presentation::WpPresentation)>,
+    manager_generation: u64,
+    topology: Option<u64>,
+    outputs: Vec<BoundOutput>,
     enumerated: bool,
     clock: Option<u32>,
     pending: Vec<Entry>,
 }
 impl State {
+    fn domain(&self) -> Option<Domain> {
+        self.manager.as_ref().map(|_| self.manager_generation).zip(self.clock)
+    }
+    fn change_topology(&mut self) -> Option<u64> {
+        self.topology = self.topology.and_then(|n| n.checked_add(1));
+        self.topology
+    }
     fn get(&mut self, seq: u64) -> Option<&mut Entry> {
         self.pending.iter_mut().find(|e| e.row.key.seq == seq)
     }
@@ -133,7 +243,10 @@ impl State {
         let Some(i) = self.pending.iter().position(|e| e.row.key.seq == seq) else { return };
         let entry = self.pending.swap_remove(i);
         let outcome = terminal(entry.row.swap, presented.is_some());
-        self.sink.put(Row { outcome, timing: presented, late: entry.missing, ..entry.row });
+        let named_output = entry.witness.verified(entry.topology, self.topology)
+            .filter(|tag| outcome == "presented" && !entry.missing && self.outputs.iter().any(|o|
+                o.generation == tag.generation && o.proxy.is_alive() && o.name.known() == Some(tag.is_dsi1)));
+        self.sink.put(Row { outcome, named_output, timing: presented, late: entry.missing, ..entry.row });
     }
 }
 
@@ -152,13 +265,45 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(s: &mut Self, reg: &wl_registry::WlRegistry, event: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         match event {
             wl_registry::Event::Global { name, interface, version } if interface == "wp_presentation" && version >= 1 && s.manager.is_none() => {
+                let Some(generation) = fresh_lifetime() else { return };
+                s.manager_generation = generation;
+                s.clock = None;
                 let manager = reg.bind::<wp_presentation::WpPresentation,_,_>(name, 1, qh, ());
                 s.manager = Some((name, manager));
+            }
+            wl_registry::Event::Global { name, interface, version } if interface == "wl_output" => {
+                if s.change_topology().is_none() { return; }
+                // Bind only our own observer on the already-borrowed display.
+                // v4 provides name + done; older/over-cap outputs stay unknown.
+                if version >= 4 && s.outputs.len() < MAX_OUTPUTS {
+                    let Some(generation) = fresh_lifetime() else { return };
+                    let proxy = reg.bind::<wl_output::WlOutput,_,_>(name, 4, qh, generation);
+                    s.outputs.push(BoundOutput { global: name, generation, proxy, name: OutputName::default() });
+                }
             }
             wl_registry::Event::GlobalRemove { name } if s.manager.as_ref().is_some_and(|(n,_)| *n == name) => {
                 if let Some((_, p)) = s.manager.take() { p.destroy(); }
                 s.clock = None;
             }
+            wl_registry::Event::GlobalRemove { name } => {
+                // Even an untracked/global-capacity removal can invalidate a join.
+                let _ = s.change_topology();
+                if let Some(i) = s.outputs.iter().position(|o| o.global == name) {
+                    let o = s.outputs.swap_remove(i);
+                    if o.proxy.is_alive() { o.proxy.release(); }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, u64> for State {
+    fn event(s: &mut Self, proxy: &wl_output::WlOutput, event: wl_output::Event, generation: &u64, _: &Connection, _: &QueueHandle<Self>) {
+        let Some(o) = s.outputs.iter_mut().find(|o| o.generation == *generation && o.proxy.id() == proxy.id()) else { return };
+        match event {
+            wl_output::Event::Name { name } => o.name.announce(&name),
+            wl_output::Event::Done => o.name.done(),
             _ => {}
         }
     }
@@ -183,10 +328,19 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for State {
         use wp_presentation_feedback::Event;
         match event {
             Event::SyncOutput { output } => {
+                let object = output.id();
+                let raw_id = object.protocol_id();
+                let live = raw_id != 0 && output.is_alive();
+                // Compare full live backend ObjectIds, not protocol numbers. The
+                // protocol may also emit sync_output for winit's separate binding
+                // of this same output. Foreign aliases alone establish nothing.
+                let owned = s.outputs.iter().find(|o| o.proxy.is_alive() && o.proxy.id() == object)
+                    .map(|o| o.name.known().map(|is_dsi1| NamedOutput { generation: o.generation, is_dsi1 }));
                 if let Some(e) = s.get(*seq) {
-                    let id = output.id().protocol_id();
-                    if output.is_alive() && id != 0 { e.row.output.get_or_insert(id); }
+                    if live { e.row.output.get_or_insert(raw_id); } // legacy diagnostic only
                     e.row.output_events = e.row.output_events.saturating_add(1);
+                    if !live || matches!(owned, Some(None)) { e.witness = Witness::Ambiguous; }
+                    else if let Some(Some(tag)) = owned { e.witness.observe(tag); }
                 }
             }
             Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, seq_hi, seq_lo, flags, .. } => {
@@ -211,7 +365,7 @@ struct Capture {
     previous: Option<ObjectId>,
     generation: u64,
     last_seq: Option<u64>,
-    current: Option<Key>,
+    current: Option<Row>,
     broken: bool,
 }
 impl Capture {
@@ -227,7 +381,7 @@ impl Capture {
         self.state.missing_before(seq);
         let mut key = Key { seq, pass, paint_pass, surface: None };
         if let Some(old) = self.current.take() {
-            self.state.sink.put(Row::new(old, "missing_swap_result"));
+            self.state.sink.put(Row { outcome: "missing_swap_result", ..old });
         }
         if self.last_seq.is_some_and(|last| seq <= last) {
             self.state.sink.put(Row::new(key, "missing_nonmonotonic_submit"));
@@ -258,39 +412,59 @@ impl Capture {
             };
             // The server announces its presentation timebase once per manager.
             // Do not guess MONOTONIC or mix two manager generations.
-            let clock = self.state.clock.ok_or("missing_clock_id")?;
+            self.state.clock.ok_or("missing_clock_id")?;
             if self.state.pending.len() >= MAX_PENDING { return Err("missing_pending_capacity"); }
             let feedback = mgr.feedback(&surface, &self.queue.handle(), seq);
             if !feedback.is_alive() { return Err("missing_feedback_request_failed"); }
-            self.state.pending.push(Entry { row: Row { clock: Some(clock), ..Row::new(key, "requested") }, missing: false });
             Ok(())
         })();
-        self.current = Some(key);
-        self.state.sink.put(Row { clock: self.state.clock, ..Row::new(key, cause.err().unwrap_or("requested")) });
+        let mut row = Row {
+            clock: self.state.clock,
+            manager_generation: self.state.manager.as_ref().map(|_| self.state.manager_generation),
+            ..Row::new(key, cause.err().unwrap_or("requested"))
+        };
+        if row.outcome == "requested" {
+            // Sample inside the before hook, after preparing this request, not on the trace writer.
+            row.before_swap_ns = sample_in(row.domain(), self.state.domain(), sample_clock);
+            self.state.pending.push(Entry { row, missing: false, topology: self.state.topology, witness: Witness::Unseen });
+        }
+        self.current = Some(row);
+        self.state.sink.put(row);
     }
     fn after(&mut self, seq: u64, pass: u64, ok: bool) {
-        let key = match self.current.take() {
-            Some(key) if key.seq == seq && key.pass == pass => key,
+        let mut row = match self.current.take() {
+            Some(row) if row.key.seq == seq && row.key.pass == pass => row,
             old => {
                 if let Some(old) = old {
-                    if let Some(e) = self.state.get(old.seq) { e.row.key.paint_pass = None; }
+                    if let Some(e) = self.state.get(old.key.seq) { e.row.key.paint_pass = None; }
                 }
                 if let Some(e) = self.state.get(seq) { e.row.key.paint_pass = None; }
                 self.state.sink.put(Row::new(Key { seq, pass, paint_pass: None, surface: None }, "missing_matching_before"));
                 return;
             }
         };
-        if let Some(e) = self.state.get(seq) { e.row.swap = Some(ok); }
-        self.state.sink.put(Row { swap: Some(ok), ..Row::new(key, if ok { "swap_returned_ok" } else { "swap_failed" }) });
+        if row.outcome == "requested" {
+            // Before dispatching pending callbacks, sample only the pinned domain.
+            row.after_swap_ns = sample_in(row.domain(), self.state.domain(), sample_clock);
+        }
+        row.swap = Some(ok);
+        if let Some(e) = self.state.get(seq) {
+            e.row.swap = row.swap;
+            e.row.after_swap_ns = row.after_swap_ns;
+        }
+        self.state.sink.put(Row { outcome: if ok { "swap_returned_ok" } else { "swap_failed" }, ..row });
         self.drain();
     }
     fn stop(mut self) {
         self.drain();
-        if let Some(key) = self.current.take() { self.state.sink.put(Row::new(key, "missing_swap_result")); }
+        // A guest-only final feedback need not wake winit. Never read another
+        // socket or request a redraw to make a missing final frame look complete.
+        if let Some(row) = self.current.take() { self.state.sink.put(Row { outcome: "missing_swap_result", ..row }); }
         for e in self.state.pending.drain(..) {
             self.state.sink.put(Row { outcome: "missing_at_stop", ..e.row });
         }
         if let Some((_, manager)) = self.state.manager.take() { manager.destroy(); }
+        for o in self.state.outputs.drain(..) { if o.proxy.is_alive() { o.proxy.release(); } }
         // Never own, destroy, commit or configure the host surface/display.
     }
 }
@@ -343,7 +517,8 @@ impl Run {
         let qh = queue.handle();
         let _registry = conn.display().get_registry(&qh, ());
         let _async_registry_end = conn.display().sync(&qh, ());
-        let cap = Capture { conn, queue, state: State { sink, manager: None, enumerated: false, clock: None,
+        let cap = Capture { conn, queue, state: State { sink, manager: None, manager_generation: 0,
+            topology: Some(0), outputs: Vec::new(), enumerated: false, clock: None,
             pending: Vec::with_capacity(MAX_PENDING) }, previous: None, generation: 0, last_seq: None, current: None, broken: false };
         *self.ack.borrow_mut() = Some(ack);
         CAPTURE.with(|c| *c.borrow_mut() = Some(cap));
@@ -397,11 +572,12 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         let mut state = State {
             sink: Sink { tx, lost: Arc::new(AtomicU64::new(0)) },
-            manager: None, enumerated: true, clock: None, pending: Vec::new(),
+            manager: None, manager_generation: 0, topology: Some(0), outputs: Vec::new(),
+            enumerated: true, clock: None, pending: Vec::new(),
         };
         let key = Key { seq: 11, pass: 28, paint_pass: Some(27), surface: Some(2) };
         state.pending.push(Entry { row: Row { clock: Some(1), swap: Some(true),
-            ..Row::new(key, "requested") }, missing: false });
+            ..Row::new(key, "requested") }, missing: false, topology: Some(0), witness: Witness::Unseen });
         state.missing_before(11 + MISSING_AFTER_SUBMITS - 1);
         assert!(rx.try_recv().is_err());
         state.missing_before(11 + MISSING_AFTER_SUBMITS);
@@ -415,6 +591,82 @@ mod tests {
         assert_eq!((row.key.seq, row.key.pass, row.key.surface, row.clock, row.output),
             (11, 28, Some(2), Some(1), None));
         assert!(row.timing.is_none() && state.pending.is_empty());
+    }
+    #[test]
+    fn w115_sample_requires_the_advertised_clock_and_same_manager_lifetime() {
+        let counter = AtomicU64::new(u64::MAX - 2);
+        assert_eq!(next_lifetime(&counter), Some(u64::MAX - 1));
+        assert_eq!(next_lifetime(&counter), Some(u64::MAX));
+        assert_eq!(next_lifetime(&counter), None);
+        let old = Some((2, 1));
+        assert_eq!(sample_in(old, old, |id| { assert_eq!(id, 1); Some(53) }), Some(53));
+        assert_eq!(sample_in(old, Some((3, 1)), |_| panic!("rebound clock")), None);
+        assert_eq!(sample_in(old, Some((2, 4)), |_| panic!("changed clock")), None);
+        assert_eq!(sample_in(None, None, |_| panic!("no clock")), None);
+        assert_eq!(sample_in(old, old, |_| None), None);
+        assert!(sample_clock(libc::CLOCK_MONOTONIC as u32).is_some());
+        assert!(sample_clock(u32::MAX).is_none());
+        assert!(ns_parts(u64::MAX, 0).is_none());
+        assert!(ns_parts(0, 1_000_000_000).is_none());
+    }
+    #[test]
+    fn w115_presented_may_precede_swap_return_but_not_the_before_sample() {
+        let mut row = Row { manager_generation: Some(1), clock: Some(1), swap: Some(true),
+            before_swap_ns: Some(10), after_swap_ns: Some(20),
+            timing: Some(Timing { nanos: 15, ..Timing::default() }), ..Row::new(Key::default(), "presented") };
+        assert_eq!(row.clock_window_valid(), Some(true));
+        row.timing.as_mut().unwrap().nanos = 25;
+        assert_eq!(row.clock_window_valid(), Some(true));
+        row.timing.as_mut().unwrap().nanos = 9;
+        assert_eq!(row.clock_window_valid(), Some(false));
+        row.timing.as_mut().unwrap().nanos = 15;
+        row.after_swap_ns = Some(9);
+        assert_eq!(row.clock_window_valid(), Some(false));
+        row.after_swap_ns = None;
+        assert_eq!(row.clock_window_valid(), None);
+        row.after_swap_ns = Some(20);
+        row.late = true;
+        assert_eq!(row.clock_window_valid(), None);
+        row.late = false;
+        row.outcome = "discarded";
+        assert_eq!(row.clock_window_valid(), None);
+    }
+    #[test]
+    fn w115_output_name_needs_exact_compositor_label_and_completed_batch() {
+        let mut name = OutputName::default();
+        assert_eq!(name.known(), None);
+        name.announce("DSI-1");
+        assert_eq!(name.known(), None);
+        name.done();
+        assert_eq!(name.known(), Some(true));
+        name.announce("DSI-10");
+        name.done();
+        assert_eq!(name.known(), None);
+        let mut unnamed = OutputName::default();
+        unnamed.announce("");
+        unnamed.done();
+        assert_eq!(unnamed.known(), None);
+        for spelling in ["DSI-10", "dsi-1", "DSI-1 "] {
+            let mut other = OutputName::default();
+            other.announce(spelling);
+            other.done();
+            assert_eq!(other.known(), Some(false));
+        }
+    }
+    #[test]
+    fn w115_output_witness_rejects_foreign_only_reuse_topology_changes_and_conflict() {
+        let panel = NamedOutput { generation: 5, is_dsi1: true };
+        let mut w = Witness::Unseen;
+        assert_eq!(w.verified(Some(5), Some(5)), None);
+        w.observe(panel);
+        w.observe(panel); // repeat for the same lifetime, not a second screen
+        assert_eq!(w.verified(Some(5), Some(5)), Some(panel));
+        assert_eq!(w.verified(Some(5), Some(6)), None);
+        assert_eq!(w.verified(None, None), None);
+        w.observe(NamedOutput { generation: 6, ..panel });
+        assert_eq!(w.verified(Some(6), Some(6)), None);
+        w.observe(panel);
+        assert_eq!(w.verified(Some(5), Some(5)), None);
     }
     #[test]
     fn saturated_sink_records_loss_instead_of_waiting() {
