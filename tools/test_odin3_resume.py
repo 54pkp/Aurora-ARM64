@@ -21,6 +21,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+libc = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
