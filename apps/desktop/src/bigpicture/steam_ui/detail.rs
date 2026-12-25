@@ -186,12 +186,6 @@ struct Re5Social {
     activity: Vec<DetailActivityItem>,
 }
 
-// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges
-#[inline] fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
-    let _ = token;
-    fallback.to_owned()
-}
-
 fn re5_text(en: &str, zh: &str) -> String {
     (if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }).to_owned()
 }
@@ -816,7 +810,7 @@ fn draw_inner(
     // between the action buttons and the selected, rounded label.
     let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
     if input.family_shared && style.native_rail {
-        let note = re5_steam_loc_or("#FamilyGroup_GameAvailable",&re5_text("From your Steam Family library","来自您的 Steam 家庭库"));
+        let note = i18n::steam_loc_or("#FamilyGroup_GameAvailable", &re5_text("From your Steam Family library", "来自您的 Steam 家庭库"));
         let row = Rect::from_min_size(pos2(view.left()+38.0*s,layout.play_btn_rect.bottom()+4.0*s),vec2((view.width()-76.0*s).max(0.0),22.0*s));
         if row.intersects(clip) {
             paint::line(ui.painter(),pos2(row.left(),row.center().y),Align2::LEFT_CENTER,&note,
@@ -2272,7 +2266,7 @@ fn draw_activity_tab(
         paint_detail_stock_friends_heading(
             ui.painter(),
             Rect::from_min_size(pos2(left, y), vec2(width, 22.0 * s)),
-            &re5_steam_loc_or("#AppDetails_SectionTitle_Activity",feed_title),
+            &i18n::steam_loc_or("#AppDetails_SectionTitle_Activity", feed_title),
             s,
         );
         y += 32.0 * s;
@@ -2280,7 +2274,7 @@ fn draw_activity_tab(
         primitives::sp_section_header(
             ui.painter(),
             Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
-            &re5_steam_loc_or("#AppDetails_SectionTitle_Activity",feed_title),
+            &i18n::steam_loc_or("#AppDetails_SectionTitle_Activity", feed_title),
             s,
         );
         y += header_h + 4.0 * s;

@@ -6,13 +6,28 @@ mod capture_viewport;
 mod fixture;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_scene_paint.rs"]
 mod home_scene_paint;
+mod home_footer_software {
+    use super::home_scene_paint::{
+        FOOTER_BLOCK, footer_blur_kernel, footer_sample, footer_source_blocks,
+    };
+    use egui::{Painter, Rect};
+    include!("../../../apps/desktop/src/bigpicture/steam_ui/home_footer_software.rs");
+}
 mod library_capture;
 mod tb15_batch;
 #[cfg(test)]
 #[path = "../../../apps/desktop/src/bigpicture/osk_draft_text.rs"]
 mod osk_draft_text;
+#[allow(dead_code)]
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/modal_backdrop_paint.rs"]
 mod modal_backdrop_paint;
+mod modal_backdrop_software {
+    use super::modal_backdrop_paint::{BlurKernel, expand_scissor};
+    use egui::Rect;
+    include!("../../../apps/desktop/src/bigpicture/steam_ui/modal_backdrop_software.rs");
+}
+#[cfg(test)]
+mod qam_lane_c_verify;
 #[allow(dead_code)]
 mod scene;
 #[allow(dead_code)]
@@ -401,12 +416,12 @@ impl Frame {
         } in primitives
         {
             if let Primitive::Callback(mark) = primitive {
-                if mark.callback.is::<home_scene_paint::HomeFooterBackdrop>() {
+                if mark.callback.is::<home_footer_software::HomeFooterBackdrop>() {
                     // Marker payload is only a type tag. There is no executable
                     // callback; coverage is clipped and the backdrop stays local.
                     let r = mark.rect.intersect(*clip_rect);
                     if r.is_finite() && r.is_positive() {
-                        home_scene_paint::blur_footer(
+                        home_footer_software::blur_footer(
                             &mut self.rgba, WIDTH, HEIGHT,
                             Rect::from_min_max(r.min * dpr, r.max * dpr), dpr,
                         );
@@ -444,7 +459,7 @@ impl Frame {
                         let rect = Rect::from_min_max(rect.min * dpr, rect.max * dpr).intersect(screen);
                         let kernel = blur.kernel(dpr)
                             .ok_or("invalid diagnostic Power blur radius")?;
-                        if !modal_backdrop_paint::blur_rgba8(&mut self.rgba, WIDTH, HEIGHT, rect, &kernel) {
+                        if !modal_backdrop_software::blur_rgba8(&mut self.rgba, WIDTH, HEIGHT, rect, &kernel) {
                             return Err("invalid diagnostic Power blur clip");
                         }
                         // Test-only data, one typed marker, not arbitrary executable callbacks.

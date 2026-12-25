@@ -48,6 +48,7 @@ fn is_high_contrast_ctx(ctx: &egui::Context) -> bool {
 
 include!("chrome_geometry.rs");
 include!("capsule_fallback_paint.rs");
+#[cfg(test)]
 #[path = "library_projection_paint.rs"]
 mod library_projection_paint;
 
@@ -673,8 +674,6 @@ fn paint_capsule_card(
             color: Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
         };
         p.add(drop.as_shape(shown, cr));
-    } else if matches!(treatment, CapsuleArtTreatment::OdinLibraryMeasuredIdle) {
-        library_projection_paint::paint_measured_resting_shadow(p, shown, cr, s);
     } else {
         paint_capsule_resting_shadow(p, shown, cr, s);
     }
@@ -689,9 +688,10 @@ fn paint_capsule_card(
             w::paint_tinted_cover_first(ui, shown, urls, cr, Color32::from_gray(230))
         }
         CapsuleArtTreatment::OdinLibraryMeasuredIdle => {
-            w::cover_texture_first(ui, shown, urls).is_some_and(|texture|
-                library_projection_paint::paint_measured_resting_art(
-                    p, shown, texture, ui.pixels_per_point()))
+            w::cover_texture_first(ui, shown, urls).is_some_and(|texture| {
+                super::library_material_paint::paint_resting_portrait(
+                    p, shown, texture, ui.pixels_per_point())
+            })
         }
         _ if spread > 0.0 => w::paint_soft_cover_first(ui, shown, urls, cr, spread),
         _ => w::paint_cover_first(ui, shown, urls, cr),

@@ -3364,7 +3364,13 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     let CollectionIndex { cards: collections, members: collection_members } = collection_index;
 
     // Shortcuts & non-Steam count (run before borrowing `f.app.state` for `entries`).
-    let active_tab = bp.steam_library_tab;
+    let remote_apps = super::remote_play::remote_play_active_apps();
+    let active_tab = if bp.steam_library_tab == LibraryTab::RemotePlay && remote_apps.is_empty() {
+        bp.steam_library_tab = LibraryTab::AllGames;
+        LibraryTab::AllGames
+    } else {
+        bp.steam_library_tab
+    };
     let mut shortcuts = Vec::new();
     let non_steam_count = imported.unwrap_or(0) + discovered.len();
     if imported.is_some() && active_tab == LibraryTab::NonSteam {
@@ -3452,7 +3458,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
             if e.owned.is_some_and(|o| is_great_on_deck_rating(o.deck)) {
                 counts.great_on_deck += 1;
             }
-            if e.owned.is_some_and(|o| super::remote_play::has_remote_play(&o.categories)) {
+            if remote_apps.contains(&e.app_id) {
                 counts.remote_play += 1;
             }
             if let Some(o) = e.owned {
@@ -3475,10 +3481,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
             LibraryTab::AllGames => game,
             LibraryTab::Installed => game && game_installed,
             LibraryTab::Favorites => game && favorites.contains(&e.app_id),
-            LibraryTab::RemotePlay => {
-                game
-                    && e.owned.is_some_and(|o| super::remote_play::has_remote_play(&o.categories))
-            }
+            LibraryTab::RemotePlay => game && remote_apps.contains(&e.app_id),
             LibraryTab::Collections => drilled.as_ref().and_then(|(key, _)| collection_members.get(key))
                 .is_some_and(|members| members.contains(&e.app_id)),
             LibraryTab::NonSteam => false,
@@ -10310,36 +10313,11 @@ fn reveal_first_update(
 }
 
 
-// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges
-#[inline]
-fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
-    let values = match token {
-        "Downloads_ManageDownloadsFor" => ["MANAGING DOWNLOADS FOR", "管理下载对象：", "УПРАВЛЕНИЕ ЗАГРУЗКАМИ:", "GESTION DES TÉLÉCHARGEMENTS POUR", "ADMINISTRANDO DESCARGAS PARA"],
-        "Downloads_ThisDevice" => ["This Device", "此设备", "Это устройство", "ce périphérique", "este dispositivo"],
-        "Downloads_AutoUpdates_Enabled" => ["Auto-updates enabled", "已启用自动更新", "Автообновления включены", "Mises à jour automatiques activées", "Actualizaciones automáticas activadas"],
-        "Downloads_Section_Current" => ["Up Next", "即将进行", "Далее", "À suivre", "A continuación"],
-        "Downloads_Section_Scheduled" => ["Scheduled", "已安排", "Запланировано", "Programmé", "Programadas"],
-        "Downloads_Section_NotQueued" => ["Unscheduled", "未安排", "Не запланировано", "Non programmé", "Sin programar"],
-        "Downloads_Section_Completed" => ["Completed", "已完成", "Завершено", "Terminé", "Completadas"],
-        "Downloads_NoTransfers" => ["There are no downloads in the queue", "队列中无下载", "В очереди нет загрузок", "Il n'y a aucun téléchargement dans la file d'attente", "No hay descargas en cola"],
-        "Downloads_MoveToTop_Tooltip" => ["Download now", "立即下载", "Загрузить", "Télécharger maintenant", "Descargar ahora"],
-        _ => return fallback.to_owned(),
-    };
-    let idx = match i18n::language() {
-        i18n::Lang::English => 0,
-        i18n::Lang::SimplifiedChinese => 1,
-        i18n::Lang::Russian => 2,
-        i18n::Lang::French => 3,
-        i18n::Lang::Spanish => 4,
-    };
-    values[idx].to_owned()
-}
-
 const RE5_DOWNLOADS_GROUPS: [(&str, &str); 4] = [
-    ("Downloads_Section_Current", "Up Next"),
-    ("Downloads_Section_Scheduled", "Scheduled"),
-    ("Downloads_Section_NotQueued", "Unscheduled"),
-    ("Downloads_Section_Completed", "Completed"),
+    ("#Downloads_Section_Current", "Up Next"),
+    ("#Downloads_Section_Scheduled", "Scheduled"),
+    ("#Downloads_Section_NotQueued", "Unscheduled"),
+    ("#Downloads_Section_Completed", "Completed"),
 ];
 
 fn re5_download_is_active(d: &model::DownloadStatus) -> bool {
@@ -10455,8 +10433,8 @@ fn re5_download_commands_ready(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
 
 fn re5_download_pill(bp: &mut BigPicture, ui: &Ui, f: &Frame, origin: egui::Pos2, width: f32, s: f32, browse: bool) {
     let p = ui.painter();
-    let label = re5_steam_loc_or("Downloads_ManageDownloadsFor", "MANAGING DOWNLOADS FOR");
-    let device = re5_steam_loc_or("Downloads_ThisDevice", "This Device");
+    let label = i18n::steam_loc_or("#Downloads_ManageDownloadsFor", "MANAGING DOWNLOADS FOR");
+    let device = i18n::steam_loc_or("#Downloads_ThisDevice", "This Device");
     let font = w::font(12.0 * s);
     let label_w = paint::text_width(p, &label, font.clone());
     let pill_w = (label_w + paint::text_width(p, &device, font.clone()) + 26.0 * s)
@@ -10686,7 +10664,7 @@ fn steam_downloads(
             re5_download_title(f, id), t!("Queued · position {n}", n = n + 1));
         if n > 0 {
             row.glyph = icons::DOWNLOAD;
-            row.primary = Some((Re5DownloadAction::Move(n, 0), re5_steam_loc_or("Downloads_MoveToTop_Tooltip", "Download now")));
+            row.primary = Some((Re5DownloadAction::Move(n, 0), i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now")));
             row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
         }
         if n + 1 < queue.len() { row.option(Re5DownloadAction::Move(n, n + 1), t!("Move down")); }
@@ -10699,7 +10677,11 @@ fn steam_downloads(
         let (done, total) = d.shown();
         let concise = i18n::tr_dyn(d.activity());
         let meta = ssv::format_download_meta(&[&concise, &format!("{} / {}", ui::bytes(done), ui::bytes(total))]);
-        let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-worker", owner, id, f.app.state.held.worker().filter(|(app, _)| *app == id), d.paused, d.verifying())), Some(id), re5_download_title(f, id), meta);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let worker_key = Id::unique(("bp-re5-dl-worker", owner, id, f.app.state.held.worker().filter(|(app, _)| *app == id), d.paused, d.verifying()));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let worker_key = Id::unique(("bp-re5-dl-worker", owner, id, d.paused, d.verifying()));
+        let mut row = Re5DownloadRow::new(worker_key, Some(id), re5_download_title(f, id), meta);
         row.option(Re5DownloadAction::Details(id), t!("Game details"));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let controls = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
@@ -10783,14 +10765,14 @@ fn steam_downloads(
     let request_options = f.x || ui.input(|i| i.key_pressed(egui::Key::F9));
     for (i, rows) in groups.iter().enumerate() {
         let (token, fallback) = RE5_DOWNLOADS_GROUPS[i];
-        let label = re5_steam_loc_or(token, fallback);
+        let label = i18n::steam_loc_or(token, fallback);
         let right_label = (i == 0 && f.app.prefs.auto_updates)
-            .then(|| re5_steam_loc_or("Downloads_AutoUpdates_Enabled", "Auto-updates enabled"));
+            .then(|| i18n::steam_loc_or("#Downloads_AutoUpdates_Enabled", "Auto-updates enabled"));
         let hdr = Rect::from_min_size(pos2(page_x, y), vec2(page_w, 25.0 * s));
         ssv::paint_download_section_header(&p, hdr, &label, Some(rows.len()), right_label.as_deref(), s);
         y = hdr.bottom() + 10.0 * s;
         if i == 0 && rows.is_empty() {
-            let empty = re5_steam_loc_or("Downloads_NoTransfers", "There are no downloads in the queue");
+            let empty = i18n::steam_loc_or("#Downloads_NoTransfers", "There are no downloads in the queue");
             paint::line(&p, pos2(page_x + 4.0 * s, y + 8.0 * s), Align2::LEFT_TOP,
                 &empty, w::font(16.0 * s), Color32::from_white_alpha(128), page_w);
             y += 40.0 * s;
@@ -10992,6 +10974,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let p = ui.painter().clone();
 
     for (n, d) in active.iter().enumerate() {
+        let id = d.app_id;
         let card = Rect::from_min_size(pos2(left, y), vec2(width, 210.0 * s));
         let (k, dy) = appear_motion(ui, bp, n, reduced_motion);
         let card = card.translate(vec2(0.0, dy * s));

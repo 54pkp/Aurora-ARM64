@@ -41,29 +41,6 @@ enum SearchTab {
     Tools,
 }
 
-// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges
-#[inline]
-fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
-    let labels = match token {
-        "#AppHub_Nav_All" => ["All", "\u{5168}\u{90e8}", "\u{412}\u{441}\u{435}", "Toutes", "Todo"],
-        "#EventCalendar_GameSource_library" => ["Library", "\u{5e93}", "\u{411}\u{438}\u{431}\u{43b}\u{438}\u{43e}\u{442}\u{435}\u{43a}\u{430}", "Biblioth\u{e8}que", "Biblioteca"],
-        "#ServerBrowser_Friends" => ["Friends", "\u{597d}\u{53cb}", "\u{414}\u{440}\u{443}\u{437}\u{44c}\u{44f}", "Contacts", "Amigos"],
-        "#StoreLink_Label" => ["Store", "\u{5546}\u{5e97}", "\u{41c}\u{430}\u{433}\u{430}\u{437}\u{438}\u{43d}", "Magasin", "Tienda"],
-        "#AppType_4" => ["Tools", "\u{5de5}\u{5177}", "\u{418}\u{43d}\u{441}\u{442}\u{440}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{44b}", "Outils", "Herramientas"],
-        "#EventCalendar_GameSource_inLibrary" => ["In Library", "\u{5728}\u{5e93}\u{4e2d}", "\u{412} \u{431}\u{438}\u{431}\u{43b}\u{438}\u{43e}\u{442}\u{435}\u{43a}\u{435}", "Dans votre biblioth\u{e8}que", "En la biblioteca"],
-        _ => return fallback.into(),
-    };
-    let index = match i18n::language().steam_name() {
-        "english" => 0,
-        "schinese" => 1,
-        "russian" => 2,
-        "french" => 3,
-        "spanish" => 4,
-        _ => return fallback.into(),
-    };
-    labels[index].into()
-}
-
 impl SearchTab {
     const ALL: [Self; 5] = [
         Self::All,
@@ -75,11 +52,11 @@ impl SearchTab {
 
     fn label(self) -> String {
         match self {
-            Self::All => re5_steam_loc_or("#AppHub_Nav_All", t!("All")),
-            Self::Library => re5_steam_loc_or("#EventCalendar_GameSource_library", t!("Library")),
-            Self::Friends => re5_steam_loc_or("#ServerBrowser_Friends", t!("Friends")),
-            Self::Store => re5_steam_loc_or("#StoreLink_Label", t!("Store")),
-            Self::Tools => re5_steam_loc_or("#AppType_4", t!("Tools")),
+            Self::All => i18n::steam_loc_or("#AppHub_Nav_All", t!("All")),
+            Self::Library => i18n::steam_loc_or("#EventCalendar_GameSource_library", t!("Library")),
+            Self::Friends => i18n::steam_loc_or("#ServerBrowser_Friends", t!("Friends")),
+            Self::Store => i18n::steam_loc_or("#StoreLink_Label", t!("Store")),
+            Self::Tools => i18n::steam_loc_or("#AppType_4", t!("Tools")),
         }
     }
 
@@ -760,7 +737,7 @@ impl Entry {
                                     &p,
                                     card,
                                     Some(icons::GRID),
-                                    &re5_steam_loc_or("#EventCalendar_GameSource_inLibrary", t!("In library")),
+                                    &i18n::steam_loc_or("#EventCalendar_GameSource_inLibrary", t!("In library")),
                                     hit.focused,
                                     s,
                                 );
@@ -877,7 +854,7 @@ impl Entry {
                                         steam_skin_store_extra::DISCOUNT_BADGE_TEXT,
                                     );
                                 }
-                                let owned_label = re5_steam_loc_or("#EventCalendar_GameSource_inLibrary", t!("In library"));
+                                let owned_label = i18n::steam_loc_or("#EventCalendar_GameSource_inLibrary", t!("In library"));
                                 re5_paint_status(
                                     &p,
                                     card,

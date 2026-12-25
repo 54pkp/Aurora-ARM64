@@ -207,13 +207,6 @@ impl IdleLauncherGrid {
     }
 }
 
-// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges
-#[inline]
-fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
-    debug_assert!(token.starts_with('#'));
-    fallback.to_owned()
-}
-
 /// Build the exact 8 permanent idle SteamOS Left Main Menu rows in official order:
 /// `[Home, Library, Store, Friends & Chat, Media, Downloads, Settings, Power]`.
 /// Guaranteed ZERO top profile header row and ZERO bottom "Exit Big Picture" row.
@@ -223,7 +216,7 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("home"),
             icon: icons::HOUSE,
-            label: re5_steam_loc_or("#Menu_Home", t!("Home")),
+            label: i18n::steam_loc_or("#Menu_Home", t!("Home")),
             end_mark: "",
             active_route: model.active_route == MainMenuRoute::Home,
             danger: false,
@@ -232,7 +225,7 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("library"),
             icon: icons::BOOKS,
-            label: re5_steam_loc_or("#StartPage_Library", t!("Library")),
+            label: i18n::steam_loc_or("#StartPage_Library", t!("Library")),
             end_mark: "",
             active_route: model.active_route == MainMenuRoute::Library,
             danger: false,
@@ -241,7 +234,7 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("store"),
             icon: icons::STORE,
-            label: re5_steam_loc_or("#StartPage_Store", t!("Store")),
+            label: i18n::steam_loc_or("#StartPage_Store", t!("Store")),
             end_mark: "",
             active_route: model.active_route == MainMenuRoute::Store,
             danger: false,
@@ -250,7 +243,7 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("friends"),
             icon: icons::USERS,
-            label: re5_steam_loc_or("#Menu_FriendsChat", t!("Friends & Chat")),
+            label: i18n::steam_loc_or("#Menu_FriendsChat", t!("Friends & Chat")),
             end_mark: "",
             active_route: model.active_route == MainMenuRoute::Friends,
             danger: false,
@@ -259,7 +252,7 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("media"),
             icon: icons::IMAGE,
-            label: re5_steam_loc_or("#MainTabsMedia", t!("Media")),
+            label: i18n::steam_loc_or("#MainTabsMedia", t!("Media")),
             end_mark: "",
             active_route: model.active_route == MainMenuRoute::Media,
             danger: false,
@@ -268,7 +261,7 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("downloads"),
             icon: icons::DOWNLOAD,
-            label: re5_steam_loc_or("#MainTabsDownload", t!("Downloads")),
+            label: i18n::steam_loc_or("#MainTabsDownload", t!("Downloads")),
             end_mark: "",
             active_route: model.active_route == MainMenuRoute::Downloads,
             danger: false,
@@ -277,7 +270,7 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("settings"),
             icon: icons::GEAR,
-            label: re5_steam_loc_or("#Menu_Settings", t!("Settings")),
+            label: i18n::steam_loc_or("#Menu_Settings", t!("Settings")),
             end_mark: if model.settings_update_pending { "!" } else { "" },
             active_route: model.active_route == MainMenuRoute::Settings,
             danger: false,
@@ -286,7 +279,7 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
         MainMenuRow {
             id: main_menu_item_id("power"),
             icon: icons::POWER,
-            label: re5_steam_loc_or("#Menu_Power", t!("Power")),
+            label: i18n::steam_loc_or("#Menu_Power", t!("Power")),
             end_mark: "",
             active_route: false,
             danger: false,

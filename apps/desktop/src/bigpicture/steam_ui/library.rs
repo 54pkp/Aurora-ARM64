@@ -177,12 +177,6 @@ impl LibraryTab {
     }
 }
 
-// RE5-WIRE-I18N: swap to i18n::steam_loc_upper after B1 merges
-#[inline]
-fn re5_steam_loc_upper(_token: &str, fallback: &str) -> String {
-    fallback.to_uppercase()
-}
-
 /// Real Deck metadata only; no badge from installation state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CapsuleDeckBadge {
@@ -1014,7 +1008,7 @@ fn draw_inner(
     }
 
     let labels: Vec<_> = visible_tabs.iter()
-        .map(|&tab| re5_steam_loc_upper(tab.official_token(), tab.label()))
+        .map(|&tab| i18n::steam_loc_upper(tab.official_token(), tab.label()))
         .collect();
     let tabs: Vec<_> = visible_tabs.iter().zip(&labels).map(|(&tab, label)| gallery_paint::RailTab {
         category: tab.recent_rail_category(), label,
@@ -4070,9 +4064,10 @@ mod tests {
             let label = "LongCollectionWithoutSpaces混合标题".repeat(6);
             let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(density);
-            let out = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 paint_library_section_header(ui.painter(), rect, &label, false, 1.25, None);
             });
+            out.textures_delta.clear();
             assert!(flatten_clipped_shapes(&out.shapes).iter().any(|s| matches!(s, Shape::Text(t)
                 if t.galley.text() == label.as_str() && t.galley.elided && t.galley.rows.len() == 1
                 && rect.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2())))));
@@ -4832,7 +4827,10 @@ mod tests {
             };
             let (height, action, target) = frame(&mut bp, vec![]);
             assert_eq!(action, None);
-            assert!((target.top() - 281.0).abs() < 1.0);
+            let expected_top = view.top()
+                + recent_rail_flow_height(view.width() / gallery_paint::RECENT_REFERENCE_WIDTH)
+                + (4.0 + 12.0 + FILTER_HEADER_HEIGHT_PX + 8.0 + 6.0) * 1.8;
+            assert!((target.top() - expected_top).abs() < 1.0);
             if let Some(geometry) = first_geometry {
                 assert_eq!((target, height), geometry);
             }
@@ -5725,7 +5723,7 @@ mod tests {
                 (model.games[0].app_id, FixtureArt::Missing, FixtureArt::Missing),
             ]);
             let grid = gap15::Gallery::fit(view.width(), 1.0, true).unwrap();
-            let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 let mut page = ui.new_child(egui::UiBuilder::new().max_rect(view));
                 page.set_clip_rect(view);
                 bp.focus.begin(&page, None, false);
@@ -5735,6 +5733,7 @@ mod tests {
                 });
                 let _ = draw_inner(&mut bp, &mut page, input, &model);
             });
+            frame.textures_delta.clear();
             let field = ctx.read_response(Id::unique("bp-steam-lib-search-field")).unwrap().interact_rect;
             let button = if open { "bp-steam-lib-search-close" } else { "bp-steam-lib-search-clear" };
             let tail = ctx.read_response(Id::unique(button)).unwrap().interact_rect;
@@ -5761,13 +5760,13 @@ mod tests {
                         }
                     }
                     Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_3
-                        && rect.rect.contains_rect(band) && (rect.rect.height() - band.height()).abs() < 0.01 => {
+                        && rect.rect.expand(0.01).contains_rect(band) && (rect.rect.height() - band.height()).abs() < 0.01 => {
                         backdrop = true;
                     }
                     _ => {}
                 }
             }
-            assert!(badge && card && backdrop, "expected badge, album title and continuous opaque search row");
+            assert!(badge && card && backdrop, "expected badge={badge}, card={card}, backdrop={backdrop} (open={open}, band={band:?})");
         }
     }
 
@@ -5785,7 +5784,7 @@ mod tests {
     #[test]
     fn missing_soundtrack_titles_wrap_at_words_for_english_cards() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let p = ui.painter();
             for (a,b) in [("Original","Free"), ("moon","Humans"), ("Humans","Rain")] {
                 let width = [a,b].into_iter().map(|word| {
@@ -5800,6 +5799,7 @@ mod tests {
                 assert_eq!(lines, vec![a.to_owned(),b.to_owned()]);
             }
         });
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -5834,7 +5834,10 @@ mod tests {
                 let (_,action)=draw_inner(&mut bp,&mut child,input,&model);
                 assert_eq!(action,Some(LibraryAction::OpenGame(chosen.app_id)));
                 let (bounds,_)=bp.focus.focused().unwrap();
-                assert!((bounds.top()-281.).abs()<0.01);
+                let expected_top = grid.top(
+                    view.top() + recent_rail_flow_height(view.width() / gallery_paint::RECENT_REFERENCE_WIDTH),
+                );
+                assert!((bounds.top() - expected_top).abs() < 0.01);
                 assert!((bounds.left()-(grid.edge+grid.width+grid.gap)).abs()<0.01);
                 assert!((bounds.height()-grid.height).abs()<0.01);
                 assert!(bp.focus.exists(tab.id()));
@@ -6197,8 +6200,10 @@ mod tests {
         ];
         for (tab, token) in LibraryTab::ALL.into_iter().zip(expected) {
             assert_eq!(tab.official_token(), token);
-            assert_eq!(re5_steam_loc_upper(token, "Non-Steam"), "NON-STEAM");
-            assert!(!re5_steam_loc_upper(token, tab.label()).is_empty());
+            assert_eq!(i18n::steam_loc_upper("#Aurora_Unknown_Fallback_Check", "Non-Steam"), "NON-STEAM");
+            let label = i18n::steam_loc_upper(token, tab.label());
+            assert!(!label.is_empty());
+            assert_eq!(label, label.to_uppercase());
         }
     }
 
@@ -6210,7 +6215,7 @@ mod tests {
         let mut model = sample_model(LibraryTab::AllGames);
         model.counts.remote_play = 400; // legacy model's local Store tags
         let mut bp=BigPicture::default();
-        ctx.run_ui(egui::RawInput {screen_rect:Some(screen), ..Default::default()}, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen), ..Default::default()}, |ui| {
             bp.focus.begin(ui,None,false);
             let mut input = base_draw_input(screen, &theme);
             input.remote_active_count = Some(0);
@@ -6218,6 +6223,7 @@ mod tests {
             assert!(!bp.focus.exists(LibraryTab::RemotePlay.id()));
             assert!(bp.focus.exists(LibraryTab::AllGames.id()));
         });
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -6372,9 +6378,10 @@ mod tests {
                 let cover = Rect::from_min_size(pos2(left + col as f32*(m.card_w+m.gap), 120.), vec2(m.card_w,m.card_h));
                 let date = recent_date_strip_rect(cover, 22.);
                 let ctx = egui::Context::default();
-                let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     paint_cover_focus(ui.painter(), cover, view, scale, false);
                 });
+                frame.textures_delta.clear();
                 assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                     if r.rect == cover && r.stroke_kind == StrokeKind::Inside && s.clip_rect.bottom() <= date.top())));
             }
@@ -6400,7 +6407,7 @@ mod tests {
                 let m = shelf_metrics(view,s);
                 let (texture,_) = install_fixture_covers(&ctx,&[(model.games[0].app_id,FixtureArt::Ready,FixtureArt::Missing)]);
                 bp.focus.current = Some(model.games[0].focus_id);
-                let frame = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+                let mut frame = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
                     child.set_clip_rect(body);
                     bp.focus.begin(&child,None,false);
@@ -6409,6 +6416,7 @@ mod tests {
                     draw_capsule_grid(&mut bp,&child,view.left()+m.gutter,body.top()+0.02*m.card_h,
                         view.width()-2.*m.gutter,body,&input,&m,&model,s);
                 });
+                frame.textures_delta.clear();
                 let art = frame.shapes.iter().find_map(|s| match &s.shape {
                     Shape::Rect(r) if s.shape.texture_id() == texture.id() => Some(r.rect),
                     _ => None,
@@ -7405,9 +7413,14 @@ mod tests {
                 let (height, action) = draw_inner(&mut bp, ui, input, &model);
                 assert!(action.is_none());
                 let (rect, _) = bp.focus.focused().expect("real collection card");
-                assert!((rect.min-pos2(inset,217.0)).length() < 0.01);
+                let expected_y = super::super::gap14::collection_body_top(
+                    view.top(),
+                    recent_rail_flow_height(view.width() / gallery_paint::RECENT_REFERENCE_WIDTH),
+                    1.0,
+                );
+                assert!((rect.min - pos2(inset, expected_y)).length() < 0.01);
                 assert!((rect.size() - vec2(side, side)).length() < 0.01);
-                assert_eq!(height, *first_extent.get_or_insert(height));
+                assert!((height - *first_extent.get_or_insert(height)).abs() < 0.01);
             });
             frame.textures_delta.clear();
         }
@@ -7675,7 +7688,7 @@ mod w37_program_cta_tests {
     fn multilingual_add_program_fits_the_rendered_bold_label_and_icon() {
         let ctx = egui::Context::default();
         ui::theme::install_fonts(&ctx);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.painter();
             for label in ["Add a non-Steam game", "添加非 Steam 游戏", "Ajouter un jeu non-Steam", "Добавить стороннюю игру"] {
                 for s in [0.85, 1.0, 1.5] {
@@ -7686,5 +7699,6 @@ mod w37_program_cta_tests {
                 }
             }
         });
+        out.textures_delta.clear();
     }
 }

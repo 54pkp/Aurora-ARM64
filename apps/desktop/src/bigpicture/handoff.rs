@@ -493,13 +493,14 @@ mod tests {
         ctx: &Context, gate: &mut Consent, id: u64, mut input: Input, now: Instant,
     ) -> Option<bool> {
         let mut decision = None;
-        let _ = ctx.run_ui(Default::default(), |_| {
+        let mut out = ctx.run_ui(Default::default(), |_| {
             let modal = egui::Modal::new(egui::Id::unique(("receipt", id)))
                 .show(ctx, |ui| (ui.button("cancel"), ui.button("open")));
             decision = decision.or_else(|| gate.decide_for_request_at(
                 id, std::mem::take(&mut input), &modal, Color32::WHITE, now,
             ));
         });
+        out.textures_delta.clear();
         decision
     }
 

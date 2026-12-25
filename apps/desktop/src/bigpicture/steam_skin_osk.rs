@@ -424,9 +424,10 @@ mod tests {
             let panel = Rect::from_min_size(pos2(0.0, if top { 0.0 } else { 380.0 }), vec2(1280.0, 340.0));
             let clip = panel.shrink(24.0);
             let ctx = egui::Context::default();
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_osk_overlay_backdrop(&ui.painter().with_clip_rect(clip), screen, panel, 1.5, &colors, top);
             });
+            out.textures_delta.clear();
             assert!(out.shapes.iter().any(|c| matches!(&c.shape,
                 egui::Shape::Rect(r) if r.rect == panel && r.fill == colors.shell_bg) && c.clip_rect == clip));
             let ink = if top { colors.key_accent } else { colors.border_subtle };

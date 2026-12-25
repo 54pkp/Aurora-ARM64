@@ -31,7 +31,6 @@ pub(crate) fn paint_measured_resting_shadow(
 /// Only admitted, passive front-card cells. Missing art stays empty at the
 /// original ordinal. The host owns the route, inventory count, actual focus,
 /// dynamic chrome, and whether a viewport is eligible for comparison.
-#[allow(dead_code)]
 pub(crate) struct PassiveLibraryProjection<'a> {
     pub(crate) tabs: [gallery::RailTab<'a>; 7],
     pub(crate) active: usize,
@@ -41,7 +40,6 @@ pub(crate) struct PassiveLibraryProjection<'a> {
     pub(crate) cards: [Option<SizedTexture>; 12],
 }
 
-#[allow(dead_code)]
 pub(crate) fn paint_passive_library_projection(
     p: &Painter,
     screen: Rect,

@@ -1437,12 +1437,13 @@ mod tests {
                 category,label:"GAME",count:Some(7),
             }).collect();
             let mut slots=Vec::new();
-            let output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 paint_library_rail(ui.painter(),Pos2::ZERO,1.,&tabs,2,2,GlyphFamily::SteamDeck,
                     [SteamGlyph::Lb,SteamGlyph::Rb],true,false,|_,hit,clip|{
                         slots.push((hit,clip));false
                     });
             });
+            output.textures_delta.clear();
             assert_eq!(slots.len(),n);
             assert!((slots[0].0.left()+slots[n-1].0.right()-1353.5).abs()<0.01);
             assert!(slots.iter().all(|(hit,clip)| (hit.height()-44.).abs()<0.01&&clip.contains_rect(*hit)));
@@ -1452,7 +1453,7 @@ mod tests {
         let ctx=egui::Context::default();
         let tabs=vec![RailTab{category:RecentRailCategory::AllGames,
             label:"LONG WIDE LOCALIZED LABEL FOR SCROLLING",count:Some(99999)};8];
-        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+        let mut output = ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             paint_library_rail(ui.painter(),Pos2::ZERO,1.,&tabs,7,7,GlyphFamily::SteamDeck,
                 [SteamGlyph::Lb,SteamGlyph::Rb],true,false,|idx,hit,clip|{
                     if idx==7 { assert!(clip.contains_rect(hit)); }
@@ -1460,6 +1461,7 @@ mod tests {
                     idx==7
                 });
         });
+        output.textures_delta.clear();
     }
 
     #[test]

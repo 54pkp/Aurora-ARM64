@@ -2049,28 +2049,6 @@ fn first_char(s: &str) -> char {
     s.chars().next().unwrap_or(' ')
 }
 
-// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges
-#[inline]
-fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
-    use i18n::Lang::*;
-    let localized = match (token, i18n::language()) {
-        ("#Key_Backspace", French) => "Retour arr.",
-        ("#Key_Backspace", Spanish) => "Retroceso",
-        ("#Key_Caps", French) => "Verr.",
-        ("#Key_Caps", Spanish) => "Mayús",
-        ("#Key_Enter", French) => "Entrée",
-        ("#Key_Enter", Spanish) => "Intro",
-        ("#Key_Shift", French) => "Maj",
-        ("#Key_Shift", Spanish) => "Mayús",
-        ("#Key_Paste", SimplifiedChinese) => "粘贴",
-        ("#Key_Paste", Russian) => "Вставить",
-        ("#Key_Paste", French) => "Coller",
-        ("#Key_Paste", Spanish) => "Pegar",
-        _ => fallback,
-    };
-    localized.to_owned()
-}
-
 fn key_legends<'a>(base: &'a str, shifted: &'a str, shift: bool, caps: bool) -> (&'a str, &'a str) {
     if shift ^ (caps && first_char(base).is_alphabetic()) {
         (shifted, base)
@@ -2780,11 +2758,11 @@ fn draw_panel(
     };
     let next_lang_hint = state.next_layout_short_label();
     let multi_ime = state.allowed_layout_cycle().len() > 1;
-    let steam_backspace = re5_steam_loc_or("#Key_Backspace", "Backspace");
-    let steam_caps = re5_steam_loc_or("#Key_Caps", "Caps");
-    let steam_enter = re5_steam_loc_or("#Key_Enter", "Enter");
-    let steam_shift = re5_steam_loc_or("#Key_Shift", "Shift");
-    let steam_paste = re5_steam_loc_or("#Key_Paste", "Paste");
+    let steam_backspace = i18n::steam_loc_or("#Key_Backspace", "Backspace");
+    let steam_caps = i18n::steam_loc_or("#Key_Caps", "Caps");
+    let steam_enter = i18n::steam_loc_or("#Key_Enter", "Enter");
+    let steam_shift = i18n::steam_loc_or("#Key_Shift", "Shift");
+    let steam_paste = i18n::steam_loc_or("#Key_Paste", "Paste");
 
     // Register & paint calibrated Steam Emoji category bar before creating `push_cap`
     // so `state`, `caps`, `op_triggered`, and `pointer_down_cap` have disjoint borrows.
@@ -2935,8 +2913,13 @@ fn draw_panel(
         );
         // Submit through the same owner path as the main keyboard, with
         // a page-specific touch ID so a press cannot migrate between tabs.
+        let extra_submit = if !go_label.trim().is_empty() && !go_label.eq_ignore_ascii_case("enter") {
+            go_label
+        } else {
+            &steam_enter
+        };
         push_cap(
-            extra_page.done_id(), tabs[3], &steam_enter, None, Some("R2"),
+            extra_page.done_id(), tabs[3], extra_submit, None, Some("R2"),
             CapStyle::Modifier, KeyOp::Action(OverlayAction::Submit), None, None,
         );
         y += key_h + gap;
@@ -3063,10 +3046,19 @@ fn draw_panel(
             let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
             push_cap(Id::unique(("bp-osk-k", 2usize, ci + 1)), x2[ci + 1], prim, show_sec.then_some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
         }
+        let submit_label = if let Some(commit) = commit_label {
+            commit
+        } else if !go_label.trim().is_empty() && !go_label.eq_ignore_ascii_case("enter") {
+            go_label
+        } else if steam_skin {
+            &steam_enter
+        } else {
+            go_label
+        };
         push_cap(
             submit_key_id(),
             x2[12],
-            if steam_skin { &steam_enter } else { commit_label.unwrap_or(go_label) },
+            submit_label,
             None,
             Some("R2"),
             if steam_skin && preset == OskThemePreset::SteamDeckDefault && !composing {
@@ -6735,6 +6727,7 @@ mod tests {
 
     #[test]
     fn re5_steam_bottom_row_respects_touch_floor_and_legacy_skin() {
+        use SteamExtraPage::{Emoji, Symbols};
         let floor = paint::MIN_HIT_TARGET_PX;
         for (width, n, space_idx, fixed) in [
             (1276.0, 7usize, 2usize, vec![(0,0.082),(1,0.082),(3,0.07),(4,0.07),(5,0.082),(6,0.082)]),

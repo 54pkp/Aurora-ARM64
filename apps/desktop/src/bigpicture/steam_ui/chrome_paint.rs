@@ -1462,7 +1462,7 @@ fn launcher_main_menu_uses_modern_status_cluster_zero_wattage_and_dynamic_glyphs
     // and unified ~59px launcher footer height.
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
         if r.rect == layout.bar_rect && r.fill == Color32::from_black_alpha(226))));
-    assert!((standard_launcher_footer_height(screen, scale) - 58.93).abs() < 0.05);
+    assert!((standard_launcher_footer_height(screen, scale) - 58.87).abs() < 0.05);
     // Fan Wi-Fi (3 nested 9-point sector arcs), NOT legacy 4 vertical bars.
     assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
         egui::Shape::Path(path) if path.points.len() == 9

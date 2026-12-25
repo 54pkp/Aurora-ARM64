@@ -768,8 +768,8 @@ fn measured_settings_status_redaction_suppresses_signal_without_reflow() {
 }
 
 use crate::footer_wash::paint_home_footer_wash;
+use crate::home_footer_software::enqueue_software_footer as paint_home_footer_backdrop;
 use crate::home_scene_paint;
-use crate::home_scene_paint::enqueue_software_footer as paint_home_footer_backdrop;
 
 pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FixtureFonts>) -> FontDefinitions {
     const REGULAR: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/Inter-Regular.ttf");

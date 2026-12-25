@@ -61,19 +61,6 @@ pub(crate) use chrome_backdrop::set_enabled as set_glow_backdrop_enabled;
 
 include!("chrome_paint.rs");
 
-// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges.
-#[inline]
-fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
-    if token != "#SearchPlaceholder" { return fallback.into(); }
-    match i18n::language() {
-        i18n::Lang::SimplifiedChinese => "搜索游戏或个人资料……",
-        i18n::Lang::English => "Search for games or profiles...",
-        i18n::Lang::Russian => "Поиск по играм или профилям...",
-        i18n::Lang::French => "Rechercher des jeux ou des profils…",
-        i18n::Lang::Spanish => "Buscar juegos o perfiles...",
-    }.into()
-}
-
 /// The Library family eases the search field in once on entry (450 ms). Search itself
 /// is immediate, and reduced motion skips the transition entirely.
 fn re5_enter_rail(ctx: &egui::Context, layout: &mut TopBarLayout, page: &Page, now: f64) {
@@ -1059,7 +1046,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
 
     let download_summary = dl_summary.as_ref().map(|(frac, label)| (*frac, label.as_str()));
     let placeholder = (appearance.expanded_search && (page != Page::Search || bp.query.is_empty()))
-        .then(|| re5_steam_loc_or("#SearchPlaceholder", "Search for games or profiles..."));
+        .then(|| i18n::steam_loc_or("#SearchPlaceholder", "Search for games or profiles..."));
     let search_text = if page == Page::Search && !bp.query.is_empty() {
         bp.query.as_str()
     } else {
