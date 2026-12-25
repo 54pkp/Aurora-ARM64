@@ -580,7 +580,8 @@ fn steam_listed_settings_real_picker_selects_exact_option_and_discards_stale_sou
     let source = Id::unique(("bp-set-row", GENERAL, "test-listed-option"));
     let title = "Test Options";
     let labels = ["First", "Second", "Third", "Fourth"];
-    let mut bp = virtual_skin_host(&ctx);
+    let mut bp = BigPicture::default();
+    bp.sync_skin_with_ctx(&ctx);
     bp.open_settings_at(GENERAL, 0.5);
     let mut clock = 1.0;
     let mut frame = |bp: &mut BigPicture, key: Option<egui::Key>, revision: u8| {
