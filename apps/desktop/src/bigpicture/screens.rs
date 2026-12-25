@@ -4755,7 +4755,7 @@ pub(crate) fn build_game_detail_model(
             && preparation == crate::launch_popup::Preparation::Local
             && f.app.state.launching == Some(id)
             && !f.app.demo;
-        let (label, _, _, progress) = if cancel_launch {
+        let (label, icon, _, progress) = if cancel_launch {
             (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
         } else {
             main_button(
@@ -4777,29 +4777,41 @@ pub(crate) fn build_game_detail_model(
                 MainAction::Play => PrimaryCtaKind::Play,
                 MainAction::Update => PrimaryCtaKind::Update,
                 MainAction::Install | MainAction::StorePage => PrimaryCtaKind::Install,
-                _ => PrimaryCtaKind::Downloading {
-                    progress: progress.unwrap_or(0.0),
-                    label,
+                MainAction::Queued => PrimaryCtaKind::Queued,
+                MainAction::Preparing => PrimaryCtaKind::Launching { label, cancelable: cancel_launch },
+                _ => match progress {
+                    Some(progress) => PrimaryCtaKind::Downloading { progress, label },
+                    None => PrimaryCtaKind::Status { label, icon },
                 },
             }
         }
     };
 
-    let cloud_syncing = f.app.state.cloud_syncing.contains(&id);
-    let cloud_conflict = f.app.state.cloud.get(&id).is_some_and(|r| !r.conflicts.is_empty());
     let online = f.app.state.online();
+    let cloud_syncing = !soundtrack && online && f.app.state.cloud_syncing.contains(&id);
+    let cloud_report = f.app.state.cloud.get(&id).filter(|r| r.app_id == id);
+    let cloud_conflict = cloud_report.is_some_and(|r| !r.conflicts.is_empty());
+    let cloud_failed = cloud_report.is_some_and(|r| !r.errors.is_empty());
+    // CloudSyncing carries only AppID, not current operation direction. Never
+    // substitute the previous report's uploaded/downloaded counters for a
+    // live transfer. Only completed report evidence earns Synchronized.
     let cloud_status = if soundtrack {
         "—".to_string()
     } else if cloud_syncing {
         t!("Syncing…").to_string()
     } else if cloud_conflict {
-        t!("Cloud conflict").to_string()
+        i18n::steam_loc_or("#AppDetails_CloudStatus_Conflict", t!("Cloud conflict"))
     } else if !online {
         t!("Offline").to_string()
-    } else if installed.is_some() {
-        t!("Up to date").to_string()
-    } else {
+    } else if cloud_failed {
+        i18n::steam_loc_or("#AppDetails_CloudStatus_SyncFailed", t!("Unable to sync"))
+    } else if cloud_report.is_some_and(|r| r.finished > 0
+        && (r.up_to_date > 0 || r.downloaded > 0 || r.uploaded > 0)) {
+        i18n::steam_loc_or("#AppDetails_CloudStatus_Synchronized", t!("Up to date"))
+    } else if installed.is_none() {
         t!("Not installed").to_string()
+    } else {
+        "—".to_string()
     };
 
     let history = crate::offline_ui::play_history(
@@ -5001,7 +5013,9 @@ pub(crate) fn build_game_detail_model(
         active_tab: bp.steam_detail_tab,
         primary_cta,
         cloud_status,
-        cloud_requires_attention: detail_cloud_needs_attention(cloud_syncing, cloud_conflict, online),
+        cloud_syncing,
+        cloud_requires_attention: !soundtrack
+            && detail_cloud_needs_attention(cloud_syncing, cloud_conflict || cloud_failed, online),
         last_played,
         last_played_unix: history.last,
         play_time,
@@ -10907,6 +10921,10 @@ fn re5_download_update_bytes_subtitle(size: u64) -> String {
 }
 
 /// Map `DownloadStatus` onto official `sp.js:14031000` `ActiveItemProgressBar` Network + Disk bars.
+fn re5_download_preallocating(d: &model::DownloadStatus) -> bool {
+    d.phase == model::DownloadPhase::Preparing && !d.paused && d.error.is_none()
+}
+
 fn re5_download_active_bars(
     d: &model::DownloadStatus,
 ) -> (
@@ -10940,12 +10958,13 @@ fn re5_download_active_bars(
         None
     };
 
-    let disk_active = d.disk_total > 0
+    let preallocating = re5_download_preallocating(d);
+    let disk_active = preallocating || (d.disk_total > 0
         && (matches!(d.phase, Checking | Verifying | Finishing)
-            || (d.phase == Downloading && (d.disk_done > 0 || d.disk_speed > 0)));
+            || (d.phase == Downloading && (d.disk_done > 0 || d.disk_speed > 0))));
     let disk_bar = if disk_active {
         let clamped = d.disk_done.min(d.disk_total);
-        let fraction = (clamped as f32 / d.disk_total as f32).clamp(0.0, 1.0);
+        let fraction = if d.disk_total > 0 { (clamped as f32 / d.disk_total as f32).clamp(0.0, 1.0) } else { 0.0 };
         let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
         let label = match d.phase {
             _ if d.paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
@@ -10955,7 +10974,7 @@ fn re5_download_active_bars(
             Preparing => i18n::steam_loc_or("#Downloads_DetailedState_Preallocating", "Reserving Space"),
             _ => i18n::steam_loc_or("#Downloads_DetailedState_Installing", "Installing files"),
         };
-        Some(ActiveDiskBarData { label, percent, fraction })
+        Some(ActiveDiskBarData { label, percent, fraction, indeterminate: preallocating })
     } else {
         None
     };
@@ -11504,11 +11523,25 @@ fn steam_downloads(
         paint_re5_active_hero_and_logo(ui, f, &layout, id, &title, show_remote_pill, s);
         let left_p = p.with_clip_rect(layout.left_rect.intersect(ui.clip_rect()));
         ssv::paint_downloads_active_graph(&left_p, &layout, &hist.net_bps, &hist.disk_bps, s);
-        ssv::paint_downloads_active_right_column(&p, &layout, &data, hero_focused, s);
+        let visible_transfer = browse && menu.is_none() && chosen.is_none()
+            && !bp.in_game() && ui.is_enabled() && ui.opacity() >= 0.999
+            && top_rect.intersect(ui.clip_rect()).is_positive()
+            && super::handoff::focused(ui.ctx())
+            && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.pin_modal_open() && !bp.osk_open() && bp.shortcut_picker.is_none()
+            && !bp.launch_dialog;
+        let preparing_motion = (visible_transfer && re5_download_preallocating(d)
+            && !f.app.prefs.bigpicture_instant_menus && !paint::is_reduced_motion_ctx(ui.ctx()))
+            .then_some(f.now);
+        ssv::paint_downloads_active_right_column(&p, &layout, &data, hero_focused, s, preparing_motion);
         ssv::paint_downloads_top_section_shadow(&p, top_rect, s);
 
         ui.ctx().data_mut(|store| store.insert_temp(hist_key, hist));
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        // Throughput sampling is separate from animation, only while visible.
+        if visible_transfer && re5_download_is_active(d) && d.error.is_none() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
         hero_key_opt = Some(hero_key);
         hero_row = Some(row);
         bp.bg_want = bp.bg_want.or(Some(id));
@@ -12252,6 +12285,25 @@ mod re5_download_tests {
     }
 
     #[test]
+    fn re9_preparing_indeterminate_requires_a_live_unpaused_phase() {
+        use model::DownloadPhase::*;
+        let preparing = model::DownloadStatus { phase: Preparing, ..Default::default() };
+        let (net, disk, fallback) = re5_download_active_bars(&preparing);
+        assert!(net.is_none() && fallback.is_none());
+        assert!(disk.expect("real preparing disk bar").indeterminate);
+        for d in [
+            model::DownloadStatus { paused:true, ..preparing.clone() },
+            model::DownloadStatus { error:Some("fixture".into()), ..preparing.clone() },
+            model::DownloadStatus { phase:Queued, ..preparing.clone() },
+            model::DownloadStatus { phase:Done, ..preparing.clone() },
+            model::DownloadStatus { phase:Failed, ..preparing },
+        ] {
+            assert!(!re5_download_preallocating(&d));
+            assert!(!re5_download_active_bars(&d).1.is_some_and(|b| b.indeterminate));
+        }
+    }
+
+    #[test]
     fn w112_top_prefers_active_then_only_the_resumable_head() {
         use model::DownloadPhase::*;
         let job = |app_id, phase, paused| model::DownloadStatus { app_id, phase, paused, ..Default::default() };
@@ -12734,7 +12786,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let steam_skin = is_steam_skin(ui.ctx());
-    let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+    let reduced_motion = f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
     let online = f.app.state.online();
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
     active.sort_by_key(|d| d.app_id);
