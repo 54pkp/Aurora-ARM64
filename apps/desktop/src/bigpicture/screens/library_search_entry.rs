@@ -761,6 +761,12 @@ impl Entry {
         let epoch = bp.query_changed.to_bits();
         let pill_font = w::font_bold(12.0 * s);
         let p = ui.painter().clone();
+        // Same QA-only paint gate as the Home/Library cover probe; no extra
+        // requests or graphics inspection on an ordinary search pass.
+        let mut qa_covers = paint::qa_paint_enabled().then(|| SearchCoverPass {
+            pass: ui.ctx().cumulative_pass_nr(),
+            counts: SearchCoverCounts::default(),
+        });
         let labels: Vec<_> = tabs.iter().copied().map(SearchTab::label).collect();
         let mut count_text = re5_count_text(pill_counts).to_vec();
         if tabs.contains(&SearchTab::Hidden) {
@@ -1031,8 +1037,8 @@ impl Entry {
                                 bp.bg_want = Some(id);
                             }
                             if card.container.intersects(clip) {
-                                re5_paint_game_art(&p, card.art_rect, title, s, || {
-                                    w::paint_cover(ui, card.art_rect, &model::art::header(id), CornerRadius::ZERO)
+                                re5_paint_game_art(&p, card.art_rect, title, s, qa_covers.as_mut().map(|q| &mut q.counts), || {
+                                    w::paint_cover_state(ui, card.art_rect, &model::art::header(id), CornerRadius::ZERO)
                                 });
                                 re5_paint_status(
                                     &p,
@@ -1123,7 +1129,7 @@ impl Entry {
                             if hit.focused { bp.focus.hide_ring(); }
                             if card.container.intersects(clip) {
                                 let label = i18n::steam_loc("#GamepadHome_GoToStore");
-                                re5_paint_game_art(&p, card.art_rect, &label, s, || false);
+                                re5_paint_store_link(&p, card.art_rect, &label, s, qa_covers.as_mut().map(|q| &mut q.counts));
                                 re5_paint_status(&p, card, None, "", hit.focused, s);
                             }
                             if activate && hit.activated {
@@ -1155,8 +1161,8 @@ impl Entry {
                                     .as_ref()
                                     .is_some_and(|a| a.contains_key(&store_item.app_id));
                                 let price = store_tile_price(owned, &store_item.price);
-                                re5_paint_game_art(&p, card.art_rect, &store_item.name, s, || {
-                                    w::paint_cover(ui, card.art_rect, store_item.header.as_str(), CornerRadius::ZERO)
+                                re5_paint_game_art(&p, card.art_rect, &store_item.name, s, qa_covers.as_mut().map(|q| &mut q.counts), || {
+                                    w::paint_cover_state(ui, card.art_rect, store_item.header.as_str(), CornerRadius::ZERO)
                                 });
                                 if let Some(discount) = store_tile_discount(owned, &store_item.price) {
                                     let badge = Rect::from_min_size(
@@ -1423,14 +1429,117 @@ fn re5_grid_layout(left: f32, top: f32, count: usize, s: f32) -> ssv::SearchGrid
     ssv::SearchGridLayout { #[cfg(test)] columns: 7, cards, bottom }
 }
 
-// Render only the title of this result; never borrow another game's artwork.
-fn re5_paint_game_art(
-    p: &egui::Painter, art: Rect, title: &str, s: f32, draw_cover: impl FnOnce() -> bool,
-) {
-    p.rect_filled(art, CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
-    if draw_cover() {
-        return;
+// Anonymous counts describe actual clipped card paint output, not query text,
+// app/account IDs, artwork URLs or inferred state from the result list.
+#[derive(Default)]
+struct SearchCoverCounts {
+    ready_count: u64,
+    loading_count: u64,
+    missing_count: u64,
+    title_count: u64,
+    title_during_loading_count: u64,
+    store_link_count: u64,
+    store_link_title_count: u64,
+}
+
+struct SearchCoverPass {
+    pass: u64,
+    counts: SearchCoverCounts,
+}
+
+impl Drop for SearchCoverPass {
+    fn drop(&mut self) {
+        // Also emit the pass on navigation from a card (early return).
+        let q = &self.counts;
+        tracing::info!(
+            pass = self.pass,
+            card_count = q.ready_count + q.loading_count + q.missing_count,
+            ready_count = q.ready_count,
+            loading_count = q.loading_count,
+            missing_count = q.missing_count,
+            title_count = q.title_count,
+            title_during_loading_count = q.title_during_loading_count,
+            store_link_count = q.store_link_count,
+            store_link_title_count = q.store_link_title_count,
+            "qa_search_cover_pass"
+        );
     }
+}
+
+struct SearchCoverProbe {
+    first: usize,
+    clip: Rect,
+}
+
+impl SearchCoverProbe {
+    fn start(p: &egui::Painter, art: Rect) -> Option<Self> {
+        let clip = p.clip_rect().intersect(art);
+        if !clip.is_positive() { return None; }
+        let first = p.ctx().graphics(|g| g.get(p.layer_id()).map_or(0, |l| l.next_idx().0));
+        Some(Self { first, clip })
+    }
+
+    fn emitted_title(self, p: &egui::Painter) -> bool {
+        fn visible_text(shape: &egui::Shape, clip: Rect) -> bool {
+            match shape {
+                egui::Shape::Vec(parts) => parts.iter().any(|part| visible_text(part, clip)),
+                egui::Shape::Text(text) => text.galley.num_vertices > 0
+                    && text.visual_bounding_rect().intersect(clip).is_positive(),
+                _ => false,
+            }
+        }
+        p.ctx().graphics(|g| {
+            g.get(p.layer_id()).is_some_and(|list| {
+                list.all_entries().skip(self.first).any(|entry| {
+                    let clip = self.clip.intersect(entry.clip_rect);
+                    clip.is_positive() && visible_text(&entry.shape, clip)
+                })
+            })
+        })
+    }
+}
+
+// Exactly one lookup/paint returns the cover state. Only a terminal miss
+// permits the result title; pending artwork never takes the missing path.
+fn re5_paint_game_art(
+    p: &egui::Painter, art: Rect, title: &str, s: f32,
+    qa: Option<&mut SearchCoverCounts>, draw_cover: impl FnOnce() -> w::ImageState,
+) -> w::ImageState {
+    let probe = qa.as_ref().and_then(|_| SearchCoverProbe::start(p, art));
+    p.rect_filled(art, CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
+    let state = draw_cover();
+    if state == w::ImageState::Missing {
+        re5_paint_art_title(p, art, title, s);
+    }
+    if let (Some(probe), Some(q)) = (probe, qa) {
+        let title = probe.emitted_title(p);
+        q.title_count += u64::from(title);
+        match state {
+            w::ImageState::Ready => q.ready_count += 1,
+            w::ImageState::Loading => {
+                q.loading_count += 1;
+                q.title_during_loading_count += u64::from(title);
+            }
+            w::ImageState::Missing => q.missing_count += 1,
+        }
+    }
+    state
+}
+
+// The official GoToStore entry is a textual action, not a failed image.
+fn re5_paint_store_link(
+    p: &egui::Painter, art: Rect, label: &str, s: f32, qa: Option<&mut SearchCoverCounts>,
+) {
+    let probe = qa.as_ref().and_then(|_| SearchCoverProbe::start(p, art));
+    p.rect_filled(art, CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
+    re5_paint_art_title(p, art, label, s);
+    if let (Some(probe), Some(q)) = (probe, qa) {
+        q.store_link_count += 1;
+        q.store_link_title_count += u64::from(probe.emitted_title(p));
+    }
+}
+
+fn re5_paint_art_title(p: &egui::Painter, art: Rect, title: &str, s: f32) {
     let inner = art.shrink(8.0 * s);
     if !inner.is_positive() {
         return;
@@ -1870,16 +1979,38 @@ mod re5_search_geometry_tests {
         let ctx = search_paint_context();
         let art = Rect::from_min_size(pos2(38., 104.), vec2(172., 80.5));
         let title = "A very long real library title ".repeat(8);
-        for ready in [false, true] {
+        for state in [w::ImageState::Loading, w::ImageState::Missing, w::ImageState::Ready] {
+            let mut qa = SearchCoverCounts::default();
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                re5_paint_game_art(ui.painter(), art, &title, 1.0, || ready);
+                qa = SearchCoverCounts::default();
+                let mut calls = 0;
+                let actual = re5_paint_game_art(ui.painter(), art, &title, 1.0, Some(&mut qa), || {
+                    calls += 1;
+                    if state == w::ImageState::Ready {
+                        ui.painter().image(egui::TextureId::User(7), art,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    state
+                });
+                assert_eq!(actual, state);
+                assert_eq!(calls, 1, "do not query or request the same image twice");
             });
             out.textures_delta.clear();
             let text: Vec<_> = out.shapes.iter().filter_map(|shape| {
                 if let egui::Shape::Text(t) = &shape.shape { Some((t, shape.clip_rect)) } else { None }
             }).collect();
-            if ready {
-                assert!(text.is_empty(), "never put a title over a ready header");
+            assert_eq!(qa.ready_count, u64::from(state == w::ImageState::Ready));
+            assert_eq!(qa.loading_count, u64::from(state == w::ImageState::Loading));
+            assert_eq!(qa.missing_count, u64::from(state == w::ImageState::Missing));
+            assert_eq!(qa.title_count, u64::from(state == w::ImageState::Missing));
+            assert_eq!(qa.title_during_loading_count, 0);
+            assert_eq!(qa.store_link_count, 0);
+            if state != w::ImageState::Missing {
+                assert!(text.is_empty(), "never put a title over a pending or ready header");
+                if state == w::ImageState::Ready {
+                    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+                        egui::Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::User(7))));
+                }
             } else {
                 assert_eq!(text.len(), 1);
                 let (t, clip) = text[0];
@@ -1893,6 +2024,46 @@ mod re5_search_geometry_tests {
                 assert!(clip.expand(1.0).contains_rect(t.visual_bounding_rect()), "clip={clip:?}, ink={:?}", t.visual_bounding_rect());
             }
         }
+    }
+
+    #[test]
+    fn search_go_to_store_keeps_text_without_counting_a_missing_header() {
+        let ctx = search_paint_context();
+        let art = Rect::from_min_size(pos2(38., 104.), vec2(172., 80.5));
+        let mut qa = SearchCoverCounts::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            qa = SearchCoverCounts::default();
+            re5_paint_store_link(ui.painter(), art, "Go to Store", 1.0, Some(&mut qa));
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+            egui::Shape::Text(text) if text.galley.job.text == "Go to Store"
+                && text.galley.num_vertices > 0 && entry.clip_rect == art.shrink(8.0))));
+        assert_eq!((qa.ready_count, qa.loading_count, qa.missing_count, qa.title_count), (0, 0, 0, 0));
+        assert_eq!(qa.title_during_loading_count, 0);
+        assert_eq!((qa.store_link_count, qa.store_link_title_count), (1, 1));
+    }
+
+    #[test]
+    fn search_qa_probe_detects_actual_clipped_text_even_during_loading() {
+        let ctx = search_paint_context();
+        let art = Rect::from_min_size(pos2(38., 104.), vec2(172., 80.5));
+        let mut qa = SearchCoverCounts::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            qa = SearchCoverCounts::default();
+            // Deliberately misbehaving cover painter: the counter must see
+            // emitted text, not simply infer zero from the Loading enum.
+            re5_paint_game_art(ui.painter(), art, "Unused", 1.0, Some(&mut qa), || {
+                re5_paint_art_title(ui.painter(), art, "Injected visible ink", 1.0);
+                w::ImageState::Loading
+            });
+            // Text emitted outside the visible art must not count.
+            let outside = art.translate(vec2(10000.0, 0.0));
+            re5_paint_game_art(&ui.painter().with_clip_rect(art), outside, "Outside", 1.0, Some(&mut qa), || {
+                w::ImageState::Missing
+            });
+        });
+        assert_eq!((qa.loading_count, qa.missing_count, qa.title_count, qa.title_during_loading_count), (1, 0, 1, 1));
     }
 
     #[test]
