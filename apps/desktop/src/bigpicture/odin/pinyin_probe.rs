@@ -59,7 +59,7 @@ pub(super) fn letter(osk: &super::super::osk::OskState, text: &str) -> Option<Pr
     if osk.focus.current == Some(target) {
         Some(Press::A)
     } else {
-        osk.focus.demo_direction(target).map(Press::Move)
+        osk.demo_direction(target).map(Press::Move)
     }
 }
 
@@ -131,6 +131,9 @@ impl Trial {
         }
         self.budget -= 1;
         let target = match STEPS[self.done].0 {
+            // A single edge opens the OSK. Spend the remaining budget on real
+            // rendering while waiting for a focusable key, never another toggle.
+            Button(ToggleOsk) if self.budget + 1 != Self::LIMIT => return None,
             Button(key) => return Some(key),
             SelectSecond => Id::unique(("bp-osk-pinyin", 3usize)),
             Type(text) => return bp.osk_open().then(|| letter(&bp.osk, text)).flatten(),
@@ -142,7 +145,7 @@ impl Trial {
         if bp.osk.focus.current == Some(target) {
             Some(Press::A)
         } else {
-            bp.osk.focus.demo_direction(target).map(Press::Move)
+            bp.osk.demo_direction(target).map(Press::Move)
         }
     }
 
@@ -185,9 +188,11 @@ mod tests {
         let mut now = 0.;
         for &(_, expected, ..) in STEPS {
             assert!(trial.begin(&bp, Some(last)), "{expected}");
+            let mut toggles = 0;
             for _ in 0..Trial::LIMIT {
                 let mut input = osk::OskInput::default();
                 if let Some(key) = trial.before_frame(&bp) {
+                    if matches!(key, Press::ToggleOsk) { toggles += 1; }
                     if bp.osk_open() {
                         input.handle_press(key, false);
                     } else {
@@ -221,6 +226,7 @@ mod tests {
                     break;
                 }
             }
+            assert_eq!(toggles, usize::from(matches!(expected, "ime-open" | "ime-reopen" | "ime-done")));
             assert_eq!(last, expected);
             assert!(!trial.begin(&bp, Some("stale")));
         }

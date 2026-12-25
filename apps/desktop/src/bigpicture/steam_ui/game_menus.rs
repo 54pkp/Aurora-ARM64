@@ -6922,44 +6922,33 @@ mod tests {
             scene.enter(general, true, installed);
             scene.back_to(general);
 
-            // RB into Compatibility, immediately followed by Right. The Linux
-            // renderer exposes device settings both before and after installation.
+            // The real Steam Play page has exactly two focusable rows on
+            // either platform, for installed and uninstalled games alike.
             scene.shoulder(1, compat);
-            #[cfg(target_os = "linux")]
-            {
-                scene.enter(compat, false, installed);
-                let preset = Id::unique(("bp-manage-device-emulation", id));
-                let face = Id::unique(("bp-manage-device-face", id));
-                assert!(scene.bp.focus.exists(preset) && scene.bp.focus.exists(face));
-                let mut visited = Vec::new();
-                for _ in 0..32 {
-                    scene.at(compat, Place::Page);
-                    let here = scene.bp.focus.current.unwrap();
-                    assert!(!visited.contains(&here), "Down stuck before Button label override");
-                    visited.push(here);
-                    if here == face { break; }
-                    scene.frame(Some(Dir::Down), false, 0);
-                }
-                assert_eq!(visited.last(), Some(&face));
-                assert!(visited.contains(&preset));
-                if installed { assert!(scene.scroll.target > 0.0, "offscreen device rows must reveal"); }
-                scene.back_to(compat);
-                scene.frame(None, false, 0);
-                scene.enter(compat, false, installed);
-                scene.down_and_back(compat, Id::unique(("bp-manage-compat-tool", id)));
-                scene.enter(compat, true, installed);
-                scene.back_to(compat);
-            }
+            let tool = scene.enter(compat, false, installed);
+            let all = Id::unique(("w194-compat-all", scene.app.state.steam_id, id));
+            assert!(scene.bp.focus.exists(tool) && scene.bp.focus.exists(all));
+            assert!(!scene.bp.focus.exists(Id::unique(("bp-manage-device-emulation", id))));
+            assert!(!scene.bp.focus.exists(Id::unique(("bp-manage-device-face", id))));
+            scene.frame(Some(Dir::Down), false, 0);
+            scene.at(compat, Place::Page);
+            assert_eq!(scene.bp.focus.current, Some(all));
+            scene.frame(Some(Dir::Up), false, 0);
+            scene.at(compat, Place::Page);
+            assert_eq!(scene.bp.focus.current, Some(tool));
+            scene.back_to(compat);
+            scene.frame(None, false, 0);
+            scene.enter(compat, false, installed);
+            scene.down_and_back(compat, tool);
+            scene.enter(compat, true, installed);
+            scene.back_to(compat);
 
             // First input after LB/RB: these are real tab switches, not direct assignments.
             scene.shoulder(-1, general);
             scene.enter(general, false, installed);
             scene.shoulder(1, compat);
-            #[cfg(target_os = "linux")]
-            {
-                scene.enter(compat, true, installed);
-                scene.back_to(compat);
-            }
+            scene.enter(compat, true, installed);
+            scene.back_to(compat);
             scene.shoulder(-1, general);
             scene.enter(general, true, installed);
 

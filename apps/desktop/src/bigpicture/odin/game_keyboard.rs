@@ -2377,13 +2377,27 @@ mod tests {
             assert_eq!(editor.used_floating_placement(), Some(placement));
             assert_eq!(editor.osk.avoid_rect, Some(expected_field));
             assert_eq!(osk::dock_at_top(&editor.osk, screen), dock_top);
-            let bands: Vec<_> = shown.shapes.iter().filter_map(|shape| {
-                let egui::Shape::Rect(r) = &shape.shape else { return None };
-                (r.rect.width() >= screen.width() - 0.5 && r.rect.height() > 30.0).then_some(r.rect)
-            }).collect();
-            assert!(bands.len() >= 2, "expected rendered keyboard and draft backgrounds");
-            for band in bands {
-                assert!(!band.intersect(expected_field).is_positive(), "painted over the input field");
+            // The Steam panel is centered and CSS-width limited. The draft
+            // still occupies the whole viewport width. Verify both paints.
+            let scale = editor.effective_draft_scale(&ctx, screen, 0.72, true);
+            let h = osk::overlay_height_for_ctx(&ctx, screen, 0.72, &editor.osk);
+            let width = screen.width().min(crate::bigpicture::steam_ui::osk::OSK_PANEL_WIDTH_CSS * scale);
+            let panel = Rect::from_min_size(
+                pos2(screen.center().x - width * 0.5, if dock_top { screen.top() } else { screen.bottom() - h }),
+                vec2(width, h),
+            );
+            let bar = draft_band(screen, h, 92.0 * scale, dock_top, Some(expected_field), scale)
+                .expect("full-width draft must fit next to the keyboard");
+            assert!(!bar.intersect(panel).is_positive());
+            let colors = OskSkinColors::for_preset(editor.osk.theme_preset);
+            for band in [panel, bar] {
+                assert!(band.height() > 30.0 && !band.intersect(expected_field).is_positive());
+                assert!(shown.shapes.iter().any(|shape| {
+                    let egui::Shape::Rect(r) = &shape.shape else { return false };
+                    r.fill == colors.shell_bg && r.rect.min.distance(band.min) < 0.05
+                        && r.rect.max.distance(band.max) < 0.05
+                        && !r.rect.intersect(expected_field).is_positive()
+                }), "missing painted keyboard or draft at {band:?}");
             }
             let moved = FloatingPlacement { window_origin_px: [origin[0] + 1, origin[1]], ..placement };
             editor.draft = "unsent".into();

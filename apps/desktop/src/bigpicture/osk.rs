@@ -443,7 +443,7 @@ impl OskState {
     }
 
     /// Committed physical text is literal; an old OSK word or held cap cannot join it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn retire_for_physical_text(&mut self) {
         self.cancel_preedit();
         self.cancel_confirm();
@@ -504,6 +504,11 @@ impl OskState {
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn demo_direction(&self, target: Id) -> Option<Dir> {
+        self.focus.demo_direction(target, &self.last_caps)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn demo_composition(&self) -> Option<(&str, usize)> {
         self.pinyin_enabled.then(|| (self.pinyin.preedit(), self.pinyin.page()))
     }
@@ -512,12 +517,12 @@ impl OskState {
         !self.pinyin.is_empty()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn draft_spelling(&self) -> Option<super::pinyin::Spelling> {
         self.pinyin.spelling()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn retry_rejected_word(&mut self, prior: Option<super::pinyin::Spelling>, actions: &[OverlayAction]) {
         // The warning can span frames. Never reverse paging, Back, or an
         // ordinary spelling edit just because the previous word was too long.
@@ -1971,6 +1976,16 @@ fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f3
     (out_total_h, out_key_h, out_master_h, out_gap, out_pad_y)
 }
 
+pub(super) fn keyboard_neighbor(
+    caps: &[(Id, Rect)], source: Option<Id>, dir: Dir, stepped: Option<Id>,
+) -> Option<Id> {
+    if stepped.is_none() || matches!(dir, Dir::Left | Dir::Right) {
+        wrap_focus_target(caps, source, dir).or(stepped)
+    } else {
+        stepped
+    }
+}
+
 fn wrap_focus_target(caps: &[(Id, Rect)], current: Option<Id>, dir: Dir) -> Option<Id> {
     let cur_id = current?;
     let (_, from) = caps.iter().find(|(id, _)| *id == cur_id)?;
@@ -2587,8 +2602,10 @@ fn draw_panel(
     // Compact Steam keys can also match Focus's chip-strip fallback, which
     // advances to a different row. At a keyboard edge the same row wins.
     if let Some(dir) = input.dir
-        && (!state.focus.moved || matches!(dir, Dir::Left | Dir::Right))
-        && let Some(wrapped) = wrap_focus_target(&state.last_caps, before_step, dir)
+        && let Some(wrapped) = keyboard_neighbor(
+            &state.last_caps, before_step, dir, state.focus.current.filter(|_| state.focus.moved),
+        )
+        && state.focus.current != Some(wrapped)
     {
         state.focus.current = Some(wrapped);
         state.focus.moved = true;

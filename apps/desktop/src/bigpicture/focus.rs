@@ -274,7 +274,7 @@ impl Focus {
     /// Shortest series of actual D-pad moves in the isolated keyboard test.
     /// Use the same neighbor rules as step() without forcing a focus change.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    pub(super) fn demo_direction(&self, target: Id) -> Option<Dir> {
+    pub(super) fn demo_direction(&self, target: Id, caps: &[(Id, Rect)]) -> Option<Dir> {
         use std::collections::{HashSet, VecDeque};
         let from = self.current?;
         let mut seen = HashSet::with_capacity(self.items.len());
@@ -285,7 +285,9 @@ impl Focus {
             if id == target { return first; }
             let item = self.items.iter().find(|i| i.id == id).copied()?;
             for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
-                if let Some(next) = nearest(&self.items, item, dir) && seen.insert(next) {
+                // Probe actual keyboard row wraps before generic chip-strip navigation.
+                let next = super::osk::keyboard_neighbor(caps, Some(id), dir, nearest(&self.items, item, dir));
+                if let Some(next) = next && seen.insert(next) {
                     queue.push_back((next, first.or(Some(dir))));
                 }
             }

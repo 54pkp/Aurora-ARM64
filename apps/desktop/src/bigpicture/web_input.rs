@@ -803,12 +803,14 @@ mod tests {
         let mut editor = WebInput::default();
         let mut msg = json!({"type":"keyboard","id":7,"secret":false,"value":"😀","selectAll":true});
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
-        let run = |editor: &mut WebInput, key| {
+        let mut now = 0.0;
+        let mut run = |editor: &mut WebInput, key| {
+            now += 0.32;
             let mut reply = None;
             let mut keys = Some(vec![key]);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 if let Some(mut keys) = keys.take() {
-                    reply = editor.web_frame(ui, screen, 0.72, &Theme::default(), 1.0, &mut keys, true);
+                    reply = editor.web_frame(ui, screen, 0.72, &Theme::default(), now, &mut keys, true);
                 }
             })
             .textures_delta
@@ -929,12 +931,18 @@ mod tests {
         }
 
         fn choose(&mut self, id: Id) {
+            // The opening press is quarantined. Let the slide register real
+            // keys before planning the first controller movement.
+            if self.editor.draft.as_ref().unwrap().osk.focus.current.is_none() {
+                assert!(self.frame(&[], true).is_none());
+                assert!(self.editor.draft.as_ref().unwrap().osk.focus.current.is_some());
+            }
             for _ in 0..32 {
-                let focus = &self.editor.draft.as_ref().unwrap().osk.focus;
-                if focus.current == Some(id) {
+                let osk = &self.editor.draft.as_ref().unwrap().osk;
+                if osk.focus.current == Some(id) {
                     return self.press(Press::A);
                 }
-                self.press(Press::Move(focus.demo_direction(id).unwrap()));
+                self.press(Press::Move(osk.demo_direction(id).expect("reachable visible keyboard key")));
             }
             panic!("could not navigate to a keyboard key");
         }

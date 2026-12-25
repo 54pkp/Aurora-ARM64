@@ -39,7 +39,7 @@ mod osk;
 #[cfg(target_os = "linux")]
 mod osk_draft_text;
 pub(crate) mod osk_prefs;
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) mod web_input;
 mod paint;
 mod qa_cover;
