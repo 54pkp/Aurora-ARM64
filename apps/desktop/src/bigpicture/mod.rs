@@ -7381,7 +7381,7 @@ mod qa_state {
     }
     fn update_running(latest: &mut Option<Snapshot>, running_game: Option<Game>) {
         // Before the first paint, no UI is known. In particular, do not fabricate focus or a page.
-        let s = latest.get_or_insert_with(|| Snapshot { cover_paint: None, search: SearchReport::default(), screen: "Unknown", tab: None, focused_id: None,
+        let s = latest.get_or_insert_with(|| Snapshot { osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: "Unknown", tab: None, focused_id: None,
             focused_label: None, modal: None, online: false, osk_language: None, osk_preedit_len: None,
             decky_plugin: None, running_game: None,
             #[cfg(target_os = "linux")]
@@ -7504,6 +7504,8 @@ mod qa_state {
         search: SearchReport,
         #[serde(skip_serializing_if = "Option::is_none")]
         cover_paint: Option<super::qa_cover::Report>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        osk_trigger: Option<&'static str>,
         screen:&'static str,tab:Option<String>,focused_id:Option<String>,focused_label:Option<String>,
         modal:Option<&'static str>,online:bool,osk_language:Option<&'static str>,
         osk_preedit_len:Option<usize>,decky_plugin:Option<String>,running_game:Option<Game>,
@@ -7579,7 +7581,7 @@ mod qa_state {
         ).is_none());
     }
     pub(super) fn login(ctx:&egui::Context) {
-        if ui_enabled(ctx) {submit(Snapshot {cover_paint: None, search: SearchReport::default(), screen:"Login",tab:None,focused_id:None,focused_label:None,
+        if ui_enabled(ctx) {submit(Snapshot {osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen:"Login",tab:None,focused_id:None,focused_label:None,
             modal:None,online:false,osk_language:None,osk_preedit_len:None,decky_plugin:None,running_game:None,
             #[cfg(target_os = "linux")]
             decky_management:None},None,ctx);}
@@ -7755,7 +7757,7 @@ mod qa_state {
             .map(|f| (Some(f.tab), f.id.map(|id| format!("0x{:016x}", id.value())), f.label, f.plugin))
             .unwrap_or_default();
         Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot {
-            cover_paint: None, search: SearchReport::default(), screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
+            osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
             online: state.online(), osk_language: None, osk_preedit_len: None,
             decky_plugin, running_game: game(state),
             #[cfg(target_os = "linux")]
@@ -7766,7 +7768,7 @@ mod qa_state {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     #[derive(Clone, Copy)]
     pub(super) enum DrawerView {
-        Keyboard(Option<(&'static str, usize)>), Guide, Pages, Qam,
+        Keyboard(&'static str, Option<(&'static str, usize)>), Guide, Pages, Qam,
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -7796,20 +7798,23 @@ mod qa_state {
             }
             DrawerView::Pages => return None,
             v => {
-                let (screen, modal, osk, focused) = match v {
-                    DrawerView::Keyboard(keys) => ("InGameKeyboard", "osk", if private { None } else { keys }, None),
+                let (screen, modal, osk, osk_trigger, focused) = match v {
+                    DrawerView::Keyboard(trigger, keys) => (
+                        "InGameKeyboard", "osk", if private { None } else { keys },
+                        (!private).then_some(trigger), None,
+                    ),
                     DrawerView::Guide if bp.surface == PictureSurface::Drawer => {
                         let focus = bp.menu.as_ref()?.focus();
                         let item = (!private).then(|| focus.current.zip(focus.focused())).flatten()
                             .and_then(|(id, (rect, _))| paint::qa_menu_label(id, rect).map(|label| (id, label)));
-                        ("InGameGuide", "left_menu", None, item)
+                        ("InGameGuide", "left_menu", None, None, item)
                     }
                     _ => return None,
                 };
                 let (focused_id, focused_label) = focused.map(|(id, label)|
                     (Some(format!("0x{:016x}", id.value())), Some(label))).unwrap_or_default();
                 Snapshot {
-                    cover_paint: None, search: SearchReport::default(), screen, tab: None, focused_id, focused_label,
+                    osk_trigger, cover_paint: None, search: SearchReport::default(), screen, tab: None, focused_id, focused_label,
                     modal: Some(modal), online: state.online(), osk_language: osk.map(|x| x.0),
                     osk_preedit_len: osk.map(|x| x.1), decky_plugin: None, running_game: game(state),
                     #[cfg(target_os = "linux")] decky_management: None,
@@ -7953,7 +7958,7 @@ mod qa_state {
             .unwrap_or_else(|| label.to_owned());
         paint::qa_begin_frame(false);
         submit(Snapshot {
-            cover_paint: None, search: SearchReport::default(), screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
+            osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
             focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
             modal: Some("launch_failure"), online: app.state.online(), osk_language: None,
             osk_preedit_len: None, decky_plugin: None, running_game: game(&app.state),
@@ -8036,7 +8041,7 @@ mod qa_state {
             Some((code, action)) => (Some(code.to_owned()), Some(action.to_owned())),
             None => (focused_id, label),
         };
-        Snapshot {cover_paint: None, search: search_report(bp, page, modal), screen:screen(page),tab,focused_id,
+        Snapshot {osk_trigger: None, cover_paint: None, search: search_report(bp, page, modal), screen:screen(page),tab,focused_id,
             focused_label:label,modal,online:state.online(),osk_language:osk_language(bp,modal),
             osk_preedit_len:osk_preedit_len(bp,modal),decky_plugin,running_game,
             #[cfg(target_os = "linux")]
@@ -8123,7 +8128,7 @@ mod qa_state {
 
         #[test]
         fn event_updates_only_game_even_without_a_subsequent_frame() {
-            let mut latest = Some(Snapshot { cover_paint: None, search: SearchReport::default(), screen: "GameManage", tab: Some("Installed Files".into()),
+            let mut latest = Some(Snapshot { osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: "GameManage", tab: Some("Installed Files".into()),
                 focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None, online: false,
                 osk_language: None, osk_preedit_len: None,
                 decky_plugin: None, running_game: None,
@@ -8149,7 +8154,7 @@ mod qa_state {
 
         fn candidate(label: &str, plugin: Option<&str>) -> LayerFrame {
             LayerFrame { epoch: PLAYING, snapshot: Snapshot {
-                cover_paint: None, search: SearchReport::default(), screen: "InGameQam",
+                osk_trigger: None, cover_paint: None, search: SearchReport::default(), screen: "InGameQam",
                 tab: Some(if plugin.is_some() { "Decky" } else { "System" }.to_owned()),
                 focused_id: Some("0xaa".to_owned()),
                 focused_label: Some(label.to_owned()),
@@ -8322,17 +8327,23 @@ mod qa_state {
                 assert!(latest.remove_layer(81));
                 let closed = serde_json::to_value(latest.visible()).unwrap();
                 assert!(closed["modal"].is_null() && closed["focused_label"].is_null()
-                    && closed["osk_preedit_len"].is_null());
+                    && closed["osk_preedit_len"].is_null() && closed["osk_trigger"].is_null());
                 json
             };
             bp.query = "private-draft".into();
-            let j = present(&bp, DrawerView::Keyboard(Some(("ZhCnPinyin", 2))));
+            let j = present(&bp, DrawerView::Keyboard("manual_toggle", Some(("ZhCnPinyin", 2))));
             assert_eq!((&j["screen"], &j["modal"]), (&serde_json::json!("InGameKeyboard"), &serde_json::json!("osk")));
             assert_eq!(j["osk_language"], "ZhCnPinyin");
             assert_eq!(j["osk_preedit_len"], 2);
-            assert!(present(&bp, DrawerView::Keyboard(None))["osk_preedit_len"].is_null());
+            assert_eq!(j["osk_trigger"], "manual_toggle");
+            for trigger in ["steamworks_modal", "steamworks_floating"] {
+                let j = present(&bp, DrawerView::Keyboard(trigger, None));
+                assert_eq!(j["osk_trigger"], trigger);
+                assert!(j["osk_preedit_len"].is_null() && j["osk_language"].is_null());
+            }
             bp.open_menu(1.0);
             let j = present(&bp, DrawerView::Guide);
+            assert!(j.get("osk_trigger").is_none());
             assert_eq!(j["screen"], "InGameGuide");
             assert_eq!(j["modal"], "left_menu");
             assert!(j["focused_label"].is_null()); // no rendered static row

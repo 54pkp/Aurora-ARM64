@@ -1213,7 +1213,7 @@ impl Drawer {
                 editor.frame(ui, screen, s, &editor_theme, now, &mut self.keys);
                 if qa_front && editor.qa_visible() && qa_state::LayerLabels::enabled(ui.ctx()) {
                     let keys = editor.qa_public_keys().then(|| (editor.qa_language(), editor.qa_preedit_len()));
-                    qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Keyboard(keys), bp, &app.state, ui.ctx());
+                    qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Keyboard(editor.qa_trigger(), keys), bp, &app.state, ui.ctx());
                 }
                 return;
             }
