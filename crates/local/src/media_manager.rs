@@ -706,8 +706,9 @@ fn measured_clip_seconds<R: std::io::Read + std::io::Seek>(r: &mut R, display: b
 }
 
 /// A bounded, read-only structural test, not a decoder. Refuse header-only/truncated
-/// cuts and standalone DASH media segments. A self-contained fragmented MP4 or
-/// MKV/WebM can carry payload without a known duration or trim limit.
+/// cuts and standalone DASH media segments. ISO-BMFF additionally needs an indexed
+/// media track or initialized sample-bearing fragment, not just movie timing and mdat.
+/// A self-contained fragmented MP4 or MKV/WebM can carry payload without a known duration.
 pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bool {
     use std::io::SeekFrom;
     fn inspect<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<bool> {
@@ -733,34 +734,251 @@ pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bo
             let payload = r.stream_position().ok()?;
             (payload <= end && end <= limit).then_some((tag, payload, end))
         }
-        fn movie_header(r: &mut (impl std::io::Read + std::io::Seek), mut pos: u64, limit: u64)
-            -> Option<bool>
+        type BoxSpan = (u64, u64, u64); // kind, payload, end
+        fn tag(name: &[u8; 4]) -> u64 { u64::from(u32::from_be_bytes(*name)) }
+        fn children(r: &mut (impl std::io::Read + std::io::Seek), mut pos: u64, end: u64)
+            -> Option<Vec<BoxSpan>>
         {
-            let mut found = false;
+            let mut boxes = Vec::new();
             for _ in 0..256 {
-                if pos == limit { return Some(found); }
-                let (tag, payload, end) = mp4_box(r, pos, limit)?;
-                if tag == u64::from(u32::from_be_bytes(*b"mvhd")) {
-                    if found || payload == end { return None; }
-                    let offset = match word(r, 1)? {
-                        0 if end - payload >= 20 => 12,
-                        1 if end - payload >= 32 => 20,
-                        _ => return None,
-                    };
-                    r.seek(SeekFrom::Start(payload + offset)).ok()?;
-                    if word(r, 4)? == 0 { return None; }
-                    found = true;
-                }
-                pos = end;
+                if pos == end { return Some(boxes); }
+                let span = mp4_box(r, pos, end)?;
+                pos = span.2;
+                boxes.push(span);
             }
             None
+        }
+        fn one(boxes: &[BoxSpan], name: &[u8; 4]) -> Option<BoxSpan> {
+            let mut it = boxes.iter().copied().filter(|x| x.0 == tag(name));
+            let first = it.next()?;
+            it.next().is_none().then_some(first)
+        }
+        fn field(r: &mut (impl std::io::Read + std::io::Seek), span: BoxSpan, offset: u64, n: usize)
+            -> Option<u64>
+        {
+            let pos = span.1.checked_add(offset)?;
+            if pos.checked_add(n as u64)? > span.2 { return None; }
+            r.seek(SeekFrom::Start(pos)).ok()?;
+            word(r, n)
+        }
+        fn entries(r: &mut (impl std::io::Read + std::io::Seek), span: BoxSpan, width: u64)
+            -> Option<u64>
+        {
+            if field(r, span, 0, 1)? != 0 { return None; }
+            let count = field(r, span, 4, 4)?;
+            (8u64.checked_add(count.checked_mul(width)?)? <= span.2 - span.1).then_some(count)
+        }
+        fn descriptor_entries(
+            r: &mut (impl std::io::Read + std::io::Seek), span: BoxSpan, min_body: u64,
+        ) -> Option<u64>
+        {
+            let count = entries(r, span, 0)?;
+            let items = children(r, span.1 + 8, span.2)?;
+            (count > 0 && count == items.len() as u64 &&
+                items.iter().all(|x| x.2 - x.1 >= min_body)).then_some(count)
+        }
+
+        // Bound work on large recordings: constant-size tables plus at most the first
+        // 16 explicit sample sizes; full sample-to-chunk reconstruction is a decoder concern.
+        struct Samples { count: u64, known_bytes: u64, first_size: u64 }
+        fn sample_sizes(
+            r: &mut (impl std::io::Read + std::io::Seek), boxes: &[BoxSpan],
+        ) -> Option<Samples>
+        {
+            let ordinary = one(boxes, b"stsz");
+            let compact = one(boxes, b"stz2");
+            let (span, packed, constant, count, bits) = match (ordinary, compact) {
+                (Some(s), None) => (s, false, field(r, s, 4, 4)?, field(r, s, 8, 4)?, 32),
+                (None, Some(s)) => {
+                    let bits = field(r, s, 7, 1)?;
+                    if !matches!(bits, 4 | 8 | 16) { return None; }
+                    (s, true, 0, field(r, s, 8, 4)?, bits)
+                }
+                _ => return None,
+            };
+            if field(r, span, 0, 1)? != 0 { return None; }
+            if !packed && constant != 0 {
+                return Some(Samples { count, known_bytes: constant.checked_mul(count)?, first_size: constant });
+            }
+            if 12u64.checked_add(count.checked_mul(bits)?.div_ceil(8))? > span.2 - span.1 {
+                return None;
+            }
+            let (mut known_bytes, mut first_size) = (0u64, 0);
+            for i in 0..count.min(16) {
+                let size = if bits == 4 {
+                    let byte = field(r, span, 12 + i / 2, 1)?;
+                    if i % 2 == 0 { byte >> 4 } else { byte & 15 }
+                } else {
+                    field(r, span, 12 + i * (bits / 8), (bits / 8) as usize)?
+                };
+                if i == 0 { first_size = size; }
+                known_bytes = known_bytes.checked_add(size)?;
+            }
+            Some(Samples { count, known_bytes, first_size })
+        }
+
+        struct Track { id: u64, samples: Samples, chunk: Option<u64> }
+        fn media_track(
+            r: &mut (impl std::io::Read + std::io::Seek), span: BoxSpan,
+        ) -> Option<Track>
+        {
+            let trak = children(r, span.1, span.2)?;
+            let tkhd = one(&trak, b"tkhd")?;
+            let id_offset = match field(r, tkhd, 0, 1)? {
+                0 if tkhd.2 - tkhd.1 >= 84 => 12,
+                1 if tkhd.2 - tkhd.1 >= 96 => 20,
+                _ => return None,
+            };
+            let id = field(r, tkhd, id_offset, 4)?;
+            if id == 0 { return None; }
+            let mdia = one(&trak, b"mdia")?;
+            let mdia = children(r, mdia.1, mdia.2)?;
+            let mdhd = one(&mdia, b"mdhd")?;
+            let scale_offset = match field(r, mdhd, 0, 1)? {
+                0 if mdhd.2 - mdhd.1 >= 24 => 12,
+                1 if mdhd.2 - mdhd.1 >= 36 => 20,
+                _ => return None,
+            };
+            if field(r, mdhd, scale_offset, 4)? == 0 { return None; }
+            let hdlr = one(&mdia, b"hdlr")?;
+            if hdlr.2 - hdlr.1 < 24 || field(r, hdlr, 0, 1)? != 0 { return None; }
+            let handler = field(r, hdlr, 8, 4)?;
+            if ![tag(b"vide"), tag(b"soun"), tag(b"auxv")].contains(&handler) { return None; }
+            let minf = one(&mdia, b"minf")?;
+            let minf = children(r, minf.1, minf.2)?;
+            let dinf = one(&minf, b"dinf")?;
+            let dinf = children(r, dinf.1, dinf.2)?;
+            descriptor_entries(r, one(&dinf, b"dref")?, 4)?;
+            let stbl = one(&minf, b"stbl")?;
+            let stbl = children(r, stbl.1, stbl.2)?;
+            let descriptions = descriptor_entries(r, one(&stbl, b"stsd")?, 8)?;
+            let stts = one(&stbl, b"stts")?;
+            let stsc = one(&stbl, b"stsc")?;
+            let times = entries(r, stts, 8)?;
+            let mappings = entries(r, stsc, 12)?;
+            let samples = sample_sizes(r, &stbl)?;
+            let (offsets, width) = match (one(&stbl, b"stco"), one(&stbl, b"co64")) {
+                (Some(s), None) => (s, 4),
+                (None, Some(s)) => (s, 8),
+                _ => return None,
+            };
+            let chunks = entries(r, offsets, width)?;
+            let chunk = if samples.count == 0 {
+                // An initialization track for fragmented MP4 has empty sample tables.
+                if times != 0 || mappings != 0 || chunks != 0 { return None; }
+                None
+            } else {
+                if times == 0 || mappings == 0 || chunks == 0 { return None; }
+                let timed = field(r, stts, 8, 4)?;
+                let per_chunk = field(r, stsc, 12, 4)?;
+                let description = field(r, stsc, 16, 4)?;
+                if timed == 0 || timed > samples.count || field(r, stsc, 8, 4)? != 1 ||
+                    per_chunk == 0 || per_chunk > samples.count || description == 0 || description > descriptions
+                { return None; }
+                Some(field(r, offsets, 8, width as usize)?)
+            };
+            Some(Track { id, samples, chunk })
+        }
+        struct Movie { tracks: Vec<Track>, defaults: Vec<(u64, u64)> }
+        fn movie_header(r: &mut (impl std::io::Read + std::io::Seek), pos: u64, limit: u64)
+            -> Option<Movie>
+        {
+            let boxes = children(r, pos, limit)?;
+            let mvhd = one(&boxes, b"mvhd")?;
+            let offset = match field(r, mvhd, 0, 1)? {
+                0 if mvhd.2 - mvhd.1 >= 100 => 12,
+                1 if mvhd.2 - mvhd.1 >= 112 => 20,
+                _ => return None,
+            };
+            if field(r, mvhd, offset, 4)? == 0 { return None; }
+            let tracks: Vec<Track> = boxes.iter().copied().filter(|x| x.0 == tag(b"trak"))
+                .filter_map(|span| media_track(r, span)).collect();
+            if tracks.is_empty() { return None; }
+            let mut defaults = Vec::new();
+            if let Some(mvex) = one(&boxes, b"mvex") {
+                for trex in children(r, mvex.1, mvex.2)?.into_iter().filter(|x| x.0 == tag(b"trex")) {
+                    if trex.2 - trex.1 < 24 || field(r, trex, 0, 1)? != 0 { return None; }
+                    defaults.push((field(r, trex, 4, 4)?, field(r, trex, 16, 4)?));
+                }
+            }
+            Some(Movie { tracks, defaults })
+        }
+        fn fragment_has_samples(
+            r: &mut (impl std::io::Read + std::io::Seek), span: BoxSpan, movie: &Movie,
+            media_bytes: u64,
+        ) -> Option<bool>
+        {
+            let boxes = children(r, span.1, span.2)?;
+            let mfhd = one(&boxes, b"mfhd")?;
+            if mfhd.2 - mfhd.1 < 8 || field(r, mfhd, 0, 1)? != 0 { return None; }
+            for traf in boxes.into_iter().filter(|x| x.0 == tag(b"traf")) {
+                let traf = children(r, traf.1, traf.2)?;
+                let tfhd = one(&traf, b"tfhd")?;
+                let flags = field(r, tfhd, 0, 4)?;
+                if flags >> 24 != 0 { return None; }
+                let id = field(r, tfhd, 4, 4)?;
+                if !movie.tracks.iter().any(|track| track.id == id) { continue; }
+                let Some((_, default)) = movie.defaults.iter().find(|(track, _)| *track == id) else { continue; };
+                let mut offset = 8 + if flags & 1 != 0 { 8 } else { 0 }
+                    + if flags & 2 != 0 { 4 } else { 0 } + if flags & 8 != 0 { 4 } else { 0 };
+                let default = if flags & 0x10 != 0 {
+                    let size = field(r, tfhd, offset, 4)?;
+                    offset += 4;
+                    size
+                } else { *default };
+                if flags & 0x20 != 0 { offset += 4; }
+                if offset > tfhd.2 - tfhd.1 { return None; }
+                if flags & 0x010000 != 0 { continue; } // duration-is-empty
+                for trun in traf.into_iter().filter(|x| x.0 == tag(b"trun")) {
+                    let flags = field(r, trun, 0, 4)?;
+                    if flags >> 24 > 1 { return None; }
+                    let count = field(r, trun, 4, 4)?;
+                    let at = 8 + if flags & 1 != 0 { 4 } else { 0 }
+                        + if flags & 4 != 0 { 4 } else { 0 };
+                    let per = u64::from((flags & 0xf00).count_ones()) * 4;
+                    if at + per.checked_mul(count)? > trun.2 - trun.1 { return None; }
+                    if count == 0 { continue; }
+                    let known = if flags & 0x200 != 0 {
+                        let size_at = at + if flags & 0x100 != 0 { 4 } else { 0 };
+                        let mut sum = 0u64;
+                        for index in 0..count.min(16) {
+                            sum = sum.checked_add(field(r, trun, size_at + index * per, 4)?)?;
+                        }
+                        sum
+                    } else { default.checked_mul(count)? };
+                    if known > 0 && known <= media_bytes { return Some(true); }
+                }
+            }
+            Some(false)
         }
         let mut limit = r.seek(SeekFrom::End(0)).ok()?;
         r.seek(SeekFrom::Start(0)).ok()?;
         let ebml = word(r, 4)? == 0x1a45dfa3;
-        let (mut pos, mut level, mut brand, mut movie, mut media) = (0u64, 0, false, false, false);
+        let (mut pos, mut level, mut brand) = (0u64, 0, false);
+        let mut movie = None;
+        let mut media = Vec::new();
+        let mut fragments = Vec::new();
         for _ in 0..4096 {
-            if pos == limit { return Some(!ebml && brand && movie && media); }
+            if pos == limit {
+                if ebml || !brand { return Some(false); }
+                let movie: Movie = movie?;
+                let media_bytes = media.iter().try_fold(0u64, |sum, &(start, end)| sum.checked_add(end - start))?;
+                if media_bytes == 0 { return Some(false); }
+                if movie.tracks.iter().any(|track| {
+                    let sample = &track.samples;
+                    track.chunk.is_some_and(|offset| {
+                        (sample.known_bytes > 0 || sample.count > 16) &&
+                        sample.known_bytes <= media_bytes && media.iter().any(|&(start, end)| {
+                            offset >= start && offset < end &&
+                                offset.checked_add(sample.first_size).is_some_and(|last| last <= end)
+                        })
+                    })
+                }) { return Some(true); }
+                for fragment in fragments {
+                    if fragment_has_samples(r, fragment, &movie, media_bytes)? { return Some(true); }
+                }
+                return Some(false);
+            }
             r.seek(SeekFrom::Start(pos)).ok()?;
             if ebml {
                 let (tag, _) = vint(r, true)?;
@@ -786,10 +1004,11 @@ pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bo
                         brand = true;
                     }
                     tag if tag == *b"moov" => {
-                        if movie || !movie_header(r, payload, end)? { return None; }
-                        movie = true;
+                        if movie.is_some() { return None; }
+                        movie = Some(movie_header(r, payload, end)?);
                     }
-                    tag if tag == *b"mdat" && end > payload => media = true,
+                    tag if tag == *b"mdat" && end > payload => media.push((payload, end)),
+                    tag if tag == *b"moof" => fragments.push((kind, payload, end)),
                     _ => {}
                 }
                 pos = end;
@@ -1867,13 +2086,85 @@ mod tests {
         );
     }
 
-    // Synthetically bounded boxes, never real or decoded personal recordings.
+    // Box fixtures describe sample structure only, not encoded/decodable media.
+    fn mp4_fixture_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::from(((body.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        out
+    }
+    fn mp4_fixture_words(tag: &[u8; 4], words: &[u32]) -> Vec<u8> {
+        let body: Vec<u8> = words.iter().flat_map(|x| x.to_be_bytes()).collect();
+        mp4_fixture_box(tag, &body)
+    }
+    fn mp4_fixture_init(seconds: u32, fragmented: bool, compact: bool) -> Vec<u8> {
+        let box_ = mp4_fixture_box;
+        let words = mp4_fixture_words;
+        let cat = |parts: Vec<Vec<u8>>| parts.concat();
+        let mut mvhd = vec![0; 100];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&(seconds * 1000).to_be_bytes());
+        let mut tkhd = vec![0; 84];
+        tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let mut mdhd = vec![0; 24];
+        mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mdhd[16..20].copy_from_slice(&(seconds * 1000).to_be_bytes());
+        let mut hdlr = vec![0; 24];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let mut sample_entry = vec![0; 78];
+        sample_entry[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let entry = box_(b"avc1", &sample_entry);
+        let stsd = box_(b"stsd", &cat(vec![vec![0,0,0,0,0,0,0,1], entry]));
+        let dref = box_(b"dref", &cat(vec![vec![0,0,0,0,0,0,0,1], words(b"url ", &[1])]));
+        let (stts, stsc, sizes, offsets) = if fragmented {
+            (words(b"stts", &[0,0]), words(b"stsc", &[0,0]),
+                words(b"stsz", &[0,0,0]), words(b"stco", &[0,0]))
+        } else {
+            let sizes = if compact {
+                box_(b"stz2", &[0,0,0,0,0,0,0,8,0,0,0,1,4])
+            } else { words(b"stsz", &[0,4,1]) };
+            let offsets = if compact { words(b"co64", &[0,1,0,0]) }
+                else { words(b"stco", &[0,1,0]) };
+            (words(b"stts", &[0,1,1,seconds * 1000]), words(b"stsc", &[0,1,1,1,1]), sizes, offsets)
+        };
+        let stbl = box_(b"stbl", &cat(vec![stsd,stts,stsc,sizes,offsets]));
+        let minf = box_(b"minf", &cat(vec![words(b"vmhd", &[1,0,0]),box_(b"dinf", &dref),stbl]));
+        let mdia = box_(b"mdia", &cat(vec![box_(b"mdhd", &mdhd),box_(b"hdlr", &hdlr),minf]));
+        let trak = box_(b"trak", &cat(vec![box_(b"tkhd", &tkhd),mdia]));
+        let mut moov = cat(vec![box_(b"mvhd", &mvhd),trak]);
+        if fragmented {
+            moov.extend(box_(b"mvex", &words(b"trex", &[0,1,1,1000,4,0])));
+        }
+        let mut data = box_(b"ftyp", b"isom\0\0\0\0");
+        data.extend(box_(b"moov", &moov));
+        if !fragmented {
+            let start = (data.len() + 8) as u32;
+            let which = if compact { b"co64" } else { b"stco" };
+            let at = data.windows(4).position(|window| window == which).unwrap();
+            let off = if compact { at + 16 } else { at + 12 };
+            data[off..off+4].copy_from_slice(&start.to_be_bytes());
+        }
+        data
+    }
     fn indexed_movie(seconds: u32, marker: u8) -> Vec<u8> {
-        let mut data = Vec::from(*b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00");
-        data.extend_from_slice(b"\x00\x00\x00\x24moov\x00\x00\x00\x1cmvhd");
-        for x in [0u32, 0, 0, 1000, seconds * 1000] { data.extend(x.to_be_bytes()); }
-        data.extend_from_slice(b"\x00\x00\x00\x09mdat");
-        data.push(marker);
+        let mut data = mp4_fixture_init(seconds, false, false);
+        data.extend(mp4_fixture_box(b"mdat", &[marker,2,3,4]));
+        data
+    }
+    fn fragmented_movie() -> Vec<u8> {
+        let mut data = mp4_fixture_init(0, true, false);
+        let words = mp4_fixture_words;
+        let box_ = mp4_fixture_box;
+        let mfhd = words(b"mfhd", &[0,1]);
+        let tfhd = words(b"tfhd", &[0x020000,1]);
+        let trun = words(b"trun", &[1,1,0]);
+        let traf = box_(b"traf", &[tfhd,trun].concat());
+        let mut moof = box_(b"moof", &[mfhd,traf].concat());
+        let at = moof.windows(4).position(|w| w == b"trun").unwrap();
+        let offset = (moof.len() + 8) as u32;
+        moof[at+12..at+16].copy_from_slice(&offset.to_be_bytes());
+        data.extend(moof);
+        data.extend(box_(b"mdat", &[1,2,3,4]));
         data
     }
 
@@ -1885,23 +2176,65 @@ mod tests {
         assert!(valid(&whole));
 
         let mut fragment = b"\x00\x00\x00\x10stypmsdh\x00\x00\x00\x00\x00\x00\x00\x08moof".to_vec();
-        fragment.extend_from_slice(&whole[whole.len() - 9..]);
+        fragment.extend_from_slice(&whole[whole.len() - 12..]);
         assert!(!valid(&fragment));
         fragment[4..8].copy_from_slice(b"ftyp");
         assert!(!valid(&fragment), "naming a segment MP4 does not provide initialization");
         assert!(!valid(&whole[16..]), "segment/file without standalone MP4 type");
-        assert!(!valid(&whole[..whole.len() - 9]), "initialization has no sample data");
+        assert!(!valid(&whole[..whole.len() - 12]), "initialization has no sample data");
         assert!(!valid(&whole[..whole.len() - 1]), "mdat payload truncated");
         let mut invalid_movie = whole.clone();
         invalid_movie[28..32].copy_from_slice(b"free");
         assert!(!valid(&invalid_movie), "a moov shell is not movie initialization");
 
-        let mut initialized = whole[..whole.len() - 9].to_vec();
-        initialized[48..52].fill(0);
-        initialized.extend_from_slice(b"\x00\x00\x00\x08moof");
-        initialized.extend_from_slice(&whole[whole.len() - 9..]);
+        let initialized = fragmented_movie();
         assert!(valid(&initialized), "unknown duration is not missing payload");
         assert_eq!(clip_trim_limit_secs(&mut Cursor::new(&initialized)), None);
+    }
+
+
+    #[test]
+    fn w116_media_payload_requires_indexed_or_fragment_samples_not_one_byte_mdat() {
+        use std::io::Cursor;
+        let valid = |bytes: &[u8]| clip_has_media_payload(&mut Cursor::new(bytes));
+        let whole = indexed_movie(3, 7);
+        assert!(valid(&whole));
+        let mut bare = mp4_fixture_box(b"ftyp", b"isom\0\0\0\0");
+        let mut mvhd = vec![0; 100];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&3000u32.to_be_bytes());
+        bare.extend(mp4_fixture_box(b"moov", &mp4_fixture_box(b"mvhd", &mvhd)));
+        bare.extend(mp4_fixture_box(b"mdat", &[1]));
+        assert!(!valid(&bare), "one byte mdat plus timing is not an indexed clip");
+        let mut undersized = whole[..whole.len()-12].to_vec();
+        undersized.extend(mp4_fixture_box(b"mdat", &[1]));
+        assert!(!valid(&undersized), "declared 4-byte sample must fit mdat");
+        for missing in [b"trak", b"mdia", b"stbl", b"stsd", b"stsz", b"stsc", b"stco"] {
+            let mut bad = whole.clone();
+            let at = bad.windows(4).position(|w| w == missing).unwrap();
+            bad[at..at+4].copy_from_slice(b"free");
+            assert!(!valid(&bad), "required box: {:?}", missing);
+        }
+        let mut bad = whole.clone();
+        let at = bad.windows(4).position(|w| w == b"stco").unwrap();
+        bad[at+12..at+16].fill(0);
+        assert!(!valid(&bad), "chunk offset outside mdat");
+        let mut bad = whole.clone();
+        let at = bad.windows(4).position(|w| w == b"stsc").unwrap();
+        bad[at+16..at+20].fill(0);
+        assert!(!valid(&bad), "zero samples per chunk");
+        let mut compact = mp4_fixture_init(3, false, true);
+        compact.extend(mp4_fixture_box(b"mdat", &[1,2,3,4]));
+        assert!(valid(&compact), "compact sizes and 64-bit chunk offsets supported");
+        let mut init_only = mp4_fixture_init(0, true, false);
+        init_only.extend(mp4_fixture_box(b"moof", &[]));
+        init_only.extend(mp4_fixture_box(b"mdat", &[1,2,3,4]));
+        assert!(!valid(&init_only), "empty fragment shell has no sample metadata");
+        let fragmented = fragmented_movie();
+        assert!(valid(&fragmented));
+        let mut one_byte = fragmented[..fragmented.len()-12].to_vec();
+        one_byte.extend(mp4_fixture_box(b"mdat", &[1]));
+        assert!(!valid(&one_byte), "fragment default sample cannot fit mdat");
     }
 
     #[test]
@@ -1914,7 +2247,7 @@ mod tests {
         let outside = tmp.write_file("outside/unrelated.mp4", b"unchanged");
         tmp.write_file("recordings/empty.mp4", b"");
         tmp.write_file("recordings/damaged.mp4", &output_bytes[..output_bytes.len()-1]);
-        tmp.write_file("recordings/metadata-only.mp4", &output_bytes[..output_bytes.len()-9]);
+        tmp.write_file("recordings/metadata-only.mp4", &output_bytes[..output_bytes.len()-12]);
         tmp.write_file("recordings/.trim-partial.tmp", &output_bytes);
         let root = tmp.path().join("recordings");
         #[cfg(unix)]

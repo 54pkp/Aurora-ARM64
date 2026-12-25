@@ -6330,12 +6330,46 @@ mod tests {
         assert_eq!(gallery.shoulder_tab(false, true), None);
     }
 
+    // An indexed sample structure for list/identity tests, not an encoded video.
     fn synthetic_movie(seconds: u32) -> Vec<u8> {
-        let mut b = Vec::from(*b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00");
-        b.extend_from_slice(b"\x00\x00\x00\x24moov\x00\x00\x00\x1cmvhd");
-        for x in [0u32, 0, 0, 1000, seconds * 1000] { b.extend(x.to_be_bytes()); }
-        b.extend_from_slice(b"\x00\x00\x00\x09mdatX");
-        b
+        fn boxed(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::from(((body.len() + 8) as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out
+        }
+        fn words(tag: &[u8; 4], values: &[u32]) -> Vec<u8> {
+            let body: Vec<u8> = values.iter().flat_map(|x| x.to_be_bytes()).collect();
+            boxed(tag, &body)
+        }
+        let mut mvhd = vec![0; 100];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&(seconds * 1000).to_be_bytes());
+        let mut tkhd = vec![0; 84];
+        tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let mut mdhd = vec![0; 24];
+        mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mdhd[16..20].copy_from_slice(&(seconds * 1000).to_be_bytes());
+        let mut hdlr = vec![0; 24];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let mut entry = vec![0; 78];
+        entry[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let stsd = boxed(b"stsd", &[vec![0,0,0,0,0,0,0,1],boxed(b"avc1", &entry)].concat());
+        let dref = boxed(b"dref", &[vec![0,0,0,0,0,0,0,1],words(b"url ", &[1])].concat());
+        let stbl = boxed(b"stbl", &[
+            stsd, words(b"stts", &[0,1,1,seconds * 1000]), words(b"stsc", &[0,1,1,1,1]),
+            words(b"stsz", &[0,4,1]), words(b"stco", &[0,1,0]),
+        ].concat());
+        let minf = boxed(b"minf", &[words(b"vmhd", &[1,0,0]),boxed(b"dinf", &dref),stbl].concat());
+        let mdia = boxed(b"mdia", &[boxed(b"mdhd", &mdhd),boxed(b"hdlr", &hdlr),minf].concat());
+        let trak = boxed(b"trak", &[boxed(b"tkhd", &tkhd),mdia].concat());
+        let mut data = boxed(b"ftyp", b"isom\0\0\0\0");
+        data.extend(boxed(b"moov", &[boxed(b"mvhd", &mvhd),trak].concat()));
+        let start = (data.len() + 8) as u32;
+        let at = data.windows(4).position(|window| window == b"stco").unwrap();
+        data[at+12..at+16].copy_from_slice(&start.to_be_bytes());
+        data.extend(boxed(b"mdat", &[1,2,3,4]));
+        data
     }
 
     #[test]
@@ -6344,13 +6378,16 @@ mod tests {
         let dir = location(tmp.path(), 7, 42).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let movie = synthetic_movie(3);
+        let mut undersized = movie[..movie.len()-12].to_vec();
+        undersized.extend_from_slice(b"\x00\x00\x00\x09mdatX");
         let segment = b"\x00\x00\x00\x10stypmsdh\x00\x00\x00\x00\x00\x00\x00\x08moof\x00\x00\x00\x09mdatX";
         for (name, bytes) in [
             ("whole.mp4", movie.as_slice()),
             ("chunk.m4s", segment.as_slice()),
             ("renamed-fragment.mp4", segment.as_slice()),
-            ("metadata-only.mp4", &movie[..movie.len() - 9]),
+            ("metadata-only.mp4", &movie[..movie.len() - 12]),
             ("truncated.mp4", &movie[..movie.len() - 1]),
+            ("undersized.mp4", undersized.as_slice()),
         ] {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
@@ -6363,6 +6400,9 @@ mod tests {
         let dir_fd = album.dir.unwrap();
         let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("renamed-fragment.mp4"),
             &mut |_, _| panic!("unverified payload must not reach thumbnail"));
+        assert!(matches!(result, Err(ShotError::Corrupt)));
+        let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("undersized.mp4"),
+            &mut |_, _| panic!("declared sample exceeds mdat; no thumbnail"));
         assert!(matches!(result, Err(ShotError::Corrupt)));
         let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("whole.mp4"), &mut |_, _| None);
         assert_eq!(result.ok().map(|(_, _, limit)| limit), Some(Some(3)));
