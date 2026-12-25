@@ -10720,6 +10720,44 @@ struct Re5DownloadRow {
     detail: Option<String>,
 }
 
+// The QA snapshot represents the exact full rendered model, not what happens
+// to fit within the scroller or own focus. It holds no app or error identity.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Re5DownloadsObservation {
+    active: bool,
+    upcoming: usize,
+    scheduled: usize,
+    unscheduled: usize,
+    completed: usize,
+    skip_policies: usize,
+    has_warning: bool,
+    paused: bool,
+}
+
+fn re5_downloads_observable(browse: bool, options_open: bool, command_queued: bool) -> bool {
+    // A newly opened menu, a just-dismissed menu or an in-flight UI action
+    // must not attest a clean Downloads frame.
+    browse && !options_open && !command_queued
+}
+
+fn re5_downloads_observation(
+    hero: Option<&model::DownloadStatus>, groups: &[Vec<Re5DownloadRow>; 5],
+) -> Re5DownloadsObservation {
+    Re5DownloadsObservation {
+        // The same selected top transfer drives the active/idle painter.
+        // A resumable paused top transfer is active AND paused, never idle.
+        active: hero.is_some(),
+        upcoming: groups[0].len(),
+        scheduled: groups[1].len(),
+        // Match the numbered heading: a persistence warning is not a job.
+        unscheduled: groups[2].iter().filter(|row| row.app.is_some()).count(),
+        completed: groups[3].len(),
+        skip_policies: groups[4].len(),
+        has_warning: groups[2].iter().any(|row| row.app.is_none()),
+        paused: hero.is_some_and(|d| d.paused),
+    }
+}
+
 impl Re5DownloadRow {
     fn new(key: Id, app: Option<AppId>, title: String, meta: String) -> Self {
         Self {
@@ -12020,6 +12058,19 @@ fn steam_downloads(
         }
         menu = None;
     }
+    // At this point the page's own options menu has settled. Report from
+    // the still-intact full groups, regardless of which rows were clipped.
+    // Missing observation means unknown, not an empty model.
+    if re5_downloads_observable(browse, menu.is_some(), chosen.is_some())
+        && super::qa_state::qa_state_target().is_some()
+    {
+        let observation = re5_downloads_observation(active_download, &groups);
+        super::qa_downloads_observed(
+            observation.active, observation.upcoming, observation.scheduled,
+            observation.unscheduled, observation.completed, observation.skip_policies,
+            observation.has_warning, observation.paused,
+        );
+    }
     ui.ctx().data_mut(|data| {
         if let Some(menu) = menu { data.insert_temp(menu_key, menu); }
         else { data.remove::<Re5DownloadMenu>(menu_key); }
@@ -12096,6 +12147,83 @@ fn steam_downloads(
 #[cfg(test)]
 mod re5_download_tests {
     use super::*;
+
+    #[test]
+    fn w114_downloads_observation_refuses_options_and_action_transition_frames() {
+        assert!(re5_downloads_observable(true, false, false));
+        assert!(!re5_downloads_observable(true, true, false)); // menu opened during paint
+        assert!(!re5_downloads_observable(false, false, false)); // menu just dismissed/disabled
+        assert!(!re5_downloads_observable(false, true, false));
+        assert!(!re5_downloads_observable(true, false, true)); // action transitioning the model
+    }
+
+    #[test]
+    fn w114_downloads_observation_distinguishes_empty_active_and_paused_hero() {
+        use model::DownloadPhase::{Downloading, Queued};
+        let mut groups: [Vec<Re5DownloadRow>; 5] = Default::default();
+        assert_eq!(re5_downloads_observation(None, &groups), Re5DownloadsObservation::default());
+
+        let running = model::DownloadStatus { app_id: 21, phase: Downloading, ..Default::default() };
+        let hero = re5_download_hero(std::slice::from_ref(&running), &[], |_| true);
+        assert_eq!(re5_downloads_observation(hero, &groups), Re5DownloadsObservation {
+            active: true, ..Default::default()
+        });
+
+        let paused = model::DownloadStatus { paused: true, ..running };
+        let hero = re5_download_hero(std::slice::from_ref(&paused), &[], |_| true);
+        assert_eq!(re5_downloads_observation(hero, &groups), Re5DownloadsObservation {
+            active: true, paused: true, ..Default::default()
+        });
+        // The exact hero selection also handles a popped worker/queue overlap.
+        let hero = re5_download_hero(std::slice::from_ref(&paused), &[21], |_| true);
+        assert_eq!(re5_downloads_observation(hero, &groups), Re5DownloadsObservation {
+            active: true, paused: true, ..Default::default()
+        });
+        // A paused queued row is not a top active transfer; the nonzero
+        // upcoming count still prevents false idle sign-off.
+        let queued = model::DownloadStatus { phase: Queued, ..paused };
+        let hero = re5_download_hero(std::slice::from_ref(&queued), &[21], |_| true);
+        assert!(hero.is_none());
+        groups[0].push(Re5DownloadRow::new(Id::new("fixture-queued"), Some(21), String::new(), String::new()));
+        assert_eq!(re5_downloads_observation(hero, &groups), Re5DownloadsObservation {
+            upcoming: 1, ..Default::default()
+        });
+    }
+
+    #[test]
+    fn w114_downloads_observation_keeps_warning_policy_and_nonvisible_rows_independent() {
+        let mut groups: [Vec<Re5DownloadRow>; 5] = Default::default();
+        let row = |key, app| Re5DownloadRow::new(Id::new(key), app, String::new(), String::new());
+        groups[4].push(row(100, Some(42)));
+        assert_eq!(re5_downloads_observation(None, &groups), Re5DownloadsObservation {
+            skip_policies: 1, ..Default::default()
+        });
+        let policy_only = groups[4].pop().unwrap();
+        groups[2].push(row(101, None)); // persistence warning only
+        assert_eq!(re5_downloads_observation(None, &groups), Re5DownloadsObservation {
+            has_warning: true, ..Default::default()
+        });
+        groups[4].push(policy_only);
+        assert_eq!(re5_downloads_observation(None, &groups), Re5DownloadsObservation {
+            skip_policies: 1, has_warning: true, ..Default::default()
+        });
+
+        // Count the full source groups, including entries beyond any fixed
+        // viewport/visible-row limit and held rows sharing a skip's app.
+        for i in 1..=15 {
+            groups[0].push(row(i, Some(i)));
+        }
+        groups[1].push(row(200, Some(51)));
+        groups[2].push(row(201, Some(42)));
+        groups[2].push(row(202, Some(52)));
+        for i in 1..=12 {
+            groups[3].push(row(i + 300, Some(i + 300)));
+        }
+        assert_eq!(re5_downloads_observation(None, &groups), Re5DownloadsObservation {
+            active: false, upcoming: 15, scheduled: 1, unscheduled: 2,
+            completed: 12, skip_policies: 1, has_warning: true, paused: false,
+        });
+    }
 
     #[test]
     fn w108_downloads_footer_rejects_stale_focus_frame_or_other_owner_and_back_stays_in_page() {
