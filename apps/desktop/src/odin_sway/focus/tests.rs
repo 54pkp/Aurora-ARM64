@@ -613,6 +613,91 @@ mod parked_ipc {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn hidden_native_compact_main_retries_an_early_unmeasured_tree_without_new_event() {
+        use super::super::{Reason, SurfaceRole, surface_role};
+        let identify = |pid| (pid == GAME.pid).then(|| Process::test_game(
+            "app.slice/app-aurora-game42-99.scope", 44));
+        let home = view(7, LAUNCHER, "SteamInRust", true, true, 0, 1);
+        let mut game = view(GAME.id, GAME.pid, "steam_app_42", false, false, 0, 0);
+        game["type"] = json!("floating_con");
+        game["floating"] = json!("user_on");
+        game["window_properties"] = Value::Null;
+        game["rect"] = json!({"x":636,"y":283,"width":648,"height":514});
+        assert_eq!(surface_role(&game), Some(SurfaceRole::Main));
+        let scene = |home: &Value, game: &Value| workspace(3, "1", "DSI-1", false,
+            vec![home.clone()], vec![game.clone()]);
+        let now = std::time::Instant::now();
+        let why = Reason::PromoteGameFullscreen { game: GAME };
+        let mapped = json!({"change":"new","container":game});
+        let mut watch = Watch::new(LAUNCHER, identify);
+        assert_eq!(watch.event(&mapped, now), Some(why));
+        let plan = watch.presentation(&scene(&home, &game), why).unwrap();
+        assert_eq!(plan.target, GAME);
+        assert!(plan.lower_home);
+
+        // A hidden tree can still precede the first real measured layout.
+        let mut early = game.clone();
+        early["rect"] = json!({"width":0,"height":0});
+        assert!(watch.presentation(&scene(&home, &early), why).is_none());
+        let mut lowered = home.clone();
+        lowered["fullscreen_mode"] = json!(0);
+        let (mut compositor, stream) = duplex(64 * 1024);
+        let (mut control, commands) = duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let scenario = async {
+            send(&mut compositor, WINDOW, &mapped).await;
+            tree(&mut control, &scene(&home, &early)).await;
+            // No title/floating/focus event follows the early readback.
+            // The bounded retry alone discovers the actual compact Main.
+            tree(&mut control, &scene(&home, &game)).await;
+            tree(&mut control, &scene(&home, &game)).await;
+            command(&mut control, "[con_id=7 pid=99] fullscreen disable").await;
+            tree(&mut control, &scene(&lowered, &game)).await;
+            command(&mut control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+            assert!(timeout(Duration::from_millis(300), control.read_u8()).await.is_err());
+            send(&mut compositor, WINDOW, &event("close", GAME, 0)).await;
+            tree(&mut control, &workspace(3, "1", "DSI-1", false, vec![lowered], vec![])).await;
+            command(&mut control, FULL_CMD).await;
+        };
+        tokio::select! {
+            result = events.run_with(LAUNCHER, Watch::new(LAUNCHER, identify), false) =>
+                panic!("observer ended early: {result:?}"),
+            done = timeout(Duration::from_secs(4), scenario) => done.expect("hidden native retry timed out"),
+        }
+    }
+
+    #[test]
+    fn native_initial_retry_is_scoped_bounded_and_can_upgrade_early_reveal() {
+        use super::super::{Reason, SurfaceRole, surface_role};
+        let generation = std::cell::Cell::new(44_u64);
+        let identify = |pid| (pid == GAME.pid).then(|| Process::test_game(
+            "app.slice/app-aurora-game42-99.scope", generation.get()));
+        let home = view(7, LAUNCHER, "SteamInRust", true, true, 0, 1);
+        let mut game = floating(GAME.id, GAME.pid, false);
+        game["app_id"] = json!("steam_app_42");
+        game["visible"] = json!(false);
+        game["window_properties"] = Value::Null;
+        game["rect"] = json!({"width":240,"height":180});
+        assert_eq!(surface_role(&game), Some(SurfaceRole::Launcher));
+        let now = std::time::Instant::now();
+        let mut watch = Watch::new(LAUNCHER, identify);
+        let reveal = watch.event(&json!({"change":"new","container":game}), now).unwrap();
+        assert_eq!(reveal, Reason::RevealGameWindow { game: GAME });
+        game["rect"] = json!({"width":648,"height":514});
+        let scene = workspace(3, "1", "DSI-1", false, vec![home], vec![game.clone()]);
+        let why = watch.initial_native_reason(reveal, &scene);
+        assert_eq!(why, Reason::PromoteGameFullscreen { game: GAME });
+        assert!(watch.presentation(&scene, why).is_some());
+        for _ in 0..4 { assert!(watch.retry_initial_native(why, now)); }
+        assert!(!watch.retry_initial_native(why, now));
+        let mut watch = Watch::new(LAUNCHER, identify);
+        assert_eq!(watch.event(&json!({"change":"new","container":game}), now), Some(why));
+        generation.set(45);
+        assert!(!watch.retry_initial_native(why, now));
+        assert!(watch.presentation(&scene, why).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn w105_compact_main_hands_off_fullscreen_parent_then_restores_parent_and_home() {
         use super::super::{Reason, SurfaceRole, surface_role};
         for (shell, (w, h)) in [("xdg_shell", (640, 480)), ("xwayland", (800, 600))] {

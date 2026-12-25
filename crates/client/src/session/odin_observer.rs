@@ -2,6 +2,7 @@
 //! blocking game waiter, never on the session loop. No process-list scan.
 use super::{
     AppId, LaunchTx, LaunchUpdate, odin_stop,
+    odin_start_proof::inspect_owned_snapshot,
     odin_tracking::{Change, FullscreenHints, Leader, Scope, State, Views, Windows, eligible_window_comm, owned_path, populated},
 };
 use serde_json::Value;
@@ -232,6 +233,30 @@ impl Drop for WindowWake {
     }
 }
 
+// Discover the exact launch root even when a native Wayland peer lives
+// inside pressure-vessel / bwrap descendants. Never accept a prefix lookalike
+// or a nested different Aurora launch scope.
+fn observed_scope_root<'a>(raw: &'a str, unit: &str) -> Option<&'a str> {
+    if let Some(path) = owned_path(raw, unit) { return Some(path); }
+    let mut rows = raw.lines().filter_map(|line| line.strip_prefix("0::/"));
+    let path = rows.next()?;
+    if rows.next().is_some() || path.len() > 4096 { return None; }
+    let mut root = None;
+    let mut end = 0;
+    for part in path.split('/') {
+        if matches!(part, "" | "." | "..") { return None; }
+        end += part.len();
+        if part.starts_with("app-aurora-game") {
+            if part != unit || root.is_some() { return None; }
+            root = Some(&path[..end]);
+        } else if root.is_none() && part.ends_with(".scope") {
+            return None;
+        }
+        end += 1;
+    }
+    root
+}
+
 impl Probe {
     /// Called before spawn. Do not adopt a previous launch of the same title.
     pub(super) fn prepare(app_id: AppId) -> Result<Option<Self>, &'static str> {
@@ -282,7 +307,7 @@ impl Probe {
         if self.identity.is_none()
             && let Some(pid) = live_child
             && let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/cgroup"))
-            && let Some(path) = owned_path(&raw, &self.unit)
+            && let Some(path) = observed_scope_root(&raw, &self.unit)
         {
             self.dir = Path::new("/sys/fs/cgroup").join(path);
         }
@@ -343,25 +368,28 @@ impl Probe {
         // A short fullscreen event can precede this GET_TREE. It only helps
         // the very same still-mapped native surface with verified ownership.
         let flashes = events.map(WindowWake::recent_flashes).unwrap_or_default();
-        Some(self.views.inspect_snapshot(self.app_id, &tree, &members, &flashes, |pid| {
-            // Recheck membership after the IPC round trip. Only inspect
-            // the comm of a candidate from this specific game's cgroup.
+        Some(inspect_owned_snapshot(&mut self.views, self.app_id, &tree, &members, &flashes, |pid| {
             let path = PathBuf::from(format!("/proc/{pid}"));
-            let Ok(name) = fs::read_to_string(path.join("comm")) else {
-                return false;
+            // Check generation on both sides of the procfs ownership read.
+            let stamp = || {
+                let stat = fs::read_to_string(path.join("stat")).ok()?;
+                let fields = stat.rsplit_once(") ")?.1;
+                if fields.starts_with("Z ") || fields.starts_with("X ") { return None; }
+                fields.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()
             };
-            let Ok(raw) = fs::read_to_string(path.join("cgroup")) else {
-                return false;
-            };
-            path.metadata().is_ok_and(|m| m.uid() == self.uid)
-                && group(pid, &raw, &self.unit).as_deref() == Some(self.dir.as_path())
-                && eligible_window_comm(&name)
+            let Some(started) = stamp() else { return false };
+            let Ok(raw) = fs::read_to_string(path.join("cgroup")) else { return false };
+            if !path.metadata().is_ok_and(|m| m.uid() == self.uid)
+                || group(pid, &raw, &self.unit).as_deref() != Some(self.dir.as_path())
+            { return false; }
+            let Ok(name) = fs::read_to_string(path.join("comm")) else { return false };
+            eligible_window_comm(&name) && stamp() == Some(started)
         }))
     }
 
     pub(super) fn wait(self, child: Child, stop: &AtomicBool, tx: &LaunchTx) {
         self.wait_with(child, stop, tx, |_, raw, unit| {
-            owned_path(raw, unit).map(|p| Path::new("/sys/fs/cgroup").join(p))
+            observed_scope_root(raw, unit).map(|p| Path::new("/sys/fs/cgroup").join(p))
         });
     }
 
@@ -589,6 +617,27 @@ mod receipts {
 #[cfg(test)]
 mod scope_edges {
     use super::*;
+
+    #[test]
+    fn observer_accepts_only_descendants_of_exact_aurora_launch_scope() {
+        let unit = "app-aurora-game42-99.scope";
+        let raw = "0::/user.slice/user-1000.slice/app.slice/app-aurora-game42-99.scope/runtime/nested
+";
+        assert_eq!(observed_scope_root(raw, unit),
+            Some("user.slice/user-1000.slice/app.slice/app-aurora-game42-99.scope"));
+        for bad in [
+            "0::/app.slice/app-aurora-game420-99.scope/runtime
+",
+            "0::/app.slice/app-aurora-game42-999.scope/runtime
+",
+            "0::/app.slice/app-aurora-game42-99.scope/../outside
+",
+            "0::/app.slice/app-aurora-game42-99.scope/app-aurora-game43-99.scope
+",
+            "0::/foreign.scope/app-aurora-game42-99.scope/runtime
+",
+        ] { assert_eq!(observed_scope_root(bad, unit), None, "{bad}"); }
+    }
 
     #[test]
     fn stale_empty_tree_cannot_finish_a_handoff_or_cancel_a_replacement() {

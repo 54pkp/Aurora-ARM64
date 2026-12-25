@@ -145,6 +145,8 @@ struct Mapped {
     placeholder: bool,
     // Newly mapped xdg_shell/xwayland surface waiting for its first measured rect.
     pending_size: bool,
+    native_probe_budget: u8,
+    native_probe_pending: bool,
     xwayland: bool,
     role: Option<SurfaceRole>,
     applied: Option<SurfaceRole>,
@@ -353,7 +355,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 last_focus_promote: known.and_then(|w| w.last_focus_promote),
                 focus_promote_pending: false,
                 covered: None, corrected: true, split_spent: true, split_requested: None,
-                placeholder: is_placeholder_surface(node), pending_size: false, xwayland,
+                placeholder: is_placeholder_surface(node), pending_size: false,
+                native_probe_budget: 0, native_probe_pending: false, xwayland,
                 role, applied: role,
             });
             if !is_console {
@@ -415,6 +418,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 self.launcher_focused = true;
                 self.last_focused = Some(view);
                 for w in self.mapped.values_mut() {
+                    w.native_probe_budget = 0;
+                    w.native_probe_pending = false;
                     if w.self_unset_pending || w.focus_promote_pending {
                         w.self_unset_pending = false;
                         w.focus_promote_pending = false;
@@ -497,6 +502,14 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     && role.is_none()
                     && size(&window["rect"]).is_none()
                     && matches!(window["shell"].as_str(), Some("xdg_shell" | "xwayland"));
+                // Native compact clients can change from reveal-only or
+                // unmeasured to Main after the window::new event without
+                // another focus/title event. Budget only an exact Steam
+                // identity in the verified scope; never probe placeholders.
+                let native_probe_budget = if !is_fullscreen && !placeholder
+                    && window["shell"] == "xdg_shell" && steam_app_id(window).is_some()
+                    && valid_app_label && (role.is_some() || pending_size)
+                { 4 } else { 0 };
                 let scope = process.scope.clone();
                 let is_console = process.console;
                 self.mapped.insert(
@@ -518,6 +531,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         split_requested: None,
                         placeholder,
                         pending_size,
+                        native_probe_budget, native_probe_pending: false,
                         xwayland,
                         role,
                         applied: if is_fullscreen { role } else { None },
@@ -623,6 +637,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         previous.self_unset_pending = false;
                         previous.focus_promote_pending = false;
                         previous.pending_size = false;
+                        previous.native_probe_budget = 0;
+                        previous.native_probe_pending = false;
                         previous.fullscreen = true;
                         previous.ever_fullscreen = true;
                         previous.role = owned_role(window, &previous.process, self.launcher).or(previous.role);
@@ -749,6 +765,46 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         (node["focused"] != true && node["fullscreen_mode"] == 0 && is_placeholder_surface(node))
             || View::from(node).and_then(|view| self.still_owned(view))
                 .is_some_and(|w| w.process.console || is_placeholder_surface(node))
+    }
+
+    /// Recheck the first native mapping's actual role against GET_TREE,
+    /// rather than letting an early reveal-only event strand a later Main.
+    pub(super) fn initial_native_reason(&self, reason: Reason, tree: &Value) -> Reason {
+        let Reason::RevealGameWindow { game } = reason else { return reason };
+        let Some(w) = self.still_owned(game) else { return reason };
+        if w.native_probe_budget == 0 || w.applied.is_some() || w.ever_fullscreen {
+            return reason;
+        }
+        let mut matches = 0;
+        let mut main = false;
+        visit_scene(tree, None, &mut |_, node| {
+            if node["id"].as_u64() == Some(game.id) {
+                matches += 1;
+                main = View::from(node) == Some(game) && node["shell"] == "xdg_shell"
+                    && steam_app_id(node).is_some()
+                    && owned_role(node, &w.process, self.launcher) == Some(SurfaceRole::Main);
+            }
+        });
+        if matches == 1 && main { Reason::PromoteGameFullscreen { game } } else { reason }
+    }
+
+    /// A not-yet-committed initial native presentation can wait for a fresh
+    /// tree a few times. Never repeat a command which was already attempted.
+    pub(super) fn retry_initial_native(&mut self, reason: Reason, now: Instant) -> bool {
+        if reason.role().is_none() { return false; }
+        let game = reason.game();
+        let Some(w) = self.still_owned(game) else { return false };
+        if w.native_probe_budget == 0 || w.applied.is_some() || w.ever_fullscreen
+            || now.saturating_duration_since(w.mapped) >= STARTUP
+        { return false; }
+        let w = self.mapped.get_mut(&game.id).unwrap();
+        w.native_probe_budget -= 1;
+        w.native_probe_pending = true;
+        true
+    }
+
+    pub(super) fn is_initial_native_retry(&self, reason: Reason) -> bool {
+        self.still_owned(reason.game()).is_some_and(|w| w.native_probe_pending)
     }
 
     fn still_owned(&self, view: View) -> Option<&Mapped> {
@@ -921,6 +977,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     w.self_unset_pending = false;
                     w.focus_promote_pending = false;
                     w.pending_size = false;
+                    w.native_probe_budget = 0;
+                    w.native_probe_pending = false;
                     w.role = reason.role();
                     w.applied = w.role;
                     (!w.process.console).then(|| w.process.scope.clone())

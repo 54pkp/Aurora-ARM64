@@ -915,6 +915,149 @@ mod login_wait_tests {
 // this loop next runs. Separate channels would let exit overtake startup.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_tracking;
+
+// Start-state proof used by the private Odin observer. Keep the decision
+// testable without a live Sway session or a native Linux target.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod odin_start_proof {
+    use super::{AppId, odin_tracking::{Views, Windows}};
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    // A hidden native surface is not normally a start receipt. The special
+    // case is a measured, normal native Steam toplevel whose exact app label
+    // matches this launch AND whose peer is independently verified in the
+    // pinned scope. This is a mapped game, not a synthetic visible/fullscreen
+    // event; do not loosen the XWayland / generic-label / dialog paths.
+    fn exact_native_game(node: &Value, app: AppId) -> Option<u32> {
+        let expected = format!("steam_app_{app}");
+        if app == 0 || node["shell"] != "xdg_shell" || node["app_id"].as_str() != Some(expected.as_str())
+            || !matches!(node["type"].as_str(), Some("con" | "floating_con"))
+            || !matches!(node["fullscreen_mode"].as_u64(), Some(0 | 1))
+            || node["sticky"] == true
+            || node["scratchpad_state"].as_str().is_some_and(|s| s != "none")
+            || node["dialog"] == true || node["popup"] == true
+            || node["id"].as_u64().is_none_or(|id| id == 0)
+        { return None; }
+        for props in [node, &node["window_properties"]] {
+            if props["override_redirect"] == true || props["override_redirect"].as_u64() == Some(1)
+                || props.get("transient_for").is_some_and(|id| !id.is_null() && id.as_u64() != Some(0))
+                || ["window_role", "window_type", "shell_role", "xdg_role"].into_iter().any(|field| {
+                    props[field].as_str().is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(),
+                        "dialog" | "splash" | "popup" | "pop-up" | "utility" | "notification" |
+                        "popup_menu" | "menu" | "tooltip" | "xdg_popup"))
+                })
+            { return None; }
+        }
+        let size = |r: &Value| Some((r["width"].as_u64()?, r["height"].as_u64()?));
+        let rect = size(&node["rect"])?;
+        let geom = size(&node["geometry"]).unwrap_or(rect);
+        // Match the focus observer's ordinary minimum landscape game-client
+        // geometry, never any particular game's resolution.
+        if [rect, geom].into_iter().any(|(w,h)| w <= 1 || h <= 1)
+            || ![rect, geom].into_iter().any(|(w,h)| w >= 320 && h >= 200 && w > h)
+        { return None; }
+        u32::try_from(node["pid"].as_u64()?).ok().filter(|pid| *pid > 1)
+    }
+
+    pub(super) fn inspect_owned_snapshot(
+        views: &mut Views, app: AppId, tree: &Value, members: &BTreeSet<u32>,
+        flashes: &[(u64, u32)], is_main: impl Fn(u32) -> bool,
+    ) -> Windows {
+        // Only exact native candidates can add descendant peers. Validate each
+        // against the current pinned kernel scope, not the advertised app label.
+        let mut scope_members = members.clone();
+        let mut hidden = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        let mut stack = vec![tree];
+        if tree["type"] != "root" || !tree["nodes"].is_array() { return Windows::Unknown; }
+        while let Some(node) = stack.pop() {
+            if !node["type"].is_string() { return Windows::Unknown; }
+            if let Some(id) = node["id"].as_u64().filter(|&id| id != 0)
+                && !ids.insert(id)
+            { return Windows::Unknown; }
+            for key in ["nodes", "floating_nodes"] {
+                if let Some(list) = node.get(key) {
+                    let Some(list) = list.as_array() else { return Windows::Unknown };
+                    stack.extend(list);
+                }
+            }
+            if let Some(pid) = exact_native_game(node, app)
+                && is_main(pid)
+            {
+                scope_members.insert(pid);
+                if node["visible"] == false { hidden.insert(pid); }
+            }
+        }
+        let observed = views.inspect_snapshot(app, tree, &scope_members, flashes, &is_main);
+        // Re-read the candidate's membership / process identity after the
+        // normal inspection. The baseline scope check around this receipt is
+        // retained by Probe::wait_with. Do not claim a window was visible.
+        if observed == Windows::Other && hidden.into_iter().any(is_main) {
+            Windows::Game
+        } else {
+            observed
+        }
+    }
+
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::session::odin_tracking::{State, Change, Leader, Scope};
+        use std::time::Duration;
+
+        #[test]
+        fn hidden_exact_native_peer_in_owned_descendant_starts_only_its_game() {
+            use serde_json::json;
+            let mut game = json!({
+                "id": 55, "pid": 313, "type": "floating_con", "shell": "xdg_shell",
+                "app_id": "steam_app_42", "floating": "user_on", "window_properties": null,
+                "fullscreen_mode": 0, "focused": false, "visible": false,
+                "rect": {"x":636,"y":283,"width":648,"height":514}
+            });
+            let scene = |game: &Value| json!({"type":"root","id":1,"nodes":[{
+                "type":"workspace","id":3,"nodes":[],"floating_nodes":[game]
+            }]});
+            let members = BTreeSet::new(); // The game peer is in a child cgroup.
+            let owns = |pid| pid == 313;
+            let mut views = Views::default();
+            assert_ne!(views.inspect_snapshot(42, &scene(&game), &BTreeSet::from([313]), &[], owns), Windows::Game);
+            let observation = inspect_owned_snapshot(&mut Views::default(), 42, &scene(&game), &members, &[], owns);
+            assert_eq!(observation, Windows::Game);
+            let mut launch = State::default();
+            assert_eq!(launch.observe(Duration::ZERO, Leader::Live, Scope::Active, observation, false), Some(Change::Started));
+            // LaunchUpdate::Started is routed through Session::confirm_play into
+            // this public Event. The progress modal gates playing.is_none(),
+            // while qa_state running_game reads playing; verify both state edges.
+            let mut public = crate::State::default();
+            public.apply(&crate::Event::GameLaunching { app_id: 42 });
+            assert_eq!(public.launching, Some(42));
+            assert!(public.playing.is_none());
+            public.apply(&crate::Event::GameStarted { app_id: 42 });
+            assert!(public.launching.is_none());
+            assert_eq!(public.playing, Some(42));
+            assert_eq!(launch.observe(Duration::ZERO, Leader::Live, Scope::Active, observation, false), None);
+            assert_eq!(State::default().observe(Duration::ZERO, Leader::Live, Scope::Active, observation, true), None);
+
+            assert_ne!(inspect_owned_snapshot(&mut Views::default(), 42, &scene(&game), &members, &[], |_| false), Windows::Game);
+            assert_ne!(inspect_owned_snapshot(&mut Views::default(), 43, &scene(&game), &members, &[], owns), Windows::Game);
+            for (key,v) in [
+                ("window_role", json!("splash")), ("window_type", json!("dialog")),
+                ("xdg_role", json!("xdg_popup")), ("transient_for", json!(9)),
+                ("override_redirect", json!(true)), ("geometry", json!({"width":1,"height":1})),
+                ("rect", json!({"width":1,"height":1})),
+            ] {
+                let mut secondary = game.clone();
+                secondary[key] = v;
+                assert_ne!(inspect_owned_snapshot(&mut Views::default(), 42, &scene(&secondary), &members, &[], owns), Windows::Game, "{key}");
+            }
+            game["app_id"] = json!("generic");
+            assert_ne!(inspect_owned_snapshot(&mut Views::default(), 42, &scene(&game), &members, &[], owns), Windows::Game);
+        }
+
+    }
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_observer;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

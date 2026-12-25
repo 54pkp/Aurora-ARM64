@@ -104,6 +104,7 @@ struct Restore {
 enum Outcome {
     Parked(Lease),
     Promoted(View),
+    RetryNative(Reason),
     Restore(RestoreFlow),
 }
 
@@ -688,7 +689,7 @@ impl<S: CommandSocket> Events<S> {
                             match reason {
                                 Action::Focus(why) => {
                                     Ok::<Option<Outcome>, Box<dyn std::error::Error>>(
-                                        correct(&mut self.commands, watch, why).await?.map(Outcome::Promoted),
+                                        correct(&mut self.commands, watch, why).await?,
                                     )
                                 }
                                 Action::Park(game) => Ok(park(&mut self.commands, watch, game).await?.map(Outcome::Parked)),
@@ -759,6 +760,9 @@ impl<S: CommandSocket> Events<S> {
                                         Action::Restore,
                                     ));
                                 }
+                            }
+                            BoundedAction::Ok(Some(Outcome::RetryNative(why))) => {
+                                pending = Some((tokio::time::Instant::now() + Duration::from_millis(200), Action::Focus(why)));
                             }
                             BoundedAction::Ok(None) => {}
                             BoundedAction::TransientTimeout => {
@@ -1059,7 +1063,10 @@ impl<S: CommandSocket> Events<S> {
                         // evidence that the launcher actually regained focus.
                         launcher_restore_pending = false;
                     }
-                } else if event["change"] == "focus" && matches!(pending, Some((_, Action::Focus(Reason::Console { .. } | Reason::Return { .. } | Reason::RefocusGame { .. })))) {
+                } else if event["change"] == "focus" && (
+                    matches!(pending, Some((_, Action::Focus(Reason::Console { .. } | Reason::Return { .. } | Reason::RefocusGame { .. }))))
+                    || matches!(pending, Some((_, Action::Focus(why))) if watch.is_initial_native_retry(why))
+                ) {
                     pending = None;
                 }
             }
@@ -1402,11 +1409,16 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     commands: &mut S,
     watch: &mut Watch<F>,
     reason: Reason,
-) -> Result<Option<View>> {
+) -> Result<Option<Outcome>> {
     let tree = window_tree(commands).await?;
     if matches!(reason, Reason::RevealGameWindow { .. } | Reason::PromoteGameFullscreen { .. }) {
-        let Some(plan) = watch.presentation(&tree, reason) else { return Ok(None) };
-        if watch.presentation(&window_tree(commands).await?, reason).as_ref() != Some(&plan) { return Ok(None); }
+        let reason = watch.initial_native_reason(reason, &tree);
+        let Some(plan) = watch.presentation(&tree, reason) else {
+            return Ok(watch.retry_initial_native(reason, Instant::now()).then_some(Outcome::RetryNative(reason)));
+        };
+        if watch.presentation(&window_tree(commands).await?, reason).as_ref() != Some(&plan) {
+            return Ok(watch.retry_initial_native(reason, Instant::now()).then_some(Outcome::RetryNative(reason)));
+        }
         let mut lowered_any = false;
         if plan.lower_home
             && let Some(home) = plan.home
@@ -1439,7 +1451,7 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
             eprintln!("aurora-sway: {} con={} pid={}",
                 if main { "promote-game-fullscreen" } else { "reveal-game-window" },
                 plan.target.id, plan.target.pid);
-            return Ok(main.then_some(plan.target));
+            return Ok(main.then_some(Outcome::Promoted(plan.target)));
         }
         return Ok(None);
     }
