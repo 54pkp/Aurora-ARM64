@@ -347,7 +347,7 @@ impl QaAction {
     fn codes(self) -> (&'static str, &'static str) {
         match self {
             Self::Back => ("workshop.back", "Back"),
-            Self::Sync => ("workshop.sync", "Sync"),
+            Self::Sync => ("workshop.sync", "Sync now"),
             Self::Refresh => ("workshop.refresh", "Refresh"),
             Self::Browse => ("workshop.tab.browse", "Browse"),
             Self::Subscribed => ("workshop.tab.subscribed", "Subscribed"),
@@ -363,7 +363,7 @@ impl QaAction {
             Self::Unsubscribe => ("workshop.unsubscribe", "Unsubscribe"),
             Self::Dependency => ("workshop.open_dependency", "Open required item"),
             Self::CancelUnsubscribe => ("workshop.confirm.cancel", "Cancel"),
-            Self::ConfirmUnsubscribe => ("workshop.confirm.keep", "Unsubscribe and keep files"),
+            Self::ConfirmUnsubscribe => ("workshop.confirm.keep", "Unsubscribe and keep local files"),
         }
     }
 }
@@ -377,8 +377,15 @@ struct QaFrame {
 
 fn qa_record(frame: Option<&mut QaFrame>, ui: &Ui, id: Id, action: QaAction, hit: &super::Hit) {
     if let Some(frame) = frame.filter(|f| f.page.is_some() && !f.obscured)
-        && ui.is_enabled() && hit.response.is_some()
+        && ui.is_enabled()
+        && let Some(response) = hit.response.as_ref()
+        && response.rect.is_positive()
     {
+        // Explicit labels are fixed action names; never publish painted
+        // item titles, account/app/item IDs, or search text. The Workshop
+        // static ROOT projection remains the primary path on Odin; do not
+        // enable generic capture for this private page.
+        crate::bigpicture::qa_state::record_focus_label(id, response.rect, action.codes().1);
         frame.actions.push((id, action));
     }
 }
@@ -490,8 +497,7 @@ fn draw_unsubscribe_confirmation(
             theme.surface_hover,
         )
     };
-    let can_send = active
-        && online
+    let can_choose = online
         && access == AccessState::Ready
         && target.owner != 0
         && target.app != 0
@@ -511,11 +517,10 @@ fn draw_unsubscribe_confirmation(
     let mut y = heading_position.y + heading.size().y + padding;
     let mut rows = Vec::with_capacity(UnsubscribeChoice::ALL.len());
     for choice in UnsubscribeChoice::ALL {
-        let enabled = if choice == UnsubscribeChoice::Cancel {
-            active
-        } else {
-            can_send
-        };
+        // Active is false during a directional move. Keep valid controls
+        // registered then, but skip the unavailable confirm so an offline
+        // A press can never look like a native confirmation.
+        let enabled = choice == UnsubscribeChoice::Cancel || can_choose;
         let ink = if enabled { normal_ink } else { muted_ink };
         let mut job = egui::text::LayoutJob::simple(
             choice.label().to_owned(),
@@ -540,13 +545,11 @@ fn draw_unsubscribe_confirmation(
     let mut conflicting = false;
     for (choice, enabled, ink, rect, text) in rows {
         let id = choice.focus_id(target);
-        let hit = focus.item(
-            ui,
-            id,
-            rect,
-            ui.clip_rect(),
-            Place::Page,
-        );
+        let hit = if enabled {
+            focus.item(ui, id, rect, ui.clip_rect(), Place::Page)
+        } else {
+            inert_workshop_hit()
+        };
         if hit.focused && steam {
             focus.hide_ring();
         }
@@ -576,7 +579,7 @@ fn draw_unsubscribe_confirmation(
         p.with_clip_rect(clip).galley(text_position, text, draw_ink);
         // A controller press already in flight cannot activate a clipped
         // or disabled option. Treat competing inputs as no decision.
-        if hit.activated && enabled && readable {
+        if hit.activated && active && enabled && readable {
             conflicting |= chosen.replace(choice).is_some();
         }
     }
@@ -1356,6 +1359,64 @@ fn finish_list(bp: &mut BigPicture, activated: Option<ListAnchor>, now: f64, hei
     height
 }
 
+fn inert_workshop_hit() -> super::Hit {
+    super::Hit { focused: false, activated: false, glow: 0.0, response: None }
+}
+
+/// Register only real actions. Shared Muted buttons elsewhere intentionally
+/// retain focus; Workshop needs DPAD to step across them (offline/in-flight
+/// sync or subscription, first/last page) without landing on a no-op.
+/// Preserve the shared idle dimensions and colors for both skins.
+#[allow(clippy::too_many_arguments)]
+fn workshop_pill(
+    bp: &mut BigPicture, ui: &Ui, theme: &ui::Theme, s: f32, id: Id,
+    at: egui::Pos2, icon: Option<&str>, label: &str, kind: paint::Kind, action: QaAction,
+) -> (Rect, super::Hit) {
+    if kind != paint::Kind::Muted {
+        let (rect, hit) = super::button_with_theme(bp, ui, theme, s, id, at, 0.0, icon, label, kind, None);
+        qa_record(bp.workshop.qa_frame.as_mut(), ui, id, action, &hit);
+        return (rect, hit);
+    }
+    let slot = Rect::from_min_size(at, vec2(paint::pill_width(ui, icon.is_some(), label, s), 72.0 * s));
+    let hit = inert_workshop_hit();
+    if super::is_steam_skin(ui.ctx()) {
+        use crate::bigpicture::steam_skin::{SpMetrics, SpTypography};
+        let h = (50.0 * s).max(paint::MIN_HIT_TARGET_PX).min(slot.height());
+        let rect = Rect::from_center_size(slot.center(), vec2(slot.width(), h));
+        let p = ui.painter();
+        let radius = paint::radius(SpMetrics::RADIUS_SM * s);
+        p.rect_filled(rect, radius, SpPalette::GREYNEUTRAL_5);
+        p.rect_stroke(rect, radius, Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), StrokeKind::Inside);
+        let text = match (icon, label.is_empty()) {
+            (Some(ic), false) => format!("{ic}  {label}"),
+            (Some(ic), true) => ic.to_owned(),
+            (None, _) => label.to_owned(),
+        };
+        paint::line(p, rect.center(), Align2::CENTER_CENTER, &text, w::font_bold(SpTypography::FIELD_LABEL * s),
+            SpPalette::GREYNEUTRAL_10, (rect.width() - 20.0 * s).max(1.0));
+    } else {
+        paint::pill(ui, theme, slot, icon, label, kind, &hit, s, None);
+    }
+    (slot, hit)
+}
+
+fn workshop_tab_id(owner: SteamId, app: AppId, tab: WorkshopTab) -> Id {
+    let prefix = match tab {
+        WorkshopTab::Browse => "ws-tab-browse",
+        WorkshopTab::Subscribed => "ws-tab-sub",
+        WorkshopTab::History => "ws-tab-history",
+    };
+    Id::unique((prefix, owner, app))
+}
+
+fn step_workshop_tab(bp: &mut BigPicture, owner: SteamId, app: AppId, forward: bool) {
+    bp.workshop.active_tab = if forward { bp.workshop.active_tab.next() } else { bp.workshop.active_tab.prev() };
+    let target = workshop_tab_id(owner, app, bp.workshop.active_tab);
+    bp.focus.take_press();
+    bp.focus.redirect_direction(target);
+    bp.preferred = Some(target);
+}
+
 fn draw_pill_row(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -1377,8 +1438,7 @@ fn draw_pill_row(
             cx = x;
             cy += pill_h + gap;
         }
-        let (r, hit) = button(bp, ui, f, *id, pos2(cx, cy), 0.0, *icon, label, *kind, None);
-        qa_record(bp.workshop.qa_frame.as_mut(), ui, *id, *action, &hit);
+        let (r, hit) = workshop_pill(bp, ui, &f.t, s, *id, pos2(cx, cy), *icon, label, *kind, *action);
         if hit.activated {
             activated = Some(idx);
         }
@@ -1892,32 +1952,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 
     // LT / RT cycle Browse / Subscribed / History when not typing in OSK.
     if active && !bp.workshop.search_osk_open && f.lt != f.rt {
-        bp.workshop.active_tab = if f.rt {
-            bp.workshop.active_tab.next()
-        } else {
-            bp.workshop.active_tab.prev()
-        };
+        // An old item/search/pager may vanish when switching tabs. Land on
+        // the selected tab and discard any same-frame A press.
+        step_workshop_tab(bp, owner, app, f.rt);
         ui.ctx().request_repaint();
     }
 
     // Tab pills: Browse / Subscribed / History.
     let tabs = [
         (
-            Id::unique(("ws-tab-browse", owner, app)),
+            workshop_tab_id(owner, app, WorkshopTab::Browse),
             Some(icons::SEARCH),
             WorkshopTab::Browse.label(),
             if bp.workshop.active_tab == WorkshopTab::Browse { paint::Kind::Primary } else { paint::Kind::Secondary },
             QaAction::Browse,
         ),
         (
-            Id::unique(("ws-tab-sub", owner, app)),
+            workshop_tab_id(owner, app, WorkshopTab::Subscribed),
             Some(icons::CHECK),
             WorkshopTab::Subscribed.label(),
             if bp.workshop.active_tab == WorkshopTab::Subscribed { paint::Kind::Primary } else { paint::Kind::Secondary },
             QaAction::Subscribed,
         ),
         (
-            Id::unique(("ws-tab-history", owner, app)),
+            workshop_tab_id(owner, app, WorkshopTab::History),
             Some(icons::CLOCK),
             WorkshopTab::History.label(),
             if bp.workshop.active_tab == WorkshopTab::History { paint::Kind::Primary } else { paint::Kind::Secondary },
@@ -2217,6 +2275,122 @@ mod tests {
 
 
     #[test]
+    fn w105_workshop_real_pills_skip_muted_and_publish_static_actions() {
+        use crate::bigpicture::{focus::Dir, qa_state, steam_skin_switch::ActiveSkin};
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(950.0, 350.0));
+        let page = Page::Workshop(41, 11, None);
+        let back = Id::new("w105-back");
+        let sync = Id::new("w105-sync");
+        let browse = workshop_tab_id(41, 11, WorkshopTab::Browse);
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+            let mut bp = BigPicture::default();
+            bp.open(page.clone(), 1.0);
+            bp.focus.current = Some(back);
+            let mut time = 1.0;
+            let mut draw = |bp: &mut BigPicture, dir, press, muted| {
+                bp.workshop.qa_frame(true);
+                bp.workshop.qa_page(41, 11, None, true);
+                qa_state::begin_explicit_labels(true);
+                let _ = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), ..Default::default()
+                }, |ui| {
+                    bp.focus.begin(ui, dir, press);
+                    let (_, _) = workshop_pill(bp, ui, &theme, 1.0, back, pos2(15.0, 20.0),
+                        None, "Back", paint::Kind::Secondary, QaAction::Back);
+                    let (sync_rect, hit) = workshop_pill(bp, ui, &theme, 1.0, sync, pos2(280.0, 20.0),
+                        None, "Sync now", if muted { paint::Kind::Muted } else { paint::Kind::Primary }, QaAction::Sync);
+                    assert_eq!(bp.focus.exists(sync), !muted);
+                    if muted {
+                        assert!(!hit.activated && hit.response.is_none());
+                        assert!(bp.workshop.qa_focus_codes(&page, sync).is_none());
+                    } else {
+                        assert_eq!(bp.workshop.qa_focus_codes(&page, sync), Some(("workshop.sync", "Sync now")));
+                        assert_eq!(qa_state::lookup_explicit_label(Some(sync), sync_rect).as_deref(), Some("Sync now"));
+                    }
+                    let (_, _) = workshop_pill(bp, ui, &theme, 1.0, browse, pos2(570.0, 20.0),
+                        None, "Browse", paint::Kind::Secondary, QaAction::Browse);
+                    assert_eq!(bp.workshop.qa_focus_codes(&page, browse), Some(("workshop.tab.browse", "Browse")));
+                    bp.focus.end(&[back], back);
+                });
+                qa_state::begin_explicit_labels(false);
+                time += 0.12;
+            };
+            draw(&mut bp, None, false, true);
+            draw(&mut bp, Some(Dir::Right), false, true);
+            assert_eq!(bp.focus.current, Some(browse), "DPAD skips unavailable sync");
+            draw(&mut bp, Some(Dir::Left), false, true);
+            assert_eq!(bp.focus.current, Some(back));
+            draw(&mut bp, None, false, false);
+            draw(&mut bp, Some(Dir::Right), false, false);
+            assert_eq!(bp.focus.current, Some(sync), "available sync is reachable again");
+            draw(&mut bp, None, true, true);
+            assert_ne!(bp.focus.current, Some(sync), "pending sync cannot trap stale focus");
+        }
+    }
+
+    #[test]
+    fn w105_workshop_disabled_confirm_is_inert_and_cancel_remains_reachable() {
+        let theme = ui::Theme::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(540.0, 360.0));
+        let target = UnsubscribeTarget { owner: 41, app: 11, item: 7 };
+        let cancel = UnsubscribeChoice::Cancel.focus_id(target);
+        let keep = UnsubscribeChoice::Keep.focus_id(target);
+        let page = Page::Workshop(41, 11, Some(UNSUBSCRIBE_REVIEW));
+        let mut bp = BigPicture::default();
+        bp.workshop.qa_frame(true);
+        bp.workshop.qa_page(41,11,Some(UNSUBSCRIBE_REVIEW),true);
+        bp.focus.current = Some(keep);
+        let _ = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+            bp.focus.begin(ui,None,true);
+            let (_,decision) = draw_unsubscribe_confirmation(ui,&mut bp.focus,&theme,true,
+                pos2(10.0,8.0),480.0,1.0,target,AccessState::Ready,false,true,bp.workshop.qa_frame.as_mut());
+            assert!(decision.is_none());
+            assert!(!bp.focus.exists(keep));
+            assert!(bp.workshop.qa_focus_codes(&page,keep).is_none());
+            assert!(bp.focus.exists(cancel));
+            assert_eq!(bp.workshop.qa_focus_codes(&page,cancel),Some(("workshop.confirm.cancel","Cancel")));
+            bp.focus.end(&[cancel],cancel);
+        });
+        assert_eq!(bp.focus.current,Some(cancel));
+    }
+
+    #[test]
+    fn w105_workshop_static_subscribe_unsubscribe_labels_and_tab_no_replay() {
+        let theme = ui::Theme::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(880.0, 350.0));
+        let page = Page::Workshop(41,11,None);
+        let target = UnsubscribeTarget { owner:41, app:11, item:7 };
+        let mut bp=BigPicture::default();
+        bp.workshop.qa_frame(true);
+        bp.workshop.qa_page(41,11,None,true);
+        bp.focus.current=Some(Id::new("old-item"));
+        let _=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+            bp.focus.begin(ui,None,true);
+            step_workshop_tab(&mut bp,41,11,true);
+            let selected=workshop_tab_id(41,11,WorkshopTab::Subscribed);
+            let (_,hit)=workshop_pill(&mut bp,ui,&theme,1.0,selected,pos2(10.0,20.0),
+                None,"Subscribed",paint::Kind::Primary,QaAction::Subscribed);
+            assert_eq!(bp.focus.current,Some(selected));
+            assert!(!hit.activated,"A must not replay on the newly selected tab");
+            assert_eq!(bp.workshop.qa_focus_codes(&page,selected),Some(("workshop.tab.subscribed","Subscribed")));
+            let id=subscription_row(target);
+            let (_,hit)=workshop_pill(&mut bp,ui,&theme,1.0,id,pos2(310.0,20.0),
+                None,"Subscribe",paint::Kind::Play,QaAction::Subscribe);
+            assert!(!hit.activated);
+            assert_eq!(bp.workshop.qa_focus_codes(&page,id),Some(("workshop.subscribe","Subscribe")));
+            let other=Id::new("unsub");
+            workshop_pill(&mut bp,ui,&theme,1.0,other,pos2(560.0,20.0),None,"Unsubscribe",
+                paint::Kind::Danger,QaAction::Unsubscribe);
+            assert_eq!(bp.workshop.qa_focus_codes(&page,other),Some(("workshop.unsubscribe","Unsubscribe")));
+        });
+    }
+
+    #[test]
     fn bigpicture_workshop_unsubscribe_renders_both_choices_and_routes_real_input() {
         use crate::bigpicture::focus::{Dir, Focus};
         use egui::{Event as Input, PointerButton};
@@ -2396,7 +2570,7 @@ mod tests {
 
         for (choice, expected) in [
             (UnsubscribeChoice::Cancel, ("workshop.confirm.cancel", "Cancel")),
-            (UnsubscribeChoice::Keep, ("workshop.confirm.keep", "Unsubscribe and keep files")),
+            (UnsubscribeChoice::Keep, ("workshop.confirm.keep", "Unsubscribe and keep local files")),
         ] {
             bp.workshop.qa_frame(true);
             bp.workshop.qa_page(target.owner, target.app, Some(UNSUBSCRIBE_REVIEW), true);
