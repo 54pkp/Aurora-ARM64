@@ -1975,6 +1975,18 @@ fn wrap_focus_target(caps: &[(Id, Rect)], current: Option<Id>, dir: Dir) -> Opti
     let cur_id = current?;
     let (_, from) = caps.iter().find(|(id, _)| *id == cur_id)?;
     let row_tol = (from.height() * 0.5).max(8.0);
+    // Horizontal wrapping is only legal at the actual end of this row.
+    // Interior keys still use Focus's normal directional navigation.
+    if matches!(dir, Dir::Left | Dir::Right) && caps.iter().any(|(_, r)| {
+        (r.center().y - from.center().y).abs() <= row_tol
+            && match dir {
+                Dir::Left => r.center().x < from.center().x,
+                Dir::Right => r.center().x > from.center().x,
+                _ => false,
+            }
+    }) {
+        return None;
+    }
     let target = match dir {
         Dir::Left => caps
             .iter()
@@ -2570,10 +2582,13 @@ fn draw_panel(
 
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
     panel_ui.set_clip_rect(panel.intersect(screen));
+    let before_step = state.focus.current;
     state.focus.begin(&panel_ui, input.dir, input.confirm);
+    // Compact Steam keys can also match Focus's chip-strip fallback, which
+    // advances to a different row. At a keyboard edge the same row wins.
     if let Some(dir) = input.dir
-        && !state.focus.moved
-        && let Some(wrapped) = wrap_focus_target(&state.last_caps, state.focus.current, dir)
+        && (!state.focus.moved || matches!(dir, Dir::Left | Dir::Right))
+        && let Some(wrapped) = wrap_focus_target(&state.last_caps, before_step, dir)
     {
         state.focus.current = Some(wrapped);
         state.focus.moved = true;
@@ -6899,6 +6914,12 @@ mod tests {
         state.focus.current = Some(row0_right);
         assert!(step(&mut state, 1.34, OskInput { dir: Some(Dir::Right), ..Default::default() }).is_empty());
         assert_eq!(state.focus.current, Some(row0_left));
+        assert!(step(&mut state, 1.36, OskInput { dir: Some(Dir::Right), ..Default::default() }).is_empty());
+        assert_eq!(state.focus.current, Some(Id::unique(("bp-osk-k", 0usize, 1usize))));
+        assert!(step(&mut state, 1.38, OskInput { dir: Some(Dir::Left), ..Default::default() }).is_empty());
+        assert_eq!(state.focus.current, Some(row0_left));
+        assert!(step(&mut state, 1.40, OskInput { dir: Some(Dir::Left), ..Default::default() }).is_empty());
+        assert_eq!(state.focus.current, Some(row0_right));
         state.focus.current = Some(first_word);
         assert!(step(&mut state, 1.44, OskInput { dir: Some(Dir::Left), ..Default::default() }).is_empty());
         assert_eq!(state.focus.current, Some(next_page));
