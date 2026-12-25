@@ -1,6 +1,7 @@
 //! Local per-game screenshot gallery. Legacy shared pictures require an explicit
 //! source toggle and remain read-only.
 use super::*;
+#[cfg(test)]
 use crate::bigpicture::steam_skin_switch::ActiveSkin;
 use crate::bigpicture::steam_skin_views::{
     self, LOCAL_ONLY_BADGE_TEXT, MediaFilterState, MediaItemView,
@@ -26,12 +27,7 @@ use tokio::sync::oneshot;
 const PAGE_SIZE: usize = 8;
 const MIN_MEDIA_ACTION_PILL_HEIGHT: f32 = 44.0;
 
-fn is_steam_skin(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))
-            == Some(ActiveSkin::SteamGameMode)
-    })
-}
+use crate::bigpicture::steam_skin_switch::is_steam_skin_ctx as is_steam_skin;
 
 /// Compute `(row_pitch, pill_height, vertical_gap)` for Media action pills,
 /// enforcing a handheld-ergonomic `>= 44 px` pill height (Scene 9 / Stage 2 QoL).
@@ -2917,8 +2913,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
             let mut dismissed_outside = false;
             if steam_skin {
-                ui.painter().rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
-                let chrome = super::super::steam_ui::primitives::sp_modal_dialog_shell(ui, area, card, 1.0, s);
+                let chrome = zoo::paint_d01_modal_shell(ui, area, card, 1.0, s, ui.is_enabled());
                 dismissed_outside = chrome.dismissed_outside;
             }
             let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
@@ -5540,7 +5535,6 @@ mod tests {
     #[test]
     fn steam_3col_16_9_gallery_geometry_and_local_only_badge_invariants() {
         let ctx = egui::Context::default();
-        assert!(!is_steam_skin(&ctx));
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
         });

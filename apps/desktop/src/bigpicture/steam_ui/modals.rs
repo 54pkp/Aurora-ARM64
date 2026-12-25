@@ -1104,16 +1104,9 @@ fn draw_confirm_modal_with_style(
     let content_h = pad_y + title_h + 12.0 * s + body_h + warning_h + button_gap_y + btn_h + pad_y;
     let card = centered_card(screen, card_w, content_h, s);
 
-    if uninstall {
-        // Flat o-52/o-57 regions retain ~15% of their original brightness.
-        // Compose ~75% extra black with the shared 40% black scrim. This is
-        // dimming only, not a substitute for the official compositor blur.
-        let extent = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
-        ui.painter().with_clip_rect(screen).rect_filled(
-            screen, CornerRadius::ZERO, Color32::from_black_alpha((191.0 * extent).round() as u8),
-        );
-    }
-    let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, extent, s);
+    // The D01 shell owns the entire backdrop: a same-frame blur followed by
+    // one 85% veil. Never darken the captured background a second time.
+    let chrome = zoo::paint_d01_modal_shell(ui, screen, card, extent, s, active);
     let clip = card.intersect(screen);
     let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, card.height());
     let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
@@ -1359,7 +1352,7 @@ pub(crate) fn draw_pin_modal(
     let label_x = key_x;
     let label_width = inner_w;
     let dot_center = card.center().x;
-    let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, 1.0, s);
+    let chrome = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, ui.is_enabled());
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
     let mut y = card.top() + pad;
@@ -4017,7 +4010,9 @@ mod tests {
         assert!(texts.contains(&spec.warning_callout.as_deref().unwrap()));
         assert!(shapes.iter().all(|shape| !matches!(shape, egui::Shape::Rect(r)
             if r.fill == SpPalette::GREYNEUTRAL_5)));
-        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+        assert_eq!(shapes.iter().filter(|shape| matches!(shape, egui::Shape::Rect(r)
+            if r.rect == screen && r.fill == Color32::from_black_alpha(217))).count(), 1);
+        assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
             if r.rect == screen && r.fill == Color32::from_black_alpha(191))));
 
         // Moving the focus may show danger red but cannot accept automatically.
@@ -4394,6 +4389,55 @@ mod tests {
         assert_eq!(active_pin_error_secs(Some(start), start + Duration::from_millis(500), false), None);
         let elapsed = active_pin_error_secs(Some(start), middle, false).unwrap();
         assert!(pin_error_shake_offset_px(elapsed, false).abs() > 0.0);
+    }
+
+    #[test]
+    fn w112_d01_confirm_and_pin_submit_one_real_blur_before_one_veil() {
+        let ctx = egui::Context::default();
+        let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+        // This is a paint-list test, never a GL invocation. The sampler's
+        // existing process opt-in stays authoritative, including for tests.
+        let enabled = std::env::var_os("AURORA_EXPERIMENTAL_POWER_BACKDROP").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let bounds = screen();
+        let spec = uninstall_confirm_spec(42, "Fixture", "72 MB", "fixture-copy".to_owned(), false);
+        let pin = PinModalViewSpec {
+            purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
+            input_mode: PinInputMode::Numeric, entered_len: 0,
+            focused_cell: KeypadCell::Digit(5), locked_out: false,
+            feedback: None, error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck,
+        };
+        for view in 0..3 {
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                if view == 2 {
+                    // The opening input is not armed, but the first visible
+                    // PIN frame must already have the correct backdrop.
+                    let event = draw_pin_modal(ui, bounds, 1.0, false, &pin);
+                    assert!(event.clicked_cell.is_none() && !event.dismissed_outside);
+                } else {
+                    focus.begin(ui, None, false);
+                    let draw = if view == 0 { draw_confirm_modal } else { draw_uninstall_confirm_modal };
+                    let event = draw(ui, &mut focus, &mut scroll, bounds, 1.0, 1.0, 0.0, true, &spec);
+                    assert!(!event.confirm_activated && !event.cancel_activated);
+                }
+            });
+            out.textures_delta.clear();
+            let shapes = flat_shapes(&out);
+            let callbacks: Vec<_> = shapes.iter().enumerate().filter_map(|(i, shape)| {
+                matches!(shape, egui::Shape::Callback(cb) if cb.rect == bounds
+                    && cb.callback.is::<eframe::egui_glow::CallbackFn>()).then_some(i)
+            }).collect();
+            let veils: Vec<_> = shapes.iter().enumerate().filter_map(|(i, shape)| {
+                matches!(shape, egui::Shape::Rect(r) if r.rect == bounds && r.fill == Color32::from_black_alpha(217)).then_some(i)
+            }).collect();
+            assert_eq!(callbacks.len(), usize::from(enabled), "view {view}: callback count");
+            assert_eq!(veils.len(), 1, "view {view}: veil count");
+            if let Some(&callback) = callbacks.first() {
+                assert!(callback < veils[0], "blur must sample the undimmed frame");
+            }
+        }
     }
 
     #[test]

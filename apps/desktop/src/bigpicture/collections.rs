@@ -1802,7 +1802,7 @@ fn create_preview_layout(view: Rect, scale: f32) -> Option<[Rect; 5]> {
 // provider, Shelf, extension-action list, draft field or save operation.
 fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut PreviewInput,
     screen: Rect, scale: f32, cancel_id: Id) -> Option<bool> {
-    use super::steam_ui::primitives::{sp_modal_dialog_shell, sp_row_info, sp_button, SpButtonKind};
+    use super::steam_ui::primitives::{sp_row_info, sp_button, SpButtonKind};
 
     let active = preview_ui_active(ui);
     let Some([card, title, name, disabled, cancel]) = create_preview_layout(screen, scale) else {
@@ -1823,7 +1823,7 @@ fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut
         inactive_ui.disable();
         &inactive_ui
     };
-    let chrome = sp_modal_dialog_shell(paint_ui, screen, card, 1.0, scale);
+    let chrome = zoo::paint_d01_modal_shell(paint_ui, screen, card, 1.0, scale, active);
     let p = paint_ui.painter().with_clip_rect(card);
     let title_scale = (title.height() / 36.0).min(scale);
     super::paint::line(&p, title.left_center(), Align2::LEFT_CENTER, t!("New collection"),

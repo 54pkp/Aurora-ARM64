@@ -1374,13 +1374,7 @@ fn detail_main_button_reflects_failed_and_paused_download_issue() {
     assert!(matches!(kind_p, Kind::Secondary));
 }
 
-/// Detect whether the Steam Game Mode skin is currently active.
-fn is_steam_skin(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<super::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
-            == Some(super::steam_skin_switch::ActiveSkin::SteamGameMode)
-    })
-}
+use crate::bigpicture::steam_skin_switch::is_steam_skin_ctx as is_steam_skin;
 
 /// True interface accessibility high-contrast setting, decoupled from the
 /// FPS-counter ink preference (`fps_high_contrast`).
@@ -15919,9 +15913,8 @@ mod steam_skin_screens_tests {
     use super::super::steam_ui::{detail as steam_detail, library as steam_library};
 
     #[test]
-    fn active_skin_detection_defaults_to_aurora_and_toggles_cleanly() {
+    fn active_skin_detection_follows_explicit_steam_and_legacy_contexts() {
         let ctx = egui::Context::default();
-        assert!(!is_steam_skin(&ctx), "AuroraDefault must be active when unset");
 
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         assert!(is_steam_skin(&ctx));

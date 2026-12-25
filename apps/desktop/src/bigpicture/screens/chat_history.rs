@@ -26,14 +26,7 @@ pub(super) const STEAM_WARNING_AMBER: egui::Color32 = SpPalette::AMBER;
 pub(super) const STEAM_DANGER_RED: egui::Color32 = egui::Color32::from_rgb(0xE9, 0x3D, 0x82);
 pub(super) const STEAM_ACCENT_BLUE: egui::Color32 = SpPalette::BLUE_8;
 
-/// Returns `true` when the active Big Picture skin is `ActiveSkin::SteamGameMode`.
-#[inline]
-pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
-            == Some(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode)
-    })
-}
+pub(super) use crate::bigpicture::steam_skin_switch::is_steam_skin_ctx as is_steam_skin;
 
 /// Resolve friend status accent color: exact Steam Game Mode hex values
 /// (`#90ba3c` In-Game / `#57cbde` Online / `#898989` Offline) when `steam_skin`
@@ -1055,9 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn wave9b_unset_skin_stays_aurora_default() {
-        let ctx = egui::Context::default();
-        assert!(!is_steam_skin(&ctx));
+    fn wave9b_chat_pane_surfaces_remain_distinct() {
         assert_eq!(pane_surfaces(false),
             (egui::Color32::from_black_alpha(64), egui::Color32::from_black_alpha(90)));
         assert_eq!(pane_surfaces(true), (STEAM_ROSTER_BG, STEAM_TRANSCRIPT_BG));
@@ -1364,9 +1355,8 @@ mod tests {
         assert_eq!(bubble_fill(true, &theme, false), theme.accent.gamma_multiply(0.55));
         assert_eq!(pane_surfaces(true), (STEAM_ROSTER_BG, STEAM_TRANSCRIPT_BG));
 
-        // Skin detection reads aurora_active_skin temp state cleanly.
+        // Explicit per-frame contexts use the shared resolver.
         let ctx = egui::Context::default();
-        assert!(!is_steam_skin(&ctx));
         ctx.data_mut(|d| {
             d.insert_temp(
                 egui::Id::unique("aurora_active_skin"),
