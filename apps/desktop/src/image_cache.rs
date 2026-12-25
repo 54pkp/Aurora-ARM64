@@ -91,7 +91,7 @@ pub struct ImageCache {
     dir: PathBuf,
     rt: tokio::runtime::Handle,
     http: reqwest::Client,
-    trusted_http: reqwest::Client,
+    trusted_http: TrustedHttpsClient,
     slots: Arc<tokio::sync::Semaphore>,
     entries: Arc<Mutex<HashMap<String, Entry>>>,
     /// Monotonic generation bumped on `forget_all()` (including `trim_for_game_launch`)
@@ -164,7 +164,7 @@ impl ImageCache {
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(build_http_client);
-        static TRUSTED_HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(build_trusted_https_client);
+        static TRUSTED_HTTP: std::sync::LazyLock<TrustedHttpsClient> = std::sync::LazyLock::new(build_trusted_https_client);
         static TRIMMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         let http = HTTP.clone();
         let trusted_http = TRUSTED_HTTP.clone();
@@ -388,7 +388,7 @@ impl BytesLoader for ImageCache {
             let parsed = match validate_image_url(source) {
                 Ok(u) => u,
                 Err(err) => {
-                    tracing::warn!("image_cache: blocked image URL {uri}: {err}");
+                    tracing::warn!("image_cache: blocked image URL: {err}");
                     insert_cache_entry(
                         &mut map,
                         uri.to_string(),
@@ -405,7 +405,11 @@ impl BytesLoader for ImageCache {
         let (uri, ctx) = (uri.to_string(), ctx.clone());
         let cache_dir = self.dir.clone();
         let path = self.dir.join(Self::key(source));
-        let http = if trusted_cdn { self.trusted_http.clone() } else { self.http.clone() };
+        let (http, trusted_proxy) = if trusted_cdn {
+            (self.trusted_http.client.clone(), self.trusted_http.proxy.clone())
+        } else {
+            (Some(self.http.clone()), None)
+        };
         let (slots, entries, generation, rt_handle) = (
             self.slots.clone(),
             self.entries.clone(),
@@ -483,6 +487,12 @@ impl BytesLoader for ImageCache {
             if generation.load(Ordering::Acquire) != load_epoch {
                 return;
             }
+            let Some(http) = http else {
+                if !has_saved {
+                    done(Entry::Failed { err: "trusted image client unavailable".into(), at: std::time::Instant::now(), disk_cached: false });
+                }
+                return;
+            };
             let mut req = http.get(&uri);
             if has_saved {
                 if let Some(etag) = &meta.etag {
@@ -493,16 +503,11 @@ impl BytesLoader for ImageCache {
                 }
             }
             match req.send().await {
-                Ok(resp) if resp.remote_addr().is_some_and(|a| {
-                    if is_trusted_https_steam_cdn_url(resp.url()) {
-                        !is_allowed_trusted_cdn_ip(a.ip())
-                    } else {
-                        !is_public_ip(a.ip())
-                    }
-                }) => {
-                    if let Some(addr) = resp.remote_addr() {
-                        tracing::warn!("image_cache: blocked response from non-public IP {addr} for {uri}");
-                    }
+                Ok(resp) if !image_response_peer_allowed(
+                    trusted_cdn, resp.url(), resp.remote_addr(), trusted_proxy.as_deref(),
+                ) => {
+                    // Do not include destination/proxy URLs or credentials in diagnostics.
+                    tracing::warn!("image_cache: blocked response from unexpected image peer");
                     if !has_saved {
                         done(Entry::Failed { err: "blocked non-public image host".into(), at: std::time::Instant::now(), disk_cached: false });
                     }
@@ -1003,25 +1008,150 @@ fn is_trusted_https_steam_cdn_url(url: &reqwest::Url) -> bool {
         && url.host_str().is_some_and(is_trusted_steam_cdn_host)
 }
 
+/// The exact literal loopback HTTP(S) proxy selected when the trusted client
+/// is built. No environment reread at response time; do not infer a proxy
+/// from an arbitrary non-public remote address. The URL is never logged.
+#[derive(Clone)]
+struct TrustedProxyPolicy {
+    url: reqwest::Url,
+    peer: std::net::SocketAddr,
+    no_proxy: Vec<String>,
+}
+
+impl TrustedProxyPolicy {
+    fn from_env() -> Option<Self> {
+        if std::env::var_os("REQUEST_METHOD").is_some() {
+            return None; // match Reqwest's CGI environment proxy safety gate
+        }
+        let first = |names: &[&str]| names.iter().find_map(|n| std::env::var(n).ok());
+        let https = first(&["HTTPS_PROXY", "https_proxy"]);
+        let all = first(&["ALL_PROXY", "all_proxy"]);
+        let no = first(&["NO_PROXY", "no_proxy"]);
+        Self::from_values(https.as_deref(), all.as_deref(), no.as_deref())
+    }
+
+    fn from_values(https: Option<&str>, all: Option<&str>, no: Option<&str>) -> Option<Self> {
+        // Reqwest 0.13's HTTPS route uses HTTPS_PROXY then ALL_PROXY, never
+        // HTTP_PROXY alone. If an explicitly supplied HTTPS value is not a
+        // recognized literal loopback proxy, retain the normal client path
+        // without granting an exception from some other inactive variable.
+        let raw = https.filter(|s| !s.is_empty()).or(all)?;
+        if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+            return None;
+        }
+        let url = if raw.contains("://") {
+            reqwest::Url::parse(raw).ok()?
+        } else {
+            reqwest::Url::parse(&format!("http://{raw}")).ok()?
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty() || url.password().is_some()
+            || url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+            return None;
+        }
+        let host = url.host_str()?;
+        let ip = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host)
+            .parse::<std::net::IpAddr>().ok()?;
+        if !ip.is_loopback() {
+            return None;
+        }
+        let port = url.port_or_known_default()?;
+        if port == 0 { return None; }
+        let no_proxy = no.unwrap_or_default().split(',').map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase()).collect();
+        Some(Self { url, peer: std::net::SocketAddr::new(ip, port), no_proxy })
+    }
+
+    fn bypasses(&self, host: &str) -> bool {
+        // The only destinations eligible for this policy are DNS hostnames
+        // in the trusted Steam HTTPS allowlist. Reqwest NO_PROXY IP/CIDR
+        // entries therefore cannot match; domain and wildcard rules can.
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.no_proxy.iter().any(|entry| {
+            if entry == "*" { return true; }
+            let domain = entry.trim_start_matches('.').trim_end_matches('.');
+            !domain.is_empty() && (host == domain
+                || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.')))
+        })
+    }
+
+    fn applies_to(&self, destination: &reqwest::Url) -> bool {
+        validate_parsed_image_url(destination).is_ok()
+            && is_trusted_https_steam_cdn_url(destination)
+            && destination.host_str().is_some_and(|host| !self.bypasses(host))
+    }
+}
+
+#[derive(Clone)]
+struct TrustedHttpsClient {
+    // Building a restricted client must not silently fall back to an unrestricted
+    // default client (which would lose DNS, TLS-only and redirect guards).
+    client: Option<reqwest::Client>,
+    proxy: Option<Arc<TrustedProxyPolicy>>,
+}
+
+fn image_response_peer_allowed(
+    started_trusted: bool,
+    destination: &reqwest::Url,
+    remote: Option<std::net::SocketAddr>,
+    configured_proxy: Option<&TrustedProxyPolicy>,
+) -> bool {
+    if validate_parsed_image_url(destination).is_err() {
+        return false;
+    }
+    let trusted_destination = is_trusted_https_steam_cdn_url(destination);
+    if started_trusted && !trusted_destination {
+        return false; // defense in depth for a redirect that escaped policy
+    }
+    let Some(peer) = remote else {
+        return false; // an unknown peer cannot attest a public/direct or proxy route
+    };
+    if started_trusted
+        && let Some(proxy) = configured_proxy
+        && proxy.applies_to(destination)
+    {
+        // Proxy::custom below uses this same frozen predicate for every
+        // destination, including redirects. Active proxy routes require the
+        // exact configured IP AND port, even if a different peer is public.
+        return peer == proxy.peer;
+    }
+    // Keep the established DNS/TLS-bound Steam TUN fake-IP compatibility
+    // and ordinary (non-Steam) public-only behavior. No proxy exception.
+    if trusted_destination {
+        is_allowed_trusted_cdn_ip(peer.ip())
+    } else {
+        is_public_ip(peer.ip())
+    }
+}
+
+fn validate_trusted_redirect(url: &reqwest::Url) -> Result<(), String> {
+    validate_parsed_image_url(url)?;
+    if !is_trusted_https_steam_cdn_url(url) {
+        return Err("refusing redirect off trusted HTTPS Steam CDN".into());
+    }
+    Ok(())
+}
+
 fn build_http_client() -> reqwest::Client {
     let redirect = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
-            tracing::warn!("image_cache: blocked redirect (too many redirects) to {}", attempt.url());
+            tracing::warn!("image_cache: blocked redirect (too many redirects)");
             return attempt.error("too many redirects");
         }
         if let Err(err) = validate_parsed_image_url(attempt.url()) {
-            tracing::warn!("image_cache: blocked redirect to {}: {err}", attempt.url());
+            tracing::warn!("image_cache: blocked redirect: {err}");
             return attempt.error(err);
         }
         if let Some(origin) = attempt.previous().first() {
             if origin.scheme() == "https" && attempt.url().scheme() != "https" {
-                tracing::warn!("image_cache: blocked HTTPS-to-HTTP redirect from {origin} to {}", attempt.url());
+                tracing::warn!("image_cache: blocked HTTPS-to-HTTP redirect");
                 return attempt.error("refusing HTTPS-to-HTTP image redirect");
             }
             if origin.host_str().is_some_and(is_trusted_steam_cdn_host)
                 && !attempt.url().host_str().is_some_and(is_trusted_steam_cdn_host)
             {
-                tracing::warn!("image_cache: blocked redirect off Steam CDN from {origin} to {}", attempt.url());
+                tracing::warn!("image_cache: blocked redirect off Steam CDN");
                 return attempt.error("refusing redirect off Steam CDN");
             }
         }
@@ -1036,30 +1166,39 @@ fn build_http_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-fn build_trusted_https_client() -> reqwest::Client {
+fn build_trusted_https_client() -> TrustedHttpsClient {
     let redirect = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
-            tracing::warn!("image_cache: blocked Steam CDN redirect (too many redirects) to {}", attempt.url());
+            tracing::warn!("image_cache: blocked Steam CDN redirect (too many redirects)");
             return attempt.error("too many redirects");
         }
-        if let Err(err) = validate_parsed_image_url(attempt.url()) {
-            tracing::warn!("image_cache: blocked Steam CDN redirect to {}: {err}", attempt.url());
+        if let Err(err) = validate_trusted_redirect(attempt.url()) {
+            tracing::warn!("image_cache: blocked Steam CDN redirect: {err}");
             return attempt.error(err);
-        }
-        if !is_trusted_https_steam_cdn_url(attempt.url()) {
-            tracing::warn!("image_cache: blocked redirect off trusted HTTPS Steam CDN to {}", attempt.url());
-            return attempt.error("refusing redirect off trusted HTTPS Steam CDN");
         }
         attempt.follow()
     });
-    reqwest::Client::builder()
+    let proxy = TrustedProxyPolicy::from_env().map(Arc::new);
+    let mut builder = reqwest::Client::builder()
         .user_agent(concat!("Aurora/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .https_only(true)
         .redirect(redirect)
-        .dns_resolver(Arc::new(TrustedSteamCdnDnsResolver))
-        .build()
-        .unwrap_or_default()
+        .dns_resolver(Arc::new(TrustedSteamCdnDnsResolver));
+    if let Some(policy) = &proxy {
+        let policy = policy.clone();
+        // Explicit custom proxy also disables automatic/system proxy selection.
+        // The response guard and request selection share the very same Arc;
+        // a NO_PROXY redirect is direct and cannot claim the loopback exception.
+        builder = builder.no_proxy().proxy(reqwest::Proxy::custom(move |destination| {
+            policy.applies_to(destination).then(|| policy.url.clone())
+        }));
+    }
+    // Without an eligible literal proxy preserve Reqwest's existing behavior,
+    // but no private/loopback peer exemption is granted.
+    let client = builder.build().ok();
+    let proxy = if client.is_some() { proxy } else { None };
+    TrustedHttpsClient { client, proxy }
 }
 
 fn validate_image_url(uri: &str) -> Result<reqwest::Url, String> {
@@ -1224,6 +1363,93 @@ mod tests {
         for blocked_ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "169.254.169.254", "fe80::1", "0.0.0.0", "::", "224.0.0.1", "255.255.255.255"] {
             let ip: std::net::IpAddr = blocked_ip.parse().unwrap();
             assert!(!is_allowed_trusted_cdn_ip(ip), "must reject disallowed trusted CDN IP: {blocked_ip}");
+        }
+    }
+
+    #[test]
+    fn configured_steam_https_loopback_proxy_peer_must_match_exactly() {
+        let dest = reqwest::Url::parse("https://avatars.steamstatic.com/test.png").unwrap();
+        let p = TrustedProxyPolicy::from_values(Some("http://127.0.0.1:27891"), None, None).unwrap();
+        let matching = "127.0.0.1:27891".parse().unwrap();
+        assert!(p.applies_to(&dest));
+        assert!(image_response_peer_allowed(true, &dest, Some(matching), Some(&p)));
+        for peer in ["127.0.0.1:27890", "127.0.0.2:27891", "[::1]:27891",
+                     "10.0.0.1:27891", "1.1.1.1:443", "169.254.169.254:27891"] {
+            assert!(!image_response_peer_allowed(true, &dest, Some(peer.parse().unwrap()), Some(&p)), "{peer}");
+        }
+        assert!(!image_response_peer_allowed(true, &dest, None, Some(&p)));
+        assert!(!image_response_peer_allowed(true, &dest, Some(matching), None));
+        assert!(!image_response_peer_allowed(false, &dest, Some(matching), Some(&p)));
+        let ipv6 = TrustedProxyPolicy::from_values(Some("http://[::1]:29876"), None, None).unwrap();
+        assert!(image_response_peer_allowed(true, &dest, Some("[::1]:29876".parse().unwrap()), Some(&ipv6)));
+        assert!(!image_response_peer_allowed(true, &dest, Some("[::1]:29877".parse().unwrap()), Some(&ipv6)));
+    }
+
+    #[test]
+    fn trusted_proxy_selection_honors_precedence_and_rejects_unverified_proxy_config() {
+        let url = reqwest::Url::parse("https://avatars.steamstatic.com/a.png").unwrap();
+        let p = TrustedProxyPolicy::from_values(Some("127.0.0.1:8721"), Some("http://127.0.0.1:8722"), None).unwrap();
+        assert_eq!(p.peer, "127.0.0.1:8721".parse::<std::net::SocketAddr>().unwrap());
+        let all = TrustedProxyPolicy::from_values(None, Some("http://127.0.0.1:8722"), None).unwrap();
+        assert!(all.applies_to(&url));
+        assert_eq!(all.peer, "127.0.0.1:8722".parse::<std::net::SocketAddr>().unwrap());
+        assert!(TrustedProxyPolicy::from_values(None, None, None).is_none());
+        for invalid in ["http://localhost:8721", "http://10.0.0.8:8721", "http://127.0.0.1:0",
+                        "socks5://127.0.0.1:8721", "http://user:pass@127.0.0.1:8721",
+                        "http://127.0.0.1:8721/other", "http://127.0.0.1:8721?x=y",
+                        "http://127.0.0.1:8721\n"] {
+            assert!(TrustedProxyPolicy::from_values(Some(invalid), Some("http://127.0.0.1:8722"), None).is_none());
+        }
+    }
+
+    #[test]
+    fn trusted_proxy_no_proxy_is_same_request_and_response_policy_even_after_redirect() {
+        let from = reqwest::Url::parse("https://shared.fastly.steamstatic.com/a.jpg").unwrap();
+        let to = reqwest::Url::parse("https://avatars.steamstatic.com/b.jpg").unwrap();
+        let p = TrustedProxyPolicy::from_values(Some("http://127.0.0.1:1234"), None,
+            Some("localhost, .AVATARS.steamstatic.com, 127.0.0.0/8")).unwrap();
+        let peer = Some("127.0.0.1:1234".parse().unwrap());
+        assert!(p.applies_to(&from));
+        assert!(image_response_peer_allowed(true, &from, peer, Some(&p)));
+        assert!(validate_trusted_redirect(&to).is_ok());
+        assert!(!p.applies_to(&to));
+        assert!(!image_response_peer_allowed(true, &to, peer, Some(&p)));
+        assert!(image_response_peer_allowed(true, &to, Some("1.1.1.1:443".parse().unwrap()), Some(&p)));
+        // Established same-host TLS/TUN fake-IP behavior on direct route preserved.
+        assert!(image_response_peer_allowed(true, &to, Some("198.18.0.1:443".parse().unwrap()), Some(&p)));
+        assert!(!image_response_peer_allowed(false, &reqwest::Url::parse("https://example.com/a.png").unwrap(),
+            Some("198.18.0.1:443".parse().unwrap()), Some(&p)));
+        let wildcard = TrustedProxyPolicy::from_values(Some("127.0.0.1:1234"), None, Some("*")).unwrap();
+        assert!(!wildcard.applies_to(&from));
+        assert!(!image_response_peer_allowed(true, &from, peer, Some(&wildcard)));
+        let wrong_suffix = TrustedProxyPolicy::from_values(Some("127.0.0.1:1234"), None, Some("tar.steamstatic.com")).unwrap();
+        assert!(wrong_suffix.applies_to(&to));
+    }
+
+    #[test]
+    fn configured_proxy_does_not_waive_destination_or_redirect_ssrf_guards() {
+        let p = TrustedProxyPolicy::from_values(Some("http://127.0.0.1:4499"), None, None).unwrap();
+        let peer = Some("127.0.0.1:4499".parse().unwrap());
+        for bad in [
+            "http://127.0.0.1/a.png", "https://127.0.0.1/a.png",
+            "https://[::1]/a.png", "https://localhost/a.png",
+            "https://10.0.0.1/a.png", "https://169.254.169.254/a.png",
+            "https://[fc00::1]/a.png", "https://example.com/a.png",
+            "https://avatars.steamstatic.com.evil.invalid/a.png",
+            "http://avatars.steamstatic.com/a.png",
+            "https://avatars.steamstatic.com:444/a.png",
+            "https://user:secret@avatars.steamstatic.com/a.png",
+        ] {
+            let dest = reqwest::Url::parse(bad).unwrap();
+            assert!(!p.applies_to(&dest));
+            assert!(validate_trusted_redirect(&dest).is_err());
+            assert!(!image_response_peer_allowed(true, &dest, peer, Some(&p)));
+            assert!(!image_response_peer_allowed(false, &dest, peer, Some(&p)));
+        }
+        let other = reqwest::Url::parse("https://example.com/a.png").unwrap();
+        assert!(image_response_peer_allowed(false, &other, Some("1.1.1.1:443".parse().unwrap()), Some(&p)));
+        for peer in ["10.0.0.1:443", "127.0.0.1:4499", "169.254.169.254:443", "[::1]:4499"] {
+            assert!(!image_response_peer_allowed(false, &other, Some(peer.parse().unwrap()), Some(&p)));
         }
     }
 
@@ -1546,7 +1772,7 @@ mod tests {
             dir: std::env::temp_dir().join("aurora-image-cache-trim-test"),
             rt: rt.handle().clone(),
             http: reqwest::Client::new(),
-            trusted_http: reqwest::Client::new(),
+            trusted_http: TrustedHttpsClient { client: Some(reqwest::Client::new()), proxy: None },
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
             entries: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
