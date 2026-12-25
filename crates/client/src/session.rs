@@ -3522,6 +3522,16 @@ fn install_command_has_manual_origin()->bool {
     cfg!(all(target_os="linux",target_arch="aarch64"))
 }
 
+// Only new, unsolicited work is suppressed in either explicit QA scope.
+// Saved rows keep their own download preference, ownership and review gates.
+fn allow_new_automatic_work(requested: bool, isolated: bool) -> bool {
+    requested && !isolated
+}
+
+fn launch_workshop_enabled(sync: bool, link: Link, running: bool, isolated: bool) -> bool {
+    allow_new_automatic_work(sync, isolated) && link == Link::Online && !running
+}
+
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 fn same_manual_install(old:&crate::download::InstallRequest,click:&crate::download::InstallRequest)->bool {
     old.app_id==click.app_id && old.app_id!=0 && old.library==click.library && old.steam_root==click.steam_root
@@ -3614,6 +3624,27 @@ mod w106_manual_download_catalog_tests {
         assert_eq!(install_command_has_manual_origin(),cfg!(all(target_os="linux",target_arch="aarch64")));
         #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
         assert!(!download_candidate_ready(false,Link::Online,false,install_command_has_manual_origin(),true,false));
+    }
+
+    #[test]
+    fn w113_queue_isolation_blocks_new_automatic_work_without_promoting_saved_rows() {
+        for requested in [false, true] {
+            assert_eq!(allow_new_automatic_work(requested, false), requested);
+            assert!(!allow_new_automatic_work(requested, true));
+            for link in [Link::Online, Link::Offline, Link::Reconnecting { attempt: 1, retry_in: 0 }] {
+                for running in [false, true] {
+                    assert_eq!(launch_workshop_enabled(requested, link, running, false),
+                        requested && link == Link::Online && !running);
+                    assert!(!launch_workshop_enabled(requested, link, running, true));
+                }
+            }
+        }
+        // An existing automatic row still needs a fresh catalog. A manual
+        // request can proceed with exact provenance but not an absent proof.
+        assert!(!download_candidate_ready(false, Link::Online, false, false, true, false));
+        assert!(download_candidate_ready(false, Link::Online, true, false, false, false));
+        assert!(!download_candidate_ready(false, Link::Online, false, true, false, false));
+        assert!(download_candidate_ready(false, Link::Online, false, true, true, false));
     }
 
     #[test]
@@ -5838,7 +5869,10 @@ async fn online(
                             preparations.begin(app_id, st.cloud_turn, issued);
                             sink(Event::GameLaunching { app_id });
                         }
-                        let library = crate::workshop::library_of(&install_dir).filter(|_| sync && st.link == Link::Online && !st.running.contains_key(&app_id));
+                        let library = crate::workshop::library_of(&install_dir).filter(|_| {
+                            launch_workshop_enabled(sync, st.link, st.running.contains_key(&app_id),
+                                store::qa_transfers_active())
+                        });
                         match library {
                             Some(library) => {
                                 let (conn, sink, tx, turn, me, cell, opts) = (
@@ -6693,7 +6727,8 @@ async fn online(
                 Some(Command::AutoInstall(mut req)) => {
                     let id = req.app_id;
                     let latest = st.held.release(&req, st.apps.get(&id));
-                    if st.auto_downloads && st.held.catalog_ready && !storage_busy(storage, id)
+                    if allow_new_automatic_work(st.auto_downloads, store::qa_transfers_active())
+                        && st.held.catalog_ready && !storage_busy(storage, id)
                         && !st.held.skip_auto(id, latest.as_ref())
                         && !st.active.as_ref().is_some_and(|a| a.0 == id) && !st.queue.iter().any(|r| r.app_id == id)
                     {
