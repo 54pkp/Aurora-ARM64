@@ -992,14 +992,14 @@ impl GlowWinitRunning<'_> {
         let Self {
             integration,
             app,
-            glutin,
-            painter,
+            glutin: glutin_cell,
+            painter: painter_cell,
             pending_deltas,
             ..
         } = self;
 
-        let mut glutin = glutin.borrow_mut();
-        let mut painter = painter.borrow_mut();
+        let mut glutin = glutin_cell.borrow_mut();
+        let mut painter = painter_cell.borrow_mut();
 
         let egui::FullOutput {
             platform_output,
@@ -1131,7 +1131,41 @@ impl GlowWinitRunning<'_> {
                 // swap with interval 0 on Wayland (see `GlutinWindowContext::new`).
                 // egui-wgpu does the same. A no-op on other platforms.
                 window.pre_present_notify();
-                if let Err(err) = gl_surface.swap_buffers(context) {
+                let swap_result = cfg_select! {
+                    all(target_os = "linux", target_arch = "aarch64") => {
+                        if let Some(submission) =
+                            crate::root_present::Submission::prepare(viewport_id, window)
+                        {
+                            // No renderer borrow crosses either observer call. Keep the winit
+                            // window alive and reborrow the same current root only for the swap.
+                            drop(painter);
+                            drop(glutin);
+                            let result = submission.observe(&integration.egui_ctx, || {
+                                let state = glutin_cell.borrow();
+                                let root = state.viewports.get(&ViewportId::ROOT)?;
+                                if state.current_viewport != Some(ViewportId::ROOT)
+                                    || !Arc::ptr_eq(root.window.as_ref()?, window)
+                                {
+                                    return None;
+                                }
+                                let surface = root.gl_surface.as_ref()?;
+                                let context = state.current_gl_context.as_ref()?;
+                                Some(surface.swap_buffers(context))
+                            });
+                            glutin = glutin_cell.borrow_mut();
+                            painter = painter_cell.borrow_mut();
+                            result.ok_or_else(|| {
+                                egui_glow::PainterError::from(
+                                    "root submission target changed during observer callback".to_owned(),
+                                )
+                            })?
+                        } else {
+                            gl_surface.swap_buffers(context)
+                        }
+                    }
+                    _ => { gl_surface.swap_buffers(context) }
+                };
+                if let Err(err) = swap_result {
                     if err.error_kind() == glutin::error::ErrorKind::BadSurface {
                         log::warn!(
                             "swap_buffers returned BadSurface for viewport {viewport_id:?}; recreating surface: {err}"

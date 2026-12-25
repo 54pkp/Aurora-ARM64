@@ -193,6 +193,11 @@ mod native;
 #[cfg(all(feature = "glow", target_os = "linux", target_arch = "aarch64"))]
 pub use native::winit_integration::LogicWake;
 
+#[cfg(all(feature = "glow", target_os = "linux", target_arch = "aarch64"))]
+mod root_present;
+#[cfg(all(feature = "glow", target_os = "linux", target_arch = "aarch64"))]
+pub use root_present::set_root_present_hook;
+
 #[cfg(target_os = "macos")]
 pub use native::macos::WindowChromeMetrics;
 
