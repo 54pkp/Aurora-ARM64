@@ -119,24 +119,22 @@ impl LibraryTab {
         }
     }
 
-    pub(crate) fn label(self) -> &'static str {
-        // Only the eight official tab labels until B1's runtime token lookup
-        // lands. Missing dictionary assets never require an asset copy.
-        use i18n::Lang::*;
-        let values = match self {
-            Self::GreatOnDeck => ["SteamOS Compatible","兼容 SteamOS","Поддерживаются на SteamOS","Compatible avec SteamOS","Compatibles con SteamOS"],
-            Self::AllGames => ["All Games","所有游戏","Все игры","Tous vos jeux","Todos los juegos"],
-            Self::Installed => ["Installed","已安装","Установлено","Installés","Instalados"],
-            Self::Favorites => ["Favorites","收藏","Избранное","Favoris","Favoritos"],
-            Self::RemotePlay => ["Great For Remote Play","超适合远程畅玩","Отлично с Remote Play","Parfaits pour Steam Remote Play","Perfectos para Remote Play"],
-            Self::Collections => ["Collections","合集","Коллекции","Collections","Colecciones"],
-            Self::NonSteam => ["Non-Steam","非 Steam","Сторонние","Non Steam","Fuera de Steam"],
-            Self::Soundtracks => ["Soundtracks","原声音轨","Cаундтреки","Bandes-son","Bandas sonoras"],
+    pub(crate) fn label(self) -> String {
+        // The shared Steam localization service owns the eight-token offline
+        // catalog as well as installed-bundle lookup.
+        let fallback = match self {
+            Self::GreatOnDeck => "SteamOS Compatible",
+            Self::AllGames => "All Games",
+            Self::Installed => "Installed",
+            Self::Favorites => "Favorites",
+            Self::RemotePlay => "Great For Remote Play",
+            Self::Collections => "Collections",
+            Self::NonSteam => "Non-Steam",
+            Self::Soundtracks => "Soundtracks",
         };
-        values[match i18n::language() {
-            English => 0, SimplifiedChinese => 1, Russian => 2, French => 3, Spanish => 4,
-        }]
+        i18n::steam_loc_or(self.official_token(), fallback)
     }
+
 
     pub(crate) fn id(self) -> Id {
         match self {
@@ -203,6 +201,18 @@ pub(crate) struct LibraryCapsuleItem {
     pub deck_badge: CapsuleDeckBadge,
     /// Positive Full Controller Support from the resolved app metadata.
     pub full_controller: bool,
+}
+
+impl LibraryCapsuleItem {
+    /// Return the verified, account-scoped total from the live family pool.
+    /// Zero means unknown/ineligible, not a claim about ownership. Keeping
+    /// this derived makes existing external struct literals source-compatible
+    /// and prevents a cached card from carrying a number across account changes.
+    pub(crate) fn family_copy_count(&self, state: Option<&client::state::State>) -> usize {
+        if self.soundtrack || self.app_id == 0 { return 0; }
+        state.and_then(|state| client::family::inspect(state, self.app_id).copy_counts())
+            .map_or(0, |(_, total)| total)
+    }
 }
 
 /// Source, active account, and durable collection id; the display name is never an identity.
@@ -1008,7 +1018,7 @@ fn draw_inner(
     }
 
     let labels: Vec<_> = visible_tabs.iter()
-        .map(|&tab| i18n::steam_loc_upper(tab.official_token(), tab.label()))
+        .map(|&tab| tab.label().to_uppercase())
         .collect();
     let tabs: Vec<_> = visible_tabs.iter().zip(&labels).map(|(&tab, label)| gallery_paint::RailTab {
         category: tab.recent_rail_category(), label,
@@ -2164,30 +2174,55 @@ fn local_recent_day(_unix: u64) -> Option<RecentCalendarDay> {
     None
 }
 
-fn relative_recent_day(played: RecentCalendarDay, today: RecentCalendarDay) -> Option<&'static str> {
-    if played == today { Some(t!("Today")) }
-    else if played.next_day() == today { Some(t!("Yesterday")) }
+/// One locale-data table and one calendar formatter: local calendar dates
+/// are never converted back through UTC merely to obtain translated text.
+struct RecentDateLocale {
+    today: &'static str,
+    yesterday: &'static str,
+    short_pattern: &'static str,
+    long_pattern: &'static str,
+}
+
+fn recent_date_locale() -> RecentDateLocale {
+    use i18n::Lang::*;
+    match i18n::language() {
+        English => RecentDateLocale { today: "Today", yesterday: "Yesterday", short_pattern: "{day} {month}", long_pattern: "{day} {month} {year}" },
+        SimplifiedChinese => RecentDateLocale { today: "今天", yesterday: "昨天", short_pattern: "{month}{day}日", long_pattern: "{year}年{month}{day}日" },
+        Russian => RecentDateLocale { today: "Сегодня", yesterday: "Вчера", short_pattern: "{day} {month}", long_pattern: "{day} {month} {year}" },
+        French => RecentDateLocale { today: "aujourd'hui", yesterday: "hier", short_pattern: "{day} {month}", long_pattern: "{day} {month} {year}" },
+        Spanish => RecentDateLocale { today: "Hoy", yesterday: "Ayer", short_pattern: "{day} {month}", long_pattern: "{day} {month} {year}" },
+    }
+}
+
+fn relative_recent_day(played: RecentCalendarDay, today: RecentCalendarDay) -> Option<String> {
+    let locale = recent_date_locale();
+    if played == today { Some(i18n::steam_loc_or("#Time_Today", locale.today)) }
+    else if played.next_day() == today { Some(i18n::steam_loc_or("#Time_Yesterday", locale.yesterday)) }
     else { None }
+}
+
+fn format_recent_calendar_date(year: i64, month: u32, day: u32, include_year: bool) -> String {
+    let locale = recent_date_locale();
+    let months = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"),
+        t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
+    let pattern = if include_year { locale.long_pattern } else { locale.short_pattern };
+    pattern.replace("{day}", &day.to_string())
+        .replace("{month}", months[(month - 1) as usize])
+        .replace("{year}", &year.to_string())
 }
 
 fn format_recent_card_date(unix: u64, today: Option<RecentCalendarDay>) -> std::borrow::Cow<'static, str> {
     let (Some(played), Some(today)) = (local_recent_day(unix), today) else {
-        return std::borrow::Cow::Owned(ui::date(unix));
+        // Platforms without trusted local-calendar conversion retain the
+        // established absolute UTC date rather than claiming Today/Yesterday.
+        let (year, month, day) = ui::calendar_date(unix);
+        return format_recent_calendar_date(year, month, day, true).into();
     };
     if let Some(day) = relative_recent_day(played, today) {
-        return std::borrow::Cow::Borrowed(day);
+        return day.into();
     }
     let RecentCalendarDay { year, month, day } = played;
-    if i18n::language() == i18n::Lang::SimplifiedChinese {
-        if year == today.year { format!("{month}月{day}日").into() }
-        else { format!("{year}年{month}月{day}日").into() }
-    } else {
-        let months = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"),
-            t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
-        let month = months[usize::from(month - 1)];
-        if year == today.year { format!("{day} {month}").into() }
-        else { format!("{day} {month} {year}").into() }
-    }
+    format_recent_calendar_date(i64::from(year), u32::from(month), u32::from(day), year != today.year).into()
 }
 
 fn paint_recent_date_strip(
@@ -2379,9 +2414,7 @@ fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32, s
 /// Verified live family pool only. Missing/offline/ambiguous rows never show
 /// a guessed count, and installation does not imply compatibility.
 fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleItem) -> gallery_paint::RecentBadgeState {
-    let group_count = (!item.soundtrack).then(|| state.and_then(|state|
-        client::family::inspect(state,item.app_id).copy_counts())
-        .and_then(|(_,total)| u8::try_from(total).ok()).filter(|&n| n>=2)).flatten();
+    let group_count = u8::try_from(item.family_copy_count(state)).ok().filter(|&n| n >= 2);
     gallery_paint::RecentBadgeState {
         controller_full: !item.soundtrack && item.full_controller,
         steam_os_compatible: false, // no live SteamOS-specific capability field
@@ -6149,10 +6182,10 @@ mod tests {
     #[test]
     fn w12_recent_day_markers_cross_leap_day_and_year_without_implying_unknown_data() {
         let day = |year, month, day| RecentCalendarDay { year, month, day };
-        assert_eq!(relative_recent_day(day(2024, 2, 28), day(2024, 2, 29)), Some(t!("Yesterday")));
-        assert_eq!(relative_recent_day(day(2100, 2, 28), day(2100, 3, 1)), Some(t!("Yesterday")));
-        assert_eq!(relative_recent_day(day(2025, 12, 31), day(2026, 1, 1)), Some(t!("Yesterday")));
-        assert_eq!(relative_recent_day(day(2026, 7, 2), day(2026, 7, 2)), Some(t!("Today")));
+        assert_eq!(relative_recent_day(day(2024, 2, 28), day(2024, 2, 29)), Some(i18n::steam_loc_or("#Time_Yesterday", recent_date_locale().yesterday)));
+        assert_eq!(relative_recent_day(day(2100, 2, 28), day(2100, 3, 1)), Some(i18n::steam_loc_or("#Time_Yesterday", recent_date_locale().yesterday)));
+        assert_eq!(relative_recent_day(day(2025, 12, 31), day(2026, 1, 1)), Some(i18n::steam_loc_or("#Time_Yesterday", recent_date_locale().yesterday)));
+        assert_eq!(relative_recent_day(day(2026, 7, 2), day(2026, 7, 2)), Some(i18n::steam_loc_or("#Time_Today", recent_date_locale().today)));
         assert_eq!(relative_recent_day(day(2026, 7, 1), day(2026, 7, 3)), None);
         assert_eq!(recent_card_timestamp(Some(5), Some(9)), Some(5));
         for missing in [None, Some(0), Some(10)] {
@@ -6201,10 +6234,94 @@ mod tests {
         for (tab, token) in LibraryTab::ALL.into_iter().zip(expected) {
             assert_eq!(tab.official_token(), token);
             assert_eq!(i18n::steam_loc_upper("#Aurora_Unknown_Fallback_Check", "Non-Steam"), "NON-STEAM");
-            let label = i18n::steam_loc_upper(token, tab.label());
+            let label = tab.label().to_uppercase();
             assert!(!label.is_empty());
+            assert_eq!(label, i18n::steam_loc_upper(token, &tab.label()));
             assert_eq!(label, label.to_uppercase());
         }
+    }
+
+    #[test]
+    fn re6_library_tabs_and_recent_dates_match_five_locale_rules() {
+        use i18n::Lang::*;
+        for (lang, names, short, long, today, yesterday) in [
+            (English, ["SteamOS Compatible","All Games","Installed","Favorites","Great For Remote Play","Collections","Non-Steam","Soundtracks"], "16 Dec", "16 Dec 2025", "Today", "Yesterday"),
+            (SimplifiedChinese, ["兼容 SteamOS","所有游戏","已安装","收藏","超适合远程畅玩","合集","非 Steam","原声音轨"], "12月16日", "2025年12月16日", "今天", "昨天"),
+            (Russian, ["Поддерживаются на SteamOS","Все игры","Установлено","Избранное","Отлично с Remote Play","Коллекции","Сторонние","Cаундтреки"], "16 дек.", "16 дек. 2025", "Сегодня", "Вчера"),
+            (French, ["Compatible avec SteamOS","Tous vos jeux","Installés","Favoris","Parfaits pour Steam Remote Play","Collections","Non Steam","Bandes-son"], "16 déc.", "16 déc. 2025", "aujourd'hui", "hier"),
+            (Spanish, ["Compatibles con SteamOS","Todos los juegos","Instalados","Favoritos","Perfectos para Remote Play","Colecciones","Fuera de Steam","Bandas sonoras"], "16 dic", "16 dic 2025", "Hoy", "Ayer"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let labels = LibraryTab::ALL.map(LibraryTab::label);
+                assert_eq!(labels.each_ref().map(String::as_str), names);
+                assert_eq!(format_recent_calendar_date(2026, 12, 16, false), short);
+                assert_eq!(format_recent_calendar_date(2025, 12, 16, true), long);
+                let day = RecentCalendarDay { year: 2026, month: 12, day: 16 };
+                assert_eq!(relative_recent_day(day, day).as_deref(), Some(today));
+                assert_eq!(relative_recent_day(day, day.next_day()).as_deref(), Some(yesterday));
+            });
+        }
+    }
+
+    #[test]
+    fn re6_library_family_copy_badges_require_verified_owner_pool_and_paint_both_focus_states() {
+        let mut game = sample_games().remove(0);
+        let app = game.app_id;
+        let fixture = |owners: Vec<u64>, excluded: bool| {
+            let mut state = client::state::State::default();
+            state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            let family = model::FamilyStatus {
+                role: model::FamilyRole::Adult,
+                family: Some(model::Family {
+                    id: 42,
+                    shared_available: true,
+                    members: [7, 8, 9].into_iter().map(|steam_id| model::FamilyMember {
+                        steam_id, role: model::FamilyRole::Adult, ..Default::default()
+                    }).collect(),
+                    shared: vec![model::SharedApp { app_id: app, owners, excluded, ..Default::default() }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            state.apply(&client::Event::Family { steam_id: 7, result: Ok(family) });
+            state
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0));
+        let card = Rect::from_min_size(pos2(40.0, 70.0), vec2(180.0, 270.0));
+        assert_eq!(game.family_copy_count(None), 0);
+        for (owners, excluded, expected) in [
+            (vec![8], false, None), (vec![8, 9], false, Some(2)),
+            (vec![7, 8, 9], false, Some(3)), (vec![8, 99], false, None),
+            (vec![8, 9], true, None),
+        ] {
+            let mut state = fixture(owners, excluded);
+            let badges = live_card_badges(Some(&state), &game);
+            assert_eq!(badges.group_count, expected);
+            for focused in [false, true] {
+                let ctx = egui::Context::default();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    gallery_paint::paint_live_card_decorations(ui.painter(), card, 1.0,
+                        gallery_paint::RecentCardDecor { focused, rim: None, badges, date: None, reserve_date_strip: false }, None);
+                });
+                out.textures_delta.clear();
+                let shapes = flatten_clipped_shapes(&out.shapes);
+                let center = card.left_bottom() + vec2(15.75, -15.75);
+                assert_eq!(shapes.iter().filter(|shape| matches!(shape, egui::Shape::Circle(c)
+                    if c.center.distance(center) < 0.1 && (c.radius - 11.75).abs() < 0.1)).count(), usize::from(expected.is_some()));
+                if let Some(count) = expected {
+                    assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                        if text.galley.text() == count.to_string())));
+                }
+            }
+            state.apply(&client::Event::Link(client::Link::Offline));
+            assert_eq!(game.family_copy_count(Some(&state)), 0);
+        }
+        let mut state = fixture(vec![8, 9], false);
+        game.soundtrack = true;
+        assert_eq!(live_card_badges(Some(&state), &game).group_count, None);
+        game.soundtrack = false;
+        state.apply(&client::Event::LoggedIn { steam_id: 9, account: "other".into() });
+        assert_eq!(game.family_copy_count(Some(&state)), 0);
     }
 
     #[test]

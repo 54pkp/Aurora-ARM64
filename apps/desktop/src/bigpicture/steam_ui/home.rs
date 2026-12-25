@@ -129,14 +129,27 @@ impl HomeTab {
         Self::from_index(next)
     }
 
-    /// Official localized tab title (`t!("What's New|home")`, `t!("Friends")`, `t!("Recommended|home")`).
-    pub(crate) fn label(self) -> &'static str {
+    /// The installed Steam UI dictionary is authoritative. These verified
+    /// Valve strings are also the fallback when its Home tokens are absent.
+    pub(crate) fn label(self) -> String {
+        use i18n::Lang::*;
+        let lang = i18n::language();
         match self {
-            Self::WhatsNew => t!("What's New|home"),
-            Self::Friends => t!("Friends"),
-            Self::Recommended => t!("Recommended|home"),
+            Self::WhatsNew => i18n::steam_loc_or("#HomeTab_WhatsNew", match lang {
+                English => "What's New", SimplifiedChinese => "新情报速递", Russian => "Что нового",
+                French => "Nouveautés", Spanish => "Novedades",
+            }),
+            Self::Friends => i18n::steam_loc_or("#HomeTab_Friends", match lang {
+                English => "Friends", SimplifiedChinese => "好友", Russian => "Друзья",
+                French => "Contacts", Spanish => "Amigos",
+            }),
+            Self::Recommended => i18n::steam_loc_or("#HomeTab_Recommended", match lang {
+                English => "Recommended", SimplifiedChinese => "推荐", Russian => "Рекомендации",
+                French => "Recommandations", Spanish => "Recomendados",
+            }),
         }
     }
+
 
     pub(crate) fn id(self) -> Id {
         match self {
@@ -1608,14 +1621,18 @@ fn draw_lower_tabs(
     let show_news_dot = model.show_whats_new
         && !model.news.is_empty()
         && !(lower_pane_active && model.active_tab == HomeTab::WhatsNew);
-    let tab_items: [SpTabItem<'_>; 3] = HomeTab::ALL.map(|tab| SpTabItem {
-        id: tab.id(),
-        label: tab.label(),
-        count: match tab {
-            HomeTab::Friends if model.online_friends_count > 0 => Some(model.online_friends_count),
-            _ => None,
-        },
-        unread_dot: matches!(tab, HomeTab::WhatsNew) && show_news_dot,
+    let tab_labels = HomeTab::ALL.map(HomeTab::label);
+    let tab_items: [SpTabItem<'_>; 3] = std::array::from_fn(|i| {
+        let tab = HomeTab::ALL[i];
+        SpTabItem {
+            id: tab.id(),
+            label: tab_labels[i].as_str(),
+            count: match tab {
+                HomeTab::Friends if model.online_friends_count > 0 => Some(model.online_friends_count),
+                _ => None,
+            },
+            unread_dot: matches!(tab, HomeTab::WhatsNew) && show_news_dot,
+        }
     });
 
     if news_focus {
@@ -3722,6 +3739,23 @@ mod tests {
             collect_shapes(&clipped.shape, &mut flat);
         }
         flat.into_iter().cloned().collect()
+    }
+
+    #[test]
+    fn re6_home_tabs_resolve_exact_valve_labels_in_five_languages() {
+        use i18n::Lang::*;
+        for (lang, expected) in [
+            (English, ["What's New", "Friends", "Recommended"]),
+            (SimplifiedChinese, ["新情报速递", "好友", "推荐"]),
+            (Russian, ["Что нового", "Друзья", "Рекомендации"]),
+            (French, ["Nouveautés", "Contacts", "Recommandations"]),
+            (Spanish, ["Novedades", "Amigos", "Recomendados"]),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let actual = HomeTab::ALL.map(HomeTab::label);
+                assert_eq!(actual.each_ref().map(String::as_str), expected);
+            });
+        }
     }
 
     fn sample_home_model(active_tab: HomeTab) -> HomeModel {
