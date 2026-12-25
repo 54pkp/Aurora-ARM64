@@ -90,7 +90,7 @@ struct Meta {
 pub struct ImageCache {
     dir: PathBuf,
     rt: tokio::runtime::Handle,
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     trusted_http: TrustedHttpsClient,
     slots: Arc<tokio::sync::Semaphore>,
     entries: Arc<Mutex<HashMap<String, Entry>>>,
@@ -163,7 +163,7 @@ impl ImageCache {
         }
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
-        static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(build_http_client);
+        static HTTP: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(build_http_client);
         static TRUSTED_HTTP: std::sync::LazyLock<TrustedHttpsClient> = std::sync::LazyLock::new(build_trusted_https_client);
         static TRIMMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         let http = HTTP.clone();
@@ -408,7 +408,7 @@ impl BytesLoader for ImageCache {
         let (http, trusted_proxy) = if trusted_cdn {
             (self.trusted_http.client.clone(), self.trusted_http.proxy.clone())
         } else {
-            (Some(self.http.clone()), None)
+            (self.http.clone(), None)
         };
         let (slots, entries, generation, rt_handle) = (
             self.slots.clone(),
@@ -488,8 +488,15 @@ impl BytesLoader for ImageCache {
                 return;
             }
             let Some(http) = http else {
+                let error = if trusted_cdn {
+                    "trusted image client unavailable"
+                } else {
+                    "restricted image client unavailable"
+                };
+                // Preserve already-served disk artwork but never issue a request
+                // through a client whose DNS/redirect restrictions failed to build.
                 if !has_saved {
-                    done(Entry::Failed { err: "trusted image client unavailable".into(), at: std::time::Instant::now(), disk_cached: false });
+                    done(Entry::Failed { err: error.into(), at: std::time::Instant::now(), disk_cached: false });
                 }
                 return;
             };
@@ -1133,7 +1140,11 @@ fn validate_trusted_redirect(url: &reqwest::Url) -> Result<(), String> {
     Ok(())
 }
 
-fn build_http_client() -> reqwest::Client {
+fn build_http_client() -> Option<reqwest::Client> {
+    build_restricted_http_client(reqwest::Client::builder())
+}
+
+fn build_restricted_http_client(builder: reqwest::ClientBuilder) -> Option<reqwest::Client> {
     let redirect = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
             tracing::warn!("image_cache: blocked redirect (too many redirects)");
@@ -1157,13 +1168,20 @@ fn build_http_client() -> reqwest::Client {
         }
         attempt.follow()
     });
-    reqwest::Client::builder()
+    match builder
         .user_agent(concat!("Aurora/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .redirect(redirect)
         .dns_resolver(Arc::new(PublicDnsResolver))
         .build()
-        .unwrap_or_default()
+    {
+        Ok(client) => Some(client),
+        Err(_) => {
+            // Do not log errors containing proxy URLs or other configuration secrets.
+            tracing::warn!("image_cache: restricted image client unavailable; refusing regular network image requests");
+            None
+        }
+    }
 }
 
 fn build_trusted_https_client() -> TrustedHttpsClient {
@@ -1311,7 +1329,7 @@ mod tests {
             let _ = sock.read(&mut req);
             let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         });
-        let cache_http = build_http_client();
+        let cache_http = build_http_client().expect("restricted client must build");
         let err = cache_http.get(format!("http://{raddr}/redir")).send().await.unwrap_err();
         assert!(err.is_redirect(), "redirect to link-local IP must be blocked, got {err}");
         tokio::task::spawn_blocking(move || rsrv.join().unwrap()).await.unwrap();
@@ -1323,6 +1341,53 @@ mod tests {
         assert!(resolve_public_addrs("198.18.0.1").is_err());
         assert!(resolve_trusted_cdn_addrs("127.0.0.1").is_err());
         assert!(resolve_trusted_cdn_addrs("198.18.0.1").is_err());
+    }
+
+    #[test]
+    fn regular_image_builder_failure_never_falls_back() {
+        // Invalid header construction deterministically poisons the builder;
+        // exercise the same restricted construction path as production.
+        let invalid = reqwest::Client::builder().user_agent("invalid\nheader");
+        assert!(build_restricted_http_client(invalid).is_none());
+        assert!(build_http_client().is_some());
+    }
+
+    #[tokio::test]
+    async fn unavailable_regular_image_client_refuses_missing_and_keeps_disk_artwork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = ImageCache {
+            dir: tmp.path().to_path_buf(),
+            rt: tokio::runtime::Handle::current(),
+            http: build_restricted_http_client(reqwest::Client::builder().user_agent("invalid\nheader")),
+            trusted_http: TrustedHttpsClient { client: None, proxy: None },
+            slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+            entries: Default::default(),
+            generation: Arc::new(AtomicU64::new(0)),
+        };
+        assert!(cache.http.is_none(), "test must never attempt external requests");
+        let ctx = egui::Context::default();
+        let missing = "https://example.invalid/missing.png";
+        let saved = "https://example.invalid/saved.png";
+        std::fs::write(tmp.path().join(ImageCache::key(saved)), b"cached artwork").unwrap();
+
+        assert!(matches!(cache.load(&ctx, missing), Ok(BytesPoll::Pending { .. })));
+        assert!(matches!(cache.load(&ctx, saved), Ok(BytesPoll::Pending { .. })));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                {
+                    let map = lock_unpoisoned(&cache.entries);
+                    if !matches!(map.get(missing), Some(Entry::Pending)) &&
+                       !matches!(map.get(saved), Some(Entry::Pending)) {
+                        assert!(matches!(map.get(missing), Some(Entry::Failed { err, disk_cached: false, .. })
+                            if err == "restricted image client unavailable"));
+                        assert!(matches!(map.get(saved), Some(Entry::Ready(bytes, _, _))
+                            if bytes.as_ref() == b"cached artwork"));
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("image tasks must resolve without a network client");
     }
 
     #[test]
@@ -1771,8 +1836,8 @@ mod tests {
         let cache = Arc::new(ImageCache {
             dir: std::env::temp_dir().join("aurora-image-cache-trim-test"),
             rt: rt.handle().clone(),
-            http: reqwest::Client::new(),
-            trusted_http: TrustedHttpsClient { client: Some(reqwest::Client::new()), proxy: None },
+            http: build_http_client(),
+            trusted_http: build_trusted_https_client(),
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
             entries: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
