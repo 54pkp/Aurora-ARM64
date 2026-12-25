@@ -1123,11 +1123,11 @@ impl Drawer {
         let Some([w, h]) = self.size else { return true };
         let hud_now = root.level_hud.presentation_time(main.input(|i| i.time));
         let show_hud = self.sheet.quick_access.is_none() && root.level_hud.alive(hud_now);
-        let skin_before = root.skin.active_skin();
+        let drawer_skin = super::steam_skin_switch::ActiveSkin::SteamGameMode;
         let reduced = show_hud && super::merged_decky_live_accessibility(
             &app.prefs, root.settings.ensure_accessibility_loaded()).0;
         let (hud_changed, wait) = self.hud_timer.poll(
-            &root.level_hud, hud_now, show_hud, reduced, skin_before.is_steam_game_mode());
+            &root.level_hud, hud_now, show_hud, reduced, drawer_skin.is_steam_game_mode());
         self.dirty |= hud_changed;
         let Some(rt) = self.runtime.as_mut() else { return false };
         if let Some(at) = next_layer_wake(&mut self.hud_wake, Instant::now(), wait) {
@@ -1193,7 +1193,6 @@ impl Drawer {
             qa_candidate = None;
             sync_drawer_skin_and_decky_prefs(
                 bp,
-                skin_before,
                 ui.ctx(),
                 merged_rm,
                 merged_hc,
@@ -1201,7 +1200,7 @@ impl Drawer {
             );
             let _skin_frame_guard = super::SteamSkinFrameGuard::enter(bp.is_steam_skin());
             if show_hud {
-                let theme = overlay_hud_theme(&app.prefs.theme, skin_before);
+                let theme = overlay_hud_theme(&app.prefs.theme, drawer_skin);
                 root.level_hud.paint_frame(ui.ctx(), &theme, hud_now, merged_rm, false, bp.is_steam_skin());
             }
             let qa_front = bp.active && bp.playback != Playback::Idle && self.keyboard_focus != Some(false);
@@ -1210,7 +1209,7 @@ impl Drawer {
                     qa.capture_receipt_text(ui.ctx(), None);
                 }
                 let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
-                let editor_theme = super::steam_skin_switch::resolved_frame_theme(&app.prefs.theme, skin_before);
+                let editor_theme = super::steam_skin_switch::resolved_frame_theme(&app.prefs.theme, drawer_skin);
                 editor.frame(ui, screen, s, &editor_theme, now, &mut self.keys);
                 if qa_front && editor.qa_visible() && qa_state::LayerLabels::enabled(ui.ctx()) {
                     let keys = editor.qa_public_keys().then(|| (editor.qa_language(), editor.qa_preedit_len()));
@@ -1418,7 +1417,6 @@ impl Drawer {
                 }
             }
         });
-        propagate_drawer_skin_back(&mut root.skin, bp.skin.active_skin(), skin_before);
         std::mem::swap(&mut bp.system, &mut root.system);
         // A navigation/close/no-focus frame must not leave the last layer lease visible.
         if transitioned || qa_candidate.is_none() || !bp.active
@@ -1671,13 +1669,15 @@ fn direct_scanout_toast_suppressed() -> bool {
 
 fn sync_drawer_skin_and_decky_prefs(
     bp: &mut BigPicture,
-    active_skin: super::steam_skin_switch::ActiveSkin,
     ctx: &egui::Context,
     reduced_motion: bool,
     high_contrast: bool,
     bigpicture_scale: f32,
 ) {
-    bp.skin.set_skin(active_skin);
+    // A drawer is a secondary viewport, never a preference source. Repair
+    // stale contexts before their first frame, preserving the root's model.
+    let stale_skin = !super::steam_skin_switch::is_steam_skin_ctx(ctx);
+    bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
     super::paint::set_reduced_motion_ctx(ctx, reduced_motion);
     let decky_scale_pct = if bigpicture_scale.is_finite() && bigpicture_scale > 0.0 {
         (bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
@@ -1685,15 +1685,13 @@ fn sync_drawer_skin_and_decky_prefs(
         100_u8
     };
     ctx.data_mut(|d| {
-        let skin_key = egui::Id::unique("aurora_active_skin");
         let rm_key = egui::Id::unique("aurora_decky_live_reduced_motion");
         let hc_key = egui::Id::unique("aurora_decky_live_high_contrast");
         let sc_key = egui::Id::unique("aurora_decky_live_scale_pct");
-        let changed = d.get_temp::<super::steam_skin_switch::ActiveSkin>(skin_key) != Some(active_skin)
+        let changed = stale_skin
             || d.get_temp::<bool>(rm_key) != Some(reduced_motion)
             || d.get_temp::<bool>(hc_key) != Some(high_contrast)
             || d.get_temp::<u8>(sc_key) != Some(decky_scale_pct);
-        d.insert_temp(skin_key, active_skin);
         d.insert_temp(rm_key, reduced_motion);
         d.insert_temp(hc_key, high_contrast);
         d.insert_temp(sc_key, decky_scale_pct);
@@ -1702,16 +1700,6 @@ fn sync_drawer_skin_and_decky_prefs(
         }
     });
     bp.sync_skin_with_ctx(ctx);
-}
-
-fn propagate_drawer_skin_back(
-    root_skin: &mut super::steam_skin_switch::SteamSkinSwitcher,
-    drawer_skin_after: super::steam_skin_switch::ActiveSkin,
-    skin_before: super::steam_skin_switch::ActiveSkin,
-) {
-    if drawer_skin_after != skin_before {
-        root_skin.set_skin(drawer_skin_after);
-    }
 }
 
 fn has_visible_feedback_toasts(toasts: &[crate::app::Toast], main_now: f64) -> bool {
@@ -4180,7 +4168,7 @@ mod tests {
         let css_key = egui::Id::unique("aurora_decky_live_theme_css");
 
         ctx.data_mut(|d| d.insert_temp(css_key, String::from("stale-css")));
-        sync_drawer_skin_and_decky_prefs(&mut bp, ActiveSkin::SteamGameMode, &ctx, true, true, 1.25);
+        sync_drawer_skin_and_decky_prefs(&mut bp, &ctx, true, true, 1.25);
 
         assert_eq!(bp.skin.active_skin(), ActiveSkin::SteamGameMode);
         assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
@@ -4200,44 +4188,30 @@ mod tests {
 
         // Unchanged sync preserves cached CSS; changing any value invalidates it.
         ctx.data_mut(|d| d.insert_temp(css_key, String::from("cached-css")));
-        sync_drawer_skin_and_decky_prefs(&mut bp, ActiveSkin::SteamGameMode, &ctx, true, true, 1.25);
+        sync_drawer_skin_and_decky_prefs(&mut bp, &ctx, true, true, 1.25);
         assert_eq!(
             ctx.data(|d| d.get_temp::<String>(css_key)),
             Some(String::from("cached-css"))
         );
 
-        sync_drawer_skin_and_decky_prefs(&mut bp, ActiveSkin::AuroraDefault, &ctx, true, true, 1.25);
-        assert_eq!(bp.skin.active_skin(), ActiveSkin::AuroraDefault);
-        assert!(!crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
+        // A legacy model and stale context must never flip the root back.
+        bp.skin.set_skin(ActiveSkin::AuroraDefault);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault));
+        sync_drawer_skin_and_decky_prefs(&mut bp, &ctx, true, true, 1.25);
+        assert_eq!(bp.skin.active_skin(), ActiveSkin::SteamGameMode);
+        assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
         assert_eq!(ctx.data(|d| d.get_temp::<String>(css_key)), None);
     }
 
     #[test]
-    fn drawer_propagates_skin_changes_bidirectionally_back_to_root() {
+    fn fresh_drawer_cannot_adopt_a_legacy_skin_on_first_sync() {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
-        let mut root = BigPicture::game_drawer();
         let mut drawer = BigPicture::game_drawer();
-        let ctx = egui::Context::default();
-
-        root.skin.set_skin(ActiveSkin::AuroraDefault);
-        let skin_before = root.skin.active_skin();
-        sync_drawer_skin_and_decky_prefs(&mut drawer, skin_before, &ctx, false, false, 1.0);
-        // Unchanged drawer frame leaves root skin untouched.
-        propagate_drawer_skin_back(&mut root.skin, drawer.skin.active_skin(), skin_before);
-        assert_eq!(root.skin.active_skin(), ActiveSkin::AuroraDefault);
-
-        // Switching skin inside the drawer propagates back to root.skin.
-        drawer.skin.set_skin(ActiveSkin::SteamGameMode);
-        propagate_drawer_skin_back(&mut root.skin, drawer.skin.active_skin(), skin_before);
-        assert_eq!(root.skin.active_skin(), ActiveSkin::SteamGameMode);
-
-        // Next frame syncs SteamGameMode into drawer; toggling back to AuroraDefault propagates back too.
-        let skin_before_next = root.skin.active_skin();
-        sync_drawer_skin_and_decky_prefs(&mut drawer, skin_before_next, &ctx, false, false, 1.0);
-        assert_eq!(drawer.skin.active_skin(), ActiveSkin::SteamGameMode);
         drawer.skin.set_skin(ActiveSkin::AuroraDefault);
-        propagate_drawer_skin_back(&mut root.skin, drawer.skin.active_skin(), skin_before_next);
-        assert_eq!(root.skin.active_skin(), ActiveSkin::AuroraDefault);
+        let ctx = egui::Context::default();
+        sync_drawer_skin_and_decky_prefs(&mut drawer, &ctx, false, false, 1.0);
+        assert_eq!(drawer.skin.active_skin(), ActiveSkin::SteamGameMode);
+        assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
     }
 
     #[test]
