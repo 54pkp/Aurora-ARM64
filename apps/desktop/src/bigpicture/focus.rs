@@ -228,6 +228,16 @@ impl Focus {
         self.no_ring = false;
     }
 
+    /// A page visit is not an overlay pause: neither old page geometry nor
+    /// unconsumed input may enter the destination. Keep logical Back memory.
+    pub(super) fn clear_page_geometry(&mut self) {
+        self.pause_frame();
+        self.last.clear();
+        self.last_steppable.clear();
+        self.by_pointer = false;
+        self.moved = self.current.is_some();
+    }
+
     fn discard_ring_visuals(&mut self) {
         self.bump = None;
         self.ring_spring.reset();
@@ -238,6 +248,10 @@ impl Focus {
 
     fn step(&mut self, dir: Dir, now: f64) {
         self.by_pointer = false;
+        // No geometry on a fresh visit yet: preserve restored logical focus.
+        if self.last.is_empty() {
+            return;
+        }
         let Some(from) = self.current.and_then(|c| self.last.iter().find(|i| i.id == c)).copied() else {
             self.current = self
                 .last

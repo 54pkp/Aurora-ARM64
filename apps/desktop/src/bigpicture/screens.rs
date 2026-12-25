@@ -13615,6 +13615,29 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
     y - top
 }
 
+pub(super) fn friend_chat_id() -> Id {
+    Id::unique(("bp-friend-act", "chat"))
+}
+
+/// Only static control IDs may leave private Friend/Chat pages. The invite
+/// producer has at most two options (lobby and connect, or Play fallback).
+/// Never consult dynamically generated button labels or the chat draft.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn qa_social_page_action_label(page: &Page, id: Id) -> Option<String> {
+    match page {
+        Page::Friend(_) if id == friend_chat_id() => Some(t!("Send a message").to_owned()),
+        Page::Friend(_) if id == Id::unique(("bp-friend-act", "invite0"))
+            || id == Id::unique(("bp-friend-act", "invite1")) => Some("invite_action".into()),
+        Page::Friend(_) if id == Id::unique(("bp-friend-act", "join")) => Some("join_game".into()),
+        Page::Friend(_) if id == Id::unique(("bp-friend-act", "game")) => Some("game_details".into()),
+        Page::Friend(_) if id == Id::unique(("bp-friend-act", "profile")) => Some("view_profile".into()),
+        Page::Chat(_) if id == chat_input_id() => Some("chat_input".into()),
+        Page::Chat(_) if id == chat_emoticons::button_id() => Some("emoticons".into()),
+        Page::Chat(target) if id == chat_send_id(*target) => Some("send".into()),
+        _ => None,
+    }
+}
+
 /// A friend: who they are, what they play, and what you can do together.
 fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: model::SteamId) -> f32 {
     let s = f.s;
@@ -13657,12 +13680,14 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     }
     y = av.bottom() + 56.0 * s;
 
-    // What you can do, best first; the first is where focus starts.
+    // Default to the safe message composer, not the nearest invite/join
+    // from the previous page. Explicit navigation and Back memory remain valid.
+    bp.preferred = Some(friend_chat_id());
     let right = f.view.right() - f.pad;
     let available = (right - left).max(1.0);
     let mut x = left;
     let mut next = |bp: &mut BigPicture, ui: &mut Ui, f: &Frame, key: &str, icon: &str, label: &str, kind: Kind| {
-        let id = Id::unique(("bp-friend-act", key));
+        let id = if key == "chat" { friend_chat_id() } else { Id::unique(("bp-friend-act", key)) };
         let width = paint::pill_width(ui, true, label, s).max(240.0 * s);
         if x > left && x + width > right {
             x = left;
@@ -13699,6 +13724,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     }
     if next(bp, ui, f, "chat", icons::CHAT, t!("Send a message"), if game.is_some() { Kind::Secondary } else { Kind::Primary }) {
         bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+        return y + 112.0 * s - top;
     }
     for (i, (invite, label)) in crate::shell::invite_options(&f.app.state).into_iter().enumerate() {
         if next(bp, ui, f, &format!("invite{i}"), icons::USER_PLUS, &label, Kind::Secondary) {
@@ -13748,6 +13774,10 @@ pub fn chat_history_id() -> Id {
 /// The chat's message box (selecting it brings up the keyboard).
 pub(super) fn chat_input_id() -> Id {
     Id::unique("bp-chat-input")
+}
+
+pub(super) fn chat_send_id(target: ChatTarget) -> Id {
+    Id::unique(("bp-chat-send", target))
 }
 
 /// Wall-clock offset used by the existing transcript date/grouping helpers.
@@ -14092,7 +14122,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             sp_button(
                 ui,
                 &mut bp.focus,
-                Id::unique(("bp-chat-send", target)),
+                chat_send_id(target),
                 send_rect,
                 ui.clip_rect(),
                 Some(icons::SEND),
@@ -14127,7 +14157,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             bp,
             ui,
             f,
-            Id::unique(("bp-chat-send", target)),
+            chat_send_id(target),
             pos2(emo_rect.right() + btn_gap, bottom - 72.0 * s),
             send_w,
             Some(icons::SEND),

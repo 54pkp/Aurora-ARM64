@@ -380,6 +380,8 @@ pub struct BigPicture {
     memory: HashMap<String, Id>,
     /// Where focus goes first on the page being drawn (its main button).
     preferred: Option<Id>,
+    // Identity of a page visit, even when reopening the same route.
+    page_focus_epoch: u64,
     home_manage: Option<(SteamId, Id, AppId)>,
     scroll: HashMap<String, Scroller>,
     /// When the page changed, and from which side it slides in (-1, 0, 1).
@@ -1633,12 +1635,27 @@ impl BigPicture {
         self.search_osk_open = matches!(self.page(), Page::Search);
         self.osk.reset_focus();
         self.focus.current = self.memory.get(&self.page().key()).copied();
-        if self.focus.current.is_some() {
-            self.focus.moved = true;
-        }
+        self.focus.clear_page_geometry();
+        self.preferred = None;
+        self.page_focus_epoch = self.page_focus_epoch.wrapping_add(1);
         self.page_since = now;
         self.slide = slide;
         self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
+    }
+
+    fn page_focus_frame_current(&self, painted_page: &Page, epoch: u64) -> bool {
+        self.page_focus_epoch == epoch && &self.page() == painted_page
+    }
+
+    /// A renderer or chrome may navigate while registering controls. Retire
+    /// those registrations instead of letting Focus::end resurrect old rows.
+    fn retire_stale_page_focus_frame(&mut self, painted_page: &Page, epoch: u64) -> bool {
+        if self.page_focus_frame_current(painted_page, epoch) {
+            return false;
+        }
+        self.focus.clear_page_geometry();
+        self.preferred = None;
+        true
     }
 
     /// A stale manual choice must never fall back to the first game row.
@@ -3766,6 +3783,9 @@ impl BigPicture {
         self.osk.field_rect = None;
         self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
         let pin_policy_before = self.pin_controller.as_ref().map(|c| c.policy());
+        // Capture the actual painted visit after any input-time navigation.
+        let painted_page = self.page();
+        let painted_focus_epoch = self.page_focus_epoch;
         let height = screens::draw(self, &mut content, &mut f, pos);
         let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
@@ -3792,7 +3812,9 @@ impl BigPicture {
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_transition = false;
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
-        if !drawer_open && !view_layout_transition {
+        if !drawer_open && !view_layout_transition
+            && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
+        {
             let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
             let wheel = ui.input(|i| i.smooth_scroll_delta.y);
             let moved = self.focus.moved;
@@ -3849,7 +3871,9 @@ impl BigPicture {
         if !self.active {
             return;
         }
-        if !overlay_blocks_bg && !view_layout_transition {
+        if self.retire_stale_page_focus_frame(&painted_page, painted_focus_epoch) {
+            ctx.request_repaint();
+        } else if !overlay_blocks_bg && !view_layout_transition {
             let first: Vec<Id> = self.preferred.into_iter().collect();
             let bar_fallback = if self.is_steam_skin() {
                 top_search_id()
@@ -5472,6 +5496,84 @@ mod guide_tests {
         assert!(!game.active);
         assert!(launcher.page() == Page::Game(12));
         assert!(!launcher.in_game());
+    }
+
+    #[test]
+    fn w112_retired_friend_list_frame_cannot_focus_invite_or_replay_confirm() {
+        let ctx = egui::Context::default();
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let old = Id::unique("w112-wide-friend-row");
+        let old_rect = Rect::from_min_size(pos2(80.0, 250.0), vec2(1760.0, 70.0));
+        let chat = screens::friend_chat_id();
+        let invite = Id::unique(("bp-friend-act", "invite0"));
+        let join = Id::unique(("bp-friend-act", "join"));
+        let chat_rect = Rect::from_min_size(pos2(80.0, 250.0), vec2(300.0, 70.0));
+        let invite_rect = Rect::from_min_size(pos2(780.0, 250.0), vec2(350.0, 70.0));
+        let join_rect = Rect::from_min_size(pos2(1250.0, 250.0), vec2(260.0, 70.0));
+        let frame = || egui::RawInput { screen_rect: Some(canvas), ..Default::default() };
+        let mut bp = BigPicture::game_drawer();
+        bp.switch_tab(Tab::Friends, 0.1, true);
+
+        let mut out = ctx.run_ui(frame(), |ui| {
+            bp.focus.begin(ui, None, false);
+            bp.focus.item(ui, old, old_rect, canvas, Place::Page);
+            bp.focus.end(&[old], tab_id(Tab::Friends));
+            assert_eq!(bp.focus.current, Some(old));
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(frame(), |ui| {
+            let painted_page = bp.page();
+            let epoch = bp.page_focus_epoch;
+            bp.focus.begin(ui, None, true);
+            assert!(bp.focus.item(ui, old, old_rect, canvas, Place::Page).activated);
+            bp.open(Page::Friend(41), 1.0);
+            // The retired list continues painting after opening Friend.
+            bp.preferred = Some(old);
+            let late_row = Id::unique("w112-retired-list-row");
+            assert!(!bp.focus.item(ui, late_row, old_rect, canvas, Place::Page).activated);
+            assert!(bp.retire_stale_page_focus_frame(&painted_page, epoch));
+            assert!(bp.focus.current.is_none() && bp.focus.focused().is_none());
+        });
+        out.textures_delta.clear();
+
+        let mut out = ctx.run_ui(frame(), |ui| {
+            bp.focus.begin(ui, None, false);
+            // Join is registered first, invite is nearest the old wide row.
+            assert!(!bp.focus.item(ui, join, join_rect, canvas, Place::Page).activated);
+            assert!(!bp.focus.item(ui, chat, chat_rect, canvas, Place::Page).activated);
+            assert!(!bp.focus.item(ui, invite, invite_rect, canvas, Place::Page).activated);
+            assert!(!bp.retire_stale_page_focus_frame(&Page::Friend(41), bp.page_focus_epoch));
+            assert!(bp.focus.end(&[chat], tab_id(Tab::Friends)));
+            assert_eq!(bp.focus.current, Some(chat));
+        });
+        out.textures_delta.clear();
+
+        // Explicit gamepad navigation still reaches the invite; no auto-send
+        // or real friend/account is involved in this geometry-only fixture.
+        let mut out = ctx.run_ui(frame(), |ui| {
+            bp.focus.begin(ui, Some(Dir::Right), false);
+            assert_eq!(bp.focus.current, Some(invite));
+            assert!(!bp.focus.item(ui, invite, invite_rect, canvas, Place::Page).activated);
+            bp.open(Page::Chat(ChatTarget::Friend(41)), 2.0);
+            bp.back(3.0);
+            assert_eq!(bp.page(), Page::Friend(41));
+            assert_eq!(bp.focus.current, Some(invite)); // deliberate Back memory
+            bp.focus.begin(ui, Some(Dir::Left), false);
+            assert_eq!(bp.focus.current, Some(invite)); // no old rect to step from
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w112_same_route_reopen_retires_frame_epoch() {
+        let mut bp = BigPicture::default();
+        bp.open(Page::Friend(41), 1.0);
+        let page = bp.page();
+        let epoch = bp.page_focus_epoch;
+        bp.open(page.clone(), 1.0);
+        assert_eq!(bp.page(), page);
+        assert!(bp.retire_stale_page_focus_frame(&page, epoch));
+        assert!(!bp.retire_stale_page_focus_frame(&page, bp.page_focus_epoch));
     }
 
     #[test]
@@ -7679,16 +7781,16 @@ mod qa_state {
                 let page = bp.page();
                 let modal = modal(bp, &page);
                 let mut s = snapshot_for_page(bp, state, ctx, &page, modal, false);
-                // Never use painted profile/roster/chat text (or the game's invite label).
-                // This exact registered control is the sole positive witness on Friend.
-                let chat = egui::Id::unique(("bp-friend-act", "chat"));
-                if !private && matches!(page, Page::Friend(_)) && modal.is_none()
-                    && bp.focus.current == Some(chat)
+                // Never consult painted profile, invite or chat text. Only a
+                // precise currently registered page control may be projected.
+                if !private && modal.is_none()
+                    && let Some(id) = bp.focus.current
                     && bp.focus.focused().is_some_and(|(rect, place)|
-                        rect.is_positive() && place == super::focus::Place::Page)
+                        rect.is_positive() && rect.is_finite() && place == super::focus::Place::Page)
+                    && let Some(label) = super::screens::qa_social_page_action_label(&page, id)
                 {
-                    s.focused_id = Some(format!("0x{:016x}", chat.value()));
-                    s.focused_label = Some(i18n::t!("Send a message").to_owned());
+                    s.focused_id = Some(format!("0x{:016x}", id.value()));
+                    s.focused_label = Some(label);
                 }
                 s
             }
@@ -7894,7 +7996,7 @@ mod qa_state {
     }
 
     // Shared page projection. Private surfaces never consult painter strings. The layer
-    // uses a fresh, deliberately narrow focus witness for the Friend action below.
+    // uses a fresh, deliberately narrow static Friend/Chat focus witness.
     fn snapshot_for_page(bp: &BigPicture, state: &client::State, _ctx: &egui::Context,
         page: &Page, modal: Option<&'static str>, capture: bool) -> Snapshot {
         let mut tab=Some(format!("{:?}",match page {Page::Tab(t)=>*t,_=>bp.tab}));
@@ -8129,6 +8231,81 @@ mod qa_state {
         }
 
         #[test]
+        fn w112_drawer_social_witnesses_are_registered_static_and_modal_scoped() {
+            use super::super::{ChatTarget, PictureSurface};
+            use super::super::focus::Place;
+            let state = client::State { playing: Some(27), ..Default::default() };
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::game_drawer();
+            bp.surface = PictureSurface::Pages;
+            let target = ChatTarget::Friend(987654321);
+            bp.open(Page::Friend(987654321), 1.0);
+            let friend_cases = [
+                (super::super::screens::friend_chat_id(), i18n::t!("Send a message").to_string()),
+                (egui::Id::unique(("bp-friend-act", "invite0")), "invite_action".into()),
+                (egui::Id::unique(("bp-friend-act", "invite1")), "invite_action".into()),
+                (egui::Id::unique(("bp-friend-act", "join")), "join_game".into()),
+                (egui::Id::unique(("bp-friend-act", "game")), "game_details".into()),
+                (egui::Id::unique(("bp-friend-act", "profile")), "view_profile".into()),
+            ];
+            let witness = |bp: &BigPicture| {
+                let frame = drawer_frame(DrawerView::Pages, bp, &state, &ctx).unwrap();
+                serde_json::to_value(frame.snapshot).unwrap()
+            };
+            bp.focus.current = Some(friend_cases[0].0);
+            assert!(witness(&bp)["focused_id"].is_null()); // not registered
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                for (id, _) in &friend_cases {
+                    bp.focus.item(ui, *id, ui.max_rect(), ui.max_rect(), Place::Page);
+                }
+            });
+            out.textures_delta.clear();
+            for (id, ref label) in friend_cases {
+                bp.focus.current = Some(id);
+                let j = witness(&bp);
+                assert_eq!(j["focused_id"], format!("0x{:016x}", id.value()));
+                assert_eq!(j["focused_label"], label.as_str());
+            }
+
+            bp.open(Page::Chat(target), 2.0);
+            bp.drafts.text = "synthetic-private-draft".into();
+            let input = super::super::screens::chat_input_id();
+            let emo = egui::Id::unique("bp-chat-emoticon");
+            let send = super::super::screens::chat_send_id(target);
+            let wrong_target = super::super::screens::chat_send_id(ChatTarget::Friend(41));
+            let unknown = egui::Id::unique("synthetic-private-message");
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                for id in [input, emo, send, wrong_target, unknown] {
+                    bp.focus.item(ui, id, ui.max_rect(), ui.max_rect(), Place::Page);
+                }
+            });
+            out.textures_delta.clear();
+            for (id, label) in [(input, "chat_input"), (emo, "emoticons"), (send, "send")] {
+                bp.focus.current = Some(id);
+                let j = witness(&bp);
+                assert_eq!(j["focused_label"], label);
+                assert_eq!(j["focused_id"], format!("0x{:016x}", id.value()));
+                assert!(!j.to_string().contains("synthetic-private-draft"));
+                assert!(!j.to_string().contains("987654321"));
+            }
+            for id in [wrong_target, unknown] {
+                bp.focus.current = Some(id);
+                let j = witness(&bp);
+                assert!(j["focused_id"].is_null() && j["focused_label"].is_null());
+            }
+            bp.focus.current = Some(input);
+            bp.chat_keys = true;
+            let j = witness(&bp);
+            assert_eq!(j["modal"], "osk");
+            assert!(j["focused_id"].is_null() && j["focused_label"].is_null());
+            bp.chat_keys = false;
+            bp.activate_product.open(41, 1);
+            let j = witness(&bp);
+            assert_eq!(j["modal"], "activate_product");
+            assert!(j["focused_id"].is_null() && j["focused_label"].is_null());
+        }
+
+        #[test]
         fn qa_state_odin_drawer_actual_variants_close_and_private_fields() {
             use super::super::{ChatTarget, PictureSurface};
             let state = client::State { playing: Some(27), ..Default::default() };
@@ -8178,7 +8355,7 @@ mod qa_state {
             bp.focus.current = Some(chat);
             assert_eq!(present(&bp, DrawerView::Pages)["focused_label"], i18n::t!("Send a message").to_string());
             bp.focus.current = Some(invite);
-            assert!(present(&bp, DrawerView::Pages)["focused_label"].is_null());
+            assert_eq!(present(&bp, DrawerView::Pages)["focused_label"], "invite_action");
             bp.stack.push(Page::Chat(ChatTarget::Friend(987654321)));
             bp.chat_keys = true;
             let j = present(&bp, DrawerView::Pages);
