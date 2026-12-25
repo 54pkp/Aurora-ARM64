@@ -770,7 +770,11 @@ def assert_stacking_no_split_screen(
     Raises `Blocked(...)` on any violation; returns verified summary dict on pass.
     """
     require(isinstance(tree, dict), "sway_tree.invalid_shape")
-    require(positive(expected_width), "sway_tree.invalid_expected_width")
+    require(positive(expected_width) and expected_width == DEFAULT_SCREEN_WIDTH,
+            "sway_tree.invalid_expected_width")
+    require(expected_height is None or (positive(expected_height) and expected_height == 1080),
+            "sway_tree.invalid_expected_height")
+    require(str(workspace_name) == "1", "sway_tree.invalid_workspace")
     require(tree.get("type") == "root" and isinstance(tree.get("nodes"), list), "sway_tree.invalid_shape")
     owners = []
     for output in tree["nodes"]:

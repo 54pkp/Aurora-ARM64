@@ -1741,6 +1741,10 @@ class RollingWaveAndSwayStackingTests(unittest.TestCase):
         self.assertEqual(res["layout"], "stacked")
         self.assertEqual(len(res["visible_games"]), 1)
         self.assertEqual(res["visible_games"][0]["rect"]["width"], 1920)
+        with self.assertRaisesRegex(q.Blocked, "invalid_expected_width"):
+            q.assert_stacking_no_split_screen(healthy, expected_width=960)
+        with self.assertRaisesRegex(q.Blocked, "invalid_expected_height"):
+            q.assert_stacking_no_split_screen(healthy, expected_height=540)
 
         # 2. splith / splitv workspace 1 HARD-FAILS immediately.
         for bad_layout in ("splith", "splitv", "stacking", None):
