@@ -43,14 +43,15 @@ mod updater;
 mod wayland_activate;
 
 fn main() -> eframe::Result {
-    // Consume the two opt-ins at process entry. Helpers and launched games
+    // Consume QA opt-ins at process entry. Helpers and launched games
     // must never inherit a request to open this process's private queues.
     let transfers = std::env::var_os("AURORA_QA_TRANSFER_DIR");
     let cloud = std::env::var_os("AURORA_QA_CLOUD_DIR");
-    let isolated = transfers.is_some() || cloud.is_some();
+    let private_play = std::env::var_os("AURORA_QA_PRIVATE_PLAY");
+    let isolated = transfers.is_some() || cloud.is_some() || private_play.is_some();
     if isolated {
         if !cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            || (transfers.is_some() && cloud.is_some()) {
+            || transfers.is_some() == cloud.is_some() {
             return Err(qa_scope_error());
         }
         // SAFETY: startup is still single-threaded. No callbacks, workers
@@ -58,9 +59,11 @@ fn main() -> eframe::Result {
         unsafe {
             std::env::remove_var("AURORA_QA_TRANSFER_DIR");
             std::env::remove_var("AURORA_QA_CLOUD_DIR");
+            std::env::remove_var("AURORA_QA_PRIVATE_PLAY");
         }
         if std::env::var_os("AURORA_QA_TRANSFER_DIR").is_some()
-            || std::env::var_os("AURORA_QA_CLOUD_DIR").is_some() {
+            || std::env::var_os("AURORA_QA_CLOUD_DIR").is_some()
+            || std::env::var_os("AURORA_QA_PRIVATE_PLAY").is_some() {
             return Err(qa_scope_error());
         }
     }
@@ -152,7 +155,7 @@ fn main() -> eframe::Result {
             NativePersistence::OdinQa(file) => Some(file),
             _ => None,
         };
-        client::store::begin_qa_transfers(seed, transfers.as_deref(), cloud.as_deref())
+        client::store::begin_qa_transfers(seed, transfers.as_deref(), cloud.as_deref(), private_play.as_deref())
             .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
     }
     // A validated QA queue belongs only to this process. Never dispatch

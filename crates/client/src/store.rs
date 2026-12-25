@@ -30,6 +30,7 @@ pub fn begin_qa_transfers(
     seed: Option<&std::fs::File>,
     transfers: Option<&std::ffi::OsStr>,
     cloud: Option<&std::ffi::OsStr>,
+    private_play: Option<&std::ffi::OsStr>,
 ) -> std::io::Result<()> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -42,12 +43,14 @@ pub fn begin_qa_transfers(
         }
         let path = std::env::var_os("AURORA_PERSISTENCE_PATH").ok_or_else(invalid)?;
         let steam = std::env::var_os("STEAM_ROOT");
-        let scope = qa_transfers::Scope::select(seed.ok_or_else(invalid)?, &path, transfers, cloud, steam.as_deref())?;
+        let seed = seed.ok_or_else(invalid)?;
+        let scope = qa_transfers::Scope::select(seed, &path, transfers, cloud, steam.as_deref())?
+            .with_play(private_play, seed, Path::new(&path))?;
         QA_TRANSFERS.set(scope).map_err(|_| invalid())
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
-        let _ = (seed, transfers, cloud);
+        let _ = (seed, transfers, cloud, private_play);
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
@@ -58,6 +61,25 @@ pub fn qa_transfers_active() -> bool {
     { QA_TRANSFERS.get().is_some() }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { false }
+}
+
+/// Remains true if a path later becomes invalid. Never downgrade to ordinary play.
+pub(crate) fn qa_play_active() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { QA_TRANSFERS.get().is_some_and(qa_transfers::Scope::play_active) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { false }
+}
+
+/// Absolute path for the selected child process. Call again before use.
+/// Propagate errors. Only Ok(None) permits the non-private path.
+pub(crate) fn qa_play_root(app_id: u32) -> std::io::Result<Option<PathBuf>> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(scope) = QA_TRANSFERS.get() {
+        return scope.play_root(app_id);
+    }
+    let _ = app_id;
+    Ok(None)
 }
 
 pub(crate) fn qa_transfer_dir() -> Option<PathBuf> {

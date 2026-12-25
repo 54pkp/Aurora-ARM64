@@ -16,6 +16,78 @@ enum Mode {
 pub(super) struct Scope {
     directory: File,
     mode: Mode,
+    play: Option<Play>,
+}
+
+const PLAY_DIRS: [&str; 12] = [
+    "compatdata",
+    "client-source",
+    "client-shim",
+    "client-data",
+    "home",
+    "config",
+    "cache",
+    "data",
+    "state",
+    "tmp",
+    "shadercache",
+    "installscript",
+];
+
+struct Play {
+    app_id: u32,
+    mount: u64,
+    session_path: PathBuf,
+    session: File,
+    seed: File,
+    root: File,
+    children: Vec<File>,
+}
+
+fn play_id(raw: &OsStr) -> io::Result<u32> {
+    let text = raw.to_str().ok_or_else(denied)?;
+    let id: u32 = text.parse().map_err(|_| denied())?;
+    require(id != 0 && text == id.to_string())?;
+    Ok(id)
+}
+
+fn mount_id(file: &File) -> io::Result<u64> {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    let mut ids = info.lines().filter_map(|s| s.strip_prefix("mnt_id:"));
+    let value = ids.next().ok_or_else(denied)?.trim();
+    require(ids.next().is_none() && value.bytes().all(|b| b.is_ascii_digit()))?;
+    let id = value.parse().map_err(|_| denied())?;
+    require(id != 0)?;
+    Ok(id)
+}
+
+// Compare the path a child would see with a live pin, including bind mounts.
+// A queue FD path is only valid in Aurora; never export it as the game root.
+fn verify_pin(file: &File, path: &Path, mount: u64) -> io::Result<()> {
+    require(path.is_absolute() && fs::read_link(fd(file))? == path)?;
+    let current = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    let a = file.metadata()?;
+    let b = current.metadata()?;
+    require(
+        !b.is_symlink()
+            && (a.dev(), a.ino()) == (b.dev(), b.ino())
+            && mount_id(file)? == mount
+            && mount_id(&current)? == mount,
+    )
+}
+
+fn fresh_child(parent: &File, name: &str, mount: u64) -> io::Result<File> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fd(parent).join(name))?;
+    let dir = child(parent, name)?;
+    require(mount_id(&dir)? == mount)?;
+    contents(&dir, None)?;
+    Ok(dir)
 }
 
 fn denied() -> io::Error {
@@ -143,14 +215,98 @@ impl Scope {
         require(
             pinned.len() > 0 && (pinned.dev(), pinned.ino()) == (expected.dev(), expected.ino()),
         )?;
-        let name = match mode {
-            Mode::Transfers => "transfers",
-            Mode::Cloud => "cloud",
-        };
-        let directory = child(&seed_dir, name)?;
+        let directory = child(&seed_dir, mode.name())?;
         fs4::FileExt::try_lock(&directory).map_err(|_| denied())?;
         contents(&directory, None)?;
-        Ok(Self { directory, mode })
+        Ok(Self {
+            directory,
+            mode,
+            play: None,
+        })
+    }
+
+    fn verify_base(&self, session: &File, seed: &File, path: &Path, mount: u64) -> io::Result<()> {
+        let tmp = Self::tmp()?;
+        require(mount_id(&tmp)? == mount && path.parent() == Some(Path::new("/tmp")))?;
+        owned(&session.metadata()?, 0o700)?;
+        verify_pin(session, path, mount)?;
+        regular(&seed.metadata()?)?;
+        verify_pin(seed, &path.join("qa-app.ron"), mount)?;
+        owned(&self.directory.metadata()?, 0o700)?;
+        verify_pin(&self.directory, &path.join(self.mode.name()), mount)
+    }
+
+    pub(super) fn with_play(
+        mut self,
+        requested: Option<&OsStr>,
+        seed: &File,
+        ron: &Path,
+    ) -> io::Result<Self> {
+        let Some(raw) = requested else {
+            return Ok(self);
+        };
+        let app_id = play_id(raw)?;
+        let session_path = ron.parent().ok_or_else(denied)?.to_path_buf();
+        let key = session_path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|s| s.strip_prefix("agy-qa-").is_some_and(component))
+            .ok_or_else(denied)?;
+        let tmp = Self::tmp()?;
+        let mount = mount_id(&tmp)?;
+        let session = child(&tmp, key)?;
+        self.verify_base(&session, seed, &session_path, mount)?;
+        require(seed.metadata()?.len() > 0)?;
+        contents(&self.directory, None)?;
+        let root = fresh_child(&self.directory, &format!("play-{app_id}"), mount)?;
+        let children = PLAY_DIRS
+            .iter()
+            .map(|name| fresh_child(&root, name, mount))
+            .collect::<io::Result<Vec<_>>>()?;
+        let play = Play {
+            app_id,
+            mount,
+            session_path,
+            session,
+            seed: seed.try_clone()?,
+            root,
+            children,
+        };
+        for dir in &play.children {
+            contents(dir, None)?;
+        }
+        self.play = Some(play);
+        self.play_root(app_id)?.ok_or_else(denied)?;
+        Ok(self)
+    }
+
+    pub(super) fn play_active(&self) -> bool {
+        self.play.is_some()
+    }
+
+    pub(super) fn play_root(&self, app_id: u32) -> io::Result<Option<PathBuf>> {
+        let Some(play) = &self.play else {
+            return Ok(None);
+        };
+        require(app_id == play.app_id)?;
+        self.verify_base(&play.session, &play.seed, &play.session_path, play.mount)?;
+        let path = play
+            .session_path
+            .join(self.mode.name())
+            .join(format!("play-{app_id}"));
+        owned(&play.root.metadata()?, 0o700)?;
+        verify_pin(&play.root, &path, play.mount)?;
+        for (name, file) in PLAY_DIRS.iter().zip(&play.children) {
+            owned(&file.metadata()?, 0o700)?;
+            verify_pin(file, &path.join(name), play.mount)?;
+        }
+        // The game may write below its pre-created directories. Extra
+        // top-level entries, including file aliases, are never expected.
+        for entry in fs::read_dir(fd(&play.root))? {
+            let name = entry?.file_name();
+            require(name.to_str().is_some_and(|s| PLAY_DIRS.contains(&s)))?;
+        }
+        Ok(Some(path))
     }
 
     pub(super) fn root(&self) -> PathBuf {
@@ -185,6 +341,15 @@ impl Scope {
         let mut data = Vec::new();
         File::open(fd(&file))?.read_to_end(&mut data)?;
         Ok(data)
+    }
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Transfers => "transfers",
+            Self::Cloud => "cloud",
+        }
     }
 }
 
@@ -224,6 +389,128 @@ mod tests {
         fs::write(&ron, b"()").unwrap();
         fs::set_permissions(&ron, fs::Permissions::from_mode(0o600)).unwrap();
         test(&File::open(&ron).unwrap(), &ron, &dir, &steam);
+    }
+
+    #[test]
+    fn play_id_requires_a_canonical_nonzero_decimal_u32() {
+        use std::os::unix::ffi::OsStrExt;
+        let malformed = ["", "0", "-1", "+1", "01", " 1", "1 ", "1\n", "1/2", "1.0"];
+        for raw in malformed.into_iter().chain(["4294967296"]) {
+            assert!(play_id(OsStr::new(raw)).is_err());
+        }
+        assert!(play_id(OsStr::from_bytes(b"\xff")).is_err());
+        assert_eq!(play_id(OsStr::new("1")).unwrap(), 1);
+        assert_eq!(play_id(OsStr::new("4294967295")).unwrap(), u32::MAX);
+    }
+
+    fn private_play(seed: &File, ron: &Path, dir: &Path, steam: &Path) -> io::Result<Scope> {
+        let scope = Scope::open(seed, ron.as_os_str(), dir.as_os_str(), steam.as_os_str())?;
+        scope.with_play(Some(OsStr::new("1299360")), seed, ron)
+    }
+
+    #[test]
+    fn private_play_requires_an_exclusive_scope_and_keeps_both_queue_modes() {
+        fixture(|seed, ron, dir, steam| {
+            assert!(Scope::select(seed, ron.as_os_str(), None, None, None).is_err());
+            let normal = Scope::open(seed, ron.as_os_str(), dir.as_os_str(), steam.as_os_str())
+                .unwrap()
+                .with_play(None, seed, ron)
+                .unwrap();
+            assert!(!normal.play_active());
+            assert!(normal.play_root(1299360).unwrap().is_none());
+            contents(&normal.directory, None).unwrap();
+            assert!(private_play(seed, ron, dir, steam).is_err());
+            drop(normal);
+            let transfer = private_play(seed, ron, dir, steam).unwrap();
+            assert_eq!(transfer.downloads(), Some(transfer.root()));
+            let cloud = ron.with_file_name("cloud");
+            fs::DirBuilder::new().mode(0o700).create(&cloud).unwrap();
+            let scoped = Scope::select(seed, ron.as_os_str(), None, Some(cloud.as_os_str()), None)
+                .unwrap()
+                .with_play(Some(OsStr::new("1299360")), seed, ron)
+                .unwrap();
+            assert!(scoped.downloads().is_none());
+            for (scope, queue) in [(&transfer, dir), (&scoped, cloud.as_path())] {
+                assert!(scope.play_active());
+                assert!(scope.play_root(0).is_err());
+                assert!(scope.play_root(413150).is_err());
+                let root = scope.play_root(1299360).unwrap().unwrap();
+                assert_eq!(root, queue.join("play-1299360"));
+                assert_eq!(fs::read_dir(&root).unwrap().count(), 12);
+                for name in PLAY_DIRS {
+                    let d = root.join(name);
+                    assert_eq!(fs::symlink_metadata(&d).unwrap().mode() & 0o7777, 0o700);
+                    assert_eq!(fs::read_dir(d).unwrap().count(), 0);
+                }
+                fs::write(root.join("home").join("test"), b"fixture").unwrap();
+                assert_eq!(scope.play_root(1299360).unwrap(), Some(root));
+                let marker = scope.root().join("cloud-pending-17-1299360.hold");
+                scope.check_write(&marker).unwrap();
+                super::super::write_in_private_dir(&scope.root(), &marker, b"held").unwrap();
+                assert_eq!(scope.read(&marker).unwrap(), b"held");
+            }
+            assert_eq!(fs::read(ron).unwrap(), b"()");
+            let common = steam.join("steamapps/common");
+            assert_eq!(fs::read_dir(common).unwrap().count(), 0);
+            drop(transfer);
+            assert!(private_play(seed, ron, dir, steam).is_err());
+        });
+    }
+
+    #[test]
+    fn private_play_rejects_invalid_requests_and_stale_entries_before_creation() {
+        fixture(|seed, ron, dir, steam| {
+            let open = || Scope::open(seed, ron.as_os_str(), dir.as_os_str(), steam.as_os_str());
+            let invalid = open().unwrap().with_play(Some(OsStr::new("0")), seed, ron);
+            assert!(invalid.is_err());
+            let pending = open().unwrap();
+            symlink(steam, dir.join("play-1299360")).unwrap();
+            let stale = pending.with_play(Some(OsStr::new("1299360")), seed, ron);
+            assert!(stale.is_err());
+            assert!(open().is_err());
+            assert!(!steam.join("client-source").exists());
+        });
+    }
+
+    #[test]
+    fn private_play_revalidates_pins_and_never_disables_itself_on_error() {
+        for attack in [
+            "queue", "play", "child", "link", "hard", "mount", "mode", "seed",
+        ] {
+            fixture(|seed, ron, dir, steam| {
+                let mut scope = private_play(seed, ron, dir, steam).unwrap();
+                let root = scope.play_root(1299360).unwrap().unwrap();
+                let target = root.join("client-data");
+                match attack {
+                    "queue" | "play" | "child" => {
+                        let path = match attack {
+                            "queue" => dir,
+                            "play" => root.as_path(),
+                            _ => target.as_path(),
+                        };
+                        fs::rename(path, path.with_file_name("old")).unwrap();
+                        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+                    }
+                    "link" => {
+                        fs::rename(&target, root.join("old")).unwrap();
+                        symlink(steam, &target).unwrap();
+                    }
+                    "hard" => {
+                        let src = root.join("tmp/test");
+                        fs::write(&src, b"fixture").unwrap();
+                        fs::hard_link(src, root.join("extra")).unwrap();
+                    }
+                    "mount" => scope.play.as_mut().unwrap().mount = 0,
+                    "mode" => {
+                        fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap()
+                    }
+                    "seed" => fs::hard_link(ron, dir.join("alias")).unwrap(),
+                    _ => unreachable!(),
+                }
+                assert!(scope.play_root(1299360).is_err(), "{attack}");
+                assert!(scope.play_active());
+            });
+        }
     }
 
     #[test]
