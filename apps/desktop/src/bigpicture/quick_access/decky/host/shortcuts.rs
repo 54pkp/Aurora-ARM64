@@ -498,6 +498,13 @@ impl Context {
         if !matches!(self.plugin_name.as_str(), "Armada Emulation" | "Armada Store") {
             return Err(Error::Unavailable);
         }
+        // Serialize with the same atomic store writers. The shared reader pins
+        // the owner file and rejects an unlinked inode; otherwise a concurrent
+        // legitimate replacement could turn a reload into a storage error.
+        let _store = STORE_LOCK.lock().map_err(|_| Error::Storage)?;
+        let Some(_locked) = open_locked_dir(&self.config_root, false, false).map_err(|_| Error::Storage)? else {
+            return Ok(json!([]));
+        };
         let snapshot = try_load_plugin_shortcuts_for_mode(
             &self.config_root,
             self.owner,
@@ -2667,6 +2674,91 @@ mod tests {
         assert_eq!(store.execute(Operation::Reload).unwrap(), before);
         refresh_plugin_metadata(&mut mixed, "Armada Emulation", std::iter::empty());
         assert_eq!(mixed, vec![user, sibling]);
+    }
+
+    #[test]
+    fn w98_armada_rpc_roundtrip_removes_only_selected_rows_and_never_writes_steam() {
+        let tmp = private_root();
+        let home = tmp.path();
+        let steam = home.join("steam");
+        let steam_cfg = steam.join("userdata/42/config");
+        fs::create_dir_all(&steam_cfg).unwrap();
+        let vdf = steam_cfg.join("shortcuts.vdf");
+        let vdf_bytes = b"\x00shortcuts\x00\x000\x00\x02appid\x004\x12\x00\x80\x01AppName\x00User game\x00\x01Exe\x00/usr/bin/user-game\x00\x08\x08\x08";
+        fs::write(&vdf, vdf_bytes).unwrap();
+        let vdf_mtime = fs::metadata(&vdf).unwrap().modified().unwrap();
+        let emu = test_ctx(home, 42, "Armada Emulation");
+        let apk = test_ctx(home, 42, "Armada Store");
+        let other = test_ctx(home, 43, "Armada Store");
+        let rpc = |ctx: &Context, method, args: Value| {
+            parse_request_for_mode(method, &args, ctx.strict_consent).and_then(|op| ctx.execute(op))
+        };
+        let reload = |ctx: &Context| rpc(ctx, "reload_plugin_shortcuts", json!({}));
+        assert_eq!(reload(&emu), Ok(json!([])));
+        assert!(!home.join("decky-shortcuts").exists());
+
+        let emu_options = r#"MANGOHUD=1 %command% --title "Sandbox ROM""#;
+        let apk_options = r#"LEPTON_RES=1080p %command% --profile "two words""#;
+        let emu_request = json!({
+            "name": "Emulator fixture", "exe": "/usr/bin/flatpak",
+            "start_dir": "/home/deck/roms", "launch_options": emu_options,
+        });
+        let apk_request = json!({
+            "name": "APK fixture", "exe": "/home/deck/Games/Example/base.apk",
+            "start_dir": "/home/deck/Games/Example", "launch_options": apk_options,
+        });
+        let emu_id = rpc(&emu, "add_shortcut", emu_request.clone()).unwrap();
+        let apk_id = rpc(&apk, "add_shortcut", apk_request.clone()).unwrap();
+        let foreign_id = rpc(&other, "add_shortcut", apk_request.clone()).unwrap();
+        assert_ne!(emu_id, apk_id);
+        let owner_file = home.join("decky-shortcuts").join(format!("{}.json", owner_hash(42)));
+        let foreign_file = home.join("decky-shortcuts").join(format!("{}.json", owner_hash(43)));
+        let owner_before = fs::read(&owner_file).unwrap();
+        let foreign_before = fs::read(&foreign_file).unwrap();
+        assert_eq!(rpc(&emu, "add_shortcut", emu_request), Ok(emu_id.clone()));
+        assert_eq!(rpc(&apk, "add_shortcut", apk_request), Ok(apk_id.clone()));
+        let user = local::shortcuts::load(&steam, Some(42));
+        assert_eq!(user.len(), 1);
+        assert_eq!(user[0].name, "User game");
+        let projection = || local::shortcuts::filter_plugin_shortcuts_against_vdf(
+            &user, try_load_plugin_shortcuts_for_mode(home, 42, Some(home), false).unwrap(),
+        );
+        assert_eq!(projection().len(), 2);
+
+        for (ctx, id, expected, env, args) in [
+            (&emu, &emu_id, emu_options, ("MANGOHUD", "1"), ["--title", "Sandbox ROM"]),
+            (&apk, &apk_id, apk_options, ("LEPTON_RES", "1080p"), ["--profile", "two words"]),
+        ] {
+            let listed = reload(ctx).unwrap();
+            assert_eq!(listed, rpc(ctx, "list_plugin_shortcuts", json!({})).unwrap());
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert_eq!(&listed[0]["appid"], id);
+            assert_eq!(listed[0]["launch_options"], expected);
+            assert_eq!(listed[0]["source_plugin"], ctx.plugin_name.as_str());
+            let parsed = local::compat::LaunchOptions::parse(expected).unwrap();
+            assert_eq!(parsed.env, vec![(env.0.to_owned(), env.1.to_owned())]);
+            assert_eq!(parsed.args, args);
+            assert!(parsed.wrapper.is_empty());
+        }
+        assert_eq!(fs::read(&owner_file).unwrap(), owner_before);
+        assert_eq!(rpc(&other, "remove_shortcut", json!({"appid": apk_id})), Err(Error::NotOwned));
+        assert_eq!(rpc(&emu, "remove_shortcut", json!({"appid": apk_id})), Err(Error::NotOwned));
+        assert_eq!(fs::read(&owner_file).unwrap(), owner_before);
+
+        assert_eq!(rpc(&emu, "remove_shortcut", json!({"appid": emu_id})), Ok(json!(true)));
+        assert_eq!(reload(&emu), Ok(json!([])));
+        let remaining = projection();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(json!(remaining[0].0.app_id), apk_id);
+        assert_eq!(rpc(&apk, "remove_shortcut", json!({"appid": apk_id})), Ok(json!(true)));
+        assert_eq!(rpc(&apk, "remove_shortcut", json!({"appid": apk_id})), Err(Error::NotOwned));
+        assert_eq!(reload(&apk), Ok(json!([])));
+        assert!(projection().is_empty());
+        assert_eq!(reload(&other).unwrap()[0]["appid"], foreign_id);
+        assert_eq!(fs::read(&foreign_file).unwrap(), foreign_before);
+        assert_eq!(fs::read(&vdf).unwrap(), vdf_bytes);
+        assert_eq!(fs::metadata(&vdf).unwrap().modified().unwrap(), vdf_mtime);
+        assert_eq!(local::shortcuts::load(&steam, Some(42)), user);
     }
 
     #[test]

@@ -3533,6 +3533,25 @@ mod tests {
                 ]
             ))
         );
+        // Exercise the exact AddShortcut payload shape carried by an imported
+        // APK: the app path is one argv element and the approved Lepton pin
+        // supplies the Android verb, not text spliced into the saved options.
+        let apk = crate::shortcuts::Shortcut {
+            exe: "/home/deck/Games/Example App/base.apk".into(),
+            launch_options: r#"LEPTON_RES=1080p %command% --profile "two words""#.into(),
+            ..Default::default()
+        };
+        assert!(lepton.supports_target(Path::new(&apk.exe), true));
+        let opts = LaunchOptions::parse(&apk.launch_options).unwrap();
+        assert_eq!(opts.env, [("LEPTON_RES".into(), "1080p".into())]);
+        assert!(opts.wrapper.is_empty());
+        let apk_argv: Vec<_> = std::iter::once(apk.exe).chain(opts.args).map(std::ffi::OsString::from).collect();
+        assert_eq!(
+            lepton.build_command_argv_os("waitforexitandrun", &apk_argv),
+            Some((lepton_bin.clone(), ["--android", "waitforexitandrun",
+                "/home/deck/Games/Example App/base.apk", "--profile", "two words"]
+                .map(std::ffi::OsString::from).to_vec())),
+        );
         assert_eq!(
             lepton.build_command_argv("run", &[]),
             Some((lepton_bin.clone(), vec!["--android".into(), "run".into()]))
