@@ -234,9 +234,10 @@ mod tests {
             let screen = host.shrink(20.0);
             let card = Rect::from_min_size(screen.min - egui::vec2(30.0, 0.0), egui::vec2(400.0, 220.0));
             let pal = SteamModalPalette::default();
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(host), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(host), ..Default::default() }, |ui| {
                 paint_modal_shell(ui.painter(), screen, card, s, 1.0, &pal);
             });
+            out.textures_delta.clear();
             let fills: Vec<_> = out.shapes.iter().filter(|c| matches!(&c.shape,
                 egui::Shape::Rect(r) if r.rect == card && r.fill == pal.card_surface)).collect();
             assert_eq!(fills.len(), 1);

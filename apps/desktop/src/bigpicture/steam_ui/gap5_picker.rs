@@ -82,11 +82,12 @@ mod tests {
         let rows=["Auto","Tool A","Tool B","Cancel"];
         let mut frame=|active:Option<usize>,press:bool,events:Vec<egui::Event>| {
             let mut result=SpDropdownOutcome::Open;
-            let _=ctx.run_ui(egui::RawInput { screen_rect:Some(screen),events,..Default::default() }, |ui| {
+            let mut frame_output=ctx.run_ui(egui::RawInput { screen_rect:Some(screen),events,..Default::default() }, |ui| {
                 if let Some(i)=active { focus.current=Some(key.with(i)); }
                 focus.begin(ui,None,press);
                 result=show(ui,&mut focus,screen,key,Menu::Proton,&rows,Some(1),1.,1.8);
             });
+            frame_output.textures_delta.clear();
             (result,focus.current)
         };
         assert_eq!(frame(None,false,vec![]),(SpDropdownOutcome::Open,Some(key.with(1usize))));

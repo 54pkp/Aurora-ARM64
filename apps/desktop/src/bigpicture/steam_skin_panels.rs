@@ -380,7 +380,7 @@ mod tests {
                     let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
                     fonts.families.insert(w::font_medium(14.).family, fallback);
                     ctx.set_fonts(fonts);
-                    let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         let p = ui.painter().with_clip_rect(row);
                         if action {
                             paint_qam_action_row(&p, row, "", "Profile", "", focused, false, scale, &SteamSkinPalette::default());
@@ -388,6 +388,7 @@ mod tests {
                             paint_qam_field_surface(&p, row, focused, scale);
                         }
                     });
+                    out.textures_delta.clear();
                     let radius = paint::radius(if action { row.height() * 0.5 } else { 4.0 * scale });
                     let mut fills = 0;
                     let mut edges = 0;
@@ -455,7 +456,7 @@ mod tests {
         let fallback = defs.families[&egui::FontFamily::Proportional].clone();
         defs.families.insert(w::font_medium(14.0).family, fallback);
         ctx.set_fonts(defs);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut frame_output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for width in [300.0, 348.0] {
                 for s in [1.0, 1.5] {
                     let row = Rect::from_min_size(pos2(0., 0.), vec2(width, 48. * s));
@@ -474,6 +475,7 @@ mod tests {
                 }
             }
         });
+        frame_output.textures_delta.clear();
     }
 
     use crate::bigpicture::steam_skin::wcag_contrast_ratio;

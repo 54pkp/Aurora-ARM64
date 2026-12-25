@@ -781,11 +781,12 @@ mod tests {
             let sample = tracking.sample(now).map(|(sample, _)| sample);
             let view = View { live: Some(super::super::visible(&live)), ..Default::default() };
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-            let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 assert_eq!(draw_read_only(ui, &Theme::default(), 1.0, &pad, &view,
                     PadCalibration { gyro_enabled: true, ..Default::default() },
                     false, false, Section::General, sample, capable, true), (false, None));
             });
+            out.textures_delta.clear();
             for i in 0usize..3 {
                 assert!(ctx.read_response(Id::unique(("calibration-readback-section", i))).is_some());
             }

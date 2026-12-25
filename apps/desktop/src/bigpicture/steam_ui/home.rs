@@ -5819,13 +5819,15 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let rect = Rect::from_min_size(pos2(960.0, 504.0), vec2(216.0, 324.0));
         let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
-        for (dpr, high, first) in [(1.0, false, "/standard/library_capsule.jpg"), (2.0, true, "/dense/library_capsule.jpg")] {
+        // Focus zoom and panel DPR must never switch a Game Mode portrait
+        // back to the low-density URL (or to wide artwork).
+        for dpr in [1.0, 1.25, 2.0] {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(dpr);
             let mut fixture = W24PortraitLoader::new(card.app_id, 2);
-            fixture.portrait = art::capsule_for_locale(card.app_id, lang, high);
+            fixture.portrait = art::capsule_for_locale(card.app_id, lang, true);
             let candidates = art::candidate_urls(&fixture.portrait).unwrap();
-            assert!(candidates[0].ends_with(first));
+            assert!(candidates[0].ends_with("/dense/library_capsule.jpg"));
             assert!(candidates.iter().all(|url| !url.contains("/header") && !url.contains("/library_hero")));
             let loader = Arc::new(fixture);
             ctx.add_texture_loader(loader.clone());

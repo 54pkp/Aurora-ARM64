@@ -183,7 +183,7 @@ mod tests {
         let ctx = egui::Context::default();
         let sample = |app: u32, show: bool, tab: Tab| {
             begin();
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame_output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let p = ui.painter();
                 let rect = Rect::from_min_size(egui::pos2(20., 20.), egui::vec2(240., 180.));
                 let draw = || {
@@ -202,6 +202,7 @@ mod tests {
                 }
                 probe.record(p, CoverStatus::Loading, !show);
             });
+            frame_output.textures_delta.clear();
             finish(tab).unwrap()
         };
         let first = sample(11, false, Tab::Home);

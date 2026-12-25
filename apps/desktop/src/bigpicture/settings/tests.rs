@@ -3934,7 +3934,7 @@ mod w195_gap4_settings {
         let row=Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"));
         let mut drive=|open:bool, target:Option<usize>, revision:u8| {
             let mut result=None;
-            let _=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui| {
+            let mut frame_output=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui| {
                 let step=keyed_menu_step(["a","b","c"].into_iter().map(|s|(format!("{revision}:{s}"),s.into())),
                     Some(0),|_,_,_,_|panic!("fixture must not change settings"));
                 let origin=ListedChoiceOrigin{section:DISPLAY,row,title:"Fixture".into(),value:"a".into(),
@@ -3948,6 +3948,7 @@ mod w195_gap4_settings {
                     assert_eq!((s,id),(DISPLAY,row)); pick.map(|(_,index)|index)
                 });
             });
+            frame_output.textures_delta.clear();
             result
         };
         assert_eq!(drive(true,None,0),None);
@@ -4161,7 +4162,7 @@ fn draw(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Optio
     // Feed a fresh fixed snapshot each frame: rendering must not spawn hardware probes.
     bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
     let raw = egui::RawInput { screen_rect: Some(view), time: Some(*now), focused: true, ..Default::default() };
-    let _ = ctx.run_ui(raw, |ui| {
+    let mut frame_output = ctx.run_ui(raw, |ui| {
         bp.preferred = None;
         bp.focus.begin(ui, dir.take(), false);
         let mut frame = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
@@ -4171,6 +4172,7 @@ fn draw(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Optio
         let preferred = bp.preferred.expect("the real Settings rail supplies its selection");
         bp.focus.end(&[preferred], super::super::top_search_id());
     });
+    frame_output.textures_delta.clear();
     assert!(actions.is_empty(), "controller navigation may not activate a System action");
 }
 
@@ -4192,7 +4194,7 @@ fn check_readouts(ctx: &egui::Context) {
     let token = "37.0\u{00a0}°C";
     assert!(battery.format_summary(DisplayLocale::ZhCn).contains(token));
     assert!(npu.format_summary(DisplayLocale::ZhCn).contains(token));
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    let mut frame_output = ctx.run_ui(Default::default(), |ui| {
         // Sweep across wrap points in both stacked and side-by-side value columns.
         let text = format!("HMX 31.5\u{00a0}°C / HVX {token}");
         for width in [150.0, 156.0, 162.0, 168.0, 174.0, 180.0, 360.0, 376.0] {
@@ -4203,6 +4205,7 @@ fn check_readouts(ctx: &egui::Context) {
                 "temperature was split or lost at field width {width}");
         }
     });
+    frame_output.textures_delta.clear();
     // The same cached Automatic snapshot follows a live language change.
     snapshot.proton_default = "Automatic".into();
     i18n::set_language(i18n::Lang::English);

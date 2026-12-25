@@ -1465,7 +1465,7 @@ mod tests {
     #[test]
     fn w35_standalone_sgsr_receipt_is_consumed_only_inside_its_paint_scope() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut frame_output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             let sample = HudObservation { launch: (7,3), native_mfps: Some(41000), output_mfps: None,
                 generated: None, direct: None, upscale: UpscaleReadout { active: Some(true), ..Default::default() } };
@@ -1478,6 +1478,7 @@ mod tests {
             assert!(visible_hud_observation(ctx, 7).is_none());
             paint_with_staged_observation(ctx, || assert!(visible_hud_observation(ctx, 7).is_none()));
         });
+        frame_output.textures_delta.clear();
     }
 
     #[test]
@@ -1710,7 +1711,7 @@ mod tests {
         let mut under_hovered = false;
         let mut has_shapes = false;
         for _ in 0..2 {
-            let output = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(vp),
                     events: vec![egui::Event::PointerMoved(pos2(30.0, 30.0))],
@@ -1729,6 +1730,7 @@ mod tests {
                     );
                 },
             );
+            output.textures_delta.clear();
             has_shapes = !output.shapes.is_empty();
         }
 
@@ -1753,7 +1755,7 @@ mod tests {
         snap.push_frametime(16.8);
         assert_eq!(snap.frametime_history.len(), 2);
 
-        let _ = ctx.run_ui(
+        let mut frame_output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(vp),
                 ..Default::default()
@@ -1765,6 +1767,7 @@ mod tests {
                 }
             },
         );
+        frame_output.textures_delta.clear();
     }
 
     #[test]

@@ -1831,10 +1831,11 @@ mod tests {
             screen_rect: Some(vp),
             ..Default::default()
         };
-        let out = ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             let painted = paint_steam_toast(ui.painter(), vp, &empty_title);
             assert!(painted.is_some());
         });
+        out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
     }
 

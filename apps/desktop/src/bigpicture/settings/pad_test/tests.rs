@@ -995,10 +995,11 @@ fn calibration_frame_reads_publication_time_after_snapshot_acquisition() {
     sample.live.raw_lx = 0.37;
     feed_calibration(&bp, [sample], false, published);
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-    let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+    let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         assert!(input_test_at_with_clock(&mut bp, ui, &Theme::default(), 1.0, &[],
             false, frame_started, || published));
     });
+    out.textures_delta.clear();
     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
         if text.galley.job.text.contains("X +0.37"))),
         "a valid publication after frame start must be shown, not mistaken for a future sample");
