@@ -301,6 +301,9 @@ pub fn steam_loc_args(token: &str, fallback: &str, args: &[&str]) -> String {
 const OFFLINE: &[(&str, [&str; 5])] = &[
     ("ActionButtonLabelBack", ["Back", "返回", "Назад", "Retour", "Atrás"]),
     ("ActionButtonLabelContextMenu", ["Options", "选项", "Опции", "Options", "Opciones"]),
+    ("AppActivity_EventType_GameUpdate", ["Game Update", "游戏更新", "Обновление игры", "Mise à jour du jeu", "Actualización del juego"]),
+    ("AppActivity_PostedScreenshot", [" shared a screenshot", " 分享了 1 张截图", " делится скриншотом", " a partagé une capture d'écran\u{a0}", " ha compartido una captura de pantalla"]),
+    ("AppActivity_PostedVideo", [" shared a video", " 分享了 1 个视频", " делится видео", " a partagé une vidéo\u{a0}", " ha compartido un vídeo"]),
     ("AppDetails_SectionTitle_Achievements", ["Achievements", "成就", "Достижения", "Succès", "Logros"]),
     ("AppDetails_SectionTitle_Activity", ["Activity", "动态", "Активность", "Activité", "Actividad"]),
     ("AppDetails_SectionTitle_CloudStatus", ["Cloud Status", "云状态", "Облачные сохранения", "État du cloud", "Estado en Cloud"]),
@@ -463,6 +466,24 @@ mod tests {
         assert_eq!(resolve_args(&map, Lang::English, "#Items", "", &["0"]), "0 items (%2$s)");
         assert_eq!(resolve_args(&map, Lang::English, "#Missing", "X %2$s", &["1","Y"]), "X Y");
         assert_eq!(resolve_args(&Catalog::new(), Lang::English, "#Tooltip_FriendRequest", "", &["2"]), "2 incoming requests");
+    }
+
+    #[test]
+    fn w107_activity_labels_are_available_to_offline_binary_search() {
+        assert!(OFFLINE.windows(2).all(|p| p[0].0 < p[1].0), "unsorted or duplicate token");
+        let empty = Catalog::new();
+        for (token, en, zh) in [
+            ("#AppActivity_EventType_GameUpdate", "Game Update", "游戏更新"),
+            ("#AppActivity_PostedScreenshot", " shared a screenshot", " 分享了 1 张截图"),
+            ("#AppActivity_PostedVideo", " shared a video", " 分享了 1 个视频"),
+        ] {
+            assert_eq!(resolve(&empty, Lang::English, token, "missing"), en);
+            assert_eq!(resolve(&empty, Lang::SimplifiedChinese, token, "missing"), zh);
+            for lang in Lang::ALL {
+                let value = lookup(&empty, lang, token).expect("verified offline label");
+                assert!(!value.trim().is_empty() && !value.contains('%'));
+            }
+        }
     }
 
     #[test]

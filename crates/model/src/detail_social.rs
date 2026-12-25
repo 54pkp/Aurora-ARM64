@@ -24,6 +24,9 @@ pub enum AppUserNewsKind {
     ReceivedNewGame,
     AddedGameToWishlist,
     RecommendedGame,
+    PostedScreenshot,
+    PostedVideo,
+    PostedAnnouncement,
     UserStatus(String),
     PlayedGameFirstTime,
 }

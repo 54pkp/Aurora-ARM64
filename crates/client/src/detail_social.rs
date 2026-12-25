@@ -60,6 +60,14 @@ fn event_app(event:&UserNewsEvent, app_id:AppId) -> bool {
     event.gameid.is_some_and(|g| g == u64::from(app_id)) || event.appids.contains(&app_id)
 }
 
+// Shared by every news kind, before resolving any kind-specific data.
+fn event_identity(event: &UserNewsEvent, app_id: AppId) -> Option<(SteamId, u64)> {
+    if !event_app(event, app_id) { return None; }
+    let actor = event.steamid_actor.filter(|id| *id != 0)?;
+    let time = event.eventtime.filter(|time| *time != 0)?;
+    Some((actor, u64::from(time)))
+}
+
 fn status_receipt(r:CPlayerGetPostedStatusResponse, app_id:AppId, actor:SteamId, post:u64) -> Option<String> {
     if r.deleted == Some(true) { return None; }
     if r.appid != Some(app_id) || r.accountid != Some(model::steam_id_to_account(actor)) || r.postid != Some(post) { return None; }
@@ -72,7 +80,11 @@ fn basic_kind(event:&UserNewsEvent, names:&std::collections::HashMap<String,Stri
     match event.eventtype? {
         2 => Some(AchievementUnlocked(event.achievement_names.iter().filter_map(|k|names.get(k)).take(12).cloned().collect())),
         3 => Some(ReceivedNewGame), 9 => Some(AddedGameToWishlist), 10 => Some(RecommendedGame),
-        30 => Some(PlayedGameFirstTime), _ => None,
+        11 | 13 | 21 => Some(PostedScreenshot),
+        12 | 14 => Some(PostedVideo),
+        30 => Some(PlayedGameFirstTime),
+        1002 => Some(PostedAnnouncement),
+        _ => None,
     }
 }
 
@@ -89,9 +101,7 @@ async fn user_news(conn:&Connection, owner:SteamId, app_id:AppId, language:&str)
     let mut seen=std::collections::HashSet::new();
     for event in response.news.into_iter().take(NEWS_COUNT as usize) {
         if !authenticated(conn,owner) { return Err("Detail session unavailable".into()); }
-        if !event_app(&event,app_id) {continue;}
-        let Some(actor)=event.steamid_actor.filter(|id|*id!=0) else {continue;};
-        let Some(time)=event.eventtime.filter(|t|*t!=0).map(u64::from) else {continue;};
+        let Some((actor, time)) = event_identity(&event, app_id) else { continue; };
         let kind = if event.eventtype==Some(16) {
             // SteamUI sp.js uses eventtime as GetPostedStatus postid.
             let r=conn.call::<_,CPlayerGetPostedStatusResponse>("Player.GetPostedStatus#1", &CPlayerGetPostedStatusRequest { steamid:Some(actor), postid:Some(time) }).await;
@@ -163,6 +173,27 @@ mod tests {
         assert_eq!(req.count,Some(NEWS_COUNT));
         assert_eq!((req.starttime,req.endtime),(Some(0),Some(0)));
     }
+    #[test]
+    fn w107_detail_social_decodes_scoped_media_and_announcement_ids() {
+        use AppUserNewsKind::*;
+        let names = Default::default();
+        for (id, kind) in [(11, PostedScreenshot), (13, PostedScreenshot), (21, PostedScreenshot),
+                           (12, PostedVideo), (14, PostedVideo), (1002, PostedAnnouncement)] {
+            let mut event = UserNewsEvent { eventtype: Some(id), gameid: Some(70300),
+                steamid_actor: Some(123), eventtime: Some(42), ..Default::default() };
+            assert_eq!(event_identity(&event, 70300), Some((123, 42)));
+            assert_eq!(basic_kind(&event, &names), Some(kind));
+            assert_eq!(event_identity(&event, 999), None);
+            for actor in [None, Some(0)] {
+                event.steamid_actor = actor;
+                assert_eq!(event_identity(&event, 70300), None);
+            }
+            event.steamid_actor = Some(123);
+            event.eventtime = Some(0);
+            assert_eq!(event_identity(&event, 70300), None);
+        }
+    }
+
     #[test] fn w103_typed_news_filters_app_and_rejects_unknown_kind() {
         let mut e=UserNewsEvent{gameid:Some(70300),eventtype:Some(30),..Default::default()};
         assert!(event_app(&e,70300)); assert!(!event_app(&e,42));

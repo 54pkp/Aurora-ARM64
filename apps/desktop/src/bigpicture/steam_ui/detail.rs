@@ -288,6 +288,9 @@ fn activity_title(kind:&model::detail_social::AppUserNewsKind, game:&str,time:u6
             if names.is_empty(){label}else{format!("{} · {}",label,names.join(", "))}
         }
         RecommendedGame=>i18n::steam_loc_or("#AppActivity_RecommendedGame","reviewed this game"),
+        PostedScreenshot=>i18n::steam_loc_or("#AppActivity_PostedScreenshot"," shared a screenshot"),
+        PostedVideo=>i18n::steam_loc_or("#AppActivity_PostedVideo"," shared a video"),
+        PostedAnnouncement=>i18n::steam_loc_or("#AppActivity_EventType_GameUpdate","Game Update"),
         UserStatus(text)=>{
             let wall=local_activity_time(time)%86400;
             let label=i18n::steam_loc_args("#AppActivity_UserStatus_Time","posted a status update at %1$s",&[&format!("{:02}:{:02}",wall/3600,wall/60%60)]);
@@ -3312,6 +3315,23 @@ mod tests {
     }
 
     #[test]
+    fn w107_activity_media_and_announcement_titles_have_no_inline_game() {
+        use model::detail_social::AppUserNewsKind::*;
+        for (lang, screenshot, video, announcement) in [
+            (i18n::Lang::English, "shared a screenshot", "shared a video", "Game Update"),
+            (i18n::Lang::SimplifiedChinese, "分享了 1 张截图", "分享了 1 个视频", "游戏更新"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                for (kind, action) in [(PostedScreenshot, screenshot), (PostedVideo, video),
+                                       (PostedAnnouncement, announcement)] {
+                    assert_eq!(activity_row_title(&kind, "TUNIC fan", "TUNIC", 1),
+                               (format!("TUNIC fan {action}"), None));
+                }
+            });
+        }
+    }
+
+    #[test]
     fn w105_detail_activity_icon_is_inline_at_localized_game_argument() {
         use model::detail_social::AppUserNewsKind::*;
         crate::builtin::with_language(i18n::Lang::English, || {
@@ -3345,8 +3365,13 @@ mod tests {
         let f=|id,mins|FriendGameplay{steam_id:id,minutes_played:mins,minutes_played_forever:120};
         assert!(re5_social(&state,app_id).recent.is_empty());
         state.friends_gameplay.insert(app_id,Some(Ok(FriendsGameplayInfo{in_game:vec![f(5,20)],played_recently:vec![f(2,18),f(4,12),f(5,20),f(6,22)],played_ever:vec![f(3,0),f(4,12)],in_wishlist:vec![f(7,0),f(6,0)],..Default::default()})));
-        let n=|actor,app_id|AppUserNewsEvent{actor,app_id,time:1700000000,kind:AppUserNewsKind::PlayedGameFirstTime};
-        state.app_user_news.insert((app_id,detail_language().to_owned()),Some(Ok(vec![n(4,app_id),n(6,app_id),n(2,99)])));
+        let n=|actor,app_id,kind|AppUserNewsEvent{actor,app_id,time:1700000000,kind};
+        state.app_user_news.insert((app_id,detail_language().to_owned()),Some(Ok(vec![
+            n(4,app_id,AppUserNewsKind::PlayedGameFirstTime),
+            n(6,app_id,AppUserNewsKind::PostedScreenshot), // blocked actor
+            n(2,99,AppUserNewsKind::PostedVideo),         // other app
+            n(98,app_id,AppUserNewsKind::PostedAnnouncement), // not friend or viewer
+        ])));
         let result=re5_social(&state,app_id);
         assert_eq!(result.in_game.len(),1);assert_eq!(result.recent.len(),2);assert_eq!(result.recent[0].recent_minutes,18);
         assert_eq!(result.previous[0].name,"Friend 3");assert_eq!(result.wishlist[0].name,"Friend 7");
