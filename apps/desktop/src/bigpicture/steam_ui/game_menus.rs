@@ -6976,7 +6976,12 @@ mod tests {
                 assert!(view.contains_rect(revealed.expect("entire uninstall row after reveal")));
                 tick(&mut bp, true);
                 assert!(bp.manage.confirm_uninstall);
-                let (_, active) = tick(&mut bp, false);
+                let mut active = tick(&mut bp, false).1;
+                if active.is_none() && bp.is_steam_skin() {
+                    // SteamGameMode's opening guard frame pauses live modal targets until the requested repaint.
+                    assert!(!bp.focus.exists(opener), "background cannot be a second action owner");
+                    active = tick(&mut bp, false).1;
+                }
                 assert_eq!(bp.focus.current, Some(cancel));
                 assert!(screen.contains_rect(active.unwrap()));
                 assert!(!bp.focus.exists(opener), "background cannot be a second action owner");
