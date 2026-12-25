@@ -1365,10 +1365,11 @@ pub(super) fn with_steam_decky_header<T>(
 ) -> T {
     let s = rows.s;
     let viewport = rows.clip.intersect(rows.ui.clip_rect());
+    let unpinned_header_y = rows.y;
     let header_y = if viewport.is_positive() {
-        rows.y.max(viewport.top())
+        unpinned_header_y.max(viewport.top())
     } else {
-        rows.y
+        unpinned_header_y
     };
     let header_h = (STEAM_DECKY_HEADER_HEIGHT * s).max(paint::MIN_HIT_TARGET_PX);
     let pad_h = STEAM_DECKY_HEADER_PAD * s;
@@ -1540,6 +1541,13 @@ pub(super) fn with_steam_decky_header<T>(
             title_max_w,
         );
     }
+
+    let mut header_ids = Vec::with_capacity(spec.actions.len() + usize::from(spec.back_id.is_some()));
+    if let Some(back_id) = spec.back_id {
+        header_ids.push(back_id);
+    }
+    header_ids.extend(spec.actions.iter().map(|act| act.id));
+    super::record_steam_sticky_header(rows.ui.ctx(), header_bottom, unpinned_header_y, header_ids);
 
     let body_y = rows.y + total_h;
     let mut body_clip = if viewport.is_positive() {

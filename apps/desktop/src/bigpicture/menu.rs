@@ -2410,6 +2410,20 @@ pub(super) fn scroll_body(
     stick: f32,
     active: bool,
 ) {
+    scroll_body_with_follow(ui, focus, scroll, viewport, height, stick, active, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scroll_body_with_follow(
+    ui: &Ui,
+    focus: &Focus,
+    scroll: &mut Scroller,
+    viewport: Rect,
+    height: f32,
+    stick: f32,
+    active: bool,
+    follow_focus: bool,
+) {
     if active {
         let wheel = if ui.rect_contains_pointer(viewport.intersect(ui.clip_rect())) {
             ui.input(|i| i.smooth_scroll_delta.y)
@@ -2417,7 +2431,9 @@ pub(super) fn scroll_body(
             0.0
         };
         scroll.target += stick - wheel;
-        scroll.follow_drawer(focus, viewport, wheel != 0.0 || stick != 0.0);
+        if follow_focus {
+            scroll.follow_drawer(focus, viewport, wheel != 0.0 || stick != 0.0);
+        }
     }
     scroll.clamp(height, viewport.height());
     let pos = scroll.pos;

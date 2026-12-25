@@ -7,7 +7,9 @@ use super::{
     CANCEL, Catalog, DrawerRows, Failure, GRANTS_BTN, GrantItem, GrantNotice, GrantReview, Notice,
     PendingChange, Review, StageFailure, StageReview, manage, qa_id, staging,
 };
-use egui::{Align2, Id, pos2};
+use crate::bigpicture::steam_skin::SpPalette;
+use crate::bigpicture::steam_ui::modals::zoo;
+use egui::{Align2, Color32, Id, Rect, pos2};
 use i18n::t;
 use manage::{Action, Entry};
 use sha2::{Digest, Sha256};
@@ -273,10 +275,16 @@ pub(super) fn list(
     let id = qa_id("decky-manage-refresh");
     let label = t!("Refresh");
     let refresh = if crate::bigpicture::quick_access::is_steam_skin(rows.ui.ctx()) {
-        crate::bigpicture::quick_access::qa_button(rows, id, icons::REFRESH, label, &version, false)
+        let y0 = rows.y;
+        let activated = crate::bigpicture::quick_access::qa_button(rows, id, icons::REFRESH, label, &version, false);
+        let row_rect = Rect::from_min_max(pos2(rows.span.min, y0), pos2(rows.span.max, rows.y));
+        let focused = rows.focus.current == Some(id);
+        record_qa_focus_label(rows, id, row_rect, focused, label);
+        activated
     } else {
         let rect = rows.next_rect(if rows.open_style { 56.0 } else { 50.0 });
         let hit = rows.tile(id, rect);
+        record_qa_focus_label(rows, id, rect, hit.focused, label);
         crate::bigpicture::steam_skin_panels::paint_action_contents(
             rows.ui.painter(), rect, icons::REFRESH, label, &version, rows.s,
             rows.theme.text, rows.theme.text_dim,
@@ -286,10 +294,11 @@ pub(super) fn list(
     if refresh {
         return Some(Intent::Refresh);
     }
-    if show_grants && rows.button(qa_id(GRANTS_BTN), icons::GEAR, t!("Saved permissions"), "", false) {
+    if show_grants && action_button(rows, qa_id(GRANTS_BTN), icons::GEAR, t!("Saved permissions"), "", false) {
         return Some(Intent::Grants);
     }
-    if rows.button(
+    if action_button(
+        rows,
         qa_id("decky-manage-install-zip"),
         icons::PACKAGE,
         t!("Install plugin (Local ZIP)"),
@@ -298,7 +307,8 @@ pub(super) fn list(
     ) {
         return Some(Intent::InstallLocalZip);
     }
-    if rows.button(
+    if action_button(
+        rows,
         qa_id("decky-manage-install-store"),
         icons::STORE,
         t!("Install plugin (Store)"),
@@ -318,7 +328,8 @@ pub(super) fn list(
     } else {
         String::new()
     };
-    if rows.button(
+    if action_button(
+        rows,
         qa_id("decky-manage-check-updates"),
         icons::DOWNLOAD,
         t!("Check updates"),
@@ -340,10 +351,16 @@ pub(super) fn list(
                     "{} -> {}",
                     candidate.installed_version, candidate.available.version
                 );
-                if rows.button(
+                let cand_label = if displayable(&candidate.plugin_name) {
+                    candidate.plugin_name.as_str()
+                } else {
+                    t!("Unknown")
+                };
+                if action_button(
+                    rows,
                     qa_id("decky-manage-store-update").with(idx),
                     icons::DOWNLOAD,
-                    &candidate.plugin_name,
+                    cand_label,
                     &transition,
                     false,
                 ) {
@@ -366,7 +383,7 @@ pub(super) fn list(
         } else {
             t!("Manual order")
         };
-        if rows.button(qa_id("decky-manage-sort"), icons::SORT, t!("Plugin order"), value, false) {
+        if action_button(rows, qa_id("decky-manage-sort"), icons::SORT, t!("Plugin order"), value, false) {
             return Some(Intent::Review(Choice::Sort(!state.alphabetical())));
         }
     }
@@ -413,7 +430,7 @@ pub(super) fn list(
             status(entry)
         };
         let data = catalog.facts(entry);
-        if summary(rows, selected_id(entry), icon, &entry.name, row_status, &data.summary()) {
+        if summary(rows, selected_id(entry), icon, &entry.name, row_status, &data.summary(), true) {
             return Some(Intent::Select(Selection::Loader(index)));
         }
     }
@@ -430,6 +447,7 @@ pub(super) fn list(
             &plugin.name,
             if read_only { t!("Read-only") } else { t!("Not listed by Loader") },
             &data.summary(),
+            true,
         ) {
             return Some(Intent::Select(Selection::Local(i)));
         }
@@ -461,20 +479,155 @@ fn evaluate_overlap_notices(
     })
 }
 
-fn summary(rows: &mut DrawerRows<'_>, id: Id, icon: &str, name: &str, state: &str, text: &str) -> bool {
+fn record_qa_focus_label(rows: &DrawerRows<'_>, id: Id, rect: Rect, focused: bool, label: &str) {
+    if label.is_empty() {
+        return;
+    }
+    let qa_rect = if rows.clip.is_positive() {
+        rect.intersect(rows.clip)
+    } else {
+        rect
+    };
+    if qa_rect.is_positive() {
+        crate::bigpicture::qa_state::record_focus_label(id, qa_rect, label);
+    } else if focused && rect.is_positive() {
+        crate::bigpicture::qa_state::record_focus_label(id, rect, label);
+    }
+}
+
+fn paint_button_text_with_colors(
+    rows: &DrawerRows<'_>,
+    r: Rect,
+    icon: &str,
+    label: &str,
+    value: &str,
+    color: Color32,
+    value_color: Color32,
+) {
+    let s = rows.s;
+    let p = rows.ui.painter();
+    let pad_x = if rows.open_style { 18.0 * s } else { 16.0 * s };
+    p.text(pos2(r.left() + pad_x, r.center().y), Align2::LEFT_CENTER, icon, w::font(23.0 * s), color);
+    let value_width = paint::text_width(p, value, w::font_medium(18.0 * s)).min(r.width() * 0.36);
+    let x = r.left() + pad_x + 36.0 * s;
+    paint::line(
+        p,
+        pos2(x, r.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        w::font_semibold(20.5 * s),
+        color,
+        (r.width() - (pad_x * 2.0 + 48.0 * s) - value_width).max(0.0),
+    );
+    if !value.is_empty() {
+        paint::line(
+            p,
+            pos2(r.right() - pad_x, r.center().y),
+            Align2::RIGHT_CENTER,
+            value,
+            w::font_medium(18.0 * s),
+            value_color,
+            value_width,
+        );
+    }
+}
+
+fn action_button(
+    rows: &mut DrawerRows<'_>,
+    id: Id,
+    icon: &str,
+    label: &str,
+    value: &str,
+    danger: bool,
+) -> bool {
+    let h = if rows.open_style { 56.0 } else { 50.0 };
+    let rect = rows.next_rect(h);
+    let steam = super::mgmt_is_steam(rows);
+    let hit = if steam {
+        let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+        let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+        let radius = if rows.open_style { 12.0 * rows.s } else { 10.0 * rows.s };
+        if hit.focused {
+            rows.focus.hide_ring();
+            let fill = if danger { SpPalette::DESTRUCTIVE_RED } else { SpPalette::FOCUS_BG };
+            rows.ui.painter().rect_filled(rect, paint::radius(radius), fill);
+        } else {
+            let idle = if rows.open_style {
+                Color32::from_white_alpha(9)
+            } else {
+                rows.theme.surface
+            };
+            rows.ui.painter().rect_filled(rect, paint::radius(radius), idle);
+        }
+        hit
+    } else {
+        rows.tile(id, rect)
+    };
+    record_qa_focus_label(rows, id, rect, hit.focused, label);
+    let (ink, val_ink) = if steam && hit.focused {
+        if danger {
+            (SpPalette::HIGH_EMPHASIS, SpPalette::HIGH_EMPHASIS)
+        } else {
+            (zoo::CONTEXT_MENU_FOCUSED_INK, SpPalette::GREYNEUTRAL_6)
+        }
+    } else if danger {
+        (rows.theme.danger, rows.theme.text_dim)
+    } else {
+        (rows.theme.text, rows.theme.text_dim)
+    };
+    paint_button_text_with_colors(rows, rect, icon, label, value, ink, val_ink);
+    hit.activated
+}
+
+fn summary(
+    rows: &mut DrawerRows<'_>,
+    id: Id,
+    icon: &str,
+    name: &str,
+    state: &str,
+    text: &str,
+    record_label: bool,
+) -> bool {
     let rect = rows.next_rect(82.);
-    let hit = rows.tile(id, rect);
+    let steam = super::mgmt_is_steam(rows);
+    let hit = if steam {
+        let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+        let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+        let radius = if rows.open_style { 12.0 * rows.s } else { 10.0 * rows.s };
+        if hit.focused {
+            rows.focus.hide_ring();
+            rows.ui.painter().rect_filled(rect, paint::radius(radius), SpPalette::FOCUS_BG);
+        } else {
+            let idle = if rows.open_style {
+                Color32::from_white_alpha(9)
+            } else {
+                rows.theme.surface
+            };
+            rows.ui.painter().rect_filled(rect, paint::radius(radius), idle);
+        }
+        hit
+    } else {
+        rows.tile(id, rect)
+    };
     let mut top = rect;
     top.max.y = rect.top() + 44. * rows.s;
     let label = if displayable(name) { name } else { t!("Unknown") };
-    rows.button_text(top, icon, label, state, rows.theme.text);
+    if record_label {
+        record_qa_focus_label(rows, id, rect, hit.focused, label);
+    }
+    let (ink, dim_ink) = if steam && hit.focused {
+        (zoo::CONTEXT_MENU_FOCUSED_INK, SpPalette::GREYNEUTRAL_6)
+    } else {
+        (rows.theme.text, rows.theme.text_dim)
+    };
+    paint_button_text_with_colors(rows, top, icon, label, state, ink, dim_ink);
     paint::line(
         rows.ui.painter(),
         pos2(rect.left() + 54. * rows.s, rect.top() + 59. * rows.s),
         Align2::LEFT_CENTER,
         text,
         w::font_medium(16. * rows.s),
-        rows.theme.text_dim,
+        dim_ink,
         (rect.width() - 70. * rows.s).max(0.),
     );
     hit.activated
@@ -862,7 +1015,8 @@ impl Catalog {
 
     pub(super) fn details(&self, rows: &mut DrawerRows<'_>, selected: Selection) -> Option<Intent> {
         rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
-        if rows.button(
+        if action_button(
+            rows,
             qa_id("decky-manage-detail-refresh"),
             icons::REFRESH,
             t!("Refresh plugin list"),
@@ -884,7 +1038,8 @@ impl Catalog {
                     ));
                 } else if self.complete()
                     && displayable(&p.name)
-                    && rows.button(
+                    && action_button(
+                        rows,
                         local_id(p).with("uninstall"),
                         icons::TRASH,
                         t!("Uninstall plugin"),
@@ -951,7 +1106,7 @@ impl Catalog {
             rows.note(&hint);
             let id = selected_id(entry).with("wine-cellar-default-diagnostic");
             // Read the host filesystem only on explicit activation, not every UI frame.
-            if rows.button(id, icons::REFRESH, t!("Default Proton"), t!("Refresh"), false)
+            if action_button(rows, id, icons::REFRESH, t!("Default Proton"), t!("Refresh"), false)
                 && let Some(message) = plugin.wine_cellar_default_diagnostic()
             {
                 rows.ui.ctx().data_mut(|d| d.insert_temp(id, (Instant::now(), message)));
@@ -993,7 +1148,7 @@ impl Catalog {
                 Action::Disable => (icons::STOP, "disable"),
                 Action::Reload => (icons::REFRESH, "reload"),
             };
-            if rows.button(selected_id(entry).with(key), icon, choice.label(), "", false) {
+            if action_button(rows, selected_id(entry).with(key), icon, choice.label(), "", false) {
                 return Some(Intent::Review(choice));
             }
         }
@@ -1009,7 +1164,8 @@ impl Catalog {
                     rows.note(&t!("Verified package #{hash}", hash = short_hash(&record.active.sha256)));
                 }
                 // ZIP upgrade includes a Loader reload; enabling is a separate native action.
-                if !entry.disabled && rows.button(
+                if !entry.disabled && action_button(
+                    rows,
                     selected_id(entry).with("update"),
                     icons::DOWNLOAD,
                     t!("Update plugin"),
@@ -1020,7 +1176,8 @@ impl Catalog {
                 }
                 if let Some(backup_ver) = controls.rollback_version.as_deref() {
                     rows.note(&t!("Rollback backup available: {version}", version = backup_ver));
-                    if rows.button(
+                    if action_button(
+                        rows,
                         selected_id(entry).with("rollback"),
                         icons::RESTORE,
                         t!("Roll back plugin"),
@@ -1032,7 +1189,8 @@ impl Catalog {
                 } else if self.staging_record(&entry.name).is_some() {
                     rows.note(t!("No rollback backup saved yet."));
                 }
-                if rows.button(
+                if action_button(
+                    rows,
                     selected_id(entry).with("uninstall"),
                     icons::TRASH,
                     t!("Uninstall plugin"),
@@ -1163,8 +1321,9 @@ impl Review {
         let ctx = rows.ui.ctx().clone();
         let frame = ctx.cumulative_frame_nr();
         let first = *self.shown_at.get_or_insert(frame);
-        let declined = rows.button(cancel, icons::BACK, t!("Cancel"), "", false);
-        let confirmed = rows.button(
+        let declined = action_button(rows, cancel, icons::BACK, t!("Cancel"), "", false);
+        let confirmed = action_button(
+            rows,
             self.confirm_id,
             icons::CHECK,
             self.choice.label(),
@@ -1250,8 +1409,8 @@ impl StageReview {
         let ctx = rows.ui.ctx().clone();
         let frame = ctx.cumulative_frame_nr();
         let first = *self.shown_at.get_or_insert(frame);
-        let declined = rows.button(cancel, icons::BACK, t!("Cancel"), "", false);
-        let confirmed = rows.button(self.confirm_id, confirm_icon, confirm_label, "", true);
+        let declined = action_button(rows, cancel, icons::BACK, t!("Cancel"), "", false);
+        let confirmed = action_button(rows, self.confirm_id, confirm_icon, confirm_label, "", true);
         if declined {
             return Decision::Cancel;
         }
@@ -1298,7 +1457,8 @@ pub(super) fn grants_list(
     let count = entries
         .map(|list| t!("{n} saved", n = list.len()))
         .unwrap_or_default();
-    if rows.button(
+    if action_button(
+        rows,
         qa_id("decky-manage-grants-refresh"),
         icons::REFRESH,
         t!("Refresh"),
@@ -1331,7 +1491,7 @@ pub(super) fn grants_list(
             method = method,
             hash = hash
         );
-        if summary(rows, grant_id(&entry.id), icon, &entry.name, scope, &detail) {
+        if summary(rows, grant_id(&entry.id), icon, &entry.name, scope, &detail, false) {
             return Some(GrantIntent::Review(index));
         }
     }
@@ -1373,8 +1533,8 @@ impl GrantReview {
         let ctx = rows.ui.ctx().clone();
         let frame = ctx.cumulative_frame_nr();
         let first = *self.shown_at.get_or_insert(frame);
-        let declined = rows.button(cancel, icons::BACK, t!("Cancel"), "", false);
-        let confirmed = rows.button(self.confirm_id, icons::STOP, t!("Revoke permission"), "", true);
+        let declined = action_button(rows, cancel, icons::BACK, t!("Cancel"), "", false);
+        let confirmed = action_button(rows, self.confirm_id, icons::STOP, t!("Revoke permission"), "", true);
         if declined {
             return Decision::Cancel;
         }

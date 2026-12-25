@@ -5598,4 +5598,345 @@ mod health_and_rollback_tests {
             std::fs::set_permissions(&qa_canon, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
+
+    #[test]
+    fn w105_catalog_list_sticky_header_dpad_navigation_emits_exact_labels_and_reaches_root_plugins() {
+        use crate::bigpicture::{
+            focus::{Dir, Place},
+            menu::scroll_body_with_follow,
+            quick_access::{Section, SectionState, qa_tab_id, take_steam_sticky_header},
+            steam_skin_switch::ActiveSkin,
+            steam_ui::qam::rail,
+        };
+
+        let plugin_specs: [(&str, &str, bool, bool); 9] = [
+            ("Tech Collections", "0.25.1", false, true),
+            ("Odin3 NPU Power", "0.1.1", true, false),
+            ("Vela", "0.2.5", false, false),
+            ("LSFG-VK + SGSR", "1.0.4", false, false),
+            ("Armada Emulation", "0.1.2", true, false),
+            ("Armada Control", "0.1.0", true, false),
+            ("Armada Store", "0.2.0", true, false),
+            ("Decky Clash ARM64", "1.3.4", false, false),
+            ("Wine Cellar", "0.1.7", false, false),
+        ];
+
+        let local_plugins: Vec<super::super::Plugin> = plugin_specs
+            .iter()
+            .map(|&(name, ver, root, _)| super::super::Plugin {
+                name: name.to_owned(),
+                version: Some(ver.to_owned()),
+                api_version: Some(1),
+                root,
+                status: Status::Loaded,
+                loaded_version: Some(ver.to_owned()),
+            })
+            .collect();
+        let loader_entries: Vec<manage::Entry> = plugin_specs
+            .iter()
+            .map(|&(name, ver, _, hidden)| manage::Entry {
+                name: name.to_owned(),
+                version: Some(ver.to_owned()),
+                hidden,
+                disabled: false,
+            })
+            .collect();
+        let snapshot = manage::Snapshot::test_snapshot("v3.3.1", loader_entries.clone(), false);
+        let catalog = Catalog::new(
+            Inventory {
+                plugins: local_plugins,
+                version: Some("v3.3.1".to_owned()),
+                ..Default::default()
+            },
+            snapshot,
+            None,
+            &[],
+        );
+
+        let rail_ids = [
+            qa_tab_id(Section::Notifications),
+            qa_tab_id(Section::Friends),
+            qa_tab_id(Section::System),
+            qa_tab_id(Section::Performance),
+            qa_tab_id(Section::Media),
+            qa_tab_id(Section::Decky),
+        ];
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let mut fonts = egui::FontDefinitions::default();
+                let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                for font in [
+                    w::font(15.0),
+                    w::font(16.0),
+                    w::font(17.5),
+                    w::font(19.0),
+                    w::font(23.0),
+                    w::font_medium(14.0),
+                    w::font_medium(15.0),
+                    w::font_medium(16.0),
+                    w::font_medium(18.0),
+                    w::font_semibold(20.5),
+                    w::font_bold(20.0),
+                ] {
+                    fonts.families.insert(font.family, fallback.clone());
+                }
+                ctx.set_fonts(fonts);
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                });
+
+                let viewport = Rect::from_min_size(pos2(1495.0, 56.0), vec2(425.0, 964.0));
+                let theme = ui::Theme::default();
+                let s = 1.42_f32;
+                let mut section = SectionState::default();
+                section.focus.current = Some(qa_id(BACK));
+                let mut time = 1.0_f64;
+
+                let expected_back = if lang == i18n::Lang::SimplifiedChinese { "返回" } else { t!("Back") };
+                let mut expected_stops: Vec<(Id, String)> = vec![
+                    (qa_id(BACK), expected_back.to_owned()),
+                    (qa_id("decky-manage-refresh"), t!("Refresh").to_owned()),
+                    (qa_id(GRANTS_BTN), t!("Saved permissions").to_owned()),
+                    (qa_id("decky-manage-install-zip"), t!("Install plugin (Local ZIP)").to_owned()),
+                    (qa_id("decky-manage-install-store"), t!("Install plugin (Store)").to_owned()),
+                    (qa_id("decky-manage-check-updates"), t!("Check updates").to_owned()),
+                    (qa_id("decky-manage-sort"), t!("Plugin order").to_owned()),
+                ];
+                for entry in catalog.entries() {
+                    expected_stops.push((controls::selected_id(entry), entry.name.clone()));
+                }
+
+                let run_catalog_frame = |section: &mut SectionState, time: &mut f64, dir: Option<Dir>| -> Option<String> {
+                    *time += 0.05;
+                    crate::bigpicture::qa_state::begin_explicit_labels(true);
+                    bp_paint::qa_begin_frame(true);
+                    let mut observed_label = None;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0))),
+                            time: Some(*time),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let _ = rail::begin_focus(
+                                ui,
+                                &mut section.focus,
+                                rail::RailInput {
+                                    preferred_entry: &[],
+                                    visible_tabs: &rail_ids,
+                                    active_tab: qa_tab_id(Section::Decky),
+                                    decky_subpage: true,
+                                    dir,
+                                    pressed: false,
+                                    active: true,
+                                },
+                            );
+                            for (idx, &tab_id) in rail_ids.iter().enumerate() {
+                                let r = Rect::from_min_size(pos2(1428.0, 100.0 + idx as f32 * 91.0), vec2(67.0, 91.0));
+                                let _ = section.focus.item(ui, tab_id, r, viewport, Place::Bar);
+                            }
+                            let top = viewport.top() - section.scroll.pos;
+                            let mut body_ui = crate::bigpicture::menu::clipped_child(ui, viewport, viewport);
+                            let mut rows = DrawerRows {
+                                ui: &mut body_ui,
+                                theme: &theme,
+                                focus: &mut section.focus,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(16.0 * s),
+                                y: top,
+                                s,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            let _ = with_mgmt_header(
+                                &mut rows,
+                                "decky-mgmt-main",
+                                t!("Manage plugins"),
+                                t!("Back to plugins"),
+                                &[],
+                                |body, _, _| {
+                                    controls::list(
+                                        body,
+                                        Notice::Ready,
+                                        None,
+                                        Some(&catalog),
+                                        true,
+                                        controls::UpdateCheckView {
+                                            checking: false,
+                                            failed: false,
+                                            candidates: None,
+                                        },
+                                        controls::OverlapContext::default(),
+                                    )
+                                },
+                            );
+                            let height = rows.y - top + 44.0 * s;
+                            section.focus.end(&[qa_id(BACK)], qa_id(BACK));
+                            let sticky = take_steam_sticky_header(ui.ctx());
+                            section.reveal_steam_row_with_sticky_header(
+                                viewport,
+                                height,
+                                s,
+                                false,
+                                None,
+                                sticky.as_ref(),
+                            );
+                            scroll_body_with_follow(
+                                ui,
+                                &section.focus,
+                                &mut section.scroll,
+                                viewport,
+                                height,
+                                0.0,
+                                true,
+                                sticky.is_none(),
+                            );
+                            if let Some((rect, _)) = section.focus.focused() {
+                                observed_label = crate::bigpicture::qa_state::lookup_explicit_label(
+                                    section.focus.current,
+                                    rect,
+                                )
+                                .or_else(|| bp_paint::qa_lookup_label(rect));
+                            }
+                        },
+                    );
+                    out.textures_delta.clear();
+                    bp_paint::qa_begin_frame(false);
+                    crate::bigpicture::qa_state::begin_explicit_labels(false);
+                    observed_label
+                };
+
+                // Frame 0: initial sticky header focus on BACK.
+                let label0 = run_catalog_frame(&mut section, &mut time, None);
+                assert_eq!(section.focus.current, Some(expected_stops[0].0));
+                assert_eq!(label0.as_deref(), Some(expected_stops[0].1.as_str()));
+
+                // DPAD_DOWN from sticky header BACK through every management button and all 9 installed plugins
+                // (including Armada Emulation, Armada Store, Odin3 NPU Power, and Wine Cellar).
+                for (expected_id, expected_label) in &expected_stops[1..] {
+                    let lbl = run_catalog_frame(&mut section, &mut time, Some(Dir::Down));
+                    assert_eq!(
+                        section.focus.current,
+                        Some(*expected_id),
+                        "DPAD_DOWN ({lang:?}) must leave sticky header and reach {expected_label}"
+                    );
+                    assert_eq!(
+                        lbl.as_deref(),
+                        Some(expected_label.as_str()),
+                        "QA focused_label ({lang:?}) mismatch on {expected_label}"
+                    );
+                }
+
+                // Snap scroll to bottom target and walk DPAD_UP cleanly back through Refresh to sticky header BACK.
+                section.scroll.pos = section.scroll.target;
+                for (expected_id, expected_label) in expected_stops[..expected_stops.len() - 1].iter().rev() {
+                    let lbl = run_catalog_frame(&mut section, &mut time, Some(Dir::Up));
+                    assert_eq!(
+                        section.focus.current,
+                        Some(*expected_id),
+                        "DPAD_UP ({lang:?}) must walk back to {expected_label}"
+                    );
+                    assert_eq!(
+                        lbl.as_deref(),
+                        Some(expected_label.as_str()),
+                        "DPAD_UP QA focused_label ({lang:?}) mismatch on {expected_label}"
+                    );
+                    if *expected_id == qa_id("decky-manage-refresh") || *expected_id == qa_id(BACK) {
+                        assert!(
+                            section.scroll.target <= 0.5,
+                            "{expected_label} ({lang:?}) must reveal cleanly without sticky-header clipping (target={})",
+                            section.scroll.target
+                        );
+                    }
+                }
+
+                // Verify plugin_detail on Armada Emulation (root) exposes Reload plugin with exact label,
+                // while Odin3 NPU Power remains strictly read-only with zero lifecycle actions.
+                let armada_idx = catalog
+                    .entries()
+                    .iter()
+                    .position(|e| e.name == "Armada Emulation")
+                    .expect("Armada Emulation entry");
+                let npu_idx = catalog
+                    .entries()
+                    .iter()
+                    .position(|e| e.name == "Odin3 NPU Power")
+                    .expect("Odin3 NPU Power entry");
+                let reload_id = controls::selected_id(&catalog.entries()[armada_idx]).with("reload");
+                let mut detail_section = SectionState::default();
+                detail_section.focus.current = Some(reload_id);
+                crate::bigpicture::qa_state::begin_explicit_labels(true);
+                bp_paint::qa_begin_frame(true);
+                let mut reload_label = None;
+                let mut npu_items = Vec::new();
+                let mut out_detail = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0))),
+                        time: Some(time + 0.05),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        detail_section.focus.begin_drawer(ui, None, false, |_| false, false);
+                        let mut rows = DrawerRows {
+                            ui,
+                            theme: &theme,
+                            focus: &mut detail_section.focus,
+                            clip: viewport,
+                            span: viewport.x_range().shrink(16.0 * s),
+                            y: viewport.top(),
+                            s,
+                            active: true,
+                            place: Place::Page,
+                            open_style: true,
+                        };
+                        let _ = catalog.details(&mut rows, Selection::Loader(armada_idx));
+                        if let Some((rect, _)) = detail_section.focus.focused() {
+                            reload_label = crate::bigpicture::qa_state::lookup_explicit_label(Some(reload_id), rect);
+                        }
+
+                        let mut npu_focus = crate::bigpicture::focus::Focus::default();
+                        npu_focus.begin_drawer(ui, None, false, |_| false, false);
+                        let mut npu_rows = DrawerRows {
+                            ui,
+                            theme: &theme,
+                            focus: &mut npu_focus,
+                            clip: viewport,
+                            span: viewport.x_range().shrink(16.0 * s),
+                            y: viewport.top(),
+                            s,
+                            active: true,
+                            place: Place::Page,
+                            open_style: true,
+                        };
+                        let _ = catalog.details(&mut npu_rows, Selection::Loader(npu_idx));
+                        let npu_entry = &catalog.entries()[npu_idx];
+                        for suffix in ["reload", "enable", "disable", "hide", "show", "update", "rollback", "uninstall"] {
+                            if npu_focus.exists(controls::selected_id(npu_entry).with(suffix)) {
+                                npu_items.push(suffix);
+                            }
+                        }
+                    },
+                );
+                out_detail.textures_delta.clear();
+                bp_paint::qa_begin_frame(false);
+                crate::bigpicture::qa_state::begin_explicit_labels(false);
+                assert_eq!(reload_label.as_deref(), Some(t!("Reload plugin")));
+                assert!(npu_items.is_empty(), "Odin3 NPU Power must expose zero lifecycle controls: {npu_items:?}");
+
+                // Pressing B on catalog_list pops cleanly back to Decky root on decky-manage.
+                let mut page = Management::default();
+                let mut root_section = SectionState::default();
+                root_section.focus.current = Some(qa_id("decky-manage"));
+                page.open(&mut root_section);
+                assert!(page.is_open());
+                assert_eq!(root_section.focus.current, Some(qa_id(BACK)));
+                assert!(page.back(&mut root_section));
+                assert!(!page.is_open());
+                assert_eq!(root_section.focus.current, Some(qa_id("decky-manage")));
+            });
+        }
+    }
 }

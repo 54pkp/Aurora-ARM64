@@ -4,7 +4,7 @@ use super::focus::{Dir, Focus, Hit, Place, Scroller};
 use super::input::Press;
 use super::menu::{
     DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, drawer_position, friend_is_online, friend_unread,
-    game_name, paint_vertical_scroll_fades, running_game, scroll_body,
+    game_name, paint_vertical_scroll_fades, running_game, scroll_body, scroll_body_with_follow,
 };
 use super::nav_sound::{self, Cue};
 use super::steam_skin::{SpMetrics, SpPalette};
@@ -417,8 +417,50 @@ fn take_steam_footer(ctx: &egui::Context) -> Option<(Id, f32)> {
     ctx.data_mut(|d| d.remove_temp::<Option<(Id, f32)>>(Id::unique("decky-visible-footer")).flatten())
 }
 
+#[derive(Clone, Debug)]
+struct StickyDeckyHeader {
+    header_bottom: f32,
+    unpinned_top: f32,
+    header_ids: Vec<Id>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn record_steam_sticky_header(
+    ctx: &egui::Context,
+    header_bottom: f32,
+    unpinned_top: f32,
+    header_ids: Vec<Id>,
+) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            Id::unique("decky-sticky-header"),
+            Some(StickyDeckyHeader {
+                header_bottom,
+                unpinned_top,
+                header_ids,
+            }),
+        );
+    });
+}
+
+fn take_steam_sticky_header(ctx: &egui::Context) -> Option<StickyDeckyHeader> {
+    ctx.data_mut(|d| d.remove_temp::<Option<StickyDeckyHeader>>(Id::unique("decky-sticky-header")).flatten())
+}
+
 impl SectionState {
     fn reveal_steam_row(&mut self, viewport: Rect, content_height: f32, scale: f32, manual: bool, footer: Option<(Id, f32)>) {
+        self.reveal_steam_row_with_sticky_header(viewport, content_height, scale, manual, footer, None);
+    }
+
+    fn reveal_steam_row_with_sticky_header(
+        &mut self,
+        viewport: Rect,
+        content_height: f32,
+        scale: f32,
+        manual: bool,
+        footer: Option<(Id, f32)>,
+        sticky_header: Option<&StickyDeckyHeader>,
+    ) {
         let (Some(id), Some((row, Place::Page))) = (self.focus.current, self.focus.focused()) else {
             self.steam_manual_row = None;
             return;
@@ -431,10 +473,34 @@ impl SectionState {
             return;
         }
         self.steam_manual_row = None;
+        let margin = STEAM_QAM_REVEAL_MARGIN * scale;
+        if let Some(sticky) = sticky_header {
+            if sticky.header_ids.contains(&id) {
+                let true_top = (sticky.unpinned_top - viewport.top() + self.scroll.pos).max(0.0);
+                self.scroll.reveal(true_top, true_top + row.height(), viewport.height(), margin);
+                self.scroll.clamp(content_height, viewport.height());
+                return;
+            }
+            if row.top() >= sticky.unpinned_top - 0.5 {
+                let inset = (sticky.header_bottom - viewport.top()).clamp(0.0, (viewport.height() - 1.0).max(0.0));
+                let content_top = row.top() - viewport.top() + self.scroll.pos;
+                let content_bottom = footer
+                    .filter(|(anchor, _)| *anchor == id)
+                    .map_or(row.bottom(), |(_, y)| y.max(row.bottom()))
+                    - viewport.top()
+                    + self.scroll.pos;
+                let effective_view = (viewport.height() - inset).max(1.0);
+                let shifted_start = (content_top - inset).max(0.0);
+                let shifted_end = (content_bottom - inset).max(shifted_start);
+                self.scroll.reveal(shifted_start, shifted_end, effective_view, margin);
+                self.scroll.clamp(content_height, viewport.height());
+                return;
+            }
+        }
         let top = row.top() - viewport.top() + self.scroll.pos;
         let bottom = footer.filter(|(anchor, _)| *anchor == id)
             .map_or(row.bottom(), |(_, y)| y.max(row.bottom()));
-        self.scroll.reveal(top, top + bottom - row.top(), viewport.height(), STEAM_QAM_REVEAL_MARGIN * scale);
+        self.scroll.reveal(top, top + bottom - row.top(), viewport.height(), margin);
         self.scroll.clamp(content_height, viewport.height());
     }
 }
@@ -2108,12 +2174,20 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         section.focus.ring_around_clipped(rect, 12.0 * s, body_clip);
     }
     let footer = take_steam_footer(body_ui.ctx());
+    let sticky_header = take_steam_sticky_header(body_ui.ctx());
     if steam_skin && active && !close {
         let wheel = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
             && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
-        section.reveal_steam_row(viewport, height, s, input.stick != 0.0 || wheel, footer);
+        section.reveal_steam_row_with_sticky_header(
+            viewport,
+            height,
+            s,
+            input.stick != 0.0 || wheel,
+            footer,
+            sticky_header.as_ref(),
+        );
     }
-    scroll_body(
+    scroll_body_with_follow(
         &body_ui,
         &section.focus,
         &mut section.scroll,
@@ -2121,6 +2195,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         height,
         input.stick * 44.0 * s,
         active && !close,
+        !(steam_skin && sticky_header.is_some()),
     );
     // In Steam Game Mode, rows render white-fill/dark-ink focus directly; suppress Aurora's accent ring.
     if !steam_skin {
@@ -7777,4 +7852,125 @@ fn sh2_qam_has_zero_legacy_tab_split_stock_exclusion_or_redundant_decky_header()
             egui::Shape::Text(t) if t.galley.text().eq_ignore_ascii_case(tab.title())));
         assert_eq!(prof_has_title, expected_outer_header, "profile header mismatch for {tab:?}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w105_decky_sticky_header_dpad_down_up_and_scroll_reveal() {
+    let ctx = egui::Context::default();
+    let s = 1.42_f32;
+    let viewport = Rect::from_min_size(pos2(1495.0, 56.0), vec2(425.0, 964.0));
+    let header_h = 44.0 * s;
+    let header_total = 48.0 * s;
+    let rail_ids = visible_rail_ids(STEAM_RAIL_TABS.len());
+    let back_id = qa_id("decky-manage-back");
+    let refresh_id = qa_id("decky-manage-refresh");
+    let grants_id = qa_id("decky-manage-grants");
+    let sort_id = qa_id("decky-manage-sort");
+    let plugin_ids: Vec<Id> = (0..9).map(|i| qa_id("decky-manage-item").with(i)).collect();
+    let mut expected_order = vec![back_id, refresh_id, grants_id, sort_id];
+    expected_order.extend(plugin_ids.iter().copied());
+
+    let mut state = SectionState::default();
+    state.focus.current = Some(back_id);
+    let mut time = 1.0_f64;
+
+    let step_frame = |state: &mut SectionState, time: &mut f64, dir: Option<Dir>| {
+        *time += 0.05;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0))),
+                time: Some(*time),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = begin_quick_access_focus(
+                    ui,
+                    &mut state.focus,
+                    true,
+                    rail::RailInput {
+                        preferred_entry: &[],
+                        visible_tabs: rail_ids,
+                        active_tab: rail_ids[rail_ids.len() - 1],
+                        decky_subpage: true,
+                        dir,
+                        pressed: false,
+                        active: true,
+                    },
+                );
+                for (idx, &tab_id) in rail_ids.iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(1428.0, 100.0 + idx as f32 * 91.0), vec2(67.0, 91.0));
+                    let _ = state.focus.item(ui, tab_id, r, viewport, Place::Bar);
+                }
+                let unpinned_top = viewport.top() - state.scroll.pos;
+                let header_y = unpinned_top.max(viewport.top());
+                let header_bottom = header_y + header_total;
+                let back_rect = Rect::from_min_size(pos2(viewport.left() + 16.0, header_y), vec2(40.0 * s, header_h));
+                let _ = state.focus.item(ui, back_id, back_rect, viewport, Place::Page);
+                record_steam_sticky_header(ui.ctx(), header_bottom, unpinned_top, vec![back_id]);
+
+                let body_clip = Rect::from_min_max(pos2(viewport.left(), header_bottom), viewport.max);
+                let mut y = unpinned_top + header_total;
+                for &id in &[refresh_id, grants_id, sort_id] {
+                    let rect = Rect::from_min_size(pos2(viewport.left() + 16.0, y), vec2(viewport.width() - 32.0, 56.0 * s));
+                    let _ = state.focus.item(ui, id, rect, body_clip, Place::Page);
+                    y = rect.bottom() + 10.0 * s;
+                }
+                for &id in &plugin_ids {
+                    let rect = Rect::from_min_size(pos2(viewport.left() + 16.0, y), vec2(viewport.width() - 32.0, 82.0 * s));
+                    let _ = state.focus.item(ui, id, rect, body_clip, Place::Page);
+                    y = rect.bottom() + 10.0 * s;
+                }
+                let height = y - unpinned_top + STEAM_QAM_BOTTOM_SPACE * s;
+                state.focus.end(&[back_id], back_id);
+                let sticky = take_steam_sticky_header(ui.ctx());
+                state.reveal_steam_row_with_sticky_header(viewport, height, s, false, None, sticky.as_ref());
+                scroll_body_with_follow(ui, &state.focus, &mut state.scroll, viewport, height, 0.0, true, sticky.is_none());
+            },
+        );
+        out.textures_delta.clear();
+    };
+
+    // Frame 0: seed focus item registration while focused on sticky header BACK.
+    step_frame(&mut state, &mut time, None);
+    assert_eq!(state.focus.current, Some(back_id));
+
+    // Walk DPAD_DOWN from sticky header BACK through every management button and plugin row.
+    for &expected in &expected_order[1..] {
+        step_frame(&mut state, &mut time, Some(Dir::Down));
+        assert_eq!(state.focus.current, Some(expected), "DPAD_DOWN must reach {expected:?}");
+    }
+    assert!(state.scroll.target > 100.0, "deep plugin rows must scroll down: target={}", state.scroll.target);
+
+    // Jump scroll deeply (even beyond viewport height) and verify DPAD_UP returns cleanly:
+    // 1. Refresh row right below sticky header reveals target == 0.0 (zero header clipping).
+    // 2. Sticky header BACK reveals target == 0.0 (follow_drawer never fights pinned header).
+    state.scroll.pos = state.scroll.target;
+    for &expected in expected_order[..expected_order.len() - 1].iter().rev() {
+        step_frame(&mut state, &mut time, Some(Dir::Up));
+        assert_eq!(state.focus.current, Some(expected), "DPAD_UP must return to {expected:?}");
+        if expected == refresh_id {
+            assert!(
+                state.scroll.target <= 0.5,
+                "first body row below sticky header must scroll to top (target={})",
+                state.scroll.target
+            );
+        }
+    }
+    assert_eq!(state.focus.current, Some(back_id));
+    assert!(
+        state.scroll.target <= 0.5,
+        "sticky header BACK must scroll cleanly to top (target={})",
+        state.scroll.target
+    );
+
+    // Even if scroll.pos > viewport.height() when BACK is focused, scroll.target stays pinned at 0.0.
+    state.scroll.pos = viewport.height() + 250.0;
+    state.scroll.target = state.scroll.pos;
+    step_frame(&mut state, &mut time, None);
+    assert!(
+        state.scroll.target <= 0.5,
+        "pinned sticky header BACK at deep scroll must target 0.0, got {}",
+        state.scroll.target
+    );
 }

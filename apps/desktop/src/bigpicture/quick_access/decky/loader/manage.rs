@@ -168,6 +168,25 @@ pub(in super::super) struct LoaderHealth {
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    pub(in super::super) fn test_snapshot(version: &str, plugins: Vec<Entry>, alphabetical: bool) -> Self {
+        let memory_disabled = plugins.iter().map(|p| (p.name.clone(), p.disabled)).collect();
+        let order = plugins.iter().map(|p| p.name.clone()).collect();
+        let hidden = plugins.iter().filter(|p| p.hidden).map(|p| p.name.clone()).collect();
+        let disabled = plugins.iter().filter(|p| p.disabled).map(|p| p.name.clone()).collect();
+        Self {
+            version: version.to_owned(),
+            plugins,
+            memory_disabled,
+            settings: Settings {
+                order,
+                hidden,
+                disabled,
+                alphabetical,
+            },
+        }
+    }
+
     pub(in super::super) fn loader_version(&self) -> &str {
         &self.version
     }

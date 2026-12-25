@@ -201,10 +201,10 @@ const CONTROL: &[&str] = &[
     "Disable plugin", "Enable plugin", "Reload plugin",
     "Hide from plugin list", "Show in plugin list", "Move up",
     "Move down", "Clear quarantine", "Sort alphabetically",
-    "Use manual order", "Install plugin", "Install plugin (Local ZIP)",
-    "Install plugin (Store)", "Upgrade plugin", "Roll back plugin",
-    "Uninstall plugin", "Refresh", "Refresh plugin list",
-    "Saved permissions", "Check updates", "Confirm install",
+    "Use manual order", "Plugin order", "Install plugin", "Install plugin (Local ZIP)",
+    "Install plugin (Store)", "Update plugin", "Upgrade plugin", "Roll back plugin",
+    "Uninstall plugin", "Refresh", "Refresh plugin list", "Default Proton",
+    "Saved permissions", "Revoke permission", "Check updates", "Confirm install",
     "Confirm upgrade", "Confirm rollback", "Confirm uninstall",
     "Reset quarantine & retry",
     "Clear shader cache (this game only)", "Clean compatibility prefix (preserves saves)",
@@ -1395,7 +1395,8 @@ mod w28_control_tests {
     }
     #[test]
     fn w36_decky_controls_only_accept_static_actions() {
-        for key in ["Disable plugin", "Install plugin (Local ZIP)", "Refresh", "Confirm rollback",
+        for key in ["Disable plugin", "Install plugin (Local ZIP)", "Refresh", "Plugin order",
+                    "Update plugin", "Revoke permission", "Confirm rollback",
                     "Reset quarantine & retry"] {
             assert_eq!(qa_control_label(key), Some(key));
             let localized = i18n::tr(key);
