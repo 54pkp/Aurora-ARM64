@@ -1253,7 +1253,7 @@ impl Drawer {
                 bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };
             }
             let sound_enabled = app.prefs.ui_nav_sounds;
-            let instant_menus = app.prefs.bigpicture_instant_menus;
+            let instant_menus = super::paint::is_reduced_motion_ctx(ui.ctx()) || merged_rm;
             let was_open = bp.menu.is_some() || bp.quick_access.is_some();
             for (press, keyboard) in presses {
                 let opened = if bp.menu.is_none() && bp.quick_access.is_none() {

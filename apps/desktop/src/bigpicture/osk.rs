@@ -229,6 +229,9 @@ pub struct OskState {
     confirm_down: bool,
     extended_popup: Option<ExtendedKeysPopup>,
     opened_at: Option<f64>,
+    // Launcher-only MT-28 visual tail can finish on the first armed input.
+    // Keep the 160 ms ownership clock independent from that paint decision.
+    launcher_motion_settled: bool,
     reveal_pending: bool,
     pub field_rect: Option<Rect>,
     /// Explicit game text-box rect to avoid (e.g. `ShowFloatingGamepadTextInput`);
@@ -291,6 +294,7 @@ impl Default for OskState {
             confirm_down: false,
             extended_popup: None,
             opened_at: None,
+            launcher_motion_settled: false,
             reveal_pending: false,
             field_rect: None,
             avoid_rect: None,
@@ -825,6 +829,7 @@ impl OskState {
         self.extended_popup = None;
         self.focus.current = None;
         self.opened_at = None;
+        self.launcher_motion_settled = false;
         self.reveal_pending = true;
         self.last_caps.clear();
     }
@@ -2203,9 +2208,9 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
     }
 }
 
-/// The Steam overlay can paint during its entrance but does not accept edits
-/// or arm a hold until its owning surface is visible. Keep the legacy skin's
-/// timing unchanged. This guard has no authority over any external editor.
+/// The existing Steam input gate and private/legacy slide share this clock.
+/// The launcher-only paint clock is separate: it must not change when key
+/// actions and held presses arm or escape the owning editor.
 fn overlay_slide_progress(state: &mut OskState, ctx: &egui::Context, now: f64) -> f32 {
     let opened_at = *state.opened_at.get_or_insert(now);
     if is_reduced_motion(ctx, state) {
@@ -2213,6 +2218,32 @@ fn overlay_slide_progress(state: &mut OskState, ctx: &egui::Context, now: f64) -
     } else {
         super::focus::ease(((now - opened_at) / 0.16).clamp(0.0, 1.0) as f32)
     }
+}
+
+// A visual settle is not authorization to accept a press. Call only after
+// computing the original input gate for this frame; do not modify input,
+// holds, events, focus or the opening timestamp here.
+fn launcher_dock_interacting(
+    state: &OskState, ctx: &egui::Context, input: &OskInput, hit_region: Rect,
+) -> bool {
+    input.dir.is_some() || input.confirm || input.back || input.toggle
+        || input.x || input.y || input.lt || input.rt || input.lb || input.rb || input.l3
+        || state.confirm_down || state.confirm_hold.is_some() || state.pointer_hold.is_some()
+        || !state.pad_clicks.is_empty() || state.pad_holds.iter().any(Option::is_some)
+        || state.touchpads.iter().any(|finger| finger.down || finger.click)
+        || state.preedit_edit_frame == Some(ctx.cumulative_frame_nr())
+        || ctx.input(|i| {
+            // The launcher may consume physical editing events before painting
+            // its OSK. Raw events are a visual witness only, never replayed.
+            i.events.iter().chain(&i.raw.events).any(|event| match event {
+                egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)
+                | egui::Event::Copy | egui::Event::Cut => true,
+                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. }
+                | egui::Event::Touch { pos, .. } => hit_region.contains(*pos),
+                _ => false,
+            }) || (i.pointer.primary_down()
+                && i.pointer.interact_pos().is_some_and(|pos| hit_region.contains(pos)))
+        })
 }
 
 /// Draw the SteamOS-style translucent bottom overlay keyboard and return any emitted [`OverlayAction`].
@@ -2277,11 +2308,31 @@ pub fn draw_overlay(
     };
     let steam_metrics = steam_skin.then(|| SteamOskGeometry::measure(effective_s, state));
     let dock_top_before_input = steam_metrics.map(|g| g.dock_top(screen, state));
+    let surface_clip = screen.intersect(ui.clip_rect());
+    let reduced_motion = is_reduced_motion(ui.ctx(), state);
+    let elapsed = state.opened_at.map_or(0.0, |opened_at| now - opened_at);
+    // Private game/Web draft surfaces keep their exact existing geometry and
+    // animation. Their input/cancellation policy must not inherit MT-28/29.
+    let mut steam_appearance = (steam_skin && !state.cancel_owner)
+        .then(|| steam_osk::dock_appearance(elapsed, reduced_motion || state.launcher_motion_settled));
+    let steam_resting = steam_metrics.map(|g| g.panel(screen, dock_top_before_input == Some(true)));
+    let mut steam_panel = steam_metrics.zip(steam_resting).map(|(g, resting)| {
+        let offset = if let Some((slide, _)) = steam_appearance {
+            // Keep the calibrated final key grid. Translating behind the
+            // viewport edge reveals 40 CSS px first, then the full dock.
+            (resting.height() - 40.0 * g.scale).max(0.0) * (1.0 - slide)
+        } else {
+            resting.height() * (1.0 - steam_progress.unwrap_or(1.0))
+        };
+        resting.translate(vec2(0.0, if dock_top_before_input == Some(true) {
+            -offset
+        } else {
+            offset
+        }))
+    });
     let armed = steam_progress.is_none_or(|progress| {
-        let resting_panel = steam_metrics.expect("Steam metrics for Steam progress")
-            .panel(screen, dock_top_before_input == Some(true));
         progress >= 1.0 && ui.is_enabled()
-            && resting_panel.intersect(screen).intersect(ui.clip_rect()).is_positive()
+            && steam_panel.is_some_and(|panel| panel.intersect(surface_clip).is_positive())
     });
     // Consume any lingering physical arrow key events while the OSK is open
     // so they navigate the OSK and never leak to background widgets.
@@ -2307,6 +2358,21 @@ pub fn draw_overlay(
             _ => true,
         });
     });
+    // MT-28 extends the passive launcher slide to 300 ms, but the owner
+    // allows input after 160 ms. On the first *already armed* interaction,
+    // finish the remaining visual translation/opacity before the painter,
+    // focus and trackpad map all consume the same stationary key geometry.
+    // In particular, do not project y=0/1 onto a clipped moving dock edge.
+    // An unarmed/disabled/clipped frame must never advance this latch.
+    if armed && steam_appearance.is_some_and(|(slide, opacity)| slide < 1.0 || opacity < 1.0)
+        && let (Some(moving), Some(resting)) = (steam_panel, steam_resting)
+        && resting.intersect(surface_clip).is_positive()
+        && launcher_dock_interacting(state, ui.ctx(), &input, moving.union(resting).intersect(surface_clip))
+    {
+        state.launcher_motion_settled = true;
+        steam_appearance = Some((1.0, 1.0));
+        steam_panel = Some(resting);
+    }
     if !armed {
         // An active game-layer overlay must still honor immediate B/ToggleOsk
         // dismissal during its 160ms slide-in animation so focus returns cleanly
@@ -2398,20 +2464,29 @@ pub fn draw_overlay(
         .map(|g| (g.total, g.key, g.utility, g.row_gap, g.top))
         .unwrap_or_else(|| overlay_metrics(screen, s, state));
     let progress = steam_progress.unwrap_or_else(|| overlay_slide_progress(state, ui.ctx(), now));
-    if progress < 1.0 {
-        ui.ctx().request_repaint();
-    }
     let offset = panel_h * (1.0 - progress);
     let dock_top = dock_top_before_input.unwrap_or_else(|| dock_at_top(state, screen));
-    let panel = if let Some(g) = steam_metrics {
-        g.panel(screen, dock_top).translate(vec2(0.0, if dock_top { -offset } else { offset }))
-    } else if dock_top {
+    let resting = steam_resting.unwrap_or_else(|| if dock_top {
         Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + panel_h))
-            .translate(vec2(0.0, -offset))
     } else {
         Rect::from_min_max(pos2(screen.left(), screen.bottom() - panel_h), screen.max)
-            .translate(vec2(0.0, offset))
-    };
+    });
+    let panel = steam_panel.unwrap_or_else(|| {
+        resting.translate(vec2(0.0, if dock_top { -offset } else { offset }))
+    });
+    // The owner only calls draw_overlay for the visible page (not under its
+    // modal/drawer). Also honor the actual viewport clip if called offscreen.
+    if !reduced_motion && ui.is_enabled() && ui.is_visible()
+        && resting.intersect(surface_clip).is_positive()
+    {
+        if steam_appearance.is_some() {
+            if !state.launcher_motion_settled && let Some(delay) = steam_osk::osk_motion_tick(elapsed) {
+                ui.ctx().request_repaint_after(delay);
+            }
+        } else if progress < 1.0 {
+            ui.ctx().request_repaint();
+        }
+    }
     // A separate interaction layer keeps background widgets from taking keyboard clicks.
     egui::Area::new(Id::unique("bp-osk-overlay"))
         .order(egui::Order::Foreground)
@@ -2421,7 +2496,12 @@ pub fn draw_overlay(
         .fade_in(false)
         .show(ui.ctx(), |panel_ui| {
             panel_ui.set_min_size(panel.size());
-            panel_ui.set_clip_rect(screen);
+            if let Some((_, opacity)) = steam_appearance {
+                panel_ui.set_clip_rect(surface_clip);
+                panel_ui.multiply_opacity(opacity);
+            } else {
+                panel_ui.set_clip_rect(screen);
+            }
             if !armed {
                 panel_ui.disable();
             }
@@ -2596,7 +2676,7 @@ fn draw_panel(
     }
 
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
-    panel_ui.set_clip_rect(panel.intersect(screen));
+    panel_ui.set_clip_rect(panel.intersect(screen).intersect(ui.clip_rect()));
     let before_step = state.focus.current;
     state.focus.begin(&panel_ui, input.dir, input.confirm);
     // Compact Steam keys can also match Focus's chip-strip fallback, which
@@ -4054,23 +4134,25 @@ fn paint_key_cap_with_face(
             state.key_pop = Some((id, now));
         }
     }
-    let pop = if reduced_motion {
-        None
-    } else {
-        state
-            .key_pop
-            .filter(|(k, _)| *k == id)
-            .map(|(_, at)| ((now - at) / 0.14) as f32)
-            .filter(|e| *e < 1.0)
-    };
+    // Only a Steam IME cap owns a larger hit rectangle than its ink face.
+    // Color and outline still communicate focus/touch; key motion must not
+    // stretch or shrink the fixed candidate strip or paint into its gutters.
+    let fixed_ime_face = steam_skin && hit_rect != rect;
+    let default_shine = steam_skin && !state.cancel_owner
+        && !fixed_ime_face && osk_colors.reference_action_label;
+    let key_elapsed = state.key_pop
+        .filter(|(key, _)| *key == id)
+        .map(|(_, at)| now - at)
+        .filter(|elapsed| elapsed.is_finite() && *elapsed >= 0.0);
+    let visible_motion = !reduced_motion && visible_and_armed && ui.is_visible()
+        && rect.intersect(key_clip).is_positive();
+    let pop = key_elapsed
+        .filter(|elapsed| visible_motion && !default_shine && *elapsed < 0.14)
+        .map(|elapsed| (elapsed / 0.14) as f32);
     let bump = pop.map(|e| (e * std::f32::consts::PI).sin() * 0.08).unwrap_or(0.0);
     if pop.is_some() {
         ui.ctx().request_repaint();
     }
-    // Only a Steam IME cap owns a larger hit rectangle than its ink face.
-    // Color and outline still communicate focus/touch; a key-pop must not
-    // stretch or shrink the fixed candidate strip or paint into the gutters.
-    let fixed_ime_face = steam_skin && hit_rect != rect;
     let shown = if reduced_motion || fixed_ime_face {
         rect
     } else {
@@ -4128,13 +4210,27 @@ fn paint_key_cap_with_face(
             }
         }
         let reference_face = effective_colors.reference_action_label && !fixed_ime_face;
-        steam_osk::paint_host_cap(
-            &ui.painter().with_clip_rect(key_clip), shown,
-            steam_osk::SteamOskHostKey { label: primary, secondary_label: secondary,
-                badge: hint, kind: steam_osk_key_kind(style), compact_ime_face: fixed_ime_face },
-            &effective_colors, hit.focused, ptr_down, Some(steam_osk_family(hint, id, reference_face)),
-            super::input::swapped_ab(), s,
-        );
+        let painter = ui.painter().with_clip_rect(key_clip);
+        let cap = steam_osk::SteamOskHostKey {
+            label: primary, secondary_label: secondary, badge: hint,
+            kind: steam_osk_key_kind(style), compact_ime_face: fixed_ime_face,
+        };
+        let family = Some(steam_osk_family(hint, id, reference_face));
+        let swapped = super::input::swapped_ab();
+        if default_shine && visible_motion && state.extended_popup.is_none()
+            && let Some(elapsed) = key_elapsed
+            && let Some(delay) = steam_osk::osk_motion_tick(elapsed)
+        {
+            steam_osk::paint_host_cap_with_shine(
+                &painter, shown, cap, &effective_colors, hit.focused, ptr_down,
+                family, swapped, s, Some(elapsed),
+            );
+            ui.ctx().request_repaint_after(delay);
+        } else {
+            steam_osk::paint_host_cap(
+                &painter, shown, cap, &effective_colors, hit.focused, ptr_down, family, swapped, s,
+            );
+        }
         return (activated, ptr_down);
     }
     let radius = (8.0 * s).clamp(5.0, 12.0);
@@ -4349,7 +4445,9 @@ mod tests {
         ctx: &egui::Context, state: &mut OskState, theme: &Theme,
         screen: Rect, scale: f32, start: f64, go_label: &str,
     ) {
-        for now in [start, start + 0.20] {
+        // Use a real opening frame 320 ms before the original settle time;
+        // leave the later input timestamps and all their assertions intact.
+        for now in [start - 0.12, start + 0.20] {
             let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), ..Default::default()
             }, |ui| {
@@ -4359,6 +4457,25 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(!state.last_caps.is_empty(), "settled keyboard must register real visible caps");
+    }
+
+    #[test]
+    fn mt28_launcher_dock_visual_tail_does_not_delay_existing_input_gate() {
+        let ctx = m5_steam_context();
+        let mut state = OskState::local_draft();
+        state.instant_menus = false;
+        state.nav_sounds = false;
+        state.allow_pinyin(false);
+        let space = OskInput { y: true, ..Default::default() };
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.00, OskInput::default(), true).is_empty());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.15, space, true).is_empty());
+        assert_no_pending_input(&state);
+        assert_eq!(
+            m5_run_real_overlay(&ctx, &mut state, 1.19, space, true),
+            vec![OverlayAction::Char(' ')],
+            "do not extend the pre-existing input gate to the visual tail",
+        );
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.35, OskInput::default(), true).is_empty());
     }
 
     #[test]
@@ -6889,6 +7006,172 @@ mod tests {
         }
     }
 
+    fn w112_tail_state(position: OskPositionMode, instant: bool) -> OskState {
+        let mut state = OskState::default();
+        state.apply_preferences(OskPreferences {
+            position, theme: OskThemePreset::SteamDeckDefault, ..Default::default()
+        });
+        state.allow_pinyin(false);
+        state.nav_sounds = false;
+        state.hover_haptics = false;
+        state.instant_menus = instant;
+        state
+    }
+
+    fn w112_tail_frame(
+        ctx: &egui::Context, state: &mut OskState, now: f64, input: OskInput,
+        events: Vec<egui::Event>, enabled: bool,
+    ) -> Vec<OverlayAction> {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut pending = Some(input);
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+        }, |ui| {
+            if !enabled { ui.disable(); }
+            if let Some(input) = pending.take() {
+                actions = draw_overlay(state, ui, &Theme::default(), 1.0, screen, now, "Search", input);
+            }
+        });
+        out.textures_delta.clear();
+        actions
+    }
+
+    fn w112_pad_tap(state: &mut OskState, pad: usize, x: f32, y: f32) {
+        let mut fingers = [client::TouchpadFinger::default(); 2];
+        fingers[pad] = client::TouchpadFinger { x, y, down: true, click: true };
+        state.update_touchpads(fingers, true);
+        state.update_touchpads(Default::default(), true);
+    }
+
+    #[test]
+    fn w112_launcher_tail_edge_taps_match_stationary_real_caps_on_both_docks() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let first = Id::unique(("bp-osk-k", 0usize, 0usize));
+        let erase = Id::unique(("bp-osk-k", 0usize, 13usize));
+        let dismiss = Id::unique(("bp-osk-k", 4usize, 6usize));
+        let emoji = SteamExtraPage::Emoji.entry_id();
+        for (position, pad, x, y, id, expected, page) in [
+            (OskPositionMode::DockTop, 0, 0.0, 0.0, first, vec![OverlayAction::Char('`')], SteamExtraPage::Keyboard),
+            (OskPositionMode::DockTop, 1, 1.0, 0.0, erase, vec![OverlayAction::Backspace], SteamExtraPage::Keyboard),
+            (OskPositionMode::DockBottom, 0, 0.0, 1.0, emoji, vec![], SteamExtraPage::Emoji),
+            (OskPositionMode::DockBottom, 1, 1.0, 1.0, dismiss, vec![OverlayAction::Hide], SteamExtraPage::Keyboard),
+        ] {
+            let ctx = m5_steam_context();
+            let mut state = w112_tail_state(position, false);
+            let frame = |state: &mut OskState, t| w112_tail_frame(&ctx, state, t, OskInput::default(), vec![], true);
+            assert!(frame(&mut state, 1.0).is_empty());
+            // A real pre-gate tap must be discarded and never cause a settle or replay.
+            w112_pad_tap(&mut state, pad, x, y);
+            assert!(frame(&mut state, 1.08).is_empty());
+            assert!(!state.launcher_motion_settled && state.pad_clicks.is_empty());
+            assert!(state.last_caps.is_empty());
+            // With no fresh interaction the actual cap geometry should still
+            // be moving beyond the viewport edge at 170 ms (not already snapped).
+            assert!(frame(&mut state, 1.17).is_empty());
+            assert!(!state.launcher_motion_settled);
+            let moving = state.last_caps.iter().find(|(cap, _)| *cap == id).expect("moving cap").1;
+            if y == 0.0 {
+                assert!(moving.top() < screen.top(), "{position:?}: {moving:?}");
+            } else {
+                assert!(moving.bottom() > screen.bottom(), "{position:?}: {moving:?}");
+            }
+            w112_pad_tap(&mut state, pad, x, y);
+            let actions = frame(&mut state, 1.18);
+            assert_eq!(actions, expected, "same-frame real edge action: {position:?}");
+            assert!(state.launcher_motion_settled);
+            assert_eq!(state.steam_extra_page, page);
+
+            // Independent no-input 300 ms baseline, through the same painter
+            // and same pad projection. No synthetic cap rectangles.
+            let steady_ctx = m5_steam_context();
+            let mut steady = w112_tail_state(position, false);
+            let frame_steady = |state: &mut OskState, t| w112_tail_frame(
+                &steady_ctx, state, t, OskInput::default(), vec![], true);
+            assert!(frame_steady(&mut steady, 1.0).is_empty());
+            assert!(frame_steady(&mut steady, 1.31).is_empty());
+            let settled = steady.last_caps.iter().find(|(cap, _)| *cap == id).expect("resting cap").1;
+            assert!(screen.contains_rect(settled), "{position:?}: {settled:?}");
+            w112_pad_tap(&mut steady, pad, x, y);
+            assert_eq!(frame_steady(&mut steady, 1.32), actions);
+            assert_eq!(steady.steam_extra_page, state.steam_extra_page);
+            // The latch must not resume the old tail at the next idle frame.
+            assert!(frame(&mut state, 1.20).is_empty());
+            assert!(frame_steady(&mut steady, 1.34).is_empty());
+            assert_eq!(state.last_caps, steady.last_caps, "post-input geometry must stay settled");
+        }
+    }
+
+    #[test]
+    fn w112_launcher_tail_hold_confirm_backspace_and_reduced_motion_keep_original_gate() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockTop, false);
+        let step = |state: &mut OskState, t, input| w112_tail_frame(&ctx, state, t, input, vec![], true);
+        assert!(step(&mut state, 1.0, OskInput::default()).is_empty());
+        let mut contact = [client::TouchpadFinger::default(); 2];
+        contact[0] = client::TouchpadFinger { x: 0.0, y: 0.0, down: true, click: true };
+        state.update_touchpads(contact, true);
+        assert!(step(&mut state, 1.18, OskInput::default()).is_empty());
+        assert!(state.launcher_motion_settled && state.pad_holds[0].is_some());
+        assert_eq!(step(&mut state, 1.18 + LONG_PRESS_SECS + 0.05, OskInput::default()),
+            [OverlayAction::Char('~')]);
+        state.update_touchpads(Default::default(), true);
+        assert!(step(&mut state, 2.0, OskInput::default()).is_empty());
+        assert!(state.pad_holds[0].is_none());
+
+        // Reopen must not carry the settle latch or permit an early X/B/RT
+        // action. Then A and X dispatch against the same real stationary cap grid.
+        state.reset_focus();
+        assert!(!state.launcher_motion_settled);
+        assert!(step(&mut state, 3.0, OskInput { x: true, rt: true, ..Default::default() }).is_empty());
+        assert!(step(&mut state, 3.17, OskInput::default()).is_empty());
+        state.focus.current = Some(Id::unique(("bp-osk-k", 0usize, 13usize)));
+        assert_eq!(step(&mut state, 3.18, OskInput { confirm: true, ..Default::default() }), [OverlayAction::Backspace]);
+        assert!(state.launcher_motion_settled);
+        assert_eq!(step(&mut state, 3.20, OskInput { x: true, ..Default::default() }), [OverlayAction::Backspace]);
+
+        let reduced_ctx = m5_steam_context();
+        let mut reduced = w112_tail_state(OskPositionMode::DockTop, true);
+        w112_pad_tap(&mut reduced, 0, 0.0, 0.0);
+        assert_eq!(w112_tail_frame(&reduced_ctx, &mut reduced, 1.0, OskInput::default(), vec![], true),
+            [OverlayAction::Char('`')]);
+        assert!(!reduced.launcher_motion_settled, "instant preference needs no tail latch");
+    }
+
+    #[test]
+    fn w112_launcher_tail_physical_navigation_and_pointer_contact_settle_only_when_armed() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, false);
+        let frame = |state: &mut OskState, t, events, enabled| w112_tail_frame(
+            &ctx, state, t, OskInput::default(), events, enabled);
+        let arrow = egui::Event::Key {
+            key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(frame(&mut state, 1.0, vec![], true).is_empty());
+        assert!(frame(&mut state, 1.17, vec![arrow.clone()], false).is_empty());
+        assert!(!state.launcher_motion_settled && state.last_caps.is_empty());
+        assert!(frame(&mut state, 1.18, vec![], true).is_empty());
+        let before = state.focus.current;
+        assert!(frame(&mut state, 1.19, vec![arrow], true).is_empty());
+        assert!(state.launcher_motion_settled);
+        assert_ne!(state.focus.current, before);
+
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, false);
+        assert!(w112_tail_frame(&ctx, &mut state, 1.0, OskInput::default(), vec![], true).is_empty());
+        assert!(w112_tail_frame(&ctx, &mut state, 1.17, OskInput::default(), vec![], true).is_empty());
+        let key = Id::unique(("bp-osk-k", 2usize, 5usize));
+        let contact = state.last_caps.iter().find(|(id, _)| *id == key).unwrap().1.center();
+        assert!(w112_tail_frame(&ctx, &mut state, 1.18, OskInput::default(),
+            vec![egui::Event::PointerMoved(contact)], true).is_empty());
+        assert!(state.launcher_motion_settled);
+        let target = state.last_caps.iter().find(|(id, _)| *id == key).unwrap().1;
+        assert_ne!(target.center(), contact, "real pointer contact settles moving geometry, without injecting a click");
+        assert!(w112_tail_frame(&ctx, &mut state, 1.20, OskInput::default(), vec![], true).is_empty());
+        assert_eq!(state.last_caps.iter().find(|(id, _)| *id == key).unwrap().1, target);
+    }
+
     #[test]
     fn w112_steam_osk_default_motion_quarantines_opening_arrows_then_wraps_live_rows() {
         let ctx = m5_steam_context();
@@ -6924,6 +7207,13 @@ mod tests {
         let row0_right = Id::unique(("bp-osk-k", 0usize, 13usize));
         let first_word = Id::unique(("bp-osk-pinyin", 2usize));
         let next_page = Id::unique(("bp-osk-pinyin", 7usize));
+        // At 240ms input is live while the 300ms launcher slide is finishing.
+        // Verify the real translated key and then navigate the settled grid.
+        let cap_top = |state: &OskState| state.last_caps.iter()
+            .find(|(id, _)| *id == row0_left).expect("live number row").1.top();
+        let moving = cap_top(&state);
+        assert!(step(&mut state, 1.32, OskInput::default()).is_empty());
+        assert!(moving > cap_top(&state), "bottom dock must finish sliding up");
         for id in [row0_left, row0_right, first_word, next_page] {
             assert!(state.focus.exists(id), "settled real Steam cap must be focusable: {id:?}");
             assert!(state.last_caps.iter().any(|(cap, rect)| *cap == id && rect.intersect(screen).is_positive()));

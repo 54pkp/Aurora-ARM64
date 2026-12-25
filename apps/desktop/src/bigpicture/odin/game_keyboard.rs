@@ -212,10 +212,17 @@ struct OskPrefsCache {
 
 impl OskPrefsCache {
     fn new() -> Self {
+        // Tests use an in-memory default unless a fixture explicitly owns a
+        // temporary file via for_path. An empty cache without a path would
+        // still call load_or_default and read the host user's preferences.
+        #[cfg(test)]
+        let (path, cached) = (None, Some(OskPreferences::default()));
+        #[cfg(not(test))]
+        let (path, cached) = (OskPreferences::default_store_path(), None);
         Self {
-            path: OskPreferences::default_store_path(),
+            path,
             last_mtime: None,
-            cached: None,
+            cached,
             last_applied: None,
         }
     }
@@ -3333,6 +3340,18 @@ mod tests {
         single.change(Status::Active);
         assert!(single.apply_actions(&[Char('a'), Char('\n'), Char('b')]));
         assert_eq!(single.draft, "ab");
+    }
+
+    #[test]
+    fn isolated_game_keyboard_preferences_keep_live_context_priority() {
+        let mut cache = OskPrefsCache::new();
+        assert!(cache.path.is_none());
+        assert_eq!(cache.cached, Some(OskPreferences::default()));
+        let ctx = egui::Context::default();
+        let live = OskPreferences { opacity_pct: 75, ..Default::default() };
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), live.clone()));
+        assert_eq!(cache.resolve(&ctx), live.sanitized());
+        assert_eq!(cache.resolve(&egui::Context::default()), OskPreferences::default());
     }
 
     #[test]

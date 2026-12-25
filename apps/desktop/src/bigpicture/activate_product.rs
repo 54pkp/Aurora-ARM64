@@ -475,8 +475,9 @@ pub(crate) fn show(
     let live = owner != 0 && f.app.state.online() && f.app.state.phase == client::state::Phase::LoggedIn;
     let online = bp.activate_product.session.as_mut().is_some_and(|s| s.connection.observe(live));
     let demo = f.app.demo;
-    let window_focused = handoff::focused(ui.ctx()) && ui.is_enabled()
-        && ui.ctx().current_pass_index() == 0 && !bp.launch_dialog && !f.app.exiting;
+    let window_visible = handoff::focused(ui.ctx()) && ui.is_enabled()
+        && !bp.launch_dialog && !f.app.exiting;
+    let window_focused = window_visible && ui.ctx().current_pass_index() == 0;
     let nav_sounds = bp.nav_sound_policy(f.app);
 
     let native_escape = window_focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -494,9 +495,22 @@ pub(crate) fn show(
     if window_focused && bp.activate_product.open_deferred_osk(frame) { bp.osk.reset_focus(); }
     let reference = super::settings::gap7_unit(bp, ui.ctx(), f);
     let mut outcome = ModalOutcome::None;
+    // Steam D01 affirmative input is local to this frame, never queued.
+    // Cancel/Back and navigation retain their existing paths.
+    let mut controller_positive = None;
     if window_focused && !bp.activate_product.osk_open() {
+        let initial_control = bp.activate_product.session.as_ref().map(|s| s.focused);
         for &(press, from_keys) in presses {
             let before = bp.activate_product.session.as_ref().map(|s| s.focused);
+            if f.is_steam_skin() && press == Press::A
+                && before.is_some_and(|control| control != ModalControl::Cancel) {
+                if before == initial_control {
+                    controller_positive = before.map(|control| (control, from_keys));
+                }
+                // A navigation-and-confirm batch must not target an as yet
+                // unreviewed controller focus position.
+                break;
+            }
             let next = bp
                 .activate_product
                 .handle_press(press, from_keys, online, demo, frame);
@@ -511,7 +525,7 @@ pub(crate) fn show(
         }
     }
 
-    let controller_submit = outcome == ModalOutcome::Submit;
+    let mut controller_submit = outcome == ModalOutcome::Submit;
     match outcome {
         ModalOutcome::Close => {
             finish_modal(bp, return_focus);
@@ -592,10 +606,25 @@ pub(crate) fn show(
         (avail_rect.bottom() - 89.0*u - total_h*0.5).max(avail_rect.top()+total_h*0.5));
     let card = Rect::from_center_size(pos2(avail_rect.center().x,center_y), vec2(card_w, total_h));
     let card_r = paint::radius(18.0 * s);
+    let mut card = card;
+    let _entrance;
+    let mut d01_ready = !steam_skin;
+    let modal_active = window_visible && !osk_is_open && bp.menu.is_none() && bp.quick_access.is_none();
 
     // Full-screen scrim + card surface.
     let dismissed_outside = if steam_skin {
-        zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, armed && !osk_is_open).dismissed_outside
+        // Include reviewed geometry and affordance state, not the private key.
+        let visit = Id::new(("activate", owner, session.opened_frame)).with((
+            card.left().to_bits(), card.top().to_bits(), card.width().to_bits(),
+            card.height().to_bits(), btn_h.to_bits(), status_h.to_bits(),
+            can_submit, retry, busy, online, osk_is_open, is_activated,
+        ));
+        let (shown,chrome,entrance)=zoo::paint_d01_entrance_gated(ui,screen,card,s,
+            modal_active,visit,true,1.0);
+        card=shown;
+        d01_ready=entrance.confirmation_allowed();
+        _entrance=entrance;
+        chrome.dismissed_outside
     } else {
         let p = ui.painter();
         p.rect_filled(screen, 0.0, Color32::from_black_alpha(204));
@@ -731,12 +760,13 @@ pub(crate) fn show(
     bp.osk.field_rect = Some(field_rect);
 
     let field_resp = ui.interact(field_rect, key_field_id(), Sense::click());
-    if field_resp.hovered() && armed && !osk_is_open {
+    let field_ready = !steam_skin || affirmative_visible(d01_ready, field_rect, card.intersect(ui.clip_rect()).intersect(screen));
+    if field_resp.hovered() && armed && !osk_is_open && field_ready {
         if let Some(sess) = bp.activate_product.session.as_mut() {
             sess.focused = ModalControl::KeyField;
         }
     }
-    if field_resp.clicked() && armed && !busy {
+    if field_resp.clicked() && armed && !busy && field_ready {
         if bp.activate_product.open_osk() {
             bp.osk.reset_focus();
             nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
@@ -869,16 +899,17 @@ pub(crate) fn show(
         s,
     );
 
+    let act_ready = !steam_skin || affirmative_visible(d01_ready, act_rect, card.intersect(ui.clip_rect()).intersect(screen));
     let mut pointer_submit = false;
-    let mut pointer_close = dismissed_outside;
+    let mut pointer_close = dismissed_outside && armed;
     if !osk_is_open {
         let act_resp = ui.interact(act_rect, activate_btn_id(), Sense::click());
-        if act_resp.hovered() && armed {
+        if act_resp.hovered() && armed && act_ready {
             if let Some(sess) = bp.activate_product.session.as_mut() {
                 sess.focused = ModalControl::Activate;
             }
         }
-        if act_resp.clicked() && armed {
+        if act_resp.clicked() && armed && act_ready {
             if retry {
                 if bp.activate_product.session.as_mut().is_some_and(Session::retry_entry) {
                     bp.osk.reset_focus();
@@ -898,7 +929,29 @@ pub(crate) fn show(
         }
     }
 
-    if (controller_submit || pointer_submit) && !pointer_close {
+    // The press was drained before painting; evaluate only this frame's
+    // affirmative after its reviewed geometry is known. A pointer or another
+    // action changing the focused control does not redirect that old press.
+    if let Some((control, from_keys)) = controller_positive
+        && !pointer_close && !bp.activate_product.osk_open() && armed
+        && bp.activate_product.session.as_ref().is_some_and(|sess| sess.focused == control)
+        && match control {
+            ModalControl::KeyField => field_ready,
+            ModalControl::Activate => act_ready,
+            ModalControl::Cancel => false,
+        }
+    {
+        match bp.activate_product.handle_press(Press::A, from_keys, online, demo, frame) {
+            ModalOutcome::Submit => controller_submit = true,
+            ModalOutcome::OpenOsk => {
+                bp.osk.reset_focus();
+                nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
+                ui.ctx().request_repaint();
+            }
+            _ => {}
+        }
+    }
+    if (controller_submit || pointer_submit) && !pointer_close && (!steam_skin || act_ready) {
         if bp.activate_product.submit_with(&f.app.client, online, demo, frame) {
             nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
             ui.ctx().request_repaint();
@@ -909,6 +962,12 @@ pub(crate) fn show(
         ui.ctx().request_repaint();
     }
     if bp.activate_product.is_open() { sync_keyboard_layer(bp); }
+}
+
+// A focus hit may be reported even for a clipped button. All Steam positive
+// input (controller, keyboard and pointer) must target a fully shown control.
+fn affirmative_visible(ready: bool, rect: Rect, clip: Rect) -> bool {
+    ready && rect.is_positive() && clip.contains_rect(rect)
 }
 
 fn compute_status_height(
@@ -1007,6 +1066,36 @@ fn paint_modal_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w112_activation_d01_drops_held_pointer_and_requires_fresh_visible_click() {
+        let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.0,540.0));
+        let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
+        let target=Rect::from_center_size(card.center(),vec2(140.0,54.0));
+        let point=target.center();
+        let event=|pressed| egui::Event::PointerButton {pos:point,button:egui::PointerButton::Primary,
+            pressed,modifiers:egui::Modifiers::NONE};
+        let run=|time,active,events| {
+            let mut accepted=false;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(time),focused:true,events,..Default::default()},|ui| {
+                let (shown,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,active,Id::new("synthetic-activation"),true,1.0);
+                let hit=ui.interact(target,activate_btn_id(),Sense::click());
+                accepted=hit.clicked() && affirmative_visible(guard.confirmation_allowed(),target,shown.intersect(screen));
+            });
+            out.textures_delta.clear(); accepted
+        };
+        assert!(!run(1.0,false,vec![]));
+        assert!(!run(1.1,true,vec![egui::Event::PointerMoved(point),event(true)]));
+        assert!(!run(1.5,true,vec![]));
+        assert!(!run(1.516,true,vec![event(false)]));
+        assert!(!run(1.533,true,vec![]));
+        assert!(!run(1.55,true,vec![event(true)]));
+        assert!(run(1.566,true,vec![event(false)]));
+        assert!(!affirmative_visible(true,target,card.intersect(Rect::from_min_max(card.min,point))));
+    }
+
 
     fn fake_client() -> (client::Client, tokio::sync::mpsc::UnboundedReceiver<client::Command>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

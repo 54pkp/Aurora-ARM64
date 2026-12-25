@@ -18,6 +18,96 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", test)))]
+mod qa_transfers;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static QA_TRANSFERS: std::sync::OnceLock<qa_transfers::Scope> = std::sync::OnceLock::new();
+
+/// Called only for explicit queue isolation, before opening a client.
+/// The GUI passes its validated, still-open Odin QA persistence file.
+pub fn begin_qa_transfers(
+    seed: Option<&std::fs::File>,
+    transfers: Option<&std::ffi::OsStr>,
+    cloud: Option<&std::ffi::OsStr>,
+) -> std::io::Result<()> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let invalid = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        if preview_root().is_some()
+            || std::env::var_os("AURORA_ODIN_SESSION").as_deref() != Some(std::ffi::OsStr::new("1"))
+            || !std::env::var_os("AURORA_QA_STATE_FILE").is_some_and(|v| !v.is_empty())
+        {
+            return Err(invalid());
+        }
+        let path = std::env::var_os("AURORA_PERSISTENCE_PATH").ok_or_else(invalid)?;
+        let steam = std::env::var_os("STEAM_ROOT");
+        let scope = qa_transfers::Scope::select(seed.ok_or_else(invalid)?, &path, transfers, cloud, steam.as_deref())?;
+        QA_TRANSFERS.set(scope).map_err(|_| invalid())
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = (seed, transfers, cloud);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Both modes suppress cloud requests and protect account removal.
+pub fn qa_transfers_active() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { QA_TRANSFERS.get().is_some() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { false }
+}
+
+pub(crate) fn qa_transfer_dir() -> Option<PathBuf> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { QA_TRANSFERS.get().and_then(qa_transfers::Scope::downloads) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { None }
+}
+
+pub(crate) fn qa_cloud_dir() -> Option<PathBuf> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { QA_TRANSFERS.get().map(qa_transfers::Scope::root) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { None }
+}
+
+// Session download queue only. Cloud-only QA keeps the normal Saved queue.
+pub(crate) fn read_transfer(path: PathBuf) -> std::io::Result<Vec<u8>> {
+    if qa_transfer_dir().is_some() {
+        return read_scoped(path);
+    }
+    std::fs::read(path)
+}
+
+pub(crate) fn write_transfer(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if qa_transfer_dir().is_some() {
+        return write_scoped(path, bytes);
+    }
+    write_private(path, bytes)
+}
+
+// Always constrain pending saves and hold markers to the pinned directory
+// whenever either isolation mode was requested. Never retry outside it.
+pub(crate) fn read_scoped(path: PathBuf) -> std::io::Result<Vec<u8>> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(scope) = QA_TRANSFERS.get() {
+        return scope.read(&path);
+    }
+    std::fs::read(path)
+}
+
+pub(crate) fn write_scoped(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(scope) = QA_TRANSFERS.get() {
+        scope.check_write(path)?;
+        return write_in_private_dir(&scope.root(), path, bytes);
+    }
+    write_private(path, bytes)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SavedAccount {
     pub account_name: String,
@@ -420,9 +510,13 @@ fn open_unique_temp(dir: &Path, base_name: &str) -> std::io::Result<(std::fs::Fi
 /// Replace `path` with `bytes`, mode 0600 on Unix inside a 0700 parent dir,
 /// using a unique `O_EXCL` temporary file.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     let dir = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"))?;
     ensure_private_dir(dir)?;
+    write_in_private_dir(dir, path, bytes)
+}
+
+fn write_in_private_dir(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing to overwrite symlink"));

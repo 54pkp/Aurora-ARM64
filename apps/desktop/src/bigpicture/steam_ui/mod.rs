@@ -19,6 +19,7 @@
 //!   Game Properties Modal (`PagedSettingsDialog`).
 
 pub(crate) mod chrome;
+pub(in crate::bigpicture) mod content_transition;
 pub(crate) mod controller;
 pub(crate) mod controller_overview_paint;
 pub(crate) mod detail;

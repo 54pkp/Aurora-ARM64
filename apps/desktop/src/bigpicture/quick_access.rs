@@ -76,6 +76,215 @@ const SECTIONS: &[Section] = &[
 const STATUSES: [PersonaState; 5] =
     [PersonaState::Online, PersonaState::Away, PersonaState::Busy, PersonaState::Invisible, PersonaState::Offline];
 
+const QAM_TAB_EXIT: f64 = 0.080;
+const QAM_TAB_WINDOW: f64 = 0.400;
+const QAM_TAB_SNAPSHOT_LIMIT: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct QamTabPose {
+    y_fraction: f32,
+    alpha: f32,
+}
+
+impl QamTabPose {
+    const SETTLED: Self = Self { y_fraction: 0.0, alpha: 1.0 };
+}
+
+fn qam_tab_ease(x: f32, x1: f32, x2: f32, y2: f32) -> f32 {
+    fn axis(t: f32, p1: f32, p2: f32) -> f32 {
+        let s = 1.0 - t;
+        3.0 * s * s * t * p1 + 3.0 * s * t * t * p2 + t * t * t
+    }
+    if x <= 0.0 || x >= 1.0 {
+        return x.clamp(0.0, 1.0);
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        if axis(mid, x1, x2) < x { lo = mid; } else { hi = mid; }
+    }
+    axis((lo + hi) * 0.5, 0.0, y2)
+}
+
+// MT-26, sp.css mod 34544: old page exits first; new page starts after 80 ms.
+fn qam_tab_poses(elapsed: f64, down: bool) -> (Option<QamTabPose>, QamTabPose) {
+    let sign = if down { 1.0 } else { -1.0 };
+    if !(0.0..QAM_TAB_WINDOW).contains(&elapsed) {
+        return (None, QamTabPose::SETTLED);
+    }
+    if elapsed < QAM_TAB_EXIT {
+        let ease = qam_tab_ease((elapsed / QAM_TAB_EXIT) as f32, 0.6, 1.0, 1.0);
+        return (
+            Some(QamTabPose { y_fraction: -sign * 0.08 * ease, alpha: 1.0 - ease }),
+            QamTabPose { y_fraction: sign * 0.12, alpha: 0.0 },
+        );
+    }
+    let ease = qam_tab_ease(((elapsed - QAM_TAB_EXIT) / 0.320) as f32, 0.0, 0.1, 1.0);
+    (None, QamTabPose { y_fraction: sign * 0.12 * (1.0 - ease), alpha: ease })
+}
+
+#[derive(PartialEq)]
+struct QamTabScope {
+    owner: (SteamId, bool),
+    page_epoch: u64,
+    surface: super::PictureSurface,
+    pane: Rect,
+    layer: egui::LayerId,
+    ppp: f32,
+    scale: f32,
+}
+
+struct QamTabPaint {
+    clip: Rect,
+    shapes: Vec<egui::epaint::ClippedShape>,
+}
+
+struct QamTabSlide {
+    started: f64,
+    down: bool,
+    outgoing: Option<QamTabPaint>,
+}
+
+// Independent of QamTabMotion::observe: that can reset on reduced motion,
+// visibility changes or a new scope. Input must still wait for the selected
+// tab to have painted an aligned, visible frame, with the pointer released.
+#[derive(Default)]
+struct QamBodyInputGate {
+    awaiting: Option<SteamRailTab>,
+}
+
+impl QamBodyInputGate {
+    fn selected(&mut self, tab: SteamRailTab) {
+        self.awaiting = Some(tab);
+    }
+
+    fn blocked(&self) -> bool {
+        self.awaiting.is_some()
+    }
+
+    fn presented(&mut self, tab: SteamRailTab, aligned: bool, visible: bool, pointer_busy: bool) {
+        if self.awaiting == Some(tab) && aligned && visible && !pointer_busy {
+            self.awaiting = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct QamTabMotion {
+    scope: Option<QamTabScope>,
+    tab: Option<SteamRailTab>,
+    frame: u64,
+    painted: Option<QamTabPaint>,
+    slide: Option<QamTabSlide>,
+    step_direction: i32,
+}
+
+impl QamTabMotion {
+    fn observe(&mut self, scope: Option<QamTabScope>, tab: SteamRailTab, frame: u64, now: f64) {
+        let step = std::mem::take(&mut self.step_direction);
+        if scope.is_none() || !now.is_finite() {
+            *self = Self::default();
+            return;
+        }
+        if self.scope != scope || frame < self.frame || frame > self.frame.saturating_add(1) {
+            *self = Self { scope, tab: Some(tab), frame, ..Self::default() };
+            return;
+        }
+        self.frame = frame;
+        if let Some(previous) = self.tab.replace(tab).filter(|&old| old != tab) {
+            let rank = |tab| STEAM_RAIL_TABS.iter().position(|&item| item == tab);
+            let down = if step == 0 { rank(tab) > rank(previous) } else { step > 0 };
+            // Capture was the last *visible* paint, not the old tab's live
+            // controls. Rapid retargets never restore a hidden, unfaded page.
+            self.slide = self.painted.take().map(|outgoing| QamTabSlide {
+                started: now, down, outgoing: Some(outgoing),
+            });
+        }
+        if let Some(slide) = &mut self.slide {
+            let elapsed = now - slide.started;
+            if !(0.0..QAM_TAB_WINDOW).contains(&elapsed) {
+                self.slide = None;
+            } else if elapsed >= QAM_TAB_EXIT {
+                slide.outgoing = None;
+            }
+        }
+    }
+}
+
+fn qam_shape_can_replay(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Noop | egui::Shape::Callback(_) => false,
+        // Do not hold externally managed GPU texture handles or any callbacks.
+        egui::Shape::Mesh(mesh) => !matches!(mesh.texture_id, egui::TextureId::User(_)),
+        egui::Shape::Vec(shapes) => shapes.len() <= 32 && shapes.iter().all(qam_shape_can_replay),
+        _ => true,
+    }
+}
+
+fn qam_pose_shape(shape: &mut egui::Shape, dy: f32, alpha: f32) {
+    if let egui::Shape::Vec(shapes) = shape {
+        for child in shapes {
+            qam_pose_shape(child, dy, alpha);
+        }
+        return;
+    }
+    shape.translate(vec2(0.0, dy));
+    if let egui::Shape::Text(text) = shape {
+        // Keep the shared Galley; no glyph-mesh clones just to fade text.
+        text.opacity_factor *= alpha;
+    } else if alpha < 1.0 {
+        egui::epaint::shape_transform::adjust_colors(shape, move |color| {
+            if *color != Color32::PLACEHOLDER { *color = color.gamma_multiply(alpha); }
+        });
+    }
+}
+
+fn qam_apply_tab_pose(entry: &mut egui::epaint::ClippedShape, clip: Rect, pose: QamTabPose) {
+    if !qam_shape_can_replay(&entry.shape) {
+        return;
+    }
+    if pose.alpha <= 0.0 {
+        entry.shape = egui::Shape::Noop;
+        return;
+    }
+    let dy = pose.y_fraction * clip.height();
+    entry.clip_rect = entry.clip_rect.translate(vec2(0.0, dy)).intersect(clip);
+    qam_pose_shape(&mut entry.shape, dy, pose.alpha);
+}
+
+fn qam_replay_outgoing(
+    list: &mut egui::layers::PaintList,
+    outgoing: &QamTabPaint,
+    current_body_clip: Rect,
+    pose: QamTabPose,
+) {
+    for saved in &outgoing.shapes {
+        let mut entry = saved.clone();
+        qam_apply_tab_pose(&mut entry, outgoing.clip, pose);
+        // A new Decky/header/banner layout can shrink the live viewport.
+        // The outgoing picture must never cover those now-live surfaces.
+        entry.clip_rect = entry.clip_rect.intersect(current_body_clip);
+        if entry.clip_rect.is_positive() && !matches!(entry.shape, egui::Shape::Noop) {
+            let index = list.add(entry.clip_rect, entry.shape);
+            list.mutate_shape(index, |item| item.transform_after_tessellation = entry.transform_after_tessellation);
+        }
+    }
+}
+
+fn qam_tab_motion_low_power() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use super::system::armada_power::{ArmadaPowerProfile, last_requested_profile};
+        if last_requested_profile() == Some(ArmadaPowerProfile::Eco) { return true; }
+    }
+    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOFTWARE.get_or_init(|| {
+        std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|s|
+            matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            || std::env::var("GALLIUM_DRIVER").is_ok_and(|s| matches!(s.as_str(), "llvmpipe" | "softpipe"))
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SteamRailTab {
     Notifications,
@@ -517,6 +726,15 @@ struct PendingInput {
     stick: f32,
 }
 
+impl PendingInput {
+    fn suppress_body_actions(&mut self) {
+        self.press = false;
+        self.dir = None;
+        self.stick = 0.0;
+        // enter_decky_body is a focus-only handoff, not a queued confirm.
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SteamRailActivation {
     tab: SteamRailTab,
@@ -549,6 +767,8 @@ pub struct QuickAccess {
     help_state: SectionState,
     help_active: bool,
     steam_mode: bool,
+    tab_motion: QamTabMotion,
+    body_input_gate: QamBodyInputGate,
     pending_sound: Option<Cue>,
     friend_cache: FriendRowsCache,
     notification_preferences_open: bool,
@@ -637,6 +857,8 @@ impl QuickAccess {
             help_active: false,
             // Input can arrive before the first paint publishes a context skin.
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
+            tab_motion: QamTabMotion::default(),
+            body_input_gate: QamBodyInputGate::default(),
             pending_sound: None,
             friend_cache: FriendRowsCache::default(),
             notification_preferences_open: false,
@@ -710,6 +932,8 @@ impl QuickAccess {
         if self.closing.is_none() {
             self.pending_sound = Some(Cue::Back);
         }
+        self.tab_motion = QamTabMotion::default();
+        self.body_input_gate = QamBodyInputGate::default();
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
         self.stop.0 = None;
@@ -810,6 +1034,15 @@ impl QuickAccess {
         #[cfg(target_os="linux")]
         if self.section==Section::Decky && self.decky.editing(){return (self.section,None,None,None);}
         let f=self.active_focus();
+        if self.steam_mode && self.body_input_gate.blocked() {
+            // Do not report a focus witness from the invisible/shifted body.
+            return if f.current.is_some_and(is_qa_tab)
+                && f.focused().is_some_and(|(_, place)| place == Place::Bar) {
+                (self.section, f.current, f.focused().map(|f| f.0), None)
+            } else {
+                (self.section, None, None, None)
+            };
+        }
         #[cfg(target_os="linux")]
         if self.section == Section::Decky && !self.help_active && f.current == Some(qa_id("p08-open")) {
             return if self.decky.collection_entry_focused() {
@@ -866,6 +1099,7 @@ impl QuickAccess {
 
     pub(super) fn select(&mut self, section: Section) {
         if self.section != section || self.help_active {
+            self.tab_motion.step_direction = 0;
             self.leave_current_section();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if section == Section::System {
@@ -876,6 +1110,10 @@ impl QuickAccess {
             }
             self.help_active = false;
             self.section = section;
+            if self.steam_mode {
+                let tab = self.active_steam_tab();
+                self.body_input_gate.selected(tab);
+            }
             // Re-entering a stock settings/performance tab starts at its first
             // complete control; never reuse an offset from a previous visit.
             if self.steam_mode && matches!(section, Section::System | Section::Performance) {
@@ -898,6 +1136,7 @@ impl QuickAccess {
         if let Some(section) = tab.section() {
             self.select(section);
         } else {
+            self.tab_motion.step_direction = 0;
             self.leave_current_section();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
@@ -905,6 +1144,7 @@ impl QuickAccess {
                 self.controls.reset_app_volume();
             }
             self.help_active = true;
+            self.body_input_gate.selected(tab);
             self.protect_decky = false;
             self.pending = PendingInput::default();
             self.stop.0 = None;
@@ -934,6 +1174,7 @@ impl QuickAccess {
             let next = if wrap { (pos + delta).rem_euclid(count) } else { (pos + delta).clamp(0, count - 1) };
             let target = rail[next as usize];
             self.select_steam_tab(target);
+            if target != previous { self.tab_motion.step_direction = delta.signum(); }
             self.block_navigation_activation();
             if target != previous && current.is_some_and(is_qa_tab) {
                 let focus = self.active_focus_mut();
@@ -970,7 +1211,7 @@ impl QuickAccess {
     pub(super) fn capture_receipt_text(&mut self, ctx: &egui::Context, owner: Option<u64>) {
         let owner = owner.filter(|_| {
             self.section == Section::Decky && !self.help_active && self.closing.is_none()
-                && !self.protect_decky && super::handoff::focused(ctx)
+                && !self.protect_decky && !self.body_input_gate.blocked() && super::handoff::focused(ctx)
         });
         let retired = std::mem::take(&mut self.receipt_text_retired);
         self.receipt_text_shield = self.decky.capture_receipt_text(ctx, owner, retired);
@@ -983,7 +1224,7 @@ impl QuickAccess {
     pub(super) fn owns_web_text(&self, ctx: &egui::Context, owner: Option<u64>) -> bool {
         owner.is_some() && super::handoff::focused(ctx) && self.section == Section::Decky
             && !self.help_active && self.closing.is_none() && !self.protect_decky
-            && !self.receipt_text_shield && self.decky.editing()
+            && !self.receipt_text_shield && !self.body_input_gate.blocked() && self.decky.editing()
     }
 
     #[cfg(target_os = "linux")]
@@ -1012,7 +1253,7 @@ impl QuickAccess {
             && !self.help_active
             && self.closing.is_none()
             && !self.protect_decky
-            && !self.receipt_text_shield;
+            && !self.receipt_text_shield && !self.body_input_gate.blocked();
         let editing = active_decky && self.decky.editing();
         let pending_kb = active_decky && self.decky.has_pending_keyboard_notice();
         let frame_nr = ctx.cumulative_frame_nr();
@@ -1060,8 +1301,37 @@ impl QuickAccess {
         self.perf_profile.preset_preview.is_open() || self.pending.preset_back
     }
 
+    /// Consume a press while a newly selected body lacks an aligned visible
+    /// frame. Only independent, visible rail navigation and close survive.
+    fn shield_unaligned_tab_press(&mut self, press: Press, now: f64) -> bool {
+        if !self.steam_mode || !self.body_input_gate.blocked() {
+            return false;
+        }
+        match press {
+            Press::B | Press::QuickAccess => self.close(now),
+            Press::Lb => self.step_section(-1, true),
+            Press::Rb => self.step_section(1, true),
+            Press::Move(d @ (Dir::Up | Dir::Down))
+                if self.active_focus().current.is_some_and(is_qa_tab) =>
+            {
+                self.step_section(if d == Dir::Up { -1 } else { 1 }, true);
+            }
+            _ => {}
+        }
+        true
+    }
+
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) {
         if self.closing.is_some() {
+            return;
+        }
+        // Before receipt/preset/direct plugin routes, which may otherwise
+        // receive an edge even without the drawer painting a body control.
+        if self.steam_mode && self.body_input_gate.blocked() {
+            for &(p, _) in presses {
+                self.shield_unaligned_tab_press(p, now);
+                if self.closing.is_some() { break; }
+            }
             return;
         }
         #[cfg(target_os = "linux")]
@@ -1128,6 +1398,11 @@ impl QuickAccess {
             return;
         }
         for (p, _) in presses {
+            // A previous edge in this same drain may have switched tabs.
+            if self.shield_unaligned_tab_press(*p, now) {
+                if self.closing.is_some() { return; }
+                continue;
+            }
             #[cfg(target_os="linux")]
             if self.section == Section::Decky && !self.help_active
                 && self.decky.input(*p, self.sections[Section::Decky.index()].focus.current)
@@ -1597,6 +1872,272 @@ fn settled_qam_has_no_timer_and_visible_focus_order_is_stable() {
     }
 }
 
+#[test]
+fn w113_qam_mt26_direction_deadline_and_exact_endpoints() {
+    for down in [true, false] {
+        let sign = if down { 1.0 } else { -1.0 };
+        let (old_at_start, new_at_start) = qam_tab_poses(0.0, down);
+        assert_eq!(old_at_start, Some(QamTabPose::SETTLED));
+        assert_eq!(new_at_start, QamTabPose { y_fraction: sign * 0.12, alpha: 0.0 });
+        let (old_inside, new_inside) = qam_tab_poses(0.040, down);
+        let old_inside = old_inside.unwrap();
+        assert!(old_inside.y_fraction * sign < 0.0);
+        assert!(old_inside.y_fraction.abs() < 0.08 && (0.0..1.0).contains(&old_inside.alpha));
+        assert_eq!(new_inside.alpha, 0.0);
+        assert_eq!(qam_tab_poses(0.080, down), (None, new_at_start));
+        let (_, new_inside) = qam_tab_poses(0.240, down);
+        assert!(new_inside.y_fraction * sign > 0.0);
+        assert!(new_inside.y_fraction.abs() < 0.12 && (0.0..1.0).contains(&new_inside.alpha));
+        assert_eq!(qam_tab_poses(0.400, down), (None, QamTabPose::SETTLED));
+    }
+    for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -0.1, 1.0] {
+        assert_eq!(qam_tab_poses(bad, true), (None, QamTabPose::SETTLED));
+    }
+}
+
+#[test]
+fn w113_qam_mt26_replays_shapes_only_with_fixed_viewport() {
+    let clip = Rect::from_min_max(pos2(10.0, 20.0), pos2(110.0, 120.0));
+    let rect = Rect::from_min_max(pos2(15.0, 42.0), pos2(105.0, 64.0));
+    let shape = egui::Shape::rect_filled(rect, 0.0, Color32::WHITE);
+    let callback = egui::Shape::Callback(egui::PaintCallback {
+        rect,
+        callback: std::sync::Arc::new(()),
+    });
+    assert!(!qam_shape_can_replay(&callback));
+    assert!(!qam_shape_can_replay(&egui::Shape::Vec(vec![callback.clone()])));
+    let outgoing = QamTabPaint {
+        clip,
+        shapes: vec![egui::epaint::ClippedShape::new(clip, shape.clone())],
+    };
+    let mut list = egui::layers::PaintList::default();
+    list.add(clip, shape.clone()); // shell geometry outside the replay range
+    qam_replay_outgoing(&mut list, &outgoing, clip, QamTabPose { y_fraction: 0.08, alpha: 0.5 });
+    let entries: Vec<_> = list.all_entries().collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].shape, shape);
+    assert_eq!(entries[1].clip_rect, clip.translate(vec2(0.0, 8.0)).intersect(clip));
+    let egui::Shape::Rect(pose) = &entries[1].shape else { panic!("expected native rect"); };
+    assert_eq!(pose.rect, rect.translate(vec2(0.0, 8.0)));
+    assert_eq!(pose.fill, Color32::WHITE.gamma_multiply(0.5));
+    assert_eq!(outgoing.shapes[0].shape, shape); // frozen source is not modified
+    let mut protected = egui::epaint::ClippedShape::new(clip, callback);
+    let original = protected.clone();
+    qam_apply_tab_pose(&mut protected, clip, QamTabPose { y_fraction: -0.12, alpha: 0.0 });
+    assert_eq!(protected, original);
+}
+
+#[test]
+fn w112_qam_replay_never_overlaps_current_decky_header_or_download_banner() {
+    let old = Rect::from_min_max(pos2(10.0, 20.0), pos2(200.0, 250.0));
+    let header = Rect::from_min_max(pos2(10.0, 20.0), pos2(200.0, 50.0));
+    let body_shape = egui::Shape::rect_filled(old, 0.0, Color32::WHITE);
+    let outgoing = QamTabPaint {
+        clip: old,
+        shapes: vec![
+            egui::epaint::ClippedShape::new(header, egui::Shape::rect_filled(header, 0.0, Color32::RED)),
+            egui::epaint::ClippedShape::new(old, body_shape.clone()),
+        ],
+    };
+    // A normal tab has a visible outer header; Decky uses a different body
+    // top. A newly pinned download changes it again. Both directions retain
+    // the outgoing offset, but cannot paint into either current excluded band.
+    for current in [
+        Rect::from_min_max(pos2(10.0, 85.0), pos2(200.0, 250.0)),
+        Rect::from_min_max(pos2(14.0, 150.0), pos2(190.0, 240.0)),
+    ] {
+        for y_fraction in [-0.08, 0.08] {
+            let pose = QamTabPose { y_fraction, alpha: 0.5 };
+            let mut list = egui::layers::PaintList::default();
+            qam_replay_outgoing(&mut list, &outgoing, current, pose);
+            let entries: Vec<_> = list.all_entries().collect();
+            assert_eq!(entries.len(), 1, "retired title band must not replay");
+            let moved = old.translate(vec2(0.0, old.height() * y_fraction));
+            assert_eq!(entries[0].clip_rect, moved.intersect(old).intersect(current));
+            assert!(entries[0].clip_rect.top() >= current.top());
+            let egui::Shape::Rect(shape) = &entries[0].shape else { panic!("expected body rect"); };
+            assert_eq!(shape.rect, moved);
+        }
+    }
+    let mut list = egui::layers::PaintList::default();
+    qam_replay_outgoing(&mut list, &outgoing, Rect::NOTHING, QamTabPose::SETTLED);
+    assert!(list.all_entries().next().is_none());
+    assert_eq!(outgoing.shapes[1].shape, body_shape);
+}
+
+#[test]
+fn w112_qam_body_gate_blocks_repeated_confirm_until_aligned_paint_and_retargets() {
+    let mut drawer = QuickAccess::new(0.0, Section::System);
+    drawer.steam_mode = true;
+    drawer.input(&[(Press::Rb, false), (Press::A, false)], 1.0);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Performance);
+    assert!(drawer.body_input_gate.blocked());
+    for elapsed in [0.0, 0.04, 0.08, 0.24, 0.399] {
+        let _ = std::mem::take(&mut drawer.pending);
+        for press in [Press::A, Press::Move(Dir::Right), Press::Scroll(1)] {
+            drawer.input(&[(press, false)], 1.0 + elapsed);
+        }
+        assert!(!drawer.pending.press && drawer.pending.dir.is_none() && drawer.pending.stick == 0.0);
+        // The motion deadline, not rounding of the curve's final alpha,
+        // determines whether a slide still owns the visual transform.
+        drawer.body_input_gate.presented(SteamRailTab::Performance, elapsed >= QAM_TAB_WINDOW, true, false);
+        assert!(drawer.body_input_gate.blocked());
+    }
+
+    // Rapid shoulder/rail navigation works and an older presentation cannot
+    // release the new visit's latch. Even past the nominal deadline, a
+    // missing/occluded frame does not admit confirm.
+    drawer.input(&[(Press::Rb, false)], 1.4);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Media);
+    drawer.body_input_gate.presented(SteamRailTab::Performance, true, true, false);
+    assert!(drawer.body_input_gate.blocked());
+    drawer.body_input_gate.presented(SteamRailTab::Media, true, false, false);
+    drawer.input(&[(Press::A, true)], 2.0);
+    assert!(!drawer.pending.press);
+    drawer.active_focus_mut().current = Some(SteamRailTab::Media.tab_id());
+    drawer.input(&[(Press::Move(Dir::Down), false)], 2.1);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Help);
+
+    // Reduced motion discards the visual replay, not the input gate.
+    drawer.tab_motion.observe(None, SteamRailTab::Help, 1, 2.2);
+    assert!(drawer.body_input_gate.blocked() && drawer.tab_motion.slide.is_none());
+    drawer.body_input_gate.presented(SteamRailTab::Help, true, true, true);
+    assert!(drawer.body_input_gate.blocked()); // held touch / release frame
+    drawer.body_input_gate.presented(SteamRailTab::Help, true, true, false);
+    assert!(!drawer.body_input_gate.blocked() && !drawer.pending.press);
+    let _ = std::mem::take(&mut drawer.pending); // consumed inert aligned frame
+    drawer.input(&[(Press::A, true)], 2.3);
+    assert!(drawer.pending.press, "fresh post-paint A must work");
+
+    for close in [Press::B, Press::QuickAccess] {
+        let mut drawer = QuickAccess::new(0.0, Section::System);
+        drawer.input(&[(Press::Rb, false)], 1.0);
+        assert!(drawer.body_input_gate.blocked());
+        drawer.input(&[(close, false), (Press::A, false)], 1.05);
+        assert!(drawer.closing.is_some() && !drawer.pending.press);
+    }
+}
+
+#[test]
+fn w112_qam_body_pointer_press_during_slide_cannot_activate_on_release() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+    let body = Rect::from_min_max(pos2(40.0, 60.0), pos2(600.0, 340.0));
+    let row = Rect::from_min_size(pos2(60.0, 100.0), vec2(220.0, 50.0));
+    let id = qa_id("w112-test-row");
+    let pos = row.center();
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    let mut focus = Focus::default();
+    focus.current = Some(id);
+    let mut gate = QamBodyInputGate::default();
+    gate.selected(SteamRailTab::Friends);
+
+    for (i, (events, aligned, expected_click)) in [
+        (vec![egui::Event::PointerMoved(pos)], false, false),
+        (vec![pointer(true)], false, false),
+        (vec![], true, false), // held across the aligned deadline
+        (vec![pointer(false)], true, false), // release of the old touch is inert
+        (vec![], true, false), // only this neutral aligned frame opens the gate
+        // show() requests this repaint when the gate opens. egui hit-tests
+        // against the previous pass, which had no enabled body hitboxes.
+        (vec![], true, false),
+        (vec![pointer(true)], true, false),
+        (vec![pointer(false)], true, true),
+    ].into_iter().enumerate() {
+        let blocked = gate.blocked();
+        let mut activated = false;
+        let mut busy = false;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(i as f64 * 0.1), events, ..Default::default()
+        }, |ui| {
+            let mut child = clipped_child(ui, body, body);
+            let opacity = child.opacity();
+            let active = qam_body_input_active(&mut child, true, blocked);
+            assert_eq!(child.opacity(), opacity, "input gate must not fade the body painter");
+            assert_eq!(active, !blocked);
+            assert_eq!(child.is_enabled(), !blocked);
+            let mut pending = PendingInput { press: i < 4, ..Default::default() };
+            if blocked { pending.suppress_body_actions(); }
+            focus.begin(&child, pending.dir, pending.press);
+            let clip = if active { body } else { Rect::NOTHING };
+            let hit = focus.item(&child, id, row, clip, Place::Page);
+            activated = hit.activated;
+            assert_eq!(hit.response.is_some(), !blocked, "frame {i}: body hitbox");
+            busy = child.input(|input| input.pointer.any_down() || input.pointer.any_pressed() || input.pointer.any_released());
+        });
+        out.textures_delta.clear();
+        assert_eq!(activated, expected_click, "frame {i}");
+        gate.presented(SteamRailTab::Friends, aligned, true, busy);
+        assert_eq!(gate.blocked(), i < 4, "frame {i}: no premature release");
+    }
+}
+
+#[test]
+fn w113_qam_mt26_scope_retarget_and_no_wake_after_completion() {
+    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+    let scope = |owner, epoch, ppp| QamTabScope {
+        owner: (owner, true),
+        page_epoch: epoch,
+        surface: super::PictureSurface::Launcher,
+        pane: clip,
+        layer: egui::LayerId::new(egui::Order::Middle, Id::new("qam-motion-test")),
+        ppp,
+        scale: 1.0,
+    };
+    let capture = || QamTabPaint {
+        clip,
+        shapes: vec![egui::epaint::ClippedShape::new(
+            clip, egui::Shape::rect_filled(clip, 0.0, Color32::WHITE),
+        )],
+    };
+    let gate = || Some(scope(1, 4, 1.0));
+    let mut motion = QamTabMotion::default();
+    motion.observe(gate(), SteamRailTab::Help, 1, 0.0);
+    assert!(motion.slide.is_none()); // first layout never fades
+    motion.painted = Some(capture());
+    motion.step_direction = 1;
+    motion.observe(gate(), SteamRailTab::Notifications, 2, 0.01);
+    assert!(motion.slide.as_ref().unwrap().down); // key wrap still moves down
+    assert!(motion.slide.as_ref().unwrap().outgoing.is_some());
+    assert!(motion.painted.is_none()); // former tab was only consumed once
+    motion.painted = Some(capture());
+    motion.observe(gate(), SteamRailTab::Friends, 3, 0.04);
+    assert_eq!(motion.slide.as_ref().unwrap().started, 0.04);
+    motion.observe(gate(), SteamRailTab::Friends, 4, 0.13);
+    assert!(motion.slide.as_ref().unwrap().outgoing.is_none());
+    motion.observe(gate(), SteamRailTab::Friends, 5, 0.45);
+    assert!(motion.slide.is_none()); // the only MT-26 repaint authority has expired
+    motion.painted = Some(capture());
+    motion.observe(Some(scope(2, 4, 1.0)), SteamRailTab::Settings, 6, 0.46);
+    assert!(motion.painted.is_none() && motion.slide.is_none()); // account change
+    motion.painted = Some(capture());
+    motion.observe(Some(scope(2, 5, 1.0)), SteamRailTab::Settings, 7, 0.47);
+    assert!(motion.painted.is_none() && motion.slide.is_none()); // leave / return
+    motion.painted = Some(capture());
+    motion.observe(Some(scope(2, 5, 2.0)), SteamRailTab::Settings, 8, 0.48);
+    assert!(motion.painted.is_none() && motion.slide.is_none()); // DPI / stale galleys
+    motion.painted = Some(capture());
+    motion.observe(None, SteamRailTab::Settings, 9, 0.49); // obscured, reduced motion or Eco
+    assert!(motion.scope.is_none() && motion.painted.is_none() && motion.slide.is_none());
+    motion.observe(gate(), SteamRailTab::Media, 10, 0.5);
+    motion.painted = Some(capture());
+    motion.observe(gate(), SteamRailTab::Friends, 12, 0.6);
+    assert!(motion.painted.is_none() && motion.slide.is_none()); // not drawn for a frame
+}
+
+fn qam_body_input_active(ui: &mut Ui, active: bool, blocked: bool) -> bool {
+    if blocked {
+        // Rows already clip inactive responses; also disable raw egui
+        // widgets. Keep painter opacity unchanged for the visual transition.
+        let opacity = ui.opacity();
+        ui.disable();
+        ui.set_opacity(opacity);
+    }
+    active && !blocked
+}
+
 pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let Some(mut drawer) = bp.quick_access.take() else {
         return;
@@ -1604,6 +2145,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let now = f.now;
     let steam_skin = is_steam_skin(ui.ctx());
     drawer.steam_mode = steam_skin;
+    if !steam_skin {
+        drawer.body_input_gate = QamBodyInputGate::default();
+    }
     if !steam_skin && drawer.section == Section::Media { drawer.select(Section::System); }
     if !steam_skin && drawer.help_active {
         drawer.help_active = false;
@@ -1626,9 +2170,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         return;
     };
     let drawer_surface = bp.surface == super::PictureSurface::Drawer;
-    let (acc_high_contrast, ui_text_scale_pct) = {
+    let (acc_high_contrast, ui_text_scale_pct, qam_reduced_motion, _decky_accessibility) = {
         let acc = bp.settings.ensure_accessibility_loaded();
-        (acc.high_contrast, acc.ui_text_scale_pct)
+        let (motion, contrast, scale) = super::merged_decky_live_accessibility(&f.app.prefs, acc);
+        let motion = motion || paint::is_reduced_motion_ctx(ui.ctx());
+        (contrast, acc.ui_text_scale_pct, motion, (motion, contrast, scale))
     };
     let ppp = ui.ctx().pixels_per_point();
     let qam_screen = if steam_skin {
@@ -1701,7 +2247,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.stop.0 = None;
     }
     let allow_preset_preview = steam_skin && focused && bp.active && !editing
-        && !drawer.protect_decky && !drawer.help_active && drawer.section == Section::Performance
+        && !drawer.body_input_gate.blocked() && !drawer.protect_decky && !drawer.help_active && drawer.section == Section::Performance
         && drawer.closing.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
         && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none();
@@ -1737,12 +2283,16 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let active_steam_tab = drawer.active_steam_tab();
     let help_active = drawer.help_active;
     let active_section = drawer.section;
+    let body_input_blocked = steam_skin && drawer.body_input_gate.blocked();
     let section = if help_active {
         &mut drawer.help_state
     } else {
         &mut drawer.sections[active_section.index()]
     };
-    let input = std::mem::take(&mut drawer.pending);
+    let mut input = std::mem::take(&mut drawer.pending);
+    if body_input_blocked {
+        input.suppress_body_actions();
+    }
     if input.preset_back {
         ui.ctx().request_repaint();
     }
@@ -1818,6 +2368,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         );
         (closed, top_click, None)
     };
+    let tab_motion_foreground = active && !header_close;
     let steam_tab_clicked = steam_rail_activation.filter(|a| a.tab != active_steam_tab);
     let active = active && !header_close && tab_clicked.is_none() && steam_tab_clicked.is_none();
 
@@ -1877,7 +2428,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     let body_top = viewport.top();
     let body_clip = viewport.intersect(outer_clip);
-    let body_ui = clipped_child(ui, viewport, body_clip);
+    let mut body_ui = clipped_child(ui, viewport, body_clip);
+    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked);
     let mut close = header_close;
     if pinned {
         let bounds = Rect::from_min_max(pos2(content_pane.left(), banner_top), pos2(content_pane.right(), body_top));
@@ -1891,7 +2443,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             span,
             y: banner_top + 4.0 * s,
             s,
-            active,
+            active: body_active,
             place: Place::Bar,
             open_style: true,
         };
@@ -1929,7 +2481,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         // Keep the host's scroll origin and all banner/fallback hit rectangles.
         y: body_start_y,
         s,
-        active: active && !close,
+        active: body_active && !close,
         place: Place::Page,
         open_style: true,
     };
@@ -1951,6 +2503,44 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if !color_visible {
         drawer.panel_rate = None;
     }
+    let motion_allowed = steam_skin && tab_motion_foreground && bp.active && !animating
+        && !close && !decky_subpage && !f.app.exiting && !qam_reduced_motion
+        && !acc_high_contrast && !qam_tab_motion_low_power() && ui.is_visible()
+        && ui.opacity() >= 0.99 && body_ui.is_rect_visible(body_clip)
+        && !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
+        && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none();
+    let motion_layer = body_ui.layer_id();
+    let motion_scope = motion_allowed.then_some(QamTabScope {
+        owner: (f.app.state.steam_id, f.app.state.phase == client::state::Phase::LoggedIn),
+        page_epoch: bp.page_focus_epoch,
+        surface: bp.surface,
+        pane: content_pane,
+        layer: motion_layer,
+        ppp,
+        scale: s,
+    });
+    let motion_epoch = bp.page_focus_epoch;
+    drawer.tab_motion.observe(motion_scope, active_steam_tab, ui.ctx().cumulative_frame_nr(), now);
+    // Start after any live banner: the rail, outer glass, banners and the
+    // scroll masks keep their calibrated coordinates and aren't replayed.
+    let tab_paint = drawer.tab_motion.scope.is_some().then(|| {
+        let slide = drawer.tab_motion.slide.as_ref();
+        let (outgoing, incoming) = slide.map_or((None, QamTabPose::SETTLED), |s| {
+            qam_tab_poses(now - s.started, s.down)
+        });
+        body_ui.ctx().graphics_mut(|graphics| {
+            let list = graphics.entry(motion_layer);
+            let start = list.next_idx();
+            if let Some(pose) = outgoing
+                && let Some(paint) = slide.and_then(|s| s.outgoing.as_ref())
+            {
+                qam_replay_outgoing(list, paint, body_clip, pose);
+            }
+            (start, list.next_idx(), incoming)
+        })
+    });
     close |= if help_active {
         // Route to the existing local support page, never auto-open the web or
         // invent Report Bug / Replay Tour bindings that this host doesn't expose.
@@ -2100,7 +2690,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 let ready = true;
                 let lock_screen_active = bp.pin_modal_open() || bp.is_lock_screen_active();
                 drawer.decky.set_lock_screen_active(lock_screen_active);
-                decky_nav = drawer.decky.show(&mut rows, f, bp.playback, detail, ready);
+                decky_nav = drawer.decky.show(
+                    &mut rows, f, bp.playback, detail, ready, _decky_accessibility,
+                );
                 false
             }
         }
@@ -2125,6 +2717,46 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.perf_status.leave();
     }
     let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
+    if let Some((start, live_start, incoming)) = tab_paint {
+        if close || !bp.active || bp.page_focus_epoch != motion_epoch {
+            // The active row may close or leave QAM while it is being drawn.
+            // Do not submit our replay into that now-stale frame.
+            body_ui.ctx().graphics_mut(|graphics| {
+                let list = graphics.entry(motion_layer);
+                for i in start.0..live_start.0 {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |entry| entry.shape = egui::Shape::Noop);
+                }
+            });
+            drawer.tab_motion = QamTabMotion::default();
+        } else {
+            drawer.tab_motion.painted = body_ui.ctx().graphics_mut(|graphics| {
+                let list = graphics.entry(motion_layer);
+                let end = list.next_idx().0;
+                if incoming != QamTabPose::SETTLED {
+                    for i in live_start.0..end {
+                        list.mutate_shape(egui::layers::ShapeIdx(i), |entry| {
+                            qam_apply_tab_pose(entry, body_clip, incoming);
+                        });
+                    }
+                }
+                // Bound one prior frame; no input, GPU callbacks, or plugin
+                // view state can be held by the transition.
+                if end.saturating_sub(start.0) > QAM_TAB_SNAPSHOT_LIMIT {
+                    return None;
+                }
+                let shapes: Vec<_> = list.all_entries().skip(start.0)
+                    .filter(|item| item.clip_rect.is_positive() && qam_shape_can_replay(&item.shape))
+                    .cloned().collect();
+                (!shapes.is_empty()).then_some(QamTabPaint { clip: body_clip, shapes })
+            });
+            if let Some(slide) = &drawer.tab_motion.slide {
+                let remaining = QAM_TAB_WINDOW - (now - slide.started);
+                if remaining > 0.0 {
+                    ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining.min(1.0 / 60.0)));
+                }
+            }
+        }
+    }
     if steam_skin {
         paint_steam_qam_scroll_fades(
             body_ui.painter(),
@@ -2174,7 +2806,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     let footer = take_steam_footer(body_ui.ctx());
     let sticky_header = take_steam_sticky_header(body_ui.ctx());
-    if steam_skin && active && !close {
+    if steam_skin && body_active && !close {
         let wheel = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
             && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
         section.reveal_steam_row_with_sticky_header(
@@ -2193,7 +2825,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         viewport,
         height,
         input.stick * 44.0 * s,
-        active && !close,
+        body_active && !close,
         !(steam_skin && sticky_header.is_some()),
     );
     // In Steam Game Mode, rows render white-fill/dark-ink focus directly; suppress Aurora's accent ring.
@@ -2207,6 +2839,29 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     if !bp.active {
         return;
+    }
+    if body_input_blocked {
+        // This paint itself was inert. Release only for a subsequent input
+        // frame and only after the real destination has reached its hitboxes.
+        // A touch that began on an invisible page may not be replayed on release.
+        let (pointer_busy, pointer_released) = ui.input(|i| (
+            i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released(),
+            i.pointer.any_released(),
+        ));
+        let visible = active && !close && !animating && ui.is_visible() && ui.opacity() >= 0.99
+            && body_clip.is_positive() && body_clip.is_finite() && body_ui.is_rect_visible(body_clip)
+            && bp.page_focus_epoch == motion_epoch && !bp.osk_open()
+            && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
+            && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none() && !f.app.exiting;
+        let aligned = drawer.tab_motion.slide.is_none();
+        drawer.body_input_gate.presented(active_steam_tab, aligned, visible, pointer_busy);
+        if !drawer.body_input_gate.blocked() || (aligned && visible && pointer_released) {
+            // Release itself is inert, so request one neutral frame even if
+            // reduced motion removed the animation's usual repaint authority.
+            ui.ctx().request_repaint();
+        }
     }
     if close {
         drawer.close(now);
@@ -2235,7 +2890,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     #[cfg(target_os="linux")]
     {
         if drawer.closing.is_none() {
-            let owner = (focused && !drawer.help_active && drawer.section == Section::Decky
+            let owner = (focused && !body_input_blocked && !drawer.body_input_gate.blocked()
+                && !drawer.help_active && drawer.section == Section::Decky
                 && !bp.pin_modal_open() && !bp.is_lock_screen_active()
                 && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
                 && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
@@ -5815,6 +6471,10 @@ mod tests {
             assert!(!drawer.pending.press);
             let _ = std::mem::take(&mut drawer.pending);
             drawer.input(&[(Press::A, keyboard)], 1.3);
+            assert!(!drawer.pending.press, "draining pending is not a visible aligned frame");
+            let tab = drawer.active_steam_tab();
+            drawer.body_input_gate.presented(tab, true, true, false);
+            drawer.input(&[(Press::A, keyboard)], 1.35);
             assert!(drawer.pending.press);
             drawer.input(&[(Press::B, keyboard)], 1.4);
             assert!(drawer.closing.is_some());
@@ -5869,6 +6529,9 @@ mod tests {
         drawer.steam_mode = true;
         drawer.select_steam_tab(SteamRailTab::Decky);
         assert_eq!(drawer.section, Section::Decky);
+        // This fixture enters already visible native subpages; model the
+        // aligned Decky body frame before exercising nested Back.
+        drawer.body_input_gate.presented(SteamRailTab::Decky, true, true, false);
 
         // Enter Manage Plugins from Decky plugin list.
         let state = &mut drawer.sections[Section::Decky.index()];
@@ -6590,7 +7253,9 @@ fn decky_rail_picker_frame(
     let tabs = drawer.steam_rail_tabs();
     let tab = drawer.active_steam_tab();
     let tab_id = tab.tab_id();
-    let pending = std::mem::take(&mut drawer.pending);
+    let body_blocked = drawer.body_input_gate.blocked();
+    let mut pending = std::mem::take(&mut drawer.pending);
+    if body_blocked { pending.suppress_body_actions(); }
     let active = active && drawer.closing.is_none() && !drawer.protect_decky && !drawer.receipt_text_shield;
     let focus = drawer.active_focus_mut();
     let eligible = decky_rail_entry_focus(active, subpage, &pending, tabs, focus.current);
@@ -6611,7 +7276,8 @@ fn decky_rail_picker_frame(
             if tab == SteamRailTab::Decky && let Some(row_id) = row_id {
                 // Use a real focusable row without starting Loader.
                 let row = Rect::from_min_size(layout.viewport.min + vec2(16.0, 16.0), vec2(256.0, 48.0));
-                plugin_activated = focus.item(&clip, row_id, row, layout.viewport, Place::Page).activated;
+                let body_clip = if active && !body_blocked { layout.viewport } else { Rect::NOTHING };
+                plugin_activated = focus.item(&clip, row_id, row, body_clip, Place::Page).activated;
             }
             if finish_decky_rail_entry(focus, tab, eligible, pending.enter_decky_body, action).is_none() {
                 focus.end(&[tab_id], tab_id);
@@ -6619,6 +7285,7 @@ fn decky_rail_picker_frame(
         },
     );
     out.textures_delta.clear();
+    drawer.body_input_gate.presented(tab, true, active, false);
     if let Some(action) = action.filter(|a| a.tab != tab) {
         drawer.apply_steam_rail_selection(action);
     }

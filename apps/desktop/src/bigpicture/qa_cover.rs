@@ -15,9 +15,34 @@ pub(super) struct Hero {
     slide_css_px: f32,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+struct OutgoingHero {
+    direction: i8,
+    slide_css_px: f32,
+    switch_scale: f32,
+    alpha: f32,
+}
+
+fn hero_frame(pass: u64) -> Report {
+    let mut frame = FRAME.get();
+    if frame.hero_pass != Some(pass) {
+        frame.hero = None;
+        frame.hero_outgoing = None;
+        frame.hero_pass = Some(pass);
+    }
+    frame
+}
+
+pub(super) fn hero_outgoing(pass: u64, direction: i8, slide_css_px: f32, switch_scale: f32, alpha: f32) {
+    let mut frame = hero_frame(pass);
+    frame.hero_outgoing = Some(OutgoingHero { direction, slide_css_px, switch_scale, alpha });
+    FRAME.set(frame);
+}
+
 /// Record parameters actually passed to the active Hero mesh on this paint.
 /// Never retain local app IDs, paths, asset names or account identifiers.
 pub(super) fn hero(
+    pass: u64,
     active: u32,
     previous: Option<u32>,
     scale: f32,
@@ -25,7 +50,7 @@ pub(super) fn hero(
     alpha: f32,
     slide_css_px: f32,
 ) {
-    let mut frame = FRAME.get();
+    let mut frame = hero_frame(pass);
     let public = |id: &u32| (1..0x8000_0000).contains(id);
     frame.hero = Some(Hero {
         active_id: Some(active).filter(public),
@@ -43,6 +68,10 @@ pub(super) struct Report {
     route: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     hero: Option<Hero>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hero_pass: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hero_outgoing: Option<OutgoingHero>,
     paint_count: u64,
     card_count: u64,
     ready_count: u64,
@@ -70,7 +99,8 @@ pub(super) fn begin() {
 
 pub(super) fn finish(tab: super::Tab) -> Option<Report> {
     let frame = FRAME.take();
-    if frame.card_count == 0 {
+    let home = tab == super::Tab::Home;
+    if frame.card_count == 0 && !(home && frame.hero_pass.is_some()) {
         return None;
     }
     let (route, cell) = match tab {
@@ -80,7 +110,14 @@ pub(super) fn finish(tab: super::Tab) -> Option<Report> {
     };
     let mut total = cell.get();
     total.route = route;
-    total.hero = frame.hero.filter(|_| tab == super::Tab::Home);
+    total.hero = frame.hero.filter(|_| home);
+    total.hero_pass = frame.hero_pass.filter(|_| home);
+    total.hero_outgoing = frame.hero_outgoing.filter(|_| home);
+    if frame.card_count == 0 {
+        // Mesh-only observations must not advance the cover counters.
+        total.focused_app_id = None;
+        return Some(total);
+    }
     total.paint_count += 1;
     total.card_count += frame.card_count;
     total.ready_count += frame.ready_count;
@@ -177,6 +214,44 @@ impl Probe {
 mod tests {
     use super::super::Tab;
     use super::*;
+
+    #[test]
+    fn w113_hero_pass_keeps_only_emitted_layers_and_never_invents_cover_paints() {
+        begin();
+        let initial = HOME.get().paint_count;
+        hero_outgoing(11, 1, 0., 1., 1.);
+        let start = serde_json::to_value(finish(Tab::Home).unwrap()).unwrap();
+        assert_eq!(start["hero_pass"], 11);
+        assert!(start.get("hero").is_none());
+        assert_eq!(start["hero_outgoing"]["alpha"], 1.0);
+        assert_eq!(start["paint_count"], initial);
+        assert!(finish(Tab::Home).is_none());
+
+        begin();
+        hero_outgoing(12, -1, 16., 1.04, 0.5);
+        hero(12, 7, Some(0x8000_0077), 1.03, -1, 0.5, 0.);
+        let pair = serde_json::to_value(finish(Tab::Home).unwrap()).unwrap();
+        assert_eq!(pair["hero_pass"], 12);
+        assert_eq!(pair["hero"]["active_id"], 7);
+        assert!(pair["hero"]["previous_id"].is_null());
+        assert_eq!(pair["hero"]["slide_css_px"], 0.0);
+        assert_eq!(pair["hero_outgoing"]["direction"], -1);
+        assert_eq!(pair["hero_outgoing"]["slide_css_px"], 16.0);
+        assert_eq!(pair["hero_outgoing"].as_object().unwrap().len(), 4);
+        assert!((pair["hero_outgoing"]["switch_scale"].as_f64().unwrap() - 1.04).abs() < 1e-5);
+        begin();
+        hero_outgoing(13, 1, -22., 1.05, 0.25);
+        hero(14, 7, None, 1.04, 1, 1., 0.);
+        let settled = finish(Tab::Home).unwrap();
+        assert_eq!(settled.hero_pass, Some(14));
+        assert!(settled.hero.is_some() && settled.hero_outgoing.is_none());
+        begin();
+        hero_outgoing(15, 1, 0., 1., 1.);
+        assert!(finish(Tab::Library).is_none());
+        begin();
+        assert!(finish(Tab::Home).is_none());
+        assert_eq!(HOME.get().paint_count, initial);
+    }
 
     #[test]
     fn cover_report_tracks_clipped_text_fallback_and_focus_per_route_without_titles() {

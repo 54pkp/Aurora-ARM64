@@ -49,6 +49,12 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 /// Evaluate a CSS `cubic-bezier(x1, y1, x2, y2)` timing function at normalized
 /// time `t` in `[0.0, 1.0]` using safeguarded Newton-Raphson + bisection.
 fn eval_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    eval_cubic_bezier_unclamped(x1, y1, x2, y2, t).clamp(0.0, 1.0)
+}
+
+// Keep the CSS time domain bounded but allow an elastic output for position
+// animations. Opacity and other bounded consumers retain the wrapper above.
+fn eval_cubic_bezier_unclamped(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     if !t.is_finite() {
         return if t.is_infinite() && t.is_sign_positive() {
             1.0
@@ -115,7 +121,7 @@ fn eval_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
         u = 0.5 * (lo + hi);
     }
 
-    sample_y(u).clamp(0.0, 1.0)
+    sample_y(u)
 }
 
 /// Verbatim SteamOS `sp.css` item-focus timing curve:
@@ -123,6 +129,12 @@ fn eval_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 #[inline]
 pub fn cubic_bezier_steam_focus(t: f32) -> f32 {
     eval_cubic_bezier(0.17, 0.45, 0.14, 0.83, t)
+}
+
+/// SteamOS mod 2053 thumb timing: 200 ms, elastic translation (not opacity).
+#[inline]
+pub(crate) fn cubic_bezier_steam_toggle(t: f32) -> f32 {
+    eval_cubic_bezier_unclamped(0.1, 0.12, 0.53, 1.72, t)
 }
 
 #[inline]
@@ -734,6 +746,21 @@ mod tests {
         let snapped = spring.advance(0.008, true).unwrap();
         assert_eq!(snapped, r2);
         assert!(!spring.is_animating());
+    }
+
+    #[test]
+    fn steam_toggle_curve_overshoots_but_bounded_consumers_do_not() {
+        assert_eq!(cubic_bezier_steam_toggle(0.0), 0.0);
+        assert_eq!(cubic_bezier_steam_toggle(1.0), 1.0);
+        assert_eq!(cubic_bezier_steam_toggle(f32::NAN), 0.0);
+        assert_eq!(cubic_bezier_steam_toggle(f32::INFINITY), 1.0);
+        let sample = cubic_bezier_steam_toggle(0.75);
+        assert!(sample > 1.1 && sample < 1.3, "{sample}");
+        assert_eq!(eval_cubic_bezier(0.1, 0.12, 0.53, 1.72, 0.75), 1.0);
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            assert!((0.0..=1.0).contains(&cubic_bezier_steam_focus(t)));
+        }
     }
 
     #[test]

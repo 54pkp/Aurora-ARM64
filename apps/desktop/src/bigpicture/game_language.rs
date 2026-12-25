@@ -527,6 +527,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReviewAction { Cancel, Apply }
 
+fn presented_apply(ready: bool, rect: Rect, clip: Rect, activated: bool, moved: bool,
+    already_focused: bool, clicked: bool) -> bool {
+    rect.is_positive() && clip.contains_rect(rect)
+        && deliberate_activate(ready, activated, moved, already_focused, clicked)
+}
+
 fn review_action(cancel: bool, apply: bool) -> Option<ReviewAction> {
     if cancel { Some(ReviewAction::Cancel) }
     else if apply { Some(ReviewAction::Apply) }
@@ -615,7 +621,15 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let card_h = (pad * 2.0 + 38.0 * s + 52.0 * s + 116.0 * s + 20.0 * s + btn_h + if eligible { 0.0 } else { 44.0 * s })
             .min((f.view.height() - 32.0 * s).max(240.0 * s));
         let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-        let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, can_act);
+        // A new review starts the real entrance even before legacy row
+        // readiness. Its identity also changes on title/target/eligibility or
+        // settled geometry changes, preventing clicks through stale rows.
+        let active = ui.is_enabled() && super::handoff::focused(ui.ctx())
+            && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog;
+        let identity = rows.with((card.left().to_bits(), card.top().to_bits(),
+            card.width().to_bits(), card.height().to_bits(), btn_h.to_bits()));
+        let (card,chrome,entrance)=zoo::paint_d01_entrance_gated(ui,view,card,s,active,identity,true,1.0);
+        let apply_ready = can_act && entrance.confirmation_allowed() && ui.ctx().current_pass_index() == 0;
         let cx = card.left() + pad;
         let mut cy = card.top() + pad;
         zoo::paint_zoo_section_heading(ui.painter(), cx, &mut cy, inner_w, &t!("Update {game}?", game = title.as_str()), true, s);
@@ -646,9 +660,9 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
                 zoo::ZooButtonState::Idle, false, true, s,
             );
-            if (cancel_hit.activated || chrome.dismissed_outside) && !bp.focus.moved && can_act {
-                bp.back(f.now);
-            }
+            let cancel = (cancel_hit.activated || chrome.dismissed_outside) && !bp.focus.moved && can_act;
+            bp.focus.take_press();
+            if cancel { bp.back(f.now); }
             return f.view.height();
         }
         let gap = (zoo::MODAL_BUTTON_ROW_GAP_CSS * s).min(inner_w * 0.2);
@@ -669,9 +683,14 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             .response
             .as_ref()
             .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let apply = presented_apply(apply_ready, accept_r, card.intersect(view),
+            accept_hit.activated, bp.focus.moved, already_focused, accept_clicked);
+        // Register/consume both hit paths even when the entrance is blocked;
+        // the unconsumed affirmative cannot leak into the next page/frame.
+        if !apply_ready { bp.focus.take_press(); }
         let action = review_action(
             (cancel_hit.activated || chrome.dismissed_outside) && !bp.focus.moved && can_act,
-            deliberate_activate(can_act, accept_hit.activated, bp.focus.moved, already_focused, accept_clicked),
+            apply,
         );
         if action == Some(ReviewAction::Cancel) {
             bp.back(f.now);
@@ -774,6 +793,45 @@ mod tests {
     use super::*;
     use crate::builtin::library::Library;
     use std::fs;
+
+    #[test]
+    fn w112_language_d01_consumes_early_a_and_cancel_beats_apply() {
+        use super::super::focus::{Focus,Place};
+        use super::super::steam_ui::modals::zoo;
+        let ctx=egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,false);
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.0,540.0));
+        let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
+        let accept=Id::new("language-fixture-accept");
+        let cancel=Id::new("language-fixture-cancel");
+        let identity=Id::new("language-fixture");
+        let mut focus=Focus::default();
+        let mut run=|time,press,cancel_selected,visit| {
+            let mut action=None;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(time),focused:true,..Default::default()},|ui| {
+                let (shown,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,true,visit,true,1.0);
+                let rect=Rect::from_center_size(shown.center(),vec2(140.0,54.0));
+                let cancel_rect=rect.translate(vec2(-150.0,0.0));
+                focus.current=Some(if cancel_selected {cancel} else {accept});
+                focus.begin(ui,None,press);
+                let back=focus.item(ui,cancel,cancel_rect,screen,Place::Page);
+                let hit=focus.item(ui,accept,rect,screen,Place::Page);
+                let ready=guard.confirmation_allowed();
+                let apply=presented_apply(ready,rect,shown.intersect(screen),hit.activated,false,!cancel_selected,false);
+                if !ready {focus.take_press();}
+                action=review_action(back.activated,apply);
+            });
+            out.textures_delta.clear(); action
+        };
+        assert_eq!(run(1.0,true,false,identity),None);
+        assert_eq!(run(1.1,true,true,identity),Some(ReviewAction::Cancel));
+        if !zoo::motion_low_power() {assert_eq!(run(1.25,true,false,identity),None);}
+        run(1.5,false,false,identity);
+        assert_eq!(run(1.516,false,false,identity),None);
+        assert_eq!(run(1.533,true,false,identity),Some(ReviewAction::Apply));
+        assert_eq!(run(1.55,true,false,identity.with("changed rows")),None);
+        assert_eq!(review_action(true,true),Some(ReviewAction::Cancel));
+    }
 
     #[test]
     fn game_language_missing_preference_identifies_only_known_languages() {

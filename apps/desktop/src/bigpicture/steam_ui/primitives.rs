@@ -284,13 +284,39 @@ pub(crate) fn toggle_track_rect(container: Rect, scale: f32) -> Rect {
 /// Paint verbatim SteamOS `mod 2053` `38x22px` compact pill toggle centered inside `rect`:
 /// - Track: `#1a9fff` when `enabled`, `#23262e` when `!enabled && focused`, `hsla(0,0%,100%,0.15)` when idle OFF.
 /// - Circular `22px` white thumb (`#ffffff`) with subtle `SpPalette::SHADOW_SUBTLE` rim,
-///   interpolated along `16px * s` travel by `anim_t.clamp(0.0, 1.0)` (or snapped immediately under reduced motion).
+///   elastic CSS translation along `16px * s` travel (or snapped immediately under reduced motion).
 pub(crate) fn sp_toggle(
     p: &Painter,
     rect: Rect,
     enabled: bool,
     focused: bool,
     anim_t: f32,
+    scale: f32,
+) {
+    let t = toggle_thumb_fraction(enabled, anim_t, paint::is_reduced_motion_ctx(p.ctx()));
+    paint_toggle_at_fraction(p, rect, enabled, focused, t, scale);
+}
+
+// anim_t is the caller's normalized OFF-to-ON coordinate. Ease in the
+// direction of travel; on the reverse path the overshoot is to the left.
+fn toggle_thumb_fraction(enabled: bool, anim_t: f32, reduced_motion: bool) -> f32 {
+    if reduced_motion || !anim_t.is_finite() {
+        return if enabled { 1.0 } else { 0.0 };
+    }
+    let t = anim_t.clamp(0.0, 1.0);
+    if enabled {
+        ui_motion::cubic_bezier_steam_toggle(t)
+    } else {
+        1.0 - ui_motion::cubic_bezier_steam_toggle(1.0 - t)
+    }
+}
+
+fn paint_toggle_at_fraction(
+    p: &Painter,
+    rect: Rect,
+    enabled: bool,
+    focused: bool,
+    t: f32,
     scale: f32,
 ) {
     if !rect_is_finite(rect) {
@@ -304,17 +330,10 @@ pub(crate) fn sp_toggle(
         return;
     }
 
-    let reduced_motion = paint::is_reduced_motion_ctx(p.ctx());
     let high_contrast = is_high_contrast_ctx(p.ctx());
-    let t = if reduced_motion {
-        if enabled { 1.0 } else { 0.0 }
-    } else if anim_t.is_finite() {
-        anim_t.clamp(0.0, 1.0)
-    } else if enabled {
-        1.0
-    } else {
-        0.0
-    };
+    // A reversed mid-flight transition can start at the elastic extremum.
+    // Bound its geometry independently of the timing curve.
+    let t = if t.is_finite() { t.clamp(-0.25, 1.25) } else if enabled { 1.0 } else { 0.0 };
 
     let track_fill = if enabled {
         SpPalette::BLUE_8
@@ -343,13 +362,16 @@ pub(crate) fn sp_toggle(
         let max_travel = (track.width() - thumb_d).max(0.0);
         let travel = (SpMetrics::TOGGLE_TRAVEL_PX * s).min(max_travel);
         let thumb_center = pos2(track.left() + thumb_r + travel * t, track.center().y);
-        super::settings_paint::paint_switch_thumb(p, Some((thumb_center, thumb_r)), SpPalette::FOCUS_BG);
+        // The thumb may overshoot the rail endpoint by a few CSS pixels,
+        // never escape its local painting allowance or the caller's clip.
+        let thumb_painter = p.with_clip_rect(p.clip_rect().intersect(track.expand(5.0 * s)));
+        super::settings_paint::paint_switch_thumb(&thumb_painter, Some((thumb_center, thumb_r)), SpPalette::FOCUS_BG);
         let rim = if high_contrast && focused {
             SpPalette::FOCUS_INK
         } else {
             SpPalette::SHADOW_SUBTLE
         };
-        p.circle_stroke(
+        thumb_painter.circle_stroke(
             thumb_center,
             thumb_r,
             Stroke::new((1.0 * s).max(1.0), rim),
@@ -1776,6 +1798,43 @@ pub(crate) fn sp_row_action(
     hit
 }
 
+#[derive(Clone, Copy)]
+struct ToggleMotion {
+    enabled: bool,
+    from: f32,
+    started: f64,
+}
+
+impl ToggleMotion {
+    fn settled(enabled: bool, now: f64) -> Self {
+        Self { enabled, from: if enabled { 1.0 } else { 0.0 }, started: now }
+    }
+
+    fn sample(self, now: f64) -> (f32, bool) {
+        let target = if self.enabled { 1.0 } else { 0.0 };
+        let elapsed = now - self.started;
+        if self.from == target || !elapsed.is_finite() || elapsed < 0.0
+            || elapsed >= f64::from(SpMotion::TOGGLE_SECS)
+        {
+            return (target, false);
+        }
+        let progress = ui_motion::cubic_bezier_steam_toggle(
+            (elapsed / f64::from(SpMotion::TOGGLE_SECS)) as f32,
+        );
+        ((self.from + (target - self.from) * progress).clamp(-0.25, 1.25), true)
+    }
+
+    fn advance(&mut self, enabled: bool, now: f64, moving: bool) -> (f32, bool) {
+        if !moving || !now.is_finite() || now < self.started {
+            *self = Self::settled(enabled, now);
+        } else if self.enabled != enabled {
+            let (from, _) = self.sample(now);
+            *self = Self { enabled, from, started: now };
+        }
+        self.sample(now)
+    }
+}
+
 /// Flat `Field.Classic` toggle row pairing left `title`/`subtitle` with right `38×22px` [`sp_toggle`].
 /// Live callers: `steam_ui::library::draw_filter_drawer`, `steam_ui::game_menus::draw_properties`.
 #[allow(clippy::too_many_arguments)]
@@ -1839,15 +1898,23 @@ pub(crate) fn sp_row_toggle(
         pos2((rect.right() - pad_x).max(rect.left() + pad_x), rect.bottom()),
     );
     let toggle_rect = toggle_track_rect(inner, s);
-    let switch_secs = if paint::is_reduced_motion_ctx(ui.ctx()) {
-        0.0
-    } else {
-        SpMotion::TOGGLE_SECS
-    };
-    let anim_t = ui
-        .ctx()
-        .animate_bool_with_time(id.with("sp-toggle"), enabled, switch_secs);
-    sp_toggle(p, toggle_rect, enabled, hit.focused, anim_t, s);
+    let now = ui.input(|i| i.time);
+    let moving = !paint::is_reduced_motion_ctx(ui.ctx())
+        && ui.is_enabled() && ui.opacity() >= 0.99
+        && toggle_rect.intersect(clip).intersect(ui.clip_rect()).is_positive()
+        && super::super::handoff::focused(ui.ctx());
+    let (thumb, animating) = ui.ctx().data_mut(|data| {
+        let key = id.with("sp-toggle-css");
+        let mut motion = data.get_temp::<ToggleMotion>(key)
+            .unwrap_or_else(|| ToggleMotion::settled(enabled, now));
+        let sample = motion.advance(enabled, now, moving);
+        data.insert_temp(key, motion);
+        sample
+    });
+    if animating {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    paint_toggle_at_fraction(p, toggle_rect, enabled, hit.focused, thumb, s);
 
     let title_color = if hit.focused {
         SpPalette::HIGH_EMPHASIS
@@ -2454,6 +2521,22 @@ mod tests {
     }
 
     #[test]
+    fn toggle_motion_is_elastic_in_both_directions_and_interruptible() {
+        assert!(toggle_thumb_fraction(true, 0.75, false) > 1.1);
+        assert!(toggle_thumb_fraction(false, 0.25, false) < -0.1);
+        assert_eq!(toggle_thumb_fraction(true, 0.75, true), 1.0);
+        assert_eq!(toggle_thumb_fraction(false, f32::NAN, false), 0.0);
+        let mut motion = ToggleMotion::settled(false, 1.0);
+        assert_eq!(motion.advance(true, 1.0, true), (0.0, true));
+        let (overshoot, active) = motion.advance(true, 1.15, true);
+        assert!(active && overshoot > 1.1);
+        assert_eq!(motion.advance(false, 1.15, true), (overshoot, true));
+        assert_eq!(motion.advance(false, 1.36, true), (0.0, false));
+        assert_eq!(motion.advance(true, 1.4, false), (1.0, false));
+        assert_eq!(motion.advance(true, 1.5, true), (1.0, false));
+    }
+
+    #[test]
     fn toggle_geometry_matches_re_38x22_and_animates_16px() {
         let container = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 48.0));
         let track = toggle_track_rect(container, 1.0);
@@ -2536,6 +2619,24 @@ mod tests {
             "expected exact 16px thumb travel, got {}",
             on_thumb.center.x - off_thumb.center.x
         );
+
+        // Both actual painter directions travel beyond their endpoint, within
+        // the local expanded clip; the old clamped/linear path fails this.
+        for (enabled, anim_t, endpoint, direction) in [
+            (true, 0.75, on_thumb.center.x, 1.0),
+            (false, 0.25, off_thumb.center.x, -1.0),
+        ] {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                sp_toggle(ui.painter(), track, enabled, false, anim_t, 1.0);
+            });
+            let clipped = out.shapes.iter().find(|shape| {
+                matches!(&shape.shape, egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG)
+            }).expect("elastic thumb");
+            let egui::Shape::Circle(c) = &clipped.shape else { unreachable!() };
+            let d = (c.center.x - endpoint) * direction;
+            assert!(d > 1.0 && d < 4.0, "{d}");
+            assert!(track.expand(5.0).contains_rect(clipped.clip_rect));
+        }
 
         // Reduced motion snaps mid-flight `anim_t = 0.35` straight to ON (`1.0`) endpoint.
         paint::set_reduced_motion_ctx(&ctx, true);

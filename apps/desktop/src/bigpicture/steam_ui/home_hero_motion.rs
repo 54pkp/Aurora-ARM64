@@ -13,7 +13,9 @@ use std::time::Duration;
 mod custom;
 
 const PERIOD: f64 = 25.0;
-const FADE: f64 = 0.42;
+// The BigArt keyframes last 300ms. The separate 500ms CSS transition
+// isn't an additional phase of a carousel switch.
+const FADE: f64 = 0.300;
 const FRAME: Duration = Duration::from_millis(33);
 
 #[derive(Clone)]
@@ -114,15 +116,54 @@ fn zoom(t: f64) -> f32 {
     };
     1.0 + 0.1 * ease(phase as f32)
 }
+#[derive(Clone, Copy)]
+struct SwitchLayer {
+    scale: f32,
+    dx_css: f32,
+    alpha: f32,
+}
+
+impl SwitchLayer {
+    const SETTLED: Self = Self {
+        scale: 1.0,
+        dx_css: 0.0,
+        alpha: 1.0,
+    };
+}
+
+fn switch_layers(elapsed: f64, direction: i8) -> (SwitchLayer, SwitchLayer) {
+    let p = crate::bigpicture::ui_motion::cubic_bezier_steam_focus(
+        (elapsed / FADE).clamp(0.0, 1.0) as f32,
+    );
+    // Both incoming selectors declare transform twice: the final scale
+    // wins. Only the outgoing selector combines translation and scale.
+    let incoming = SwitchLayer {
+        scale: 1.0 + 0.03 * (1.0 - p),
+        dx_css: 0.0,
+        alpha: p,
+    };
+    let outgoing = SwitchLayer {
+        scale: 1.0 + 0.08 * p,
+        dx_css: -32.0 * f32::from(direction) * p,
+        alpha: 1.0 - p,
+    };
+    (incoming, outgoing)
+}
+
 fn art_mesh(
     art: &Art,
     rect: Rect,
     clip: Rect,
     zoom: f32,
-    scale: f32,
-    x: f32,
-    alpha: f32,
+    css: f32,
+    layer: SwitchLayer,
 ) -> Option<Mesh> {
+    let SwitchLayer {
+        scale,
+        dx_css,
+        alpha,
+    } = layer;
+    let x = dx_css * css;
     if alpha <= 0.0 {
         return None;
     }
@@ -199,7 +240,7 @@ impl Scene {
             self.active = None;
             self.inactive = None;
         }
-        if now - self.transition_at >= FADE {
+        if now >= self.transition_at + FADE {
             self.inactive = None;
         }
     }
@@ -389,22 +430,28 @@ pub(super) fn paint(
     if !hold {
         scene.sampled_motion = moving;
     }
-    let mut p = 1.0;
+    let mut incoming = SwitchLayer::SETTLED;
     if let Some(old) = scene.inactive.as_ref() {
-        p = crate::bigpicture::ui_motion::cubic_bezier_steam_focus(
-            ((now - scene.transition_at) / FADE).clamp(0.0, 1.0) as f32,
-        );
-        let dx = 32.0 * css * f32::from(scene.direction);
-        if let Some(mesh) = art_mesh(
-            old,
-            rect,
-            clip,
-            scene.previous_zoom,
-            1.0 + 0.08 * p,
-            -dx * p,
-            1.0 - p,
-        ) {
+        let (enter, exit) = switch_layers(now - scene.transition_at, scene.direction);
+        incoming = enter;
+        if let Some(mesh) = art_mesh(old, rect, clip, scene.previous_zoom, css, exit) {
             shapes.push(egui::Shape::mesh(mesh));
+            // At the first switch sample only the outgoing mesh may exist.
+            if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
+                let pass = ctx.cumulative_pass_nr();
+                crate::bigpicture::qa_cover::hero_outgoing(
+                    pass, scene.direction, exit.dx_css, exit.scale, exit.alpha,
+                );
+                tracing::info!(
+                    pass = pass,
+                    layer = "outgoing",
+                    direction = scene.direction,
+                    slide_css_px = exit.dx_css,
+                    switch_scale = exit.scale,
+                    alpha = exit.alpha,
+                    "home_hero_mesh"
+                );
+            }
         }
     }
     if let Some(active) = scene.active.as_ref() {
@@ -415,25 +462,17 @@ pub(super) fn paint(
         } else {
             zoom(elapsed)
         };
-        let dx = 32.0 * css * f32::from(scene.direction);
-        if let Some(mesh) = art_mesh(
-            active,
-            rect,
-            clip,
-            z,
-            1.0 + 0.03 * (1.0 - p),
-            dx * (1.0 - p),
-            p,
-        ) {
+        if let Some(mesh) = art_mesh(active, rect, clip, z, css, incoming) {
             shapes.push(egui::Shape::mesh(mesh));
             if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
                 crate::bigpicture::qa_cover::hero(
+                    ctx.cumulative_pass_nr(),
                     active.app,
                     scene.inactive.as_ref().map(|old| old.app),
                     z,
                     scene.direction,
-                    p,
-                    dx * (1.0 - p) / css,
+                    incoming.alpha,
+                    incoming.dx_css,
                 );
             }
         }
@@ -467,6 +506,71 @@ pub(super) fn paint(
 mod tests {
     use super::*;
     #[test]
+    fn w112_hero_switch_layers_follow_both_directions_without_a_500ms_tail() {
+        for direction in [-1_i8, 1] {
+            let edge = -32.0 * f32::from(direction);
+            let (enter, exit) = switch_layers(0.0, direction);
+            assert_eq!((enter.dx_css, enter.scale, enter.alpha), (0.0, 1.03, 0.0));
+            assert_eq!((exit.dx_css, exit.scale, exit.alpha), (0.0, 1.0, 1.0));
+            for ms in [150, 299] {
+                let (enter, exit) = switch_layers(f64::from(ms) / 1000.0, direction);
+                assert_eq!(enter.dx_css, 0.0);
+                assert!(enter.alpha > 0.0 && enter.alpha < 1.0);
+                assert!(enter.scale > 1.0 && enter.scale < 1.03);
+                assert!(exit.scale > 1.0 && exit.scale < 1.08);
+                assert_eq!(exit.dx_css, edge * enter.alpha);
+                assert_eq!(exit.alpha, 1.0 - enter.alpha);
+            }
+            for ms in [300, 420, 500] {
+                let (enter, exit) = switch_layers(f64::from(ms) / 1000.0, direction);
+                assert_eq!((enter.dx_css, enter.scale, enter.alpha), (0.0, 1.0, 1.0));
+                assert_eq!((exit.dx_css, exit.scale, exit.alpha), (edge, 1.08, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn w112_hero_retains_old_art_until_ready_then_retires_it_at_300ms() {
+        let art = |app| Art {
+            app,
+            uri: format!("fixture:{app}"),
+            texture: SizedTexture {
+                id: egui::TextureId::User(u64::from(app)),
+                size: vec2(320.0, 160.0),
+            },
+            _owner: None,
+        };
+        for (from, to, dir) in [(0, 1, 1_i8), (1, 0, -1)] {
+            let mut scene = Scene::default();
+            scene.select(11, from, 0.0);
+            scene.present(Some(art(11)), false, 0.0, true);
+            scene.select(22, to, 0.1);
+            scene.present(None, true, 1.0, true);
+            assert_eq!(scene.active.as_ref().unwrap().app, 11);
+            assert!(scene.inactive.is_none());
+            let ready = 2.0;
+            scene.present(Some(art(22)), false, ready, true);
+            assert_eq!(scene.transition_at, ready);
+            assert_eq!(scene.direction, dir);
+            for (ms, old) in [
+                (0, Some(11)),
+                (299, Some(11)),
+                (300, None),
+                (420, None),
+                (500, None),
+            ] {
+                scene.present(Some(art(22)), false, ready + f64::from(ms) / 1000.0, true);
+                assert_eq!(scene.active.as_ref().unwrap().app, 22);
+                assert_eq!(
+                    scene.inactive.as_ref().map(|a| a.app),
+                    old,
+                    "{dir} at {ms}ms"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn w112_hero_stops_after_two_cycles_and_keeps_bottom_left_anchor() {
         assert_eq!(zoom(0.0), 1.0);
         assert!(zoom(8.0) > 1.03);
@@ -484,8 +588,8 @@ mod tests {
             },
             _owner: None,
         };
-        let a = art_mesh(&art, stage, stage, 1.0, 1.0, 0.0, 1.0).unwrap();
-        let b = art_mesh(&art, stage, stage, zoom(8.0), 1.0, 0.0, 1.0).unwrap();
+        let a = art_mesh(&art, stage, stage, 1.0, 1.0, SwitchLayer::SETTLED).unwrap();
+        let b = art_mesh(&art, stage, stage, zoom(8.0), 1.0, SwitchLayer::SETTLED).unwrap();
         assert_eq!(a.vertices.len(), b.vertices.len());
         for (a, b) in a.vertices.iter().zip(&b.vertices) {
             assert_eq!(a.pos, b.pos, "fixed viewport mask");

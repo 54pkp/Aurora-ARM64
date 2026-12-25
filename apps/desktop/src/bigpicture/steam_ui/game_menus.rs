@@ -24,7 +24,7 @@ use ui::{icons, widgets as w};
 use super::super::focus::{self, Dir, Focus, Place, Scroller};
 use super::super::input::Press;
 use super::super::screens::with_library;
-use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
+use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, Frame, Page, game_language, identity, manage, menu, osk, paint, remote_play};
 pub(crate) use super::super::paint::GlyphFamily as SteamGlyphFamily;
 
@@ -2583,6 +2583,152 @@ fn paint_properties_subheading(
     y + h
 }
 
+// The shared primitive at 2da707d6 expects a raw OFF→ON coordinate and
+// applies the direction-specific CSS easing itself. Do not feed it egui's
+// already-eased animate_bool or the final thumb interpolation.
+#[derive(Clone, Copy)]
+struct DirectTogglePhase {
+    on: bool,
+    from: f32,
+    started: f64,
+    last_now: f64,
+    last_frame: u64,
+}
+
+impl DirectTogglePhase {
+    fn endpoint(on: bool) -> f32 {
+        if on { 1.0 } else { 0.0 }
+    }
+
+    fn settled(on: bool, now: f64, frame: u64) -> Self {
+        Self {
+            on, from: Self::endpoint(on), started: now,
+            last_now: now, last_frame: frame,
+        }
+    }
+
+    fn sample(self, now: f64) -> (f32, Option<std::time::Duration>) {
+        let target = Self::endpoint(self.on);
+        let duration = f64::from(SpMotion::TOGGLE_SECS);
+        let elapsed = now - self.started;
+        if self.from == target || !elapsed.is_finite() || elapsed < 0.0 || elapsed >= duration {
+            return (target, None);
+        }
+        let t = (elapsed / duration) as f32;
+        let raw = self.from + (target - self.from) * t;
+        let next = std::time::Duration::from_secs_f64((duration - elapsed).min(1.0 / 60.0));
+        (raw, Some(next))
+    }
+
+    fn advance(&mut self, on: bool, now: f64, frame: u64, moving: bool)
+        -> (f32, Option<std::time::Duration>)
+    {
+        // A row that wasn't drawn last frame must not replay its old value
+        // when scrolling back, uncovering a dialog, or returning to a page.
+        if !moving || !now.is_finite() || !self.last_now.is_finite() || now < self.last_now
+            || frame < self.last_frame || frame.saturating_sub(self.last_frame) > 1
+        {
+            *self = Self::settled(on, now, frame);
+        } else if self.on != on {
+            let (from, _) = self.sample(now);
+            *self = Self { on, from, started: now, last_now: now, last_frame: frame };
+        }
+        self.last_frame = frame;
+        self.last_now = now;
+        self.sample(now)
+    }
+}
+
+/// Visual-only clock for the three calibrated direct sp_toggle call paths.
+/// Keep each row's existing input ID, layout, and state/persistence handlers.
+pub(crate) fn mt38_direct_toggle_phase(
+    ui: &Ui, id: Id, track: Rect, clip: Rect, on: bool, force_instant: bool,
+) -> f32 {
+    let moving = !force_instant && !paint::is_reduced_motion_ctx(ui.ctx())
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && track.is_finite() && track.intersect(clip).intersect(ui.clip_rect()).is_positive()
+        && super::super::handoff::focused(ui.ctx());
+    let now = ui.input(|input| input.time);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (raw, delay) = ui.ctx().data_mut(|data| {
+        let key = id.with("mt38-raw-phase");
+        let mut motion = data.get_temp::<DirectTogglePhase>(key)
+            .unwrap_or_else(|| DirectTogglePhase::settled(on, now, frame));
+        let sample = motion.advance(on, now, frame, moving);
+        data.insert_temp(key, motion);
+        sample
+    });
+    if let Some(delay) = delay {
+        ui.ctx().request_repaint_after(delay);
+    }
+    raw
+}
+
+#[cfg(test)]
+#[test]
+fn mt38_direct_phase_is_linear_in_both_directions_and_stops_at_endpoint() {
+    let mut motion = DirectTogglePhase::settled(false, 10.0, 1);
+    assert_eq!(motion.advance(true, 10.01, 2, true).0, 0.0);
+    let (mid, delay) = motion.advance(true, 10.11, 3, true);
+    assert!((mid - 0.5).abs() < 1e-5);
+    assert!(delay.unwrap().as_secs_f64() <= 0.017);
+    assert_eq!(motion.advance(true, 10.211, 4, true), (1.0, None));
+    assert_eq!(motion.advance(false, 10.22, 5, true).0, 1.0);
+    let (reverse, delay) = motion.advance(false, 10.27, 6, true);
+    assert!((reverse - 0.75).abs() < 1e-5);
+    assert!(delay.is_some());
+    // A reversal keeps the raw phase; the primitive owns the elastic curve.
+    assert!((motion.advance(true, 10.27, 6, true).0 - reverse).abs() < 1e-5);
+    assert_eq!(motion.advance(true, 10.471, 7, true), (1.0, None));
+    assert_eq!(motion.advance(false, 10.48, 8, true).0, 1.0);
+    assert_eq!(motion.advance(false, 10.681, 9, true), (0.0, None));
+}
+
+#[cfg(test)]
+#[test]
+fn mt38_direct_phase_snaps_on_hidden_reduced_and_revisited_rows() {
+    let mut motion = DirectTogglePhase::settled(false, 1.0, 1);
+    assert!(motion.advance(true, 1.01, 2, true).1.is_some());
+    assert_eq!(motion.advance(true, 1.04, 3, false), (1.0, None));
+    assert_eq!(motion.advance(true, 1.05, 4, true), (1.0, None));
+    assert_eq!(motion.advance(false, 1.06, 5, false), (0.0, None));
+    assert!(motion.advance(true, 1.07, 6, true).1.is_some());
+    assert_eq!(motion.advance(false, 1.08, 8, true), (0.0, None));
+    assert_eq!(motion.advance(true, f64::NAN, 9, true), (1.0, None));
+    assert_eq!(motion.advance(false, 1.09, 10, true), (0.0, None));
+}
+
+#[cfg(test)]
+#[test]
+fn mt38_direct_phase_real_ui_honors_clip_disabled_and_reduce_motion() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(500.0, 300.0));
+    let track = Rect::from_min_size(pos2(20.0, 20.0), vec2(38.0, 22.0));
+    let sample = |now, on, disabled, clipped, reduced| {
+        paint::set_reduced_motion_ctx(&ctx, reduced);
+        let mut phase = -1.0;
+        let mut output = ctx.run_ui(egui::RawInput {
+            time: Some(now), screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            if disabled { ui.disable(); }
+            phase = mt38_direct_toggle_phase(
+                ui, Id::unique("mt38-real-test"), track,
+                if clipped { Rect::NOTHING } else { screen }, on, false,
+            );
+        });
+        output.textures_delta.clear();
+        phase
+    };
+    assert_eq!(sample(1.00, false, false, false, false), 0.0);
+    assert_eq!(sample(1.01, true, false, false, false), 0.0);
+    assert!((sample(1.11, true, false, false, false) - 0.5).abs() < 1e-5);
+    assert_eq!(sample(1.12, true, true, false, false), 1.0);
+    assert_eq!(sample(1.13, true, false, false, false), 1.0);
+    assert_eq!(sample(1.14, false, false, true, false), 0.0);
+    assert_eq!(sample(1.15, false, false, false, false), 0.0);
+    assert_eq!(sample(1.16, true, false, false, true), 1.0);
+}
+
 /// SteamOS `tb1d2.properties.*` `#23262e` card toggle (`46px` single-line or `64px` with description,
 /// `2px` radius, `#383a41` focus fill, `38×22` Valve pill switch with focus halo).
 #[allow(clippy::too_many_arguments)]
@@ -2613,10 +2759,8 @@ fn paint_properties_card_toggle(
             pos2(rect.right() - pad - track_w * 0.5, track_cy),
             vec2(track_w, track_h),
         );
-        let anim_t = ui.ctx().animate_bool_with_time(
-            id.with("sp-props-card-toggle"),
-            on,
-            if paint::is_reduced_motion_ctx(ui.ctx()) { 0.0 } else { 0.14 },
+        let anim_t = mt38_direct_toggle_phase(
+            ui, id.with("sp-props-card-toggle"), track, p.clip_rect(), on, false,
         );
         if hit.focused {
             let halo = track.expand(3.0 * s);
@@ -7842,7 +7986,7 @@ mod tests {
             bp.focus.begin(ui, dir, accepted);
             let ready = prepare_uninstall_dialog(ctx, &mut bp.focus, game, owner, spec.cancel_id)
                 .expect("fixture still identifies the reviewed copy");
-            let outcome = super::super::modals::draw_confirm_modal(
+            let outcome = super::super::modals::draw_uninstall_confirm_modal(
                 ui, &mut bp.focus, &mut scroll, screen, 1.0, 1.0, 0.0, ready, &spec,
             );
             let intent = uninstall_dialog_intent(outcome, ready, bp.focus.last_dir, locked);
@@ -7984,14 +8128,25 @@ mod tests {
         // Losing window focus resets the modal back to Cancel; re-select Confirm before testing Locked.
         assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, Some(Dir::Right), false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, None, true, true, true, &mut dispatch).1,
+        // Changing locked changes the visible destructive style. Each change
+        // invalidates the old review, even if Confirm still has focus.
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, None, true, true, true, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(go)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, None, false, true, true, &mut dispatch).1,
+            UninstallDialogIntent::Stay);
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 7, None, true, true, true, &mut dispatch).1,
             UninstallDialogIntent::Locked);
         let mut swapped = game.clone();
         swapped.library = "w20-fixture-other-library".into();
         assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &swapped, 7, cancel), None);
         assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &game, 8, cancel), None);
         assert!(dispatch.is_empty());
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, None, true, true, false, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 8, None, true, true, false, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(go)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 9, None, false, true, false, &mut dispatch).1,
+            UninstallDialogIntent::Stay);
+        assert!(dispatch.is_empty(), "no delayed confirmation after unlocking");
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 10, None, true, true, false, &mut dispatch).1,
             UninstallDialogIntent::Submit);
         assert_eq!(dispatch, vec![(7, game.app_id, game.install_dir)]);
     }

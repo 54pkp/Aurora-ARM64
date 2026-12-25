@@ -924,6 +924,7 @@ fn paint_cancel_confirm_pair(
     confirm_label: &str,
     destructive: bool,
     active: bool,
+    confirm_ready: bool,
     s: f32,
     presentation: ConfirmPresentation,
 ) -> SpConfirmOutcome {
@@ -981,7 +982,14 @@ fn paint_cancel_confirm_pair(
     };
     focus.end(&[cancel_id], cancel_id);
     let cancelled = active && cancel_hit.activated;
-    let confirm_activated = active && !cancelled && confirm_hit.activated;
+    // Always evaluate the real button so a blocked A/click is consumed now,
+    // never replayed when the review becomes visible. Cancel stays available.
+    let confirm_activated = active && confirm_ready && !cancelled
+        && clip.intersect(ui.clip_rect()).contains_rect(confirm_rect)
+        && confirm_hit.activated;
+    if !confirm_ready {
+        focus.take_press();
+    }
     SpConfirmOutcome {
         cancel_activated: cancelled,
         confirm_activated,
@@ -1106,7 +1114,14 @@ fn draw_confirm_modal_with_style(
 
     // The D01 shell owns the entire backdrop: a same-frame blur followed by
     // one 85% veil. Never darken the captured background a second time.
-    let chrome = zoo::paint_d01_modal_shell(ui, screen, card, extent, s, active);
+    // This renderer already receives its host entrance extent and owns all
+    // confirm outcomes. Keep the existing visual timing/geometry, but require
+    // a prior fully presented review-frame before returning confirmation.
+    let review_id = Id::new((spec.cancel_id, spec.confirm_id, spec.title.as_str(),
+        spec.body_lines.as_slice(), spec.warning_callout.as_deref(), spec.destructive, uninstall));
+    let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
+        ui, screen, card, s, active, review_id, false, extent,
+    );
     let clip = card.intersect(screen);
     let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, card.height());
     let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
@@ -1155,6 +1170,7 @@ fn draw_confirm_modal_with_style(
         &spec.confirm_label,
         spec.destructive,
         active,
+        entrance.confirmation_allowed(),
         s,
         presentation,
     );
@@ -1348,11 +1364,12 @@ pub(crate) fn draw_pin_modal(
         + cell_h
         + pad;
     let card = centered_card(screen, card_w, card_h, s);
+    let (card,chrome,_entrance) = zoo::paint_d01_entrance(ui,screen,card,s,ui.is_enabled(),
+        Id::new(("pin-modal",std::mem::discriminant(&spec.purpose),spec.confirm_second_stage)),true);
     let key_x = card.center().x - 0.5 * inner_w;
     let label_x = key_x;
     let label_width = inner_w;
     let dot_center = card.center().x;
-    let chrome = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, ui.is_enabled());
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
     let mut y = card.top() + pad;
@@ -3038,6 +3055,349 @@ pub(crate) mod zoo {
     /// `CONTEXT_MENU_SCRIM_ALPHA` in high contrast), `#0e141b` (`MODAL_DIALOG_BG`) surface,
     /// `2px #23262e` (`MODAL_DIALOG_BORDER_COLOR`) border, sharp `2px` radius, and
     /// outside-click dismissal hit strips.
+    // MT36: mod 2053; 500ms cubic-bezier(.16,.86,.43,.99).
+    // Only copy/transform this frame's card commands, never modal state or input.
+    pub(crate) fn css_motion_progress(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+        if !x.is_finite() || x >= 1.0 { return 1.0; }
+        if x <= 0.0 { return 0.0; }
+        fn axis(t: f32, p1: f32, p2: f32) -> f32 {
+            let s = 1.0 - t;
+            3.0 * s * s * t * p1 + 3.0 * s * t * t * p2 + t * t * t
+        }
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5;
+            if axis(mid,x1,x2) < x { lo = mid; } else { hi = mid; }
+        }
+        axis((lo + hi)*0.5,y1,y2)
+    }
+
+    pub(crate) fn motion_low_power() -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use crate::bigpicture::system::armada_power::{ArmadaPowerProfile,last_requested_profile};
+            if last_requested_profile() == Some(ArmadaPowerProfile::Eco) { return true; }
+        }
+        static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SOFTWARE.get_or_init(|| std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|s|
+            matches!(s.to_ascii_lowercase().as_str(),"1"|"true"|"yes"))
+            || std::env::var("GALLIUM_DRIVER").is_ok_and(|s| matches!(s.as_str(),"llvmpipe"|"softpipe")))
+    }
+
+    pub(crate) fn native_shape_can_animate(shape: &Shape) -> bool {
+        match shape {
+            Shape::Callback(_) => false,
+            Shape::Vec(items) => items.len() <= 64 && items.iter().all(native_shape_can_animate),
+            Shape::Mesh(mesh) => !matches!(mesh.texture_id, egui::TextureId::User(_)),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn fade_native_shape(shape: &mut Shape, alpha: f32) {
+        if !native_shape_can_animate(shape) || alpha >= 1.0 { return; }
+        if alpha <= 0.0 { *shape=Shape::Noop; return; }
+        match shape {
+            Shape::Vec(items) => { for item in items { fade_native_shape(item,alpha); } },
+            Shape::Text(text) => text.opacity_factor *= alpha,
+            _ => egui::epaint::shape_transform::adjust_colors(shape, move |color| {
+                if *color != Color32::PLACEHOLDER { *color=color.gamma_multiply(alpha); }
+            }),
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct EntranceVisit {
+        identity: Id,
+        frame: u64,
+        opened: f64,
+        settled: bool,
+    }
+
+    fn entrance_visit(previous: Option<EntranceVisit>, identity: Id, frame: u64, now: f64, enabled: bool)
+        -> (EntranceVisit, f32)
+    {
+        let mut visit = previous.filter(|v| v.identity == identity && frame >= v.frame
+            && frame <= v.frame.saturating_add(1) && now >= v.opened)
+            .unwrap_or(EntranceVisit { identity, frame, opened: now, settled: false });
+        visit.frame = frame;
+        visit.settled |= !enabled || !now.is_finite() || now - visit.opened >= 0.5;
+        let p = if visit.settled { 1.0 } else {
+            css_motion_progress(((now-visit.opened)/0.5) as f32,0.16,0.86,0.43,0.99)
+        };
+        (visit,p)
+    }
+
+    #[test]
+    fn w114_d01_legacy_fallback_is_static_and_opt_in_waits_for_completed_entrance() {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
+        let card=Rect::from_center_size(screen.center(),vec2(500.0,200.0));
+        let identity=Id::new("synthetic-entrance");
+        let legacy=egui::Context::default();
+        let mut out=legacy.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(1.0),
+            focused:true,..Default::default()},|ui| {
+            let (shown,_,guard)=paint_d01_entrance(ui,screen,card,1.0,true,identity,true);
+            assert_eq!(shown,card);
+            assert!(guard.fade.is_none() && guard.presentation.is_none());
+        });
+        out.textures_delta.clear();
+
+        let ctx=egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,false);
+        let run=|now| {
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),
+                focused:true,..Default::default()}, |ui| {
+                let (shown,_,guard)=paint_d01_entrance_gated(ui,screen,card,1.0,true,identity,true,1.0);
+                result=Some((shown,guard.confirmation_allowed(),guard.fade.is_some()));
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        let first=run(1.0);
+        assert!(!first.1);
+        if !motion_low_power() {
+            assert!(first.0.top()>card.top() && first.2);
+            assert!(!run(1.25).1);
+            let settled=run(1.5);
+            assert_eq!(settled.0,card);
+            assert!(!settled.1 && !settled.2,"settled geometry must first be presented");
+            assert!(run(1.516).1);
+        } else {
+            // Software/Eco test environments suppress the animation, but
+            // the same completed-frame review gate remains in force.
+            assert_eq!(first.0,card);
+            assert!(!first.2);
+            run(1.016);
+            assert!(run(1.032).1);
+        }
+    }
+
+    #[test]
+    fn w114_d01_review_same_frame_gap_and_identity_changes_are_fail_closed() {
+        let a=Id::new("synthetic-a");
+        let b=Id::new("synthetic-b");
+        let (mut first,ready)=entrance_review(None,a,10,true,false,false);
+        assert!(!ready);
+        // Only the completed-presentation observer is allowed to do this.
+        first.presented_frame=Some(10);
+        assert!(!entrance_review(Some(first),a,10,true,false,false).1);
+        assert!(entrance_review(Some(first),a,11,true,false,false).1);
+        assert!(!entrance_review(Some(first),a,12,true,false,false).1);
+        assert!(!entrance_review(Some(first),b,11,true,false,false).1);
+        assert!(!entrance_review(Some(first),a,11,false,false,false).1);
+        let (mut pointer,ready)=entrance_review(None,a,20,true,true,false);
+        assert!(!ready);
+        pointer.presented_frame=Some(20);
+        let (mut release,ready)=entrance_review(Some(pointer),a,21,true,false,true);
+        assert!(!ready);
+        release.presented_frame=Some(21);
+        assert!(!entrance_review(Some(release),a,21,true,false,false).1);
+        assert!(entrance_review(Some(release),a,22,true,false,false).1);
+    }
+
+    #[test]
+    fn w113_d01_entrance_clock_has_exact_deadline_and_never_restarts_after_cover() {
+        let key=Id::new("entrance-fixture");
+        let (first,p)=entrance_visit(None,key,10,1.0,true);
+        assert_eq!(p,0.0);
+        let (middle,p)=entrance_visit(Some(first),key,11,1.25,true);
+        assert!(p>0.5 && p<1.0);
+        let (settled,p)=entrance_visit(Some(middle),key,12,1.5,true);
+        assert_eq!(p,1.0);
+        assert!(settled.settled);
+        let (covered,p)=entrance_visit(Some(first),key,11,1.05,false);
+        assert_eq!(p,1.0);
+        assert_eq!(entrance_visit(Some(covered),key,12,1.10,true).1,1.0);
+        assert_eq!(entrance_visit(Some(first),key,14,1.10,true).1,0.0);
+        assert_eq!(entrance_visit(Some(first),Id::new("new-modal"),11,1.10,true).1,0.0);
+        assert_eq!(entrance_visit(None,key,20,f64::NAN,true).1,1.0);
+    }
+
+    /// A settled frame is only reviewable after that frame has ended. In
+    /// particular, multiple egui passes in one frame must not arm confirmation.
+    #[derive(Clone, Copy)]
+    struct EntranceReview {
+        identity: Id,
+        frame: u64,
+        presented_frame: Option<u64>,
+        pointer_blocked: bool,
+        release_frame: Option<u64>,
+    }
+
+    fn entrance_review(previous: Option<EntranceReview>, identity: Id, frame: u64,
+        presented: bool, pointer_down: bool, pointer_released: bool) -> (EntranceReview, bool)
+    {
+        let mut review = previous.filter(|p| p.identity == identity && frame >= p.frame
+            && frame <= p.frame.saturating_add(1))
+            .unwrap_or(EntranceReview { identity, frame, presented_frame: None,
+                pointer_blocked: false, release_frame: None });
+        review.frame = frame;
+        if !presented {
+            review.presented_frame = None;
+        }
+        // Only the end-pass observer may credit a completed, undiscarded
+        // previous frame. Merely calling the painter cannot arm this gate.
+        let previously_presented = frame.checked_sub(1).is_some_and(|previous|
+            review.presented_frame == Some(previous));
+        // A press begun during the blocked phase may release on a later
+        // eligible frame. Drain that release (and every same-frame pass);
+        // only a subsequent fresh click may confirm.
+        if !previously_presented && pointer_down {
+            review.pointer_blocked = true;
+        }
+        if !pointer_down && (review.pointer_blocked || (!previously_presented && pointer_released)) {
+            review.pointer_blocked = false;
+            review.release_frame = Some(frame);
+        }
+        let ready = presented && previously_presented && !review.pointer_blocked
+            && review.release_frame != Some(frame);
+        (review, ready)
+    }
+
+    #[derive(Clone, Copy)]
+    struct D01Presentation {
+        review_key: Id,
+        identity: Id,
+        viewport: egui::ViewportId,
+        frame: u64,
+        pass: u64,
+    }
+
+    fn presentation_queue_key() -> Id {
+        Id::new("steam-d01-presentation-pending")
+    }
+
+    fn install_presentation_observer(ctx: &egui::Context) {
+        let installed = Id::new("steam-d01-presentation-observer-installed");
+        if ctx.data(|d| d.get_temp::<bool>(installed)).unwrap_or(false) { return; }
+        ctx.data_mut(|d| d.insert_temp(installed,true));
+        ctx.on_end_pass("steam-d01-completed-presentation", std::sync::Arc::new(|ui| {
+            let ctx=ui.ctx();
+            let viewport=ctx.viewport_id();
+            let frame=ctx.cumulative_frame_nr();
+            let pass=ctx.cumulative_pass_nr();
+            let discarded=ctx.will_discard();
+            ctx.data_mut(|d| {
+                let mut pending=d.remove_temp::<Vec<D01Presentation>>(presentation_queue_key())
+                    .unwrap_or_default();
+                pending.retain(|stamp| {
+                    if stamp.viewport!=viewport { return true; }
+                    if !discarded && stamp.frame==frame && stamp.pass==pass
+                        && let Some(mut review)=d.get_temp::<EntranceReview>(stamp.review_key)
+                        && review.identity==stamp.identity && review.frame==frame
+                    {
+                        review.presented_frame=Some(frame);
+                        d.insert_temp(stamp.review_key,review);
+                    }
+                    false
+                });
+                if !pending.is_empty() { d.insert_temp(presentation_queue_key(),pending); }
+            });
+        }));
+    }
+
+    // The guard dies in the caller's modal branch, after the actual card and
+    // rows are painted. The underlying backdrop stays a single full D01 veil.
+    pub(crate) struct D01EntrancePaint {
+        fade: Option<(egui::Context,egui::LayerId,egui::layers::ShapeIdx,f32)>,
+        presentation: Option<(egui::Context,D01Presentation)>,
+        confirm_ready: bool,
+    }
+
+    impl D01EntrancePaint {
+        /// The caller must still run its button hit logic, consume discarded
+        /// confirmation input, and check this before dispatching a positive
+        /// action. Never delay/queue blocked input. Cancel is not gated here.
+        pub(crate) fn confirmation_allowed(&self) -> bool { self.confirm_ready }
+    }
+    impl Drop for D01EntrancePaint {
+        fn drop(&mut self) {
+            if let Some((ctx,layer,start,alpha)) = self.fade.take() {
+                ctx.graphics_mut(|graphics| {
+                    let list=graphics.entry(layer);
+                    let end=list.next_idx().0;
+                    for i in start.0..end {
+                        list.mutate_shape(egui::layers::ShapeIdx(i),|entry| fade_native_shape(&mut entry.shape,alpha));
+                    }
+                });
+            }
+            if let Some((ctx,stamp))=self.presentation.take() {
+                ctx.data_mut(|d| {
+                    let pending=d.get_temp_mut_or_default::<Vec<D01Presentation>>(presentation_queue_key());
+                    pending.retain(|p| p.review_key!=stamp.review_key);
+                    // Fail closed rather than retain an unbounded paint queue.
+                    if pending.len()<16 { pending.push(stamp); }
+                });
+            }
+        }
+    }
+
+    /// Compatibility entry for callers that have not yet wired their own
+    /// affirmative-action gate. Do not make actionable controls invisible:
+    /// show the complete static card until the caller explicitly opts in to
+    /// the gated entrance and checks its confirmation_allowed result.
+    #[track_caller]
+    pub(crate) fn paint_d01_entrance(
+        ui: &Ui, screen: Rect, card: Rect, scale: f32, active: bool, identity: Id, _allow_motion: bool,
+    ) -> (Rect,primitives::SpModalChrome,D01EntrancePaint) {
+        let (chrome,_)=paint_d01_shell_inner(ui,screen,card,1.0,scale,active,Some(identity));
+        // No fade, presentation observer or animation wake on an unadapted
+        // caller: the only safe behavior is the fully visible baseline.
+        (card,chrome,D01EntrancePaint{fade:None,presentation:None,confirm_ready:false})
+    }
+
+    /// Animated entry with an explicit affirmative-action contract. Callers
+    /// may also use the same presentation barrier with host-owned extent and
+    /// static content (including reduced-motion and low-power modes).
+    #[track_caller]
+    pub(crate) fn paint_d01_entrance_gated(
+        ui: &Ui, screen: Rect, card: Rect, scale: f32, active: bool, identity: Id,
+        allow_motion: bool, backdrop_extent: f32,
+    ) -> (Rect,primitives::SpModalChrome,D01EntrancePaint) {
+        let location=std::panic::Location::caller();
+        let ctx=ui.ctx();
+        let clock=Id::new(("d01-entrance", location.file(), location.line(), ctx.viewport_id(), ui.layer_id()));
+        let presentable=active && ui.is_enabled() && ui.is_visible() && ui.is_rect_visible(card)
+            && primitives::rect_is_finite(card) && card.intersect(screen).is_positive()
+            && ui.opacity()>=0.99 && crate::bigpicture::handoff::focused(ctx);
+        let enabled=allow_motion && presentable
+            && !crate::bigpicture::paint::is_reduced_motion_ctx(ctx) && !super::contrast_buttons(ui)
+            && !motion_low_power();
+        let frame=ctx.cumulative_frame_nr();
+        let (now,pointer_down,pointer_released)=ctx.input(|i|
+            (i.time,i.pointer.any_down(),i.pointer.any_released()));
+        install_presentation_observer(ctx);
+        let review_key=clock.with("confirmed-presentation");
+        let (visit,alpha,confirm_ready,presented)=ctx.data_mut(|d| {
+            let next=entrance_visit(d.get_temp(clock),identity,frame,now,enabled);
+            d.insert_temp(clock,next.0);
+            let presented=presentable && next.0.settled && backdrop_extent.is_finite()
+                && backdrop_extent>=1.0 && now.is_finite();
+            let (review,ready)=entrance_review(d.get_temp(review_key),identity,frame,
+                presented,pointer_down,pointer_released);
+            d.insert_temp(review_key,review);
+            (next.0,next.1,ready,presented)
+        });
+        // Translate the actual card so controls, pointer hit testing and focus
+        // registration follow its visual position; do not re-run the modal.
+        let dy=(50.0*primitives::sanitize_scale(scale)*(1.0-alpha)).min((screen.bottom()-card.bottom()).max(0.0));
+        let card=card.translate(vec2(0.0,dy));
+        let (chrome,card_start)=paint_d01_shell_inner(ui,screen,card,backdrop_extent,scale,active,Some(identity));
+        let fade=if !visit.settled {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((0.5-(now-visit.opened)).min(1.0/60.0).max(0.0)));
+            card_start.map(|start|(ctx.clone(),ui.layer_id(),start,alpha))
+        } else { None };
+        // The first completely presented frame must be followed by a frame
+        // before arming. Bounded single wake, including the static fallback.
+        if presented && !confirm_ready && !pointer_down && !pointer_released {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let presentation=(presented && card_start.is_some()).then(|| (ctx.clone(),D01Presentation{
+            review_key,identity,viewport:ctx.viewport_id(),frame,pass:ctx.cumulative_pass_nr(),
+        }));
+        (card,chrome,D01EntrancePaint{fade,presentation,confirm_ready})
+    }
+
     pub(crate) fn paint_d01_modal_shell(
         ui: &Ui,
         screen: Rect,
@@ -3046,11 +3406,17 @@ pub(crate) mod zoo {
         scale: f32,
         active: bool,
     ) -> primitives::SpModalChrome {
+        paint_d01_shell_inner(ui,screen,card,extent,scale,active,None).0
+    }
+
+    fn paint_d01_shell_inner(
+        ui: &Ui, screen: Rect, card: Rect, extent: f32, scale: f32, active: bool, outside_identity: Option<Id>,
+    ) -> (primitives::SpModalChrome,Option<egui::layers::ShapeIdx>) {
         if !primitives::rect_is_finite(screen) || !primitives::rect_is_finite(card) {
-            return primitives::SpModalChrome {
+            return (primitives::SpModalChrome {
                 content_rect: Rect::ZERO,
                 dismissed_outside: false,
-            };
+            },None);
         }
         let s = primitives::sanitize_scale(scale);
         let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
@@ -3078,12 +3444,12 @@ pub(crate) mod zoo {
                     && ui
                         .interact(
                             strip,
-                            Id::unique((
+                            outside_identity.map_or_else(|| Id::unique((
                                 "zoo-d01-outside",
                                 card.min.x.to_bits(),
                                 card.min.y.to_bits(),
                                 idx,
-                            )),
+                            )), |id| Id::unique(("zoo-d01-outside-entry",id,idx))),
                             Sense::click(),
                         )
                         .clicked()
@@ -3093,6 +3459,7 @@ pub(crate) mod zoo {
             }
         }
 
+        let card_start = ui.ctx().graphics_mut(|g|g.entry(ui.layer_id()).next_idx());
         let cr = scale_radius(MODAL_DIALOG_RADIUS_CSS, s);
         let drop = Shadow {
             offset: [0, (6.0 * s).clamp(0.0, 127.0) as i8],
@@ -3108,10 +3475,10 @@ pub(crate) mod zoo {
             Stroke::new((MODAL_DIALOG_BORDER_CSS * s).max(1.0), MODAL_DIALOG_BORDER_COLOR),
             StrokeKind::Inside,
         );
-        primitives::SpModalChrome {
+        (primitives::SpModalChrome {
             content_rect: card,
             dismissed_outside,
-        }
+        },Some(card_start))
     }
 
     /// Paint a single line of text with one of the official `/zoo/type` styles.
@@ -4330,6 +4697,106 @@ mod tests {
     }
 
     #[test]
+    fn w114_d01_actual_review_blocks_until_a_completed_presentation_and_consumes_press() {
+        let ctx=egui::Context::default();
+        let spec=restart_confirm_spec(); // synthetic outcome only, no dispatch
+        let mut focus=Focus::default();
+        let mut scroll=Scroller::default();
+        let mut run=|now,extent,press,cancel| {
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen()), time:Some(now),
+                focused:true,..Default::default() },|ui| {
+                focus.current=Some(if cancel {spec.cancel_id} else {spec.confirm_id});
+                focus.begin(ui,None,press);
+                result=Some(draw_confirm_modal(ui,&mut focus,&mut scroll,screen(),1.0,
+                    extent,0.0,true,&spec));
+                assert!(!focus.take_press(),"the blocked confirmation must not remain queued");
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        assert!(!run(1.0,0.25,true,false).confirm_activated);
+        assert!(!run(1.25,0.75,true,false).confirm_activated);
+        assert!(run(1.26,0.75,true,true).cancel_activated,"Cancel remains usable during entrance");
+        assert!(!run(1.5,1.0,true,false).confirm_activated,"first fully painted frame is not yet a review");
+        assert!(!run(1.516,1.0,false,false).confirm_activated,"no blocked input replay");
+        assert!(run(1.533,1.0,true,false).confirm_activated,"fresh input after completed review");
+    }
+
+    #[test]
+    fn w114_d01_cross_boundary_pointer_release_is_discarded_not_delayed() {
+        let ctx=egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
+        let spec=restart_confirm_spec();
+        let mut focus=Focus::default();
+        let mut scroll=Scroller::default();
+        let mut run=|now, extent, events| {
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen()), time:Some(now),
+                events,focused:true,..Default::default() }, |ui| {
+                focus.current=Some(spec.confirm_id);
+                focus.begin(ui,None,false);
+                result=Some(draw_confirm_modal(ui,&mut focus,&mut scroll,screen(),1.0,
+                    extent,0.0,true,&spec));
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        assert!(!run(1.0,0.25,vec![]).confirm_activated);
+        let confirm=ctx.read_response(spec.confirm_id).expect("synthetic confirm hit").rect.center();
+        let pointer=|pressed|egui::Event::PointerButton { pos:confirm,
+            button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE };
+        assert!(!run(1.1,0.5,vec![egui::Event::PointerMoved(confirm),pointer(true)]).confirm_activated);
+        assert!(!run(1.5,1.0,vec![]).confirm_activated);
+        let release=run(1.516,1.0,vec![pointer(false)]);
+        assert!(!release.confirm_activated && !release.confirm_clicked_primary);
+        assert!(!run(1.533,1.0,vec![]).confirm_activated);
+        assert!(!run(1.55,1.0,vec![pointer(true)]).confirm_activated);
+        let fresh=run(1.566,1.0,vec![pointer(false)]);
+        assert!(fresh.confirm_activated && fresh.confirm_clicked_primary,
+            "only a fresh complete click may confirm after the discarded release");
+    }
+
+    #[test]
+    fn w114_d01_reduced_motion_and_discarded_pass_still_require_review() {
+        let ctx=egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
+        ctx.options_mut(|opts|opts.max_passes=std::num::NonZeroUsize::new(2).unwrap());
+        let spec=restart_confirm_spec();
+        let mut focus=Focus::default();
+        let mut scroll=Scroller::default();
+        let mut passes=0;
+        // Draw in a discarded pass only. The renderer was called, but the
+        // final pass never painted the dialog, so the review is not armed.
+        let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen()),time:Some(1.0),
+            focused:true,..Default::default()}, |ui| {
+            passes+=1;
+            if ctx.current_pass_index()==0 {
+                focus.current=Some(spec.confirm_id);
+                focus.begin(ui,None,true);
+                let outcome=draw_confirm_modal(ui,&mut focus,&mut scroll,screen(),1.0,
+                    1.0,0.0,true,&spec);
+                assert!(!outcome.confirm_activated);
+                ctx.request_discard("synthetic discarded D01 pass");
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(passes,2);
+        for (now,expected) in [(1.016,false),(1.032,true)] {
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen()),time:Some(now),
+                focused:true,..Default::default()}, |ui| {
+                focus.current=Some(spec.confirm_id);
+                focus.begin(ui,None,true);
+                let outcome=draw_confirm_modal(ui,&mut focus,&mut scroll,screen(),1.0,
+                    1.0,0.0,true,&spec);
+                assert_eq!(outcome.confirm_activated,expected);
+                assert!(!focus.take_press());
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn outside_release_beats_a_same_frame_destructive_confirm() {
         let spec = restart_confirm_spec();
         let ctx = egui::Context::default();
@@ -4447,6 +4914,8 @@ mod tests {
         assert!(pin_error_shake_offset_px(0.05, false).abs() > 0.0);
 
         let ctx = egui::Context::default();
+        // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let numeric = PinModalViewSpec {
             purpose: PinModalPurpose::Unlock,
             confirm_second_stage: false,
@@ -4547,6 +5016,8 @@ mod tests {
                 (true, false, 6), (false, false, 4), (true, true, 4),
             ] {
                 let ctx = egui::Context::default();
+                // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
+                crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
                 let spec = PinModalViewSpec {
                     purpose: PinModalPurpose::Unlock,
                     confirm_second_stage: false,
@@ -4594,6 +5065,8 @@ mod tests {
     #[test]
     fn pin_cooldown_retains_cancel_focus_but_disables_confirmation() {
         let ctx = egui::Context::default();
+        // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         for (cell, pt, fill) in [
             (KeypadCell::Cancel, pos2(780.0, 547.0), SpPalette::FOCUS_BG),
             (KeypadCell::Confirm, pos2(640.0, 607.0), SpPalette::GREYNEUTRAL_5),
@@ -4633,6 +5106,8 @@ mod tests {
             (true, true, outside, true),
         ] {
             let ctx = egui::Context::default();
+            // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
             let spec = PinModalViewSpec {
                 purpose: PinModalPurpose::Unlock,
                 confirm_second_stage: false,
@@ -5600,6 +6075,7 @@ mod tests {
             error_shake_elapsed_secs: None,
             family: GlyphFamily::Xbox,
         };
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         for vp in [
             Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)),
             Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)),

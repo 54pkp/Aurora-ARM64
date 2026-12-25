@@ -19,6 +19,7 @@ use crate::bigpicture::steam_skin::SpPalette;
 use crate::bigpicture::steam_skin_store_extra;
 use crate::bigpicture::steam_skin_views as ssv;
 use crate::bigpicture::steam_ui::chrome::top_search_id;
+use crate::bigpicture::steam_ui::content_transition::{self, BodyPaint};
 use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button};
 use crate::bigpicture::system::family_pin::RestrictedSurface;
 use crate::builtin::store::Store;
@@ -806,13 +807,43 @@ impl Entry {
             }
         }
         let switched = next_tab != self.ext.tab;
+        let switch = switched.then(|| {
+            let from = tabs.iter().position(|t| *t == self.ext.tab).unwrap_or(0);
+            let to = tabs.iter().position(|t| *t == next_tab).unwrap_or(from);
+            (next_tab as u32, content_transition::direction(from, to, tabs.len(), f.lb, f.rb))
+        });
+        let uncovered = browse && self.accepts_inputs() && !bp.in_game()
+            && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.pin_modal_open() && !bp.osk_open() && bp.shortcut_picker.is_none()
+            && !bp.launch_dialog && ui.opacity() >= 0.99 && bp.slide.abs() < 0.001
+            && crate::bigpicture::handoff::focused(ui.ctx())
+            && !f.app.prefs.bigpicture_instant_menus && !paint::is_reduced_motion_ctx(ui.ctx());
+        let scope = uncovered.then(|| Id::new(("mt14-search", self.owner.account,
+            self.owner.language, self.owner.country.as_deref(), self.owner.online, self.owner.demo,
+            self.owner.store_allowed, bp.page_since.to_bits(), epoch, &query,
+            visibility.as_ref().map(|v| (v.owner, v.revision)))));
+        let interrupt = bp.focus.moved
+            || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
+            || content_transition::pointer_or_key(ui.ctx())
+            || f.x || f.y || f.lt || f.rt || f.start || f.stick_scroll.abs() > 0.0;
+        let body = ui.clip_rect().intersect(Rect::from_min_max(
+            pos2(viewport.left(), pill_bounds.bottom()), viewport.right_bottom()));
+        let (transition, block_pointer) = BodyPaint::begin(ui, Id::new("mt14-search"), scope,
+            visibility.as_ref().map(|v| &v.hidden), viewport, body,
+            f.now, self.ext.tab as u32, switch, interrupt);
+        let outgoing = switched && transition.as_ref().is_some_and(BodyPaint::is_start);
         if switched {
-            self.ext.tab = next_tab;
-            self.visit.scope = next_tab.projection_scope();
+            // Paint the exiting tab once with its own original projection
+            // and no body activation. Commit selection once, before save.
+            if !outgoing {
+                self.ext.tab = next_tab;
+                self.visit.scope = next_tab.projection_scope();
+            }
             ui.ctx().request_repaint();
         }
 
-        let browse = browse && !switched;
+        let browse = browse && !switched && !block_pointer;
         let activate = browse && self.accepts_inputs();
         let previous_anchor = self.visit.focus_anchor();
         let mut focus_candidates: [Option<FocusAnchor>; 2] = [None, None];
@@ -1310,6 +1341,13 @@ impl Entry {
                 bp.preferred = Some(fallback);
                 ui.ctx().request_repaint();
             }
+        }
+        if outgoing {
+            self.ext.tab = next_tab;
+            self.visit.scope = next_tab.projection_scope();
+        }
+        if let Some(transition) = transition {
+            transition.finish(ui, bp.page() != Page::Search || bp.search_osk_open);
         }
         self.save(ui);
         y - top + 20.0 * s

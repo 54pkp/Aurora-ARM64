@@ -955,6 +955,7 @@ pub(crate) fn isolate_forgotten_account(
 }
 
 pub(crate) fn forget_saved_account(app: &mut SteamApp, account: &str, owner: u64) {
+    if client::store::qa_transfers_active() { return; }
     client::store::remove(account);
     app.saved = client::store::load();
     if owner != 0 {

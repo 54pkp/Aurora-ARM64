@@ -44,6 +44,7 @@ pub(crate) mod web_input;
 mod paint;
 mod qa_cover;
 pub(crate) use steam_skin_switch::is_steam_skin_ctx;
+pub(crate) use paint::is_reduced_motion_ctx;
 pub(crate) mod perf_hud_layout;
 pub(crate) mod pin_modal;
 mod pinyin;
@@ -387,6 +388,8 @@ pub struct BigPicture {
     /// When the page changed, and from which side it slides in (-1, 0, 1).
     page_since: f64,
     slide: f32,
+    top_level_motion: TopLevelMotion,
+    top_level_input: TopLevelInputFence,
     menu: Option<menu::Menu>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin: odin::GameMenu,
@@ -606,6 +609,8 @@ impl BigPicture {
                 Some(input::spawn(ctx.clone()))
             },
             slide: 0.0,
+            top_level_motion: TopLevelMotion::default(),
+            top_level_input: TopLevelInputFence::default(),
             skin: steam_skin_switch::SteamSkinSwitcher::load_default(),
             pin_controller: Some(system::family_pin::PinLockController::load_from_disk(
                 pin_modal::current_unix_secs(),
@@ -3094,6 +3099,7 @@ impl BigPicture {
             || self.game_gear_menu.is_some()
             || self.library_filter_drawer.is_some();
         let page = self.page();
+        let input_page_epoch = self.page_focus_epoch;
         let chat = matches!(page, Page::Chat(_));
         let was_composing = chat && self.osk.composing();
         // The compositor need not repeat a preedit on the next frame. Never store IME text.
@@ -3127,6 +3133,51 @@ impl BigPicture {
         };
         self.osk.allow_pinyin(!activate_open && i18n::language() == i18n::Lang::SimplifiedChinese);
         let osk_active = self.osk_open() && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog;
+        // MT01 transforms paint, not its live hit rectangles. Fence input
+        // against the last DISPLAYED pose, even if its deadline expired or
+        // reduce-motion changed before the next paint. A pointer/key gesture
+        // which began under that pose stays retired through its release.
+        let top_input_owner = self.is_steam_skin() && !self.in_game()
+            && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
+            && !self.launch_dialog && !self.guide_chord_sheet && self.shortcut_picker.is_none();
+        let top_unsettled = top_input_owner && self.top_level_motion.input_unsettled(
+            self.page_focus_epoch, now - self.page_since, !reduced_motion && top_level_route(&page),
+        );
+        let (top_pointer, top_confirm_keys) = ctx.input(|i| (
+            GestureEdges {
+                down: i.pointer.any_down(), pressed: i.pointer.any_pressed(),
+                released: i.pointer.any_released(),
+            },
+            GestureEdges {
+                down: i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space),
+                pressed: i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space),
+                released: i.key_released(egui::Key::Enter) || i.key_released(egui::Key::Space),
+            },
+        ));
+        let top_input = self.top_level_input.observe(
+            ctx.cumulative_frame_nr(), top_unsettled, top_pointer, top_confirm_keys,
+        );
+        // Raw keyboard/pointer events have already reached egui's state.
+        // Strip retired raw events as well as disabling the actual live
+        // body below; there must be no press/release leak into a later pass.
+        if top_input.pointer {
+            ctx.stop_dragging();
+            ctx.input_mut(|i| i.events.retain(|event| {
+                !matches!(event, egui::Event::PointerButton { .. } | egui::Event::Touch { .. })
+            }));
+        }
+        if top_input.confirm_keys {
+            ctx.input_mut(|i| i.events.retain(|event| {
+                !matches!(event, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, .. })
+            }));
+        }
+        // The release/pass fence must have one subsequent enabled frame,
+        // but don't create a continuous repaint while a gesture is held.
+        if (top_input.pointer && !top_pointer.down)
+            || (top_input.confirm_keys && !top_confirm_keys.down)
+        {
+            ctx.request_repaint();
+        }
         let mut submit = false;
 
         let field_focused = if activate_open {
@@ -3229,6 +3280,16 @@ impl BigPicture {
                 }
             }
         }
+        // Settle on the first input edge, but do not reinterpret an A/click
+        // aimed at the previous image as an action on the unseen new page.
+        // Keep B/Back, Guide and QAM on their existing routing paths.
+        if top_input_owner && top_input.unsettled
+            && (!presses.is_empty() || top_pointer.any() || top_confirm_keys.any())
+        {
+            self.top_level_motion = TopLevelMotion::default();
+            ctx.request_repaint();
+        }
+        presses.retain(|(press, from_keys)| !top_input.blocks_press(*press, *from_keys, top_input_owner));
         if settings::input_test(self, ui, &t, s, &presses, app.prefs.bigpicture_swap_ab) {
             return;
         }
@@ -3566,7 +3627,9 @@ impl BigPicture {
             self.submitted = self.query.trim().to_string();
         }
         // The page changed this frame: a move meant for the old one is dropped.
-        if self.page() != page {
+        if self.page() != page || (steam_launcher && top_level_route(&self.page())
+            && self.page_focus_epoch != input_page_epoch)
+        {
             dir = None;
             press = false;
             // A back/shoulder press can land on an actionable page.
@@ -3663,7 +3726,7 @@ impl BigPicture {
         let mut overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open
             || settings_dropdown_frame.blocks_background;
         let before = self.focus.current;
-        if overlay_blocks_bg {
+        if overlay_blocks_bg || top_input.pointer {
             self.focus.pause_frame();
         } else {
             self.focus.begin(ui, dir, press);
@@ -3717,7 +3780,7 @@ impl BigPicture {
         } else {
             ((scroll_pos - 12.0 * s) / (top_h * 0.85).max(1.0)).clamp(0.0, 1.0)
         };
-        let reduced_motion = app.prefs.bigpicture_instant_menus;
+        let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
         if reduced_motion {
             self.bar_hide = target_hide;
         } else {
@@ -3731,12 +3794,48 @@ impl BigPicture {
             }
         }
 
-        // Pages slide and fade in.
-        let e = motion_since(ui, self.page_since, 0.32, reduced_motion);
-        let dx = (1.0 - e) * 80.0 * s * self.slide;
-        let mut content = paint::faded(ui, screen, e.max(0.0));
+        // Steam TopLevelTransition paints the native page once at its real
+        // input geometry. The optional outgoing picture contains no handlers.
+        let top_elapsed=now-self.page_since;
+        let top_enabled=steam_skin && self.active && !self.in_game() && !overlay_blocks_bg
+            && !self.launch_dialog && self.game_gear_menu.is_none() && self.shortcut_picker.is_none()
+            && !self.guide_chord_sheet && ui.is_enabled() && ui.is_visible() && ui.is_rect_visible(view)
+            && handoff::focused(&ctx) && !reduced_motion && !app.exiting
+            && !self.settings.ensure_accessibility_loaded().high_contrast
+            && !steam_ui::modals::zoo::motion_low_power() && top_level_route(&self.page())
+            && !top_input.pointer && !top_input.confirm_keys && !top_pointer.any();
+        let top_scope=top_enabled.then_some(TopLevelScope{
+            owner:(app.state.steam_id,app.state.phase==client::state::Phase::LoggedIn),
+            pane:view,pixels_per_point:ctx.pixels_per_point(),layer:ui.layer_id(),
+        });
+        self.top_level_motion.observe(top_scope,self.page_focus_epoch,ctx.cumulative_frame_nr(),top_elapsed);
+        let (top_exit,top_enter)=if self.top_level_motion.sliding {
+            top_level_poses(top_elapsed)
+        } else {(None,TopLevelPose::SETTLED)};
+        // The first animated frame can begin after input navigation. Even
+        // if a widget's own handler checks raw focus, there is no live press
+        // or shortcut behind a translated/transparent page. Disable the
+        // real page Ui without dimming the animation's authored paint.
+        let top_block_body = self.top_level_motion.sliding || top_input.blocks_activation();
+        if top_input.unsettled && !self.top_level_motion.sliding {
+            // A last translated frame can precede this settled paint. The
+            // block is retired when a subsequent frame is actually painted.
+            ctx.request_repaint();
+        }
+        if top_block_body {
+            self.focus.pause_frame();
+            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+            stick_scroll = 0.0;
+        }
+        // Legacy Aurora retains its own slide. Steam keeps the exact same
+        // page/scroll/input coordinates and applies its CSS pose to paint.
+        let e=if steam_skin {top_enter.alpha} else {motion_since(ui,self.page_since,0.32,reduced_motion)};
+        let dx=if steam_skin {0.0} else {(1.0-e)*80.0*s*self.slide};
+        let mut content=paint::faded(ui,screen,if steam_skin {1.0} else {e.max(0.0)});
         if overlay_blocks_bg {
             content.disable();
+        } else if top_block_body {
+            disable_top_level_ui(&mut content);
         }
         let clip_top = if steam_skin {
             screen.top()
@@ -3786,9 +3885,56 @@ impl BigPicture {
         // Capture the actual painted visit after any input-time navigation.
         let painted_page = self.page();
         let painted_focus_epoch = self.page_focus_epoch;
+        let motion_layer=content.layer_id();
+        let top_paint=self.top_level_motion.scope.is_some().then(||ctx.graphics_mut(|g| {
+            let list=g.entry(motion_layer);
+            let start=list.next_idx();
+            if let Some(pose)=top_exit {
+                for saved in &self.top_level_motion.outgoing {
+                    let mut entry=saved.clone();
+                    top_level_pose_shape(&mut entry,screen,pose);
+                    if entry.clip_rect.is_positive() && !matches!(entry.shape,egui::Shape::Noop) {
+                        let idx=list.add(entry.clip_rect,entry.shape);
+                        list.mutate_shape(idx,|item|item.transform_after_tessellation=entry.transform_after_tessellation);
+                    }
+                }
+            }
+            (start,list.next_idx())
+        }));
         let height = screens::draw(self, &mut content, &mut f, pos);
         let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
+        if let Some((start,live))=top_paint {
+            if overlay_blocks_bg || !self.active || self.launch_dialog
+                || !self.page_focus_frame_current(&painted_page,painted_focus_epoch) {
+                // A draw-time navigation or new cover retires old visuals.
+                ctx.graphics_mut(|g| {
+                    let list=g.entry(motion_layer);
+                    for i in start.0..live.0 {
+                        list.mutate_shape(egui::layers::ShapeIdx(i),|s|s.shape=egui::Shape::Noop);
+                    }
+                });
+                self.top_level_motion=TopLevelMotion::default();
+            } else {
+                self.top_level_motion.painted=ctx.graphics_mut(|g| {
+                    let list=g.entry(motion_layer);
+                    let end=list.next_idx().0;
+                    if top_enter!=TopLevelPose::SETTLED {
+                        for i in live.0..end {
+                            list.mutate_shape(egui::layers::ShapeIdx(i),|s|top_level_pose_shape(s,screen,top_enter));
+                        }
+                    }
+                    if end.saturating_sub(start.0)>1024 { return Vec::new(); }
+                    list.all_entries().skip(start.0)
+                        .filter(|s| s.clip_rect.is_positive() && !matches!(s.shape,egui::Shape::Noop)
+                            && steam_ui::modals::zoo::native_shape_can_animate(&s.shape))
+                        .cloned().collect()
+                });
+                if self.top_level_motion.sliding && top_elapsed<0.8 {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64((0.8-top_elapsed).min(1.0/60.0).max(0.0)));
+                }
+            }
+        }
         if self.pin_controller.as_ref().map(|c| c.policy()) != pin_policy_before {
             self.persist_pin_controller();
         }
@@ -3862,6 +4008,10 @@ impl BigPicture {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             if overlay_blocks_bg {
                 bar_ui.disable();
+            } else if top_input.pointer {
+                // A held pointer can cross into the stationary chrome; do not
+                // turn its release into a fresh navigation action there.
+                disable_top_level_ui(&mut bar_ui);
             }
             self.top_bar(&mut bar_ui, &mut f, screen, top_h, -top_h * self.bar_hide);
         }
@@ -4083,6 +4233,9 @@ impl BigPicture {
             }
         } else {
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+            if top_input.pointer {
+                disable_top_level_ui(&mut hint_ui);
+            }
             let hints = f.app.prefs.bigpicture_hints;
             if settings::draw_settings_dropdown(
                 self, ui, &mut f, drawer_screen, &settings_dropdown_frame,
@@ -4105,6 +4258,11 @@ impl BigPicture {
                 }
                 self.hint_bar(&mut hint_ui, &mut f, screen);
             }
+        }
+        if top_block_body && self.pointer_hint.is_some_and(top_level_activation) {
+            // Footer/body synthesized activation is also a stale edge. Never
+            // let it enter the queued presses of the next settled frame.
+            self.pointer_hint = None;
         }
         if !self.active {
             return;
@@ -4136,7 +4294,8 @@ impl BigPicture {
                 self.active_glyph_family(pad_mode),
             );
         }
-        self.intro(ui, &t, screen, s, now, f.app.demo, f.app.prefs.bigpicture_instant_menus);
+        let intro_reduced_motion=paint::is_reduced_motion_ctx(ui.ctx());
+        self.intro(ui, &t, screen, s, now, f.app.demo, intro_reduced_motion);
 
         if self.quick_access.is_some() { self.level_hud.clear(); }
         if !self.in_game() {
@@ -4238,7 +4397,7 @@ impl BigPicture {
             }
         }
 
-        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+        let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
         if let Page::Game(id) | Page::GameManage(id) | Page::GameLanguage(id) = self.page() {
             let e = motion_since(ui, self.page_since, 0.7, reduced_motion);
             let rect = paint::grow(screen, 1.0 + (1.0 - e) * 0.04);
@@ -4578,7 +4737,7 @@ impl BigPicture {
         }
         // The selected tab's fill, underline and focus outline share one animation.
         let target = tabs[self.tab.index()].0;
-        let cur = if f.app.prefs.bigpicture_instant_menus {
+        let cur = if paint::is_reduced_motion_ctx(ui.ctx()) {
             target
         } else {
             let dt = ui.input(|i| i.stable_dt.min(0.1));
@@ -4801,6 +4960,314 @@ pub(crate) fn motion_duration(secs: f32, reduced_motion: bool) -> f32 {
         0.0
     } else {
         secs.max(0.0)
+    }
+}
+
+// MT01, TopLevelTransition (mod 26030). Only ordinary native, non-editor
+// launcher routes are eligible for an outgoing visual. No old private
+// dialogs, OSK, account settings, embedded browser, or chat are replayed.
+fn top_level_route(page: &Page) -> bool {
+    matches!(page, Page::Tab(Tab::Home | Tab::Library | Tab::Store)
+        | Page::Game(_) | Page::StoreApp(_) | Page::News(..))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TopLevelPose { scale: f32, alpha: f32 }
+impl TopLevelPose {
+    const SETTLED: Self=Self{scale:1.0,alpha:1.0};
+}
+
+fn top_level_poses(elapsed: f64) -> (Option<TopLevelPose>,TopLevelPose) {
+    use steam_ui::modals::zoo::css_motion_progress;
+    if !(0.0..0.8).contains(&elapsed) { return (None,TopLevelPose::SETTLED); }
+    if elapsed<0.2 {
+        let p=css_motion_progress((elapsed/0.2) as f32,0.6,0.0,1.0,1.0);
+        return (Some(TopLevelPose{scale:1.0-0.05*p,alpha:1.0-p}),
+            TopLevelPose{scale:0.95,alpha:0.0});
+    }
+    let p=css_motion_progress(((elapsed-0.2)/0.6) as f32,0.0,0.0,0.1,1.0);
+    (None,TopLevelPose{scale:0.95+0.05*p,alpha:p})
+}
+
+#[derive(Clone,Copy,PartialEq)]
+struct TopLevelScope {
+    owner: (SteamId,bool),
+    pane: Rect,
+    pixels_per_point: f32,
+    layer: egui::LayerId,
+}
+
+// A paint-only transition must not inherit a controller activation or a
+// pointer release from a prior visible picture. Keep gesture retirement
+// independent of TopLevelMotion, which can reset on any owner/route change.
+#[derive(Clone, Copy, Debug, Default)]
+struct GestureEdges {
+    down: bool,
+    pressed: bool,
+    released: bool,
+}
+impl GestureEdges {
+    fn any(self) -> bool {
+        self.down || self.pressed || self.released
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TopLevelInputBlock {
+    unsettled: bool,
+    pointer: bool,
+    confirm_keys: bool,
+}
+impl TopLevelInputBlock {
+    fn blocks_activation(self) -> bool {
+        self.unsettled || self.pointer || self.confirm_keys
+    }
+
+    fn blocks_press(self, press: Press, from_keys: bool, page_owner: bool) -> bool {
+        top_level_activation(press)
+            && ((page_owner && (self.unsettled || self.pointer))
+                || (from_keys && self.confirm_keys))
+    }
+}
+
+#[derive(Default)]
+struct TopLevelInputFence {
+    unsettled_frame: Option<u64>,
+    pointer_frame: Option<u64>,
+    key_frame: Option<u64>,
+    pointer_held: bool,
+    key_held: bool,
+}
+impl TopLevelInputFence {
+    fn observe(
+        &mut self, frame: u64, unsettled: bool, pointer: GestureEdges, keys: GestureEdges,
+    ) -> TopLevelInputBlock {
+        // Keep the block for all egui passes of the same frame, even when an
+        // early pass already settled the animation or consumed the release.
+        let unsettled = unsettled || self.unsettled_frame == Some(frame);
+        self.unsettled_frame = unsettled.then_some(frame);
+        let pointer_pending = self.pointer_held || self.pointer_frame == Some(frame);
+        let key_pending = self.key_held || self.key_frame == Some(frame);
+        // If a new gesture begins while another retired gesture still owns
+        // the frame, its activation was also suppressed. Retire its release
+        // too, rather than allowing a mixed touch+Enter to leak next frame.
+        let retiring = unsettled || pointer_pending || key_pending;
+        let pointer_block = pointer_pending || (retiring && pointer.any());
+        let key_block = key_pending || (retiring && keys.any());
+        self.pointer_frame = pointer_block.then_some(frame);
+        self.key_frame = key_block.then_some(frame);
+        self.pointer_held = pointer_block && pointer.down;
+        self.key_held = key_block && keys.down;
+        TopLevelInputBlock { unsettled, pointer: pointer_block, confirm_keys: key_block }
+    }
+}
+
+fn top_level_activation(press: Press) -> bool {
+    matches!(press, Press::A | Press::X | Press::Y | Press::Lt | Press::Rt
+        | Press::Start | Press::ToggleOsk)
+}
+
+fn disable_top_level_ui(ui: &mut Ui) {
+    let opacity = ui.opacity();
+    ui.disable();
+    ui.set_opacity(opacity);
+}
+
+#[derive(Default)]
+struct TopLevelMotion {
+    scope: Option<TopLevelScope>,
+    epoch: u64,
+    frame: u64,
+    // One bounded last *displayed* paint, not a second execution of pages.
+    painted: Vec<egui::epaint::ClippedShape>,
+    outgoing: Vec<egui::epaint::ClippedShape>,
+    sliding: bool,
+}
+impl TopLevelMotion {
+    fn input_unsettled(&self, epoch: u64, elapsed: f64, can_start: bool) -> bool {
+        // Sliding means the last visible paint was not settled. Do not
+        // infer that it changed just because the clock crossed its deadline.
+        self.sliding || (can_start && self.scope.is_some() && self.epoch != epoch
+            && !self.painted.is_empty() && (0.0..0.8).contains(&elapsed))
+    }
+
+    fn observe(&mut self,scope: Option<TopLevelScope>,epoch:u64,frame:u64,elapsed:f64) {
+        if scope.is_none() || scope!=self.scope || frame<self.frame || frame>self.frame.saturating_add(1) {
+            *self=Self{scope,epoch,frame,..Self::default()};
+            return;
+        }
+        self.frame=frame;
+        if self.epoch!=epoch {
+            self.epoch=epoch;
+            self.outgoing=std::mem::take(&mut self.painted);
+            self.sliding=!self.outgoing.is_empty();
+        }
+        if !(0.0..0.8).contains(&elapsed) {
+            self.sliding=false;
+            self.outgoing.clear();
+        } else if elapsed>=0.2 {
+            self.outgoing.clear();
+        }
+    }
+}
+
+#[test]
+fn w112_top_level_mt01_retires_held_pointer_and_confirm_through_release() {
+    let mut fence = TopLevelInputFence::default();
+    let idle = GestureEdges::default();
+    let down = GestureEdges { down: true, pressed: true, released: false };
+    let held = GestureEdges { down: true, ..idle };
+    let up = GestureEdges { released: true, ..idle };
+
+    // A pristine reduced-motion / settled page takes a fresh input immediately.
+    let open = fence.observe(1, false, down, down);
+    assert!(!open.blocks_activation());
+    assert!(!open.blocks_press(Press::A, false, true));
+
+    // On a translated/transparent picture, no activation reaches the new
+    // page, including through a second pass which already settled the motion.
+    let blocked = fence.observe(2, true, down, down);
+    assert!(blocked.unsettled && blocked.pointer && blocked.confirm_keys);
+    for press in [Press::A, Press::X, Press::Y, Press::Start] {
+        assert!(blocked.blocks_press(press, false, true));
+        assert!(blocked.blocks_press(press, true, true));
+    }
+    for press in [Press::B, Press::Guide, Press::QuickAccess, Press::Move(Dir::Right)] {
+        assert!(!blocked.blocks_press(press, false, true));
+        assert!(!blocked.blocks_press(press, true, true));
+    }
+    let same_pass = fence.observe(2, false, held, held);
+    assert!(same_pass.unsettled && same_pass.pointer && same_pass.confirm_keys);
+
+    // New scene may now be fully opaque, reduce-motion toggled or B may
+    // have popped it. Old physical release still cannot become a click.
+    let after_snap = fence.observe(3, false, held, held);
+    assert!(!after_snap.unsettled && after_snap.pointer && after_snap.confirm_keys);
+    assert!(after_snap.blocks_press(Press::A, true, false));
+    let release = fence.observe(4, false, up, up);
+    assert!(release.pointer && release.confirm_keys);
+    let second_pass = fence.observe(4, false, idle, idle);
+    assert!(second_pass.pointer && second_pass.confirm_keys);
+    let fresh = fence.observe(5, false, down, down);
+    assert!(!fresh.blocks_activation());
+    assert!(!fresh.blocks_press(Press::A, false, true));
+
+    // One-frame controller A without touch cannot be replayed in a
+    // subsequent egui pass; a new A next frame is allowed.
+    let mut fence = TopLevelInputFence::default();
+    assert!(fence.observe(8, true, idle, idle).blocks_press(Press::A, false, true));
+    assert!(fence.observe(8, false, idle, idle).blocks_press(Press::A, false, true));
+    assert!(!fence.observe(9, false, idle, idle).blocks_press(Press::A, false, true));
+
+    // A held touch and a newly pressed Enter overlap the first settled
+    // frame. Release of the touch alone must not unretire that Enter.
+    let mut fence = TopLevelInputFence::default();
+    assert!(fence.observe(10, true, down, idle).pointer);
+    let mixed = fence.observe(11, false, up, down);
+    assert!(mixed.pointer && mixed.confirm_keys);
+    let keys_only = fence.observe(12, false, idle, held);
+    assert!(!keys_only.pointer && keys_only.blocks_press(Press::A, true, true));
+    assert!(fence.observe(13, false, idle, up).confirm_keys);
+    assert!(!fence.observe(14, false, idle, idle).blocks_activation());
+}
+
+#[test]
+fn w112_top_level_mt01_disabled_body_prevents_focus_and_pointer_activation() {
+    let ctx = egui::Context::default();
+    let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 50.0));
+    let id = Id::new("mt01-live-hidden-body");
+    let mut focus = Focus::default();
+    focus.current = Some(id);
+    let mut fence = TopLevelInputFence::default();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: rect.center(), button: egui::PointerButton::Primary,
+        pressed, modifiers: egui::Modifiers::NONE,
+    };
+    for (frame, events, unsettled, allow_a, expected) in [
+        (1, vec![], false, false, false), // seed real widget hit geometry
+        (2, vec![button(true)], true, true, false), // hidden body, press
+        (3, vec![button(false)], false, true, false), // settled paint, retired release
+        (4, vec![], false, false, false), // enabled layout re-registered
+        (5, vec![], false, true, true), // fresh A now permitted
+    ] {
+        let mut result = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let edges = ui.input(|i| GestureEdges {
+                down: i.pointer.any_down(), pressed: i.pointer.any_pressed(),
+                released: i.pointer.any_released(),
+            });
+            let block = fence.observe(frame, unsettled, edges, GestureEdges::default());
+            let opacity = ui.opacity();
+            if block.blocks_activation() {
+                focus.pause_frame();
+                disable_top_level_ui(ui);
+                assert!(!ui.is_enabled());
+                assert_eq!(ui.opacity(), opacity);
+            } else {
+                focus.begin(ui, None, allow_a && !block.blocks_press(Press::A, false, true));
+            }
+            let hit = focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+            assert_eq!(hit.activated, expected, "frame {frame}");
+            focus.end(&[id], id);
+        });
+        result.textures_delta.clear();
+    }
+}
+
+#[test]
+fn w113_top_level_mt01_pose_scope_and_terminal_repaint_gate() {
+    let (old,new)=top_level_poses(0.0);
+    assert_eq!(old,Some(TopLevelPose::SETTLED));
+    assert_eq!(new,TopLevelPose{scale:0.95,alpha:0.0});
+    let (old,new)=top_level_poses(0.1);
+    assert!(old.unwrap().scale>0.95 && old.unwrap().alpha<1.0);
+    assert_eq!(new.alpha,0.0);
+    assert_eq!(top_level_poses(0.2).0,None);
+    let (_,new)=top_level_poses(0.5);
+    assert!(new.scale>0.95 && new.scale<1.0 && new.alpha>0.0 && new.alpha<1.0);
+    for t in [0.8,1.0,f64::NAN,-1.0] {
+        assert_eq!(top_level_poses(t),(None,TopLevelPose::SETTLED));
+    }
+    assert!(top_level_route(&Page::Tab(Tab::Home)));
+    assert!(!top_level_route(&Page::GameManage(42)));
+    assert!(!top_level_route(&Page::Settings));
+    assert!(!top_level_route(&Page::Search));
+    let pane=Rect::from_min_size(pos2(0.0,0.0),vec2(100.0,100.0));
+    let scope=TopLevelScope{owner:(1,true),pane,pixels_per_point:1.0,layer:egui::LayerId::new(egui::Order::Middle,Id::new("top-test"))};
+    let capture=||vec![egui::epaint::ClippedShape::new(pane,egui::Shape::rect_filled(pane,0.0,Color32::WHITE))];
+    let mut motion=TopLevelMotion::default();
+    motion.observe(Some(scope),1,1,1.0);
+    motion.painted=capture();
+    assert!(motion.input_unsettled(2, 0.0, true));
+    assert!(!motion.input_unsettled(2, 0.0, false)); // reduced-motion, never started
+    motion.observe(Some(scope),2,2,0.0);
+    assert!(motion.sliding && !motion.outgoing.is_empty());
+    assert!(motion.input_unsettled(2, 1.0, false)); // previous paint still unsettled
+    motion.observe(Some(scope),2,3,0.2);
+    assert!(motion.sliding && motion.outgoing.is_empty());
+    motion.observe(Some(scope),2,4,0.8);
+    assert!(!motion.sliding);
+    assert!(!motion.input_unsettled(2, 0.8, false));
+    motion.painted=capture();
+    motion.observe(None,2,5,0.3);
+    assert!(motion.painted.is_empty() && motion.outgoing.is_empty() && !motion.sliding);
+    motion.observe(Some(scope),2,6,0.4);
+    assert!(!motion.sliding);
+    motion.painted=capture();
+    let changed=TopLevelScope{owner:(2,true),..scope};
+    motion.observe(Some(changed),3,7,0.0);
+    assert!(!motion.sliding && motion.painted.is_empty() && motion.outgoing.is_empty());
+}
+
+fn top_level_pose_shape(entry:&mut egui::epaint::ClippedShape,screen:Rect,pose:TopLevelPose) {
+    use steam_ui::modals::zoo::{native_shape_can_animate,fade_native_shape};
+    if !native_shape_can_animate(&entry.shape) { return; }
+    fade_native_shape(&mut entry.shape,pose.alpha);
+    if pose.scale!=1.0 {
+        let tx=egui::emath::TSTransform{
+            scaling:pose.scale,translation:screen.center().to_vec2()*(1.0-pose.scale),
+        };
+        entry.clip_rect=tx.mul_rect(entry.clip_rect).intersect(screen);
+        entry.transform_after_tessellation=tx*entry.transform_after_tessellation;
     }
 }
 

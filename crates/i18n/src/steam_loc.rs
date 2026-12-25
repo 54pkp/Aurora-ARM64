@@ -303,7 +303,7 @@ pub fn steam_loc_args(token: &str, fallback: &str, args: &[&str]) -> String {
 const GAME_MODE_FALLBACKS: &[(&str, [&str; 5])] = &[
     ("ActionButtonLabelMenu", ["Menu", "菜单", "Меню", "Menu", "Menú"]),
     ("AppProperties_Compat_SelectTool", ["Select compatibility tool", "选择兼容性工具", "Выбор средства совместимости", "Choisir l’outil de compatibilité", "Elegir herramienta de compatibilidad"]),
-    ("Button_AbortGame", ["Abort Game", "中止游戏", "Прервать запуск", "Interrompre le lancement", "Interrumpir inicio"]),
+    ("Button_AbortGame", ["Abort Game", "中止游戏", "Прервать игру", "Forcer la fermeture", "Cancelar partida"]),
     ("DisplayStatus_Percent_Fmt", ["%1$s%", "%1$s%", "%1$s %", "%1$s %", "%1$s %"]),
     ("Downloads_DetailedState_Downloading", ["Downloading data", "正在下载数据", "Получение данных", "Réception des données", "Descargando datos"]),
     ("Downloads_DetailedState_Downloading_Complete", ["Data downloaded", "数据下载完毕", "Данные загружены", "Données téléchargées", "Datos descargados"]),
@@ -626,6 +626,35 @@ mod tests {
             resolve_args(&empty, Lang::English, "#DisplayStatus_Percent_Fmt", "", &["28"]),
             "28%"
         );
+    }
+
+    #[test]
+    fn w112_mt34_abort_game_exact_five_language_fallback_and_installed_precedence() {
+        let cases = [
+            (Lang::English, "Abort Game"),
+            (Lang::SimplifiedChinese, "中止游戏"),
+            (Lang::Russian, "Прервать игру"),
+            (Lang::French, "Forcer la fermeture"),
+            (Lang::Spanish, "Cancelar partida"),
+        ];
+        assert_eq!(cases.len(), Lang::ALL.len());
+        for lang in Lang::ALL {
+            assert_eq!(cases.iter().filter(|case| case.0 == lang).count(), 1);
+        }
+        for (lang, expected) in cases {
+            let empty = load_catalog(None, lang, false);
+            assert!(empty.is_empty());
+
+            // Synthetic installed-bundle fixture: parse only, never read a
+            // vendor dictionary or alter the process's locale/cache.
+            let installed = parse_bundle(r#"{"Button_AbortGame":"fixture installed override"}"#).unwrap();
+            let unrelated = parse_bundle(r#"{"Unrelated":"fixture unrelated entry"}"#).unwrap();
+            for token in ["#Button_AbortGame", "Button_AbortGame"] {
+                assert_eq!(resolve(&empty, lang, token, "missing"), expected);
+                assert_eq!(resolve(&unrelated, lang, token, "missing"), expected);
+                assert_eq!(resolve(&installed, lang, token, "missing"), "fixture installed override");
+            }
+        }
     }
 
     #[test]

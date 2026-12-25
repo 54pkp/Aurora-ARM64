@@ -43,6 +43,27 @@ mod updater;
 mod wayland_activate;
 
 fn main() -> eframe::Result {
+    // Consume the two opt-ins at process entry. Helpers and launched games
+    // must never inherit a request to open this process's private queues.
+    let transfers = std::env::var_os("AURORA_QA_TRANSFER_DIR");
+    let cloud = std::env::var_os("AURORA_QA_CLOUD_DIR");
+    let isolated = transfers.is_some() || cloud.is_some();
+    if isolated {
+        if !cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            || (transfers.is_some() && cloud.is_some()) {
+            return Err(qa_scope_error());
+        }
+        // SAFETY: startup is still single-threaded. No callbacks, workers
+        // or other concurrent environment readers have been started.
+        unsafe {
+            std::env::remove_var("AURORA_QA_TRANSFER_DIR");
+            std::env::remove_var("AURORA_QA_CLOUD_DIR");
+        }
+        if std::env::var_os("AURORA_QA_TRANSFER_DIR").is_some()
+            || std::env::var_os("AURORA_QA_CLOUD_DIR").is_some() {
+            return Err(qa_scope_error());
+        }
+    }
     // Read process arguments once so normal GUI launches avoid repeated OS argv
     // scans and UTF-8 panics on the critical path to first frame.
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -50,7 +71,10 @@ fn main() -> eframe::Result {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(first) = raw_args.first().map(std::ffi::OsString::as_os_str) {
         if first.to_str().is_some_and(|s| s.starts_with("--odin-")) {
-            if client::odin_uri::handle_invocation(raw_args.iter().cloned(), |notice| {
+            if isolated && first != std::ffi::OsStr::new("--odin-default-zh-cn") {
+                return Err(qa_scope_error());
+            }
+            if !isolated && client::odin_uri::handle_invocation(raw_args.iter().cloned(), |notice| {
                 let _ = links::forward_to_running(notice, None);
             }) {
                 return Ok(());
@@ -98,6 +122,7 @@ fn main() -> eframe::Result {
 
     let flags = StartupFlags::parse(&raw_args);
     if flags.adwaita_helper {
+        if isolated { return Err(qa_scope_error()); }
         if let Err(error) = themes::adwaita::run_adwaita_helper() {
             eprintln!("Native Adwaita helper: {error}");
             std::process::exit(1);
@@ -121,15 +146,23 @@ fn main() -> eframe::Result {
             && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
             && std::env::var_os("AURORA_QA_STATE_FILE").is_some_and(|p| !p.is_empty()),
     ).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
-    // `--separate` runs a second copy (for previews and testing).
-    let separate = preview.is_some() || flags.separate;
-    if !separate {
+    if isolated {
+        let seed = match &persistence {
+            #[cfg(target_os = "linux")]
+            NativePersistence::OdinQa(file) => Some(file),
+            _ => None,
+        };
+        client::store::begin_qa_transfers(seed, transfers.as_deref(), cloud.as_deref())
+            .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+    }
+    // A validated QA queue belongs only to this process. Never dispatch
+    // this start to a resident, unisolated instance or apply its updates.
+    if let Some(request) = flags.primary_start_request(preview.is_some(), isolated) {
         // A `steam://` link (or a plain second launch) goes to the running copy.
         #[cfg(target_os = "linux")]
         let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
         #[cfg(not(target_os = "linux"))]
         let activation_token: Option<String> = None;
-        let request = flags.forward_request(preview.is_some());
         if links::forward_to_running(request, activation_token.as_deref()) {
             return Ok(());
         }
@@ -194,6 +227,10 @@ fn main() -> eframe::Result {
         bigpicture::steam_ui::chrome::set_glow_backdrop_enabled(&cc.egui_ctx, cc.gl.as_deref());
         Ok(Box::new(app::SteamApp::new(cc, link)))
     }))
+}
+
+fn qa_scope_error() -> eframe::Error {
+    eframe::Error::AppCreation(Box::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))
 }
 
 enum NativePersistence {
@@ -348,6 +385,10 @@ impl StartupFlags {
         }
         flags.big_picture_request = links::big_picture_request(args.iter().filter_map(|a| a.to_str()));
         flags
+    }
+
+    fn primary_start_request(&self, preview_active: bool, isolated: bool) -> Option<&str> {
+        (!preview_active && !self.separate && !isolated).then(|| self.forward_request(false))
     }
 
     fn forward_request<'a>(&'a self, preview_active: bool) -> &'a str {
@@ -709,6 +750,19 @@ mod startup_flag_tests {
         assert_eq!(flags, StartupFlags::default());
         assert_eq!(flags.forward_request(false), "show");
         assert_eq!(flags.forward_request(true), "show");
+    }
+
+    #[test]
+    fn w113_isolated_launch_skips_primary_forwarding_and_pending_update() {
+        for args in [&[][..], &["--bigpicture"][..], &["steam://rungameid/570"][..]] {
+            let flags = StartupFlags::parse(&os_args(args));
+            assert_eq!(flags.primary_start_request(false, false), Some(flags.forward_request(false)));
+            assert_eq!(flags.primary_start_request(false, true), None);
+            assert_eq!(flags.primary_start_request(true, false), None);
+        }
+        let separate = StartupFlags::parse(&os_args(&["--separate", "steam://open/downloads"]));
+        assert_eq!(separate.primary_start_request(false, false), None);
+        assert_eq!(separate.steam_link.as_deref(), Some("steam://open/downloads"));
     }
 
     #[test]

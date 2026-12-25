@@ -738,21 +738,6 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
     use super::super::steam_ui::modals::{confirm_card_width, zoo};
     let steam_skin = f.is_steam_skin();
     let view = f.view.intersect(ui.clip_rect());
-    let (mut left, mut width, mut y, dismissed_outside) = if steam_skin {
-        let s = f.s;
-        let card_w = confirm_card_width(f.view, s);
-        let pad = (24.0 * s).min(card_w * 0.08);
-        let card_h = (f.view.height() - 48.0 * s).clamp(240.0 * s, 520.0 * s);
-        let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-        let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, ui.is_enabled());
-        let mut cy = card.top() + pad;
-        let inner_w = (card.width() - 2.0 * pad).max(1.0);
-        zoo::paint_zoo_section_heading(ui.painter(), card.left() + pad, &mut cy, inner_w, t!("Uninstall"), true, s);
-        (card.left() + pad, inner_w, cy, chrome.dismissed_outside)
-    } else {
-        (f.view.left() + f.pad, f.view.width() - f.pad * 2.0, f.view.top() + f.pad, false)
-    };
-    let _ = (&mut left, &mut width);
     let Some(mut panel)=bp.manage.retire.take() else{
         bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
     };
@@ -813,6 +798,31 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
     }
     if let Some(next)=next{panel.state=next;panel.fresh=true;}
     let fresh=std::mem::take(&mut panel.fresh);
+    // The actual reviewed phase must be known before crediting a presentation:
+    // a new Ready row cannot inherit a Loading/Failed/other-copy frame.
+    let _entrance;
+    let (left, width, mut y, dismissed_outside, action_ready, action_clip) = if steam_skin {
+        let s = f.s;
+        let card_w = confirm_card_width(f.view, s);
+        let pad = (24.0 * s).min(card_w * 0.08);
+        let card_h = (f.view.height() - 48.0 * s).clamp(240.0 * s, 520.0 * s);
+        let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
+        let active = ui.is_enabled() && bp.menu.is_none() && bp.quick_access.is_none()
+            && !bp.launch_dialog && super::super::handoff::focused(ui.ctx());
+        let identity = Id::new((panel.owner,id,bp.page_focus_epoch,"retirement")).with((
+            &panel.game.library,&panel.game.install_dir,std::mem::discriminant(&panel.state),
+            idle,card.left().to_bits(),card.top().to_bits(),card.width().to_bits(),card.height().to_bits(),
+        ));
+        let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,view,card,s,active,identity,true,1.0);
+        let ready = entrance.confirmation_allowed() && ui.ctx().current_pass_index()==0;
+        _entrance=entrance;
+        let mut cy = card.top() + pad;
+        let inner_w = (card.width() - 2.0 * pad).max(1.0);
+        zoo::paint_zoo_section_heading(ui.painter(), card.left() + pad, &mut cy, inner_w, t!("Uninstall"), true, s);
+        (card.left() + pad, inner_w, cy, chrome.dismissed_outside, ready, card.intersect(view))
+    } else {
+        (f.view.left() + f.pad, f.view.width() - f.pad * 2.0, f.view.top() + f.pad, false, true, view)
+    };
     let cancel=Id::unique(("bp-manage-uninst-cancel",id));
     if fresh{begin_fresh_confirm_focus(&mut bp.focus,ui,cancel,&mut bp.preferred);}
     repair_text_at(ui,f,left,&mut y,width,&format!("{}: {}",t!("Uninstall"),panel.game.install_dir.display()));
@@ -824,7 +834,10 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
         bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
     }
     match &panel.state {
-        Retirement::Ready(_)=>if repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("retain"),t!("Unregister this copy and retain files"),idle&&!fresh,true){
+        Retirement::Ready(_)=>{
+            let row_ready = !steam_skin || retirement_affirmative_ready(action_ready,action_clip,left,y,width,f.s);
+            let hit = repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("retain"),t!("Unregister this copy and retain files"),idle&&!fresh,true);
+            if row_ready && hit {
             let old=std::mem::replace(&mut panel.state,Retirement::Failed(t!("Busy").into()));
             if let Retirement::Ready(review)=old{
                 let(tx,rx)=std::sync::mpsc::channel();let repaint=ui.ctx().clone();
@@ -833,18 +846,27 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
                 }).is_ok(){panel.state=Retirement::Running(rx);}
                 panel.fresh=true;
             }
+            }
         },
         Retirement::Checking(path)|Retirement::Complete(path)=>{
             let done=matches!(&panel.state,Retirement::Complete(_));
             repair_text_at(ui,f,left,&mut y,width,if done{t!("Selected copy removed; other installations verified.")}else{t!("Awaiting a complete library rescan.")});
             repair_text_at(ui,f,left,&mut y,width,&path.display().to_string());
-            if !done && repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("rescan"),t!("Rescan libraries"),!fresh,false){
+            let row_ready = !steam_skin || retirement_affirmative_ready(action_ready,action_clip,left,y,width,f.s);
+            if !done && repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("rescan"),t!("Rescan libraries"),!fresh,false) && row_ready {
                 f.actions.push(extensions::Action::ReloadLocal);
             }
         }
-        Retirement::Failed(e)=>{repair_text_at(ui,f,left,&mut y,width,e);if repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("retry-scan"),t!("Rescan libraries"),!fresh,false){f.actions.push(extensions::Action::ReloadLocal);}}
+        Retirement::Failed(e)=>{
+            repair_text_at(ui,f,left,&mut y,width,e);
+            let row_ready = !steam_skin || retirement_affirmative_ready(action_ready,action_clip,left,y,width,f.s);
+            if repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("retry-scan"),t!("Rescan libraries"),!fresh,false) && row_ready {
+                f.actions.push(extensions::Action::ReloadLocal);
+            }
+        }
         _=>repair_text_at(ui,f,left,&mut y,width,t!("Checking…")),
     }
+    if steam_skin && !action_ready { bp.focus.take_press(); }
     bp.manage.retire=Some(panel);(y-top).max(f.view.height())
 }
 
@@ -881,6 +903,13 @@ impl RepairPanel {
         self.confirming=false;
     }
 }
+// Match the actual Focus hit geometry. A partially clipped affirmative row
+// cannot dispatch even if Focus has retained its id from a preceding frame.
+fn retirement_affirmative_ready(ready:bool,clip:Rect,left:f32,y:f32,width:f32,scale:f32)->bool {
+    let rect=Rect::from_min_size(pos2(left,y),vec2(width,(54.0*scale).max(44.0)));
+    ready && rect.is_positive() && clip.contains_rect(rect)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repair_row_at(bp:&mut BigPicture,ui:&Ui,f:&Frame,left:f32,y:&mut f32,width:f32,row:Id,label:&str,enabled:bool,danger:bool)->bool{
     let rect=Rect::from_min_size(pos2(left,*y),vec2(width,(54.0*f.s).max(44.0)));
@@ -959,6 +988,37 @@ pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w112_retirement_d01_requires_presented_ready_row_and_unclipped_geometry() {
+        use super::super::super::steam_ui::modals::zoo;
+        let ctx=egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.0,540.0));
+        let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
+        let id=Id::new("retire-fixture-positive");
+        let mut focus=Focus::default();
+        let mut run=|time,phase,press,clip_row| {
+            let mut accepted=false;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(time),focused:true,..Default::default()},|ui| {
+                let (shown,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,true,Id::new(("synthetic-phase",phase)),true,1.0);
+                let x=shown.left()+24.0; let y=shown.top()+100.0; let w=shown.width()-48.0;
+                let rect=Rect::from_min_size(pos2(x,y),vec2(w,54.0));
+                focus.current=Some(id); focus.begin(ui,None,press);
+                let hit=focus.item(ui,id,rect,screen,Place::Page);
+                let clip=if clip_row {Rect::from_min_max(shown.min,pos2(shown.right(),y+10.0))} else {shown};
+                accepted=hit.activated && retirement_affirmative_ready(guard.confirmation_allowed(),clip,x,y,w,1.0);
+                if !guard.confirmation_allowed(){focus.take_press();}
+            });
+            out.textures_delta.clear(); accepted
+        };
+        assert!(!run(1.0,0,true,false));
+        run(1.016,0,false,false); run(1.032,0,false,false);
+        assert!(!run(1.048,1,true,false),"new Ready phase cannot inherit Loading review");
+        assert!(!run(1.064,1,false,false),"no replay");
+        assert!(!run(1.08,1,true,true),"clipped target");
+        assert!(run(1.096,1,true,false),"fresh affirmative after correct review");
+    }
 
     #[test]
     fn inline_confirm_fresh_rows_survive_shared_page_end_and_next_direction() {

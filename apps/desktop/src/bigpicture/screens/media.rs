@@ -42,7 +42,7 @@ fn media_action_pill_metrics(scale: f32) -> (f32, f32, f32) {
     (pill_h + gap, pill_h, gap)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum MediaTab {
     #[default]
     All,
@@ -2026,6 +2026,10 @@ pub(in crate::bigpicture) struct Gallery {
     fullscreen: bool,
     focus_before_fullscreen: Option<Id>,
     steam_overlay: Option<SteamMediaOverlay>,
+    // New review identity for every open, including re-opening the same
+    // target or changing from Filter to Options in the same frame.
+    d01_instance: u64,
+    d01_keys: MediaD01KeyFence,
     focus_before_overlay: Option<Id>,
     pending_focus: Option<Id>,
     confirm: Option<ConfirmState>,
@@ -2078,6 +2082,64 @@ fn steam_overlay_row_id(overlay: SteamMediaOverlay, index: usize) -> Id {
 
 fn fullscreen_close_id() -> Id {
     Id::unique("media-fullscreen-close")
+}
+
+fn next_media_d01_instance() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+// Include actual card and clip geometry in the shared presentation identity.
+// A prior reviewed rectangle must not authorize an unaligned replacement.
+fn media_d01_identity(instance: u64, content: Id, card: Rect, clip: Rect) -> Id {
+    let bits = |r: Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+    Id::new(("media-d01-presentation", instance, content, bits(card), bits(clip)))
+}
+
+#[derive(Default)]
+struct MediaD01KeyFence {
+    identity: Option<Id>,
+    waiting_neutral: bool,
+    release_frame: Option<u64>,
+}
+
+impl MediaD01KeyFence {
+    fn observe(&mut self, identity: Id, frame: u64, ready: bool, down: bool, released: bool, repeated: bool) -> bool {
+        if self.identity != Some(identity) {
+            *self = Self { identity: Some(identity), ..Self::default() };
+        }
+        // Windows input may deliver repeated Enter/Space as an A through
+        // Focus; a key held while blocked must release before fresh approval.
+        // Native pad A is already a one-shot producer edge.
+        if (!ready || repeated) && down { self.waiting_neutral = true; }
+        if !down && (self.waiting_neutral || (!ready && released)) {
+            self.waiting_neutral = false;
+            self.release_frame = Some(frame);
+        }
+        ready && !repeated && !self.waiting_neutral && self.release_frame != Some(frame)
+    }
+
+    fn ready(&mut self, ui: &Ui, identity: Id, presented: bool) -> bool {
+        let ctx = ui.ctx();
+        let (down, released, repeated) = ctx.input(|i| {
+            let confirm = |key| matches!(key, egui::Key::Enter | egui::Key::Space);
+            let released = i.raw.events.iter().any(|event| matches!(event,
+                egui::Event::Key { key, pressed: false, .. } if confirm(*key)));
+            let repeated = i.raw.events.iter().chain(&i.events).any(|event| matches!(event,
+                egui::Event::Key { key, pressed: true, repeat: true, .. } if confirm(*key)));
+            (i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space), released, repeated)
+        });
+        self.observe(identity, ctx.cumulative_frame_nr(), presented, down, released, repeated)
+    }
+}
+
+fn media_d01_visible(ui: &Ui, rect: Rect, clip: Rect) -> bool {
+    ui.is_enabled() && ui.is_visible() && rect.is_finite() && rect.is_positive()
+        && clip.intersect(ui.clip_rect()).contains_rect(rect)
+}
+
+fn media_d01_affirmative(ui: &Ui, ready: bool, rect: Rect, clip: Rect, activated: bool, moved: bool) -> bool {
+    ready && activated && !moved && media_d01_visible(ui, rect, clip)
 }
 
 fn confirm_cancel_id() -> Id {
@@ -2306,6 +2368,8 @@ impl Gallery {
     fn open_steam_overlay(&mut self, focus: &mut super::super::focus::Focus, kind: SteamMediaOverlay) {
         self.focus_before_overlay = focus.current;
         self.steam_overlay = Some(kind);
+        self.d01_instance = next_media_d01_instance();
+        self.d01_keys = MediaD01KeyFence::default();
         let first = steam_overlay_row_id(kind, 0);
         self.pending_focus = Some(first);
         restore_focus(focus, first);
@@ -2420,6 +2484,8 @@ impl Gallery {
 
     fn begin_confirm(&mut self, focus: &mut super::super::focus::Focus, state: ConfirmState) {
         self.confirm = Some(state);
+        self.d01_instance = next_media_d01_instance();
+        self.d01_keys = MediaD01KeyFence::default();
         self.step = 0;
         self.page_step = 0;
         self.select_index = None;
@@ -2900,8 +2966,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             ui.ctx().request_repaint();
         } else {
             let confirm = bp.media.confirm.as_mut().unwrap();
-            let ready = confirm.reviewed;
-            confirm.reviewed = true;
+            let legacy_ready = confirm.reviewed;
             let kind = confirm.kind;
             let label = confirm.label.as_str();
             let local_path = confirm.local_path.as_deref();
@@ -2910,10 +2975,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
             let card_w = area.width().min(if steam_skin { 660.0 * s } else { 720.0 * s });
             let card_h = area.height().min(420.0 * s);
-            let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
+            let mut card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
             let mut dismissed_outside = false;
+            let mut entrance = None;
+            let mut ready = legacy_ready;
             if steam_skin {
-                let chrome = zoo::paint_d01_modal_shell(ui, area, card, 1.0, s, ui.is_enabled());
+                let identity = media_d01_identity(bp.media.d01_instance,
+                    Id::new((owner, id, bp.page_focus_epoch, kind as u8, target_name)),
+                    card, area.intersect(ui.clip_rect()));
+                let (shown, chrome, guard) = zoo::paint_d01_entrance_gated(
+                    ui, area, card, s, ui.is_enabled(), identity, true, 1.0);
+                ready = bp.media.d01_keys.ready(ui, identity, guard.confirmation_allowed());
+                card = shown;
+                entrance = Some(guard);
                 dismissed_outside = chrome.dismissed_outside;
             }
             let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
@@ -2985,10 +3059,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 (cancel_hit, ok_hit)
             };
 
+            // sp_button is a direct Focus::item path, so always call it
+            // above and consume blocked activation here, before backend work.
+            // Require the complete positive hit rectangle inside the actual
+            // shown card and screen clip; Cancel/B never wait for review.
+            let action_clip = card.intersect(area).intersect(ui.clip_rect());
+            let positive_rect = Rect::from_center_size(ok_rect.center(),
+                vec2(ok_rect.width().max(paint::MIN_HIT_TARGET_PX), ok_rect.height().max(paint::MIN_HIT_TARGET_PX)));
+            let positive = if steam_skin {
+                let reviewed = ready && media_d01_visible(ui, positive_rect, action_clip);
+                confirm.reviewed = reviewed;
+                if !reviewed { bp.focus.take_press(); }
+                media_d01_affirmative(ui, ready, positive_rect, action_clip, ok_hit.activated, bp.focus.moved)
+            } else {
+                confirm.reviewed = true;
+                legacy_ready && ok_hit.activated && !bp.focus.moved
+            };
+            drop(entrance); // finish fading/credit only after real controls were painted
             if (cancel_hit.activated && !bp.focus.moved) || dismissed_outside {
                 bp.media.cancel_confirm(&mut bp.focus);
                 ui.ctx().request_repaint();
-            } else if ready && ok_hit.activated && !bp.focus.moved {
+            } else if positive {
                 match kind {
                     ConfirmKind::Share => {
                         let copied = bp.media.album.as_ref().and_then(validated_share_copy_path);
@@ -3602,7 +3693,7 @@ struct MediaD01Row {
     action: MediaD01Action,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MediaD01Action {
     PickGame(AppId),
     ToggleShared(bool),
@@ -4382,8 +4473,24 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let raw_body_h = row_h * rows.len() as f32 + div_h * div_count as f32;
         let card_h = (header_h + raw_body_h.min(max_body_h)).min(screen.height() - 32.0 * scale);
         let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
-        let chrome = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, scale, ui.is_enabled());
-        let mp = ui.painter().with_clip_rect(card.intersect(screen));
+        // Row actions and selected item bind the review (not the elapsed
+        // recording timer text). If choices reorder or change, review again.
+        let rows_id = Id::new(rows.iter().map(|row| (
+            row.action, row.enabled, row.divider_after,
+            if row.action == MediaD01Action::ToggleRecording { "" } else { row.label.as_str() },
+        )).collect::<Vec<_>>());
+        let selected = bp.media.album.as_ref().and_then(|album| {
+            let name = album.names.get(album.at)?;
+            Some((name.as_os_str(), album.selected_id.map(|fid| (fid.0, fid.1))))
+        });
+        let content = Id::new((f.app.state.steam_id, id, bp.page_focus_epoch,
+            active_overlay as u8, active_idx, show_shared, rec_active, selected, &caption, rows_id));
+        let identity = media_d01_identity(bp.media.d01_instance, content, card, screen.intersect(ui.clip_rect()));
+        let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
+            ui, screen, card, scale, ui.is_enabled(), identity, true, 1.0);
+        let ready = bp.media.d01_keys.ready(ui, identity, entrance.confirmation_allowed());
+        let action_clip = card.intersect(screen).intersect(ui.clip_rect());
+        let mp = ui.painter().with_clip_rect(action_clip);
         let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h));
         mp.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);
         paint::line(
@@ -4423,8 +4530,17 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 high_contrast,
                 scale,
             );
-            if row.enabled && hit.activated && !bp.focus.moved {
-                chosen = Some(row.action);
+            if row.enabled {
+                // Always register/consume the real row. Cancel remains
+                // available, but all other choices require reviewed visible
+                // geometry (including non-destructive context actions).
+                if row.action == MediaD01Action::Cancel && hit.activated && !bp.focus.moved {
+                    chosen = Some(row.action);
+                } else if row.action != MediaD01Action::Cancel
+                    && media_d01_affirmative(ui, ready, r, action_clip, hit.activated, bp.focus.moved)
+                {
+                    chosen = Some(row.action);
+                }
             }
             my = r.bottom();
             if row.divider_after {
@@ -4437,6 +4553,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             }
         }
 
+        if !ready { bp.focus.take_press(); }
+        drop(entrance);
         if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             bp.media.close_steam_overlay(&mut bp.focus);
             ui.ctx().request_repaint();
@@ -4643,6 +4761,143 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w112_media_d01_identity_and_keyboard_hold_never_carry_approval() {
+        let card = Rect::from_min_size(pos2(100.0, 100.0), vec2(300.0, 300.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let content = Id::new("synthetic-media-target");
+        let a = media_d01_identity(next_media_d01_instance(), content, card, screen);
+        let b = media_d01_identity(next_media_d01_instance(), content, card, screen);
+        assert_ne!(a, b);
+        assert_ne!(media_d01_identity(7, content, card, screen),
+            media_d01_identity(7, content, card.translate(vec2(0.0, 1.0)), screen));
+        let mut keys = MediaD01KeyFence::default();
+        assert!(!keys.observe(a, 1, false, true, false, false));
+        assert!(!keys.observe(a, 2, true, true, false, false), "held key cannot become fresh");
+        assert!(!keys.observe(a, 3, true, true, false, true));
+        assert!(!keys.observe(a, 4, true, false, true, false), "drain release");
+        assert!(!keys.observe(a, 4, true, false, false, false), "drain same-frame re-pass");
+        assert!(keys.observe(a, 5, true, true, false, false), "fresh key");
+        assert!(!keys.observe(b, 5, false, true, false, false), "new presentation");
+        assert!(!keys.observe(b, 6, true, true, false, false));
+        assert!(!keys.observe(b, 7, true, false, true, false));
+        assert!(keys.observe(b, 8, true, true, false, false));
+    }
+
+    // Both actual live hit paths -- sp_button on Delete/Share and
+    // Focus::item on the context rows -- exercise the same production gate.
+    // The returned booleans are *in-memory outcomes*, never filesystem,
+    // clipboard, recording or service operations.
+    #[allow(clippy::too_many_arguments)]
+    fn w112_media_d01_frame(
+        ctx: &egui::Context, focus: &mut crate::bigpicture::focus::Focus,
+        keys: &mut MediaD01KeyFence, identity: Id, now: f64,
+        button_path: bool, press: bool, cancel: bool, events: Vec<egui::Event>,
+    ) -> (bool, bool, Rect) {
+        use crate::bigpicture::steam_ui::primitives::{sp_button, SpButtonKind};
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let card = Rect::from_center_size(screen.center(), vec2(420.0, 280.0));
+        let cancel_id = Id::new(("media-fixture-cancel", button_path));
+        let ok_id = Id::new(("media-fixture-positive", button_path));
+        let mut result = None;
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(now), events, focused: true, ..Default::default()
+        }, |ui| {
+            focus.current = Some(if cancel { cancel_id } else { ok_id });
+            focus.begin(ui, None, press);
+            let (shown, chrome, guard) = zoo::paint_d01_entrance_gated(
+                ui, screen, card, 1.0, true, identity, true, 1.0);
+            let ready = keys.ready(ui, identity, guard.confirmation_allowed());
+            let clip = shown.intersect(screen).intersect(ui.clip_rect());
+            let cancel_rect = Rect::from_min_size(shown.min + vec2(30.0, 80.0), vec2(360.0, 54.0));
+            let ok_rect = cancel_rect.translate(vec2(0.0, 66.0));
+            let (cancel_hit, ok_hit) = if button_path {
+                let c = sp_button(ui, focus, cancel_id, cancel_rect, clip, None, "Cancel", SpButtonKind::Neutral, None, 1.0);
+                let o = sp_button(ui, focus, ok_id, ok_rect, clip, None, "Synthetic", SpButtonKind::Danger, None, 1.0);
+                (c, o)
+            } else {
+                (focus.item(ui, cancel_id, cancel_rect, clip, Place::Page),
+                 focus.item(ui, ok_id, ok_rect, clip, Place::Page))
+            };
+            let cancelled = cancel_hit.activated && !focus.moved || chrome.dismissed_outside;
+            let positive = !cancelled && media_d01_affirmative(ui, ready, ok_rect, clip, ok_hit.activated, focus.moved);
+            if !ready { focus.take_press(); }
+            drop(guard);
+            focus.end(&[cancel_id], cancel_id);
+            assert!(!focus.take_press(), "blocked input not retained");
+            result = Some((positive, cancelled, ok_rect));
+        });
+        output.textures_delta.clear();
+        result.expect("media in-memory D01 painted")
+    }
+
+    #[test]
+    fn w112_media_both_d01_entries_wait_500ms_and_completed_review_but_cancel_immediately() {
+        for button in [true, false] {
+            let ctx = egui::Context::default();
+            let id = Id::new(("media-500ms-fixture", button));
+            let mut focus = crate::bigpicture::focus::Focus::default();
+            let mut keys = MediaD01KeyFence::default();
+            let mut frame = |now, press, cancel| w112_media_d01_frame(&ctx, &mut focus, &mut keys,
+                id, now, button, press, cancel, vec![]);
+            // Default motion on real launcher: 0,250 and first settled frame
+            // must not authorize. Software/Eco is the same reviewed static fallback.
+            let first = frame(1.0, true, false);
+            assert!(!first.0);
+            if !zoo::motion_low_power() {
+                let middle = frame(1.25, true, false);
+                assert!(!middle.0);
+                assert_ne!(first.2, middle.2);
+                assert!(frame(1.26, true, true).1, "Cancel during entrance");
+                assert!(!frame(1.5, true, false).0, "first settled frame not reviewed");
+                assert!(!frame(1.516, false, false).0, "no replay");
+                assert!(frame(1.533, true, false).0, "fresh A after genuine completed presentation");
+            } else {
+                assert!(!frame(1.016, false, false).0);
+                assert!(frame(1.032, true, false).0);
+            }
+        }
+    }
+
+    #[test]
+    fn w112_media_both_d01_entries_same_point_pointer_release_and_held_key_are_not_replayed() {
+        for button in [true, false] {
+            let ctx = egui::Context::default();
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+            let mut focus = crate::bigpicture::focus::Focus::default();
+            let mut keys = MediaD01KeyFence::default();
+            let id = Id::new(("media-same-point", button));
+            let mut frame = |id, t, press, events| w112_media_d01_frame(&ctx, &mut focus, &mut keys,
+                id, t, button, press, false, events);
+            let first = frame(id, 1.0, true, vec![]);
+            assert!(!first.0, "reduced motion still needs review");
+            let point = first.2.center();
+            let event = |pressed| egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE
+            };
+            // First frame of a replacement presentation at an identical
+            // location: hold across its completed review, release at the
+            // exact same point, then a genuinely fresh complete click.
+            let fresh_id = Id::new(("media-same-point-reopened", button));
+            assert!(!frame(fresh_id, 1.016, false, vec![egui::Event::PointerMoved(point), event(true)]).0);
+            assert!(!frame(fresh_id, 1.032, false, vec![]).0);
+            assert!(!frame(fresh_id, 1.048, false, vec![event(false)]).0);
+            assert!(!frame(fresh_id, 1.064, false, vec![]).0);
+            assert!(!frame(fresh_id, 1.080, false, vec![event(true)]).0);
+            assert!(frame(fresh_id, 1.096, false, vec![event(false)]).0);
+
+            let key = |pressed, repeat| egui::Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed, repeat,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let held_id = Id::new(("media-held-enter-reopened", button));
+            assert!(!frame(held_id, 2.0, true, vec![key(true, false)]).0);
+            assert!(!frame(held_id, 2.016, true, vec![key(true, true)]).0);
+            assert!(!frame(held_id, 2.032, false, vec![key(false, false)]).0);
+            assert!(frame(held_id, 2.048, true, vec![key(true, false)]).0);
+        }
+    }
+
     #[test]
     fn media_real_card_textures_keep_identity_across_focus_reorder_and_replacement() {
         // Two different games can both publish 0001.png. No real user album or device is touched.

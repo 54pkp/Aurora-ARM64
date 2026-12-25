@@ -906,6 +906,34 @@ pub(crate) fn paint_downloads_active_graph(
     }
 }
 
+/// MT-32: 1s linear translateX(-40% -> 200%) with scaleX(.4).
+/// Reduced motion keeps a static centered unknown-progress mark, not 0%.
+fn preallocating_sweep(track: Rect, now: Option<f64>) -> Rect {
+    if !rect_is_finite(track) || !track.is_positive() { return Rect::NOTHING; }
+    let offset = now.filter(|t| t.is_finite()).map_or(0.3, |t| -0.4+2.4*t.rem_euclid(1.0) as f32);
+    let fill = Rect::from_min_size(pos2(track.left()+track.width()*offset,track.top()),
+        vec2(track.width()*0.4,track.height()));
+    fill.intersect(track)
+}
+
+#[cfg(test)]
+mod re9_sweep_tests {
+    use super::*;
+    #[test]
+    fn re9_mt32_sweep_uses_real_clip_period_and_static_unknown_mark() {
+        let track=Rect::from_min_size(pos2(10.0,20.0),vec2(100.0,4.0));
+        let static_mark=preallocating_sweep(track,None);
+        assert!((static_mark.left()-40.0).abs()<0.001 && (static_mark.width()-40.0).abs()<0.001);
+        assert_eq!(preallocating_sweep(track,Some(f64::NAN)),static_mark);
+        assert!(!preallocating_sweep(track,Some(0.0)).is_positive());
+        assert!(!preallocating_sweep(track,Some(0.9)).is_positive());
+        let a=preallocating_sweep(track,Some(0.25));
+        assert!((a.left()-30.0).abs()<0.001 && (a.width()-40.0).abs()<0.001);
+        assert_eq!(a,preallocating_sweep(track,Some(1.25)));
+        assert!(track.contains_rect(a));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ActiveNetBarData {
     pub label: String,
@@ -918,6 +946,8 @@ pub(crate) struct ActiveDiskBarData {
     pub label: String,
     pub percent: u8,
     pub fraction: f32,
+    /// Preparing/preallocating has unknown completion; never show percentage.
+    pub indeterminate: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -943,6 +973,7 @@ pub(crate) fn paint_downloads_active_right_column(
     data: &ActiveTopSectionData,
     action_focused: bool,
     scale: f32,
+    preparing_motion: Option<f64>,
 ) {
     if !rect_is_finite(layout.right_rect) || !layout.right_rect.is_positive() {
         return;
@@ -1060,18 +1091,16 @@ pub(crate) fn paint_downloads_active_right_column(
     }
 
     if let (Some(rects), Some(disk)) = (layout.disk_bar, data.disk_bar.as_ref()) {
-        let pct_str = i18n::steam_loc_args("#DisplayStatus_Percent_Fmt", "%1$s%", &[&disk.percent.to_string()]);
-        let pct_font = w::font_bold(12.0 * s);
-        let pct_w = paint::text_width(p, &pct_str, pct_font.clone()).min(rects.label_row.width() * 0.30);
-        paint::line(
-            p,
-            rects.label_row.right_center(),
-            Align2::RIGHT_CENTER,
-            &pct_str,
-            pct_font,
-            STEAM_TEXT_PRIMARY,
-            pct_w + 2.0,
-        );
+        let pct_w = if disk.indeterminate {
+            0.0
+        } else {
+            let pct_str = i18n::steam_loc_args("#DisplayStatus_Percent_Fmt", "%1$s%", &[&disk.percent.to_string()]);
+            let pct_font = w::font_bold(12.0 * s);
+            let pct_w = paint::text_width(p, &pct_str, pct_font.clone()).min(rects.label_row.width() * 0.30);
+            paint::line(p, rects.label_row.right_center(), Align2::RIGHT_CENTER,
+                &pct_str, pct_font, STEAM_TEXT_PRIMARY, pct_w + 2.0);
+            pct_w
+        };
         let lbl_w = (rects.label_row.width() - pct_w - 8.0 * s).max(1.0);
         paint::line(
             p,
@@ -1084,10 +1113,24 @@ pub(crate) fn paint_downloads_active_right_column(
         );
         let bar_r = paint::radius(rects.bar_rect.height() * 0.5);
         p.rect_filled(rects.bar_rect, bar_r, track_bg);
-        let frac = if disk.fraction.is_finite() { disk.fraction.clamp(0.0, 1.0) } else { 0.0 };
-        let fill = safe_rect(rects.bar_rect.min, vec2(rects.bar_rect.width() * frac, rects.bar_rect.height()));
-        if fill.width() > 0.5 {
-            p.rect_filled(fill, bar_r, STEAM_DOWNLOAD_DISK_GREEN);
+        if disk.indeterminate {
+            let motion = preparing_motion.filter(|t| t.is_finite()
+                && rects.bar_rect.intersect(p.clip_rect()).is_positive()
+                && p.opacity() >= 0.999 && !data.paused);
+            let fill = preallocating_sweep(rects.bar_rect, motion);
+            if fill.is_positive() {
+                p.with_clip_rect(rects.bar_rect.intersect(p.clip_rect()))
+                    .rect_filled(fill, bar_r, STEAM_DOWNLOAD_DISK_GREEN);
+            }
+            if motion.is_some() {
+                p.ctx().request_repaint_after(std::time::Duration::from_millis(32));
+            }
+        } else {
+            let frac = if disk.fraction.is_finite() { disk.fraction.clamp(0.0, 1.0) } else { 0.0 };
+            let fill = safe_rect(rects.bar_rect.min, vec2(rects.bar_rect.width() * frac, rects.bar_rect.height()));
+            if fill.width() > 0.5 {
+                p.rect_filled(fill, bar_r, STEAM_DOWNLOAD_DISK_GREEN);
+            }
         }
     }
 
@@ -3017,6 +3060,7 @@ mod tests {
                     label: i18n::steam_loc_or("#Downloads_DetailedState_Installing", "Installing files"),
                     percent: 28,
                     fraction: 0.28,
+                    indeterminate: false,
                 }),
                 fallback_status: None,
                 eta_text: Some(i18n::steam_loc_args("#Downloads_Time_Remaining", "Estimated %1$s remaining", &["3 分钟"])),
@@ -3026,7 +3070,7 @@ mod tests {
                 let p = ui.painter();
                 paint_downloads_hero_overlay_and_fade(p, layout.left_rect, 0.40, 1.0);
                 paint_downloads_active_graph(p, &layout, &[0.0, 12e6, 24.5e6, 31.2e6], &[0.0, 20e6, 48e6], s);
-                paint_downloads_active_right_column(p, &layout, &data, true, s);
+                paint_downloads_active_right_column(p, &layout, &data, true, s, None);
                 paint_downloads_top_section_shadow(p, top_rect, s);
             });
             out.textures_delta.clear();
