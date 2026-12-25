@@ -312,11 +312,16 @@ const OFFLINE: &[(&str, [&str; 5])] = &[
     ("AppDetails_Tab_YourStuff", ["Your stuff", "您的内容", "Личное", "Contenu perso", "Tus cosas"]),
     ("AppHub_Nav_All", ["All", "全部", "Все", "Toutes", "Todo"]),
     ("AppType_4", ["Tools", "工具", "Инструменты", "Outils", "Herramientas"]),
+    ("Button_Cancel", ["Cancel", "取消", "Отмена", "Annuler", "Cancelar"]),
+    ("Button_Update", ["Update", "更新", "Обновить", "Mettre à jour", "Actualizar"]),
     ("Clear", ["Clear", "清除", "Очистить", "Effacer", "Borrar"]),
+    ("DisplayStatus_DownloadFailed", ["Download Failed", "下载失败", "Ошибка загрузки", "Échec du téléchargement", "Error en la descarga"]),
     ("Downloads_AutoUpdates_Enabled", ["Auto-updates enabled", "已启用自动更新", "Автообновления включены", "Mises à jour automatiques activées", "Actualizaciones automáticas activadas"]),
     ("Downloads_ManageDownloadsFor", ["MANAGING DOWNLOADS FOR", "管理下载对象：", "УПРАВЛЕНИЕ ЗАГРУЗКАМИ:", "GESTION DES TÉLÉCHARGEMENTS POUR", "ADMINISTRANDO DESCARGAS PARA"]),
     ("Downloads_MoveToTop_Tooltip", ["Download now", "立即下载", "Загрузить", "Télécharger maintenant", "Descargar ahora"]),
     ("Downloads_NoTransfers", ["There are no downloads in the queue", "队列中无下载", "В очереди нет загрузок", "Il n'y a aucun téléchargement dans la file d'attente", "No hay descargas en cola"]),
+    ("Downloads_RemoveFromQueue_Tooltip", ["Remove from Queue", "从队列中移除", "Убрать из очереди", "Supprimer de la file d'attente", "Quitar de la cola"]),
+    ("Downloads_Resume_Tooltip", ["Resume download", "继续下载", "Продолжить загрузку", "Reprendre le téléchargement", "Continuar descarga"]),
     ("Downloads_Section_Completed", ["Completed", "已完成", "Завершено", "Terminé", "Completadas"]),
     ("Downloads_Section_Current", ["Up Next", "即将进行", "Далее", "À suivre", "A continuación"]),
     ("Downloads_Section_NotQueued", ["Unscheduled", "未安排", "Не запланировано", "Non programmé", "No programadas"]),
@@ -327,7 +332,9 @@ const OFFLINE: &[(&str, [&str; 5])] = &[
     ("EventCalendar_GameSource_library", ["Library", "库", "Библиотека", "Bibliothèque", "Biblioteca"]),
     ("FamilyGroup_GameAvailable", ["From your Steam Family library", "来自您的 Steam 家庭库", "Из библиотеки вашей семейной группы", "De votre bibliothèque familiale Steam", "De la biblioteca de tu grupo familiar de Steam"]),
     ("GameAction_Install", ["Install", "安装", "Установить", "Installer", "Instalar"]),
+    ("GameAction_Manage", ["Manage", "管理", "Управление", "Gérer", "Administrar"]),
     ("GameAction_Play", ["Play", "开始游戏", "Играть", "Jouer", "Jugar"]),
+    ("Generic_ViewInLibrary", ["View in Library", "在库中查看", "Показать в библиотеке", "Voir dans la bibliothèque", "Ver en la biblioteca"]),
     ("Key_Backspace", ["Backspace", "Backspace", "Backspace", "Retour arr.", "Retroceso"]),
     ("Key_Caps", ["Caps", "Caps", "Caps", "Verr.", "Mayús"]),
     ("Key_Delete", ["Delete", "Delete", "Delete", "Suppr", "Supr"]),
@@ -353,6 +360,7 @@ const OFFLINE: &[(&str, [&str; 5])] = &[
     ("Menu_FriendsChat", ["Friends & Chat", "好友与聊天", "Друзья и чат", "Contacts et chat", "Amigos y chat"]),
     ("Menu_Home", ["Home", "主页", "Главная страница", "Accueil", "Página principal"]),
     ("Menu_Settings", ["Settings", "设置", "Настройки", "Paramètres", "Parámetros"]),
+    ("Playtime_TwoWeeks_Minutes", ["%1$s mins played recently", "最近游戏时间：%1$s 分钟", "%1$s мин. за последнее время", "A joué %1$s minutes récemment", "Durante %1$s\u{a0}min"]),
     ("SearchPlaceholder", ["Search for games or profiles...", "搜索游戏或个人资料……", "Поиск по играм или профилям...", "Rechercher des jeux ou des profils…", "Buscar juegos o perfiles..."]),
     ("ServerBrowser_Friends", ["Friends", "好友", "Друзья", "Contacts", "Amigos"]),
     ("StartPage_Library", ["Library", "库", "Библиотека", "Bibliothèque", "Biblioteca"]),
@@ -455,6 +463,34 @@ mod tests {
         assert_eq!(resolve_args(&map, Lang::English, "#Items", "", &["0"]), "0 items (%2$s)");
         assert_eq!(resolve_args(&map, Lang::English, "#Missing", "X %2$s", &["1","Y"]), "X Y");
         assert_eq!(resolve_args(&Catalog::new(), Lang::English, "#Tooltip_FriendRequest", "", &["2"]), "2 incoming requests");
+    }
+
+    #[test]
+    fn w105_offline_tokens_resolve_without_disk_catalog() {
+        let empty = Catalog::new();
+        assert_eq!(resolve_args(&empty, Lang::SimplifiedChinese, "#Playtime_TwoWeeks_Minutes", "%1$s mins played recently", &["115"]), "最近游戏时间：115 分钟");
+        assert_eq!(resolve_args(&empty, Lang::SimplifiedChinese, "#Playtime_TwoWeeks_Minutes", "%1$s mins played recently", &["0"]), "最近游戏时间：0 分钟");
+        assert_eq!(resolve_args(&empty, Lang::English, "#Playtime_TwoWeeks_Minutes", "fallback", &["115"]), "115 mins played recently");
+        assert_eq!(resolve_args(&empty, Lang::Russian, "#Playtime_TwoWeeks_Minutes", "fallback", &["115"]), "115 мин. за последнее время");
+        assert_eq!(resolve_args(&empty, Lang::French, "#Playtime_TwoWeeks_Minutes", "fallback", &["115"]), "A joué 115 minutes récemment");
+        assert_eq!(resolve_args(&empty, Lang::Spanish, "#Playtime_TwoWeeks_Minutes", "fallback", &["115"]), "Durante 115\u{a0}min");
+        for (token, zh, en) in [
+            ("#Button_Cancel", "取消", "Cancel"),
+            ("#Button_Update", "更新", "Update"),
+            ("#DisplayStatus_DownloadFailed", "下载失败", "Download Failed"),
+            ("#Downloads_RemoveFromQueue_Tooltip", "从队列中移除", "Remove from Queue"),
+            ("#Downloads_Resume_Tooltip", "继续下载", "Resume download"),
+            ("#GameAction_Manage", "管理", "Manage"),
+            ("#Generic_ViewInLibrary", "在库中查看", "View in Library"),
+        ] {
+            assert_eq!(resolve(&empty, Lang::SimplifiedChinese, token, "fallback"), zh);
+            assert_eq!(resolve(&empty, Lang::English, token, "fallback"), en);
+            for lang in Lang::ALL {
+                let value = resolve(&empty, lang, token, "fallback");
+                assert_ne!(value, "fallback", "{}: {token}", lang.code());
+                assert!(!value.starts_with('#'), "{}: {token}", lang.code());
+            }
+        }
     }
 
     #[test]
