@@ -10663,23 +10663,82 @@ fn re5_paused_transfer(d: &model::DownloadStatus) -> bool {
     d.paused && d.error.is_none() && matches!(d.phase, Preparing | Checking | Downloading)
 }
 
-// The session publishes pending IDs *after* popping its worker. A paused worker
-// normally precedes every pending ID and is absent from that list. On a
-// transition where they overlap, only the first pending ID may stand for head.
-fn re5_download_hero<'a>(
-    transfers: &'a [model::DownloadStatus], pending: &[AppId],
+#[derive(Clone, Copy, Debug)]
+enum Re5DownloadWorker {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    Reported(Option<AppId>),
+    #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+    Untracked,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Re5DownloadTop<'a> {
+    Empty,
+    Transfer(&'a model::DownloadStatus),
+    Pending(AppId),
+    Transition,
+}
+
+impl<'a> Re5DownloadTop<'a> {
+    fn transfer(self) -> Option<&'a model::DownloadStatus> {
+        if let Self::Transfer(d) = self { Some(d) } else { None }
+    }
+
+    fn app_id(self) -> Option<AppId> {
+        match self {
+            Self::Transfer(d) => Some(d.app_id),
+            Self::Pending(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn can_observe(self) -> bool {
+        // The current anonymous schema has no queued-top field. Omitting it is
+        // safer than emitting active=true or a false all-zero idle report.
+        matches!(self, Self::Empty | Self::Transfer(_))
+    }
+}
+
+// The session publishes pending IDs *after* popping its single worker.
+// A reported worker wins; on surfaces without a lease, never choose one
+// candidate merely because its AppID sorts first. A pure pending head can
+// occupy the top without becoming a transfer or acquiring worker controls.
+fn re5_download_top<'a>(
+    transfers: &'a [model::DownloadStatus], pending: &[AppId], worker: Re5DownloadWorker,
     can_control: impl Fn(&model::DownloadStatus) -> bool,
-) -> Option<&'a model::DownloadStatus> {
-    if let Some(active) = transfers.iter().find(|d| d.error.is_none() && re5_download_is_active(d)) {
-        return Some(active);
+) -> Re5DownloadTop<'a> {
+    let queued_top = pending.first().copied().map_or(Re5DownloadTop::Empty, Re5DownloadTop::Pending);
+    let candidate = |d: &model::DownloadStatus| {
+        d.error.is_none() && (re5_download_is_active(d) || (re5_paused_transfer(d) && can_control(d)))
+    };
+    let unique = |wanted: &dyn Fn(&model::DownloadStatus) -> bool| {
+        let mut selected = transfers.iter().filter(|d| candidate(d) && wanted(d));
+        let first = selected.next()?;
+        Some(if selected.next().is_none() {
+            Re5DownloadTop::Transfer(first)
+        } else {
+            Re5DownloadTop::Transition
+        })
+    };
+    match worker {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        Re5DownloadWorker::Reported(Some(id)) => unique(&|d| d.app_id == id)
+            .unwrap_or(Re5DownloadTop::Transition),
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        Re5DownloadWorker::Reported(None) => {
+            if transfers.iter().any(|d| !pending.contains(&d.app_id)
+                && (re5_download_is_active(d) || re5_paused_transfer(d)))
+            {
+                Re5DownloadTop::Transition
+            } else {
+                queued_top
+            }
+        }
+        #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+        Re5DownloadWorker::Untracked => unique(&|d| !pending.contains(&d.app_id))
+            .or_else(|| pending.first().and_then(|head| unique(&|d| d.app_id == *head)))
+            .unwrap_or(queued_top),
     }
-    let resumable = |d: &model::DownloadStatus| re5_paused_transfer(d) && can_control(d);
-    let mut workers = transfers.iter().filter(|d| resumable(d) && !pending.contains(&d.app_id));
-    if let Some(worker) = workers.next() {
-        return workers.next().is_none().then_some(worker);
-    }
-    let head = pending.first()?;
-    transfers.iter().find(|d| d.app_id == *head && resumable(d))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10792,7 +10851,7 @@ pub(super) struct DownloadFooter {
     pub(super) primary: Option<String>,
     pub(super) options: bool,
     pub(super) menu: bool,
-    pub(super) remote_clients: usize,
+    pub(super) remote_clients: Option<usize>,
 }
 
 pub(super) fn download_footer(ui: &Ui, owner: model::SteamId, focus: Option<Id>) -> DownloadFooter {
@@ -10877,6 +10936,10 @@ fn re5_download_commands_ready(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
 // State has no remote-download target list or validated target-switch action.
 // Unsupported is not a network observation of zero devices.
 const DOWNLOADS_REMOTE_TARGETS: Option<usize> = None;
+
+pub(super) fn re5_download_remote_management(remote_clients: Option<usize>) -> bool {
+    remote_clients.is_some_and(super::steam_skin_views::show_remote_client_management)
+}
 
 #[cfg(test)]
 fn re5_download_pill_rect(origin: egui::Pos2, pill_width: f32, s: f32) -> Rect {
@@ -11494,6 +11557,57 @@ fn re5_failed_copy_update(
 }
 
 
+fn re5_download_pending_row(f: &Frame, id: AppId, n: usize, queue_len: usize, next: bool) -> Re5DownloadRow {
+    let status_opt = f.app.state.downloads.get(&id);
+    let (done, total) = status_opt.map(model::DownloadStatus::shown).unwrap_or((0, 0));
+    let owner = f.app.state.steam_id;
+    let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-queue", owner, id)), Some(id),
+        re5_download_title(f, id), re5_download_pure_bytes_subtitle(done, total));
+    if let Some(d) = status_opt.filter(|d| re5_paused_transfer(d) && d.download_total > 0) {
+        row.right_status = Re5DownloadRightStatus::PausedBar {
+            label: i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
+            percent: (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8,
+        };
+    } else if next {
+        row.right_status = Re5DownloadRightStatus::Text {
+            text: i18n::steam_loc_or("#Downloads_State_UpNext", "Next"),
+            error: false,
+        };
+    }
+    if n > 0 {
+        row.primary = Some((Re5DownloadAction::Move(n, 0), i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now")));
+        row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
+    }
+    row.icon = re5_pending_row_icon(row.primary.is_some());
+    if n + 1 < queue_len { row.option(Re5DownloadAction::Move(n, n + 1), t!("Move down")); }
+    row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
+    row.option(Re5DownloadAction::Stop(id, true, false), &i18n::steam_loc_or("#Downloads_RemoveFromQueue_Tooltip", t!("Remove")));
+    row
+}
+
+fn re5_download_top_input(
+    bp: &mut BigPicture, ui: &Ui, rect: Rect, row: &Re5DownloadRow,
+    browse: bool, request_options: bool, frame: u64,
+    menu: &mut Option<Re5DownloadMenu>, chosen: &mut Option<Re5DownloadAction>,
+) -> bool {
+    if !browse || !rect.is_positive() { return false; }
+    let hit = downloads_focus_item(&mut bp.focus, ui, row.key, rect, ui.clip_rect(), &row.title);
+    bp.preferred = Some(row.key);
+    let right_clicked = hit.response.as_ref().is_some_and(egui::Response::secondary_clicked);
+    let activate = hit.activated && !bp.focus.moved;
+    let opts = !bp.focus.moved && (right_clicked || (hit.focused && request_options));
+    if hit.focused { bp.focus.hide_ring(); }
+    if re5_download_row_opens_options(row, activate, opts) {
+        *menu = Some(Re5DownloadMenu { target: row.key, opened: frame, last_seen: frame });
+        bp.focus.current = Some(row.key.with(("options", 0usize, frame)));
+        bp.focus.by_pointer = false;
+        ui.ctx().request_repaint();
+    } else if activate {
+        *chosen = row.primary.as_ref().map(|(act, _)| *act);
+    }
+    hit.focused
+}
+
 fn steam_downloads(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, active: &[model::DownloadStatus],
     queue: &[AppId], updates: &[Re5DownloadUpdate], completed: &[model::DownloadStatus],
@@ -11509,15 +11623,22 @@ fn steam_downloads(
     let inset = (24.0 * s).min(width * 0.12);
     let page_x = left + inset;
     let page_w = (width - 2.0 * inset).max(1.0);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let reported_worker = f.app.state.held.worker();
     let can_control = |d: &model::DownloadStatus| {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker()) }
+        { crate::builtin::downloads::held_ui::active_controls(d, reported_worker) }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Finishing) }
     };
-    let active_download = re5_download_hero(active, queue, can_control);
-    let remote_clients = DOWNLOADS_REMOTE_TARGETS.unwrap_or(0);
-    let show_remote_pill = ssv::show_remote_client_management(remote_clients);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let worker = Re5DownloadWorker::Reported(reported_worker.map(|(id, _)| id));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let worker = Re5DownloadWorker::Untracked;
+    let top_item = re5_download_top(active, queue, worker, can_control);
+    let active_download = top_item.transfer();
+    let remote_clients = DOWNLOADS_REMOTE_TARGETS;
+    let show_remote_pill = re5_download_remote_management(remote_clients);
     bp.header_bg_opacity = if scroll_pos > 4.0 * s { 0.5 } else { 0.0 };
     // Full-bleed `#0E141B` stage covering behind the transparent `40 CSS px` Header.
     p.rect_filled(Rect::from_min_max(bounds.min, pos2(bounds.right(), f.view.bottom())),
@@ -11564,10 +11685,7 @@ fn steam_downloads(
         let eta_text = download_minutes_left(d, net).map(|mins| {
             i18n::steam_loc_args("#Downloads_Time_Remaining", "Estimated %1$s remaining", &[&ui::playtime(mins)])
         });
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let controls = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let controls = d.phase != model::DownloadPhase::Finishing;
+        let controls = can_control(d);
         let layout = ssv::layout_downloads_active_top_section(
             top_rect, net_bar.is_some(), disk_bar.is_some(), throttle_text.is_some(), controls, s,
         );
@@ -11602,30 +11720,9 @@ fn steam_downloads(
                 &i18n::steam_loc_or("#Downloads_RemoveFromQueue_Tooltip", t!("Cancel download")));
         }
 
-        let mut hero_focused = false;
-        let mut hero_options = false;
-        if browse && top_rect.is_positive() {
-            let hit = downloads_focus_item(&mut bp.focus, ui, hero_key, top_rect, ui.clip_rect(), &title);
-            bp.preferred = Some(hero_key);
-            hero_focused = hit.focused;
-            let right_clicked = hit.response.as_ref().is_some_and(egui::Response::secondary_clicked);
-            let activate = hit.activated && !bp.focus.moved;
-            let opts = !bp.focus.moved && (right_clicked || (hit.focused && request_options));
-            if re5_download_row_opens_options(&row, activate, opts) {
-                hero_options = true;
-            } else if activate {
-                chosen = row.primary.as_ref().map(|(act, _)| *act);
-            }
-        }
-        if hero_focused {
-            bp.focus.hide_ring();
-        }
-        if hero_options {
-            menu = Some(Re5DownloadMenu { target: hero_key, opened: frame, last_seen: frame });
-            bp.focus.current = Some(hero_key.with(("options", 0usize, frame)));
-            bp.focus.by_pointer = false;
-            ui.ctx().request_repaint();
-        }
+        let hero_focused = re5_download_top_input(
+            bp, ui, top_rect, &row, browse, request_options, frame, &mut menu, &mut chosen,
+        );
 
         // Paint left 55% HeroAndLogo + frameless 120-bar graph + green disk line, then right 45% stats/bars/button.
         paint_re5_active_hero_and_logo(ui, f, &layout, id, &title, show_remote_pill, s);
@@ -11653,6 +11750,21 @@ fn steam_downloads(
         hero_key_opt = Some(hero_key);
         hero_row = Some(row);
         bp.bg_want = bp.bg_want.or(Some(id));
+    } else if let Re5DownloadTop::Pending(id) = top_item {
+        let row = re5_download_pending_row(f, id, 0, queue.len(), true);
+        re5_download_top_input(bp, ui, top_rect, &row, browse, request_options, frame, &mut menu, &mut chosen);
+        let layout = ssv::layout_downloads_active_top_section(top_rect, false, false, false, false, s);
+        paint_re5_active_hero_and_logo(ui, f, &layout, id, &row.title, show_remote_pill, s);
+        // A waiting queue head has no sampled rates, ETA or Pause/Play authority.
+        let status = i18n::steam_loc_or("#Downloads_State_UpNext", "Next");
+        let status_rect = layout.fallback_status_rect.intersect(ui.clip_rect());
+        if status_rect.is_positive() {
+            paint::line(&p, status_rect.left_center(), Align2::LEFT_CENTER, &status,
+                w::font(13.0 * s), Color32::WHITE, status_rect.width());
+        }
+        ssv::paint_downloads_top_section_shadow(&p, top_rect, s);
+        hero_key_opt = Some(row.key);
+        hero_row = Some(row);
     } else {
         // Idle `HeroAndLogo.Empty`: half-width left royal-blue radial glow + TopSection shadow.
         ssv::paint_downloads_idle_top_section(&p, top_rect, s);
@@ -11666,36 +11778,14 @@ fn steam_downloads(
     let mut skip_policies = Vec::new();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let skip_policies = Vec::new();
-    // Skip the selected AppID, never an unconditional slice: the live worker normally already left the pending list.
+    // Scheduled remains empty without an authoritative per-app due time. The
+    // local policy window/scan timer below must not be turned into a transfer.
+    let top_id = top_item.app_id();
     for (n, &id) in queue.iter().enumerate() {
-        if active_download.is_some_and(|d| d.app_id == id) {
-            continue;
-        }
-        let status_opt = f.app.state.downloads.get(&id);
-        let (done, total) = status_opt.map(model::DownloadStatus::shown).unwrap_or((0, 0));
-        let meta = re5_download_pure_bytes_subtitle(done, total);
-        let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-queue", owner, id)), Some(id),
-            re5_download_title(f, id), meta);
-        if let Some(d) = status_opt.filter(|d| re5_paused_transfer(d) && d.download_total > 0) {
-            row.right_status = Re5DownloadRightStatus::PausedBar {
-                label: i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
-                percent: (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8,
-            };
-        } else if upcoming.is_empty() && active_download.is_some() {
-            row.right_status = Re5DownloadRightStatus::Text {
-                text: i18n::steam_loc_or("#Downloads_State_UpNext", "Next"),
-                error: false,
-            };
-        }
-        if n > 0 {
-            row.primary = Some((Re5DownloadAction::Move(n, 0), i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now")));
-            row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
-        }
-        row.icon = re5_pending_row_icon(row.primary.is_some());
-        if n + 1 < queue.len() { row.option(Re5DownloadAction::Move(n, n + 1), t!("Move down")); }
-        row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
-        row.option(Re5DownloadAction::Stop(id, true, false), &i18n::steam_loc_or("#Downloads_RemoveFromQueue_Tooltip", t!("Remove")));
-        upcoming.push(row);
+        // Filter the rendered app, not the original queue index used by commands.
+        if top_id == Some(id) { continue; }
+        let next = upcoming.is_empty() && active_download.is_some();
+        upcoming.push(re5_download_pending_row(f, id, n, queue.len(), next));
     }
     for d in active.iter().filter(|d| active_download.is_none_or(|job| job.app_id != d.app_id) && !queue.contains(&d.app_id)) {
         let id = d.app_id;
@@ -11708,7 +11798,9 @@ fn steam_downloads(
         let mut row = Re5DownloadRow::new(worker_key, Some(id), re5_download_title(f, id), meta);
         let pct = (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8;
         if re5_paused_transfer(d) {
-            row.icon = ssv::DownloadActionIcon::Play;
+            // This row did not match the active worker. Paused metadata alone
+            // cannot grant a Resume action or imply a global queue pause.
+            row.icon = ssv::DownloadActionIcon::Inspect;
             row.right_status = Re5DownloadRightStatus::PausedBar {
                 label: i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
                 percent: pct,
@@ -11727,18 +11819,10 @@ fn steam_downloads(
             };
         }
         row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let controls = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let controls = !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Finishing);
-        if controls {
-            if re5_paused_transfer(d) {
-                let resume_lbl = i18n::steam_loc_or("#Downloads_Resume_Tooltip", "Resume download");
-                row.primary = Some((Re5DownloadAction::Resume(id), resume_lbl.clone()));
-                row.option(Re5DownloadAction::Resume(id), &resume_lbl);
-            }
-            // Keep cancellation secondary, preserving ARM64 validate/confirm.
-            row.option(Re5DownloadAction::Stop(id, false, d.verifying()),
+        // Verification has its own cancellation channel. Only the selected
+        // worker above can receive transfer pause/resume/cancel.
+        if d.verifying() && can_control(d) {
+            row.option(Re5DownloadAction::Stop(id, false, true),
                 &i18n::steam_loc_or("#Downloads_RemoveFromQueue_Tooltip", t!("Cancel")));
         }
         upcoming.push(row);
@@ -12061,7 +12145,8 @@ fn steam_downloads(
     // At this point the page's own options menu has settled. Report from
     // the still-intact full groups, regardless of which rows were clipped.
     // Missing observation means unknown, not an empty model.
-    if re5_downloads_observable(browse, menu.is_some(), chosen.is_some())
+    if top_item.can_observe()
+        && re5_downloads_observable(browse, menu.is_some(), chosen.is_some())
         && super::qa_state::qa_state_target().is_some()
     {
         let observation = re5_downloads_observation(active_download, &groups);
@@ -12160,34 +12245,40 @@ mod re5_download_tests {
     #[test]
     fn w114_downloads_observation_distinguishes_empty_active_and_paused_hero() {
         use model::DownloadPhase::{Downloading, Queued};
-        let mut groups: [Vec<Re5DownloadRow>; 5] = Default::default();
+        let groups: [Vec<Re5DownloadRow>; 5] = Default::default();
         assert_eq!(re5_downloads_observation(None, &groups), Re5DownloadsObservation::default());
 
         let running = model::DownloadStatus { app_id: 21, phase: Downloading, ..Default::default() };
-        let hero = re5_download_hero(std::slice::from_ref(&running), &[], |_| true);
+        let hero = re5_download_top(
+            std::slice::from_ref(&running), &[], Re5DownloadWorker::Untracked, |_| true,
+        ).transfer();
         assert_eq!(re5_downloads_observation(hero, &groups), Re5DownloadsObservation {
             active: true, ..Default::default()
         });
 
         let paused = model::DownloadStatus { paused: true, ..running };
-        let hero = re5_download_hero(std::slice::from_ref(&paused), &[], |_| true);
+        let hero = re5_download_top(
+            std::slice::from_ref(&paused), &[], Re5DownloadWorker::Untracked, |_| true,
+        ).transfer();
         assert_eq!(re5_downloads_observation(hero, &groups), Re5DownloadsObservation {
             active: true, paused: true, ..Default::default()
         });
         // The exact hero selection also handles a popped worker/queue overlap.
-        let hero = re5_download_hero(std::slice::from_ref(&paused), &[21], |_| true);
+        let hero = re5_download_top(
+            std::slice::from_ref(&paused), &[21], Re5DownloadWorker::Untracked, |_| true,
+        ).transfer();
         assert_eq!(re5_downloads_observation(hero, &groups), Re5DownloadsObservation {
             active: true, paused: true, ..Default::default()
         });
-        // A paused queued row is not a top active transfer; the nonzero
-        // upcoming count still prevents false idle sign-off.
+        // A paused queued row can be Top, but it is neither a worker nor an
+        // observed all-zero idle queue under the existing eight-field schema.
         let queued = model::DownloadStatus { phase: Queued, ..paused };
-        let hero = re5_download_hero(std::slice::from_ref(&queued), &[21], |_| true);
-        assert!(hero.is_none());
-        groups[0].push(Re5DownloadRow::new(Id::new("fixture-queued"), Some(21), String::new(), String::new()));
-        assert_eq!(re5_downloads_observation(hero, &groups), Re5DownloadsObservation {
-            upcoming: 1, ..Default::default()
-        });
+        let top = re5_download_top(
+            std::slice::from_ref(&queued), &[21], Re5DownloadWorker::Untracked, |_| true,
+        );
+        assert!(matches!(top, Re5DownloadTop::Pending(21)));
+        assert!(top.transfer().is_none());
+        assert!(!top.can_observe());
     }
 
     #[test]
@@ -12239,7 +12330,7 @@ mod re5_download_tests {
                 if first {
                     let key = Id::unique(("bp-download-footer", 7_u64));
                     ui.data_mut(|d| d.insert_temp(key, (frame, Some(row), DownloadFooter {
-                        primary: Some("now".into()), options: true, menu: false, remote_clients: 0,
+                        primary: Some("now".into()), options: true, menu: false, remote_clients: Some(0),
                     })));
                     assert_eq!(download_footer(ui, 7, Some(row)).primary.as_deref(), Some("now"));
                     assert!(download_footer(ui, 8, Some(row)).primary.is_none());
@@ -12512,7 +12603,10 @@ mod re5_download_tests {
         let paused = job(9, Downloading, true);
         let next = job(12, Queued, false);
         let running = job(7, Downloading, false);
-        let selected = |rows: &[model::DownloadStatus], q: &[AppId]| re5_download_hero(rows, q, |_| true).map(|d| d.app_id);
+        let selected = |rows: &[model::DownloadStatus], q: &[AppId]| {
+            re5_download_top(rows, q, Re5DownloadWorker::Untracked, |_| true)
+                .transfer().map(|d| d.app_id)
+        };
         assert_eq!(selected(&[paused.clone(), running], &[9]), Some(7));
         assert_eq!(selected(&[next.clone(), paused.clone()], &[12]), Some(9)); // the popped worker
         assert_eq!(selected(&[next.clone(), paused.clone()], &[9, 12]), Some(9)); // queue/worker overlap
@@ -12522,9 +12616,47 @@ mod re5_download_tests {
         assert!(!re5_paused_transfer(&job(9, Finishing, true)));
         assert_eq!(selected(&[job(1, Verifying, true), job(2, Finishing, true)], &[]), None);
         assert_eq!(selected(&[paused.clone(), job(10, Downloading, true)], &[]), None);
-        assert!(re5_download_hero(std::slice::from_ref(&paused), &[], |_| false).is_none());
+        assert!(re5_download_top(
+            std::slice::from_ref(&paused), &[], Re5DownloadWorker::Untracked, |_| false,
+        ).transfer().is_none());
         let (_, _, status) = re5_download_active_bars(&paused);
         assert_eq!(status, Some(i18n::steam_loc_or("#Downloads_State_Paused", "Paused")));
+    }
+
+    #[test]
+    fn w115_downloads_top_handles_pending_worker_and_transition_without_false_idle() {
+        use model::DownloadPhase::Downloading;
+        let job = |id, paused| model::DownloadStatus {
+            app_id: id, phase: Downloading, paused, ..Default::default()
+        };
+        let pending = [53, 12];
+        let queued = re5_download_top(&[], &pending, Re5DownloadWorker::Untracked, |_| true);
+        assert!(matches!(queued, Re5DownloadTop::Pending(53)));
+        assert!(!queued.can_observe());
+        let stale = [job(12, false), job(1, false), job(2, false)];
+        let ambiguous = re5_download_top(&stale, &pending, Re5DownloadWorker::Untracked, |_| true);
+        assert!(matches!(ambiguous, Re5DownloadTop::Transition));
+        assert!(!ambiguous.can_observe());
+        let later = re5_download_top(&stale[..1], &pending, Re5DownloadWorker::Untracked, |_| true);
+        assert!(matches!(later, Re5DownloadTop::Pending(53)));
+        let known = re5_download_top(&stale, &pending, Re5DownloadWorker::Reported(Some(2)), |_| true);
+        assert_eq!(known.transfer().map(|d| d.app_id), Some(2));
+        assert!(known.can_observe());
+        let starting = re5_download_top(&[], &pending, Re5DownloadWorker::Reported(Some(2)), |_| true);
+        assert!(matches!(starting, Re5DownloadTop::Transition));
+        assert!(!starting.can_observe());
+        let ended = re5_download_top(&stale[1..], &pending, Re5DownloadWorker::Reported(None), |_| false);
+        assert!(matches!(ended, Re5DownloadTop::Transition));
+        assert!(re5_download_top(&[], &[], Re5DownloadWorker::Reported(None), |_| false).can_observe());
+    }
+
+    #[test]
+    fn w115_downloads_remote_unknown_is_not_a_measured_empty_list() {
+        assert_eq!(DOWNLOADS_REMOTE_TARGETS, None);
+        assert_eq!(DownloadFooter::default().remote_clients, None);
+        assert!(!re5_download_remote_management(None));
+        assert!(!re5_download_remote_management(Some(0)));
+        assert!(re5_download_remote_management(Some(1)));
     }
 
     #[test]

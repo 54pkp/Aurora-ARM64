@@ -783,7 +783,7 @@ fn steam_page_footer_prompts(
 fn downloads_focused_footer(hints: &mut Vec<(Press, String)>, focused: screens::DownloadFooter) {
     hints.retain(|(p, _)| match p {
         Press::Start => focused.options && !focused.menu,
-        Press::Y => !focused.menu && focused.remote_clients > 0,
+        Press::Y => !focused.menu && screens::re5_download_remote_management(focused.remote_clients),
         _ => true,
     });
     if let Some(primary) = focused.primary && !focused.menu
@@ -3030,7 +3030,7 @@ mod tests {
         let mut standalone = base.clone();
         let now = i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now");
         downloads_focused_footer(&mut standalone, screens::DownloadFooter {
-            primary: Some(now.clone()), options: true, menu: false, remote_clients: 0,
+            primary: Some(now.clone()), options: true, menu: false, remote_clients: Some(0),
         });
         assert!(!standalone.iter().any(|(p, _)| *p == Press::Y), "Y Change Device must hide when remote_clients == 0");
         assert_eq!(standalone[2], (Press::A, now.clone()));
@@ -3038,7 +3038,7 @@ mod tests {
         // Multi-device (`remote_clients > 0`): preserves `Y 更改设备` while options menu is closed.
         let mut remote = base.clone();
         downloads_focused_footer(&mut remote, screens::DownloadFooter {
-            primary: Some(now.clone()), options: true, menu: false, remote_clients: 1,
+            primary: Some(now.clone()), options: true, menu: false, remote_clients: Some(1),
         });
         assert_eq!(remote[1], (Press::Y, y));
         assert_eq!(remote[3], (Press::A, now));
@@ -3050,7 +3050,7 @@ mod tests {
 
         let mut covered = base;
         downloads_focused_footer(&mut covered, screens::DownloadFooter {
-            primary: None, options: true, menu: true, remote_clients: 2,
+            primary: None, options: true, menu: true, remote_clients: Some(2),
         });
         assert!(!covered.iter().any(|(p, _)| matches!(p, Press::Y | Press::Start)));
     }
