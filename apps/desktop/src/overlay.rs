@@ -644,8 +644,19 @@ impl Drop for Overlay {
     }
 }
 
+// Existing guest/Vulkan Config and env parsers ignore VK=0 and retain F12.
+// The current Vulkan key mapper rejects this nonzero unmapped VK; the
+// overlay key stays unchanged. The wire and persistence fences also block
+// a renderer that ignores its configuration.
+fn renderer_screenshot_vk(allowed: bool) -> u32 {
+    if allowed { 0x7B } else { client::ingame::QA_DISABLED_SCREENSHOT_VK }
+}
+
 impl Overlay {
     pub fn new(ctx: &egui::Context) -> Self {
+        if !client::ingame::parent_screenshot_allowed() {
+            client::set_overlay_hotkeys(client::ingame::wire::MOD_SHIFT,0x09,0,renderer_screenshot_vk(false));
+        }
         let pressed = Arc::new(AtomicBool::new(false));
         let shot_pressed = Arc::new(AtomicBool::new(false));
         let hotkey = HotKey::new(Some(Modifiers::SHIFT), Code::Tab);
@@ -660,7 +671,7 @@ impl Overlay {
                     flag.store(true, Ordering::Relaxed);
                     repaint.request_repaint_of(egui::ViewportId::ROOT);
                     repaint.request_repaint_of(overlay_viewport());
-                } else if e.id == shot_hotkey_id {
+                } else if e.id == shot_hotkey_id && client::ingame::parent_screenshot_allowed() {
                     shot_flag.store(true, Ordering::Release);
                     repaint.request_repaint_of(egui::ViewportId::ROOT);
                     repaint.request_repaint_of(overlay_viewport());
@@ -766,7 +777,20 @@ impl Overlay {
     /// Queue a screenshot capture for the active running game or Big Picture UI
     /// (e.g. from F12, Guide+RB, or Sway IPC).
     pub fn request_screenshot(&mut self) {
-        self.take_shot_requested = true;
+        self.take_shot_requested = client::ingame::parent_screenshot_allowed();
+    }
+
+    fn discard_private_screenshots(&mut self) {
+        // Drop receivers (cancels queued workers), retire both pending and
+        // ended launch receipts, never read/unlink their paths.
+        self.screenshot_saves.clear();
+        self.capture_gate=Default::default();
+        self.post_game_shots=Default::default();
+        self.screenshot_receipts.clear();
+        self.screenshots.clear();
+        self.screenshots_dirty=true;
+        self.take_shot_requested=false;
+        self.shot_pressed.store(false,Ordering::Release);
     }
 
     /// Feed only fullscreen drawer hotkeys, never game navigation. The consumer
@@ -958,7 +982,7 @@ impl Overlay {
             repaint_fallback(ctx);
         }
         let want = fallback && self.enabled && ((self.open && !self.suspended) || self.game_front);
-        let want_shot = fallback && self.game_front;
+        let want_shot = fallback && self.game_front && client::ingame::parent_screenshot_allowed();
         let Some(m) = &self.manager else { return };
         if want && !self.registered {
             self.registered = m.register(self.hotkey).map_err(|e| tracing::warn!("Shift+Tab: {e}")).is_ok();
@@ -979,6 +1003,10 @@ impl Overlay {
     }
 
     pub(crate) fn finish_game_screenshots(&mut self, app: AppId, account: u32, permitted: bool) -> bool {
+        if !client::ingame::parent_screenshot_allowed() {
+            self.discard_private_screenshots();
+            return false;
+        }
         let launch = self.game.filter(|(running, _)| *running == app).map(|(_, since)| since);
         let pending = launch.is_some() && self.screenshot_saves.iter().any(|job| {
             job.key.game == app && job.key.owner == account && job.key.launch == launch && Instant::now() < job.deadline
@@ -1877,6 +1905,20 @@ fn failed_shot_disposition(current: bool, ended: bool, launcher: bool) -> (bool,
 
 #[cfg(test)]
 #[test]
+fn w114_qa_sway_capture_flags_and_renderer_f12_mapping_are_blocked() {
+    let flag=AtomicBool::new(true); // even an old pending flag must be retired
+    assert!(!queue_sway_screenshot(false,&flag));
+    assert!(!flag.load(Ordering::Acquire));
+    assert!(queue_sway_screenshot(true,&flag));
+    assert!(flag.load(Ordering::Acquire));
+    assert_eq!(renderer_screenshot_vk(true),0x7B);
+    assert_eq!(renderer_screenshot_vk(false),u32::MAX);
+    // Zero is ignored by the existing renderer config protocol.
+    assert_ne!(renderer_screenshot_vk(false),0);
+}
+
+#[cfg(test)]
+#[test]
 fn post_game_error_is_logged_but_not_announced() {
     assert_eq!(failed_shot_disposition(false, true, false), (true, false));
     assert_eq!(failed_shot_disposition(false, false, false), (false, false));
@@ -1886,6 +1928,9 @@ fn post_game_error_is_logged_but_not_announced() {
 
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
+    if !client::ingame::parent_screenshot_allowed() {
+        app.overlay.discard_private_screenshots();
+    }
     #[cfg(target_os = "linux")]
     if app.overlay.sway_retired.swap(false, Ordering::AcqRel) {
         app.overlay.renderer_boundary();
@@ -1906,6 +1951,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     });
     let current_account = model::account_id(app.state.steam_id);
     for (key, saved) in completed_saves {
+        if !client::ingame::parent_screenshot_allowed() {continue;}
         let screenshot_receipts::CaptureKey { game: origin_app, owner: origin_account, launch } = key;
         let same_account = origin_account != 0 && origin_account == current_account;
         let current = key.is_current(current_account, app.overlay.game);
@@ -1991,8 +2037,10 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
                 old.run(ctx, false, |_| {});
             }
         }
-        // Shift+Tab to toggle overlay, F12 to take a screenshot.
-        session.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0, 0x7B);
+        // Shift+Tab still toggles overlay. Private QA assigns no mapped
+        // screenshot key; incoming screenshot payloads are still rejected.
+        session.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0,
+            renderer_screenshot_vk(client::ingame::parent_screenshot_allowed()));
         app.overlay.ingame = Some(session);
         // Let go of Shift+Tab now: the game handles it.
         app.overlay.checked = None;
@@ -2004,12 +2052,12 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // Consume global Sway screenshot binding/tick or direct F12 keypress in
     // both Big Picture and in-game modes.
     if app.overlay.shot_pressed.swap(false, Ordering::AcqRel) {
-        app.overlay.take_shot_requested = true;
+        app.overlay.request_screenshot();
     }
     if !ctx.egui_wants_keyboard_input()
         && ctx.input(|i| i.key_pressed(egui::Key::F12) && i.modifiers.is_none())
     {
-        app.overlay.take_shot_requested = true;
+        app.overlay.request_screenshot();
     }
     process_screenshot_request(app, ctx, current);
     let Some(s) = app.overlay.ingame.as_mut() else { return };
@@ -2125,6 +2173,9 @@ pub(crate) fn retire_ingame(app: &mut SteamApp, ctx: &egui::Context) {
 }
 
 fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, res: crate::ingame::PollResult) {
+    // Also reached by drain_renderer after disconnect. A guest success,
+    // failure or RGB frame is not permission to publish or write in QA.
+    if !client::ingame::parent_screenshot_allowed() { return; }
     if origin_app == 0 { return; } // A renderer is never the launcher screenshot source.
     let account_id = model::account_id(app.state.steam_id);
     let Some(key) = screenshot_receipts::CaptureKey::for_game(origin_app, account_id, app.overlay.game) else { return; };
@@ -2171,7 +2222,7 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
         app.overlay.screenshot_saves.push(job);
         ctx.request_repaint_after_for(screenshot_receipts::WORKER_TIMEOUT, egui::ViewportId::ROOT);
         app._rt.spawn_blocking(move || {
-            if tx.is_closed() || Instant::now() >= deadline { return; }
+            if !client::ingame::parent_screenshot_allowed() || tx.is_closed() || Instant::now() >= deadline { return; }
             let res = screenshot_receipts::save_local_screenshot(
                 &steam_root,
                 account_id,
@@ -2194,6 +2245,7 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
 
 #[cfg(target_os = "linux")]
 fn spawn_wayland_screenshot_capture(app: &mut SteamApp, ctx: &egui::Context, app_id: AppId) -> bool {
+    if !client::ingame::parent_screenshot_allowed() { return false; }
     if !std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
         return false;
     }
@@ -2210,12 +2262,12 @@ fn spawn_wayland_screenshot_capture(app: &mut SteamApp, ctx: &egui::Context, app
     app.overlay.screenshot_saves.push(job);
     ctx.request_repaint_after_for(screenshot_receipts::WORKER_TIMEOUT, egui::ViewportId::ROOT);
     app._rt.spawn_blocking(move || {
-        if tx.is_closed() || Instant::now() >= deadline { return; }
+        if !client::ingame::parent_screenshot_allowed() || tx.is_closed() || Instant::now() >= deadline { return; }
         let res = screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, logged_in, demo)
             .map_err(|e| e.detail())
             .and_then(|_| screenshot_receipts::capture_wayland_screenshot_png())
             .and_then(|png| {
-                if tx.is_closed() || Instant::now() >= deadline {
+                if !client::ingame::parent_screenshot_allowed() || tx.is_closed() || Instant::now() >= deadline {
                     return Err(t!("Screenshot save worker stopped.").into());
                 }
                 screenshot_receipts::save_local_screenshot_png(
@@ -2241,6 +2293,7 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     if !std::mem::take(&mut app.overlay.take_shot_requested) {
         return;
     }
+    if !client::ingame::parent_screenshot_allowed() { return; }
     if let Some(game_id) = active_game
         && let Some(s) = app.overlay.ingame.as_ref()
         && s.is_active_for(Some(game_id))
@@ -2317,8 +2370,7 @@ fn dispatch_sway_ipc_action(
         return true;
     }
     if action == screenshot_receipts::SwayIpcAction::Screenshot {
-        shot_flag.store(true, Ordering::Release);
-        return true;
+        return queue_sway_screenshot(client::ingame::parent_screenshot_allowed(),shot_flag);
     }
     if let Some(press) = sway_action_to_press(action) {
         let mut q = odin_presses.lock().unwrap_or_else(|e| e.into_inner());
@@ -2329,6 +2381,12 @@ fn dispatch_sway_ipc_action(
         return true;
     }
     false
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn queue_sway_screenshot(allowed: bool, flag: &AtomicBool) -> bool {
+    flag.store(allowed,Ordering::Release);
+    allowed
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -4801,6 +4859,14 @@ fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>) {
     let Some((id, _)) = app.overlay.game else { return };
     if !app.overlay.win(Win::Screenshots).open { return; }
+    if !client::ingame::parent_screenshot_allowed() {
+        app.overlay.discard_private_screenshots();
+        let pos=pos2(160.0,STRIP+60.0);
+        ov_window(app,ctx,t,Win::Screenshots,&t!("Screenshots"),pos,vec2(520.0,320.0),|_,ui| {
+            ui.label(w::text(t!("Capture unavailable."),13.0,t.text_dim));
+        });
+        return;
+    }
     let account = model::account_id(app.state.steam_id);
     let selected = !app.demo && app.state.phase == client::state::Phase::LoggedIn
         && account != 0 && id != 0 && app.local.steam_root.is_absolute();
@@ -4819,7 +4885,7 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
         ui.horizontal_wrapped(|ui| {
             if capture == Some(id) {
                 if w::button(ui, t, Some(icons::CAMERA), t!("Take screenshot (F12)"), w::Kind::Primary, w::Size::Sm).clicked() {
-                    app.overlay.take_shot_requested = true;
+                    app.overlay.request_screenshot();
                     app.overlay.close();
                 }
             } else {

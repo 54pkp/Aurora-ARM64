@@ -161,7 +161,7 @@ impl Conn {
     /// game never causes unbounded memory growth.
     pub fn send(&self, m: &ToGame) -> bool {
         if self.is_closed() { return false }
-        let body = m.encode();
+        let Some(body)=encode_parent_overlay_message(parent_screenshot_allowed(),m) else {return false;};
         match m {
             ToGame::Frame { set, free, .. } if set.is_empty() && free.is_empty() => {
                 self.to_game.push_frame_only(body)
@@ -175,6 +175,10 @@ impl Conn {
 
     /// Queue an already encoded message.
     pub fn send_encoded(&self, body: Vec<u8>) -> bool {
+        if !parent_screenshot_allowed() {
+            // Encoded callers cannot bypass the same typed QA gate.
+            return ToGame::decode(&body).is_ok_and(|m|self.send(&m));
+        }
         !self.is_closed() && self.to_game.push_reliable(body, false)
     }
 
@@ -334,6 +338,10 @@ where
             // The handshake belongs to this connection only.
             Ok(FromGame::Hello { .. }) => break,
             Ok(m) => {
+                // Drop the entire capture family at the transport boundary,
+                // including unsolicited/late ACKs and partial RGB streams.
+                // Continue normal overlay input, rendering and EOF handling.
+                if !parent_overlay_receipt_allowed(parent_screenshot_allowed(),&m) {continue;}
                 if in_tx.send(m).is_err() {
                     break;
                 }
@@ -356,6 +364,43 @@ where
 /// Screenshots captured or viewed in Aurora stay local unless the user
 /// explicitly confirms an upload action for that specific screenshot.
 pub const AUTO_UPLOAD_SCREENSHOTS: bool = false;
+
+/// The parent process must never capture into or mutate the ordinary gallery
+/// of an explicitly isolated QA session. Unlike arbitrary environment values,
+/// this flag represents the validated, process-lifetime QA scope.
+pub fn parent_screenshot_allowed() -> bool {
+    !crate::store::qa_transfers_active()
+}
+
+// VK=0 is ignored by both renderer config parsers. This nonzero code has
+// no existing VK-to-X11 mapping, while the transport/persistence fences
+// are authoritative even for a guest that ignores the hotkey setting.
+pub const QA_DISABLED_SCREENSHOT_VK: u32 = u32::MAX;
+
+fn encode_parent_overlay_message(allowed: bool, m:&ToGame) -> Option<Vec<u8>> {
+    if !allowed {
+        match m {
+            ToGame::TakeScreenshot=>return None,
+            ToGame::Config{overlay_mods,overlay_vk,..}=>return Some(ToGame::Config {
+                overlay_mods:*overlay_mods,overlay_vk:*overlay_vk,shot_mods:0,shot_vk:QA_DISABLED_SCREENSHOT_VK,
+            }.encode()),
+            _=>{}
+        }
+    }
+    Some(m.encode())
+}
+
+fn parent_overlay_receipt_allowed(allowed: bool, m:&FromGame)->bool {
+    allowed || !matches!(m,FromGame::Screenshot(_) | FromGame::ScreenshotStart{..}
+        | FromGame::ScreenshotChunk(_) | FromGame::ScreenshotEnd)
+}
+
+const QA_SCREENSHOT_DENIED: &str = "Screenshots are unavailable in private QA mode.";
+
+fn with_parent_screenshot_permission<T>(allowed: bool, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if !allowed { return Err(QA_SCREENSHOT_DENIED.into()); }
+    action()
+}
 
 /// Explicit consent gate for any screenshot upload flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,8 +462,44 @@ fn real_dirs(root: &std::path::Path, dir: &std::path::Path) -> bool {
 }
 
 pub fn current_screenshot_folder(root: &std::path::Path, account_id: u32, app_id: AppId) -> Option<std::path::PathBuf> {
+    if !parent_screenshot_allowed() { return None; }
     let dir = account_remote(root, account_id)?.join(app_id.to_string()).join("screenshots");
     real_dirs(root, &dir).then_some(dir)
+}
+
+#[test]
+fn w114_qa_parent_wire_blocks_requests_and_all_stream_receipts_without_disabling_overlay() {
+    let take=ToGame::TakeScreenshot;
+    assert!(encode_parent_overlay_message(false,&take).is_none());
+    assert_eq!(encode_parent_overlay_message(true,&take),Some(take.encode()));
+    let config=ToGame::Config{overlay_mods:wire::MOD_SHIFT,overlay_vk:9,shot_mods:0,shot_vk:0x7B};
+    let guarded=encode_parent_overlay_message(false,&config).unwrap();
+    assert_eq!(ToGame::decode(&guarded).unwrap(),ToGame::Config{
+        overlay_mods:wire::MOD_SHIFT,overlay_vk:9,shot_mods:0,shot_vk:QA_DISABLED_SCREENSHOT_VK,
+    });
+    assert_eq!(encode_parent_overlay_message(true,&config),Some(config.encode()));
+    let close=ToGame::SetOpen(false);
+    assert_eq!(encode_parent_overlay_message(false,&close),Some(close.encode()));
+    for msg in [FromGame::Screenshot(true),FromGame::Screenshot(false),
+        FromGame::ScreenshotStart{width:1,height:1},FromGame::ScreenshotChunk(vec![0,0,0]),FromGame::ScreenshotEnd] {
+        assert!(!parent_overlay_receipt_allowed(false,&msg));
+        assert!(parent_overlay_receipt_allowed(true,&msg));
+    }
+    assert!(parent_overlay_receipt_allowed(false,&FromGame::Fps(60)));
+    assert!(parent_overlay_receipt_allowed(false,&FromGame::Opened(true)));
+}
+
+#[test]
+fn w114_qa_parent_screenshot_permission_rejects_before_any_destination_or_writer() {
+    // No filesystem, capture, environment, or global QA-state setup: a
+    // denied operation must not evaluate the supplied destination closure.
+    let denied = with_parent_screenshot_permission(false, || -> Result<(), String> {
+        panic!("QA must not resolve, create, delete, or write a gallery path")
+    });
+    assert_eq!(denied, Err(QA_SCREENSHOT_DENIED.to_owned()));
+    let mut called=false;
+    assert_eq!(with_parent_screenshot_permission(true, || {called=true;Ok(17)}),Ok(17));
+    assert!(called);
 }
 
 #[test]
@@ -456,10 +537,14 @@ fn reserve_screenshot_file(dir: &std::path::Path, ext: &str) -> Result<(std::pat
 
 /// Encode an RGB frame as JPEG + 200px wide thumbnail into Steam's screenshot library.
 pub fn save_screenshot_rgb(steam_root: &std::path::Path, account_id: u32, app_id: AppId, width: u32, height: u32, rgb: Vec<u8>) -> Result<std::path::PathBuf, String> {
-    save_screenshot_rgb_in(&screenshots_dir(steam_root, account_id, app_id), width, height, rgb)
+    // The destination helper can fall back to config_dir(); gate even that
+    // lookup, before any IO, decoding, temp file, or gallery write.
+    with_parent_screenshot_permission(parent_screenshot_allowed(), ||
+        save_screenshot_rgb_in(&screenshots_dir(steam_root, account_id, app_id), width, height, rgb))
 }
 
 fn save_screenshot_rgb_in(dir: &std::path::Path, width: u32, height: u32, rgb: Vec<u8>) -> Result<std::path::PathBuf, String> {
+    with_parent_screenshot_permission(parent_screenshot_allowed(), || Ok(()))?;
     use std::io::Write;
     const THUMB_WIDTH: u32 = 200;
     if width == 0 || height == 0 {
@@ -489,10 +574,12 @@ fn save_screenshot_rgb_in(dir: &std::path::Path, width: u32, height: u32, rgb: V
 
 /// Persist a validated PNG screenshot + 200px wide thumbnail into Aurora's screenshot directory.
 pub fn save_screenshot_png(steam_root: &std::path::Path, account_id: u32, app_id: AppId, png: &[u8]) -> Result<std::path::PathBuf, String> {
-    save_screenshot_png_in(&screenshots_dir(steam_root, account_id, app_id), png)
+    with_parent_screenshot_permission(parent_screenshot_allowed(), ||
+        save_screenshot_png_in(&screenshots_dir(steam_root, account_id, app_id), png))
 }
 
 fn save_screenshot_png_in(dir: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf, String> {
+    with_parent_screenshot_permission(parent_screenshot_allowed(), || Ok(()))?;
     use std::io::Write;
     const THUMB_WIDTH: u32 = 200;
     if png.is_empty() {
@@ -556,6 +643,7 @@ fn collect_screenshots_in(dir: &std::path::Path, seen: &mut std::collections::BT
 
 /// List all local screenshots recorded across every game on this machine (newest first).
 pub fn list_all_screenshots() -> Vec<(AppId, LocalScreenshot)> {
+    if !parent_screenshot_allowed() { return Vec::new(); }
     let mut out = Vec::new();
     collect_screenshot_library(&crate::store::config_dir().join("screenshots"), false, &mut out);
     out.sort_by(|a, b| b.1.modified.cmp(&a.1.modified).then_with(|| b.1.name.cmp(&a.1.name)));
@@ -563,6 +651,7 @@ pub fn list_all_screenshots() -> Vec<(AppId, LocalScreenshot)> {
 }
 
 pub(crate) fn last_screenshot(steam_root: Option<&std::path::Path>, account_id: u32) -> Option<LocalScreenshot> {
+    if !parent_screenshot_allowed() { return None; }
     let root = steam_root?;
     let remote = account_remote(root, account_id)?;
     if !real_dirs(root, &remote) { return None; }
@@ -596,6 +685,7 @@ fn collect_screenshot_library(base: &std::path::Path, steam_layout: bool, out: &
 
 /// Delete a screenshot and its companion thumbnail from disk without following symlinks.
 pub fn delete_screenshot(path: &std::path::Path) -> Result<(), String> {
+    with_parent_screenshot_permission(parent_screenshot_allowed(), || Ok(()))?;
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err("refusing to delete non-regular screenshot path".into());

@@ -37,6 +37,11 @@ impl CaptureGate {
     /// The renderer and compositor do not share a wire event ID. Coalesce
     /// simultaneous edges within one owner/launch only; allow deliberate retries.
     pub(super) fn claim(&mut self, key: CaptureKey, busy: bool, now: std::time::Instant) -> bool {
+        self.claim_allowed(client::ingame::parent_screenshot_allowed(),key,busy,now)
+    }
+
+    fn claim_allowed(&mut self, allowed: bool, key: CaptureKey, busy: bool, now: std::time::Instant) -> bool {
+        if !allowed { return false; }
         if busy || self.recent.is_some_and(|(k, t)| k == key && now.saturating_duration_since(t) < CAPTURE_DEBOUNCE) {
             return false;
         }
@@ -45,7 +50,7 @@ impl CaptureGate {
     }
 
     pub(super) fn settled(&mut self, key: CaptureKey, now: std::time::Instant) {
-        self.recent = Some((key, now));
+        if client::ingame::parent_screenshot_allowed() { self.recent = Some((key, now)); }
     }
 }
 
@@ -63,6 +68,17 @@ impl CaptureWorker {
     }
 
     pub(super) fn poll(&mut self, now: std::time::Instant) -> Option<SaveResult> {
+        self.poll_allowed(client::ingame::parent_screenshot_allowed(),now)
+    }
+
+    fn poll_allowed(&mut self, allowed: bool, now: std::time::Instant) -> Option<SaveResult> {
+        if !allowed {
+            // Retire both a live worker and a queued completion. No success,
+            // failure, path or late gallery open can escape QA via a receipt.
+            self.rx.close();
+            let _ = self.rx.try_recv();
+            return None;
+        }
         // Even a delivered result is no longer allowed to refresh after expiry.
         if now >= self.deadline {
             self.rx.close();
@@ -124,7 +140,7 @@ pub(super) struct PostGameShots {
 
 impl PostGameShots {
     pub(super) fn record(&mut self, game: AppId, account: u32, launch: std::time::Instant) {
-        if game != 0 && account != 0 { self.saved = Some((game, account, launch)); }
+        if client::ingame::parent_screenshot_allowed() && game != 0 && account != 0 { self.saved = Some((game, account, launch)); }
     }
 
     pub(super) fn forget_ended(&mut self) { self.ended = None; self.gallery_pending = false; }
@@ -133,6 +149,7 @@ impl PostGameShots {
     /// in-flight worker tagged with this launch at the instant it stopped.
     pub(super) fn stopped(&mut self, game: AppId, account: u32, launch: Option<std::time::Instant>,
                           pending: bool, permitted: bool, now: std::time::Instant) -> bool {
+        if !client::ingame::parent_screenshot_allowed() { *self=Self::default(); return false; }
         let Some(start) = launch else { return false; }; // includes repeated stop after retirement
         let key = (game, account, start);
         let saved = self.saved.take() == Some(key);
@@ -145,6 +162,7 @@ impl PostGameShots {
     /// Identity admission for the bounded receipt log; unrelated workers cannot consume the gallery.
     pub(super) fn accepts_ended(&mut self, game: AppId, owner: u32, launch: Option<std::time::Instant>,
                                 current_account: u32, idle: bool, now: std::time::Instant) -> bool {
+        if !client::ingame::parent_screenshot_allowed() { *self=Self::default(); return false; }
         let Some((key, ended)) = self.ended else { return false; };
         if !idle || current_account != key.1 ||
             !now.checked_duration_since(ended).is_some_and(|age| age <= POST_GAME_SHOT_GRACE) {
@@ -317,6 +335,11 @@ impl ReceiptLog {
     }
 
     fn push(&mut self, receipt: ScreenshotReceipt) {
+        self.push_allowed(client::ingame::parent_screenshot_allowed(),receipt);
+    }
+
+    fn push_allowed(&mut self, allowed: bool, receipt: ScreenshotReceipt) {
+        if !allowed { return; }
         // An anonymous receipt has no session owner. The caller can still show an immediate error.
         if receipt.account_id == 0 { return; }
         if self.entries.len() >= MAX_RECEIPTS {
@@ -326,6 +349,7 @@ impl ReceiptLog {
     }
 
     pub(super) fn latest_for(&self, app_id: AppId, account_id: u32) -> Option<&ScreenshotReceipt> {
+        if !client::ingame::parent_screenshot_allowed() { return None; }
         self.entries
             .iter()
             .rev()
@@ -339,6 +363,7 @@ impl ReceiptLog {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TargetError {
+    PrivateQa,
     SessionUnavailable,
     RootUnavailable,
     UnsafePath,
@@ -348,6 +373,7 @@ pub(super) enum TargetError {
 impl TargetError {
     pub(super) fn detail(&self) -> String {
         match self {
+            Self::PrivateQa => t!("Capture unavailable.").into(),
             Self::SessionUnavailable => t!("Active account and game required.").into(),
             Self::RootUnavailable => t!("Screenshot folder is unavailable.").into(),
             Self::UnsafePath => t!("Screenshot path is not a regular directory.").into(),
@@ -443,6 +469,15 @@ fn validate_and_resolve_local_target(
     logged_in: bool,
     demo: bool,
 ) -> Result<(PathBuf, PathBuf), TargetError> {
+    validate_and_resolve_local_target_allowed(client::ingame::parent_screenshot_allowed(),steam_root,account_id,app_id,logged_in,demo)
+}
+
+fn validate_and_resolve_local_target_allowed(
+    allowed: bool, steam_root: &Path, account_id: u32, app_id: AppId, logged_in: bool, demo: bool,
+) -> Result<(PathBuf, PathBuf), TargetError> {
+    // Do not inspect, canonicalize or create any gallery path in QA, even
+    // when an authenticated renderer has provided a valid-looking app/owner.
+    if !allowed { return Err(TargetError::PrivateQa); }
     if demo || !logged_in || account_id == 0 {
         return Err(TargetError::SessionUnavailable);
     }
@@ -1198,6 +1233,9 @@ pub(super) fn capture_wayland_png_with(grim_bin: &OsStr) -> Result<Vec<u8>, Stri
 
 #[cfg(target_os = "linux")]
 pub(super) fn capture_wayland_screenshot_png() -> Result<Vec<u8>, String> {
+    if !client::ingame::parent_screenshot_allowed() {
+        return Err(TargetError::PrivateQa.detail());
+    }
     // 1. Explicit override (used by tests and custom setups).
     if let Some(bin) = std::env::var_os("AURORA_GRIM_BIN").filter(|v| !v.is_empty()) {
         return capture_wayland_png_with(bin.as_os_str());
@@ -1232,6 +1270,36 @@ pub(super) fn capture_wayland_screenshot_png() -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w114_qa_receipts_and_targets_refuse_before_lookup_dispatch_or_late_result() {
+        use std::time::Instant;
+        let t=Instant::now();
+        let key=CaptureKey::for_game(17,42,Some((17,t))).unwrap();
+        let mut gate=CaptureGate::default();
+        assert!(!gate.claim_allowed(false,key,false,t));
+        assert!(gate.recent.is_none());
+        assert!(gate.claim_allowed(true,key,false,t));
+        let (mut late, tx)=CaptureWorker::new(key,t);
+        tx.send(Ok(PathBuf::from("synthetic-ready"))).unwrap();
+        assert!(late.poll_allowed(false,t).is_none());
+        // No delivered success survives even if a caller accidentally polls
+        // the retired worker again; it can only observe a closed channel.
+        assert!(!late.poll_allowed(true,t).unwrap().is_ok());
+        let (mut pending, sender)=CaptureWorker::new(key,t);
+        assert!(pending.poll_allowed(false,t).is_none());
+        assert!(sender.send(Ok(PathBuf::from("synthetic-late"))).is_err());
+        let mut log=ReceiptLog::default();
+        for outcome in [ReceiptOutcome::Saved{path:None},ReceiptOutcome::Saved{path:Some(PathBuf::from("synthetic"))},ReceiptOutcome::Failed{reason:"synthetic".into()}] {
+            log.push_allowed(false,ScreenshotReceipt{app_id:17,account_id:42,outcome,upload:UploadDisposition::LocalOnly});
+        }
+        assert!(log.entries.is_empty());
+        // Bad paths and missing login must still give the QA rejection; the
+        // path does not need to exist and no private gallery is inspected.
+        assert_eq!(validate_and_resolve_local_target_allowed(false,Path::new("relative"),42,17,true,false),Err(TargetError::PrivateQa));
+        assert_eq!(validate_and_resolve_local_target_allowed(false,Path::new("relative"),0,0,false,true),Err(TargetError::PrivateQa));
+        assert_eq!(validate_and_resolve_local_target_allowed(true,Path::new("relative"),42,17,true,false),Err(TargetError::RootUnavailable));
+    }
 
     #[test]
     fn receipt_log_is_strictly_local_scoped_and_bounded() {
