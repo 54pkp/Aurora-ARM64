@@ -1426,11 +1426,20 @@ mod tests {
             );
             out.textures_delta.clear();
             let mut rects = Vec::new();
-            let mut texts = Vec::new();
-            for clipped in &out.shapes {
-                match &clipped.shape {
-                    egui::Shape::Rect(r) => rects.push(*r),
-                    egui::Shape::Text(t) => texts.push(t.override_text_color),
+            let mut text_colors = Vec::new();
+            let mut stack: Vec<&egui::Shape> = out.shapes.iter().map(|c| &c.shape).collect();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::Shape::Rect(r) => rects.push(r.clone()),
+                    egui::Shape::Text(t) => {
+                        if let Some(c) = t.override_text_color {
+                            text_colors.push(c);
+                        }
+                        for sec in &t.galley.job.sections {
+                            text_colors.push(sec.format.color);
+                        }
+                    }
+                    egui::Shape::Vec(v) => stack.extend(v.iter()),
                     _ => {}
                 }
             }
@@ -1443,8 +1452,8 @@ mod tests {
                 "focused SteamGameMode button must emit zero blue/outer focus ring strokes (danger={danger}): {rects:?}"
             );
             assert!(
-                texts.iter().any(|c| *c == Some(Color32::from_rgb(0x0e, 0x14, 0x1b))),
-                "focused SteamGameMode button text must use #0E141B dark ink (danger={danger})"
+                text_colors.contains(&Color32::from_rgb(0x0e, 0x14, 0x1b)),
+                "focused SteamGameMode button text must use #0E141B dark ink (danger={danger}): {text_colors:?}"
             );
         }
     }
