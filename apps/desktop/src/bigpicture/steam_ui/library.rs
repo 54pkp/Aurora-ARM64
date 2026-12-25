@@ -6321,17 +6321,17 @@ mod tests {
             model.games.truncate(1);
             let tabs = model.counts.visible_tabs(model.active_tab);
             assert_eq!(tabs.len(), if remote_play == 0 { 7 } else { 8 });
-            assert_eq!(shelf_metrics_for_model(view, 1.42, &model).cols, 6);
-            let grid = shelf_grid_for_model(view, 1.42, 1.0, &model);
+            assert_eq!(shelf_metrics_for_model(view, 1.8, &model).cols, 6);
+            let grid = shelf_grid_for_model(view, 1.8, 1.0, &model);
             assert_eq!(grid.installed_recent_css, Some(css));
 
             let mut bp = BigPicture::default();
-            let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut page = ui.new_child(egui::UiBuilder::new().max_rect(view));
                 page.set_clip_rect(view);
                 bp.focus.begin(&page, None, false);
                 let mut input = base_draw_input(view, &theme);
-                input.scale = 1.42;
+                input.scale = 1.8;
                 input.wall_unix = model.games[0].last_played_unix;
                 input.gallery_contrast = Some(false);
                 input.strip_unit = Some(grid.u);
@@ -6345,6 +6345,7 @@ mod tests {
                 let first = ctx.read_response(model.games[0].focus_id).unwrap().interact_rect;
                 close(first.top(), 148.5 * css, 1.0);
             });
+            frame.textures_delta.clear();
 
             let shapes = flatten_clipped_shapes(&frame.shapes);
             let pill = shapes.iter().find_map(|shape| match shape {
@@ -6354,12 +6355,22 @@ mod tests {
             }).expect("active Library tab pill");
             close(pill.top(), 52.0 * css, 1.0);
             close(pill.bottom(), 86.0 * css, 1.0);
-            let heading = shapes.iter().find_map(|shape| match shape {
-                Shape::Text(text) if text.galley.text().eq_ignore_ascii_case(recent) => {
-                    Some(text.pos.y + text.galley.size().y * 0.5)
+            let mut heading_glyphs: Vec<(f32, &str, f32)> = shapes.iter().filter_map(|shape| match shape {
+                Shape::Text(text) if text.pos.y >= 98.0 * css && text.pos.y < 148.5 * css => {
+                    Some((text.pos.x, text.galley.text(), text.pos.y + text.galley.size().y * 0.5))
                 }
                 _ => None,
-            }).expect("first Recent section heading");
+            }).collect();
+            heading_glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let heading_text: String = heading_glyphs.iter().map(|(_, s, _)| *s).collect();
+            let expected_heading = if cfg!(unix) { recent } else { t!("Unknown") };
+            assert!(
+                heading_text.eq_ignore_ascii_case(expected_heading),
+                "first Recent section heading expected {:?}, got {:?}",
+                expected_heading,
+                heading_text
+            );
+            let heading = heading_glyphs[0].2;
             close(heading, 121.25 * css, 3.0);
             if let Some(previous) = previous_heading {
                 close(heading, previous, 0.01);
