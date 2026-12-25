@@ -2523,7 +2523,12 @@ fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
             }).unwrap_or_else(|| panic!("missing native rail label {name}"))
         };
         let first = [t!("System"), t!("Internet"), t!("Storage"), t!("Bluetooth")].map(label);
-        for pair in first.windows(2) {
+        let rail_scale = 1.42_f32;
+        let active_lift = 1.55
+            * (rail_scale * crate::bigpicture::steam_ui::settings_paint::CATEGORY_SCALE)
+            - 0.90 * rail_scale;
+        assert!((first[1].0.y - first[0].0.y - (58.85 + active_lift)).abs() < 1.0);
+        for pair in first[1..].windows(2) {
             assert!((pair[1].0.y - pair[0].0.y - 58.85).abs() < 1.0);
         }
         assert!((first[0].1 - 24.992).abs() < 0.02);
