@@ -3151,9 +3151,10 @@ mod tests {
         let mut net = vec![9000.0; DOWNLOADS_GRAPH_SAMPLES + 1];
         net[1..].fill(100.0); // Stale first sample is outside the 120-slot viewBox.
         let disk = [10.0, 30.0, 20.0];
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_downloads_active_graph(ui.painter(), &layout, &net, &disk, s);
         });
+        out.textures_delta.clear();
         let mut bars = 0;
         let mut has_fade = false;
         let mut has_solid = false;
@@ -3202,9 +3203,10 @@ mod tests {
             eta_text: None,
             paused: true,
         };
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_downloads_active_right_column(ui.painter(), &layout, &data, true, s, None);
         });
+        out.textures_delta.clear();
         assert!((layout.action_btn.width() / s - 36.0).abs() < 0.01);
         assert_eq!(out.shapes.iter().filter(|clipped| matches!(&clipped.shape,
             Shape::Rect(r) if r.rect == layout.action_btn && r.fill == SpPalette::FOCUS_BG)).count(), 1);
