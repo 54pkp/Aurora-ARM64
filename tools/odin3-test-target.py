@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import sys
 
-PACKAGES = {"local", "net", "client", "depot", "steamclient", "aurora", "store", "plugins", "video"}
+PACKAGES = {"local", "net", "client", "depot", "steamclient", "aurora", "store", "plugins", "video", "ui"}
 
 
 def package_dir(root, name):

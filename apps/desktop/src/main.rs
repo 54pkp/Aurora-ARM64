@@ -5,6 +5,10 @@ mod app;
 mod perf_trace;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod qa_pass;
+// eframe is a patched dependency. Run the same pure observer tests in the desktop harness.
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[path = "../../../vendor/eframe/src/root_present_core.rs"]
+mod qa_root_observer;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod qa_present;
 mod autoscroll;

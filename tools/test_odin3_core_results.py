@@ -145,9 +145,62 @@ class Results(unittest.TestCase):
                     self.assertTrue(any(f in name for f in selectors[suite]))
 
     def test_w113_w114_named_qa_evidence_is_required_and_selected(self):
-        # Includes the verified base plus the four W114 merge inputs. Keep
+        # Include the verified base and integrated Wave 114 receipts. Keep
         # this independent of gate.REQUIRED: a deleted requirement must fail.
         cases = {
+            ("client", "launch::tests"): (
+                "w114_private_qa_external_gate_is_fail_closed",
+                "w114_external_gate_does_not_restrict_ordinary_launch",
+            ),
+            ("client", "ingame"): (
+                "w114_qa_parent_wire_blocks_requests_and_all_stream_receipts_without_disabling_overlay",
+                "w114_qa_parent_screenshot_permission_rejects_before_any_destination_or_writer",
+            ),
+            ("aurora", "overlay"): (
+                "w114_qa_sway_capture_flags_and_renderer_f12_mapping_are_blocked",
+            ),
+            ("aurora", "overlay::screenshot_receipts::tests"): (
+                "w114_qa_receipts_and_targets_refuse_before_lookup_dispatch_or_late_result",
+            ),
+            ("aurora", "qa_pass::tests"): (
+                "w114_root_swap_tracks_only_the_retained_egui_paint_and_never_reuses_it",
+                "w114_root_swap_rejects_nested_nonroot_discard_and_counter_mismatch",
+            ),
+            ("aurora", "qa_root_observer::tests"): (
+                "only_the_root_can_observe_and_registration_is_not_replaceable",
+                "observations_bracket_the_supplied_swap_and_preserve_its_error",
+                "sequences_are_increasing_and_exhaustion_never_reuses_an_id",
+            ),
+            ("aurora", "qa_present::tests"): (
+                "registration_needs_verified_isolation_literal_opt_in_and_retained_loop",
+                "failed_or_missing_swap_never_proves_a_presentation",
+                "missing_receipt_holds_its_slot_and_late_terminal_keeps_its_key",
+                "saturated_sink_records_loss_instead_of_waiting",
+            ),
+            ("aurora", "bigpicture::qa_cover::pass_trace::live"): (
+                "actual_probe_keeps_anonymous_focus_even_when_legacy_id_is_private",
+            ),
+            ("aurora", "bigpicture::qa_cover::pass_trace::tests"): (
+                "only_explicit_session_root_and_current_window_can_emit_once",
+                "mixed_pass_or_other_route_is_not_a_cover_witness_and_overflow_is_explicit",
+            ),
+            ("aurora", "bigpicture::screens::library_search_entry::re5_search_geometry_tests"): (
+                "search_go_to_store_keeps_text_without_counting_a_missing_header",
+                "search_qa_probe_detects_actual_clipped_text_even_during_loading",
+            ),
+            ("aurora", "bigpicture::steam_ui::osk::tests"): (
+                "w114_osk_idle_modifier_caption_matches_english_and_zh_pinyin_layouts",
+                "w114_osk_heavy_theme_paints_only_idle_edits_with_true_regular_family",
+                "w114_osk_idle_named_family_falls_back_in_bare_egui_context",
+                "w114_osk_regular_family_retains_configured_custom_primary",
+            ),
+            ("ui", "widgets::cover_frost_tests"): (
+                "w114_paint_cover_state_pending_then_ready_and_missing_uses_one_poll_per_paint",
+            ),
+            ("ui", "theme::tests"): (
+                "w114_osk_regular_family_is_independent_of_default_heavy_weight",
+                "w114_osk_regular_family_preserves_custom_faces_and_balanced_fallback",
+            ),
             ("client", "session"): (
                 "w113_handoff_replacement_rejects_older_cancel_but_allows_current_dialog_without_worker",
                 "w113_isolated_launch_rejects_external_steam_without_changing_the_route",
@@ -246,7 +299,10 @@ class Results(unittest.TestCase):
         desktop = re.search(r"(?m)^[ \t]+checked aurora -p aurora --bin aurora -- ([^\n]+)$", workflow)
         self.assertIsNotNone(client)
         self.assertIsNotNone(desktop)
-        filters = {"client": client[1].split(), "aurora": desktop[1].split()}
+        ui = re.search(r"(?m)^[ \t]+checked ui -p ui --lib -- ([^\n]+)$", workflow)
+        self.assertIsNotNone(ui)
+        self.assertIn("-p ui --lib --bin aurora --no-run", workflow)
+        filters = {"client": client[1].split(), "aurora": desktop[1].split(), "ui": ui[1].split()}
         for (suite, module), names in cases.items():
             for name in names:
                 exact = f"{module}::{name}"
