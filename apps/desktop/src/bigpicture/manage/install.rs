@@ -55,6 +55,33 @@ fn preflight_target_status(incomplete: bool, probe: &Probe, estimated_bytes: u64
     }
 }
 
+/// QA identity is derived solely from the library role and row ordinal.
+/// The visible destination still includes its user-facing path, but the
+/// exported label can never carry a mount name, filesystem path or account data.
+fn install_location_qa_label(path: &Path, main: &Path, index: usize) -> String {
+    if path == main {
+        t!("Main library").to_string()
+    } else {
+        format!("{} #{}", t!("Additional library"), index + 1)
+    }
+}
+
+fn record_install_location_qa(
+    hit: &crate::bigpicture::focus::Hit,
+    key: Id,
+    path: &Path,
+    main: &Path,
+    index: usize,
+) {
+    // Only a real, visible row response participates in QA focus lookup.
+    // record_focus_label applies the existing opt-in and privacy sanitizer.
+    if let Some(response) = &hit.response {
+        crate::bigpicture::qa_state::record_focus_label(
+            key, response.rect, &install_location_qa_label(path, main, index),
+        );
+    }
+}
+
 fn estimated_install_bytes(bp: &BigPicture, state: &client::State, id: AppId, platform: &str) -> u64 {
     if let Some((cid, cplat, plan)) = &bp.install_plan_cache
         && *cid == id
@@ -480,6 +507,7 @@ pub(crate) fn locations(
                 super::steam_or_aurora_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
                     if selected { icons::CHECK } else { icons::DRIVES }, &title, &status, selected, false)
             };
+            record_install_location_qa(&hit, key, path, &f.app.local.steam_root, index);
             details.observe(&title, &status, media, usable, is_chosen, hit.focused);
             if shown && !changed && !bp.focus.moved && hit.activated && let Some(choice) = bp.install.as_mut() {
                 // Retain the user's destination even on a refused pick, but
@@ -1029,6 +1057,75 @@ mod tests {
         rows.add(key, true, picker.marks_selected(&choice, sd, &card));
         assert!(matches!(confirmation(rows.selected, true, false, "linux"), Location::Stable(_)));
         assert!(!picker.marks_selected(&choice, sd, &fixture("/media/test/SD", 5)));
+    }
+
+    #[test]
+    fn w102_d01_install_qa_label_is_private_and_preserves_visible_row_and_selection() {
+        use crate::bigpicture::qa_state;
+        use crate::bigpicture::steam_ui::modals::zoo;
+        let internal = Path::new("/synthetic-private/account-home/library");
+        let additional = Path::new(r"Q:\synthetic-private\external\game-library");
+        let key = Id::unique("install-qa-main");
+        let external_key = Id::unique("install-qa-additional");
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(480., 260.));
+        let row = Rect::from_min_size(pos2(10., 50.), vec2(450., 54.));
+        let external_row = row.translate(vec2(0., 65.));
+        let probe: Probe = Ok((serde_json::from_value(serde_json::json!({
+            "root": internal, "canonical": internal, "boot": "fixture", "mount": 2,
+            "unique_mount": 2, "mount_point": internal, "device": 1,
+            "root_inode": 2, "apps_inode": 3, "apps_device": 1
+        })).unwrap(), Space { available: 1 << 30, allocation_unit: 4096 }));
+        let mut picker = Picker::default();
+        let mut chosen = PathBuf::new();
+        picker.select(&mut chosen, internal, &probe);
+        assert!(picker.marks_selected(&chosen, internal, &probe));
+        let title = format!("1 · {}", install_storage::destination(internal, internal, &probe));
+        let external_title = format!("2 · {}", install_storage::destination(additional, internal, &Err(StorageError::Unavailable)));
+        assert!(title.contains(&*internal.to_string_lossy()));
+        assert!(external_title.contains(&*additional.to_string_lossy()));
+        let main_label = install_location_qa_label(internal, internal, 0);
+        let additional_label = install_location_qa_label(additional, internal, 1);
+        assert_eq!(main_label, t!("Main library"));
+        assert_eq!(additional_label, format!("{} #2", t!("Additional library")));
+        for label in [&main_label, &additional_label] {
+            assert!(!label.contains(['/', '\\', '@']));
+            assert!(!label.contains("synthetic-private"));
+        }
+
+        // Both renders use the production D01 row painter with identical visible
+        // text, focus geometry and selected state; only the QA registration differs.
+        let draw = |capture: bool| {
+            qa_state::begin_explicit_labels(capture);
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(key);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let hit = zoo::zoo_action_row(ui, &mut focus, key, row, screen, None, &title, "Ready", true, false, 1.);
+                let ext = zoo::zoo_action_row(ui, &mut focus, external_key, external_row, screen, None, &external_title, "Unavailable", false, false, 1.);
+                // Call the actual production registration in both frames, including QA disabled.
+                record_install_location_qa(&hit, key, internal, internal, 0);
+                record_install_location_qa(&ext, external_key, additional, internal, 1);
+                assert!(hit.focused && !hit.activated);
+                assert!(!ext.focused && !ext.activated);
+                assert!(picker.marks_selected(&chosen, internal, &probe));
+                assert!(!picker.marks_selected(&chosen, additional, &probe));
+                let actual = qa_state::lookup_explicit_label(Some(key), hit.response.as_ref().unwrap().rect);
+                let external_actual = qa_state::lookup_explicit_label(Some(external_key), ext.response.as_ref().unwrap().rect);
+                assert_eq!(actual.as_deref(), capture.then_some(main_label.as_str()));
+                assert_eq!(external_actual.as_deref(), capture.then_some(additional_label.as_str()));
+                assert_eq!(focus.current, Some(key));
+            });
+            // Epaint requires consumers to clear texture delta even for synthetic frames.
+            out.textures_delta.clear();
+            qa_state::begin_explicit_labels(false);
+            out.shapes
+        };
+        let off = draw(false);
+        let on = draw(true);
+        assert!(!off.is_empty());
+        assert_eq!(off, on, "QA export cannot alter visible render output");
+        assert_eq!(chosen, internal, "QA export must not select a different library");
     }
 
     #[test]
