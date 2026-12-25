@@ -1015,7 +1015,10 @@ pub(super) fn is_transient_or_placeholder_focus(v: &Value) -> bool {
     ));
     v["dialog"] == true || v["popup"] == true
         || [v, p].into_iter().any(|props| {
-            props.get("transient_for").is_some_and(|id| !id.is_null() && id.as_u64() != Some(0))
+            // A compositor may explicitly expose an X11 override-redirect
+            // companion. It is outside the normal toplevel focus policy.
+            props["override_redirect"] == true || props["override_redirect"].as_u64() == Some(1)
+                || props.get("transient_for").is_some_and(|id| !id.is_null() && id.as_u64() != Some(0))
                 || ["window_role", "window_type", "shell_role", "xdg_role"]
                     .into_iter().any(|field| secondary(&props[field]))
         })
@@ -1123,14 +1126,6 @@ fn floating_main_geometry(node: &Value) -> bool {
     steam_app_id(node).is_some()
         && (node["shell"] == "xdg_shell" || tagged_game)
         && sizes.into_iter().flatten().any(|(w, h)| w >= 320 && h >= 200 && w > h)
-}
-
-/// Compact Main and reveal-only panels must never displace a *different*
-/// already fullscreen window. A large explicitly classified child may.
-fn preserves_fullscreen_sibling(node: &Value) -> bool {
-    floating_surface(node)
-        && ![size(&node["rect"]), size(&node["geometry"])]
-            .into_iter().flatten().any(|(w, h)| w >= 960 && h >= 540 && w >= h)
 }
 
 pub(super) fn surface_role(node: &Value) -> Option<SurfaceRole> {

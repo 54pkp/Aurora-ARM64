@@ -612,40 +612,157 @@ mod parked_ipc {
         }
     }
 
-    #[test]
-    fn w104_compact_splash_or_secondary_never_lowers_fullscreen_sibling() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn w105_compact_main_hands_off_fullscreen_parent_then_restores_parent_and_home() {
         use super::super::{Reason, SurfaceRole, surface_role};
-        let identify = |pid| matches!(pid, 313 | 314).then(|| Process::test_game(
-            "app.slice/app-aurora-game999999-99.scope", u64::from(pid)));
-        let home = view(7, LAUNCHER, "SteamInRust", false, false, 0, 0);
-        let parent = view(8, 313, "steam_app_999999", true, true, 0, 1);
-        let mut child = view(12, 314, "steam_app_999999", false, false, 0, 0);
-        child["type"] = json!("floating_con");
-        child["floating"] = json!("user_on");
-        child["tag"] = json!("proton-game");
-        child["rect"] = json!({"width":640,"height":480});
-        child["geometry"] = child["rect"].clone();
-        let child_view = View::from(&child).unwrap();
-        for role in ["dialog", "splash", "popup"] {
-            let mut transient = child.clone();
-            transient["window_role"] = json!(role);
-            assert_eq!(surface_role(&transient), None);
+        for (shell, (w, h)) in [("xdg_shell", (640, 480)), ("xwayland", (800, 600))] {
+            let identify = |pid| matches!(pid, 313 | 314).then(|| Process::test_game(
+                "app.slice/app-aurora-game42-99.scope", u64::from(pid)));
+            let home = view(7, LAUNCHER, "SteamInRust", false, false, 0, 0);
+            let parent = view(8, 313, "steam_app_42", true, true, 0, 1);
+            let mut child = view(12, 314, "steam_app_42", false, false, 0, 0);
+            child["type"] = json!("floating_con");
+            child["floating"] = json!("user_on");
+            child["shell"] = json!(shell);
+            child["rect"] = json!({"x":420,"y":220,"width":w,"height":h});
+            child["geometry"] = child["rect"].clone();
+            if shell == "xwayland" {
+                child["app_id"] = Value::Null;
+                child["window"] = json!(12);
+                child["tag"] = json!("proton-game");
+                child["window_properties"] = json!({"class":"steam_app_42","window_type":"normal","transient_for":null});
+            }
+            let cv = View::from(&child).unwrap();
+            assert_eq!(surface_role(&child), Some(SurfaceRole::Main));
+            let mapped = json!({"change":"new","container":child});
+            let mut watch = Watch::new(LAUNCHER, identify);
+            let now = std::time::Instant::now();
+            assert_eq!(watch.event(&json!({"change":"new","container":parent}), now), None);
+            let why = Reason::PromoteGameFullscreen { game: cv };
+            let scene = |p: &Value| workspace(3, "1", "DSI-1", false,
+                vec![home.clone(), p.clone()], vec![child.clone()]);
+            // Even an invisible (occluded) compact Main is the new base window.
+            assert_eq!(watch.event(&mapped, now), Some(why));
+            let plan = watch.presentation(&scene(&parent), why).unwrap();
+            assert_eq!(plan.lower_siblings, vec![GAME]);
+            assert!(!plan.lower_home);
+            assert_eq!(plan.target, cv);
+
+            let mut lowered = parent.clone();
+            lowered["fullscreen_mode"] = json!(0);
+            let mut child_full = child.clone();
+            child_full["fullscreen_mode"] = json!(1);
+            child_full["visible"] = json!(true);
+            child_full["focused"] = json!(true);
+            let (mut compositor, stream) = duplex(64 * 1024);
+            let (mut control, commands) = duplex(64 * 1024);
+            let mut events = Events::mock_connection(stream, commands);
+            // Use an independent, real event observer; test the actual command
+            // order and readback across both hand-offs, not just a role enum.
+            let scenario = async {
+                send(&mut compositor, WINDOW, &json!({"change":"new","container":parent})).await;
+                send(&mut compositor, WINDOW, &mapped).await;
+                tree(&mut control, &scene(&parent)).await;
+                tree(&mut control, &scene(&parent)).await;
+                command(&mut control, "[con_id=8 pid=313] fullscreen disable").await;
+                tree(&mut control, &scene(&lowered)).await;
+                command(&mut control, "[con_id=12 pid=314] border none, focus, fullscreen enable").await;
+                // The observer's own lower must not spend a self-unset repair.
+                send(&mut compositor, WINDOW, &json!({"change":"fullscreen_mode","container":lowered})).await;
+                send(&mut compositor, WINDOW, &json!({"change":"fullscreen_mode","container":child_full})).await;
+                send(&mut compositor, WINDOW, &event("close", cv, 1)).await;
+                let remaining = workspace(3, "1", "DSI-1", false, vec![home.clone(), lowered], vec![]);
+                // Close first checks whether Home can restore; the still-live
+                // parent prevents that and then wins the fresh presentation.
+                for _ in 0..3 { tree(&mut control, &remaining).await; }
+                command(&mut control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+                send(&mut compositor, WINDOW, &event("close", GAME, 1)).await;
+                let mut restored_home = home.clone();
+                restored_home["focused"] = json!(true);
+                restored_home["visible"] = json!(true);
+                let sole = workspace(3, "1", "DSI-1", false, vec![restored_home], vec![]);
+                tree(&mut control, &sole).await;
+                command(&mut control, FULL_CMD).await;
+            };
+            tokio::select! {
+                result = events.run_with(LAUNCHER, Watch::new(LAUNCHER, identify), false) =>
+                    panic!("observer ended early: {result:?}"),
+                done = timeout(Duration::from_secs(4), scenario) => done.expect("compact parent handoff timed out"),
+            }
         }
-        let mut tiny = child.clone();
-        tiny["rect"] = json!({"width":1,"height":1});
-        assert_eq!(surface_role(&tiny), None);
-        let mut watch = Watch::new(LAUNCHER, identify);
+    }
+
+    #[test]
+    fn w105_compact_handoff_keeps_fullscreen_for_non_main_and_stale_or_foreign_windows() {
+        use super::super::{Reason, SurfaceRole, surface_role};
+        let generation = std::cell::Cell::new(314_u64);
+        let identify = |pid| match pid {
+            313 => Some(Process::test_game("app.slice/app-aurora-game42-99.scope", 313)),
+            314 => Some(Process::test_game("app.slice/app-aurora-game42-99.scope", generation.get())),
+            401 => Some(Process::test_game("app.slice/app-aurora-game43-99.scope", 401)),
+            _ => None,
+        };
+        let home = view(7, LAUNCHER, "SteamInRust", false, false, 0, 0);
+        let parent = view(8, 313, "steam_app_42", true, true, 0, 1);
+        let mut main = view(12, 314, "steam_app_42", false, false, 0, 0);
+        main["type"] = json!("floating_con");
+        main["floating"] = json!("user_on");
+        main["tag"] = json!("proton-game");
+        main["rect"] = json!({"width":640,"height":480});
+        main["geometry"] = main["rect"].clone();
+        let cv = View::from(&main).unwrap();
         let now = std::time::Instant::now();
-        watch.event(&json!({"change":"new","container":parent}), now);
-        let reason = watch.event(&json!({"change":"new","container":child}), now).unwrap();
-        assert_eq!(reason, Reason::PromoteGameFullscreen { game: child_view });
-        let scene = workspace(3, "1", "DSI-1", false, vec![home.clone(), parent], vec![child.clone()]);
-        assert!(watch.presentation(&scene, reason).is_none(), "must not displace fullscreen parent");
-        // Once the sibling exits, the still-owned compact game can be shown.
-        let closed = watch.event(&event("close", GAME, 1), now).unwrap();
-        assert_eq!(closed, reason);
-        let scene = workspace(3, "1", "DSI-1", true, vec![home], vec![child]);
-        assert!(watch.presentation(&scene, reason).is_some());
+        let watch_for_parent = || {
+            let mut watch = Watch::new(LAUNCHER, identify);
+            assert_eq!(watch.event(&json!({"change":"new","container":parent}), now), None);
+            watch
+        };
+        let scene = |child: &Value| workspace(3, "1", "DSI-1", false,
+            vec![home.clone(), parent.clone()], vec![child.clone()]);
+        let why = Reason::PromoteGameFullscreen { game: cv };
+        for (field, value) in [
+            ("window_role", json!("dialog")), ("window_role", json!("splash")),
+            ("window_role", json!("popup")), ("xdg_role", json!("xdg_popup")),
+            ("transient_for", json!(GAME.id)), ("override_redirect", json!(true)),
+            ("rect", json!({"width":1,"height":1})),
+            ("window_properties", json!({"override_redirect":1})),
+            ("window_properties", json!({"window_type":"dialog","transient_for":GAME.id})),
+        ] {
+            let mut secondary = main.clone();
+            secondary[field] = value;
+            assert_eq!(surface_role(&secondary), None, "{field}");
+            let mut watch = watch_for_parent();
+            assert_eq!(watch.event(&json!({"change":"new","container":secondary}), now), None, "{field}");
+            assert!(watch.presentation(&scene(&secondary), why).is_none(), "{field}");
+            // The admissible map can become a secondary before GET_TREE.
+            let mut stale = watch_for_parent();
+            assert_eq!(stale.event(&json!({"change":"new","container":main}), now), Some(why));
+            assert!(stale.presentation(&scene(&secondary), why).is_none(), "fresh tree changed {field}");
+        }
+
+        let mut launcher = main.clone();
+        launcher["rect"] = json!({"width":400,"height":600});
+        launcher["geometry"] = launcher["rect"].clone();
+        assert_eq!(surface_role(&launcher), Some(SurfaceRole::Launcher));
+        let mut watch = watch_for_parent();
+        let reveal = Reason::RevealGameWindow { game: cv };
+        assert_eq!(watch.event(&json!({"change":"new","container":launcher}), now), Some(reveal));
+        assert!(watch.presentation(&scene(&launcher), reveal).is_none());
+
+        let mut foreign = main.clone();
+        foreign["pid"] = json!(401);
+        foreign["app_id"] = json!("steam_app_43");
+        let fv = View::from(&foreign).unwrap();
+        let mut watch = watch_for_parent();
+        let foreign_hint = watch.event(&json!({"change":"new","container":foreign}), now).unwrap();
+        assert_eq!(foreign_hint, Reason::PromoteGameFullscreen { game: fv });
+        assert!(watch.presentation(&scene(&foreign), foreign_hint).is_none());
+
+        let mut watch = watch_for_parent();
+        assert_eq!(watch.event(&json!({"change":"new","container":main}), now), Some(why));
+        assert!(watch.presentation(&scene(&main), why).is_some());
+        generation.set(315);
+        assert!(watch.presentation(&scene(&main), why).is_none(), "reused PID is not the mapped generation");
     }
 
     #[tokio::test(flavor = "current_thread")]

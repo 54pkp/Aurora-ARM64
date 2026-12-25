@@ -59,13 +59,10 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         let mut home = None;
         let mut lower_siblings = Vec::new();
         let mut target = false;
-        let mut preserve_fullscreen_sibling = false;
         let mut valid = true;
         super::visit_scene(ws, None, &mut |_, node| {
             let Some(v) = View::from(node) else { valid = false; return };
             if v == game {
-                preserve_fullscreen_sibling = super::preserves_fullscreen_sibling(node)
-                    || role == super::SurfaceRole::Launcher;
                 target = super::owned_role(node, &own.process, self.launcher) == Some(role)
                     && node["fullscreen_mode"] == 0
                     // Revalidate focus and tiling after debounce, not only in the event.
@@ -122,12 +119,12 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
                 && (node["visible"] != false || !lower_siblings.is_empty() || lower_home)
                 && View::from(node).is_some_and(|v| home == Some(v) || same_scope_view(v))
         });
-        // A normal-looking compact splash/secondary panel can receive the
-        // same app ID as its game. Once a verified sibling holds fullscreen,
-        // do not let this map lower it. After the sibling closes, normal
-        // scope-aware hand-off still gets a fresh scene and can proceed.
+        // RE-1: a freshly verified Main takes over from its same-scope
+        // fullscreen sibling regardless of its size. A reveal-only launcher
+        // can be shown after the sibling closes, but cannot displace it.
+        // Transient/secondary/placeholder surfaces were rejected by owned_role.
         (valid && target && foreground
-            && (!preserve_fullscreen_sibling || lower_siblings.is_empty())).then_some(Presentation {
+            && (role == super::SurfaceRole::Main || lower_siblings.is_empty())).then_some(Presentation {
             home,
             lower_home,
             lower_siblings,
