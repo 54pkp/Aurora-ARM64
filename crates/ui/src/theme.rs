@@ -444,6 +444,13 @@ impl Theme {
     }
 }
 
+/// Opt-in regular text, independent of the theme's body/medium weight preset.
+/// Standard SteamGameMode idle OSK modifiers use this family without changing
+/// the weight of ordinary UI text or other skins.
+pub fn regular() -> FontFamily {
+    FontFamily::Name("regular".into())
+}
+
 pub fn medium() -> FontFamily {
     FontFamily::Name("medium".into())
 }
@@ -2139,6 +2146,9 @@ pub fn install_fonts_for_theme(
             for (name, bytes) in [
                 ("geist-bold", GEIST_BOLD),
                 ("geist-extrabold", GEIST_EXTRABOLD),
+                // The opt-in regular family needs the same face even when
+                // the surrounding body/medium text intentionally stays heavy.
+                ("inter-regular", INTER_REGULAR),
                 ("inter-bold", INTER_BOLD),
             ] {
                 fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes).tweak(text_tweak()).lcd(lcd)));
@@ -2251,6 +2261,10 @@ pub fn install_fonts_for_theme(
         v.extend(fallbacks.iter().cloned());
         v
     };
+    // The explicit regular family retains the user's custom regular face
+    // plus the existing Phosphor/system/bundled fallback ordering. Don't
+    // substitute it for Proportional or any other existing family.
+    fonts.families.insert(regular(), family(custom_regular, &["inter-regular"]));
     let bold_primary = custom_bold.or(custom_regular);
     match weight {
         WeightPreset::Heavy => {
@@ -2298,6 +2312,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn w114_osk_regular_family_is_independent_of_default_heavy_weight() {
+        use skrifa::MetadataProvider as _;
+        let ctx = egui::Context::default();
+        install_fonts_for_theme(&ctx, false, WeightPreset::Heavy, None);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts(|f| {
+                let defs = f.definitions();
+                let regular_stack = &defs.families[&regular()];
+                let heavy_stack = &defs.families[&FontFamily::Proportional];
+                assert_eq!(&regular_stack[..2], &["inter-regular", "phosphor"][..]);
+                assert_eq!(&heavy_stack[..3], &["geist-bold", "inter-bold", "phosphor"][..]);
+                assert_eq!(regular_stack[1..], heavy_stack[2..], "identical icon/system/rare-script fallback tail");
+                assert_eq!(&defs.families[&medium()], heavy_stack);
+                for family in [semibold(), bold()] {
+                    assert_eq!(&defs.families[&family][..3], &["geist-extrabold", "inter-bold", "phosphor"][..]);
+                    assert!(!defs.families[&family].iter().any(|n| n == "inter-regular"));
+                }
+                for (family, bytes, weight) in [
+                    (regular(), INTER_REGULAR, 400.0),
+                    (FontFamily::Proportional, GEIST_BOLD, 700.0),
+                    (medium(), GEIST_BOLD, 700.0),
+                ] {
+                    let data = &defs.font_data[&defs.families[&family][0]];
+                    assert_eq!(data.bytes(), bytes);
+                    let face = skrifa::FontRef::from_index(data.bytes(), data.index).unwrap();
+                    assert_eq!(face.attributes().weight.value(), weight);
+                }
+                assert!(!defs.families[&FontFamily::Monospace].iter().any(|n| n == "inter-regular"));
+            });
+            // Shape the captions at the reference font size through the real
+            // installed egui families, not a manually injected test font.
+            ui.fonts_mut(|f| {
+                let mut width = |family: FontFamily| {
+                    ["Shift", "Tab", "Caps", "Backspace"].iter().map(|text|
+                        f.layout_no_wrap((*text).to_owned(), FontId::new(12.0 * 1.42, family.clone()), Color32::WHITE).size().x
+                    ).sum::<f32>()
+                };
+                let regular_width = width(regular());
+                let heavy_width = width(FontFamily::Proportional);
+                assert!(regular_width > 0.0 && regular_width < heavy_width, "regular={regular_width}, heavy={heavy_width}");
+                assert_eq!(width(medium()), heavy_width);
+            });
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w114_osk_regular_family_preserves_custom_faces_and_balanced_fallback() {
+        let custom = CustomFonts {
+            regular: Some(INTER_MEDIUM.to_vec()),
+            bold: Some(GEIST_EXTRABOLD.to_vec()),
+            mono: Some(INTER_BOLD.to_vec()),
+        };
+        for preset in [WeightPreset::Heavy, WeightPreset::Balanced] {
+            let ctx = egui::Context::default();
+            install_fonts_for_theme(&ctx, false, preset, Some(&custom));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.fonts(|f| {
+                    let defs = f.definitions();
+                    let stack = &defs.families[&regular()];
+                    assert_eq!(&stack[..3], &["custom-regular", "inter-regular", "phosphor"][..]);
+                    assert_eq!(defs.font_data[&stack[0]].bytes(), INTER_MEDIUM);
+                    assert_eq!(defs.font_data[&stack[1]].bytes(), INTER_REGULAR);
+                    for family in [FontFamily::Proportional, medium()] {
+                        assert_eq!(defs.families[&family][0], "custom-regular");
+                    }
+                    for family in [bold(), semibold()] {
+                        assert_eq!(defs.families[&family][0], "custom-bold");
+                    }
+                    assert_eq!(defs.families[&FontFamily::Monospace][0], "custom-mono");
+                    let body = &defs.families[&FontFamily::Proportional];
+                    let tail = body.iter().position(|n| n == "phosphor").unwrap();
+                    assert_eq!(stack[2..], body[tail..]);
+                });
+            });
+            output.textures_delta.clear();
+        }
+        let malformed = CustomFonts { regular: Some(b"not a font".to_vec()), bold: None, mono: None };
+        let ctx = egui::Context::default();
+        install_fonts_for_theme(&ctx, false, WeightPreset::Balanced, Some(&malformed));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts(|f| {
+                let defs = f.definitions();
+                assert_eq!(defs.families[&regular()], defs.families[&FontFamily::Proportional]);
+                assert_eq!(defs.families[&regular()][0], "inter-regular");
+                assert!(!defs.font_data.contains_key("custom-regular"));
+                assert_eq!(defs.families[&medium()][0], "inter-medium");
+            });
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn only_dark_metro_uses_white_links() {
         let mut metro = Theme { name: "Metro".into(), dark: true, ..Theme::default() };
         assert_eq!(metro.link_color(), Color32::WHITE);
@@ -2311,11 +2418,11 @@ mod tests {
         let mut fonts = egui::FontDefinitions::default();
         let original = ["latin", "icons", "other-script", "cjk-regular", "rare"];
         let regular_stack: Vec<_> = original.iter().map(|name| (*name).to_owned()).collect();
-        for family in [FontFamily::Proportional, FontFamily::Monospace, medium(), semibold(), bold()] {
+        for family in [FontFamily::Proportional, FontFamily::Monospace, regular(), medium(), semibold(), bold()] {
             fonts.families.insert(family, regular_stack.clone());
         }
         register_noto_cjk_bold(&mut fonts, "cjk-regular", egui::FontData::from_static(INTER_BOLD));
-        for family in [FontFamily::Proportional, FontFamily::Monospace, medium()] {
+        for family in [FontFamily::Proportional, FontFamily::Monospace, regular(), medium()] {
             assert_eq!(fonts.families[&family], original);
         }
         for family in [semibold(), bold()] {
