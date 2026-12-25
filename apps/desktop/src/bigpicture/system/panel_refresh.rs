@@ -543,6 +543,17 @@ impl SwayRefreshApplier {
         if reply.status.success() && sway_mode_accepted(&reply.stdout) {
             Ok(())
         } else {
+            let stdout = String::from_utf8_lossy(&reply.stdout);
+            let stderr = String::from_utf8_lossy(&reply.stderr);
+            tracing::warn!(
+                swaymsg = %swaymsg.display(),
+                swaysock = ?swaysock,
+                cmd = %cmd,
+                status = ?reply.status.code(),
+                stdout = %stdout.trim(),
+                stderr = %stderr.trim(),
+                "swaymsg rejected panel refresh output mode command"
+            );
             Err("swaymsg rejected output mode command")
         }
     }

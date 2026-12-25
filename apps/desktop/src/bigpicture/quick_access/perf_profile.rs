@@ -550,29 +550,61 @@ pub(super) struct PanelRefreshSyncPlan {
     pub(super) apply_hardware: bool,
 }
 
-pub(super) fn plan_refresh_target_sync(
+fn refresh_scope_affects_live_display(
+    scope: ProfileScope,
+    running: Option<AppId>,
+    running_has_refresh_override: bool,
+) -> bool {
+    let running_norm = running.filter(|&id| id != 0);
+    match scope {
+        ProfileScope::Global => running_norm.is_none() || !running_has_refresh_override,
+        ProfileScope::PerGame(app_id) => running_norm == Some(app_id),
+    }
+}
+
+fn running_game_has_refresh_override(store: &ProfileStore, running: Option<AppId>) -> bool {
+    running.filter(|&id| id != 0).is_some_and(|id| {
+        store.is_per_game_enabled(Some(id))
+            && store.active_profile(Some(id)).refresh_target != RefreshTarget::Auto
+    })
+}
+
+pub(super) fn plan_refresh_target_sync_for_running(
     scope: ProfileScope,
     target: RefreshTarget,
-    active_app: Option<AppId>,
     running: Option<AppId>,
+    running_has_refresh_override: bool,
 ) -> PanelRefreshSyncPlan {
     PanelRefreshSyncPlan {
         scope: panel_refresh_scope_from_profile(scope),
         request: panel_refresh_request_from_target(target),
-        apply_hardware: pre_launch_target(active_app, running).is_none(),
+        apply_hardware: refresh_scope_affects_live_display(
+            scope,
+            running,
+            running_has_refresh_override,
+        ),
     }
 }
 
-fn plan_scope_refresh_sync(
+#[cfg(test)]
+pub(super) fn plan_refresh_target_sync(
+    scope: ProfileScope,
+    target: RefreshTarget,
+    _active_app: Option<AppId>,
+    running: Option<AppId>,
+) -> PanelRefreshSyncPlan {
+    plan_refresh_target_sync_for_running(scope, target, running, false)
+}
+
+fn plan_scope_refresh_sync_for_running(
     before_scope: ProfileScope,
     before_target: RefreshTarget,
     after_scope: ProfileScope,
     after_target: RefreshTarget,
-    active_app: Option<AppId>,
     running: Option<AppId>,
+    running_has_refresh_override: bool,
     edit: ScopeEdit,
 ) -> Option<PanelRefreshSyncPlan> {
-    let live = pre_launch_target(active_app, running).is_none();
     match edit {
         ScopeEdit::PerGame(false) => {
             let ProfileScope::PerGame(app_id) = before_scope else {
@@ -581,6 +613,11 @@ fn plan_scope_refresh_sync(
             if before_target == RefreshTarget::Auto {
                 return None;
             }
+            let live = refresh_scope_affects_live_display(
+                ProfileScope::PerGame(app_id),
+                running,
+                false,
+            );
             Some(PanelRefreshSyncPlan {
                 scope: PanelRefreshScope::PerGame(app_id),
                 request: PanelRefreshRequest::Auto,
@@ -594,6 +631,11 @@ fn plan_scope_refresh_sync(
             if after_target == RefreshTarget::Auto {
                 return None;
             }
+            let live = refresh_scope_affects_live_display(
+                ProfileScope::PerGame(app_id),
+                running,
+                false,
+            );
             Some(PanelRefreshSyncPlan {
                 scope: PanelRefreshScope::PerGame(app_id),
                 request: panel_refresh_request_from_target(after_target),
@@ -607,10 +649,35 @@ fn plan_scope_refresh_sync(
             Some(PanelRefreshSyncPlan {
                 scope: panel_refresh_scope_from_profile(before_scope),
                 request: PanelRefreshRequest::Auto,
-                apply_hardware: live,
+                apply_hardware: refresh_scope_affects_live_display(
+                    before_scope,
+                    running,
+                    running_has_refresh_override,
+                ),
             })
         }
     }
+}
+
+#[cfg(test)]
+fn plan_scope_refresh_sync(
+    before_scope: ProfileScope,
+    before_target: RefreshTarget,
+    after_scope: ProfileScope,
+    after_target: RefreshTarget,
+    _active_app: Option<AppId>,
+    running: Option<AppId>,
+    edit: ScopeEdit,
+) -> Option<PanelRefreshSyncPlan> {
+    plan_scope_refresh_sync_for_running(
+        before_scope,
+        before_target,
+        after_scope,
+        after_target,
+        running,
+        false,
+        edit,
+    )
 }
 
 fn format_refresh_error_note(err: &PanelRefreshError) -> String {
@@ -1401,13 +1468,15 @@ impl Panel {
                 if edited {
                     let after_scope = self.store.active_scope(Some(app_id));
                     let after_refresh = self.store.active_profile(Some(app_id)).refresh_target;
-                    refresh_sync = plan_scope_refresh_sync(
+                    let running_has_override =
+                        running_game_has_refresh_override(&self.store, state.playing);
+                    refresh_sync = plan_scope_refresh_sync_for_running(
                         before_scope,
                         before_refresh,
                         after_scope,
                         after_refresh,
-                        Some(app_id),
                         state.playing,
+                        running_has_override,
                         ScopeEdit::PerGame(next),
                     );
                     trace_scope(&self.store, active_app, if next { "enable_per_game" } else { "disable_per_game" },
@@ -1621,11 +1690,13 @@ impl Panel {
                 if self.store.update_active(active_app, |p| p.refresh_target = next) {
                     changed = true;
                     let scope = self.store.active_scope(active_app);
-                    pending_refresh_sync = Some(plan_refresh_target_sync(
+                    let running_has_override =
+                        running_game_has_refresh_override(&self.store, f.app.state.playing);
+                    pending_refresh_sync = Some(plan_refresh_target_sync_for_running(
                         scope,
                         next,
-                        active_app,
                         f.app.state.playing,
+                        running_has_override,
                     ));
                 }
             }
@@ -1716,13 +1787,15 @@ impl Panel {
                 if edited {
                     let after_scope = self.store.active_scope(active_app);
                     let after_refresh = self.store.active_profile(active_app).refresh_target;
-                    if let Some(plan) = plan_scope_refresh_sync(
+                    let running_has_override =
+                        running_game_has_refresh_override(&self.store, f.app.state.playing);
+                    if let Some(plan) = plan_scope_refresh_sync_for_running(
                         before_scope,
                         before_refresh,
                         after_scope,
                         after_refresh,
-                        active_app,
                         f.app.state.playing,
+                        running_has_override,
                         ScopeEdit::Reset,
                     ) {
                         pending_refresh_sync = Some(plan);
@@ -3782,5 +3855,140 @@ mod w94_p02b05_perf_refresh_tests {
         panel.invalidate();
         assert_eq!(panel.refresh_receipt, None);
         assert_eq!(panel.refresh_error, None);
+    }
+
+    #[test]
+    fn w97_p02b05_global_refresh_on_unlaunched_detail_page_applies_live_hardware() {
+        // Exact QA-AGY025 Odin 3 reproduction: user is on TUNIC (553420) Detail screen
+        // (`active_app = Some(553420)`, `running = None`) with per-game profile OFF
+        // (`scope = ProfileScope::Global`), and switches Global Refresh rate 120Hz -> 60Hz -> 120Hz.
+        let mut store = ProfileStore::default();
+        let tunic = Some(553420);
+        assert_eq!(store.active_scope(tunic), ProfileScope::Global);
+        assert!(!running_game_has_refresh_override(&store, None));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel_path = dir.path().join("panel_refresh.json");
+        let mut panel_store =
+            panel_refresh::PanelRefreshStore::load_or_init_from_path(panel_path.clone(), || {
+                Some(OdinRefreshRate::Hz120)
+            });
+        let live = Cell::new(Some(OdinRefreshRate::Hz120));
+        let mut applied_rates = Vec::new();
+
+        // 1. Global 120Hz -> 60Hz while viewing TUNIC Detail page MUST switch live DSI-1 to 60Hz.
+        assert!(store.update_active(tunic, |p| p.refresh_target = RefreshTarget::Hz60));
+        let plan_60 = plan_refresh_target_sync_for_running(
+            store.active_scope(tunic),
+            RefreshTarget::Hz60,
+            None,
+            running_game_has_refresh_override(&store, None),
+        );
+        assert_eq!(
+            plan_60,
+            PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::Global,
+                request: PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                apply_hardware: true,
+            }
+        );
+        let receipt_60 = panel_store
+            .apply_and_persist_with(
+                plan_60.scope,
+                plan_60.request,
+                plan_60.apply_hardware,
+                |rate| {
+                    applied_rates.push(rate);
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .expect("global 60Hz edit from Detail page must apply to live DSI-1");
+        assert_eq!(receipt_60.target, OdinRefreshRate::Hz60);
+        assert_eq!(receipt_60.observed_live, Some(OdinRefreshRate::Hz60));
+        assert!(receipt_60.persisted);
+        assert_eq!(live.get(), Some(OdinRefreshRate::Hz60));
+        assert_eq!(
+            panel_refresh::read_config_from_path(&panel_path)
+                .unwrap()
+                .baseline,
+            OdinRefreshRate::Hz60
+        );
+
+        // 2. Global Reset from TUNIC Detail page (60Hz -> Auto) MUST also restore 120Hz live.
+        let reset_plan = plan_scope_refresh_sync_for_running(
+            ProfileScope::Global,
+            RefreshTarget::Hz60,
+            ProfileScope::Global,
+            RefreshTarget::Auto,
+            None,
+            running_game_has_refresh_override(&store, None),
+            ScopeEdit::Reset,
+        );
+        assert_eq!(
+            reset_plan,
+            Some(PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::Global,
+                request: PanelRefreshRequest::Auto,
+                apply_hardware: true,
+            })
+        );
+
+        // 3. Switching back to 120Hz from Home confirms full 120 -> 60 -> 120 live roundtrip.
+        assert!(store.update_active(None, |p| p.refresh_target = RefreshTarget::Hz120));
+        let plan_120 = plan_refresh_target_sync_for_running(
+            store.active_scope(None),
+            RefreshTarget::Hz120,
+            None,
+            running_game_has_refresh_override(&store, None),
+        );
+        let receipt_120 = panel_store
+            .apply_and_persist_with(
+                plan_120.scope,
+                plan_120.request,
+                plan_120.apply_hardware,
+                |rate| {
+                    applied_rates.push(rate);
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .expect("restore 120Hz must succeed");
+        assert_eq!(receipt_120.observed_live, Some(OdinRefreshRate::Hz120));
+        assert_eq!(applied_rates, vec![OdinRefreshRate::Hz60, OdinRefreshRate::Hz120]);
+        assert_eq!(
+            panel_refresh::read_config_from_path(&panel_path)
+                .unwrap()
+                .baseline,
+            OdinRefreshRate::Hz120
+        );
+
+        // 4. Editing Global while another game (730) is running:
+        //    - if 730 follows Global (no per-game refresh override): apply_hardware = true
+        //    - if 730 has a per-game 60Hz override: apply_hardware = false (do not clobber 730)
+        assert!(!running_game_has_refresh_override(&store, Some(730)));
+        assert!(
+            plan_refresh_target_sync_for_running(
+                ProfileScope::Global,
+                RefreshTarget::Hz60,
+                Some(730),
+                running_game_has_refresh_override(&store, Some(730)),
+            )
+            .apply_hardware
+        );
+        assert!(store.set_per_game_enabled(730, true));
+        assert!(store.update_active(Some(730), |p| p.refresh_target = RefreshTarget::Hz60));
+        assert!(running_game_has_refresh_override(&store, Some(730)));
+        assert!(
+            !plan_refresh_target_sync_for_running(
+                ProfileScope::Global,
+                RefreshTarget::Hz120,
+                Some(730),
+                running_game_has_refresh_override(&store, Some(730)),
+            )
+            .apply_hardware
+        );
     }
 }
