@@ -329,6 +329,21 @@ fn display_name(names: &[std::ffi::OsString], at: usize) -> String {
     }
 }
 
+// The all-record metadata cache must not call display_name (an album scan)
+// once per card. Count the exact same sanitized basename collisions in one pass.
+fn media_display_titles(names: &[std::ffi::OsString]) -> Vec<String> {
+    let clean: Vec<_> = names.iter().map(|name| sanitize_filename(name)).collect();
+    let mut counts = std::collections::HashMap::new();
+    for label in &clean { *counts.entry(label.as_str()).or_insert(0usize) += 1; }
+    clean.iter().enumerate().map(|(i, label)| {
+        let base = if label.is_empty() || label.starts_with('.') { format!("#{}", i + 1) } else { label.clone() };
+        let own = (label == &base) as usize;
+        if counts.get(base.as_str()).copied().unwrap_or(0) > own {
+            format!("{base} (#{})", i + 1)
+        } else { base }
+    }).collect()
+}
+
 fn location(root: &Path, owner: u64, game: AppId) -> Option<PathBuf> {
     if !allowed(root, owner, game) {
         return None;
@@ -1535,6 +1550,7 @@ fn build_steam_media_items(
     window: PageWindow,
     tab: MediaTab,
 ) -> Vec<SteamMediaRow> {
+    let mut titles = media_display_titles(&album.names);
     (window.start..window.end)
         .filter_map(|index| {
             let path = album.entry_path(index)?;
@@ -1568,7 +1584,7 @@ fn build_steam_media_items(
                 app_id,
                 modified,
                 view: MediaItemView {
-                    title: display_name(&album.names, index),
+                    title: std::mem::take(titles.get_mut(index)?),
                     game_name: game_name.to_owned(),
                     timestamp,
                     local_only: true,
@@ -1576,6 +1592,105 @@ fn build_steam_media_items(
             })
         })
         .collect()
+}
+
+// The Steam shelf is one ordered collection. PAGE_SIZE belongs to the legacy
+// carousel's jump controls, not to the number of records visible to this grid.
+fn steam_album_window(len: usize) -> PageWindow {
+    PageWindow { page: 0, total_pages: (len != 0) as usize, start: 0, end: len }
+}
+
+fn steam_row_sort_name<'a>(row: &'a SteamMediaRow, album: Option<&'a Album>) -> &'a std::ffi::OsStr {
+    if let Some(shot) = &row.cloud {
+        std::ffi::OsStr::new(&shot.raw_title)
+    } else {
+        album.and_then(|a| a.names.get(row.index)).map(|n| n.as_os_str())
+            .unwrap_or_else(|| std::ffi::OsStr::new(&row.view.title))
+    }
+}
+
+fn ordered_steam_rows<'a>(local: &'a [SteamMediaRow], cloud: &'a [SteamMediaRow],
+    album: Option<&Album>, order: SortOrder) -> Vec<&'a SteamMediaRow> {
+    let mut rows: Vec<_> = local.iter().chain(cloud).collect();
+    // The scanner already orders the local album. Do not re-sort it every frame
+    // when there is no cloud result. Never use a display position as a file ID.
+    if !cloud.is_empty() {
+        rows.sort_by(|a, b| compare_media(order,
+            (a.modified, steam_row_sort_name(a, album)), (b.modified, steam_row_sort_name(b, album)))
+            .then_with(|| match (&a.cloud, &b.cloud) {
+                (None, None) => a.index.cmp(&b.index),
+                (Some(a), Some(b)) => a.file_id.cmp(&b.file_id),
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+            }));
+    }
+    rows
+}
+
+// Calibrate with the official layout once (the four columns plus one tile of the
+// next row). Inventory length only sets the scroll extent; it never allocates a
+// tile rectangle or requests a decoder for every album record.
+struct SteamGridWindow {
+    template: Vec<steam_skin_views::MediaTileLayout>,
+    stride: f32,
+    count: usize,
+}
+
+impl SteamGridWindow {
+    fn new(area: Rect, count: usize, scale: f32) -> Self {
+        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        let template = steam_skin_views::layout_media_grid_direct(area, if count == 0 { 0 } else { cols + 1 }, scale);
+        let stride = template.get(cols).zip(template.first()).map_or(0.0, |(b, a)| b.rect.top() - a.rect.top());
+        Self { template, stride, count }
+    }
+
+    fn tile(&self, index: usize, offset: f32) -> Option<steam_skin_views::MediaTileLayout> {
+        if index >= self.count { return None; }
+        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        let mut tile = self.template.get(index % cols)?.clone();
+        let shift = vec2(0.0, (index / cols) as f32 * self.stride - offset);
+        tile.rect = tile.rect.translate(shift);
+        tile.local_badge_rect = tile.local_badge_rect.translate(shift);
+        #[cfg(test)]
+        { tile.index = index; tile.row = index / cols; tile.col = index % cols; }
+        Some(tile)
+    }
+
+    // One row of focus neighbors above and below the viewport, so the next
+    // directional step exists BEFORE the next frame reveals it.
+    fn near_view(&self, clip: Rect, offset: f32) -> std::ops::Range<usize> {
+        let Some(first) = self.template.first() else { return 0..0; };
+        if !clip.is_positive() || !self.stride.is_finite() || self.stride <= 0.0 { return 0..0; }
+        let top = first.rect.top() - offset;
+        let lo = (((clip.top() - top) / self.stride).floor().max(0.0) as usize).saturating_sub(1);
+        let hi = (((clip.bottom() - top) / self.stride).ceil().max(0.0) as usize).saturating_add(1);
+        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        lo.saturating_mul(cols).min(self.count)..hi.saturating_mul(cols).min(self.count)
+    }
+
+    fn jump(&self, pos: usize, viewport_height: f32, down: bool) -> Option<usize> {
+        if pos >= self.count || self.stride <= 0.0 || !viewport_height.is_finite() || viewport_height <= 0.0 {
+            return None;
+        }
+        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        let rows = (viewport_height / self.stride).floor().max(1.0) as usize;
+        let last = (self.count - 1) / cols;
+        let row = if down { (pos / cols).saturating_add(rows).min(last) }
+            else { (pos / cols).saturating_sub(rows) };
+        Some(row.saturating_mul(cols).saturating_add(pos % cols).min(self.count - 1))
+    }
+
+    fn indices(&self, clip: Rect, offset: f32, focused: Option<usize>) -> impl Iterator<Item=usize> {
+        let near = self.near_view(clip, offset);
+        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        // A large wheel jump must not destroy gamepad focus. Register its own
+        // neighbors separately, without materializing intervening offscreen rows.
+        let keep = focused.filter(|&i| i < self.count).map(|i| {
+            let row = i / cols;
+            row.saturating_sub(1).saturating_mul(cols)..row.saturating_add(2).saturating_mul(cols).min(self.count)
+        }).unwrap_or(0..0);
+        near.clone().chain(keep.filter(move |i| !near.contains(i)))
+    }
 }
 
 fn can_choose_shared_source(game: AppId) -> bool {
@@ -1824,8 +1939,8 @@ fn take_clip_focus_index(
 }
 
 // Grid and list previews belong to a verified file, not its current position or basename.
-// Keep at most one eight-card page plus a small scroll-back LRU, with no album-wide decode.
-const CARD_THUMB_CAPACITY: usize = PAGE_SIZE + 4;
+// Keep six four-column rows (24 tiles) hot, never decode an album en masse.
+const CARD_THUMB_CAPACITY: usize = 6 * steam_skin_views::MEDIA_GRID_COLUMNS;
 const CARD_THUMB_WORKERS: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1923,11 +2038,17 @@ fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
 
 #[derive(Default)]
 struct CardThumbCache {
+    window_capacity: usize,
     ready: std::collections::VecDeque<(CardThumbKey, Result<egui::TextureHandle, CardThumbError>)>,
     pending: Vec<(CardThumbKey, oneshot::Receiver<CardThumbResult>)>,
 }
 
 impl CardThumbCache {
+    fn set_visible_budget(&mut self, window: usize) {
+        self.window_capacity = window.clamp(CARD_THUMB_CAPACITY, CARD_THUMB_CAPACITY * 2);
+        while self.ready.len() > self.window_capacity { self.ready.pop_front(); }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         for i in (0..self.pending.len()).rev() {
             let result = match self.pending[i].1.try_recv() {
@@ -1942,7 +2063,7 @@ impl CardThumbCache {
                 }
                 Ok(ctx.load_texture("local-media-thumb", im, egui::TextureOptions::LINEAR))
             });
-            if self.ready.len() == CARD_THUMB_CAPACITY { self.ready.pop_front(); }
+            if self.ready.len() >= self.window_capacity.max(CARD_THUMB_CAPACITY) { self.ready.pop_front(); }
             self.ready.push_back((key, result));
         }
     }
@@ -2022,7 +2143,8 @@ pub(in crate::bigpicture) struct Gallery {
     page_step: i8,
     select_index: Option<usize>,
     steam_grid_offset: f32,
-    steam_grid_window: Option<PageWindow>,
+    steam_grid_window: Option<(steam_skin_views::MediaViewMode, SortOrder, MediaTab)>,
+    steam_grid_focus: Option<(Id, usize)>,
     fullscreen: bool,
     focus_before_fullscreen: Option<Id>,
     steam_overlay: Option<SteamMediaOverlay>,
@@ -3799,8 +3921,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .album
         .as_ref()
         .map_or(0, |a| a.at.min(a.names.len().saturating_sub(1)));
-    let win = page_window(active_idx, total_shots, PAGE_SIZE);
-    let page = bp.media.page_paint(same, id, &game_title, win, total_shots);
+    let page = bp.media.page_paint(same, id, &game_title, steam_album_window(total_shots), total_shots);
     let cloud_key = bp.media.cloud_request_key(f.app, id, same).map(|(key, filter, lang)| {
         if !f.app.state.hub.files.contains_key(&key)
             && bp.media.cloud_asked.as_deref() != Some(key.as_str())
@@ -3816,7 +3937,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
         key
     });
-    let mut page_items = page.rows.clone();
+    let mut cloud_items = Vec::new();
     let (cloud_rows, _matched_local) = cloud_key.as_deref()
         .and_then(|key| f.app.state.hub.files.get(key).and_then(|r| r.as_ref().ok()).map(|page| {
             merged_cloud_shots(key, f.app.state.steam_id, id, bp.media.album.as_ref().filter(|_| same),
@@ -3827,10 +3948,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let view = MediaItemView { title: shot.title.clone(), game_name: resolve_game_name(shot.app_id),
             timestamp: String::new(), local_only: false };
-        page_items.push(SteamMediaRow { app_id: Some(shot.app_id), modified, view,
+        cloud_items.push(SteamMediaRow { app_id: Some(shot.app_id), modified, view,
             cloud: Some(shot), thumb: None, recording_duration: None, index: 0 });
     }
-    let page_items = page_items.as_slice();
+    let page_items = ordered_steam_rows(&page.rows, &cloud_items, bp.media.album.as_ref().filter(|_| same), bp.media.sort);
     let pad_x = (steam_skin_views::MEDIA_GRID_PAD_X_CSS * scale).min(area.width() * 0.12);
     let view_mode = bp.media.view_mode;
     let viewport_top = match view_mode {
@@ -3846,18 +3967,20 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let grid_clip = viewport.intersect(p.clip_rect());
     let grid_p = p.with_clip_rect(grid_clip);
 
-    let page_changed = bp.media.steam_grid_window != Some(win);
+    let view_key = (view_mode, bp.media.sort, bp.media.tab);
+    let page_changed = bp.media.steam_grid_window != Some(view_key);
     if page_changed {
-        bp.media.steam_grid_window = Some(win);
+        bp.media.steam_grid_window = Some(view_key);
         bp.media.steam_grid_offset = 0.0;
     }
     let old_offset = bp.media.steam_grid_offset;
-
-    let mut grid_tiles = if view_mode == steam_skin_views::MediaViewMode::Grid && !page_items.is_empty() {
-        steam_skin_views::layout_media_grid_direct(area, page_items.len(), scale)
-    } else {
-        Vec::new()
-    };
+    let grid = SteamGridWindow::new(area,
+        if view_mode == steam_skin_views::MediaViewMode::Grid { page_items.len() } else { 0 }, scale);
+    let focused_pos = page_items.iter().position(|row| bp.focus.current == Some(row.focus_id()));
+    // An arriving cloud page can move a still-focused local identity on screen.
+    let focus_location = bp.focus.current.zip(focused_pos);
+    let focus_changed = bp.media.steam_grid_focus != focus_location;
+    bp.media.steam_grid_focus = focus_location;
 
     // Build List view timeline interleaved with official date group headers (`16px fw=800 #67707B`)
     // and game subheaders (`24×24` icon + `14px fw=500 #67707B`).
@@ -3916,7 +4039,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
     let content_bottom_rel = match view_mode {
         steam_skin_views::MediaViewMode::Grid => {
-            grid_tiles.last().map(|t| t.rect.bottom() - viewport.top())
+            grid.count.checked_sub(1).and_then(|i| grid.tile(i, 0.0)).map(|t| t.rect.bottom() - viewport.top())
         }
         steam_skin_views::MediaViewMode::List => list_entries.last().map(|entry| match entry {
             MediaListEntry::DateHeader { rect, .. }
@@ -3926,11 +4049,6 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     };
     if let Some(content_h) = content_bottom_rel {
         let allow_scroll = same && browse;
-        let focused_pos = page_items
-            .iter()
-            .enumerate()
-            .find(|(_, row)| bp.focus.current == Some(row.focus_id()))
-            .map(|(i, _)| i);
         let wheel = ui.input(|i| {
             if i.pointer.hover_pos().is_some_and(|pt| grid_clip.contains(pt)) {
                 i.smooth_scroll_delta.y
@@ -3943,7 +4061,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         } else {
             0.0
         };
-        let reveal_pos = if allow_scroll && !bp.focus.by_pointer && (bp.focus.moved || page_changed) {
+        let reveal_pos = if allow_scroll && !bp.focus.by_pointer && (bp.focus.moved || focus_changed || page_changed) {
             focused_pos.or_else(|| {
                 if page_changed {
                     page_items.iter().position(|row| row.cloud.is_none() && row.index == active_idx)
@@ -3955,8 +4073,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             None
         };
         let reveal = reveal_pos.and_then(|pos| match view_mode {
-            steam_skin_views::MediaViewMode::Grid => grid_tiles
-                .get(pos)
+            steam_skin_views::MediaViewMode::Grid => grid.tile(pos, 0.0)
                 .map(|tile| (tile.rect.top() - viewport.top(), tile.rect.bottom() - viewport.top())),
             steam_skin_views::MediaViewMode::List => list_item_positions
                 .get(pos)
@@ -3973,12 +4090,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             steam_grid_scroll(old_offset, viewport.height(), content_h, manual, reveal);
         let shift = vec2(0.0, -bp.media.steam_grid_offset);
         match view_mode {
-            steam_skin_views::MediaViewMode::Grid => {
-                for tile in &mut grid_tiles {
-                    tile.rect = tile.rect.translate(shift);
-                    tile.local_badge_rect = tile.local_badge_rect.translate(shift);
-                }
-            }
+            steam_skin_views::MediaViewMode::Grid => {} // tiles are projected at the final offset below
             steam_skin_views::MediaViewMode::List => {
                 for entry in &mut list_entries {
                     match entry {
@@ -4004,13 +4116,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         ui.ctx().request_repaint();
     }
 
-    if same && !page_items.is_empty() { bp.media.card_thumbs.poll(ui.ctx()); }
+    if same && !page_items.is_empty() {
+        bp.media.card_thumbs.set_visible_budget(grid.near_view(grid_clip, bp.media.steam_grid_offset).len());
+        bp.media.card_thumbs.poll(ui.ctx());
+    }
     let mut tile_play_origin: Option<Id> = None;
     let mut open_options_for_tile: Option<usize> = None;
     if !page_items.is_empty() {
         match view_mode {
             steam_skin_views::MediaViewMode::Grid => {
-                for (tile, row) in grid_tiles.iter().zip(page_items) {
+                for pos in grid.indices(grid_clip, bp.media.steam_grid_offset, focused_pos) {
+                    let row = page_items[pos];
+                    let Some(tile) = grid.tile(pos, bp.media.steam_grid_offset) else { continue; };
                     let abs_idx = row.index;
                     let tile_id = row.focus_id();
                     if browse && (row.cloud.is_none() && abs_idx == active_idx
@@ -4031,8 +4148,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     {
                         open_options_for_tile = Some(abs_idx);
                     }
-                    let thumb = tile.rect.intersects(grid_clip)
-                        .then(|| row.cloud.as_ref().map_or_else(
+                    // Offscreen neighbors exist only in the navigation graph.
+                    if !tile.rect.intersect(grid_clip).is_positive() { continue; }
+                    let thumb = Some(row.cloud.as_ref().map_or_else(
                                 || bp.media.visible_card_thumb(row, f.app, ui.ctx()),
                                 |shot| cloud_texture(ui.ctx(), shot.thumb_url())));
                     let preview = match thumb {
@@ -4042,7 +4160,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     };
                     steam_skin_views::paint_media_grid_tile(
                         &grid_p,
-                        tile,
+                        &tile,
                         preview,
                         row.recording_duration.as_deref(),
                         tile_hit.focused,
@@ -4116,6 +4234,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                             {
                                 open_options_for_tile = Some(abs_idx);
                             }
+                            if !layout.container.intersect(grid_clip).is_positive() { continue; }
                             let thumb = layout.thumb_rect.intersects(grid_clip)
                                 .then(|| row.cloud.as_ref().map_or_else(
                                 || bp.media.visible_card_thumb(row, f.app, ui.ctx()),
@@ -4240,10 +4359,26 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     }
 
-    if browse && same && f.lt {
-        bp.media.page_step = -1;
-    } else if browse && same && f.rt {
-        bp.media.page_step = 1;
+    if browse && same && !bp.media.media_modal_open() && (f.lt != f.rt) {
+        if view_mode == steam_skin_views::MediaViewMode::Grid {
+            // Jump by a viewport, not by a hard-coded local page. Cloud positions
+            // may take focus but must never be routed into a local file action.
+            let origin = focused_pos.or_else(|| page_items.iter().position(|r| r.cloud.is_none() && r.index == active_idx))
+                .unwrap_or(0);
+            if let Some(target) = grid.jump(origin, viewport.height(), f.rt).filter(|&p| p != origin) {
+                let row = page_items[target];
+                // end() still sees the old registration set on this frame.
+                // Restore again before next frame's viewport/reveal calculation.
+                bp.media.pending_focus = Some(row.focus_id());
+                restore_focus(&mut bp.focus, row.focus_id());
+                if row.cloud.is_none() && bp.media.selection_ready(same) {
+                    bp.media.select_index = Some(row.index);
+                }
+                ui.ctx().request_repaint();
+            }
+        } else {
+            bp.media.page_step = if f.lt { -1 } else { 1 };
+        }
     }
 
     // Centered `D01` context menu overlays for Select Game (X), Filter (Y), and Options (Start).
@@ -5292,6 +5427,8 @@ mod tests {
         assert_eq!(display_name(&names, 3), "shot_\u{FFFD}.jpg (#4)");
         assert_eq!(display_name(&names, 4), "shot_\u{FFFD}.jpg (#5)");
         assert_eq!(display_name(&names, 5), "#6");
+        assert_eq!(media_display_titles(&names),
+            (0..names.len()).map(|i| display_name(&names, i)).collect::<Vec<_>>());
         assert_eq!(frame_controls(false, true, true), (false, false));
         assert_eq!(frame_controls(true, true, true), (true, true));
     }
@@ -5728,6 +5865,89 @@ mod tests {
             .is_none()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn w114_steam_album_navigates_all_rows_and_bounds_work_to_the_viewport() {
+        use crate::bigpicture::focus::{Dir, Focus};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = location(tmp.path(), 7, 10).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..23 { std::fs::write(dir.join(format!("{i:02}.jpg")), b"geometry fixture").unwrap(); }
+        for other in ["manifest.mpd", "chunk.m4s", "metadata.json", ".private.jpg"] {
+            std::fs::write(dir.join(other), b"not a gallery item").unwrap();
+        }
+        let album = scan_filtered_with_recordings(tmp.path(), 7, 10, false, SortOrder::Name,
+            MediaTab::Screenshots, None).unwrap().unwrap();
+        let rows = build_steam_media_items(&album, "Fixture", 10, steam_album_window(album.names.len()), MediaTab::All);
+        assert_eq!(rows.len(), 23);
+        assert!(rows.iter().all(|r| r.cloud.is_none() && r.view.local_only));
+        let owner = 76561197960265729;
+        let mut entry = cloud_fixture(71, 10, owner);
+        entry.title = "00z.jpg".to_owned();
+        let shot = CloudShot::from_entry("fixture", owner, 10, &entry).unwrap();
+        let cloud_id = shot.focus_id();
+        let mut remote = rows[0].clone();
+        remote.cloud = Some(shot);
+        remote.thumb = None;
+        remote.view.local_only = false;
+        remote.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(2);
+        let mut local = rows[..2].to_vec();
+        local[0].modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        local[1].modified = SystemTime::UNIX_EPOCH + Duration::from_secs(3);
+        for (sort, ids) in [(SortOrder::Newest, [steam_tile_id(1), cloud_id, steam_tile_id(0)]),
+            (SortOrder::Oldest, [steam_tile_id(0), cloud_id, steam_tile_id(1)]),
+            (SortOrder::Name, [steam_tile_id(0), cloud_id, steam_tile_id(1)])] {
+            let remote_only = std::slice::from_ref(&remote);
+            let merged = ordered_steam_rows(&local, remote_only, Some(&album), sort);
+            assert_eq!(merged.iter().map(|r| r.focus_id()).collect::<Vec<_>>(), ids);
+            assert!(!merged[1].view.local_only && merged[1].thumb.is_none());
+        }
+        assert!(build_steam_media_items(&album, "Fixture", 10, steam_album_window(23), MediaTab::Clips).is_empty());
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1354.0, 830.0));
+        let grid = SteamGridWindow::new(screen, rows.len(), 1.0);
+        let official = steam_skin_views::layout_media_grid_direct(screen, rows.len(), 1.0);
+        let top = official[0].rect.top();
+        let roomy = Rect::from_min_max(pos2(0.0, top), screen.max);
+        assert!(grid.indices(roomy, 0.0, None).filter(|&i|
+            grid.tile(i, 0.0).unwrap().rect.intersect(roomy).is_positive()).count() >= 16);
+        for (i, tile) in official.iter().enumerate() {
+            let projected = grid.tile(i, 0.0).unwrap();
+            assert_eq!((projected.index, projected.row, projected.col), (i, i / 4, i % 4));
+            assert!((projected.rect.min - tile.rect.min).length() < 0.01);
+            assert!((projected.rect.max - tile.rect.max).length() < 0.01);
+            assert!((projected.local_badge_rect.min - tile.local_badge_rect.min).length() < 0.01);
+        }
+        assert!(grid.tile(23, 0.0).is_none());
+        assert_eq!(grid.jump(20, 300.0, true), Some(20));
+        assert_eq!(grid.jump(19, 300.0, true), Some(22)); // partial final row
+        assert_eq!(grid.jump(0, 300.0, false), Some(0));
+        let small = Rect::from_min_size(pos2(0.0, top), vec2(screen.width(), grid.stride * 1.5));
+        let height = official.last().unwrap().rect.bottom() - top;
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        focus.current = Some(rows[0].focus_id());
+        let mut offset = 0.0;
+        // Drive the same focus graph and clipped rectangle window used by page_steam,
+        // not a page counter. The second Down reaches index 8 beyond the old cut.
+        for (dir, expected) in [(None, 0), (Some(Dir::Down), 4), (Some(Dir::Down), 8),
+            (Some(Dir::Down), 12), (Some(Dir::Down), 16), (Some(Dir::Down), 20), (Some(Dir::Up), 16)] {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, dir, false);
+                assert_eq!(focus.current, Some(rows[expected].focus_id()));
+                let rect = grid.tile(expected, 0.0).unwrap().rect;
+                offset = steam_grid_scroll(offset, small.height(), height, 0.0, Some((rect.top() - top, rect.bottom() - top)));
+                assert!(grid.tile(expected, offset).unwrap().rect.intersect(small).is_positive());
+                for index in grid.indices(small, offset, Some(expected)) {
+                    focus.item(ui, rows[index].focus_id(), grid.tile(index, offset).unwrap().rect, small, Place::Page);
+                }
+                focus.end(&[rows[0].focus_id()], rows[0].focus_id());
+            });
+        }
+        assert!(offset > grid.stride * 2.0);
+        let big = SteamGridWindow::new(screen, 10_000, 1.0);
+        assert!(big.indices(small, big.stride * 1000.0, Some(0)).count() < 40);
+        assert!(SteamGridWindow::new(screen, 0, 1.0).indices(small, 0.0, Some(0)).next().is_none());
     }
 
     #[test]
