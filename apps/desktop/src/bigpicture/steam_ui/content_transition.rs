@@ -74,9 +74,13 @@ pub(in crate::bigpicture) fn pointer_or_key(ctx: &Context) -> bool {
         i.pointer.any_down()
             || i.pointer.any_released()
             || i.pointer.delta() != egui::Vec2::ZERO
+            // Match the page scroll path, including inertial frames after
+            // the wheel event. Observe only: the page still owns the delta.
+            || i.smooth_scroll_delta != egui::Vec2::ZERO
             || i.events
                 .iter()
-                .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+                .any(|e| matches!(e, egui::Event::Key { pressed: true, .. })
+                    || matches!(e, egui::Event::MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO))
     })
 }
 
@@ -354,6 +358,43 @@ mod tests {
         assert_eq!(direction(0, 4, 5, true, false), -1.);
         assert_eq!(direction(4, 0, 5, false, false), -1.);
         assert_eq!(direction(0, 4, 5, false, false), 1.);
+    }
+    #[test]
+    fn mt14_wheel_drops_the_pending_paint_without_consuming_scroll() {
+        let ctx = Context::default();
+        let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let key = Id::new("mt14-wheel-test");
+        for (index, time) in [1.0, 1.04, 1.07].into_iter().enumerate() {
+            let mut raw = egui::RawInput { screen_rect: Some(view), time: Some(time), ..Default::default() };
+            if index == 1 {
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -36.0),
+                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut first = true;
+            let mut frame = ctx.run_ui(raw, |ui| {
+                if !std::mem::take(&mut first) { return; }
+                let delta = ctx.input(|i| i.smooth_scroll_delta);
+                let interrupted = pointer_or_key(&ctx);
+                if index == 1 {
+                    assert!(interrupted && delta.y < 0.0);
+                    assert_eq!(ctx.input(|i| i.smooth_scroll_delta), delta);
+                    assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_some()));
+                }
+                let (paint, blocked) = BodyPaint::begin(
+                    ui, key, Some(Id::new("mt14-scope")), None, view, view, time,
+                    u32::from(index != 0), (index == 0).then_some((1, 1.0)), interrupted,
+                );
+                assert!(!blocked);
+                assert_eq!(paint.is_some(), index == 0);
+                ui.painter().rect_filled(view, 0.0, egui::Color32::WHITE);
+                if let Some(paint) = paint { paint.finish(ui, interrupted); }
+            });
+            frame.textures_delta.clear();
+            assert!(!first);
+        }
     }
     #[test]
     fn mt14_fixed_clip_and_alpha() {
