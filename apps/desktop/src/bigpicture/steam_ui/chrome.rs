@@ -615,6 +615,54 @@ fn paint_detail_blur(ui: &Ui, bar: Rect, app_id: model::AppId, opacity: f32) {
     }
 }
 
+fn is_media_page(page: &Page) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(page, Page::Media(_))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = page;
+        false
+    }
+}
+
+fn steam_media_footer_prompts_inner(
+    drawer_open: bool,
+    modal_open: bool,
+    (x_hint, y_hint): (Option<String>, Option<String>),
+    back_label: &str,
+) -> Vec<(Press, String)> {
+    let mut hints: Vec<(Press, String)> = Vec::with_capacity(7);
+    if !drawer_open && !modal_open {
+        hints.push((Press::Guide, t!("Menu").into()));
+        let show_options = x_hint.is_some() || y_hint.is_some();
+        if let Some(x) = x_hint {
+            hints.push((Press::X, x));
+        }
+        if let Some(y) = y_hint {
+            hints.push((Press::Y, y));
+        }
+        if show_options {
+            hints.push((
+                Press::Start,
+                i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options")),
+            ));
+        }
+    }
+    hints.push((Press::A, t!("Select").into()));
+    let b_label = if !drawer_open && !modal_open {
+        i18n::steam_loc_or("#ActionButtonLabelBack", back_label)
+    } else {
+        back_label.into()
+    };
+    hints.push((Press::B, b_label));
+    if !drawer_open && !modal_open {
+        hints.push((Press::QuickAccess, t!("Quick Access").into()));
+    }
+    hints
+}
+
 /// Build the pure contextual SteamOS footer prompt list for M3/M2 screens (testable headlessly).
 fn steam_page_footer_prompts(
     page: &Page,
@@ -625,6 +673,9 @@ fn steam_page_footer_prompts(
     back_label: &str,
     home: Option<HomeFooter>,
 ) -> Vec<(Press, String)> {
+    if is_media_page(page) {
+        return steam_media_footer_prompts_inner(drawer_open, modal_open, (x_hint, y_hint), back_label);
+    }
     if !drawer_open && !modal_open && matches!(page, Page::Tab(Tab::Home))
         && let Some(home) = home
     {
@@ -2731,6 +2782,65 @@ mod tests {
         );
         let props_presses: Vec<Press> = props.iter().map(|(p, _)| *p).collect();
         assert_eq!(props_presses, vec![Press::A, Press::B]);
+    }
+
+    #[test]
+    fn w103_media_footer_emits_select_game_filter_options_and_localized_back() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let expected = vec![
+                (Press::Guide, t!("Menu").into()),
+                (Press::X, "选择游戏".into()),
+                (Press::Y, "筛选".into()),
+                (Press::Start, "选项".into()),
+                (Press::A, "选择".into()),
+                (Press::B, "返回".into()),
+                (Press::QuickAccess, t!("Quick Access").into()),
+            ];
+            let media = steam_media_footer_prompts_inner(
+                false,
+                false,
+                (Some("选择游戏".into()), Some("筛选".into())),
+                t!("Back"),
+            );
+            assert_eq!(media, expected);
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                steam_page_footer_prompts(
+                    &Page::Media(0),
+                    false,
+                    false,
+                    false,
+                    (Some("选择游戏".into()), Some("筛选".into())),
+                    t!("Back"),
+                    None,
+                ),
+                expected
+            );
+
+            // Overlay open (no X/Y hints) omits Start Options while preserving localized Back.
+            let overlay = steam_media_footer_prompts_inner(false, false, (None, None), t!("Back"));
+            let overlay_presses: Vec<Press> = overlay.iter().map(|(p, _)| *p).collect();
+            assert_eq!(
+                overlay_presses,
+                vec![Press::Guide, Press::A, Press::B, Press::QuickAccess]
+            );
+            assert_eq!(overlay[2].1, "返回");
+
+            // Drawer open over Media preserves caller back_label (e.g. Close) untouched.
+            let drawer = steam_media_footer_prompts_inner(
+                true,
+                false,
+                (Some("选择游戏".into()), Some("筛选".into())),
+                "Close",
+            );
+            assert_eq!(
+                drawer,
+                vec![
+                    (Press::A, "选择".into()),
+                    (Press::B, "Close".into()),
+                ]
+            );
+        });
     }
     #[test]
     fn w17_properties_header_lives_in_scroll_fade_two_column_rail_group() {

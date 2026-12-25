@@ -610,6 +610,13 @@ impl OskState {
         }
     }
 
+    /// Preedit character count only. Never expose preedit or field contents.
+    pub(super) fn qa_preedit_len(&self) -> usize {
+        self.pinyin_enabled
+            .then(|| self.pinyin.preedit().chars().count())
+            .unwrap_or(0)
+    }
+
     fn set_active_layout(&mut self, lang: OskInputLanguage) {
         match lang {
             OskInputLanguage::ZhCnPinyin if self.chinese_layout => {

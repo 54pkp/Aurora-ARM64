@@ -4152,7 +4152,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
         let mut my = head_r.bottom() + div_h;
         let mut chosen: Option<MediaD01Action> = None;
-        let high_contrast = super::is_high_contrast(f);
+        let high_contrast = super::is_high_contrast(bp);
         for (idx, row) in rows.iter().enumerate() {
             let rid = steam_overlay_row_id(active_overlay, idx);
             if idx == 0 {

@@ -629,7 +629,7 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 Color32::BLACK,
             );
 
-            let high_contrast = is_high_contrast(f);
+            let high_contrast = is_high_contrast(bp);
             let opts = [
                 (0usize, t!("Unhide"), false),
                 (1usize, t!("View page"), true),
@@ -1374,25 +1374,29 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
     })
 }
 
-fn is_high_contrast(f: &Frame) -> bool {
-    f.app
-        .shared_flags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .fps_high_contrast
+/// True interface accessibility high-contrast setting, decoupled from the
+/// FPS-counter ink preference (`fps_high_contrast`).
+fn is_high_contrast(bp: &mut BigPicture) -> bool {
+    bp.settings.ensure_accessibility_loaded().high_contrast
+}
+
+fn steam_views_scale_for(bp: &mut BigPicture, ui: &Ui, base_scale: f32) -> f32 {
+    let acc = bp.settings.ensure_accessibility_loaded();
+    let standard_text_scale = acc.ui_text_scale_pct == 100;
+    let high_contrast = acc.high_contrast;
+    super::steam_skin_views::steam_views_css_scale(
+        ui.ctx().content_rect(),
+        base_scale,
+        ui.ctx().pixels_per_point(),
+        standard_text_scale,
+        high_contrast,
+    )
 }
 
 /// Single-`1.42×` SteamOS CSS scale for Downloads / Media / Search views under
 /// standard 100% text scale and non-high-contrast mode.
 pub(super) fn steam_views_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 {
-    let standard_text_scale = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100;
-    super::steam_skin_views::steam_views_css_scale(
-        ui.ctx().content_rect(),
-        f.s,
-        ui.ctx().pixels_per_point(),
-        standard_text_scale,
-        is_high_contrast(f),
-    )
+    steam_views_scale_for(bp, ui, f.s)
 }
 
 /// In this view both Playable and Verified qualify; preserve the distinct badge.
@@ -10632,6 +10636,7 @@ fn re5_download_menu(
     let fresh = menu.opened == ui.ctx().cumulative_frame_nr();
     let mut close = !ui.is_enabled() || (!fresh && (f.x || shell.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape))));
     let mut choice = None;
+    let high_contrast = is_high_contrast(bp);
     for (i, (action, label)) in std::iter::once((None, t!("Back")))
         .chain(row.options.iter().map(|(act, label)| (Some(*act), label.as_str()))).enumerate()
     {
@@ -10642,7 +10647,7 @@ fn re5_download_menu(
         if hit.focused { bp.focus.hide_ring(); }
         // Fail closed if the full review location cannot fit this viewport.
         let enabled = action.is_none() || detail_needed <= room;
-        zoo::paint_context_menu_row(&p, r, label, hit.focused, enabled, is_high_contrast(f), s);
+        zoo::paint_context_menu_row(&p, r, label, hit.focused, enabled, high_contrast, s);
         if enabled && !fresh && !close && hit.activated && !bp.focus.moved {
             close = true;
             choice = action;
@@ -10657,6 +10662,27 @@ fn re5_download_update_status(f: &Frame, size: u64, required: bool) -> String {
     } else {
         let status = if f.app.state.online() { t!("An update is available.") } else { t!("Cached version differs") };
         super::steam_skin_views::format_download_meta(&[status, &ui::bytes(size)])
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn re5_held_download_row_glyph(
+    actions: impl IntoIterator<Item = client::download::held::Action>,
+) -> &'static str {
+    use client::download::held::Action;
+    if actions.into_iter().any(|action| {
+        matches!(
+            action,
+            Action::Review
+                | Action::Confirm
+                | Action::Reconnect { .. }
+                | Action::AskEnable
+                | Action::Enable
+        )
+    }) {
+        icons::DOWNLOAD
+    } else {
+        icons::INFO
     }
 }
 
@@ -10808,6 +10834,7 @@ fn steam_downloads(
             let title = id.map(|id| re5_download_title(f, id)).unwrap_or_else(|| t!("Downloads on hold").to_owned());
             let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-held", owner, visit.id, card.row_id, card.ticket)),
                 id, title, t!("Downloads on hold").to_owned());
+            row.glyph = re5_held_download_row_glyph(card.buttons.iter().map(|(action, _)| *action));
             row.detail = Some(format!("{}\n{}", card.detail, card.location));
             for (action, label) in card.buttons { row.option(Re5DownloadAction::Held(card.ticket, action), label); }
             unscheduled.push(row);
@@ -11072,6 +11099,75 @@ mod re5_download_tests {
         let other = model::InstalledGame { app_id: 45, ..g.clone() };
         assert_eq!(re5_download_completion_time(&[stale, other], &d), None);
         assert_eq!(re5_download_completion_time(&[g.clone(), g], &d), None);
+    }
+
+    #[test]
+    fn steam_views_scale_ignores_fps_high_contrast_and_respects_accessibility_high_contrast() {
+        use super::super::system::accessibility::AccessibilityConfig;
+
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+        let mut prefs = crate::app::Prefs::default();
+        prefs.fps_high_contrast = true;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let raw_scale = 1.767_f32;
+        let expected_css = 1.42_f32;
+
+        let mut bp = BigPicture::default();
+        bp.settings.set_accessibility_for_test(AccessibilityConfig {
+            high_contrast: false,
+            ui_text_scale_pct: 100,
+            ..Default::default()
+        });
+        assert!(prefs.fps_high_contrast);
+        assert!(!is_high_contrast(&mut bp));
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let clamped = steam_views_scale_for(&mut bp, ui, raw_scale);
+            assert!(
+                (clamped - expected_css).abs() < 1e-3,
+                "fps_high_contrast=true must not bypass 1.42x clamp: got {clamped} vs {expected_css}"
+            );
+
+            bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                high_contrast: true,
+                ui_text_scale_pct: 100,
+                ..Default::default()
+            });
+            assert!(is_high_contrast(&mut bp));
+            let explicit_hc = steam_views_scale_for(&mut bp, ui, raw_scale);
+            assert!(
+                (explicit_hc - raw_scale).abs() < 1e-3,
+                "accessibility.high_contrast=true must respect explicit scale: got {explicit_hc}"
+            );
+
+            bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                high_contrast: false,
+                ui_text_scale_pct: 125,
+                ..Default::default()
+            });
+            let explicit_text = steam_views_scale_for(&mut bp, ui, raw_scale);
+            assert!(
+                (explicit_text - raw_scale).abs() < 1e-3,
+                "non-100% text scale must respect explicit scale: got {explicit_text}"
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn re5_held_download_row_glyph_uses_download_for_resume_actions() {
+        use client::download::held::Action;
+
+        assert_eq!(re5_held_download_row_glyph([Action::Review, Action::AskRemove]), icons::DOWNLOAD);
+        assert_eq!(re5_held_download_row_glyph([Action::Back, Action::Confirm]), icons::DOWNLOAD);
+        assert_eq!(re5_held_download_row_glyph([Action::Reconnect { generation: 1 }]), icons::DOWNLOAD);
+        assert_eq!(re5_held_download_row_glyph([Action::AskEnable]), icons::DOWNLOAD);
+        assert_eq!(re5_held_download_row_glyph([Action::Back, Action::Enable]), icons::DOWNLOAD);
+        assert_eq!(re5_held_download_row_glyph([Action::AskRemove]), icons::INFO);
+        assert_eq!(re5_held_download_row_glyph([Action::Back, Action::Remove]), icons::INFO);
+        assert_eq!(re5_held_download_row_glyph(std::iter::empty()), icons::INFO);
     }
 }
 

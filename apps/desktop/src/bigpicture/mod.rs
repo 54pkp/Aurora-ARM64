@@ -7250,7 +7250,8 @@ mod qa_state {
     fn update_running(latest: &mut Option<Snapshot>, running_game: Option<Game>) {
         // Before the first paint, no UI is known. In particular, do not fabricate focus or a page.
         let s = latest.get_or_insert_with(|| Snapshot { screen: "Unknown", tab: None, focused_id: None,
-            focused_label: None, modal: None, osk_language: None, decky_plugin: None, running_game: None,
+            focused_label: None, modal: None, online: false, osk_language: None, osk_preedit_len: None,
+            decky_plugin: None, running_game: None,
             #[cfg(target_os = "linux")]
             decky_management: None });
         s.running_game = running_game;
@@ -7269,7 +7270,8 @@ mod qa_state {
     #[derive(Clone, Serialize)]
     struct Snapshot {
         screen:&'static str,tab:Option<String>,focused_id:Option<String>,focused_label:Option<String>,
-        modal:Option<&'static str>,osk_language:Option<&'static str>,decky_plugin:Option<String>,running_game:Option<Game>,
+        modal:Option<&'static str>,online:bool,osk_language:Option<&'static str>,
+        osk_preedit_len:Option<usize>,decky_plugin:Option<String>,running_game:Option<Game>,
         #[cfg(target_os = "linux")]
         #[serde(skip_serializing_if = "Option::is_none")]
         decky_management: Option<super::quick_access::ManagementTelemetry>,
@@ -7343,7 +7345,7 @@ mod qa_state {
     }
     pub(super) fn login(ctx:&egui::Context) {
         if ui_enabled(ctx) {submit(Snapshot{screen:"Login",tab:None,focused_id:None,focused_label:None,
-            modal:None,osk_language:None,decky_plugin:None,running_game:None,
+            modal:None,online:false,osk_language:None,osk_preedit_len:None,decky_plugin:None,running_game:None,
             #[cfg(target_os = "linux")]
             decky_management:None},None,ctx);}
     }
@@ -7365,6 +7367,10 @@ mod qa_state {
     fn osk_language(bp: &BigPicture, modal: Option<&str>) -> Option<&'static str> {
         // Only a typed layout name, never the draft or candidate text.
         (modal == Some("osk")).then(|| bp.osk.qa_language())
+    }
+    fn osk_preedit_len(bp: &BigPicture, modal: Option<&str>) -> Option<usize> {
+        // Only a preedit length, never the draft or candidate text.
+        (modal == Some("osk")).then(|| bp.osk.qa_preedit_len())
     }
     fn public_screen(page:&Page)->bool {
         matches!(page,Page::Tab(Tab::Home|Tab::Library|Tab::Store|Tab::Downloads)|Page::Game(_)|Page::GameManage(_)|
@@ -7511,7 +7517,8 @@ mod qa_state {
             .map(|f| (Some(f.tab), f.id.map(|id| format!("0x{:016x}", id.value())), f.label, f.plugin))
             .unwrap_or_default();
         Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot {
-            screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"), osk_language: None,
+            screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
+            online: state.online(), osk_language: None, osk_preedit_len: None,
             decky_plugin, running_game: game(state),
             #[cfg(target_os = "linux")]
             decky_management: None,
@@ -7647,7 +7654,8 @@ mod qa_state {
         submit(Snapshot {
             screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
             focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
-            modal: Some("launch_failure"), osk_language: None, decky_plugin: None, running_game: game(&app.state),
+            modal: Some("launch_failure"), online: app.state.online(), osk_language: None,
+            osk_preedit_len: None, decky_plugin: None, running_game: game(&app.state),
             #[cfg(target_os = "linux")]
             decky_management: None,
         }, Some(LayerEpoch::of(&app.state)), ui.ctx());
@@ -7716,7 +7724,8 @@ mod qa_state {
             None => (focused_id, label),
         };
         submit(Snapshot{screen:screen(page),tab,focused_id,
-            focused_label:label,modal,osk_language:osk_language(bp,modal),decky_plugin,running_game,
+            focused_label:label,modal,online:app.state.online(),osk_language:osk_language(bp,modal),
+            osk_preedit_len:osk_preedit_len(bp,modal),decky_plugin,running_game,
             #[cfg(target_os = "linux")]
             decky_management: decky_management(bp, modal, ctx)},Some(LayerEpoch::of(&app.state)),ctx);
     }
@@ -7766,6 +7775,7 @@ mod qa_state {
                 let mut snapshot = latest.unwrap();
                 snapshot.modal = modal;
                 snapshot.osk_language = osk_language(bp, modal);
+                snapshot.osk_preedit_len = osk_preedit_len(bp, modal);
                 serde_json::to_value(snapshot).unwrap()
             };
             bp.osk.allow_pinyin(true);
@@ -7777,7 +7787,9 @@ mod qa_state {
                 bp.osk.apply_preferences(OskPreferences { enabled_languages: vec![lang], ..Default::default() });
                 let json = snapshot(&bp);
                 assert_eq!(json["modal"], "osk");
+                assert_eq!(json["online"], false);
                 assert_eq!(json["osk_language"], expected);
+                assert_eq!(json["osk_preedit_len"], 0);
                 assert!(json["focused_label"].is_null() && json["focused_id"].is_null());
                 assert!(!json.to_string().contains(&bp.query));
             }
@@ -7785,18 +7797,22 @@ mod qa_state {
             let json = snapshot(&bp);
             assert_eq!(json["modal"], "activate_product");
             assert!(json["osk_language"].is_null());
+            assert!(json["osk_preedit_len"].is_null());
             assert!(osk_language(&bp, Some("pin_modal")).is_none());
             assert!(osk_language(&bp, Some("quick_access")).is_none());
+            assert!(osk_preedit_len(&bp, Some("pin_modal")).is_none());
+            assert!(osk_preedit_len(&bp, Some("quick_access")).is_none());
             bp.activate_product = Default::default();
             assert!(bp.close_osk());
             let json = snapshot(&bp);
-            assert!(json["modal"].is_null() && json["osk_language"].is_null());
+            assert!(json["modal"].is_null() && json["osk_language"].is_null() && json["osk_preedit_len"].is_null());
         }
 
         #[test]
         fn event_updates_only_game_even_without_a_subsequent_frame() {
             let mut latest = Some(Snapshot { screen: "GameManage", tab: Some("Installed Files".into()),
-                focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None, osk_language: None,
+                focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None, online: false,
+                osk_language: None, osk_preedit_len: None,
                 decky_plugin: None, running_game: None,
                 #[cfg(target_os = "linux")]
                 decky_management: None });
@@ -7825,7 +7841,9 @@ mod qa_state {
                 focused_id: Some("0xaa".to_owned()),
                 focused_label: Some(label.to_owned()),
                 modal: Some("quick_access"),
+                online: false,
                 osk_language: None,
+                osk_preedit_len: None,
                 decky_plugin: plugin.map(str::to_owned),
                 running_game: Some(Game { app_id: 27, name: "Catalog game".to_owned() }),
                 #[cfg(target_os = "linux")]

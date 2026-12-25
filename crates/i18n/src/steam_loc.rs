@@ -299,6 +299,8 @@ pub fn steam_loc_args(token: &str, fallback: &str, args: &[&str]) -> String {
 // Small snapshot-verified fallback, sorted by token; columns en, zh-CN, ru, fr, es.
 // JS hexadecimal escapes and template wrappers decoded to rendered Unicode.
 const OFFLINE: &[(&str, [&str; 5])] = &[
+    ("ActionButtonLabelBack", ["Back", "返回", "Назад", "Retour", "Atrás"]),
+    ("ActionButtonLabelContextMenu", ["Options", "选项", "Опции", "Options", "Opciones"]),
     ("AppDetails_SectionTitle_Achievements", ["Achievements", "成就", "Достижения", "Succès", "Logros"]),
     ("AppDetails_SectionTitle_Activity", ["Activity", "动态", "Активность", "Activité", "Actividad"]),
     ("AppDetails_SectionTitle_CloudStatus", ["Cloud Status", "云状态", "Облачные сохранения", "État du cloud", "Estado en Cloud"]),

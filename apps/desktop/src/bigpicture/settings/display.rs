@@ -1475,6 +1475,12 @@ impl SettingsState {
         &self.accessibility_cfg
     }
 
+    #[cfg(test)]
+    pub(in crate::bigpicture) fn set_accessibility_for_test(&mut self, cfg: accessibility::AccessibilityConfig) {
+        self.accessibility_loaded = true;
+        self.accessibility_cfg = cfg;
+    }
+
     /// Sync live Display Color & Night Mode state with `egui::Context` temp storage
     /// (shared with Quick Access Menu) and evaluate the 2-Tier SDR color pipeline plan.
     ///
