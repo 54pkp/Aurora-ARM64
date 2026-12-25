@@ -1385,10 +1385,7 @@ pub(super) fn with_steam_decky_header<T>(
         vec2(rows.span.span().max(1.0), header_h),
     );
     let backdrop = egui::Rect::from_min_max(
-        egui::pos2(
-            full_x.min,
-            if viewport.is_positive() { viewport.top().min(header_y) } else { header_y },
-        ),
+        egui::pos2(full_x.min, header_y),
         egui::pos2(full_x.max, header_bottom),
     );
 
@@ -3506,11 +3503,86 @@ pub(super) mod native_modal {
         None
     }
 
-    fn allowed_root_for(home_root: &Path, canonical: &Path) -> Option<PathBuf> {
+    pub(super) const QA_P09B_ZIP_ROOT_PATH: &str = "/tmp/agy-qa-p09b";
+
+    /// Validates an isolated QA-only local ZIP staging directory (strictly a
+    /// real non-symlink directory owned by the current effective UID with no
+    /// world-write bit).
+    pub(super) fn validate_qa_p09b_zip_root(candidate: &Path) -> Option<PathBuf> {
+        let raw = candidate.to_string_lossy();
+        if raw.is_empty() || raw.chars().any(char::is_control) || raw.contains("..") {
+            return None;
+        }
+        if is_blocked_picker_path(candidate) {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(candidate).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid || (meta.mode() & 0o002) != 0 {
+                return None;
+            }
+        }
+        let canonical = std::fs::canonicalize(candidate).ok()?;
+        if is_blocked_picker_path(&canonical) {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let Ok(dir) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&canonical)
+            else {
+                return None;
+            };
+            let euid = unsafe { libc::geteuid() };
+            if !dir
+                .metadata()
+                .is_ok_and(|m| m.is_dir() && m.uid() == euid && (m.mode() & 0o002) == 0)
+            {
+                return None;
+            }
+        }
+        Some(canonical)
+    }
+
+    /// Returns the strictly-gated QA-only local ZIP staging root
+    /// (`/tmp/agy-qa-p09b`) when `AURORA_QA_STATE_FILE` is active and the
+    /// directory passes non-symlink + current-user ownership + non-world-writable
+    /// checks. Always `None` in normal user sessions.
+    pub(super) fn qa_p09b_zip_root() -> Option<PathBuf> {
+        if crate::bigpicture::qa_state::qa_state_target().is_none() {
+            return None;
+        }
+        validate_qa_p09b_zip_root(Path::new(QA_P09B_ZIP_ROOT_PATH))
+    }
+
+    fn allowed_root_for_with(
+        home_root: &Path,
+        canonical: &Path,
+        extra_root: Option<&Path>,
+    ) -> Option<PathBuf> {
         if canonical.starts_with(home_root) {
             return Some(home_root.to_path_buf());
         }
+        if let Some(qa_root) = extra_root
+            && !is_blocked_picker_path(qa_root)
+            && canonical.starts_with(qa_root)
+        {
+            return Some(qa_root.to_path_buf());
+        }
         removable_mount_root(canonical).filter(|root| !is_blocked_picker_path(root))
+    }
+
+    fn allowed_root_for(home_root: &Path, canonical: &Path) -> Option<PathBuf> {
+        allowed_root_for_with(home_root, canonical, None)
     }
 
     pub(super) fn discover_removable_roots() -> Vec<PathBuf> {
@@ -3584,7 +3656,11 @@ pub(super) mod native_modal {
         true
     }
 
-    pub(super) fn validate_scoped_path(home_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    pub(super) fn validate_scoped_path_with_extra_root(
+        home_root: &Path,
+        candidate: &Path,
+        extra_root: Option<&Path>,
+    ) -> Option<PathBuf> {
         let raw = candidate.to_string_lossy();
         if raw.is_empty() || raw.chars().any(char::is_control) || raw.contains("..") {
             return None;
@@ -3600,16 +3676,28 @@ pub(super) mod native_modal {
         if is_blocked_picker_path(&canonical) {
             return None;
         }
-        let root = allowed_root_for(home_root, &canonical)?;
+        let root = allowed_root_for_with(home_root, &canonical, extra_root)?;
         if !verify_nofollow_components(&root, &canonical) {
             return None;
         }
         Some(canonical)
     }
 
-    pub(super) fn validate_scoped_dir(home_root: &Path, candidate: &Path) -> Option<PathBuf> {
-        let canonical = validate_scoped_path(home_root, candidate)?;
+    pub(super) fn validate_scoped_path(home_root: &Path, candidate: &Path) -> Option<PathBuf> {
+        validate_scoped_path_with_extra_root(home_root, candidate, None)
+    }
+
+    pub(super) fn validate_scoped_dir_with_extra_root(
+        home_root: &Path,
+        candidate: &Path,
+        extra_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let canonical = validate_scoped_path_with_extra_root(home_root, candidate, extra_root)?;
         canonical.is_dir().then_some(canonical)
+    }
+
+    pub(super) fn validate_scoped_dir(home_root: &Path, candidate: &Path) -> Option<PathBuf> {
+        validate_scoped_dir_with_extra_root(home_root, candidate, None)
     }
 
     #[derive(Clone, Debug)]
@@ -4016,10 +4104,11 @@ pub(super) mod native_modal {
         ).then_some(canonical)
     }
 
-    pub(super) fn list_scoped_entries(
+    pub(super) fn list_scoped_entries_with_extra_root(
         home_root: &Path,
         dir: &Path,
         req: &services::FilePickerRequest,
+        extra_root: Option<&Path>,
     ) -> Vec<PickerEntry> {
         let Ok(read_dir) = std::fs::read_dir(dir) else {
             return Vec::new();
@@ -4046,7 +4135,7 @@ pub(super) mod native_modal {
             if is_blocked_picker_path(&path) {
                 continue;
             }
-            let Some(canonical) = validate_scoped_path(home_root, &path) else {
+            let Some(canonical) = validate_scoped_path_with_extra_root(home_root, &path, extra_root) else {
                 continue;
             };
             if canonical.to_str().is_none() {
@@ -4077,6 +4166,14 @@ pub(super) mod native_modal {
                 .then_with(|| a.name.cmp(&b.name))
         });
         entries
+    }
+
+    pub(super) fn list_scoped_entries(
+        home_root: &Path,
+        dir: &Path,
+        req: &services::FilePickerRequest,
+    ) -> Vec<PickerEntry> {
+        list_scoped_entries_with_extra_root(home_root, dir, req, None)
     }
 }
 
@@ -5921,6 +6018,180 @@ mod tests {
                 paint::qa_begin_frame(false);
                 crate::bigpicture::qa_state::begin_explicit_labels(false);
             });
+        }
+    }
+
+    #[test]
+    fn w97_steam_decky_header_backdrop_does_not_overpaint_preceding_p08_entry() {
+        use super::super::super::focus::{Focus, Place};
+
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(420.0, 640.0));
+        let theme = ui::Theme::default();
+        let ctx = wave10_test_context();
+        let mut focus = Focus::default();
+
+        // 1. Unscrolled frame with preceding `p08-open` row (56px) above Steam Decky header:
+        //    the `#0e141b` header backdrop MUST start at `header_y >= p08_rect.bottom()` and
+        //    NEVER overpaint `p08-open`.
+        let mut p08_rect = egui::Rect::NOTHING;
+        let mut header_start_y = 0.0_f32;
+        let mut body_clip_top = 0.0_f32;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            ui.set_clip_rect(viewport);
+            focus.begin_drawer(ui, None, false, |_| false, false);
+            let mut rows = DrawerRows {
+                ui,
+                theme: &theme,
+                focus: &mut focus,
+                clip: viewport,
+                span: viewport.x_range().shrink(16.0),
+                y: 0.0,
+                s: 1.0,
+                active: true,
+                place: Place::Page,
+                open_style: true,
+            };
+            p08_rect = rows.next_rect(56.0);
+            let _ = rows.tile(qa_id("p08-open"), p08_rect);
+            header_start_y = rows.y;
+            let spec = SteamDeckyHeaderSpec {
+                back_id: Some(qa_id("decky-back")),
+                title: "Tech Collections",
+                pill: "",
+                actions: &[],
+            };
+            with_steam_decky_header(&mut rows, "w97-p08-header", spec, |body, _| {
+                body_clip_top = body.clip.top();
+            });
+        });
+        out.textures_delta.clear();
+
+        assert!(header_start_y >= p08_rect.bottom());
+        assert!((body_clip_top - (header_start_y + STEAM_DECKY_HEADER_TOTAL)).abs() < 0.5);
+        let back_rect = ctx.read_response(qa_id("decky-back")).expect("decky-back").interact_rect;
+        assert!((back_rect.top() - header_start_y).abs() < 0.5);
+        for clipped in &out.shapes {
+            if let egui::Shape::Rect(rect_shape) = &clipped.shape
+                && rect_shape.fill == renderer::presentation::STEAM_CANVAS_BG
+            {
+                assert!(
+                    !rect_shape.rect.intersects(p08_rect),
+                    "header backdrop {:?} must not overpaint p08-open {:?}",
+                    rect_shape.rect,
+                    p08_rect
+                );
+                assert!(
+                    (rect_shape.rect.top() - header_start_y).abs() < 0.5,
+                    "header backdrop top {} must match header_y {}",
+                    rect_shape.rect.top(),
+                    header_start_y
+                );
+            }
+        }
+
+        // 2. Scrolled frame (`rows.y = -120.0`): sticky header still pins at `viewport.top()`.
+        let mut out_scrolled = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(viewport);
+                focus.begin_drawer(ui, None, false, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus: &mut focus,
+                    clip: viewport,
+                    span: viewport.x_range().shrink(16.0),
+                    y: -120.0,
+                    s: 1.0,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                let spec = SteamDeckyHeaderSpec {
+                    back_id: Some(qa_id("decky-back")),
+                    title: "Tech Collections",
+                    pill: "",
+                    actions: &[],
+                };
+                with_steam_decky_header(&mut rows, "w97-p08-header-scrolled", spec, |_, _| {});
+            },
+        );
+        out_scrolled.textures_delta.clear();
+        let sticky_back = ctx.read_response(qa_id("decky-back")).expect("sticky decky-back").interact_rect;
+        assert!((sticky_back.top() - viewport.top()).abs() < 0.5);
+        assert!(out_scrolled.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Rect(r)
+                if r.fill == renderer::presentation::STEAM_CANVAS_BG
+                    && (r.rect.top() - viewport.top()).abs() < 0.5
+                    && (r.rect.bottom() - STEAM_DECKY_HEADER_TOTAL).abs() < 0.5
+        )));
+    }
+
+    #[test]
+    fn w97_p09b_qa_zip_staging_root_enforces_strict_isolation_and_nofollow() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home");
+        let qa_dir = base.path().join("agy-qa-p09b");
+        let evil_dir = base.path().join("agy-qa-p09b-evil");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&qa_dir).unwrap();
+        std::fs::create_dir_all(&evil_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&qa_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let good_zip = qa_dir.join("agy-test-vela-iso-v1.zip");
+        let vdf_inside_qa = qa_dir.join("localconfig.vdf");
+        let evil_zip = evil_dir.join("evil.zip");
+        std::fs::write(&good_zip, b"PK\x03\x04ok").unwrap();
+        std::fs::write(&vdf_inside_qa, b"vdf").unwrap();
+        std::fs::write(&evil_zip, b"PK\x03\x04evil").unwrap();
+
+        let home_canon = std::fs::canonicalize(&home).unwrap();
+        let qa_canon = native_modal::validate_qa_p09b_zip_root(&qa_dir).expect("valid qa dir");
+
+        // Normal non-QA sessions never expose /tmp/agy-qa-p09b.
+        if crate::bigpicture::qa_state::qa_state_target().is_none() {
+            assert!(native_modal::qa_p09b_zip_root().is_none());
+        }
+        // Standard FilePicker scope (no extra_root) never permits qa_dir.
+        assert!(native_modal::validate_scoped_path(&home_canon, &good_zip).is_none());
+
+        // Scoped ZIP validation with verified extra_root accepts good_zip, blocks vdf/sibling/traversal.
+        assert_eq!(
+            native_modal::validate_scoped_path_with_extra_root(&home_canon, &good_zip, Some(&qa_canon)),
+            Some(std::fs::canonicalize(&good_zip).unwrap())
+        );
+        assert!(native_modal::validate_scoped_path_with_extra_root(&home_canon, &vdf_inside_qa, Some(&qa_canon)).is_none());
+        assert!(native_modal::validate_scoped_path_with_extra_root(&home_canon, &evil_zip, Some(&qa_canon)).is_none());
+        assert!(native_modal::validate_scoped_path_with_extra_root(&home_canon, &qa_dir.join("../agy-qa-p09b-evil/evil.zip"), Some(&qa_canon)).is_none());
+
+        // Blocked system paths and regular files are rejected as QA roots.
+        assert!(native_modal::validate_qa_p09b_zip_root(&good_zip).is_none());
+        assert!(native_modal::validate_qa_p09b_zip_root(std::path::Path::new("/etc")).is_none());
+        assert!(native_modal::validate_qa_p09b_zip_root(std::path::Path::new("/run/vela-npu/power")).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let qa_symlink = base.path().join("agy-qa-symlink");
+            std::os::unix::fs::symlink(&qa_dir, &qa_symlink).unwrap();
+            assert!(native_modal::validate_qa_p09b_zip_root(&qa_symlink).is_none());
+
+            let inner_link = qa_dir.join("escape.zip");
+            std::os::unix::fs::symlink(&evil_zip, &inner_link).unwrap();
+            assert!(native_modal::validate_scoped_path_with_extra_root(&home_canon, &inner_link, Some(&qa_canon)).is_none());
+
+            let sock = qa_dir.join("fake.zip");
+            let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            assert!(native_modal::validate_scoped_path_with_extra_root(&home_canon, &sock, Some(&qa_canon)).is_none());
+
+            // World-writable directory in /tmp is rejected.
+            std::fs::set_permissions(&qa_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(native_modal::validate_qa_p09b_zip_root(&qa_dir).is_none());
+            std::fs::set_permissions(&qa_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 }

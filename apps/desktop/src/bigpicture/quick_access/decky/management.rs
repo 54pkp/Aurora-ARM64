@@ -12,8 +12,12 @@ use super::loader::{
     manage::{self, Outcome, Plan},
 };
 use super::native_modal::{
-    PickerEntry, list_scoped_entries, resolve_home_root, validate_scoped_dir, validate_scoped_path,
+    PickerEntry, list_scoped_entries_with_extra_root, qa_p09b_zip_root, resolve_home_root,
+    validate_qa_p09b_zip_root, validate_scoped_dir_with_extra_root,
+    validate_scoped_path_with_extra_root,
 };
+#[cfg(test)]
+use super::native_modal::validate_scoped_path;
 use super::services::FilePickerRequest;
 use super::{DrawerRows, Frame, Navigation, SectionState, dedicated_session, qa_id};
 use crate::bigpicture::paint as bp_paint;
@@ -22,7 +26,7 @@ use crate::bigpicture::steam_ui::modals::zoo;
 use controls::{Choice, Selection};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, pos2, vec2};
 use i18n::t;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -83,6 +87,14 @@ fn mgmt_button(
     let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
     if hit.focused {
         rows.focus.hide_ring();
+    }
+    if !label.is_empty() {
+        let qa_rect = if rows.clip.is_positive() { rect.intersect(rows.clip) } else { rect };
+        if qa_rect.is_positive() {
+            crate::bigpicture::qa_state::record_focus_label(id, qa_rect, label);
+        } else if hit.focused && rect.is_positive() {
+            crate::bigpicture::qa_state::record_focus_label(id, rect, label);
+        }
     }
     let p = rows.ui.painter().with_clip_rect(rows.clip);
     if hit.focused {
@@ -728,6 +740,7 @@ enum ZipPickerMode {
 struct ZipPicker {
     mode: ZipPickerMode,
     home_root: PathBuf,
+    qa_root: Option<PathBuf>,
     current_dir: PathBuf,
     entries: Vec<PickerEntry>,
 }
@@ -748,31 +761,54 @@ fn zip_picker_request() -> FilePickerRequest {
 
 impl ZipPicker {
     fn open(mode: ZipPickerMode) -> Option<Self> {
-        Some(Self::open_at(mode, resolve_home_root()?))
+        Some(Self::open_at_with_qa_root(mode, resolve_home_root()?, qa_p09b_zip_root()))
     }
 
+    #[cfg(test)]
     fn open_at(mode: ZipPickerMode, home_root: PathBuf) -> Self {
+        Self::open_at_with_qa_root(mode, home_root, None)
+    }
+
+    fn open_at_with_qa_root(mode: ZipPickerMode, home_root: PathBuf, qa_root: Option<PathBuf>) -> Self {
+        let qa_root = qa_root.and_then(|root| validate_qa_p09b_zip_root(&root));
         let req = zip_picker_request();
-        let entries = list_scoped_entries(&home_root, &home_root, &req);
+        let entries = list_scoped_entries_with_extra_root(&home_root, &home_root, &req, qa_root.as_deref());
         Self {
             mode,
             current_dir: home_root.clone(),
             home_root,
+            qa_root,
             entries,
         }
+    }
+
+    fn verified_qa_root(&self) -> Option<PathBuf> {
+        self.qa_root.as_deref().and_then(validate_qa_p09b_zip_root)
+    }
+
+    fn active_root(&self) -> &Path {
+        if let Some(qa_root) = self.qa_root.as_deref()
+            && self.current_dir.starts_with(qa_root)
+        {
+            return qa_root;
+        }
+        self.home_root.as_path()
     }
 
     fn select_file(&self, entry: &PickerEntry) -> Option<(PathBuf, ZipPickerMode)> {
         if entry.is_dir {
             return None;
         }
-        validate_scoped_path(&self.home_root, &entry.path).map(|path| (path, self.mode.clone()))
+        let qa_root = self.verified_qa_root();
+        validate_scoped_path_with_extra_root(&self.home_root, &entry.path, qa_root.as_deref())
+            .map(|path| (path, self.mode.clone()))
     }
 
     fn navigate_to(&mut self, dir: PathBuf) {
-        if let Some(valid) = validate_scoped_dir(&self.home_root, &dir) {
+        let qa_root = self.verified_qa_root();
+        if let Some(valid) = validate_scoped_dir_with_extra_root(&self.home_root, &dir, qa_root.as_deref()) {
             let req = zip_picker_request();
-            self.entries = list_scoped_entries(&self.home_root, &valid, &req);
+            self.entries = list_scoped_entries_with_extra_root(&self.home_root, &valid, &req, qa_root.as_deref());
             self.current_dir = valid;
         }
     }
@@ -2968,9 +3004,38 @@ impl Management {
                         mgmt_note(body, plugin_name);
                     }
                     mgmt_status_card(body, &picker.current_dir.display().to_string(), SpPalette::GREYNEUTRAL_11);
-                    if picker.current_dir != picker.home_root
+                    if let Some(qa_root) = &picker.qa_root {
+                        if picker.current_dir != *qa_root
+                            && mgmt_button(
+                                body,
+                                qa_id("decky-zip-picker-root-qa"),
+                                icons::FOLDER,
+                                "agy-qa-p09b",
+                                &qa_root.display().to_string(),
+                                false,
+                            )
+                            && !blocked
+                        {
+                            next_dir = Some(qa_root.clone());
+                        }
+                        if picker.current_dir != picker.home_root
+                            && mgmt_button(
+                                body,
+                                qa_id("decky-zip-picker-root-home"),
+                                icons::FOLDER,
+                                t!("Home folder"),
+                                "~",
+                                false,
+                            )
+                            && !blocked
+                        {
+                            next_dir = Some(picker.home_root.clone());
+                        }
+                    }
+                    let active_root = picker.active_root();
+                    if picker.current_dir != active_root
                         && let Some(parent) = picker.current_dir.parent()
-                        && parent.starts_with(picker.home_root.as_path())
+                        && parent.starts_with(active_root)
                         && mgmt_button(body, qa_id("decky-zip-picker-up"), icons::ARROW_LEFT, "..", "", false)
                         && !blocked
                     {
@@ -4845,5 +4910,77 @@ mod health_and_rollback_tests {
             &s.shape,
             egui::Shape::LineSegment { stroke, .. } if stroke.color == SpPalette::FIELD_SEPARATOR
         )));
+    }
+
+    #[test]
+    fn w97_p09b_zip_picker_supports_isolated_qa_root_and_preserves_security_bounds() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home");
+        let qa = base.path().join("agy-qa-p09b");
+        let outside = base.path().join("agy-qa-p09b-evil");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&qa).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&qa, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let zip_v1 = qa.join("agy-test-vela-iso-v1.zip");
+        let outside_zip = outside.join("escape.zip");
+        std::fs::write(&zip_v1, b"PK\x03\x04dummy").unwrap();
+        std::fs::write(&outside_zip, b"PK\x03\x04escape").unwrap();
+        #[cfg(unix)]
+        {
+            let link_zip = qa.join("symlink-escape.zip");
+            std::os::unix::fs::symlink(&outside_zip, &link_zip).unwrap();
+        }
+
+        let home_canon = std::fs::canonicalize(&home).unwrap();
+        let qa_canon = std::fs::canonicalize(&qa).unwrap();
+        let outside_canon = std::fs::canonicalize(&outside).unwrap();
+
+        let mut picker = ZipPicker::open_at_with_qa_root(
+            ZipPickerMode::Install,
+            home_canon.clone(),
+            Some(qa_canon.clone()),
+        );
+        assert_eq!(picker.current_dir, home_canon);
+        assert_eq!(picker.active_root(), home_canon.as_path());
+        assert_eq!(picker.qa_root.as_deref(), Some(qa_canon.as_path()));
+
+        // Navigate into isolated QA staging dir.
+        picker.navigate_to(qa_canon.clone());
+        assert_eq!(picker.current_dir, qa_canon);
+        assert_eq!(picker.active_root(), qa_canon.as_path());
+        assert_eq!(picker.entries.len(), 1);
+        assert_eq!(picker.entries[0].name, "agy-test-vela-iso-v1.zip");
+
+        let selected = picker.select_file(&picker.entries[0]).expect("valid QA ZIP selected");
+        assert_eq!(selected.0, std::fs::canonicalize(&zip_v1).unwrap());
+        assert_eq!(selected.1, ZipPickerMode::Install);
+
+        // Parent escape (above qa_root) and sibling prefix dir are strictly rejected.
+        picker.navigate_to(qa_canon.parent().unwrap().to_path_buf());
+        assert_eq!(picker.current_dir, qa_canon);
+        picker.navigate_to(outside_canon);
+        assert_eq!(picker.current_dir, qa_canon);
+
+        // Symlink inside qa_root pointing outside is rejected even if forged into a PickerEntry.
+        #[cfg(unix)]
+        {
+            let forged_link = PickerEntry {
+                name: "symlink-escape.zip".into(),
+                path: qa_canon.join("symlink-escape.zip"),
+                is_dir: false,
+            };
+            assert!(picker.select_file(&forged_link).is_none());
+
+            // Post-open TOCTOU chmod o+w on qa_root fails closed.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&qa_canon, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(picker.select_file(&picker.entries[0]).is_none());
+            std::fs::set_permissions(&qa_canon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }
