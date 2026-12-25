@@ -3929,19 +3929,15 @@ fn find_key_at(caps: &[RenderedCap], pos: Pos2) -> Option<&RenderedCap> {
     })
 }
 
-/// Resolve Steam Game Mode OSK keycap primary ink color.
-///
-/// Active toggles and Pinyin candidate #1 (`CapStyle::ActiveModifier` / `CapStyle::Accent`)
-/// render on `#1A9FFF` (`key_accent`) and MUST use [`SpOskPalette::DARK_TEXT`] (`#0E141B`,
-/// `>= 6.8:1` WCAG AA) rather than white (`2.82:1`).
-// OSK trigger legends are fixed L2/R2 in the Steam reference. Reuse the
-// vector trigger painter's L2/R2 variant for these two badges only;
-// other controller legends and their A/B preference remain unchanged.
-fn steam_osk_family(hint: Option<SteamGlyph>) -> paint::GlyphFamily {
-    if matches!(hint, Some(SteamGlyph::Lt | SteamGlyph::Rt)) {
-        paint::GlyphFamily::PlayStation
-    } else {
-        paint::GlyphFamily::from_controller_hint(true, false, None)
+// The ordinary Steam Default keyboard uses sd_l2/sd_r2, not the generic
+// PlayStation trigger painter. Keep the latter's fixed L2/R2 lettering on
+// custom/compact faces and the separate Symbols/Emoji Done button.
+fn steam_osk_family(hint: Option<SteamGlyph>, key: Id, reference_face: bool) -> paint::GlyphFamily {
+    match hint {
+        Some(SteamGlyph::Lt) if reference_face => paint::GlyphFamily::SteamDeck,
+        Some(SteamGlyph::Rt) if reference_face && key == submit_key_id() => paint::GlyphFamily::SteamDeck,
+        Some(SteamGlyph::Lt | SteamGlyph::Rt) => paint::GlyphFamily::PlayStation,
+        _ => paint::GlyphFamily::from_controller_hint(true, false, None),
     }
 }
 
@@ -3957,6 +3953,7 @@ fn steam_osk_key_kind(style: CapStyle) -> steam_osk::SteamOskKeyKind {
     }
 }
 
+/// Active toggles and the first Pinyin candidate must retain AA contrast on the accent fill.
 fn steam_key_cap_text_color(focused: bool, style: CapStyle, colors: &OskSkinColors) -> Color32 {
     if focused {
         colors.key_focus_text
@@ -4092,11 +4089,12 @@ fn paint_key_cap_with_face(
                 }
             }
         }
+        let reference_face = effective_colors.reference_action_label && !fixed_ime_face;
         steam_osk::paint_host_cap(
             &ui.painter().with_clip_rect(key_clip), shown,
             steam_osk::SteamOskHostKey { label: primary, secondary_label: secondary,
                 badge: hint, kind: steam_osk_key_kind(style), compact_ime_face: fixed_ime_face },
-            &effective_colors, hit.focused, ptr_down, Some(steam_osk_family(hint)),
+            &effective_colors, hit.focused, ptr_down, Some(steam_osk_family(hint, id, reference_face)),
             super::input::swapped_ab(), s,
         );
         return (activated, ptr_down);
@@ -7200,6 +7198,44 @@ mod tests {
             (center, fill, ink)
         }
 
+        // Inspect draw_overlay's actual Shift/Enter caps. A fallback polygon,
+        // a text label or an unrelated X/Y badge cannot satisfy these checks.
+        fn shown_reference_triggers(frame: &egui::FullOutput, state: &OskState) {
+            let shapes = painted_shapes(frame);
+            for (id, glyph, letter_left) in [
+                (Id::unique(("bp-osk-k", 3usize, 0usize)), "L2", 8.28857),
+                (Id::unique(("bp-osk-k", 3usize, 11usize)), "L2", 8.28857),
+                (submit_key_id(), "R2", 6.19995),
+            ] {
+                let cap = state.last_caps.iter().find(|(key, _)| *key == id).unwrap().1;
+                let meshes: Vec<_> = shapes.iter().filter_map(|(clip, shape)| match shape {
+                    egui::Shape::Mesh(m) if cap.contains_rect(m.calc_bounds())
+                        && clip.contains_rect(m.calc_bounds()) => Some(m),
+                    _ => None,
+                }).collect();
+                assert_eq!(meshes.len(), 2, "{glyph} must paint the official base and letters");
+                let (base, letters) = (meshes[0], meshes[1]);
+                let dark = Color32::from_rgb(0x0e, 0x14, 0x1b);
+                let inks = if state.focus.current == Some(id) { [dark, Color32::WHITE] }
+                           else { [Color32::WHITE, dark] };
+                for (mesh, ink) in [base, letters].into_iter().zip(inks) {
+                    assert!(mesh.vertices.iter().any(|v| v.color == ink), "{glyph} lacks solid {ink:?}");
+                    assert!(mesh.vertices.iter().all(|v| v.color.a() != 255 || v.color == ink));
+                    assert!(mesh.vertices.iter().any(|v| (1..255).contains(&v.color.a())));
+                }
+                let silhouette = base.calc_bounds();
+                let lettering = letters.calc_bounds();
+                assert!(silhouette.contains_rect(lettering));
+                // First letter's left edge, in each original 32-unit SVG;
+                // the 96px AA mask can cover up to one third of a unit extra.
+                let left = (lettering.left() - silhouette.left()) * 32.0 / silhouette.width();
+                assert!((left - letter_left).abs() < 0.35, "{glyph} used the wrong mask: {left}");
+                assert!(!shapes.iter().any(|(_, shape)| matches!(shape,
+                    egui::Shape::Text(t) if matches!(t.galley.job.text.as_str(), "LT" | "RT" | "L2" | "R2")
+                        && cap.contains(t.pos + t.galley.size() * 0.5))));
+            }
+        }
+
         let frame = |ctx: &egui::Context, state: &mut OskState, time, events| {
             let mut frame = ctx.run_ui(
                 egui::RawInput {
@@ -7356,9 +7392,7 @@ mod tests {
         );
         assert_ne!(state.focus.current, Some(submit_key_id()));
         assert_eq!((fill, ink), (Color32::BLACK, Color32::WHITE));
-        // Check actual clipped vector badge text from production painting.
-        shown_key(&overlay, "R2", "Steam Enter trigger");
-        shown_key(&overlay, "L2", "Steam Shift trigger");
+        shown_reference_triggers(&overlay, &state);
         assert!(!painted_shapes(&overlay).iter().any(|(_, shape)|
             matches!(shape, egui::Shape::Text(text) if matches!(text.galley.job.text.as_str(), "RT" | "LT" | "Search"))));
 
@@ -7371,6 +7405,7 @@ mod tests {
             &mut state, 1.30, OskInput { dir: Some(Dir::Right), ..Default::default() }, &[],
         );
         assert_eq!(state.focus.current, Some(submit_key_id()));
+        shown_reference_triggers(&focused, &state);
         let (_, fill, ink) = shown_key(&focused, &steam_enter, "Steam Search overlay focused");
         assert_eq!((fill, ink), (Color32::WHITE, SpOskPalette::DARK_TEXT));
         search_frame(
@@ -7383,6 +7418,8 @@ mod tests {
             state.apply_preferences(OskPreferences { theme: preset, ..Default::default() });
             state.focus.current = Some(preceding);
             let idle = search_frame(&mut state, 1.4 + 0.05 * index as f64, OskInput::default(), &[]);
+            shown_key(&idle, "R2", "custom Enter keeps the fixed vector label");
+            shown_key(&idle, "L2", "custom Shift keeps the fixed vector label");
             let (_, fill, ink) = shown_key(&idle, &steam_enter, &format!("{preset:?} overlay idle"));
             assert_eq!((fill, ink), (OskSkinColors::for_preset(preset).key_accent, SpOskPalette::DARK_TEXT));
         }
@@ -7397,8 +7434,7 @@ mod tests {
         let composing = search_frame(&mut state, 1.6, OskInput::default(), &[]);
         let (_, fill, ink) = shown_key(&composing, &steam_enter, "Steam overlay composing");
         assert_eq!((fill, ink), (OskSkinColors::default().key_accent, SpOskPalette::DARK_TEXT));
-        shown_key(&composing, "R2", "Steam composing Enter trigger");
-        shown_key(&composing, "L2", "Steam composing Shift trigger");
+        shown_reference_triggers(&composing, &state);
 
         // Owner captions are retained only in AuroraDefault. The same real
         // painting path must label Steam Enter regardless of its destination.
@@ -7423,8 +7459,7 @@ mod tests {
                 let expected = if steam { steam_enter.as_str() } else { owner };
                 shown_key(&visible, expected, "owner-independent Steam / legacy Aurora caption");
                 if steam {
-                    shown_key(&visible, "R2", "Steam trigger");
-                    shown_key(&visible, "L2", "Steam trigger");
+                    shown_reference_triggers(&visible, &state);
                 }
             }
         }
