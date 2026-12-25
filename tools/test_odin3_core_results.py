@@ -186,6 +186,10 @@ class Results(unittest.TestCase):
                 "sequences_are_increasing_and_exhaustion_never_reuses_an_id",
             ),
             ("aurora", "qa_present::tests"): (
+                "w115_sample_requires_the_advertised_clock_and_same_manager_lifetime",
+                "w115_presented_may_precede_swap_return_but_not_the_before_sample",
+                "w115_output_name_needs_exact_compositor_label_and_completed_batch",
+                "w115_output_witness_rejects_foreign_only_reuse_topology_changes_and_conflict",
                 "registration_needs_verified_isolation_literal_opt_in_and_retained_loop",
                 "failed_or_missing_swap_never_proves_a_presentation",
                 "missing_receipt_holds_its_slot_and_late_terminal_keeps_its_key",
