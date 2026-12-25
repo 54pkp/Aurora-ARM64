@@ -17,6 +17,10 @@ pub(super) struct Scope {
     directory: File,
     mode: Mode,
     play: Option<Play>,
+    // Both modes use the same qa-app.ron in this session directory. Hold
+    // its advisory exclusive lock for the whole Scope, not just admission.
+    // Last field: release it only after the mode directory and play pins.
+    session: File,
 }
 
 const PLAY_DIRS: [&str; 12] = [
@@ -38,7 +42,6 @@ struct Play {
     app_id: u32,
     mount: u64,
     session_path: PathBuf,
-    session: File,
     seed: File,
     root: File,
     children: Vec<File>,
@@ -208,6 +211,12 @@ impl Scope {
 
     fn lock(tmp: &File, seed: &File, key: &str, mode: Mode) -> io::Result<Self> {
         let seed_dir = child(tmp, key)?;
+        // The mode-specific directory locks alone permit Cloud and Transfers
+        // to concurrently write the same seeded application state. Acquire
+        // their common, already validated 0700 session pin FIRST. Unlike a
+        // file lock on qa-app.ron, this survives replacement of that file.
+        // Non-blocking admission: every error below drops this owned FD.
+        fs4::FileExt::try_lock(&seed_dir).map_err(|_| denied())?;
         let expected = fs::symlink_metadata(fd(&seed_dir).join("qa-app.ron"))?;
         let pinned = seed.metadata()?;
         regular(&expected)?;
@@ -222,14 +231,17 @@ impl Scope {
             directory,
             mode,
             play: None,
+            session: seed_dir,
         })
     }
 
-    fn verify_base(&self, session: &File, seed: &File, path: &Path, mount: u64) -> io::Result<()> {
+    fn verify_base(&self, seed: &File, path: &Path, mount: u64) -> io::Result<()> {
         let tmp = Self::tmp()?;
         require(mount_id(&tmp)? == mount && path.parent() == Some(Path::new("/tmp")))?;
-        owned(&session.metadata()?, 0o700)?;
-        verify_pin(session, path, mount)?;
+        // Revalidate the actual lifetime lock pin. Do not reopen/re-lock
+        // the session independently when enabling or checking private play.
+        owned(&self.session.metadata()?, 0o700)?;
+        verify_pin(&self.session, path, mount)?;
         regular(&seed.metadata()?)?;
         verify_pin(seed, &path.join("qa-app.ron"), mount)?;
         owned(&self.directory.metadata()?, 0o700)?;
@@ -247,15 +259,11 @@ impl Scope {
         };
         let app_id = play_id(raw)?;
         let session_path = ron.parent().ok_or_else(denied)?.to_path_buf();
-        let key = session_path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .filter(|s| s.strip_prefix("agy-qa-").is_some_and(component))
-            .ok_or_else(denied)?;
+        require(session_path.file_name().and_then(OsStr::to_str)
+            .is_some_and(|s| s.strip_prefix("agy-qa-").is_some_and(component)))?;
         let tmp = Self::tmp()?;
         let mount = mount_id(&tmp)?;
-        let session = child(&tmp, key)?;
-        self.verify_base(&session, seed, &session_path, mount)?;
+        self.verify_base(seed, &session_path, mount)?;
         require(seed.metadata()?.len() > 0)?;
         contents(&self.directory, None)?;
         let root = fresh_child(&self.directory, &format!("play-{app_id}"), mount)?;
@@ -267,7 +275,6 @@ impl Scope {
             app_id,
             mount,
             session_path,
-            session,
             seed: seed.try_clone()?,
             root,
             children,
@@ -289,7 +296,7 @@ impl Scope {
             return Ok(None);
         };
         require(app_id == play.app_id)?;
-        self.verify_base(&play.session, &play.seed, &play.session_path, play.mount)?;
+        self.verify_base(&play.seed, &play.session_path, play.mount)?;
         let path = play
             .session_path
             .join(self.mode.name())
@@ -425,12 +432,11 @@ mod tests {
             assert_eq!(transfer.downloads(), Some(transfer.root()));
             let cloud = ron.with_file_name("cloud");
             fs::DirBuilder::new().mode(0o700).create(&cloud).unwrap();
-            let scoped = Scope::select(seed, ron.as_os_str(), None, Some(cloud.as_os_str()), None)
-                .unwrap()
-                .with_play(Some(OsStr::new("1299360")), seed, ron)
-                .unwrap();
-            assert!(scoped.downloads().is_none());
-            for (scope, queue) in [(&transfer, dir), (&scoped, cloud.as_path())] {
+            let open_cloud = || Scope::select(seed, ron.as_os_str(), None, Some(cloud.as_os_str()), None);
+            // An existing private-play scope must still exclude the other
+            // mode. The previous test held both concurrently, which was the bug.
+            assert!(open_cloud().is_err());
+            let check_play = |scope: &Scope, queue: &Path| {
                 assert!(scope.play_active());
                 assert!(scope.play_root(0).is_err());
                 assert!(scope.play_root(413150).is_err());
@@ -448,12 +454,67 @@ mod tests {
                 scope.check_write(&marker).unwrap();
                 super::super::write_in_private_dir(&scope.root(), &marker, b"held").unwrap();
                 assert_eq!(scope.read(&marker).unwrap(), b"held");
-            }
+            };
+            check_play(&transfer, dir);
+            drop(transfer);
+            // Different, still-empty mode is now eligible; the previously
+            // used directory is not silently cleared or reused.
+            let scoped = open_cloud().unwrap().with_play(Some(OsStr::new("1299360")), seed, ron).unwrap();
+            assert!(scoped.downloads().is_none());
+            check_play(&scoped, &cloud);
+            assert!(private_play(seed, ron, dir, steam).is_err());
+            drop(scoped);
+            assert!(private_play(seed, ron, dir, steam).is_err());
+            assert!(open_cloud().is_err());
             assert_eq!(fs::read(ron).unwrap(), b"()");
             let common = steam.join("steamapps/common");
             assert_eq!(fs::read_dir(common).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn session_lock_excludes_both_modes_with_independent_seed_fds_and_releases_on_drop_or_error() {
+        fixture(|seed, ron, transfers, steam| {
+            let cloud = ron.with_file_name("cloud");
+            fs::DirBuilder::new().mode(0o700).create(&cloud).unwrap();
+            // Separate open-file descriptions, as in independent processes.
+            let second_seed = File::open(ron).unwrap();
+            let open_transfer = || Scope::open(seed, ron.as_os_str(), transfers.as_os_str(), steam.as_os_str());
+            let open_cloud = || Scope::select(&second_seed, ron.as_os_str(), None, Some(cloud.as_os_str()), None);
+            let parent = ron.parent().unwrap();
+            let transfer = open_transfer().unwrap();
+            assert!(open_cloud().is_err(), "Cloud must not share the seeded state with Transfers");
+            assert!(open_transfer().is_err());
+            let parent_probe = File::open(parent).unwrap();
+            let transfers_probe = File::open(transfers).unwrap();
+            assert!(fs4::FileExt::try_lock(&parent_probe).is_err(), "session pin must retain its lock");
+            assert!(fs4::FileExt::try_lock(&transfers_probe).is_err(), "original directory lock must remain");
             drop(transfer);
-            assert!(private_play(seed, ron, dir, steam).is_err());
+            let cloud_scope = open_cloud().unwrap();
+            assert!(open_transfer().is_err(), "Transfers must not share the seeded state with Cloud");
+            assert!(open_cloud().is_err());
+            let cloud_probe=File::open(&cloud).unwrap();
+            assert!(fs4::FileExt::try_lock(&cloud_probe).is_err(), "Cloud directory lock must remain");
+            assert!(fs4::FileExt::try_lock(&parent_probe).is_err());
+            drop(cloud_scope);
+            // A legacy mode-directory lock can independently reject admission.
+            // A failure after acquiring the common pin must not leak that lock.
+            fs4::FileExt::try_lock(&transfers_probe).unwrap();
+            assert!(open_transfer().is_err());
+            let cloud_again=open_cloud().unwrap();
+            drop(cloud_again);
+            drop(transfers_probe);
+            let transfer_again=open_transfer().unwrap();
+            drop(transfer_again);
+            fs4::FileExt::try_lock(&parent_probe).unwrap();
+            assert!(open_cloud().is_err());
+            assert!(open_transfer().is_err());
+            drop(parent_probe);
+            let final_cloud=open_cloud().unwrap();
+            // No state/marker was written by these admission checks.
+            assert_eq!(fs::read(ron).unwrap(), b"()");
+            contents(&final_cloud.directory,None).unwrap();
+            assert_eq!(fs::read_dir(transfers).unwrap().count(),0);
         });
     }
 
