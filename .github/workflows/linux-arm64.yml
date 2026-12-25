@@ -637,7 +637,7 @@ jobs:
             n0708_inventory_endpoint_binding_ n0708_quote_hardening_ store::tests:: \
             s4_3_g01c_06_ s4_3_l11_08_ s4_3_l08_11_ \
             pics::tests::artwork_language_changes pics::tests::artwork_image2x_stays pics::tests::artwork_raster_variants pics::tests::legacy_art_without_language \
-            pics::cache_tests:: session::pics_refresh_tests:: workshop:: \
+            pics::tests:: pics::cache_tests:: session::pics_refresh_tests:: workshop:: \
             w113_ store::qa_transfers::tests:: w114_ w115_ launch::linux::private_shim_tests:: launch::linux::private_child_tests::)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do

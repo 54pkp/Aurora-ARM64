@@ -230,6 +230,13 @@ class Results(unittest.TestCase):
                 "w113_manual_metadata_auth_wait_and_disconnect_are_not_exhaustion",
             ),
             ("client", "pics::tests"): (
+                "w115_21074_previous_two_public_three_inline_reconfirm_once",
+                "w115_same_batch_and_legacy_cache_do_not_supply_second_witness",
+                "w115_poisoned_or_missing_retry_cannot_be_laundered_by_clean_denials",
+                "w115_contrary_duplicate_or_zero_token_does_not_emit_clean_wire_proof",
+                "w115_explicit_credential_denial_rejects_zero_incomplete_or_conflicting_token_rows",
+                "w115_reconfirmed_rows_still_share_no_wipe_bound_and_nonempty_gate",
+                "w115_main_two_complete_stalled_windows_reset_on_progress",
                 "w113_unconfirmed_public_stub_survives_adaptive_empty_denial_and_no_wipe",
                 "w113_public_stub_provenance_survives_refetch_migration_and_verified_revoke_only",
                 "w113_protected_empty_denial_cannot_mask_no_host_backoff",

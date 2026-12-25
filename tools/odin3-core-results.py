@@ -34,6 +34,13 @@ REQUIRED = {
         "theme::tests::w114_osk_regular_family_preserves_custom_faces_and_balanced_fallback",
     ],
     "client": [
+        "pics::tests::w115_21074_previous_two_public_three_inline_reconfirm_once",
+        "pics::tests::w115_same_batch_and_legacy_cache_do_not_supply_second_witness",
+        "pics::tests::w115_poisoned_or_missing_retry_cannot_be_laundered_by_clean_denials",
+        "pics::tests::w115_contrary_duplicate_or_zero_token_does_not_emit_clean_wire_proof",
+        "pics::tests::w115_explicit_credential_denial_rejects_zero_incomplete_or_conflicting_token_rows",
+        "pics::tests::w115_reconfirmed_rows_still_share_no_wipe_bound_and_nonempty_gate",
+        "pics::tests::w115_main_two_complete_stalled_windows_reset_on_progress",
         "launch::tests::w114_private_qa_external_gate_is_fail_closed",
         "launch::tests::w114_external_gate_does_not_restrict_ordinary_launch",
         "ingame::w114_qa_parent_wire_blocks_requests_and_all_stream_receipts_without_disabling_overlay",
