@@ -9,8 +9,17 @@
 //!   and Steam VDF files.
 //! - **L10.09**: Scoped cache/prefix cleanup strictly excludes local saves,
 //!   base game files, DLC, Workshop content, and Steam VDF configuration.
-//! - MicroSD formatting is gated behind [`MicroSdFormatGuard`] and produces
-//!   only a non-destructive read-only preview plan.
+//! - [`MicroSdFormatGuard`] validates only a non-destructive microSD format
+//!   preview; no formatter is exposed here.
+//!
+//! # Production boundary
+//!
+//! The Storage UI calls [`plan_removable_drive_eject`] to produce an eject
+//! plan. [`plan_game_move`], [`plan_scoped_cleanup`], and
+//! [`MicroSdFormatGuard::build_preview_plan`] are preview-only APIs kept for
+//! callers and tests, not wired into the Storage UI. Their outputs describe
+//! candidates from caller-supplied data; they do not execute or authorize a
+//! move, cleanup, or format.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -331,6 +340,9 @@ fn same_mount_point(a: &Path, b: &Path) -> bool {
 
 /// Plan and validate a cross-drive game move from `src_drive` to `dst_drive`.
 ///
+/// Preview only: validates supplied snapshots; does not copy, delete, or
+/// reserve storage. Acceptance is not permission to execute a move.
+///
 /// Strictly enforces **L07.05**: if `dst_drive` (e.g. a microSD card) is
 /// unmounted, read-only, or lacks `game.total_bytes() + headroom`, preflight
 /// fails with the exact [`MoveRejectionReason`] and NEVER substitutes internal
@@ -598,6 +610,9 @@ pub fn is_path_protected_from_cleanup(path: &Path) -> bool {
 
 /// Build a read-only scoped cleanup plan for `scope`.
 ///
+/// Preview only: returns relative candidates without reading or deleting
+/// files. The returned plan is not permission to remove any file.
+///
 /// Guarantees **L10.09**: base game installations, DLC, Workshop content,
 /// Steam VDF files, and local saves are never included in cleanup targets.
 pub fn plan_scoped_cleanup(
@@ -746,8 +761,9 @@ pub struct MicroSdFormatGuard {
 }
 
 impl MicroSdFormatGuard {
-    /// Validate guard preconditions and produce a non-destructive read-only
-    /// preview plan. Never executes any formatting command or writes to disk.
+    /// Validate caller-supplied guard preconditions and produce a read-only
+    /// preview. Even a successful preview does not authorize formatting.
+    /// Never opens the device, executes a command, or writes to disk.
     pub fn build_preview_plan(&self) -> Result<MicroSdFormatPreviewPlan, MicroSdFormatGuardError> {
         if self.drive_kind != StorageDriveKind::MicroSd {
             return Err(MicroSdFormatGuardError::NotMicroSd {
