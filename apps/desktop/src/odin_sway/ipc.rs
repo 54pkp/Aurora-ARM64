@@ -307,7 +307,8 @@ async fn prepare_empty_workspace<S: AsyncRead + AsyncWrite + Unpin>(commands: &m
 
 // Sway changes a selected container's *parent*. For a split root with
 // siblings this can only wrap them; a fresh readback must still reject the
-// split root. Never wrap an already solitary stack again.
+// split root. Never wrap an already solitary stack again. Match the exact
+// workspace again at dispatch so a reparented or floated anchor is not changed.
 fn collect_layout_repairs(node: &Value, commands: &mut Vec<String>) {
     let Some(children) = node["nodes"].as_array() else { return };
     if matches!(node["layout"].as_str(), Some("splith" | "splitv" | "tabbed"))
@@ -315,7 +316,7 @@ fn collect_layout_repairs(node: &Value, commands: &mut Vec<String>) {
         && let Some(first) = children.first().filter(|n| n["type"] == "con")
         && let Some(id) = first["id"].as_u64().filter(|&i| i > 0 && i <= i32::MAX as u64)
     {
-        commands.push(format!("[con_id={id}] layout stacking"));
+        commands.push(format!(r#"[con_id={id} workspace="^1$" tiling] layout stacking"#));
     }
     for child in children {
         collect_layout_repairs(child, commands);
@@ -3786,7 +3787,7 @@ mod tests {
         assert_eq!(budget.attempts, 0);
     }
 
-    const WRAP_TOP: &str = "[con_id=7] layout stacking";
+    const WRAP_TOP: &str = r#"[con_id=7 workspace="^1$" tiling] layout stacking"#;
 
     fn ws1_tree(ws_layout: &str, ws_focused: bool, ws_nodes: Vec<Value>) -> Value {
         json!({
@@ -3847,7 +3848,7 @@ mod tests {
         assert!(active_workspace_one(&home).is_none());
         let two = ws1_tree("splith", false, vec![stack, json!({"type":"con","id":8,"layout":"stacked","nodes":[]})]);
         let plan = plan_workspace_stacking_self_heal(&two, Some(57), "SteamInRust");
-        assert_eq!(plan.commands, ["[con_id=1173] layout stacking"]);
+        assert_eq!(plan.commands, [r#"[con_id=1173 workspace="^1$" tiling] layout stacking"#]);
         assert!(!plan.verified_at_read);
     }
 
@@ -3905,7 +3906,7 @@ mod tests {
             assert!(!verified);
             assert_eq!(plan,vec![WRAP_TOP,
                 r#"[con_id=8 pid=201 workspace="^1$" tiling] border none"#]);
-            assert!(plan.iter().all(|cmd| (cmd == WRAP_TOP || cmd.contains(r#"workspace="^1$""#))
+            assert!(plan.iter().all(|cmd| cmd.contains(r#"workspace="^1$" tiling]"#)
                 && !cmd.contains("focus") && !cmd.contains("fullscreen") && !super::super::command_toggles_dpms(cmd)));
             let mut moved=tree.clone();
             moved["nodes"][1]["nodes"][0]["name"]=json!("2");
