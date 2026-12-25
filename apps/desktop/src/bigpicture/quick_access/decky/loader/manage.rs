@@ -339,7 +339,11 @@ impl Snapshot {
                 Change::Hidden(hidden)
             }
             Action::Enable | Action::Disable | Action::Reload => {
-                if is_npu_protected_target(&entry.name) || (plugin.root && action != Action::Disable) {
+                // Enable/Disable/Reload route exclusively through official
+                // PluginLoader v3.3.1 authenticated WS RPC (0 chmod/sudo by
+                // Aurora), so non-NPU root plugins are allowed while NPU
+                // remains permanently locked.
+                if is_npu_protected_target(&entry.name) || is_npu_protected_target(&plugin.name) {
                     return Err(Failure::Rejected);
                 }
                 // Disabling an unsupported plugin is safe; never start or reload it.
@@ -587,7 +591,7 @@ fn check_manifest_dirs(home: &std::path::Path) -> Result<(), Failure> {
 impl Target {
     fn check_policy(&self) -> Result<(), Failure> {
         if is_npu_protected_target(&self.name)
-            || (self.operation != Operation::Disable && (self.root || super::super::management::plugin_is_quarantined(&self.name)))
+            || (self.operation != Operation::Disable && super::super::management::plugin_is_quarantined(&self.name))
         { return Err(Failure::Rejected); }
         Ok(())
     }
@@ -2161,19 +2165,48 @@ mod stage_inventory_receipt_tests {
     }
 
     #[test]
-    fn unprivileged_lifecycle_can_stop_but_not_activate_root_plugins() {
+    fn loader_ws_rpc_lifecycle_allows_non_npu_root_plugins_while_blocking_quarantined() {
+        for name in ["Armada Emulation", "Armada Store"] {
+            for operation in [Operation::Enable, Operation::Disable, Operation::Reload] {
+                let target = Target { operation, name: name.into(), version: "1".into(), root: true, api: Some(1) };
+                assert_eq!(target.check_policy(), Ok(()));
+            }
+        }
+        const QUARANTINED_ROOT: &str = "__test_quarantined_root_loader_target__";
+        struct ClearGuard(&'static str);
+        impl Drop for ClearGuard {
+            fn drop(&mut self) {
+                let _ = super::super::super::management::clear_plugin_quarantine(self.0);
+            }
+        }
+        let _cleanup = ClearGuard(QUARANTINED_ROOT);
+        for _ in 0..super::super::super::health_guard::MAX_CRASHES {
+            let _ = super::super::super::management::record_runtime_crash(QUARANTINED_ROOT);
+        }
+        assert!(super::super::super::management::plugin_is_quarantined(QUARANTINED_ROOT));
         for operation in [Operation::Enable, Operation::Disable, Operation::Reload] {
-            let target = Target { operation, name: "Ordinary root fixture".into(), version: "1".into(), root: true, api: Some(1) };
-            assert_eq!(target.check_policy(), if operation == Operation::Disable { Ok(()) } else { Err(Failure::Rejected) });
+            let target = Target {
+                operation,
+                name: QUARANTINED_ROOT.into(),
+                version: "1".into(),
+                root: true,
+                api: Some(1),
+            };
+            assert_eq!(
+                target.check_policy(),
+                if operation == Operation::Disable { Ok(()) } else { Err(Failure::Rejected) }
+            );
         }
     }
 
     #[test]
     fn protected_names_never_pass_final_lifecycle_gate_even_for_an_already_built_plan() {
         for name in ["Odin3 NPU Power", "odin3-npu-power"] {
-            for operation in [Operation::Enable, Operation::Disable, Operation::Reload] {
-                let target = Target { operation, name: name.into(), version: "0.1.1".into(), root: false, api: Some(1) };
-                assert_eq!(target.check_policy(), Err(Failure::Rejected));
+            for root in [false, true] {
+                for operation in [Operation::Enable, Operation::Disable, Operation::Reload] {
+                    let target = Target { operation, name: name.into(), version: "0.1.1".into(), root, api: Some(1) };
+                    assert_eq!(target.check_policy(), Err(Failure::Rejected));
+                }
             }
         }
     }

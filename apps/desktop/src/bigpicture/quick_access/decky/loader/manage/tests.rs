@@ -1004,3 +1004,77 @@ async fn w92_a5_staged_reload_exits_promptly_when_disarmed_by_conflicting_lifecy
     })
     .await;
 }
+
+#[tokio::test]
+async fn root_plugin_reload_and_enable_route_cleanly_over_loader_ws_rpc_while_npu_stays_rejected() {
+    run(async {
+        let values = json!({
+            "version": {"current": "v3.3.1"},
+            "plugins": [
+                {"name": "Armada Emulation", "version": "0.1.2", "load_type": 1, "disabled": false},
+                {"name": "Armada Store", "version": "0.1.5", "load_type": 1, "disabled": false},
+                {"name": "Odin3 NPU Power", "version": "0.1.1", "load_type": 1, "disabled": false}
+            ],
+            "pluginOrder": [],
+            "hiddenPlugins": [],
+            "disabled_plugins": ["Armada Store"],
+            "sortPlugins": false
+        });
+        let state = read(&values).await;
+
+        let mut emul = plugin("Armada Emulation");
+        emul.version = Some("0.1.2".into());
+        emul.root = true;
+        let reload_plan = state.prepare(&emul, Action::Reload).unwrap();
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            peer.snapshot(&values).await;
+            let id = peer.expect("loader/reload_plugin", json!(["Armada Emulation"])).await;
+            peer.send(json!({"type": 5, "event": "loader/unload_plugin", "args": ["Armada Emulation"]}))
+                .await;
+            peer.answer(id, &Value::Null).await;
+            peer.send(json!({"type": 5, "event": "loader/import_plugin", "args": ["Armada Emulation", "0.1.2", 1, true, 15000]}))
+                .await;
+            peer.snapshot(&values).await;
+        };
+        let (out, ()) = tokio::join!(
+            reload_plan.apply_on(&mut socket, async { Ok(()) }, LIMIT_TEST, SHORT),
+            server
+        );
+        assert!(matches!(out, Ok(Outcome::Verified(_))));
+
+        let mut store = plugin("Armada Store");
+        store.version = Some("0.1.5".into());
+        store.root = true;
+        let enable_plan = state.prepare(&store, Action::Enable).unwrap();
+        let mut after_enable = values.clone();
+        after_enable["disabled_plugins"] = json!([]);
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            peer.snapshot(&values).await;
+            let id = peer.expect("utilities/enable_plugin", json!(["Armada Store"])).await;
+            peer.answer(id, &Value::Null).await;
+            peer.send(json!({"type": 5, "event": "loader/import_plugin", "args": ["Armada Store", "0.1.5", 1, true, 15000]}))
+                .await;
+            peer.snapshot(&after_enable).await;
+        };
+        let (out, ()) = tokio::join!(
+            enable_plan.apply_on(&mut socket, async { Ok(()) }, LIMIT_TEST, SHORT),
+            server
+        );
+        assert!(matches!(out, Ok(Outcome::Verified(_))));
+
+        // Odin3 NPU Power with root=true remains strictly rejected for all lifecycle actions.
+        let mut npu = plugin("Odin3 NPU Power");
+        npu.version = Some("0.1.1".into());
+        npu.root = true;
+        for action in [Action::Enable, Action::Disable, Action::Reload] {
+            assert!(matches!(state.prepare(&npu, action), Err(Failure::Rejected)));
+        }
+
+        // Unsupported API on a root plugin remains rejected with Failure::Version.
+        emul.api_version = Some(4);
+        assert!(matches!(state.prepare(&emul, Action::Reload), Err(Failure::Version)));
+    })
+    .await;
+}

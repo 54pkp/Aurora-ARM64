@@ -649,7 +649,7 @@ pub(super) fn plugin_controls(
         let choice = Choice::Plugin(action);
         if show && (!choice.lifecycle() || complete)
             && !(matches!(action, Action::Enable | Action::Reload)
-                && (plugin.root || !supported_api || super::plugin_is_quarantined(&entry.name)))
+                && (!supported_api || super::plugin_is_quarantined(&entry.name)))
         {
             actions.push(action);
         }
@@ -692,7 +692,7 @@ pub(super) fn validate_plugin_action(
         return Err(Failure::Version);
     }
     let (_, plugin) = verified_plugin(entries, local, index)?;
-    if staging::is_npu_locked(&plugin.name) || (plugin.root && matches!(action, Action::Enable | Action::Reload)) {
+    if staging::is_npu_locked(&plugin.name) {
         return Err(Failure::Rejected);
     }
     if Choice::Plugin(action).lifecycle() && !inventory_complete(local) {
@@ -1113,8 +1113,9 @@ impl Review {
                     return Decision::Cancel;
                 };
                 if staging::is_npu_locked(&entry.name) || staging::is_npu_locked(&plugin.name)
-                    || (plugin.root && matches!(action, Action::Enable | Action::Reload))
-                    || (matches!(action, Action::Enable | Action::Reload) && super::plugin_is_quarantined(&entry.name))
+                    || (matches!(action, Action::Enable | Action::Reload)
+                        && (!matches!(plugin.api_version, Some(0..=3))
+                            || super::plugin_is_quarantined(&entry.name)))
                 {
                     return Decision::Cancel;
                 }

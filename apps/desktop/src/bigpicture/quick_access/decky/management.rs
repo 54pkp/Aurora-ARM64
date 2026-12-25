@@ -4867,19 +4867,171 @@ mod hardening_tests {
     }
 
     #[test]
-    fn unprivileged_controls_keep_stop_available_but_do_not_offer_root_activation() {
-        let mut root_plugin = local_plugin("Root fixture", "1");
-        root_plugin.root = true;
-        let local = Inventory { plugins: vec![root_plugin], ..Default::default() };
+    fn root_plugins_expose_and_validate_loader_ws_reload_and_enable_while_preserving_npu_and_fail_closed_guards() {
+        // (a) Non-NPU root plugins (`Armada Emulation` P03b.04 & `Armada Store` P04b.05)
+        // expose and validate Reload (when enabled) and Enable (when disabled) cleanly
+        // because lifecycle writes route exclusively via official PluginLoader v3.3.1 WS RPC.
+        for (name, ver) in [("Armada Emulation", "0.1.2"), ("Armada Store", "0.1.5")] {
+            let mut root_plugin = local_plugin(name, ver);
+            root_plugin.root = true;
+            let local = Inventory { plugins: vec![root_plugin], ..Default::default() };
+
+            // Enabled: Disable + Reload exposed & valid; Enable rejected as Unavailable.
+            let enabled_entries = vec![loader_entry(name, ver, false, false)];
+            let enabled_ctrl = controls::plugin_controls("v3.3.1", false, &enabled_entries, &local, None, 0).unwrap();
+            assert!(!enabled_ctrl.read_only);
+            assert!(enabled_ctrl.actions.contains(&manage::Action::Reload));
+            assert!(enabled_ctrl.actions.contains(&manage::Action::Disable));
+            assert!(!enabled_ctrl.actions.contains(&manage::Action::Enable));
+            assert_eq!(
+                controls::validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 0, manage::Action::Reload),
+                Ok(())
+            );
+            assert_eq!(
+                controls::validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 0, manage::Action::Disable),
+                Ok(())
+            );
+            assert_eq!(
+                controls::validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 0, manage::Action::Enable),
+                Err(Failure::Unavailable)
+            );
+
+            // Disabled: Enable exposed & valid; Reload/Disable rejected as Unavailable.
+            let disabled_entries = vec![loader_entry(name, ver, false, true)];
+            let disabled_ctrl = controls::plugin_controls("v3.3.1", false, &disabled_entries, &local, None, 0).unwrap();
+            assert!(!disabled_ctrl.read_only);
+            assert!(disabled_ctrl.actions.contains(&manage::Action::Enable));
+            assert!(!disabled_ctrl.actions.contains(&manage::Action::Reload));
+            assert!(!disabled_ctrl.actions.contains(&manage::Action::Disable));
+            assert_eq!(
+                controls::validate_plugin_action("v3.3.1", false, &disabled_entries, &local, 0, manage::Action::Enable),
+                Ok(())
+            );
+            assert_eq!(
+                controls::validate_plugin_action("v3.3.1", false, &disabled_entries, &local, 0, manage::Action::Reload),
+                Err(Failure::Unavailable)
+            );
+        }
+
+        // (b) `Odin3 NPU Power` (`is_npu_locked`) remains 100% locked read-only even when `root == true`.
+        let mut npu_root = local_plugin("Odin3 NPU Power", "0.1.1");
+        npu_root.root = true;
+        let npu_local = Inventory { plugins: vec![npu_root], ..Default::default() };
         for disabled in [false, true] {
-            let entries = vec![loader_entry("Root fixture", "1", false, disabled)];
-            let actions = controls::plugin_controls("v3.3.1", false, &entries, &local, None, 0).unwrap().actions;
+            let npu_entries = vec![loader_entry("Odin3 NPU Power", "0.1.1", false, disabled)];
+            let npu_ctrl = controls::plugin_controls("v3.3.1", false, &npu_entries, &npu_local, None, 0).unwrap();
+            assert!(npu_ctrl.read_only);
+            assert!(npu_ctrl.actions.is_empty());
+            assert!(npu_ctrl.rollback_version.is_none());
+            for action in [
+                manage::Action::MoveUp,
+                manage::Action::MoveDown,
+                manage::Action::Hide,
+                manage::Action::Show,
+                manage::Action::Enable,
+                manage::Action::Disable,
+                manage::Action::Reload,
+            ] {
+                assert_eq!(
+                    controls::validate_plugin_action("v3.3.1", false, &npu_entries, &npu_local, 0, action),
+                    Err(Failure::Rejected),
+                    "Odin3 NPU Power (root=true, disabled={disabled}) must reject {action:?}"
+                );
+            }
+        }
+
+        // (c1) Quarantined root plugin STILL omits Enable/Reload and rejects them with Failure::Rejected.
+        const QUARANTINED_ROOT: &str = "__test_quarantined_root_armada_emulation__";
+        struct QuarantineGuard(&'static str);
+        impl Drop for QuarantineGuard {
+            fn drop(&mut self) {
+                let _ = clear_plugin_quarantine(self.0);
+            }
+        }
+        let _guard = QuarantineGuard(QUARANTINED_ROOT);
+        for _ in 0..super::super::health_guard::MAX_CRASHES {
+            let _ = record_runtime_crash(QUARANTINED_ROOT);
+        }
+        assert!(plugin_is_quarantined(QUARANTINED_ROOT));
+        let mut quarantined_root = local_plugin(QUARANTINED_ROOT, "0.1.2");
+        quarantined_root.root = true;
+        let q_local = Inventory { plugins: vec![quarantined_root], ..Default::default() };
+        for disabled in [false, true] {
+            let q_entries = vec![loader_entry(QUARANTINED_ROOT, "0.1.2", false, disabled)];
+            let actions = controls::plugin_controls("v3.3.1", false, &q_entries, &q_local, None, 0)
+                .unwrap()
+                .actions;
             assert_eq!(actions.contains(&manage::Action::Disable), !disabled);
             for activation in [manage::Action::Enable, manage::Action::Reload] {
                 assert!(!actions.contains(&activation));
-                assert_eq!(controls::validate_plugin_action("v3.3.1", false, &entries, &local, 0, activation), Err(Failure::Rejected));
+                assert_eq!(
+                    controls::validate_plugin_action("v3.3.1", false, &q_entries, &q_local, 0, activation),
+                    Err(Failure::Rejected)
+                );
             }
         }
+
+        // (c2) Unsupported API (`!(0..=3)`) on a root plugin STILL omits Enable/Reload and rejects with Failure::Version.
+        for bad_api in [None, Some(4)] {
+            let mut bad_root = local_plugin("Armada Emulation", "0.1.2");
+            bad_root.root = true;
+            bad_root.api_version = bad_api;
+            let bad_local = Inventory { plugins: vec![bad_root], ..Default::default() };
+            let enabled_entries = vec![loader_entry("Armada Emulation", "0.1.2", false, false)];
+            let enabled_actions = controls::plugin_controls("v3.3.1", false, &enabled_entries, &bad_local, None, 0)
+                .unwrap()
+                .actions;
+            assert!(enabled_actions.contains(&manage::Action::Disable));
+            assert!(!enabled_actions.contains(&manage::Action::Reload));
+            assert_eq!(
+                controls::validate_plugin_action("v3.3.1", false, &enabled_entries, &bad_local, 0, manage::Action::Reload),
+                Err(Failure::Version)
+            );
+            let disabled_entries = vec![loader_entry("Armada Emulation", "0.1.2", false, true)];
+            let disabled_actions = controls::plugin_controls("v3.3.1", false, &disabled_entries, &bad_local, None, 0)
+                .unwrap()
+                .actions;
+            assert!(!disabled_actions.contains(&manage::Action::Enable));
+            assert_eq!(
+                controls::validate_plugin_action("v3.3.1", false, &disabled_entries, &bad_local, 0, manage::Action::Enable),
+                Err(Failure::Version)
+            );
+        }
+
+        // (c3) Version mismatch and incomplete inventory on a root plugin STILL fail closed.
+        let mut mismatch_root = local_plugin("Armada Store", "0.1.6");
+        mismatch_root.root = true;
+        let mismatch_local = Inventory { plugins: vec![mismatch_root], ..Default::default() };
+        let store_entries = vec![loader_entry("Armada Store", "0.1.5", false, false)];
+        assert!(controls::plugin_controls("v3.3.1", false, &store_entries, &mismatch_local, None, 0).is_none());
+        assert!(controls::validate_plugin_action(
+            "v3.3.1",
+            false,
+            &store_entries,
+            &mismatch_local,
+            0,
+            manage::Action::Reload,
+        )
+        .is_err());
+
+        let mut incomplete_root = local_plugin("Armada Store", "0.1.5");
+        incomplete_root.root = true;
+        let incomplete_local = Inventory {
+            plugins: vec![incomplete_root],
+            unreadable: 1,
+            ..Default::default()
+        };
+        assert!(controls::plugin_controls("v3.3.1", false, &store_entries, &incomplete_local, None, 0).is_none());
+        assert!(controls::validate_plugin_action(
+            "v3.3.1",
+            false,
+            &store_entries,
+            &incomplete_local,
+            0,
+            manage::Action::Reload,
+        )
+        .is_err());
+
         assert_ne!(controls::message(Notice::QuarantineReviewChanged), controls::message(Notice::QuarantineCleared));
     }
 
