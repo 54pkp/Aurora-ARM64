@@ -131,6 +131,7 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
         }
         #[cfg(target_os = "linux")]
         Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(t!("Filters").into()),
+        Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Options").into()),
         Page::HiddenGames(_) if steam_skin => Some(t!("Options").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(..) if steam_skin && !bp.library_search_open => {
@@ -10308,47 +10309,630 @@ fn reveal_first_update(
     }
 }
 
-/// Compact SteamOS Downloads action button (`36×36 CSS` floored at `44px`, `r = 2 CSS`,
-/// `#3D4450` secondary / `#1A9FFF` primary / `#FFFFFF` + `#0E141B` focused).
-fn steam_download_action_btn(
-    bp: &mut BigPicture,
-    ui: &Ui,
-    id: Id,
-    rect: Rect,
-    icon: Option<&str>,
-    label: &str,
-    primary: bool,
-    vs: f32,
-) -> Hit {
-    use super::steam_skin::SpPalette;
-    let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
-    let p = ui.painter();
-    let rad = paint::radius(2.0 * vs);
-    let (fill, ink) = if hit.focused {
-        bp.focus.hide_ring();
-        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-    } else if primary {
-        (SpPalette::BLUE_8, SpPalette::HIGH_EMPHASIS)
-    } else {
-        (SpPalette::GREYNEUTRAL_8, SpPalette::HIGH_EMPHASIS)
+
+// RE5-WIRE-I18N: swap to i18n::steam_loc_or after B1 merges
+#[inline]
+fn re5_steam_loc_or(token: &str, fallback: &str) -> String {
+    let values = match token {
+        "Downloads_ManageDownloadsFor" => ["MANAGING DOWNLOADS FOR", "管理下载对象：", "УПРАВЛЕНИЕ ЗАГРУЗКАМИ:", "GESTION DES TÉLÉCHARGEMENTS POUR", "ADMINISTRANDO DESCARGAS PARA"],
+        "Downloads_ThisDevice" => ["This Device", "此设备", "Это устройство", "ce périphérique", "este dispositivo"],
+        "Downloads_AutoUpdates_Enabled" => ["Auto-updates enabled", "已启用自动更新", "Автообновления включены", "Mises à jour automatiques activées", "Actualizaciones automáticas activadas"],
+        "Downloads_Section_Current" => ["Up Next", "即将进行", "Далее", "À suivre", "A continuación"],
+        "Downloads_Section_Scheduled" => ["Scheduled", "已安排", "Запланировано", "Programmé", "Programadas"],
+        "Downloads_Section_NotQueued" => ["Unscheduled", "未安排", "Не запланировано", "Non programmé", "Sin programar"],
+        "Downloads_Section_Completed" => ["Completed", "已完成", "Завершено", "Terminé", "Completadas"],
+        "Downloads_NoTransfers" => ["There are no downloads in the queue", "队列中无下载", "В очереди нет загрузок", "Il n'y a aucun téléchargement dans la file d'attente", "No hay descargas en cola"],
+        "Downloads_MoveToTop_Tooltip" => ["Download now", "立即下载", "Загрузить", "Télécharger maintenant", "Descargar ahora"],
+        _ => return fallback.to_owned(),
     };
-    p.rect_filled(rect, rad, fill);
-    let text = match (icon, label.is_empty()) {
-        (Some(ic), true) => ic.to_owned(),
-        (Some(ic), false) => format!("{ic}  {label}"),
-        (None, _) => label.to_owned(),
+    let idx = match i18n::language() {
+        i18n::Lang::English => 0,
+        i18n::Lang::SimplifiedChinese => 1,
+        i18n::Lang::Russian => 2,
+        i18n::Lang::French => 3,
+        i18n::Lang::Spanish => 4,
     };
-    paint::line(
-        p,
-        rect.center(),
-        Align2::CENTER_CENTER,
-        &text,
-        w::font_semibold(13.0 * vs),
-        ink,
-        (rect.width() - 8.0 * vs).max(1.0),
-    );
-    hit
+    values[idx].to_owned()
 }
+
+const RE5_DOWNLOADS_GROUPS: [(&str, &str); 4] = [
+    ("Downloads_Section_Current", "Up Next"),
+    ("Downloads_Section_Scheduled", "Scheduled"),
+    ("Downloads_Section_NotQueued", "Unscheduled"),
+    ("Downloads_Section_Completed", "Completed"),
+];
+
+fn re5_download_is_active(d: &model::DownloadStatus) -> bool {
+    use model::DownloadPhase::{Checking, Downloading, Finishing, Preparing};
+    !d.paused && matches!(d.phase, Preparing | Checking | Downloading | Finishing)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Re5DownloadAction {
+    Details(AppId),
+    Manage(AppId),
+    Resume(AppId),
+    Move(usize, usize),
+    Stop(AppId, bool, bool), // App, queued, verification.
+    Update(usize),
+    UpdateAll,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Held(u64, client::download::held::Action),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    RetrySave,
+}
+
+struct Re5DownloadRow {
+    key: Id,
+    app: Option<AppId>,
+    title: String,
+    meta: String,
+    when: Option<u64>,
+    glyph: &'static str,
+    primary: Option<(Re5DownloadAction, String)>,
+    options: Vec<(Re5DownloadAction, String)>,
+    // Storage review metadata is never painted into the queue row.
+    detail: Option<String>,
+}
+
+impl Re5DownloadRow {
+    fn new(key: Id, app: Option<AppId>, title: String, meta: String) -> Self {
+        Self {
+            key, app, title, meta, when: None, glyph: icons::INFO,
+            primary: None, options: Vec::new(), detail: None,
+        }
+    }
+
+    fn option(&mut self, action: Re5DownloadAction, label: &str) {
+        self.options.push((action, label.to_owned()));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Re5DownloadMenu {
+    target: Id,
+    opened: u64,
+    last_seen: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Re5DownloadRowLayout {
+    row: Rect,
+    art: Rect,
+    text: Rect,
+    date: Rect,
+    action: Rect,
+}
+
+/// Reference DOM: row x=12, art x=24, title x=184, date x=1052.5,
+/// action right=1329.5 on the 1353.5 CSS canvas. Clip columns rather
+/// than overlapping when the viewport shrinks or accessibility scales up.
+fn re5_download_row_layout(left: f32, width: f32, y: f32, s: f32) -> Re5DownloadRowLayout {
+    let x_pad = (12.0 * s).min(width * 0.08);
+    let row = Rect::from_min_size(pos2(left + x_pad, y), vec2((width - 2.0 * x_pad).max(0.0), 83.0 * s));
+    let art_w = (136.0 * s).min(row.width() * 0.28);
+    let art_h = art_w * (63.5 / 136.0);
+    let art = Rect::from_center_size(pos2(row.left() + x_pad + 0.5 * art_w, row.center().y - 0.25 * s), vec2(art_w, art_h));
+    let button = (36.0 * s).min(row.width() * 0.20);
+    let action = Rect::from_center_size(pos2(row.right() - x_pad - button * 0.5, row.center().y), vec2(button, button));
+    let text_left = art.right() + (24.0 * s).min((action.left() - art.right()).max(0.0) * 0.22);
+    let date_right = (action.left() - 24.0 * s).max(text_left);
+    let date_w = (217.0 * s).min((date_right - text_left) * 0.35);
+    let date = Rect::from_min_size(pos2(date_right - date_w, row.top()), vec2(date_w, row.height()));
+    let text = Rect::from_min_max(pos2(text_left, row.top()), pos2((date.left() - 16.0 * s).max(text_left), row.bottom()));
+    Re5DownloadRowLayout { row, art, text, date, action }
+}
+
+fn re5_download_title(f: &Frame, id: AppId) -> String {
+    f.app.state.app_name(id)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.as_str()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| t!("Unknown game"))
+        .to_owned()
+}
+
+fn re5_download_completion_time(games: &[model::InstalledGame], d: &model::DownloadStatus) -> Option<u64> {
+    // The client event doesn't timestamp completion. Only an exact installed
+    // copy with download bytes and a successful response can show its real
+    // manifest's LastUpdated; never make up a schedule or rate-derived date.
+    if d.phase != model::DownloadPhase::Done || d.error.is_some() || d.downloaded == 0 {
+        return None;
+    }
+    let dir = d.install_dir.as_ref()?;
+    let mut matching = games.iter().filter(|g| g.app_id == d.app_id && &g.install_dir == dir
+        && g.state == model::InstallState::Installed && g.last_update_bytes == Some(d.downloaded));
+    let first = matching.next()?;
+    if matching.next().is_some() { return None; }
+    first.last_updated.filter(|t| *t > 0)
+}
+
+fn re5_download_commands_ready(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+    ui.is_enabled() && ui.ctx().current_pass_index() == 0 && !bp.focus.moved
+        && !f.app.demo && !f.app.exiting && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+        && super::handoff::focused(ui.ctx())
+}
+
+fn re5_download_pill(bp: &mut BigPicture, ui: &Ui, f: &Frame, origin: egui::Pos2, width: f32, s: f32, browse: bool) {
+    let p = ui.painter();
+    let label = re5_steam_loc_or("Downloads_ManageDownloadsFor", "MANAGING DOWNLOADS FOR");
+    let device = re5_steam_loc_or("Downloads_ThisDevice", "This Device");
+    let font = w::font(12.0 * s);
+    let label_w = paint::text_width(p, &label, font.clone());
+    let pill_w = (label_w + paint::text_width(p, &device, font.clone()) + 26.0 * s)
+        .max(140.0 * s).min((width - 20.0 * s).max(0.0));
+    let rect = Rect::from_min_size(origin + vec2(10.0 * s, 206.5 * s), vec2(pill_w, 30.5 * s));
+    let key = Id::unique("bp-dl-manage-downloads");
+    let hit = browse.then(|| bp.focus.item(ui, key, rect, ui.clip_rect(), Place::Page));
+    if hit.as_ref().is_some_and(|h| h.focused) {
+        bp.focus.hide_ring();
+        p.rect_stroke(rect, paint::radius(5.0 * s), egui::Stroke::new(2.0 * s, Color32::WHITE), egui::StrokeKind::Outside);
+    }
+    p.rect_filled(rect, paint::radius(5.0 * s), Color32::from_black_alpha(170));
+    let x = rect.left() + 8.0 * s;
+    let text_y = rect.center().y;
+    paint::line(p, pos2(x, text_y), Align2::LEFT_CENTER, &label, font.clone(), Color32::WHITE,
+        (rect.right() - x - 8.0 * s).max(0.0));
+    let device_x = x + label_w + 4.0 * s;
+    if device_x < rect.right() - 8.0 * s {
+        paint::line(p, pos2(device_x, text_y), Align2::LEFT_CENTER, &device, font, Color32::from_rgb(26, 159, 255),
+            rect.right() - device_x - 8.0 * s);
+    }
+    if browse && !bp.focus.moved && (f.y || hit.is_some_and(|h| h.activated)) {
+        bp.settings.open_at(super::settings::DOWNLOADS);
+        bp.open(Page::Settings, f.now);
+    }
+}
+
+fn re5_download_row(
+    bp: &mut BigPicture, ui: &Ui, layout: Re5DownloadRowLayout,
+    row: &Re5DownloadRow, s: f32, browse: bool, request_options: bool,
+) -> (bool, bool) {
+    let hit = browse.then(|| bp.focus.item(ui, row.key, layout.row, ui.clip_rect(), Place::Page));
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    let activated = hit.as_ref().is_some_and(|h| h.activated) && !bp.focus.moved;
+    let right_clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(egui::Response::secondary_clicked);
+    let opts_pressed = browse && request_options;
+    if let Some(tooltip) = row.primary.as_ref().map(|(_, label)| label.as_str()) {
+        if let Some(response) = hit.and_then(|h| h.response) { response.on_hover_text(tooltip); }
+    }
+    let p = ui.painter();
+    if layout.row.intersects(ui.clip_rect()) {
+        if focused {
+            bp.focus.hide_ring();
+            p.rect_filled(layout.row, egui::CornerRadius::ZERO, Color32::from_white_alpha(30));
+        }
+        if let Some(id) = row.app {
+            p.rect_filled(layout.art, egui::CornerRadius::ZERO, Color32::from_rgb(14, 20, 27));
+            let _ = w::paint_cover(ui, layout.art, &art::header(id), egui::CornerRadius::ZERO);
+        }
+        let muted = Color32::from_rgb(139, 146, 154);
+        paint::line(p, pos2(layout.text.left(), layout.row.top() + 30.0 * s), Align2::LEFT_CENTER,
+            &row.title, w::font(18.0 * s), Color32::WHITE, layout.text.width());
+        paint::line(p, pos2(layout.text.left(), layout.row.top() + 52.0 * s), Align2::LEFT_CENTER,
+            &row.meta, w::font_bold(11.0 * s), muted, layout.text.width());
+        if let Some(when) = row.when {
+            paint::line(p, pos2(layout.date.left(), layout.date.center().y), Align2::LEFT_CENTER,
+                &ui::date_time(when), w::font_bold(12.0 * s), muted, layout.date.width());
+        }
+        if layout.action.is_positive() {
+            let (fill, ink) = if focused { (Color32::WHITE, Color32::from_rgb(14, 20, 27)) }
+                else { (Color32::from_rgb(61, 68, 80), Color32::WHITE) };
+            p.rect_filled(layout.action, paint::radius(2.0 * s), fill);
+            paint::line(p, layout.action.center(), Align2::CENTER_CENTER, row.glyph, w::font(20.0 * s), ink, layout.action.width());
+        }
+    }
+    (activated, browse && !bp.focus.moved && (right_clicked || (focused && opts_pressed)))
+}
+
+fn re5_download_menu(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, s: f32, row: &Re5DownloadRow, menu: Re5DownloadMenu,
+) -> (bool, Option<Re5DownloadAction>) {
+    use super::steam_ui::modals::zoo;
+    let screen = ui.max_rect();
+    let header_h = 40.0 * s;
+    let h = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let room = (screen.height() - 20.0 * s - header_h - h * (row.options.len() + 1) as f32).max(0.0);
+    let width = (660.0 * s).min(screen.width() * 0.90);
+    let detail_ink = Color32::from_rgb(220, 222, 223);
+    let detail = row.detail.as_ref().map(|text| ui.painter().layout(
+        text.clone(), w::font(13.0 * s), detail_ink, (width - 28.0 * s).max(1.0),
+    ));
+    let detail_needed = detail.as_ref().map_or(0.0, |g| g.size().y + 8.0 * s);
+    let detail_h = detail_needed.min(room);
+    let card = Rect::from_center_size(screen.center(),
+        vec2(width, header_h + detail_h + h * (row.options.len() + 1) as f32));
+    let shell = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, ui.is_enabled());
+    let clip = card.intersect(screen);
+    let p = ui.painter().with_clip_rect(clip);
+    paint::line(&p, pos2(card.left() + 14.0 * s, card.top() + header_h * 0.5), Align2::LEFT_CENTER,
+        &row.title, w::font_bold(16.0 * s), Color32::WHITE, (card.width() - 28.0 * s).max(0.0));
+    if detail_h > 0.0 && let Some(detail) = detail {
+        let detail_rect = Rect::from_min_size(pos2(card.left(), card.top() + header_h), vec2(width, detail_h));
+        p.with_clip_rect(detail_rect.intersect(clip)).galley(detail_rect.left_top() + vec2(14.0 * s, 4.0 * s), detail, detail_ink);
+    }
+    let fresh = menu.opened == ui.ctx().cumulative_frame_nr();
+    let mut close = !ui.is_enabled() || (!fresh && (f.x || shell.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape))));
+    let mut choice = None;
+    for (i, (action, label)) in std::iter::once((None, t!("Back")))
+        .chain(row.options.iter().map(|(act, label)| (Some(*act), label.as_str()))).enumerate()
+    {
+        let id = row.key.with(("options", i, menu.opened));
+        let r = Rect::from_min_size(pos2(card.left(), card.top() + header_h + detail_h + i as f32 * h), vec2(card.width(), h));
+        let hit = bp.focus.item(ui, id, r, clip, Place::Page);
+        if i == 0 { bp.preferred = Some(id); }
+        if hit.focused { bp.focus.hide_ring(); }
+        // Fail closed if the full review location cannot fit this viewport.
+        let enabled = action.is_none() || detail_needed <= room;
+        zoo::paint_context_menu_row(&p, r, label, hit.focused, enabled, is_high_contrast(f), s);
+        if enabled && !fresh && !close && hit.activated && !bp.focus.moved {
+            close = true;
+            choice = action;
+        }
+    }
+    (close, choice)
+}
+
+fn re5_download_update_status(f: &Frame, size: u64, required: bool) -> String {
+    if required {
+        t!("Update required · {size}", size = ui::bytes(size))
+    } else {
+        let status = if f.app.state.online() { t!("An update is available.") } else { t!("Cached version differs") };
+        super::steam_skin_views::format_download_meta(&[status, &ui::bytes(size)])
+    }
+}
+
+type Re5DownloadUpdate = (AppId, String, u64, std::path::PathBuf, bool);
+
+fn steam_downloads(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, active: &[model::DownloadStatus],
+    queue: &[AppId], updates: &[Re5DownloadUpdate], completed: &[model::DownloadStatus],
+) -> f32 {
+    use super::steam_skin_views as ssv;
+    let s = steam_views_scale(bp, ui, f);
+    let scroll_pos = (f.view.top() - top).max(0.0);
+    let bounds = Rect::from_min_size(pos2(f.view.left(), ui.max_rect().top() - scroll_pos),
+        vec2(f.view.width(), (f.view.bottom() - ui.max_rect().top() + scroll_pos).max(540.0 * s)));
+    let p = ui.painter().clone();
+    let left = bounds.left();
+    let width = bounds.width();
+    let inset = (24.0 * s).min(width * 0.12);
+    let page_x = left + inset;
+    let page_w = (width - 2.0 * inset).max(1.0);
+    let active_download = active.iter().find(|d| re5_download_is_active(d));
+    bp.header_bg_opacity = if scroll_pos > 4.0 * s { 0.5 } else { 0.0 };
+    // Paint covers the transparent global header at y=0. No idle painter
+    // mounts the graph, stat grid, or active progress banner.
+    p.rect_filled(Rect::from_min_max(bounds.min, pos2(bounds.right(), f.view.bottom())),
+        egui::CornerRadius::ZERO, Color32::from_rgb(14, 20, 27));
+
+    let owner = f.app.state.steam_id;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let menu_key = Id::unique(("bp-re5-download-options", owner, bp.in_game()));
+    let mut menu = ui.ctx().data(|d| d.get_temp::<Re5DownloadMenu>(menu_key))
+        .filter(|m| ui.is_enabled() && frame.saturating_sub(m.last_seen) <= 1);
+    let browse = ui.is_enabled() && menu.is_none();
+    re5_download_pill(bp, ui, f, bounds.min, width, s, browse);
+    if !matches!(bp.page(), Page::Tab(Tab::Downloads)) {
+        return f.view.height();
+    }
+    let mut y = bounds.top() + (240.0 + 17.0) * s;
+
+    if let Some(d) = active_download {
+        let id = d.app_id;
+        let online = f.app.state.online();
+        let (net, disk) = bp_download_totals(std::slice::from_ref(d), online);
+        let hist_key = Id::unique(("bp-dl-throughput-hist", bp.in_game(), owner, id));
+        let mut hist = ui.ctx().data(|data| data.get_temp::<DownloadThroughputHistory>(hist_key)).unwrap_or_default();
+        hist.record(f.now, net as f64, disk as f64, d.downloaded);
+        let layout = ssv::layout_downloads_page(bounds, &hist.net_bps, &hist.disk_bps, true,
+            [(ssv::DownloadQueueBucket::UpNext, 0), (ssv::DownloadQueueBucket::Scheduled, 0),
+                (ssv::DownloadQueueBucket::Completed, 0)], s);
+        let stats = ssv::ThroughputStats {
+            current_net_bps: net as f64, current_disk_bps: disk as f64,
+            peak_net_bps: hist.peak_net_bps, total_bytes: hist.total_bytes,
+        };
+        ui.ctx().data_mut(|data| data.insert_temp(hist_key, hist));
+        ssv::paint_throughput_graph(&p, &layout.graph, &stats, s);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        y = layout.hero_bottom + ssv::DOWNLOADS_SECTION_GAP_CSS * s;
+        if let Some(mut hero) = layout.hero {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let controls = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let controls = d.phase != model::DownloadPhase::Finishing;
+            let (done, total) = d.shown();
+            let title = re5_download_title(f, id);
+            let eta_text = active_rate_text(f.app, f.actions, d, online);
+            let view = ssv::ActiveDownloadView {
+                title, subtitle: i18n::tr_dyn(d.activity()), progress: d.fraction(),
+                paused: false, size_text: format!("{} / {}", ui::bytes(done), ui::bytes(total)), eta_text,
+            };
+            let mut focused = None;
+            if controls {
+                let pause_id = Id::unique(("bp-dl-pause", id));
+                let cancel_id = Id::unique(("bp-dl-cancel", id, false));
+                if browse {
+                    let pause = bp.focus.item(ui, pause_id, hero.pause_resume_btn, ui.clip_rect(), Place::Page);
+                    let cancel = bp.focus.item(ui, cancel_id, hero.cancel_btn, ui.clip_rect(), Place::Page);
+                    bp.preferred = Some(pause_id);
+                    focused = if pause.focused { Some(0) } else if cancel.focused { Some(1) } else { None };
+                    if re5_download_commands_ready(bp, ui, f) {
+                        if pause.activated {
+                            f.app.client.send(Command::PauseDownload { app_id: id });
+                        } else if cancel.activated {
+                            cancel_transfer(bp, ui, f, id, false);
+                        }
+                    }
+                }
+            } else {
+                hero.pause_resume_btn = Rect::ZERO;
+                hero.cancel_btn = Rect::ZERO;
+            }
+            if focused.is_some() { bp.focus.hide_ring(); }
+            ssv::paint_active_download_hero(&p, &hero, &view, focused, s);
+            let _ = w::paint_cover(ui, hero.art_rect, &art::header(id), egui::CornerRadius::ZERO);
+            bp.bg_want = bp.bg_want.or(Some(id));
+            y = hero.container.bottom() + 18.0 * s;
+        }
+    }
+    if !matches!(bp.page(), Page::Tab(Tab::Downloads)) {
+        return f.view.height();
+    }
+
+    let [mut upcoming, scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
+    for (n, &id) in queue.iter().enumerate() {
+        let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-queue", owner, id)), Some(id),
+            re5_download_title(f, id), t!("Queued · position {n}", n = n + 1));
+        if n > 0 {
+            row.glyph = icons::DOWNLOAD;
+            row.primary = Some((Re5DownloadAction::Move(n, 0), re5_steam_loc_or("Downloads_MoveToTop_Tooltip", "Download now")));
+            row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
+        }
+        if n + 1 < queue.len() { row.option(Re5DownloadAction::Move(n, n + 1), t!("Move down")); }
+        row.option(Re5DownloadAction::Details(id), t!("Game details"));
+        row.option(Re5DownloadAction::Stop(id, true, false), t!("Remove"));
+        upcoming.push(row);
+    }
+    for d in active.iter().filter(|d| active_download.is_none_or(|job| job.app_id != d.app_id) && !queue.contains(&d.app_id)) {
+        let id = d.app_id;
+        let (done, total) = d.shown();
+        let concise = i18n::tr_dyn(d.activity());
+        let meta = ssv::format_download_meta(&[&concise, &format!("{} / {}", ui::bytes(done), ui::bytes(total))]);
+        let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-worker", owner, id, f.app.state.held.worker().filter(|(app, _)| *app == id), d.paused, d.verifying())), Some(id), re5_download_title(f, id), meta);
+        row.option(Re5DownloadAction::Details(id), t!("Game details"));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let controls = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let controls = !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Finishing);
+        if controls {
+            if d.paused && !d.verifying() { row.option(Re5DownloadAction::Resume(id), t!("Resume")); }
+            // Keep cancellation secondary, preserving ARM64 validate/confirm.
+            row.option(Re5DownloadAction::Stop(id, false, d.verifying()), t!("Cancel"));
+        }
+        upcoming.push(row);
+    }
+    // Available updates are not scheduled appointments. The currently
+    // exposed client queue has no per-app future schedule/next-start time.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let visit = crate::builtin::downloads::held_ui::enter(ui.ctx(), &f.app.state, true);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use crate::builtin::downloads::held_ui;
+        let held = &f.app.state.held;
+        for card in held_ui::cards(&f.app.state, visit.id) {
+            let id = held.rows.iter().find(|r| r.row_id == card.row_id).map(|r| r.request.app_id)
+                .or_else(|| held.skipped().find(|r| r.row_id == card.row_id).map(|r| r.app_id));
+            let title = id.map(|id| re5_download_title(f, id)).unwrap_or_else(|| t!("Downloads on hold").to_owned());
+            let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-held", owner, visit.id, card.row_id, card.ticket)),
+                id, title, t!("Downloads on hold").to_owned());
+            row.detail = Some(format!("{}\n{}", card.detail, card.location));
+            for (action, label) in card.buttons { row.option(Re5DownloadAction::Held(card.ticket, action), label); }
+            unscheduled.push(row);
+        }
+        if let Some(message) = held_ui::warning(held) {
+            let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-queue-warning", owner)), None,
+                t!("Downloads on hold").to_owned(), message.to_owned());
+            if held.unsaved && !held.unreadable { row.option(Re5DownloadAction::RetrySave, t!("Retry saving")); }
+            unscheduled.insert(0, row);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (update_view, update_armed) = if updates.is_empty() { (Id::NULL, false) } else {
+        crate::builtin::library::Library::update_controls(ui.ctx(), &f.app.state,
+            ui.is_enabled() && !f.app.demo && !f.app.exiting && !bp.launch_dialog
+                && bp.menu.is_none() && bp.quick_access.is_none() && super::handoff::focused(ui.ctx()), updates)
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (update_view, update_armed) = (Id::unique(("bp-re5-dl-update", owner)), true);
+    for (i, (id, name, size, path, required)) in updates.iter().enumerate() {
+        let name = if name.trim().is_empty() { re5_download_title(f, *id) } else { name.clone() };
+        let mut row = Re5DownloadRow::new(update_view.with((*id, path)), Some(*id), name,
+            re5_download_update_status(f, *size, *required));
+        row.glyph = icons::DOWNLOAD;
+        row.primary = Some((Re5DownloadAction::Update(i), t!("Update").to_string()));
+        row.option(Re5DownloadAction::Details(*id), t!("Game details"));
+        if updates.len() > 1 { row.option(Re5DownloadAction::UpdateAll, t!("Update all")); }
+        unscheduled.push(row);
+    }
+    for d in completed {
+        let id = d.app_id;
+        let failed = d.phase == model::DownloadPhase::Failed || d.error.is_some();
+        let canceled = failed && is_cancelled_download_msg(d.error.as_deref());
+        let status = if canceled { t!("Download canceled.") } else if failed { t!("Failed") } else { t!("Completed") };
+        let size = if d.downloaded > 0 { ui::bytes(d.downloaded) } else { String::new() };
+        let meta = ssv::format_download_meta(&[status, &size]);
+        let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-result", owner, id)), Some(id), re5_download_title(f, id), meta);
+        row.when = re5_download_completion_time(&f.app.local.games, d);
+        row.glyph = if failed { icons::X } else { icons::CHECK };
+        let manage = failed && !canceled && f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|a| !a.is_dlc())
+            && !is_soundtrack_app(&f.app.state, &f.app.local, id);
+        if manage { row.option(Re5DownloadAction::Manage(id), t!("Manage")); }
+        row.option(Re5DownloadAction::Details(id), t!("Game details"));
+        row.primary = Some(if manage { (Re5DownloadAction::Manage(id), t!("Manage").to_owned()) }
+            else { (Re5DownloadAction::Details(id), t!("Game details").to_owned()) });
+        // Failed/canceled jobs are not completed downloads. Their recovery
+        // actions remain accessible, but never count as successful transfers.
+        if failed { unscheduled.push(row); } else { history.push(row); }
+    }
+
+    let groups = [upcoming, scheduled, unscheduled, history];
+    let mut chosen = None;
+    let mut menu_row = None;
+    let mut preferred = false;
+    let request_options = f.x || ui.input(|i| i.key_pressed(egui::Key::F9));
+    for (i, rows) in groups.iter().enumerate() {
+        let (token, fallback) = RE5_DOWNLOADS_GROUPS[i];
+        let label = re5_steam_loc_or(token, fallback);
+        let right_label = (i == 0 && f.app.prefs.auto_updates)
+            .then(|| re5_steam_loc_or("Downloads_AutoUpdates_Enabled", "Auto-updates enabled"));
+        let hdr = Rect::from_min_size(pos2(page_x, y), vec2(page_w, 25.0 * s));
+        ssv::paint_download_section_header(&p, hdr, &label, Some(rows.len()), right_label.as_deref(), s);
+        y = hdr.bottom() + 10.0 * s;
+        if i == 0 && rows.is_empty() {
+            let empty = re5_steam_loc_or("Downloads_NoTransfers", "There are no downloads in the queue");
+            paint::line(&p, pos2(page_x + 4.0 * s, y + 8.0 * s), Align2::LEFT_TOP,
+                &empty, w::font(16.0 * s), Color32::from_white_alpha(128), page_w);
+            y += 40.0 * s;
+        }
+        for row in rows {
+            let layout = re5_download_row_layout(left, width, y, s);
+            let row_browse = browse && chosen.is_none() && menu.is_none();
+            let (activate, options) = re5_download_row(bp, ui, layout, row, s, row_browse, request_options);
+            if row_browse && !preferred && bp.preferred.is_none() {
+                bp.preferred = Some(row.key);
+                preferred = true;
+            }
+            if row_browse && bp.focus.current == Some(row.key) && i == 2 && matches!(row.primary, Some((Re5DownloadAction::Update(0), _))) {
+                reveal_first_update(bp, ui, f, top, hdr, layout.row, row.key);
+            }
+            if options || (activate && row.primary.is_none()) {
+                if !row.options.is_empty() {
+                    let new = Re5DownloadMenu { target: row.key, opened: frame, last_seen: frame };
+                    bp.focus.current = Some(row.key.with(("options", 0usize, frame)));
+                    bp.focus.by_pointer = false;
+                    menu = Some(new);
+                    ui.ctx().request_repaint();
+                }
+            } else if activate {
+                chosen = row.primary.as_ref().map(|(action, _)| *action);
+            }
+            if menu.is_some_and(|m| m.target == row.key) { menu_row = Some(row); }
+            y = layout.row.bottom();
+        }
+        y += (if i == 0 && rows.is_empty() { 9.0 } else { 17.0 }) * s;
+    }
+    if bp.preferred.is_none() {
+        bp.preferred = Some(Id::unique("bp-dl-manage-downloads"));
+    }
+    if let (Some(row), Some(mut open)) = (menu_row, menu) {
+        let (close, action) = re5_download_menu(bp, ui, f, s, row, open);
+        if close {
+            bp.focus.current = Some(row.key);
+            bp.focus.by_pointer = false;
+            menu = None;
+            chosen = action;
+            ui.ctx().request_repaint();
+        } else {
+            open.last_seen = frame;
+            menu = Some(open);
+        }
+    } else {
+        menu = None;
+    }
+    ui.ctx().data_mut(|data| {
+        if let Some(menu) = menu { data.insert_temp(menu_key, menu); }
+        else { data.remove::<Re5DownloadMenu>(menu_key); }
+    });
+    if let Some(action) = chosen.filter(|_| re5_download_commands_ready(bp, ui, f)) {
+        match action {
+            Re5DownloadAction::Details(id) => open_game(bp, f, id),
+            Re5DownloadAction::Manage(id) => bp.open(Page::GameManage(id), f.now),
+            Re5DownloadAction::Resume(id) => f.app.client.send(Command::ResumeDownload { app_id: id }),
+            Re5DownloadAction::Move(from, to) if from < queue.len() && to < queue.len() && from != to => {
+                let mut next = queue.to_vec();
+                let id = next.remove(from);
+                next.insert(to, id);
+                f.app.client.send(Command::ReorderDownloads(next));
+            }
+            Re5DownloadAction::Stop(id, false, verifying) => cancel_transfer(bp, ui, f, id, verifying),
+            Re5DownloadAction::Stop(id, true, _) => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                download_queue::review(bp, ui, f, id, true);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                f.app.client.send(Command::CancelDownload { app_id: id });
+            }
+            Re5DownloadAction::Update(i) if update_armed => {
+                if let Some((id, _, _, path, _)) = updates.get(i) {
+                    with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *id, path.clone()));
+                }
+            }
+            Re5DownloadAction::UpdateAll if update_armed => {
+                for (id, _, _, path, _) in updates {
+                    with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *id, path.clone()));
+                }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Re5DownloadAction::Held(ticket, action) => {
+                visit.send(Command::HeldDownload { ticket, visit: visit.id, action }, |cmd| f.app.client.send(cmd));
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Re5DownloadAction::RetrySave => f.app.client.send(Command::RetryQueueSave),
+            _ => {}
+        }
+    }
+    (y - top + 30.0 * s).max(f.view.height())
+}
+
+#[cfg(test)]
+mod re5_download_tests {
+    use super::*;
+
+    #[test]
+    fn re5_download_row_matches_reference_columns_and_stride() {
+        let r = re5_download_row_layout(0.0, 1353.5, 376.0, 1.0);
+        assert_eq!(r.row.left_top(), pos2(12.0, 376.0));
+        assert_eq!((r.art.min, r.art.size()), (pos2(24.0, 385.5), vec2(136.0, 63.5)));
+        assert_eq!((r.text.left(), r.date.left()), (184.0, 1052.5));
+        assert_eq!((r.action.left(), r.action.size()), (1293.5, vec2(36.0, 36.0)));
+        assert_eq!(r.row.height(), 83.0);
+        let small = re5_download_row_layout(0.0, 800.0, 0.0, 1.3);
+        assert!(small.art.right() <= small.text.left() && small.text.right() <= small.date.left());
+        assert!(small.date.right() <= small.action.left());
+    }
+
+    #[test]
+    fn re5_download_idle_does_not_mount_for_queue_pause_verification_or_results() {
+        use model::DownloadPhase::*;
+        for phase in [Queued, Verifying, Done, Failed] {
+            assert!(!re5_download_is_active(&model::DownloadStatus { phase, ..Default::default() }));
+        }
+        for phase in [Preparing, Checking, Downloading, Finishing] {
+            let d = model::DownloadStatus { phase, ..Default::default() };
+            assert!(re5_download_is_active(&d));
+            assert!(!re5_download_is_active(&model::DownloadStatus { paused: true, ..d }));
+        }
+    }
+
+    #[test]
+    fn re5_download_completion_does_not_borrow_a_date_from_another_copy_or_app() {
+        let dir = std::path::PathBuf::from("one/common/game");
+        let g = model::InstalledGame {
+            app_id: 44, name: "Game".into(), install_dir: dir.clone(), library: "one".into(),
+            size_on_disk: 200, last_update_bytes: Some(200), last_updated: Some(1000),
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let d = model::DownloadStatus { phase: model::DownloadPhase::Done, app_id: 44, downloaded: 200,
+            install_dir: Some(dir), ..Default::default() };
+        assert_eq!(re5_download_completion_time(std::slice::from_ref(&g), &d), Some(1000));
+        let stale = model::InstalledGame { install_dir: "two/common/game".into(), ..g.clone() };
+        let other = model::InstalledGame { app_id: 45, ..g.clone() };
+        assert_eq!(re5_download_completion_time(&[stale, other], &d), None);
+        assert_eq!(re5_download_completion_time(&[g.clone(), g], &d), None);
+    }
+}
+
+
 
 fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
@@ -10356,40 +10940,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let steam_skin = is_steam_skin(ui.ctx());
-    let vs = if steam_skin { steam_views_scale(bp, ui, f) } else { s };
-    let dl_pad = (24.0 * vs).min(f.view.width() * 0.12);
-    let dl_left = if steam_skin { f.view.left() + dl_pad } else { left };
-    let dl_width = if steam_skin { (f.view.width() - 2.0 * dl_pad).max(1.0) } else { width };
     let reduced_motion = f.app.prefs.bigpicture_instant_menus;
-    let scroll_pos = (f.view.top() - top).max(0.0);
-    let hero_top = ui.max_rect().top() - scroll_pos;
-    if steam_skin {
-        // Align with `tb1d1.library.downloads`: full-bleed `#0E141B` canvas and `240 CSS px`
-        // Hero starting from `y=0` (`screen.top()`) behind transparent Group A Header.
-        bp.header_bg_opacity = if scroll_pos > 4.0 * vs { 0.5 } else { 0.0 };
-        let vp_fill = Rect::from_min_size(
-            pos2(f.view.left(), hero_top),
-            vec2(f.view.width(), (f.view.bottom() - hero_top).max(720.0 * vs)),
-        );
-        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, super::steam_skin::SpPalette::GREYNEUTRAL_2);
-        let hero_band = Rect::from_min_size(
-            pos2(f.view.left(), hero_top),
-            vec2(f.view.width(), super::steam_skin_views::DOWNLOADS_BANNER_HEIGHT_CSS * vs),
-        );
-        super::steam_ui::primitives::sp_radial_backdrop(
-            ui.painter(),
-            hero_band,
-            super::steam_skin::SpPalette::GLASS_RADIAL_CENTER,
-            super::steam_skin::SpPalette::GREYNEUTRAL_2,
-            (0.45, 0.25),
-            is_high_contrast(f),
-        );
-        if ui.is_enabled() && f.y && !bp.focus.moved {
-            bp.settings.open_at(super::settings::DOWNLOADS);
-            bp.open(Page::Settings, f.now);
-            return f.view.height();
-        }
-    }
     let online = f.app.state.online();
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
     active.sort_by_key(|d| d.app_id);
@@ -10399,15 +10950,20 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         .filter(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)
             && !f.app.state.download_held(d.app_id))
         .collect();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    download_queue::select_results(&mut history);
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    {
-        if history.len() > 8 {
-            history.select_nth_unstable_by_key(8, |d| d.app_id);
-            history.truncate(8);
-        }
+
+    if steam_skin {
         history.sort_unstable_by_key(|d| d.app_id);
+    } else {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        download_queue::select_results(&mut history);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            if history.len() > 8 {
+                history.select_nth_unstable_by_key(8, |d| d.app_id);
+                history.truncate(8);
+            }
+            history.sort_unstable_by_key(|d| d.app_id);
+        }
     }
     let completed: Vec<_> = history.into_iter().cloned().collect();
     let queue = f.app.state.download_queue.clone();
@@ -10418,76 +10974,15 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         .filter(|(id, ..)| !is_soundtrack_app(&f.app.state, &f.app.local, *id))
         .collect();
 
+    if steam_skin {
+        return steam_downloads(bp, ui, f, top, &active, &queue, &updates, &completed);
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let clear = f.app.state.held.is_empty() && crate::builtin::downloads::held_ui::warning(&f.app.state.held).is_none();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let clear = true;
     if clear && active.is_empty() && queue.is_empty() && updates.is_empty() && completed.is_empty() {
-        if steam_skin {
-            // Official `tb1d1.library.downloads` empty state: full-bleed 240px Hero from y=0 +
-            // bottom-left Manage Downloads target pill (y=206.5) + `Up next (0)` hairline header
-            // with `Automatic updates` tag + quiet empty copy (zero inline Aurora library CTA button).
-            use super::steam_skin::SpPalette;
-            use super::steam_skin_views as ssv;
-            let p = ui.painter().clone();
-            let dl_bounds = Rect::from_min_size(
-                pos2(f.view.left(), hero_top),
-                vec2(f.view.width(), (f.view.bottom() - hero_top).max(540.0 * vs)),
-            );
-            let dl_layout = ssv::layout_downloads_page(
-                dl_bounds,
-                &[],
-                &[],
-                false,
-                [
-                    (ssv::DownloadQueueBucket::UpNext, 0),
-                    (ssv::DownloadQueueBucket::Scheduled, 0),
-                    (ssv::DownloadQueueBucket::Completed, 0),
-                ],
-                vs,
-            );
-            let stats = ssv::ThroughputStats::default();
-            ssv::paint_throughput_graph(&p, &dl_layout.graph, &stats, vs);
-            let device_label = t!("This PC");
-            let pill_w = ssv::manage_downloads_pill_width(&p, device_label, vs)
-                .min((dl_bounds.width() - 20.0 * vs).max(80.0));
-            let manage_rect = Rect::from_min_size(
-                dl_layout.manage_pill.min,
-                vec2(pill_w, dl_layout.manage_pill.height()),
-            );
-            let manage_id = Id::unique("bp-dl-manage-downloads");
-            bp.preferred = Some(manage_id);
-            let manage_hit = bp.focus.item(ui, manage_id, manage_rect, ui.clip_rect(), Place::Page);
-            if manage_hit.focused {
-                bp.focus.hide_ring();
-            }
-            ssv::paint_manage_downloads_pill(&p, manage_rect, device_label, manage_hit.focused, vs);
-            if manage_hit.activated {
-                bp.settings.open_at(super::settings::DOWNLOADS);
-                bp.open(Page::Settings, f.now);
-            }
-            let mut ey = dl_layout.hero_bottom + ssv::DOWNLOADS_SECTION_GAP_CSS * vs;
-            let hdr = Rect::from_min_size(pos2(dl_left, ey), vec2(dl_width, 30.0 * vs));
-            ssv::paint_download_section_header(
-                &p,
-                hdr,
-                ssv::DownloadQueueBucket::UpNext.label(),
-                Some(0),
-                Some(t!("Automatic updates")),
-                vs,
-            );
-            ey = hdr.bottom() + 12.0 * vs;
-            paint::line(
-                &p,
-                pos2(dl_left, ey),
-                Align2::LEFT_TOP,
-                t!("Nothing is downloading"),
-                w::font(16.0 * vs),
-                SpPalette::GREYNEUTRAL_11,
-                dl_width,
-            );
-            return (ey - top + 64.0 * vs).max(f.view.height());
-        }
         if empty(bp, ui, f, y, icons::DOWNLOAD, t!("Nothing is downloading"), t!("Games you install or update show up here."), Some((icons::BOOKS, t!("Go to your library")))) == Some(true) {
             bp.switch_tab(Tab::Library, f.now, true);
         }
@@ -10495,206 +10990,8 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     }
 
     let p = ui.painter().clone();
-    if steam_skin {
-        use super::steam_skin_views as ssv;
-        let (net, disk) = bp_download_totals(&active, online);
-        let (cur_net, cur_disk) = (net as f64, disk as f64);
-        let total_bytes: u64 = active
-            .iter()
-            .chain(completed.iter())
-            .fold(0u64, |acc, d| acc.saturating_add(d.downloaded));
-        let hist_key = Id::unique(("bp-dl-throughput-hist", bp.in_game(), f.app.state.steam_id));
-        let mut hist = ui
-            .ctx()
-            .data(|d| d.get_temp::<DownloadThroughputHistory>(hist_key))
-            .unwrap_or_default();
-        hist.record(f.now, cur_net, cur_disk, total_bytes);
-        ui.ctx().data_mut(|d| d.insert_temp(hist_key, hist.clone()));
 
-        let dl_bounds = Rect::from_min_size(
-            pos2(f.view.left(), hero_top),
-            vec2(f.view.width(), (f.view.bottom() - hero_top).max(540.0 * vs)),
-        );
-        let dl_layout = ssv::layout_downloads_page(
-            dl_bounds,
-            &hist.net_bps,
-            &hist.disk_bps,
-            !active.is_empty(),
-            [
-                (ssv::DownloadQueueBucket::UpNext, queue.len()),
-                (ssv::DownloadQueueBucket::Scheduled, updates.len()),
-                (ssv::DownloadQueueBucket::Completed, completed.len()),
-            ],
-            vs,
-        );
-        let stats = ssv::ThroughputStats {
-            current_net_bps: cur_net,
-            peak_net_bps: hist.peak_net_bps,
-            total_bytes: hist.total_bytes,
-            current_disk_bps: cur_disk,
-        };
-        ssv::paint_throughput_graph(&p, &dl_layout.graph, &stats, vs);
-
-        // Hero bottom-left Manage Downloads device target capsule (`r=[10, 206.5]`, `rgba(0,0,0,0.667)`, `r=5 CSS`).
-        let device_label = t!("This PC");
-        let pill_w = ssv::manage_downloads_pill_width(&p, device_label, vs)
-            .min((dl_bounds.width() - 20.0 * vs).max(80.0));
-        let manage_rect = Rect::from_min_size(
-            dl_layout.manage_pill.min,
-            vec2(pill_w, dl_layout.manage_pill.height()),
-        );
-        let manage_id = Id::unique("bp-dl-manage-downloads");
-        let manage_hit = bp.focus.item(ui, manage_id, manage_rect, ui.clip_rect(), Place::Page);
-        if manage_hit.focused {
-            bp.focus.hide_ring();
-        }
-        ssv::paint_manage_downloads_pill(&p, manage_rect, device_label, manage_hit.focused, vs);
-        if manage_hit.activated {
-            bp.settings.open_at(super::settings::DOWNLOADS);
-            bp.open(Page::Settings, f.now);
-        }
-        y = dl_layout.hero_bottom + ssv::DOWNLOADS_SECTION_GAP_CSS * vs;
-
-        if let (Some(d), Some(mut hero_layout)) = (active.first(), dl_layout.hero) {
-            let id = d.app_id;
-            let dy_shift = y - hero_layout.container.top();
-            hero_layout.container = hero_layout.container.translate(vec2(0.0, dy_shift));
-            hero_layout.art_rect = hero_layout.art_rect.translate(vec2(0.0, dy_shift));
-            hero_layout.title_rect = hero_layout.title_rect.translate(vec2(0.0, dy_shift));
-            hero_layout.progress_bar = hero_layout.progress_bar.translate(vec2(0.0, dy_shift));
-            hero_layout.pause_resume_btn = hero_layout.pause_resume_btn.translate(vec2(0.0, dy_shift));
-            hero_layout.cancel_btn = hero_layout.cancel_btn.translate(vec2(0.0, dy_shift));
-
-            let name = f.app.state.app_name(id).unwrap_or_default().to_string();
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let status = i18n::tr_dyn(crate::builtin::downloads::held_ui::activity(d));
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let status = if d.paused { t!("Paused").to_string() } else { i18n::tr_dyn(d.activity()) };
-            let (done, total) = d.shown();
-            let size_text = format!("{} / {}", ui::bytes(done), ui::bytes(total));
-            let eta_text = active_rate_text(f.app, f.actions, d, online);
-            let active_view = ssv::ActiveDownloadView {
-                title: name,
-                subtitle: status,
-                progress: d.fraction(),
-                paused: d.paused,
-                size_text,
-                eta_text,
-            };
-
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let controls_ok = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let controls_ok = true;
-
-            let mut focused_btn = None;
-            let mut pause_activated = false;
-            let mut cancel_activated = false;
-            if controls_ok {
-                if !d.verifying() {
-                    let pause_id = Id::unique(("bp-dl-pause", id));
-                    let hit = bp.focus.item(ui, pause_id, hero_layout.pause_resume_btn, ui.clip_rect(), Place::Page);
-                    bp.preferred = Some(pause_id);
-                    if hit.focused {
-                        focused_btn = Some(0);
-                    }
-                    pause_activated = hit.activated;
-                }
-                let cancel_id = Id::unique(("bp-dl-cancel", id, d.verifying()));
-                let cancel_hit = bp.focus.item(ui, cancel_id, hero_layout.cancel_btn, ui.clip_rect(), Place::Page);
-                if cancel_hit.focused {
-                    focused_btn = Some(1);
-                }
-                cancel_activated = cancel_hit.activated;
-            }
-            if focused_btn.is_some() {
-                bp.focus.hide_ring();
-            }
-            ssv::paint_active_download_hero(&p, &hero_layout, &active_view, focused_btn, vs);
-            let _ = w::paint_cover(ui, hero_layout.art_rect, &art::header(id), egui::CornerRadius::ZERO);
-            if pause_activated {
-                f.app.client.send(if d.paused { Command::ResumeDownload { app_id: id } } else { Command::PauseDownload { app_id: id } });
-            }
-            if cancel_activated {
-                cancel_transfer(bp, ui, f, id, d.verifying());
-            }
-            bp.bg_want = bp.bg_want.or(Some(id));
-            y = hero_layout.container.bottom() + 18.0 * vs;
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if d.paused {
-                if let Some(reason) = crate::builtin::downloads::held_ui::pause_error(&f.app.state.held, id) {
-                    y = paint::wrapped(&p, pos2(dl_left, y), &reason, w::font(16.0 * vs), f.t.away, dl_width, 4).bottom() + 12.0 * vs;
-                }
-            }
-        }
-    }
-
-    let active_start = if steam_skin && !active.is_empty() { 1 } else { 0 };
-    for (n, d) in active.iter().enumerate().skip(active_start) {
-        let id = d.app_id;
-        if steam_skin {
-            use super::steam_skin::SpPalette;
-            use super::steam_skin_views as ssv;
-            let row_h = (ssv::DOWNLOADS_ROW_HEIGHT_CSS * vs).max(ssv::MIN_INTERACTIVE_HEIGHT + 20.0 * vs);
-            let row = Rect::from_min_size(pos2(dl_left, y), vec2(dl_width, row_h));
-            let rl = ssv::layout_download_queue_row(row, vs);
-            p.rect_filled(row, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
-            p.rect_filled(rl.art_rect, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
-            if !w::paint_cover(ui, rl.art_rect, &art::header(id), egui::CornerRadius::ZERO) {
-                paint::skeleton(ui, &f.t, rl.art_rect, egui::CornerRadius::ZERO);
-            }
-            let name = f.app.state.app_name(id).unwrap_or_default().to_string();
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let status = i18n::tr_dyn(crate::builtin::downloads::held_ui::activity(d));
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let status = if d.paused { t!("Paused").to_string() } else { i18n::tr_dyn(d.activity()) };
-            let (done, total) = d.shown();
-            let rates = active_rate_text(f.app, f.actions, d, online);
-            let meta = ssv::format_download_meta(&[&status, &format!("{} / {}", ui::bytes(done), ui::bytes(total)), &rates]);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let controls_ok = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let controls_ok = true;
-            let btn_h = (ssv::DOWNLOADS_ACTION_BTN_CSS * vs).max(ssv::MIN_INTERACTIVE_HEIGHT);
-            let cancel_label = t!("Cancel");
-            let cancel_w = (paint::text_width(&p, cancel_label, w::font_semibold(13.0 * vs)) + 36.0 * vs).max(btn_h);
-            let (pause_label, pause_icon) = if d.paused { (t!("Resume"), icons::PLAY) } else { (t!("Pause"), icons::STOP) };
-            let pause_w = if d.verifying() { 0.0 } else { (paint::text_width(&p, pause_label, w::font_semibold(13.0 * vs)) + 40.0 * vs).max(btn_h) };
-            let right_reserve = if controls_ok { cancel_w + pause_w + 32.0 * vs } else { 16.0 * vs };
-            let text_w = (row.right() - right_reserve - rl.text_rect.left()).max(80.0 * vs);
-            let title_y = row.top() + 18.0 * vs;
-            paint::line(&p, pos2(rl.text_rect.left(), title_y), Align2::LEFT_CENTER, &name, w::font(18.0 * vs), SpPalette::HIGH_EMPHASIS, text_w);
-            paint::line(&p, pos2(rl.text_rect.left(), title_y + 20.0 * vs), Align2::LEFT_CENTER, &meta, w::font_bold(11.5 * vs), if d.paused { SpPalette::AMBER } else { SpPalette::GREYNEUTRAL_11 }, text_w);
-            let bar = Rect::from_min_size(pos2(rl.text_rect.left(), row.bottom() - 16.0 * vs), vec2(text_w, (6.0 * vs).max(4.0)));
-            p.rect_filled(bar, paint::radius(3.0 * vs), Color32::from_white_alpha(28));
-            let fill_w = (bar.width() * d.fraction().clamp(0.0, 1.0)).max(0.0);
-            if fill_w > 0.5 {
-                p.rect_filled(Rect::from_min_size(bar.min, vec2(fill_w, bar.height())), paint::radius(3.0 * vs), if d.paused { SpPalette::GREYNEUTRAL_11 } else { SpPalette::BLUE_8 });
-            }
-            if controls_ok {
-                let btn_y = row.center().y - btn_h * 0.5;
-                let cancel_x = row.right() - 12.0 * vs - cancel_w;
-                if !d.verifying() {
-                    let pause_r = Rect::from_min_size(pos2(cancel_x - 8.0 * vs - pause_w, btn_y), vec2(pause_w, btn_h));
-                    if steam_download_action_btn(bp, ui, Id::unique(("bp-dl-pause", id)), pause_r, Some(pause_icon), pause_label, true, vs).activated {
-                        f.app.client.send(if d.paused { Command::ResumeDownload { app_id: id } } else { Command::PauseDownload { app_id: id } });
-                    }
-                }
-                let cancel_r = Rect::from_min_size(pos2(cancel_x, btn_y), vec2(cancel_w, btn_h));
-                if steam_download_action_btn(bp, ui, Id::unique(("bp-dl-cancel", id, d.verifying())), cancel_r, Some(icons::X), cancel_label, false, vs).activated {
-                    cancel_transfer(bp, ui, f, id, d.verifying());
-                }
-            }
-            bp.bg_want = bp.bg_want.or(Some(id));
-            y = row.bottom() + 6.0 * vs;
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if d.paused {
-                if let Some(reason) = crate::builtin::downloads::held_ui::pause_error(&f.app.state.held, id) {
-                    y = paint::wrapped(&p, pos2(dl_left, y), &reason, w::font(15.0 * vs), SpPalette::AMBER, dl_width, 4).bottom() + 10.0 * vs;
-                }
-            }
-            continue;
-        }
+    for (n, d) in active.iter().enumerate() {
         let card = Rect::from_min_size(pos2(left, y), vec2(width, 210.0 * s));
         let (k, dy) = appear_motion(ui, bp, n, reduced_motion);
         let card = card.translate(vec2(0.0, dy * s));
@@ -10766,64 +11063,35 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     {
         use crate::builtin::downloads::held_ui;
         let held = &f.app.state.held;
-        let (h_left, h_width, h_s) = if steam_skin { (dl_left, dl_width, vs) } else { (left, width, s) };
         if let Some(message) = held_ui::warning(held) {
-            if steam_skin {
-                let wr = Rect::from_min_size(pos2(h_left, y), vec2(h_width, 52.0 * h_s));
-                super::steam_ui::primitives::sp_warning_callout(&p, wr, message, false, h_s);
-                y = wr.bottom() + 12.0 * h_s;
-            } else {
-                y = paint::wrapped(&p, pos2(h_left, y), message, w::font(22.0 * h_s), f.t.away, h_width, 4).bottom() + 14.0 * h_s;
-            }
+            y = paint::wrapped(&p, pos2(left, y), message, w::font(22.0 * s), f.t.away, width, 4).bottom() + 14.0 * s;
             if held.unsaved && !held.unreadable {
-                let (r, hit) = if steam_skin {
-                    let bh = (44.0 * h_s).max(paint::MIN_HIT_TARGET_PX);
-                    let bw = (paint::text_width(&p, t!("Retry saving"), w::font_semibold(14.0 * h_s)) + 48.0 * h_s).max(140.0 * h_s).min(h_width);
-                    let rr = Rect::from_min_size(pos2(h_left, y), vec2(bw, bh));
-                    (rr, steam_download_action_btn(bp, ui, Id::unique("bp-save-downloads"), rr, Some(icons::REFRESH), t!("Retry saving"), false, h_s))
-                } else {
-                    button(bp, ui, f, Id::unique("bp-save-downloads"), pos2(h_left, y), 170.0 * h_s,
-                        Some(icons::REFRESH), t!("Retry saving"), Kind::Secondary, None)
-                };
+                let (r, hit) = button(bp, ui, f, Id::unique("bp-save-downloads"), pos2(left, y), 170.0 * s,
+                    Some(icons::REFRESH), t!("Retry saving"), Kind::Secondary, None);
                 if hit.activated { f.app.client.send(Command::RetryQueueSave); }
-                y = r.bottom() + 14.0 * h_s;
+                y = r.bottom() + 14.0 * s;
             }
         }
         if !held.is_empty() {
-            if steam_skin {
-                let hdr = Rect::from_min_size(pos2(h_left, y), vec2(h_width, 30.0 * h_s));
-                super::steam_skin_views::paint_download_section_header(&p, hdr, t!("Downloads on hold"), Some(held.rows.len()), None, h_s);
-                y = hdr.bottom() + 10.0 * h_s;
-            } else {
-                heading(ui, f, &mut y, t!("Downloads on hold"));
-            }
+            heading(ui, f, &mut y, t!("Downloads on hold"));
         }
         let visit = held_ui::enter(ui.ctx(), &f.app.state, true);
         for (n, card) in held_ui::cards(&f.app.state, visit.id).enumerate() {
-            let title_col = if steam_skin { super::steam_skin::SpPalette::HIGH_EMPHASIS } else { f.t.text };
-            let warn_col = if steam_skin { super::steam_skin::SpPalette::AMBER } else { f.t.away };
-            let loc_col = if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_11 } else { f.t.text_dim };
-            paint::line(&p, pos2(h_left, y), Align2::LEFT_TOP, &card.title, w::font_bold((if steam_skin { 18.0 } else { 25.0 }) * h_s), title_col, h_width);
-            y += (if steam_skin { 26.0 } else { 36.0 }) * h_s;
-            y = paint::wrapped(&p, pos2(h_left, y), &card.detail, w::font((if steam_skin { 14.5 } else { 21.0 }) * h_s), warn_col, h_width, 4).bottom() + 6.0 * h_s;
-            y = paint::wrapped(&p, pos2(h_left, y), &card.location, w::font((if steam_skin { 13.0 } else { 19.0 }) * h_s), loc_col, h_width, 256).bottom() + 12.0 * h_s;
+            paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &card.title, w::font_bold(25.0 * s), f.t.text, width);
+            y += 36.0 * s;
+            y = paint::wrapped(&p, pos2(left, y), &card.detail, w::font(21.0 * s), f.t.away, width, 4).bottom() + 6.0 * s;
+            y = paint::wrapped(&p, pos2(left, y), &card.location, w::font(19.0 * s), f.t.text_dim, width, 256).bottom() + 12.0 * s;
             // Keep the first button under the controller when the row
             // changes. Its next step is Back, never destructive confirmation.
             let first = Id::unique(("bp-held-first", card.row_id));
-            let mut x = h_left;
+            let mut x = left;
             let mut bottom = y;
             for (i, (action, label)) in card.buttons.iter().enumerate() {
                 let key = if i == 0 { first } else { Id::unique(("bp-held", card.ticket, i)) };
                 if i == 0 && n == 0 && active.is_empty() { bp.preferred = Some(key); }
-                let (rect, hit) = if steam_skin {
-                    let bh = (44.0 * h_s).max(paint::MIN_HIT_TARGET_PX);
-                    let wdt = (paint::text_width(&p, label, w::font_semibold(13.5 * h_s)) + 36.0 * h_s).max(120.0 * h_s).min(h_width);
-                    if x > h_left && x + wdt > h_left + h_width { x = h_left; y = bottom + 8.0 * h_s; }
-                    let r = Rect::from_min_size(pos2(x, y), vec2(wdt, bh));
-                    (r, steam_download_action_btn(bp, ui, key, r, None, label, false, h_s))
-                } else {
-                    let wdt = paint::pill_width(ui, false, label, h_s).max(170.0 * h_s);
-                    if x > h_left && x + wdt > h_left + h_width { x = h_left; y = bottom + 10.0 * h_s; }
+                let (rect, hit) = {
+                    let wdt = paint::pill_width(ui, false, label, s).max(170.0 * s);
+                    if x > left && x + wdt > left + width { x = left; y = bottom + 10.0 * s; }
                     button(bp, ui, f, key, pos2(x, y), wdt, None, label, Kind::Secondary, None)
                 };
                 if hit.activated {
@@ -10831,218 +11099,97 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     let command = Command::HeldDownload { ticket: card.ticket, visit: visit.id, action: *action };
                     visit.send(command, |cmd| f.app.client.send(cmd));
                 }
-                x = rect.right() + 12.0 * h_s;
+                x = rect.right() + 12.0 * s;
                 bottom = bottom.max(rect.bottom());
             }
-            y = bottom + 22.0 * h_s;
+            y = bottom + 22.0 * s;
         }
     }
 
-
-
     // Queued downloads with controller-friendly Move Up / Move Down / Remove!
     if !queue.is_empty() {
-        y += 14.0 * vs;
-        if steam_skin {
-            use super::steam_skin_views as ssv;
-            let header_rect = Rect::from_min_size(pos2(dl_left, y), vec2(dl_width, 30.0 * vs));
-            let row_h = (ssv::DOWNLOADS_ROW_HEIGHT_CSS * vs).max(ssv::MIN_INTERACTIVE_HEIGHT + 20.0 * vs);
-            let row_gap = 6.0 * vs;
-            let rows_start_y = header_rect.bottom() + 8.0 * vs;
-            let btn_h = (ssv::DOWNLOADS_ACTION_BTN_CSS * vs).max(ssv::MIN_INTERACTIVE_HEIGHT);
-            let sq_w = btn_h;
-            let mut row_layouts = Vec::with_capacity(queue.len());
-            let mut items = Vec::with_capacity(queue.len());
-            for (n, id) in queue.iter().enumerate() {
-                let ry = rows_start_y + n as f32 * (row_h + row_gap);
-                let container = Rect::from_min_size(pos2(dl_left, ry), vec2(dl_width, row_h));
-                let mut rl = ssv::layout_download_queue_row(container, vs);
-                let reserve = (290.0 * vs).min(container.width() * 0.45);
-                rl.text_rect.max.x = rl.text_rect.max.x.min(container.right() - reserve).max(rl.text_rect.left());
-                rl.action_rect = Rect::NOTHING;
-                row_layouts.push(rl);
-                let name = f.app.state.app_name(*id).unwrap_or_default().to_string();
-                items.push(ssv::QueueItemView {
-                    title: name,
-                    status_text: t!("Queued · position {n}", n = n + 1),
-                    size_text: String::new(),
-                    progress: None,
-                    bucket: ssv::DownloadQueueBucket::UpNext,
-                });
+        y += 14.0 * s;
+        heading(ui, f, &mut y, t!("Up next"));
+        for (n, id) in queue.iter().enumerate() {
+            let row = Rect::from_min_size(pos2(left, y), vec2(width, 116.0 * s));
+            p.rect_filled(row, paint::radius(14.0 * s), Color32::from_black_alpha(80));
+            let art_r = Rect::from_min_size(row.min + vec2(14.0 * s, 12.0 * s), vec2(198.0 * s, 92.0 * s));
+            if !w::paint_cover(ui, art_r, &art::header(*id), paint::radius(10.0 * s)) {
+                paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
             }
-            let sec_layout = ssv::QueueSectionLayout {
-                bucket: ssv::DownloadQueueBucket::UpNext,
-                header_rect,
-                rows: row_layouts,
+            let name = f.app.state.app_name(*id).unwrap_or_default().to_string();
+            paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, &name, w::font_semibold(24.0 * s), f.t.text, (width - 660.0 * s).max(160.0 * s));
+            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, t!("Queued · position {n}", n = n + 1), w::font(18.0 * s), f.t.text_dim);
+
+            let rm_label = t!("Remove");
+            let rm_w = paint::pill_width(ui, true, rm_label, s);
+            let rm_x = row.right() - 20.0 * s - rm_w;
+            let mut left_x = rm_x;
+            let dn_x = if n + 1 < queue.len() {
+                let dn_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
+                left_x -= dn_w + 10.0 * s;
+                Some((left_x, dn_w))
+            } else {
+                None
             };
-            ssv::paint_queue_section(&p, &sec_layout, &items, vs);
-            y = rows_start_y;
-            for (n, (id, row_layout)) in queue.iter().zip(sec_layout.rows.iter()).enumerate() {
-                let row = row_layout.container;
-                let art_r = row_layout.art_rect;
-                if !w::paint_cover(ui, art_r, &art::header(*id), egui::CornerRadius::ZERO) {
-                    paint::skeleton(ui, &f.t, art_r, egui::CornerRadius::ZERO);
-                }
-                let btn_y = row.center().y - btn_h * 0.5;
-                let rm_label = t!("Remove");
-                let rm_w = (paint::text_width(&p, rm_label, w::font_semibold(13.0 * vs)) + 42.0 * vs).max(sq_w);
-                let rm_x = row.right() - 12.0 * vs - rm_w;
-                let mut left_x = rm_x;
-                let dn_x = if n + 1 < queue.len() {
-                    left_x -= sq_w + 8.0 * vs;
-                    Some((left_x, sq_w))
-                } else {
-                    None
-                };
-                let up_x = if n > 0 {
-                    left_x -= sq_w + 8.0 * vs;
-                    Some((left_x, sq_w))
-                } else {
-                    None
-                };
-                let open_x = if up_x.is_none() && dn_x.is_none() {
-                    let open_label = t!("Game details");
-                    let open_w = (paint::text_width(&p, open_label, w::font_semibold(13.0 * vs)) + 42.0 * vs).max(sq_w);
-                    left_x -= open_w + 8.0 * vs;
-                    Some((left_x, open_w, open_label))
-                } else {
-                    None
-                };
-                if n == 0 && bp.preferred.is_none() {
-                    bp.preferred = Some(downloads_queue_default_focus(queue.len(), n, *id));
-                }
-                if let Some((x, w)) = up_x {
-                    let r = Rect::from_min_size(pos2(x, btn_y), vec2(w, btn_h));
-                    let up_hit = steam_download_action_btn(bp, ui, Id::unique(("bp-q-up", *id)), r, Some(icons::CARET_UP), "", false, vs);
-                    if up_hit.activated {
-                        let mut next = queue.clone();
-                        next.swap(n - 1, n);
-                        f.app.client.send(Command::ReorderDownloads(next));
-                    }
-                }
-                if let Some((x, w)) = dn_x {
-                    let r = Rect::from_min_size(pos2(x, btn_y), vec2(w, btn_h));
-                    let dn_hit = steam_download_action_btn(bp, ui, Id::unique(("bp-q-down", *id)), r, Some(icons::CARET_DOWN), "", false, vs);
-                    if dn_hit.activated {
-                        let mut next = queue.clone();
-                        next.swap(n, n + 1);
-                        f.app.client.send(Command::ReorderDownloads(next));
-                    }
-                }
-                if let Some((x, w, open_label)) = open_x {
-                    let r = Rect::from_min_size(pos2(x, btn_y), vec2(w, btn_h));
-                    let open_hit = steam_download_action_btn(bp, ui, Id::unique(("bp-q-open", *id)), r, Some(icons::INFO), open_label, true, vs);
-                    if open_hit.activated {
-                        open_game(bp, f, *id);
-                    }
-                }
-                let rm_r = Rect::from_min_size(pos2(rm_x, btn_y), vec2(rm_w, btn_h));
-                let rm_hit = steam_download_action_btn(bp, ui, Id::unique(("bp-q-remove", *id)), rm_r, Some(icons::TRASH), rm_label, false, vs);
-                if rm_hit.activated {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    download_queue::review(bp, ui, f, *id, true);
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    f.app.client.send(Command::CancelDownload { app_id: *id });
-                }
-                y = row.bottom() + row_gap;
-            }
-        } else {
-            heading(ui, f, &mut y, t!("Up next"));
-            for (n, id) in queue.iter().enumerate() {
-                let row = Rect::from_min_size(pos2(left, y), vec2(width, 116.0 * s));
-                p.rect_filled(row, paint::radius(14.0 * s), Color32::from_black_alpha(80));
-                let art_r = Rect::from_min_size(row.min + vec2(14.0 * s, 12.0 * s), vec2(198.0 * s, 92.0 * s));
-                if !w::paint_cover(ui, art_r, &art::header(*id), paint::radius(10.0 * s)) {
-                    paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
-                }
-                let name = f.app.state.app_name(*id).unwrap_or_default().to_string();
-                paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, &name, w::font_semibold(24.0 * s), f.t.text, (width - 660.0 * s).max(160.0 * s));
-                p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, t!("Queued · position {n}", n = n + 1), w::font(18.0 * s), f.t.text_dim);
+            let up_x = if n > 0 {
+                let up_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
+                left_x -= up_w + 10.0 * s;
+                Some((left_x, up_w))
+            } else {
+                None
+            };
+            let open_x = if up_x.is_none() && dn_x.is_none() {
+                let open_label = t!("Game details");
+                let open_w = paint::pill_width(ui, true, open_label, s);
+                left_x -= open_w + 10.0 * s;
+                Some((left_x, open_w, open_label))
+            } else {
+                None
+            };
 
-                let rm_label = t!("Remove");
-                let rm_w = paint::pill_width(ui, true, rm_label, s);
-                let rm_x = row.right() - 20.0 * s - rm_w;
-                let mut left_x = rm_x;
-                let dn_x = if n + 1 < queue.len() {
-                    let dn_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
-                    left_x -= dn_w + 10.0 * s;
-                    Some((left_x, dn_w))
-                } else {
-                    None
-                };
-                let up_x = if n > 0 {
-                    let up_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
-                    left_x -= up_w + 10.0 * s;
-                    Some((left_x, up_w))
-                } else {
-                    None
-                };
-                let open_x = if up_x.is_none() && dn_x.is_none() {
-                    let open_label = t!("Game details");
-                    let open_w = paint::pill_width(ui, true, open_label, s);
-                    left_x -= open_w + 10.0 * s;
-                    Some((left_x, open_w, open_label))
-                } else {
-                    None
-                };
-
-                // Register non-destructive actions BEFORE Remove so default focus NEVER
-                // lands on Remove (s45-w9 safe focus).
-                if n == 0 && bp.preferred.is_none() {
-                    bp.preferred = Some(downloads_queue_default_focus(queue.len(), n, *id));
-                }
-                if let Some((x, w)) = up_x {
-                    let (_, up_hit) = button(bp, ui, f, Id::unique(("bp-q-up", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_UP), "", Kind::Secondary, None);
-                    if up_hit.activated {
-                        let mut next = queue.clone();
-                        next.swap(n - 1, n);
-                        f.app.client.send(Command::ReorderDownloads(next));
-                    }
-                }
-                if let Some((x, w)) = dn_x {
-                    let (_, dn_hit) = button(bp, ui, f, Id::unique(("bp-q-down", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_DOWN), "", Kind::Secondary, None);
-                    if dn_hit.activated {
-                        let mut next = queue.clone();
-                        next.swap(n, n + 1);
-                        f.app.client.send(Command::ReorderDownloads(next));
-                    }
-                }
-                if let Some((x, w, open_label)) = open_x {
-                    let (_, open_hit) = button(bp, ui, f, Id::unique(("bp-q-open", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::INFO), open_label, Kind::Primary, None);
-                    if open_hit.activated {
-                        open_game(bp, f, *id);
-                    }
-                }
-                let (_, rm_hit) = button(bp, ui, f, Id::unique(("bp-q-remove", *id)), pos2(rm_x, row.center().y - 36.0 * s), rm_w, Some(icons::TRASH), rm_label, Kind::Secondary, None);
-                if rm_hit.activated {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    download_queue::review(bp, ui, f, *id, true);
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    f.app.client.send(Command::CancelDownload { app_id: *id });
-                }
-                y += 116.0 * s + 14.0 * s;
+            // Register non-destructive actions BEFORE Remove so default focus NEVER
+            // lands on Remove (s45-w9 safe focus).
+            if n == 0 && bp.preferred.is_none() {
+                bp.preferred = Some(downloads_queue_default_focus(queue.len(), n, *id));
             }
+            if let Some((x, w)) = up_x {
+                let (_, up_hit) = button(bp, ui, f, Id::unique(("bp-q-up", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_UP), "", Kind::Secondary, None);
+                if up_hit.activated {
+                    let mut next = queue.clone();
+                    next.swap(n - 1, n);
+                    f.app.client.send(Command::ReorderDownloads(next));
+                }
+            }
+            if let Some((x, w)) = dn_x {
+                let (_, dn_hit) = button(bp, ui, f, Id::unique(("bp-q-down", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_DOWN), "", Kind::Secondary, None);
+                if dn_hit.activated {
+                    let mut next = queue.clone();
+                    next.swap(n, n + 1);
+                    f.app.client.send(Command::ReorderDownloads(next));
+                }
+            }
+            if let Some((x, w, open_label)) = open_x {
+                let (_, open_hit) = button(bp, ui, f, Id::unique(("bp-q-open", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::INFO), open_label, Kind::Primary, None);
+                if open_hit.activated {
+                    open_game(bp, f, *id);
+                }
+            }
+            let (_, rm_hit) = button(bp, ui, f, Id::unique(("bp-q-remove", *id)), pos2(rm_x, row.center().y - 36.0 * s), rm_w, Some(icons::TRASH), rm_label, Kind::Secondary, None);
+            if rm_hit.activated {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                download_queue::review(bp, ui, f, *id, true);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                f.app.client.send(Command::CancelDownload { app_id: *id });
+            }
+            y += 116.0 * s + 14.0 * s;
         }
     }
 
     // Available game updates (matching desktop Downloads).
     if !updates.is_empty() {
-        y += DOWNLOADS_INSET * vs;
-        let update_heading = if steam_skin {
-            let hdr = Rect::from_min_size(pos2(dl_left, y), vec2(dl_width, 30.0 * vs));
-            super::steam_skin_views::paint_download_section_header(
-                &p,
-                hdr,
-                super::steam_skin_views::DownloadQueueBucket::Scheduled.label(),
-                Some(updates.len()),
-                Some(t!("Automatic updates")),
-                vs,
-            );
-            y = hdr.bottom() + 10.0 * vs;
-            hdr
-        } else {
-            heading(ui, f, &mut y, &t!("Updates available ({n})", n = updates.len()))
-        };
+        y += DOWNLOADS_INSET * s;
+        let update_heading = heading(ui, f, &mut y, &t!("Updates available ({n})", n = updates.len()));
         let updates_first = active.is_empty() && queue.is_empty();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (view, armed) = crate::builtin::library::Library::update_controls(
@@ -11058,17 +11205,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let all_id = view.with("all");
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let all_id = Id::unique("bp-dl-update-all");
-            let (all_rect, all_hit) = if steam_skin {
-                let btn_h = (super::steam_skin_views::DOWNLOADS_ACTION_BTN_CSS * vs)
-                    .max(super::steam_skin_views::MIN_INTERACTIVE_HEIGHT);
-                let label = t!("Update all");
-                let btn_w = (paint::text_width(&p, label, w::font_semibold(13.0 * vs)) + 48.0 * vs).max(120.0 * vs);
-                let r = Rect::from_min_size(pos2(dl_left, y), vec2(btn_w, btn_h));
-                let hit = steam_download_action_btn(bp, ui, all_id, r, Some(icons::DOWNLOAD), label, true, vs);
-                (r, hit)
-            } else {
-                button(bp, ui, f, all_id, pos2(left, y), 0.0, Some(icons::DOWNLOAD), t!("Update all"), Kind::Primary, None)
-            };
+            let (all_rect, all_hit) = button(bp, ui, f, all_id, pos2(left, y), 0.0, Some(icons::DOWNLOAD), t!("Update all"), Kind::Primary, None);
             if updates_first && all_hit.focused {
                 reveal_first_update(bp, ui, f, top, update_heading, all_rect, all_id);
             }
@@ -11082,7 +11219,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *uid, lib_path));
                 }
             }
-            y = all_rect.bottom() + if steam_skin { 10.0 * vs } else { 16.0 * s };
+            y = all_rect.bottom() + 16.0 * s;
         }
         for (n, (uid, name, size, lib_path, required)) in updates.iter().enumerate() {
             let status = if *required {
@@ -11096,82 +11233,34 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let row_id = view.with((*uid, lib_path));
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let (row_id, may_send) = (Id::unique(("bp-upd-go", *uid, lib_path)), true);
-            if steam_skin {
-                use super::steam_skin_views as ssv;
-                let row_h = (ssv::DOWNLOADS_ROW_HEIGHT_CSS * vs).max(ssv::MIN_INTERACTIVE_HEIGHT + 20.0 * vs);
-                let row = Rect::from_min_size(pos2(dl_left, y), vec2(dl_width, row_h));
-                let rl = ssv::layout_download_queue_row(row, vs);
-                p.rect_filled(row, egui::CornerRadius::ZERO, ssv::STEAM_SURFACE_ELEVATED);
-                p.rect_filled(rl.art_rect, egui::CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
-                if !w::paint_cover(ui, rl.art_rect, &art::header(*uid), egui::CornerRadius::ZERO) {
-                    paint::skeleton(ui, &f.t, rl.art_rect, egui::CornerRadius::ZERO);
-                }
-                let upd_label = t!("Update");
-                let btn_h = rl.action_rect.height().max(ssv::MIN_INTERACTIVE_HEIGHT);
-                let upd_w = (paint::text_width(&p, upd_label, w::font_semibold(13.0 * vs)) + 44.0 * vs).max(btn_h);
-                let button_rect = Rect::from_min_size(
-                    pos2(row.right() - 12.0 * vs - upd_w, row.center().y - btn_h * 0.5),
-                    vec2(upd_w, btn_h),
-                );
-                let text_w = (button_rect.left() - 16.0 * vs - rl.text_rect.left()).max(80.0 * vs);
-                let title_y = row.center().y - 12.0 * vs;
-                paint::line(&p, pos2(rl.text_rect.left(), title_y), Align2::LEFT_CENTER, name, w::font(18.0 * vs), ssv::STEAM_TEXT_PRIMARY, text_w);
-                let meta_ink = if *required { super::steam_skin::SpPalette::AMBER } else { ssv::STEAM_TEXT_MUTED };
-                paint::line(&p, pos2(rl.text_rect.left(), title_y + 22.0 * vs), Align2::LEFT_CENTER, &status, w::font_bold(11.5 * vs), meta_ink, text_w);
-                let hit = steam_download_action_btn(bp, ui, row_id, button_rect, Some(icons::DOWNLOAD), upd_label, true, vs);
-                if updates_first && n == 0 && hit.focused {
-                    reveal_first_update(bp, ui, f, top, update_heading, button_rect, row_id);
-                }
-                if hit.activated && may_send {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    { may_send = false; }
-                    let lib_path = lib_path.clone();
-                    with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *uid, lib_path));
-                }
-                y = row.bottom() + 6.0 * vs;
-            } else {
-                let row = Rect::from_min_size(pos2(left, y), vec2(width, 108.0 * s));
-                p.rect_filled(row, paint::radius(14.0 * s), Color32::from_black_alpha(75));
-                let art_r = Rect::from_min_size(row.min + vec2(14.0 * s, 10.0 * s), vec2(188.0 * s, 88.0 * s));
-                if !w::paint_cover(ui, art_r, &art::header(*uid), paint::radius(10.0 * s)) {
-                    paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
-                }
-                paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, name, w::font_semibold(23.0 * s), f.t.text, (width - 520.0 * s).max(160.0 * s));
-                p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, status, w::font(18.0 * s), f.t.away);
-                let upd_label = t!("Update");
-                let upd_w = paint::pill_width(ui, true, upd_label, s);
-                let (button_rect, hit) = button(bp, ui, f, row_id, pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
-                if updates_first && n == 0 && hit.focused {
-                    reveal_first_update(bp, ui, f, top, update_heading, button_rect, row_id);
-                }
-                if hit.activated && may_send {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    { may_send = false; }
-                    let lib_path = lib_path.clone();
-                    with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *uid, lib_path));
-                }
-                y += 108.0 * s + 12.0 * s;
+            let row = Rect::from_min_size(pos2(left, y), vec2(width, 108.0 * s));
+            p.rect_filled(row, paint::radius(14.0 * s), Color32::from_black_alpha(75));
+            let art_r = Rect::from_min_size(row.min + vec2(14.0 * s, 10.0 * s), vec2(188.0 * s, 88.0 * s));
+            if !w::paint_cover(ui, art_r, &art::header(*uid), paint::radius(10.0 * s)) {
+                paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
             }
+            paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, name, w::font_semibold(23.0 * s), f.t.text, (width - 520.0 * s).max(160.0 * s));
+            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, status, w::font(18.0 * s), f.t.away);
+            let upd_label = t!("Update");
+            let upd_w = paint::pill_width(ui, true, upd_label, s);
+            let (button_rect, hit) = button(bp, ui, f, row_id, pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);
+            if updates_first && n == 0 && hit.focused {
+                reveal_first_update(bp, ui, f, top, update_heading, button_rect, row_id);
+            }
+            if hit.activated && may_send {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { may_send = false; }
+                let lib_path = lib_path.clone();
+                with_library(f.app, f.actions, |lib, cx| lib.queue_update_game(cx, *uid, lib_path));
+            }
+            y += 108.0 * s + 12.0 * s;
         }
     }
 
     // Completed / failed transfers this session.
     if !completed.is_empty() {
-        y += 18.0 * vs;
-        if steam_skin {
-            let hdr = Rect::from_min_size(pos2(dl_left, y), vec2(dl_width, 30.0 * vs));
-            super::steam_skin_views::paint_download_section_header(
-                &p,
-                hdr,
-                super::steam_skin_views::DownloadQueueBucket::Completed.label(),
-                Some(completed.len()),
-                None,
-                vs,
-            );
-            y = hdr.bottom() + 10.0 * vs;
-        } else {
-            heading(ui, f, &mut y, t!("Download results"));
-        }
+        y += 18.0 * s;
+        heading(ui, f, &mut y, t!("Download results"));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         for d in &completed {
             download_queue::result_row(bp, ui, f, d, &mut y);
@@ -11190,54 +11279,14 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             } else {
                 icons::CHECK
             };
-            if steam_skin {
-                use super::steam_skin_views as ssv;
-                let row_h = (ssv::DOWNLOADS_ROW_HEIGHT_CSS * vs).max(ssv::MIN_INTERACTIVE_HEIGHT + 20.0 * vs);
-                let row = Rect::from_min_size(pos2(dl_left, y), vec2(dl_width, row_h));
-                let rl = ssv::layout_download_queue_row(row, vs);
-                let hit = bp.focus.item(ui, Id::unique(("bp-dl-done", d.app_id)), row, ui.clip_rect(), Place::Page);
-                let row_bg = if hit.focused { ssv::STEAM_SURFACE_HOVER } else { ssv::STEAM_SURFACE_ELEVATED };
-                p.rect_filled(row, egui::CornerRadius::ZERO, row_bg);
-                p.rect_filled(rl.art_rect, egui::CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
-                if !w::paint_cover(ui, rl.art_rect, &art::header(d.app_id), egui::CornerRadius::ZERO) {
-                    paint::skeleton(ui, &f.t, rl.art_rect, egui::CornerRadius::ZERO);
-                }
-                let title_y = row.center().y - 12.0 * vs;
-                paint::line(&p, pos2(rl.text_rect.left(), title_y), Align2::LEFT_CENTER, &name, w::font(18.0 * vs), ssv::STEAM_TEXT_PRIMARY, rl.text_rect.width());
-                let meta = ssv::format_download_meta(&[status, &ui::bytes(d.downloaded)]);
-                let meta_ink = if failed { super::steam_skin::SpPalette::AMBER } else { ssv::STEAM_TEXT_MUTED };
-                paint::line(&p, pos2(rl.text_rect.left(), title_y + 22.0 * vs), Align2::LEFT_CENTER, &meta, w::font_bold(11.5 * vs), meta_ink, rl.text_rect.width());
-                let act_r = paint::radius(2.0 * vs);
-                let (abg, aink) = if hit.focused {
-                    (super::steam_skin::SpPalette::FOCUS_BG, super::steam_skin::SpPalette::FOCUS_INK)
-                } else {
-                    (super::steam_skin::SpPalette::GREYNEUTRAL_8, super::steam_skin::SpPalette::HIGH_EMPHASIS)
-                };
-                p.rect_filled(rl.action_rect, act_r, abg);
-                p.text(rl.action_rect.center(), Align2::CENTER_CENTER, icon, w::font(16.0 * vs), aink);
-                if hit.focused {
-                    bp.focus.hide_ring();
-                    p.rect_stroke(
-                        row,
-                        egui::CornerRadius::ZERO,
-                        egui::Stroke::new((2.0 * vs).max(1.5), super::steam_skin::SpPalette::FOCUS_BG),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if hit.activated {
-                    open_game(bp, f, d.app_id);
-                }
-                y = row.bottom() + 6.0 * vs;
-            } else {
-                let rect = Rect::from_min_size(pos2(left, y), vec2(width, 62.0 * s));
-                if compact_row(bp, ui, f, Id::unique(("bp-dl-done", d.app_id)), rect, icon, &name, status).activated {
-                    open_game(bp, f, d.app_id);
-                }
-                y += 70.0 * s;
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, 62.0 * s));
+            if compact_row(bp, ui, f, Id::unique(("bp-dl-done", d.app_id)), rect, icon, &name, status).activated {
+                open_game(bp, f, d.app_id);
             }
+            y += 70.0 * s;
         }
     }
-    y - top + 30.0 * vs
+    y - top + 30.0 * s
 }
 
 // ---------- Friends ----------
@@ -14832,7 +14881,9 @@ mod steam_skin_screens_tests {
                     } else if target == row_id {
                         let _ = compact_row_with_theme(&mut bp, ui, &theme, 1.0, row_id, Rect::from_min_size(pos2(40.0, 140.0), vec2(520.0, 52.0)), icons::GEAR, "Settings", "Enabled");
                     } else {
-                        let _ = steam_download_action_btn(&mut bp, ui, dl_id, Rect::from_min_size(pos2(40.0, 220.0), vec2(160.0, 44.0)), Some(icons::PLAY), "Resume", false, 1.0);
+                        let row = Re5DownloadRow::new(dl_id, None, "Test title".into(), "Paused".into());
+                        let layout = re5_download_row_layout(0.0, screen.width(), 220.0, 1.0);
+                        let _ = re5_download_row(&mut bp, ui, layout, &row, 1.0, true, false);
                     }
                     if paint_ring {
                         bp.focus.paint_ring(ui, &theme, 1.0, 4.0, screen);
@@ -14867,8 +14918,8 @@ mod steam_skin_screens_tests {
 
         let (dl_wo, dl_white) = measure(true, dl_id, Kind::Secondary, false);
         let (dl_w, _) = measure(true, dl_id, Kind::Secondary, true);
-        assert_eq!(dl_w - dl_wo, 0, "SteamGameMode steam_download_action_btn must suppress focus.paint_ring");
-        assert!(dl_white, "SteamGameMode focused steam_download_action_btn must paint #FFFFFF FOCUS_BG");
+        assert_eq!(dl_w - dl_wo, 0, "SteamGameMode re5_download_row must suppress focus.paint_ring");
+        assert!(dl_white, "SteamGameMode focused re5_download_row must paint #FFFFFF FOCUS_BG");
 
         // AuroraDefault: zero regression — outer focus ring is still emitted for button & compact_row.
         for (name, kind) in [("Play", Kind::Play), ("Primary", Kind::Primary), ("Secondary", Kind::Secondary), ("Danger", Kind::Danger)] {
