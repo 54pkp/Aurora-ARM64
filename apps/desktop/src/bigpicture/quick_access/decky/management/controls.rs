@@ -253,7 +253,10 @@ pub(super) fn list(
     updates: UpdateCheckView<'_>,
     overlap: OverlapContext<'_>,
 ) -> Option<Intent> {
-    rows.heading(t!("Manage plugins"));
+    // The Steam management page already has the sticky Decky header.
+    if !super::mgmt_is_steam(rows) {
+        rows.heading(t!("Manage plugins"));
+    }
     if let Some(text) = message(notice) {
         rows.note(text);
     }
@@ -1095,7 +1098,7 @@ impl Review {
             return Decision::Cancel;
         }
         let Some(catalog) = catalog else { return Decision::Cancel };
-        rows.heading(t!("Confirm change"));
+        super::mgmt_heading(rows, t!("Confirm change"));
         match (self.choice, selected) {
             (Choice::ClearQuarantine, _) => {
                 let PendingChange::ClearQuarantine(ticket) = &self.plan else { return Decision::Cancel };
