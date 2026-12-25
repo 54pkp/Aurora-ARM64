@@ -616,7 +616,7 @@ pub(crate) struct ActiveTopSectionLayout {
     pub top_rect: Rect,
     /// Left 55% (`HeroAndLogo` + `DownloadGraphWrapper`).
     pub left_rect: Rect,
-    /// Logo container inside left 55% (`left: 20 CSS, max-w: 530 CSS, height: 80%`).
+    /// Logo container inside left 55% (`left: 20 CSS, max-w: 530 CSS, height: 90%`).
     pub logo_rect: Rect,
     /// Lower 60% graph region inside left 55% (`margin-left: 100 CSS`).
     pub graph_rect: Rect,
@@ -654,7 +654,7 @@ pub(crate) fn layout_downloads_active_top_section(
     let logo_w = (left_rect.width() * 0.50)
         .min(530.0 * s)
         .min((left_rect.right() - logo_left).max(0.0));
-    let logo_h = left_rect.height() * 0.80;
+    let logo_h = left_rect.height() * 0.90;
     let logo_rect = safe_rect(
         pos2(logo_left, left_rect.center().y - logo_h * 0.5),
         vec2(logo_w, logo_h),
@@ -829,9 +829,9 @@ pub(crate) fn paint_downloads_hero_overlay_and_fade(
     p.add(Shape::mesh(mask));
 }
 
-/// Paint the frameless `100..180 CSS` fade-in 120-bar fine blue network graph
-/// (`rgba(26, 159, 255, 0.50)`) and lower-`60%` `#59BF40` `2px` disk polyline
-/// (`sp.js` `T` in `mod 29558`). ZERO outer border, ZERO card frame, ZERO grid lines.
+/// Paint the frameless 120-sample throughput plot (sp.js module 29558).
+/// The graph wrapper begins at 100 CSS px; the inner mask's 138..180 px
+/// stops are relative to that wrapper, not to the hero's left edge.
 pub(crate) fn paint_downloads_active_graph(
     p: &Painter,
     layout: &ActiveTopSectionLayout,
@@ -844,61 +844,46 @@ pub(crate) fn paint_downloads_active_graph(
         return;
     }
     let s = clamp_scale(scale);
-    let net_norm = normalize_throughput(net_bps, &[]);
-    let disk_norm = normalize_throughput(&[], disk_bps);
     let slots = DOWNLOADS_GRAPH_SAMPLES;
-    let slot_w = plot.width() / slots as f32;
-    let bar_w = (slot_w * 0.65).max(1.0);
-    let fade_start = layout.left_rect.left() + 100.0 * s;
-    let fade_end = layout.left_rect.left() + 180.0 * s;
-    let fade_span = (fade_end - fade_start).max(1.0);
-    let alpha_at = |x: f32| ((x - fade_start) / fade_span).clamp(0.0, 1.0);
+    let net_window = &net_bps[net_bps.len().saturating_sub(slots)..];
+    let disk_window = &disk_bps[disk_bps.len().saturating_sub(slots)..];
+    let net_norm = normalize_throughput(net_window, &[]);
+    let disk_norm = normalize_throughput(&[], disk_window);
+    // SVG viewBox is 120.5 x 120, stretched to the plot; GraphBar is one
+    // SVG unit wide, not a percentage of a CSS pixel or a rounded UI card.
+    let unit_x = plot.width() / (slots as f32 + 0.5);
+    let unit_y = plot.height() / 120.0;
+    let magnitude = |v: f32| (v * 1.10).min(1.0); // SVG's upper 20 units supply headroom.
+    let alpha_at = |x: f32| (((x - plot.left()) / s - 138.0) / 42.0).clamp(0.0, 1.0);
+    let p = p.with_clip_rect(plot.intersect(p.clip_rect()));
 
-    // 1. Fine 120-sample blue network bars aligned to the right edge (`rgba(26,159,255,0.50)`).
-    let net_len = net_norm.net_norm.len().min(slots);
-    let net_start_slot = slots - net_len;
-    let net_slice = &net_norm.net_norm[net_norm.net_norm.len().saturating_sub(slots)..];
-    for (i, &val) in net_slice.iter().enumerate() {
-        if val <= 0.0 {
+    let net_start_slot = slots - net_window.len();
+    for (i, &val) in net_norm.net_norm.iter().enumerate() {
+        let x = plot.left() + (net_start_slot + i) as f32 * unit_x;
+        let fade = alpha_at(x + unit_x * 0.5);
+        let bar_h = magnitude(val) * 100.0 * unit_y;
+        if fade <= 0.0 || bar_h < 0.5 {
             continue;
         }
-        let slot = net_start_slot + i;
-        let x = plot.left() + slot as f32 * slot_w;
-        let fade = alpha_at(x + bar_w * 0.5);
-        if fade <= 0.01 {
-            continue;
-        }
-        let bar_h = (val * plot.height()).clamp(0.0, plot.height());
-        if bar_h < 0.5 {
-            continue;
-        }
-        let bar = safe_rect(pos2(x, plot.bottom() - bar_h), vec2(bar_w, bar_h));
-        let col = Color32::from_rgba_unmultiplied(26, 159, 255, (128.0 * fade).round() as u8);
+        let bar = safe_rect(pos2(x, plot.bottom() - bar_h), vec2(unit_x, bar_h));
+        let col = Color32::from_rgba_unmultiplied(26, 159, 255, (127.5 * fade).round() as u8);
         p.rect_filled(bar, CornerRadius::ZERO, col);
     }
 
-    // 2. Lower 60% `#59BF40` `2px` disk polyline aligned to the right edge.
-    let disk_len = disk_norm.disk_norm.len().min(slots);
-    let disk_start_slot = slots - disk_len;
-    let disk_slice = &disk_norm.disk_norm[disk_norm.disk_norm.len().saturating_sub(slots)..];
-    if disk_slice.len() >= 2 && disk_slice.iter().any(|&v| v > 0.0) {
-        let stroke_w = (2.0 * s).max(1.5);
+    // DiskGraph occupies the lower 60% of the hero; its 2 CSS px stroke
+    // is non-scaling with the SVG viewBox. Align it to the network samples.
+    let disk_start_slot = slots - disk_window.len();
+    if disk_window.len() >= 2 && disk_norm.disk_norm.iter().any(|&v| v > 0.0) {
         let mut prev: Option<Pos2> = None;
-        for (i, &val) in disk_slice.iter().enumerate() {
-            let slot = disk_start_slot + i;
-            let cx = (plot.left() + (slot as f32 + 0.5) * slot_w).clamp(plot.left(), plot.right());
-            let cy = (plot.bottom() - val * plot.height()).clamp(plot.top(), plot.bottom());
-            let pt = pos2(cx, cy);
+        for (i, &val) in disk_norm.disk_norm.iter().enumerate() {
+            let cx = plot.left() + (disk_start_slot as f32 + i as f32 + 0.5) * unit_x;
+            let dist = ((magnitude(val) * 1000.0).round() * 0.1 - 1.0).max(0.0);
+            let pt = pos2(cx, plot.bottom() - dist * unit_y);
             if let Some(p0) = prev {
                 let fade = alpha_at((p0.x + pt.x) * 0.5);
-                if fade > 0.01 {
-                    let col = Color32::from_rgba_unmultiplied(
-                        89,
-                        191,
-                        64,
-                        (255.0 * fade).round() as u8,
-                    );
-                    p.line_segment([p0, pt], Stroke::new(stroke_w, col));
+                if fade > 0.0 {
+                    let col = Color32::from_rgba_unmultiplied(89, 191, 64, (255.0 * fade).round() as u8);
+                    p.line_segment([p0, pt], Stroke::new(2.0 * s, col));
                 }
             }
             prev = Some(pt);
@@ -3025,6 +3010,7 @@ mod tests {
         assert!((layout.right_rect.top() / s - 40.0).abs() < 0.1);
         assert!((layout.right_rect.height() / s - 200.0).abs() < 0.1);
         assert!((layout.graph_rect.height() / layout.left_rect.height() - 0.60).abs() < 1e-3);
+        assert!((layout.logo_rect.height() / layout.left_rect.height() - 0.90).abs() < 1e-3);
         assert!((layout.action_btn.width() / s - 36.0).abs() < 0.1);
         assert!((layout.action_btn.height() / s - 36.0).abs() < 0.1);
 
@@ -3150,6 +3136,81 @@ mod tests {
                 assert!(!txt.contains('⬇') && !txt.contains('ⓘ') && !txt.contains('▶'));
             }
         });
+    }
+
+    #[test]
+    fn w115_re8_downloads_graph_wrapper_owns_mask_and_svg_units() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = STEAMOS_VIEWS_DPR;
+        let top = Rect::from_min_size(pos2(23.0, 70.0), vec2(1850.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
+        let layout = layout_downloads_active_top_section(top, true, true, false, true, s);
+        let plot = layout.graph_rect;
+        let svg_w = plot.width() / 120.5;
+        let svg_h = plot.height() / 120.0;
+        let mut net = vec![9000.0; DOWNLOADS_GRAPH_SAMPLES + 1];
+        net[1..].fill(100.0); // Stale first sample is outside the 120-slot viewBox.
+        let disk = [10.0, 30.0, 20.0];
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_downloads_active_graph(ui.painter(), &layout, &net, &disk, s);
+        });
+        let mut bars = 0;
+        let mut has_fade = false;
+        let mut has_solid = false;
+        let mut disk_segments = 0;
+        for clipped in &out.shapes {
+            match &clipped.shape {
+                Shape::Rect(r) if r.fill.a() > 0 && r.fill.b() > r.fill.r() => {
+                    bars += 1;
+                    assert!((r.rect.width() - svg_w).abs() < 0.01);
+                    assert!((r.rect.height() - 100.0 * svg_h).abs() < 0.01);
+                    assert!(r.rect.center().x > plot.left() + 138.0 * s);
+                    assert_contains_rect(plot, r.rect, "network bar");
+                    if r.rect.center().x < plot.left() + 180.0 * s {
+                        has_fade |= r.fill.a() < 128;
+                    } else {
+                        has_solid |= r.fill.a() == 128;
+                    }
+                }
+                Shape::LineSegment { points, stroke } if stroke.color.g() > stroke.color.b() => {
+                    disk_segments += 1;
+                    assert!((stroke.width - 2.0 * s).abs() < 0.01);
+                    assert!(points.iter().all(|pt| plot.contains(*pt)));
+                }
+                _ => {}
+            }
+        }
+        assert!(bars > 0 && bars < DOWNLOADS_GRAPH_SAMPLES && has_fade && has_solid);
+        assert_eq!(disk_segments, disk.len() - 1);
+    }
+
+    #[test]
+    fn w115_re8_downloads_paused_hero_uses_same_button_with_play_vector() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = STEAMOS_VIEWS_DPR;
+        let top = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
+        let layout = layout_downloads_active_top_section(top, false, false, false, true, s);
+        let data = ActiveTopSectionData {
+            net_rate_text: "0 B/s".into(),
+            peak_rate_text: "12 MB/s".into(),
+            disk_rate_text: "0 B/s".into(),
+            throttle_text: None,
+            net_bar: None,
+            disk_bar: None,
+            fallback_status: Some("Paused".into()),
+            eta_text: None,
+            paused: true,
+        };
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_downloads_active_right_column(ui.painter(), &layout, &data, true, s, None);
+        });
+        assert!((layout.action_btn.width() / s - 36.0).abs() < 0.01);
+        assert_eq!(out.shapes.iter().filter(|clipped| matches!(&clipped.shape,
+            Shape::Rect(r) if r.rect == layout.action_btn && r.fill == SpPalette::FOCUS_BG)).count(), 1);
+        assert_eq!(out.shapes.iter().filter(|clipped| matches!(&clipped.shape,
+            Shape::Path(path) if path.fill == SpPalette::FOCUS_INK && path.points.len() == 3
+                && path.points.iter().all(|pt| layout.action_btn.contains(*pt)))).count(), 1);
     }
 
     #[test]
