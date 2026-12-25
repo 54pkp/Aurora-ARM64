@@ -1975,8 +1975,14 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn consent_is_revoked_without_a_draw_and_cannot_activate_the_picker() {
-        use crate::bigpicture::{BigPicture, quick_access::{QuickAccess, Section, SECTIONS}};
+        use crate::bigpicture::{BigPicture, focus::Place, quick_access::{QuickAccess, Section, SECTIONS}};
         let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font(17.5), w::font_medium(17.5), w::font_semibold(20.5), w::font_bold(24.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
         let tick = |bp: &mut BigPicture, state: &client::State, focused| {
             let raw = egui::RawInput { focused, ..Default::default() };
             let _ = ctx.run_logic(&raw, |ctx| bp.guard_launcher(ctx, true, state));
@@ -2006,9 +2012,40 @@ mod tests {
             qa.decky.host = Some(host);
             tick(&mut bp, &state, true);
             let qa = bp.quick_access.as_mut().unwrap();
+            // A guard tick alone does not make a newly selected body actionable.
+            assert!(qa.body_input_gate.blocked());
+            qa.input(&[(Press::A, false)], 0.5);
+            assert!(!qa.pending.press && !events.is_closed() && actions.is_empty());
+
+            // Paint the actual native consent controls with no activation.
+            // Only a visible, settled Deny row can arm the next input frame.
+            let viewport = Rect::from_min_size(pos2(0., 0.), vec2(500., 900.));
+            let deny = qa_id("decky-deny");
+            let mut visible = false;
+            let mut pointer_busy = true;
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), focused: true, ..Default::default() }, |ui| {
+                let focus = &mut qa.sections[Section::Decky.index()].focus;
+                focus.current = Some(deny);
+                focus.begin_drawer(ui, None, false, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &Theme::default(), focus, clip: viewport, span: viewport.x_range().shrink(20.),
+                    y: 16., s: 1., active: true, place: Place::Page, open_style: true,
+                };
+                assert!(qa.decky.host.as_mut().unwrap().review_sheet(&mut rows, "Fixture", "1.0", false).is_none());
+                focus.end(&[deny], deny);
+                let (rect, _) = focus.focused().unwrap();
+                visible = focus.current == Some(deny) && rect.is_positive() && viewport.contains_rect(rect)
+                    && ui.is_visible() && ui.opacity() >= 0.99 && ui.is_rect_visible(rect);
+                pointer_busy = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+            });
+            assert!(!output.shapes.is_empty() && visible && !pointer_busy);
+            let tab = qa.active_steam_tab();
+            qa.body_input_gate.presented(tab, qa.tab_motion.slide.is_none(), visible, pointer_busy);
+            assert!(!qa.body_input_gate.blocked() && !qa.pending.press && actions.is_empty());
             qa.input(&[(Press::A, false)], 1.);
             assert!(qa.pending.press && !events.is_closed());
 
+            // Neither a redraw nor a release may be required to revoke consent.
             state.steam_id = account;
             tick(&mut bp, &state, focused);
             assert!(events.is_closed() && actions.is_closed() && actions.is_empty());
