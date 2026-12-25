@@ -268,6 +268,16 @@ class Results(unittest.TestCase):
                 "private_cache_must_be_explicit_after_wrapping",
                 "a_writable_real_cwd_or_missing_mount_is_not_read_only",
             ),
+            ("client", "download::tests"): (
+                "w115_existing_stage_resume_only_for_cloud_without_transfer_or_play",
+            ),
+            ("depot", "install::owned_parts::tests"): (
+                "w115_exact_existing_resume_rehashes_and_commits",
+                "w115_missing_other_version_duplicate_and_lock_never_change_existing_bytes",
+                "w115_wrong_journal_or_path_index_size_and_bitmap_fail_closed",
+                "w115_stage_journal_part_links_tmp_extra_and_oversized_are_rejected",
+                "w115_preflight_race_and_cancel_keep_original_journal_and_parts",
+            ),
             ("client", "store::qa_transfers::tests"): (
                 "play_id_requires_a_canonical_nonzero_decimal_u32",
                 "private_play_requires_an_exclusive_scope_and_keeps_both_queue_modes",
@@ -329,7 +339,7 @@ class Results(unittest.TestCase):
         ui = re.search(r"(?m)^[ \t]+checked ui -p ui --lib -- ([^\n]+)$", workflow)
         self.assertIsNotNone(ui)
         self.assertIn("-p ui --lib --bin aurora --no-run", workflow)
-        filters = {"client": client[1].split(), "aurora": desktop[1].split(), "ui": ui[1].split()}
+        filters = {"client": client[1].split(), "depot": client[1].split(), "aurora": desktop[1].split(), "ui": ui[1].split()}
         for (suite, module), names in cases.items():
             for name in names:
                 exact = f"{module}::{name}"

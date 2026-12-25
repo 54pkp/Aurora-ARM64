@@ -17,6 +17,11 @@ REQUIRED = {
         "manage::tests::restore_rollback_leaves_replaced_public_names_untouched"
     ],
     "depot": [
+        "install::owned_parts::tests::w115_exact_existing_resume_rehashes_and_commits",
+        "install::owned_parts::tests::w115_missing_other_version_duplicate_and_lock_never_change_existing_bytes",
+        "install::owned_parts::tests::w115_wrong_journal_or_path_index_size_and_bitmap_fail_closed",
+        "install::owned_parts::tests::w115_stage_journal_part_links_tmp_extra_and_oversized_are_rejected",
+        "install::owned_parts::tests::w115_preflight_race_and_cancel_keep_original_journal_and_parts",
         "manifest::tests::steampipe_empty_regular_files_require_an_explicit_size_before_projection",
         "manifest::audit::tests::steampipe_empty_digest_requires_exact_eof_and_a_valid_regular_chunkless_layout",
         "manifest::audit::tests::steampipe_zero_sentinel_is_never_a_nonempty_digest",
@@ -34,6 +39,7 @@ REQUIRED = {
         "theme::tests::w114_osk_regular_family_preserves_custom_faces_and_balanced_fallback",
     ],
     "client": [
+        "download::tests::w115_existing_stage_resume_only_for_cloud_without_transfer_or_play",
         "pics::tests::w115_21074_previous_two_public_three_inline_reconfirm_once",
         "pics::tests::w115_same_batch_and_legacy_cache_do_not_supply_second_witness",
         "pics::tests::w115_poisoned_or_missing_retry_cannot_be_laundered_by_clean_denials",
