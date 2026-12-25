@@ -1869,13 +1869,6 @@ fn cached_media_caption(ui: &Ui, slot: &'static str, version: Id, make: impl FnO
     text
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SteamMediaOverlay {
-    SelectGame,
-    Filter,
-    Options,
-}
-
 #[derive(Default)]
 pub(in crate::bigpicture) struct Gallery {
     scope: Option<(u64, AppId, PathBuf)>,
@@ -3448,7 +3441,7 @@ enum MediaListEntry {
 
 /// SteamOS Game Mode 4-column `316.5×176` (`r=0px`) Local Media Gallery (`y = header_bottom + 16*vs = 56 CSS px`)
 /// + Dual-Card List view with date group headers (`16px fw=800 #67707B`) and game subheaders (`24×24` icon +
-/// `14px fw=500 #67707B`). Zero redundant top/bottom inline control bars: `Select Game (Y)`, `Filters (X)`,
+/// `14px fw=500 #67707B`). Zero redundant top/bottom inline control bars: `Select Game (X)`, `Filters (Y)`,
 /// and `Options (Start / F9)` live cleanly in Footer hints + centered `D01` context menu overlays.
 fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
     use super::super::steam_skin::SpPalette;
@@ -3894,7 +3887,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let mut open_fullscreen_req = false;
 
     // Footer & gamepad/keyboard overlay triggers:
-    // Y -> Select Game (D01), X -> Filter/Sort/Tab/Grid-List (D01), Start/F9/Right-Click -> Options (D01).
+    // X -> Select Game (D01), Y -> Filter/Sort/Tab/Grid-List (D01), Start/F9/Right-Click -> Options (D01).
     let f9_pressed = browse && ui.input(|i| i.key_pressed(egui::Key::F9));
     if let Some(idx) = open_options_for_tile {
         if idx != active_idx {
@@ -3903,14 +3896,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
         ui.ctx().request_repaint();
     } else if browse && same && !bp.focus.moved {
-        if f.start || f9_pressed {
-            bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
-            ui.ctx().request_repaint();
-        } else if f.y {
-            bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::SelectGame);
-            ui.ctx().request_repaint();
-        } else if f.x {
-            bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Filter);
+        if let Some(overlay) = SteamMediaOverlay::from_footer_buttons(f.x, f.y, f.start || f9_pressed) {
+            bp.media.open_steam_overlay(&mut bp.focus, overlay);
             ui.ctx().request_repaint();
         }
     }
@@ -3921,7 +3908,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         bp.media.page_step = 1;
     }
 
-    // Centered `D01` context menu overlays for Select Game (Y), Filter (X), and Options (Start).
+    // Centered `D01` context menu overlays for Select Game (X), Filter (Y), and Options (Start).
     if let Some(active_overlay) = bp.media.steam_overlay {
         let mut rows: Vec<MediaD01Row> = Vec::new();
         let caption = match active_overlay {

@@ -115,6 +115,74 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     }
 }
 
+// One binding contract for both the Steam media footer and its overlay
+// dispatch. Start/F9 (or a context click) retains priority over face buttons.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamMediaOverlay {
+    SelectGame,
+    Filter,
+    Options,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl SteamMediaOverlay {
+    fn from_footer_buttons(x: bool, y: bool, options: bool) -> Option<Self> {
+        if options { Some(Self::Options) }
+        else if x { Some(Self::SelectGame) }
+        else if y { Some(Self::Filter) }
+        else { None }
+    }
+
+    fn footer_label(self) -> String {
+        // Prefer the installed Steam catalog. Exact offline fallbacks for
+        // these tokens (RE extractor) cover all five supported locales.
+        use i18n::Lang::*;
+        let lang = i18n::language();
+        match self {
+            Self::SelectGame => i18n::steam_loc_or("#MediaManager_AppFilter_Footer", match lang {
+                English => "Select Game", SimplifiedChinese => "选择游戏", Russian => "Выбрать игру",
+                French => "Sélectionner le jeu", Spanish => "Seleccionar juego",
+            }),
+            Self::Filter => i18n::steam_loc_or("#MediaManager_FilterModal_Footer", match lang {
+                English => "Filter", SimplifiedChinese => "筛选", Russian => "Фильтровать",
+                French => "Filtrer", Spanish => "Filtrar",
+            }),
+            Self::Options => i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod re5_media_footer_tests {
+    use super::SteamMediaOverlay as Overlay;
+
+    #[test]
+    fn re5_media_footer_tokens_match_single_dispatch_and_priorities() {
+        for (x, y, options, expected) in [
+            (false, false, false, None),
+            (true, false, false, Some(Overlay::SelectGame)),
+            (false, true, false, Some(Overlay::Filter)),
+            (true, true, false, Some(Overlay::SelectGame)),
+            (false, false, true, Some(Overlay::Options)),
+            (true, false, true, Some(Overlay::Options)),
+            (false, true, true, Some(Overlay::Options)),
+            (true, true, true, Some(Overlay::Options)),
+        ] {
+            assert_eq!(Overlay::from_footer_buttons(x, y, options), expected);
+        }
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert_eq!(Overlay::from_footer_buttons(true, false, false).unwrap().footer_label(), "选择游戏");
+            assert_eq!(Overlay::from_footer_buttons(false, true, false).unwrap().footer_label(), "筛选");
+            assert_eq!(Overlay::Options.footer_label(), "选项");
+        });
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(Overlay::SelectGame.footer_label(), "Select Game");
+            assert_eq!(Overlay::Filter.footer_label(), "Filter");
+        });
+    }
+}
+
 /// What X does on this page, for the hints.
 pub fn x_hint(bp: &BigPicture) -> Option<String> {
     let steam_skin = matches!(
@@ -130,7 +198,7 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
             }
         }
         #[cfg(target_os = "linux")]
-        Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(t!("Filters").into()),
+        Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(SteamMediaOverlay::SelectGame.footer_label()),
         Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Options").into()),
         Page::HiddenGames(_) if steam_skin => Some(t!("Options").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -164,7 +232,7 @@ pub fn y_hint(bp: &BigPicture) -> Option<String> {
         Page::Tab(Tab::Library) => Some(t!("Sort").into()),
         Page::Tab(Tab::Home) if bp.home_manage.is_some_and(|(_, key, _)| bp.focus.current == Some(key)) => Some(t!("Manage").into()),
         #[cfg(target_os = "linux")]
-        Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(t!("Games").into()),
+        Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(SteamMediaOverlay::Filter.footer_label()),
         Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Manage Downloads").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(..) if steam_skin && !bp.library_search_open => {
@@ -10431,6 +10499,14 @@ fn re5_download_commands_ready(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
         && super::handoff::focused(ui.ctx())
 }
 
+fn re5_download_pill_rect(origin: egui::Pos2, pill_width: f32, s: f32) -> Rect {
+    Rect::from_min_size(origin + vec2(10.0 * s, 206.5 * s), vec2(pill_width, 30.5 * s))
+}
+
+fn re5_download_first_section_y(origin_y: f32, s: f32) -> f32 {
+    origin_y + (240.0 + 17.0) * s
+}
+
 fn re5_download_pill(bp: &mut BigPicture, ui: &Ui, f: &Frame, origin: egui::Pos2, width: f32, s: f32, browse: bool) {
     let p = ui.painter();
     let label = i18n::steam_loc_or("#Downloads_ManageDownloadsFor", "MANAGING DOWNLOADS FOR");
@@ -10439,7 +10515,7 @@ fn re5_download_pill(bp: &mut BigPicture, ui: &Ui, f: &Frame, origin: egui::Pos2
     let label_w = paint::text_width(p, &label, font.clone());
     let pill_w = (label_w + paint::text_width(p, &device, font.clone()) + 26.0 * s)
         .max(140.0 * s).min((width - 20.0 * s).max(0.0));
-    let rect = Rect::from_min_size(origin + vec2(10.0 * s, 206.5 * s), vec2(pill_w, 30.5 * s));
+    let rect = re5_download_pill_rect(origin, pill_w, s);
     let key = Id::unique("bp-dl-manage-downloads");
     let hit = browse.then(|| bp.focus.item(ui, key, rect, ui.clip_rect(), Place::Page));
     if hit.as_ref().is_some_and(|h| h.focused) {
@@ -10462,6 +10538,30 @@ fn re5_download_pill(bp: &mut BigPicture, ui: &Ui, f: &Frame, origin: egui::Pos2
     }
 }
 
+fn paint_re5_download_art(
+    ui: &Ui, rect: Rect, title: &str, s: f32, paint_cover: impl FnOnce() -> bool,
+) {
+    let p = ui.painter().with_clip_rect(rect);
+    p.rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_rgb(14, 20, 27));
+    if !paint_cover() && rect.is_positive() && !title.trim().is_empty() {
+        // A missing/loading cover has no pixels to display. Draw the actual
+        // row title, not a guessed name or replacement art. Do not obscure
+        // a successfully decoded image, even if that artwork is dark.
+        let ink = Color32::WHITE;
+        let inset = (8.0 * s).min(rect.width() * 0.15);
+        let mut job = egui::text::LayoutJob::simple(
+            title.to_owned(), w::font_semibold(13.0 * s), ink,
+            (rect.width() - 2.0 * inset).max(1.0),
+        );
+        job.halign = egui::Align::Center;
+        job.wrap.max_rows = 2;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        let galley = p.layout_job(job);
+        paint::line_galley(&p, rect.center(), Align2::CENTER_CENTER, title, galley, ink);
+    }
+}
+
 fn re5_download_row(
     bp: &mut BigPicture, ui: &Ui, layout: Re5DownloadRowLayout,
     row: &Re5DownloadRow, s: f32, browse: bool, request_options: bool,
@@ -10481,8 +10581,8 @@ fn re5_download_row(
             p.rect_filled(layout.row, egui::CornerRadius::ZERO, Color32::from_white_alpha(30));
         }
         if let Some(id) = row.app {
-            p.rect_filled(layout.art, egui::CornerRadius::ZERO, Color32::from_rgb(14, 20, 27));
-            let _ = w::paint_cover(ui, layout.art, &art::header(id), egui::CornerRadius::ZERO);
+            paint_re5_download_art(ui, layout.art, &row.title, s, ||
+                w::paint_cover(ui, layout.art, &art::header(id), egui::CornerRadius::ZERO));
         }
         let muted = Color32::from_rgb(139, 146, 154);
         paint::line(p, pos2(layout.text.left(), layout.row.top() + 30.0 * s), Align2::LEFT_CENTER,
@@ -10594,7 +10694,7 @@ fn steam_downloads(
     if !matches!(bp.page(), Page::Tab(Tab::Downloads)) {
         return f.view.height();
     }
-    let mut y = bounds.top() + (240.0 + 17.0) * s;
+    let mut y = re5_download_first_section_y(bounds.top(), s);
 
     if let Some(d) = active_download {
         let id = d.app_id;
@@ -10881,6 +10981,67 @@ mod re5_download_tests {
         let small = re5_download_row_layout(0.0, 800.0, 0.0, 1.3);
         assert!(small.art.right() <= small.text.left() && small.text.right() <= small.date.left());
         assert!(small.date.right() <= small.action.left());
+    }
+
+    #[test]
+    fn re5_download_standard_dpr_caps_only_ordinary_steam_geometry() {
+        for dpr in [1.0, 1.42] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0) / dpr);
+            let raw_scale = 1.766 / dpr;
+            let s = super::super::steam_skin_views::steam_views_css_scale(
+                screen, raw_scale, dpr, true, false,
+            );
+            let close = |a: f32, b: f32| assert!((a - b).abs() < 0.15, "{a} != {b}");
+            close(s * dpr, 1.42);
+            let pill = re5_download_pill_rect(screen.min, 140.0 * s, s);
+            close(pill.top() * dpr, 206.5 * 1.42);
+            close(pill.height() * dpr, 30.5 * 1.42);
+            let y = re5_download_first_section_y(screen.top(), s);
+            close((y + 12.5 * s) * dpr, 269.5 * 1.42);
+            let row = re5_download_row_layout(screen.left(), screen.width(), y, s);
+            close(row.art.width() * dpr, 193.12);
+            close(row.art.height() * dpr, 90.17);
+            close(row.action.width() * dpr, 51.12);
+            close(row.action.height() * dpr, 51.12);
+
+            // Respect explicit text scaling and high contrast; no raw scale
+            // replacement in the ordinary AuroraDefault download branch.
+            for (standard_text, high_contrast) in [(false, false), (true, true)] {
+                close(super::super::steam_skin_views::steam_views_css_scale(
+                    screen, raw_scale, dpr, standard_text, high_contrast,
+                ), raw_scale);
+            }
+        }
+    }
+
+    #[test]
+    fn re5_download_art_title_only_when_cover_unavailable_and_clipped() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let rect = re5_download_row_layout(0.0, screen.width(), 500.0, 1.42).art;
+        let title = "A long local game title that wraps or elides inside the header";
+        for ready in [false, true] {
+            let ctx = egui::Context::default();
+            let mut calls = 0;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_re5_download_art(ui, rect, title, 1.42, || { calls += 1; ready });
+            });
+            output.textures_delta.clear();
+            assert_eq!(calls, 1);
+            let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == title =>
+                    Some((shape.clip_rect, text.galley.size(), text.galley.rows.len())),
+                _ => None,
+            }).collect();
+            if ready {
+                assert!(texts.is_empty(), "ready dark cover must not acquire title overlay");
+            } else {
+                assert_eq!(texts.len(), 1);
+                let (clip, size, rows) = texts[0];
+                assert_eq!(clip, rect);
+                assert!(size.x <= rect.width() && size.y <= rect.height());
+                assert!(rows > 0 && rows <= 2);
+            }
+        }
     }
 
     #[test]
