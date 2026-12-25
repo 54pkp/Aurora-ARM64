@@ -166,6 +166,24 @@ impl SellDialog {
         }
     }
 
+    fn price_input(&mut self, ui: &mut Ui, steam_skin: bool) -> egui::Response {
+        let mut edit = egui::TextEdit::singleline(&mut self.pays)
+            .id_salt(("sell-price", self.edit_id))
+            .desired_width(120.0)
+            .margin(vec2(10.0, 6.0));
+        if steam_skin {
+            use crate::bigpicture::steam_skin::SpPalette;
+            // A clean editor has no monetary value. The label is display-only,
+            // so it cannot produce a quote, arm a review, or look like a bid.
+            edit = edit.hint_text(w::text(t!("Price"), 13.0, SpPalette::FIELD_LABEL));
+        }
+        let resp = ui.add(edit).with_edit_menu();
+        if resp.changed() {
+            self.prefill = None;
+        }
+        resp
+    }
+
     fn record_preview_telemetry(&mut self, preview: Option<client::market::SellerFeePreview>, reviewing: bool) {
         let Some(p) = preview else { return };
         let entry = (self.amount, p, reviewing);
@@ -1339,11 +1357,7 @@ impl Inventory {
             ui.add_enabled_ui(!sending && !reviewing, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(w::text(t!("Maximum buyer price"), 13.5, dim_col));
-                    let price_resp = ui.add(egui::TextEdit::singleline(&mut d.pays).id_salt(("sell-price", d.edit_id)).desired_width(120.0).margin(vec2(10.0, 6.0))).with_edit_menu();
-                    price_editing = price_resp.has_focus();
-                    if price_resp.changed() {
-                        d.prefill = None;
-                    }
+                    price_editing = d.price_input(ui, steam_skin).has_focus();
                     ui.label(w::text(model::currency(currency).0, 12.5, faint_col));
                 });
                 if d.max_amount > 1 {
@@ -2095,8 +2109,10 @@ mod write_tests {
         assert!(inv.activate_strip_sale(&state, retry).is_none());
         assert!(inv.sell.is_none() && inv.pending_sell.is_none());
         inv.full_in_flight.remove(&key); // simulate the full price receipt
-        state.market_prices.insert(key.clone(), Ok(MarketPrice { currency: 23, fee_rules: Some(fees::Rules {
-            minimum: 1, percent: 0.05, base: 0, game_default: 0.1 }), ..Default::default() }));
+        state.market_prices.insert(key.clone(), Ok(MarketPrice {
+            currency: 23, lowest_sell: Some(116), highest_buy: Some(112), fee_rules: Some(fees::Rules {
+                minimum: 1, percent: 0.05, base: 0, game_default: 0.1 }), ..Default::default()
+        }));
         let preview = inv.strip_sale(&state, 7).unwrap();
         assert_eq!(preview.kind, StripSaleKind::Preview);
         inv.selected = Some(99);
@@ -2106,10 +2122,36 @@ mod write_tests {
         assert!(inv.strip_sale(&state, 7).is_none());
         inv.search.clear();
         assert!(inv.activate_strip_sale(&state, preview).is_none());
-        let dialog = inv.sell.as_ref().unwrap();
+        let dialog = inv.sell.as_mut().unwrap();
         assert_eq!((dialog.owner, dialog.app, dialog.context, dialog.asset), (7, 440, 2, 15));
+        let first_edit_id = dialog.edit_id;
+        assert!(dialog.pays.is_empty() && dialog.prefill.is_none());
+        assert_eq!(parse_amount(&dialog.pays), None);
+        assert_eq!(dialog.steam_focus, SellModalAction::Cancel);
         assert!(dialog.review.is_none() && !dialog.sending && inv.pending_sell.is_none());
         assert!(inv.activate_strip_sale(&state, preview).is_none() && inv.pending_sell.is_none());
+
+        // Closing and opening a manual preview must not inherit a previous
+        // price, edit session, or action focus.
+        let dialog = inv.sell.as_mut().unwrap();
+        dialog.pays = "1.15".into();
+        dialog.steam_focus = SellModalAction::Primary;
+        inv.cancel_sell_draft();
+        assert!(inv.activate_strip_sale(&state, preview).is_none());
+        let reopened = inv.sell.as_ref().unwrap();
+        assert_ne!(reopened.edit_id, first_edit_id);
+        assert!(reopened.pays.is_empty() && reopened.prefill.is_none() && reopened.review.is_none());
+        assert_eq!(reopened.steam_focus, SellModalAction::Cancel);
+        assert!(inv.pending_sell.is_none());
+
+        inv.cancel_sell_draft();
+        let item = &state.inventories[&(7, 440, 2)].items[0];
+        let rules = state.market_fee_rules(440, &key.1).unwrap();
+        inv.open_sell(&state, item, item.amount, 440, rules, rules.game_default, Some(Prefill::BelowAsk(115)), 23);
+        let shortcut = inv.sell.as_ref().unwrap();
+        assert!(matches!(shortcut.prefill, Some(Prefill::BelowAsk(115))));
+        assert_eq!(parse_amount(&shortcut.pays), Some(115));
+        assert!(shortcut.review.is_none() && inv.pending_sell.is_none());
     }
 
     #[test]
@@ -2293,6 +2335,33 @@ mod w95_a7_n0708_ui_tests {
         }
         fn enter(&self, _span: &tracing::span::Id) {}
         fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn n0708_clean_steam_price_hint_is_not_a_quote_and_default_parity_holds() {
+        let rules = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.1 };
+        let render = |steam_skin, pays| {
+            let ctx = egui::Context::default();
+            let mut d = SellDialog::new(7, 440, 2, 15, "Fixture".into(), String::new(), None, 1, pays, 23, 0.1, "Fixture".into(), rules);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(!d.price_input(ui, steam_skin).changed());
+            });
+            output.textures_delta.clear();
+            let text = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (parse_amount(&d.pays), text)
+        };
+
+        let (clean, steam_text) = render(true, 0);
+        assert_eq!(clean, None);
+        assert!(steam_text.iter().any(|line| line == t!("Price")));
+        assert!(!render(false, 0).1.iter().any(|line| line == t!("Price")));
+        let (quoted, quoted_text) = render(true, 115);
+        assert_eq!(quoted, Some(115));
+        assert!(quoted_text.iter().any(|line| line == "1.15"));
+        assert!(!quoted_text.iter().any(|line| line == t!("Price")));
     }
 
     #[test]

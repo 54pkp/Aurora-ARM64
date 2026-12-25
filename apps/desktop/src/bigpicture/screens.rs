@@ -13173,6 +13173,12 @@ fn draw_inventory_focus_strip(
                      font_size: f32|
      -> bool {
         let hit = focus.item(ui, ctrl.id, rect, clip, Place::Page);
+        if steam_skin && ui.is_enabled()
+            && matches!(ctrl.action, InventoryControlAction::SelectItem { .. })
+            && let Some(response) = &hit.response
+        {
+            super::qa_state::record_focus_label(ctrl.id, response.rect, &ctrl.label);
+        }
         let clipped = ui.painter().with_clip_rect(clip.intersect(rect));
         let p = &clipped;
         let r = if steam_skin { 4.0 * s } else { rect.height() / 2.0 };
@@ -14015,6 +14021,52 @@ mod inventory_focus_tests {
         assert_eq!(step(Some(Dir::Up), 2.0), Some(primary[3].id));
         assert_eq!(step(Some(Dir::Up), 2.2), Some(primary[0].id));
         assert_eq!(step(Some(Dir::Up), 2.4), Some(bar_id));
+    }
+
+    #[test]
+    fn w98_steam_embedded_inventory_records_visible_card_at_real_focus_id() {
+        use crate::bigpicture::{qa_state, steam_skin_switch::ActiveSkin};
+
+        let owner = 90;
+        let target = parse_inventory_arg(Some("90/440"), owner);
+        let items = [(17, "Visible fixture A"), (19, "Visible fixture B")].map(|(asset_id, name)| {
+            model::InventoryItem { asset_id, name: name.into(), ..Default::default() }
+        });
+        let tiles = items.iter().map(|item| (item, 1)).collect::<Vec<_>>();
+        let (primary, cards) = build_inventory_controls(&target, owner, false, &[], Some((440, 2)), None, &tiles, None);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let area = Rect::from_min_max(pos2(24.0, 98.0), pos2(1256.0, 680.0));
+        let theme = ui::Theme::default();
+        for (steam_skin, qa_on, visible, expected) in [
+            (true, true, true, Some(cards[1].label.as_str())),
+            (true, true, false, None),
+            (true, false, true, None),
+            (false, true, true, None),
+        ] {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            }
+            let card_id = cards[1].id;
+            let mut focus = Focus::default();
+            focus.current = Some(card_id);
+            qa_state::begin_explicit_labels(qa_on);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if !visible {
+                    ui.set_clip_rect(Rect::from_min_size(screen.min, vec2(64.0, 64.0)));
+                }
+                focus.begin(ui, None, false);
+                let (_, activated) = draw_inventory_focus_strip(&mut focus, ui, &theme, 1.0, area, &primary, &cards);
+                assert!(activated.is_none());
+            });
+            out.textures_delta.clear();
+            let (rect, place) = focus.focused().expect("registered item under D-pad focus");
+            let label = qa_state::lookup_explicit_label(focus.current, rect);
+            qa_state::begin_explicit_labels(false);
+            assert_eq!(place, Place::Page);
+            assert_eq!(focus.current, Some(card_id));
+            assert_eq!(label.as_deref(), expected);
+        }
     }
 
     #[test]
