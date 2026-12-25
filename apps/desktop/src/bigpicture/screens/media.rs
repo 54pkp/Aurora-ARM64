@@ -127,6 +127,7 @@ enum EntrySource {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MediaEntry {
+    thumb_stamp: Option<FileStamp>,
     modified: SystemTime,
     name: std::ffi::OsString,
     size_bytes: u64,
@@ -207,6 +208,7 @@ struct Album {
     recordings_dir: Option<Arc<File>>,
     recordings_path: Option<PathBuf>,
     names: Vec<std::ffi::OsString>,
+    thumb_stamps: Vec<Option<FileStamp>>,
     modified: Vec<SystemTime>,
     sizes: Vec<u64>,
     durations: Vec<Option<u32>>,
@@ -464,8 +466,9 @@ fn scan_filtered_with_recordings(
                     let name = entry.file_name();
                     if !supported(Path::new(&name)) { continue; }
                     let Ok(meta) = entry.metadata() else { continue; };
-                    if stamp(&meta).is_none() { continue; }
+                    let Some(thumb_stamp) = stamp(&meta) else { continue; };
                     files.push(MediaEntry {
+                        thumb_stamp: Some(thumb_stamp),
                         modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                         name, size_bytes: meta.len(), duration_secs: None,
                         source: EntrySource::GameShots(game_shots.len()),
@@ -489,6 +492,7 @@ fn scan_filtered_with_recordings(
             if meta.is_file() {
                 let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 files.push(MediaEntry {
+                    thumb_stamp: entry_stamp(&entry.file_name(), &meta),
                     modified,
                     name: entry.file_name(),
                     size_bytes: meta.len(),
@@ -549,6 +553,7 @@ fn scan_filtered_with_recordings(
                     meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
                 };
                 files.push(MediaEntry {
+                    thumb_stamp: entry_stamp(&entry.file_name(), &meta),
                     modified,
                     name,
                     size_bytes: meta.len(),
@@ -567,6 +572,7 @@ fn scan_filtered_with_recordings(
 
     sort_entries(&mut files, order);
     let modified = files.iter().map(|entry| entry.modified).collect();
+    let thumb_stamps = files.iter().map(|entry| entry.thumb_stamp).collect();
     let sizes = files.iter().map(|entry| entry.size_bytes).collect();
     let durations = files.iter().map(|entry| entry.duration_secs).collect();
     let sources = files.iter().map(|entry| entry.source).collect();
@@ -578,6 +584,7 @@ fn scan_filtered_with_recordings(
         recordings_dir: recordings_dir.map(Arc::new),
         recordings_path,
         names,
+        thumb_stamps,
         modified,
         sizes,
         durations,
@@ -1069,15 +1076,16 @@ fn entry_stamp(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> Option<FileS
 }
 
 impl Album {
-    fn entry_dir(&self, idx: usize) -> Option<(&File, &Path)> {
+    fn entry_dir_handle(&self, idx: usize) -> Option<(&Arc<File>, &Path)> {
         match self.sources.get(idx).copied()? {
-            EntrySource::GameShots(i) => self.game_shots.get(i).map(|(f, p)| (f.as_ref(), p.as_path())),
-            EntrySource::Primary => self.dir.as_deref().map(|f| (f, self.path.as_path())),
-            EntrySource::Recordings => self
-                .recordings_dir
-                .as_deref()
-                .zip(self.recordings_path.as_deref()),
+            EntrySource::GameShots(i) => self.game_shots.get(i).map(|(f, p)| (f, p.as_path())),
+            EntrySource::Primary => self.dir.as_ref().map(|f| (f, self.path.as_path())),
+            EntrySource::Recordings => self.recordings_dir.as_ref().zip(self.recordings_path.as_deref()),
         }
+    }
+
+    fn entry_dir(&self, idx: usize) -> Option<(&File, &Path)> {
+        self.entry_dir_handle(idx).map(|(f, path)| (f.as_ref(), path))
     }
 
     fn entry_path(&self, idx: usize) -> Option<PathBuf> {
@@ -1109,13 +1117,14 @@ impl Album {
         if recording::TrimSourceStamp::read(path).ok()? != expected { return None; }
         if let Some(i) = self.names.iter().enumerate().position(|(i, n)|
             self.sources[i] == EntrySource::Recordings && n.as_os_str() == name) {
-            self.names.remove(i); self.modified.remove(i); self.sizes.remove(i);
+            self.names.remove(i); self.thumb_stamps.remove(i); self.modified.remove(i); self.sizes.remove(i);
             self.durations.remove(i); self.sources.remove(i);
         }
         let i = self.names.iter().enumerate().position(|(i, n)|
             compare_media(order, (modified, name), (self.modified[i], n)).is_lt())
             .unwrap_or(self.names.len());
-        self.names.insert(i, name.to_os_string()); self.modified.insert(i, modified);
+        self.names.insert(i, name.to_os_string()); self.thumb_stamps.insert(i, entry_stamp(name, &meta));
+        self.modified.insert(i, modified);
         self.sizes.insert(i, meta.len()); self.durations.insert(i, duration);
         self.sources.insert(i, EntrySource::Recordings);
         Some(())
@@ -1240,6 +1249,7 @@ impl Album {
                 Err(ShotError::Missing) => {
                     last_id = None;
                     self.names.remove(self.at);
+                    self.thumb_stamps.remove(self.at);
                     self.modified.remove(self.at);
                     if self.at < self.sizes.len() {
                         self.sizes.remove(self.at);
@@ -1261,6 +1271,7 @@ impl Album {
         self.label = display_name(&self.names, self.at);
         match outcome {
             Some(Ok((image, file_stamp, duration))) => {
+                self.thumb_stamps[self.at] = Some(file_stamp);
                 self.sizes[self.at] = file_stamp.2;
                 self.durations[self.at] = duration;
                 self.inspected = Some(file_stamp);
@@ -1312,6 +1323,7 @@ fn validated_share_copy_path(album: &Album) -> Option<String> {
 // Keep the source index paired with the presentation. Filtering an unsupported
 // or missing-provenance row must not retarget a later tile to another file.
 struct SteamMediaRow {
+    thumb: Option<CardThumbKey>,
     index: usize,
     app_id: Option<AppId>,
     modified: SystemTime,
@@ -1409,6 +1421,7 @@ fn build_steam_media_items(
                 String::new()
             };
             Some(SteamMediaRow {
+                thumb: album.thumb_stamps.get(index).copied().flatten().map(|stamp| CardThumbKey { path, stamp }),
                 index,
                 app_id,
                 modified,
@@ -1668,6 +1681,120 @@ fn take_clip_focus_index(
     paths.position(|path| path.as_deref() == Some(want.as_path()))
 }
 
+// Grid and list previews belong to a verified file, not its current position or basename.
+// Keep at most one eight-card page plus a small scroll-back LRU, with no album-wide decode.
+const CARD_THUMB_CAPACITY: usize = PAGE_SIZE + 4;
+const CARD_THUMB_WORKERS: usize = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CardThumbKey {
+    path: PathBuf,
+    stamp: FileStamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardThumbError { Unreadable, Corrupt, NoPreview }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardThumb {
+    Pending,
+    Failed(CardThumbError),
+    Ready(egui::TextureId, [usize; 2]),
+}
+
+impl CardThumb {
+    fn texture(self) -> Option<(egui::TextureId, [usize; 2])> {
+        match self { Self::Ready(id, size) => Some((id, size)), _ => None }
+    }
+
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Pending => Some(t!("Loading…")),
+            Self::Failed(CardThumbError::Unreadable) => Some(t!("Unavailable")),
+            Self::Failed(CardThumbError::Corrupt) => Some(t!("damaged")),
+            Self::Failed(CardThumbError::NoPreview) => Some(t!("Preview unavailable")),
+            Self::Ready(..) => None,
+        }
+    }
+}
+
+type CardThumbResult = Result<egui::ColorImage, CardThumbError>;
+
+fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
+    use CardThumbError::{Corrupt, NoPreview, Unreadable};
+    let name = key.path.file_name().ok_or(Unreadable)?;
+    let anchored = fd(dir).join(name);
+    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&anchored).map_err(|_| Unreadable)?;
+    let meta = file.metadata().map_err(|_| Unreadable)?;
+    if entry_stamp(name, &meta) != Some(key.stamp) { return Err(Unreadable); }
+    let image = if is_clip_file(Path::new(name)) {
+        let parent = key.path.parent().ok_or(Unreadable)?;
+        let src = resolve_validated_clip_path(parent, name, &meta).ok_or(Unreadable)?;
+        let image = match extract_or_load_clip_thumbnail(&src, key.stamp) {
+            Some(image) => image,
+            None if !local::media_manager::clip_has_media_payload(&mut file) => return Err(Corrupt),
+            None => return Err(NoPreview),
+        };
+        if resolve_validated_clip_path(parent, name, &meta).is_none() { return Err(Unreadable); }
+        image
+    } else {
+        Screenshots::decode_file(file, Some((384, 216))).map_err(|_| Corrupt)?
+    };
+    // Never return another item's pixels on disappearance or replacement during decode.
+    if std::fs::symlink_metadata(&anchored).ok().and_then(|m| entry_stamp(name, &m)) != Some(key.stamp) {
+        return Err(Unreadable);
+    }
+    Ok(image)
+}
+
+#[derive(Default)]
+struct CardThumbCache {
+    ready: std::collections::VecDeque<(CardThumbKey, Result<egui::TextureHandle, CardThumbError>)>,
+    pending: Vec<(CardThumbKey, oneshot::Receiver<CardThumbResult>)>,
+}
+
+impl CardThumbCache {
+    fn poll(&mut self, ctx: &egui::Context) {
+        for i in (0..self.pending.len()).rev() {
+            let result = match self.pending[i].1.try_recv() {
+                Ok(value) => value,
+                Err(oneshot::error::TryRecvError::Empty) => continue,
+                Err(oneshot::error::TryRecvError::Closed) => Err(CardThumbError::Unreadable),
+            };
+            let (key, _) = self.pending.swap_remove(i);
+            let result = result.map(|im| ctx.load_texture("local-media-thumb", im, egui::TextureOptions::LINEAR));
+            if self.ready.len() == CARD_THUMB_CAPACITY { self.ready.pop_front(); }
+            self.ready.push_back((key, result));
+        }
+    }
+
+    fn get_or_request(&mut self, key: &CardThumbKey, start: impl FnOnce(oneshot::Sender<CardThumbResult>)) -> CardThumb {
+        if let Some(i) = self.ready.iter().position(|(k, _)| k == key) {
+            let entry = self.ready.remove(i).expect("known LRU index");
+            let out = match &entry.1 {
+                Ok(tex) => CardThumb::Ready(tex.id(), tex.size()),
+                Err(error) => CardThumb::Failed(*error),
+            };
+            self.ready.push_back(entry);
+            return out;
+        }
+        if self.pending.len() < CARD_THUMB_WORKERS && !self.pending.iter().any(|(k, _)| k == key) {
+            let (tx, rx) = oneshot::channel();
+            self.pending.push((key.clone(), rx));
+            start(tx);
+        }
+        CardThumb::Pending
+    }
+}
+
+fn paint_card_status(p: &egui::Painter, rect: Rect, thumb: Option<CardThumb>, scale: f32) {
+    if let Some(label) = thumb.and_then(CardThumb::label) {
+        paint::line(p, rect.center(), Align2::CENTER_CENTER, label, w::font(13.0 * scale),
+            steam_skin_views::STEAM_TEXT_SECONDARY, (rect.width() - 8.0 * scale).max(1.0));
+    }
+}
+
 // Held by the gallery, invalidated with the album snapshot. It contains inert presentation
 // only: decode handles, write authorization, playback and trim identity are never cached here.
 struct MediaPagePaint {
@@ -1716,6 +1843,7 @@ pub(in crate::bigpicture) struct Gallery {
     pending: Option<oneshot::Receiver<Reply>>,
     album: Option<Album>,
     page_paint: Option<Arc<MediaPagePaint>>,
+    card_thumbs: CardThumbCache,
     texture: Option<egui::TextureHandle>,
     shot_error: Option<ShotError>,
     failed: bool,
@@ -1905,6 +2033,23 @@ fn carousel_owns_arrow(delta: i8, count: usize, modal: bool, fullscreen: bool,
 }
 
 impl Gallery {
+    // Called only for rectangles intersecting the clipped Steam viewport. No filesystem I/O
+    // on the paint thread and no fallback to the active full-screen texture or a neighbouring row.
+    fn visible_card_thumb(&mut self, row: &SteamMediaRow, app: &SteamApp, ctx: &egui::Context) -> CardThumb {
+        let Some(key) = &row.thumb else { return CardThumb::Failed(CardThumbError::NoPreview); };
+        let album = self.album.as_ref();
+        self.card_thumbs.get_or_request(key, |tx| {
+            let dir = album.and_then(|a| a.entry_dir_handle(row.index)).map(|(dir, _)| Arc::clone(dir));
+            let key = key.clone();
+            let wake = ctx.clone();
+            app._rt.spawn_blocking(move || {
+                if tx.is_closed() { return; }
+                let result = dir.ok_or(CardThumbError::Unreadable).and_then(|dir| decode_card_thumb(&dir, &key));
+                if tx.send(result).is_ok() { wake.request_repaint(); }
+            });
+        })
+    }
+
     fn page_paint(&mut self, same: bool, id: AppId, name: &str, window: PageWindow, count: usize) -> Arc<MediaPagePaint> {
         let album = self.album.as_ref().filter(|a| same && a.at < a.names.len());
         let valid = album.is_some();
@@ -2310,6 +2455,8 @@ impl Gallery {
                     }
                     self.failed = false;
                     self.page_paint = None;
+                    // A new scan may restore access to an unchanged file. Keep real, matching textures.
+                    self.card_thumbs.ready.retain(|(_, image)| image.is_ok());
                     self.album = Some(album);
                     match image {
                         Some(Ok(Some(im))) => {
@@ -3504,6 +3651,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         ui.ctx().request_repaint();
     }
 
+    if same && !page_items.is_empty() { bp.media.card_thumbs.poll(ui.ctx()); }
     let mut tile_play_origin: Option<Id> = None;
     let mut open_options_for_tile: Option<usize> = None;
     if !page_items.is_empty() {
@@ -3529,9 +3677,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     {
                         open_options_for_tile = Some(abs_idx);
                     }
-                    let tex = (abs_idx == active_idx)
-                        .then(|| bp.media.texture.as_ref().map(|t| (t.id(), t.size())))
-                        .flatten();
+                    let thumb = tile.rect.intersects(grid_clip)
+                        .then(|| bp.media.visible_card_thumb(row, f.app, ui.ctx()));
+                    let tex = thumb.and_then(CardThumb::texture);
                     steam_skin_views::paint_media_tile_with_texture(
                         &grid_p,
                         tile,
@@ -3541,21 +3689,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         tile_hit.focused,
                         scale,
                     );
-                    if abs_idx == active_idx
-                        && base_ready
-                        && tex.is_none()
-                        && (has_inspected || bp.media.shot_error.is_some())
-                    {
-                        paint::line(
-                            &grid_p,
-                            tile.rect.center(),
-                            Align2::CENTER_CENTER,
-                            t!("Preview unavailable"),
-                            w::font(14.0 * scale),
-                            steam_skin_views::STEAM_TEXT_SECONDARY,
-                            (tile.rect.width() - 16.0 * scale).max(1.0),
-                        );
-                    }
+                    paint_card_status(&grid_p, tile.rect, thumb, scale);
                     if browse && bp.media.selection_ready(same) && tile_hit.activated && !bp.focus.moved {
                         if abs_idx == active_idx && show_play {
                             tile_play_origin = Some(tile_id);
@@ -3614,9 +3748,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                             {
                                 open_options_for_tile = Some(abs_idx);
                             }
-                            let tex = (abs_idx == active_idx)
-                                .then(|| bp.media.texture.as_ref().map(|t| (t.id(), t.size())))
-                                .flatten();
+                            let thumb = layout.thumb_rect.intersects(grid_clip)
+                                .then(|| bp.media.visible_card_thumb(row, f.app, ui.ctx()));
+                            let tex = thumb.and_then(CardThumb::texture);
                             steam_skin_views::paint_media_list_row(
                                 &grid_p,
                                 layout,
@@ -3626,6 +3760,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                 tile_hit.focused,
                                 scale,
                             );
+                            paint_card_status(&grid_p, layout.thumb_rect, thumb, scale);
                             if browse
                                 && bp.media.selection_ready(same)
                                 && tile_hit.activated
@@ -4226,6 +4361,92 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn media_real_card_textures_keep_identity_across_focus_reorder_and_replacement() {
+        // Two different games can both publish 0001.png. No real user album or device is touched.
+        let tmp = tempfile::tempdir().unwrap();
+        for (game, color) in [(10, [255u8, 0, 0, 255]), (20, [0, 0, 255, 255])] {
+            let dir = location(tmp.path(), 7, game).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            image::RgbaImage::from_pixel(3, 2, image::Rgba(color)).save(dir.join("0001.png")).unwrap();
+        }
+        let scan_cards = || scan_filtered_with_recordings(tmp.path(), 7, 0, false, SortOrder::Name,
+            MediaTab::Screenshots, None).unwrap().unwrap();
+        let mut album = scan_cards();
+        let win = page_window(0, album.names.len(), PAGE_SIZE);
+        let rows = build_steam_media_items(&album, "Local", 0, win, MediaTab::Screenshots);
+        assert_eq!(rows.len(), 2);
+        let ctx = egui::Context::default();
+        let mut cache = CardThumbCache::default();
+        let keys: Vec<_> = rows.iter().map(|r| r.thumb.clone().unwrap()).collect();
+        assert_ne!(keys[0], keys[1]);
+        assert_eq!(keys[0].path.file_name(), keys[1].path.file_name());
+        for (r, key) in rows.iter().zip(&keys) {
+            let dir = album.entry_dir(r.index).unwrap().0;
+            assert_eq!(cache.get_or_request(key, |tx| {
+                let image = decode_card_thumb(dir, key).unwrap();
+                assert_eq!(image.pixels[0], if r.app_id == Some(10) { Color32::RED } else { Color32::BLUE });
+                tx.send(Ok(image)).unwrap();
+            }), CardThumb::Pending);
+        }
+        cache.poll(&ctx);
+        let texture = |cache: &mut CardThumbCache, key: &CardThumbKey| {
+            cache.get_or_request(key, |_| panic!("reloaded a hot card")).texture().unwrap()
+        };
+        let first = texture(&mut cache, &keys[0]);
+        let second = texture(&mut cache, &keys[1]);
+        assert_ne!(first.0, second.0);
+        album.at = 1;
+        let refocused = build_steam_media_items(&album, "Local", 0,
+            page_window(album.at, album.names.len(), PAGE_SIZE), MediaTab::Screenshots);
+        for row in refocused.iter().rev() {
+            assert_eq!(texture(&mut cache, row.thumb.as_ref().unwrap()), [first, second][row.index]);
+        }
+
+        // Same name, changed inode: a corrupt replacement cannot receive the old or neighbouring texture.
+        let bad = keys[0].path.with_extension("tmp");
+        std::fs::write(&bad, b"not an image").unwrap();
+        std::fs::rename(&bad, &keys[0].path).unwrap();
+        assert!(matches!(decode_card_thumb(album.entry_dir(rows[0].index).unwrap().0, &keys[0]),
+            Err(CardThumbError::Unreadable)));
+        let fresh = scan_cards();
+        let refreshed = build_steam_media_items(&fresh, "Local", 0, win, MediaTab::Screenshots);
+        let row = refreshed.iter().find(|r| r.thumb.as_ref().unwrap().path == keys[0].path).unwrap();
+        let new = row.thumb.as_ref().unwrap();
+        assert_ne!(new.stamp, keys[0].stamp);
+        assert_eq!(cache.get_or_request(new, |tx| {
+            tx.send(decode_card_thumb(fresh.entry_dir(row.index).unwrap().0, new)).unwrap();
+        }), CardThumb::Pending);
+        cache.poll(&ctx);
+        assert_eq!(cache.get_or_request(new, |_| panic!("retried a corrupt card")),
+            CardThumb::Failed(CardThumbError::Corrupt));
+        assert_eq!(texture(&mut cache, &keys[1]), second);
+    }
+
+    #[test]
+    fn media_card_work_and_retained_textures_are_bounded() {
+        let ctx = egui::Context::default();
+        let mut cache = CardThumbCache::default();
+        let key = |i| CardThumbKey { path: PathBuf::from(format!("/fixtures/{i}.png")),
+            stamp: FileStamp(1, i, 1, 0, 0) };
+        let mut jobs = Vec::new();
+        for i in 0..30 {
+            assert_eq!(cache.get_or_request(&key(i), |tx| jobs.push(tx)), CardThumb::Pending);
+        }
+        assert_eq!(jobs.len(), CARD_THUMB_WORKERS);
+        for tx in jobs { tx.send(Err(CardThumbError::Unreadable)).unwrap(); }
+        cache.poll(&ctx);
+        for i in 2..30 {
+            cache.get_or_request(&key(i), |tx| {
+                tx.send(Ok(egui::ColorImage::filled([1, 1], Color32::RED))).unwrap();
+            });
+            cache.poll(&ctx);
+        }
+        assert_eq!(cache.ready.len(), CARD_THUMB_CAPACITY);
+        assert!(!cache.ready.iter().any(|(k, _)| *k == key(1)));
+        assert!(cache.get_or_request(&key(29), |_| panic!()).texture().is_some());
+    }
+
+    #[test]
     fn w36a_media_grid_cache_survives_preview_but_not_page_tab_or_scope_changes() {
         let mut g = Gallery::default();
         let win = page_window(0, 10, PAGE_SIZE);
@@ -4422,6 +4643,7 @@ mod tests {
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
         let entry = |secs: SystemTime, name: &str| MediaEntry {
+            thumb_stamp: None,
             modified: secs,
             name: name.into(),
             size_bytes: 0,
