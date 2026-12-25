@@ -27,6 +27,7 @@ const TRACE_CAPACITY: usize = 256;
 struct Key {
     seq: u64,
     pass: u64, // Raw completed ROOT pass count at the hook, not a claimed paint index.
+    paint_pass: Option<u64>, // Actual in-paint index, only with a matching end-pass receipt.
     surface: Option<u64>, // Process-local generation, never an address.
 }
 
@@ -58,7 +59,8 @@ impl Row {
 
     fn trace(self) {
         tracing::info!(target: "aurora::qa_present", submit_seq = self.key.seq,
-            egui_pass = self.key.pass, surface_generation = ?self.key.surface, outcome = self.outcome,
+            egui_pass = self.key.pass, paint_pass = ?self.key.paint_pass,
+            surface_generation = ?self.key.surface, outcome = self.outcome,
             swap_ok = ?self.swap, clock_id = ?self.clock, sync_output = ?self.output,
             sync_output_events = self.output_events, late = self.late,
             presented_sec = ?self.timing.map(|t| t.seconds), presented_nsec = ?self.timing.map(|t| t.nanos),
@@ -220,10 +222,10 @@ impl Capture {
             self.broken = true;
         }
     }
-    fn before(&mut self, display: RawDisplayHandle, window: RawWindowHandle, seq: u64, pass: u64) {
+    fn before(&mut self, display: RawDisplayHandle, window: RawWindowHandle, seq: u64, pass: u64, paint_pass: Option<u64>) {
         self.drain();
         self.state.missing_before(seq);
-        let mut key = Key { seq, pass, surface: None };
+        let mut key = Key { seq, pass, paint_pass, surface: None };
         if let Some(old) = self.current.take() {
             self.state.sink.put(Row::new(old, "missing_swap_result"));
         }
@@ -267,10 +269,14 @@ impl Capture {
         self.state.sink.put(Row { clock: self.state.clock, ..Row::new(key, cause.err().unwrap_or("requested")) });
     }
     fn after(&mut self, seq: u64, pass: u64, ok: bool) {
-        let key = match self.current {
-            Some(key) if key.seq == seq => { self.current = None; key }
-            _ => {
-                self.state.sink.put(Row::new(Key { seq, pass, surface: None }, "missing_matching_before"));
+        let key = match self.current.take() {
+            Some(key) if key.seq == seq && key.pass == pass => key,
+            old => {
+                if let Some(old) = old {
+                    if let Some(e) = self.state.get(old.seq) { e.row.key.paint_pass = None; }
+                }
+                if let Some(e) = self.state.get(seq) { e.row.key.paint_pass = None; }
+                self.state.sink.put(Row::new(Key { seq, pass, paint_pass: None, surface: None }, "missing_matching_before"));
                 return;
             }
         };
@@ -329,6 +335,7 @@ impl Run {
             tracing::warn!(target: "aurora::qa_present", outcome = "missing_hook_already_installed", "qa_root_present_unavailable");
             return;
         }
+        crate::qa_pass::install(&cc.egui_ctx);
         // SAFETY: root belongs to this run's process-local, retained winit event
         // loop. Run::drop destroys the guest backend and all its clones first.
         let conn = Connection::from_backend(unsafe { Backend::from_foreign_display(d.display.as_ptr().cast()) });
@@ -356,7 +363,7 @@ fn observe(ctx: &egui::Context, display: RawDisplayHandle, window: RawWindowHand
         let Ok(mut slot) = slot.try_borrow_mut() else { return };
         if let Some(c) = slot.as_mut() {
             match result {
-                None => c.before(display, window, seq, pass),
+                None => c.before(display, window, seq, pass, crate::qa_pass::take(ctx)),
                 Some(ok) => c.after(seq, pass, ok),
             }
         }
@@ -392,7 +399,7 @@ mod tests {
             sink: Sink { tx, lost: Arc::new(AtomicU64::new(0)) },
             manager: None, enumerated: true, clock: None, pending: Vec::new(),
         };
-        let key = Key { seq: 11, pass: 28, surface: Some(2) };
+        let key = Key { seq: 11, pass: 28, paint_pass: Some(27), surface: Some(2) };
         state.pending.push(Entry { row: Row { clock: Some(1), swap: Some(true),
             ..Row::new(key, "requested") }, missing: false });
         state.missing_before(11 + MISSING_AFTER_SUBMITS - 1);
