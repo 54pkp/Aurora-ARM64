@@ -38,6 +38,13 @@ pub(super) fn detail_tab_flow(left: f32, top: f32, width: f32, s: f32) -> Rect {
     )
 }
 
+/// The full stock Detail tab band is 58 CSS px, including 12 px padding
+/// on either side of its 34 px face. Preserve the unscrolled face center
+/// used by the compact flow slot and never shrink the existing hit target.
+pub(super) fn detail_stock_tab_band(flow: Rect, s: f32) -> Rect {
+    Rect::from_center_size(flow.center(), vec2(flow.width(), flow.height().max(58.0 * s)))
+}
+
 /// Descriptor for a single tab inside the category strip (`mod 62645 .Tab`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SpTabItem<'a> {

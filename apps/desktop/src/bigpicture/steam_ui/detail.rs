@@ -322,7 +322,9 @@ fn inline_activity_icon_rect(left:f32,right:f32,y:f32,prefix_width:f32,s:f32)->O
     let x=left+prefix_width+4.0*s;
     // Keep room for at least a few visible title pixels. Otherwise preserve
     // the original single text run rather than forcing the icon off-screen.
-    (x+28.0*s+4.0*s+12.0*s<=right).then(||Rect::from_min_size(pos2(x,y-14.0*s),vec2(28.0*s,28.0*s)))
+    // The inline image is 20 CSS px (about 28 physical px at Steam's 1.42 DPR).
+    let side=20.0*s;
+    (x+side+4.0*s+12.0*s<=right).then(||Rect::from_min_size(pos2(x,y-side*0.5),vec2(side,side)))
 }
 
 fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
@@ -782,6 +784,14 @@ fn detail_action_header_height(screen: Rect, view: Rect, frame_scale: f32, calib
     }
 }
 
+/// Shared-library note in the Detail action stack (library.detail.default, node 51).
+fn detail_family_note_rect(view: Rect, play_btn: Rect, s: f32) -> Rect {
+    Rect::from_min_size(
+        pos2(view.left() + 38.0 * s, play_btn.bottom() + 8.0 * s),
+        vec2((view.width() - 76.0 * s).max(0.0), 48.0 * s),
+    )
+}
+
 fn detail_calibrated_activity_area(view: Rect, flow_strip: Rect, s: f32) -> Rect {
     let area = detail_activity_body_area(flow_strip, s);
     // BasicUI Activity uses full viewport width minus 38 CSS px on each
@@ -992,12 +1002,12 @@ fn draw_inner(
     let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
     if input.family_shared && style.native_rail {
         let note = i18n::steam_loc_or("#FamilyGroup_GameAvailable", "From your Steam Family library");
-        let row = Rect::from_min_size(pos2(view.left()+38.0*s,layout.play_btn_rect.bottom()+4.0*s),vec2((view.width()-76.0*s).max(0.0),22.0*s));
+        let row = detail_family_note_rect(view, layout.play_btn_rect, s);
         if row.intersects(clip) {
             paint::line(ui.painter(),pos2(row.left(),row.center().y),Align2::LEFT_CENTER,&note,
                 w::font(16.0*s),Color32::from_rgb(137,149,154),row.width());
         }
-        strip_top=strip_top.max(row.bottom()+4.0*s);
+        strip_top = strip_top.max(row.bottom() + 16.0 * s);
     }
     if caption_below_cover {
         let caption = Rect::from_min_size(pos2(content_left, strip_top), vec2(content_w, 53.0 * s));
@@ -1013,13 +1023,17 @@ fn draw_inner(
     // Keep gap2 card/timeline rules scoped to the two tabs that use them.
     let sticky_tabs = style.native_ambient && super::gap2_wide(view, s);
     let gap2 = sticky_tabs && matches!(model.active_tab, DetailTab::Activity | DetailTab::Community);
-    let (mut tab_bar_rect, mut body_clip) = gap2_strip_and_clip(flow_strip, clip, view, sticky_tabs);
-    if gap2 && model.active_tab == DetailTab::Activity && model.full_game.is_some() && flow_strip.top() < view.top() {
-        // The pinned band occupies a bounded part of the live viewport.
-        tab_bar_rect.max.y = tab_bar_rect.top() + (60.0*s).min(view.height()*0.25);
-        body_clip = clip.intersect(Rect::from_min_max(pos2(view.left(),tab_bar_rect.bottom()),view.max));
-    }
-    if sticky_tabs && tab_bar_rect.top() > flow_strip.top() {
+    // Both stock DOM states have 12 CSS px above and below the 34 CSS px face.
+    // Pin this entire band, not the narrower flow slot. Keep the body at its
+    // natural scroll origin; the hit regions, shoulders and clip use the same band.
+    let natural_band = if sticky_tabs {
+        super::tab_band_paint::detail_stock_tab_band(flow_strip, s)
+    } else {
+        flow_strip
+    };
+    let (tab_bar_rect, body_clip) = gap2_strip_and_clip(natural_band, clip, view, sticky_tabs);
+    let pinned = sticky_tabs && tab_bar_rect.top() > natural_band.top();
+    if pinned {
         let band = Rect::from_min_max(pos2(view.left(), tab_bar_rect.top()), pos2(view.right(), tab_bar_rect.bottom()));
         ui.painter().rect_filled(band, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
     }
@@ -1047,7 +1061,7 @@ fn draw_inner(
         action = Some(GameDetailAction::SelectTab(DetailTab::from_index(idx)));
     }
 
-    if sticky_tabs && tab_bar_rect.top() > flow_strip.top() {
+    if pinned {
         re5_tab_edge_shoulders(ui.painter(),tab_bar_rect,view,clip,input.glyph_family,s);
     }
 
@@ -3341,12 +3355,50 @@ mod tests {
             assert!(title[at..].starts_with("TUNIC"));
             assert_eq!(activity_row_title(&UserStatus("TUNIC".into()),"TUNIC fan","TUNIC",1).1,None);
         });
-        // 28x28 at the text prefix, not at the opposite edge of a wider card.
+        // 20 CSS px at the text prefix, not at the opposite edge of a wider card.
         let a=inline_activity_icon_rect(40.0,600.0,100.0,80.0,1.0).unwrap();
         let b=inline_activity_icon_rect(40.0,800.0,100.0,80.0,1.0).unwrap();
         assert_eq!(a,b);
-        assert_eq!((a.left(),a.width(),a.height()),(124.0,28.0,28.0));
+        assert_eq!((a.left(),a.width(),a.height()),(124.0,20.0,20.0));
         assert!(inline_activity_icon_rect(40.0,150.0,100.0,80.0,1.0).is_none());
+    }
+
+    #[test]
+    fn w108_detail_family_band_and_inline_art_match_dom_in_css_and_physical_pixels() {
+        let close = |a: f32, b: f32| assert!((a-b).abs() < 0.02, "{a} != {b}");
+        for s in [1.0, 1.42] {
+            let origin = pos2(23.0, 17.0);
+            let viewport = Rect::from_min_size(origin, vec2(1353.5*s, 761.5*s));
+            let view = Rect::from_min_max(pos2(viewport.left(), viewport.top()+40.0*s), viewport.max);
+            let layout = detail_hero_layout_golden(view, view.top(), 40.0*s, false, false, s);
+            let note = detail_family_note_rect(view, layout.play_btn_rect, s);
+            close(note.left()-origin.x, 38.0*s);
+            close(note.top()-origin.y, 422.5*s);
+            close(note.width(), 1277.5*s);
+            close(note.height(), 48.0*s);
+            close(note.center().y-origin.y, 446.5*s);
+
+            let flow_top = (layout.action_row_rect.bottom()+4.0*s).max(note.bottom()+16.0*s);
+            let flow = super::super::tab_band_paint::detail_tab_flow(view.left(), flow_top, view.width(), s);
+            let natural = super::super::tab_band_paint::detail_stock_tab_band(flow, s);
+            close(natural.top()-note.bottom(), 16.0*s);
+            close(natural.height(), 58.0*s);
+            let first_row = detail_activity_body_area(flow, s);
+            close(first_row.top()-natural.bottom(), 8.0*s);
+            let scroll = natural.top()-view.top()+1.0*s;
+            let (pinned, body_clip) = gap2_strip_and_clip(natural.translate(vec2(0.0,-scroll)), view, view, true);
+            close(pinned.top(), view.top());
+            close(pinned.center().y-17.0*s-origin.y, 52.0*s);
+            close(pinned.center().y+17.0*s-origin.y, 86.0*s);
+            close(body_clip.top(), pinned.bottom());
+            assert!(first_row.top()-scroll > body_clip.top());
+
+            let icon = inline_activity_icon_rect(40.0*s, 600.0*s, 100.0*s, 80.0*s, s).unwrap();
+            close(icon.width(), 20.0*s);
+            close(icon.height(), 20.0*s);
+            close(icon.center().y, 100.0*s);
+            if s > 1.0 { assert_eq!(icon.width().round(), 28.0); }
+        }
     }
 
     #[test]
