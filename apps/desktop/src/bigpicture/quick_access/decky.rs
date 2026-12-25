@@ -496,6 +496,7 @@ impl Panel {
         target: crate::bigpicture::Playback,
         detail_game: Option<u32>,
         context_ready: bool,
+        accessibility: (bool, bool, u8),
     ) -> Option<Navigation> {
         let current = (
             target,
@@ -503,13 +504,16 @@ impl Panel {
             f.app.state.steam_id,
             f.app.state.phase == client::state::Phase::LoggedIn,
         );
-        let ui_scale_pct = if f.app.prefs.bigpicture_scale.is_finite() && f.app.prefs.bigpicture_scale > 0.0 {
-            (f.app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
+        // Same merged interface policy as the current launcher frame,
+        // never the unrelated FPS counter high-contrast setting.
+        let (reduced_motion, high_contrast, scale_pct) = accessibility;
+        let skin = if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(rows.ui.ctx()) {
+            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode
         } else {
-            100
+            crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault
         };
-        let visual_prefs = theme_bridge::DeckyVisualPrefs::from_ctx(
-            rows.ui.ctx(), f.app.prefs.bigpicture_instant_menus, ui_scale_pct,
+        let visual_prefs = theme_bridge::DeckyVisualPrefs::from_active_skin(
+            skin, reduced_motion, high_contrast, scale_pct,
         );
         let steam_picker = visual_prefs.skin == theme_bridge::DeckySkinTheme::SteamGameMode;
         let live_lock_screen = rows
