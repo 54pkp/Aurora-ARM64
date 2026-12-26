@@ -861,7 +861,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P04a.06 | Armada Store · 批量更新 | 通过 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-25 qa-agy028（aurora.wave96 `e2c4670b…` + `host.js` `d63aaffe…` + `bridge.py` `3aa2d0f9…`，证据 `D:\Aurora-Tools\qa-evidence\qa-agy028\p03a_p04a\agy-qa-p03p04-20261225-092426\`，独立核验 `ssot-agy028-verified.md`）原装进入 `Armada Store → Updates4`，实跑 `Check for Updates` 并触发 `Update All (4)`（`p04a06-05-batch-running.png` 实显 `Armada Emulation 正在查找版本`、`Prism Launcher/ProtonPlus/Vela 等待中`），随即通过 `×` `Cancel All` 洁净中止（`p04a06-06-after-cancel-all.png`，0 Vela/Flatpak/Emul 改动）；同步经原装 UI `Turnip Drivers → Banners Turnip → 卸载` 洁净移除残留 4096 B 占位桩（`p04a06-07-after-turnip-uninstall.png`，`banners_turnip_exists=false`，0 原生 FS 旁路删除），达成 `P04a` 8/8 全部通过，红线全绿 |
 | P04a.07 | Armada Store · 任务取消 | 通过 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-25 qa-agy010（aurora.wave89a `926c9db3…` PID `1846794`，`report_agy010.json` + `work13/shots/p04a07-01..04.png`）PASS：原装 QAM→Decky→Armada Store→`Turnip Drivers`→`Banners Turnip` 启动真实下载进行中（`p04a07-02-downloading.png` 行尾显示 `...`）→ 重开任务菜单点击「取消」（`p04a07-03-cancel-menu.png`）→ 干净中止回退未安装态（`p04a07-04-after-cancel.png` 清除 `...` 且复开菜单 `still_uninstalled_in_ui=true` 聚焦 `安装`），实盘 `artifact_absent_after_cancel=true`、零 staging 残留；终检 100% 还原与红线全绿 |
 | P04a.08 | Armada Store · 失败重试不重复安装 | 通过 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-25 qa-agy010（aurora.wave89a `926c9db3…` PID `1846794`，`report_agy010.json` + `work13/shots/p04a08-01..03*.png`）PASS：原装 QAM→Decky→Armada Store→`Android Apps`→`+ 添加本地 .apk` 选坏非 ZIP 包 `agy-test-p04a08-bad.apk` 触发后端拒收 `Choose a valid standalone APK`（`bad_apk_rejected=true`、`bad_apk_vdf_unchanged=true`、`p04a08-01-bad-result.png` 停原页零虚假成功）→ 重试合法离线 AOSP AXML+DEX `agy-test-p04a08-good.apk` 成功入 `已安装应用` 显单条 `A agy test p04a08 good ✓`（`p04a08-02-good1-result.png`）→ 二次重复导入同一 APK 经目视核验仍仅单条零重复（`p04a08-03-good2-result.png`，`PluginLoader[2188]` 确定性入队 `android-local:0daa368b7299c64bb4ec4446`），并交叉验证同会话 `banners-turnip` 取消后重试安装单份落盘且 `staging_leftovers=[]`（注：`wave89a` 尚未落盘 `shortcuts.vdf`，快捷方式写盘去重随 `P04b.01` 于 Wave 90 单独复核）；终检 100% 还原与红线全绿 |
-| P04b.01 | Armada Store · 创建应用快捷方式 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
+| P04b.01 | Armada Store · 创建应用快捷方式 | 通过 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-26 [W124 实机复核](#w124-p04b01)，原装 Armada Store 为本地测试 APK 创建了唯一快捷方式 `3600668699`，非 Steam 库显示对应卡片，原有四条记录不变。 |
 | P04b.02 | Armada Store · 启动指定应用 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
 | P04b.03 | Armada Store · 应用退出 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
 | P04b.04 | Armada Store · 移除后保留用户条目 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
@@ -1216,3 +1216,14 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 - **退出与保护**　原生关闭后游戏作用域退出，`32-auto` 显示“自动”，单游戏覆盖项恢复到测试前的缺省状态。`33-preserved.out` 对比 704 份 VDF、4085 项 userdata、421 项存档、10 项开机配置，差异均为 0。真实 `app.ron`、队列及另存的游戏文件逐字节一致，私有 `qa-app.ron` 有变化。
 
 **未通过的部分**　`25-play` 因日志轮转丢失内核锚点，`26-cancel` 取消后游戏窗口才出现，`29-natural` 预期窗口标识为 `steam_app_1299360`，实际标识为 `mighty goose.exe`，窗口断言失败。`30` 拍到标题时 Aurora 仍显示 `running=null`。启动全程、运行状态和游戏内 Guide、QAM、OSK 均未签收。留存的 211 条内核记录中 DPU、LUT、enc35 错误均为 0，无法证明整轮连续无错。
+
+<a id="w124-p04b01"></a>
+## 2026-12-26 W124 · P04b.01 创建应用快捷方式
+
+独立副脑与 #3b 联审 `qa-evidence/qa-w124-store-create/` 原件，仅通过 `P04b.01`。总计 **782/845（92.5%）**，失败 2、受阻 59、未测 2。P04b 达到 2/6，完整场景保持 **94/118（79.7%）**。
+
+- **创建与入库**　W124 `47ace874` 原装 Armada Store 中文界面选中 `AuroraQA-TestA.apk`，`f07–f09` 显示原生选择器、添加提示和已安装项。`10.out` 对比原生快捷方式记录，原四条完全一致，唯一新增 `AuroraQA TestA`（AppID `3600668699`），归属 Armada Store，源文件与工作目录匹配，启动参数为 `/usr/libexec/armada/armada-game-launch %command%`。`13.out` 与 `f13.png` 显示非 Steam 库首排第五张对应卡片。
+- **兼容工具**　`10.out` 的 `pin=false` 仅表示没有独立的单游戏配置文件。`14.out` 和 `17.out` 证实私有 `qa-app.ron` 的 `proton_per_app` 映射仅新增 `3600668699 → lepton_armada`。未据此判定 Android 启动、退出、移除或切换成功。
+- **收尾**　`16.out` 确认 Store 记录与新 AppID 一致，目标已离开待办，活动任务为 0。旧待办只核对匿名汇总（5 项、已安装 1 项、已关联 0 项），未逐项核对。`17.out`（SHA-256 `c53e5162…d1f2`）显示回到 Home，保留测试 APK、快捷方式和私有映射。真实 `app.ron`、下载队列均未变，704 份 VDF、4085 项 userdata、421 项存档、10 项开机配置均无差异，尾窗 DPU、LUT、enc35 错误为 0。
+
+同轮 W124 在线 13/13 屏实图与已执行导航经独立 Codex 副脑和 Dot E 双签通过，不另计分，下载进行与暂停、游戏内叠层及完整动态终审仍待验收。
