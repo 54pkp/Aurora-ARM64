@@ -777,14 +777,48 @@ pub(crate) fn paint_steam_toast_in_corner(
     paint_steam_toast_at(painter, viewport, spec, corner, reduced_motion, card)
 }
 
-fn animated_toast_rect(base_rect: Rect, viewport: Rect, corner: Align2, alpha: f32, reduced_motion: bool) -> Rect {
-    let slide = if reduced_motion { 0.0 } else { (1.0 - alpha) * 14.0 };
-    let dy = if corner.y() == egui::Align::Min {
-        -slide.min((base_rect.top() - viewport.top()).max(0.0))
-    } else {
-        slide.min((viewport.bottom() - base_rect.bottom()).max(0.0))
-    };
-    base_rect.translate(vec2(0.0, dy))
+/// CSS cubic-bezier(0, .73, .48, 1): the input is time (x), not the curve parameter.
+pub(super) fn steam_popup_curve(time: f64) -> f32 {
+    if time <= 0.0 { return 0.0; }
+    if time >= 1.0 { return 1.0; }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..18 {
+        let u = (lo + hi) * 0.5;
+        let x = u * u * (1.44 - 0.44 * u);
+        if x < time { lo = u; } else { hi = u; }
+    }
+    let u = (lo + hi) * 0.5;
+    let v = 1.0 - u;
+    (3.0 * v * u * (v * 0.73 + u) + u * u * u) as f32
+}
+
+/// MT03 GamepadToastPopup: slide in on X, hold, then fade out in place.
+pub(crate) struct SteamToastPose { pub dx: f32, pub alpha: f32, next_ms: u32 }
+
+impl SteamToastPose {
+    fn sample(elapsed: u32, duration: u32, corner: Align2, reduced: bool) -> Option<Self> {
+        let remaining = duration.checked_sub(elapsed).filter(|&ms| ms > 0)?;
+        let phase = 300.min(duration / 2);
+        let exit = duration - phase;
+        let (dx, alpha, next_ms) = if reduced || phase == 0 {
+            (0.0, 1.0, remaining)
+        } else if elapsed < phase {
+            let direction = if corner.x() == egui::Align::Min { -1.0 } else { 1.0 };
+            let t = steam_popup_curve(f64::from(elapsed) / f64::from(phase));
+            (direction * 300.0 * (1.0 - t), 1.0, 16.min(phase - elapsed))
+        } else if elapsed < exit {
+            (0.0, 1.0, exit - elapsed)
+        } else {
+            (0.0, 1.0 - steam_popup_curve(f64::from(elapsed - exit) / f64::from(phase)), 16.min(remaining))
+        };
+        Some(Self { dx, alpha, next_ms })
+    }
+
+    pub(crate) fn for_frame(ctx: &egui::Context, elapsed: u32, duration: u32, corner: Align2, reduced: bool) -> Option<Self> {
+        let pose = Self::sample(elapsed, duration, corner, reduced)?;
+        ctx.request_repaint_after(std::time::Duration::from_millis(u64::from(pose.next_ms)));
+        Some(pose)
+    }
 }
 
 /// Paint a pre-laid-out card, clipping animation to the space owned by this stack.
@@ -800,13 +834,14 @@ pub(crate) fn paint_steam_toast_at(
     if !viewport.is_positive() || !base_rect.is_positive() || spec.elapsed_ms >= spec.duration_ms {
         return None;
     }
-    let alpha = toast_alpha_and_tick(painter.ctx(), spec.elapsed_ms, spec.duration_ms);
-    if alpha <= 0.001 {
-        return None;
-    }
-    let rect = animated_toast_rect(base_rect, viewport, corner, alpha, reduced_motion);
+    let pose = SteamToastPose::for_frame(painter.ctx(), spec.elapsed_ms, spec.duration_ms, corner, reduced_motion)?;
+    let alpha = pose.alpha;
+    let rect = base_rect.translate(vec2(pose.dx, 0.0));
+    let clip = viewport.intersect(painter.clip_rect());
+    let visible = rect.intersect(clip);
+    if !visible.is_positive() { return None; }
 
-    let vp_painter = painter.with_clip_rect(viewport.intersect(painter.clip_rect()));
+    let vp_painter = painter.with_clip_rect(clip);
     let corner = paint::radius(8.0);
     let is_rare = spec.is_rare_achievement();
     let border_col = toast_border_color(spec);
@@ -925,7 +960,7 @@ pub(crate) fn paint_steam_toast_at(
         text_w,
     );
 
-    Some(rect)
+    Some(visible)
 }
 
 // ---------------------------------------------------------------------------
@@ -1658,12 +1693,10 @@ mod tests {
     }
 
     #[test]
-    fn four_corner_stack_stays_inside_and_reduced_motion_only_disables_travel() {
+    fn four_corner_stack_reserves_fixed_slots_and_never_moves_across_rows() {
         let origin = pos2(57.0, 31.0);
         let big = Rect::from_min_size(origin, vec2(1280.0, 720.0));
         let tiny = Rect::from_min_size(origin, vec2(32.0, 18.0));
-        let entry = toast_opacity(100, 5000);
-        assert!(0.0 < entry && entry < 1.0);
         for anchor in [Align2::LEFT_TOP, Align2::RIGHT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM] {
             let first = compute_toast_rect_in_corner(big, anchor, 0.0);
             let next = compute_toast_rect_in_corner(big, anchor, TOAST_HEIGHT + 20.0);
@@ -1672,12 +1705,14 @@ mod tests {
             assert_inside(first, big, "first card");
             assert_inside(next, big, "second card");
             assert!(!rects_overlap_strict(first, next));
-            let moving = animated_toast_rect(next, big, anchor, entry, false);
+            let pose = SteamToastPose::sample(100, 5000, anchor, false).unwrap();
+            let moving = next.translate(vec2(pose.dx, 0.0));
             assert_ne!(moving, next);
-            assert_inside(moving, big, "entering card");
+            assert_eq!(moving.top(), next.top());
+            assert_inside(moving.intersect(big), big, "visible part of entering card");
             assert!(!rects_overlap_strict(first, moving));
-            assert_eq!(animated_toast_rect(next, big, anchor, entry, true), next);
-            assert_eq!(animated_toast_rect(next, big, anchor, 1.0, false), next);
+            assert_eq!(SteamToastPose::sample(100, 5000, anchor, true).unwrap().dx, 0.0);
+            assert_eq!(SteamToastPose::sample(300, 5000, anchor, false).unwrap().dx, 0.0);
             let small = compute_toast_rect_in_corner(tiny, anchor, 0.0);
             assert_inside(small, tiny, "small card");
             let full = compute_toast_rect_in_corner(tiny, anchor, TOAST_HEIGHT + 20.0);
@@ -1718,6 +1753,41 @@ mod tests {
         let short_out = toast_opacity(250, 300);
         assert!(short_in > 0.0 && short_in < 1.0);
         assert!(short_out > 0.0 && short_out < 1.0);
+    }
+
+    #[test]
+    fn w120_game_toast_draws_css_entry_then_only_fades_and_sleeps_during_hold() {
+        let ctx = egui::Context::default();
+        let vp = viewport(1024.0, 576.0);
+        let anchor = Align2::RIGHT_BOTTOM;
+        let base = compute_toast_rect_in_corner(vp, anchor, 0.0);
+        for (ms, reduced, dx, alpha, next_ms) in [
+            (0, false, 300.0, 1.0, 16), (150, false, 30.4381, 1.0, 16),
+            (300, false, 0.0, 1.0, 4400), (4700, false, 0.0, 1.0, 16),
+            (4850, false, 0.0, 0.10146, 16), (150, true, 0.0, 1.0, 4850),
+        ] {
+            let pose = SteamToastPose::sample(ms, 5000, anchor, reduced).unwrap();
+            assert_eq!(pose.next_ms, next_ms);
+            assert!((pose.alpha - alpha).abs() < 0.0001);
+            let expected = base.translate(vec2(dx, 0.0));
+            let spec = SteamToastSpec {
+                kind: SteamToastKind::SystemFeedback { title: "HUD".into(), subtitle: String::new() },
+                elapsed_ms: ms, duration_ms: 5000, hide_preview: false,
+            };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+                let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("w120-toast")));
+                let visible = paint_steam_toast_at(&p, vp, &spec, anchor, reduced, base).unwrap();
+                assert!((visible.left() - expected.intersect(vp).left()).abs() < 0.02);
+                assert_eq!(visible.right(), expected.intersect(vp).right());
+                assert_eq!(visible.top(), base.top());
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
+                if r.fill == COLOR_PANEL_BG.gamma_multiply(pose.alpha)
+                && (r.rect.left() - expected.left()).abs() < 0.02 && r.rect.top() == base.top()
+                && vp.contains_rect(c.clip_rect))));
+        }
+        assert!(SteamToastPose::sample(5000, 5000, anchor, false).is_none());
     }
 
     #[test]

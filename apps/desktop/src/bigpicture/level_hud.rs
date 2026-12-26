@@ -1,5 +1,5 @@
 //! Passive feedback for hardware level keys and confirmed external changes.
-use super::{steam_skin::SpPalette, system::SystemStatus};
+use super::{steam_skin::SpPalette, steam_skin_overlay::steam_popup_curve, system::SystemStatus};
 use egui::{Align2, Context, FontId, Id, Order, Rect, pos2, vec2};
 use i18n::t;
 use std::time::{Duration, Instant};
@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 const LIFETIME: f64 = 1.8;
 const FADE_IN: f64 = 0.15;
 const FADE_OUT: f64 = 0.30;
+// MT04 / Steam VolumePopin: transform 220 ms, hidden 48 logical pixels above the card.
+const VOLUME_SLIDE: f64 = 0.220;
+const VOLUME_TRAVEL: f32 = 48.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -48,7 +51,21 @@ impl Kind {
 }
 
 #[derive(Clone, Copy)]
-struct Entry { kind: Kind, start: f64, last: f64, last_mono: Instant }
+struct Entry {
+    kind: Kind, start: f64, last: f64, last_mono: Instant,
+    // Start time and hidden fraction of the current inbound volume transition.
+    pop_in: (f64, f32),
+}
+
+impl Entry {
+    fn slides(self, steam: bool) -> bool { steam && matches!(self.kind, Kind::Volume { .. }) }
+
+    fn volume_hidden(self, now: f64) -> f32 {
+        let exit = self.last + LIFETIME - VOLUME_SLIDE;
+        if now >= exit { steam_popup_curve((now - exit) / VOLUME_SLIDE) }
+        else { self.pop_in.1 * (1.0 - steam_popup_curve((now - self.pop_in.0) / VOLUME_SLIDE)) }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct LevelHud {
@@ -111,10 +128,15 @@ impl LevelHud {
 
     pub(super) fn show(&mut self, kind: Kind, now: f64) {
         if !now.is_finite() { self.clear(); return; }
-        let start = self.entry.filter(|e| self.alive(now)
-            && std::mem::discriminant(&e.kind) == std::mem::discriminant(&kind))
-            .map_or(now, |e| e.start);
-        self.entry = Some(Entry { kind, start, last: now, last_mono: Instant::now() });
+        let previous = self.entry.filter(|e| self.alive(now)
+            && now >= e.last && std::mem::discriminant(&e.kind) == std::mem::discriminant(&kind));
+        let start = previous.map_or(now, |e| e.start);
+        let pop_in = previous.map_or((now, 1.0), |e| {
+            if e.slides(true) && now > e.last + LIFETIME - VOLUME_SLIDE {
+                (now, e.volume_hidden(now)) // Reverse an in-flight exit from its painted position.
+            } else { e.pop_in } // Repeated volume keys refresh the value, not the entrance.
+        });
+        self.entry = Some(Entry { kind, start, last: now, last_mono: Instant::now(), pop_in });
     }
 
     /// The first sample only establishes a baseline; backend write projections are not readback.
@@ -157,17 +179,22 @@ impl LevelHud {
 
     pub(super) fn paint(&self, ctx: &Context, theme: &ui::Theme, now: f64, reduced: bool, qam: bool, steam: bool) {
         self.paint_frame(ctx, theme, now, reduced, qam, steam);
-        if !qam && let Some(wait) = self.next_frame(now, reduced) { ctx.request_repaint_after(wait); }
+        if !qam && let Some(wait) = self.next_frame(now, reduced, steam) { ctx.request_repaint_after(wait); }
     }
 
     /// Layer-Shell owns its monotonic wake; don't also start an egui repaint loop.
     pub(super) fn paint_frame(&self, ctx: &Context, theme: &ui::Theme, now: f64, reduced: bool, qam: bool, steam: bool) {
-        let Some(alpha) = self.alpha(now, reduced, qam) else { return };
-        let e = self.entry.unwrap();
+        let Some(e) = self.entry.filter(|_| !qam && self.alive(now)) else { return };
+        let slide = e.slides(steam);
+        let alpha = if slide { 1.0 } else { self.alpha(now, reduced, qam).unwrap() };
         let (label, value, percent) = e.kind.display();
         let corner = super::system::notif_rules::live_policy().corner;
         let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
-        let Some(bounds) = self.occupied_rect(ctx.content_rect(), anchor, now) else { return };
+        let screen = ctx.content_rect();
+        let Some(bounds) = self.occupied_rect(screen, anchor, now) else { return };
+        // The portrait fallback parks at the opposite edge of a top toast stack.
+        let toward_edge = if bounds.center().y <= screen.center().y { -1.0 } else { 1.0 };
+        let dy = if slide && !reduced { toward_edge * VOLUME_TRAVEL * e.volume_hidden(now) } else { 0.0 };
         let size = bounds.size();
         let top = bounds.min;
         let (bg, fg, rail, fill) = if steam {
@@ -176,8 +203,10 @@ impl LevelHud {
         egui::Area::new(Id::unique("bp-hardware-level-hud")).order(Order::Foreground)
             .interactable(false).movable(false).fade_in(false).default_size(size).fixed_pos(top).show(ctx, |ui| {
                 ui.set_min_size(size);
-                let r = Rect::from_min_size(ui.min_rect().min, size);
-                let p = ui.painter().with_clip_rect(r);
+                // Keep the passive surface and its input/notice exclusion fixed. Only ink slides.
+                let slot = Rect::from_min_size(ui.min_rect().min, size);
+                let r = slot.translate(vec2(0.0, dy));
+                let p = ui.painter().with_clip_rect(slot);
                 p.rect_filled(r, 22, bg.gamma_multiply(alpha));
                 p.text(r.min + vec2(16.0, 14.0), Align2::LEFT_CENTER, label, FontId::proportional(14.0), fg.gamma_multiply(alpha));
                 p.text(pos2(r.right() - 16.0, r.top() + 14.0), Align2::RIGHT_CENTER, value, FontId::proportional(14.0), fg.gamma_multiply(alpha));
@@ -190,13 +219,15 @@ impl LevelHud {
     }
 
     // Animate only transitions. A static card has one deadline, to fade or disappear.
-    pub(super) fn next_frame(&self, now: f64, reduced: bool) -> Option<Duration> {
+    fn next_frame(&self, now: f64, reduced: bool, steam: bool) -> Option<Duration> {
         let e = self.entry.filter(|_| self.alive(now))?;
         let end = e.last + LIFETIME;
-        let fade_at = end - FADE_OUT;
+        let (entered, leaving) = if e.slides(steam) {
+            (e.pop_in.0 + VOLUME_SLIDE, end - VOLUME_SLIDE)
+        } else { (e.start + FADE_IN, end - FADE_OUT) };
         let seconds = if reduced { end - now }
-            else if now < e.start + FADE_IN { (e.start + FADE_IN - now).min(0.016) }
-            else if now < fade_at { fade_at - now }
+            else if now < entered { (entered - now).min(0.016) }
+            else if now < leaving { leaving - now }
             else { (end - now).min(0.016) };
         Some(Duration::from_secs_f64(seconds).max(Duration::from_nanos(1)))
     }
@@ -222,7 +253,7 @@ impl LayerHudTimer {
         let dirty = self.shown != shown || self.next.is_some_and(|deadline| now >= deadline);
         if dirty {
             self.shown = shown;
-            self.next = shown.and_then(|_| hud.next_frame(now, reduced))
+            self.next = shown.and_then(|_| hud.next_frame(now, reduced, steam))
                 .map(|wait| now + wait.as_secs_f64());
         }
         (dirty, self.next.map(|at| Duration::from_secs_f64((at - now).max(0.0))))
@@ -264,7 +295,7 @@ mod tests {
         assert_eq!(h.entry.unwrap().start, 3.0);
         h.needs_audio_refresh(5.0);
         assert!(h.entry.is_none());
-        assert!(h.next_frame(5.0, false).is_none());
+        assert!(h.next_frame(5.0, false, false).is_none());
     }
 
     #[test]
@@ -274,11 +305,14 @@ mod tests {
         h.show(volume(15), 0.0);
         assert_eq!(timer.poll(&h, 0.0, true, false, true), (true, Some(Duration::from_millis(16))));
         assert!(!timer.poll(&h, 0.008, true, false, true).0);
-        assert_eq!(h.next_frame(0.149, false), Some(Duration::from_millis(1)));
-        assert_eq!(timer.poll(&h, 0.15, true, false, true), (true, Some(Duration::from_millis(1350))));
+        assert_eq!(h.next_frame(0.149, false, false), Some(Duration::from_millis(1)));
+        assert_eq!(h.next_frame(0.15, false, false), Some(Duration::from_millis(1350)));
+        assert_eq!(h.next_frame(0.219, false, true), Some(Duration::from_millis(1)));
+        assert_eq!(timer.poll(&h, 0.22, true, false, true), (true, Some(Duration::from_millis(1360))));
         assert!(!timer.poll(&h, 1.0, true, false, true).0);
-        assert!(timer.poll(&h, 1.5, true, false, true).0);
-        assert_eq!(h.next_frame(1.799, false), Some(Duration::from_millis(1)));
+        assert!(!timer.poll(&h, 1.5, true, false, true).0);
+        assert!(timer.poll(&h, 1.58, true, false, true).0);
+        assert_eq!(h.next_frame(1.799, false, true), Some(Duration::from_millis(1)));
         assert_eq!(timer.poll(&h, 1.8, true, false, true), (true, None));
         assert_eq!(timer.poll(&h, 2.0, true, false, true), (false, None));
     }
@@ -297,7 +331,7 @@ mod tests {
         assert!(timer.poll(&h, 3.1, true, true, true).0); // skin switch
         assert!(!timer.poll(&h, 3.8, true, true, true).0); // stale old expiry
         assert_eq!(timer.poll(&h, 4.8, true, true, true), (true, None));
-        assert_eq!(h.next_frame(4.8, true), None);
+        assert_eq!(h.next_frame(4.8, true, true), None);
         assert_eq!(timer.poll(&h, 4.9, false, true, true), (false, None));
     }
 
@@ -313,6 +347,59 @@ mod tests {
                     assert!(!level.intersect(card).is_positive());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w120_volume_popin_keeps_position_when_reversing_and_brightness_uses_legacy_clock() {
+        let mut h = LevelHud::default();
+        h.show(volume(5), 0.0);
+        // At CSS parameter 0.5: x=.305, y=.77375.
+        let sample = VOLUME_SLIDE * 0.305;
+        assert!((h.entry.unwrap().volume_hidden(sample) - 0.22625).abs() < 0.0001);
+        let exit = LIFETIME - VOLUME_SLIDE + sample;
+        let old = h.entry.unwrap().volume_hidden(exit);
+        assert!((old - 0.77375).abs() < 0.0001);
+        h.show(volume(10), exit);
+        assert_eq!(h.entry.unwrap().volume_hidden(exit), old);
+        h.show(volume(15), exit + sample);
+        assert!((h.entry.unwrap().volume_hidden(exit + sample) - old * 0.22625).abs() < 0.0001);
+        assert_eq!(h.entry.unwrap().volume_hidden(exit + VOLUME_SLIDE + 0.001), 0.0);
+        h.show(Kind::Brightness { percent: Some(30), available: true }, 2.0);
+        assert_eq!(h.next_frame(2.15, false, true), Some(Duration::from_millis(1350)));
+    }
+
+    #[test]
+    fn w120_steam_volume_root_and_passive_frames_move_ink_not_the_surface() {
+        let ctx = Context::default();
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1024.0, 600.0));
+        let mut h = LevelHud::default();
+        h.show(volume(35), 0.0);
+        let frame = |time, reduced, passive| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if passive { h.paint_frame(ui.ctx(), &theme, time, reduced, false, true); }
+                else { h.paint(ui.ctx(), &theme, time, reduced, false, true); }
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_2 && r.rect.height() == 44.0 =>
+                    Some((r.rect, s.clip_rect)),
+                _ => None,
+            })
+        };
+        let _ = frame(0.0, false, false); // First egui Area pass measures its surface.
+        let (rest, clip) = frame(0.5, false, false).unwrap();
+        for passive in [false, true] {
+            let mid = VOLUME_SLIDE * 0.305;
+            for (time, hidden) in [(mid, 0.22625), (LIFETIME - VOLUME_SLIDE + mid, 0.77375)] {
+                let (ink, viewport) = frame(time, false, passive).unwrap();
+                assert_eq!(viewport, clip);
+                assert_eq!(ink.left(), rest.left());
+                assert!((rest.top() - ink.top() - VOLUME_TRAVEL * hidden).abs() < 0.02);
+                assert_eq!(frame(time, true, passive), Some((rest, clip)));
+            }
+            assert!(frame(LIFETIME, false, passive).is_none());
         }
     }
 

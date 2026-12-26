@@ -729,13 +729,23 @@ pub struct Toast {
 }
 
 impl Toast {
+    // Both live feedback and event previews use this same lifetime.
+    pub(crate) const DURATION_MS: u32 = 5_000;
+
+    fn deadline(now: f64) -> f64 { now + f64::from(Self::DURATION_MS) / 1000.0 }
+
+    pub(crate) fn motion_elapsed_ms(&self, now: f64) -> u32 {
+        let start = self.until - f64::from(Self::DURATION_MS) / 1000.0;
+        ((now - start).max(0.0) * 1000.0) as u32
+    }
+
     fn preview(kind: ToastKind, now: f64, private: bool, details: impl FnOnce() -> (String, String)) -> Self {
         let (title, body) = if private && matches!(kind, ToastKind::Chat | ToastKind::Steam(13, _)) {
             (i18n::tr_dyn("New chat messages"), String::new())
         } else {
             details()
         };
-        Self { kind, title, body, until: now + 5.0 }
+        Self { kind, title, body, until: Self::deadline(now) }
     }
 
     pub(crate) fn display_parts(&self, hide_chat_previews: bool) -> (String, String) {
@@ -1938,7 +1948,7 @@ impl SteamApp {
     fn push_toast(&mut self, kind: ToastKind, now: f64, title: impl Into<String>, body: impl Into<String>) {
         self.bigpicture
             .apply_focus_event(crate::bigpicture::focus_arbitrator::FocusEvent::ToastArrived);
-        self.toasts.push(Toast { kind, title: title.into(), body: body.into(), until: now + 5.0 });
+        self.toasts.push(Toast { kind, title: title.into(), body: body.into(), until: Toast::deadline(now) });
     }
 
     // A controller may change the shared flags while the launcher is hidden.

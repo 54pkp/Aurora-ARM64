@@ -1654,6 +1654,8 @@ pub fn toasts(
     let hide_chat_previews = app.prefs.hide_chat_previews;
     let corner = crate::bigpicture::system::notif_rules::live_policy().corner;
     let t = app.prefs.theme.clone();
+    let reduced = steam_skin && !app.toasts.is_empty()
+        && crate::bigpicture::steam_skin_overlay::toast_reduced_motion(&mut app.bigpicture, &app.prefs);
     render_toasts(
         &mut app.toasts,
         ctx,
@@ -1661,6 +1663,7 @@ pub fn toasts(
         bottom_inset,
         toast_scale,
         steam_skin,
+        reduced,
         hide_chat_previews,
         corner,
         now,
@@ -1793,6 +1796,7 @@ fn render_toasts(
     bottom_inset: f32,
     toast_scale: f32,
     steam_skin: bool,
+    reduced: bool,
     hide_chat_previews: bool,
     corner: crate::bigpicture::system::notif_rules::ToastCorner,
     now: f64,
@@ -1813,37 +1817,53 @@ fn render_toasts(
     // Non-interactable foreground overlay so showing or dismissing a toast
     // never steals or traps keyboard or gamepad focus.
     egui::Area::new(egui::Id::unique("toasts"))
+        .fade_in(!steam_skin)
         .anchor(v.anchor, v.anchor_offset)
         .interactable(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             for toast in toasts.iter().rev().take(4) {
                 let (title, body) = toast.display_parts(hide_chat_previews);
-                let card = egui::Frame::new()
-                    .fill(v.fill)
-                    .stroke(Stroke::new((1.0 * v.scale).clamp(1.0, 2.0), v.border))
-                    .corner_radius(v.corner_radius)
-                    .shadow(egui::Shadow {
-                        offset: [0, (8.0 * v.scale).round().clamp(1.0, 120.0) as i8],
-                        blur: (24.0 * v.scale).round().clamp(1.0, 255.0) as u8,
-                        spread: 0,
-                        color: egui::Color32::from_black_alpha(120),
-                    })
-                    .inner_margin(v.margin)
-                    .show(ui, |ui| {
-                        ui.set_width(v.width);
-                        ui.label(w::text_semibold(title, v.title_size, v.text));
-                        if !body.is_empty() {
-                            ui.add(egui::Label::new(w::text(body, v.body_size, v.text_dim)).wrap());
-                        }
-                    });
-                // Accent bar inside the card, sized to it once the text is laid out.
-                let r = card.response.rect;
-                let bar = Rect::from_min_max(
-                    egui::pos2(r.left() + v.bar_inset_x, r.top() + v.bar_inset_y),
-                    egui::pos2(r.left() + v.bar_inset_x + v.bar_width, r.bottom() - v.bar_inset_y),
-                );
-                ui.painter().rect_filled(bar, egui::CornerRadius::same(v.bar_radius), v.accent);
+                let paint_card = |ui: &mut egui::Ui| {
+                    let card = egui::Frame::new()
+                        .fill(v.fill)
+                        .stroke(Stroke::new((1.0 * v.scale).clamp(1.0, 2.0), v.border))
+                        .corner_radius(v.corner_radius)
+                        .shadow(egui::Shadow {
+                            offset: [0, (8.0 * v.scale).round().clamp(1.0, 120.0) as i8],
+                            blur: (24.0 * v.scale).round().clamp(1.0, 255.0) as u8,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(120),
+                        })
+                        .inner_margin(v.margin)
+                        .show(ui, |ui| {
+                            ui.set_width(v.width);
+                            ui.label(w::text_semibold(title, v.title_size, v.text));
+                            if !body.is_empty() {
+                                ui.add(egui::Label::new(w::text(body, v.body_size, v.text_dim)).wrap());
+                            }
+                        });
+                    // Accent bar inside the card, sized to it once the text is laid out.
+                    let r = card.response.rect;
+                    let bar = Rect::from_min_max(
+                        egui::pos2(r.left() + v.bar_inset_x, r.top() + v.bar_inset_y),
+                        egui::pos2(r.left() + v.bar_inset_x + v.bar_width, r.bottom() - v.bar_inset_y),
+                    );
+                    ui.painter().rect_filled(bar, egui::CornerRadius::same(v.bar_radius), v.accent);
+                };
+                if steam_skin {
+                    use crate::bigpicture::steam_skin_overlay::SteamToastPose;
+                    if let Some(pose) = SteamToastPose::for_frame(ctx, toast.motion_elapsed_ms(now),
+                        crate::app::Toast::DURATION_MS, v.anchor, reduced) {
+                        let tr = egui::emath::TSTransform::from_translation(vec2(pose.dx, 0.0));
+                        ui.with_visual_transform(tr, |ui| {
+                            ui.multiply_opacity(pose.alpha);
+                            paint_card(ui);
+                        });
+                    }
+                } else {
+                    paint_card(ui);
+                }
                 ui.add_space(v.card_gap);
             }
         });
@@ -2247,6 +2267,41 @@ mod tests {
     }
 
     #[test]
+    fn w120_shell_only_steam_game_mode_moves_the_real_redacted_toast() {
+        use crate::bigpicture::system::notif_rules::ToastCorner;
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let mut cards = vec![crate::app::Toast::chat_for_test("PRIVATE-SENDER", "PRIVATE-BODY", 5.0)];
+        let label = i18n::tr_dyn("New chat messages");
+        let mut frame = |now, steam, reduced, corner| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO, vec2(1000.0, 700.0))), ..Default::default() }, |ui| {
+                render_toasts(&mut cards, ui.ctx(), &theme, 48.0, 1.0, steam, reduced, true, corner, now);
+            });
+            out.textures_delta.clear();
+            let mut x = None;
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    let text = &t.galley.job.text;
+                    assert!(!text.contains("PRIVATE"));
+                    if text == &label { x = Some(t.pos.x); }
+                }
+            }
+            x
+        };
+        let _ = frame(0.5, true, false, ToastCorner::BottomRight);
+        for (corner, sign) in [(ToastCorner::BottomRight, 1.0), (ToastCorner::TopLeft, -1.0)] {
+            let _ = frame(0.5, true, false, corner);
+            let rest = frame(0.5, true, false, corner).unwrap();
+            let entering = frame(0.15, true, false, corner).unwrap();
+            assert!((entering - rest - sign * 30.4381).abs() < 0.05);
+            assert_eq!(frame(0.15, true, true, corner), Some(rest));
+            let desktop = frame(0.5, false, false, corner).expect("desktop toast remains visible");
+            assert_eq!(frame(0.15, false, false, corner), Some(desktop));
+        }
+    }
+
+    #[test]
     fn live_toast_popups_redact_chat_body_and_never_steal_or_trap_focus() {
         let ctx = egui::Context::default();
         let theme = Theme::default();
@@ -2256,21 +2311,20 @@ mod tests {
             crate::app::Toast::feedback_for_test("Screenshot saved", "App 570", 10.0),
         ];
 
-        // Prime keyboard focus on an underlying widget, then show live toasts with privacy enabled.
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.memory_mut(|m| m.request_focus(editor_id));
-            render_toasts(
-                &mut toasts,
-                ui.ctx(),
-                &theme,
-                48.0,
-                1.0,
-                false,
-                true,
-                crate::bigpicture::system::notif_rules::ToastCorner::BottomRight,
-                1.0,
-            );
-        });
+        // Use a real focusable widget; the first pass measures the foreground Area.
+        let mut input = String::new();
+        let mut frame = |now, focus| {
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(now), ..Default::default() }, |ui| {
+                let editor = ui.add(egui::TextEdit::singleline(&mut input).id(editor_id));
+                if focus { editor.request_focus(); }
+                render_toasts(&mut toasts, ui.ctx(), &theme, 48.0, 1.0, false, false, true,
+                    crate::bigpicture::system::notif_rules::ToastCorner::BottomRight, now);
+            });
+            out.textures_delta.clear(); // Headless: no GPU consumes the font atlas.
+            out
+        };
+        let _ = frame(0.5, true);
+        let out = frame(1.0, false);
         let texts: Vec<&str> = out
             .shapes
             .iter()
@@ -2287,19 +2341,7 @@ mod tests {
         assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id));
 
         // Dismiss/expire all toasts: focus must stay cleanly on the original widget.
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            render_toasts(
-                &mut toasts,
-                ui.ctx(),
-                &theme,
-                48.0,
-                1.0,
-                false,
-                true,
-                crate::bigpicture::system::notif_rules::ToastCorner::BottomRight,
-                12.0,
-            );
-        });
+        let _ = frame(12.0, false);
         assert!(toasts.is_empty());
         assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id));
     }
