@@ -2326,11 +2326,14 @@ impl SteamApp {
             } else {
                 crate::launch_popup::StartReceipt::Unmatched
             };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let resumed_play = window_start == crate::launch_popup::StartReceipt::TransportResumed;
             self.state.apply(&e);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if prev_steam_id != self.state.steam_id || matches!(&e,
+            if prev_steam_id != self.state.steam_id || !resumed_play && matches!(&e,
                 Event::LaunchMode { .. } | Event::GameLaunching { .. } | Event::GameStarted { .. }
-                | Event::LoggedOut { .. } | Event::LoggedIn { .. } | Event::ConnectionError { .. })
+                | Event::LoggedOut { .. } | Event::LoggedIn { .. } | Event::ConnectionError { .. }
+                | Event::LoginFailed(_) | Event::LoginCancelled)
             {
                 crate::odin_sway::nested::invalidate(true);
             }
@@ -2342,7 +2345,7 @@ impl SteamApp {
             self.bigpicture.observe_settings_family(&self.state, &e, family_received);
             bump_state_revs(&e, prev_steam_id, &mut self.apps_rev, &mut self.player_games_rev);
             if client::STANDALONE_ARM {
-                self.launch_progress.observe(&e, self.state.launching);
+                self.launch_progress.observe(&e, &self.state, window_start);
             }
             match &e {
                 Event::LoggedIn { account, .. } => {

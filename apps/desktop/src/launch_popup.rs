@@ -30,6 +30,8 @@ pub(crate) struct LaunchProgress {
     // LaunchMode -> GameLaunching pair to one visible popup instance.
     window_mode: Option<PendingWindowStart>,
     window_start: Option<PendingWindowStart>,
+    reconnect: Option<LocalPlay>,
+    verified_play: Option<(model::SteamId, AppId, u64)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     abort_ticket: Option<(PendingWindowStart, client::LaunchAbortTicket)>,
     progress_modal_owner: Option<u64>,
@@ -56,8 +58,15 @@ impl PendingWindowStart {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartReceipt {
     VerifiedGameWindow,
+    TransportResumed,
     MatchedExternalStart,
     Unmatched,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalPlay {
+    Pending(PendingWindowStart),
+    Playing(model::SteamId, AppId, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +77,25 @@ pub(crate) enum Preparation {
 }
 
 impl LaunchProgress {
+    // A transport renewal may keep an existing launch, never create one.
+    // A playing tuple by itself cannot grant navigation: nested::start still
+    // requires the original verified GameStarted and the live Sway scene.
+    fn local_play(&self, state: &client::State, popup: Option<&LaunchPopup>) -> Option<LocalPlay> {
+        if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0
+            || state.account.is_empty() || state.account == "demo"
+        {
+            return None;
+        }
+        match (state.launching, state.playing) {
+            (Some(id), None) => self.window_start
+                .filter(|b| id != 0 && b.app_id == id && b.local_observer && b.matches(state, popup))
+                .map(LocalPlay::Pending),
+            (None, Some(id)) if id != 0 && self.verified_play == Some((state.steam_id, id, state.playing_revision)) =>
+                Some(LocalPlay::Playing(state.steam_id, id, state.playing_revision)),
+            _ => None,
+        }
+    }
+
     /// Observe the exact client FIFO event *before* applying it to State.
     /// Only the local Aurora/NoSteam launch route in the real private Odin
     /// session uses Probe::wait -> LaunchUpdate::Started -> confirm_play;
@@ -78,6 +106,14 @@ impl LaunchProgress {
         use client::{Event, LaunchMode};
         self.window_mode = self.window_mode.filter(|b| b.matches(state, popup));
         self.window_start = self.window_start.filter(|b| b.matches(state, popup));
+        // session::reconnected emits Link(Online), then LoggedIn on the same
+        // FIFO. Consume this edge once, even if another event intervenes.
+        let reconnect = self.reconnect.take();
+        if matches!(event, Event::Link(client::Link::Online))
+            && matches!(state.link, client::Link::Reconnecting { .. })
+        {
+            self.reconnect = self.local_play(state, popup);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.abort_ticket.as_ref().is_some_and(|(b, _)| Some(*b) != self.window_start)
             || matches!(event, Event::LaunchMode { .. } | Event::GameLaunching { .. } | Event::GameStarted { .. }) {
@@ -131,6 +167,12 @@ impl LaunchProgress {
                 }
                 self.window_mode = None;
             }
+            Event::LoggedIn { steam_id, account }
+                if state.online() && *steam_id == state.steam_id && account == &state.account
+                    && reconnect.is_some() && reconnect == self.local_play(state, popup) =>
+            {
+                return StartReceipt::TransportResumed;
+            }
             Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_)
             | Event::LoginCancelled | Event::ConnectionError { .. } => {
                 self.window_mode = None;
@@ -160,8 +202,18 @@ impl LaunchProgress {
         true
     }
 
-    pub(crate) fn observe(&mut self, event: &client::Event, launching: Option<AppId>) {
+    pub(crate) fn observe(&mut self, event: &client::Event, state: &client::State, receipt: StartReceipt) {
         use client::{Event, LaunchMode};
+        if receipt == StartReceipt::TransportResumed {
+            return;
+        }
+        let launching = state.launching;
+        if matches!(event, Event::GameStarted { .. }) {
+            self.verified_play = state.playing.filter(|_| receipt == StartReceipt::VerifiedGameWindow)
+                .map(|id| (state.steam_id, id, state.playing_revision));
+        } else if matches!(event, Event::LaunchMode { .. } | Event::GameLaunching { .. }) || state.playing.is_none() {
+            self.verified_play = None;
+        }
         self.current = self.current.filter(|(app, _)| Some(*app) == launching);
         match event {
             Event::LaunchMode { app_id, mode } => {
@@ -1651,6 +1703,104 @@ mod tests {
         (progress, state, popup)
     }
 
+    fn odin_step(
+        progress: &mut LaunchProgress, state: &mut client::State, popup: Option<&LaunchPopup>, event: client::Event,
+    ) -> StartReceipt {
+        let receipt = progress.observe_window_start(&event, state, popup);
+        state.apply(&event);
+        progress.observe(&event, state, receipt);
+        receipt
+    }
+
+    fn odin_login() -> client::Event {
+        client::Event::LoggedIn { steam_id: 7, account: "fixture".into() }
+    }
+
+    fn odin_pending() -> (LaunchProgress, client::State, Option<LaunchPopup>) {
+        use client::{Event, LaunchMode, Link};
+        let mut progress = LaunchProgress::default();
+        let mut state = client::State::default();
+        let popup = Some(LaunchPopup::new(42, "Fixture".into(), 1.0));
+        for event in [odin_login(), Event::Link(Link::Online), Event::LaunchMode { app_id: 42, mode: LaunchMode::Aurora },
+            Event::GameLaunching { app_id: 42 }] {
+            odin_step(&mut progress, &mut state, popup.as_ref(), event);
+        }
+        (progress, state, popup)
+    }
+
+    fn odin_reconnect(progress: &mut LaunchProgress, state: &mut client::State, popup: Option<&LaunchPopup>) {
+        use client::{Event, Link};
+        for link in [Link::Reconnecting { attempt: 1, retry_in: 1 }, Link::Reconnecting { attempt: 1, retry_in: 0 }, Link::Online] {
+            odin_step(progress, state, popup, Event::Link(link));
+        }
+    }
+
+    #[test]
+    fn odin_transport_reconnect_preserves_exact_pending_window_and_modal() {
+        let (mut progress, mut state, mut popup) = odin_pending();
+        progress.record_progress_modal(popup.as_ref(), true);
+        odin_reconnect(&mut progress, &mut state, popup.as_ref());
+        assert_eq!(odin_step(&mut progress, &mut state, popup.as_ref(), odin_login()), StartReceipt::TransportResumed);
+        assert_eq!(progress.for_app(42), Preparation::Local);
+        let receipt = odin_step(&mut progress, &mut state, popup.as_ref(), client::Event::GameStarted { app_id: 42 });
+        assert_eq!(receipt, StartReceipt::VerifiedGameWindow);
+        assert_eq!(retire_verified_start(&mut popup, &mut progress, 42, receipt), Some(true));
+        assert!(popup.is_none());
+    }
+
+    #[test]
+    fn odin_transport_reconnect_rejects_stale_and_unverified_windows() {
+        use client::Event;
+        for case in 0..12 {
+            let (mut progress, mut state, mut popup) = odin_pending();
+            if case != 0 { odin_reconnect(&mut progress, &mut state, popup.as_ref()); }
+            let mut login = odin_login();
+            match case {
+                0 => {} // Plain login, no transport renewal.
+                1 => login = Event::LoggedIn { steam_id: 8, account: "fixture".into() },
+                2 => login = Event::LoggedIn { steam_id: 7, account: "other".into() },
+                3 => login = Event::LoggedIn { steam_id: 7, account: "demo".into() },
+                4 => state.playing_revision += 1,
+                5 => popup = Some(LaunchPopup::new(42, "Replacement".into(), 1.0)),
+                6 => popup = None,
+                7 => state.launching = Some(9),
+                _ => {
+                    let event = match case {
+                        8 => Event::GameStopped { app_id: 42 },
+                        9 => Event::LoggedOut { reason: "fixture".into() },
+                        10 => Event::LoginCancelled,
+                        _ => Event::GameLaunching { app_id: 42 },
+                    };
+                    odin_step(&mut progress, &mut state, popup.as_ref(), event);
+                }
+            }
+            assert_eq!(odin_step(&mut progress, &mut state, popup.as_ref(), login), StartReceipt::Unmatched, "case {case}");
+            assert_eq!(odin_step(&mut progress, &mut state, popup.as_ref(), Event::GameStarted { app_id: 42 }),
+                StartReceipt::Unmatched, "case {case}");
+        }
+    }
+
+    #[test]
+    fn odin_transport_reconnect_keeps_only_current_playing_generation() {
+        use client::Event;
+        for case in 0..5 {
+            let (mut progress, mut state, mut popup) = odin_pending();
+            if case == 1 { popup = None; } // Never verified.
+            let receipt = odin_step(&mut progress, &mut state, popup.as_ref(), Event::GameStarted { app_id: 42 });
+            let _ = retire_verified_start(&mut popup, &mut progress, 42, receipt);
+            match case {
+                2 => state.playing_revision += 1,
+                3 => state.playing = Some(9),
+                4 => { odin_step(&mut progress, &mut state, None, Event::GameStopped { app_id: 42 }); }
+                _ => {}
+            }
+            odin_reconnect(&mut progress, &mut state, None);
+            let resumed = odin_step(&mut progress, &mut state, None, odin_login());
+            assert_eq!(resumed == StartReceipt::TransportResumed, case == 0, "case {case}");
+            assert_eq!(odin_step(&mut progress, &mut state, None, odin_login()), StartReceipt::Unmatched);
+        }
+    }
+
     #[test]
     fn verified_window_retires_exact_popup_without_paint_and_consumes_receipt() {
         use client::{Event, LaunchMode};
@@ -1728,7 +1878,7 @@ mod tests {
         let mut state = client::State::default();
         let mut step = |event| {
             state.apply(&event);
-            progress.observe(&event, state.launching);
+            progress.observe(&event, &state, StartReceipt::Unmatched);
             (progress.for_app(42), progress.for_app(7))
         };
         use Preparation::{Local, Pending, Steam};
