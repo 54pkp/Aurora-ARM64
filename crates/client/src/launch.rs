@@ -1951,6 +1951,19 @@ fn non_steam_shortcut_compat_pin(
     Ok(Some(Some(raw)))
 }
 
+/// Only an explicitly pinned, resolved Armada Lepton Android package needs
+/// Valve liblepton's display alias. Never infer this from a filename alone or
+/// from an automatic/default compatibility tool.
+#[cfg(any(not(windows), test))]
+fn lepton_apk_needs_wayland_alias(
+    pinned: Option<&str>, tool: &local::compat::CompatTool, exe: &Path,
+) -> bool {
+    pinned.is_some_and(|name| name.trim() == "lepton_armada")
+        && tool.name == "lepton_armada"
+        && tool.is_android_runtime()
+        && local::compat::is_android_package(exe)
+}
+
 /// Expand `CompatTool::commandline()` template arguments by substituting
 /// `%verb%` with `verb` (e.g. `"waitforexitandrun"`). Classic Proton tools
 /// with no declared template arguments fall back to `[verb]`.
@@ -2046,7 +2059,7 @@ fn spawn_non_steam_inner(
     let opts = UserOptions::parse(args);
     #[cfg(not(windows))]
     {
-        let mut cmd = linux::non_steam(&exe, &opts.args, args, steam_app_id)?;
+        let (mut cmd, _lepton_wayland_alias) = linux::non_steam(&exe, &opts.args, args, steam_app_id)?;
         if STANDALONE_ARM {
             cmd.env_remove("AURORA_ODIN_SESSION");
         }
@@ -2071,6 +2084,11 @@ fn spawn_non_steam_inner(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let cmd = odin_scope(cmd, steam_app_id);
         let mut cmd = cmd;
+        // The original compositor marker has already been evaluated by
+        // odin_scope (and WSI scrubbed). liblepton's alias is not evidence
+        // of a Gamescope compositor, and must only reach this child.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        apply_lepton_wayland_alias(&mut cmd, _lepton_wayland_alias, &opts.wrapper, |key| std::env::var_os(key));
         apply_default_sdl_focus_loss_env(&mut cmd, &opts, |key| std::env::var_os(key));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -2516,6 +2534,72 @@ fn odin_scope(mut cmd: Command, app_id: Option<AppId>) -> Command {
         return cmd;
     }
     odin_scoped_command(cmd, app_id, std::process::id())
+}
+
+/// Resolve the existing same-user Wayland socket name inside the selected
+/// XDG_RUNTIME_DIR. Do not create a socket, follow an alias, or connect to it.
+#[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
+fn valid_lepton_wayland_socket(runtime: &std::ffi::OsStr, display: &std::ffi::OsStr, uid: u32) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let root = Path::new(runtime);
+    let name = Path::new(display);
+    // liblepton expects a single name relative to XDG_RUNTIME_DIR.
+    if !root.is_absolute() || name.file_name() != Some(display)
+        || display.as_encoded_bytes().iter().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+    let Ok(dir) = std::fs::symlink_metadata(root) else { return false };
+    if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o777 != 0o700
+        || !root.canonicalize().is_ok_and(|p| p == root)
+    {
+        return false;
+    }
+    let Ok(socket) = std::fs::symlink_metadata(root.join(name)) else { return false };
+    if !socket.file_type().is_socket() || socket.uid() != uid {
+        return false;
+    }
+    // Reject a replaced runtime directory rather than accepting metadata
+    // from a different path during validation.
+    std::fs::symlink_metadata(root).is_ok_and(|again| {
+        again.is_dir() && again.uid() == uid && again.mode() & 0o777 == 0o700
+            && (again.dev(), again.ino()) == (dir.dev(), dir.ino())
+    }) && root.canonicalize().is_ok_and(|p| p == root)
+}
+
+/// Valve liblepton reads GAMESCOPE_WAYLAND_DISPLAY for its Android socket,
+/// even in a verified standalone Wayland Odin session. Set the alias only
+/// on the final launch command, after WSI selection and scope wrapping. An
+/// explicit assignment/removal (including a nested env wrapper) always wins.
+#[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
+fn apply_lepton_wayland_alias(
+    cmd: &mut Command,
+    selected_lepton_apk: bool,
+    wrapper: &[String],
+    inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    use std::ffi::OsStr;
+    const DISPLAY_KEYS: &[&str] = &["GAMESCOPE_WAYLAND_DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"];
+    if !selected_lepton_apk
+        || inherited("AURORA_ODIN_SESSION").as_deref() != Some(OsStr::new("1"))
+        || cmd.get_envs().any(|(k, _)| k == "GAMESCOPE_WAYLAND_DISPLAY")
+        || inherited("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+        || odin_wrapper::wrapper_declares_env(wrapper, DISPLAY_KEYS)
+    {
+        return;
+    }
+    // Explicit unset/empty is distinct from no child override: never borrow
+    // the parent display when the launch command chose something else.
+    let effective = |key: &str| match cmd.get_envs().find(|(k, _)| *k == OsStr::new(key)) {
+        Some((_, value)) => value.map(OsStr::to_owned),
+        None => inherited(key),
+    };
+    let (Some(runtime), Some(display)) = (effective("XDG_RUNTIME_DIR"), effective("WAYLAND_DISPLAY")) else {
+        return;
+    };
+    if valid_lepton_wayland_socket(&runtime, &display, unsafe { libc::geteuid() }) {
+        cmd.env("GAMESCOPE_WAYLAND_DISPLAY", display);
+    }
 }
 
 /// Prepare every game's environment. A compositor can isolate its own graphics
@@ -5895,8 +5979,9 @@ mod linux {
         })
     }
 
-    /// The command for a non-Steam game (see `super::spawn_non_steam`).
-    pub fn non_steam(exe: &Path, args: &[String], raw_args: &str, steam_app_id: Option<u32>) -> Result<Command, String> {
+    /// The command for a non-Steam game and whether its verified explicit
+    /// Android tool selection needs the post-WSI Lepton display alias.
+    pub fn non_steam(exe: &Path, args: &[String], raw_args: &str, steam_app_id: Option<u32>) -> Result<(Command, bool), String> {
         if crate::store::qa_play_active() { return Err(odin_launch::PRIVATE_PLAY.into()); }
         use std::os::unix::process::CommandExt;
         let is_windows = is_windows_program(exe);
@@ -5904,6 +5989,7 @@ mod linux {
         // shortcut's id, never one guessed from an executable or a path hash.
         let saved = steam_app_id.filter(|id| *id != 0).and_then(super::app_proton);
         let compat_pin = super::non_steam_shortcut_compat_pin(is_windows, saved.as_deref())?;
+        let mut lepton_wayland_alias = false;
         let mut cmd = if let Some(pinned) = compat_pin {
             let root = local::find_steam_root().ok_or(if super::STANDALONE_ARM {
                 odin_launch::ROOT
@@ -5919,6 +6005,7 @@ mod linux {
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
             let global = super::proton_override();
             let tool = odin_launch::tool(pinned, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, id))?;
+            lepton_wayland_alias = super::lepton_apk_needs_wayland_alias(pinned, &tool, exe);
             let runtime = runtime_for(&tool, &root)?;
             if is_windows {
                 super::preflight_proton_tool_with_probe(
@@ -5970,7 +6057,7 @@ mod linux {
             c
         };
         cmd.process_group(0);
-        Ok(cmd)
+        Ok((cmd, lepton_wayland_alias))
     }
 
     /// Give a program its x bits (where it has r bits) if it has none.
@@ -7606,6 +7693,117 @@ mod tests {
         assert_eq!(env[OsStr::new("SteamAppId")], Some(OsStr::new("0")));
         assert_eq!(env[OsStr::new("SteamGameId")], Some(OsStr::new("example")));
         assert_eq!(env[OsStr::new("AURORA_ODIN_SESSION")], None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn w126_lepton_alias_validates_same_user_unlinked_socket_and_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::{fs::{PermissionsExt, symlink}, net::UnixListener};
+        let tmp = tempfile::Builder::new().prefix("w126-lepton-").tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Synthetic listener only, never a real compositor or a test probe
+        // running in a user session.
+        let _listener = UnixListener::bind(root.join("wayland-1")).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let valid = |name: &str| valid_lepton_wayland_socket(root.as_os_str(), OsStr::new(name), uid);
+        assert!(valid("wayland-1"));
+        std::fs::write(root.join("wayland-regular"), b"fixture").unwrap();
+        symlink("wayland-1", root.join("wayland-link")).unwrap();
+        for name in ["", ".", "..", "../wayland-1", "./wayland-1", "wayland-1/", "missing", "wayland-regular", "wayland-link", "wayland-
+1"] {
+            assert!(!valid(name), "{name:?}");
+        }
+        assert!(!valid_lepton_wayland_socket(root.as_os_str(), root.join("wayland-1").as_os_str(), uid));
+        assert!(!valid_lepton_wayland_socket(root.as_os_str(), OsStr::new("wayland-1"), uid.wrapping_add(1)));
+        let alias = root.join("runtime-link");
+        symlink(&root, &alias).unwrap();
+        assert!(!valid_lepton_wayland_socket(alias.as_os_str(), OsStr::new("wayland-1"), uid));
+        assert!(!valid_lepton_wayland_socket(OsStr::new("relative-runtime"), OsStr::new("wayland-1"), uid));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!valid("wayland-1"));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn w126_lepton_alias_after_scope_preserves_wsi_explicit_env_and_other_launches() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let tmp = tempfile::Builder::new().prefix("w126-lepton-").tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _listener = UnixListener::bind(root.join("wayland-1")).unwrap();
+        let inherited = |key: &str| match key {
+            "AURORA_ODIN_SESSION" => Some(OsString::from("1")),
+            "WAYLAND_DISPLAY" => Some(OsString::from("wayland-1")),
+            "XDG_RUNTIME_DIR" => Some(root.as_os_str().to_owned()),
+            _ => None,
+        };
+        let mut child = Command::new("/bin/true");
+        child.args(["--android", "waitforexitandrun", "game.apk"]);
+        assert!(odin_scope_apply_env(&mut child, Some(OsStr::new("1")), Some(OsStr::new("wayland-1")), None, None, None));
+        let mut scoped = odin_scoped_command(child, Some(42), 7);
+        let before: Vec<_> = scoped.get_args().map(OsStr::to_owned).collect();
+        assert_eq!(scoped.get_program(), "/usr/bin/systemd-run");
+        apply_lepton_wayland_alias(&mut scoped, true, &[], &inherited);
+        let env: std::collections::BTreeMap<_, _> = scoped.get_envs().collect();
+        assert_eq!(env[OsStr::new("GAMESCOPE_WAYLAND_DISPLAY")], Some(OsStr::new("wayland-1")));
+        assert_eq!(env[OsStr::new("ENABLE_GAMESCOPE_WSI")], None);
+        assert_eq!(env[OsStr::new("DISABLE_GAMESCOPE_WSI")], Some(OsStr::new("1")));
+        assert_eq!(env[OsStr::new("AURORA_ODIN_SESSION")], None);
+        assert_eq!(scoped.get_args().map(OsStr::to_owned).collect::<Vec<_>>(), before);
+
+        let marker = |cmd: &Command| cmd.get_envs().find(|(k, _)| *k == "GAMESCOPE_WAYLAND_DISPLAY")
+            .map(|(_, v)| v.map(OsStr::to_owned));
+        let mut other = Command::new("game");
+        apply_lepton_wayland_alias(&mut other, false, &[], &inherited);
+        assert!(marker(&other).is_none());
+        apply_lepton_wayland_alias(&mut other, true, &[], |key| {
+            if key == "AURORA_ODIN_SESSION" { None } else { inherited(key) }
+        });
+        assert!(marker(&other).is_none());
+        // A real or explicit inherited Gamescope marker (including empty)
+        // must not be overwritten by the compatibility alias.
+        for value in ["gamescope-0", ""] {
+            let mut game = Command::new("game");
+            apply_lepton_wayland_alias(&mut game, true, &[], |key| {
+                if key == "GAMESCOPE_WAYLAND_DISPLAY" { Some(value.into()) } else { inherited(key) }
+            });
+            assert!(marker(&game).is_none());
+        }
+        for value in [Some("explicit"), Some(""), None] {
+            let mut game = Command::new("game");
+            match value {
+                Some(value) => { game.env("GAMESCOPE_WAYLAND_DISPLAY", value); }
+                None => { game.env_remove("GAMESCOPE_WAYLAND_DISPLAY"); }
+            }
+            apply_lepton_wayland_alias(&mut game, true, &[], &inherited);
+            assert_eq!(marker(&game), Some(value.map(OsString::from)));
+        }
+        for wrapper in [
+            vec!["env".into(), "GAMESCOPE_WAYLAND_DISPLAY=explicit".into()],
+            vec!["env".into(), "-u".into(), "WAYLAND_DISPLAY".into()],
+            vec!["env".into(), "-i".into()],
+        ] {
+            let mut game = Command::new("game");
+            apply_lepton_wayland_alias(&mut game, true, &wrapper, &inherited);
+            assert!(marker(&game).is_none());
+        }
+        let mut game = Command::new("game");
+        game.env("WAYLAND_DISPLAY", "missing");
+        apply_lepton_wayland_alias(&mut game, true, &[], &inherited);
+        assert!(marker(&game).is_none());
+        game.env_remove("WAYLAND_DISPLAY");
+        apply_lepton_wayland_alias(&mut game, true, &[], &inherited);
+        assert!(marker(&game).is_none());
+        let mut game = Command::new("game");
+        game.env("WAYLAND_DISPLAY", "wayland-1").env("XDG_RUNTIME_DIR", &root);
+        apply_lepton_wayland_alias(&mut game, true, &[], |key| {
+            if key == "AURORA_ODIN_SESSION" { Some("1".into()) } else { None }
+        });
+        assert_eq!(marker(&game), Some(Some("wayland-1".into())));
     }
 
     #[test]
@@ -10073,6 +10271,17 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             runtime_app: None,
         };
         let apk = dir.path().join("game.apk");
+        assert!(lepton_apk_needs_wayland_alias(Some("lepton_armada"), &lepton, &apk));
+        assert!(!lepton_apk_needs_wayland_alias(None, &lepton, &apk));
+        assert!(!lepton_apk_needs_wayland_alias(Some(DEFAULT_PROTON), &lepton, &apk));
+        assert!(!lepton_apk_needs_wayland_alias(Some("Lepton (Armada)"), &lepton, &apk));
+        assert!(!lepton_apk_needs_wayland_alias(Some("lepton_armada"), &lepton, Path::new("game.exe")));
+        let other = local::compat::CompatTool {
+            app_id: None, name: "other_android".into(), display: "other Android".into(),
+            dir: lepton_dir.clone(), runtime_app: None,
+        };
+        assert!(!lepton_apk_needs_wayland_alias(Some("other_android"), &other, &apk));
+        assert!(!lepton_apk_needs_wayland_alias(Some("lepton_armada"), &other, &apk));
         let cmd = build_compat_tool_command(
             &lepton,
             None,
