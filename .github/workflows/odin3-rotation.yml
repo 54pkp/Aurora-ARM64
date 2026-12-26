@@ -9,6 +9,8 @@ on:
       - packaging/odin3/experiments/sway-1.12-text-input.patch
       - packaging/odin3/experiments/sway-1.12-presentation.patch
       - packaging/odin3/experiments/sway-1.12-titleless-stack.patch
+      - packaging/odin3/experiments/sway-1.12-odin-menu.patch
+      - packaging/odin3/experiments/aurora-odin-menu-v1.xml
       - packaging/odin3/experiments/odin-present.h
       - tools/test-odin3-present-history.c
       - tools/test-odin3-touch-edges.c
@@ -46,7 +48,10 @@ jobs:
             'pkgconfig(libdisplay-info)' 'pkgconfig(libseat)' 'pkgconfig(hwdata)' \
             'pkgconfig(libliftoff)' 'pkgconfig(lcms2)' 'pkgconfig(xwayland)' \
             'pkgconfig(xcb-renderutil)'
-          curl -fsSL --retry 3 "https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.20.2/wlroots-0.20.2.tar.gz" -o wlr.tar.gz
+          curl -fsSL --retry 3 --proto "=https" --proto-redir "=https" \
+            -w "HTTP %{response_code} type=%{content_type} bytes=%{size_download} redirects=%{num_redirects}\n" \
+            "https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.20.2/wlroots-0.20.2.tar.gz" -o wlr.tar.gz
+          sha256sum wlr.tar.gz
           echo "$WLR_SHA  wlr.tar.gz" | sha256sum -c -
           tar -xzf wlr.tar.gz
           patch --batch --fuzz=0 -p1 -d wlroots-0.20.2 < packaging/odin3/experiments/wlroots-0.20.2-rotation.patch
@@ -58,7 +63,10 @@ jobs:
           meson install -C wlr-build --no-rebuild
           export PKG_CONFIG_PATH="$prefix/lib64/pkgconfig"
           test "$(pkg-config --variable=prefix wlroots-0.20)" = "$prefix"
-          curl -fsSL --retry 3 "https://codeload.github.com/swaywm/sway/tar.gz/$SWAY_REV" -o sway.tar.gz
+          curl -fsSL --retry 3 --proto "=https" --proto-redir "=https" \
+            -w "HTTP %{response_code} type=%{content_type} bytes=%{size_download} redirects=%{num_redirects}\n" \
+            "https://codeload.github.com/swaywm/sway/tar.gz/$SWAY_REV" -o sway.tar.gz
+          sha256sum sway.tar.gz
           echo "$SWAY_SHA  sway.tar.gz" | sha256sum -c -
           tar -xzf sway.tar.gz
           patch --batch --fuzz=0 -p1 -d "sway-$SWAY_REV" < packaging/odin3/experiments/sway-1.12-text-input.patch
@@ -68,6 +76,13 @@ jobs:
           patch --batch --fuzz=0 -p1 -d "sway-$SWAY_REV" < packaging/odin3/experiments/sway-1.12-presentation.patch
           stack_patch="packaging/odin3/experiments/sway-1.12-titleless-stack.patch"
           patch --batch --fuzz=0 -p1 -d "sway-$SWAY_REV" < "$stack_patch"
+          menu_patch="packaging/odin3/experiments/sway-1.12-odin-menu.patch"
+          menu_xml="packaging/odin3/experiments/aurora-odin-menu-v1.xml"
+          patch --batch --forward --fuzz=0 -p1 -d "sway-$SWAY_REV" < "$menu_patch" | tee menu-apply.log
+          if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects' menu-apply.log; then exit 1; fi
+          test ! -e "sway-$SWAY_REV/protocols/aurora-odin-menu-v1.xml"
+          cp "$menu_xml" "sway-$SWAY_REV/protocols/"
+          cmp "$menu_xml" "sway-$SWAY_REV/protocols/aurora-odin-menu-v1.xml"
           meson setup sway-build "sway-$SWAY_REV" --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C sway-build
@@ -92,6 +107,11 @@ jobs:
             echo "default=off"
             sha256sum "$stack_patch" "$name/sway" "$name/libwlroots-0.20.so"
           } > "$name.titleless-stack.txt"
+          # Bind the default-off, app-owned menu protocol to the same isolated binaries.
+          grep -aFq 'aurora_odin_menu_v1' "$name/sway"
+          grep -aFq 'WLR_ODIN_MENU_NAV' "$name/sway"
+          grep -aFq 'AURORA_SWAY_EXECUTABLE' "$name/sway"
+          sha256sum "$menu_patch" "$menu_xml" "$name/sway" "$name/swaymsg" "$name/libwlroots-0.20.so"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v7
