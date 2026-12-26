@@ -995,6 +995,7 @@ impl<S: CommandSocket> Events<S> {
         if self.reconnect.is_some() {
             if std::env::var_os("AURORA_GAME_FOCUS").as_deref() != Some(std::ffi::OsStr::new("0")) {
                 watch.enable_late_native(super::focus::late::birth);
+                watch.enable_original_home();
             }
             // One bounded GET_TREE on a real, credential-checked IPC pair; never
             // reuse a partially read reply after a timeout.
@@ -1353,6 +1354,7 @@ impl<S: CommandSocket> Events<S> {
                 }
             }
             let close = event["change"] == "close";
+            let original_home = watch.original_home_on_close(&event);
             let view = View::from(&event["container"]);
             let node = &event["container"];
             let late_revoked = watch.revoke_late_native_on_event(&event);
@@ -1592,15 +1594,17 @@ impl<S: CommandSocket> Events<S> {
             }
             if close {
                 match run_bounded_action(
-                    restore_launcher_if_needed(
-                        &mut self.commands,
-                        pid,
-                        watch.launcher_app_id(),
-                        |node| watch.ignorable_companion(node),
-                        &mut launcher_dedupe,
-                        now,
-                        "aurora-sway: launcher no longer eligible",
-                    ),
+                    async {
+                        if let Some(witness) = original_home.as_ref() {
+                            restore_original_home(&mut self.commands, witness).await
+                        } else {
+                            restore_launcher_if_needed(
+                                &mut self.commands, pid, watch.launcher_app_id(),
+                                |node| watch.ignorable_companion(node), &mut launcher_dedupe, now,
+                                "aurora-sway: launcher no longer eligible",
+                            ).await
+                        }
+                    },
                     "close-launcher-restore",
                     &mut consecutive_timeouts,
                 )
@@ -1610,7 +1614,7 @@ impl<S: CommandSocket> Events<S> {
                         launcher_restore_pending = false;
                     }
                     BoundedAction::Ok(false) => {
-                        if view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
+                        if original_home.is_none() && view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
                             launcher_restore_pending = true;
                         }
                     }
@@ -1623,7 +1627,7 @@ impl<S: CommandSocket> Events<S> {
                             &mut self.reconnect_commands_override,
                         )
                         .await;
-                        if view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
+                        if original_home.is_none() && view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
                             launcher_restore_pending = true;
                         }
                     }
@@ -1856,7 +1860,29 @@ async fn restore_now<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + 
 
 // Numeric selectors only. Sway's workspace fullscreen operation also focuses
 // the destination. Never issue a separate focus against an unverified view.
-async fn fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
+/// A fullscreen command can affect every Sway seat. Our managed transition
+/// is valid only with one actual seat, not an unrelated concurrent focus.
+pub(super) async fn one_seat<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S) -> Result<bool> {
+    const GET_SEATS: u32 = 101;
+    Ok(request(commands, GET_SEATS, "").await?.as_array().is_some_and(|s| s.len() == 1))
+}
+/// Called only after our managed menu's native teardown barrier, on a
+/// recorded original 1->0. No app-wide chooser and no standalone focus.
+pub(super) async fn restore_managed_menu<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S, original: &super::focus::MenuFullscreen, launcher: u32,
+    identify: impl Fn(u32) -> Option<Process>,
+) -> Result<bool> {
+    if !one_seat(commands).await? { return Ok(false); }
+    for _ in 0..2 {
+        if super::focus::managed_menu_scene(&window_tree(commands).await?, launcher, Some(original),
+            super::focus::MenuPhase::Returned, &identify).is_none() { return Ok(false); }
+    }
+    if !fullscreen(commands, original.game).await? { return Ok(false); }
+    Ok(super::focus::managed_menu_scene(&window_tree(commands).await?, launcher, Some(original),
+        super::focus::MenuPhase::Before, identify).is_some())
+}
+
+pub(super) async fn fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
     let reply = run_command(
         commands,
         &format!("[con_id={} pid={} tiling] fullscreen enable", v.id, v.pid),
@@ -1907,7 +1933,8 @@ async fn correct_presentation<F: Fn(u32) -> Option<Process>, S: AsyncRead + Asyn
         None
     };
     let Some(plan) = select(watch, tree) else { return Ok(retry(watch)); };
-    if select(watch, &window_tree(commands).await?).as_ref() != Some(&plan) {
+    let fresh = window_tree(commands).await?;
+    if select(watch, &fresh).as_ref() != Some(&plan) {
         return Ok(retry(watch));
     }
     // Once ANY presentation command may be issued, never replay an early-map
@@ -1915,7 +1942,9 @@ async fn correct_presentation<F: Fn(u32) -> Option<Process>, S: AsyncRead + Asyn
     if !late { watch.cancel_late_native(); }
     let mut lowered_any = false;
     if plan.lower_home && let Some(home) = plan.home {
+        let witness = watch.original_home_witness(&fresh, plan.target, home);
         if !lower_fullscreen(commands, home).await? { return Ok(None); }
+        watch.remember_original_home(witness);
         lowered_any = true;
     }
     for &sibling in &plan.lower_siblings {
@@ -2004,6 +2033,30 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
         eprintln!("aurora-sway: game no longer eligible");
     }
     Ok(None)
+}
+
+/// A close packet can precede Sway's final workspace transaction. Complete
+/// this *one* observed original fullscreen handoff after a bounded settle;
+/// two exact fresh trees and a directly focused Home are mandatory.
+async fn restore_original_home<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S, witness: &super::focus::OriginalHome,
+) -> Result<bool> {
+    if !one_seat(commands).await? { return Ok(false); }
+    let first = window_tree(commands).await?;
+    let before = match super::focus::original_home_scene(&first, witness) {
+        Some(found) => found,
+        None => {
+            tokio::time::sleep(DEBOUNCE).await;
+            let Some(found) = super::focus::original_home_scene(&window_tree(commands).await?, witness) else { return Ok(false) };
+            found
+        }
+    };
+    if super::focus::original_home_scene(&window_tree(commands).await?, witness) != Some(before) {
+        return Ok(false);
+    }
+    if before { return Ok(true); }
+    if !fullscreen(commands, witness.home).await? { return Ok(false); }
+    Ok(super::focus::original_home_scene(&window_tree(commands).await?, witness) == Some(true))
 }
 
 async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(
@@ -3801,6 +3854,121 @@ mod tests {
         }
     }
 
+
+
+    fn w126_menu_tree(full: u64, exclusive: bool) -> Value {
+        let home = json!({"id":1218,"pid":57,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+            "fullscreen_mode":0,"focused":false,"visible":false,"rect":{"x":0,"y":81,"width":1920,"height":999}});
+        let game = json!({"id":1225,"pid":201,"type":"con","shell":"xdg_shell","app_id":"native game",
+            "fullscreen_mode":full,"focused":!exclusive,"visible":true,
+            "rect":{"x":0,"y":if full==1 {0} else {81},"width":1920,"height":if full==1 {1080} else {999}}});
+        json!({"id":1,"type":"root","focus":[2],"nodes":[{"id":2,"type":"output","name":"DSI-1",
+            "active":true,"current_workspace":"1","focus":[4],"nodes":[{"id":4,"type":"workspace",
+            "name":"1","output":"DSI-1","layout":"stacked","rect":{"x":0,"y":0,"width":1920,"height":1080},
+            "focus":[1219],"nodes":[{"id":1219,"type":"con","layout":"stacked","focus":[1225,1218],
+            "nodes":[home,game],"floating_nodes":[]}],"floating_nodes":[]}]}]})
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w126_actual_menu_drop_restores_only_after_direct_focus_and_two_matching_trees() {
+        use super::super::focus::{managed_menu_scene, MenuPhase};
+        let identify = |pid| (pid == 201).then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 17));
+        let before = w126_menu_tree(1, false);
+        let covered = w126_menu_tree(0, true);
+        let returned = w126_menu_tree(0, false);
+        let original = managed_menu_scene(&before, 57, None, MenuPhase::Before, identify).unwrap();
+        assert!(managed_menu_scene(&covered,57,Some(&original),MenuPhase::Exclusive,identify).is_some());
+        assert!(managed_menu_scene(&covered,57,Some(&original),MenuPhase::Returned,identify).is_none());
+        assert!(managed_menu_scene(&returned,57,None,MenuPhase::Before,identify).is_none(),
+            "manual/initial windowed game cannot obtain this lease");
+        let (mut control, mut commands) = tokio::io::duplex(16_384);
+        let action = async { assert!(restore_managed_menu(&mut commands,&original,57,identify).await.unwrap()); };
+        let replay = async {
+            ipc_exchange(&mut control,101,"",&json!([{"name":"seat0"}])).await;
+            for _ in 0..2 { ipc_exchange(&mut control,GET_TREE,"",&returned).await; }
+            ipc_exchange(&mut control,RUN_COMMAND,"[con_id=1225 pid=201 tiling] fullscreen enable",&json!([{"success":true}])).await;
+            ipc_exchange(&mut control,GET_TREE,"",&before).await;
+        };
+        tokio::time::timeout(Duration::from_secs(3),async{tokio::join!(action,replay);}).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(30),control.read_u8()).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w126_menu_restore_rejects_foreign_layer_pid_reuse_extra_window_and_focus_fork() {
+        use std::cell::Cell;
+        use super::super::focus::{managed_menu_scene, MenuPhase};
+        let before=w126_menu_tree(1,false);
+        let returned=w126_menu_tree(0,false);
+        for case in ["foreign_layer","pid_reuse","extra_window","focus_fork","wrong_scope","multiple_seats"] {
+            let stamp=Cell::new(17);
+            let scope=Cell::new("app.slice/app-aurora-game42-57.scope");
+            let identify=|pid| (pid==201).then(||Process::test_game(scope.get(),stamp.get()));
+            let original=managed_menu_scene(&before,57,None,MenuPhase::Before,identify).unwrap();
+            let mut changed=returned.clone();
+            let ws=&mut changed["nodes"][0]["nodes"][0];
+            let group=&mut ws["nodes"][0];
+            match case {
+                "foreign_layer"=>group["nodes"][1]["focused"]=json!(false),
+                "extra_window"=>{
+                    let mut foreign=group["nodes"][1].clone();
+                    foreign["id"]=json!(33); foreign["pid"]=json!(301); foreign["focused"]=json!(false);
+                    group["nodes"].as_array_mut().unwrap().push(foreign);
+                }
+                "focus_fork"=>group["focus"]=json!([1218,1225]),
+                _=>{}
+            }
+            let (mut control,mut commands)=tokio::io::duplex(16_384);
+            let action=async { assert!(!restore_managed_menu(&mut commands,&original,57,identify).await.unwrap(),"{case}"); };
+            let replay=async {
+                if case=="multiple_seats" {
+                    ipc_exchange(&mut control,101,"",&json!([{"name":"seat0"},{"name":"other"}])).await;
+                    return;
+                }
+                ipc_exchange(&mut control,101,"",&json!([{"name":"seat0"}])).await;
+                ipc_exchange(&mut control,GET_TREE,"",&returned).await;
+                // Make the adverse change only after the second tree request.
+                let mut hdr=[0u8;14];
+                control.read_exact(&mut hdr).await.unwrap();
+                assert_eq!(u32::from_ne_bytes(hdr[10..14].try_into().unwrap()),GET_TREE);
+                if case=="pid_reuse" {stamp.set(18);}
+                if case=="wrong_scope" {scope.set("app.slice/app-aurora-game43-57.scope");}
+                control.write_all(&ipc_packet(GET_TREE,&changed)).await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(3),async{tokio::join!(action,replay);}).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(30),control.read_u8()).await.is_err(),"{case}: zero commands");
+        }
+    }
+
+    #[test]
+    fn w126_original_home_is_only_the_fullscreen_observer_lowered_for_that_game() {
+        use super::super::focus::original_home_scene;
+        let mut tree=w126_menu_tree(0,false);
+        let group=&mut tree["nodes"][0]["nodes"][0]["nodes"][0];
+        group["focus"]=json!([1218,1225]);
+        group["nodes"][0]["fullscreen_mode"]=json!(1);
+        group["nodes"][0]["focused"]=json!(true);
+        group["nodes"][0]["visible"]=json!(true);
+        group["nodes"][0]["rect"]=json!({"x":0,"y":0,"width":1920,"height":1080});
+        group["nodes"][1]["focused"]=json!(false);
+        group["nodes"][1]["visible"]=json!(false);
+        let game=group["nodes"][1].clone();
+        let home=View{id:1218,pid:57};
+        let gv=View{id:1225,pid:201};
+        let mut watch=Watch::new(57,|pid|(pid==201).then(||Process::test_game("app.slice/app-aurora-game42-57.scope",17)));
+        watch.enable_original_home();
+        watch.event(&json!({"change":"new","container":game}),Instant::now());
+        let original=watch.original_home_witness(&tree,gv,home).unwrap();
+        watch.remember_original_home(Some(original));
+        let witness=watch.original_home_on_close(&json!({"change":"close","container":game})).unwrap();
+        let group=&mut tree["nodes"][0]["nodes"][0]["nodes"][0];
+        group["nodes"].as_array_mut().unwrap().pop();
+        group["nodes"][0]["fullscreen_mode"]=json!(0);
+        group["nodes"][0]["rect"]=json!({"x":0,"y":54,"width":1920,"height":1026});
+        assert_eq!(original_home_scene(&tree,&witness),Some(false));
+        assert!(watch.original_home_on_close(&json!({"change":"close","container":game})).is_none());
+        tree["nodes"][0]["nodes"][0]["nodes"][0]["nodes"][0]["id"]=json!(99);
+        assert_eq!(original_home_scene(&tree,&witness),None);
+    }
 
     // W126: real event loop continuation with no subsequent title/focus event.
     // Neither the initial window label nor a late cgroup alone authorizes it:

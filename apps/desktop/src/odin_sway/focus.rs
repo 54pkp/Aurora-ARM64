@@ -204,6 +204,8 @@ pub(super) struct Watch<F> {
     returning: Option<View>,
     launcher_focused: bool,
     late_native: late::Pending,
+    original_home: Option<OriginalHome>,
+    original_home_enabled: bool,
     // Test-only seam: parking needs a live cgroup on Linux. The IPC flow
     // tests inject a lease so the event loop and restore policy can run
     // without systemd or compositor access.
@@ -224,6 +226,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             returning: None,
             launcher_focused: false,
             late_native: late::Pending::default(),
+            original_home: None,
+            original_home_enabled: false,
             #[cfg(test)]
             pin_override: None,
             #[cfg(test)]
@@ -333,6 +337,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     // container and still-identical cgroup/process generation.
     pub(super) fn seed_reconnect(&mut self, tree: &Value, now: Instant) {
         self.cancel_late_native();
+        self.original_home = None;
         let old = std::mem::take(&mut self.mapped);
         self.scope_stack.clear();
         self.last_focused = None;
@@ -487,6 +492,11 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         }
         if view.pid == self.launcher {
             if change == "focus" {
+                // A deliberate return to Home before the original game closes
+                // invalidates that deferred window-mode restoration.
+                if self.original_home.as_ref().is_some_and(|r| self.mapped.contains_key(&r.game.id)) {
+                    self.original_home = None;
+                }
                 // The launcher took focus during IPC debounce. A later
                 // game focus is not permission to replay an old correction.
                 self.returning = None;
@@ -1444,6 +1454,189 @@ fn focus_search_root(root: &Value) -> Option<&Value> {
     }
 }
 
+
+
+/// One Home fullscreen that this observer itself lowered for an owned real
+/// game. A later close can complete that original handoff, not switch an
+/// arbitrary launcher into a different window mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OriginalHome {
+    pub(super) home: View,
+    game: View,
+    process: Process,
+    workspace: u64,
+}
+
+impl<F: Fn(u32) -> Option<Process>> Watch<F> {
+    pub(super) fn enable_original_home(&mut self) { self.original_home_enabled = true; }
+
+    pub(super) fn original_home_witness(&self, tree: &Value, game: View, home: View) -> Option<OriginalHome> {
+        if !self.original_home_enabled { return None; }
+        let w = self.still_owned(game)?;
+        let ws = unique_game_workspace(tree, game)?;
+        if !std::ptr::eq(ws, super::ipc::active_workspace_one(tree)?) { return None; }
+        let mut views = Vec::new();
+        scene_all(ws, None, &mut views)?;
+        if views.len() != 2 { return None; }
+        let mut home_ok = false;
+        let mut game_ok = false;
+        for (_, n) in views {
+            let v = View::from(n)?;
+            if v == home {
+                home_ok = v.pid == self.launcher && n["shell"] == "xdg_shell"
+                    && n["app_id"] == self.launcher_app_id() && n["type"] == "con"
+                    && n["fullscreen_mode"] == 1 && n["visible"] == true && n["focused"] == true
+                    && ["x", "y", "width", "height"].into_iter().all(|k| n["rect"][k] == ws["rect"][k]);
+            } else if v == game {
+                game_ok = owned_role(n, &w.process, self.launcher) == Some(SurfaceRole::Main);
+            } else { return None; }
+        }
+        (home_ok && game_ok).then(|| OriginalHome {
+            home, game, process: w.process.clone(), workspace: ws["id"].as_u64().unwrap_or(0),
+        })
+    }
+
+    pub(super) fn remember_original_home(&mut self, witness: Option<OriginalHome>) {
+        self.original_home = witness;
+    }
+
+    pub(super) fn original_home_on_close(&mut self, event: &Value) -> Option<OriginalHome> {
+        let witness = self.original_home.as_ref()?;
+        if event["change"] != "close" || View::from(&event["container"]) != Some(witness.game) { return None; }
+        let witness = self.original_home.take()?;
+        let known = self.mapped.get(&witness.game.id)?;
+        if known.view != witness.game || known.process != witness.process
+            || (self.identify)(witness.game.pid).is_some_and(|p| p != witness.process)
+        { return None; }
+        Some(witness)
+    }
+}
+
+pub(super) fn original_home_scene(tree: &Value, witness: &OriginalHome) -> Option<bool> {
+    let ws = super::ipc::active_workspace_one(tree)?;
+    if ws["id"].as_u64() != Some(witness.workspace) { return None; }
+    let mut focus = Vec::new();
+    let mut global = false;
+    visit_scene(tree, None, &mut |_, n| {
+        if n["focused"] == true { focus.push(View::from(n)); }
+        global |= n["fullscreen_mode"] == 2;
+    });
+    if global || focus.as_slice() != [Some(witness.home)] { return None; }
+    let mut views = Vec::new();
+    scene_all(ws, None, &mut views)?;
+    let [(_, n)] = views.as_slice() else { return None; };
+    if View::from(n) != Some(witness.home) || n["app_id"] != "SteamInRust"
+        || n["type"] != "con" || n["shell"] != "xdg_shell" || n["visible"] != true
+        || n["focused"] != true || floating_surface(n) || n["sticky"] == true
+    { return None; }
+    match n["fullscreen_mode"].as_u64()? {
+        1 if ["x", "y", "width", "height"].into_iter().all(|k| n["rect"][k] == ws["rect"][k]) => Some(true),
+        0 if ws["layout"] == "stacked" && n["rect"]["x"] == ws["rect"]["x"]
+            && n["rect"]["width"] == ws["rect"]["width"]
+            && n["rect"]["y"].as_i64()? > ws["rect"]["y"].as_i64()?
+            && n["rect"]["height"].as_i64()? > 0
+            && n["rect"]["height"].as_i64()? < ws["rect"]["height"].as_i64()?
+            && n["rect"]["y"].as_i64()?.checked_add(n["rect"]["height"].as_i64()?)
+                == ws["rect"]["y"].as_i64()?.checked_add(ws["rect"]["height"].as_i64()?) => Some(false),
+        _ => None,
+    }
+}
+
+/// Original mapped game identity before one real managed menu opens. No
+/// generic game picker: a changed container, process, seat or workspace
+/// revokes the correction even if the same AppID remains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MenuFullscreen {
+    pub(super) game: View,
+    process: Process,
+    home: Option<View>,
+    workspace: u64,
+    xid: Option<u64>,
+    path: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuPhase { Before, Exclusive, Returned }
+
+/// A single active workspace with one actual Main and optionally our same
+/// native launcher. The focus path is checked even when the real layer owns
+/// the keyboard; absence of explicit focus alone is never layer authority.
+pub(super) fn managed_menu_scene(
+    tree: &Value, launcher: u32, known: Option<&MenuFullscreen>, phase: MenuPhase,
+    identify: impl Fn(u32) -> Option<Process>,
+) -> Option<MenuFullscreen> {
+    let ws = super::ipc::active_workspace_one(tree)?;
+    let workspace = ws["id"].as_u64()?;
+    let mut focused = Vec::new();
+    let mut invalid_fullscreen = false;
+    visit_scene(tree, None, &mut |_, n| {
+        if n["focused"] == true { focused.push(View::from(n)); }
+        invalid_fullscreen |= n["fullscreen_mode"] == 2;
+    });
+    if invalid_fullscreen { return None; }
+    let mut views = Vec::new();
+    scene_all(ws, None, &mut views)?;
+    let mut home = None;
+    let mut game = None;
+    let mut seen = std::collections::HashSet::new();
+    for (_, n) in views {
+        let v = View::from(n)?;
+        if !seen.insert(v.id) || n["sticky"] == true || floating_surface(n)
+            || n["scratchpad_state"].as_str().is_some_and(|s| s != "none")
+        { return None; }
+        if v.pid == launcher {
+            if n["type"] != "con" || n["shell"] != "xdg_shell" || n["app_id"] != "SteamInRust"
+                || n["fullscreen_mode"] != 0 || n["focused"] != false || n["visible"] != false
+                || home.replace(v).is_some()
+            { return None; }
+        } else {
+            let p = identify(v.pid)?;
+            if owned_role(n, &p, launcher) != Some(SurfaceRole::Main)
+                || n["type"] != "con" || n["visible"] != true
+            { return None; }
+            let xid = (n["shell"] == "xwayland").then(|| n["window"].as_u64().filter(|&x| x != 0)).flatten();
+            if n["shell"] == "xwayland" && xid.is_none() { return None; }
+            if game.replace((v, p, n, xid)).is_some() { return None; }
+        }
+    }
+    let (v, process, n, xid) = game?;
+    if !std::ptr::eq(unique_game_workspace(tree, v)?, ws) { return None; }
+    // Bind the inactive focus path rather than assuming that a visible tile
+    // is the remembered seat target. Reject missing/branched child IDs.
+    let mut parent = tree;
+    let mut path = Vec::new();
+    while View::from(parent) != Some(v) {
+        let id = parent["focus"].as_array()?.first()?.as_u64()?;
+        let mut children = parent["nodes"].as_array()?.iter()
+            .chain(parent["floating_nodes"].as_array().into_iter().flatten())
+            .filter(|child| child["id"].as_u64() == Some(id));
+        let child = children.next()?;
+        if children.next().is_some() || path.len() >= 16 { return None; }
+        path.push(id);
+        parent = child;
+    }
+    let same_rect = ["x", "y", "width", "height"].into_iter()
+        .all(|k| n["rect"][k].as_i64().is_some() && n["rect"][k] == ws["rect"][k]);
+    let top_gap = n["rect"]["x"] == ws["rect"]["x"]
+        && n["rect"]["width"] == ws["rect"]["width"]
+        && n["rect"]["y"].as_i64().zip(ws["rect"]["y"].as_i64())
+            .is_some_and(|(y, wy)| y > wy)
+        && n["rect"]["height"].as_i64().zip(ws["rect"]["height"].as_i64())
+            .is_some_and(|(h, wh)| h > 0 && h < wh)
+        && n["rect"]["y"].as_i64()?.checked_add(n["rect"]["height"].as_i64()?)
+            == ws["rect"]["y"].as_i64()?.checked_add(ws["rect"]["height"].as_i64()?);
+    match phase {
+        MenuPhase::Before if n["fullscreen_mode"] == 1 && same_rect
+            && focused.as_slice() == [Some(v)] => {}
+        MenuPhase::Exclusive if n["fullscreen_mode"] == 0 && top_gap
+            && ws["layout"] == "stacked" && focused.is_empty() && n["focused"] == false => {}
+        MenuPhase::Returned if n["fullscreen_mode"] == 0 && top_gap
+            && ws["layout"] == "stacked" && focused.as_slice() == [Some(v)] => {}
+        _ => return None,
+    }
+    let result = MenuFullscreen { game: v, process, home, workspace, xid, path };
+    known.is_none_or(|old| old == &result).then_some(result)
+}
 /// Match the active live Main game view in one verified Aurora launch scope
 /// independently of tree order, visibility, and fullscreen state.
 ///

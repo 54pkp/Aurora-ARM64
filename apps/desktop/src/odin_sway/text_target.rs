@@ -685,6 +685,69 @@ impl Guard {
     }
 }
 
+
+/// The native menu worker owns this lease from before its actual layer map to
+/// the teardown roundtrip. Neither a namespace nor cached UI state authorizes
+/// a fullscreen command. While the exclusive layer is active Sway's command
+/// can transiently focus the underlying game, so we only observe there.
+#[cfg(target_os = "linux")]
+pub(crate) struct ManagedMenuFullscreen {
+    rt: Runtime,
+    session: Session,
+    original: focus::MenuFullscreen,
+    dropped_under_layer: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ManagedMenuFullscreen {
+    pub(crate) fn begin() -> Option<Self> {
+        let session = Session::current(Owner::Shortcut).ok()?;
+        let rt = Builder::new_current_thread().enable_io().enable_time().build().ok()?;
+        let launcher = std::process::id();
+        let original = rt.block_on(async {
+            timeout(Duration::from_millis(250), async {
+                let mut s = session.connect(&session.path).await.ok()?;
+                if !ipc::one_seat(&mut s).await.ok()? { return None; }
+                let first = focus::managed_menu_scene(&ipc::window_tree(&mut s).await.ok()?, launcher,
+                    None, focus::MenuPhase::Before, |pid| focus::process(pid, launcher))?;
+                focus::managed_menu_scene(&ipc::window_tree(&mut s).await.ok()?, launcher,
+                    Some(&first), focus::MenuPhase::Before, |pid| focus::process(pid, launcher))
+            }).await.ok().flatten()
+        })?;
+        Some(Self { rt, session, original, dropped_under_layer: false })
+    }
+
+    /// The Wayland worker calls this only while its own mapped exclusive
+    /// keyboard still has a real Enter and no intervening Leave. No mutation.
+    pub(crate) fn before_unmap(&mut self) {
+        let launcher = std::process::id();
+        self.dropped_under_layer = self.rt.block_on(async {
+            timeout(Duration::from_millis(250), async {
+                let mut s = self.session.connect(&self.session.path).await.ok()?;
+                for _ in 0..2 {
+                    focus::managed_menu_scene(&ipc::window_tree(&mut s).await.ok()?, launcher,
+                        Some(&self.original), focus::MenuPhase::Exclusive, |pid| focus::process(pid, launcher))?;
+                }
+                Some(())
+            }).await.ok().flatten().is_some()
+        });
+    }
+
+    /// This call is made AFTER clearing layer interactivity, null commit,
+    /// destruction, and compositor roundtrip. A directly focused same
+    /// original game is necessary; no independent focus or game search.
+    pub(crate) fn after_unmap(self) {
+        if !self.dropped_under_layer { return; }
+        let launcher = std::process::id();
+        self.rt.block_on(async {
+            let _ = timeout(Duration::from_millis(300), async {
+                let mut s = self.session.connect(&self.session.path).await.ok()?;
+                ipc::restore_managed_menu(&mut s, &self.original, launcher,
+                    |pid| focus::process(pid, launcher)).await.ok()
+            }).await;
+        });
+    }
+}
 // OSK layers are keyboard-interactivity=None: when the original client still
 // owns the seat, restoration is deliberately a no-op. Do not select some other
 // game window by app id when that client disappears or the user changes focus.

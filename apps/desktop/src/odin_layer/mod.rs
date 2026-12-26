@@ -169,6 +169,8 @@ impl Host {
             phase: WorkerPhase::Active,
             surface_epoch: 0,
             first_menu_callback: false,
+            menu_keyboard_entered: std::cell::Cell::new(false),
+            menu_keyboard_revoked: std::cell::Cell::new(false),
             closed: false,
             size: None,
             exact_size: None,
@@ -291,6 +293,10 @@ struct State {
     phase: WorkerPhase,
     surface_epoch: u64,
     first_menu_callback: bool,
+    // Actual keyboard Enter/Leave of our native menu surface. A former
+    // exclusive lease cannot be revived when another layer takes the seat.
+    menu_keyboard_entered: std::cell::Cell<bool>,
+    menu_keyboard_revoked: std::cell::Cell<bool>,
     closed: bool,
     size: Option<[u32; 2]>,
     exact_size: Option<[u32; 2]>,
@@ -309,6 +315,10 @@ impl State {
     }
 
     fn send(&self, message: Message) {
+        if let Message::KeyboardFocus(focus) = &message {
+            if *focus == Some(true) { self.menu_keyboard_entered.set(true); }
+            else if self.menu_keyboard_entered.get() { self.menu_keyboard_revoked.set(true); }
+        }
         if self.sender.send(message).is_ok() {
             self.repaint.request();
         }
@@ -643,6 +653,13 @@ fn worker(
         state.surface_epoch = state.surface_epoch.wrapping_add(1);
         state.first_menu_callback = namespace == "aurora-game-menu"
             && crate::odin_session::is_drm_session();
+        state.menu_keyboard_entered.set(false);
+        state.menu_keyboard_revoked.set(false);
+        // Capture the correctly fullscreen underlying game BEFORE creating
+        // this real managed menu. Passive toasts and nonexclusive OSK never
+        // obtain this lease; they keep their established input semantics.
+        let mut fullscreen_return = (namespace == "aurora-game-menu" && crate::odin_session::is_drm_session())
+            .then(crate::odin_sway::text_target::ManagedMenuFullscreen::begin).flatten();
         state.closed = false;
         state.size = None;
         state.exact_size = None;
@@ -906,6 +923,22 @@ fn worker(
             shutdown = true;
         }
 
+        // Observe the actual 1->0 under our still-mapped exclusive layer.
+        // Do not issue a fullscreen command here: Sway may briefly focus the
+        // game during fullscreen-enable, before reinstalling the layer.
+        if has_buffer && !state.closed && active_result.is_ok()
+            && state.menu_keyboard_entered.get() && !state.menu_keyboard_revoked.get()
+            && let Some(lease) = fullscreen_return.as_mut()
+        {
+            lease.before_unmap();
+            // Deliver pending actual seat notifications while the layer is
+            // still active. A third-party takeover/leave retires this lease.
+            if queue.roundtrip(state).is_err() || state.closed || state.menu_keyboard_revoked.get() {
+                fullscreen_return = None;
+            }
+        } else {
+            fullscreen_return = None;
+        }
         // Release cursor and seat bindings before unmapping so Sway never keeps a
         // software cursor or exclusive keyboard grab over the fullscreen game
         // after multi-page menu return (W15.03/W15.04).
@@ -972,6 +1005,10 @@ fn worker(
         // Even compositor-closed roles must drain their destroy requests;
         // the protocol barrier is not evidence of physical presentation.
         queue.roundtrip(state)?;
+        // The compositor has released interactivity and destroyed the native
+        // surface. Only an exact, directly focused original game can be
+        // restored now. Input mode, controller capture and OSK stay unchanged.
+        if let Some(lease) = fullscreen_return { lease.after_unmap(); }
         if let Some(close) = close {
             close.released();
         }
