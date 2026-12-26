@@ -5029,6 +5029,137 @@ mod tests {
         assert!(native_modal::validate_scoped_path(&home, &socket).is_none());
     }
 
+    // The verified Stock Store 0.2.0 frontend calls openFilePicker(0, home,
+    // true, true). The host supplies the generic defaults; it does not supply
+    // an APK extension filter. Keep this distinct from the P04a03 filtered
+    // fixture and from a reviewed, isolated real-device lease.
+    fn w122_stock_store_picker_request() -> services::FilePickerRequest {
+        let args = serde_json::json!({
+            "selectionType": 0,
+            "startPath": "/home/w122-private-fixture",
+            "includeFiles": true,
+            "includeFolders": true,
+            "defaultHidden": false,
+            "allowAllFiles": true,
+        });
+        match services::parse_host_action("open_file_picker", &args).unwrap() {
+            services::HostServiceAction::OpenFilePicker(req) => req,
+            _ => panic!("Stock request must use the native file picker"),
+        }
+    }
+
+    #[test]
+    fn w122_stock_store_picker_private_home_boundary() {
+        let req = w122_stock_store_picker_request();
+        assert_eq!(req.selection_type, 0);
+        assert_eq!(req.start_path, "/home/w122-private-fixture");
+        assert!(req.include_files && req.include_folders && req.allow_all_files);
+        // This is a documented limitation, not an APK validation claim.
+        // Stock passes the generic picker request; its backend checks APKs.
+        assert!(req.valid_file_extensions.is_empty() && req.file_regex.is_none());
+
+        // Exercise production listing/navigation/selection with an already
+        // scoped, canonical fixture HOME. Never read/change the process HOME
+        // or mount a real user directory. All fixture bytes are inert.
+        let lease = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(lease.path()).unwrap();
+        let home = root.join("private-home");
+        let peer = root.join("private-home-peer");
+        let other = root.join("owner-home-sentinel");
+        for dir in [&home, &peer, &other] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let input = home.join("inputs");
+        std::fs::create_dir(&input).unwrap();
+        let fixture = input.join("agy-test-testapp1.apk");
+        std::fs::write(&fixture, b"inert picker fixture; not an APK").unwrap();
+        for dir in [&peer, &other] {
+            std::fs::write(dir.join("agy-test-testapp1.apk"), b"protected synthetic sentinel").unwrap();
+        }
+        std::fs::write(input.join(".hidden.apk"), b"inert").unwrap();
+        std::fs::write(input.join("protected.vdf"), b"synthetic VDF sentinel").unwrap();
+
+        assert_eq!(native_modal::validate_scoped_dir(&home, &input), Some(input.clone()));
+        let rows = native_modal::list_scoped_entries(&home, &input, &req);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.name, "agy-test-testapp1.apk");
+        assert_eq!(native_modal::validate_picker_file_selection(&home, &input, &req, row),
+            Some(fixture.clone()));
+        assert!(native_modal::validate_picker_folder_selection(&home, &input, &req).is_none());
+        for dir in [&peer, &other] {
+            // Including a sibling with an identical lexical prefix and
+            // filename, neither of which is a HOME descendant.
+            let wrong = dir.join(&row.name);
+            assert!(native_modal::validate_scoped_dir(&home, dir).is_none());
+            assert!(native_modal::validate_scoped_path(&home, &wrong).is_none());
+            let foreign = native_modal::PickerEntry { name: row.name.clone(), path: wrong, is_dir: false };
+            assert!(native_modal::validate_picker_file_selection(&home, &input, &req, &foreign).is_none());
+            assert!(native_modal::validate_picker_file_selection(&home, dir, &req, row).is_none());
+        }
+        assert!(native_modal::validate_scoped_path(&home, &input.join("protected.vdf")).is_none());
+        assert!(native_modal::validate_scoped_dir(&home, &input.join("../inputs")).is_none());
+        // No extra P09b staging root is used on this path. These assertions
+        // cover non-mount sibling/row boundaries, not an OS mount namespace
+        // or a trusted private-HOME admission signal.
+        assert_eq!(std::fs::read(&fixture).unwrap(), b"inert picker fixture; not an APK");
+        for dir in [&peer, &other] {
+            assert_eq!(std::fs::read(dir.join(&row.name)).unwrap(), b"protected synthetic sentinel");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w122_stock_store_picker_rejects_linked_and_stale_rows() {
+        use std::os::unix::fs::symlink;
+        let req = w122_stock_store_picker_request();
+        let lease = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(lease.path()).unwrap();
+        let home = root.join("private-home");
+        let outside = root.join("other-private");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let real_dir = home.join("inputs");
+        std::fs::create_dir(&real_dir).unwrap();
+        let selected = real_dir.join("agy-test-testapp1.apk");
+        let sibling = real_dir.join("another.apk");
+        let foreign = outside.join("foreign.apk");
+        std::fs::write(&selected, b"inert picker fixture").unwrap();
+        std::fs::write(&sibling, b"inert sibling").unwrap();
+        std::fs::write(&foreign, b"protected synthetic sentinel").unwrap();
+
+        let leaf_alias = real_dir.join("alias.apk");
+        symlink(&sibling, &leaf_alias).unwrap();
+        let outside_alias = home.join("outside-alias");
+        symlink(&outside, &outside_alias).unwrap();
+        let inside_alias = home.join("inside-alias");
+        symlink(&real_dir, &inside_alias).unwrap();
+
+        assert!(native_modal::validate_scoped_path(&home, &leaf_alias).is_none());
+        assert!(native_modal::validate_scoped_dir(&home, &outside_alias).is_none());
+        assert!(native_modal::validate_scoped_dir(&home, &inside_alias).is_none());
+        assert!(native_modal::validate_scoped_path(&home, &outside_alias.join("foreign.apk")).is_none());
+        let root_rows = native_modal::list_scoped_entries(&home, &home, &req);
+        assert!(root_rows.iter().all(|r| !r.name.ends_with("-alias")));
+        let rows = native_modal::list_scoped_entries(&home, &real_dir, &req);
+        assert!(rows.iter().all(|r| r.name != "alias.apk"));
+        let row = rows.iter().find(|r| r.name == "agy-test-testapp1.apk").unwrap();
+        let aliased_row = native_modal::PickerEntry {
+            name: row.name.clone(), path: inside_alias.join(&row.name), is_dir: false,
+        };
+        // The final selection checks the displayed path against the scoped
+        // canonical path rather than returning an attacker-supplied alias.
+        assert!(native_modal::validate_picker_file_selection(&home, &real_dir, &req, &aliased_row).is_none());
+
+        // Replace only the known synthetic input leaf with a link after the
+        // native modal displayed it; confirming the stale row must fail.
+        std::fs::remove_file(&selected).unwrap();
+        symlink(&foreign, &selected).unwrap();
+        assert!(native_modal::validate_picker_file_selection(&home, &real_dir, &req, row).is_none());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"protected synthetic sentinel");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"inert sibling");
+    }
+
     #[test]
     fn native_modal_hub_defaults_to_cancel_and_cancels_on_view_teardown() {
         let hub = native_modal::NativeModalHub::default();
