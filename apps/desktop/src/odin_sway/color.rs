@@ -52,10 +52,24 @@ pub(super) fn stream(method: &std::ffi::OsStr) -> super::Result<()> {
         out.flush()?;
         return Ok(());
     }
+    // The native panel exports are explicit SOURCE fits only. They have no
+    // runtime activation side effect and are never standard PQ-output LUTs.
+    if let Some(source) = method.to_str().and_then(lut::native::Source::parse) {
+        if !dsi_native_hdr_requested() {
+            return Err("native DSI HDR experiment not selected, or standard PQ gate conflicts".into());
+        }
+        let mut out = io::stdout().lock();
+        if out.is_terminal() {
+            return Err("binary tables require a file or pipe".into());
+        }
+        out.write_all(&lut::native::payload(source))?;
+        out.flush()?;
+        return Ok(());
+    }
     let kind = match method.to_str() {
         Some("uniform") => lut::Method::Uniform,
         Some("neutral") => lut::Method::Neutral,
-        _ => return Err("expected uniform or neutral".into()),
+        _ => return Err("expected uniform, neutral, srgb-to-native, g22-709-to-native or pq2020-to-native".into()),
     };
     let mut out = io::stdout().lock();
     if out.is_terminal() {
@@ -71,8 +85,26 @@ pub(crate) fn dsi_hdr_configured(gate: Option<&str>, peak: Option<&str>) -> bool
     gate == Some("1") && peak == Some("650")
 }
 
+// Distinct experiment selection. Setting both gates does not select either
+// output encoding; explicit native intent never relaxes the older PQ gate.
+fn dsi_standard_exclusive(standard: Option<&str>, native: Option<&str>, peak: Option<&str>) -> bool {
+    native != Some("1") && dsi_hdr_configured(standard, peak)
+}
+
+fn dsi_native_hdr_configured(native: Option<&str>, standard: Option<&str>, peak: Option<&str>) -> bool {
+    native == Some("1") && standard != Some("1") && peak == Some("650")
+}
+
 pub(crate) fn dsi_hdr_requested() -> bool {
-    dsi_hdr_configured(std::env::var("WLR_ODIN_DSI_HDR").ok().as_deref(),
+    dsi_standard_exclusive(std::env::var("WLR_ODIN_DSI_HDR").ok().as_deref(),
+        std::env::var("WLR_ODIN_DSI_NATIVE_HDR").ok().as_deref(),
+        std::env::var("ARMADA_HDR_NITS").ok().as_deref())
+}
+
+// Offline export authorization only; does not prove connector or source.
+fn dsi_native_hdr_requested() -> bool {
+    dsi_native_hdr_configured(std::env::var("WLR_ODIN_DSI_NATIVE_HDR").ok().as_deref(),
+        std::env::var("WLR_ODIN_DSI_HDR").ok().as_deref(),
         std::env::var("ARMADA_HDR_NITS").ok().as_deref())
 }
 
@@ -279,6 +311,25 @@ pub(crate) async fn read() -> Option<Report> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn native_exports_require_exact_separate_profile_and_never_accept_dual_gate() {
+        for standard in [None, Some("0"), Some("1"), Some("true"), Some(" 1")] {
+            for native in [None, Some("0"), Some("1"), Some("true"), Some(" 1")] {
+                for peak in [None, Some("650"), Some("650.0"), Some(" 650"), Some("1000")] {
+                    let s = dsi_standard_exclusive(standard, native, peak);
+                    let n = dsi_native_hdr_configured(native, standard, peak);
+                    assert_eq!(s, standard == Some("1") && native != Some("1") && peak == Some("650"));
+                    assert_eq!(n, native == Some("1") && standard != Some("1") && peak == Some("650"));
+                    assert!(!(s && n));
+                    if native == Some("1") && standard == Some("1") {
+                        assert!(!s && !n);
+                    }
+                }
+            }
+        }
+        assert!(dsi_hdr_configured(Some("1"), Some("650")));
+    }
 
     fn operation(id: u32, next: u32, kind: u32, edge: usize, interpolation: &str) -> Value {
         json!({"id":id, "next":next, "props":[

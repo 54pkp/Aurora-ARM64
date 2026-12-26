@@ -7,6 +7,9 @@
 //! docs/odin3-compositors.zh-CN.md. RGB values are normalized to the
 //! output peak. The black level is not a request to lift digital black.
 
+#[path = "native.rs"]
+pub(super) mod native;
+
 const GAMMA: f64 = 2.2;
 pub(super) const EDGE: usize = 17;
 pub(super) const IGC: usize = 257;
