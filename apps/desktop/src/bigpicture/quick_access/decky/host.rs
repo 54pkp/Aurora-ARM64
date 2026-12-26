@@ -345,6 +345,42 @@ fn live_plugin_view(logged_in: bool, owner: u64, demo: bool, local_surface: bool
     logged_in && owner != 0 && !demo && local_surface
 }
 
+// The authenticated SetCompatTool branch owns this future. The installed
+// catalog is authoritative for non-empty requests; empty means clear.
+// Only a successful edit may produce a success receipt for either action.
+fn dispatch_compat_tool(
+    appid: u32,
+    tool_name: String,
+    read_only: bool,
+    isolated: bool,
+    builds: impl FnOnce() -> Vec<(String, String)> + Send + 'static,
+    edit: impl FnOnce(u32, Option<String>) -> std::io::Result<()> + Send + 'static,
+) -> runtime::ServiceDispatchFuture {
+    if read_only || isolated {
+        return Box::pin(async { Err(t!("Permission denied")) });
+    }
+    Box::pin(async move {
+        let applied = tokio::task::spawn_blocking(move || -> Result<String, &'static str> {
+            let canonical = if tool_name.is_empty() {
+                None
+            } else {
+                Some(builds().into_iter()
+                    .find_map(|(name, _)| name.eq_ignore_ascii_case(&tool_name).then_some(name))
+                    .ok_or(t!("Cannot review this request"))?)
+            };
+            edit(appid, canonical.clone()).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    t!("Permission denied")
+                } else {
+                    t!("Aurora service unavailable")
+                }
+            })?;
+            Ok(canonical.unwrap_or_default())
+        }).await.map_err(|_| t!("Aurora service unavailable"))??;
+        Ok(json!({"ok": true, "appid": appid, "tool_name": applied}))
+    })
+}
+
 fn grant_owner(owner: u64, logged_in: bool, isolated: bool) -> Option<u64> {
     (!isolated && logged_in && owner != 0).then_some(owner)
 }
@@ -520,26 +556,8 @@ impl Host {
                     // previous value, owner or revision; equality with a later tool
                     // name is not evidence that a removed shortcut owns this pin.
                     Ok(super::services::HostServiceAction::SetCompatTool { appid, tool_name }) => {
-                        if read_only || isolated {
-                            return Some(Box::pin(async { Err(t!("Permission denied")) }));
-                        }
-                        Some(Box::pin(async move {
-                            let applied = tokio::task::spawn_blocking(move || -> Result<String, &'static str> {
-                                if tool_name.is_empty() {
-                                    client::set_app_proton(appid, None);
-                                    return Ok(String::new());
-                                }
-                                let canonical = client::proton_builds()
-                                    .into_iter()
-                                    .find_map(|(name, _)| name.eq_ignore_ascii_case(&tool_name).then_some(name))
-                                    .ok_or(t!("Cannot review this request"))?;
-                                client::set_app_proton(appid, Some(canonical.clone()));
-                                Ok(canonical)
-                            })
-                            .await
-                            .map_err(|_| t!("Aurora service unavailable"))??;
-                            Ok(json!({"ok": true, "appid": appid, "tool_name": applied}))
-                        }))
+                        Some(dispatch_compat_tool(appid, tool_name, read_only, isolated,
+                            client::proton_builds, client::try_set_app_proton))
                     }
                     Ok(super::services::HostServiceAction::SetLaunchOptions { appid, options }) => {
                         if read_only || isolated {
@@ -1761,6 +1779,143 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn w122_compat_rpc(
+        appid: u32, name: &str, read_only: bool, isolated: bool,
+        edit: impl FnOnce(u32, Option<String>) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Value, &'static str> {
+        let args = json!({"appid": appid, "tool_name": name});
+        let Ok(super::super::services::HostServiceAction::SetCompatTool { appid, tool_name }) =
+            super::super::services::parse_host_action("set_compat_tool", &args) else {
+                panic!("invalid RPC fixture")
+            };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(dispatch_compat_tool(appid, tool_name, read_only, isolated,
+            || vec![("Fixture-Proton".into(), "Fixture".into())], edit))
+    }
+
+    #[test]
+    fn w122_set_compat_tool_rpc_requires_checked_set_and_clear() {
+        use std::io::{Error, ErrorKind};
+        const APP: u32 = 4_000_000_123;
+        let applied = Arc::new(Mutex::new(Some("prior-fixture".to_owned())));
+        for (requested, expected) in [("fixture-proton", Some("Fixture-Proton")), ("", None)] {
+            let state = Arc::clone(&applied);
+            let result = w122_compat_rpc(APP, requested, false, false, move |id, value| {
+                assert_eq!(id, APP);
+                assert_eq!(value.as_deref(), expected);
+                *state.lock().unwrap() = value;
+                Ok(())
+            }).unwrap();
+            assert_eq!(result, json!({"ok": true, "appid": APP, "tool_name": expected.unwrap_or("")}));
+            assert_eq!(applied.lock().unwrap().as_deref(), expected);
+        }
+
+        for (id, request, failure) in [
+            (APP + 1, "Fixture-Proton", ErrorKind::PermissionDenied),
+            (APP + 1, "", ErrorKind::PermissionDenied),
+            (APP, "Fixture-Proton", ErrorKind::PermissionDenied),
+            (APP, "", ErrorKind::PermissionDenied),
+            (APP, "Fixture-Proton", ErrorKind::Other),
+            (APP, "", ErrorKind::Other),
+        ] {
+            let fired = Arc::new(AtomicBool::new(false));
+            let observed = fired.clone();
+            let result = w122_compat_rpc(id, request, false, false, move |actual, val| {
+                assert_eq!(actual, id);
+                assert_eq!(val.as_deref(), (!request.is_empty()).then_some("Fixture-Proton"));
+                observed.store(true, Ordering::Relaxed);
+                Err(Error::from(failure))
+            });
+            assert!(fired.load(Ordering::Relaxed));
+            assert_eq!(result, Err(if failure == ErrorKind::PermissionDenied {
+                t!("Permission denied")
+            } else { t!("Aurora service unavailable") }));
+        }
+
+        for (request, read_only, isolated) in [
+            ("Fixture-Proton", true, false), ("", true, false),
+            ("Fixture-Proton", false, true), ("", false, true),
+            ("unlisted-tool", false, false),
+        ] {
+            assert!(w122_compat_rpc(APP, request, read_only, isolated, |_, _| {
+                panic!("blocked RPC cannot edit preferences")
+            }).is_err());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w122_set_compat_tool_rpc_actual_private_scope_rejects_other_app_and_stale_seed() {
+        use std::{ffi::OsStr, fs, os::unix::fs::PermissionsExt as _, path::Path};
+        const CHILD: &str = "AURORA_TEST_W122_COMPAT_RPC";
+        const FILTER: &str = "w122_set_compat_tool_rpc_actual_private_scope_rejects_other_app_and_stale_seed";
+        const APP: u32 = 4_000_000_123;
+        let Some(path) = std::env::var_os(CHILD) else {
+            // Isolate the OnceLock and ALL config paths in a fresh test process.
+            let root = tempfile::Builder::new().prefix("agy-qa-w122-").tempdir_in("/tmp").unwrap();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([FILTER, "--test-threads=1", "--nocapture"])
+                .env_clear()
+                .env(CHILD, root.path())
+                .env("HOME", root.path())
+                .env("XDG_CONFIG_HOME", root.path())
+                .env("AURORA_ODIN_SESSION", "1")
+                .env("AURORA_QA_STATE_FILE", root.path().join("state.json"))
+                .env("AURORA_PERSISTENCE_PATH", root.path().join("qa-app.ron"))
+                .output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("W122_COMPAT_RPC_OK"));
+            return;
+        };
+        let root = Path::new(&path);
+        assert_eq!(root.parent(), Some(Path::new("/tmp")));
+        assert!(root.file_name().unwrap().to_str().unwrap().starts_with("agy-qa-w122-"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert!(fs::read_dir(root).unwrap().next().is_none(), "fixture must be fresh");
+        // The old ordinary path is an in-memory pin, not a durable file edit.
+        // Verify the actual ProjectDirs candidate is inside our fresh fixture.
+        let dirs = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").unwrap();
+        let config = dirs.config_dir();
+        assert!(config.starts_with(root) && !config.exists());
+        let rpc = |app, name| w122_compat_rpc(app, name, false, false, client::try_set_app_proton);
+        assert_eq!(rpc(APP, "fixture-proton").unwrap()["tool_name"], "Fixture-Proton");
+        assert_eq!(client::app_protons().get(&APP).map(String::as_str), Some("Fixture-Proton"));
+        assert_eq!(rpc(APP, "").unwrap()["tool_name"], "");
+        assert!(!client::app_protons().contains_key(&APP));
+        assert!(!client::runtime_config::config_path_in(config, APP).exists());
+        let ron = root.join("qa-app.ron");
+        let cloud = root.join("cloud");
+        fs::create_dir(&cloud).unwrap();
+        fs::set_permissions(&cloud, fs::Permissions::from_mode(0o700)).unwrap();
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut seed = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&ron).unwrap();
+        seed.write_all(b"()").unwrap();
+        drop(seed);
+        let seed = fs::File::open(&ron).unwrap();
+        let id = APP.to_string();
+        client::store::begin_qa_transfers(Some(&seed), None, Some(cloud.as_os_str()), Some(OsStr::new(&id))).unwrap();
+        let old = client::app_protons();
+        assert_eq!(rpc(APP, "fixture-proton").unwrap()["tool_name"], "Fixture-Proton");
+        assert_eq!(client::app_proton(APP).as_deref(), Some("Fixture-Proton"));
+        for name in ["Fixture-Proton", ""] {
+            assert_eq!(rpc(APP + 1, name), Err(t!("Permission denied")));
+            assert_eq!(client::app_proton(APP).as_deref(), Some("Fixture-Proton"));
+        }
+        assert_eq!(rpc(APP, "").unwrap()["tool_name"], "");
+        assert!(client::app_proton(APP).is_none());
+        // Invalidate only the synthetic scope's seed, never a real path.
+        fs::hard_link(&ron, root.join("w122-fixture-alias")).unwrap();
+        for name in ["Fixture-Proton", ""] {
+            assert_eq!(rpc(APP, name), Err(t!("Permission denied")));
+            assert_eq!(rpc(APP + 1, name), Err(t!("Permission denied")));
+        }
+        assert_eq!(client::app_protons(), old);
+        assert_eq!(fs::read(&ron).unwrap(), b"()");
+        println!("W122_COMPAT_RPC_OK");
+    }
 
     pub(super) fn harness() -> (Host, mpsc::Sender<Notice>, mpsc::Receiver<Action>) {
         let (actions, input) = mpsc::channel(8);
