@@ -781,6 +781,24 @@ impl PinLockModal {
         super::steam_ui::modals::active_pin_error_secs(self.error_started_at, now, false)
     }
 
+    fn pin_layout(&self) -> (PinInputMode, bool) {
+        (self.input_mode, matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }))
+    }
+
+    // These existing bindings only erase or cancel. A, Y, Start and Quick-PIN
+    // face/direction tokens must not fall through while the card is moving.
+    fn apply_presented_press(&mut self, press: Press, reviewed: bool, ctrl: &mut PinLockController,
+        now_secs: u64) -> (PinModalOutcome, Option<Cue>)
+    {
+        let erase_or_cancel = match self.input_mode {
+            PinInputMode::Numeric => matches!(press, Press::B | Press::X | Press::L3),
+            PinInputMode::QuickPin => matches!(press,
+                Press::B | Press::Move(Dir::Left) | Press::L3 | Press::R3 | Press::Guide),
+        };
+        if reviewed || erase_or_cancel { self.apply_press(press, ctrl, now_secs) }
+        else { (PinModalOutcome::Pending, None) }
+    }
+
     /// Existing status copy shared by both skins; never contains PIN tokens.
     fn display_feedback(&self, danger: Color32, accent: Color32, body_fg: Color32) -> Option<(String, Color32)> {
         match self.feedback {
@@ -938,8 +956,54 @@ impl PinLockModal {
             ctx.request_repaint();
             return self.handle_back();
         }
+        let full = ui.max_rect();
+        let s = sanitize_scale(f.s);
+        let (screen, footer) = clear_control_layout(full, s);
+        // Own an independent strip in both skins: this click is never an
+        // outside dismissal or a click on Confirm, even on a small viewport.
+        let clear = ui.interact(footer, Id::unique("bp-pin-clear-current"), Sense::click());
+        let clear_clicked = armed && clear.clicked();
+        let steam = bp.is_steam_skin();
+        let reduced_motion = paint::is_reduced_motion_ctx(&ctx) || f.app.prefs.bigpicture_instant_menus;
+        let shake = self.error_animation(std::time::Instant::now(), reduced_motion);
+        if shake.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let palette = SteamModalPalette::steam_deck();
+        // Paint the actual Steam card before processing any affirmative input.
+        // Only a completed, fully visible presentation can approve this layout.
+        // The clear strip is outside that card and is never faded.
+        let painted_layout = self.pin_layout();
+        let steam_view = if steam {
+            use super::steam_ui::modals::{PinHostEntrance, PinModalViewSpec, draw_pin_modal};
+            let feedback = self.display_steam_feedback(
+                palette.destructive_accent, palette.accent_blue, palette.body_text,
+            );
+            let spec = PinModalViewSpec {
+                purpose: self.purpose,
+                confirm_second_stage: matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }),
+                input_mode: self.input_mode,
+                entered_len: self.digits.len(),
+                focused_cell: self.focus,
+                locked_out: cooldown_secs > 0,
+                feedback: feedback.as_ref().map(|(text, color)| (text.as_str(), *color)),
+                error_shake_elapsed_secs: shake,
+                family: bp.active_glyph_family(bp.effective_pad_mode(f.app.prefs.bigpicture_hints)),
+            };
+            Some(draw_pin_modal(ui, screen, s, armed && !clear_clicked, &spec, PinHostEntrance {
+                opened_frame, active: !bp.chat_input_blocked, allow_motion: !reduced_motion,
+            }))
+        } else { None };
+        if steam_view.is_some_and(|(e, _)| e.dismissed_outside || e.clicked_cell == Some(KeypadCell::Cancel)) {
+            nav_sound::play_with_policy(Cue::Back, nav_policy);
+            ctx.request_repaint();
+            return self.handle_back();
+        }
+        let layout_reviewed = |modal: &Self| steam_view.as_ref().is_none_or(|(_, ready)|
+            *ready && modal.pin_layout() == painted_layout);
         for (press, _) in presses.into_iter().filter(|_| armed) {
-            let (outcome, cue) = self.apply_press(press, ctrl, now_secs);
+            let (outcome, cue) = self.apply_presented_press(press, layout_reviewed(self), ctrl, now_secs);
+            if steam { ctx.request_repaint(); }
             if let Some(c) = cue {
                 nav_sound::play_with_policy(c, nav_policy);
             }
@@ -951,6 +1015,7 @@ impl PinLockModal {
 
         // Also accept digits, Backspace, Delete and Tab while armed.
         if armed {
+            let positive_keys = layout_reviewed(self);
             let mut key_digits = Vec::new();
             let mut key_backspace = false;
             let mut clear_entry = false;
@@ -968,6 +1033,9 @@ impl PinLockModal {
                         continue;
                     };
                     if modifiers.ctrl || modifiers.alt || modifiers.command {
+                        continue;
+                    }
+                    if !positive_keys && !matches!(key, egui::Key::Delete | egui::Key::Backspace) {
                         continue;
                     }
                     let digit = match key {
@@ -997,12 +1065,14 @@ impl PinLockModal {
                     }
                 }
             });
-            if key_toggle_mode {
+            if key_toggle_mode && layout_reviewed(self) {
                 self.toggle_input_mode();
                 nav_sound::play_with_policy(Cue::FocusMove, nav_policy);
                 ctx.request_repaint();
             }
-            for d in key_digits {
+            // A Tab in this batch may already have changed the visible layout.
+            let accept_digits = layout_reviewed(self);
+            for d in key_digits.into_iter().filter(|_| accept_digits) {
                 let ok = self.push_digit(d, ctrl, now_secs);
                 nav_sound::play_with_policy(if ok { Cue::Confirm } else { Cue::Back }, nav_policy);
                 ctx.request_repaint();
@@ -1017,14 +1087,6 @@ impl PinLockModal {
             }
         }
 
-        // 3. Paint modal card & 3x4 keypad + Confirm button.
-        let full = ui.max_rect();
-        let s = sanitize_scale(f.s);
-        let (screen, footer) = clear_control_layout(full, s);
-        // Own an independent strip in both skins: this click is never an
-        // outside dismissal or a click on Confirm, even on a small viewport.
-        let clear = ui.interact(footer, Id::unique("bp-pin-clear-current"), Sense::click());
-        let clear_clicked = armed && clear.clicked();
         if clear_clicked {
             let (_, cue) = self.clear_current_entry();
             if let Some(cue) = cue { nav_sound::play_with_policy(cue, nav_policy); }
@@ -1039,33 +1101,11 @@ impl PinLockModal {
         // A Clear click must never also activate an overlapping control on a
         // constrained viewport or become the outside-dismiss click in either skin.
         let armed = armed && !clear_clicked;
-        let steam = bp.is_steam_skin();
-        let reduced_motion = paint::is_reduced_motion_ctx(&ctx) || f.app.prefs.bigpicture_instant_menus;
-        let shake = self.error_animation(std::time::Instant::now(), reduced_motion);
-        if shake.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        }
-        let palette = SteamModalPalette::steam_deck();
-        let t_theme = &f.t;
-        if steam {
-            use super::steam_ui::modals::{PinModalViewSpec, draw_pin_modal};
-            let feedback = self.display_steam_feedback(
-                palette.destructive_accent, palette.accent_blue, palette.body_text,
-            );
-            let pointer_armed = armed;
-            let spec = PinModalViewSpec {
-                purpose: self.purpose,
-                confirm_second_stage: matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }),
-                input_mode: self.input_mode,
-                entered_len: self.digits.len(),
-                focused_cell: self.focus,
-                locked_out: cooldown_secs > 0,
-                feedback: feedback.as_ref().map(|(text, color)| (text.as_str(), *color)),
-                error_shake_elapsed_secs: shake,
-                family: bp.active_glyph_family(bp.effective_pad_mode(f.app.prefs.bigpicture_hints)),
-            };
-            let events = draw_pin_modal(ui, screen, s, pointer_armed, &spec);
-            let (outcome, cue) = self.apply_steam_pin_pointer(events, pointer_armed, ctrl, now_secs);
+        if let Some((events, _)) = steam_view {
+            // Hardware may already have switched the page. A pointer intent
+            // from that previous layout must not affect the new one.
+            let events = if self.pin_layout() == painted_layout { events } else { Default::default() };
+            let (outcome, cue) = self.apply_steam_pin_pointer(events, armed, ctrl, now_secs);
             if let Some(cue) = cue {
                 nav_sound::play_with_policy(cue, nav_policy);
                 ctx.request_repaint();
@@ -1073,6 +1113,7 @@ impl PinLockModal {
             return outcome;
         }
 
+        let t_theme = &f.t;
         let backdrop_col = if steam {
             palette.backdrop
         } else {
@@ -2015,6 +2056,31 @@ mod tests {
         assert!(modal.display_steam_feedback(warning, body, body).is_none());
         modal.feedback = Some(PinFeedback::ConfirmMismatch);
         assert_eq!(modal.display_steam_feedback(warning, body, body).map(|(_, color)| color), Some(warning));
+    }
+
+    #[test]
+    fn w120_pin_unreviewed_pad_drops_entry_and_submission_but_keeps_erase_and_cancel() {
+        let mut ctrl = PinLockController::unconfigured();
+        for mode in [PinInputMode::Numeric, PinInputMode::QuickPin] {
+            let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+            modal.input_mode = mode;
+            modal.focus = KeypadCell::Digit(1);
+            for _ in 0..4 { modal.apply_presented_press(Press::A, true, &mut ctrl, 1); }
+            assert_eq!(modal.entered_len(), 4);
+            modal.focus = KeypadCell::Confirm;
+            for press in [Press::A, Press::Y, Press::Start, Press::Move(Dir::Right), Press::Select] {
+                let (result, cue) = modal.apply_presented_press(press, false, &mut ctrl, 1);
+                assert_eq!(result, PinModalOutcome::Pending);
+                assert!(cue.is_none());
+                assert_eq!(modal.entered_len(), 4);
+                assert_eq!(modal.pin_layout(), (mode, false));
+            }
+            let erase = if mode == PinInputMode::Numeric { Press::X } else { Press::L3 };
+            modal.apply_presented_press(erase, false, &mut ctrl, 1);
+            assert_eq!(modal.entered_len(), 3);
+            assert_eq!(modal.apply_presented_press(Press::B, false, &mut ctrl, 1).0, PinModalOutcome::Cancelled);
+            assert_eq!(modal.entered_len(), 0);
+        }
     }
 
     #[test]

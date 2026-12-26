@@ -1261,6 +1261,13 @@ fn quick_pin_glyph(key: PinInputKey) -> SteamGlyph {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PinHostEntrance {
+    pub opened_frame: u64,
+    pub active: bool,
+    pub allow_motion: bool,
+}
+
 /// Paint one sharp `2px`-radius keypad cell; returns `(hovered, clicked)`.
 #[allow(clippy::too_many_arguments)]
 fn paint_pin_cell(
@@ -1339,11 +1346,12 @@ pub(crate) fn draw_pin_modal(
     scale: f32,
     armed: bool,
     spec: &PinModalViewSpec<'_>,
-) -> PinModalDrawEvents {
+    host: PinHostEntrance,
+) -> (PinModalDrawEvents, bool) {
     let mut events = PinModalDrawEvents::default();
     let s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) {
-        return events;
+        return (events, false);
     }
     let pad = 24.0 * s;
     let card_w = confirm_card_width(screen, s);
@@ -1364,8 +1372,15 @@ pub(crate) fn draw_pin_modal(
         + cell_h
         + pad;
     let card = centered_card(screen, card_w, card_h, s);
-    let (card,chrome,_entrance) = zoo::paint_d01_entrance(ui,screen,card,s,ui.is_enabled(),
-        Id::new(("pin-modal",std::mem::discriminant(&spec.purpose),spec.confirm_second_stage)),true);
+    // Identity describes the opened UI only. Never key presentation on entered tokens.
+    let identity = Id::new(("pin-modal", host.opened_frame, std::mem::discriminant(&spec.purpose),
+        spec.confirm_second_stage, std::mem::discriminant(&spec.input_mode)));
+    let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
+        ui, screen, card, s, host.active, identity, host.allow_motion, 1.0,
+    );
+    let reviewed = entrance.confirmation_allowed();
+    let outside_armed = armed;
+    let armed = armed && reviewed;
     let key_x = card.center().x - 0.5 * inner_w;
     let label_x = key_x;
     let label_width = inner_w;
@@ -1706,16 +1721,14 @@ pub(crate) fn draw_pin_modal(
         w::font_bold(SpTypography::FIELD_LABEL * s),
         pin_cell_ink(confirm_focused, confirm_enabled),
     );
-    if armed && chrome.dismissed_outside {
-        // This view emits only a dismissal even if a keypad event was also
-        // seen. Hardware B and all confirmation are still owned by the host.
-        PinModalDrawEvents {
-            dismissed_outside: true,
-            ..PinModalDrawEvents::default()
-        }
-    } else {
-        events
+    if outside_armed && chrome.dismissed_outside {
+        // Cancel needs no affirmative presentation credit.
+        events = PinModalDrawEvents { dismissed_outside: true, ..Default::default() };
+    } else if !armed {
+        // The moving keypad must not steal focus, dispatch or replay a click.
+        events = PinModalDrawEvents::default();
     }
+    (events, reviewed)
 }
 
 // ---------------------------------------------------------------------------
@@ -3932,6 +3945,12 @@ pub(crate) mod zoo {
 
 #[cfg(test)]
 mod tests {
+    fn draw_pin_modal(ui: &Ui, screen: Rect, s: f32, armed: bool, spec: &PinModalViewSpec<'_>)
+        -> PinModalDrawEvents
+    {
+        super::draw_pin_modal(ui, screen, s, armed, spec,
+            PinHostEntrance { opened_frame: 0, active: true, allow_motion: true }).0
+    }
 
     #[test]
     fn w34_confirm_actions_stay_in_both_logical_viewports() {
@@ -4942,6 +4961,70 @@ mod tests {
                 assert_eq!(first.1, end.1, "reduced-motion card is immediately visible");
                 assert_eq!(middle.1, end.1);
             }
+        }
+    }
+
+    #[test]
+    fn w120_pin_entrance_moves_only_masked_content_and_requires_a_fresh_click() {
+        let bounds = screen();
+        let pt = pos2(640.0, 607.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: pt, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        for reduced in [false, true] {
+            let ctx = egui::Context::default();
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, reduced);
+            let _gl = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+            let animated = !reduced && !zoo::motion_low_power();
+            let spec = PinModalViewSpec { purpose: PinModalPurpose::ConfigureNew,
+                confirm_second_stage: false, input_mode: PinInputMode::Numeric, entered_len: 4,
+                focused_cell: KeypadCell::Confirm, locked_out: false, feedback: None,
+                error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck };
+            let sample = |time, events, opened_frame| {
+                let mut result = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(time),
+                    events, focused: true, ..Default::default() }, |ui| {
+                    result = Some(super::draw_pin_modal(ui, bounds, 1.0, true, &spec, PinHostEntrance {
+                        opened_frame, active: true, allow_motion: true,
+                    }));
+                });
+                out.textures_delta.clear();
+                let shapes = flat_shapes(&out);
+                let blurs: Vec<_> = shapes.iter().enumerate().filter_map(|(i, s)|
+                    matches!(s, egui::Shape::Callback(cb) if cb.rect == bounds
+                        && cb.callback.is::<eframe::egui_glow::CallbackFn>()).then_some(i)).collect();
+                let veils: Vec<_> = shapes.iter().enumerate().filter_map(|(i, s)|
+                    matches!(s, egui::Shape::Rect(r) if r.rect == bounds
+                        && r.fill == Color32::from_black_alpha(217)).then_some(i)).collect();
+                assert_eq!((blurs.len(), veils.len()), (1, 1));
+                assert!(blurs[0] < veils[0]);
+                let card = shapes.iter().find_map(|shape| match shape {
+                    egui::Shape::Rect(r) if (r.rect.width() - CONFIRM_CARD_WIDTH).abs() < 0.5
+                        && r.fill.b() > 0 && r.stroke.width == 0.0 => Some((r.rect, r.fill)),
+                    _ => None,
+                });
+                (result.unwrap(), card)
+            };
+            let first = sample(1.0, vec![egui::Event::PointerMoved(pt), button(true)], 10);
+            let mid = sample(1.125, vec![], 10);
+            let settled = sample(1.5, vec![], 10);
+            let release = sample(1.516, vec![button(false)], 10);
+            for frame in [&first, &mid, &settled, &release] {
+                assert_eq!(frame.0, (PinModalDrawEvents::default(), false));
+            }
+            let (rest, color) = settled.1.expect("settled PIN");
+            if animated {
+                assert!(first.1.is_none());
+                let (rect, ink) = mid.1.expect("moving PIN");
+                assert!((rect.top() - rest.top() - 50.0 * (1.0 - 0.711145)).abs() < 0.03);
+                assert_eq!(ink, color.gamma_multiply(0.711145));
+            } else {
+                assert_eq!(first.1, settled.1);
+                assert_eq!(mid.1, settled.1);
+            }
+            assert!(sample(1.55, vec![button(true)], 10).0.1);
+            assert_eq!(sample(1.57, vec![button(false)], 10).0.0.clicked_cell, Some(KeypadCell::Confirm));
+            assert!(!sample(1.6, vec![], 20).0.1, "new host cannot reuse an old presentation");
         }
     }
 
