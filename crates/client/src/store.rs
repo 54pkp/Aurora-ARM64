@@ -82,6 +82,19 @@ pub(crate) fn qa_play_root(app_id: u32) -> std::io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Private parent preferences are bound to the same admitted AppID and
+/// validated generation as the child. An invalid scope is never a disk route.
+pub(crate) fn qa_play_runtime(
+    app_id: u32,
+) -> std::io::Result<&'static std::sync::Mutex<crate::runtime_config::RuntimeFile>> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(scope) = QA_TRANSFERS.get() {
+        return scope.play_runtime(app_id);
+    }
+    let _ = app_id;
+    Err(std::io::ErrorKind::PermissionDenied.into())
+}
+
 pub(crate) fn qa_transfer_dir() -> Option<PathBuf> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     { QA_TRANSFERS.get().and_then(qa_transfers::Scope::download_queue_dir) }

@@ -5129,6 +5129,13 @@ pub(crate) fn app_proton_in_memory(app: AppId) -> Option<String> {
 /// Force a Proton for one game ([`NATIVE`], [`DEFAULT_PROTON`] or a tool's
 /// internal name); `None`/empty = the default.
 pub fn set_app_proton(app: AppId, name: Option<String>) {
+    if crate::store::qa_play_active() {
+        // Do not publish a private edit into the map exported to app.ron.
+        if let Err(error) = runtime_config::set_compat_tool(app, name) {
+            tracing::warn!(app, %error, "rejected private compatibility preference");
+        }
+        return;
+    }
     let normalized = name.filter(|s| !s.is_empty());
     let mut map = PROTON_PER_APP.lock().unwrap();
     let changed = match &normalized {
@@ -5146,6 +5153,9 @@ pub fn set_app_proton(app: AppId, name: Option<String>) {
 
 /// The Proton forced for this game, if any.
 pub fn app_proton(app: AppId) -> Option<String> {
+    if crate::store::qa_play_active() {
+        return runtime_config::saved_compat_tool(app);
+    }
     if let Some(in_mem) = app_proton_in_memory(app) {
         return Some(in_mem);
     }

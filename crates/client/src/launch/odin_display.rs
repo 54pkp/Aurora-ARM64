@@ -55,6 +55,9 @@ pub fn save() -> BTreeMap<AppId, Choice> {
 }
 
 fn legacy_choice(id: AppId) -> Choice {
+    if crate::store::qa_play_active() {
+        return Choice::default();
+    }
     PREFERENCES.lock().unwrap_or_else(|e| e.into_inner()).get(&id).copied().unwrap_or_default()
 }
 
@@ -79,7 +82,9 @@ pub fn set(id: AppId, value: Choice) {
 
 // Compatibility mirror for old preferences readers. Never publish a failed durable edit.
 pub(super) fn remember_driver(id: AppId, value: Choice) {
-    if id == 0 {
+    // A private choice belongs only to the locked parent snapshot, never
+    // to the compatibility mirror included in the persistent preferences.
+    if id == 0 || crate::store::qa_play_active() {
         return;
     }
     let mut values = PREFERENCES.lock().unwrap();

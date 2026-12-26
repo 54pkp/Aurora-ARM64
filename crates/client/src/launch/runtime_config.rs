@@ -1,7 +1,8 @@
 //! Per-game Compatibility & Runtime configuration, binary inspection,
 //! offline-verified ARM64 guest Steamworks DLL safety, and runtime resolution.
 //!
-//! All per-game selections persist exclusively under Aurora's local per-app
+//! Private Play keeps selections only in the locked parent session. Ordinary
+//! per-game selections persist exclusively under Aurora's local per-app
 //! config directory (`<aurora_config_dir>/app-config/<app_id>.json`) and never
 //! mutate Steam's global `config.vdf` or `CompatToolMapping`.
 
@@ -1076,8 +1077,8 @@ impl PerGameDisplayPreferences {
 }
 
 // A flat envelope keeps v1 JSON and all pre-existing AppRuntimeConfig literals valid.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct RuntimeFile {
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RuntimeFile {
     #[serde(flatten)]
     runtime: AppRuntimeConfig,
     #[serde(default, skip_serializing_if = "PerGameDisplayPreferences::is_default", deserialize_with = "read_display_field")]
@@ -1112,7 +1113,7 @@ fn read_runtime_file(path: &Path) -> std::io::Result<RuntimeFile> {
 
 /// Read both halves from one snapshot; malformed/oversized JSON fails closed for this app.
 pub fn load_runtime_display_from(base_dir: &Path, app_id: AppId) -> (AppRuntimeConfig, PerGameDisplayPreferences) {
-    if app_id == 0 { return Default::default(); }
+    if app_id == 0 || crate::store::qa_play_active() { return Default::default(); }
     let file = read_runtime_file(&config_path_in(base_dir, app_id)).unwrap_or_default();
     (file.runtime, file.display)
 }
@@ -1125,6 +1126,9 @@ pub fn load_from(base_dir: &Path, app_id: AppId) -> AppRuntimeConfig {
 // cannot clobber a concurrent driver/display update (and vice versa).
 fn update_file(base_dir: &Path, app_id: AppId, apply: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<RuntimeFile> {
     use std::io::{Error, ErrorKind};
+    // Even an explicit-base save/reset must not become an alternate disk
+    // route while the private parent owns this process.
+    if crate::store::qa_play_active() { return Err(ErrorKind::PermissionDenied.into()); }
     if app_id == 0 { return Err(Error::new(ErrorKind::InvalidInput, "invalid per-app config id")); }
     let _guard = FILE_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_path_in(base_dir, app_id);
@@ -1572,7 +1576,62 @@ pub enum LaunchConfigMigrationError<E> {
     },
 }
 
+// The only persistence in private Play is this generation's parent-side
+// snapshot. Neither legacy app.ron overrides nor disk caches seed it.
+fn private_snapshot(app_id: AppId) -> std::io::Result<RuntimeFile> {
+    let runtime = crate::store::qa_play_runtime(app_id)?;
+    let file = runtime.lock().map_err(|_| std::io::ErrorKind::PermissionDenied)?;
+    Ok(file.clone())
+}
+
+fn update_private(
+    runtime: &Mutex<RuntimeFile>,
+    edit: impl FnOnce(&mut RuntimeFile),
+    revalidate: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<RuntimeFile> {
+    let mut guard = runtime.lock().map_err(|_| std::io::ErrorKind::PermissionDenied)?;
+    let mut next = guard.clone();
+    edit(&mut next);
+    next.runtime = next.runtime.sanitized();
+    // An editor can run caller code. Never publish a partial edit, including
+    // when the directory or seed was replaced during that callback.
+    revalidate()?;
+    *guard = next.clone();
+    Ok(next)
+}
+
+#[test]
+fn w121_private_parent_edits_are_atomic_and_reset_preserves_display() {
+    use std::io::{Error, ErrorKind};
+    let runtime = Mutex::new(RuntimeFile::default());
+    let first = update_private(&runtime, |file| {
+        file.runtime.compat_tool = Some("  GE-Proton11-7-aarch64  ".into());
+        file.display.prefer_direct_scanout = Some(false);
+    }, || Ok(())).unwrap();
+    assert_eq!(first.runtime.compat_tool.as_deref(), Some("GE-Proton11-7-aarch64"));
+    let failed = update_private(&runtime, |file| *file = Default::default(),
+        || Err(Error::from(ErrorKind::PermissionDenied)));
+    assert!(failed.is_err());
+    let prior = runtime.lock().unwrap().clone();
+    assert_eq!(prior.runtime, first.runtime);
+    assert_eq!(prior.display, first.display);
+    let reset = update_private(&runtime, |file| file.runtime.compat_tool = None, || Ok(())).unwrap();
+    assert!(reset.runtime.is_default());
+    assert_eq!(reset.display, first.display);
+}
+
+fn edit_private(app_id: AppId, edit: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<RuntimeFile> {
+    let runtime = crate::store::qa_play_runtime(app_id)?;
+    let file = update_private(runtime, edit, || crate::store::qa_play_runtime(app_id).map(|_| ()))?;
+    *super::MODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::preferences_changed();
+    Ok(file)
+}
+
 pub fn display_preferences(app_id: AppId) -> PerGameDisplayPreferences {
+    if crate::store::qa_play_active() {
+        return private_snapshot(app_id).unwrap_or_default().display;
+    }
     if app_id == 0 { return Default::default(); }
     let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     *cache.entry(app_id).or_insert_with(|| load_runtime_display_from(&crate::store::config_dir(), app_id).1)
@@ -1580,6 +1639,9 @@ pub fn display_preferences(app_id: AppId) -> PerGameDisplayPreferences {
 
 /// Publish a successful *durable* edit to subsequent game-page/launch reads. No power effects.
 pub fn edit_display_preferences(app_id: AppId, edit: impl FnOnce(&mut PerGameDisplayPreferences)) -> std::io::Result<()> {
+    if crate::store::qa_play_active() {
+        return edit_private(app_id, |file| edit(&mut file.display)).map(|_| ());
+    }
     let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let file = update_file(&crate::store::config_dir(), app_id, |file| edit(&mut file.display))?;
     cache.insert(app_id, file.display);
@@ -1590,6 +1652,9 @@ pub fn edit_display_preferences(app_id: AppId, edit: impl FnOnce(&mut PerGameDis
 
 /// Read the cached (or lazily loaded) per-app runtime config from Aurora's config directory.
 pub fn get(app_id: AppId) -> AppRuntimeConfig {
+    if crate::store::qa_play_active() {
+        return private_snapshot(app_id).unwrap_or_default().runtime;
+    }
     if app_id == 0 {
         return AppRuntimeConfig::default();
     }
@@ -1606,6 +1671,9 @@ pub fn get(app_id: AppId) -> AppRuntimeConfig {
 
 /// Return the persisted compatibility tool from Aurora's per-app config if present.
 pub(super) fn saved_compat_tool(app_id: AppId) -> Option<String> {
+    if crate::store::qa_play_active() {
+        return get(app_id).compat_tool;
+    }
     if app_id == 0 {
         return None;
     }
@@ -1643,6 +1711,9 @@ pub fn save(app_id: AppId, cfg: AppRuntimeConfig) -> std::io::Result<AppRuntimeC
 // Keep the cache publication in the same ordering as the durable write. A
 // field-specific setter edits the latest snapshot instead of replacing a stale copy.
 fn edit_live_runtime(app_id: AppId, edit: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<AppRuntimeConfig> {
+    if crate::store::qa_play_active() {
+        return edit_private(app_id, edit).map(|file| file.runtime);
+    }
     let mut display_cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let file = update_file(&crate::store::config_dir(), app_id, |file| {
         if file.runtime.compat_tool.is_none() {

@@ -45,6 +45,9 @@ struct Play {
     seed: File,
     root: File,
     children: Vec<File>,
+    // Owned by the parent process, never the game's writable HOME. The
+    // preferences die with these pins, before the session lock is released.
+    runtime: std::sync::Mutex<crate::runtime_config::RuntimeFile>,
 }
 
 fn play_id(raw: &OsStr) -> io::Result<u32> {
@@ -278,6 +281,7 @@ impl Scope {
             seed: seed.try_clone()?,
             root,
             children,
+            runtime: Default::default(),
         };
         for dir in &play.children {
             contents(dir, None)?;
@@ -314,6 +318,14 @@ impl Scope {
             require(name.to_str().is_some_and(|s| PLAY_DIRS.contains(&s)))?;
         }
         Ok(Some(path))
+    }
+
+    pub(super) fn play_runtime(
+        &self,
+        app_id: u32,
+    ) -> io::Result<&std::sync::Mutex<crate::runtime_config::RuntimeFile>> {
+        self.play_root(app_id)?.ok_or_else(denied)?;
+        Ok(&self.play.as_ref().ok_or_else(denied)?.runtime)
     }
 
     pub(super) fn root(&self) -> PathBuf {
@@ -579,6 +591,106 @@ mod tests {
                 assert!(scope.play_active());
             });
         }
+    }
+
+    #[test]
+    fn w121_private_parent_requires_live_generation_and_matching_app() {
+        fixture(|seed, ron, dir, steam| {
+            let normal = Scope::open(seed, ron.as_os_str(), dir.as_os_str(), steam.as_os_str()).unwrap();
+            assert!(normal.play_runtime(1299360).is_err());
+            drop(normal);
+            let scope = private_play(seed, ron, dir, steam).unwrap();
+            assert!(scope.play_runtime(1299360).is_ok());
+            assert!(scope.play_runtime(0).is_err());
+            assert!(scope.play_runtime(843810).is_err());
+            let home = dir.join("play-1299360/home");
+            fs::rename(&home, dir.join("old-home")).unwrap();
+            symlink(steam, home).unwrap();
+            assert!(scope.play_runtime(1299360).is_err());
+            assert!(scope.play_active());
+        });
+    }
+
+    // QA_TRANSFERS is intentionally process-lifetime. Never mutate a test
+    // runner's environment or reuse its live caches for this integration test.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn w121_private_parent_live_routes_never_touch_disk_or_exported_overrides() {
+        use crate::runtime_config as cfg;
+        const APP: u32 = 1299360;
+        const CHILD: &str = "AURORA_TEST_W121_PRIVATE_PARENT";
+        const FILTER: &str = "store::qa_transfers::tests::w121_private_parent_live_routes_never_touch_disk_or_exported_overrides";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let isolated = tempfile::Builder::new().prefix("aurora-w121-fake-config-").tempdir_in("/tmp").unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", FILTER, "--test-threads=1", "--nocapture"])
+                .env(CHILD, isolated.path())
+                .env("HOME", isolated.path())
+                .env("XDG_CONFIG_HOME", isolated.path())
+                .output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("W121_PRIVATE_PARENT_OK"));
+            return;
+        };
+
+        fixture(|seed, ron, _, _| {
+            let base = super::super::config_dir_for_read();
+            let isolated = Path::new(&home);
+            assert_eq!(isolated.parent(), Some(Path::new("/tmp")));
+            assert!(isolated.file_name().unwrap().to_str().unwrap().starts_with("aurora-w121-fake-config-"));
+            assert_eq!(isolated.canonicalize().unwrap(), isolated);
+            assert!(base.starts_with(isolated) && !base.exists());
+            let disk = cfg::AppRuntimeConfig {
+                compat_tool: Some("existing".into()),
+                ..Default::default()
+            };
+            cfg::save_to(&base, APP, &disk).unwrap();
+            let path = cfg::config_path_in(&base, APP);
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(cfg::get(APP), disk); // Deliberately prime the ordinary cache.
+            crate::set_app_protons([(APP, "legacy".to_owned())].into());
+            let old_map = crate::app_protons();
+            use crate::odin_display::{self, Choice};
+            odin_display::load([(APP, Choice::Xwayland)].into());
+            let old_display = odin_display::save();
+
+            let cloud = ron.with_file_name("cloud");
+            fs::DirBuilder::new().mode(0o700).create(&cloud).unwrap();
+            let scope = Scope::select(seed, ron.as_os_str(), None, Some(cloud.as_os_str()), None)
+                .unwrap().with_play(Some(OsStr::new("1299360")), seed, ron).unwrap();
+            assert!(super::super::QA_TRANSFERS.set(scope).is_ok());
+            assert!(cfg::get(APP).is_default());
+            assert_eq!(crate::app_proton(APP), None);
+            assert_eq!(odin_display::choice(APP), Choice::default());
+            odin_display::set(APP, Choice::Unchanged);
+            assert_eq!(odin_display::choice(APP), Choice::Unchanged);
+            assert_eq!(odin_display::save(), old_display);
+            cfg::set_compat_tool(APP, Some("GE-Proton11-7-aarch64".into())).unwrap();
+            assert_eq!(crate::app_proton(APP).as_deref(), Some("GE-Proton11-7-aarch64"));
+            cfg::edit_display_preferences(APP, |p| p.prefer_direct_scanout = Some(false)).unwrap();
+            cfg::reset_compat_preference(APP).unwrap();
+            assert_eq!(crate::app_proton(APP), None);
+            assert_eq!(cfg::display_preferences(APP).prefer_direct_scanout, Some(false));
+            crate::set_app_proton(APP, Some("other-tool".into()));
+            assert_eq!(cfg::get(APP).compat_tool.as_deref(), Some("other-tool"));
+            assert!(cfg::reset_compat_preference_in(&base, APP).is_err());
+            assert!(cfg::save(843810, disk.clone()).is_err());
+            assert!(!cfg::config_path_in(&base, 843810).exists());
+
+            // Alter the seed during an edit: do not publish the staged value.
+            let alias = cloud.join("alias");
+            assert!(cfg::edit_display_preferences(APP, |p| {
+                p.prefer_direct_scanout = Some(true);
+                fs::hard_link(ron, &alias).unwrap();
+            }).is_err());
+            assert!(cfg::get(APP).is_default());
+            assert_eq!(crate::app_proton(APP), None);
+            assert!(cfg::reset_compat_preference(APP).is_err());
+            assert_eq!(crate::app_protons(), old_map);
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            assert_eq!(fs::read(ron).unwrap(), b"()");
+        });
+        println!("W121_PRIVATE_PARENT_OK");
     }
 
     #[test]
