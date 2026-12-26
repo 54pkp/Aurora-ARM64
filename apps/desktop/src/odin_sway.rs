@@ -1050,6 +1050,77 @@ async fn reclaim_workspace_home<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         && released() && current())
 }
 
+fn stranded_launcher(tree: &serde_json::Value, original: SoleHome) -> Option<SoleHome> {
+    let live = sole_active_home(tree, original.view.pid)?;
+    if !original.shown() || live.fullscreen != 0 || live.stacked_parent.is_none()
+        || !live.same_target(original) || !exclusive_home_tree(tree, live.view.id, live.view.id)
+    { return None; }
+    let ws = ipc::active_workspace_one(tree)?;
+    let stack = &ws["nodes"][0];
+    let leaf = &stack["nodes"][0];
+    if ws["layout"] != "stacked" || ws["output"] != "DSI-1" || !stack["name"].is_null()
+        || stack["fullscreen_mode"] != 0 || stack["rect"] != leaf["rect"]
+        || !leaf["focus"].as_array()?.is_empty() || leaf["scratchpad_state"] != "none"
+    { return None; }
+    // Two stacking decorations, not an arbitrary windowed client or a split.
+    let mut top = ws["rect"]["y"].as_i64()?;
+    for node in [stack, leaf] {
+        if node["border"] != "none" || node["deco_rect"]["width"] != ws["rect"]["width"] { return None; }
+        top = top.checked_add(node["deco_rect"]["height"].as_i64().filter(|h| *h > 0)?)?;
+    }
+    (leaf["rect"]["y"].as_i64()? == top).then_some(live)
+}
+
+async fn restore_stranded_launcher<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S, original: SoleHome, seat: &serde_json::Value, current: impl Fn() -> bool,
+) -> Result<bool> {
+    if !current() || seat["focus"] != original.view.id || !seat["name"].as_str().is_some_and(|n| !n.is_empty())
+        || ipc::single_seat(stream).await?.as_ref() != Some(seat)
+    { return Ok(false); }
+    let tree = ipc::window_tree(stream).await?;
+    let Some(live) = stranded_launcher(&tree, original) else { return Ok(false) };
+    tokio::time::sleep(FALLBACK_RESTORE_DELAY).await;
+    if !current() || ipc::single_seat(stream).await?.as_ref() != Some(seat)
+        || ipc::window_tree(stream).await? != tree || !current()
+    { return Ok(false); }
+    // Never move, refocus, or retry. A late mapping still owns the normal
+    // presentation path and invalidates the readback.
+    if !ipc::fullscreen(stream, live.view).await? { return Ok(false); }
+    let after = ipc::window_tree(stream).await?;
+    Ok(sole_active_home(&after, original.view.pid) == Some(original)
+        && exclusive_home_tree(&after, live.view.id, live.view.id)
+        && ipc::single_seat(stream).await?.as_ref() == Some(seat) && current())
+}
+
+pub(crate) async fn settle_shortcut_handoff(
+    target: &(String, u32), current: impl Fn() -> bool, app: u32, child: u32,
+) {
+    use ipc::CommandSocket as _;
+    let owner = std::process::id();
+    let eligible = || current() && crate::odin_layer::interactive_layers_released();
+    // The child may still be systemd-run before exec. Pin its UID/start time
+    // now, then additionally require the exact Lepton leader and game scope.
+    let identity = |started: bool| focus::identify(child, owner, |group, comm| {
+        (!started || (comm.trim_end() == "lepton" && focus::in_game_scope(group, app, owner)))
+            .then(String::new)
+    });
+    let _ = timeout(Duration::from_secs(5), async {
+        let Some(leader) = identity(false) else { return };
+        if !eligible() { return; }
+        let Some(Ok(mut stream)) = UnixStream::reconnect_command_socket(Some(target)).await else { return };
+        let Ok(Some(seat)) = ipc::single_seat(&mut stream).await else { return };
+        let Ok(tree) = ipc::window_tree(&mut stream).await else { return };
+        let Some(home) = sole_active_home(&tree, owner) else { return };
+        if !home.shown() || seat["focus"] != home.view.id || !exclusive_home_tree(&tree, home.view.id, home.view.id)
+        { return; }
+        // One bounded handoff, not a timer on every paint. W128's drop had
+        // settled by 3.31s. No repeated request while a game maps later.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let _ = restore_stranded_launcher(&mut stream, home, &seat,
+            || eligible() && identity(true).as_ref() == Some(&leader)).await;
+    }).await;
+}
+
 pub(crate) async fn settle_home_return(target: &(String, u32), current: impl Fn() -> bool, stopped: Option<u32>) {
     use ipc::CommandSocket as _;
     let _ = timeout(Duration::from_millis(1800), async {

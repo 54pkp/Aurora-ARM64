@@ -2318,6 +2318,93 @@ mod tests {
     }
 
     #[test]
+    fn w129_double_decoration_requires_original_focused_launcher() {
+        use super::super::{sole_active_home, stranded_launcher};
+        let (before, gap) = lepton_handoff_trees();
+        let home = sole_active_home(&before, 57).unwrap();
+        let now = stranded_launcher(&gap, home).unwrap();
+        assert!(now.focused && !now.shown());
+        assert!(stranded_launcher(&gap, now).is_none(), "not an original fullscreen");
+        for (ptr, value) in [
+            ("/id", json!(16)), ("/name", json!("other")), ("/deco_rect/height", json!(26)),
+            ("/nodes/0/border", json!("normal")), ("/nodes/0/deco_rect/width", json!(960)),
+            ("/nodes/0/focused", json!(false)), ("/nodes/0/visible", json!(false)),
+            ("/nodes/0/id", json!(99)), ("/nodes/0/pid", json!(58)),
+            ("/floating_nodes", json!([{"id":9,"pid":99}])),
+        ] {
+            let mut bad = gap.clone();
+            *bad["nodes"][1]["nodes"][0]["nodes"][0].pointer_mut(ptr).unwrap() = value;
+            assert!(stranded_launcher(&bad, home).is_none(), "{ptr}");
+        }
+    }
+
+    fn lepton_handoff_trees() -> (Value, Value) {
+        let mut gap = workspace_exit_tree();
+        let ws = &mut gap["nodes"][1]["nodes"][0];
+        ws["focused"] = json!(false);
+        let stack = &mut ws["nodes"][0];
+        let bar = json!({"x":0,"y":0,"width":1920,"height":27});
+        stack["border"] = json!("none");
+        stack["deco_rect"] = bar.clone();
+        let leaf = &mut stack["nodes"][0];
+        leaf["border"] = json!("none");
+        leaf["deco_rect"] = bar;
+        leaf["focused"] = json!(true);
+        let mut before = gap.clone();
+        let ws = &mut before["nodes"][1]["nodes"][0];
+        let rect = ws["rect"].clone();
+        let leaf = &mut ws["nodes"][0]["nodes"][0];
+        leaf["rect"] = rect;
+        leaf["fullscreen_mode"] = json!(1);
+        (before, gap)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w129_lepton_handoff_never_focuses_or_overrides_late_windows() {
+        use super::super::{restore_stranded_launcher, sole_active_home};
+        use std::cell::Cell;
+        for case in ["ok","user_switch","seat","late","no_readback"] {
+            let (before, gap) = lepton_handoff_trees();
+            let home = sole_active_home(&before, 57).unwrap();
+            let seat = json!({"name":"seat0","focus":7});
+            let active = Cell::new(true);
+            let (mut server, mut client) = tokio::io::duplex(16384);
+            let action = async {
+                let ok = restore_stranded_launcher(&mut client, home, &seat, || active.get()).await.unwrap();
+                assert_eq!(ok, case == "ok", "{case}");
+            };
+            let peer = async {
+                ipc_exchange(&mut server, 101, "", &json!([seat])).await;
+                ipc_exchange(&mut server, GET_TREE, "", &gap).await;
+                if case == "user_switch" { active.set(false); return; }
+                if case == "seat" {
+                    ipc_exchange(&mut server, 101, "", &json!([{"name":"seat0","focus":9}])).await;
+                    return;
+                }
+                ipc_exchange(&mut server, 101, "", &json!([seat])).await;
+                let mut fresh = gap.clone();
+                if case == "late" {
+                    fresh["nodes"][1]["nodes"][0]["nodes"].as_array_mut().unwrap()
+                        .push(json!({"id":9,"pid":201,"visible":false}));
+                }
+                ipc_exchange(&mut server, GET_TREE, "", &fresh).await;
+                if case == "late" { return; }
+                ipc_exchange(&mut server, RUN_COMMAND, "[con_id=7 pid=57 tiling] fullscreen enable",
+                    &json!([{"success":true}])).await;
+                if case == "no_readback" {
+                    ipc_exchange(&mut server, GET_TREE, "", &gap).await;
+                    return;
+                }
+                ipc_exchange(&mut server, GET_TREE, "", &before).await;
+                ipc_exchange(&mut server, 101, "", &json!([seat])).await;
+            };
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(action, peer); }).await.unwrap();
+            drop(client);
+            assert!(server.read_u8().await.is_err(), "unexpected command: {case}");
+        }
+    }
+
+    #[test]
     fn w129_workspace_focus_requires_unique_native_home_after_stopped_game() {
         use super::super::selected_home;
         let tree = workspace_exit_tree();

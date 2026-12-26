@@ -1366,6 +1366,8 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.active && !self.in_game() { crate::odin_session::game_focus_transition(false); }
         self.qam_return_section = None;
         self.gap6_keyboard_active = false;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1434,6 +1436,8 @@ impl BigPicture {
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::odin_session::game_focus_transition(false);
         self.windowed = !self.windowed;
         self.fullscreen_asked = f64::NEG_INFINITY;
         self.fullscreen_retries = 0;
@@ -2299,7 +2303,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let shortcut_owner = (shortcut_snapshot_available && signed_in && app.state.steam_id != 0)
         .then_some(app.state.steam_id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (shortcuts, shortcut_exit) = shortcut_snapshot.unwrap_or_default();
+    let (shortcuts, shortcut_exit, lepton_handoff) = shortcut_snapshot.unwrap_or_default();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shortcuts = Vec::new();
     let bp = &mut app.bigpicture;
@@ -2340,13 +2344,23 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let shortcut_return = {
         let previous_owner = std::mem::replace(&mut bp.shortcut_snapshot_owner, shortcut_owner);
+        let handoff_allowed = focused && !bp.windowed && !bp.is_lock_screen_active()
+            && !bp.pin_modal_open() && !unbridged && app.overlay.ingame.is_none()
+            && app.state.launching.is_none() && shortcut_owner.is_some() && shortcut_owner == previous_owner;
         if previous_owner.is_some() && previous_owner != shortcut_owner
             || target != bp.playback && matches!(target, Playback::Shortcut { .. } | Playback::Multiple)
+            || matches!(bp.playback, Playback::Shortcut { .. }) && (!handoff_allowed || target != bp.playback)
             || app.state.launching.is_some()
         {
             // A new launch or lost ownership supersedes an asynchronous
             // Home repair, just as Steam's genuine GameStarted event does.
             crate::odin_session::game_focus_transition(false);
+        }
+        if handoff_allowed && bp.can_restore_qam()
+            && let (Playback::Shortcut { serial, profile: Some(id) }, [child]) = (target, shortcuts.as_slice())
+            && lepton_handoff == Some(serial)
+        {
+            crate::odin_session::shortcut_handoff(id, child.pid);
         }
         shortcut_home_return(bp.playback, target, previous_owner, shortcut_owner, shortcut_exit,
             app.state.launching.is_none() && !app.demo && !app.exiting)
