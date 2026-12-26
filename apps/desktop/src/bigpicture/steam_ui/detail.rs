@@ -52,6 +52,8 @@ use super::detail_body_paint::{
 #[cfg(test)]
 use super::detail_body_paint::{DETAIL_PLAY_IDLE_FACE, detail_friend_card_rects, paint_detail_blur_reflection};
 use super::primitives::{self, SpButtonKind, SpTabAddon, SpTabItem};
+#[path = "detail_qa_tool.rs"]
+mod qa_tool_detail;
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 // ---------- Official Lower 4-Tab Enumeration ----------
@@ -757,7 +759,8 @@ pub(crate) fn draw(
     let family_shared = personal && client::family::inspect(&f.app.state,model.app_id).is_borrowed();
     let can_share = personal && f.app.state.online() && f.app.state.steam_id != 0;
     let mut open_share = false;
-    let res = draw_inner(
+    let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
+    let res = draw_inner_observed(
         bp,
         ui,
         DetailDrawInput {
@@ -780,7 +783,11 @@ pub(crate) fn draw(
             share: can_share.then_some(&mut open_share), family_shared,
         },
         model,
+        qa_detail.as_mut(),
     );
+    if res.1.is_none() && !open_share {
+        if let Some(q) = qa_detail { q.finish(ui, bp); }
+    }
     if open_share && can_share {
         bp.detail_status = Some(DetailStatusDraft {
             owner: f.app.state.steam_id,
@@ -942,11 +949,22 @@ fn detail_hero_ui(ui: &mut Ui, view: Rect, hero: Rect, header_h: f32) -> Ui {
     super::super::menu::clipped_child(ui, hero, clip)
 }
 
+#[cfg(test)]
 fn draw_inner(
     bp: &mut BigPicture,
     ui: &mut Ui,
     input: DetailDrawInput<'_>,
     model: &GameDetailModel,
+) -> (f32, Option<GameDetailAction>) {
+    draw_inner_observed(bp, ui, input, model, None)
+}
+
+fn draw_inner_observed(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    input: DetailDrawInput<'_>,
+    model: &GameDetailModel,
+    mut qa_detail: Option<&mut qa_tool_detail::Draw>,
 ) -> (f32, Option<GameDetailAction>) {
     // A disabled background still draws egui controls. Keep its logical opener
     // for Back, but never paint or consume the detail focus behind the Gear drawer.
@@ -1142,10 +1160,14 @@ fn draw_inner(
             }
         }
         if let Some(gear_rect) = layout.icon_btn_rects[1] {
+            let qa_start = qa_detail.as_ref().map(|_| qa_tool_detail::cursor(ui));
             let gear_hit = detail_icon_button(
                 ui, &mut bp.focus, detail_gear_id(model.app_id), gear_rect, clip, icons::GEAR,
                 t!("Manage"), SpPalette::HIGH_EMPHASIS, style,
             );
+            if let (Some(q), Some(first)) = (qa_detail.as_deref_mut(), qa_start) {
+                q.gear(ui, first, gear_rect, clip, detail_gear_id(model.app_id), &gear_hit);
+            }
             if gear_hit.activated && action.is_none() {
                 action = Some(GameDetailAction::OpenGearMenu);
             }
@@ -1203,6 +1225,7 @@ fn draw_inner(
         prepared.tabs[2].as_sp(),
         prepared.tabs[3].as_sp(),
     ];
+    let qa_tab_start = qa_detail.as_ref().map(|_| qa_tool_detail::cursor(ui));
     if let Some(idx) = detail_tab_strip(
         ui,
         &mut bp.focus,
@@ -1216,6 +1239,9 @@ fn draw_inner(
     ) && action.is_none()
     {
         action = Some(GameDetailAction::SelectTab(DetailTab::from_index(idx)));
+    }
+    if let (Some(q), Some(first)) = (qa_detail.as_deref_mut(), qa_tab_start) {
+        q.tabs(ui, first, tab_bar_rect);
     }
 
     if pinned {
