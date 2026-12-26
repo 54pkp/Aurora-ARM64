@@ -218,6 +218,8 @@ class Results(unittest.TestCase):
             "lepton_repair::arm::tests::related_processes_not_only_tool_appid",
             "odin_sway::ipc::tests::w129_workspace_focus_requires_unique_native_home_after_stopped_game",
             "odin_sway::ipc::tests::w129_workspace_return_rechecks_seat_tree_epoch_and_release",
+            "odin_sway::ipc::tests::w129_double_decoration_requires_original_focused_launcher",
+            "odin_sway::ipc::tests::w129_lepton_handoff_never_focuses_or_overrides_late_windows",
             "launch_popup::tests::w127_steam_abort_uses_one_instance_clock_and_consumes_early_back",
             "lepton_repair::process::tests::session_role_requires_the_maintenance_login_ancestor",
             "lepton_repair::process::tests::protected_host_roles_have_independent_evidence",
