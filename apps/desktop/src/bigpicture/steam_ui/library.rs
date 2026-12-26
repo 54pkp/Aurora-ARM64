@@ -289,6 +289,13 @@ impl CollectionIndex {
     }
 }
 
+#[derive(Clone, Copy, Debug, Hash)]
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) enum ShortcutStop {
+    Ready { owner: u64, launch_id: u64 },
+    Pending,
+}
+
 /// Read-only `2:3` card for the `Non-Steam` tab.
 #[derive(Clone, Debug)]
 pub(crate) struct LibraryShortcutItem {
@@ -298,6 +305,7 @@ pub(crate) struct LibraryShortcutItem {
     pub name: String,
     pub cover_path: Option<String>,
     pub has_custom_cover: bool,
+    pub stop: Option<ShortcutStop>,
 }
 
 /// Per-tab counts used to compute visible tabs (`Favorites`/`RemotePlay`/`Collections`/`Soundtracks`
@@ -384,6 +392,7 @@ pub(crate) enum LibraryAction {
     ExitCollection,
     OpenLocalCollectionsManager,
     LaunchShortcut(usize),
+    StopShortcut { key: Id, owner: u64, launch_id: u64 },
     SetShortcutCover(usize),
     ClearShortcutCover(usize),
     OpenImportShortcuts,
@@ -2997,7 +3006,8 @@ fn draw_non_steam_grid(
         if qa_rect.is_positive() {
             super::super::qa_state::record_focus_label(sc.focus_id, qa_rect, &sc.name);
         }
-        if hit.activated && action.is_none() {
+        let select_card = hit.activated && action.is_none();
+        if select_card && sc.stop.is_none() {
             action = Some(if sc.needs_import { LibraryAction::OpenImportShortcuts } else { LibraryAction::LaunchShortcut(sc.index) });
         }
 
@@ -3020,6 +3030,37 @@ fn draw_non_steam_grid(
             if sc.needs_import { continue; }
             let btn_y = label_y + 22.0 * s;
             let btn_h = paint::row_height(44.0, s).min(44.0 * s);
+            if let Some(stop) = sc.stop {
+                let rect = Rect::from_min_size(pos2(cell_x, btn_y), vec2(card_w, btn_h));
+                match stop {
+                    ShortcutStop::Ready { owner, launch_id } => {
+                        let key = sc.focus_id;
+                        let id = Id::unique(("bp-steam-lib-shortcut-stop", key, owner, launch_id));
+                        let label = t!("Stop");
+                        let button = primitives::sp_button(ui, &mut bp.focus, id, rect, clip,
+                            Some(icons::STOP), label, SpButtonKind::Danger, None, s);
+                        if let Some(response) = &button.response {
+                            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+                        }
+                        if rect.intersect(clip).is_positive() {
+                            super::super::qa_state::record_focus_label(id, rect.intersect(clip), label);
+                        }
+                        // Register first, then redirect: a single press on the cover cannot stop the app.
+                        if select_card {
+                            bp.focus.redirect_direction(id);
+                            ui.ctx().request_repaint();
+                        } else if button.activated && action.is_none() && rect.intersect(clip).is_positive() {
+                            action = Some(LibraryAction::StopShortcut { key, owner, launch_id });
+                            bp.focus.redirect_direction(key);
+                        }
+                    }
+                    ShortcutStop::Pending => {
+                        paint::line(ui.painter(), rect.center(), Align2::CENTER_CENTER, t!("Stopping…"),
+                            w::font_semibold(SpTypography::ACTIVITY_META * s), SpPalette::HIGH_EMPHASIS, card_w);
+                    }
+                }
+                continue;
+            }
             let cover_label = if sc.has_custom_cover {
                 t!("Change cover")
             } else {
@@ -5950,6 +5991,7 @@ mod tests {
                 name: "RetroArch".into(),
                 cover_path: Some("file:///tmp/retroarch.png".into()),
                 has_custom_cover: true,
+                stop: None,
             }],
             can_manage_local_collections: true,
             remote_play_notice: None,
@@ -5984,6 +6026,62 @@ mod tests {
             remote_active_count: None,
             motion: None,
         }
+    }
+
+    fn shortcut_frame(ctx: &egui::Context, bp: &mut BigPicture, model: &LibraryModel,
+        press: bool, events: Vec<egui::Event>) -> Option<LibraryAction> {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = Theme::default();
+        let mut action = None;
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), events, ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, press);
+            let metrics = shortcut_grid_metrics(view, 1.0);
+            action = draw_non_steam_grid(bp, ui, metrics.gutter, 0.0, view.width() - 2.0 * metrics.gutter,
+                view, &base_draw_input(view, &theme), &metrics, model, 1.0).1;
+        });
+        action
+    }
+
+    #[test]
+    fn w130_lepton_stop_cover_selects_button_pad_and_click_target_exact_launch() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut model = sample_model(LibraryTab::NonSteam);
+        let key = model.shortcuts[0].focus_id;
+        model.shortcuts[0].stop = Some(ShortcutStop::Ready { owner: 7, launch_id: 42 });
+        bp.focus.current = Some(key);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
+        assert_ne!(bp.focus.current, Some(key));
+        let point = bp.focus.focused().expect("focused stop button").0.center();
+        let expected = Some(LibraryAction::StopShortcut { key, owner: 7, launch_id: 42 });
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), expected);
+        assert_eq!(bp.focus.current, Some(key));
+        let click = |pressed| egui::Event::PointerButton {
+            pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, false, vec![egui::Event::PointerMoved(point), click(true)]), None);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, false, vec![click(false)]), expected);
+    }
+
+    #[test]
+    fn w130_lepton_stop_stale_focus_and_pending_never_restart_or_retarget() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut model = sample_model(LibraryTab::NonSteam);
+        let key = model.shortcuts[0].focus_id;
+        bp.focus.current = Some(key);
+        model.shortcuts[0].stop = Some(ShortcutStop::Ready { owner: 7, launch_id: 42 });
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
+        for (owner, launch_id) in [(7, 43), (8, 42)] {
+            model.shortcuts[0].stop = Some(ShortcutStop::Ready { owner, launch_id });
+            assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
+            assert!(bp.focus.focused().is_none());
+        }
+        model.shortcuts[0].stop = Some(ShortcutStop::Pending);
+        bp.focus.current = Some(key);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
+        model.shortcuts[0].stop = None;
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), Some(LibraryAction::LaunchShortcut(0)));
     }
 
     #[test]

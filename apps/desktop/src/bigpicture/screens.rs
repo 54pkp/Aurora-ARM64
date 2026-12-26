@@ -3265,6 +3265,7 @@ struct SteamLibrarySources {
     imported: Option<usize>,
     discovered: std::sync::Arc<Vec<(u32, String)>>,
     shortcut_rows: Vec<crate::builtin::library::ShortcutRow>,
+    shortcut_stops: Vec<(Id, super::steam_ui::library::ShortcutStop)>,
 }
 
 fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrarySources {
@@ -3304,7 +3305,24 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
     let shortcut_rows = if imported.is_some() && bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam {
         super::shortcuts::matching_rows(bp, f).0
     } else { Vec::new() };
-    SteamLibrarySources { favorites, hidden, collections, collection_rev, imported, discovered, shortcut_rows,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shortcut_stops = if !bp.in_game() && shortcut_rows.iter().any(|row| row.running) {
+        use super::steam_ui::library::ShortcutStop;
+        with_library(f.app, f.actions, |lib, _| {
+            shortcut_rows.iter().filter(|row| row.running).filter_map(|row| {
+                let stop = if lib.lepton_stop_pending(row.key, owner) {
+                    ShortcutStop::Pending
+                } else {
+                    let launch_id = lib.lepton_stop_target(row.key, owner)?;
+                    ShortcutStop::Ready { owner, launch_id }
+                };
+                Some((row.key, stop))
+            }).collect::<Vec<_>>()
+        }).unwrap_or_default()
+    } else { Vec::new() };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let shortcut_stops = Vec::new();
+    SteamLibrarySources { favorites, hidden, collections, collection_rev, imported, discovered, shortcut_rows, shortcut_stops,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic }
 }
 
@@ -3383,6 +3401,7 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     (sources.collection_rev, &sources.favorites, &sources.hidden, &sources.collections,
         sources.imported, sources.discovered.as_ref()).hash(&mut h);
     for row in &sources.shortcut_rows { (row.key, &row.name, &row.custom_cover).hash(&mut h); }
+    sources.shortcut_stops.hash(&mut h);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] {
         (client::collections::local::revision(), bp.local_groups.revision(),
             f.app.local.installations.len()).hash(&mut h);
@@ -3426,7 +3445,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, sources } = inputs;
     let installed_map = folders.ready.get();
     let SteamLibrarySources { favorites, hidden, collections: steam_collections, imported,
-        discovered, shortcut_rows, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
+        discovered, shortcut_rows, shortcut_stops, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
         collection_rev: _ } = sources;
     let mut collection_index = CollectionIndex::default();
     for (id, name, members, confirmed) in steam_collections {
@@ -3479,6 +3498,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
         let rows = shortcut_rows;
         shortcuts = rows.into_iter().enumerate().map(|(index,row)| LibraryShortcutItem {
             index, needs_import: false, focus_id: row.key, name: row.name,
+            stop: shortcut_stops.iter().find_map(|&(key, stop)| (key == row.key).then_some(stop)),
             has_custom_cover: row.custom_cover.is_some(), cover_path: row.custom_cover,
         }).collect();
         let query = library_search::Query::new(&bp.library_query);
@@ -3486,7 +3506,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
             .filter(|(_,(_,name))| query.matches(name))
             .map(|(index,(id,name))| LibraryShortcutItem {
                 index, needs_import: true, focus_id: Id::unique(("bp-lib-vdf",owner,id,index)),
-                name, has_custom_cover: false, cover_path: None,
+                name, has_custom_cover: false, cover_path: None, stop: None,
             }));
     }
 
@@ -3772,6 +3792,12 @@ pub(crate) fn apply_library_action(
             if let Some(row) = rows.get(idx) {
                 super::shortcuts::launch_shortcut(bp, ui, f, row);
             }
+        }
+        LibraryAction::StopShortcut { key, owner, launch_id } => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            super::shortcuts::stop_lepton(bp, ui, f, key, owner, launch_id);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let _ = (key, owner, launch_id);
         }
         LibraryAction::SetShortcutCover(idx) => {
             let (rows, _) = super::shortcuts::matching_rows(bp, f);

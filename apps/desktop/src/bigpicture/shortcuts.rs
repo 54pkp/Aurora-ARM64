@@ -2083,6 +2083,28 @@ pub(crate) fn launch_shortcut(
     }
 }
 
+/// A delayed activation must never follow a row index to a new owner or launch.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn stop_lepton(bp: &BigPicture, ui: &Ui, f: &mut Frame, key: egui::Id, owner: u64, launch_id: u64) {
+    if f.app.demo || !bp.active || bp.in_game() || !accepts_input(bp, ui)
+        || bp.pin_modal_open() || bp.is_lock_screen_active() || bp.osk_open()
+        || bp.library_filter_drawer.is_some() || bp.steam_library_tab != super::steam_ui::library::LibraryTab::NonSteam
+    {
+        return;
+    }
+    with_library(f.app, f.actions, |lib, ctx| {
+        if active_shortcut_count(lib, ctx.state, owner).is_none()
+            || lib.lepton_stop_target(key, owner) != Some(launch_id)
+        {
+            return;
+        }
+        if let Err(error) = lib.request_lepton_stop(key, owner, launch_id) {
+            ctx.toast(error);
+        }
+    });
+    ui.ctx().request_repaint();
+}
+
 /// Open the custom-cover file browser for a non-Steam shortcut row.
 pub(crate) fn open_cover_browser(
     bp: &mut BigPicture,
