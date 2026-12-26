@@ -1563,6 +1563,8 @@ enum LaunchUpdate {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Observed(odin_observer::Receipt),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Scoped(odin_observer::RunUpdate),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     OfficialExited(Option<(u32, u64)>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CleanExit,
@@ -7892,7 +7894,18 @@ async fn online(
                 let mut review = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut clean_exit = false;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let update = match update {
+                    LaunchUpdate::Scoped(receipt) => {
+                        let pending = st.pending_play.contains(&app_id) && st.running.contains_key(&app_id);
+                        let Some(update) = receipt.take_for(app_id, st.stop_flags.get(&app_id), pending, st.playing) else { continue };
+                        update
+                    }
+                    other => other,
+                };
                 let (host_cloud_dir, failure) = match update {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::Scoped(_) => unreachable!("scoped receipt resolved above"),
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     LaunchUpdate::TransferGameStarted => {
                         if st.running.contains_key(&app_id) && st.download_games.insert(app_id) {
@@ -7925,13 +7938,8 @@ async fn online(
                         continue;
                     }
                     LaunchUpdate::Started(target) => {
-                        // The observer can have queued Started just before cancellation.
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        if st.pending_play.contains(&app_id) && st.stop_flags.get(&app_id)
-                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-                        {
-                            continue;
-                        }
+                        // A private start reached here only after its ticket was
+                        // accepted in this same turn. Recovery retains the normal Stop gate.
                         if st.pending_play.remove(&app_id) && st.running.contains_key(&app_id) {
                             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                             {

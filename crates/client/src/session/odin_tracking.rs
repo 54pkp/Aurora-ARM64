@@ -55,6 +55,11 @@ impl State {
         self.started
     }
 
+    // An offered edge is not committed until the session takes the ticket.
+    pub(super) fn retry_start(&mut self) {
+        self.started = false;
+    }
+
     fn active_runtime(&self) -> Duration {
         let Some(first) = self.first_active else {
             return Duration::ZERO;
@@ -69,6 +74,13 @@ impl State {
     }
 
     pub(super) fn observe(&mut self, elapsed: Duration, leader: Leader, scope: Scope, windows: Windows, cancelled: bool) -> Option<Change> {
+        self.observe_scoped(elapsed, leader, scope, windows, cancelled, false)
+    }
+
+    // A cancellation is not a start. Only the private waiter's fresh direct
+    // window + pinned stop scope can propose taking a cancelled launch back.
+    pub(super) fn observe_scoped(&mut self, elapsed: Duration, leader: Leader, scope: Scope, windows: Windows,
+        cancelled: bool, owned_peer: bool) -> Option<Change> {
         if self.done {
             return None;
         }
@@ -79,7 +91,7 @@ impl State {
                 self.saw_live = true;
             }
         }
-        if !self.started && !cancelled && leader != Leader::Unknown && scope == Scope::Active && windows == Windows::Game {
+        if !self.started && (!cancelled || owned_peer) && leader != Leader::Unknown && scope == Scope::Active && windows == Windows::Game {
             self.started = true;
             self.quiet = None;
             return Some(Change::Started);
@@ -275,6 +287,9 @@ pub(super) fn eligible_window_comm(comm: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Views {
     known: BTreeSet<Key>,
+    // Current snapshot only; never inferred from a class, a missing peer PID
+    // or an old fullscreen hint. Used only for cancelled-launch recovery.
+    pub(super) direct_games: BTreeSet<u32>,
     // Only visible, verified native primary windows from the last good tree.
     // A hidden sample can consume the hint once but cannot perpetuate it.
     visible_native: BTreeMap<Key, Instant>,
@@ -306,6 +321,7 @@ impl Views {
         flashes: &[(u64, u32)],
         is_main: impl Fn(u32) -> bool,
     ) -> Windows {
+        self.direct_games.clear();
         if tree["type"] != "root" || !tree["nodes"].is_array() {
             return Windows::Unknown;
         }
@@ -348,6 +364,7 @@ impl Views {
                             let named = node["app_id"].as_str().is_some_and(|s| !s.trim().is_empty());
                             let sized = has_surface_at_least(node, 320, 200);
                             if visible && (fullscreen || ((tiled || named) && sized)) {
+                                self.direct_games.insert(pid);
                                 visible_native.insert(key, now);
                                 true
                             } else {
@@ -357,9 +374,10 @@ impl Views {
                             }
                         }
                         Some("xwayland") if visible && is_normal_xwayland(node) => {
-                            fullscreen
-                                || (matches!(node["type"].as_str(), Some("con" | "floating_con"))
-                                    && has_surface_at_least(node, 320, 200))
+                            let main = fullscreen || (matches!(node["type"].as_str(), Some("con" | "floating_con"))
+                                && has_surface_at_least(node, 320, 200));
+                            if main { self.direct_games.insert(pid); }
+                            main
                         }
                         _ => false,
                     };
@@ -528,6 +546,43 @@ mod tests {
             Some(Change::Failed(None))
         );
     }
+    #[test]
+    fn cancelled_launch_needs_new_owned_game_evidence_and_cannot_revive_a_terminal_ticket() {
+        let mut s = State::default();
+        let t = Duration::ZERO;
+        assert_eq!(s.observe(t, Leader::Live, Scope::Active, Windows::Game, false), Some(Change::Started));
+        s.retry_start(); // its pre-cancel offer lost the dequeue race
+        for (scope, windows, peer) in [(Scope::Active, Windows::Game, false),
+            (Scope::Unknown, Windows::Game, true), (Scope::Active, Windows::Other, true)] {
+            assert_eq!(s.observe_scoped(t, Leader::Live, scope, windows, true, peer), None);
+        }
+        assert_eq!(s.observe_scoped(t, Leader::Exited(Some(0)), Scope::Active, Windows::Game, true, true), Some(Change::Started));
+        assert_eq!(s.observe_scoped(t, Leader::Live, Scope::Active, Windows::Game, true, true), None);
+        assert_eq!(s.observe(t, Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, true), Some(Change::Stopped));
+        assert_eq!(s.observe_scoped(t, Leader::Live, Scope::Active, Windows::Game, true, true), None);
+
+        let mut ended = State::default();
+        assert_eq!(ended.observe(t, Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, true), Some(Change::Failed(Some(0))));
+        assert_eq!(ended.observe_scoped(t, Leader::Live, Scope::Active, Windows::Game, true, true), None);
+    }
+
+    #[test]
+    fn class_fallback_cannot_supply_a_direct_recovery_peer() {
+        let mut views = Views::default();
+        let members = BTreeSet::from([77]);
+        let mut node = json!({"type":"con","id":8,"shell":"xwayland","pid":80,"visible":true,
+            "window_properties":{"class":"steam_proton"},"rect":{"width":1920,"height":1080}});
+        let tree = |node: &Value| json!({"type":"root","nodes":[node]});
+        assert_eq!(views.inspect_for_app(42, &tree(&node), &members, |_| true), Windows::Game);
+        assert!(views.direct_games.is_empty());
+        node["pid"] = json!(77);
+        assert_eq!(views.inspect_for_app(42, &tree(&node), &members, |_| true), Windows::Game);
+        assert_eq!(views.direct_games, members);
+        node["visible"] = json!(false);
+        views.inspect_for_app(42, &tree(&node), &members, |_| true);
+        assert!(views.direct_games.is_empty());
+    }
+
     #[test]
     fn cgroup_v2_population_and_exact_launch_identity_are_required() {
         assert_eq!(populated("populated 1\nfrozen 0\n"), Scope::Active);

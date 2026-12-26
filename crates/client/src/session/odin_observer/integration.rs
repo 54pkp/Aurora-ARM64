@@ -94,6 +94,7 @@ impl Query {
 struct Case {
     rx: mpsc::UnboundedReceiver<(AppId, LaunchUpdate)>,
     listener: UnixListener,
+    ticket: Arc<AtomicBool>,
     worker: JoinHandle<()>,
     leader: Actor,
     game: Actor,
@@ -131,8 +132,9 @@ impl Case {
         let (pid, reported, local) = (game.pid, game.group.clone(), dir.clone());
         Self::publish(&dir, active.then_some(pid));
         let child = leader.child.take().unwrap();
+        let ticket = Arc::new(AtomicBool::new(false));
+        let stop = ticket.clone();
         let worker = tokio::task::spawn_blocking(move || {
-            let stop = AtomicBool::new(false);
             probe.wait_with(child, &stop, &tx, |candidate, raw, unit| {
                 // Map only our live actor's exact self-reported cgroup. No
                 // access to the real cgroup's process list or display.
@@ -142,6 +144,7 @@ impl Case {
         Self {
             rx,
             listener,
+            ticket,
             worker,
             leader,
             game,
@@ -198,7 +201,10 @@ impl Case {
     async fn event(&mut self) -> LaunchUpdate {
         let (id, event) = bounded(self.rx.recv()).await.unwrap();
         assert_eq!(id, APP);
-        event
+        match event {
+            LaunchUpdate::Scoped(receipt) => receipt.take_for(APP, Some(&self.ticket), true, None).expect("current run"),
+            other => other,
+        }
     }
 
     async fn leader_exit(&mut self) {
@@ -224,6 +230,23 @@ async fn early_launcher_exit_then_wayland_handoff_waits_for_the_last_surface() {
     case.query().await.reply(json!([{"id":39,"type":"con"}])).await;
     case.query().await.reply(json!([])).await;
     assert!(matches!(case.event().await, LaunchUpdate::Exited(None)));
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn queued_start_before_cancel_is_rechecked_and_an_exited_game_is_not_started() {
+    let mut case = Case::new(true, 0);
+    case.query().await.reply(case.main_view("xdg_shell")).await;
+    let (id, LaunchUpdate::Scoped(offer)) = bounded(case.rx.recv()).await.unwrap() else { panic!("missing offer") };
+    case.ticket.store(true, Ordering::Release);
+    case.close_game();
+    assert!(offer.take_for(id, Some(&case.ticket), true, None).is_none());
+    case.leader.release();
+    // An empty tree retires the previously observed surface. If the leader
+    // has already reaped, its edge is queued first on the same run FIFO.
+    case.query().await.reply(json!([])).await;
+    assert!(matches!(case.event().await, LaunchUpdate::LeaderExited(_)));
+    assert!(matches!(case.event().await, LaunchUpdate::Failed(_)));
     case.finish().await;
 }
 

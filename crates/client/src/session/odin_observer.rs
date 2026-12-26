@@ -8,7 +8,7 @@ use super::{
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, ErrorKind},
     os::unix::fs::MetadataExt,
@@ -44,6 +44,89 @@ impl Receipt {
 
     pub(super) fn take_for(self, current: Option<&std::sync::Arc<AtomicBool>>) -> Option<crate::Event> {
         self.run.ptr_eq(&std::sync::Arc::downgrade(current?)).then_some(*self.event)
+    }
+}
+
+// Unlike external observer notifications, a scoped game may still have a
+// live stop handle when cancel overtakes a queued start. Keep the waiter and
+// handle until the session accepts; a rejected proposal must sample again.
+pub(super) struct RunUpdate {
+    run: std::sync::Weak<AtomicBool>,
+    edge: Edge,
+}
+
+enum Edge {
+    LeaderExited(u32),
+    Start {
+        after_cancel: bool,
+        target: Option<odin_stop::Scope>,
+        peer: Option<LivePeer>,
+        reply: std::sync::mpsc::Sender<Decision<odin_stop::Scope>>,
+    },
+    Stopped,
+    Clean,
+    Failed(Cow<'static, str>),
+}
+
+enum Decision<T> {
+    Accepted,
+    Retry(Option<T>),
+}
+
+struct LivePeer {
+    pid: u32,
+    birth: u64,
+    handle: std::os::fd::OwnedFd,
+}
+
+impl LivePeer {
+    fn pin(scope: &odin_stop::Scope, pid: u32, birth: u64) -> Option<Self> {
+        use odin_stop::Owned;
+        let peer = Self { pid, birth, handle: scope.pin(pid).ok()? };
+        peer.current(scope).then_some(peer)
+    }
+
+    fn current(&self, scope: &odin_stop::Scope) -> bool {
+        use odin_stop::{ExitProof, Owned};
+        !self.handle.exited() && scope.birth(self.pid) == Ok(self.birth)
+            && scope.members().is_ok_and(|pids| pids.contains(&self.pid))
+    }
+}
+
+fn take_start<T>(after_cancel: bool, ticket: &AtomicBool, target: Option<T>,
+    current_peer: impl FnOnce(&T) -> bool, reply: std::sync::mpsc::Sender<Decision<T>>) -> Option<Option<T>> {
+    if after_cancel != ticket.load(Ordering::Acquire) || (after_cancel && !target.as_ref().is_some_and(current_peer)) {
+        let _ = reply.send(Decision::Retry(target));
+        return None;
+    }
+    // Cancellation retired preparation, not the subsequently verified game.
+    // The session owns this bit until acceptance; later Stop remains separate.
+    if after_cancel { ticket.store(false, Ordering::Release); }
+    if reply.send(Decision::Accepted).is_err() {
+        if after_cancel { ticket.store(true, Ordering::Release); }
+        return None;
+    }
+    Some(target)
+}
+
+impl RunUpdate {
+    pub(super) fn take_for(self, app: AppId, current: Option<&Arc<AtomicBool>>, pending: bool, playing: Option<AppId>) -> Option<LaunchUpdate> {
+        let current = current?;
+        if !self.run.ptr_eq(&Arc::downgrade(current)) { return None; }
+        Some(match self.edge {
+            Edge::LeaderExited(pid) => LaunchUpdate::LeaderExited(pid),
+            Edge::Start { after_cancel, target, peer, reply } if pending => {
+                use odin_stop::Owned;
+                // Never replace another foreground game's stop route on a late recovery.
+                LaunchUpdate::Started(take_start(after_cancel, current, target, |scope| {
+                    playing.is_none_or(|id| id == app) && scope.app() == app && peer.is_some_and(|p| p.current(scope))
+                }, reply)?)
+            }
+            Edge::Start { .. } => return None,
+            Edge::Stopped => LaunchUpdate::Exited(None),
+            Edge::Clean => LaunchUpdate::CleanExit,
+            Edge::Failed(reason) => LaunchUpdate::Failed(reason),
+        })
     }
 }
 
@@ -344,7 +427,8 @@ impl Probe {
         read_frame(&mut socket, 4, 2 * 1024 * 1024).await
     }
 
-    fn windows(&mut self, scope: Scope, leader: Leader, events: Option<&WindowWake>, group: &impl Fn(u32, &str, &str) -> Option<PathBuf>) -> Option<Windows> {
+    fn windows(&mut self, scope: Scope, leader: Leader, events: Option<&WindowWake>, group: &impl Fn(u32, &str, &str) -> Option<PathBuf>,
+        births: Option<&std::cell::RefCell<BTreeMap<u32, u64>>>) -> Option<Windows> {
         if scope == Scope::Empty && !self.views.known() {
             // No IPC is needed here. After reaping, the very first empty
             // read can end a cancelled launch. Reject a racing hand-off.
@@ -383,11 +467,13 @@ impl Probe {
                 || group(pid, &raw, &self.unit).as_deref() != Some(self.dir.as_path())
             { return false; }
             let Ok(name) = fs::read_to_string(path.join("comm")) else { return false };
-            eligible_window_comm(&name) && stamp() == Some(started)
+            if !eligible_window_comm(&name) || stamp() != Some(started) { return false; }
+            if let Some(births) = births { births.borrow_mut().insert(pid, started); }
+            true
         }))
     }
 
-    pub(super) fn wait(self, child: Child, stop: &AtomicBool, tx: &LaunchTx) {
+    pub(super) fn wait(self, child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx) {
         self.wait_with(child, stop, tx, |_, raw, unit| {
             observed_scope_root(raw, unit).map(|p| Path::new("/sys/fs/cgroup").join(p))
         });
@@ -395,12 +481,13 @@ impl Probe {
 
     // Only the procfs-to-cgroup mapping for a window is substituted in
     // tests. The process, IPC credentials, pinned identity and FIFO are real.
-    fn wait_with(mut self, mut child: Child, stop: &AtomicBool, tx: &LaunchTx, group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
+    fn wait_with(mut self, mut child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx, group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
         let start = Instant::now();
         let mut state = State::default();
         let mut warned = false;
         let mut leader = Leader::Live;
         let app_id = self.app_id;
+        let send = |edge| tx.send((app_id, LaunchUpdate::Scoped(RunUpdate { run: Arc::downgrade(stop), edge })));
         let mut owned = None;
         let mut events = Some(WindowWake::new(self.socket.clone(), self.sway, self.uid));
         while !tx.is_closed() {
@@ -415,7 +502,7 @@ impl Probe {
                     Ok(Some(status)) => {
                         just_exited = true;
                         tracing::info!(app_id, code = ?status.code(), success = status.success(), "private launcher exited");
-                        if tx.send((app_id, LaunchUpdate::LeaderExited(child.id()))).is_err() {
+                        if send(Edge::LeaderExited(child.id())).is_err() {
                             return;
                         }
                         Leader::Exited(status.code())
@@ -431,12 +518,17 @@ impl Probe {
             if !state.started() && owned.is_none() && leader == Leader::Live && scope == Scope::Active {
                 owned = odin_stop::Scope::capture(&child, app_id, self.sway);
             }
+            // Sample the bit BEFORE querying the tree. A normal result already
+            // in flight when B is pressed is never promoted to a recovery proof.
+            let cancelled = stop.load(Ordering::Acquire);
+            let births = std::cell::RefCell::new(BTreeMap::new());
+            let collect = (cancelled && !state.started() && owned.is_some()).then_some(&births);
             let windows = match scope {
                 Scope::Unknown => Windows::Unknown,
                 // Once confirmed the kernel owns liveness. Do not query
                 // Sway every second while a detached game is running.
                 Scope::Active if state.started() && !just_exited => Windows::Other,
-                _ => self.windows(scope, leader, events.as_ref(), &group).unwrap_or(Windows::Unknown),
+                _ => self.windows(scope, leader, events.as_ref(), &group, collect).unwrap_or(Windows::Unknown),
             };
             // A positive start also needs the original check after the
             // individual window ownership reads.
@@ -445,25 +537,36 @@ impl Probe {
             } else {
                 scope
             };
-            let cancelled = stop.load(Ordering::Acquire);
+            let peer = if collect.is_some() && scope == Scope::Active && windows == Windows::Game {
+                owned.as_ref().filter(|s| s.matches(&self.dir, self.identity)).and_then(|s| {
+                    let births = births.borrow();
+                    self.views.direct_games.iter().find_map(|pid| LivePeer::pin(s, *pid, *births.get(pid)?))
+                })
+            } else { None };
             let unknown = leader == Leader::Unknown || scope == Scope::Unknown || windows == Windows::Unknown;
             if unknown && !warned {
                 tracing::warn!(app_id, "game ownership unavailable; deferring launch or exit");
             }
             warned = unknown;
-            match state.observe(start.elapsed(), leader, scope, windows, cancelled) {
+            match state.observe_scoped(start.elapsed(), leader, scope, windows, cancelled, peer.is_some()) {
                 Some(Change::Started) => {
-                    drop(events.take()); // No display monitor after a verified start.
                     let target = owned.take().filter(|scope| scope.matches(&self.dir, self.identity));
-                    if tx.send((app_id, LaunchUpdate::Started(target))).is_err() {
-                        break;
-                    }
-                    if leader == Leader::Live {
-                        continue;
+                    let (reply, decision) = std::sync::mpsc::channel();
+                    if send(Edge::Start { after_cancel: cancelled, target, peer, reply }).is_err() { break; }
+                    match decision.recv() {
+                        Ok(Decision::Accepted) => {
+                            drop(events.take());
+                            if leader == Leader::Live { continue; }
+                        }
+                        Ok(Decision::Retry(target)) => {
+                            owned = target;
+                            state.retry_start(); // normal polling cadence below
+                        }
+                        Err(_) => break, // abandoned login or replaced run
                     }
                 }
                 Some(Change::Stopped) => {
-                    let _ = tx.send((app_id, LaunchUpdate::Exited(None)));
+                    let _ = send(Edge::Stopped);
                     return;
                 }
                 Some(Change::CleanExit) => {
@@ -472,13 +575,13 @@ impl Probe {
                         elapsed_secs = start.elapsed().as_secs(),
                         "launcher exited cleanly after runtime without a verified game window; suppressing error toast"
                     );
-                    let _ = tx.send((app_id, LaunchUpdate::CleanExit));
+                    let _ = send(Edge::Clean);
                     return;
                 }
                 Some(Change::Failed(code)) => {
                     tracing::warn!(app_id, ?code, "launcher closed before a game window was verified");
                     let reason = format_unverified_exit_reason(cancelled, code);
-                    let _ = tx.send((app_id, LaunchUpdate::Failed(reason)));
+                    let _ = send(Edge::Failed(reason));
                     return;
                 }
                 None => {}
@@ -713,6 +816,46 @@ mod waiter_receipts {
     use crate::Event;
     use std::sync::{Arc, atomic::AtomicBool};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn start_crossed_by_cancel_returns_ownership_for_fresh_proof() {
+        use super::{take_start, Decision};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ticket = AtomicBool::new(true);
+        assert!(take_start(false, &ticket, Some(17u8), |_| true, tx).is_none());
+        let Ok(Decision::Retry(scope)) = rx.recv() else { panic!("lost stop scope") };
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(take_start(true, &ticket, scope, |_| false, tx).is_none()); // peer already exited
+        let Ok(Decision::Retry(scope)) = rx.recv() else { panic!("lost stop scope") };
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert_eq!(take_start(true, &ticket, scope, |s| *s == 17, tx), Some(Some(17)));
+        assert!(!ticket.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(rx.recv(), Ok(Decision::Accepted)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(take_start(true, &AtomicBool::new(true), None::<u8>, |_| true, tx).is_none());
+        assert!(matches!(rx.recv(), Ok(Decision::Retry(None))));
+    }
+
+    #[test]
+    fn scoped_start_and_terminal_reject_retired_or_replaced_run_even_for_same_app() {
+        use super::{Edge, RunUpdate};
+        let old = Arc::new(AtomicBool::new(false));
+        let next = Arc::new(AtomicBool::new(false));
+        let stop = || RunUpdate { run: Arc::downgrade(&old), edge: Edge::Stopped };
+        assert!(stop().take_for(7, None, false, None).is_none());
+        assert!(stop().take_for(7, Some(&next), true, None).is_none());
+        let offer = || {
+            let (reply, rx) = std::sync::mpsc::channel();
+            (RunUpdate { run: Arc::downgrade(&old), edge: Edge::Start { after_cancel: false, target: None, peer: None, reply } }, rx)
+        };
+        let (o, rx) = offer();
+        assert!(o.take_for(7, Some(&next), true, None).is_none());
+        assert!(rx.recv().is_err());
+        let (o, rx) = offer();
+        assert!(o.take_for(7, Some(&old), false, None).is_none()); // no longer pending
+        assert!(rx.recv().is_err());
+        assert!(matches!(stop().take_for(7, Some(&old), false, None), Some(LaunchUpdate::Exited(None))));
+    }
 
     #[test]
     fn old_waiter_cannot_reopen_a_retired_game_or_overwrite_a_retry() {
