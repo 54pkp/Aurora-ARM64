@@ -1693,6 +1693,42 @@ mod tests {
     }
 
     #[test]
+    fn four_corner_stack_stays_inside_and_reduced_motion_only_disables_travel() {
+        // Check the actual clipped paint receipt, independently of the pose sampler.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(57.0, 31.0), vec2(1280.0, 720.0));
+        let entry = toast_opacity(100, 5000);
+        assert!(0.0 < entry && entry < 1.0);
+        for anchor in [Align2::LEFT_TOP, Align2::RIGHT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM] {
+            let first = compute_toast_rect_in_corner(screen, anchor, 0.0);
+            let next = compute_toast_rect_in_corner(screen, anchor, TOAST_HEIGHT + 20.0);
+            for (elapsed_ms, reduced) in [(100, false), (100, true), (300, false), (4999, true)] {
+                let spec = SteamToastSpec {
+                    kind: SteamToastKind::SystemFeedback { title: "HUD".into(), subtitle: String::new() },
+                    elapsed_ms, duration_ms: 5000, hide_preview: false,
+                };
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground, egui::Id::unique("four-corner-stack")));
+                    let shown = paint_steam_toast_at(&painter, screen, &spec, anchor, reduced, next).unwrap();
+                    assert_inside(shown, screen, "visible stacked toast");
+                    assert!(!rects_overlap_strict(first, shown));
+                    if reduced || elapsed_ms >= 300 {
+                        assert_eq!(shown, next);
+                    } else {
+                        assert_ne!(shown, next);
+                        assert_eq!(shown.top(), next.top());
+                        assert_eq!(shown.left() < next.left(), anchor.x() == egui::Align::Min);
+                    }
+                });
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
     fn four_corner_stack_reserves_fixed_slots_and_never_moves_across_rows() {
         let origin = pos2(57.0, 31.0);
         let big = Rect::from_min_size(origin, vec2(1280.0, 720.0));
