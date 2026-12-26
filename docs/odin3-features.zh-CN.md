@@ -512,8 +512,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G10.03 | Guide+A组合 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G10.04 | Guide+X唤起键盘 | 失败 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：菜单 guard 已只读挂接；待实体 Guide+X 确认，SSH 绕开 Source→Profile。 |
 | G10.05 | 连按去重 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
-| G11.01 | 命名框调起键盘 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本；[Wave 42H qa-dsh15](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh15-回填) 仍 BLOCKED：已真启动 Mewgenics（686060，Proton，PID 319548）到中文主菜单→存档槽界面，但未到命名/文本字段（无 OSK 触发）；MHW 582010 启动 Steam DRM 提示仅 B 取消未运行；[Wave 42H qa-dsh16](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh16-回填) 仍 BLOCKED：Toukiden 2（551730）Steam DRM 提示仅 B 取消未启动；The Bard's Tale（41900）真启动到主菜单→Generate Your Character→Choose a Talent→过场，各屏无文本字段/OSK，未输入任何文本 · 2026-12-24 qa-dsh93（wave76）仍受阻：未到达可验证命名框，0 新 PASS；TUNIC 553420 无 ShowGamepadTextInput 入口 · 2026-12-24 qa-dsh101（wave79）仍受阻：TUNIC 553420 60s 后真 UI 启动成功（云冲突跳过同步后 running_game），43.4s 后 Unity/D3D11 自身 crash；未到命名框/OSK 文本输入，0 新 PASS |
-| G11.02 | 游戏内聊天框输入 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本；[Wave 42H qa-dsh15](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh15-回填) 仍 BLOCKED：无安全离线聊天框可达（外网 TLS 不通未试 online chat；Mewgenics 真启动但仅到存档槽界面，无文本字段），未输入/发送任何消息 · 2026-12-24 qa-dsh93（wave76）Megabonk 3405340 经 saved-library 窗口到真实角色选择，但未到 Chatbox/OSK；PARTIAL，0 新 PASS · 2026-12-24 qa-dsh101（wave79）仍受阻：TUNIC 启动 43.4s 后自身 crash，未到游戏内聊天框/OSK 文本输入，0 新 PASS · 2026-12-25 qa-agy010（aurora.wave89a `926c9db3…`，`g11/out12/report.json` `015736` + `g11-final/out12/report.json` `015955`）仍受阻（0 新 PASS，仅追加手动 `ToggleOsk` 子证据）：真启 `Stone Story RPG (603390)` 并注入 `AURORA_SWAY_PID=61791` 消除 `private game keyboard unavailable`（`count=0`），`BTN_MODE+BTN_NORTH` 唤起 `ToggleOsk` 验证拼音 `da 1/6` 选首项 `打`（`015736`）及预编辑期单按 B 关闭回焦 `steam_app_603390`（`015955`）；但全程仅停游戏标题菜单，未进入任何游戏内聊天框/文本框且未验游戏接收文本或 `ShowGamepadTextInput`，另 `015955` EN 输入未入框、ZH 未重开 OSK，维持受阻 |
+| G11.01 | 命名框调起键盘 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [W126 实机复核](#2026-12-26-w126--g11-luanti-游戏输入)，Luanti 世界命名框中按 Guide+X，拼音预编辑 `da` 后按 B 取消，原框保持空白。 |
+| G11.02 | 游戏内聊天框输入 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [W126 实机复核](#2026-12-26-w126--g11-luanti-游戏输入)，Luanti 单机聊天框实际收到“打”，退格清空后按 Esc 退出，未发送。 |
 | G11.03 | 浮动键盘定位 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |
 | G11.04 | 游戏接收中文候选 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |
 | G11.05 | 完成事件回传 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |
@@ -1235,3 +1235,12 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 - **移除过程**　原装 Armada Store 中文界面选中 `AuroraQA TestA`（AppID `3600668699`），先选“从 Steam 移除”，再打开菜单确认已变为“添加到 Steam”，随后选“从商店移除”（`f09–f14`）。`16.out` 显示目标快捷方式和商店记录均已消失。与创建时的 `f13` 相比，`f17` 的非 Steam 库从 23 项减至 22 项，TestA 卡片消失。
 - **保留项**　`11.out`、`14.out`、`20.out` 核实原四条插件记录所在文件恢复为创建前的原始字节（SHA-256 `2238cf13…`），一条用户自建记录的内容摘要保持 `ee670332…`。五项旧待办的标识集合摘要与创建完成时相同（`33a4881b…`），源 APK 保留。
 - **收尾与残留**　`20.out`（SHA-256 `60d5d8da…e7fd`）显示已回到 Home，真实 `app.ron` 和下载队列未变，704 份 VDF、4085 项 userdata、421 项存档、10 项开机配置均无差异，尾窗 DPU、LUT、enc35 错误为 0。私有 `qa-app.ron` 的 `proton_per_app` 仍留有 `3600668699 → lepton_armada`，对应快捷方式已不存在。本次未验证应用启动、退出或切换。
+
+## 2026-12-26 W126 · G11 Luanti 游戏输入
+
+Odin 3 上的 W126（`9905f756`，ELF `f411cf20…`）从 Aurora 启动原生 Luanti。两次操作的前台都是同一 Luanti 窗口（PID 3172234，Sway 窗口 1232，1920×1080）。独立副脑与 #3b 复核原始画面、操作和窗口记录，新增 `G11.01`、`G11.02` 两项。总计 **785/845（92.9%）**，失败 2、受阻 56、未测 2。G11 合计 6/6，完整场景 **95/118（80.5%）**。
+
+- **命名框**　`qa-evidence/qa-w126-g11-package/14–17.out` 与五张截图显示，单机新世界的 `World name` 空框已有焦点。Guide+X 打开游戏键盘，依次点击 d、a 后出现首选字“打”。仍在预编辑时按 B，键盘关闭，原框保持高亮且为空。
+- **聊天框**　`qa-evidence/qa-w126-g11-chat/00–07.out` 与十一张截图显示，Luanti 使用独立网络命名空间，未勾选 `Host Server`。进入本地世界后按 T，再用 Guide+X 调起简体拼音键盘。选择“打”后，`f05` 仅显示键盘草稿。点击键盘 Enter 后，`f06`、`f06top` 显示键盘已关闭，Luanti 聊天框内可见 `]打_`。`f07back` 与 `f07` 记录退格清空和 Esc 退出，没有发送消息。
+- **验收边界**　组合键由虚拟手柄输入，经 `input.rs` 的 `ToggleOsk` 手动唤起，`game_keyboard.rs` 按语言偏好启用 `ZhCnPinyin`。本次未验证实体按键、游戏自动调用 `ShowGamepadTextInput` 或完成回调。`.03–.06` 沿用既有隔离回环证据。退出 Luanti 后，`09.out`、`10.out` 记录 Aurora 单窗从库页回到 Home 时仍位于 `y=54`，尺寸为 1920×1026，`11.out` 中仅对 Aurora 窗口手动恢复一次全屏，位置回到 `y=0`、尺寸为 1920×1080。退游后自动恢复全屏仍有缺陷，未签 UI 通过。
+- **收尾**　`11.out`（SHA-256 `5b972a26…c45f`）确认 W126 保持在线，Home 单窗有焦点。真实 `app.ron`、下载队列、704 份 VDF、4085 项 userdata、421 项存档和 10 项开机配置均与基线相同。QA 私有库保留 LuantiQA 快捷方式，原条目未变。两组输入与收尾观察窗内 DPU、LUT、enc35 错误增量均为 0。
