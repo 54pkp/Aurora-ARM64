@@ -225,8 +225,13 @@ fn note_state(url: &str, state: ImageState) {
     }
 }
 
-/// Failed loads: url -> (attempts, when the last one failed).
-static FAILED: std::sync::Mutex<Option<std::collections::HashMap<String, (u32, f64)>>> = std::sync::Mutex::new(None);
+/// Per-context retry history for the actual texture request URI (including
+/// its decode bucket), not the plain artwork URL shared by other card sizes.
+type ImageRetryHistory = std::collections::HashMap<String, (u32, f64)>;
+
+fn image_retry_history_id() -> egui::Id {
+    egui::Id::new("ui-image-retry-history")
+}
 const RETRIES: u32 = 3;
 const IMAGE_HISTORY_LIMIT: usize = 4096;
 
@@ -246,24 +251,37 @@ fn load_sized(ui: &Ui, url: &str, size: Vec2, cover: bool) -> (ImageState, Optio
         return (ImageState::Missing, None);
     }
     let uri = sized_url(url, size * ui.ctx().pixels_per_point(), cover);
-    load_uri(ui, url, &uri, size)
+    let (state, texture, _) = load_uri_with_source(ui, url, &uri, size);
+    (state, texture)
 }
 
-fn load_uri(ui: &Ui, url: &str, uri: &str, size: Vec2) -> (ImageState, Option<egui::load::SizedTexture>) {
+// The source is the URI which actually owns the texture after an animation
+// falls back to its original image. Retention must expire with that URI.
+fn load_uri_with_source<'a>(
+    ui: &Ui, url: &'a str, uri: &'a str, size: Vec2,
+) -> (ImageState, Option<egui::load::SizedTexture>, &'a str) {
     let result = if uri == url {
         egui::Image::new(url).load_for_size(ui.ctx(), size)
     } else {
         // The sized decoder must see its URI intact, including for WebP.
         ui.ctx().try_load_texture(uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default())
     };
-    let result = match result {
-        Err(egui::load::LoadError::Loading(reason)) if reason == USE_ORIGINAL_IMAGE => {
-            egui::Image::new(url).load_for_size(ui.ctx(), size)
+    let (result, source) = match result {
+        Err(egui::load::LoadError::Loading(reason)) if reason == USE_ORIGINAL_IMAGE && uri != url => {
+            (egui::Image::new(url).load_for_size(ui.ctx(), size), url)
         }
-        other => other,
+        other => (other, uri),
     };
-    match result {
-        Ok(TexturePoll::Ready { texture }) => (ImageState::Ready, Some(texture)),
+    let (state, texture) = match result {
+        Ok(TexturePoll::Ready { texture }) => {
+            // A successful decode closes this failure episode. A later
+            // transient miss (cache pressure, another focus transition) gets
+            // its own bounded retry budget instead of flashing Missing.
+            ui.data_mut(|d| {
+                d.get_temp_mut_or_default::<ImageRetryHistory>(image_retry_history_id()).remove(source);
+            });
+            (ImageState::Ready, Some(texture))
+        },
         Ok(TexturePoll::Pending { .. }) => (ImageState::Loading, None),
         // Permanent failures: HTTP 4xx, cache-only misses, offline preview blocks,
         // or contexts/schemes with no supporting image loader will never succeed on retry.
@@ -284,28 +302,40 @@ fn load_uri(ui: &Ui, url: &str, uri: &str, size: Vec2) -> (ImageState, Option<eg
         ) => (ImageState::Missing, None),
         Err(egui::load::LoadError::Loading(_)) => {
             let now = ui.input(|i| i.time);
-            let mut guard = lock_unpoisoned(&FAILED);
-            let map = guard.get_or_insert_with(Default::default);
-            if map.len() >= IMAGE_HISTORY_LIMIT && !map.contains_key(url) {
-                map.clear();
-            }
-            let entry = map.entry(url.to_string()).or_insert((0, now));
-            if entry.0 >= RETRIES {
-                return (ImageState::Missing, None);
-            }
-            // Wait 2 s, 4 s, 6 s between attempts.
-            if now - entry.1 > 2.0 * (entry.0 + 1) as f64 {
-                entry.0 += 1;
-                entry.1 = now;
-                ui.ctx().forget_image(url);
-                if uri != url {
-                    ui.ctx().forget_image(uri);
+            let (exhausted, retry) = ui.data_mut(|d| {
+                let map = d.get_temp_mut_or_default::<ImageRetryHistory>(image_retry_history_id());
+                if map.len() >= IMAGE_HISTORY_LIMIT && !map.contains_key(source) {
+                    map.clear();
                 }
+                let entry = map.entry(source.to_owned()).or_insert((0, now));
+                if entry.0 >= RETRIES {
+                    return (true, false);
+                }
+                // Wait 2 s, 4 s, 6 s between attempts.
+                let retry = now - entry.1 > 2.0 * (entry.0 + 1) as f64;
+                if retry {
+                    entry.0 += 1;
+                    entry.1 = now;
+                }
+                (false, retry)
+            });
+            if exhausted {
+                (ImageState::Missing, None)
+            } else {
+                // Forgetting may call other loaders and context data users;
+                // never do it while holding the retry history's context lock.
+                if retry {
+                    ui.ctx().forget_image(url);
+                    if uri != url {
+                        ui.ctx().forget_image(uri);
+                    }
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                (ImageState::Loading, None)
             }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-            (ImageState::Loading, None)
         }
-    }
+    };
+    (state, texture, source)
 }
 
 /// Whether an image loaded, is loading, or is missing. For a picture drawn
@@ -370,10 +400,13 @@ pub fn cover_texture_first_with_uri(
             continue;
         }
         let uri = sized_url(url, request_size * ppp, true);
-        let (state, texture) = load_uri(ui, url, &uri, request_size);
+        let (state, texture, source) = load_uri_with_source(ui, url, &uri, request_size);
         note_state(url, state);
         match (state, texture) {
-            (_, Some(texture)) => return (CoverStatus::Ready, Some((texture, uri))),
+            (_, Some(texture)) => {
+                let hint = if source == uri { uri } else { source.to_owned() };
+                return (CoverStatus::Ready, Some((texture, hint)));
+            }
             (ImageState::Missing, _) => continue,
             (ImageState::Loading, _) | (ImageState::Ready, None) => {
                 return (CoverStatus::Loading, None);
@@ -678,6 +711,130 @@ mod cover_frost_tests {
     }
 
     #[test]
+    fn w119_cover_retry_episode_is_scoped_to_context_and_actual_texture_uri() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+        use egui::load::{SizeHint, SizedTexture, TextureLoader};
+
+        const ART: &str = "https://cdn.example/w119/retry.jpg";
+        const FALLBACK: &str = "https://cdn.example/w119/fallback.jpg";
+        struct Fixture {
+            ready: AtomicBool,
+            calls: Mutex<Vec<String>>,
+            forgets: Mutex<Vec<String>>,
+        }
+        impl TextureLoader for Fixture {
+            fn id(&self) -> &str { "w119-cover-retry-episode" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.lock().unwrap().push(uri.to_owned());
+                let base = parse_sized(uri).map_or(uri, |(url, ..)| url);
+                if base == FALLBACK {
+                    return Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(egui::TextureId::User(119), vec2(300.0, 450.0)),
+                    });
+                }
+                if base != ART {
+                    return Err(LoadError::NotSupported);
+                }
+                if self.ready.load(Ordering::Acquire) {
+                    Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(egui::TextureId::User(120), vec2(300.0, 450.0)),
+                    })
+                } else {
+                    Err(LoadError::Loading("temporary texture decode failure".into()))
+                }
+            }
+            fn forget(&self, uri: &str) { self.forgets.lock().unwrap().push(uri.to_owned()); }
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let ctx = egui::Context::default();
+        let other = egui::Context::default();
+        let loader = Arc::new(Fixture {
+            ready: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+            forgets: Mutex::new(Vec::new()),
+        });
+        ctx.add_texture_loader(loader.clone());
+        other.add_texture_loader(loader.clone());
+        let narrow = vec2(180.0, 270.0);
+        let wide = vec2(281.0, 421.5);
+        let frame = |ctx: &egui::Context, time, size, urls: &[&str], want| {
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                let (status, cover) = cover_texture_first_with_uri(ui, size, urls);
+                assert_eq!(status, want);
+                assert_eq!(cover.is_some(), want == CoverStatus::Ready);
+            });
+            out.textures_delta.clear();
+        };
+
+        // Exactly three bounded retries on the invariant narrow card.
+        for time in [0.0, 3.0, 8.0, 15.0] {
+            frame(&ctx, time, narrow, &[ART, FALLBACK], CoverStatus::Loading);
+        }
+        let narrow_uri = sized_url(ART, narrow * ctx.pixels_per_point(), true);
+        let wide_uri = sized_url(ART, wide * ctx.pixels_per_point(), true);
+        assert_ne!(narrow_uri, wide_uri);
+        assert_eq!(loader.forgets.lock().unwrap().iter().filter(|uri| uri.as_str() == narrow_uri.as_str()).count(), 3);
+        // Exhaustion itself still falls through to a genuine ready fallback.
+        frame(&ctx, 16.0, narrow, &[ART], CoverStatus::Missing);
+        frame(&ctx, 17.0, narrow, &[ART, FALLBACK], CoverStatus::Ready);
+
+        // Different bucket and different context are first failures, not
+        // exhausted artwork. Neither may prematurely reveal the fallback.
+        let before = loader.calls.lock().unwrap().len();
+        frame(&ctx, 18.0, wide, &[ART, FALLBACK], CoverStatus::Loading);
+        frame(&other, 18.0, narrow, &[ART, FALLBACK], CoverStatus::Loading);
+        let calls = loader.calls.lock().unwrap();
+        assert_eq!(&calls[before..], &[wide_uri, narrow_uri]);
+        drop(calls);
+
+        // A success in the original narrow bucket resets only that episode.
+        loader.ready.store(true, Ordering::Release);
+        frame(&ctx, 19.0, narrow, &[ART], CoverStatus::Ready);
+        loader.ready.store(false, Ordering::Release);
+        let before = loader.forgets.lock().unwrap().len();
+        frame(&ctx, 20.0, narrow, &[ART, FALLBACK], CoverStatus::Loading);
+        assert_eq!(loader.forgets.lock().unwrap().len(), before,
+            "a recovered texture starts a fresh retry episode");
+    }
+
+    #[test]
+    fn w119_cover_resident_hint_tracks_original_animation_uri() {
+        use std::sync::Arc;
+        use egui::load::{SizeHint, SizedTexture, TextureLoader};
+        const ART: &str = "https://cdn.example/w119/motion.webp";
+        struct Animated;
+        impl TextureLoader for Animated {
+            fn id(&self) -> &str { "w119-cover-original-source" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                if parse_sized(uri).is_some_and(|(url, ..)| url == ART) {
+                    return Err(LoadError::Loading(USE_ORIGINAL_IMAGE.into()));
+                }
+                if uri == ART {
+                    return Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(egui::TextureId::User(121), vec2(600.0, 900.0)),
+                    });
+                }
+                Err(LoadError::NotSupported)
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        let ctx = egui::Context::default();
+        ctx.add_texture_loader(Arc::new(Animated));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let (status, texture) = cover_texture_first_with_uri(ui, vec2(281.0, 421.5), &[ART]);
+            assert_eq!(status, CoverStatus::Ready);
+            let (texture, source) = texture.expect("original animation ready");
+            assert_eq!(texture.id, egui::TextureId::User(121));
+            assert_eq!(source, ART, "forget(original) must invalidate the resident hint");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn w114_paint_cover_state_pending_then_ready_and_missing_uses_one_poll_per_paint() {
         use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
         use egui::load::{SizeHint, SizedTexture, TextureLoader};
@@ -783,7 +940,8 @@ pub fn paint_blurred_cover_first(ui: &Ui, screen: Rect, rect: Rect, urls: &[&str
         if uri != url {
             uri.push_str(BLUR_BOTTOM_SUFFIX);
         }
-        match load_uri(ui, url, &uri, screen.size()) {
+        let (state, texture, _) = load_uri_with_source(ui, url, &uri, screen.size());
+        match (state, texture) {
             (_, Some(texture)) => {
                 paint_cover_texture(ui, rect, texture, CornerRadius::ZERO);
                 return (uri != url).then_some(uri);
