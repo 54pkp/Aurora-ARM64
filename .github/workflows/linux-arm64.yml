@@ -415,6 +415,7 @@ jobs:
           tar -czf "$name.tar.gz" "$name"
           python3 -I -B ../tools/odin3-bundle.py --check-aurora "$name.tar.gz"
           tar -tzf "$name.tar.gz" > "$RUNNER_TEMP/archive-list.txt"
+          if grep -F 'odin3_play_scope' "$RUNNER_TEMP/archive-list.txt"; then exit 1; fi
           if grep -Ei '/(steam|steamhost|steamwebhelper|steamclient\.so|steamclient\.dll)$' "$RUNNER_TEMP/archive-list.txt" | grep -Evx "$name/libexec/steamclient/(aarch64|x86_64)/steamclient\.so"; then exit 1; fi
           if grep -Ei '\.dll(/|$)' "$RUNNER_TEMP/archive-list.txt" | grep -Evx "$name/steamclient(32|64)\.dll"; then exit 1; fi
           grep -Fx "$name/steamclient32.dll" "$RUNNER_TEMP/archive-list.txt"
@@ -511,6 +512,37 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.sha256
+          if-no-files-found: error
+      # Build the QA tool after packaging. Keep it out of the release tree.
+      - name: Build the standalone Odin Play scope probe without running it
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          cargo build --release --locked -p client --example odin3_play_scope
+          probe=target/release/examples/odin3_play_scope
+          test -f "$probe"
+          test ! -L "$probe"
+          test -x "$probe"
+          header="$RUNNER_TEMP/odin3-play-scope.elf"
+          readelf -h -n "$probe" > "$header"
+          grep -Eq 'Class:[[:space:]]+ELF64$' "$header"
+          grep -Eq 'Machine:[[:space:]]+AArch64$' "$header"
+          grep -Eq 'Type:[[:space:]]+(DYN|EXEC)[[:space:]]' "$header"
+          grep -Eq 'Build ID: [[:xdigit:]]{16,}$' "$header"
+          out="$RUNNER_TEMP/odin3-play-scope"
+          mkdir -m 700 "$out"
+          install -m 755 "$probe" "$out/odin3_play_scope"
+          cd "$out"
+          sha256sum odin3_play_scope > odin3_play_scope.sha256
+          sha256sum --check odin3_play_scope.sha256
+      - name: Upload the standalone Odin Play scope probe for QA
+        uses: actions/upload-artifact@v7
+        with:
+          name: Odin3-Play-Scope
+          path: |
+            ${{ runner.temp }}/odin3-play-scope/odin3_play_scope
+            ${{ runner.temp }}/odin3-play-scope/odin3_play_scope.sha256
           if-no-files-found: error
 
   linux-arm64-tests:
