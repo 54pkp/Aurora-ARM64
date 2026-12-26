@@ -524,9 +524,7 @@ mod parked_ipc {
                 send(&mut compositor, WINDOW, &mapped).await;
                 tree(&mut control, &scene(&home)).await;
                 tree(&mut control, &scene(&home)).await;
-                command(&mut control, "[con_id=7 pid=99] fullscreen disable").await;
-                tree(&mut control, &scene(&lowered)).await;
-                command(&mut control, if main { "[con_id=8 pid=313] border none, focus, fullscreen enable" }
+                command(&mut control, if main { "[con_id=8 pid=313] border none, fullscreen enable" }
                                       else { "[con_id=8 pid=313] border none, focus" }).await;
 
                 send(&mut compositor, WINDOW, &event("close", GAME, 0)).await;
@@ -595,9 +593,7 @@ mod parked_ipc {
                 send(&mut compositor, WINDOW, &mapped).await;
                 tree(&mut control, &scene(&home)).await;
                 tree(&mut control, &scene(&home)).await;
-                command(&mut control, "[con_id=7 pid=99] fullscreen disable").await;
-                tree(&mut control, &scene(&lowered)).await;
-                command(&mut control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+                command(&mut control, "[con_id=8 pid=313] border none, fullscreen enable").await;
                 // After last real game closes native Home regains fullscreen.
                 send(&mut compositor, WINDOW, &event("close", GAME, 0)).await;
                 let sole = workspace(3, "1", "DSI-1", false, vec![lowered], vec![]);
@@ -651,9 +647,7 @@ mod parked_ipc {
             // The bounded retry alone discovers the actual compact Main.
             tree(&mut control, &scene(&home, &game)).await;
             tree(&mut control, &scene(&home, &game)).await;
-            command(&mut control, "[con_id=7 pid=99] fullscreen disable").await;
-            tree(&mut control, &scene(&lowered, &game)).await;
-            command(&mut control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+            command(&mut control, "[con_id=8 pid=313] border none, fullscreen enable").await;
             assert!(timeout(Duration::from_millis(300), control.read_u8()).await.is_err());
             send(&mut compositor, WINDOW, &event("close", GAME, 0)).await;
             tree(&mut control, &workspace(3, "1", "DSI-1", false, vec![lowered], vec![])).await;
@@ -749,10 +743,8 @@ mod parked_ipc {
                 send(&mut compositor, WINDOW, &mapped).await;
                 tree(&mut control, &scene(&parent)).await;
                 tree(&mut control, &scene(&parent)).await;
-                command(&mut control, "[con_id=8 pid=313] fullscreen disable").await;
-                tree(&mut control, &scene(&lowered)).await;
-                command(&mut control, "[con_id=12 pid=314] border none, focus, fullscreen enable").await;
-                // The observer's own lower must not spend a self-unset repair.
+                command(&mut control, "[con_id=12 pid=314] border none, fullscreen enable").await;
+                // Sway replacing the old fullscreen must not spend a self-unset repair.
                 send(&mut compositor, WINDOW, &json!({"change":"fullscreen_mode","container":lowered})).await;
                 send(&mut compositor, WINDOW, &json!({"change":"fullscreen_mode","container":child_full})).await;
                 send(&mut compositor, WINDOW, &event("close", cv, 1)).await;
@@ -760,7 +752,7 @@ mod parked_ipc {
                 // Close first checks whether Home can restore; the still-live
                 // parent prevents that and then wins the fresh presentation.
                 for _ in 0..3 { tree(&mut control, &remaining).await; }
-                command(&mut control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+                command(&mut control, "[con_id=8 pid=313] border none, fullscreen enable").await;
                 send(&mut compositor, WINDOW, &event("close", GAME, 1)).await;
                 let mut restored_home = home.clone();
                 restored_home["focused"] = json!(true);
@@ -870,7 +862,7 @@ mod parked_ipc {
                 send(&mut rig.compositor, WINDOW, &leave).await;
                 tree(&mut rig.control, &scene).await;
                 tree(&mut rig.control, &scene).await;
-                command(&mut rig.control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+                command(&mut rig.control, "[con_id=8 pid=313] border none, fullscreen enable").await;
                 send(&mut rig.compositor, WINDOW, &enter).await;
             }
             send(&mut rig.compositor, WINDOW, &leave).await;
@@ -1187,12 +1179,9 @@ mod parked_ipc {
             //    Watch lowers the fullscreen parent first, re-verifies GET_TREE, then promotes child.
             send(&mut rig.compositor, WINDOW, &json!({"change":"new","container":child_new})).await;
             let before_lower = tree_with(vec![parent_fs.clone(), child_new.clone()]);
-            let after_lower = tree_with(vec![parent_lowered.clone(), child_ready.clone()]);
             tree(&mut rig.control, &before_lower).await;
             tree(&mut rig.control, &before_lower).await;
-            command(&mut rig.control, "[con_id=8 pid=313] fullscreen disable").await;
-            tree(&mut rig.control, &after_lower).await;
-            command(&mut rig.control, "[con_id=12 pid=314] border none, focus, fullscreen enable").await;
+            command(&mut rig.control, "[con_id=12 pid=314] border none, fullscreen enable").await;
 
             // Delayed fullscreen_mode=0 from the lowered parent must NOT trigger repromote or jitter.
             send(&mut rig.compositor, WINDOW, &json!({"change":"fullscreen_mode","container":parent_lowered})).await;
@@ -1278,12 +1267,9 @@ mod parked_ipc {
             // 2. Same-scope child maps behind fullscreen parent: lowers parent, promotes child.
             send(&mut compositor, WINDOW, &json!({"change":"new","container":child_new})).await;
             let before_lower = make_ws(vec![home_lowered.clone(), parent_fs.clone(), child_new.clone()]);
-            let after_lower = make_ws(vec![home_lowered.clone(), parent_tiled.clone(), child_visible.clone()]);
             tree(&mut control, &before_lower).await;
             tree(&mut control, &before_lower).await;
-            command(&mut control, "[con_id=8 pid=313] fullscreen disable").await;
-            tree(&mut control, &after_lower).await;
-            command(&mut control, "[con_id=12 pid=314] border none, focus, fullscreen enable").await;
+            command(&mut control, "[con_id=12 pid=314] border none, fullscreen enable").await;
 
             // Delayed fullscreen_mode=0 from lowered parent causes zero ping-pong.
             send(&mut compositor, WINDOW, &json!({"change":"fullscreen_mode","container":parent_tiled})).await;
@@ -1300,7 +1286,7 @@ mod parked_ipc {
             tree(&mut control, &after_child_close).await;
             tree(&mut control, &after_child_close).await;
             tree(&mut control, &after_child_close).await;
-            command(&mut control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+            command(&mut control, "[con_id=8 pid=313] border none, fullscreen enable").await;
             send(&mut compositor, WINDOW, &json!({"change":"fullscreen_mode","container":parent_fs})).await;
 
             // 4. Parent (last real window in scope) closes: Aurora Home restores to fullscreen.
@@ -1382,12 +1368,9 @@ mod parked_ipc {
             //    Lowers fullscreen parent W1, double-checks GET_TREE, promotes W2, rebinds lease to W2.
             send(&mut rig.compositor, WINDOW, &json!({"change":"new","container":child_unmeasured})).await;
             let before_lower = tree_with(vec![parent_fs.clone(), child_measured.clone()]);
-            let after_lower = tree_with(vec![parent_lowered.clone(), child_ready.clone()]);
             tree(&mut rig.control, &before_lower).await;
             tree(&mut rig.control, &before_lower).await;
-            command(&mut rig.control, "[con_id=8 pid=313] fullscreen disable").await;
-            tree(&mut rig.control, &after_lower).await;
-            command(&mut rig.control, "[con_id=12 pid=314] border none, focus, fullscreen enable").await;
+            command(&mut rig.control, "[con_id=12 pid=314] border none, fullscreen enable").await;
 
             send(&mut rig.compositor, WINDOW, &json!({"change":"fullscreen_mode","container":parent_lowered})).await;
             send(&mut rig.compositor, WINDOW, &json!({"change":"fullscreen_mode","container":child_fs})).await;
@@ -1401,7 +1384,7 @@ mod parked_ipc {
             let after_child_close = tree_with(vec![parent_waiting]);
             tree(&mut rig.control, &after_child_close).await;
             tree(&mut rig.control, &after_child_close).await;
-            command(&mut rig.control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+            command(&mut rig.control, "[con_id=8 pid=313] border none, fullscreen enable").await;
             send(&mut rig.compositor, WINDOW, &json!({"change":"fullscreen_mode","container":parent_fs})).await;
 
             // Ensure Home was NOT moved back while W1 is still running.
@@ -1449,10 +1432,6 @@ mod parked_ipc {
             "geometry": {"width": 1920, "height": 1080},
             "nodes": [], "floating_nodes": [], "window": null
         });
-        let mut parent_tiled = parent_fs.clone();
-        parent_tiled["fullscreen_mode"] = json!(0);
-        parent_tiled["focused"] = json!(false);
-        parent_tiled["visible"] = json!(false);
 
         let child_zero = json!({
             "id": CHILD.id, "pid": CHILD.pid, "shell": "xdg_shell", "type": "con",
@@ -1465,8 +1444,6 @@ mod parked_ipc {
         child_measured["focused"] = json!(true);
         child_measured["rect"] = json!({"x": 0, "y": 0, "width": 1920, "height": 1080});
         child_measured["geometry"] = json!({"width": 1920, "height": 1080});
-        let mut child_visible = child_measured.clone();
-        child_visible["visible"] = json!(true);
 
         let make_ws = |nodes: Vec<Value>| {
             let mut ws = workspace(3, "1", "DSI-1", false, nodes, vec![]);
@@ -1488,12 +1465,9 @@ mod parked_ipc {
             let mut parent_unfocused_fs = parent_fs.clone();
             parent_unfocused_fs["focused"] = json!(false);
             let before_lower = make_ws(vec![home_lowered.clone(), parent_unfocused_fs, child_measured.clone()]);
-            let after_lower = make_ws(vec![home_lowered, parent_tiled, child_visible]);
             tree(&mut control, &before_lower).await;
             tree(&mut control, &before_lower).await;
-            command(&mut control, "[con_id=8 pid=313] fullscreen disable").await;
-            tree(&mut control, &after_lower).await;
-            command(&mut control, "[con_id=12 pid=314] border none, focus, fullscreen enable").await;
+            command(&mut control, "[con_id=12 pid=314] border none, fullscreen enable").await;
         };
         tokio::select! {
             state = events.run_with(LAUNCHER, watch, false) => panic!("observer ended early: {state:?}"),
@@ -1742,7 +1716,7 @@ async fn xwayland_game_ipc_issues_border_none_and_fullscreen_enable() {
         exchange(
             &mut control,
             0,
-            "[con_id=216 pid=201] border none, focus, fullscreen enable",
+            "[con_id=216 pid=201] border none, fullscreen enable",
             json!([{"success":true}]),
         )
         .await;

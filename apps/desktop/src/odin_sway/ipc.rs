@@ -210,14 +210,14 @@ async fn view_command<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, v: View, op:
     Ok(reply.as_array().is_some_and(|rows| !rows.is_empty() && rows.iter().all(|r| r["success"] == true)))
 }
 
-pub(super) async fn lower_fullscreen<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, v: View) -> Result<bool> {
-    view_command(s, v, "fullscreen disable").await
-}
-
+// Sway 1.12 replaces the old workspace fullscreen in cmd_fullscreen.
+// cmd_focus releases an obstructing fullscreen for a non-fullscreen
+// companion. Always address the destination alone, so an unmap before
+// dispatch cannot leave the previously covered window demoted.
 pub(super) async fn present_owned<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S, v: View, main: bool,
 ) -> Result<bool> {
-    let op = if main { "border none, focus, fullscreen enable" } else { "border none, focus" };
+    let op = if main { "border none, fullscreen enable" } else { "border none, focus" };
     view_command(s, v, op).await
 }
 
@@ -1940,26 +1940,12 @@ async fn correct_presentation<F: Fn(u32) -> Option<Process>, S: AsyncRead + Asyn
     // Once ANY presentation command may be issued, never replay an early-map
     // attempt via the fallback. Late commands retain the guard for readback.
     if !late { watch.cancel_late_native(); }
-    let mut lowered_any = false;
-    if plan.lower_home && let Some(home) = plan.home {
-        let witness = watch.original_home_witness(&fresh, plan.target, home);
-        if !lower_fullscreen(commands, home).await? { return Ok(None); }
-        watch.remember_original_home(witness);
-        lowered_any = true;
-    }
-    for &sibling in &plan.lower_siblings {
-        if !lower_fullscreen(commands, sibling).await? { return Ok(None); }
-        watch.note_sibling_lowered(sibling);
-        lowered_any = true;
-    }
-    if lowered_any {
-        if !select(watch, &window_tree(commands).await?).is_some_and(|p| {
-            p.target == plan.target && p.home == plan.home
-                && !p.lower_home && p.lower_siblings.is_empty()
-        }) { return Ok(None); }
-    }
     let main = matches!(reason, Reason::PromoteGameFullscreen { .. });
+    let witness = plan.home.filter(|_| plan.lower_home)
+        .and_then(|home| watch.original_home_witness(&fresh, plan.target, home));
     if present_owned(commands, plan.target, main).await? {
+        if plan.lower_home { watch.remember_original_home(witness); }
+        for sibling in plan.lower_siblings { watch.note_sibling_lowered(sibling); }
         watch.consume(reason);
         eprintln!("aurora-sway: {} con={} pid={}",
             if main { "promote-game-fullscreen" } else { "reveal-game-window" },
@@ -2035,28 +2021,75 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     Ok(None)
 }
 
-/// A close packet can precede Sway's final workspace transaction. Complete
-/// this *one* observed original fullscreen handoff after a bounded settle;
-/// two exact fresh trees and a directly focused Home are mandatory.
+/// Only the workspace itself may hand focus to a remaining full-size
+/// launcher. A layer owning keyboard focus or a second client vetoes this.
+/// Layout is an input: a decorated or half-sized leaf is never fixed here.
+pub(super) fn titleless_home(tree: &Value, pid: u32, launcher: &str) -> Option<(View, u64, bool)> {
+    let ws = active_workspace_one(tree)?;
+    let output = tree["nodes"].as_array()?.iter().find(|o| o["name"] == ws["output"])?;
+    if ws["layout"] != "stacked" || tree["focus"][0] != output["id"] || output["focus"][0] != ws["id"]
+        || output["id"].as_u64()? == 0 || ws["fullscreen_mode"] == 2
+    { return None; }
+    let mut parent = ws;
+    loop {
+        let [child] = parent["nodes"].as_array()?.as_slice() else { return None };
+        if !parent["floating_nodes"].as_array()?.is_empty()
+            || child["type"] != "con" || !odin_rect(child)
+            || child["sticky"] == true || child["deco_rect"]["height"] != 0
+            || child["id"].as_u64()? == 0 || child["window"].is_number()
+            || child["scratchpad_state"].as_str().is_some_and(|s| s != "none")
+            || child["border"] != "none" || parent["focus"].as_array()?.as_slice() != [child["id"].clone()]
+        { return None; }
+        if child["layout"] == "stacked" && child["pid"].is_null() && child["shell"].is_null()
+            && child["app_id"].is_null() && child["focused"] == false && child["fullscreen_mode"] == 0
+        {
+            parent = child;
+            continue;
+        }
+        let home = View::from(child)?;
+        let focused = child["focused"].as_bool()?;
+        if home.pid != pid || child["app_id"] != launcher || child["shell"] != "xdg_shell"
+            || child["visible"] != true || child["window"].is_number()
+            || !matches!(child["fullscreen_mode"].as_u64(), Some(0 | 1))
+            || !child["nodes"].as_array()?.is_empty() || !child["floating_nodes"].as_array()?.is_empty()
+            || ws["focused"].as_bool()? == focused
+        { return None; }
+        return Some((home, ws["id"].as_u64()?, focused));
+    }
+}
+
+async fn focus_titleless_home<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S, tree: &Value, pid: u32, launcher: &str,
+) -> Result<bool> {
+    let Some((home, workspace, focused)) = titleless_home(tree, pid, launcher) else { return Ok(false) };
+    if focused { return Ok(true); }
+    const GET_SEATS: u32 = 101;
+    let seats = request(commands, GET_SEATS, "").await?;
+    let Some([seat]) = seats.as_array().map(Vec::as_slice) else { return Ok(false) };
+    if seat["focus"] != workspace || !seat["name"].as_str().is_some_and(|s| !s.is_empty()) {
+        return Ok(false);
+    }
+    let fresh = window_tree(commands).await?;
+    if titleless_home(&fresh, pid, launcher) != Some((home, workspace, false))
+        || active_workspace_one(tree) != active_workspace_one(&fresh)
+        || request(commands, GET_SEATS, "").await? != seats
+    { return Ok(false); }
+    let selector = format!(r#"[con_id={} pid={} workspace="^1$" tiling] focus"#, home.id, home.pid);
+    let reply = run_command(commands, &selector).await?;
+    if !reply.as_array().is_some_and(|r| r.len() == 1 && r[0]["success"] == true) { return Ok(false); }
+    let after = window_tree(commands).await?;
+    if titleless_home(&after, pid, launcher) != Some((home, workspace, true)) { return Ok(false); }
+    let after_seats = request(commands, GET_SEATS, "").await?;
+    Ok(after_seats.as_array().is_some_and(|s| s.len() == 1 && s[0]["name"] == seat["name"]
+        && s[0]["focus"] == home.id))
+}
+
 async fn restore_original_home<S: AsyncRead + AsyncWrite + Unpin>(
     commands: &mut S, witness: &super::focus::OriginalHome,
 ) -> Result<bool> {
-    if !one_seat(commands).await? { return Ok(false); }
-    let first = window_tree(commands).await?;
-    let before = match super::focus::original_home_scene(&first, witness) {
-        Some(found) => found,
-        None => {
-            tokio::time::sleep(DEBOUNCE).await;
-            let Some(found) = super::focus::original_home_scene(&window_tree(commands).await?, witness) else { return Ok(false) };
-            found
-        }
-    };
-    if super::focus::original_home_scene(&window_tree(commands).await?, witness) != Some(before) {
-        return Ok(false);
-    }
-    if before { return Ok(true); }
-    if !fullscreen(commands, witness.home).await? { return Ok(false); }
-    Ok(super::focus::original_home_scene(&window_tree(commands).await?, witness) == Some(true))
+    let tree = window_tree(commands).await?;
+    if super::focus::original_home_scene(&tree, witness).is_none() { return Ok(false); }
+    focus_titleless_home(commands, &tree, witness.home.pid, "SteamInRust").await
 }
 
 async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(
@@ -2076,6 +2109,12 @@ async fn restore_launcher_from_tree<S: AsyncRead + AsyncWrite + Unpin>(
     commands: &mut S, tree: &Value, pid: u32, launcher: &str, ignore: impl Fn(&Value) -> bool,
     dedupe: &mut RefocusDedupe, now: Instant, ineligible_msg: &str,
 ) -> Result<bool> {
+    if tree["nodes"].as_array().into_iter().flatten()
+        .flat_map(|out| out["nodes"].as_array().into_iter().flatten())
+        .any(|ws| ws["type"] == "workspace" && ws["name"] == "1" && ws["layout"] == "stacked")
+    {
+        return focus_titleless_home(commands, tree, pid, launcher).await;
+    }
     let Some(found) = restore_target_ignoring(tree, pid, launcher, &ignore) else {
         return Ok(false);
     };
@@ -3823,10 +3862,7 @@ mod tests {
             compositor.write_all(&event("new", &tiny)).await.unwrap();
             compositor.write_all(&event("new", &small)).await.unwrap();
             let covered = ws(&home, &[small.clone(),tiny.clone()]);
-            let uncovered = ws(&lowered, &[small.clone(),tiny.clone()]);
             for _ in 0..2 { ipc_exchange(&mut control, GET_TREE, "", &covered).await; }
-            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=5 pid=1384591] fullscreen disable", &ok).await;
-            ipc_exchange(&mut control, GET_TREE, "", &uncovered).await;
             ipc_exchange(&mut control, RUN_COMMAND, "[con_id=9 pid=1479192] border none, focus", &ok).await;
             let mut visible = small.clone();
             visible["focused"] = json!(true);
@@ -3836,7 +3872,7 @@ mod tests {
             let playing = ws(&idle_home, &[visible, tiny.clone(), main.clone()]);
             compositor.write_all(&event("new", &main)).await.unwrap();
             for _ in 0..2 { ipc_exchange(&mut control, GET_TREE, "", &playing).await; }
-            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=10 pid=1479192] border none, focus, fullscreen enable", &ok).await;
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=10 pid=1479192] border none, fullscreen enable", &ok).await;
             compositor.write_all(&event("close", &main)).await.unwrap();
             // First tree guards generic Home restore; the remaining actual
             // launcher makes it ineligible. The scheduled action rechecks twice.
@@ -3964,10 +4000,18 @@ mod tests {
         group["nodes"].as_array_mut().unwrap().pop();
         group["nodes"][0]["fullscreen_mode"]=json!(0);
         group["nodes"][0]["rect"]=json!({"x":0,"y":54,"width":1920,"height":1026});
-        assert_eq!(original_home_scene(&tree,&witness),Some(false));
+        assert_eq!(original_home_scene(&tree,&witness),None, "a title gap never authorizes a corrective command");
         assert!(watch.original_home_on_close(&json!({"change":"close","container":game})).is_none());
-        tree["nodes"][0]["nodes"][0]["nodes"][0]["nodes"][0]["id"]=json!(99);
-        assert_eq!(original_home_scene(&tree,&witness),None);
+        let mut direct = w130_home(true,0);
+        direct["nodes"][1]["focus"]=json!([4]);
+        let ws = &mut direct["nodes"][1]["nodes"][0];
+        ws["id"]=json!(4);
+        ws["focus"]=json!([1218]);
+        ws["nodes"][0]["id"]=json!(1218);
+        assert_eq!(original_home_scene(&direct,&witness),Some(true));
+        direct["nodes"][1]["nodes"][0]["focus"]=json!([99]);
+        direct["nodes"][1]["nodes"][0]["nodes"][0]["id"]=json!(99);
+        assert_eq!(original_home_scene(&direct,&witness),None);
     }
 
     // W126: real event loop continuation with no subsequent title/focus event.
@@ -3987,8 +4031,6 @@ mod tests {
         let mut mature = early.clone();
         mature["app_id"] = json!("steam_app_42");
         mature["rect"] = json!({"width":648,"height":514});
-        let mut lowered = home.clone();
-        lowered["fullscreen_mode"] = json!(0);
         let ws = |h: &Value, windows: &[Value]| json!({"id":4,"type":"workspace","output":"DSI-1",
             "layout":"stacked","nodes":[h],"floating_nodes":windows});
         let mut watch = Watch::new(APP, |pid| (pid == GAME && owner.get())
@@ -4007,9 +4049,7 @@ mod tests {
             ipc_exchange(&mut control, GET_TREE, "", &covered).await;
             ipc_exchange(&mut control, GET_TREE, "", &covered).await;
             let ok = json!([{"success":true}]);
-            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=5 pid=57] fullscreen disable", &ok).await;
-            ipc_exchange(&mut control, GET_TREE, "", &ws(&lowered, &[mature.clone()])).await;
-            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=9 pid=201] border none, focus, fullscreen enable", &ok).await;
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=9 pid=201] border none, fullscreen enable", &ok).await;
             assert!(tokio::time::timeout(Duration::from_millis(450), control.read_u8()).await.is_err(),
                 "one native window::new may not repeatedly steal focus");
         };
@@ -4256,6 +4296,117 @@ mod tests {
             ],
             "floating_nodes": []
         })
+    }
+
+    fn w130_home(focused: bool, full: u8) -> Value {
+        let node = json!({"type":"con", "pid":57,"id":7,"app_id":"SteamInRust","shell":"xdg_shell",
+            "nodes":[],"floating_nodes":[],"focus":[],"visible":true,"focused":focused,"fullscreen_mode":full,
+            "border":"none","deco_rect":{"height":0},"rect":{"x":0,"y":0,"width":1920,"height":1080}});
+        let mut tree = ws1_tree("stacked", !focused, vec![node]);
+        tree["focus"] = json!([2]);
+        let out = &mut tree["nodes"][1];
+        out["id"] = json!(2);
+        out["focus"] = json!([3]);
+        out["nodes"][0]["focus"] = json!([7]);
+        tree
+    }
+
+    #[test]
+    fn w130_titleless_home_is_complete_at_both_fullscreen_modes() {
+        for mode in [0,1] {
+            let mut tree = w130_home(true, mode);
+            let ready = Some((View{id:7,pid:57}, 3, true));
+            assert_eq!(titleless_home(&tree,57,"SteamInRust"),ready);
+            let ws = &mut tree["nodes"][1]["nodes"][0];
+            let child = ws["nodes"][0].take();
+            ws["focus"] = json!([8]);
+            ws["nodes"][0] = json!({"type":"con","id":8,"layout":"stacked","focus":[7],"focused":false,
+                "nodes":[child],"floating_nodes":[],"fullscreen_mode":0,"border":"none","deco_rect":{"height":0},
+                "rect":{"x":0,"y":0,"width":1920,"height":1080}});
+            assert_eq!(titleless_home(&tree,57,"SteamInRust"),ready);
+            for (k,v) in [("pid",json!(83)),("focused",json!(true)),("app_id",json!("other")),
+                ("layout",json!("splith")),("focus",json!([77])),("deco_rect",json!({"height":27})),
+                ("floating_nodes",json!([{"id":42}])),("rect",json!({"x":0,"y":0,"width":960,"height":1080}))] {
+                let mut stale = tree.clone();
+                stale["nodes"][1]["nodes"][0]["nodes"][0][k] = v;
+                assert_eq!(titleless_home(&stale,57,"SteamInRust"),None, "{k}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w130_fullsize_home_never_gets_forced_fullscreen_or_foreign_focus() {
+        for case in ["ready","workspace","layer","change","seat","late","wrong","gap"] {
+            let (mut peer, mut commands) = tokio::io::duplex(16*1024);
+            let mut tree = w130_home(case=="ready", 0);
+            let ws = &mut tree["nodes"][1]["nodes"][0];
+            match case {
+                "layer" => ws["focused"] = json!(false),
+                "wrong" => ws["nodes"][0]["pid"] = json!(11),
+                "gap" => ws["nodes"][0]["rect"] = json!({"x":0,"y":54,"width":1920,"height":1026}),
+                _ => {}
+            }
+            let server = async {
+                let seat = json!([{"name":"seat0","focus":3}]);
+                if matches!(case,"workspace"|"change"|"seat"|"late") {
+                    ipc_exchange(&mut peer,101,"",&seat).await;
+                    let mut fresh = tree.clone();
+                    if case=="late" { fresh["nodes"][1]["nodes"][0]["floating_nodes"] = json!([{"id":22}]); }
+                    if case=="change" { fresh["nodes"][1]["nodes"][0]["focus"] = json!([22]); }
+                    ipc_exchange(&mut peer,GET_TREE,"",&fresh).await;
+                    if matches!(case,"workspace"|"seat") {
+                        let next = if case=="seat" { json!([{"name":"seat0","focus":23}]) } else { seat };
+                        ipc_exchange(&mut peer,101,"",&next).await;
+                    }
+                    if case=="workspace" {
+                        ipc_exchange(&mut peer,RUN_COMMAND,r#"[con_id=7 pid=57 workspace="^1$" tiling] focus"#,
+                            &json!([{"success":true}])).await;
+                        ipc_exchange(&mut peer,GET_TREE,"",&w130_home(true,0)).await;
+                        ipc_exchange(&mut peer,101,"",&json!([{"name":"seat0","focus":7}])).await;
+                    }
+                }
+                assert!(tokio::time::timeout(Duration::from_millis(20),peer.read_u8()).await.is_err());
+            };
+            let mut dedupe = RefocusDedupe::default();
+            let call = restore_launcher_from_tree(&mut commands,&tree,57,"SteamInRust",|_|false,
+                &mut dedupe,Instant::now(),"fixture");
+            let (ok,()) = tokio::join!(call,server);
+            assert_eq!(ok.unwrap(),matches!(case,"ready"|"workspace"),"{case}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w130_empty_workspace_stacks_before_first_mapping_without_a_wrapper() {
+        let mut early = w130_home(true,0);
+        for expected in [false,true] {
+            let (mut peer,mut commands) = tokio::io::duplex(16*1024);
+            if expected { early=ws1_tree("stacked",true,vec![]); }
+            let wire = async {
+                ipc_exchange(&mut peer,GET_TREE,"",&ws1_tree("splith",true,vec![])).await;
+                ipc_exchange(&mut peer,RUN_COMMAND,"layout stacking",&json!([{"success":true}])).await;
+                ipc_exchange(&mut peer,GET_TREE,"",&early).await;
+            };
+            let (result,()) = tokio::join!(prepare_empty_workspace(&mut commands),wire);
+            assert_eq!(result.unwrap(),expected);
+        }
+        assert!(stacked_scene(active_workspace_one(&w130_home(true,0)).unwrap()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w130_handoff_targets_only_the_new_window_even_when_it_disappears() {
+        for main in [true,false] {
+            for success in [true,false] {
+                let (mut peer,mut commands) = tokio::io::duplex(16*1024);
+                let wire = async {
+                    let target = if main { "[con_id=8 pid=313] border none, fullscreen enable" }
+                        else { "[con_id=8 pid=313] border none, focus" };
+                    ipc_exchange(&mut peer,RUN_COMMAND,target,&json!([{"success":success}])).await;
+                    assert!(tokio::time::timeout(Duration::from_millis(20),peer.read_u8()).await.is_err());
+                };
+                let (result,()) = tokio::join!(present_owned(&mut commands,View{id:8,pid:313},main),wire);
+                assert_eq!(result.unwrap(),success);
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

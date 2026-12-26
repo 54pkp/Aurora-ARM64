@@ -144,6 +144,18 @@ fn apply_placeholder_deferral(cmd: &mut Command, headless: bool, value: Option<&
     }
 }
 
+// Opt in only the private rotation Sway child. Older builds ignore this
+// flag; never treat its presence as proof of a titleless layout.
+const TITLELESS_STACKS: &str = "AURORA_ODIN_SWAY_TITLELESS_STACKS";
+
+fn apply_titleless_stacks(cmd: &mut Command, settings: Settings) {
+    if settings.lab.is_some() {
+        cmd.env(TITLELESS_STACKS, "1");
+    } else {
+        cmd.env_remove(TITLELESS_STACKS);
+    }
+}
+
 fn apply_menu_controller(cmd: &mut Command, headless: bool, value: Option<&OsStr>) {
     if let Some(enabled) = menu_controller_env(headless, value) {
         cmd.env(MENU_CONTROLLER_ENV, enabled);
@@ -285,12 +297,15 @@ impl Settings {
         // Leave the physical power key entirely to armada-powerbuttond/event0.
         // odin_resume observes logind; a second compositor binding could double-suspend.
         // Never emit DPMS or output power commands (Qualcomm SM8750 DSI wedges with -110).
+        // The startup IPC owns the empty workspace layout. A stacked
+        // default would wrap the first leaf in a second anonymous stack.
         let cfg = format!(
             "xwayland {xwayland}\n\
                  swaybg_command -\n\
                  default_border none\n\
                  default_floating_border none\n\
-                 workspace_layout stacking\n\
+                 workspace_layout default\n\
+                 hide_edge_borders --i3 none\n\
                  focus_follows_mouse no\n\
                  focus_on_window_activation focus\n\
                  popup_during_fullscreen smart\n\
@@ -721,6 +736,7 @@ async fn run_drm_attempt(
         .env_remove("WLR_BACKENDS")
         .env_remove(COMPOSITOR_ENV)
         .env_remove(MENU_CONTROLLER_ENV);
+    apply_titleless_stacks(&mut cmd, settings);
     apply_placeholder_deferral(&mut cmd, settings.headless, env::var_os(DEFER_PLACEHOLDER).as_deref());
     if settings.headless {
         cmd.env("WLR_BACKENDS", "headless")
@@ -812,6 +828,7 @@ async fn run_drm_attempt(
             .env("WAYLAND_DISPLAY", displays.wayland)
             .env_remove("WLR_ODIN_SCANOUT_ROTATION")
             .env_remove("WLR_ODIN_TRACE_FLIPS")
+            .env_remove(TITLELESS_STACKS)
             .env_remove(DEFER_PLACEHOLDER)
             .env_remove(PARK_SPLIT)
             .env_remove("DISPLAY")
@@ -892,132 +909,6 @@ async fn run_drm_attempt(
     stop(&mut sway).await?;
     *retryable = !started && !suppress_retries;
     result
-}
-
-// An exit notification can race the last unmap and the normal restore-home
-// event. Do not move workspaces or touch a foreign view: this narrow fallback
-// only accepts the singleton native Home on Sway's currently selected workspace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SoleHome {
-    view: focus::View,
-    output: u64,
-    workspace: u64,
-    stacked_parent: Option<u64>,
-    focused: bool,
-    fullscreen: u64,
-}
-
-impl SoleHome {
-    fn shown(self) -> bool { self.focused && self.fullscreen == 1 }
-
-    fn same_target(self, other: Self) -> bool {
-        self.view == other.view && self.output == other.output
-            && self.workspace == other.workspace && self.stacked_parent == other.stacked_parent
-    }
-}
-
-fn sole_active_home(root: &serde_json::Value, owner: u32) -> Option<SoleHome> {
-    let mut ws = root;
-    let mut path = [0; 2];
-    for (i, kind) in ["root", "output"].into_iter().enumerate() {
-        if ws["type"] != kind { return None; }
-        let selected = ws["focus"].as_array()?.first()?.as_u64()?;
-        let mut matches = ws["nodes"].as_array()?.iter().filter(|c| c["id"].as_u64() == Some(selected));
-        ws = matches.next()?;
-        if matches.next().is_some() { return None; }
-        path[i] = selected;
-    }
-    if !std::ptr::eq(ws, ipc::active_workspace_one(root)?)
-        || ws["type"] != "workspace" || ws["name"] != "1" || !ws["floating_nodes"].as_array()?.is_empty()
-    {
-        return None;
-    }
-    let [node] = ws["nodes"].as_array()?.as_slice() else { return None };
-    let node_id = node["id"].as_u64()?;
-    let [selected] = ws["focus"].as_array()?.as_slice() else { return None };
-    if selected.as_u64() != Some(node_id) { return None; }
-    // Sway can keep a singleton stacked container after the last game
-    // unmaps. This container is not a window. Only the observed single
-    // identity-less, non-floating stack on the selected focus chain may be
-    // unwrapped; never search a subtree for a convenient native window.
-    let (home, stacked_parent) = if node["pid"].is_null() {
-        if node["type"] != "con" || node["layout"] != "stacked"
-            || !node["app_id"].is_null() || !node["shell"].is_null()
-            || !node["window"].is_null() || !node["window_properties"].is_null()
-            || node["sticky"] != false || node["scratchpad_state"] != "none"
-            || !node["floating_nodes"].as_array()?.is_empty()
-        {
-            return None;
-        }
-        let [leaf] = node["nodes"].as_array()?.as_slice() else { return None };
-        let [selected] = node["focus"].as_array()?.as_slice() else { return None };
-        if selected.as_u64()? != leaf["id"].as_u64()? { return None; }
-        (leaf, Some(node_id))
-    } else {
-        (node, None)
-    };
-    let view = focus::View::from(home)?;
-    if view.pid != owner || home["app_id"] != "SteamInRust" || home["shell"] != "xdg_shell"
-        || home["type"] != "con" || home["visible"] != true || home["sticky"] != false
-        || home["scratchpad_state"].as_str().is_some_and(|s| s != "none")
-        || !home["nodes"].as_array()?.is_empty()
-        || !home["floating_nodes"].as_array()?.is_empty()
-    {
-        return None;
-    }
-    let focused = home["focused"].as_bool()?;
-    let fullscreen = home["fullscreen_mode"].as_u64()?;
-    // Never focus a window on behalf of another surface. A stacked Home
-    // repair is only the observed top decoration gap on the active panel.
-    if !focused || fullscreen > 1 { return None; }
-    if stacked_parent.is_some() {
-        let rect = &home["rect"];
-        let want = &ws["rect"];
-        if fullscreen == 1 {
-            if rect != want { return None; }
-        } else {
-            let y = rect["y"].as_i64()?;
-            let h = rect["height"].as_i64()?;
-            let wy = want["y"].as_i64()?;
-            let wh = want["height"].as_i64()?;
-            if rect["x"] != want["x"] || rect["width"] != want["width"]
-                || y <= wy || h <= 0 || y.checked_add(h)? != wy.checked_add(wh)?
-            { return None; }
-        }
-    }
-    Some(SoleHome {
-        view, output: path[0], workspace: path[1], stacked_parent, focused, fullscreen,
-    })
-}
-
-pub(crate) async fn settle_home_return(target: &(String, u32), current: impl Fn() -> bool) {
-    use ipc::CommandSocket as _;
-    let _ = timeout(Duration::from_millis(1800), async {
-        // Give the existing focus/parking event stream first refusal. Explicit
-        // budgets avoid both polling an idle display and leaving a timer behind.
-        tokio::time::sleep(FALLBACK_RESTORE_DELAY).await;
-        if !current() { return; }
-        let Some(Ok(mut stream)) = UnixStream::reconnect_command_socket(Some(target)).await else { return };
-        let owner = std::process::id();
-        for wait in [0, 160, 320] {
-            tokio::time::sleep(Duration::from_millis(wait)).await;
-            if !current() { return; }
-            if !matches!(ipc::one_seat(&mut stream).await, Ok(true)) { return; }
-            let Ok(tree) = ipc::window_tree(&mut stream).await else { return };
-            let Some(home) = sole_active_home(&tree, owner) else { continue };
-            if home.shown() { return; }
-            let Ok(fresh) = ipc::window_tree(&mut stream).await else { return };
-            if !current() || sole_active_home(&fresh, owner) != Some(home) { return; }
-            if matches!(ipc::fullscreen(&mut stream, home.view).await, Ok(true))
-                && let Ok(after) = ipc::window_tree(&mut stream).await
-                && current()
-                && sole_active_home(&after, owner).is_some_and(|shown| shown.same_target(home) && shown.shown())
-            {
-                tracing::debug!(con_id = home.view.id, "restore-home focus and fullscreen verified");
-            }
-            return; // Never replay an ambiguous or rejected command.
-        }
-    }).await;
 }
 
 fn find_focused_window<'a>(node: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
@@ -1259,60 +1150,22 @@ mod tests {
     }
 
     #[test]
-    fn delayed_exit_repair_requires_the_selected_singleton_native_home() {
-        use serde_json::json;
-        let rect = json!({"x":0,"y":0,"width":1920,"height":1080});
-        let home = json!({"id":7,"pid":57,"app_id":"SteamInRust","shell":"xdg_shell","type":"con",
-            "visible":true,"focused":true,"fullscreen_mode":0,"sticky":false,"scratchpad_state":"none",
-            "rect":{"x":0,"y":54,"width":1920,"height":1026},"nodes":[],"floating_nodes":[]});
-        let tree = |node: serde_json::Value| {
-            let id = node["id"].clone();
-            json!({"type":"root","focus":[10],"nodes":[
-                {"type":"output","id":10,"name":"DSI-1","active":true,"current_workspace":"1","focus":[11],"nodes":[
-                    {"type":"workspace","id":11,"name":"1","output":"DSI-1","rect":rect,"layout":"stacked","focus":[id],"nodes":[node],"floating_nodes":[]}]}]})
-        };
-        let stack = |leaf: serde_json::Value| json!({"id":8,"type":"con","layout":"stacked","pid":null,
-            "app_id":null,"shell":null,"window":null,"sticky":false,"scratchpad_state":"none",
-            "focus":[7],"nodes":[leaf],"floating_nodes":[]});
-        let view = focus::View { id: 7, pid: 57 };
-        let direct = sole_active_home(&tree(home.clone()), 57).unwrap();
-        assert_eq!(direct.view, view);
-        assert!(!direct.shown());
-        let nested = sole_active_home(&tree(stack(home.clone())), 57).unwrap();
-        assert_eq!(nested.view, view);
-        assert_eq!(nested.stacked_parent, Some(8));
-        assert!(!nested.shown());
-        assert!(!nested.same_target(direct)); // second read must match the path
-        let mut ready = home.clone();
-        ready["fullscreen_mode"] = json!(1);
-        ready["rect"] = rect.clone();
-        let shown = sole_active_home(&tree(stack(ready)), 57).unwrap();
-        assert!(shown.shown() && nested.same_target(shown));
-        let mut dialog = tree(home.clone());
-        dialog["nodes"][0]["nodes"][0]["floating_nodes"] = json!([{"pid":58}]);
-        assert_eq!(sole_active_home(&dialog, 57), None);
-        for (key, value) in [("pid",json!(58)), ("visible",json!(false)), ("focused",json!(false)),
-                              ("shell",json!("xwayland")), ("sticky",json!(true)), ("scratchpad_state",json!("fresh"))] {
-            let mut changed = home.clone();
-            changed[key] = value;
-            assert_eq!(sole_active_home(&tree(stack(changed)), 57), None);
+    fn w130_titleless_stacks_opt_in_is_limited_to_the_bundled_rotation_compositor() {
+        for (args, enabled) in [
+            (vec!["--drm"], false), (vec!["--virtual"], false),
+            (vec!["--drm", "--lab-on"], true), (vec!["--drm", "--lab-off"], true),
+        ] {
+            let settings = Settings::parse(&args).unwrap();
+            let mut cmd = Command::new("sway");
+            cmd.env(TITLELESS_STACKS, "inherited");
+            apply_titleless_stacks(&mut cmd, settings);
+            let flag = cmd.as_std().get_envs().find(|(k, _)| *k == OsStr::new(TITLELESS_STACKS));
+            assert_eq!(flag, Some((OsStr::new(TITLELESS_STACKS), enabled.then_some(OsStr::new("1")))));
+            let cfg = settings.config();
+            assert!(cfg.lines().any(|l| l == "workspace_layout default"));
+            assert!(cfg.lines().any(|l| l == "hide_edge_borders --i3 none"));
+            assert!(!cfg.contains("workspace_layout stacking"));
         }
-        for (key, value) in [("pid",json!(57)), ("app_id",json!("SteamInRust")), ("shell",json!("xdg_shell")),
-            ("layout",json!("splith")), ("sticky",json!(true)), ("scratchpad_state",json!("fresh")),
-            ("focus",json!([9])), ("floating_nodes",json!([{"id":9}]))] {
-            let mut changed = stack(home.clone());
-            changed[key] = value;
-            assert_eq!(sole_active_home(&tree(changed), 57), None);
-        }
-        let mut sibling = stack(home.clone());
-        sibling["nodes"].as_array_mut().unwrap().push(json!({"id":9,"pid":58,"visible":false}));
-        assert_eq!(sole_active_home(&tree(sibling), 57), None);
-        let mut away = tree(stack(home.clone()));
-        away["nodes"][0]["focus"] = json!([12]);
-        assert_eq!(sole_active_home(&away, 57), None);
-        let mut wrong_size = home.clone();
-        wrong_size["rect"]["height"] = json!(500);
-        assert_eq!(sole_active_home(&tree(stack(wrong_size)), 57), None);
     }
 
     #[test]
@@ -1491,7 +1344,7 @@ mod tests {
     fn real_popup_can_leave_fullscreen_instead_of_being_hidden_behind_aurora() {
         for mode in ["--drm", "--virtual"] {
             let cfg = Settings::parse(&[mode]).unwrap().config();
-            assert!(cfg.lines().any(|line| line == "workspace_layout stacking"), "{cfg}");
+            assert!(cfg.lines().any(|line| line == "workspace_layout default"), "{cfg}");
             assert!(cfg.lines().any(|line| line == "popup_during_fullscreen smart"), "{cfg}");
             assert!(!cfg.contains("popup_during_fullscreen leave_fullscreen"), "{cfg}");
         }
@@ -1506,7 +1359,7 @@ mod tests {
             vec!["--virtual"],
         ] {
             let cfg = Settings::parse(&args).unwrap().config();
-            assert!(cfg.lines().any(|line| line == "workspace_layout stacking"), "{cfg}");
+            assert!(cfg.lines().any(|line| line == "workspace_layout default"), "{cfg}");
             assert!(cfg.lines().any(|line| line == "popup_during_fullscreen smart"), "{cfg}");
             assert!(cfg.lines().any(|line| line == "for_window [tiling] fullscreen enable"), "{cfg}");
             assert!(cfg.lines().any(|line| line == "default_border none"), "{cfg}");
@@ -1515,7 +1368,7 @@ mod tests {
             assert!(cfg.contains("seat * hide_cursor 150\n"), "{cfg}");
             assert!(cfg.contains("bindsym --no-repeat Mod4+x nop aurora-osk\n"), "{cfg}");
             assert!(!cfg.contains("splith"), "{cfg}");
-            assert!(!cfg.contains("workspace_layout default"), "{cfg}");
+            assert!(!cfg.contains("workspace_layout stacking"), "{cfg}");
             assert!(!cfg.contains("popup_during_fullscreen leave_fullscreen"), "{cfg}");
             assert!(!command_toggles_dpms(&cfg), "{cfg}");
         }

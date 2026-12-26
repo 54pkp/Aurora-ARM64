@@ -203,33 +203,16 @@ pub(super) fn lit_drm_output(outputs: &serde_json::Value) -> Option<&str> {
     ready.clone().find(|&name| name == "DSI-1").or_else(|| ready.next())
 }
 
-// Only the verified native launcher installs this hook. The IPC listener normally
-// restores Home; this last-chance wake is bounded and never forces focus through
-// the desktop window manager. A new game cancels a pending restore.
+// Wake the verified launcher for rendering only. Window placement belongs
+// to Sway's first layout, never a delayed fullscreen request on game exit.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-struct ManagedHome {
-    ctx: egui::Context,
-    target: (String, u32),
-    epoch: std::sync::atomic::AtomicU64,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-static MANAGED_HOME: std::sync::OnceLock<ManagedHome> = std::sync::OnceLock::new();
+static MANAGED_HOME: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn game_focus_transition(return_home: bool) {
-    use std::sync::atomic::Ordering;
-    let Some(home) = MANAGED_HOME.get() else { return };
-    let generation = home.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    if !return_home { return; }
-    home.ctx.request_repaint_of(egui::ViewportId::ROOT);
-    // Keep socket waits off the UI thread; nothing survives the bounded attempt.
-    let _ = std::thread::Builder::new().name("odin-home-return".into()).spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-        let current = || home.epoch.load(Ordering::Acquire) == generation;
-        rt.block_on(crate::odin_sway::settle_home_return(&home.target, &current));
-        if current() { home.ctx.request_repaint_of(egui::ViewportId::ROOT); }
-    });
+    if return_home && let Some(ctx) = MANAGED_HOME.get() {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
 }
 
 // A native Wayland window is necessary but not sufficient: both Plasma and Sway
@@ -462,11 +445,7 @@ pub(super) fn verify_window(cc: &eframe::CreationContext<'_>) -> Result<(), std:
             && let Ok(path) = std::env::var("SWAYSOCK")
             && std::path::Path::new(&path).is_absolute()
         {
-            let _ = MANAGED_HOME.set(ManagedHome {
-                ctx: cc.egui_ctx.clone(),
-                target: (path, expected),
-                epoch: std::sync::atomic::AtomicU64::new(0),
-            });
+            let _ = MANAGED_HOME.set(cc.egui_ctx.clone());
         }
     }
 

@@ -1456,9 +1456,8 @@ fn focus_search_root(root: &Value) -> Option<&Value> {
 
 
 
-/// One Home fullscreen that this observer itself lowered for an owned real
-/// game. A later close can complete that original handoff, not switch an
-/// arbitrary launcher into a different window mode.
+/// Original full-screen Home at the time of a verified game handoff.
+/// The matching close can return focus but never change its display mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct OriginalHome {
     pub(super) home: View,
@@ -1513,33 +1512,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
 }
 
 pub(super) fn original_home_scene(tree: &Value, witness: &OriginalHome) -> Option<bool> {
-    let ws = super::ipc::active_workspace_one(tree)?;
-    if ws["id"].as_u64() != Some(witness.workspace) { return None; }
-    let mut focus = Vec::new();
-    let mut global = false;
-    visit_scene(tree, None, &mut |_, n| {
-        if n["focused"] == true { focus.push(View::from(n)); }
-        global |= n["fullscreen_mode"] == 2;
-    });
-    if global || focus.as_slice() != [Some(witness.home)] { return None; }
-    let mut views = Vec::new();
-    scene_all(ws, None, &mut views)?;
-    let [(_, n)] = views.as_slice() else { return None; };
-    if View::from(n) != Some(witness.home) || n["app_id"] != "SteamInRust"
-        || n["type"] != "con" || n["shell"] != "xdg_shell" || n["visible"] != true
-        || n["focused"] != true || floating_surface(n) || n["sticky"] == true
-    { return None; }
-    match n["fullscreen_mode"].as_u64()? {
-        1 if ["x", "y", "width", "height"].into_iter().all(|k| n["rect"][k] == ws["rect"][k]) => Some(true),
-        0 if ws["layout"] == "stacked" && n["rect"]["x"] == ws["rect"]["x"]
-            && n["rect"]["width"] == ws["rect"]["width"]
-            && n["rect"]["y"].as_i64()? > ws["rect"]["y"].as_i64()?
-            && n["rect"]["height"].as_i64()? > 0
-            && n["rect"]["height"].as_i64()? < ws["rect"]["height"].as_i64()?
-            && n["rect"]["y"].as_i64()?.checked_add(n["rect"]["height"].as_i64()?)
-                == ws["rect"]["y"].as_i64()?.checked_add(ws["rect"]["height"].as_i64()?) => Some(false),
-        _ => None,
-    }
+    let (home, workspace, focused) = super::ipc::titleless_home(tree, witness.home.pid, "SteamInRust")?;
+    (home == witness.home && workspace == witness.workspace).then_some(focused)
 }
 
 /// Original mapped game identity before one real managed menu opens. No

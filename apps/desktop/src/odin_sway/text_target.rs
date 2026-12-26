@@ -518,18 +518,8 @@ pub(crate) fn switch_game_window(plan: GameWindowSwitch, cancelled: &std::sync::
                 owned_window_start(pid, plan.app_id)
             });
             if fresh != Some(plan) || cancelled.load(Ordering::Acquire) { return Ok(false); }
-            if let Some(cover) = plan.release {
-                if !ipc::lower_fullscreen(&mut socket, cover).await? { return Ok(false); }
-                let tree = ipc::window_tree(&mut socket).await?;
-                let again = owned_window_switch(&tree, plan.app_id, session.compositor, |pid| {
-                    owned_window_start(pid, plan.app_id)
-                });
-                // Disabling fullscreen can itself focus the desired surface.
-                // Never silently retarget if the focus or process generation changed.
-                if !again.is_some_and(|p| p.release.is_none() && (p.from == plan.to
-                    || (p.from == plan.from && p.to == plan.to && p.promote == plan.promote)))
-                { return Ok(false); }
-            }
+            // The exact plan still includes the covering view. Leave it
+            // untouched until Sway applies the verified target itself.
             let target = focus::View { id: plan.to.view.con, pid: plan.to.view.pid };
             if cancelled.load(Ordering::Acquire) || !ipc::present_owned(&mut socket, target, plan.promote).await? {
                 return Ok::<_, Box<dyn std::error::Error>>(false);
