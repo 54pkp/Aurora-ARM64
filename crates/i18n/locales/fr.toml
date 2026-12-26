@@ -5650,3 +5650,13 @@
 "Choose Layout" = "Choisir une disposition"
 "No saved layouts available." = "Aucune disposition enregistrée disponible."
 "Unknown game" = "Jeu inconnu"
+
+# Native Wine Cellar per-game selection
+"Wine version" = "Version de Wine"
+"Proton host" = "Hôte Proton"
+"Open an installed game's details, then reopen Wine Cellar." = "Ouvrez la fiche d’un jeu installé, puis rouvrez Wine Cellar."
+"Wine version information is unavailable." = "Impossible de lire les versions de Wine pour le moment."
+"Select a Proton host for this game in Compatibility first." = "Choisissez d’abord un hôte Proton dans les paramètres de compatibilité de ce jeu."
+"No verified Wine version for this Proton host." = "Aucune version de Wine vérifiée pour cet hôte Proton."
+"Clear Wine version" = "Effacer le choix de la version de Wine"
+"Wine version was not confirmed. Check the current selection." = "Le changement de version de Wine n’a pas été confirmé. Vérifiez la sélection actuelle."

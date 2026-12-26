@@ -17,6 +17,7 @@ pub(in crate::bigpicture) use management::{
 mod redaction;
 mod renderer;
 mod services;
+mod wine_versions;
 pub(crate) mod theme_bridge;
 pub(crate) mod web_input_guard;
 
@@ -140,6 +141,7 @@ pub(super) struct Panel {
     detail: Option<(usize, Option<Id>, SectionState)>,
     collection_disclosure: Option<CollectionDisclosure>,
     tech_review: Option<TechPanel>,
+    wine_versions: wine_versions::Picker,
     host: Option<host::Host>,
     native_modals: native_modal::NativeModalHub,
     status_toast: Option<(&'static str, Instant)>,
@@ -320,6 +322,7 @@ impl Panel {
         self.management.close();
         self.native_modals.cancel_all();
         self.status_toast = None;
+        self.wine_versions.reset();
         self.detail = None;
         self.collection_disclosure = None;
         self.tech_review = None;
@@ -334,6 +337,7 @@ impl Panel {
     pub(super) fn set_lock_screen_active(&mut self, active: bool) {
         self.lock_screen_active = active;
         if active {
+            self.wine_versions.reset();
             self.tech_review = None;
         }
     }
@@ -345,6 +349,7 @@ impl Panel {
     }
 
     pub(super) fn pause_or_cancel(&mut self) {
+        self.wine_versions.reset();
         if self.has_always_render_host() {
             self.reset_collection_entry();
             if let Some(host) = self.host.as_mut() {
@@ -567,6 +572,7 @@ impl Panel {
             self.start(f, rows.ui.ctx().clone());
         }
         if !context_ready && self.detail.is_some() {
+            self.wine_versions.reset();
             return Some(Navigation::Back);
         }
         if let Some((index, expected, _)) = &self.detail {
@@ -578,6 +584,7 @@ impl Panel {
             };
             if self.fixture || (snapshot.runtime.is_ok() && ready(plugin)) {
                 if self.bound != Some(current) {
+                    self.wine_versions.reset();
                     if let Some(t) = self.tech_review.as_mut() { t.entry = P08Entry::default(); }
                 }
                 if reconcile_bound_scope(&mut self.bound, current) {
@@ -585,6 +592,7 @@ impl Panel {
                 }
                 if !self.fixture && !management::plugin_can_load(&plugin.name) {
                     if self.host.take().is_some() {
+                        self.wine_versions.reset();
                         self.tech_review = None;
                         return Some(Navigation::Focus("decky-back"));
                     }
@@ -651,6 +659,7 @@ impl Panel {
                             || !t.live()
                     }) { self.tech_review = None; }
                     if self.native_modals.has_active() {
+                        self.wine_versions.reset();
                         if let Some(t) = self.tech_review.as_mut() {
                             t.entry = P08Entry::default();
                             t.text_edit = None;
@@ -660,6 +669,7 @@ impl Panel {
                     // Drain notices even if the native collection review is
                     // already open. A newly arrived consent/editor owns input.
                     if let Some(nav) = h.prepare_show(rows.ui.ctx(), plugin) {
+                        self.wine_versions.reset();
                         if let Some(t) = self.tech_review.as_mut() {
                             t.entry = P08Entry::default();
                             t.text_edit = None;
@@ -679,6 +689,19 @@ impl Panel {
                             t.text_edit = None;
                         }
                     }
+                    // Native subpage only in the verified Wine Cellar view. The plugin
+                    // websocket never receives this API or selects a Wine version.
+                    if rows.active && !live_lock_screen && !self.fixture && !f.app.demo
+                        && wine_versions::is_dashboard(plugin) && context::p08_local_surface()
+                        && !grants::ConsentMode::native().strict_consent() && h.allows_wine_version_entry()
+                    {
+                        if self.wine_versions.show(rows, f, target, detail_game) {
+                            h.cancel_touch();
+                            return None;
+                        }
+                    } else {
+                        self.wine_versions.reset();
+                    }
                     if !steam_picker
                         && let Some((toast, _)) = self.status_toast
                         && should_surface_status_toast(toast)
@@ -689,6 +712,7 @@ impl Panel {
                     // text. It changes only the guide shown in the native review.
                     let nav = with_vela_review_scope(vela_0251_review_identity(plugin), || h.show_prepared(rows, plugin));
                     if matches!(nav, Some(Navigation::Reconnect)) {
+                        self.wine_versions.reset();
                         self.native_modals.cancel_all();
                         self.tech_review = None;
                         self.host = None;
@@ -700,6 +724,7 @@ impl Panel {
                 return None;
             }
             if self.host.take().is_some() {
+                self.wine_versions.reset();
                 self.tech_review = None;
                 let target = plugin_subpage_focus(false, None, snapshot.runtime.err());
                 return Some(Navigation::Focus(target));
@@ -945,8 +970,11 @@ impl Panel {
     }
 
     fn input_with_collection_surface(&mut self, p: Press, focused: Option<Id>, local_surface: impl FnOnce() -> bool) -> bool {
+        let wine_press = self.wine_versions.owns_input(focused) && matches!(p, Press::A | Press::Move(_));
         if self.native_modals.has_active() {
+            self.wine_versions.reset();
             self.reset_collection_entry();
+            if wine_press { return true; }
             if p == Press::B {
                 self.native_modals.cancel_active();
                 return true;
@@ -959,8 +987,16 @@ impl Panel {
             self.tech_review = None;
         }
         if self.host.as_ref().is_some_and(host::Host::preempts_collection_input) {
+            self.wine_versions.reset();
             self.reset_collection_entry();
+            if wine_press { return true; }
             return self.host.as_mut().is_some_and(|h| h.input(p));
+        }
+        if !self.lock_screen_active && self.host.as_ref().is_some_and(host::Host::allows_wine_version_entry) {
+            if let Some(consumed) = self.wine_versions.input(p, focused) { return consumed; }
+        } else {
+            self.wine_versions.reset();
+            if wine_press { return true; }
         }
         let on_entry = focused == Some(qa_id("p08-open"));
         if self.host.as_ref().is_some_and(host::Host::allows_collection_entry) {
@@ -1118,6 +1154,7 @@ impl Panel {
             return true;
         }
         if let Some((_, expected, list)) = self.detail.take() {
+            self.wine_versions.reset();
             self.native_modals.cancel_all();
             self.collection_disclosure = None;
             self.tech_review = None;
@@ -2179,7 +2216,10 @@ impl P08Entry {
     }
 
     fn paint(&mut self, rows: &mut DrawerRows<'_>, count: &str) -> bool {
-        let id = qa_id("p08-open");
+        self.paint_named(rows, qa_id("p08-open"), t!("Review local collections"), count, true)
+    }
+
+    fn paint_named(&mut self, rows: &mut DrawerRows<'_>, id: Id, label: &str, detail: &str, collection: bool) -> bool {
         let rect = rows.next_rect(if rows.open_style { 56.0 } else { 50.0 });
         let visible = rows.active && rect.intersect(rows.clip).is_positive();
         if !rows.active {
@@ -2208,9 +2248,11 @@ impl P08Entry {
             self.owner = P08Owner::Native;
             // Existing explicit, allowlisted QA action; never a plugin title,
             // candidate name, or a word supplied by the embedded page.
-            paint::qa_record_control(rows.ui.painter(), rect.intersect(rows.clip), t!("Review"));
+            if collection {
+                paint::qa_record_control(rows.ui.painter(), rect.intersect(rows.clip), t!("Review"));
+            }
         }
-        rows.button_text(rect, icons::FOLDER, t!("Review local collections"), count, rows.theme.text);
+        rows.button_text(rect, if collection { icons::FOLDER } else { icons::GEAR }, label, detail, rows.theme.text);
         self.rendered = visible;
         let requested = std::mem::take(&mut self.open_next);
         visible && (clicked || (requested && hit.focused))

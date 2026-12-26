@@ -932,6 +932,13 @@ impl Host {
             && !self.preempts_collection_input()
     }
 
+    /// Native buttons beside a verified, live Wine Cellar view. A bridge
+    /// grant by itself never applies a Wine version or authorizes page writes.
+    pub(super) fn allows_wine_version_entry(&self) -> bool {
+        self.allows_collection_entry() && !self.fixture && !self.read_only
+            && matches!(self.bridge, Some(BridgeStatus::AuthorizedOnce | BridgeStatus::AuthorizedSaved))
+    }
+
     pub(super) fn preempts_collection_input(&self) -> bool {
         !self.events.is_empty()
             || !self.pending_notices.is_empty()

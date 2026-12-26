@@ -5630,3 +5630,13 @@
 "Choose Layout" = "选择布局"
 "No saved layouts available." = "暂无已保存的布局。"
 "Unknown game" = "未知游戏"
+
+# Native Wine Cellar per-game selection
+"Wine version" = "Wine 版本"
+"Proton host" = "Proton 宿主"
+"Open an installed game's details, then reopen Wine Cellar." = "先打开已安装游戏的详情，再重新打开 Wine Cellar。"
+"Wine version information is unavailable." = "暂时无法读取 Wine 版本信息。"
+"Select a Proton host for this game in Compatibility first." = "请先在此游戏的“兼容性”设置中选择 Proton 宿主。"
+"No verified Wine version for this Proton host." = "此 Proton 宿主没有可验证的 Wine 版本。"
+"Clear Wine version" = "清除 Wine 版本设置"
+"Wine version was not confirmed. Check the current selection." = "未能确认 Wine 版本更改，请核对当前选择。"

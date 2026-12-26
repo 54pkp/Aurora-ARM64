@@ -5759,3 +5759,13 @@
 "Choose Layout" = "Выбрать раскладку"
 "No saved layouts available." = "Сохранённых раскладок нет."
 "Unknown game" = "Неизвестная игра"
+
+# Native Wine Cellar per-game selection
+"Wine version" = "Версия Wine"
+"Proton host" = "Среда Proton"
+"Open an installed game's details, then reopen Wine Cellar." = "Откройте страницу установленной игры, затем снова откройте Wine Cellar."
+"Wine version information is unavailable." = "Не удалось получить сведения о версии Wine."
+"Select a Proton host for this game in Compatibility first." = "Сначала выберите среду Proton в настройках совместимости этой игры."
+"No verified Wine version for this Proton host." = "Для этой среды Proton нет подтверждённой версии Wine."
+"Clear Wine version" = "Сбросить выбор версии Wine"
+"Wine version was not confirmed. Check the current selection." = "Не удалось подтвердить изменение версии Wine. Проверьте текущий выбор."
