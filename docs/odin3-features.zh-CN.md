@@ -866,7 +866,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P04b.03 | Armada Store · 应用退出 | 通过 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · [W128 隔离复测](#2026-12-26-w128--p04b-前台复测)，按返回键离开 Android 前台，再关闭 TestA 窗口回到库页。只验证用户层退出，包进程及容器仍在运行。 |
 | P04b.04 | Armada Store · 移除后保留用户条目 | 通过 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-26 [W124 实机复核](#2026-12-26-w124--p04b04-移除后保留用户条目)，移除 TestA 快捷方式及商店记录后，原四条插件记录和一条用户自建记录保持不变。 |
 | P04b.05 | Armada Store · 重载应用 | 通过 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-25 `QA-AGY067`（`aurora.wave105` SHA `4dd6e1e7…`、`online=true`，证据 `D:\Aurora-Tools\qa-evidence\qa-agy067\agy-qa-067\{report.json (1879dff0…), plugin_loader_p2.log (aba48525…), p04b05-01-reloaded.png (6277ba5f…), p04b05-02-panel-live.png (9fb7605c…)}` 经 `#1` 目检确认）实机通过：于 `Decky → 管理插件 → Armada Store → 重新加载插件` 触发真实重载（`p04b05-01-reloaded.png`「正在应用已确认的更改...」），`PluginLoader[1976]` 日志实证 `Shutting down Armada Store (v0.2.0)` → `stopped in 5.1s` → `Loaded Armada Store (v0.2.0)`，`p04b05-02-panel-live.png` 确认活面板洁净重开（`decky_plugin="Armada Store"`、`focused_label="Applications"`）；测后还原 `aurora.wave42g`（PID `2482548` `Tab/Home`），红线全绿（`exact_match=true`、DPU/LUT/enc35 `0/0/0/0`、VDF 704 / userdata 4085 / saves 421 / boot 10 / `app.ron` `26020efd…` 零变动） |
-| P04b.06 | Armada Store · 切换应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh25 实机 BLOCKED：无已核实隔离可运行 Store 条目/真实启动结束回执，未点切换桌面（非 PASS/FAIL） |
+| P04b.06 | Armada Store · 切换应用 | 通过 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · [W130 实机复核](#2026-12-26-w130--p04b-切换应用) 在同一 Aurora 会话中停止 TestA，确认运行环境退出，再从库页启动 TestB 并停止。 |
 | P05a.01 | Wine Cellar · WineCellar原界面显示 | 通过 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P05a.02 | Wine Cellar · 工具管理服务连接 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机 `NotLoaderOwned` 彻底消除，`aurora-decky-bridge: declared local bridge prepared/open/verify_backend declaration="wine-cellar-0.1.7-local-read" outcome="verified"`，`127.0.0.1:8887` WebSocket 实连成功 |
 | P05a.03 | Wine Cellar · 读取设置 | 通过 | [Wave 21/22](odin3-game-mode.zh-CN.md#wave-2122-块-a--插件大考实机回填) · `aurora.wave22` 实机放行「允许本次打开期间」后经 `127.0.0.1:8887` WebSocket 实收 4 次 `UpdateState`，`< Wine Cellar` 管理页展示真实状态与 `Dashboard / ProtonGE / Luxtorp / Installed` 无红字报错 |
@@ -1267,3 +1267,12 @@ Odin 3 上的 W126（`9905f756`，ELF `f411cf20…`）从 Aurora 启动原生 Lu
 - **TestA**　`40.out`（`3d8b344f…2653`）与 `40.guest-3600668699.png`（`4fff0454…f92f`）确认应用窗口 1255 获焦，位于原点，尺寸为 1920×1080。中央白色测试画面显示 `com.agy.testapp1`，两侧留黑。窗口进程 3250815 与包进程 3252535 属同一会话。Podman 启动参数指向该私有显示组件，未共享真实主目录或 SD 卡。此项补足 `.02` 的前台证据，不重复计分。
 - **退出过程**　`41.out` 记录向 TestA 输入 `KEY_BACK`。`45.out` 第 21–31 行显示约 0.3 秒后 Android 将进程 1165 的前台状态改为否。应用窗口仍在掌机显示。`42.out` 和 `42.after.png` 记录通过 Sway 关闭窗口后才回到库页，顶部两层标题栏仍在。`43.out` 和 `45.out` 确认包进程仍在，`46.out` 记录随后通过维护信号 `SIGINT` 回收 Lepton。`47.out` 记录资源限制复原。
 - **范围**　`.03` 只确认退出应用前台并返回库页。未验证一次按键自动回库或后台进程自动结束。日志中的任务 6 无法与 TestA 可靠关联。`47.out`（`b2bcd063…de17`）确认真实配置与队列摘要不变，10 项开机配置、421 项存档、4085 项 userdata 和 704 份 VDF 无差异。`48–49.out` 确认快捷方式文件恢复原 inode 和摘要，原有四条记录不变，两个 QA 条目的临时参数已撤回。`50.out` 记录手动恢复 Home 全屏。
+
+## 2026-12-26 W130 · P04b 切换应用
+
+独立副脑与 #3b 联审 `qa-evidence/qa-w130-store/` 原件。W130（`06318a37`）在同一 Aurora 进程（PID 3292429）中，从非 Steam 库先后使用两款应用。此次只计 `P04b.06`，P04b 达到 6/6。
+
+- **停止 TestA**　`04–05.out` 和 `05.a-outer.png` 显示 TestA（`3600668699`）已在掌机前台显示 `com.agy.testapp1`。通过 Sway 向窗口 6 发送标准关窗请求后，焦点回到库页。手柄选中红色“停止”并确认，`08.out`（`f8d59876…d9a9`）记录启动进程和对应作用域均已消失，Podman、pasta、Lepton 与两个测试包的进程计数均为零。
+- **切到 TestB**　`09–11.out` 记录从 TestA 移动到 TestB（`2230284222`）并启动。`11.b-outer.png` 显示 `com.agy.testapp2`，窗口 7 获焦。两次启动使用相同的快捷方式文件，中间没有维护信号或手工回收。随后按相同步骤关窗、回库、选择“停止”，`14.out`（`4d254d9a…ea7b`）确认 TestB 的运行环境也已退出。
+- **范围**　两项都使用私有显示组件及独立签发的嵌套 Sway，未共享用户主目录或 SD 卡。关窗后 Aurora 在内层保持非全屏状态并自动获焦，窗口保持 1920×1080，标题栏高度为 0。此项验证经库页顺序切换，未验证同一 Android 容器内热切换。
+- **收尾**　`15–17.out`（末件 `183bd184…18f1`）记录资源限制还原为 0/0、返回在线主页及快捷方式文件恢复。后者的 inode 仍为 2306795，SHA-256 恢复为 `3f00cc87…17b2`，原四条和两条测试项均保留。原 5 条待办没有自动处理，真实配置、下载队列、10 项开机配置、421 项存档、4085 项 userdata、704 份 VDF 均无差异。私有配置随运行保存。业务期间 29 个连续内核窗口内 DPU、LUT、enc35 错误增量均为 0。
