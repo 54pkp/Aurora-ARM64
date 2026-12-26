@@ -3936,14 +3936,10 @@ impl BigPicture {
                             list.mutate_shape(egui::layers::ShapeIdx(i),|s|top_level_pose_shape(s,screen,top_enter));
                         }
                     }
-                    if end.saturating_sub(start.0)>1024 { return Vec::new(); }
-                    list.all_entries().skip(start.0)
-                        .filter(|s| s.clip_rect.is_positive() && !matches!(s.shape,egui::Shape::Noop)
-                            && steam_ui::modals::zoo::native_shape_can_animate(&s.shape))
-                        .cloned().collect()
+                    capture_top_level_paint(list.all_entries(), start.0, live.0, end, top_enter)
                 });
-                if self.top_level_motion.sliding && top_elapsed<0.8 {
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64((0.8-top_elapsed).min(1.0/60.0).max(0.0)));
+                if let Some(delay) = top_level_repaint_delay(self.top_level_motion.sliding, top_elapsed) {
+                    ctx.request_repaint_after(delay);
                 }
             }
         }
@@ -5007,16 +5003,58 @@ impl TopLevelPose {
     const SETTLED: Self=Self{scale:1.0,alpha:1.0};
 }
 
-fn top_level_poses(elapsed: f64) -> (Option<TopLevelPose>,TopLevelPose) {
+const TOP_LEVEL_EXIT_SECS: f64 = 0.2;
+const TOP_LEVEL_ENTER_SECS: f64 = 0.6;
+const TOP_LEVEL_SETTLE_SECS: f64 = TOP_LEVEL_EXIT_SECS + TOP_LEVEL_ENTER_SECS;
+const TOP_LEVEL_PAINT_MAX_SHAPES: usize = 1024;
+
+fn top_level_active(elapsed: f64) -> bool {
+    (0.0..TOP_LEVEL_SETTLE_SECS).contains(&elapsed)
+}
+
+fn top_level_repaint_delay(sliding: bool, elapsed: f64) -> Option<std::time::Duration> {
+    (sliding && top_level_active(elapsed)).then(|| {
+        std::time::Duration::from_secs_f64((TOP_LEVEL_SETTLE_SECS - elapsed).min(1.0 / 60.0))
+    })
+}
+
+fn top_level_poses(elapsed: f64) -> (Option<TopLevelPose>, TopLevelPose) {
     use steam_ui::modals::zoo::css_motion_progress;
-    if !(0.0..0.8).contains(&elapsed) { return (None,TopLevelPose::SETTLED); }
-    if elapsed<0.2 {
-        let p=css_motion_progress((elapsed/0.2) as f32,0.6,0.0,1.0,1.0);
-        return (Some(TopLevelPose{scale:1.0-0.05*p,alpha:1.0-p}),
-            TopLevelPose{scale:0.95,alpha:0.0});
+    if !top_level_active(elapsed) {
+        return (None, TopLevelPose::SETTLED);
     }
-    let p=css_motion_progress(((elapsed-0.2)/0.6) as f32,0.0,0.0,0.1,1.0);
-    (None,TopLevelPose{scale:0.95+0.05*p,alpha:p})
+    if elapsed < TOP_LEVEL_EXIT_SECS {
+        let p = css_motion_progress((elapsed / TOP_LEVEL_EXIT_SECS) as f32, 0.6, 0.0, 1.0, 1.0);
+        return (
+            Some(TopLevelPose { scale: 1.0 - 0.05 * p, alpha: 1.0 - p }),
+            TopLevelPose { scale: 0.95, alpha: 0.0 },
+        );
+    }
+    let p = css_motion_progress(
+        ((elapsed - TOP_LEVEL_EXIT_SECS) / TOP_LEVEL_ENTER_SECS) as f32, 0.0, 0.0, 0.1, 1.0,
+    );
+    (None, TopLevelPose { scale: 0.95 + 0.05 * p, alpha: p })
+}
+
+fn capture_top_level_paint<'a>(
+    entries: impl Iterator<Item = &'a egui::epaint::ClippedShape>,
+    start: usize,
+    live: usize,
+    end: usize,
+    enter: TopLevelPose,
+) -> Vec<egui::epaint::ClippedShape> {
+    // During the enter delay, the native incoming shapes were turned into
+    // no-ops. Do not charge their raw slots against the outgoing snapshot:
+    // a second navigation must be able to reuse the picture actually seen.
+    let capture_end = if enter.alpha == 0.0 { live } else { end };
+    let len = capture_end.saturating_sub(start);
+    if len > TOP_LEVEL_PAINT_MAX_SHAPES {
+        return Vec::new();
+    }
+    entries.skip(start).take(len)
+        .filter(|s| s.clip_rect.is_positive() && !matches!(s.shape, egui::Shape::Noop)
+            && steam_ui::modals::zoo::native_shape_can_animate(&s.shape))
+        .cloned().collect()
 }
 
 #[derive(Clone,Copy,PartialEq)]
@@ -5118,7 +5156,7 @@ impl TopLevelMotion {
         // Sliding means the last visible paint was not settled. Do not
         // infer that it changed just because the clock crossed its deadline.
         self.sliding || (can_start && self.scope.is_some() && self.epoch != epoch
-            && !self.painted.is_empty() && (0.0..0.8).contains(&elapsed))
+            && !self.painted.is_empty() && top_level_active(elapsed))
     }
 
     fn observe(&mut self,scope: Option<TopLevelScope>,epoch:u64,frame:u64,elapsed:f64) {
@@ -5132,10 +5170,10 @@ impl TopLevelMotion {
             self.outgoing=std::mem::take(&mut self.painted);
             self.sliding=!self.outgoing.is_empty();
         }
-        if !(0.0..0.8).contains(&elapsed) {
+        if !top_level_active(elapsed) {
             self.sliding=false;
             self.outgoing.clear();
-        } else if elapsed>=0.2 {
+        } else if elapsed >= TOP_LEVEL_EXIT_SECS {
             self.outgoing.clear();
         }
     }
@@ -5286,6 +5324,65 @@ fn w113_top_level_mt01_pose_scope_and_terminal_repaint_gate() {
     let changed=TopLevelScope{owner:(2,true),..scope};
     motion.observe(Some(changed),3,7,0.0);
     assert!(!motion.sliding && motion.painted.is_empty() && motion.outgoing.is_empty());
+}
+
+#[test]
+fn w120_top_level_mt01_hidden_enter_does_not_evict_visible_outgoing_on_retarget() {
+    let pane = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+    let scope = TopLevelScope {
+        owner: (1, true),
+        pane,
+        pixels_per_point: 1.0,
+        layer: egui::LayerId::new(egui::Order::Middle, Id::new("mt01-busy-page")),
+    };
+    let shape = egui::epaint::ClippedShape::new(
+        pane, egui::Shape::rect_filled(pane, 0.0, Color32::WHITE),
+    );
+    let (exit, enter) = top_level_poses(0.1);
+    let mut outgoing = shape.clone();
+    top_level_pose_shape(&mut outgoing, pane, exit.unwrap());
+    let mut hidden = shape.clone();
+    top_level_pose_shape(&mut hidden, pane, enter);
+    assert!(matches!(hidden.shape, egui::Shape::Noop));
+
+    // One unrelated shape, the visible outgoing paint, then a full incoming
+    // page. The 1,025 raw slots must not evict the one visible body shape.
+    let entries = [shape.clone(), outgoing.clone()].into_iter()
+        .chain(std::iter::repeat_n(hidden, TOP_LEVEL_PAINT_MAX_SHAPES))
+        .collect::<Vec<_>>();
+    let mut motion = TopLevelMotion::default();
+    motion.observe(Some(scope), 1, 1, 0.1);
+    motion.painted = capture_top_level_paint(entries.iter(), 1, 2, entries.len(), enter);
+    assert_eq!(motion.painted.len(), 1);
+    assert_eq!(motion.painted[0].clip_rect, outgoing.clip_rect);
+    assert_eq!(motion.painted[0].transform_after_tessellation, outgoing.transform_after_tessellation);
+    assert!(motion.input_unsettled(2, 0.0, true));
+    motion.observe(Some(scope), 2, 2, 0.0);
+    assert!(motion.sliding && motion.outgoing.len() == 1);
+    assert_eq!(motion.outgoing[0].transform_after_tessellation, outgoing.transform_after_tessellation);
+
+    // The actual visible capture budget is still hard; no huge paint is
+    // retained even during an eligible, unoccluded settled frame.
+    let oversized = std::iter::repeat_n(&shape, TOP_LEVEL_PAINT_MAX_SHAPES + 1);
+    assert!(capture_top_level_paint(
+        oversized, 0, 0, TOP_LEVEL_PAINT_MAX_SHAPES + 1, TopLevelPose::SETTLED,
+    ).is_empty());
+}
+
+#[test]
+fn w120_top_level_mt01_repaint_deadline_is_shared_with_the_css_timeline() {
+    use std::time::Duration;
+    assert_eq!(TOP_LEVEL_SETTLE_SECS, 0.8);
+    assert_eq!(top_level_poses(0.2), (None, TopLevelPose { scale: 0.95, alpha: 0.0 }));
+    assert!(top_level_repaint_delay(true, 0.0).unwrap() <= Duration::from_secs_f64(1.0 / 60.0));
+    assert_eq!(top_level_repaint_delay(true, 0.799), Some(Duration::from_millis(1)));
+
+    // Reduced motion or an occlusion resets sliding, so no timer survives.
+    assert_eq!(top_level_repaint_delay(false, 0.2), None);
+    for t in [0.8, 1.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(top_level_repaint_delay(true, t), None);
+        assert_eq!(top_level_poses(t), (None, TopLevelPose::SETTLED));
+    }
 }
 
 fn top_level_pose_shape(entry:&mut egui::epaint::ClippedShape,screen:Rect,pose:TopLevelPose) {
