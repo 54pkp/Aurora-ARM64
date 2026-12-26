@@ -70,6 +70,212 @@ mod w36b_persona_wake_tests {
     }
 }
 
+// QA-only observation of the real VerifyFinished event and its UI consumer.
+// No paths, account identity, error strings, file names or manifest IDs enter
+// this channel. The public Event and its business handling are unchanged.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub mod qa_verify {
+    use local::{manage::VerifyReport, odin_verify::{Outcome, classify}};
+    use model::AppId;
+    use std::collections::HashMap;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Counts {
+        has_report: bool,
+        files: usize,
+        ok: usize,
+        missing: usize,
+        corrupt: usize,
+        unchecked: usize,
+        cancelled: bool,
+        outcome: &'static str,
+    }
+
+    fn outcome_name(outcome: Outcome) -> &'static str {
+        match outcome {
+            Outcome::Passed => "passed",
+            Outcome::NeedsReview(_) => "needs_review",
+            Outcome::Incomplete => "incomplete",
+            Outcome::Cancelled => "cancelled",
+        }
+    }
+
+    impl Counts {
+        fn from_result(result: &Result<VerifyReport, String>) -> Self {
+            match result {
+                Ok(r) => Self { has_report: true, files: r.files, ok: r.ok,
+                    missing: r.missing.len(), corrupt: r.corrupt.len(), unchecked: r.unchecked_depots.len(),
+                    cancelled: r.cancelled, outcome: outcome_name(classify(r)) },
+                Err(_) => Self { has_report: false, files: 0, ok: 0, missing: 0, corrupt: 0,
+                    unchecked: 0, cancelled: false, outcome: "error" },
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Pending { seq: u64, counts: Counts }
+
+    #[derive(Default)]
+    struct Ledger {
+        seq: u64,
+        // None is ambiguous for this AppID. Do not rearm an ambiguous stream:
+        // a lost or duplicate event with equal counts could otherwise match a
+        // later attempt. Keep memory bounded and cease matching on overflow.
+        pending: HashMap<AppId, Option<Pending>>,
+        exhausted: bool,
+    }
+
+    impl Ledger {
+        fn record(&mut self, app: AppId, counts: Counts) -> (u64, bool) {
+            let Some(seq) = self.seq.checked_add(1) else {
+                self.exhausted = true;
+                return (0, false);
+            };
+            self.seq = seq;
+            if app == 0 || self.exhausted { return (seq, false); }
+            if let Some(slot) = self.pending.get_mut(&app) {
+                *slot = None;
+                return (seq, false);
+            }
+            if self.pending.len() >= 64 {
+                self.pending.clear();
+                self.exhausted = true;
+                return (seq, false);
+            }
+            self.pending.insert(app, Some(Pending { seq, counts }));
+            (seq, true)
+        }
+
+        fn consume(&mut self, app: AppId, counts: Counts) -> Option<u64> {
+            if app == 0 || self.exhausted { return None; }
+            if let Some(Some(p)) = self.pending.get(&app) && p.counts == counts {
+                let seq = p.seq;
+                self.pending.remove(&app);
+                return Some(seq);
+            }
+            if self.pending.len() >= 64 && !self.pending.contains_key(&app) {
+                self.pending.clear();
+                self.exhausted = true;
+            } else {
+                self.pending.insert(app, None);
+            }
+            None
+        }
+    }
+
+    fn paired_success(counts: Counts, outcome: Option<Outcome>, applied: bool, matched: bool) -> bool {
+        matched && applied && counts.has_report && counts.outcome == "passed"
+            && outcome == Some(Outcome::Passed)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn enabled() -> bool {
+        // Scope is established by begin_qa_transfers before the client opens;
+        // an arbitrary normal-process environment value alone cannot enable this.
+        crate::store::qa_transfers_active()
+            && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("AURORA_QA_STATE_FILE").is_some_and(|v| !v.is_empty())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn ledger() -> &'static std::sync::Mutex<Ledger> {
+        static LEDGER: std::sync::OnceLock<std::sync::Mutex<Ledger>> = std::sync::OnceLock::new();
+        LEDGER.get_or_init(|| std::sync::Mutex::new(Ledger::default()))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn emitted(app_id: AppId, result: &Result<VerifyReport, String>) {
+        if !enabled() { return; }
+        let c = Counts::from_result(result);
+        let (verify_seq, matchable) = ledger().lock().ok().map(|mut l| l.record(app_id, c)).unwrap_or((0, false));
+        tracing::info!(pid = std::process::id(), app_id, verify_seq, matchable,
+            has_report = c.has_report, files = c.files, ok = c.ok, missing = c.missing,
+            corrupt = c.corrupt, unchecked = c.unchecked, cancelled = c.cancelled,
+            report_outcome = c.outcome, "QA_VERIFY_FINISHED");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn ui_observed(app_id: AppId, result: &Result<VerifyReport, String>, outcome: Option<Outcome>, applied: bool) {
+        if !enabled() { return; }
+        let c = Counts::from_result(result);
+        let seq = ledger().lock().ok().and_then(|mut l| l.consume(app_id, c));
+        let matched = seq.is_some();
+        let success = paired_success(c, outcome, applied, matched);
+        tracing::info!(pid = std::process::id(), app_id, verify_seq = seq.unwrap_or(0), matched, applied,
+            disposition = if applied { "applied" } else { "ignored" },
+            has_report = c.has_report, files = c.files, ok = c.ok, missing = c.missing,
+            corrupt = c.corrupt, unchecked = c.unchecked, cancelled = c.cancelled,
+            report_outcome = c.outcome, ui_outcome = outcome.map(outcome_name).unwrap_or("error"),
+            success, "QA_VERIFY_UI");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn full() -> VerifyReport {
+            let mut r = VerifyReport::default();
+            r.files = 3; r.ok = 3; r
+        }
+
+        #[test]
+        fn w121_qa_verify_correlates_unique_app_and_counts_fail_closed() {
+            let c = Counts::from_result(&Ok(full()));
+            let default = Counts::from_result(&Ok(VerifyReport::default()));
+            let mut l = Ledger::default();
+            assert_eq!(l.record(7, c), (1, true));
+            assert_eq!(l.consume(8, c), None); // wrong AppID cannot consume 7
+            assert_eq!(l.consume(7, c), Some(1));
+            assert_eq!(l.record(7, c), (2, true));
+            assert_eq!(l.consume(7, default), None); // mismatched counts poison 7
+            assert_eq!(l.consume(7, c), None);
+            assert_eq!(l.record(7, c), (3, false));
+            assert_eq!(l.record(9, c), (4, true));
+            assert_eq!(l.record(9, c), (5, false)); // ambiguous identical outstanding events
+            assert_eq!(l.consume(9, c), None);
+            assert_eq!(l.record(0, c), (6, false));
+            let mut l = Ledger::default();
+            for app in 1..=64 { assert!(l.record(app, c).1); }
+            assert!(!l.record(65, c).1);
+            assert_eq!(l.consume(1, c), None);
+            assert!(!l.record(66, c).1);
+        }
+
+        #[test]
+        fn w121_qa_verify_success_requires_complete_report_and_applied_ui() {
+            let c = Counts::from_result(&Ok(full()));
+            assert!(paired_success(c, Some(Outcome::Passed), true, true));
+            assert!(!paired_success(c, Some(Outcome::Passed), true, false));
+            assert!(!paired_success(c, Some(Outcome::Passed), false, true));
+            assert!(!paired_success(c, Some(Outcome::Incomplete), false, true));
+            assert!(!paired_success(c, Some(Outcome::NeedsReview(1)), true, true));
+            let err = Counts::from_result(&Err("not a logged field".into()));
+            assert!(!err.has_report && !paired_success(err, None, false, true));
+            let zero = Counts::from_result(&Ok(VerifyReport::default()));
+            assert_eq!(zero.outcome, "incomplete");
+            assert!(!paired_success(zero, Some(Outcome::Passed), true, true));
+            for kind in 0..4 {
+                let mut r = full();
+                match kind {
+                    0 => { r.cancelled = true; },
+                    1 => { r.unchecked_depots.push(1); },
+                    2 => { r.ok -= 1; r.missing.push("synthetic".into()); },
+                    _ => { r.ok -= 1; r.corrupt.push("synthetic".into()); },
+                }
+                let c = Counts::from_result(&Ok(r));
+                assert_ne!(c.outcome, "passed");
+                assert!(!paired_success(c, Some(Outcome::Passed), true, true));
+            }
+        }
+    }
+}
+
+fn emit_verify_finished(sink: &Sink, app_id: AppId, result: Result<local::manage::VerifyReport, String>) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    qa_verify::emitted(app_id, &result);
+    sink(Event::VerifyFinished { app_id, result });
+}
+
 const PROTOCOL_VERSION: u32 = 65580;
 const OS_TYPE_WIN11: u32 = 20;
 /// Status | PlayerName | Presence | LastSeen | GameExtraInfo | RichPresence
@@ -6079,13 +6285,13 @@ async fn online(
                         continue;
                     }
                     if st.running.contains_key(&app_id) {
-                        sink(Event::VerifyFinished { app_id, result: Err("Close the game before verifying its files.".into()) });
+                        emit_verify_finished(sink, app_id, Err("Close the game before verifying its files.".into()));
                     } else if st.verifying.contains_key(&app_id)
                         || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && st.queue.iter().any(|q| q.app_id == app_id))
                         || st.active.as_ref().is_some_and(|(a, _)| *a == app_id)
                         || storage_busy(storage, app_id)
                     {
-                        sink(Event::VerifyFinished { app_id, result: Err("This game is already being updated, verified, or moved.".into()) });
+                        emit_verify_finished(sink, app_id, Err("This game is already being updated, verified, or moved.".into()));
                     } else {
                         let progress = std::sync::Arc::new(local::manage::Progress::default());
                         st.verifying.insert(app_id, progress.clone());
@@ -7521,7 +7727,7 @@ async fn online(
                 };
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 st.verifying.remove(&app_id);
-                sink(Event::VerifyFinished { app_id, result: Ok(report) });
+                emit_verify_finished(sink, app_id, Ok(report));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if st.queue.iter().any(|req| req.app_id == app_id) {
                     st.pump(sink, &dl_tx);

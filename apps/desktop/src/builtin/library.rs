@@ -5575,28 +5575,36 @@ impl Library {
         ctx.navigate("downloads", None);
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn odin_verify_ui_outcome(report: &VerifyReport, applies_to_installation: bool) -> local::odin_verify::Outcome {
+        use local::odin_verify::{Outcome, classify};
+        if !report.cancelled && !applies_to_installation { Outcome::Incomplete } else { classify(report) }
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn verify_finished(&mut self, ctx: &mut Ctx, id: AppId, result: &Result<VerifyReport, String>) {
-        use local::odin_verify::{Outcome, classify};
+        use local::odin_verify::Outcome;
 
         // A receipt must never choose a repair destination after a rescan.
         self.reports.remove(&id);
         let report = match result {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!(app_id = id, error = %e, "Game verification failed");
+                // The QA observation reports only the error class/counts, not
+                // the diagnostic body (which can contain a user's paths).
+                if !client::session::qa_verify::enabled() {
+                    tracing::warn!(app_id = id, error = %e, "Game verification failed");
+                }
                 ctx.toast(format_generic_io_error(e));
+                client::session::qa_verify::ui_observed(id, result, None, false);
                 return;
             }
         };
         let name = ctx.state.app_name(id).map(String::from)
             .or_else(|| ctx.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone()))
             .unwrap_or_else(|| id.to_string());
-        let outcome = if !report.cancelled && !ctx.local.installations.iter().any(|g| g.app_id == id && report.applies_to(g)) {
-            Outcome::Incomplete
-        } else {
-            classify(report)
-        };
+        let applies = report.cancelled || ctx.local.installations.iter().any(|g| g.app_id == id && report.applies_to(g));
+        let outcome = Self::odin_verify_ui_outcome(report, applies);
         let message = match outcome {
             Outcome::Cancelled => t!("{name}: verification cancelled.", name = name),
             Outcome::Incomplete => t!("Verification of {name} was incomplete. Check the storage device and file lists, then retry.", name = name),
@@ -5604,9 +5612,11 @@ impl Library {
             Outcome::NeedsReview(n) => t!("Could not verify {n} files for {name}. Check the installation folder before updating.", n = n, name = name),
         };
         ctx.toast(message);
-        if matches!(outcome, Outcome::Passed | Outcome::NeedsReview(_)) {
+        let applied = if matches!(outcome, Outcome::Passed | Outcome::NeedsReview(_)) {
             self.reports.insert(id, report.clone());
-        }
+            true
+        } else { false };
+        client::session::qa_verify::ui_observed(id, result, Some(outcome), applied);
     }
 
     /// Like Steam: report the check, and download damaged or missing files again.
@@ -11358,5 +11368,30 @@ mod w95_a2_plugin_shortcut_hardening_tests {
         }
 
         assert_eq!(std::fs::read(&vdf_path).unwrap(), vdf_bytes);
+    }
+}
+
+#[cfg(test)]
+mod w121_verify_ui_receipt_tests {
+    use super::*;
+    use local::odin_verify::Outcome;
+
+    #[test]
+    fn w121_verify_ui_rejects_stale_empty_and_incomplete_reports() {
+        let mut report = VerifyReport::default();
+        assert_eq!(Library::odin_verify_ui_outcome(&report, true), Outcome::Incomplete);
+        report.files = 3;
+        report.ok = 3;
+        assert_eq!(Library::odin_verify_ui_outcome(&report, true), Outcome::Passed);
+        assert_eq!(Library::odin_verify_ui_outcome(&report, false), Outcome::Incomplete);
+        report.unchecked_depots.push(42);
+        assert_eq!(Library::odin_verify_ui_outcome(&report, true), Outcome::Incomplete);
+        report.unchecked_depots.clear();
+        report.ok -= 1;
+        report.missing.push("synthetic".into());
+        assert_eq!(Library::odin_verify_ui_outcome(&report, true), Outcome::NeedsReview(1));
+        assert_eq!(Library::odin_verify_ui_outcome(&report, false), Outcome::Incomplete);
+        report.cancelled = true;
+        assert_eq!(Library::odin_verify_ui_outcome(&report, false), Outcome::Cancelled);
     }
 }
