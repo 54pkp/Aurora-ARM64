@@ -1279,6 +1279,20 @@ fn active_conflict_tool(
     None
 }
 
+/// Private Play admits only a preference edit for its single, checked AppID.
+/// Global overrides and filesystem/install backend mutations cannot be validated
+/// from this private context without consulting (or weakening) ordinary pins.
+pub fn ensure_local_selection_scope(action: &CompatWriteAction) -> Result<(), CompatWriteError> {
+    if crate::store::qa_play_active()
+        && !matches!(action, CompatWriteAction::SelectAppTool { .. })
+    {
+        return Err(CompatWriteError::IoFailed(
+            "Private Play QA permits only the admitted app's compatibility selection; global, install and remove writes are disabled.".into()
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a Wine Cellar compatibility tool write action and produce an
 /// explicit, permission-bindable `CompatWritePlan`.
 ///
@@ -1297,6 +1311,7 @@ pub fn plan_compat_write(
     if ctx.policy == WritePolicy::ReadOnly {
         return Err(CompatWriteError::ReadOnlyRejected);
     }
+    ensure_local_selection_scope(&action)?;
     match action {
         CompatWriteAction::SelectAppTool { app_id, choice } => {
             if app_id == 0 {
@@ -1585,6 +1600,7 @@ pub fn apply_local_selection(
     active: &ActiveSession,
 ) -> Result<(), CompatWriteError> {
     verify_approval(plan, approval)?;
+    ensure_local_selection_scope(&plan.action)?;
     match &plan.action {
         CompatWriteAction::SelectAppTool { app_id, choice } => {
             if active.is_app_active(*app_id) {
@@ -1675,6 +1691,34 @@ impl LocalSelectionReadback {
     }
 }
 
+/// Refresh the selection values used by Wine Cellar's host context. Ordinary
+/// sessions retain their exact prior maps. Private Play may only contribute an
+/// explicitly identified, currently validated AppID from the parent's snapshot;
+/// previously cached keys are candidates only, never authoritative values.
+pub fn refresh_local_selection_context(ctx: &mut CompatWriteContext, app_id: Option<AppId>) {
+    if !crate::store::qa_play_active() {
+        let per_app = crate::app_protons();
+        let global_default = crate::proton_override();
+        if !crate::store::qa_play_active() {
+            ctx.per_app = per_app;
+            ctx.global_default = global_default;
+            return;
+        }
+    }
+    let candidates: BTreeSet<_> = ctx.per_app.keys().copied().chain(app_id).collect();
+    ctx.per_app.clear();
+    ctx.global_default = None;
+    for app in candidates {
+        if let Ok(Some(value)) = crate::runtime_config::PrivateCompatReadback::bind(app)
+            .and_then(|binding| binding.read())
+        {
+            ctx.per_app.insert(app, value);
+        }
+    }
+    // An omitted/invalid candidate is not evidence of a reset. Native
+    // readback still uses the fallible, AppID-bound observation.
+}
+
 /// Execute a validated and explicitly approved custom compatibility tool removal.
 /// Re-verifies active-tool protection and strict `compatibilitytools.d` path
 /// confinement immediately before removing the directory.
@@ -1685,6 +1729,7 @@ pub fn execute_confined_remove(
     steam_root: &Path,
 ) -> Result<Option<FallbackNotice>, CompatWriteError> {
     verify_approval(plan, approval)?;
+    ensure_local_selection_scope(&plan.action)?;
     let CompatWriteAction::RemoveTool {
         tool_name,
         dir_name,
@@ -1809,16 +1854,28 @@ mod tests {
         };
         let named = || ToolChoice::Named("fixture-same".into());
         apply(action(APP, named())).unwrap();
-        crate::set_proton_override(Some("fixture-same".into()));
+        let global_action = CompatWriteAction::SetGlobalDefault { tool: Some("fixture-same".into()) };
+        apply(global_action.clone()).unwrap();
         let ordinary = LocalSelectionReadback::bind(&action(APP, named())).unwrap();
         let ordinary_other = LocalSelectionReadback::bind(&action(APP + 1, ToolChoice::Default)).unwrap();
-        let global_action = CompatWriteAction::SetGlobalDefault { tool: Some("fixture-same".into()) };
         let ordinary_global = LocalSelectionReadback::bind(&global_action).unwrap();
         assert!(ordinary.allows_ordinary_cache());
         assert_eq!(ordinary.read().unwrap().as_deref(), Some("fixture-same"));
         assert_eq!(ordinary_other.read().unwrap(), None); // never inherits the global pin
         assert_eq!(ordinary_global.read().unwrap().as_deref(), Some("fixture-same"));
         let old_map = crate::app_protons();
+        let old_global = crate::proton_override();
+        let mut context = CompatWriteContext { policy: WritePolicy::PermissionGated, ..Default::default() };
+        refresh_local_selection_context(&mut context, Some(APP));
+        assert_eq!(context.per_app, old_map);
+        assert_eq!(context.global_default, old_global);
+        let install = CompatWriteAction::InstallTool {
+            flavor: "ProtonGE".into(), tag: "fixture".into(), dir_name: "fixture".into(),
+            release_url: "https://github.com/example/fixture/releases/tag/fixture".into(), overwrite: false,
+        };
+        let remove = CompatWriteAction::RemoveTool { tool_name: "fixture".into(), dir_name: "fixture".into() };
+        assert!(ensure_local_selection_scope(&install).is_ok());
+        assert!(ensure_local_selection_scope(&remove).is_ok());
         let config = crate::runtime_config::config_path_in(&base, APP);
         assert!(!config.exists());
 
@@ -1839,6 +1896,18 @@ mod tests {
         assert!(ordinary_other.read().is_err());
         assert!(ordinary_global.read().is_err());
         assert!(LocalSelectionReadback::bind(&global_action).is_err());
+        refresh_local_selection_context(&mut context, Some(APP));
+        assert!(context.per_app.is_empty() && context.global_default.is_none());
+        for blocked in [global_action.clone(), CompatWriteAction::SetGlobalDefault { tool: None }, install.clone(), remove.clone()] {
+            assert!(matches!(plan_compat_write(&context, blocked.clone()),
+                Err(CompatWriteError::IoFailed(reason)) if reason.contains("Private Play QA")));
+            assert!(matches!(apply(blocked),
+                Err(CompatWriteError::IoFailed(reason)) if reason.contains("Private Play QA")));
+        }
+        let removal_plan = CompatWritePlan { action: remove, confined_path: Some(root.join("fixture")), fallback_notice: None };
+        assert!(matches!(execute_confined_remove(&removal_plan, &WriteApproval::for_plan(&removal_plan),
+            &ActiveSession::idle(), root), Err(CompatWriteError::IoFailed(reason)) if reason.contains("Private Play QA")));
+        assert_eq!(crate::proton_override(), old_global);
         let private = LocalSelectionReadback::bind(&action(APP, named())).unwrap();
         assert!(!private.allows_ordinary_cache());
         assert_eq!(private.read().unwrap(), None); // stale ordinary same-name pin must not match
@@ -1849,12 +1918,24 @@ mod tests {
         }
         assert!(LocalSelectionReadback::bind(&action(APP + 1, ToolChoice::Default)).is_err());
         assert_eq!(private.read().unwrap().as_deref(), Some("fixture-same"));
+        apply(action(APP, ToolChoice::Named("fixture-private".into()))).unwrap();
+        refresh_local_selection_context(&mut context, Some(APP));
+        assert_eq!(context.per_app, BTreeMap::from([(APP, "fixture-private".to_owned())]));
+        assert!(context.global_default.is_none());
+        refresh_local_selection_context(&mut context, None);
+        assert_eq!(context.per_app, BTreeMap::from([(APP, "fixture-private".to_owned())]));
         apply(action(APP, ToolChoice::Default)).unwrap();
+        refresh_local_selection_context(&mut context, Some(APP));
+        assert!(context.per_app.is_empty() && context.global_default.is_none());
         assert_eq!(private.read().unwrap(), None); // valid, explicit reset
 
         // A second hard link invalidates only the synthetic pinned seed.
         fs::hard_link(&ron, root.join("w124-fixture-alias")).unwrap();
         assert!(private.read().is_err()); // NOT Ok(None), even though last value was a reset.
+        refresh_local_selection_context(&mut context, Some(APP));
+        assert!(context.per_app.is_empty() && context.global_default.is_none());
+        assert!(matches!(apply(global_action), Err(CompatWriteError::IoFailed(reason)) if reason.contains("Private Play QA")));
+        assert_eq!(crate::proton_override(), old_global);
         assert!(LocalSelectionReadback::bind(&action(APP, ToolChoice::Default)).is_err());
         for choice in [named(), ToolChoice::Default] {
             assert!(matches!(apply(action(APP, choice)), Err(CompatWriteError::IoFailed(_))));

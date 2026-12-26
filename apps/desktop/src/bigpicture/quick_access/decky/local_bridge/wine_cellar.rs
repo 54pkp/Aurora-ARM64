@@ -133,6 +133,35 @@ pub(super) fn remember_applied_selection(action: &CompatWriteAction) {
     }
 }
 
+/// Clear only the native diagnostic, not the selected compatibility preference.
+pub(super) fn clear_applied_selection() {
+    if let Ok(mut cell) = LAST_SELECTION.lock() {
+        *cell = None;
+    }
+}
+
+/// A new selection attempt supersedes the old native diagnostic, including
+/// invalid arguments or a rejected permission/backend receipt. Input is only
+/// classified by task kind here; it grants no permission and reads no settings.
+pub(super) fn clear_selection_before_task(data: &str) {
+    if data.len() > protocol::MAX_CLIENT_FRAME {
+        return;
+    }
+    let is_selection = serde_json::from_str::<Value>(data).ok().is_some_and(|value| {
+        value.get("type").and_then(Value::as_str) == Some("Task")
+            && matches!(value.get("task").and_then(|task| task.get("type")).and_then(Value::as_str),
+                Some("SelectAppCompatibilityTool" | "SetGlobalDefaultCompatibilityTool"))
+    });
+    if is_selection {
+        clear_applied_selection();
+    }
+}
+
+/// AppID from the trusted host runtime snapshot, not the tool from page data.
+pub(super) fn selection_context_app(info: &Value) -> Option<u32> {
+    info.get("game")?.get("appid").and_then(app_id)
+}
+
 fn selection_match(
     target: &SelectionTarget,
     last: &mut Option<(Instant, bool)>,
@@ -188,6 +217,11 @@ fn native_selection_readback(now: Instant) -> Option<(String, bool)> {
         SelectionTarget::App(id, _) => t!("App {id}", id = id),
     };
     Some((scope, matched))
+}
+
+#[cfg(test)]
+pub(super) fn test_has_selection_readback() -> bool {
+    native_selection_readback(Instant::now()).is_some()
 }
 
 /// Initial reconnect backoff when the local Wine Cellar FEX backend is restarting.
@@ -1793,6 +1827,7 @@ pub(super) fn build_backend_install_task_with_release(
     plan: &CompatWritePlan,
     projected_release: Option<&Value>,
 ) -> Option<String> {
+    client::compat::ensure_local_selection_scope(&plan.action).ok()?;
     let CompatWriteAction::InstallTool {
         flavor,
         tag,

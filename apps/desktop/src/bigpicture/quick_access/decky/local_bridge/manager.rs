@@ -18,7 +18,7 @@ use super::super::inventory::Plugin;
 use super::super::services;
 use client::compat::{
     CompatWriteAction, CompatWriteContext, CompatWriteError, WriteApproval, WritePolicy,
-    apply_local_selection, execute_confined_remove,
+    apply_local_selection, ensure_local_selection_scope, execute_confined_remove, refresh_local_selection_context,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -326,23 +326,22 @@ fn prepare_for(
     };
     let runtime_snapshot = build_runtime_snapshot(info.get("runtime").cloned(), info.get("game").cloned());
     let write_context = (planning_policy == WritePolicy::PermissionGated).then(|| {
-        let per_app = client::app_protons();
-        let global_default = client::proton_override();
-        let installed = wine_cellar::installed_tools(tools.as_ref(), steam_root.as_deref());
-        let active = wine_cellar::active_session_from_snapshot(
-            &runtime_snapshot,
-            &installed,
-            global_default.as_deref(),
-            &per_app,
-        );
-        CompatWriteContext {
+        let mut ctx = CompatWriteContext {
             policy: planning_policy,
             steam_root: steam_root.clone(),
-            installed,
-            global_default,
-            per_app,
-            active,
-        }
+            installed: wine_cellar::installed_tools(tools.as_ref(), steam_root.as_deref()),
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active: client::compat::ActiveSession::idle(),
+        };
+        refresh_local_selection_context(&mut ctx, wine_cellar::selection_context_app(&runtime_snapshot));
+        ctx.active = wine_cellar::active_session_from_snapshot(
+            &runtime_snapshot,
+            &ctx.installed,
+            ctx.global_default.as_deref(),
+            &ctx.per_app,
+        );
+        ctx
     });
     tracing::info!(target: "aurora-decky-bridge", stage = "prepare", outcome = "ready",
         declaration = declaration.id, "declared local bridge prepared");
@@ -628,8 +627,7 @@ impl Manager {
         let snapshot = build_runtime_snapshot(runtime, game);
         if let Some(ctx) = self.config.write_context.as_mut() {
             if self.config.live_host_context {
-                ctx.per_app = client::app_protons();
-                ctx.global_default = client::proton_override();
+                refresh_local_selection_context(ctx, wine_cellar::selection_context_app(&snapshot));
             }
             ctx.active = wine_cellar::active_session_from_snapshot(
                 &snapshot,
@@ -1051,6 +1049,7 @@ impl Manager {
         };
         match frame {
             ClientFrame::Task => {
+                wine_cellar::clear_selection_before_task(&data);
                 if self.config.write_policy == WritePolicy::ReadOnly {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
                 } else if self.config.default_write_consent {
@@ -1275,8 +1274,11 @@ impl Manager {
                 }
             }
             if live_host_context {
-                ctx.per_app = client::app_protons();
-                ctx.global_default = client::proton_override();
+                let app_id = match wine_cellar::parse_task(&request) {
+                    Ok(CompatWriteAction::SelectAppTool { app_id, .. }) => Some(app_id),
+                    _ => runtime_snapshot.as_ref().and_then(wine_cellar::selection_context_app),
+                };
+                refresh_local_selection_context(&mut ctx, app_id);
             }
             if let Some(snap) = runtime_snapshot.as_ref() {
                 ctx.active = wine_cellar::active_session_from_snapshot(
@@ -1370,6 +1372,7 @@ impl Manager {
     }
 
     async fn handle_write_task(&mut self, id: u64, data: String, reviewed: Option<ReviewedWrite>) {
+        wine_cellar::clear_selection_before_task(&data);
         // A receipt may narrow a write-enabled connection, never elevate a
         // read-only declaration. Keep this gate here as well as in send(Task):
         // a future native approval callback must not be able to skip it.
@@ -1465,6 +1468,14 @@ impl Manager {
             return;
         }
         let approval = WriteApproval::for_plan(&plan);
+        // Recheck immediately before any local mutation or backend install
+        // task, even when the prior receipt and verified endpoint still match.
+        if let Err(err) = ensure_local_selection_scope(&plan.action) {
+            self.last_write_rejected = true;
+            self.send_page_notice(id, &err.to_string()).await;
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+            return;
+        }
         match &plan.action {
             CompatWriteAction::SelectAppTool { .. } | CompatWriteAction::SetGlobalDefault { .. } => {
                 let active = reviewed.fresh.active.clone();
@@ -1481,13 +1492,17 @@ impl Manager {
                         // merely because a page request was validated.
                         wine_cellar::remember_applied_selection(&plan.action);
                         if let Some(ctx) = self.config.write_context.as_mut() {
-                            ctx.per_app = client::app_protons();
-                            ctx.global_default = client::proton_override();
+                            let app_id = match &plan.action {
+                                CompatWriteAction::SelectAppTool { app_id, .. } => Some(*app_id),
+                                _ => None,
+                            };
+                            refresh_local_selection_context(ctx, app_id);
                         }
                         self.clear_stale_write_rejection().await;
                         self.send_page_notice(id, &plan.disclosure()).await;
                     }
                     Err(err) => {
+                        wine_cellar::clear_applied_selection();
                         self.last_write_rejected = true;
                         self.send_page_notice(id, &err.to_string()).await;
                         let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
@@ -2244,6 +2259,44 @@ mod tests {
             assert!(!enabled(gate, Some(OsStr::new("1"))), "{label} with explicit =1");
             assert!(!enabled(gate, Some(OsStr::new("0"))), "{label} with kill-switch =0");
         }
+    }
+
+    #[tokio::test]
+    async fn w124_failed_selection_task_invalidates_old_native_readback() {
+        // The native hint is process-global. Isolate the test from every
+        // unrelated manager and avoid accessing any live preference file.
+        const CHILD: &str = "AURORA_TEST_W124_SELECTION_HINT";
+        const FILTER: &str = "w124_failed_selection_task_invalidates_old_native_readback";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([FILTER, "--test-threads=1", "--nocapture"])
+                .env_clear().env(CHILD, "1").output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("W124_SELECTION_HINT_OK"));
+            return;
+        }
+        let previous = client::compat::CompatWriteAction::SelectAppTool { app_id: 42, choice: client::compat::ToolChoice::Default };
+        let (mut manager, mut out) = test_manager(WritePolicy::ReadOnly, None);
+        wine_cellar::remember_applied_selection(&previous);
+        assert!(wine_cellar::test_has_selection_readback());
+        // A known unrelated task does not clear the last selection.
+        let install = json!({"type":"Task","task":{"type":"InstallCompatibilityTool"}}).to_string();
+        manager.send(1, install).await;
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
+        assert!(wine_cellar::test_has_selection_readback());
+        // A new selection with invalid arguments still supersedes the hint,
+        // even when the connection rejects it before planning or applying.
+        let failed = json!({"type":"Task","task":{"type":"SelectAppCompatibilityTool","appid":0}}).to_string();
+        manager.send(1, failed).await;
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
+        assert!(!wine_cellar::test_has_selection_readback());
+        // The reviewed-handler entry point cannot leave the old hint either.
+        wine_cellar::remember_applied_selection(&previous);
+        let global = json!({"type":"Task","task":{"type":"SetGlobalDefaultCompatibilityTool","tool":null}}).to_string();
+        manager.handle_write_task(1, global, None).await;
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
+        assert!(!wine_cellar::test_has_selection_readback());
+        println!("W124_SELECTION_HINT_OK");
     }
 
     fn test_manager(
