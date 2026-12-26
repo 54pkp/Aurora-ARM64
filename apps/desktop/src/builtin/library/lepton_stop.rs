@@ -1,0 +1,402 @@
+//! User-requested shutdown of the Lepton launcher we started. Losing the
+//! Wayland window does not mean Android's lepton.app_exited became true.
+
+use super::{ResolvedShortcutLaunch, RunningShortcut};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Ready,
+    Requested,
+    Failed,
+}
+
+impl Stop {
+    fn send_once(&mut self, send: impl FnOnce() -> bool) -> bool {
+        if *self != Self::Ready {
+            return false;
+        }
+        let sent = send();
+        *self = if sent { Self::Requested } else { Self::Failed };
+        sent
+    }
+}
+
+struct Binding {
+    owner: u64,
+    launch: RunningShortcut,
+    app: u32,
+    shortcut: ResolvedShortcutLaunch,
+    launcher: PathBuf,
+    apk: PathBuf,
+}
+
+impl Binding {
+    fn new(owner: u64, launch: RunningShortcut, row: &ResolvedShortcutLaunch, data: &Path) -> Option<Self> {
+        let app = launch.app_id.filter(|id| *id != 0)?;
+        if owner == 0
+            || launch.launch_id == 0
+            || launch.pid <= 1
+            || launch.pid > i32::MAX as u32
+            || !row.is_plugin
+            || row.source_plugin.as_deref() != Some("Armada Store")
+            || row.compat_tool.as_deref() != Some("lepton_armada")
+            || row.steam_app_id != Some(app)
+        {
+            return None;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !row.plugin_wrappers.empty() {
+            return None;
+        }
+        let exe = row.exe.trim();
+        let apk = Path::new(exe.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(exe));
+        if !apk.is_absolute() || !apk.extension()?.eq_ignore_ascii_case("apk") {
+            return None;
+        }
+        // Accept the stock launch options, including the child's separate
+        // data directory. Do not infer authority from arbitrary wrappers.
+        let mut parts = row.launch_options.split_ascii_whitespace().peekable();
+        let data = if let Some(dir) = parts.peek().copied().and_then(|p| p.strip_prefix("XDG_DATA_HOME=")) {
+            parts.next();
+            Path::new(dir)
+        } else {
+            data
+        };
+        if !data.is_absolute() || data.components().any(|part| part == std::path::Component::ParentDir) {
+            return None;
+        }
+        if !matches!(
+            parts.collect::<Vec<_>>().as_slice(),
+            [] | ["%command%"] | ["/usr/libexec/armada/armada-game-launch", "%command%"]
+        ) {
+            return None;
+        }
+        Some(Self {
+            owner,
+            launch,
+            app,
+            shortcut: row.clone(),
+            launcher: data.join("lepton-armada/tool/lepton"),
+            apk: apk.to_owned(),
+        })
+    }
+
+    fn matches(&self, owner: u64, key: egui::Id, current: RunningShortcut) -> bool {
+        self.owner == owner
+            && key == self.shortcut.key
+            && current.launch_id == self.launch.launch_id
+            && current.pid == self.launch.pid
+            && current.app_id == Some(self.app)
+    }
+
+    fn command_matches(&self, bytes: &[u8]) -> bool {
+        let Some(cmd) = bytes.strip_suffix(&[0]) else { return false };
+        let mut argv = cmd.split(|b| *b == 0);
+        // The kernel starts the script through bash. The wrapper has exec'ed;
+        // only recognize the actual script and a distinct, exact APK operand.
+        argv.next().is_some()
+            && argv.next() == Some(self.launcher.as_os_str().as_encoded_bytes())
+            && argv.any(|a| a == self.apk.as_os_str().as_encoded_bytes())
+    }
+}
+
+fn generation(stat: &str, parent: u32, pid: u32) -> Option<u64> {
+    // comm can contain spaces or ')'. Fields 4, 5 and 22 follow state (3).
+    let fields = stat.rsplit_once(") ")?.1.split_ascii_whitespace().collect::<Vec<_>>();
+    if matches!(*fields.first()?, "X" | "Z")
+        || fields.get(1)?.parse::<u32>().ok()? != parent
+        || fields.get(2)?.parse::<u32>().ok()? != pid
+    {
+        return None;
+    }
+    fields.get(19)?.parse().ok().filter(|tick| *tick > 0)
+}
+
+fn handler_ready(status: &str, uid: u32) -> bool {
+    let field = |name: &str| status.lines().find_map(|s| s.strip_prefix(name)).map(str::trim);
+    let expected = uid.to_string();
+    uid != 0
+        && field("Name:") == Some("lepton")
+        && field("Uid:").is_some_and(|s| s.split_ascii_whitespace().eq([expected.as_str(); 4]))
+        && field("SigCgt:").and_then(|s| u64::from_str_radix(s, 16).ok()).is_some_and(|bits| bits & 2 != 0)
+}
+
+fn in_scope(cgroup: &str, app: u32, parent: u32) -> bool {
+    let suffix = format!("/app-aurora-game{app}-{parent}.scope");
+    cgroup.lines().any(|s| s.starts_with("0::/") && s.ends_with(&suffix))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) use linux::Managed;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod linux {
+    use super::*;
+    use crate::builtin::library::Library;
+    use i18n::t;
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        io::Read,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        time::{Duration, Instant},
+    };
+
+    pub(crate) struct Managed {
+        binding: Binding,
+        fd: OwnedFd,
+        ticks: u64,
+        state: Stop,
+        last_check: Option<(Instant, bool)>,
+    }
+
+    impl Managed {
+        pub(crate) fn serial(&self) -> u64 {
+            self.binding.launch.launch_id
+        }
+
+        pub(crate) fn register(
+            child: &std::process::Child,
+            owner: Option<u64>,
+            row: &ResolvedShortcutLaunch,
+            launch: RunningShortcut,
+        ) -> Option<Self> {
+            if child.id() != launch.pid {
+                return None;
+            }
+            let base = std::env::var_os("XDG_DATA_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+            let binding = Binding::new(owner?, launch, row, &base)?;
+            // SAFETY: the caller still owns the unreaped child, so its PID
+            // cannot have been recycled. No PID-based fallback on error.
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0u32) };
+            if raw < 0 {
+                return None;
+            }
+            // SAFETY: pidfd_open just returned a new descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+            let stat = fs::read_to_string(format!("/proc/{}/stat", child.id())).ok()?;
+            let ticks = generation(&stat, std::process::id(), child.id())?;
+            Some(Self { binding, fd, ticks, state: Stop::Ready, last_check: None })
+        }
+
+        fn verified(&self) -> Option<()> {
+            let b = &self.binding;
+            let pid = b.launch.pid;
+            let dir = PathBuf::from(format!("/proc/{pid}"));
+            let parent = std::process::id();
+            // SAFETY: these syscalls have no arguments or preconditions.
+            let (uid, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
+            if uid != effective
+                || !handler_ready(&fs::read_to_string(dir.join("status")).ok()?, uid)
+                || !in_scope(&fs::read_to_string(dir.join("cgroup")).ok()?, b.app, parent)
+                || !b.command_matches(&fs::read(dir.join("cmdline")).ok()?)
+                || fs::read_link(dir.join("exe")).ok()? != fs::canonicalize("/bin/bash").ok()?
+            {
+                return None;
+            }
+
+            // The audited 3.3.11 launcher traps SIGINT to perform its own
+            // teardown. Do not assume a different script has this contract.
+            let script = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&b.launcher)
+                .ok()?;
+            let meta = script.metadata().ok()?;
+            if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0 || meta.len() != 24998 {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            script.take(24999).read_to_end(&mut bytes).ok()?;
+            if format!("{:x}", Sha256::digest(&bytes))
+                != "b2a5af080e7f25c935b44ceb973dd8d0f8aa4bfb3196394ae138d36e9f79c2d3"
+            {
+                return None;
+            }
+            let stat = fs::read_to_string(dir.join("stat")).ok()?;
+            (generation(&stat, parent, pid)? == self.ticks).then_some(())
+        }
+    }
+
+    impl Library {
+        /// The UI can query this every frame. A cached check is only for
+        /// presentation; a request always revalidates the actual process.
+        pub(crate) fn lepton_stop_target(&self, key: egui::Id, owner: u64) -> Option<u64> {
+            if self.active_shortcut_owner()? != owner {
+                return None;
+            }
+            let mut state = self.running_shortcuts.lock().ok()?;
+            let current = *state.entries.get(&key)?;
+            if state.entries.len() != 1 {
+                return None;
+            }
+            let managed = state.lepton_stop.as_mut()?;
+            if !managed.binding.matches(owner, key, current) || managed.state != Stop::Ready {
+                return None;
+            }
+            let valid = match managed.last_check {
+                Some((when, ok)) if when.elapsed() < Duration::from_secs(1) => ok,
+                _ => {
+                    let ok = managed.verified().is_some();
+                    managed.last_check = Some((Instant::now(), ok));
+                    ok
+                }
+            };
+            valid.then_some(managed.serial())
+        }
+
+        pub(crate) fn lepton_stop_pending(&self, key: egui::Id, owner: u64) -> bool {
+            if self.active_shortcut_owner() != Some(owner) {
+                return false;
+            }
+            let Ok(state) = self.running_shortcuts.lock() else { return false };
+            let Some(current) = state.entries.get(&key) else { return false };
+            state.lepton_stop.as_ref().is_some_and(|managed| {
+                managed.state == Stop::Requested && managed.binding.matches(owner, key, *current)
+            })
+        }
+
+        pub(crate) fn request_lepton_stop(&mut self, key: egui::Id, owner: u64, launch_id: u64) -> Result<(), String> {
+            let unavailable = || -> String { t!("Unavailable").into() };
+            if self.active_shortcut_owner() != Some(owner) {
+                return Err(unavailable());
+            }
+            let row = self.resolve_shortcut_launch_by_key(key).ok_or_else(unavailable)?;
+            let mut state = self.running_shortcuts.lock().map_err(|_| unavailable())?;
+            let current = *state.entries.get(&key).ok_or_else(unavailable)?;
+            if state.entries.len() != 1 {
+                return Err(unavailable());
+            }
+            let managed = state.lepton_stop.as_mut().ok_or_else(unavailable)?;
+            if managed.serial() != launch_id
+                || !managed.binding.matches(owner, key, current)
+                || managed.binding.shortcut != row
+                || managed.state != Stop::Ready
+                || managed.verified().is_none()
+            {
+                return Err(unavailable());
+            }
+            let fd = managed.fd.as_raw_fd();
+            let sent = managed.state.send_once(|| {
+                // SAFETY: the launch table owns this live descriptor throughout
+                // the call. No fallback to a numeric PID, group or escalation.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd,
+                        libc::SIGINT,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0u32,
+                    ) == 0
+                }
+            });
+            // Only the existing child/group waiter can remove the entry.
+            sent.then_some(()).ok_or_else(unavailable)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> (RunningShortcut, ResolvedShortcutLaunch) {
+        let launch = RunningShortcut { launch_id: 27, pid: 72, app_id: Some(45) };
+        let row = ResolvedShortcutLaunch {
+            key: egui::Id::unique("lepton-test"),
+            exe: "\"/games/Test App.apk\"".into(),
+            launch_options: "XDG_DATA_HOME=/tmp/test /usr/libexec/armada/armada-game-launch %command%".into(),
+            start_dir: "/games".into(),
+            steam_app_id: launch.app_id,
+            compat_tool: Some("lepton_armada".into()),
+            is_plugin: true,
+            source_plugin: Some("Armada Store".into()),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            plugin_wrappers: Default::default(),
+        };
+        (launch, row)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lepton_stop_requires_original_shortcut_and_direct_script_operands() {
+        let (launch, row) = sample();
+        let bind = |row: &ResolvedShortcutLaunch| Binding::new(7, launch, row, Path::new("/data"));
+        let target = bind(&row).unwrap();
+        assert_eq!(target.shortcut, row);
+        assert!(target.matches(7, row.key, launch));
+        assert!(!target.matches(8, row.key, launch));
+        assert!(!target.matches(7, egui::Id::unique("other"), launch));
+        for stale in [
+            RunningShortcut { launch_id: 28, ..launch },
+            RunningShortcut { pid: 73, ..launch },
+            RunningShortcut { app_id: Some(46), ..launch },
+        ] {
+            assert!(!target.matches(7, row.key, stale));
+        }
+        let cmd = b"/bin/bash\0/tmp/test/lepton-armada/tool/lepton\0waitforexitandrun\0--\0/games/Test App.apk\0";
+        assert!(target.command_matches(cmd));
+        assert!(!target.command_matches(&cmd[..cmd.len() - 1]));
+        assert!(!target.command_matches(b"bash\0/fake/lepton\0/games/Test App.apk\0"));
+        assert!(!target.command_matches(b"bash\0/tmp/test/lepton-armada/tool/lepton\0/other/Test App.apk\0"));
+        assert!(!target.command_matches(b"bash\0-c\0/tmp/test/lepton-armada/tool/lepton\0/games/Test App.apk\0"));
+        assert!(Binding::new(0, launch, &row, Path::new("/data")).is_none());
+        for bad in [
+            ResolvedShortcutLaunch { is_plugin: false, ..row.clone() },
+            ResolvedShortcutLaunch { source_plugin: None, ..row.clone() },
+            ResolvedShortcutLaunch { compat_tool: Some("other".into()), ..row.clone() },
+            ResolvedShortcutLaunch { exe: "/games/Test App.exe".into(), ..row.clone() },
+            ResolvedShortcutLaunch { launch_options: "arbitrary %command%".into(), ..row.clone() },
+            ResolvedShortcutLaunch { launch_options: "XDG_DATA_HOME=/tmp/../etc %command%".into(), ..row.clone() },
+        ] {
+            assert!(bind(&bad).is_none());
+        }
+        let plain =
+            ResolvedShortcutLaunch { launch_options: "/usr/libexec/armada/armada-game-launch %command%".into(), ..row };
+        assert_eq!(bind(&plain).unwrap().launcher, Path::new("/data/lepton-armada/tool/lepton"));
+    }
+
+    #[test]
+    fn lepton_stop_rejects_other_user_scope_parent_or_group() {
+        let stat = format!("72 (cmd ) with spaces) S 101 72 {} 987", "0 ".repeat(16));
+        assert_eq!(generation(&stat, 101, 72), Some(987));
+        assert_eq!(generation(&stat, 102, 72), None);
+        assert_eq!(generation(&stat, 101, 73), None);
+        assert_eq!(generation("72 (lepton) S 101 72", 101, 72), None);
+        let status = "Name:\tlepton\nUid:\t1000\t1000\t1000\t1000\nSigCgt:\t0000000000010002\n";
+        assert!(handler_ready(status, 1000));
+        assert!(!handler_ready(status, 1001));
+        assert!(!handler_ready(&status.replacen("1000\t1000", "1000\t0", 1), 1000));
+        assert!(!handler_ready(&status.replace("0002", "0000"), 1000));
+        assert!(!handler_ready(&status.replace("lepton", "podman"), 1000));
+        let scope = "0::/user.slice/app.slice/app-aurora-game45-101.scope\n";
+        assert!(in_scope(scope, 45, 101));
+        assert!(!in_scope(scope, 45, 102));
+        assert!(!in_scope(scope, 46, 101));
+        assert!(!in_scope(&scope.replace(".scope", ".scope/child"), 45, 101));
+    }
+
+    #[test]
+    fn lepton_stop_sends_once_never_turns_a_request_into_exit() {
+        let (launch, row) = sample();
+        let mut launches = super::super::ShortcutLaunches::default();
+        launches.started(row.key, launch);
+        for result in [false, true] {
+            let mut state = Stop::Ready;
+            assert_eq!(state.send_once(|| result), result);
+            assert_eq!(state == Stop::Requested, result);
+            assert!(!state.send_once(|| panic!("duplicate stop")));
+            assert_eq!(launches.running().len(), 1);
+            assert_eq!(launches.exited, None);
+        }
+        launches.finished(row.key, launch.launch_id + 1, true);
+        assert_eq!(launches.running().len(), 1);
+        launches.finished(row.key, launch.launch_id, true);
+        assert_eq!(launches.exited, Some(launch.launch_id));
+    }
+}

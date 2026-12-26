@@ -6,6 +6,8 @@ use super::{Entry, entries};
 
 #[path = "library_launch_hint.rs"]
 pub(crate) mod launch_hint;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod lepton_stop;
 #[path = "library_compat_label.rs"]
 pub(crate) mod compat_label;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -405,6 +407,8 @@ pub(crate) struct RunningShortcut {
 #[derive(Default)]
 struct ShortcutLaunches {
     entries: HashMap<egui::Id, RunningShortcut>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    lepton_stop: Option<lepton_stop::Managed>,
     // Anonymous, process-derived, single-use receipt. Never infer exit from
     // a missing library extension, an account switch or an empty view list.
     exited: Option<u64>,
@@ -419,6 +423,10 @@ impl ShortcutLaunches {
     fn finished(&mut self, key: egui::Id, serial: u64, confirmed: bool) {
         if self.entries.get(&key).is_none_or(|launch| launch.launch_id != serial) {
             return;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.lepton_stop.as_ref().is_some_and(|target| target.serial() == serial) {
+            self.lepton_stop = None;
         }
         self.entries.remove(&key);
         self.exited = (confirmed && self.entries.is_empty()).then_some(serial);
@@ -4738,8 +4746,21 @@ impl Library {
             pid: child.id(),
             app_id: resolved.steam_app_id.filter(|&id| id != 0),
         };
+        // Bind the direct child before it can be reaped. A later PID lookup
+        // or a restored shortcut alone cannot authorize a stop.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let lepton_stop = lepton_stop::Managed::register(&child, self.active_shortcut_owner(), &resolved, launch);
         let running = self.running_shortcuts.clone();
-        running.lock().unwrap().started(key, launch);
+        {
+            let mut state = running.lock().unwrap();
+            state.started(key, launch);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                if let Some(stop) = lepton_stop {
+                    state.lepton_stop = Some(stop);
+                }
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let wake = crate::odin_layer::Wake::new(ctx);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
