@@ -136,6 +136,10 @@ class Results(unittest.TestCase):
             "bigpicture::odin::game_keyboard::tests::w120_g11_editor_focus_privacy_and_cancel",
             "bigpicture::quick_access::decky::host::runtime::tests::store_shortcut_guard_is_host_owned_and_only_published_for_the_audited_document",
             "bigpicture::quick_access::decky::host::shortcuts::tests::w121_p04b_remove_preserves_unattributed_runtime_pins",
+            "bigpicture::quick_access::decky::host::tests::w122_set_compat_tool_rpc_requires_checked_set_and_clear",
+            "bigpicture::quick_access::decky::host::tests::w122_set_compat_tool_rpc_actual_private_scope_rejects_other_app_and_stale_seed",
+            "bigpicture::quick_access::decky::tests::w122_stock_store_picker_private_home_boundary",
+            "bigpicture::quick_access::decky::tests::w122_stock_store_picker_rejects_linked_and_stale_rows",
         ):
             self.assertEqual(gate.REQUIRED["aurora"].count(name), 1, name)
 
