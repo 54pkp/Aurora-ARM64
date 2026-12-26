@@ -1113,11 +1113,21 @@ pub(crate) async fn settle_shortcut_handoff(
         let Some(home) = sole_active_home(&tree, owner) else { return };
         if !home.shown() || seat["focus"] != home.view.id || !exclusive_home_tree(&tree, home.view.id, home.view.id)
         { return; }
-        // One bounded handoff, not a timer on every paint. W128's drop had
-        // settled by 3.31s. No repeated request while a game maps later.
-        tokio::time::sleep(Duration::from_millis(3500)).await;
-        let _ = restore_stranded_launcher(&mut stream, home, &seat,
-            || eligible() && identity(true).as_ref() == Some(&leader)).await;
+        // W128 had already dropped fullscreen by 3.31s. Bound observation
+        // to one handoff on this worker, and never repeat a write attempt.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if !eligible() || identity(false).as_ref() != Some(&leader) { return; }
+            let Ok(tree) = ipc::window_tree(&mut stream).await else { return };
+            if sole_active_home(&tree, owner) == Some(home)
+                && exclusive_home_tree(&tree, home.view.id, home.view.id)
+            { continue; }
+            if stranded_launcher(&tree, home).is_some() {
+                let _ = restore_stranded_launcher(&mut stream, home, &seat,
+                    || eligible() && identity(true).as_ref() == Some(&leader)).await;
+            }
+            return;
+        }
     }).await;
 }
 
