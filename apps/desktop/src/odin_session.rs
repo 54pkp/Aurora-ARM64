@@ -218,37 +218,16 @@ static MANAGED_HOME: std::sync::OnceLock<ManagedHome> = std::sync::OnceLock::new
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn game_focus_transition(return_home: bool) {
-    transition_home(return_home, None, None);
-}
-
-// Only a matched GameStopped gets the additional workspace-focus recovery.
-// A shortcut exit (or a mere UI dismissal) cannot authorize it.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(crate) fn stopped_game_home_return(app_id: u32) {
-    transition_home(true, Some(app_id), None);
-}
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(crate) fn shortcut_handoff(app: u32, child: u32) {
-    transition_home(false, None, Some((app, child)));
-}
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn transition_home(return_home: bool, stopped: Option<u32>, shortcut: Option<(u32,u32)>) {
     use std::sync::atomic::Ordering;
     let Some(home) = MANAGED_HOME.get() else { return };
     let generation = home.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    if !return_home && shortcut.is_none() { return; }
-    if return_home { home.ctx.request_repaint_of(egui::ViewportId::ROOT); }
+    if !return_home { return; }
+    home.ctx.request_repaint_of(egui::ViewportId::ROOT);
     // Keep socket waits off the UI thread; nothing survives the bounded attempt.
     let _ = std::thread::Builder::new().name("odin-home-return".into()).spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
         let current = || home.epoch.load(Ordering::Acquire) == generation;
-        if let Some((app, child)) = shortcut {
-            rt.block_on(crate::odin_sway::settle_shortcut_handoff(&home.target, &current, app, child));
-            return;
-        }
-        rt.block_on(crate::odin_sway::settle_home_return(&home.target, &current, stopped));
+        rt.block_on(crate::odin_sway::settle_home_return(&home.target, &current));
         if current() { home.ctx.request_repaint_of(egui::ViewportId::ROOT); }
     });
 }

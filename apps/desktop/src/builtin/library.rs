@@ -405,8 +405,6 @@ pub(crate) struct RunningShortcut {
 #[derive(Default)]
 struct ShortcutLaunches {
     entries: HashMap<egui::Id, RunningShortcut>,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    lepton_handoff: Option<u64>,
     // Anonymous, process-derived, single-use receipt. Never infer exit from
     // a missing library extension, an account switch or an empty view list.
     exited: Option<u64>,
@@ -4628,9 +4626,9 @@ impl Library {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(crate) fn take_shortcut_playback_snapshot(&self) -> (Vec<RunningShortcut>, Option<u64>, Option<u64>) {
+    pub(crate) fn take_shortcut_playback_snapshot(&self) -> (Vec<RunningShortcut>, Option<u64>) {
         let mut state = self.running_shortcuts.lock().unwrap();
-        (state.running(), state.exited.take(), state.lepton_handoff.take())
+        (state.running(), state.exited.take())
     }
 
     fn prefix_entry(&self, key: egui::Id, owner: SteamId) -> Option<(&str, u32)> {
@@ -4741,15 +4739,7 @@ impl Library {
             app_id: resolved.steam_app_id.filter(|&id| id != 0),
         };
         let running = self.running_shortcuts.clone();
-        {
-            let mut state = running.lock().unwrap();
-            state.started(key, launch);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                state.lepton_handoff = (resolved.is_plugin && resolved.compat_tool.as_deref() == Some("lepton_armada"))
-                    .then_some(launch.launch_id);
-            }
-        }
+        running.lock().unwrap().started(key, launch);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let wake = crate::odin_layer::Wake::new(ctx);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
