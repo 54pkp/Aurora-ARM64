@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="aurora_odin_menu_v1">
+  <interface name="aurora_odin_menu_v1" version="1">
+    <description summary="Navigation for one authenticated Odin game menu">
+      Each binding may request exactly one concurrent game menu on its own
+      client connection. Grant is valid only while its surface, verified
+      game and isolated controller capture remain current. Never send text,
+      modifiers or raw key codes. There is no event stream before a grant.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="acquire">
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="game_pid" type="uint"/>
+      <arg name="app_id" type="uint"/>
+    </request>
+    <event name="denied"/>
+    <event name="granted"/>
+    <event name="action">
+      <arg name="code" type="uint"/>
+      <arg name="state" type="uint"/>
+    </event>
+    <event name="revoked"/>
+    <enum name="navigation">
+      <entry name="escape" value="1"/>
+      <entry name="enter" value="2"/>
+      <entry name="space" value="3"/>
+      <entry name="f1" value="4"/>
+      <entry name="f2" value="5"/>
+      <entry name="home" value="6"/>
+      <entry name="up" value="7"/>
+      <entry name="page_up" value="8"/>
+      <entry name="left" value="9"/>
+      <entry name="right" value="10"/>
+      <entry name="down" value="11"/>
+      <entry name="page_down" value="12"/>
+    </enum>
+    <enum name="button_state">
+      <entry name="released" value="0"/>
+      <entry name="pressed" value="1"/>
+    </enum>
+  </interface>
+</protocol>
