@@ -402,6 +402,70 @@ pub(crate) struct RunningShortcut {
     pub(crate) app_id: Option<u32>,
 }
 
+#[derive(Default)]
+struct ShortcutLaunches {
+    entries: HashMap<egui::Id, RunningShortcut>,
+    // Anonymous, process-derived, single-use receipt. Never infer exit from
+    // a missing library extension, an account switch or an empty view list.
+    exited: Option<u64>,
+}
+
+impl ShortcutLaunches {
+    fn started(&mut self, key: egui::Id, launch: RunningShortcut) {
+        self.exited = None;
+        self.entries.insert(key, launch);
+    }
+
+    fn finished(&mut self, key: egui::Id, serial: u64, confirmed: bool) {
+        if self.entries.get(&key).is_none_or(|launch| launch.launch_id != serial) {
+            return;
+        }
+        self.entries.remove(&key);
+        self.exited = (confirmed && self.entries.is_empty()).then_some(serial);
+    }
+
+    fn running(&self) -> Vec<RunningShortcut> {
+        let mut launches: Vec<_> = self.entries.values().copied().collect();
+        launches.sort_by_key(|launch| (launch.launch_id, launch.pid));
+        launches
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w127_shortcut_exit_receipt_only_for_confirmed_last_matching_serial() {
+    let mut launches = ShortcutLaunches::default();
+    let key = egui::Id::new("fixture-a");
+    let other = egui::Id::new("fixture-b");
+    let entry = |launch_id| RunningShortcut { launch_id, pid: 123, app_id: None };
+    launches.started(key, entry(7));
+    launches.finished(key, 6, true); // old waiter must not remove replacement
+    assert_eq!(launches.running()[0].launch_id, 7);
+    assert_eq!(launches.exited, None);
+    launches.finished(key, 7, false); // failed wait/unknown group
+    assert!(launches.running().is_empty());
+    assert_eq!(launches.exited, None);
+    launches.started(key, entry(8));
+    launches.started(other, entry(9));
+    launches.finished(key, 8, true);
+    assert_eq!(launches.exited, None);
+    assert_eq!(launches.running()[0].launch_id, 9);
+    launches.finished(other, 9, true);
+    assert_eq!(launches.exited.take(), Some(9));
+    assert_eq!(launches.exited.take(), None);
+    launches.started(key, entry(10));
+    launches.finished(key, 10, true);
+    launches.started(key, entry(11)); // next actual launch supersedes prior receipt
+    assert_eq!(launches.exited, None);
+    #[cfg(target_os = "linux")]
+    {
+        assert!(shortcut_group_end_confirmed(Some(libc::ESRCH)));
+        for errno in [None, Some(libc::EPERM), Some(libc::EINTR)] {
+            assert!(!shortcut_group_end_confirmed(errno));
+        }
+    }
+}
+
 pub(crate) struct ShortcutRow {
     pub(crate) key: egui::Id,
     pub(crate) name: String,
@@ -587,18 +651,30 @@ pub(crate) fn choose_shortcut_program() -> Option<PathBuf> {
     dialog.pick_file()
 }
 
-fn wait_for_shortcut(mut child: std::process::Child) {
+#[cfg(target_os = "linux")]
+fn shortcut_group_end_confirmed(errno: Option<i32>) -> bool {
+    errno == Some(libc::ESRCH)
+}
+
+fn wait_for_shortcut(mut child: std::process::Child) -> bool {
     #[cfg(target_os = "linux")]
     let pgid = child.id() as i32;
     if child.wait().is_err() {
-        return;
+        return false;
     }
     // The launcher can exit before the game. Linux launches this command in
     // its own process group. Signal 0 checks membership without sending input.
     #[cfg(target_os = "linux")]
-    while pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0 {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+    {
+        if pgid <= 1 { return false; }
+        while unsafe { libc::kill(-pgid, 0) } == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        // EPERM or an unknown error is not evidence that the game group died.
+        return shortcut_group_end_confirmed(std::io::Error::last_os_error().raw_os_error());
     }
+    #[cfg(not(target_os = "linux"))]
+    true
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1164,7 +1240,7 @@ pub struct Library {
     news_view: bool,
     custom: Vec<CustomGame>,
     plugin_shortcuts: PluginShortcutCache,
-    running_shortcuts: Arc<Mutex<HashMap<egui::Id, RunningShortcut>>>,
+    running_shortcuts: Arc<Mutex<ShortcutLaunches>>,
     /// Index into `custom` when a non-Steam game is open.
     custom_selected: Option<usize>,
     /// Key of the selected Decky plugin shortcut in desktop library view.
@@ -4390,7 +4466,7 @@ impl Library {
                     None => g.owner_account_id.is_none(),
                 })
                 .ok_or(t!("No matching games"))?;
-            if self.running_shortcuts.lock().unwrap().contains_key(&original) {
+            if self.running_shortcuts.lock().unwrap().entries.contains_key(&original) {
                 return Err(t!("Running"));
             }
             // A locally entered name has never been approved for plugin metadata.
@@ -4489,7 +4565,7 @@ impl Library {
             ShortcutRow {
                 key,
                 name: entry.display_name(),
-                running: running.contains_key(&key),
+                running: running.entries.contains_key(&key),
                 custom_cover: self.plugin_shortcut_cover_url(entry),
             }
         });
@@ -4502,7 +4578,7 @@ impl Library {
                 ShortcutRow {
                     key,
                     name: g.name.clone(),
-                    running: running.contains_key(&key),
+                    running: running.entries.contains_key(&key),
                     custom_cover: local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()),
                 }
             });
@@ -4546,9 +4622,13 @@ impl Library {
     }
 
     pub(crate) fn running_shortcuts(&self) -> Vec<RunningShortcut> {
-        let mut launches: Vec<_> = self.running_shortcuts.lock().unwrap().values().copied().collect();
-        launches.sort_by_key(|launch| (launch.launch_id, launch.pid));
-        launches
+        self.running_shortcuts.lock().unwrap().running()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn take_shortcut_playback_snapshot(&self) -> (Vec<RunningShortcut>, Option<u64>) {
+        let mut state = self.running_shortcuts.lock().unwrap();
+        (state.running(), state.exited.take())
     }
 
     fn prefix_entry(&self, key: egui::Id, owner: SteamId) -> Option<(&str, u32)> {
@@ -4626,7 +4706,7 @@ impl Library {
         let resolved = self
             .resolve_shortcut_launch_by_key(key)
             .ok_or_else(|| t!("No matching games").to_string())?;
-        if self.running_shortcuts.lock().unwrap().contains_key(&key) {
+        if self.running_shortcuts.lock().unwrap().entries.contains_key(&key) {
             return Err(t!("Running").to_string());
         }
         tracing::debug!(
@@ -4636,6 +4716,8 @@ impl Library {
             source_plugin = resolved.source_plugin.as_deref(),
             "Launching non-Steam shortcut"
         );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::odin_session::game_focus_transition(false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let child = resolved
             .plugin_wrappers
@@ -4657,7 +4739,7 @@ impl Library {
             app_id: resolved.steam_app_id.filter(|&id| id != 0),
         };
         let running = self.running_shortcuts.clone();
-        running.lock().unwrap().insert(key, launch);
+        running.lock().unwrap().started(key, launch);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let wake = crate::odin_layer::Wake::new(ctx);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4665,8 +4747,8 @@ impl Library {
         let ctx = ctx.clone();
         ctx.request_repaint();
         std::thread::spawn(move || {
-            wait_for_shortcut(child);
-            running.lock().unwrap().remove(&key);
+            let confirmed = wait_for_shortcut(child);
+            running.lock().unwrap().finished(key, launch.launch_id, confirmed);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             wake.request();
             ctx.request_repaint();
@@ -4707,7 +4789,7 @@ impl Library {
             }
             ui.add_space(16.0);
             ui.horizontal_wrapped(|ui| {
-                let running = self.running_shortcuts.lock().unwrap().contains_key(&key);
+                let running = self.running_shortcuts.lock().unwrap().entries.contains_key(&key);
                 let label = if running { t!("Running") } else { t!("Play") };
                 if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Play, w::Size::Lg).clicked()
                     && !running && let Err(e) = self.request_shortcut(key, ui.ctx(), ctx)
@@ -4757,7 +4839,7 @@ impl Library {
             }
             ui.add_space(16.0);
             ui.horizontal_wrapped(|ui| {
-                let running = self.running_shortcuts.lock().unwrap().contains_key(&g.key());
+                let running = self.running_shortcuts.lock().unwrap().entries.contains_key(&g.key());
                 let label = if running { t!("Running") } else { t!("Play") };
                 if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Play, w::Size::Lg).clicked()
                     && !running && let Err(e) = self.request_shortcut(g.key(), ui.ctx(), ctx)

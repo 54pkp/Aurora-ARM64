@@ -331,6 +331,29 @@ impl Playback {
     }
 }
 
+// A missing extension observation must not manufacture an idle edge for a
+// previously observed local launch. Account/session loss is handled separately.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn unresolved_shortcut_playback(before: Playback, steam: Option<AppId>, resolved: Playback) -> Playback {
+    if matches!(before, Playback::Shortcut { .. } | Playback::Multiple) {
+        if steam.is_some_and(|id| id != 0) { Playback::Multiple } else { before }
+    } else {
+        resolved
+    }
+}
+
+// A local shortcut has no Steam GameStopped event (and may have no AppID).
+// Only the matching, process-derived receipt from a live library snapshot
+// can authorize this edge, never a synthetic empty launch list.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn shortcut_home_return(
+    before: Playback, after: Playback, previous_owner: Option<model::SteamId>,
+    owner: Option<model::SteamId>, exited: Option<u64>, idle_launcher: bool,
+) -> bool {
+    idle_launcher && owner.is_some() && owner == previous_owner && after == Playback::Idle
+        && matches!(before, Playback::Shortcut { serial, .. } if Some(serial) == exited)
+}
+
 /// Game overlays navigate in a separate Big Picture state. The launcher
 /// underneath the game keeps its own page stack, focus, scroll and keyboard.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
@@ -363,6 +386,8 @@ impl Drop for DockWatch {
 pub struct BigPicture {
     surface: PictureSurface,
     playback: Playback,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    shortcut_snapshot_owner: Option<model::SteamId>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     decky_pending: DeckyPending,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2253,11 +2278,18 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     // in-memory launch set before deciding whether to raise the window.
     let tracks_launches = app.bigpicture.active || (signed_in && app.bigpicture.pad.is_some());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let shortcuts = if tracks_launches && !app.demo && !app.exiting {
-        screens::with_library(app, &mut vec![], |library, _| library.running_shortcuts()).unwrap_or_default()
+    let shortcut_snapshot = if tracks_launches && !app.demo && !app.exiting {
+        screens::with_library(app, &mut vec![], |library, _| library.take_shortcut_playback_snapshot())
     } else {
-        vec![]
+        None
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shortcut_snapshot_available = shortcut_snapshot.is_some();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shortcut_owner = (shortcut_snapshot_available && signed_in && app.state.steam_id != 0)
+        .then_some(app.state.steam_id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (shortcuts, shortcut_exit) = shortcut_snapshot.unwrap_or_default();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shortcuts = Vec::new();
     let bp = &mut app.bigpicture;
@@ -2292,10 +2324,34 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     bp.chat_input_blocked = !focused;
     let target = Playback::resolve(app.state.playing, &shortcuts);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let target = if !shortcut_snapshot_available && tracks_launches && signed_in && !app.demo && !app.exiting {
+        unresolved_shortcut_playback(bp.playback, app.state.playing, target)
+    } else { target };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shortcut_return = {
+        let previous_owner = std::mem::replace(&mut bp.shortcut_snapshot_owner, shortcut_owner);
+        if previous_owner.is_some() && previous_owner != shortcut_owner
+            || target != bp.playback && matches!(target, Playback::Shortcut { .. } | Playback::Multiple)
+            || app.state.launching.is_some()
+        {
+            // A new launch or lost ownership supersedes an asynchronous
+            // Home repair, just as Steam's genuine GameStarted event does.
+            crate::odin_session::game_focus_transition(false);
+        }
+        shortcut_home_return(bp.playback, target, previous_owner, shortcut_owner, shortcut_exit,
+            app.state.launching.is_none() && !app.demo && !app.exiting)
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.refresh_decky_target(target, &shortcuts);
     if bp.update_playback(target) {
         // P-P1-10: Trim decoded cover textures from GPU/RAM when launching a game.
         crate::image_cache::trim_for_game_launch(ctx);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if shortcut_return && bp.can_restore_qam() && !unbridged && app.overlay.ingame.is_none() {
+        // The native Sway path confirms real focus and the singleton Home
+        // twice after its existing bounded delay; no synthetic Steam event.
+        crate::odin_session::game_focus_transition(true);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ctx, visible, &app.state);
@@ -6000,6 +6056,32 @@ mod guide_tests {
         let unknown = Playback::resolve(None, &[RunningShortcut { app_id: Some(0), ..one }]);
         assert!(unknown.profile().is_none());
         assert_ne!(unknown, Playback::Idle);
+    }
+
+    #[test]
+    fn w127_shortcut_home_return_requires_real_matching_exit_and_live_owner() {
+        let old = Playback::Shortcut { serial: 7, profile: None };
+        assert_eq!(unresolved_shortcut_playback(old, None, Playback::Idle), old);
+        assert_eq!(unresolved_shortcut_playback(old, Some(123), Playback::Steam(123)), Playback::Multiple);
+        assert_eq!(unresolved_shortcut_playback(Playback::Idle, None, Playback::Idle), Playback::Idle);
+        assert!(shortcut_home_return(old, Playback::Idle, Some(42), Some(42), Some(7), true));
+        assert!(shortcut_home_return(Playback::Shortcut { serial: 7, profile: Some(123) },
+            Playback::Idle, Some(42), Some(42), Some(7), true));
+        for (before, after, previous, owner, receipt, idle) in [
+            (old, Playback::Idle, Some(42), Some(42), None, true),
+            (old, Playback::Idle, Some(42), Some(42), Some(8), true),
+            (old, Playback::Idle, Some(42), None, Some(7), true),
+            (old, Playback::Idle, Some(42), Some(43), Some(7), true),
+            (old, Playback::Idle, None, None, Some(7), true),
+            (old, Playback::Idle, Some(42), Some(42), Some(7), false),
+            (Playback::Multiple, Playback::Idle, Some(42), Some(42), Some(7), true),
+            (Playback::Steam(42), Playback::Idle, Some(42), Some(42), Some(7), true),
+            (old, Playback::Multiple, Some(42), Some(42), Some(7), true),
+            (old, Playback::Shortcut { serial: 8, profile: None }, Some(42), Some(42), Some(7), true),
+            (old, Playback::Steam(123), Some(42), Some(42), Some(7), true),
+        ] {
+            assert!(!shortcut_home_return(before, after, previous, owner, receipt, idle));
+        }
     }
 
     #[test]

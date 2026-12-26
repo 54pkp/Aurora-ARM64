@@ -897,17 +897,65 @@ async fn run_drm_attempt(
 // An exit notification can race the last unmap and the normal restore-home
 // event. Do not move workspaces or touch a foreign view: this narrow fallback
 // only accepts the singleton native Home on Sway's currently selected workspace.
-fn sole_active_home(root: &serde_json::Value, owner: u32) -> Option<(focus::View, bool)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SoleHome {
+    view: focus::View,
+    output: u64,
+    workspace: u64,
+    stacked_parent: Option<u64>,
+    focused: bool,
+    fullscreen: u64,
+}
+
+impl SoleHome {
+    fn shown(self) -> bool { self.focused && self.fullscreen == 1 }
+
+    fn same_target(self, other: Self) -> bool {
+        self.view == other.view && self.output == other.output
+            && self.workspace == other.workspace && self.stacked_parent == other.stacked_parent
+    }
+}
+
+fn sole_active_home(root: &serde_json::Value, owner: u32) -> Option<SoleHome> {
     let mut ws = root;
-    for kind in ["root", "output"] {
+    let mut path = [0; 2];
+    for (i, kind) in ["root", "output"].into_iter().enumerate() {
         if ws["type"] != kind { return None; }
         let selected = ws["focus"].as_array()?.first()?.as_u64()?;
-        ws = ws["nodes"].as_array()?.iter().find(|c| c["id"].as_u64() == Some(selected))?;
+        let mut matches = ws["nodes"].as_array()?.iter().filter(|c| c["id"].as_u64() == Some(selected));
+        ws = matches.next()?;
+        if matches.next().is_some() { return None; }
+        path[i] = selected;
     }
-    if ws["type"] != "workspace" || ws["name"] != "1" || !ws["floating_nodes"].as_array()?.is_empty() {
+    if !std::ptr::eq(ws, ipc::active_workspace_one(root)?)
+        || ws["type"] != "workspace" || ws["name"] != "1" || !ws["floating_nodes"].as_array()?.is_empty()
+    {
         return None;
     }
-    let [home] = ws["nodes"].as_array()?.as_slice() else { return None };
+    let [node] = ws["nodes"].as_array()?.as_slice() else { return None };
+    let node_id = node["id"].as_u64()?;
+    let [selected] = ws["focus"].as_array()?.as_slice() else { return None };
+    if selected.as_u64() != Some(node_id) { return None; }
+    // Sway can keep a singleton stacked container after the last game
+    // unmaps. This container is not a window. Only the observed single
+    // identity-less, non-floating stack on the selected focus chain may be
+    // unwrapped; never search a subtree for a convenient native window.
+    let (home, stacked_parent) = if node["pid"].is_null() {
+        if node["type"] != "con" || node["layout"] != "stacked"
+            || !node["app_id"].is_null() || !node["shell"].is_null()
+            || !node["window"].is_null() || !node["window_properties"].is_null()
+            || node["sticky"] != false || node["scratchpad_state"] != "none"
+            || !node["floating_nodes"].as_array()?.is_empty()
+        {
+            return None;
+        }
+        let [leaf] = node["nodes"].as_array()?.as_slice() else { return None };
+        let [selected] = node["focus"].as_array()?.as_slice() else { return None };
+        if selected.as_u64()? != leaf["id"].as_u64()? { return None; }
+        (leaf, Some(node_id))
+    } else {
+        (node, None)
+    };
     let view = focus::View::from(home)?;
     if view.pid != owner || home["app_id"] != "SteamInRust" || home["shell"] != "xdg_shell"
         || home["type"] != "con" || home["visible"] != true || home["sticky"] != false
@@ -918,8 +966,28 @@ fn sole_active_home(root: &serde_json::Value, owner: u32) -> Option<(focus::View
         return None;
     }
     let focused = home["focused"].as_bool()?;
-    let mode = home["fullscreen_mode"].as_u64()?;
-    (mode <= 1).then_some((view, focused && mode == 1))
+    let fullscreen = home["fullscreen_mode"].as_u64()?;
+    // Never focus a window on behalf of another surface. A stacked Home
+    // repair is only the observed top decoration gap on the active panel.
+    if !focused || fullscreen > 1 { return None; }
+    if stacked_parent.is_some() {
+        let rect = &home["rect"];
+        let want = &ws["rect"];
+        if fullscreen == 1 {
+            if rect != want { return None; }
+        } else {
+            let y = rect["y"].as_i64()?;
+            let h = rect["height"].as_i64()?;
+            let wy = want["y"].as_i64()?;
+            let wh = want["height"].as_i64()?;
+            if rect["x"] != want["x"] || rect["width"] != want["width"]
+                || y <= wy || h <= 0 || y.checked_add(h)? != wy.checked_add(wh)?
+            { return None; }
+        }
+    }
+    Some(SoleHome {
+        view, output: path[0], workspace: path[1], stacked_parent, focused, fullscreen,
+    })
 }
 
 pub(crate) async fn settle_home_return(target: &(String, u32), current: impl Fn() -> bool) {
@@ -934,16 +1002,18 @@ pub(crate) async fn settle_home_return(target: &(String, u32), current: impl Fn(
         for wait in [0, 160, 320] {
             tokio::time::sleep(Duration::from_millis(wait)).await;
             if !current() { return; }
+            if !matches!(ipc::one_seat(&mut stream).await, Ok(true)) { return; }
             let Ok(tree) = ipc::window_tree(&mut stream).await else { return };
-            let Some((view, shown)) = sole_active_home(&tree, owner) else { continue };
-            if shown { return; }
+            let Some(home) = sole_active_home(&tree, owner) else { continue };
+            if home.shown() { return; }
             let Ok(fresh) = ipc::window_tree(&mut stream).await else { return };
-            if !current() || sole_active_home(&fresh, owner) != Some((view, false)) { return; }
-            if matches!(ipc::present_owned(&mut stream, view, true).await, Ok(true))
+            if !current() || sole_active_home(&fresh, owner) != Some(home) { return; }
+            if matches!(ipc::fullscreen(&mut stream, home.view).await, Ok(true))
                 && let Ok(after) = ipc::window_tree(&mut stream).await
-                && sole_active_home(&after, owner) == Some((view, true))
+                && current()
+                && sole_active_home(&after, owner).is_some_and(|shown| shown.same_target(home) && shown.shown())
             {
-                tracing::debug!(con_id = view.id, "restore-home focus and fullscreen verified");
+                tracing::debug!(con_id = home.view.id, "restore-home focus and fullscreen verified");
             }
             return; // Never replay an ambiguous or rejected command.
         }
@@ -1191,30 +1261,58 @@ mod tests {
     #[test]
     fn delayed_exit_repair_requires_the_selected_singleton_native_home() {
         use serde_json::json;
+        let rect = json!({"x":0,"y":0,"width":1920,"height":1080});
         let home = json!({"id":7,"pid":57,"app_id":"SteamInRust","shell":"xdg_shell","type":"con",
-            "visible":true,"focused":false,"fullscreen_mode":0,"sticky":false,"scratchpad_state":"none",
-            "nodes":[],"floating_nodes":[]});
-        let tree = |node: serde_json::Value| json!({"type":"root","focus":[10],"nodes":[
-            {"type":"output","id":10,"focus":[11],"nodes":[
-                {"type":"workspace","id":11,"name":"1","nodes":[node],"floating_nodes":[]}]}]});
+            "visible":true,"focused":true,"fullscreen_mode":0,"sticky":false,"scratchpad_state":"none",
+            "rect":{"x":0,"y":54,"width":1920,"height":1026},"nodes":[],"floating_nodes":[]});
+        let tree = |node: serde_json::Value| {
+            let id = node["id"].clone();
+            json!({"type":"root","focus":[10],"nodes":[
+                {"type":"output","id":10,"name":"DSI-1","active":true,"current_workspace":"1","focus":[11],"nodes":[
+                    {"type":"workspace","id":11,"name":"1","output":"DSI-1","rect":rect,"layout":"stacked","focus":[id],"nodes":[node],"floating_nodes":[]}]}]})
+        };
+        let stack = |leaf: serde_json::Value| json!({"id":8,"type":"con","layout":"stacked","pid":null,
+            "app_id":null,"shell":null,"window":null,"sticky":false,"scratchpad_state":"none",
+            "focus":[7],"nodes":[leaf],"floating_nodes":[]});
         let view = focus::View { id: 7, pid: 57 };
-        assert_eq!(sole_active_home(&tree(home.clone()), 57), Some((view, false)));
+        let direct = sole_active_home(&tree(home.clone()), 57).unwrap();
+        assert_eq!(direct.view, view);
+        assert!(!direct.shown());
+        let nested = sole_active_home(&tree(stack(home.clone())), 57).unwrap();
+        assert_eq!(nested.view, view);
+        assert_eq!(nested.stacked_parent, Some(8));
+        assert!(!nested.shown());
+        assert!(!nested.same_target(direct)); // second read must match the path
         let mut ready = home.clone();
-        ready["focused"] = json!(true);
         ready["fullscreen_mode"] = json!(1);
-        assert_eq!(sole_active_home(&tree(ready), 57), Some((view, true)));
+        ready["rect"] = rect.clone();
+        let shown = sole_active_home(&tree(stack(ready)), 57).unwrap();
+        assert!(shown.shown() && nested.same_target(shown));
         let mut dialog = tree(home.clone());
         dialog["nodes"][0]["nodes"][0]["floating_nodes"] = json!([{"pid":58}]);
         assert_eq!(sole_active_home(&dialog, 57), None);
-        for (key, value) in [("pid",json!(58)), ("visible",json!(false)),
-                              ("shell",json!("xwayland")), ("sticky",json!(true))] {
+        for (key, value) in [("pid",json!(58)), ("visible",json!(false)), ("focused",json!(false)),
+                              ("shell",json!("xwayland")), ("sticky",json!(true)), ("scratchpad_state",json!("fresh"))] {
             let mut changed = home.clone();
+            changed[key] = value;
+            assert_eq!(sole_active_home(&tree(stack(changed)), 57), None);
+        }
+        for (key, value) in [("pid",json!(57)), ("app_id",json!("SteamInRust")), ("shell",json!("xdg_shell")),
+            ("layout",json!("splith")), ("sticky",json!(true)), ("scratchpad_state",json!("fresh")),
+            ("focus",json!([9])), ("floating_nodes",json!([{"id":9}]))] {
+            let mut changed = stack(home.clone());
             changed[key] = value;
             assert_eq!(sole_active_home(&tree(changed), 57), None);
         }
-        let mut away = tree(home);
+        let mut sibling = stack(home.clone());
+        sibling["nodes"].as_array_mut().unwrap().push(json!({"id":9,"pid":58,"visible":false}));
+        assert_eq!(sole_active_home(&tree(sibling), 57), None);
+        let mut away = tree(stack(home.clone()));
         away["nodes"][0]["focus"] = json!([12]);
         assert_eq!(sole_active_home(&away, 57), None);
+        let mut wrong_size = home.clone();
+        wrong_size["rect"]["height"] = json!(500);
+        assert_eq!(sole_active_home(&tree(stack(wrong_size)), 57), None);
     }
 
     #[test]
