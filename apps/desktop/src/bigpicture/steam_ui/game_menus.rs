@@ -2223,6 +2223,49 @@ fn public_version_order_is_stable_across_input_orders() {
     }
 }
 
+// The root viewport is in post-transform points. In fullscreen use its
+// actual dimensions even when the monitor reports the unrotated panel.
+#[cfg(any(test, target_os = "linux"))]
+fn resolution_output_pixels(root: &egui::ViewportInfo, ppp: f32) -> Option<(u32, u32)> {
+    let full = root.inner_rect.filter(|_| root.fullscreen == Some(true));
+    let size = full.map(|r| r.size()).or(root.monitor_size)? * ppp;
+    (size.is_finite() && size.min_elem() >= 1.0).then(|| (size.x.round() as u32, size.y.round() as u32))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn resolution_hint(mode: &str, direct: bool, monitor: impl FnOnce() -> Option<(u32, u32)>) -> Option<&'static str> {
+    if !direct {
+        return Some(t!("Requires Gamescope at launch"));
+    }
+    if matches!(mode, "Default" | "Native")
+        || monitor().is_some_and(|(w, h)| w > 0 && h > 0 && mode == format!("{w}x{h}"))
+    {
+        return None;
+    }
+    Some(t!("Saved, not applied. Adjust in-game."))
+}
+
+#[test]
+fn odin_direct_resolution_only_warns_for_unapplied_overrides() {
+    for mode in ["Default", "Native"] {
+        assert_eq!(resolution_hint(mode, true, || panic!("no size needed")), None);
+    }
+    let root = egui::ViewportInfo {
+        monitor_size: Some(vec2(720.0, 1280.0)),
+        inner_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+        fullscreen: Some(true),
+        ..Default::default()
+    };
+    let screen = || resolution_output_pixels(&root, 1.5);
+    assert_eq!(screen(), Some((1920, 1080)));
+    assert_eq!(resolution_hint("1920x1080", true, screen), None);
+    for mode in ["1280x720", "1280x800", "2560x1440", "1080x1920", "1680x1050"] {
+        assert_eq!(resolution_hint(mode, true, screen), Some(t!("Saved, not applied. Adjust in-game.")));
+    }
+    assert_eq!(resolution_hint("1920x1080", true, || None), Some(t!("Saved, not applied. Adjust in-game.")));
+    assert_eq!(resolution_hint("1280x720", false, screen), Some(t!("Requires Gamescope at launch")));
+}
+
 fn resolution_label(mode: &str) -> &str {
     match mode { "Default" => t!("Use global display setting"), "Native" => t!("Native display resolution"), other => other }
 }
@@ -4635,7 +4678,14 @@ fn draw_properties_inner(
             #[cfg(target_os = "linux")]
             if !f.app.demo && id != 0 {
                 let cfg = client::runtime_config::get(id);
-                let value = resolution_label(cfg.resolution_override.as_deref().unwrap_or("Default"));
+                let mode = cfg.resolution_override.as_deref().unwrap_or("Default");
+                let value = resolution_label(mode);
+                let hint = resolution_hint(mode, client::odin_sway_direct_resolution(), || {
+                    ui.ctx().input_for(egui::ViewportId::ROOT, |input| {
+                        let root = input.raw.viewports.get(&egui::ViewportId::ROOT)?;
+                        resolution_output_pixels(root, input.pixels_per_point())
+                    })
+                });
                 let resolution_id = Id::unique(("bp-manage-resolution", id));
                 if !compact && odin_body {
                     y += 14.0 * s;
@@ -4644,16 +4694,16 @@ fn draw_properties_inner(
                 let res_h = if !compact && odin_body { card_detail_h } else { row_h };
                 let resolution_hit = if compact {
                     form.text(ui, clip, Band::ResolutionTitle, t!("Maximum game resolution"), false, false);
-                    general_fold::resolution(ui, &mut bp.focus, resolution_id, form.rect(Band::Resolution), clip, value, unit)
+                    general_fold::resolution(ui, &mut bp.focus, resolution_id, form.rect(Band::Resolution), clip, (value, hint), unit)
                 } else if odin_body {
                     paint_properties_card_dropdown(
                         ui, &mut bp.focus, resolution_id,
                         Rect::from_min_size(pos2(left, y), vec2(width, res_h)), clip,
-                        t!("Maximum game resolution"), Some(t!("Requires Gamescope at launch")), value, s,
+                        t!("Maximum game resolution"), hint, value, s,
                     )
                 } else { primitives::sp_row_action(ui, &mut bp.focus, resolution_id,
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Maximum game resolution"),
-                    Some(t!("Requires Gamescope at launch")), Some(value), false, s).activated };
+                    hint, Some(value), false, s).activated };
                 let resolution_rect = if compact { form.rect(Band::Resolution) } else {
                     Rect::from_min_size(pos2(left, y), vec2(width, res_h))
                 };

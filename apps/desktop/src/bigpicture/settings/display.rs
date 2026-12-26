@@ -665,8 +665,13 @@ pub(super) fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game:
     } else {
         ("disp-resolution", t!("Resolution"))
     };
-    let note = if game { t!("Default maximum resolution for games on external displays; per-game settings take priority.") }
-        else { t!("Saved display preference; this does not change the active display mode.") };
+    let note = if !game {
+        t!("Saved display preference; this does not change the active display mode.")
+    } else if current != crate::app::ResolutionPreset::Default && client::odin_sway_direct_resolution() {
+        t!("External display preference saved but not applied. Adjust resolution in-game.")
+    } else {
+        t!("Default maximum resolution for games on external displays; per-game settings take priority.")
+    };
     choice(key, title, note, resolution_label(current, game).to_owned(),
         idx == 0, idx + 1 == RESOLUTION_PRESETS.len(),
         menu_step(RESOLUTION_PRESETS.map(|p| resolution_label(p, game)), Some(idx),

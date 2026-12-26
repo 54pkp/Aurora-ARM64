@@ -234,7 +234,7 @@ pub(super) fn resolution(
     id: Id,
     r: Rect,
     clip: Rect,
-    value: &str,
+    (value, hint): (&str, Option<&str>),
     s: f32,
 ) -> bool {
     let hit = body(ui, focus, id, r, clip);
@@ -262,22 +262,24 @@ pub(super) fn resolution(
     let label_w = (well.left() - x - 10.0 * s).max(1.0);
     paint::line(
         &p,
-        pos2(x, r.center().y - 10.0 * s),
+        pos2(x, if hint.is_some() { r.center().y - 10.0 * s } else { r.center().y }),
         Align2::LEFT_CENTER,
         t!("Maximum game resolution"),
         w::font(16.0 * s),
         SpPalette::FIELD_LABEL,
         label_w,
     );
-    paint::line(
-        &p,
-        pos2(x, r.center().y + 12.0 * s),
-        Align2::LEFT_CENTER,
-        t!("Requires Gamescope at launch"),
-        w::font(12.0 * s),
-        SpPalette::GREYNEUTRAL_11,
-        label_w,
-    );
+    if let Some(hint) = hint {
+        paint::line(
+            &p,
+            pos2(x, r.center().y + 12.0 * s),
+            Align2::LEFT_CENTER,
+            hint,
+            w::font(12.0 * s),
+            SpPalette::GREYNEUTRAL_11,
+            label_w,
+        );
+    }
     paint::line(
         &p,
         well.left_center() + vec2(14.0 * s, 0.0),

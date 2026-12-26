@@ -20,6 +20,7 @@ pub mod ipc;
 pub mod text_request;
 pub use launch::STANDALONE_ARM;
 pub use launch::armada_session;
+pub use launch::odin_sway_direct_resolution;
 pub use launch::device_emulation;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use launch::{compatibility_build, odin_display, previous_shortcut_prefix};

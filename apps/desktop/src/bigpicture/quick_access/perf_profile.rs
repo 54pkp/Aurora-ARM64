@@ -1713,7 +1713,9 @@ impl Panel {
             }
 
             let extra = self.active_extra(active_app);
-            if is_gamescope_session() {
+            if client::odin_sway_direct_resolution() {
+                rows.note(t!("Half-rate shading and scaling mode are unavailable in this session."));
+            } else if is_gamescope_session() {
                 if let Some(next_hrs) = qa_toggle(
                     rows,
                     step,
