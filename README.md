@@ -32,7 +32,7 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 
 ### Feature acceptance
 
-**Feature checks passed: 780/845 (92.3%).** 2 failed, 61 blocked, 2 untested. 0 unsupported checks are excluded.
+**Feature checks passed: 781/845 (92.4%).** 2 failed, 60 blocked, 2 untested. 0 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -45,8 +45,8 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | System controls, performance and suspend | 82 | 73 | 0 | 9 | 0 | 0 |
 | Store, social features and community | 79 | 72 | 0 | 7 | 0 | 0 |
 | Decky Loader and plugin UI host | 40 | 40 | 0 | 0 | 0 | 0 |
-| Plugin features and interoperability | 159 | 149 | 0 | 8 | 2 | 0 |
-| **Total** | 845 | 780 | 2 | 61 | 2 | 0 |
+| Plugin features and interoperability | 159 | 150 | 0 | 7 | 2 | 0 |
+| **Total** | 845 | 781 | 2 | 60 | 2 | 0 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 
