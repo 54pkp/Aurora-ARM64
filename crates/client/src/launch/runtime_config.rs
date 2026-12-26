@@ -1081,8 +1081,21 @@ impl PerGameDisplayPreferences {
 pub(crate) struct RuntimeFile {
     #[serde(flatten)]
     runtime: AppRuntimeConfig,
+    // Independent of compat_tool; a legacy full AppRuntimeConfig save must preserve it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_wine_field")]
+    wine_version: Option<String>,
     #[serde(default, skip_serializing_if = "PerGameDisplayPreferences::is_default", deserialize_with = "read_display_field")]
     display: PerGameDisplayPreferences,
+}
+
+fn read_wine_field<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<String>, D::Error> {
+    use serde_json::Value;
+    Ok(match <Value as serde::Deserialize>::deserialize(reader)? {
+        Value::Null => None,
+        Value::String(value) => Some(value),
+        // Malformed explicit preferences are not permission to run unconstrained.
+        _ => Some(String::new()),
+    })
 }
 
 fn read_display_field<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<PerGameDisplayPreferences, D::Error> {
@@ -1093,7 +1106,9 @@ fn read_display_field<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Per
 static FILE_UPDATE: Mutex<()> = Mutex::new(());
 static DISPLAY_CACHE: Mutex<BTreeMap<AppId, PerGameDisplayPreferences>> = Mutex::new(BTreeMap::new());
 
-fn read_runtime_file(path: &Path) -> std::io::Result<RuntimeFile> {
+fn read_runtime_file(path: &Path) -> std::io::Result<RuntimeFile> { read_runtime_file_inner(path, false) }
+
+fn read_runtime_file_inner(path: &Path, strict: bool) -> std::io::Result<RuntimeFile> {
     use std::io::{Error, ErrorKind};
     validate_app_config_path(path)?;
     let file = match open_regular_readonly_nofollow(path) {
@@ -1104,9 +1119,15 @@ fn read_runtime_file(path: &Path) -> std::io::Result<RuntimeFile> {
     };
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES { return Ok(RuntimeFile::default()); }
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return if strict { Err(ErrorKind::InvalidData.into()) } else { Ok(RuntimeFile::default()) };
+    }
     let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-    let mut file: RuntimeFile = serde_json::from_slice(payload).unwrap_or_default();
+    let mut file: RuntimeFile = match serde_json::from_slice(payload) {
+        Ok(file) => file,
+        Err(_) if strict => return Err(ErrorKind::InvalidData.into()),
+        Err(_) => RuntimeFile::default(),
+    };
     file.runtime = file.runtime.sanitized();
     Ok(file)
 }
@@ -1125,6 +1146,10 @@ pub fn load_from(base_dir: &Path, app_id: AppId) -> AppRuntimeConfig {
 // Serialize read/modify/replace transactions so legacy resolution/tool writes
 // cannot clobber a concurrent driver/display update (and vice versa).
 fn update_file(base_dir: &Path, app_id: AppId, apply: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<RuntimeFile> {
+    update_file_checked(base_dir, app_id, false, |file| { apply(file); Ok(()) })
+}
+
+fn update_file_checked(base_dir: &Path, app_id: AppId, strict: bool, apply: impl FnOnce(&mut RuntimeFile) -> std::io::Result<()>) -> std::io::Result<RuntimeFile> {
     use std::io::{Error, ErrorKind};
     // Even an explicit-base save/reset must not become an alternate disk
     // route while the private parent owns this process.
@@ -1132,10 +1157,10 @@ fn update_file(base_dir: &Path, app_id: AppId, apply: impl FnOnce(&mut RuntimeFi
     if app_id == 0 { return Err(Error::new(ErrorKind::InvalidInput, "invalid per-app config id")); }
     let _guard = FILE_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_path_in(base_dir, app_id);
-    let mut file = read_runtime_file(&path)?;
-    apply(&mut file);
+    let mut file = read_runtime_file_inner(&path, strict)?;
+    apply(&mut file)?;
     file.runtime = file.runtime.sanitized();
-    if file.runtime.is_default() && file.display.is_default() {
+    if file.runtime.is_default() && file.display.is_default() && file.wine_version.is_none() {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -1798,6 +1823,88 @@ fn publish_saved(app_id: AppId, normalized: &AppRuntimeConfig) {
     super::set_app_proton(app_id, normalized.compat_tool.clone());
     *super::MODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     crate::preferences_changed();
+}
+
+/// Display/consent state for the native per-game Wine picker. This is not a
+/// Proton selection; an existing explicit, registered ARM64 carrier is required.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WineVersionSnapshot {
+    pub current: Option<String>,
+    pub available: Vec<String>,
+    pub host: Option<String>,
+    app: AppId,
+    generation: Option<usize>,
+    artifact: Option<super::wine_version::Artifact>,
+}
+
+fn wine_scope(app: AppId) -> std::io::Result<Option<&'static Mutex<RuntimeFile>>> {
+    if app == 0 { return Err(std::io::ErrorKind::InvalidInput.into()); }
+    if crate::store::qa_play_active() { crate::store::qa_play_runtime(app).map(Some) } else { Ok(None) }
+}
+
+fn wine_snapshot_from(app: AppId, file: &RuntimeFile, generation: Option<usize>) -> WineVersionSnapshot {
+    let host = if generation.is_some() { file.runtime.compat_tool.clone() } else {
+        super::app_proton_in_memory(app).or_else(|| file.runtime.compat_tool.clone())
+    }.filter(|name| !is_reserved_tool_name(name));
+    let artifact = host.as_deref().and_then(super::wine_version::for_registered_host);
+    let available = artifact.iter().map(|a| a.version.clone()).collect();
+    WineVersionSnapshot { app, generation, current: file.wine_version.clone(), host, available, artifact }
+}
+
+pub fn wine_version_snapshot(app: AppId) -> std::io::Result<WineVersionSnapshot> {
+    let scope = wine_scope(app)?;
+    let generation = scope.map(|r| r as *const _ as usize);
+    let file = match scope {
+        Some(runtime) => runtime.lock().map_err(|_| std::io::ErrorKind::PermissionDenied)?.clone(),
+        None => read_runtime_file_inner(&config_path_in(&crate::store::config_dir_for_read(), app), true)?,
+    };
+    let snapshot = wine_snapshot_from(app, &file, generation);
+    if wine_scope(app)?.map(|r| r as *const _ as usize) != generation {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(snapshot)
+}
+
+pub fn set_wine_version_constraint(app: AppId, expected: &WineVersionSnapshot, version: Option<&str>)
+    -> std::io::Result<WineVersionSnapshot>
+{
+    use std::io::{Error, ErrorKind};
+    let scope = wine_scope(app)?;
+    let generation = scope.map(|r| r as *const _ as usize);
+    if expected.app != app || expected.generation != generation { return Err(ErrorKind::PermissionDenied.into()); }
+    let edit = |file: &mut RuntimeFile| -> std::io::Result<()> {
+        let current = wine_snapshot_from(app, file, generation);
+        if &current != expected { return Err(Error::new(ErrorKind::InvalidData, "Wine selection changed; refresh.")); }
+        if version.is_some_and(|v| !current.available.iter().any(|actual| actual == v)) {
+            return Err(Error::new(ErrorKind::InvalidInput, "Wine version is not verified for this Proton."));
+        }
+        if wine_scope(app)?.map(|r| r as *const _ as usize) != generation { return Err(ErrorKind::PermissionDenied.into()); }
+        file.wine_version = version.map(str::to_owned);
+        Ok(())
+    };
+    if let Some(runtime) = scope {
+        let mut file = runtime.lock().map_err(|_| ErrorKind::PermissionDenied)?;
+        edit(&mut file)?;
+    } else {
+        update_file_checked(&crate::store::config_dir(), app, true, edit)?;
+    }
+    *super::MODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::preferences_changed();
+    let saved = wine_version_snapshot(app)?;
+    if saved.generation != generation || saved.host != expected.host || saved.current.as_deref() != version
+        || (version.is_some() && saved.artifact != expected.artifact) {
+        return Err(Error::new(ErrorKind::InvalidData, "Could not verify Wine selection readback."));
+    }
+    Ok(saved)
+}
+
+// Don't resolve or open any tool on the normal, unset path.
+pub(super) fn required_wine_version(app: AppId) -> std::io::Result<Option<String>> {
+    if app == 0 { return Ok(None); }
+    if let Some(runtime) = wine_scope(app)? {
+        return Ok(runtime.lock().map_err(|_| std::io::ErrorKind::PermissionDenied)?.wine_version.clone());
+    }
+    Ok(read_runtime_file_inner(&config_path_in(&crate::store::config_dir_for_read(), app), true)?.wine_version)
 }
 
 /// Update and persist only the per-game compatibility tool override.
@@ -4148,6 +4255,37 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(load_runtime_display_from(base, 19), (cfg, original));
         assert_eq!(std::fs::read_dir(base.join("app-config")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn w127_wine_version_survives_legacy_edits_and_clears_only_its_own_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let id = 110;
+        let kept = AppRuntimeConfig { compat_tool: Some("explicit-arm64-host".into()), ..Default::default() };
+        let path = config_path_in(base, id);
+        update_file_checked(base, id, true, |file| { file.wine_version = Some("11.0".into()); Ok(()) }).unwrap();
+        save_to(base, id, &kept).unwrap();
+        assert_eq!(read_runtime_file_inner(&path, true).unwrap().wine_version.as_deref(), Some("11.0"));
+        let original = std::fs::read(&path).unwrap();
+        assert!(update_file_checked(base, id, true, |_| Err(std::io::ErrorKind::InvalidData.into())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        update_file_checked(base, id, true, |file| { file.wine_version = None; Ok(()) }).unwrap();
+        assert_eq!(load_from(base, id), kept);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("wine_version"));
+        assert!(!config_path_in(base, id + 1).exists());
+    }
+
+    #[test]
+    fn w127_unknown_and_malformed_wine_are_not_a_silent_default() {
+        let malformed: RuntimeFile = serde_json::from_str(r#"{"wine_version":42}"#).unwrap();
+        assert_eq!(malformed.wine_version.as_deref(), Some(""));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = config_path_in(tmp.path(), 10);
+        assert!(read_runtime_file_inner(&path, true).unwrap().wine_version.is_none());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert!(read_runtime_file_inner(&path, true).is_err());
     }
 
     #[test]

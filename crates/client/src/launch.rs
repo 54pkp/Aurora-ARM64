@@ -72,6 +72,12 @@ pub(crate) fn checked_mode_for_launch(
     if odin_launch::private_play_root(app.app_id)?.is_some() && mode != LaunchMode::Aurora {
         return Err(odin_launch::PRIVATE_PLAY.into());
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if matches!(mode, LaunchMode::OfficialSteam { .. } | LaunchMode::HeadlessHost { .. })
+        && runtime_config::required_wine_version(app.app_id).map_err(|_| wine_version::DENIED)?.is_some() {
+        // Keep anti-cheat protection; never hand the constraint to an unverifiable external host.
+        return Err(wine_version::DENIED.into());
+    }
     Ok(mode)
 }
 
@@ -1304,6 +1310,10 @@ pub fn spawn(
     let connect = safe_connect_args(&args.connect)?;
     let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let wine_pin = wine_version::binding(app.app_id)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    wine_version::check_options(wine_pin.as_ref(), &opts)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
     #[allow(unused_mut)]
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
@@ -1336,6 +1346,8 @@ pub fn spawn(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
     bind_launch_generation(&mut cmd, app.app_id, args.generation.as_ref());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    wine_version::recheck(app.app_id, wine_pin.as_ref(), &cmd)?;
     cmd.spawn().map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
@@ -1726,6 +1738,10 @@ pub fn spawn_with_steamclient(
     let connect = safe_connect_args(&args.connect)?;
     let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let wine_pin = wine_version::binding(app.app_id)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    wine_version::check_options(wine_pin.as_ref(), &opts)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
     // session's optional initializer cannot carry a construction error. Refuse
     // an uninitialized private prefix before constructing the game command.
@@ -1866,6 +1882,8 @@ pub fn spawn_with_steamclient(
         plan.verify_private_game_command(&cmd, app, install_dir)?;
         linux::verify_private_child(&cmd, root, app.app_id, &plan.cwd(install_dir))?;
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    wine_version::recheck(app.app_id, wine_pin.as_ref(), &cmd)?;
     cmd.spawn().map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
@@ -5621,6 +5639,7 @@ pub mod proton_preflight;
 mod private_arm64;
 pub use proton_preflight::{format_missing_compat_tool, missing_compat_tool_name};
 pub mod runtime_config;
+mod wine_version;
 pub mod armada_session;
 
 #[cfg(target_os = "linux")]
@@ -5825,7 +5844,10 @@ mod linux {
     }
 
     pub fn plan(app: &OwnedApp, install_dir: &Path) -> Result<Plan, String> {
-        plan_at(app, install_dir, local::find_steam_root(), super::app_proton(app.app_id), super::proton_override())
+        let plan = plan_at(app, install_dir, local::find_steam_root(), super::app_proton(app.app_id), super::proton_override())?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        super::wine_version::validate_plan(app.app_id, plan.tool.as_ref(), plan.runtime.as_deref())?;
+        Ok(plan)
     }
 
     fn installed(install_dir: &Path, opt: &LaunchOption) -> bool {
@@ -6891,6 +6913,8 @@ mod linux {
         /// A pending installer can outlive a removable library or runtime.
         /// Re-check before the first write and never change the selected tool.
         fn prepare_prefix(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            super::wine_version::validate_plan(app.app_id, Some(tool), self.runtime.as_deref())?;
             if super::STANDALONE_ARM {
                 odin_launch::validate(&self.option, install_dir)?;
                 odin_launch::check_tool_script(&tool.script(), self.runtime.is_none())?;

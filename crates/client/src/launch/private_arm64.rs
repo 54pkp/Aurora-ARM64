@@ -113,7 +113,14 @@ fn pin_file(path: &Path, executable: bool) -> Result<(Stamp, Vec<u8>), String> {
     Ok((Stamp { digest: Some(digest), ..before }, bytes))
 }
 
-fn native_payload(bytes: &[u8]) -> bool {
+pub(super) fn native_payload(bytes: &[u8]) -> bool { arm64_image(bytes, true) }
+
+/// A shared ntdll.so has no required entry point, but still needs real file-backed code.
+pub(super) fn shared_payload(bytes: &[u8]) -> bool {
+    bytes.get(16..18) == Some(&[3, 0][..]) && arm64_image(bytes, false)
+}
+
+fn arm64_image(bytes: &[u8], require_entry: bool) -> bool {
     // Require a complete, loadable ELF64 little-endian image with an
     // executable PT_LOAD segment, not merely an invented machine header.
     if bytes.len() < 64 || bytes[..7] != *b"\x7fELF\x02\x01\x01"
@@ -128,7 +135,7 @@ fn native_payload(bytes: &[u8]) -> bool {
     let Some(end) = count.checked_mul(56).and_then(|len| offset.checked_add(len)) else { return false; };
     if count == 0 || end > bytes.len() { return false; }
     let entry = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-    if entry == 0 || entry % 4 != 0 { return false; }
+    if require_entry && (entry == 0 || entry % 4 != 0) { return false; }
     let Some(entry_end) = entry.checked_add(4) else { return false; };
     let mut executable_entry = false;
     for p in bytes[offset..end].chunks_exact(56) {
@@ -145,7 +152,9 @@ fn native_payload(bytes: &[u8]) -> bool {
         { return false; }
         // One complete instruction at the actual e_entry must be backed by
         // the executable load segment's file bytes, not BSS or another segment.
-        if p[4] & 1 != 0 && entry >= vaddr && entry_end <= backed_end { executable_entry = true; }
+        if p[4] & 1 != 0 && file_len >= 4 && (!require_entry || (entry >= vaddr && entry_end <= backed_end)) {
+            executable_entry = true;
+        }
     }
     executable_entry
 }
