@@ -3876,6 +3876,7 @@ mod tests {
             compositor.write_all(&event("close", &main)).await.unwrap();
             // First tree guards generic Home restore; the remaining actual
             // launcher makes it ineligible. The scheduled action rechecks twice.
+            let uncovered = ws(&lowered, &[small.clone(), tiny.clone()]);
             for _ in 0..3 { ipc_exchange(&mut control, GET_TREE, "", &uncovered).await; }
             ipc_exchange(&mut control, RUN_COMMAND, "[con_id=9 pid=1479192] border none, focus", &ok).await;
             compositor.write_all(&event("close", &small)).await.unwrap();
