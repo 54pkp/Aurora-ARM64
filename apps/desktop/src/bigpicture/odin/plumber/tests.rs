@@ -141,6 +141,7 @@ async fn session_routes_after_capture_and_restores_on_parent_disconnect() {
         signal(&server, "ui_guide", 1.0).await;
         signal(&server, "ui_guide", 0.0).await;
         assert_eq!(app.read_u8().await.unwrap(), TAKING);
+        assert_eq!(app.read_u8().await.unwrap(), CAPTURED);
         assert_eq!(app.read_u8().await.unwrap(), Key::Guide as u8);
         assert_eq!(device.0.lock().unwrap().mode, ON);
         app.write_u8(MAPPED).await.unwrap();
@@ -159,6 +160,7 @@ async fn session_routes_after_capture_and_restores_on_parent_disconnect() {
         signal(&server, "ui_quick", 1.0).await;
         signal(&server, "ui_quick", 0.0).await;
         assert_eq!(app.read_u8().await.unwrap(), TAKING);
+        assert_eq!(app.read_u8().await.unwrap(), CAPTURED);
         assert_eq!(app.read_u8().await.unwrap(), Key::Quick as u8);
         app.shutdown().await.unwrap();
     };
@@ -363,6 +365,7 @@ async fn abnormal_menu_crash_resync_immediately_restores_intercept_mode_zero() {
         signal(&server, "ui_guide", 1.0).await;
         signal(&server, "ui_guide", 0.0).await;
         assert_eq!(app.read_u8().await.unwrap(), TAKING);
+        assert_eq!(app.read_u8().await.unwrap(), CAPTURED);
         assert_eq!(app.read_u8().await.unwrap(), Key::Guide as u8);
         assert_eq!(device.0.lock().unwrap().mode, ON);
         app.write_u8(MAPPED).await.unwrap();
@@ -401,6 +404,7 @@ async fn wave1a_profile_osk_acquires_before_sending_only_keyboard() {
         wait_for(&device, |m| m.path.is_empty()).await;
         signal(&server, "ui_osk", 1.0).await;
         assert_eq!(app.read_u8().await.unwrap(), TAKING);
+        assert_eq!(app.read_u8().await.unwrap(), CAPTURED);
         assert_eq!(app.read_u8().await.unwrap(), Key::Keyboard as u8);
         signal(&server, "ui_osk", 1.0).await;
         signal(&server, "ui_osk", 0.0).await;
@@ -553,4 +557,31 @@ fn w2a_shadow_x_inside_the_guide_release_window_beats_the_menu_once() {
     assert_eq!(gate.target_x_shadow(true, x), Step::Key(Key::Keyboard));
     assert_eq!(gate.profile_event("ui_osk", 1.0, x + Duration::from_millis(2)), Step::Ignore);
     assert_eq!(gate.due(release + GUIDE_CHORD_WINDOW), Step::Ignore);
+}
+
+#[tokio::test]
+async fn menu_navigation_programmatic_acquire_readback_and_loss() {
+    let (_daemon, _server, mut lease, device) = setup().await.unwrap();
+    let (mut app, guard) = UnixStream::pair().unwrap();
+    let client = async {
+        wait_for(&device, |m| m.path.is_empty()).await;
+        app.write_u8(ACQUIRE).await.unwrap();
+        assert_eq!(app.read_u8().await.unwrap(), TAKING);
+        assert_eq!(app.read_u8().await.unwrap(), CAPTURED);
+        assert_eq!(device.0.lock().unwrap().mode, ON);
+        // Host activation overlapping a direct chord reconfirms without
+        // starting another epoch or writing the mode a second time.
+        app.write_u8(ACQUIRE).await.unwrap();
+        assert_eq!(app.read_u8().await.unwrap(), CAPTURED);
+        app.write_u8(MAPPED).await.unwrap();
+        device.0.lock().unwrap().mode = 0;
+        assert!(app.read_u8().await.is_err());
+    };
+    let (result, _) = timeout(Duration::from_secs(8), async { tokio::join!(lease.run(guard), client) })
+        .await.unwrap();
+    assert_eq!(result.unwrap_err().to_string(), "menu capture lost");
+    lease.restore().await.unwrap();
+    let state = device.0.lock().unwrap();
+    assert_eq!(state.mode, 0);
+    assert_eq!(state.writes, ["temporary", "mode 3", "original"]);
 }

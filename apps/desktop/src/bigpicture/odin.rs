@@ -456,6 +456,8 @@ struct Drawer {
     sheet: Box<BigPicture>,
     qa_qam: qa_state::LayerQam,
     keyboard_focus: Option<bool>,
+    navigation: Option<odin_layer::Navigation>,
+    navigation_owner: Option<KeyboardOwner>,
     switched_window_revision: Option<u64>,
     // Fence text drafts to the same account *and* game launch, even on a
     // rapid restart with the same AppID and window title.
@@ -913,6 +915,8 @@ impl Drawer {
             warm,
             parked: false,
             bridge_owned,
+            navigation: None,
+            navigation_owner: None,
             bridge_capture: None,
             replacement_capture: None,
             switched_window_revision: None,
@@ -1031,7 +1035,9 @@ impl Drawer {
                 Ok(Message::KeyboardFocus(focus)) => {
                     // The game text editor intentionally leaves focus with
                     // the game and uses text-input-v3 activation instead.
-                    if !self.closing && self.editor.is_none() {
+                    if !self.closing && self.editor.is_none()
+                        && !self.navigation.as_ref().is_some_and(odin_layer::Navigation::granted)
+                    {
                         self.keyboard_focus = focus;
                         if focus == Some(false) {
                             self.qa_qam.clear();
@@ -1542,6 +1548,7 @@ impl Drawer {
         let floating_placement = self.editor.as_ref().and_then(game_keyboard::Editor::used_floating_placement);
         let submitted = self.runtime.as_mut().is_some_and(|rt| {
             rt.host.submit(odin_layer::Frame {
+                navigation: self.navigation.clone(),
                 layout_size: [w, h],
                 floating_placement,
                 primitives,
@@ -1996,6 +2003,7 @@ impl ToastOverlay {
         };
         self.slot = false;
         let submitted = self.host.submit(odin_layer::Frame {
+            navigation: None,
             layout_size: [w, h],
             floating_placement: None,
             primitives,
@@ -2578,7 +2586,32 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 send_steamworks_text_reply(&app.client, reply);
             }
         }
-        let live = drawer.draw(main, &mut bp, app, &mut actions, probe);
+        // A programmatic Guide/QAM may arrive before the guard's ACQUIRE
+        // readback. Defer the first buffer briefly without blocking egui.
+        // Never upgrade an already-submitted Exclusive surface mid-flight.
+        let mut wait_for_capture = false;
+        if !drawer.closing && !drawer.submitted && drawer.editor.is_none() && drawer.navigation.is_none()
+            && !probe && !layer.paused && can_open_overlay && bridge_owned
+            && current_owner.1 && current_owner.0 != 0
+            && let Playback::Steam(id) = playing
+            && app.state.playing == Some(id)
+            && let Some(bridge) = layer.controller.as_ref()
+        {
+            if let Some(ticket) = bridge.navigation((current_owner.0, id, current_owner.2), drawer.bridge_capture.as_ref()) {
+                drawer.navigation = Some(ticket);
+                drawer.navigation_owner = Some(current_owner);
+            } else if drawer.bridge_capture.is_none() && drawer.started.elapsed() < Duration::from_millis(240) {
+                main.request_repaint_after_for(Duration::from_millis(12), ViewportId::ROOT);
+                wait_for_capture = true;
+            }
+        }
+        if !drawer.closing && drawer.navigation.as_ref().is_some_and(|ticket| {
+            !ticket.live() || !bridge_owned || layer.controller.is_none() || layer.paused || !can_open_overlay
+                || drawer.navigation_owner != Some(current_owner) || playing != Playback::Steam(ticket.game.1) || app.state.playing != Some(ticket.game.1)
+        }) && let Some(reply) = drawer.close(None) {
+            send_steamworks_text_reply(&app.client, reply);
+        }
+        let live = wait_for_capture || drawer.draw(main, &mut bp, app, &mut actions, probe);
         drawer.publish_refusal(&mut layer.failed_draft, main, app);
         if !live {
             let mut retired = layer.drawer.take().expect("the drawn drawer is still owned here");
@@ -2625,7 +2658,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                     // Leave the OSK handoff, activation and capture release unchanged.
                     let switched = was_closing
                         && retired.switched_window_revision == Some(app.state.playing_revision);
-                    if !probe && !switched {
+                    if !probe && !switched && !retired.navigation.as_ref().is_some_and(odin_layer::Navigation::granted) {
                         let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
                     }
                 }
@@ -3263,6 +3296,8 @@ mod tests {
             warm: false,
             parked: false,
             bridge_owned: false,
+            navigation: None,
+            navigation_owner: None,
             bridge_capture: None,
             replacement_capture: None,
             switched_window_revision: None,

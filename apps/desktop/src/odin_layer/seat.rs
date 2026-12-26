@@ -169,6 +169,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         if s.seat.keyboard.as_ref() != Some(keyboard) {
             return;
         }
+        if s.navigation.active() {
+            // An actual Enter contradicts a no-focus lease. Never combine
+            // input from the game seat and the navigation protocol.
+            if matches!(event, wl_keyboard::Event::Enter { .. }) { s.navigation.revoke(); }
+            return;
+        }
         match event {
             wl_keyboard::Event::Enter { .. } => return s.keyboard_focus(Some(true)),
             wl_keyboard::Event::Leave { .. } => return s.keyboard_focus(Some(false)),

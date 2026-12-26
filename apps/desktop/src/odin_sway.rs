@@ -738,6 +738,11 @@ async fn run_drm_attempt(
         .env_remove(COMPOSITOR_ENV)
         .env_remove(MENU_CONTROLLER_ENV);
     apply_titleless_stacks(&mut cmd, settings);
+    // A private Sway extension, never a protocol offered by the desktop.
+    cmd.env_remove("WLR_ODIN_MENU_NAV");
+    if settings.lab.is_some() && !settings.headless && !settings.stock && exe.is_absolute() {
+        cmd.env("WLR_ODIN_MENU_NAV", "1");
+    }
     apply_placeholder_deferral(&mut cmd, settings.headless, env::var_os(DEFER_PLACEHOLDER).as_deref());
     if settings.headless {
         cmd.env("WLR_BACKENDS", "headless")
@@ -830,6 +835,8 @@ async fn run_drm_attempt(
             .env_remove("WLR_ODIN_SCANOUT_ROTATION")
             .env_remove("WLR_ODIN_TRACE_FLIPS")
             .env_remove(TITLELESS_STACKS)
+            .env_remove("WLR_ODIN_MENU_NAV")
+            .env_remove(EXE)
             .env_remove(DEFER_PLACEHOLDER)
             .env_remove(PARK_SPLIT)
             .env_remove("DISPLAY")

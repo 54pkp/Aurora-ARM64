@@ -1,6 +1,8 @@
 //! On-demand layer-shell surface for game-mode menus. The compositor must
 //! stop seeing the layer when it closes, including if the frontend goes away.
 mod egl;
+mod navigation;
+pub(crate) use navigation::Navigation;
 mod seat;
 pub(crate) mod text;
 use crate::odin_sway::text_target::{FloatingPlacement, Guard, Owner};
@@ -50,6 +52,7 @@ impl Wake {
 }
 
 pub(crate) struct Frame {
+    pub navigation: Option<Navigation>,
     pub layout_size: [u32; 2],
     pub floating_placement: Option<FloatingPlacement>,
     pub ppp: f32,
@@ -168,6 +171,7 @@ impl Host {
             repaint: Wake::new(&repaint),
             phase: WorkerPhase::Active,
             surface_epoch: 0,
+            navigation: Default::default(),
             first_menu_callback: false,
             menu_keyboard_entered: std::cell::Cell::new(false),
             menu_keyboard_revoked: std::cell::Cell::new(false),
@@ -292,6 +296,7 @@ struct State {
     repaint: Wake,
     phase: WorkerPhase,
     surface_epoch: u64,
+    navigation: navigation::Route,
     first_menu_callback: bool,
     // Actual keyboard Enter/Leave of our native menu surface. A former
     // exclusive lease cannot be revived when another layer takes the seat.
@@ -707,6 +712,11 @@ fn worker(
         // an explicit hide. Propagate it only after the native owners retire.
         let active_result: Result<()> = (|| 'active: loop {
             queue.dispatch_pending(state)?;
+            if state.navigation.revoked() {
+                eprintln!("aurora-layer: native menu navigation revoked");
+                shutdown = true;
+                break 'active Ok(());
+            }
             if state.closed {
                 shutdown = true;
                 break 'active Ok(());
@@ -903,6 +913,32 @@ fn worker(
                         state.send(Message::Redraw);
                         continue;
                     }
+                    // ACQUIRE is allowed only after the empty configure commit
+                    // and before the first real buffer. A denied or absent
+                    // protocol retains the normal exclusive keyboard policy.
+                    if !has_buffer && namespace == "aurora-game-menu"
+                        && let Some(ticket) = frame.navigation.as_ref().filter(|t| t.live())
+                        && let Some(pid) = crate::odin_sway::text_target::ManagedMenuFullscreen::navigation_peer(
+                            fullscreen_return.as_ref(), conn.as_fd().as_raw_fd(), ticket.game,
+                        )
+                        && ticket.live()
+                        && let Ok(menu) = globals.bind::<navigation::Menu, _, _>(&q, 1..=1, state.surface_epoch)
+                    {
+                        menu.acquire(&surface, pid, ticket.game.1);
+                        state.navigation.binding = Some((menu, ticket.clone()));
+                        queue.roundtrip(state)?;
+                        if state.navigation.active() {
+                            fullscreen_return = None;
+                            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                            eprintln!("aurora-layer: native menu navigation granted");
+                        } else {
+                            state.navigation.destroy();
+                        }
+                    }
+                    if state.closed || state.navigation.revoked() {
+                        shutdown = true;
+                        break 'active Ok(());
+                    }
                     surface.frame(&q, state.surface_epoch);
                     // Only the isolated test drawer supplies a label. Normal sessions
                     // incur no feedback objects, per-frame logging or capture.
@@ -999,6 +1035,7 @@ fn worker(
             // EGL before either Wayland object can be destroyed.
             drop(renderer.take());
         }
+        state.navigation.destroy();
         layer.destroy();
         surface.destroy();
         drop(layer);
@@ -1251,6 +1288,7 @@ mod tests {
 
     fn dummy_frame() -> Frame {
         Frame {
+            navigation: None,
             layout_size: [1920, 1080],
             floating_placement: None,
             ppp: 1.5,

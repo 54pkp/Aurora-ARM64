@@ -1529,6 +1529,12 @@ pub(super) struct MenuFullscreen {
     path: Vec<u64>,
 }
 
+impl MenuFullscreen {
+    pub(super) fn owns_game(&self, app: u32, launcher: u32) -> bool {
+        self.process.scope.rsplit('/').next().and_then(|unit| launch_unit_id(unit, launcher)) == Some(app)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MenuPhase { Before, Exclusive, Returned }
 
@@ -1539,7 +1545,21 @@ pub(super) fn managed_menu_scene(
     tree: &Value, launcher: u32, known: Option<&MenuFullscreen>, phase: MenuPhase,
     identify: impl Fn(u32) -> Option<Process>,
 ) -> Option<MenuFullscreen> {
-    let ws = super::ipc::active_workspace_one(tree)?;
+    menu_scene_on(tree, super::ipc::active_workspace_one(tree)?, launcher, known, phase, identify)
+}
+
+pub(super) fn navigation_scene(
+    tree: &Value, socket: &std::path::Path, peer: u32, game: (u64, u32, u64), known: Option<&MenuFullscreen>,
+) -> Option<MenuFullscreen> {
+    let ws = super::ipc::nested::menu_workspace(tree, socket, peer, game)?;
+    let launcher = std::process::id();
+    menu_scene_on(tree, ws, launcher, known, MenuPhase::Before, |pid| process(pid, launcher))
+}
+
+fn menu_scene_on(
+    tree: &Value, ws: &Value, launcher: u32, known: Option<&MenuFullscreen>, phase: MenuPhase,
+    identify: impl Fn(u32) -> Option<Process>,
+) -> Option<MenuFullscreen> {
     let workspace = ws["id"].as_u64()?;
     let mut focused = Vec::new();
     let mut invalid_fullscreen = false;

@@ -248,7 +248,11 @@ fn verify_window_peer(cc: &eframe::CreationContext<'_>, expected: u32) -> std::i
     // SAFETY: winit owns this borrowed wl_display for the entire call. No
     // dispatch, roundtrip, new socket, fallback to an ambient path or fd close.
     let backend = unsafe { wayland_backend::client::Backend::from_foreign_display(handle.display.as_ptr().cast()) };
-    let fd = backend.poll_fd().as_raw_fd();
+    verify_sway_fd(backend.poll_fd().as_raw_fd(), expected)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn verify_sway_fd(fd: std::os::fd::RawFd, expected: u32) -> std::io::Result<()> {
     let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: kernel writes at most len bytes into this correctly sized value.

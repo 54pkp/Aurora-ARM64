@@ -2115,6 +2115,22 @@ pub(crate) mod nested {
         let _ = SESSION.set(Session { socket, peer, identity, state: Mutex::default() });
     }
 
+    // Only an observation for this launch. Never extend the output set
+    // used by the DRM observer, focus commands, or fullscreen restoration.
+    pub(in crate::odin_sway) fn menu_workspace<'a>(
+        tree: &'a Value, socket: &std::path::Path, peer: u32, game: (u64, u32, u64),
+    ) -> Option<&'a Value> {
+        let session = SESSION.get()?;
+        if session.peer != peer || std::path::Path::new(&session.socket) != socket
+            || identity(peer).as_ref() != Some(&session.identity)
+        { return None; }
+        let state = session.state.lock().ok()?;
+        if state.layers == 0 || state.active != Some(game) { return None; }
+        let bound = state.home.as_ref()?;
+        if nested_home(tree, std::process::id()).as_ref() != Some(bound) { return None; }
+        workspace_on(tree, Some(&bound.output))
+    }
+
     // One bounded IPC exchange per event, off the paint and layer workers.
     // No timer to wait for a preferred tree, no subscription or retries.
     fn exchange(session: &'static Session, job: impl AsyncFnOnce(UnixStream) + Send + 'static) {

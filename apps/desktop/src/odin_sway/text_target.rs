@@ -707,6 +707,43 @@ impl ManagedMenuFullscreen {
         Some(Self { rt, session, original, dropped_under_layer: false })
     }
 
+    /// Only a PID crosses this boundary. A nested output is never allowed
+    /// to mint a fullscreen restoration lease or issue a focus command.
+    pub(crate) fn navigation_peer(
+        physical: Option<&Self>, fd: std::os::fd::RawFd, game: (u64, u32, u64),
+    ) -> Option<u32> {
+        let launcher = std::process::id();
+        let (owner, app, _) = game;
+        if owner == 0 || app == 0
+            || !matches!(env::var("AURORA_COMPOSITOR").as_deref(), Ok("sway" | "sway-vk"))
+        { return None; }
+        let session = Session::current(Owner::Game(app)).ok()?;
+        let peer = session.compositor.try_into().ok()?;
+        crate::odin_session::verify_sway_fd(fd, peer).ok()?;
+        let nested = env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("nested");
+        let rt = Builder::new_current_thread().enable_io().enable_time().build().ok()?;
+        rt.block_on(async {
+            timeout(Duration::from_millis(250), async {
+                let mut s = session.connect(&session.path).await.ok()?;
+                if !ipc::one_seat(&mut s).await.ok()? { return None; }
+                let proof = if nested {
+                    let first = focus::navigation_scene(&ipc::window_tree(&mut s).await.ok()?,
+                        &session.path, peer, game, None)?;
+                    focus::navigation_scene(&ipc::window_tree(&mut s).await.ok()?,
+                        &session.path, peer, game, Some(&first))?
+                } else {
+                    let prior = physical?;
+                    if prior.session.compositor != session.compositor || prior.session.path != session.path {
+                        return None;
+                    }
+                    focus::managed_menu_scene(&ipc::window_tree(&mut s).await.ok()?, launcher,
+                        Some(&prior.original), focus::MenuPhase::Before, |pid| focus::process(pid, launcher))?
+                };
+                proof.owns_game(app, launcher).then_some(proof.game.pid)
+            }).await.ok().flatten()
+        })
+    }
+
     /// The Wayland worker calls this only while its own mapped exclusive
     /// keyboard still has a real Enter and no intervening Leave. No mutation.
     pub(crate) fn before_unmap(&mut self) {

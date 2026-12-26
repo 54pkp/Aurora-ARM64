@@ -384,6 +384,8 @@ pub(super) const INVALIDATED: u8 = 209;
 pub(super) const RETIRE: u8 = 210;
 // Programmatic drawer open (e.g. Steamworks OSK) requests gamepad interception.
 pub(super) const ACQUIRE: u8 = 211;
+// Separate from TAKING (crash recovery intent), MAPPED and ACK (drawing).
+pub(super) const CAPTURED: u8 = 212;
 const MAX_RECEIPT: usize = 8192;
 
 #[cfg(test)]
@@ -1145,6 +1147,10 @@ impl Lease {
         let mut retiring = false;
         let mut needs_rebind = false;
         let mut cutoff = None;
+        // A service restart is signalled, but another owner can also drop
+        // interception without replacing the service. Check only during a
+        // live capture, on the guard's existing private D-Bus connection.
+        let mut next_check = Instant::now();
         loop {
             let next = gate.deadline();
             let step = tokio::select! {
@@ -1167,6 +1173,9 @@ impl Lease {
                         &mut retiring, &mut guide_logged_down, || gate.invalidate());
                     target_pad = None;
                     shadow_retry = None;
+                    if self.owns_mode {
+                        timeout(Duration::from_secs(1), channel.write_u8(RELEASED)).await??;
+                    }
                     self.owns_mode = false;
                     if new_owner.is_empty() {
                         // Service stopped (e.g. systemctl restart or sleep bounce);
@@ -1275,9 +1284,29 @@ impl Lease {
                         gate.closed(Instant::now())
                     }
                     Ok(CLOSED)=>gate.closed(Instant::now()),
-                    Ok(ACQUIRE)=>apply_acquire_command(&mut gate, paused, needs_rebind, &mut retiring, Instant::now()),
+                    Ok(ACQUIRE) => {
+                        let step = apply_acquire_command(&mut gate, paused, needs_rebind, &mut retiring, Instant::now());
+                        // A concurrent direct Guide may have acquired the guard
+                        // already. Reconfirm ownership without a second write.
+                        if step == Step::Ignore && !paused && !needs_rebind && self.owns_mode && gate.is_captured() {
+                            let state = timeout(Duration::from_millis(350), self.current()).await??;
+                            if !self.owns(&state) || state.mode != ON || !state.usable_targets() {
+                                return Err("menu capture lost".into());
+                            }
+                            timeout(Duration::from_secs(1), channel.write_u8(CAPTURED)).await??;
+                        }
+                        step
+                    }
                     _=>return Ok(()),
                 },
+                _ = tokio::time::sleep_until(next_check.into()), if self.owns_mode && !retiring && gate.is_captured() => {
+                    let state = timeout(Duration::from_millis(350), self.current()).await??;
+                    if !self.owns(&state) || state.mode != ON || !state.usable_targets() {
+                        return Err("menu capture lost".into());
+                    }
+                    next_check = Instant::now() + Duration::from_millis(500);
+                    continue;
+                }
                 _=async{
                     match next{
                         Some(at)=>tokio::time::sleep_until(at.into()).await,
@@ -1336,10 +1365,15 @@ impl Lease {
                 },
             };
             let step = if step == Step::Acquire {
-                confirm_capture(
+                let confirmed = confirm_capture(
                     self.capture(true, Some(&mut channel)), !paused && !needs_rebind && !retiring,
                     &mut gate, &mut target_pad, &mut shadow_retry,
-                ).await?
+                ).await?;
+                // On this ordered channel only a successful interception
+                // readback can authorize the menu, including ACQUIRE opens.
+                timeout(Duration::from_secs(1), channel.write_u8(CAPTURED)).await??;
+                next_check = Instant::now() + Duration::from_millis(500);
+                confirmed
             } else {
                 step
             };

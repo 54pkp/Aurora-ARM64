@@ -60,6 +60,7 @@ fn observe_capture(capture: &mut Option<CaptureEpoch>, code: u8) {
 
 enum Event {
     Ready,
+    Captured(CaptureEpoch),
     Invalidated,
     Press(u8, Option<CaptureEpoch>),
     Ended,
@@ -158,6 +159,7 @@ struct Reset {
     map_after_acquire: bool,
     phase: MapPhase,
     opening_epoch: Option<CaptureEpoch>,
+    confirmed: Option<CaptureEpoch>,
 }
 
 impl Reset {
@@ -169,6 +171,7 @@ impl Reset {
     }
 
     fn clear_opening(&mut self) {
+        if let Some(epoch) = self.confirmed.take() { epoch.revoke(); }
         self.phase = MapPhase::Idle;
         self.map_after_acquire = false;
         if let Some(epoch) = self.opening_epoch.take() {
@@ -193,6 +196,7 @@ impl Reset {
 
     fn request_acquire(&mut self) {
         if !self.paused {
+            self.confirmed = None;
             self.acquire_pending = true;
             self.phase = MapPhase::BeforeMap;
         }
@@ -349,7 +353,10 @@ impl Bridge {
                         if !sending {
                             continue;
                         }
-                        let event = if code == plumber::INVALIDATED {
+                        let event = if code == plumber::CAPTURED {
+                            let Some(epoch) = capture.as_ref().filter(|e| e.is_live()) else { continue };
+                            Event::Captured(epoch.clone())
+                        } else if code == plumber::INVALIDATED {
                             observe_capture(&mut capture, code);
                             reader_pause_sync.notify_invalidated();
                             Event::Invalidated
@@ -377,6 +384,7 @@ impl Bridge {
                     }
                     observe_capture(&mut capture, plumber::RELEASED);
                     reader_lost.store(true, Ordering::Release);
+                    wake.request(); // close any live route before waiting for recovery
                     let needs_rescue = match process.wait() {
                         Ok(status) => !status.success() || receipt.as_ref().is_some_and(plumber::Receipt::owns_mode),
                         Err(_) => true,
@@ -440,6 +448,14 @@ impl Bridge {
         self.reset.accepts() && !self.lost.load(Ordering::Acquire) && capture.is_live()
     }
 
+    pub(super) fn navigation(&self, game: (u64, u32, u64), opening: Option<&CaptureEpoch>) -> Option<crate::odin_layer::Navigation> {
+        let proof = self.reset.confirmed.as_ref()?;
+        if self.reset.phase != MapPhase::BeforeMap || !self.accepts_capture(proof)
+            || opening.is_some_and(|e| !Arc::ptr_eq(&e.0, &proof.0))
+        { return None; }
+        Some(crate::odin_layer::Navigation::new(game, proof.0.clone()))
+    }
+
     pub(super) fn next_captured_press(
         &mut self,
         swap: bool,
@@ -450,6 +466,9 @@ impl Bridge {
                 Ok(_) if self.lost.load(Ordering::Acquire) => continue,
                 Ok(Event::Ready) if !self.reset.ready => self.reset.ready = true,
                 Ok(Event::Invalidated) if self.reset.sent => self.reset.sent = false,
+                Ok(Event::Captured(epoch)) => {
+                    if self.accepts_capture(&epoch) { self.reset.confirmed = Some(epoch); }
+                }
                 Ok(Event::Press(code, capture)) if self.reset.accepts() => {
                     self.reset.opening_press(code, capture.as_ref());
                     return Ok(decode(code, swap).map(|press| (press, capture)));
@@ -507,6 +526,7 @@ impl Bridge {
     fn write_command(&mut self, command: u8) {
         if self.lost.load(Ordering::Acquire) { return; }
         if self.socket.write_all(&[command]).is_err() {
+            self.reset.clear_opening();
             self.lost.store(true, Ordering::Release);
             let _ = self.socket.shutdown(std::net::Shutdown::Write);
         }
@@ -515,6 +535,7 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
+        self.reset.clear_opening();
         let _ = self.socket.shutdown(std::net::Shutdown::Write);
     }
 }
@@ -553,6 +574,27 @@ mod tests {
 
     fn test_press(code: u8) -> Event {
         Event::Press(code, None)
+    }
+
+    #[test]
+    fn menu_navigation_needs_confirmed_live_capture_before_map() {
+        let (socket, _guard) = UnixStream::pair().unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
+        tx.send(Event::Ready).unwrap();
+        bridge.next_press(false).unwrap();
+        bridge.acquire();
+        let epoch = CaptureEpoch::new();
+        assert!(bridge.navigation((1, 42, 3), None).is_none());
+        tx.send(Event::Captured(epoch.clone())).unwrap();
+        bridge.next_press(false).unwrap();
+        let ticket = bridge.navigation((1, 42, 3), Some(&epoch)).unwrap();
+        assert!(ticket.live());
+        assert!(bridge.navigation((1, 42, 3), Some(&CaptureEpoch::new())).is_none());
+        bridge.notify(plumber::MAPPED);
+        assert!(bridge.navigation((1, 42, 3), None).is_none());
+        bridge.invalidate(false);
+        assert!(!ticket.live());
     }
 
     #[test]
