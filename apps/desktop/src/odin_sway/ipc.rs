@@ -2119,16 +2119,18 @@ pub(crate) mod nested {
     // used by the DRM observer, focus commands, or fullscreen restoration.
     pub(in crate::odin_sway) fn menu_workspace<'a>(
         tree: &'a Value, socket: &std::path::Path, peer: u32, game: (u64, u32, u64),
-    ) -> Option<&'a Value> {
-        let session = SESSION.get()?;
+    ) -> std::result::Result<&'a Value, &'static str> {
+        let session = SESSION.get().ok_or("scene_unregistered")?;
         if session.peer != peer || std::path::Path::new(&session.socket) != socket
             || identity(peer).as_ref() != Some(&session.identity)
-        { return None; }
-        let state = session.state.lock().ok()?;
-        if state.layers == 0 || state.active != Some(game) { return None; }
-        let bound = state.home.as_ref()?;
-        if nested_home(tree, std::process::id()).as_ref() != Some(bound) { return None; }
-        workspace_on(tree, Some(&bound.output))
+        { return Err("no_peer"); }
+        let state = session.state.lock().map_err(|_| "scene_unavailable")?;
+        if state.layers == 0 { return Err("scene_layer"); }
+        if state.active != Some(game) { return Err("scene_game"); }
+        let bound = state.home.as_ref().ok_or("scene_home")?;
+        let home = nested_home(tree, std::process::id()).ok_or("scene_layout")?;
+        if &home != bound { return Err("scene_owner"); }
+        workspace_on(tree, Some(&bound.output)).ok_or("scene_layout")
     }
 
     // One bounded IPC exchange per event, off the paint and layer workers.

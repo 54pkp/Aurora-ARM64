@@ -1550,10 +1550,10 @@ pub(super) fn managed_menu_scene(
 
 pub(super) fn navigation_scene(
     tree: &Value, socket: &std::path::Path, peer: u32, game: (u64, u32, u64), known: Option<&MenuFullscreen>,
-) -> Option<MenuFullscreen> {
+) -> std::result::Result<MenuFullscreen, &'static str> {
     let ws = super::ipc::nested::menu_workspace(tree, socket, peer, game)?;
     let launcher = std::process::id();
-    menu_scene_on(tree, ws, launcher, known, MenuPhase::Before, |pid| process(pid, launcher))
+    menu_scene_on(tree, ws, launcher, known, MenuPhase::Before, |pid| process(pid, launcher)).ok_or("scene")
 }
 
 fn menu_scene_on(

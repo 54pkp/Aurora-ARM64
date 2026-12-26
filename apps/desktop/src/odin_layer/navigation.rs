@@ -64,6 +64,9 @@ impl Route {
     pub(super) fn revoked(&self) -> bool {
         self.revoked || self.binding.as_ref().is_some_and(|(_, t)| t.granted() && !t.live())
     }
+    pub(super) fn refusal(&self) -> &'static str {
+        if self.denied { "compositor_denied" } else if self.revoked { "revoked" } else { "no_reply" }
+    }
     pub(super) fn revoke(&mut self) {
         self.revoked = true;
     }
@@ -140,6 +143,18 @@ impl Dispatch<Menu, u64> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_navigation_refusal_distinguishes_denial_from_missing_reply() {
+        let mut route = Route::default();
+        assert_eq!(route.refusal(), "no_reply");
+        route.denied = true;
+        assert_eq!(route.refusal(), "compositor_denied");
+        route.destroy();
+        route.revoke();
+        assert_eq!(route.refusal(), "revoked");
+        assert!(!route.active());
+    }
 
     #[test]
     fn menu_navigation_only_decodes_twelve_actions_and_preserves_grant_history() {

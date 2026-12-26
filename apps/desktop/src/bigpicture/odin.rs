@@ -2611,7 +2611,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }) && let Some(reply) = drawer.close(None) {
             send_steamworks_text_reply(&app.client, reply);
         }
+        // A drawer may wait through several egui updates. Report a missing
+        // ticket only once on the first actual in-game menu submission.
+        let missing_ticket = !probe && !drawer.submitted && !drawer.closing && drawer.editor.is_none()
+            && drawer.navigation.is_none() && matches!(playing, Playback::Steam(id) if app.state.playing == Some(id));
         let live = wait_for_capture || drawer.draw(main, &mut bp, app, &mut actions, probe);
+        if missing_ticket && drawer.submitted {
+            eprintln!("aurora-layer: native menu navigation unavailable reason=ticket");
+        }
         drawer.publish_refusal(&mut layer.failed_draft, main, app);
         if !live {
             let mut retired = layer.drawer.take().expect("the drawn drawer is still owned here");

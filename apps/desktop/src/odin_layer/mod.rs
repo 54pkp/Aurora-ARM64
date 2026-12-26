@@ -917,25 +917,40 @@ fn worker(
                     // and before the first real buffer. A denied or absent
                     // protocol retains the normal exclusive keyboard policy.
                     if !has_buffer && namespace == "aurora-game-menu"
-                        && let Some(ticket) = frame.navigation.as_ref().filter(|t| t.live())
-                        && let Some(pid) = crate::odin_sway::text_target::ManagedMenuFullscreen::navigation_peer(
-                            fullscreen_return.as_ref(), conn.as_fd().as_raw_fd(), ticket.game,
-                        )
-                        && ticket.live()
-                        && let Ok(menu) = globals.bind::<navigation::Menu, _, _>(&q, 1..=1, state.surface_epoch)
+                        && let Some(ticket) = frame.navigation.as_ref()
                     {
-                        menu.acquire(&surface, pid, ticket.game.1);
-                        state.navigation.binding = Some((menu, ticket.clone()));
-                        queue.roundtrip(state)?;
-                        if state.navigation.active() {
-                            fullscreen_return = None;
-                            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-                            eprintln!("aurora-layer: native menu navigation granted");
-                        } else {
-                            state.navigation.destroy();
+                        let request = ticket.live().then_some(()).ok_or("capture").and_then(|()| {
+                            let pid = crate::odin_sway::text_target::ManagedMenuFullscreen::navigation_peer(
+                                fullscreen_return.as_ref(), conn.as_fd().as_raw_fd(), ticket.game,
+                            )?;
+                            if !ticket.live() { return Err("capture"); }
+                            let menu = globals.bind::<navigation::Menu, _, _>(&q, 1..=1, state.surface_epoch)
+                                .map_err(|_| "protocol_unavailable")?;
+                            Ok((menu, pid))
+                        });
+                        match request {
+                            Err(reason) => eprintln!("aurora-layer: native menu navigation unavailable reason={reason}"),
+                            Ok((menu, pid)) => {
+                                menu.acquire(&surface, pid, ticket.game.1);
+                                state.navigation.binding = Some((menu, ticket.clone()));
+                                queue.roundtrip(state)?;
+                                if state.navigation.active() {
+                                    fullscreen_return = None;
+                                    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                                    eprintln!("aurora-layer: native menu navigation granted");
+                                } else {
+                                    let reason = state.navigation.refusal();
+                                    eprintln!("aurora-layer: native menu navigation unavailable reason={reason}");
+                                    state.navigation.destroy();
+                                }
+                            }
                         }
                     }
-                    if state.closed || state.navigation.revoked() {
+                    let revoked = !state.closed && state.navigation.revoked();
+                    if state.closed || revoked {
+                        if revoked {
+                            eprintln!("aurora-layer: native menu navigation revoked");
+                        }
                         shutdown = true;
                         break 'active Ok(());
                     }

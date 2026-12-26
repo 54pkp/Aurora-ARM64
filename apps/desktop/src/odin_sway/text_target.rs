@@ -711,36 +711,36 @@ impl ManagedMenuFullscreen {
     /// to mint a fullscreen restoration lease or issue a focus command.
     pub(crate) fn navigation_peer(
         physical: Option<&Self>, fd: std::os::fd::RawFd, game: (u64, u32, u64),
-    ) -> Option<u32> {
+    ) -> std::result::Result<u32, &'static str> {
         let launcher = std::process::id();
         let (owner, app, _) = game;
         if owner == 0 || app == 0
             || !matches!(env::var("AURORA_COMPOSITOR").as_deref(), Ok("sway" | "sway-vk"))
-        { return None; }
-        let session = Session::current(Owner::Game(app)).ok()?;
-        let peer = session.compositor.try_into().ok()?;
-        crate::odin_session::verify_sway_fd(fd, peer).ok()?;
+        { return Err("no_peer"); }
+        let session = Session::current(Owner::Game(app)).map_err(|_| "no_peer")?;
+        let peer = session.compositor.try_into().map_err(|_| "no_peer")?;
+        crate::odin_session::verify_sway_fd(fd, peer).map_err(|_| "no_peer")?;
         let nested = env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("nested");
-        let rt = Builder::new_current_thread().enable_io().enable_time().build().ok()?;
+        let rt = Builder::new_current_thread().enable_io().enable_time().build().map_err(|_| "no_peer")?;
         rt.block_on(async {
             timeout(Duration::from_millis(250), async {
-                let mut s = session.connect(&session.path).await.ok()?;
-                if !ipc::one_seat(&mut s).await.ok()? { return None; }
+                let mut s = session.connect(&session.path).await.map_err(|_| "no_peer")?;
+                if !ipc::one_seat(&mut s).await.map_err(|_| "seat")? { return Err("seat"); }
                 let proof = if nested {
-                    let first = focus::navigation_scene(&ipc::window_tree(&mut s).await.ok()?,
+                    let first = focus::navigation_scene(&ipc::window_tree(&mut s).await.map_err(|_| "scene")?,
                         &session.path, peer, game, None)?;
-                    focus::navigation_scene(&ipc::window_tree(&mut s).await.ok()?,
-                        &session.path, peer, game, Some(&first))?
+                    focus::navigation_scene(&ipc::window_tree(&mut s).await.map_err(|_| "doublecheck")?,
+                        &session.path, peer, game, Some(&first)).map_err(|_| "doublecheck")?
                 } else {
-                    let prior = physical?;
+                    let prior = physical.ok_or("scene")?;
                     if prior.session.compositor != session.compositor || prior.session.path != session.path {
-                        return None;
+                        return Err("no_peer");
                     }
-                    focus::managed_menu_scene(&ipc::window_tree(&mut s).await.ok()?, launcher,
-                        Some(&prior.original), focus::MenuPhase::Before, |pid| focus::process(pid, launcher))?
+                    focus::managed_menu_scene(&ipc::window_tree(&mut s).await.map_err(|_| "doublecheck")?, launcher,
+                        Some(&prior.original), focus::MenuPhase::Before, |pid| focus::process(pid, launcher)).ok_or("doublecheck")?
                 };
-                proof.owns_game(app, launcher).then_some(proof.game.pid)
-            }).await.ok().flatten()
+                proof.owns_game(app, launcher).then_some(proof.game.pid).ok_or("scene")
+            }).await.unwrap_or(Err("ipc_timeout"))
         })
     }
 
