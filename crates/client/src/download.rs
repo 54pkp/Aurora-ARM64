@@ -15,6 +15,8 @@ pub mod odin;
 mod lepton;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use lepton::repair_lepton_rootfs;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use vdf::parse as parse_lepton_library_catalog;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub mod auto_guard;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
