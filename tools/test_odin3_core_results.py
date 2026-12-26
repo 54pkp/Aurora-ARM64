@@ -145,6 +145,11 @@ class Results(unittest.TestCase):
             "builtin::library::w121_verify_ui_receipt_tests::w121_verify_ui_rejects_stale_empty_and_incomplete_reports",
             "bigpicture::steam_ui::game_menus::tests::w121_verify_focus_requires_authorized_visible_registered_verify_action",
             "bigpicture::steam_ui::game_menus::tests::w121_verify_focus_reports_once_per_visit_without_replaying_busy_changes",
+            "bigpicture::qa_download::w122_downloads::w122_downloads_projection_preserves_nulls_actual_bytes_and_private_lease_rotation",
+            "bigpicture::qa_download::w122_downloads::w122_downloads_actual_painters_count_only_their_emitted_visible_rects",
+            "bigpicture::screens::re5_download_tests::w122_downloads_producer_uses_popped_worker_not_first_pending_id",
+            "bigpicture::qa_state::w114_downloads_observation_tests::w122_downloads_end_pass_drops_late_discard_and_never_replays_it",
+            "bigpicture::qa_state::w114_downloads_observation_tests::w122_downloads_staging_refuses_sibling_discarded_hidden_late_and_foreign_frames",
         ):
             self.assertEqual(gate.REQUIRED["aurora"].count(name), 1, name)
 
