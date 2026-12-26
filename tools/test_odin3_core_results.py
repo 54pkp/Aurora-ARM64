@@ -129,6 +129,8 @@ class Results(unittest.TestCase):
             "launch::runtime_config::w121_private_parent_edits_are_atomic_and_reset_preserves_display",
             "store::qa_transfers::tests::w121_private_parent_requires_live_generation_and_matching_app",
             "store::qa_transfers::tests::w121_private_parent_live_routes_never_touch_disk_or_exported_overrides",
+            "session::qa_verify::tests::w121_qa_verify_correlates_unique_app_and_counts_fail_closed",
+            "session::qa_verify::tests::w121_qa_verify_success_requires_complete_report_and_applied_ui",
         ):
             self.assertEqual(gate.REQUIRED["client"].count(name), 1, name)
         for name in (
@@ -140,6 +142,7 @@ class Results(unittest.TestCase):
             "bigpicture::quick_access::decky::host::tests::w122_set_compat_tool_rpc_actual_private_scope_rejects_other_app_and_stale_seed",
             "bigpicture::quick_access::decky::tests::w122_stock_store_picker_private_home_boundary",
             "bigpicture::quick_access::decky::tests::w122_stock_store_picker_rejects_linked_and_stale_rows",
+            "builtin::library::w121_verify_ui_receipt_tests::w121_verify_ui_rejects_stale_empty_and_incomplete_reports",
         ):
             self.assertEqual(gate.REQUIRED["aurora"].count(name), 1, name)
 
