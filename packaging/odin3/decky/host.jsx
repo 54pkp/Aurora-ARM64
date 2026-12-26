@@ -12,6 +12,7 @@ import * as transportMod from "./transport.js";
 import {requests} from "./requests.js";
 import {armadaPanelTrace,reportArmadaDeviceResult} from "./armada-panel-trace.js";
 import {emulationShortcutFence} from "./emulation-shortcut-fence.js";
+import {storeShortcutFence} from "./store-shortcut-fence.js";
 import {contextsFor} from "./contexts.js";
 import style from "./style.css";
 import {installServices} from "./services.js";
@@ -36,7 +37,7 @@ const sendRpc=message=>{
 const rpc=requests(sendRpc), {request,reply}=rpc;
 const listeners=new Map(), routes=new Map(), routePatches=new Map(), globalComponents=new Map();
 let plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
-let qaFocusEnabled=false,qaPanelProbe=null,emuShortcuts=null;
+let qaFocusEnabled=false,qaPanelProbe=null,emuShortcuts=null,storeShortcuts=null;
 let dirty=false,ready=false,failed=false,released=false,acknowledged=false,unhookStorage=null;
 const changed=()=>{
   if(dirty||!alive||!ready)return;
@@ -67,13 +68,17 @@ function fault(error,kind="error"){
   try{message=String(error?.message??error??"").slice(0,200)}catch{}
   if(!acknowledged)post({type:kind,message});
 }
-const call=(method,...args)=>emuShortcuts
-  ?emuShortcuts.call(method,args,()=>request(method,args))
-  :request(method,args);
+const call=(method,...args)=>{
+  const fence=storeShortcuts??emuShortcuts;
+  return fence?fence.call(method,args,()=>request(method,args)):request(method,args);
+};
 function callLegacy(method,kwargs={}){
   const args=kwargs && typeof kwargs==="object" && !Array.isArray(kwargs)?kwargs:{};
-  pendingLegacy=true;
-  try{return request(method,args)}finally{pendingLegacy=false}
+  const dispatch=()=>{
+    pendingLegacy=true;
+    try{return request(method,args)}finally{pendingLegacy=false}
+  };
+  return storeShortcuts?storeShortcuts.legacy(method,dispatch):dispatch();
 }
 const on=(name,cb)=>{
   if(!alive||failed)return cb;
@@ -816,7 +821,7 @@ function bind(){
     createLegacyPluginAPI,
     LocalizationManager:{m_strLanguage:context.language,GetLanguage:()=>context.language},
     __DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit:{connect}});
-  services=installServices({context:serviceContext,router,send,on,off,toasts,changed,emuShortcuts,
+  services=installServices({context:serviceContext,router,send,on,off,toasts,changed,emuShortcuts:storeShortcuts??emuShortcuts,
     request:(method,args)=>request(method,args,"service")});
 }
 class Boundary extends React.Component{
@@ -947,9 +952,14 @@ function back(){
 async function boot(data){
   if(started||!alive)return;
   started=true;
-  const {source,storage,qaArmadaDeviceTrace,qaArmadaPanelUiTrace,armadaPanelSupportGuard,armadaEmulationShortcutGuard,...config}=data;
+  const {source,storage,qaArmadaDeviceTrace,qaArmadaPanelUiTrace,armadaPanelSupportGuard,armadaEmulationShortcutGuard,armadaStoreShortcutGuard,...config}=data;
   context=Object.freeze(config);
-  if(hostToken && armadaEmulationShortcutGuard===true){
+  if(config.name==="Armada Store"){
+    // Name selects a restrictive adapter only. It can never grant the guard.
+    storeShortcuts=storeShortcutFence(!!hostToken&&armadaStoreShortcutGuard===true&&armadaEmulationShortcutGuard!==true);
+    storeShortcuts.setVisible(config.visible!==false);
+  }
+  if(!storeShortcuts&&hostToken && armadaEmulationShortcutGuard===true){
     emuShortcuts=emulationShortcutFence();
     emuShortcuts.setVisible(config.visible!==false);
   }
@@ -1015,6 +1025,7 @@ function release(){
   if (qaFocusEnabled) {qaFocusEnabled=false;setQaFocusReporter(null);}
   qaPanelProbe?.dispose();qaPanelProbe=null;
   emuShortcuts?.dispose();
+  storeShortcuts?.dispose();
   clearTimeout(toastTimer);toastTimer=null;activeToast=null;toastQueue.length=0;toastListeners.clear();
   for(const entry of injectedCss.values())entry.el?.parentNode?.removeChild?.(entry.el);
   injectedCss.clear();
@@ -1073,6 +1084,7 @@ window.AuroraDecky=Object.freeze({
     if(!alive||failed)return;
     rpc.setPanelVisible(visible);
     emuShortcuts?.setVisible(visible);
+    storeShortcuts?.setVisible(visible);
     if(!visible){cancelWebKeyboard();qaPanelProbe?.invalidate()}
     setView(visible)
   },

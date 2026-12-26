@@ -375,6 +375,22 @@ export function createApps(bridge, emuShortcuts) {
     },
     RemoveShortcut(id) {
       const appid = shortcutId(id);
+      if (emuShortcuts?.storeRemoval === true) {
+        // Rust currently returns exact true, or a typed reply with the same
+        // request's AppID. An object missing it is not a verified receipt.
+        const verified = result => result === true || (
+          !!result && typeof result === "object" && !Array.isArray(result)
+          && result.ok === true && Number.isInteger(result.appid) && result.appid === appid
+        );
+        return emuShortcuts.remove(appid,
+          () => bridge.write("remove_shortcut", {appid}, verified).then(() => true),
+          async () => {
+            if (!bridge.live || bridge.readOnly) throw bridge.failure("list_plugin_shortcuts");
+            const rows = await readShortcuts("list_plugin_shortcuts");
+            if (!bridge.live || bridge.readOnly) throw bridge.failure("list_plugin_shortcuts");
+            return rows;
+          });
+      }
       const remove = () => bridge.write("remove_shortcut", {appid}, shortcutWriteOk(appid)).then(() => true);
       return typeof emuShortcuts?.remove === "function" ? emuShortcuts.remove(appid, remove) : remove();
     },
