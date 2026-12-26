@@ -11693,6 +11693,15 @@ fn re5_downloads_frame_observable(
     top.can_observe() && re5_downloads_observable(browse, options_open, command_queued)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn re5_downloads_sample(owner: model::SteamId, worker: Option<(AppId, u64)>, top: Re5DownloadTop<'_>,
+    queue: &[AppId], rows: &[model::DownloadStatus], remote: Option<usize>,
+    rates: Option<(u64, u64)>, paint: super::qa_download::Paint) -> super::qa_download::Sample {
+    super::qa_download::Sample::new(owner, worker, top.app_id(), queue.len(), rows.len(),
+        rows.iter().filter(|d| re5_download_is_active(d)).count(), remote, top.transfer(), rates, paint)
+}
+
 fn steam_downloads(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, active: &[model::DownloadStatus],
     queue: &[AppId], updates: &[Re5DownloadUpdate], completed: &[model::DownloadStatus],
@@ -11746,7 +11755,16 @@ fn steam_downloads(
 
     // Unified 240 CSS px TopSection; only app-backed tops grant a hero
     // focus/action row. Explicit Empty and neutral Transition paint separately.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut extra = super::qa_state::downloads_pass_marked(ui.ctx()).then(super::qa_download::Paint::default);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut drawn_rates = None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let idle_start = extra.as_ref().filter(|_| matches!(top_item, Re5DownloadTop::Empty))
+        .map(|_| super::qa_download::Cursor::at(&p));
     let hero_top = paint_re5_download_top_base(&p, top_rect, top_item, s, i18n::language());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let (Some(probe), Some(start)) = (&mut extra, idle_start) { probe.base(start, &p, top_rect, false); }
     if let Some(Re5DownloadHero::Transfer(d)) = hero_top {
         let id = d.app_id;
         let online = f.app.state.online();
@@ -11811,9 +11829,17 @@ fn steam_downloads(
         );
 
         // Paint left 55% HeroAndLogo + frameless 120-bar graph + green disk line, then right 45% stats/bars/button.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let hero_start = extra.as_ref().map(|_| super::qa_download::Cursor::at(&p));
         paint_re5_active_hero_and_logo(ui, f, &layout, id, &title, show_remote_pill, s);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let (Some(probe), Some(start)) = (&mut extra, hero_start) { probe.base(start, &p, layout.left_rect, true); }
         let left_p = p.with_clip_rect(layout.left_rect.intersect(ui.clip_rect()));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let graph_start = extra.as_ref().map(|_| super::qa_download::Cursor::at(&left_p));
         ssv::paint_downloads_active_graph(&left_p, &layout, &hist.net_bps, &hist.disk_bps, s);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let (Some(probe), Some(start)) = (&mut extra, graph_start) { probe.graph(start, &left_p, layout.graph_rect); }
         let visible_transfer = browse && menu.is_none() && chosen.is_none()
             && !bp.in_game() && ui.is_enabled() && ui.opacity() >= 0.999
             && top_rect.intersect(ui.clip_rect()).is_positive()
@@ -11825,7 +11851,14 @@ fn steam_downloads(
         let preparing_motion = (visible_transfer && re5_download_preallocating(d)
             && !f.app.prefs.bigpicture_instant_menus && !paint::is_reduced_motion_ctx(ui.ctx()))
             .then_some(f.now);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let action_start = extra.as_ref().map(|_| super::qa_download::Cursor::at(&p));
         ssv::paint_downloads_active_right_column(&p, &layout, &data, hero_focused, s, preparing_motion);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let (Some(probe), Some(start)) = (&mut extra, action_start) {
+            probe.action(start, &p, layout.action_btn);
+            drawn_rates = Some((net, disk));
+        }
         ssv::paint_downloads_top_section_shadow(&p, top_rect, s);
 
         ui.ctx().data_mut(|store| store.insert_temp(hist_key, hist));
@@ -12230,6 +12263,14 @@ fn steam_downloads(
         && super::qa_state::qa_state_target().is_some()
     {
         let observation = re5_downloads_observation(active_download, &groups);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(paint) = extra {
+            // queue is the pending queue AFTER the worker is popped. Compare the effective
+            // painted top, never queue[0], with the current native worker.
+            let sample = re5_downloads_sample(owner, reported_worker, top_item, queue, active,
+                remote_clients, drawn_rates, paint);
+            super::qa_state::stage_downloads_sample(ui.ctx().cumulative_pass_nr(), owner, sample);
+        }
         super::qa_downloads_observed(
             observation.active, observation.upcoming, observation.scheduled,
             observation.unscheduled, observation.completed, observation.skip_policies,
@@ -12312,6 +12353,38 @@ fn steam_downloads(
 #[cfg(test)]
 mod re5_download_tests {
     use super::*;
+
+    #[test]
+    fn w122_downloads_producer_uses_popped_worker_not_first_pending_id() {
+        use super::super::qa_download::{Continuity, Paint};
+        let mut seq = Continuity::default();
+        let d = model::DownloadStatus { app_id: 17, phase: model::DownloadPhase::Downloading,
+            downloaded: 29, speed: 71, disk_speed: 81, ..Default::default() };
+        let pending = [42, 43]; // Session already popped 17.
+        let rows = [d.clone()];
+        let worker = Some((17, 91));
+        let top = re5_download_top(&rows, &pending, Re5DownloadWorker::Reported(Some(17)), |_| true);
+        let a = re5_downloads_sample(3,worker,top,&pending,&rows,DOWNLOADS_REMOTE_TARGETS,
+            Some(bp_download_totals(&rows,true)),Paint::default());
+        let json = serde_json::to_value(seq.retained((1,0),1,a)).unwrap();
+        assert_eq!(json["queue_len"],2); assert_eq!(json["active_count"],1);
+        assert_eq!(json["head_matches_worker"],true); assert_eq!(json["worker_seq"],1);
+        assert_eq!(json["transfer"]["drawn_net_bps"],71);
+        assert_eq!(json.get("remote_clients"),Some(&serde_json::Value::Null));
+        let rows = [model::DownloadStatus { paused: true, ..d }];
+        let top = re5_download_top(&rows, &pending, Re5DownloadWorker::Reported(Some(17)), |_| true);
+        let b = re5_downloads_sample(3,worker,top,&pending,&rows,None,
+            Some(bp_download_totals(&rows,true)),Paint::default());
+        let json = serde_json::to_value(seq.retained((1,0),2,b)).unwrap();
+        assert_eq!(json["worker_seq"],1); assert_eq!(json["active_count"],0);
+        assert_eq!(json["transfer"]["paused"],true); assert_eq!(json["transfer"]["worker_net_bps"],71);
+        assert_eq!(json["transfer"]["drawn_net_bps"],0);
+        let missing = re5_download_top(&rows, &pending, Re5DownloadWorker::Reported(Some(42)), |_| true);
+        let queued = re5_download_top(&[], &pending, Re5DownloadWorker::Reported(None), |_| true);
+        for absent in [missing, queued] {
+            assert!(!re5_downloads_frame_observable(absent,true,false,false));
+        }
+    }
 
     #[test]
     fn w114_downloads_observation_refuses_options_and_action_transition_frames() {

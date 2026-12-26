@@ -43,6 +43,8 @@ pub(crate) mod osk_prefs;
 pub(crate) mod web_input;
 mod paint;
 mod qa_cover;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod qa_download;
 pub(crate) use steam_skin_switch::is_steam_skin_ctx;
 pub(crate) use paint::is_reduced_motion_ctx;
 pub(crate) mod perf_hud_layout;
@@ -8164,12 +8166,18 @@ mod qa_state {
         static DOWNLOADS_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         static DOWNLOADS_PASS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        static DOWNLOADS_EXTRA: std::cell::Cell<Option<(u64, DownloadsStamp, model::SteamId, super::qa_download::Sample)>> = const { std::cell::Cell::new(None) };
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        static DOWNLOADS_SEQUENCE: std::cell::RefCell<super::qa_download::Continuity> = Default::default();
         static DOWNLOADS_DRAW: std::cell::Cell<Option<DownloadsStamp>> = const { std::cell::Cell::new(None) };
         static DOWNLOADS_FRAME: std::cell::Cell<Option<(DownloadsStamp, DownloadsReport)>> = const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn begin_downloads_frame(enabled: bool) {
         DOWNLOADS_ENABLED.set(enabled);
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        DOWNLOADS_EXTRA.set(None);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         DOWNLOADS_PASS.set(None);
         DOWNLOADS_DRAW.set(None);
@@ -8201,22 +8209,94 @@ mod qa_state {
         DOWNLOADS_PASS.set(admitted.then(|| ctx.cumulative_pass_nr()));
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(in crate::bigpicture) fn downloads_pass_marked(ctx: &egui::Context) -> bool {
+        DOWNLOADS_PASS.get() == Some(ctx.cumulative_pass_nr())
+            && ctx.viewport_id() == egui::ViewportId::ROOT && !ctx.will_discard()
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(in crate::bigpicture) fn stage_downloads_sample(pass: u64, owner: model::SteamId,
+        sample: super::qa_download::Sample) {
+        DOWNLOADS_EXTRA.set(DOWNLOADS_DRAW.get().map(|stamp| (pass, stamp, owner, sample)));
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn take_downloads_sample(mark: u64, stamp: DownloadsStamp, owner: model::SteamId,
+        current: u64, root: bool, discard: bool, visible: bool, isolated_opt_in: bool)
+        -> Option<super::qa_download::Sample> {
+        let (pass, stamped, who, sample) = DOWNLOADS_EXTRA.take()?;
+        if !visible || !isolated_opt_in || stamp != stamped || owner != who || pass != mark
+            || !matching_downloads_pass(Some(mark), current, root, discard) { return None; }
+        Some(sample)
+    }
+
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn matching_downloads_pass(mark: Option<u64>, current: u64, root: bool, discard: bool) -> bool {
         root && !discard && mark == Some(current)
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[derive(Clone, Copy)]
+    struct DownloadEnd {
+        pass: u64, frame: u64, index: usize, visit: DownloadsStamp,
+        row: DownloadsReport, sample: Option<super::qa_download::Sample>,
+    }
+
+    // Publishing the page precedes other UI and egui's final discard decision.
+    // Register only on an admitted isolated QA pass; never use the observer as a swap receipt.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn at_downloads_end(ctx: &egui::Context, row: DownloadEnd,
+        kept: fn(&egui::Context, DownloadEnd)) {
+        let key = egui::Id::unique("qa-downloads-end-pending");
+        let installed = key.with("installed");
+        let install = ctx.data_mut(|d| {
+            d.insert_temp(key, Some(row));
+            if d.get_temp::<bool>(installed).unwrap_or(false) { return false; }
+            d.insert_temp(installed, true);
+            true
+        });
+        if install {
+            ctx.on_end_pass("qa-downloads-retained", std::sync::Arc::new(move |ui| {
+                let ctx = ui.ctx();
+                // A nested viewport ending after the page staged its paint invalidates the mark.
+                let Some(row) = ctx.data_mut(|d| d.remove_temp::<Option<DownloadEnd>>(key).flatten()) else { return };
+                if matching_downloads_pass(Some(row.pass), ctx.cumulative_pass_nr(),
+                    ctx.viewport_id() == egui::ViewportId::ROOT, ctx.will_discard())
+                    && row.frame == ctx.cumulative_frame_nr() && row.index == ctx.current_pass_index() {
+                    kept(ctx, row);
+                }
+            }));
+        }
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn trace_downloads_draw(ctx: &egui::Context, observed: Option<DownloadsReport>) {
+    fn trace_downloads_draw(ctx: &egui::Context, bp: &BigPicture, owner: model::SteamId, observed: Option<DownloadsReport>) {
         let (Some(mark), Some(row)) = (DOWNLOADS_PASS.take(), observed) else { return };
-        if matching_downloads_pass(Some(mark), ctx.cumulative_pass_nr(),
-            ctx.viewport_id() == egui::ViewportId::ROOT, ctx.will_discard())
-        {
-            tracing::info!(target: "aurora::qa_present", egui_pass = mark,
-                active = row.active, upcoming = row.upcoming, scheduled = row.scheduled,
-                unscheduled = row.unscheduled, completed = row.completed,
-                skip_policies = row.skip_policies, has_warning = row.has_warning,
-                paused = row.paused, "qa_downloads_draw_pass");
+        let current = ctx.cumulative_pass_nr();
+        let root = ctx.viewport_id() == egui::ViewportId::ROOT;
+        let isolated_opt_in = client::store::qa_transfers_active()
+            && std::env::var_os("AURORA_QA_PRESENT").as_deref() == Some(std::ffi::OsStr::new("1"));
+        if isolated_opt_in && matching_downloads_pass(Some(mark), current, root, ctx.will_discard()) {
+            let visit = DownloadsStamp::of(bp);
+            let sample = take_downloads_sample(mark, visit, owner, current, root,
+                ctx.will_discard(), true, isolated_opt_in);
+            at_downloads_end(ctx, DownloadEnd { pass: mark, frame: ctx.cumulative_frame_nr(),
+                index: ctx.current_pass_index(), visit, row, sample }, |_ctx, end| {
+                if !client::store::qa_transfers_active()
+                    || std::env::var_os("AURORA_QA_PRESENT").as_deref() != Some(std::ffi::OsStr::new("1"))
+                    || !LATEST.lock().is_ok_and(|latest| latest.downloads_current(Some(end.row))) { return; }
+                // Serialize only numeric/boolean projections and explicit nulls. Assign the
+                // anonymous segment only after the retained/root/late-layer checks succeed.
+                let evidence = end.sample.and_then(|sample| DOWNLOADS_SEQUENCE.with_borrow_mut(|seq|
+                    serde_json::to_string(&seq.retained((end.visit.0,end.visit.1),end.pass,sample)).ok()));
+                let row = end.row;
+                tracing::info!(target: "aurora::qa_present", egui_pass = end.pass,
+                    active = row.active, upcoming = row.upcoming, scheduled = row.scheduled,
+                    unscheduled = row.unscheduled, completed = row.completed,
+                    skip_policies = row.skip_policies, has_warning = row.has_warning,
+                    paused = row.paused, download_evidence = evidence.as_deref(), "qa_downloads_draw_pass");
+            });
         }
     }
 
@@ -8270,6 +8350,55 @@ mod qa_state {
             active: false, upcoming: 0, scheduled: 0, unscheduled: 0, completed: 0,
             skip_policies: 0, has_warning: false, paused: false,
         };
+
+        #[test]
+        fn w122_downloads_end_pass_drops_late_discard_and_never_replays_it() {
+            fn kept(ctx: &egui::Context, row: DownloadEnd) {
+                ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<u64>>(egui::Id::unique("fixture-kept")).push(row.pass));
+            }
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+            let mut marks = Vec::new();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx(); let pass = ctx.cumulative_pass_nr(); marks.push(pass);
+                at_downloads_end(ctx, DownloadEnd { pass, frame:ctx.cumulative_frame_nr(),
+                    index:ctx.current_pass_index(),visit:DownloadsStamp(1,0),row:EMPTY,sample:None }, kept);
+                if ctx.current_pass_index() == 0 { ctx.request_discard("after downloads publication"); }
+            });
+            out.textures_delta.clear();
+            assert_eq!(marks.len(),2);
+            assert_eq!(ctx.data(|d| d.get_temp::<Vec<u64>>(egui::Id::unique("fixture-kept"))),Some(vec![marks[1]]));
+            let mut out = ctx.run_ui(Default::default(), |_| {}); out.textures_delta.clear();
+            assert_eq!(ctx.data(|d| d.get_temp::<Vec<u64>>(egui::Id::unique("fixture-kept"))),Some(vec![marks[1]]));
+        }
+
+        #[test]
+        fn w122_downloads_staging_refuses_sibling_discarded_hidden_late_and_foreign_frames() {
+            let bp = bp(); let stamp = DownloadsStamp::of(&bp);
+            let stage = |visible| {
+                begin_downloads_frame(true);
+                begin_downloads_draw(&bp, visible);
+                stage_downloads_sample(7, 33, super::super::qa_download::Sample::new(33,
+                    None,None,0,0,0,None,None,None,Default::default()));
+                record_downloads(false,0,0,0,0,0,false,false);
+            };
+            for (owner, pass, root, discard, capture, opt_in, draw, changed) in [
+                (33,7,true,false,true,true,true,false), (33,8,true,false,true,true,true,false),
+                (33,7,false,false,true,true,true,false), (33,7,true,true,true,true,true,false),
+                (33,7,true,false,false,true,true,false), (33,7,true,false,true,false,true,false),
+                (33,7,true,false,true,true,false,false), (34,7,true,false,true,true,true,false),
+                (33,7,true,false,true,true,true,true),
+            ] {
+                stage(draw);
+                let row = downloads_report(&bp,&PAGE,None,capture);
+                let expect = owner == 33 && pass == 7 && root && !discard && capture && opt_in && draw && !changed;
+                let sample = take_downloads_sample(7,if changed {DownloadsStamp(stamp.0+1,stamp.1)} else {stamp},
+                    owner,pass,root,discard,row.is_some(),opt_in);
+                assert_eq!(sample.is_some(),expect);
+                assert!(take_downloads_sample(7,stamp,33,7,true,false,true,true).is_none());
+            }
+            begin_downloads_frame(false);
+        }
 
         fn bp() -> BigPicture {
             let mut bp = BigPicture::default();
@@ -8991,7 +9120,7 @@ mod qa_state {
         let mut snapshot = snapshot_for_page(bp, &app.state, ctx, page, modal, capture);
         snapshot.downloads_state = downloads_report(bp, page, modal, capture);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        trace_downloads_draw(ctx, snapshot.downloads_state);
+        trace_downloads_draw(ctx, bp, app.state.steam_id, snapshot.downloads_state);
         if capture && modal.is_none() && let Page::Tab(tab) = page {
             snapshot.cover_paint = super::qa_cover::finish(*tab);
         }
