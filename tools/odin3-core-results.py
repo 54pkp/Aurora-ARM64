@@ -42,6 +42,7 @@ REQUIRED = {
     ],
     "client": [
         "download::tests::w115_existing_stage_resume_only_for_cloud_without_transfer_or_play",
+        "detail_social::tests::w118_detail_social_news_language_keeps_platform_scope_across_dispatch",
         "pics::tests::w115_21074_previous_two_public_three_inline_reconfirm_once",
         "pics::tests::w115_same_batch_and_legacy_cache_do_not_supply_second_witness",
         "pics::tests::w115_poisoned_or_missing_retry_cannot_be_laundered_by_clean_denials",
@@ -141,6 +142,9 @@ REQUIRED = {
         "bigpicture::steam_ui::detail::tests::w115_detail_final_focus_edge_caps_at_body_not_outer_view",
         "bigpicture::screens::re5_download_tests::w116_downloads_transition_paints_neutral_and_preserves_exact_empty_golden",
         "bigpicture::screens::re5_download_tests::w116_downloads_transition_reacquires_hero_only_from_current_worker_and_real_receipt",
+        "bigpicture::screens::re5_download_tests::w118_downloads_header_uses_locale_density_and_single_draw_state",
+        "bigpicture::steam_ui::osk::tests::w118_osk_plain_regular_does_not_change_heavy_dual_legends_or_the_unlabeled_space",
+        "bigpicture::steam_skin_switch::tests::re8_g1_production_policy_rejects_explicit_legacy_skin_requests",
         "bigpicture::steam_skin_views::tests::w115_re8_downloads_graph_wrapper_owns_mask_and_svg_units",
         "bigpicture::steam_skin_views::tests::w115_re8_downloads_paused_hero_uses_same_button_with_play_vector",
         "bigpicture::steam_ui::home::tests::w115_home_glow_waits_for_authoritative_art_and_rejects_wrong_aspect",
