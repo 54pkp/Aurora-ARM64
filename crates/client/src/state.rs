@@ -248,7 +248,7 @@ impl State {
     /// Once per cached app and language; reconnect or account change invalidates pending reads.
     pub fn request_detail_social(&mut self, app_id:AppId, lang:&str) -> Vec<crate::Command> {
         if app_id==0 || self.phase!=Phase::LoggedIn || self.steam_id==0 || self.account=="demo" || !self.online() {return Vec::new();}
-        let lang=i18n::Lang::from_code(lang).map(|l|l.steam_name().to_owned()).unwrap_or_else(crate::detail_social::active_language);
+        let lang=crate::detail_social::language(lang);
         let mut commands=Vec::new();
         if !self.friends_gameplay.contains_key(&app_id) {
             self.friends_gameplay.insert(app_id,None);

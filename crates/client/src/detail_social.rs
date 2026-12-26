@@ -18,8 +18,20 @@ pub(crate) fn active_language() -> String {
     crate::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name()).to_owned()
 }
 
-fn language(raw: &str) -> String {
-    i18n::Lang::from_code(raw).map(|l| l.steam_name().to_owned()).unwrap_or_else(active_language)
+fn language_or(raw: &str, fallback: impl FnOnce() -> String) -> String {
+    let raw = raw.trim();
+    // Steam's account/UI language catalogue is larger than Aurora's translated
+    // shell. A canonical key captured by the request must survive a later
+    // preferences change, through the CM request and its exact cache receipt.
+    crate::game_language::PLATFORM.iter().copied()
+        .find(|key| raw.eq_ignore_ascii_case(key))
+        .or_else(|| i18n::Lang::from_code(raw).map(|lang| lang.steam_name()))
+        .map(str::to_owned)
+        .unwrap_or_else(fallback)
+}
+
+pub(crate) fn language(raw: &str) -> String {
+    language_or(raw, active_language)
 }
 
 fn authenticated(conn: &Connection, owner: SteamId) -> bool {
@@ -165,6 +177,43 @@ mod tests {
         assert!(!fallback_allowed(&net::Error::Disconnected));
         assert!(!fallback_allowed(&net::Error::EResult(2,"unknown outcome".into())));
     }
+    #[test]
+    fn w118_detail_social_news_language_keeps_platform_scope_across_dispatch() {
+        use crate::{Command, Event, State};
+        // No reads or writes of a real account or global preference. The
+        // supplied fallback models a different setting at worker dispatch.
+        for &tag in crate::game_language::PLATFORM {
+            assert_eq!(language_or(tag, || panic!("valid Steam key must not read current preference")), tag);
+        }
+        for (alias, expected) in [(" zh-CN ", "schinese"), ("EN-us", "english"), ("German", "german")] {
+            assert_eq!(language_or(alias, || panic!("known alias")), expected);
+        }
+        assert_eq!(language_or("../invalid", || "french".into()), "french");
+
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 100, account: "fixture-owner".into() });
+        let commands = state.request_detail_social(42, "japanese");
+        let [Command::LoadFriendsGameplayInfo { app_id: 42 },
+            Command::LoadAppUserNews { app_id: 42, language: captured }] = commands.as_slice()
+            else { panic!("detail must queue the exact platform language"); };
+        assert_eq!(captured, "japanese");
+        assert!(matches!(state.app_user_news.get(&(42, captured.clone())), Some(None)));
+        let dispatched = language_or(captured, || "french".into());
+        let wire = user_news_request(42, &dispatched);
+        assert_eq!(wire.language.as_deref(), Some("japanese"));
+        assert_eq!(wire.filterappid, Some(42));
+        state.apply(&Event::DetailUserNews { owner: 100, app_id: 42, language: dispatched, result: Ok(vec![]) });
+        assert!(matches!(state.app_user_news.get(&(42, "japanese".into())), Some(Some(Ok(events))) if events.is_empty()));
+        assert!(state.request_detail_social(42, "japanese").is_empty());
+
+        let other = state.request_detail_social(42, "french");
+        assert!(matches!(other.as_slice(), [Command::LoadAppUserNews { app_id: 42, language }] if language == "french"));
+        assert!(matches!(state.app_user_news.get(&(42, "french".into())), Some(None)));
+        // A stale owner's receipt must not complete the new key.
+        state.apply(&Event::DetailUserNews { owner: 101, app_id: 42, language: "french".into(), result: Ok(vec![]) });
+        assert!(matches!(state.app_user_news.get(&(42, "french".into())), Some(None)));
+    }
+
     #[test] fn w105_detail_social_news_request_has_complete_official_filter() {
         let req=user_news_request(70300,"schinese");
         assert_eq!(req.filterflags,Some(0x21786));
