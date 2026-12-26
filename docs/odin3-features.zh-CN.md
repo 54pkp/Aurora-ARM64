@@ -864,7 +864,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P04b.01 | Armada Store · 创建应用快捷方式 | 通过 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-26 [W124 实机复核](#2026-12-26-w124--p04b01-创建应用快捷方式)，原装 Armada Store 为本地测试 APK 创建了唯一快捷方式 `3600668699`，非 Steam 库显示对应卡片，原有四条记录不变。 |
 | P04b.02 | Armada Store · 启动指定应用 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
 | P04b.03 | Armada Store · 应用退出 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
-| P04b.04 | Armada Store · 移除后保留用户条目 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
+| P04b.04 | Armada Store · 移除后保留用户条目 | 通过 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-26 [W124 实机复核](#2026-12-26-w124--p04b04-移除后保留用户条目)，移除 TestA 快捷方式及商店记录后，原四条插件记录和一条用户自建记录保持不变。 |
 | P04b.05 | Armada Store · 重载应用 | 通过 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-25 `QA-AGY067`（`aurora.wave105` SHA `4dd6e1e7…`、`online=true`，证据 `D:\Aurora-Tools\qa-evidence\qa-agy067\agy-qa-067\{report.json (1879dff0…), plugin_loader_p2.log (aba48525…), p04b05-01-reloaded.png (6277ba5f…), p04b05-02-panel-live.png (9fb7605c…)}` 经 `#1` 目检确认）实机通过：于 `Decky → 管理插件 → Armada Store → 重新加载插件` 触发真实重载（`p04b05-01-reloaded.png`「正在应用已确认的更改...」），`PluginLoader[1976]` 日志实证 `Shutting down Armada Store (v0.2.0)` → `stopped in 5.1s` → `Loaded Armada Store (v0.2.0)`，`p04b05-02-panel-live.png` 确认活面板洁净重开（`decky_plugin="Armada Store"`、`focused_label="Applications"`）；测后还原 `aurora.wave42g`（PID `2482548` `Tab/Home`），红线全绿（`exact_match=true`、DPU/LUT/enc35 `0/0/0/0`、VDF 704 / userdata 4085 / saves 421 / boot 10 / `app.ron` `26020efd…` 零变动） |
 | P04b.06 | Armada Store · 切换应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh25 实机 BLOCKED：无已核实隔离可运行 Store 条目/真实启动结束回执，未点切换桌面（非 PASS/FAIL） |
 | P05a.01 | Wine Cellar · WineCellar原界面显示 | 通过 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
@@ -1227,3 +1227,11 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 - **收尾**　`16.out` 确认 Store 记录与新 AppID 一致，目标已离开待办，活动任务为 0。旧待办只核对匿名汇总（5 项、已安装 1 项、已关联 0 项），未逐项核对。`17.out`（SHA-256 `c53e5162…d1f2`）显示回到 Home，保留测试 APK、快捷方式和私有映射。真实 `app.ron`、下载队列均未变，704 份 VDF、4085 项 userdata、421 项存档、10 项开机配置均无差异，尾窗 DPU、LUT、enc35 错误为 0。
 
 同轮 W124 在线 13/13 屏实图与已执行导航经独立 Codex 副脑和 Dot E 双签通过，不另计分，下载进行与暂停、游戏内叠层及完整动态终审仍待验收。
+
+## 2026-12-26 W124 · P04b.04 移除后保留用户条目
+
+独立副脑与 #3b 联审 `qa-evidence/qa-w124-store-remove/` 原件，仅通过 `P04b.04`。总计 **783/845（92.7%）**，失败 2、受阻 58、未测 2。P04b 达到 3/6，完整场景保持 **94/118（79.7%）**。
+
+- **移除过程**　原装 Armada Store 中文界面选中 `AuroraQA TestA`（AppID `3600668699`），先选“从 Steam 移除”，再打开菜单确认已变为“添加到 Steam”，随后选“从商店移除”（`f09–f14`）。`16.out` 显示目标快捷方式和商店记录均已消失。与创建时的 `f13` 相比，`f17` 的非 Steam 库从 23 项减至 22 项，TestA 卡片消失。
+- **保留项**　`11.out`、`14.out`、`20.out` 核实原四条插件记录所在文件恢复为创建前的原始字节（SHA-256 `2238cf13…`），一条用户自建记录的内容摘要保持 `ee670332…`。五项旧待办的标识集合摘要与创建完成时相同（`33a4881b…`），源 APK 保留。
+- **收尾与残留**　`20.out`（SHA-256 `60d5d8da…e7fd`）显示已回到 Home，真实 `app.ron` 和下载队列未变，704 份 VDF、4085 项 userdata、421 项存档、10 项开机配置均无差异，尾窗 DPU、LUT、enc35 错误为 0。私有 `qa-app.ron` 的 `proton_per_app` 仍留有 `3600668699 → lepton_armada`，对应快捷方式已不存在。本次未验证应用启动、退出或切换。
