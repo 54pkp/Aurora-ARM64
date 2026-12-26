@@ -2311,6 +2311,8 @@ impl SteamApp {
             let was_online = self.state.online();
             let prev_steam_id = self.state.steam_id;
             let prior_play_revision = self.state.playing_revision;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let prior_playing = self.state.playing;
             if matches!(&e, Event::GameLaunching { .. }) {
                 self.overlay.forget_ended_screenshot_launch();
             }
@@ -2325,6 +2327,13 @@ impl SteamApp {
                 crate::launch_popup::StartReceipt::Unmatched
             };
             self.state.apply(&e);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if prev_steam_id != self.state.steam_id || matches!(&e,
+                Event::LaunchMode { .. } | Event::GameLaunching { .. } | Event::GameStarted { .. }
+                | Event::LoggedOut { .. } | Event::LoggedIn { .. } | Event::ConnectionError { .. })
+            {
+                crate::odin_sway::nested::invalidate(true);
+            }
             if prior_play_revision != self.state.playing_revision || prev_steam_id != self.state.steam_id {
                 self.client.observe_playing_revision(self.state.steam_id, self.state.playing_revision);
             }
@@ -2507,6 +2516,13 @@ impl SteamApp {
                     self.bigpicture.apply_focus_event(
                         crate::bigpicture::focus_arbitrator::FocusEvent::GameStarted { app_id: *app_id },
                     );
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if window_start == crate::launch_popup::StartReceipt::VerifiedGameWindow
+                        && !self.bigpicture.is_windowed() && self.state.steam_id != 0
+                        && self.state.playing == Some(*app_id)
+                    {
+                        crate::odin_sway::nested::start(self.state.steam_id, *app_id, self.state.playing_revision);
+                    }
                     self.steam_handoff_tracker.on_started(self.state.steam_id, *app_id, now);
                     if let Some((previous, _)) = self.overlay.game.filter(|(id, _)| id != app_id) {
                         crate::overlay::retire_game(self, ctx, previous);
@@ -2526,7 +2542,7 @@ impl SteamApp {
                 }
                 Event::GameStopped { app_id } => {
                     crate::bigpicture::qa_state_sync_running_game(&self.state, ctx);
-                    self.bigpicture.apply_focus_event(
+                    let _exit = self.bigpicture.apply_focus_event(
                         crate::bigpicture::focus_arbitrator::FocusEvent::GameExited { app_id: *app_id },
                     );
                     if let Some(kind) = self.steam_handoff_tracker.on_stopped(self.state.steam_id, *app_id, now) {
@@ -2569,6 +2585,20 @@ impl SteamApp {
                         self.overlay.game_stopped(ctx);
                         if show_gallery {
                             self.bigpicture.open_post_game_screenshots(*app_id, now);
+                        }
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if prior_playing == Some(*app_id) {
+                        if private_odin_launch_ui && _exit.refocus_launcher_window
+                            && !self.bigpicture.is_windowed() && self.state.playing.is_none()
+                            && self.state.launching.is_none() && !self.bigpicture.is_lock_screen_active()
+                            && !self.bigpicture.pin_modal_open() && !self.bigpicture.osk_open()
+                            && !self.bigpicture.cloud_conflict.is_open() && !self.bigpicture.launch_dialog
+                            && !self.exiting && !self.confirm_exit
+                        {
+                            crate::odin_sway::nested::stopped(self.state.steam_id, *app_id, prior_play_revision);
+                        } else {
+                            crate::odin_sway::nested::invalidate(true);
                         }
                     }
                     self.reload_local_async(ctx);

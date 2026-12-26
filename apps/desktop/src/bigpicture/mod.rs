@@ -1356,6 +1356,8 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::odin_sway::nested::invalidate(true);
         self.qam_return_section = None;
         self.gap6_keyboard_active = false;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1424,6 +1426,8 @@ impl BigPicture {
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::odin_sway::nested::invalidate(true);
         self.windowed = !self.windowed;
         self.fullscreen_asked = f64::NEG_INFINITY;
         self.fullscreen_retries = 0;

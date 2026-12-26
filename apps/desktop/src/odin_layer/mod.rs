@@ -649,6 +649,7 @@ fn worker(
     let mut presentation: Option<Option<wp_presentation::WpPresentation>> = None;
 
     'session: loop {
+        let return_layer = (!passive).then(crate::odin_sway::nested::Layer::enter).flatten();
         state.phase = WorkerPhase::Active;
         state.surface_epoch = state.surface_epoch.wrapping_add(1);
         state.first_menu_callback = namespace == "aurora-game-menu"
@@ -1016,6 +1017,9 @@ fn worker(
             mark_teardown("destroy");
         }
         active_result?;
+        // Only the actual destroy roundtrip releases a pending game exit.
+        // An error drops the guard uncommitted and revokes the handoff.
+        if let Some(layer) = return_layer { layer.released(); }
         if park {
             state.size = None;
             state.seat = Default::default();

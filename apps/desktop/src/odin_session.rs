@@ -210,7 +210,9 @@ static MANAGED_HOME: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::n
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn game_focus_transition(return_home: bool) {
-    if return_home && let Some(ctx) = MANAGED_HOME.get() {
+    if !return_home {
+        crate::odin_sway::nested::invalidate(false);
+    } else if let Some(ctx) = MANAGED_HOME.get() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
@@ -446,6 +448,12 @@ pub(super) fn verify_window(cc: &eframe::CreationContext<'_>) -> Result<(), std:
             && std::path::Path::new(&path).is_absolute()
         {
             let _ = MANAGED_HOME.set(cc.egui_ctx.clone());
+            if env.is_active() && env.wayland_session_mode.as_deref() == Some("nested")
+                && std::env::args_os().any(|arg| arg == "--steam-deck")
+                && std::env::var_os("AURORA_SWAY_IPC_SOCKET").as_deref() == Some(OsStr::new(&path))
+            {
+                crate::odin_sway::nested::register(expected, path);
+            }
         }
     }
 

@@ -257,6 +257,10 @@ fn odin_rect(node: &Value) -> bool {
 // GET_TREE has no workspace.visible. Bind the workspace to its real output,
 // not the focused client (a layer surface can temporarily own input).
 pub(super) fn active_workspace_one(tree: &Value) -> Option<&Value> {
+    workspace_on(tree, None)
+}
+
+fn workspace_on<'a>(tree: &'a Value, nested: Option<&str>) -> Option<&'a Value> {
     if tree["type"] != "root" { return None; }
     let mut found = None;
     for output in tree["nodes"].as_array()? {
@@ -264,7 +268,10 @@ pub(super) fn active_workspace_one(tree: &Value) -> Option<&Value> {
         for ws in output["nodes"].as_array()? {
             if ws["type"] != "workspace" || ws["name"] != "1" { continue; }
             if found.is_some() || output["active"] != true || output["current_workspace"] != "1"
-                || !matches!(output["name"].as_str(), Some("DSI-1" | "HEADLESS-1"))
+                || !match nested {
+                    Some(name) => output["name"] == name,
+                    None => matches!(output["name"].as_str(), Some("DSI-1" | "HEADLESS-1")),
+                }
                 || ws["output"] != output["name"] || ws["visible"] == false
                 || ws["id"].as_u64()? == 0 || !odin_rect(ws)
             { return None; }
@@ -2021,11 +2028,184 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     Ok(None)
 }
 
+// Identity of the original launcher under a supervised nested Wayland
+// output. This is not a new allowed output for the DRM observer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NestedHome {
+    output: String,
+    output_id: u64,
+    workspace: u64,
+    home: View,
+}
+
+fn nested_home(tree: &Value, pid: u32) -> Option<NestedHome> {
+    let mut active = tree["nodes"].as_array()?.iter()
+        .filter(|o| o["type"] == "output" && o["active"] == true);
+    let out = active.next()?;
+    let output = out["name"].as_str()?;
+    let number = output.strip_prefix("WL-")?;
+    if active.next().is_some() || !odin_rect(out) || number.starts_with('0')
+        || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit())
+    { return None; }
+    let ws = workspace_on(tree, Some(output))?;
+    if ws["layout"] != "stacked" || tree["focus"][0] != out["id"] || out["focus"][0] != ws["id"]
+        || !ws["floating_nodes"].as_array()?.is_empty()
+    { return None; }
+    let mut leaves = ws["nodes"].as_array()?.iter().filter(|n| n["pid"] == pid);
+    let home = leaves.next()?;
+    if leaves.next().is_some() || home["type"] != "con" || home["shell"] != "xdg_shell"
+        || home["app_id"] != "SteamInRust" || home["window"].is_number()
+        || home["sticky"] == true || !odin_rect(home) || home["border"] != "none"
+        || home["deco_rect"]["height"] != 0
+    { return None; }
+    Some(NestedHome { output: output.to_owned(), output_id: out["id"].as_u64().filter(|&id| id != 0)?,
+        workspace: ws["id"].as_u64()?, home: View::from(home)? })
+}
+
+pub(crate) mod nested {
+    use super::*;
+    use super::super::focus::identify;
+    use std::sync::{Mutex, OnceLock};
+
+    static SESSION: OnceLock<Session> = OnceLock::new();
+
+    struct Session {
+        socket: String,
+        peer: u32,
+        identity: Process,
+        state: Mutex<Lifecycle>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Lifecycle {
+        pub(super) active: Option<(u64, u32, u64)>, // owner, AppID, playing revision
+        pub(super) home: Option<NestedHome>,
+        pub(super) layers: usize,
+        pending: bool,
+        epoch: u64,
+    }
+
+    impl Lifecycle {
+        pub(super) fn cancel(&mut self) {
+            self.pending = false;
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        pub(super) fn stop(&mut self, game: (u64, u32, u64)) -> Option<(NestedHome, u64)> {
+            if self.active != Some(game) { return None; }
+            self.active = None;
+            self.pending = true;
+            self.take_ready()
+        }
+        pub(super) fn take_ready(&mut self) -> Option<(NestedHome, u64)> {
+            if !self.pending || self.layers != 0 { return None; }
+            self.pending = false;
+            Some((self.home.take()?, self.epoch))
+        }
+        pub(super) fn current(&self, epoch: u64) -> bool {
+            self.layers == 0 && self.active.is_none() && self.epoch == epoch
+        }
+    }
+
+    fn identity(peer: u32) -> Option<Process> {
+        identify(peer, std::process::id(), |group, _| Some(group.to_owned()))
+    }
+
+    pub(crate) fn register(peer: u32, socket: String) {
+        let Some(identity) = identity(peer) else { return };
+        let _ = SESSION.set(Session { socket, peer, identity, state: Mutex::default() });
+    }
+
+    // One bounded IPC exchange per event, off the paint and layer workers.
+    // No timer to wait for a preferred tree, no subscription or retries.
+    fn exchange(session: &'static Session, job: impl AsyncFnOnce(UnixStream) + Send + 'static) {
+        let _ = std::thread::Builder::new().name("nested-home".into()).spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            rt.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                    let Ok(stream) = connect_verified_socket(&session.socket, session.peer, "nested").await else { return };
+                    if identity(session.peer).as_ref() == Some(&session.identity) { job(stream).await; }
+                }).await;
+            });
+        });
+    }
+
+    pub(crate) fn start(owner: u64, app: u32, revision: u64) {
+        let Some(session) = SESSION.get() else { return };
+        let game = (owner, app, revision);
+        {
+            let Ok(mut state) = session.state.lock() else { return };
+            state.cancel();
+            state.active = Some(game);
+            state.home = None;
+        }
+        exchange(session, async move |mut stream: UnixStream| {
+            let Ok(tree) = window_tree(&mut stream).await else { return };
+            let Some(home) = nested_home(&tree, std::process::id()) else { return };
+            if let Ok(mut state) = session.state.lock() && state.active == Some(game) {
+                state.home = Some(home);
+            }
+        });
+    }
+
+    pub(crate) fn invalidate(new_launch: bool) {
+        if let Some(session) = SESSION.get() && let Ok(mut state) = session.state.lock() {
+            state.cancel();
+            if new_launch { state.active = None; state.home = None; }
+        }
+    }
+
+    pub(crate) fn stopped(owner: u64, app: u32, revision: u64) {
+        let Some(session) = SESSION.get() else { return };
+        let ready = session.state.lock().ok().and_then(|mut state| state.stop((owner, app, revision)));
+        if let Some(job) = ready { send(session, job); }
+    }
+
+    fn send(session: &'static Session, (binding, epoch): (NestedHome, u64)) {
+        exchange(session, async move |mut stream: UnixStream| {
+            let Ok(tree) = window_tree(&mut stream).await else { return };
+            let current = || session.state.lock().is_ok_and(|state| state.current(epoch));
+            let _ = focus_home_on(&mut stream, &tree, std::process::id(), "SteamInRust", Some(&binding), current).await;
+        });
+    }
+
+    pub(crate) struct Layer(bool);
+
+    impl Layer {
+        pub(crate) fn enter() -> Option<Self> {
+            let mut state = SESSION.get()?.state.lock().ok()?;
+            state.cancel();
+            state.layers += 1;
+            Some(Self(false))
+        }
+
+        pub(crate) fn released(mut self) { self.0 = true; }
+    }
+
+    impl Drop for Layer {
+        fn drop(&mut self) {
+            let Some(session) = SESSION.get() else { return };
+            let ready = session.state.lock().ok().and_then(|mut state| {
+                state.layers -= 1;
+                if !self.0 { state.cancel(); state.active = None; }
+                state.take_ready()
+            });
+            if let Some(job) = ready { send(session, job); }
+        }
+    }
+}
+
 /// Only the workspace itself may hand focus to a remaining full-size
 /// launcher. A layer owning keyboard focus or a second client vetoes this.
 /// Layout is an input: a decorated or half-sized leaf is never fixed here.
 pub(super) fn titleless_home(tree: &Value, pid: u32, launcher: &str) -> Option<(View, u64, bool)> {
-    let ws = active_workspace_one(tree)?;
+    titleless_home_on(tree, pid, launcher, None)
+}
+
+fn titleless_home_on(tree: &Value, pid: u32, launcher: &str, bound: Option<&NestedHome>) -> Option<(View, u64, bool)> {
+    let ws = workspace_on(tree, bound.map(|b| b.output.as_str()))?;
+    if let Some(b) = bound {
+        if nested_home(tree, pid).as_ref() != Some(b) { return None; }
+    }
     let output = tree["nodes"].as_array()?.iter().find(|o| o["name"] == ws["output"])?;
     if ws["layout"] != "stacked" || tree["focus"][0] != output["id"] || output["focus"][0] != ws["id"]
         || output["id"].as_u64()? == 0 || ws["fullscreen_mode"] == 2
@@ -2061,7 +2241,14 @@ pub(super) fn titleless_home(tree: &Value, pid: u32, launcher: &str) -> Option<(
 async fn focus_titleless_home<S: AsyncRead + AsyncWrite + Unpin>(
     commands: &mut S, tree: &Value, pid: u32, launcher: &str,
 ) -> Result<bool> {
-    let Some((home, workspace, focused)) = titleless_home(tree, pid, launcher) else { return Ok(false) };
+    focus_home_on(commands, tree, pid, launcher, None, || true).await
+}
+
+async fn focus_home_on<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S, tree: &Value, pid: u32, launcher: &str,
+    bound: Option<&NestedHome>, current: impl Fn() -> bool,
+) -> Result<bool> {
+    let Some((home, workspace, focused)) = titleless_home_on(tree, pid, launcher, bound) else { return Ok(false) };
     if focused { return Ok(true); }
     const GET_SEATS: u32 = 101;
     let seats = request(commands, GET_SEATS, "").await?;
@@ -2070,15 +2257,16 @@ async fn focus_titleless_home<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(false);
     }
     let fresh = window_tree(commands).await?;
-    if titleless_home(&fresh, pid, launcher) != Some((home, workspace, false))
-        || active_workspace_one(tree) != active_workspace_one(&fresh)
-        || request(commands, GET_SEATS, "").await? != seats
+    let output = bound.map(|b| b.output.as_str());
+    if titleless_home_on(&fresh, pid, launcher, bound) != Some((home, workspace, false))
+        || workspace_on(tree, output) != workspace_on(&fresh, output)
+        || request(commands, GET_SEATS, "").await? != seats || !current()
     { return Ok(false); }
     let selector = format!(r#"[con_id={} pid={} workspace="^1$" tiling] focus"#, home.id, home.pid);
     let reply = run_command(commands, &selector).await?;
     if !reply.as_array().is_some_and(|r| r.len() == 1 && r[0]["success"] == true) { return Ok(false); }
     let after = window_tree(commands).await?;
-    if titleless_home(&after, pid, launcher) != Some((home, workspace, true)) { return Ok(false); }
+    if titleless_home_on(&after, pid, launcher, bound) != Some((home, workspace, true)) { return Ok(false); }
     let after_seats = request(commands, GET_SEATS, "").await?;
     Ok(after_seats.as_array().is_some_and(|s| s.len() == 1 && s[0]["name"] == seat["name"]
         && s[0]["focus"] == home.id))
@@ -4310,6 +4498,122 @@ mod tests {
         out["focus"] = json!([3]);
         out["nodes"][0]["focus"] = json!([7]);
         tree
+    }
+
+    fn nested_tree(focused: bool) -> Value {
+        let mut tree = w130_home(focused, 0);
+        let out = &mut tree["nodes"][1];
+        out["name"] = json!("WL-1");
+        out["rect"] = json!({"x":0,"y":0,"width":1920,"height":1080});
+        out["nodes"][0]["output"] = json!("WL-1");
+        tree
+    }
+
+    #[test]
+    fn w131_nested_exit_is_single_use_after_layer_release_and_cancels_on_new_claim() {
+        let binding = nested_home(&nested_tree(true), 57).unwrap();
+        let game = (100, 1299360, 7);
+        let mut state = nested::Lifecycle::default();
+        state.home = Some(binding.clone());
+        state.active = Some(game);
+        for stale in [(101,1299360,7), (100,2,7), (100,1299360,6)] {
+            assert!(state.stop(stale).is_none());
+            assert_eq!(state.active, Some(game));
+        }
+        // The Guide layer may unmap either before or after GameStopped.
+        state.layers = 1;
+        assert!(state.stop(game).is_none());
+        assert!(state.take_ready().is_none());
+        state.layers = 0;
+        let (original, epoch) = state.take_ready().unwrap();
+        assert_eq!(original, binding);
+        assert!(state.current(epoch));
+        assert!(state.take_ready().is_none() && state.stop(game).is_none());
+        state.cancel();
+        assert!(!state.current(epoch));
+        state.home = Some(binding.clone());
+        state.active = Some(game);
+        state.layers = 1;
+        assert!(state.stop(game).is_none());
+        state.cancel();
+        state.layers = 0;
+        assert!(state.take_ready().is_none());
+        state.active = Some(game);
+        let (_, epoch) = state.stop(game).unwrap();
+        assert!(state.current(epoch));
+        state.active = Some((100,1299360,9));
+        assert!(!state.current(epoch));
+    }
+
+    #[test]
+    fn w131_nested_binding_rejects_foreign_output_client_and_focus_changes() {
+        let tree = nested_tree(false);
+        let mut in_game = tree.clone();
+        let ws = &mut in_game["nodes"][1]["nodes"][0];
+        ws["focused"] = json!(false);
+        ws["focus"] = json!([9,7]);
+        ws["nodes"][0]["visible"] = json!(false);
+        ws["nodes"].as_array_mut().unwrap().push(json!({"id":9,"pid":11,"focused":true}));
+        let binding = nested_home(&in_game, 57).unwrap();
+        let inspect = |tree: &Value| titleless_home_on(tree, 57, "SteamInRust", Some(&binding));
+        assert!(active_workspace_one(&tree).is_none() && inspect(&in_game).is_none());
+        assert_eq!(inspect(&tree), Some((View{id:7,pid:57},3,false)));
+        assert!(nested_home(&w130_home(false,0),57).is_none());
+        let mut changed = tree.clone();
+        changed["nodes"][1]["name"] = json!("WL-2");
+        changed["nodes"][1]["nodes"][0]["output"] = json!("WL-2");
+        assert!(inspect(&changed).is_none());
+        let mut multi = tree.clone();
+        multi["nodes"].as_array_mut().unwrap().push(json!({"type":"output","active":true,"nodes":[]}));
+        assert!(inspect(&multi).is_none());
+        for (path, bad) in [
+            ("/id", json!(23)), ("/nodes/0/id",json!(13)), ("/nodes/0/focused",json!(false)),
+            ("/nodes/0/nodes/0/id",json!(17)), ("/nodes/0/nodes/0/pid",json!(5)),
+            ("/nodes/0/nodes/0/visible",json!(false)), ("/nodes/0/nodes/0/shell",json!("xwayland")),
+            ("/nodes/0/nodes/0/deco_rect/height",json!(27)), ("/nodes/0/nodes/0/rect/width",json!(960)),
+            ("/nodes/0/floating_nodes",json!([{"id":9}])),
+        ] {
+            let mut stale = tree.clone();
+            *stale["nodes"][1].pointer_mut(path).unwrap() = bad;
+            assert!(inspect(&stale).is_none(), "{path}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w131_nested_focus_handoff_checks_both_seats_and_never_changes_geometry() {
+        for case in ["ready", "workspace", "layer", "fresh", "seat", "revoked", "changed", "not_returned"] {
+            let (mut peer, mut commands) = tokio::io::duplex(16*1024);
+            let tree = nested_tree(case == "ready");
+            let binding = nested_home(&tree, 57).unwrap();
+            let server = async {
+                let seat = json!([{"name":"seat0","focus":3}]);
+                let foreign = json!([{"name":"seat0","focus":11}]);
+                if case != "ready" {
+                    ipc_exchange(&mut peer,101,"",if case=="layer" { &foreign } else { &seat }).await;
+                }
+                if !matches!(case,"ready"|"layer") {
+                    let mut fresh = tree.clone();
+                    if case == "fresh" { fresh["nodes"][1]["nodes"][0]["focus"] = json!([22]); }
+                    ipc_exchange(&mut peer,GET_TREE,"",&fresh).await;
+                    if case != "fresh" {
+                        ipc_exchange(&mut peer,101,"",if case=="seat" { &foreign } else { &seat }).await;
+                    }
+                }
+                if matches!(case,"workspace"|"changed"|"not_returned") {
+                    ipc_exchange(&mut peer,RUN_COMMAND,r#"[con_id=7 pid=57 workspace="^1$" tiling] focus"#,
+                        &json!([{"success":true}])).await;
+                    ipc_exchange(&mut peer,GET_TREE,"",&nested_tree(case!="changed")).await;
+                    if case != "changed" {
+                        let focus = if case=="workspace" { 7 } else { 3 };
+                        ipc_exchange(&mut peer,101,"",&json!([{"name":"seat0","focus":focus}])).await;
+                    }
+                }
+                assert!(tokio::time::timeout(Duration::from_millis(20),peer.read_u8()).await.is_err());
+            };
+            let call = focus_home_on(&mut commands, &tree, 57, "SteamInRust", Some(&binding), || case != "revoked");
+            let (ok,()) = tokio::join!(call,server);
+            assert_eq!(ok.unwrap(), matches!(case,"ready"|"workspace"), "{case}");
+        }
     }
 
     #[test]
