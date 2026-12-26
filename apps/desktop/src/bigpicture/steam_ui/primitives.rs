@@ -174,7 +174,7 @@ struct SliderFocusPop {
     since: Option<f64>,
 }
 
-fn slider_handle_scale(p: &Painter, rect: Rect, focused: bool, motion: Option<SpSliderFocus>) -> f32 {
+pub(super) fn slider_handle_scale(p: &Painter, rect: Rect, focused: bool, motion: Option<SpSliderFocus>) -> f32 {
     let Some(motion) = motion else { return 1.0; };
     let ctx = p.ctx();
     let key = motion.id.with(("sp-slider-focus-pop", ctx.viewport_id(), p.layer_id()));

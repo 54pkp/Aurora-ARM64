@@ -1000,6 +1000,22 @@ pub fn paint_qam_slider_row(
     show_separator: bool,
     scale: f32,
 ) -> Rect {
+    paint_qam_slider_row_at_scale(p, row_rect, content_span_x, icon, fraction, focused, show_separator, scale, 1.0)
+}
+
+/// MT-39 only scales the painted knob. Drag and notch travel use the resting radius.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_qam_slider_row_at_scale(
+    p: &Painter,
+    row_rect: Rect,
+    content_span_x: Rangef,
+    icon: QamRowIcon,
+    fraction: f32,
+    focused: bool,
+    show_separator: bool,
+    scale: f32,
+    knob_scale: f32,
+) -> Rect {
     let s = sanitize_scale(scale);
     let frac = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
     let clip = row_rect.intersect(p.clip_rect());
@@ -1036,11 +1052,12 @@ pub fn paint_qam_slider_row(
         let active = Rect::from_min_max(track.min, pos2(active_right.max(track.left()), track.bottom()));
         p.rect_filled(active, r, QamPalette::ACCENT_BLUE);
     }
+    let ink_r = thumb_r * knob_scale;
     if focused {
-        p.circle_stroke(pos2(thumb_x, cy), thumb_r + 2.0 * s, Stroke::new(3.0 * s, QamPalette::SURFACE_15));
+        p.circle_stroke(pos2(thumb_x, cy), ink_r + 2.0 * s, Stroke::new(3.0 * s, QamPalette::SURFACE_15));
     }
-    p.circle_filled(pos2(thumb_x, cy), thumb_r + 1.0 * s, QamPalette::HANDLE_SHADOW);
-    p.circle_filled(pos2(thumb_x, cy), thumb_r, QamPalette::WHITE);
+    p.circle_filled(pos2(thumb_x, cy), ink_r + 1.0 * s, QamPalette::HANDLE_SHADOW);
+    p.circle_filled(pos2(thumb_x, cy), ink_r, QamPalette::WHITE);
 
     if show_separator {
         paint_row_separator(p, content_span_x, row_rect.bottom(), s);

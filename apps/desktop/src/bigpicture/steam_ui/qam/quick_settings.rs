@@ -249,8 +249,11 @@ pub(crate) fn draw_quick_settings_sections(
         let pct = pct.min(100);
         let frac = f32::from(pct) / 100.0;
         let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
-        let track = panel_paint::paint_qam_slider_row(
-            &ui.painter().with_clip_rect(border_clip),
+        let painter = ui.painter().with_clip_rect(border_clip);
+        let knob_scale = primitives::slider_handle_scale(&painter, rect, hit.focused,
+            active.then_some(primitives::SpSliderFocus { id, animate: writable }));
+        let track = panel_paint::paint_qam_slider_row_at_scale(
+            &painter,
             rect,
             span,
             icon,
@@ -258,6 +261,7 @@ pub(crate) fn draw_quick_settings_sections(
             hit.focused,
             true,
             s,
+            knob_scale,
         );
         if !(active && writable) {
             return None;
@@ -451,6 +455,53 @@ mod tests {
     use egui::{Pos2, vec2};
 
     use super::*;
+
+    #[test]
+    fn w120_mt39_live_quick_settings_knobs_keep_independent_focus_and_step_geometry() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        let mut focus = Focus::default();
+        let mut sample = |time, row, can_set, step| {
+            let mut intent = None;
+            let model = QuickSettingsSectionsModel {
+                brightness_pct: 50, can_set_brightness: can_set, volume_pct: 50,
+                volume_muted: false, can_set_volume: true, microphone_pct: Some(50),
+                airplane_mode: false, wifi_enabled: true, bluetooth_enabled: false,
+                night_mode: false, auto_scale_ui: false,
+            };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+                ..Default::default() }, |ui| {
+                focus.current = Some(row_id(row));
+                focus.begin(ui, None, true);
+                let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(300.0, 800.0));
+                (_, intent) = draw_quick_settings_sections(ui, &mut focus, Some(row_id(row)), step,
+                    pane, screen, 20.0, 1.0, true, false, Place::Page, &model);
+            });
+            out.textures_delta.clear();
+            let knobs: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.fill == egui::Color32::WHITE && c.center.x > 400.0
+                    && c.center.x < 520.0 && c.radius >= 12.0 => Some((c.center, c.radius)),
+                _ => None,
+            }).collect();
+            assert_eq!(knobs.len(), 3);
+            (knobs, intent)
+        };
+        let (rest, _) = sample(0.0, "system-wifi", true, 0);
+        let (bright, step) = sample(0.01, "brightness", true, 1);
+        assert!(matches!(step, Some(QuickSettingsSectionIntent::SetBrightness(55))));
+        assert_eq!(rest[0].0, bright[0].0);
+        assert!((bright[0].1 / rest[0].1 - 1.4).abs() < 0.001);
+        assert_eq!(rest[1..], bright[1..]);
+        let (mid, _) = sample(0.11, "brightness", true, 0);
+        assert!(mid[0].1 > rest[0].1 && mid[0].1 < bright[0].1);
+        let (volume, _) = sample(0.12, "volume", true, 0);
+        assert_eq!(volume[0], rest[0]);
+        assert_eq!(volume[1].1, bright[0].1);
+        assert_eq!(sample(0.33, "volume", true, 0).0, rest);
+        let (disabled, step) = sample(0.34, "brightness", false, 1);
+        assert_eq!(disabled, rest);
+        assert!(step.is_none());
+    }
 
     #[test]
     fn quick_settings_sections_fit_cleanly_at_1080p_1_42x_without_bottom_clip() {
