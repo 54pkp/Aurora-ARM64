@@ -3793,9 +3793,10 @@ fn qa_steam_perf_notches(
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     rows.focus.mark_steppable(item);
     let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
-    let _ = paint_steam_sp_slider_row(
+    let _ = paint_steam_sp_slider_row_with_focus(
         rows.ui.painter(), rect, None, ticks, label, value, fraction, hit.focused,
         rows.s, &SteamSkinPalette::steam_deck_dark(), QamSliderRail::Standard,
+        (rows.active && rows.ui.is_enabled()).then_some(primitives::SpSliderFocus { id: item, animate: rect.intersects(rows.clip) }),
     );
     if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
         step.for_item(item, hit.activated)
@@ -3903,7 +3904,7 @@ fn qa_notch_slider(
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
         let palette = SteamSkinPalette::steam_deck_dark();
         let frac = selected as f32 / (count - 1) as f32;
-        let bar = paint_steam_sp_slider_row(
+        let bar = paint_steam_sp_slider_row_with_focus(
             rows.ui.painter(),
             rect,
             None,
@@ -3919,6 +3920,7 @@ fn qa_notch_slider(
             } else {
                 QamSliderRail::Standard
             },
+            (rows.active && rows.ui.is_enabled()).then_some(primitives::SpSliderFocus { id: item, animate: rect.intersects(rows.clip) }),
         );
         (hit, bar)
     } else {
@@ -4250,8 +4252,17 @@ enum QamSliderRail {
     Overlay,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn paint_steam_sp_slider_row(
+    p: &egui::Painter, rect: Rect, glyph: Option<QamLevelGlyph<'_>>, tick_labels: Option<&[&str]>,
+    label: &str, value_text: &str, fraction: f32, focused: bool, s: f32, palette: &SteamSkinPalette, rail: QamSliderRail,
+) -> Rect {
+    paint_steam_sp_slider_row_with_focus(p, rect, glyph, tick_labels, label, value_text, fraction, focused, s, palette, rail, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_steam_sp_slider_row_with_focus(
     p: &egui::Painter,
     rect: Rect,
     glyph: Option<QamLevelGlyph<'_>>,
@@ -4263,6 +4274,7 @@ fn paint_steam_sp_slider_row(
     s: f32,
     palette: &SteamSkinPalette,
     rail: QamSliderRail,
+    motion: Option<primitives::SpSliderFocus>,
 ) -> Rect {
     let val_fg = if focused { palette.text_primary } else { palette.text_secondary };
     steam_skin_panels::paint_qam_field_surface(p, rect, focused, s);
@@ -4342,14 +4354,9 @@ fn paint_steam_sp_slider_row(
     );
     // A focused FIELD is dark grey. The white rail focus is not this surface.
     // The native overlay has labels, not separate upright tick strokes.
-    let track = if full_rail {
-        primitives::paint_sp_slider_full_track(p, bar, fraction, focused, slider_s)
-    } else {
-        primitives::paint_sp_slider_track(
-            p, bar, fraction, tick_labels.map(|labels| labels.len() as u8), focused, false, slider_s,
-        );
-        primitives::compute_sp_slider_geometry(bar, fraction, slider_s).track
-    };
+    let notch_count = if full_rail { None } else { tick_labels.map(|labels| labels.len() as u8) };
+    let track = primitives::paint_sp_slider_control(p, bar, fraction, notch_count, focused, false, slider_s,
+        full_rail, motion);
     // Tick labels, the painted knob and touch mapping share these exact centers.
     if let Some(labels) = tick_labels {
         let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
@@ -4777,6 +4784,48 @@ fn w30_qam_slider_input_frame(
     });
     out.textures_delta.clear();
     result
+}
+
+#[test]
+fn w120_mt39_qam_host_levels_do_not_share_focus_when_reusing_the_same_row() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), super::steam_skin_switch::ActiveSkin::SteamGameMode));
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 520.0));
+    let mut focus = Focus::default();
+    let theme = Theme::daylight();
+    let mut frame = |time, key: &str, target: &str, active, writable, step| {
+        let mut change = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
+            focus.current = Some(qa_id(target));
+            focus.begin(ui, None, false);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: screen, span: Rangef::new(120.0, 450.0),
+                y: 150.0, s: 1.0, active, place: Place::Page, open_style: true,
+            };
+            change = level(&mut rows, step, key, icons::SPEAKER_X, "level", Some(50), 0, writable);
+        });
+        out.textures_delta.clear();
+        let thumb = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG && c.center.x > 200.0 => Some((c.center, c.radius)),
+            _ => None,
+        }).expect("actual host-level slider painted");
+        (thumb, change)
+    };
+    let none = Step { item: None, delta: 0 };
+    let (base, _) = frame(1.00, "brightness", "no-focus", true, true, none);
+    let (bright, _) = frame(1.01, "brightness", "brightness", true, true, none);
+    assert_eq!(base.0, bright.0);
+    assert!((bright.1 / base.1 - 1.4).abs() < 0.001);
+    let (half, _) = frame(1.11, "brightness", "brightness", true, true, none);
+    assert!(base.1 < half.1 && half.1 < bright.1);
+    let (volume, stepped) = frame(1.12, "volume", "volume", true, true,
+        Step { item: Some(qa_id("volume")), delta: 1 });
+    assert_eq!(volume, bright, "the new stable row ID starts even at identical coordinates");
+    assert_eq!(stepped, Some(55), "paint must not consume the original pad step");
+    assert_eq!(frame(1.33, "volume", "volume", true, true, none).0, base);
+    assert_eq!(frame(1.34, "brightness", "brightness", false, true, none).0, base);
+    assert_eq!(frame(1.35, "volume", "volume", true, false, none).0, base);
 }
 
 #[test]
@@ -5469,7 +5518,7 @@ fn level(
         } else {
             QamSliderRail::Standard
         };
-        let bar = paint_steam_sp_slider_row(
+        let bar = paint_steam_sp_slider_row_with_focus(
             rows.ui.painter(),
             rect,
             glyph,
@@ -5481,6 +5530,7 @@ fn level(
             s,
             &palette,
             rail,
+            (rows.active && rows.ui.is_enabled()).then_some(primitives::SpSliderFocus { id: item, animate: writable && rect.intersects(rows.clip) }),
         );
         (hit, bar)
     } else {

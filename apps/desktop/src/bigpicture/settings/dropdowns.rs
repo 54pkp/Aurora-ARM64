@@ -349,10 +349,20 @@ pub(super) fn paint_settings_sun(p: &Painter, center: egui::Pos2, s: f32, color:
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_settings_wide_slider(
     p: &Painter, rect: Rect, slider: WideSlider, fraction: f32,
     label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
+) -> Rect {
+    paint_settings_wide_slider_with_focus(p, rect, slider, fraction, label, value, note, focused, scale, steam_launcher, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_settings_wide_slider_with_focus(
+    p: &Painter, rect: Rect, slider: WideSlider, fraction: f32,
+    label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
+    motion: Option<primitives::SpSliderFocus>,
 ) -> Rect {
     let s = primitives::sanitize_scale(scale);
     let (track, show_icon) = settings_wide_slider_track(rect, slider.kind, s);
@@ -387,8 +397,8 @@ pub(super) fn paint_settings_wide_slider(
         if !slider.enabled {
             track_p.set_opacity(0.45);
         }
-        primitives::paint_sp_slider_track(
-            &track_p, track, fraction, None, focused && slider.enabled, false, s,
+        primitives::paint_sp_slider_control(
+            &track_p, track, fraction, None, focused && slider.enabled, false, s, false, motion,
         );
     }
     if slider.kind == WideSliderKind::TextScale {
@@ -1140,6 +1150,41 @@ pub(super) struct ChoiceEntry {
 }
 
 /// Register every interactive row in the same shell queue, including recording radios.
+#[cfg(test)]
+#[test]
+fn w120_mt39_settings_wide_focus_preserves_the_real_track_and_disabled_state() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let card = Rect::from_min_size(pos2(30.0, 35.0), vec2(450.0, 86.0));
+    let id = Id::unique(("bp-set-row", "display", "brightness"));
+    let slider = WideSlider { kind: WideSliderKind::Brightness, steps: 21, enabled: true };
+    let frame = |t: f64, focused, enabled, scope: Option<Id>| {
+        let mut track = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput { time: Some(t), ..Default::default() }, |ui| {
+            // A transition can draw a passive copy as well as the owning Settings row in one frame.
+            let _ = paint_settings_wide_slider_with_focus(ui.painter(), card.translate(vec2(0.0, 120.0)), slider,
+                0.5, "Brightness", "50%", "", focused, 1.0, true, None);
+            track = paint_settings_wide_slider_with_focus(ui.painter(), card, WideSlider { enabled, ..slider },
+                0.5, "Brightness", "50%", "", focused, 1.0, true,
+                scope.map(|id| primitives::SpSliderFocus { id, animate: enabled }));
+        });
+        out.textures_delta.clear();
+        let travel = primitives::compute_sp_slider_geometry(track, 0.5, 1.0);
+        let radius = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Circle(c) if c.center == travel.handle_center && c.fill != egui::Color32::TRANSPARENT => Some(c.radius),
+            _ => None,
+        }).expect("painted Settings handle");
+        (track, radius)
+    };
+    let base = frame(1.0, false, true, Some(id));
+    let active = frame(1.01, true, true, Some(id));
+    assert_eq!(active.0, base.0);
+    assert!((active.1 / base.1 - 1.4).abs() < 0.001);
+    let resumed = frame(1.05, true, true, Some(id));
+    assert!(base.1 < resumed.1 && resumed.1 < active.1, "covered duplicate must not clear live focus");
+    assert_eq!(frame(1.06, true, false, Some(id)), base);
+}
+
 /// Returns the next layout cursor and only an explicitly selected preference effect.
 pub(super) fn draw_choice(
     bp: &mut BigPicture, f: &Frame, child: &Ui, mut y: f32,
@@ -1216,9 +1261,11 @@ pub(super) fn draw_choice(
         let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
         y += height + row_gap;
         let (id, hit, shown) = register_row(bp, &key, r);
-        let track = paint_settings_wide_slider(
+        let motion = (!skin_overlay && child.is_enabled()).then_some(
+            primitives::SpSliderFocus { id, animate: slider.enabled && shown.intersects(row_clip) });
+        let track = paint_settings_wide_slider_with_focus(
             q, shown, slider, fraction, &label, &value, &note, hit.focused, control_scale,
-            steam_launcher,
+            steam_launcher, motion,
         );
         if slider.enabled && !skin_overlay {
             bp.settings.choice_ids.insert(id);
@@ -1457,7 +1504,9 @@ pub(super) fn draw_choice(
                 pos2((slider_left + slider_right) * 0.5, shown.center().y),
                 vec2(slider_w, 28.0 * s),
             );
-            primitives::paint_sp_slider_track(q, slider_rect, frac, None, hit.focused, false, s);
+            let motion = (!skin_overlay && child.is_enabled()).then_some(
+                primitives::SpSliderFocus { id, animate: !(at_start && at_end) && shown.intersects(row_clip) });
+            primitives::paint_sp_slider_control(q, slider_rect, frac, None, hit.focused, false, s, false, motion);
         }
     }
 
