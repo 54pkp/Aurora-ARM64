@@ -1071,7 +1071,7 @@ impl Entry {
                                 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                                 let qa_grid_start = (qa_stamp.is_some() && self.ext.tab == SearchTab::Tools
                                     && source == Source::Library && matches!(&lib_rows, Projection::Ready(_))
-                                    && qa_tool.as_ref().is_some_and(|q| q.needs_grid_paint() || (browse && hit.focused))
+                                    && qa_tool.as_ref().is_some_and(qa_tools::Draw::needs_grid_paint)
                                     && clip.contains_rect(card.container))
                                     .then(|| qa_tools::cursor(&p));
                                 re5_paint_game_art(&p, card.art_rect, title, s, qa_covers.as_mut().map(|q| &mut q.counts), || {

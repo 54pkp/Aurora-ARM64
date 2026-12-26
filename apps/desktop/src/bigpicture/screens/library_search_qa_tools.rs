@@ -188,7 +188,7 @@ pub(super) struct Draw {
     tools_branch: bool,
     tools_focus: Option<(Id, Rect)>,
     ambiguous_focus: bool,
-    grid_paint: Option<Proof>,
+    grid_paints: Vec<Proof>,
     focus_paint: Option<(Id, Proof)>,
 }
 pub(super) fn cursor(p: &egui::Painter) -> usize {
@@ -214,19 +214,19 @@ impl Draw {
         self.tools_branch = true;
     }
     pub(super) fn needs_grid_paint(&self) -> bool {
-        self.tools_branch && self.verified_partition && self.grid_paint.is_none()
+        self.tools_branch && self.verified_partition
     }
     pub(super) fn grid_paint(&mut self, p: &egui::Painter, start: usize, c: &ssv::SearchCardLayout, fid: Id) {
-        if !self.tools_branch || !self.verified_partition { return; }
+        if !self.needs_grid_paint() { return; }
         let focus = self.tools_focus == Some((fid, c.container));
-        if !focus && !self.needs_grid_paint() { return; }
         if let Some(proof) = Proof::capture(p, start, c.container, c.art_rect) {
-            // Only painter geometry of a visible grid cell and, if distinct,
-            // the actual focused cell. No application identity, text, image,
-            // index or count is retained or logged; the focus ID is private
-            // equality for this pass only, like the existing target proof.
-            if self.grid_paint.is_none() { self.grid_paint = Some(proof.clone()); }
-            if focus { self.focus_paint = Some((fid, proof)); }
+            // Keep candidates only for the fully visible cells painted in this
+            // pass (bounded by the actual viewport, not the catalog). The first
+            // one may subsequently be covered by stationary chrome. Select a
+            // retained candidate at output, without recording which card it was.
+            // No application identity, text, image, index or count is emitted.
+            if focus { self.focus_paint = Some((fid, proof.clone())); }
+            self.grid_paints.push(proof);
         }
     }
     pub(super) fn tools_focus(&mut self, fid: Id, rect: Rect) {
@@ -366,7 +366,7 @@ impl Draw {
                 // the actual focus and target are both completely visible.
                 focus_visible: focused_grid.is_some_and(|(_, rect)|
                     ui.clip_rect().contains_rect(rect) && ctx.content_rect().contains_rect(rect)),
-                grid: self.grid_paint,
+                grid: self.grid_paints,
                 focus_paint: self.focus_paint.filter(|(id, _)|
                     focused_grid.is_some_and(|(focus, _)| focus == *id)).map(|(_, proof)| proof),
                 invalid_target: self.invalid_target,
@@ -393,13 +393,28 @@ struct Pending {
     ambiguous: bool,
     deep: Option<DeepFrame>,
 }
+#[derive(Clone, Copy)]
+struct PaintEvidence {
+    pill: bool,
+    card: bool,
+    legacy: bool,
+}
+impl Pending {
+    fn paint_evidence(&self, shapes: &[ClippedShape]) -> PaintEvidence {
+        let pill = self.pill.as_ref().is_some_and(|c| c.retained(shapes));
+        let card = self.card.as_ref().is_some_and(|c| c.retained(shapes));
+        // This remains exactly the original same-pass event's predicate.
+        let legacy = !self.ambiguous && pill && (self.card.is_none() || card);
+        PaintEvidence {pill, card, legacy}
+    }
+}
 struct DeepFrame {
     stamp: ScopeStamp,
     above: bool,
     seed_focus: bool,
     grid_focus: bool,
     focus_visible: bool,
-    grid: Option<Proof>,
+    grid: Vec<Proof>,
     focus_paint: Option<Proof>,
     invalid_target: bool,
 }
@@ -431,6 +446,30 @@ impl Chain {
         }
         self.last_target = None;
         None
+    }
+    fn observe_retained(&mut self, p: Pending, paint: PaintEvidence,
+        shapes: &[ClippedShape]) -> Option<u64> {
+        let Some(deep) = p.deep else { *self = Self::default(); return None; };
+        if deep.invalid_target || (p.card.is_some() && !paint.card) {
+            *self = Self::default();
+            return None;
+        }
+        // Classification is independent of the target's crop. A retained full
+        // pill and the same complete Tools partition remain valid even while
+        // the target cell intersects the viewport only partially. This is NOT
+        // a target receipt and it does not relax the legacy event's predicate.
+        let seed = paint.pill && deep.seed_focus;
+        let focus_retained = deep.focus_paint.as_ref().is_some_and(|g| g.retained(shapes));
+        let scrolled = deep.above && deep.grid_focus
+            && (!deep.focus_visible || focus_retained)
+            && deep.grid.iter().any(|g| g.retained(shapes));
+        let pill_pass = self.observe(p.pass, deep.stamp, seed, scrolled)?;
+        if !deep_sample(p.row, deep.focus_visible && focus_retained, paint.card, p.ambiguous) {
+            self.last_target = None;
+            return None;
+        }
+        if self.last_target.replace(p.row) == Some(p.row) { return None; }
+        Some(pill_pass)
     }
 }
 #[derive(Default)]
@@ -472,11 +511,10 @@ impl egui::Plugin for Retained {
             self.chain = Chain::default();
             return;
         }
-        let card_retained = p.card.as_ref().is_some_and(|c| c.retained(&out.shapes));
-        let legacy = !p.ambiguous && p.pill.as_ref().is_some_and(|c| c.retained(&out.shapes))
-            && (p.card.is_none() || card_retained);
+        let paint = p.paint_evidence(&out.shapes);
         let r = p.row;
-        if legacy {
+        let pass = p.pass;
+        if paint.legacy {
             // Preserve the original same-pass pill and target proof and its
             // deduplication. The new branch never changes this event.
             let old = self.last.replace((p.visit, r));
@@ -486,23 +524,8 @@ impl egui::Plugin for Retained {
                     target_focused=r.focused,target_allowed=r.allowed,next_dir=r.dir,"QA_SEARCH_TOOLS");
             }
         }
-        let Some(deep) = p.deep else { self.chain = Chain::default(); return; };
-        if deep.invalid_target || (p.card.is_some() && !card_retained) {
-            self.chain = Chain::default();
-            return;
-        }
-        let seed = legacy && deep.seed_focus;
-        let focus_retained = deep.focus_paint.as_ref().is_some_and(|g| g.retained(&out.shapes));
-        let scrolled = deep.above && deep.grid_focus
-            && (!deep.focus_visible || focus_retained)
-            && deep.grid.as_ref().is_some_and(|g| g.retained(&out.shapes));
-        let Some(pill_pass) = self.chain.observe(p.pass, deep.stamp, seed, scrolled) else { return; };
-        if !deep_sample(r, deep.focus_visible && focus_retained, card_retained, p.ambiguous) {
-            self.chain.last_target = None;
-            return;
-        }
-        if self.chain.last_target.replace(r) == Some(r) { return; }
-        tracing::info!(target: "aurora::qa_local_tool", pid=std::process::id(),egui_pass=p.pass,
+        let Some(pill_pass) = self.chain.observe_retained(p, paint, &out.shapes) else { return; };
+        tracing::info!(target: "aurora::qa_local_tool", pid=std::process::id(),egui_pass=pass,
             prior_pill_pass=pill_pass,query_empty=r.empty,tab=r.tab,ready=r.ready,focus=r.focus,
             target_visible=r.visible,target_focused=r.focused,target_allowed=r.allowed,next_dir=r.dir,
             "QA_SEARCH_TOOLS_DEEP_TARGET");
@@ -626,7 +649,7 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(draw.pill_above && draw.pill.is_none()); // old event cannot fire
-        let grid = draw.grid_paint.unwrap();
+        let grid = draw.grid_paints.into_iter().next().unwrap();
         let focus = draw.focus_paint.unwrap().1;
         let card = draw.card.unwrap().3;
         assert!(grid.retained(&out.shapes) && focus.retained(&out.shapes) && card.retained(&out.shapes));
@@ -646,6 +669,94 @@ mod tests {
         assert!(!card.retained(&covered));
         assert_eq!(c.observe(3, stamp.clone(), false, grid.retained(&covered)), None);
         assert_eq!(c.observe(4, stamp, false, true), None);
+    }
+    #[test]
+    fn w124_deep_chain_crosses_partial_target_and_chrome_occluded_first_cell() {
+        let ctx = Context::default();
+        let same_stamp = stamp();
+        let clip = Rect::from_min_max(pos2(30., 80.), pos2(500., 400.));
+        let pill = Rect::from_min_size(pos2(60., 95.), vec2(80., 30.));
+        let grid = Rect::from_min_size(pos2(60., 185.), vec2(100., 45.));
+        let covered_first = Rect::from_min_size(pos2(60., 90.), vec2(100., 45.));
+        let clipped_target = Rect::from_min_size(pos2(220., 385.), vec2(100., 45.));
+        let visible_target = Rect::from_min_size(pos2(220., 240.), vec2(100., 45.));
+        let other = Id::new("qa-fixture-grid");
+        let target = Id::new("qa-fixture-fixed-target");
+        let layout = |rect| ssv::SearchCardLayout {container:rect, art_rect:rect, caption_rect:rect};
+        let render = |pass: u64, partial: bool, above: bool, hide_all: bool| {
+            let mut draw = Draw::default();
+            let first = if above { covered_first } else { grid };
+            let header = if above { pill.translate(vec2(0.,-100.)) } else { pill };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                draw = Draw::default();
+                draw.partition(true);
+                draw.tools_branch();
+                let p = ui.painter().with_clip_rect(clip);
+                let start = cursor(&p);
+                p.rect_filled(header,0,Color32::WHITE);
+                draw.pill(&p,start,header);
+                // Intermediate frame's actual focus may already be on the
+                // partially clipped target; its logical grid row is real.
+                if !partial && !above { draw.tools_focus(other, first); }
+                let start = cursor(&p);
+                p.rect_filled(first,0,Color32::WHITE);
+                draw.grid_paint(&p,start,&layout(first),other);
+                if partial || above {
+                    let rect = if partial { clipped_target } else { visible_target };
+                    draw.tools_focus(target,rect);
+                    let start = cursor(&p);
+                    p.rect_filled(rect,0,Color32::WHITE);
+                    draw.card(&p,start,&layout(rect),target,true,true);
+                    draw.grid_paint(&p,start,&layout(rect),target);
+                }
+                if above {
+                    // Stationary chrome is deliberately added after the first
+                    // real candidate and target (as in the production root).
+                    p.rect_filled(covered_first,0,Color32::BLACK);
+                    if hide_all { p.rect_filled(visible_target,0,Color32::BLACK); }
+                }
+            });
+            out.textures_delta.clear();
+            let r = if above && !partial { Row {focused:true,dir:Some("none"),..row()} }
+                else { Row {visible:false,focused:false,allowed:false,dir:None,..row()} };
+            let pending = Pending {
+                pass, visit: same_stamp.visit, row:r, pill:draw.pill,
+                ambiguous:draw.saw_target && draw.card.is_none(),card:draw.card.map(|(_,_,_,proof)|proof),
+                deep:Some(DeepFrame {stamp:same_stamp.clone(), above:draw.pill_above,
+                    seed_focus:true, grid_focus:draw.tools_focus.is_some(),focus_visible:!partial,
+                    grid:draw.grid_paints,focus_paint:draw.focus_paint.map(|(_,proof)|proof),
+                    invalid_target:draw.invalid_target}),
+            };
+            (pending,out.shapes)
+        };
+        let mut chain = Chain::default();
+        let (initial,shapes) = render(1,false,false,false);
+        let paint=initial.paint_evidence(&shapes);
+        assert!(paint.pill && paint.legacy && !paint.card);
+        assert_eq!(chain.observe_retained(initial,paint,&shapes),None);
+        let (middle,shapes) = render(2,true,false,false);
+        let paint=middle.paint_evidence(&shapes);
+        assert!(middle.ambiguous && !middle.deep.as_ref().unwrap().invalid_target);
+        assert!(paint.pill && !paint.legacy && !paint.card); // legacy must not certify crop
+        assert_eq!(chain.observe_retained(middle,paint,&shapes),None); // neither deep nor legacy target
+        let confirmed=chain.confirmed.as_ref().unwrap();
+        assert_eq!((confirmed.pill_pass,confirmed.last_pass),(1,2));
+        let (deep,shapes) = render(3,false,true,false);
+        let paint=deep.paint_evidence(&shapes);
+        assert!(!paint.pill && !paint.legacy && paint.card);
+        let candidates=&deep.deep.as_ref().unwrap().grid;
+        assert!(!candidates[0].retained(&shapes));
+        assert!(candidates[1..].iter().any(|g|g.retained(&shapes)));
+        assert_eq!(chain.observe_retained(deep,paint,&shapes),Some(1));
+        let (masked,shapes) = render(4,false,true,true);
+        let paint=masked.paint_evidence(&shapes);
+        assert!(!paint.card && !paint.legacy);
+        assert!(!masked.deep.as_ref().unwrap().grid.iter().any(|g|g.retained(&shapes)));
+        assert_eq!(chain.observe_retained(masked,paint,&shapes),None);
+        assert!(chain.confirmed.is_none());
+        let (unseeded,shapes) = render(5,false,true,false);
+        let paint=unseeded.paint_evidence(&shapes);
+        assert_eq!(chain.observe_retained(unseeded,paint,&shapes),None);
     }
     #[test]
     fn w123_tools_only_fixed_owned_nonhidden_empty_query_source() {
