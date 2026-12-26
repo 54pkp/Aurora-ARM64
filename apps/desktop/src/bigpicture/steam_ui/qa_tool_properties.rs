@@ -1,6 +1,6 @@
 //! Private, fixed-target painter evidence. Never attests an input, a swap or physical scanout.
 use super::{AppId, BigPicture, Focus, GamePropertiesTab, Id, Place, Rect, Ui};
-use std::num::NonZeroU64;
+use client::VerifyQaRequest;
 use egui::{Context, LayerId, Shape, ViewportId};
 use std::path::Path;
 
@@ -220,7 +220,7 @@ impl Cursor {
     }
 
     // Observe only the actual bounded value span; legacy and wide layouts paint title/value in opposite order.
-    pub(super) fn last_check(self, ui: &Ui, visit: (u64, u64), seq: NonZeroU64, rect: Rect, clip: Rect, value: &str) {
+    pub(super) fn last_check(self, ui: &Ui, visit: (u64, u64), seq: VerifyQaRequest, rect: Rect, clip: Rect, value: &str) {
         if let Some(m) = self.mark(ui, None, rect, clip, Action::LastCheck, Some(value)) {
             ui.ctx().data_mut(|d| d.insert_temp(key().with("last-check"), Some((visit, seq, m))));
         }
@@ -355,7 +355,7 @@ struct State {
     copy: Option<CopyProof>,
     nav: Option<(Id, Direction)>, // the ID is private dedup state, never logged
 }
-fn exact_result(stage: (u64,u64), painted: (u64,u64), phase: Phase, live: Option<NonZeroU64>, seq: NonZeroU64) -> bool {
+fn exact_result<T: Copy + PartialEq>(stage: (u64,u64), painted: (u64,u64), phase: Phase, live: Option<T>, seq: T) -> bool {
     painted == stage && phase == Phase::Installed && live == Some(seq)
 }
 
@@ -438,7 +438,7 @@ pub(super) fn stage(
     visit: (u64, u64),
     phase: Phase,
     copy: Option<CopyProof>,
-    live_seq: Option<NonZeroU64>,
+    live_seq: Option<VerifyQaRequest>,
 ) {
     let ctx = ui.ctx();
     let pass = ctx.cumulative_pass_nr();
@@ -453,7 +453,7 @@ pub(super) fn stage(
         });
     let (route, result) = ctx.data_mut(|d| (
         d.remove_temp::<Option<Hop>>(key().with("route")).flatten(),
-        d.remove_temp::<Option<((u64, u64), NonZeroU64, Mark)>>(key().with("last-check")).flatten(),
+        d.remove_temp::<Option<((u64, u64), VerifyQaRequest, Mark)>>(key().with("last-check")).flatten(),
     ));
     if !visible(ui) || (phase != Phase::Gear && copy.is_none()) { return; }
     let route = route.filter(|h| h.phase == phase && mark == Some(h.from)
@@ -483,7 +483,7 @@ fn current_root(view: ViewportId, discard: bool, current: u64, candidate: u64) -
 }
 
 #[derive(Clone, Copy)]
-struct Pending { visit: (u64,u64), phase: Phase, copy: Option<CopyProof>, mark: Option<Mark>, route: Option<Hop>, result: Option<(NonZeroU64, Mark)> }
+struct Pending { visit: (u64,u64), phase: Phase, copy: Option<CopyProof>, mark: Option<Mark>, route: Option<Hop>, result: Option<(VerifyQaRequest, Mark)> }
 
 #[derive(PartialEq)]
 struct Tail(std::mem::Discriminant<Shape>, Rect, Rect);
@@ -537,7 +537,7 @@ struct Checked {
     nav: Option<(OutputInk,OutputInk)>, result: Option<OutputInk>,
 }
 #[derive(Default)]
-struct Retained { check: Option<Checked>, last: Option<(u64,State)>, last_result: Option<(u64,(u64,u64),NonZeroU64)> }
+struct Retained { check: Option<Checked>, last: Option<(u64,State)>, last_result: Option<(u64,(u64,u64),VerifyQaRequest)> }
 impl egui::Plugin for Retained {
     fn debug_name(&self) -> &'static str { "Private Tool Properties retained paint" }
     fn output_hook(&mut self, ctx: &Context, out: &mut egui::FullOutput) {
@@ -559,11 +559,13 @@ impl egui::Plugin for Retained {
             }
         }
         if let Some((seq,_)) = p.result && c.result.is_some_and(|f| f.retained(&out.shapes)) {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !client::session::qa_verify::current(seq) { return; }
             let old = self.last_result.replace((c.frame,p.visit,seq));
             if !old.is_some_and(|(f,v,s)| v==p.visit && s==seq && (f==c.frame || f.checked_add(1)==Some(c.frame))) {
                 tracing::info!(target:"aurora::qa_local_tool", pid=std::process::id(), app_id=TARGET, egui_pass=c.pass,
                     phase="installed", installed_match=p.copy.map(|c|c.installed_match),
-                    primary_library_match=p.copy.map(|c|c.primary_library), verify_seq=seq.get(),
+                    primary_library_match=p.copy.map(|c|c.primary_library), verify_seq=seq.sequence(), account_epoch=seq.account_epoch(), login_epoch=seq.login_epoch(),
                     last_check_drawn=true, "QA_TOOL_PROPERTIES");
             }
         }
@@ -673,8 +675,8 @@ mod tests {
     }
     #[test]
     fn w124_last_check_stale_copy_visit_and_replacement_never_match() {
-        let old = NonZeroU64::new(11).unwrap();
-        let new = NonZeroU64::new(12).unwrap();
+        let old = 11u64;
+        let new = 12u64;
         assert!(exact_result((3,9),(3,9),Phase::Installed,Some(old),old));
         assert!(!exact_result((3,9),(3,9),Phase::Installed,None,old));
         assert!(!exact_result((3,9),(3,9),Phase::Installed,Some(new),old));

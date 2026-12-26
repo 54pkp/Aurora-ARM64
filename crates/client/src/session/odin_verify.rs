@@ -58,7 +58,8 @@ pub(super) fn start(
     selection: Result<LibraryId, StorageError>,
     progress: Arc<Progress>,
     sink: Sink,
-    tx: UnboundedSender<(AppId, VerifyReport)>,
+    qa_request: Option<crate::VerifyQaRequest>,
+    tx: UnboundedSender<(AppId, VerifyReport, Option<crate::VerifyQaRequest>)>,
 ) {
     let app_id = game.app_id;
     tokio::spawn(async move {
@@ -79,7 +80,8 @@ pub(super) fn start(
                     break;
                 }
                 result = &mut task => {
-                    let _ = tx.send((app_id, result.unwrap_or_default()));
+                    super::qa_verify::worker_finished(app_id, qa_request);
+                    let _ = tx.send((app_id, result.unwrap_or_default(), qa_request));
                     break;
                 }
                 _ = tick.tick() => {

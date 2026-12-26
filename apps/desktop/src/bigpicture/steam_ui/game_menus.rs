@@ -5655,6 +5655,17 @@ fn draw_properties_inner(
                     if op_busy {
                         manage::notify_locked(bp, f, manage::busy_message());
                     } else {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            let pass = (qa_tool_properties::enabled(id) && properties_owner.is_some()
+                                && has_manage_snapshot && active_tab == GamePropertiesTab::InstalledFiles
+                                && qa_tool_properties::clear(bp, ui) && property_view_clear(bp, ui, id, has_inline_confirm)
+                                && bp.focus.current == Some(verify_id) && !f.app.exiting && !f.app.demo
+                                && qa_tool_properties::selected(id,g,&f.app.local).is_some())
+                                .then(|| ui.ctx().cumulative_pass_nr());
+                            with_library(f.app, f.actions, |lib, cx| lib.verify_game_properties(cx, g, pass));
+                        }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         with_library(f.app, f.actions, |lib, cx| lib.verify_game_quiet(cx, g));
                     }
                 }

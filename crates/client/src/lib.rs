@@ -146,6 +146,25 @@ pub enum CartStatus {
     Unconfirmed(Arc<()>),
 }
 
+/// Anonymous in-process QA identity; never contains the account, path or manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VerifyQaEpoch {
+    pub(crate) login: std::num::NonZeroU64,
+    pub(crate) ui: std::num::NonZeroU64,
+}
+/// Anonymous observation identity, not an authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VerifyQaRequest {
+    pub(crate) seq: std::num::NonZeroU64,
+    pub(crate) epoch: VerifyQaEpoch,
+}
+impl VerifyQaRequest {
+    pub fn sequence(self) -> u64 { self.seq.get() }
+    pub fn account_epoch(self) -> u64 { self.epoch.ui.get() }
+    pub fn login_epoch(self) -> u64 { self.epoch.login.get() }
+    pub fn belongs_to(self, epoch: VerifyQaEpoch) -> bool { self.epoch == epoch }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -435,6 +454,8 @@ pub enum Command {
         game: model::InstalledGame, steam_root: PathBuf,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         selection: Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        qa_request: Option<VerifyQaRequest>,
     },
     CancelVerify { app_id: AppId },
     /// Move an installed game (and its manifest / workshop content) to another library folder.
@@ -966,7 +987,11 @@ pub enum Event {
     WorkshopResults { request_id: u64, total: u64, items: Vec<model::WorkshopEntry> },
     WorkshopSubscribed { file_id: u64, result: Result<(), String> },
     /// A verification ended (its row leaves the Downloads page).
-    VerifyFinished { app_id: AppId, result: Result<local::manage::VerifyReport, String> },
+    VerifyFinished {
+        app_id: AppId, result: Result<local::manage::VerifyReport, String>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        qa_request: Option<VerifyQaRequest>,
+    },
     MoveProgress { app_id: AppId, done_bytes: u64, total_bytes: u64 },
     MoveFinished { app_id: AppId, result: Result<local::manage::MoveReport, String> },
     BackupProgress { app_id: AppId, done_bytes: u64, total_bytes: u64 },

@@ -72,12 +72,16 @@ mod w36b_persona_wake_tests {
 
 // QA-only observation of the real VerifyFinished event and its UI consumer.
 // No paths, account identity, error strings, file names or manifest IDs enter
-// this channel. The public Event and its business handling are unchanged.
+// this channel. The real event carries the same anonymous request through the
+// worker; business handling is unchanged.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod qa_verify {
     use local::{manage::VerifyReport, odin_verify::{Outcome, classify}};
     use model::AppId;
     use std::collections::HashMap;
+    use crate::{VerifyQaEpoch, VerifyQaRequest};
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Counts {
@@ -112,56 +116,83 @@ pub mod qa_verify {
         }
     }
 
-    #[derive(Clone, Copy)]
-    struct Pending { seq: u64, counts: Counts }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stage { Accepted, WorkerDone, Emitted(Counts) }
 
     #[derive(Default)]
     struct Ledger {
-        seq: u64,
-        // None is ambiguous for this AppID. Do not rearm an ambiguous stream:
-        // a lost or duplicate event with equal counts could otherwise match a
-        // later attempt. Keep memory bounded and cease matching on overflow.
-        pending: HashMap<AppId, Option<Pending>>,
-        exhausted: bool,
+        pending: HashMap<VerifyQaRequest, (AppId, Stage)>,
+        last_accepted: u64,
     }
-
     impl Ledger {
-        fn record(&mut self, app: AppId, counts: Counts) -> (u64, bool) {
-            let Some(seq) = self.seq.checked_add(1) else {
-                self.exhausted = true;
-                return (0, false);
-            };
-            self.seq = seq;
-            if app == 0 || self.exhausted { return (seq, false); }
-            if let Some(slot) = self.pending.get_mut(&app) {
-                *slot = None;
-                return (seq, false);
-            }
+        fn accept(&mut self, app: AppId, request: VerifyQaRequest) -> bool {
+            if app != 3029110 || request.sequence() <= self.last_accepted { return false; }
+            self.last_accepted = request.sequence();
+            // A missing completion may leave an entry; bounded retirement
+            // cannot give its never-reused identity to a later activation.
             if self.pending.len() >= 64 {
-                self.pending.clear();
-                self.exhausted = true;
-                return (seq, false);
+                if let Some(old) = self.pending.keys().min_by_key(|r| r.sequence()).copied() {
+                    self.pending.remove(&old);
+                }
             }
-            self.pending.insert(app, Some(Pending { seq, counts }));
-            (seq, true)
+            self.pending.insert(request, (app, Stage::Accepted));
+            true
         }
-
-        fn consume(&mut self, app: AppId, counts: Counts) -> Option<u64> {
-            if app == 0 || self.exhausted { return None; }
-            if let Some(Some(p)) = self.pending.get(&app) && p.counts == counts {
-                let seq = p.seq;
-                self.pending.remove(&app);
-                return Some(seq);
-            }
-            if self.pending.len() >= 64 && !self.pending.contains_key(&app) {
-                self.pending.clear();
-                self.exhausted = true;
-            } else {
-                self.pending.insert(app, None);
-            }
-            None
+        fn advance(&mut self, app: AppId, request: VerifyQaRequest, from: Stage, to: Stage) -> bool {
+            if self.pending.get(&request) != Some(&(app, from)) { return false; }
+            self.pending.insert(request, (app, to));
+            true
+        }
+        fn consume(&mut self, app: AppId, request: VerifyQaRequest, counts: Counts) -> bool {
+            self.pending.remove(&request) == Some((app, Stage::Emitted(counts)))
         }
     }
+
+    fn next(counter: &AtomicU64) -> Option<NonZeroU64> {
+        counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok().and_then(|n| NonZeroU64::new(n + 1))
+    }
+    fn live_login() -> &'static std::sync::Mutex<Option<(model::SteamId, NonZeroU64)>> {
+        static LIVE: std::sync::OnceLock<std::sync::Mutex<Option<(model::SteamId, NonZeroU64)>>> = std::sync::OnceLock::new();
+        LIVE.get_or_init(|| std::sync::Mutex::new(None))
+    }
+    pub(super) struct LoginScope(NonZeroU64);
+    impl Drop for LoginScope {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = live_login().lock() && slot.is_some_and(|(_, epoch)| epoch == self.0) {
+                *slot = None;
+            }
+        }
+    }
+    pub(super) fn begin_login(owner: model::SteamId) -> Option<LoginScope> {
+        static LOGIN: AtomicU64 = AtomicU64::new(0);
+        if owner == 0 || !enabled() { return None; }
+        let generation = next(&LOGIN)?;
+        *live_login().lock().ok()? = Some((owner, generation));
+        Some(LoginScope(generation))
+    }
+    pub fn new_account_epoch(owner: model::SteamId) -> Option<VerifyQaEpoch> {
+        static EPOCH: AtomicU64 = AtomicU64::new(0);
+        if owner == 0 || !enabled() { return None; }
+        let (live_owner, login) = (*live_login().lock().ok()?)?;
+        if owner != live_owner { return None; }
+        Some(VerifyQaEpoch { login, ui: next(&EPOCH)? })
+    }
+    pub fn current(request: VerifyQaRequest) -> bool {
+        enabled() && live_login().lock().is_ok_and(|s| s.is_some_and(|(_, login)| login == request.epoch.login))
+    }
+    /// Called only by the actual Properties action, after its local copy and
+    /// owner gates; the command may still be rejected by the real session.
+    pub fn activated(app_id: AppId, epoch: VerifyQaEpoch, egui_pass: u64) -> Option<VerifyQaRequest> {
+        static REQUEST: AtomicU64 = AtomicU64::new(0);
+        if app_id != 3029110 || !enabled() { return None; }
+        let request = VerifyQaRequest { seq: next(&REQUEST)?, epoch };
+        if !current(request) { return None; }
+        tracing::info!(pid = std::process::id(), app_id, egui_pass,
+            verify_seq = request.sequence(), account_epoch = request.account_epoch(), login_epoch = request.login_epoch(), "QA_VERIFY_ACTIVATED");
+        Some(request)
+    }
+
 
     fn paired_success(counts: Counts, outcome: Option<Outcome>, applied: bool, matched: bool) -> bool {
         matched && applied && counts.has_report && counts.outcome == "passed"
@@ -183,38 +214,52 @@ pub mod qa_verify {
         LEDGER.get_or_init(|| std::sync::Mutex::new(Ledger::default()))
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(super) fn emitted(app_id: AppId, result: &Result<VerifyReport, String>) {
+    pub(super) fn accepted(app_id: AppId, request: Option<VerifyQaRequest>, login: Option<&LoginScope>) {
+        let Some(request) = request.filter(|r| current(*r) && login.is_some_and(|s| s.0 == r.epoch.login)) else { return; };
+        let accepted = ledger().lock().is_ok_and(|mut l| l.accept(app_id, request));
+        if accepted {
+            tracing::info!(pid = std::process::id(), app_id, verify_seq = request.sequence(),
+                account_epoch = request.account_epoch(), login_epoch = request.login_epoch(), "QA_VERIFY_ACCEPTED");
+        }
+    }
+
+    pub(super) fn worker_finished(app_id: AppId, request: Option<VerifyQaRequest>) {
+        let Some(request) = request.filter(|r| current(*r)) else { return; };
+        let done = ledger().lock().is_ok_and(|mut l| l.advance(app_id, request, Stage::Accepted, Stage::WorkerDone));
+        if done {
+            tracing::info!(pid = std::process::id(), app_id, verify_seq = request.sequence(),
+                account_epoch = request.account_epoch(), login_epoch = request.login_epoch(), "QA_VERIFY_WORKER_DONE");
+        }
+    }
+
+    pub(super) fn emitted(app_id: AppId, request: Option<VerifyQaRequest>, result: &Result<VerifyReport, String>) {
         if !enabled() { return; }
         let c = Counts::from_result(result);
-        let (verify_seq, matchable) = ledger().lock().ok().map(|mut l| l.record(app_id, c)).unwrap_or((0, false));
-        tracing::info!(pid = std::process::id(), app_id, verify_seq, matchable,
+        let matchable = request.is_some_and(|r| current(r) && ledger().lock().is_ok_and(|mut l|
+            l.advance(app_id, r, Stage::WorkerDone, Stage::Emitted(c))));
+        tracing::info!(pid = std::process::id(), app_id, verify_seq = request.map_or(0, VerifyQaRequest::sequence),
+            account_epoch = request.map_or(0, VerifyQaRequest::account_epoch), login_epoch = request.map_or(0, VerifyQaRequest::login_epoch), matchable,
             has_report = c.has_report, files = c.files, ok = c.ok, missing = c.missing,
             corrupt = c.corrupt, unchecked = c.unchecked, cancelled = c.cancelled,
             report_outcome = c.outcome, "QA_VERIFY_FINISHED");
     }
 
-    fn observed_sequence(app: AppId, success: bool, consumed: Option<u64>) -> Option<std::num::NonZeroU64> {
-        if app != 3029110 || !success { return None; }
-        consumed.and_then(std::num::NonZeroU64::new)
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub fn ui_observed(app_id: AppId, result: &Result<VerifyReport, String>, outcome: Option<Outcome>, applied: bool)
-        -> Option<std::num::NonZeroU64> {
+    pub fn ui_observed(app_id: AppId, request: Option<VerifyQaRequest>, result: &Result<VerifyReport, String>,
+        outcome: Option<Outcome>, applied: bool, scope_matches: bool) -> Option<VerifyQaRequest> {
         if !enabled() { return None; }
         let c = Counts::from_result(result);
-        let seq = ledger().lock().ok().and_then(|mut l| l.consume(app_id, c));
-        let matched = seq.is_some();
-        let success = paired_success(c, outcome, applied, matched);
-        tracing::info!(pid = std::process::id(), app_id, verify_seq = seq.unwrap_or(0), matched, applied,
+        let matched = request.is_some_and(|r| ledger().lock().is_ok_and(|mut l| l.consume(app_id, r, c)));
+        let success = scope_matches && request.is_some_and(current) && paired_success(c, outcome, applied, matched);
+        tracing::info!(pid = std::process::id(), app_id, verify_seq = request.map_or(0, VerifyQaRequest::sequence),
+            account_epoch = request.map_or(0, VerifyQaRequest::account_epoch), login_epoch = request.map_or(0, VerifyQaRequest::login_epoch), matched, applied, scope_matches,
             disposition = if applied { "applied" } else { "ignored" },
             has_report = c.has_report, files = c.files, ok = c.ok, missing = c.missing,
             corrupt = c.corrupt, unchecked = c.unchecked, cancelled = c.cancelled,
             report_outcome = c.outcome, ui_outcome = outcome.map(outcome_name).unwrap_or("error"),
             success, "QA_VERIFY_UI");
-        observed_sequence(app_id, success, seq)
+        request.filter(|_| success)
     }
+
 
     #[cfg(test)]
     mod tests {
@@ -225,41 +270,56 @@ pub mod qa_verify {
             r.files = 3; r.ok = 3; r
         }
 
-        #[test]
-        fn w121_qa_verify_correlates_unique_app_and_counts_fail_closed() {
-            let c = Counts::from_result(&Ok(full()));
-            let default = Counts::from_result(&Ok(VerifyReport::default()));
-            let mut l = Ledger::default();
-            assert_eq!(l.record(7, c), (1, true));
-            assert_eq!(l.consume(8, c), None); // wrong AppID cannot consume 7
-            assert_eq!(l.consume(7, c), Some(1));
-            assert_eq!(l.record(7, c), (2, true));
-            assert_eq!(l.consume(7, default), None); // mismatched counts poison 7
-            assert_eq!(l.consume(7, c), None);
-            assert_eq!(l.record(7, c), (3, false));
-            assert_eq!(l.record(9, c), (4, true));
-            assert_eq!(l.record(9, c), (5, false)); // ambiguous identical outstanding events
-            assert_eq!(l.consume(9, c), None);
-            assert_eq!(l.record(0, c), (6, false));
-            let mut l = Ledger::default();
-            for app in 1..=64 { assert!(l.record(app, c).1); }
-            assert!(!l.record(65, c).1);
-            assert_eq!(l.consume(1, c), None);
-            assert!(!l.record(66, c).1);
+        fn token(seq: u64, epoch: u64) -> VerifyQaRequest {
+            VerifyQaRequest { seq: NonZeroU64::new(seq).unwrap(), epoch: VerifyQaEpoch { login: NonZeroU64::new(epoch).unwrap(), ui: NonZeroU64::new(epoch).unwrap() } }
         }
 
         #[test]
-        fn w124_display_sequence_is_the_consumed_success_only() {
-            let counts = Counts::from_result(&Ok(full()));
-            let mut ledger = Ledger::default();
-            let (first, _) = ledger.record(3029110, counts);
-            let consumed = ledger.consume(3029110, counts);
-            assert_eq!(observed_sequence(3029110, true, consumed).map(|n| n.get()), Some(first));
-            assert!(observed_sequence(3029110, true, ledger.consume(3029110, counts)).is_none());
-            assert!(observed_sequence(3029110, false, consumed).is_none());
-            assert!(observed_sequence(7, true, consumed).is_none());
-            assert!(observed_sequence(3029110, true, Some(0)).is_none());
+        fn w124_qa_verify_requires_accept_worker_emission_and_exact_token_once() {
+            let app = 3029110;
+            let c = Counts::from_result(&Ok(full()));
+            let old = token(1,1);
+            let fresh = token(2,2);
+            let mut l = Ledger::default();
+            assert!(!l.advance(app, old, Stage::WorkerDone, Stage::Emitted(c)));
+            assert!(l.accept(app, old));
+            assert!(!l.advance(app, old, Stage::WorkerDone, Stage::Emitted(c)));
+            assert!(l.advance(app, old, Stage::Accepted, Stage::WorkerDone));
+            assert!(l.accept(app, fresh));
+            assert!(l.advance(app, fresh, Stage::Accepted, Stage::WorkerDone));
+            assert!(l.advance(app, fresh, Stage::WorkerDone, Stage::Emitted(c)));
+            assert!(l.advance(app, old, Stage::WorkerDone, Stage::Emitted(c)));
+            assert!(!l.advance(app, fresh, Stage::WorkerDone, Stage::Emitted(c)));
+            assert!(!l.consume(app, token(2,1), c));
+            assert!(l.consume(app, fresh, c));
+            assert!(!l.consume(app, fresh, c));
+            assert!(!l.accept(app, fresh)); // even repeated command cannot rearm
+            assert!(l.consume(app, old, c)); // UI still must match current scope/token.
+            assert!(!l.consume(app, old, c));
+            assert!(!l.accept(app, old));
+            assert!(!fresh.belongs_to(old.epoch));
+            assert!(fresh.belongs_to(fresh.epoch));
+            let later = token(3,3);
+            assert!(l.accept(app,later));
+            assert!(l.advance(app,later,Stage::Accepted,Stage::WorkerDone));
+            assert!(l.advance(app,later,Stage::WorkerDone,Stage::Emitted(c)));
+            assert!(!l.consume(app,later,Counts::from_result(&Ok(VerifyReport::default()))));
+            assert!(!l.consume(app,later,c));
         }
+
+        #[test]
+        fn w124_qa_verify_lost_old_request_cannot_poison_later_identity() {
+            let app=3029110;
+            let c=Counts::from_result(&Ok(full()));
+            let mut l=Ledger::default();
+            for n in 1..=65 { assert!(l.accept(app,token(n,1))); }
+            assert!(!l.advance(app,token(1,1),Stage::Accepted,Stage::WorkerDone));
+            let latest=token(65,1);
+            assert!(l.advance(app,latest,Stage::Accepted,Stage::WorkerDone));
+            assert!(l.advance(app,latest,Stage::WorkerDone,Stage::Emitted(c)));
+            assert!(l.consume(app,latest,c));
+        }
+
 
         #[test]
         fn w121_qa_verify_success_requires_complete_report_and_applied_ui() {
@@ -290,10 +350,16 @@ pub mod qa_verify {
     }
 }
 
-fn emit_verify_finished(sink: &Sink, app_id: AppId, result: Result<local::manage::VerifyReport, String>) {
+fn emit_verify_finished(sink: &Sink, app_id: AppId, result: Result<local::manage::VerifyReport, String>,
+    qa_request: Option<crate::VerifyQaRequest>) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    qa_verify::emitted(app_id, &result);
-    sink(Event::VerifyFinished { app_id, result });
+    qa_verify::emitted(app_id, qa_request, &result);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = qa_request;
+    sink(Event::VerifyFinished { app_id, result,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        qa_request,
+    });
 }
 
 const PROTOCOL_VERSION: u32 = 65580;
@@ -5618,6 +5684,8 @@ async fn online(
     // Publish family snapshots and accepted preferences in order.
     let family_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let me = info.steam_id;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let qa_login = qa_verify::begin_login(me);
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
     let (manual_app_tx,mut manual_app_rx)=mpsc::unbounded_channel::<ManualAppReceipt>();
     let (free_tool_tx,mut free_tool_rx)=mpsc::unbounded_channel::<FreeToolEvent>();
@@ -5741,7 +5809,7 @@ async fn online(
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<StepMessage<Sink>>();
     let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<StepMessage<std::sync::Arc<std::sync::atomic::AtomicBool>>>();
     // Verifications that ended.
-    let (vf_tx, mut vf_rx) = mpsc::unbounded_channel::<(AppId, local::manage::VerifyReport)>();
+    let (vf_tx, mut vf_rx) = mpsc::unbounded_channel::<(AppId, local::manage::VerifyReport, Option<crate::VerifyQaRequest>)>();
     // Reconnect attempts, and checks of a connection that went quiet.
     // Keep the attempt inside this login: a detached logon can still remove a
     // saved account on rejection after logout or a subsequent fresh login.
@@ -6298,25 +6366,32 @@ async fn online(
                     game, steam_root,
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     selection,
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    qa_request,
                 }) => {
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let qa_request = None;
                     let app_id = game.app_id;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if st.verifying.contains_key(&app_id) {
                         continue;
                     }
                     if st.running.contains_key(&app_id) {
-                        emit_verify_finished(sink, app_id, Err("Close the game before verifying its files.".into()));
+                        emit_verify_finished(sink, app_id, Err("Close the game before verifying its files.".into()), qa_request);
                     } else if st.verifying.contains_key(&app_id)
                         || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && st.queue.iter().any(|q| q.app_id == app_id))
                         || st.active.as_ref().is_some_and(|(a, _)| *a == app_id)
                         || storage_busy(storage, app_id)
                     {
-                        emit_verify_finished(sink, app_id, Err("This game is already being updated, verified, or moved.".into()));
+                        emit_verify_finished(sink, app_id, Err("This game is already being updated, verified, or moved.".into()), qa_request);
                     } else {
                         let progress = std::sync::Arc::new(local::manage::Progress::default());
                         st.verifying.insert(app_id, progress.clone());
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        odin_verify::start(game, steam_root, selection, progress, sink.clone(), vf_tx.clone());
+                        {
+                            qa_verify::accepted(app_id, qa_request, qa_login.as_ref());
+                            odin_verify::start(game, steam_root, selection, progress, sink.clone(), qa_request, vf_tx.clone());
+                        }
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         {
                             // The check runs on a blocking thread; this task shows its
@@ -6328,7 +6403,7 @@ async fn online(
                             tokio::spawn(async move {
                                 loop {
                                     if let Some(report) = result2.lock().unwrap().take() {
-                                        let _ = tx.send((app_id, report));
+                                        let _ = tx.send((app_id, report, None));
                                         break;
                                     }
                                     sink2(Event::Download(model::DownloadStatus {
@@ -7734,7 +7809,7 @@ async fn online(
                     launch_now!(app_id, dir, args);
                 }
             }
-            Some((app_id, report)) = vf_rx.recv() => {
+            Some((app_id, report, qa_request)) = vf_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let report = {
                     let Some(progress) = st.verifying.remove(&app_id) else { continue };
@@ -7747,7 +7822,7 @@ async fn online(
                 };
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 st.verifying.remove(&app_id);
-                emit_verify_finished(sink, app_id, Ok(report));
+                emit_verify_finished(sink, app_id, Ok(report), qa_request);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if st.queue.iter().any(|req| req.app_id == app_id) {
                     st.pump(sink, &dl_tx);

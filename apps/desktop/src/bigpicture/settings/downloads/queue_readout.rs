@@ -1016,7 +1016,7 @@ mod tests {
             assert!(rows[1].1.ends_with(&format!("{} · {}", t!("Downloads"), t!("Queued"))));
         }
         assert_eq!(state.download_queue, vec![7]); // the readout did not consume the request
-        state.apply(&client::Event::VerifyFinished { app_id: 7, result: Err("fixture".into()) });
+        state.apply(&client::Event::VerifyFinished { app_id: 7, result: Err("fixture".into()), #[cfg(all(target_os = "linux", target_arch = "aarch64"))] qa_request: None });
         let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Read-only")), ("#7", t!("Queued"))]);
     }

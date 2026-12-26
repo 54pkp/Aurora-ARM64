@@ -1051,35 +1051,26 @@ impl QaVerifyCopy {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-#[derive(Default)]
-enum QaCheckRequest {
-    #[default]
-    Idle,
-    // An unbound request must still drain its own completion before a future valid start.
-    Waiting(Option<QaVerifyCopy>),
-    // Overlapping starts cannot be disambiguated by an AppID-only completion.
-    Ambiguous,
+struct QaRequestSlot<T,C>(Option<(T,C)>);
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl<T,C> Default for QaRequestSlot<T,C> { fn default() -> Self { Self(None) } }
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl<T: Copy + PartialEq,C> QaRequestSlot<T,C> {
+    fn start(&mut self, token: T, scope: C) { self.0 = Some((token, scope)); }
+    fn retire(&mut self) { self.0 = None; }
+    fn consume(&mut self, token: Option<T>) -> Option<C> {
+        if token.is_none() || self.0.as_ref().map(|(t,_)| *t) != token { return None; }
+        self.0.take().map(|(_,scope)| scope)
+    }
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-impl QaCheckRequest {
-    fn start(&mut self, scope: Option<QaVerifyCopy>) {
-        *self = if matches!(self, Self::Idle) { Self::Waiting(scope) } else { Self::Ambiguous };
-    }
-    fn retire(&mut self) {
-        if matches!(self, Self::Waiting(_)) { *self = Self::Waiting(None); }
-    }
-    fn consume(&mut self) -> Option<QaVerifyCopy> {
-        if !matches!(self, Self::Waiting(_)) { return None; }
-        let Self::Waiting(scope) = std::mem::take(self) else { return None };
-        scope
-    }
-}
+type QaCheckRequest = QaRequestSlot<client::VerifyQaRequest,QaVerifyCopy>;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 struct AppliedReport {
     report: VerifyReport,
     // The receipt cannot outlive clear/remove/replace of this exact report.
-    qa_check: Option<(QaVerifyCopy, std::num::NonZeroU64)>,
+    qa_check: Option<(QaVerifyCopy, client::VerifyQaRequest)>,
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl std::ops::Deref for AppliedReport {
@@ -1093,32 +1084,25 @@ type AppliedReport = VerifyReport;
 mod w124_verify_lifetime {
     use super::*;
     #[test]
-    fn scope_cleared_on_target_invalidation_and_report_replacement_only() {
-        let id = 3029110;
-        let scope = QaVerifyCopy { owner: 9, root: "/primary".into(), library: "/primary".into(),
-            dir: "/primary/steamapps/common/fixture".into(), updated: Some(17) };
-        let seq = std::num::NonZeroU64::new(2).unwrap();
+    fn w124_exact_request_recovery_and_stale_generation_never_consume_new_scope() {
+        let mut slot = QaRequestSlot::<u64, u64>::default();
+        slot.start(1, 9);
+        slot.retire(); // logout, copy change, or unrelated verification
+        slot.start(2, 9); // same account revisiting after lost old completion
+        assert_eq!(slot.consume(None), None); // alternate entry has no token
+        assert_eq!(slot.consume(Some(1)), None);
+        assert_eq!(slot.consume(Some(2)), Some(9));
+        assert_eq!(slot.consume(Some(2)), None);
+        slot.start(3, 10);
+        slot.start(4, 10);
+        assert_eq!(slot.consume(Some(3)), None);
+        assert_eq!(slot.consume(Some(4)), Some(10));
         let mut lib = Library::default();
-        let row = || AppliedReport { report: VerifyReport::default(), qa_check: Some((scope.clone(),seq)) };
-        lib.reports.insert(id,row());
-        lib.qa_verify_request.start(Some(scope.clone()));
-        lib.invalidate_qa_check(1);
-        assert_eq!(lib.reports[&id].qa_check.as_ref().map(|(_,s)|*s),Some(seq));
-        lib.invalidate_qa_check(id);
-        assert!(lib.reports[&id].qa_check.is_none());
-        assert!(matches!(lib.qa_verify_request,QaCheckRequest::Waiting(None)));
-        assert!(lib.qa_verify_request.consume().is_none());
-        lib.qa_verify_request.start(Some(scope.clone()));
-        assert!(lib.qa_verify_request.consume() == Some(scope.clone()));
-        lib.qa_verify_request.start(Some(scope.clone()));
-        lib.qa_verify_request.start(Some(scope.clone()));
-        assert!(matches!(lib.qa_verify_request,QaCheckRequest::Ambiguous));
-        assert!(lib.qa_verify_request.consume().is_none());
-        lib.reports.insert(id,row());
-        lib.reports.insert(id,AppliedReport { report: VerifyReport::default(), qa_check:None });
-        assert!(lib.reports[&id].qa_check.is_none());
-        assert!(lib.game_manage_snapshot(id).qa_verify_seq.is_none());
+        lib.reports.insert(3029110,AppliedReport {report: VerifyReport::default(),qa_check:None});
+        lib.invalidate_qa_check(3029110);
+        assert!(lib.game_manage_snapshot(3029110).qa_verify_seq.is_none());
     }
+
 }
 
 #[derive(Default)]
@@ -1167,6 +1151,8 @@ pub struct Library {
     reports: HashMap<AppId, AppliedReport>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qa_verify_request: QaCheckRequest,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    qa_verify_epoch: Option<client::VerifyQaEpoch>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
     news_language: &'static str,
@@ -1362,6 +1348,7 @@ impl Extension for Library {
             {
                 self.retire_account_prompts();
                 self.invalidate_qa_check(3029110);
+                self.qa_verify_epoch = None;
                 self.reports.clear();
                 self.switch_collections(None);
                 self.bump_collections_rev();
@@ -1374,6 +1361,9 @@ impl Extension for Library {
             r.on_event(event, ctx);
         }
         match event {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            client::Event::VerifyFinished { app_id, result, qa_request } => self.verify_finished(ctx, *app_id, result, *qa_request),
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             client::Event::VerifyFinished { app_id, result } => self.verify_finished(ctx, *app_id, result),
             client::Event::MoveFinished { app_id, result } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1456,6 +1446,8 @@ impl Extension for Library {
                     self.switch_collections((ctx.state.account != "demo").then_some(*steam_id));
                     self.bump_collections_rev();
                     self.collection_demo = ctx.state.account == "demo";
+                    self.invalidate_qa_check(3029110);
+                    self.qa_verify_epoch = (!self.collection_demo).then(|| client::session::qa_verify::new_account_epoch(*steam_id)).flatten();
                 }
                 if self.account != Some(*steam_id) {
                     self.cancel_shortcut_dialogs();
@@ -5675,10 +5667,12 @@ impl Library {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.reports.remove(&g.app_id); self.arm_qa_check(ctx, g); }
+        { self.invalidate_qa_check(g.app_id); self.reports.remove(&g.app_id); }
         ctx.send(Command::VerifyGame {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             selection: local::odin_storage::scanned_library(&g.library),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            qa_request: None,
             game: g.clone(), steam_root: ctx.local.steam_root.clone(),
         });
         ctx.navigate("downloads", None);
@@ -5698,31 +5692,40 @@ impl Library {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn arm_qa_check(&mut self, ctx: &Ctx, game: &InstalledGame) {
-        if game.app_id != 3029110 || !client::session::qa_verify::enabled() { return; }
-        self.qa_verify_request.start(QaVerifyCopy::current(self.account, ctx, game));
+    fn arm_qa_check(&mut self, ctx: &Ctx, game: &InstalledGame, pass: Option<u64>) -> Option<client::VerifyQaRequest> {
+        let scope = QaVerifyCopy::current(self.account, ctx, game)?;
+        let request = client::session::qa_verify::activated(game.app_id, self.qa_verify_epoch?, pass?)?;
+        self.qa_verify_request.start(request, scope);
+        Some(request)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(crate) fn qa_checked_seq(&mut self, ctx: &Ctx, id: AppId, selected: Option<&InstalledGame>) -> Option<std::num::NonZeroU64> {
+    pub(crate) fn qa_checked_seq(&mut self, ctx: &Ctx, id: AppId, selected: Option<&InstalledGame>) -> Option<client::VerifyQaRequest> {
         if id != 3029110 { return None; }
-        if !matches!(&self.qa_verify_request, QaCheckRequest::Waiting(Some(_)))
+        if self.qa_verify_request.0.is_none()
             && !self.reports.get(&id).is_some_and(|r| r.qa_check.is_some()) { return None; }
         let current = selected.and_then(|g| QaVerifyCopy::current(self.account, ctx, g));
-        if matches!(&self.qa_verify_request, QaCheckRequest::Waiting(Some(bound)) if current.as_ref() != Some(bound)) {
+        if self.qa_verify_request.0.as_ref().is_some_and(|(token,bound)|
+            current.as_ref() != Some(bound) || !self.qa_verify_epoch.is_some_and(|e| token.belongs_to(e))
+                || !client::session::qa_verify::current(*token)) {
             self.qa_verify_request.retire();
         }
         let r = self.reports.get_mut(&id)?;
-        if let Some((owner, seq)) = &r.qa_check && current.as_ref() == Some(owner)
-            && selected.is_some_and(|g| r.report.applies_to(g)) { return Some(*seq); }
+        if let Some((owner, token)) = &r.qa_check && current.as_ref() == Some(owner)
+            && self.qa_verify_epoch.is_some_and(|e| token.belongs_to(e))
+            && client::session::qa_verify::current(*token)
+            && selected.is_some_and(|g| r.report.applies_to(g)) { return Some(*token); }
         r.qa_check = None;
         None
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn verify_finished(&mut self, ctx: &mut Ctx, id: AppId, result: &Result<VerifyReport, String>) {
+    fn verify_finished(&mut self, ctx: &mut Ctx, id: AppId, result: &Result<VerifyReport, String>,
+        qa_request: Option<client::VerifyQaRequest>) {
         use local::odin_verify::Outcome;
-        let armed = if id == 3029110 { self.qa_verify_request.consume() } else { None };
+        let current_request = qa_request.filter(|r| self.qa_verify_epoch.is_some_and(|e| r.belongs_to(e))
+            && client::session::qa_verify::current(*r));
+        let armed = if id == 3029110 { self.qa_verify_request.consume(current_request) } else { None };
 
         // A receipt must never choose a repair destination after a rescan.
         self.reports.remove(&id);
@@ -5735,7 +5738,7 @@ impl Library {
                     tracing::warn!(app_id = id, error = %e, "Game verification failed");
                 }
                 ctx.toast(format_generic_io_error(e));
-                let _ = client::session::qa_verify::ui_observed(id, result, None, false);
+                let _ = client::session::qa_verify::ui_observed(id, qa_request, result, None, false, false);
                 return;
             }
         };
@@ -5755,10 +5758,10 @@ impl Library {
             self.reports.insert(id, AppliedReport { report: report.clone(), qa_check: None });
             true
         } else { false };
-        let seq = client::session::qa_verify::ui_observed(id, result, Some(outcome), applied);
+        let scope_matches = armed.as_ref().is_some_and(|bound| ctx.local.installations.iter().any(|g| g.app_id == id
+            && QaVerifyCopy::current(self.account, ctx, g).as_ref() == Some(bound) && report.applies_to(g)));
+        let seq = client::session::qa_verify::ui_observed(id, qa_request, result, Some(outcome), applied, scope_matches);
         if let (Some(seq), Some(bound)) = (seq, armed)
-            && let Some(g) = ctx.local.installations.iter().find(|g| g.app_id == id)
-            && QaVerifyCopy::current(self.account, ctx, g).as_ref() == Some(&bound) && report.applies_to(g)
             && let Some(row) = self.reports.get_mut(&id) {
             row.qa_check = Some((bound, seq));
         }
@@ -10243,6 +10246,15 @@ impl Library {
     }
 
     pub(crate) fn verify_game_quiet(&mut self, ctx: &mut Ctx, g: &InstalledGame) {
+        self.verify_game_quiet_impl(ctx,g,None);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn verify_game_properties(&mut self, ctx: &mut Ctx, g: &InstalledGame, pass: Option<u64>) {
+        self.verify_game_quiet_impl(ctx,g,pass);
+    }
+    fn verify_game_quiet_impl(&mut self, ctx: &mut Ctx, g: &InstalledGame, qa_pass: Option<u64>) {
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = qa_pass;
         if is_soundtrack_app(ctx, g.app_id) {
             ctx.toast(soundtrack_notice());
             return;
@@ -10252,12 +10264,17 @@ impl Library {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.reports.remove(&g.app_id); self.arm_qa_check(ctx, g); }
+        let qa_request = {
+            self.invalidate_qa_check(g.app_id);
+            self.reports.remove(&g.app_id);
+            self.arm_qa_check(ctx, g, qa_pass)
+        };
         ctx.send(Command::VerifyGame {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             selection: local::odin_storage::scanned_library(&g.library),
-            game: g.clone(),
-            steam_root: ctx.local.steam_root.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            qa_request,
+            game: g.clone(), steam_root: ctx.local.steam_root.clone(),
         });
         ctx.toast(t!("Verifying files…"));
     }
@@ -10343,7 +10360,7 @@ pub(crate) struct GameManageSnapshot {
     pub uninstalling: bool,
     pub verify_report: Option<(usize, usize, bool)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub qa_verify_seq: Option<std::num::NonZeroU64>,
+    pub qa_verify_seq: Option<client::VerifyQaRequest>,
 }
 
 fn uninstall_block(state: &client::State, uninstalling: bool, id: AppId) -> Option<&'static str> {
