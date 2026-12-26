@@ -10982,23 +10982,29 @@ fn re5_download_row_opens_options(row: &Re5DownloadRow, activate: bool, options:
 }
 
 /// Paint centered clipped fallback title ONLY when `state == ImageState::Missing`.
-/// NEVER paint duplicate white title text while artwork is `ImageState::Loading` or `ImageState::Ready`.
-/// Calls `paint_cover` first so `image_state` hits the already-requested texture size cache.
+/// Use Steam's current artwork locale and high-density, same-slot candidate
+/// URL (including the modern/classic header fallback and decoder shape check).
+/// Never substitute the portrait or an unvalidated legacy header URL.
+fn re5_download_header_url(id: AppId) -> String {
+    let lang = client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name());
+    art::header_for_locale(id, lang, true)
+}
+
+/// Never paint duplicate white title text while artwork is loading or ready.
 fn paint_re5_download_art_with_state(
     ui: &Ui,
     rect: Rect,
     title: &str,
     s: f32,
-    paint_cover: impl FnOnce() -> bool,
-    image_state: impl FnOnce() -> w::ImageState,
+    paint_cover: impl FnOnce() -> w::ImageState,
 ) {
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_rgb(14, 20, 27));
-    if paint_cover() {
-        return;
-    }
+    // Only the exact draw's status can authorize the missing-title fallback.
+    // The per-URL global history may have been updated by another viewport or size.
+    let result = paint_cover();
     let title = title.trim();
-    if image_state() == w::ImageState::Missing && rect.is_positive() && !title.is_empty() {
+    if result == w::ImageState::Missing && rect.is_positive() && !title.is_empty() {
         let ink = Color32::WHITE;
         let inset = (8.0 * s).min(rect.width() * 0.15);
         let v_inset = (4.0 * s).min(rect.height() * 0.15);
@@ -11017,6 +11023,15 @@ fn paint_re5_download_art_with_state(
         let galley = p.layout_job(job);
         paint::line_galley(&p, inner.center(), Align2::CENTER_CENTER, title, galley, ink);
     }
+}
+
+/// Download row's compact header uses a single sized texture request and
+/// distinguishes an asynchronous candidate chain from terminal absence.
+fn paint_re5_download_header(ui: &Ui, rect: Rect, title: &str, s: f32, id: AppId) {
+    let url = re5_download_header_url(id);
+    paint_re5_download_art_with_state(ui, rect, title, s, || {
+        w::paint_cover_state(ui, rect, &url, egui::CornerRadius::ZERO)
+    });
 }
 
 /// Pure byte size / byte progress left-column subtitle (`NameSection.Left`).
@@ -11158,13 +11173,14 @@ fn paint_re5_active_hero_and_logo(
     // 1. Active app `library_hero` (`scale(1.8)` cover crop + `#0056d6` gradient + right-fade mask).
     //    Fallback when hero unavailable: `header.jpg` (`330 CSS` + right-fade `198..330 CSS`).
     let hero_url = crate::builtin::library::game_art_hero(id);
-    if let Some(tex) = w::cover_texture_first(&left_ui, left_rect, &[hero_url.as_str()]) {
+    let (hero_status, hero_texture) = w::cover_texture_first_for_size(&left_ui, left_rect.size(), &[hero_url.as_str()]);
+    if let Some(tex) = hero_texture {
         if let Some(uv) = scaled_cover_uv(left_rect, tex.size, 1.8) {
             egui::Image::from_texture(tex).uv(uv).paint_at(&left_ui, left_rect);
         }
         ssv::paint_downloads_hero_overlay_and_fade(&p, left_rect, 0.40, 1.0);
-    } else if w::image_state(&left_ui, &hero_url) == w::ImageState::Missing {
-        let header_url = art::header(id);
+    } else if hero_status == w::CoverStatus::Missing {
+        let header_url = re5_download_header_url(id);
         let hdr_w = (330.0 * s).min(left_rect.width());
         let hdr_rect = Rect::from_min_size(left_rect.min, vec2(hdr_w, left_rect.height()));
         if w::paint_cover(&left_ui, hdr_rect, &header_url, egui::CornerRadius::ZERO) {
@@ -11246,15 +11262,7 @@ fn re5_download_row(
             p.rect_filled(layout.row, paint::radius(2.0 * s), ssv::DOWNLOADS_FOCUS_ROW_BG);
         }
         if let Some(id) = row.app {
-            let url = art::header(id);
-            paint_re5_download_art_with_state(
-                ui,
-                layout.art,
-                &row.title,
-                s,
-                || w::paint_cover(ui, layout.art, &url, egui::CornerRadius::ZERO),
-                || w::image_state(ui, &url),
-            );
+            paint_re5_download_header(ui, layout.art, &row.title, s, id);
         }
         if row.steam_os_compatible {
             ssv::paint_downloads_compatible_badge(p, layout.art, s);
@@ -12563,6 +12571,85 @@ mod re5_download_tests {
     }
 
     #[test]
+    fn w118_downloads_header_uses_locale_density_and_single_draw_state() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoader, TextureLoadResult, TexturePoll};
+        use std::sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}};
+        let app_id = 994_118;
+        let lang = client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name());
+        let catalog = [
+            ("normal/header.jpg", "", false),
+            ("dense/header.jpg", "", true),
+            ("localized/header.jpg", lang, false),
+            ("localized-dense/header.jpg", lang, true),
+        ].map(|(path, language, double_density)| art::CatalogPath {
+            language: language.into(), path: path.into(), double_density, store_asset_mtime: None,
+        });
+        art::replace_catalog(std::iter::once((app_id, catalog.as_slice())), || "english");
+        let url = re5_download_header_url(app_id);
+        let (slot, candidates) = art::candidate_urls_with_slot(&url).expect("validated same-slot chain");
+        assert_eq!(slot, "header.jpg");
+        assert!(candidates[0].ends_with("/localized-dense/header.jpg"), "{candidates:?}");
+        assert!(candidates.iter().all(|uri| uri.contains(&format!("/{app_id}/"))
+            && uri.ends_with("/header.jpg") && !uri.contains("library_capsule")), "{candidates:?}");
+
+        struct Fixture {
+            uri: String,
+            phase: AtomicU8,
+            calls: Mutex<Vec<String>>,
+        }
+        impl TextureLoader for Fixture {
+            fn id(&self) -> &str { "w118-downloads-sized-header" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.lock().unwrap().push(uri.to_owned());
+                if uri != self.uri {
+                    // A different decode bucket is not evidence about this cover.
+                    return Err(LoadError::Loading("HTTP 404 fixture wrong size".into()));
+                }
+                match self.phase.load(Ordering::Relaxed) {
+                    0 => Ok(TexturePoll::Pending { size: None }),
+                    1 => Ok(TexturePoll::Ready { texture: SizedTexture::new(
+                        egui::TextureId::User(118_994), vec2(460.0, 215.0)) }),
+                    _ => Err(LoadError::Loading("HTTP 404 fixture candidates exhausted".into())),
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let rect = re5_download_row_layout(0.0, screen.width(), 376.0, 1.42).art;
+        let requested = w::sized_url(&url, rect.size(), true);
+        assert_ne!(requested, url);
+        let loader = Arc::new(Fixture { uri: requested.clone(), phase: AtomicU8::new(0), calls: Mutex::new(vec![]) });
+        let ctx = egui::Context::default();
+        ctx.add_texture_loader(loader.clone());
+        let title = "Fixture download";
+        for (phase, title_visible, textured) in [(0, false, false), (1, false, true), (0, false, false), (2, true, false)] {
+            loader.phase.store(phase, Ordering::Relaxed);
+            loader.calls.lock().unwrap().clear();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                // Same production row art path, no account or network I/O.
+                paint_re5_download_header(ui, rect, title, 1.42, app_id);
+            });
+            out.textures_delta.clear();
+            let calls = loader.calls.lock().unwrap();
+            assert_eq!(calls.as_slice(), [requested.as_str()], "one same-size lookup per draw");
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.job.text == title)), title_visible);
+            assert_eq!(out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Mesh(m) => m.texture_id == egui::TextureId::User(118_994),
+                egui::Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == egui::TextureId::User(118_994)),
+                _ => false,
+            }), textured);
+        }
+        let unknown = re5_download_header_url(app_id + 1);
+        let (slot, urls) = art::candidate_urls_with_slot(&unknown).expect("unknown catalog still shape-checked");
+        assert_eq!(slot, "header.jpg");
+        assert!(urls.len() >= 2 && urls.iter().all(|u| u.ends_with(&format!("/{}/header.jpg", app_id+1))));
+    }
+
+    #[test]
     fn re5_download_art_title_only_when_cover_unavailable_and_clipped() {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
         let cases = [
@@ -12580,15 +12667,11 @@ mod re5_download_tests {
             let v_inset = (4.0 * s).min(rect.height() * 0.15);
             let inner = rect.shrink2(vec2(inset, v_inset));
             for title in titles {
-                for (state, painted) in [
-                    (w::ImageState::Ready, true),
-                    (w::ImageState::Loading, false),
-                    (w::ImageState::Missing, false),
-                ] {
+                for state in [w::ImageState::Ready, w::ImageState::Loading, w::ImageState::Missing] {
                     let ctx = egui::Context::default();
                     let mut calls = 0;
                     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                        paint_re5_download_art_with_state(ui, rect, title, s, || { calls += 1; painted }, || state);
+                        paint_re5_download_art_with_state(ui, rect, title, s, || { calls += 1; state });
                     });
                     output.textures_delta.clear();
                     assert_eq!(calls, 1);
