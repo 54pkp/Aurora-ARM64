@@ -1765,6 +1765,8 @@ pub fn spawn_with_steamclient(
     #[cfg(not(windows))]
     let (disable_lsteamclient, linux_guest_so) = {
         let plan = linux::plan(app, install_dir)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if private.is_some() { plan.verify_private_game_command(&cmd, app, install_dir)?; }
         if plan.uses_proton() {
             let root = local::find_steam_root().ok_or(if STANDALONE_ARM {
                 odin_launch::ROOT
@@ -1854,6 +1856,7 @@ pub fn spawn_with_steamclient(
         // and check what survived the wrappers, not the pre-wrap Command.
         let plan = linux::plan(app, install_dir)?;
         linux::verify_private_child(&cmd, root, app.app_id, &plan.cwd(install_dir))?;
+        plan.verify_private_game_command(&cmd, app, install_dir)?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
@@ -5427,6 +5430,11 @@ pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command
 }
 
 #[cfg(not(windows))]
+fn prefix_setup_args() -> Vec<String> {
+    vec!["/c".into(), "reg add HKCU\\Software\\Valve\\Steam\\ActiveProcess /v ActiveUser /t REG_DWORD /d 1 /f >nul 2>&1 & exit /b 0".into()]
+}
+
+#[cfg(not(windows))]
 fn checked_prefix_setup(app: &OwnedApp, install_dir: &Path) -> Result<Option<Command>, String> {
     let private = odin_launch::private_play_root(app.app_id)?;
     if prefix_knows_client(app, install_dir) {
@@ -5438,16 +5446,17 @@ fn checked_prefix_setup(app: &OwnedApp, install_dir: &Path) -> Result<Option<Com
     }
     // Our DLLs, copied into the prefix as on a real launch. Stage the shim
     // before touching the prefix so a missing/invalid ARM64 pair fails closed.
+    // Unlike the game path, this initializer is reached before command().
+    // Require the exact private ARM64 plan before the first shim/prefix write.
+    #[cfg(target_os = "linux")]
+    if private.is_some() { plan.preflight(install_dir, "")?; plan.bind_private_arm64()?; }
     let root = local::find_steam_root().ok_or(odin_launch::ROOT)?;
     let shim = linux::client_shim(&root, app.app_id)?;
     let mut cmd = plan.checked_in_prefix(
         app,
         install_dir,
         "cmd",
-        &[
-            "/c".into(),
-            "reg add HKCU\\Software\\Valve\\Steam\\ActiveProcess /v ActiveUser /t REG_DWORD /d 1 /f >nul 2>&1 & exit /b 0".into(),
-        ],
+        &prefix_setup_args(),
     )?;
     cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", shim);
     if let Some(private) = private {
@@ -5523,6 +5532,8 @@ pub(crate) fn in_prefix(app: &OwnedApp, install_dir: &Path, program: &str, args:
 
 pub mod device_emulation;
 pub mod proton_preflight;
+#[cfg(target_os = "linux")]
+mod private_arm64;
 pub use proton_preflight::{format_missing_compat_tool, missing_compat_tool_name};
 pub mod runtime_config;
 pub mod armada_session;
@@ -5636,6 +5647,8 @@ mod linux {
         tool: Option<CompatTool>,
         steam_root: Option<PathBuf>,
         runtime: Option<PathBuf>,
+        #[cfg(target_os = "linux")]
+        private_arm64: Option<super::private_arm64::Binding>,
     }
 
     /// Run a game's Linux build? Yes, unless the player forced a compatibility
@@ -5773,7 +5786,10 @@ mod linux {
                     return Err(odin_launch::PRIVATE_PLAY.into()); // no native/private-shim fallback
                 }
             }
-            return Ok(Plan { option: o.clone(), tool: None, steam_root: root, runtime: None });
+            return Ok(Plan { option: o.clone(), tool: None, steam_root: root, runtime: None,
+                #[cfg(target_os = "linux")]
+                private_arm64: None,
+            });
         }
         if super::STANDALONE_ARM {
             odin_launch::validate(windows.ok_or(odin_launch::NO_OPTION)?, install_dir)?;
@@ -5792,15 +5808,30 @@ mod linux {
             return Err(format!("{} isn't installed completely", app.name));
         }
         let runtime = runtime_for(&tool, &root)?;
+        #[cfg(target_os = "linux")]
+        let mut private_arm64 = None;
         if super::STANDALONE_ARM {
             let private = odin_launch::private_play_root(app.app_id)?;
-            if private.is_some() {
+            if let Some(private_root) = private.as_deref() {
                 if !tool.is_arm64() || tool.runtime_app != Some(4185400) { return Err(odin_launch::RUNTIME.into()); }
                 private_inputs(install_dir, windows, &tool, runtime.as_deref())?;
+                #[cfg(target_os = "linux")]
+                {
+                    let key = explicit.ok_or("Private QA Play requires an explicit registered ARM64 tool selection.")?;
+                    let binding = super::private_arm64::Binding::inspect(private_root, app.app_id, &root, key,
+                        &tool, runtime.as_deref().ok_or(odin_launch::RUNTIME)?, install_dir,
+                        &install_dir.join(normalize(&windows.executable)), &launch_cwd(install_dir, windows),
+                        &split_args(&windows.arguments))?;
+                    binding.recheck()?;
+                    private_arm64 = Some(binding);
+                }
             }
             odin_launch::prefix_for_root(install_dir, app.app_id, private.as_deref())?;
         }
-        Ok(Plan { option: windows.clone(), tool: Some(tool), steam_root: Some(root), runtime })
+        Ok(Plan { option: windows.clone(), tool: Some(tool), steam_root: Some(root), runtime,
+            #[cfg(target_os = "linux")]
+            private_arm64,
+        })
     }
 
     /// A Windows program (by extension, or a PE file's "MZ")?
@@ -6030,6 +6061,10 @@ mod linux {
         for path in [install, script, runtime, runtime.parent().ok_or(odin_launch::RUNTIME)?] {
             if !path.is_absolute() || !private_read_only(path) { return Err(odin_launch::PRIVATE_PLAY.into()); }
         }
+        let bound = super::private_arm64::Binding::prepared(&root, id)?;
+        if !bound.matches_install(install) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        let expected = bound.command(OsStr::new("cmd"), &super::prefix_setup_args());
+        if !super::private_arm64::same_command(cmd, &expected) { return Err(odin_launch::PRIVATE_PLAY.into()); }
         verify_private_shim_files(&root)?;
         verify_private_child(cmd, &root, id, &root.join("tmp"))
     }
@@ -6445,6 +6480,8 @@ mod linux {
     pub fn client_shim(root: &Path, app_id: model::AppId) -> Result<PathBuf, String> {
         // A private Play never even resolves the normal shared proton-steam directory.
         if let Some(private) = odin_launch::private_play_root(app_id)? {
+            #[cfg(target_os = "linux")]
+            super::private_arm64::Binding::prepared(&private, app_id)?;
             return private_client_shim(&private);
         }
         let dir = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().join("proton-steam");
@@ -6696,6 +6733,26 @@ mod linux {
     }
 
     impl Plan {
+        #[cfg(target_os = "linux")]
+        pub(super) fn bind_private_arm64(&self) -> Result<(), String> {
+            self.private_arm64.as_ref().ok_or(odin_launch::PRIVATE_PLAY)?.bind()
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(super) fn verify_private_game_command(&self, cmd: &Command, app: &OwnedApp, install_dir: &Path) -> Result<(), String> {
+            let private = odin_launch::private_play_root(app.app_id)?.ok_or(odin_launch::PRIVATE_PLAY)?;
+            let bound = super::private_arm64::Binding::prepared(&private, app.app_id)?;
+            if self.private_arm64.as_ref() != Some(bound) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+            if !bound.matches_install(install_dir) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+            let expected = bound.game_command();
+            if super::private_arm64::same_command(cmd, &expected) { return Ok(()); }
+            // The one built-in Odin scope is permitted only with its full exact
+            // prefix and child argv; never search arbitrary wrapper arguments.
+            let scoped = super::odin_scoped_command(expected, Some(app.app_id), std::process::id());
+            if super::private_arm64::same_command(cmd, &scoped) { return Ok(()); }
+            Err("Private QA Play launch command differs from its selected ARM64 plan.".into())
+        }
+
         pub fn uses_proton(&self) -> bool {
             self.tool.is_some()
         }
@@ -6710,6 +6767,8 @@ mod linux {
             let Some(tool) = &self.tool else {
                 return Ok(None);
             };
+            #[cfg(target_os = "linux")]
+            if let Some(binding) = &self.private_arm64 { binding.recheck()?; }
             let exe = self.exe(install_dir);
             let report = super::preflight_proton_tool_with_probe(
                 &tool.name,
@@ -6747,7 +6806,11 @@ mod linux {
                         return Err(odin_launch::RUNTIME.into());
                     }
                     private_inputs(install_dir, &self.option, tool, self.runtime.as_deref())?;
+                    #[cfg(target_os = "linux")]
+                    self.bind_private_arm64()?;
                     private_client_shim(root)?;
+                    #[cfg(target_os = "linux")]
+                    self.bind_private_arm64()?;
                     make_private_dir(&data)?;
                     odin_launch::private_entry(root, &data, true, false)?;
                 } else {
@@ -6781,6 +6844,12 @@ mod linux {
                 program,
                 args,
             );
+            #[cfg(target_os = "linux")]
+            if let Some(binding) = &self.private_arm64 {
+                binding.recheck()?;
+                let expected = binding.command(std::ffi::OsStr::new(program), args);
+                if !super::private_arm64::same_command(&cmd, &expected) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+            }
             let library = install_dir.parent().and_then(Path::parent);
             odin_launch::configure_proton_env(
                 &mut cmd,
@@ -6870,6 +6939,12 @@ mod linux {
                 exe,
                 &launch_args,
             );
+            #[cfg(target_os = "linux")]
+            if let Some(binding) = &self.private_arm64 {
+                binding.recheck()?;
+                let expected = binding.command(exe.as_os_str(), &launch_args);
+                if !super::private_arm64::same_command(&cmd, &expected) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+            }
             let library = install_dir.parent().and_then(Path::parent);
             odin_launch::configure_proton_env(
                 &mut cmd,
