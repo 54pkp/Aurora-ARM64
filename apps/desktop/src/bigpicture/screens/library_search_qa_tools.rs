@@ -403,13 +403,14 @@ mod tests {
     fn w123_tools_retained_shapes_not_occluded_mutated_or_duplicated() {
         let ctx = Context::default();
         let mut proof = None;
-        let out = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let p = ui.painter();
             let rect = Rect::from_min_size(pos2(100.0, 120.0), vec2(50.0, 25.0));
             let first = cursor(p);
             p.rect_filled(rect, 0, Color32::WHITE);
             proof = Proof::capture(p, first, rect, rect);
         });
+        out.textures_delta.clear();
         let p = proof.unwrap();
         assert!(p.retained(&out.shapes));
         let mut more = out.shapes.clone();
