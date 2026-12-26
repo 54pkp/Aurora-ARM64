@@ -222,6 +222,54 @@ fn check_pipe_pair(child:(u64,u64),parent:(u64,u64),opposite:bool)->Check<()> {
     require(child==parent && opposite,"pipe_pair")
 }
 
+type PipeId=(u64,u64);
+type Pipes=[PipeId;3];
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PipeMode {Read,Write,Other}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct PipeEnd {id:PipeId,mode:PipeMode,anonymous:bool}
+fn child_pipes(ends:[PipeEnd;3])->Check<Pipes> {
+    let ids=ends.map(|e|e.id);
+    require(ids[0]!=ids[1] && ids[1]!=ids[2] && ids[0]!=ids[2]
+        && ends.iter().all(|e|e.anonymous && e.id.1!=0)
+        && ends.map(|e|e.mode)==[PipeMode::Read,PipeMode::Write,PipeMode::Write],"pipe_modes")?;
+    Ok(ids)
+}
+fn parent_triplet(pipes:Pipes,ends:&[PipeEnd],input_closed:bool)->Check<()> {
+    // Before HELD1 the parent owns exactly W/R/R. After the final ACK and
+    // observed stdin EOF it must own no end of that pipe, and still exactly R/R.
+    // Count every same-inode endpoint, not just correctly oriented matches.
+    require(pipes[0]!=pipes[1] && pipes[1]!=pipes[2] && pipes[0]!=pipes[2],"pipe_pair")?;
+    let modes=[PipeMode::Write,PipeMode::Read,PipeMode::Read];
+    let want=[!input_closed,true,true];
+    let mut seen=[false;3];
+    for end in ends {
+        let Some(which)=pipes.iter().position(|id|*id==end.id) else {continue};
+        check_pipe_pair(pipes[which],end.id,end.anonymous && end.mode==modes[which])?;
+        require(want[which] && !seen[which],"pipe_pair")?;
+        seen[which]=true;
+    }
+    require(seen==want,"pipe_pair")
+}
+
+fn poll_result(one:bool,requested:bool,hup:bool,bad:bool,eof_ok:bool)->Check<()> {
+    require(one && !bad && (eof_ok || !hup) && (requested || (eof_ok && hup)),"pipe_wait")
+}
+fn wire_line(ack_phase:bool,mut next:impl FnMut()->Check<Option<u8>>)->Check<Vec<u8>> {
+    let mut out=Vec::with_capacity(LIMIT);
+    while out.len()<LIMIT {
+        let byte=next()?.ok_or("pipe_read")?;
+        out.push(byte);
+        if byte==b'\n' {
+            // Merely seeing HUP cannot admit the final ACK. Drain an actual
+            // zero-byte read after the complete line, rejecting any extra byte.
+            if ack_phase {require(next()?.is_none(),"ack_eof")?;}
+            return Ok(out);
+        }
+    }
+    Err("line_limit")
+}
+
 #[cfg(all(target_os="linux",target_arch="aarch64",not(test)))]
 mod live {
     use super::*;
@@ -267,9 +315,8 @@ mod live {
                 // SAFETY: poll has one live, initialized stack entry.
                 let rc=unsafe{libc::poll(&mut p,1,ms)};
                 if rc<0 && io::Error::last_os_error().kind()==io::ErrorKind::Interrupted {continue}
-                let unacceptable=libc::POLLERR|libc::POLLNVAL|if eof_ok{0}else{libc::POLLHUP};
-                let ready=events|if eof_ok{libc::POLLHUP}else{0};
-                require(rc==1 && p.revents & unacceptable==0 && p.revents & ready!=0,"pipe_wait")?;
+                poll_result(rc==1,p.revents&events!=0,p.revents&libc::POLLHUP!=0,
+                    p.revents&(libc::POLLERR|libc::POLLNVAL)!=0,eof_ok)?;
                 return self.check();
             }
         }
@@ -280,32 +327,18 @@ mod live {
             require(unsafe{libc::poll(&mut p,1,0)}==0,"extra_input")
         }
         fn line(&self,ack_phase:bool)->Check<Vec<u8>> {
-            let mut out=Vec::with_capacity(LIMIT);
-            while out.len()<LIMIT {
+            let out=wire_line(ack_phase,||loop {
+                // Retain the original absolute budget across reads and EINTR.
                 self.wait(0,libc::POLLIN,ack_phase)?;
                 let mut byte=0_u8;
                 // SAFETY: exactly one byte into an initialized stack byte.
                 let n=unsafe{libc::read(0,(&mut byte as *mut u8).cast(),1)};
                 if n<0 && io::Error::last_os_error().kind()==io::ErrorKind::Interrupted {continue}
-                require(n==1,"pipe_read")?;
-                out.push(byte);
-                if byte==b'\n' {
-                    if ack_phase {
-                        // ACK must be the final input. Parent closes its write
-                        // end; wait within the same absolute deadline for EOF.
-                        loop {
-                            self.wait(0,libc::POLLIN,true)?;
-                            let mut trailing=0_u8;
-                            let n=unsafe{libc::read(0,(&mut trailing as *mut u8).cast(),1)};
-                            if n<0 && io::Error::last_os_error().kind()==io::ErrorKind::Interrupted {continue}
-                            require(n==0,"ack_eof")?;
-                            break;
-                        }
-                    } else {self.quiet_input()?;}
-                    return Ok(out);
-                }
-            }
-            Err("line_limit")
+                require(n==0 || n==1,"pipe_read")?;
+                return Ok((n==1).then_some(byte));
+            })?;
+            if !ack_phase {self.quiet_input()?;}
+            Ok(out)
         }
         fn emit(&self,fd:RawFd,text:&str)->Check<()> {
             let mut bytes=text.as_bytes();
@@ -370,29 +403,34 @@ mod live {
         require(boot.strip_suffix('\n')==Some(h.boot.as_str()),"boot")?;
         b.check()
     }
-    fn flags(b:&mut Budget,pid:u32,fd:u32)->Check<i32> {
+    fn flags(b:&mut Budget,pid:u32,fd:u32)->Check<PipeMode> {
         let info=b.pid(pid,&format!("fdinfo/{fd}"),4096)?;
         let s=status_field(&info,"flags")?;
         let n=u32::from_str_radix(s,8).map_err(|_|"fd_flags")?;
-        Ok(n as i32 & libc::O_ACCMODE)
+        // Parent and child ends are distinct open file descriptions. Status
+        // flags (e.g. O_NONBLOCK) and close-on-exec do not change the direction.
+        Ok(match n as i32 & libc::O_ACCMODE {
+            libc::O_RDONLY=>PipeMode::Read,libc::O_WRONLY=>PipeMode::Write,_=>PipeMode::Other,
+        })
     }
-    fn pipe(b:&mut Budget,pid:u32,n:u32)->Check<(u64,u64)> {
+    fn pipe(b:&mut Budget,pid:u32,n:u32)->Check<PipeEnd> {
         let path=proc_path(pid,&format!("fd/{n}"));
         let m=fs::metadata(&path).map_err(|_|"pipe_stat")?;
         require(m.file_type().is_fifo() && m.ino()!=0,"pipe_kind")?;
-        let link=fs::read_link(path).map_err(|_|"pipe_link")?;
-        require(link==Path::new(&format!("pipe:[{}]",m.ino())),"pipe_link")?;
-        let _=flags(b,pid,n)?;
-        Ok((m.dev(),m.ino()))
+        let link=fs::read_link(&path).map_err(|_|"pipe_link")?;
+        let anonymous=link==Path::new(&format!("pipe:[{}]",m.ino()));
+        require(anonymous,"pipe_link")?;
+        let mode=flags(b,pid,n)?;
+        // Recheck the same anonymous inode after observing fdinfo. This is
+        // not a new open of the peer's pipe and detects an FD replacement.
+        let again=fs::metadata(&path).map_err(|_|"pipe_stat")?;
+        require(again.file_type().is_fifo() && (again.dev(),again.ino())==(m.dev(),m.ino())
+            && fs::read_link(path).map_err(|_|"pipe_link")?==link,"pipe_changed")?;
+        Ok(PipeEnd{id:(m.dev(),m.ino()),mode,anonymous})
     }
-    type Pipes=[(u64,u64);3];
     fn pipe_binding(b:&mut Budget,h:&Hello)->Check<Pipes> {
         let child=std::process::id();
-        let a=pipe(b,child,0)?;
-        let z=pipe(b,child,1)?;
-        let e=pipe(b,child,2)?;
-        require(a!=z && z!=e && a!=e && flags(b,child,0)?==libc::O_RDONLY
-            && flags(b,child,1)?==libc::O_WRONLY && flags(b,child,2)?==libc::O_WRONLY,"pipe_modes")?;
+        let pipes=child_pipes([pipe(b,child,0)?,pipe(b,child,1)?,pipe(b,child,2)?])?;
         let listing=proc_path(child,"fd");
         let mut enum_fd=0;
         for item in fs::read_dir(&listing).map_err(|_|"fds")? {
@@ -404,17 +442,13 @@ mod live {
             }
         }
         require(enum_fd==1,"extra_fd")?;
-        let pipes=[a,z,e];
         parent_pairs(b,h,pipes,false)?;
         Ok(pipes)
     }
     fn parent_pairs(b:&mut Budget,h:&Hello,pipes:Pipes,input_closed:bool)->Check<()> {
-        let [a,z,e]=pipes;
         let child=std::process::id();
-        require([pipe(b,child,0)?,pipe(b,child,1)?,pipe(b,child,2)?]==[a,z,e]
-            && flags(b,child,0)?==libc::O_RDONLY && flags(b,child,1)?==libc::O_WRONLY
-            && flags(b,child,2)?==libc::O_WRONLY,"pipe_modes")?;
-        let (mut pa,mut pz)=(false,false);
+        require(child_pipes([pipe(b,child,0)?,pipe(b,child,1)?,pipe(b,child,2)?])?==pipes,"pipe_modes")?;
+        let mut matched=Vec::with_capacity(3);
         for (idx,item) in fs::read_dir(proc_path(h.pid,"fd")).map_err(|_|"parent_fds")?.enumerate() {
             b.check()?;
             require(idx<256,"parent_fds")?;
@@ -424,14 +458,14 @@ mod live {
             // fdinfo is checked only for our own matching anonymous pipes.
             let m=fs::metadata(i.path()).map_err(|_|"parent_fds")?;
             let id=(m.dev(),m.ino());
-            if m.file_type().is_fifo() && id==a && flags(b,h.pid,n)?==libc::O_WRONLY {
-                check_pipe_pair(a,pipe(b,h.pid,n)?,true)?;pa=true;
-            }
-            if m.file_type().is_fifo() && id==z && flags(b,h.pid,n)?==libc::O_RDONLY {
-                check_pipe_pair(z,pipe(b,h.pid,n)?,true)?;pz=true;
+            if pipes.contains(&id) {
+                require(m.file_type().is_fifo(),"pipe_kind")?;
+                let end=pipe(b,h.pid,n)?;
+                require(end.id==id,"pipe_changed")?;
+                matched.push(end);
             }
         }
-        require(pa!=input_closed && pz,"pipe_pair")
+        parent_triplet(pipes,&matched,input_closed)
     }
 
     fn vfs(f:&File)->Check<libc::statvfs> {
@@ -656,6 +690,34 @@ mod tests {
         assert!(time_left(std::time::Duration::from_millis(4999)).is_ok());
         assert!(time_left(std::time::Duration::from_secs(5)).is_err());
         assert!(time_left(std::time::Duration::from_secs(6)).is_err());
+        // Linux poll can report POLLIN|POLLHUP or HUP alone after the final
+        // writer closes. Neither is proof of EOF until read returns zero.
+        for requested in [false,true] {
+            assert!(poll_result(true,requested,true,false,true).is_ok());
+            assert!(poll_result(true,requested,true,false,false).is_err());
+            assert!(poll_result(true,requested,true,true,true).is_err());
+        }
+        for eof_ok in [false,true] {
+            assert!(poll_result(false,true,false,false,eof_ok).is_err());
+            assert!(poll_result(true,false,false,false,eof_ok).is_err());
+            assert!(poll_result(true,true,false,false,eof_ok).is_ok());
+        }
+        let valid=b"ACK1 11111111111111111111111111111111\n";
+        // Every byte is a separate successful read. The trailing read is the
+        // real EOF event, not inferred from poll. Errors retain their stage.
+        let read=|input:&[u8],tail:Check<Option<u8>>| {
+            let mut bytes=input.iter().copied();
+            wire_line(true,||bytes.next().map_or_else(||tail,|b|Ok(Some(b))))
+        };
+        assert_eq!(read(valid,Ok(None)).unwrap(),valid);
+        assert!(read(&valid[..valid.len()-1],Ok(None)).is_err());
+        assert!(read(b"",Ok(None)).is_err());
+        assert_eq!(read(valid,Ok(Some(b'X'))),Err("ack_eof"));
+        assert_eq!(read(valid,Err("timeout")),Err("timeout"));
+        assert_eq!(read(&valid[..8],Err("timeout")),Err("timeout"));
+        assert!(read(&vec![b'X';LIMIT],Ok(None)).is_err());
+        let mut bytes=HELLO.iter().copied();
+        assert_eq!(wire_line(false,||bytes.next().map_or(Err("unexpected EOF read"),|b|Ok(Some(b)))).unwrap(),HELLO);
     }
     #[test]
     fn w121_rust_scope_process_policy_rejects_wrong_parent_caps_and_network() {
@@ -683,6 +745,41 @@ mod tests {
         assert!(check_pipe_pair((1,5),(1,5),true).is_ok());
         assert!(check_pipe_pair((1,5),(1,6),true).is_err());
         assert!(check_pipe_pair((1,5),(1,5),false).is_err());
+        use PipeMode::{Read,Write,Other};
+        let mk=|id,mode|PipeEnd{id,mode,anonymous:true};
+        let ids=[(1,5),(1,6),(1,7)];
+        let child=[mk(ids[0],Read),mk(ids[1],Write),mk(ids[2],Write)];
+        assert_eq!(child_pipes(child).unwrap(),ids);
+        assert!(child_pipes([child[0],child[1],child[1]]).is_err());
+        assert!(child_pipes([child[0],child[1],mk(ids[2],Read)]).is_err());
+        let parent=[mk(ids[0],Write),mk(ids[1],Read),mk(ids[2],Read)];
+        assert!(parent_triplet(ids,&parent,false).is_ok());
+        assert!(parent_triplet(ids,&parent[1..],true).is_ok());
+        assert!(parent_triplet(ids,&[parent[2],parent[0],parent[1],mk((1,8),Other)],false).is_ok());
+        for i in 0..3 {
+            let mut missing=parent.to_vec(); missing.remove(i);
+            assert!(parent_triplet(ids,&missing,false).is_err());
+            let mut duplicate=parent.to_vec(); duplicate.push(parent[i]);
+            assert!(parent_triplet(ids,&duplicate,false).is_err());
+            let mut wrong=parent; wrong[i].mode=child[i].mode;
+            assert!(parent_triplet(ids,&wrong,false).is_err());
+            let mut extra_wrong=parent.to_vec(); extra_wrong.push(wrong[i]);
+            assert!(parent_triplet(ids,&extra_wrong,false).is_err());
+            let mut nonanonymous=parent; nonanonymous[i].anonymous=false;
+            assert!(parent_triplet(ids,&nonanonymous,false).is_err());
+            let mut other=parent; other[i].mode=Other;
+            assert!(parent_triplet(ids,&other,false).is_err());
+            let mut wrong_dev=parent; wrong_dev[i].id.0=2;
+            assert!(parent_triplet(ids,&wrong_dev,false).is_err());
+        }
+        for mode in [Read,Write,Other] {
+            assert!(parent_triplet(ids,&[parent[1],parent[2],mk(ids[0],mode)],true).is_err());
+        }
+        for i in 1..3 {
+            assert!(parent_triplet(ids,&[parent[i]],true).is_err());
+            assert!(parent_triplet(ids,&[parent[1],parent[2],parent[i]],true).is_err());
+            assert!(parent_triplet(ids,&[parent[1],parent[2],child[i]],true).is_err());
+        }
     }
     const MOUNTS:&str="1 2 0:1 / / ro - ext4 none rw\n\
 7 1 0:9 / /var/home ro - btrfs none rw\n\
