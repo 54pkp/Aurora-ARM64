@@ -3976,7 +3976,7 @@ mod tests {
     }
 
     #[test]
-    fn w126_original_home_is_only_the_fullscreen_observer_lowered_for_that_game() {
+    fn w126_original_home_matches_only_bound_game_and_rejects_title_gaps() {
         use super::super::focus::original_home_scene;
         let mut tree=w126_menu_tree(0,false);
         let group=&mut tree["nodes"][0]["nodes"][0]["nodes"][0];
