@@ -1,0 +1,510 @@
+diff --git a/sway/desktop/layer_shell.c b/sway/desktop/layer_shell.c
+--- a/sway/desktop/layer_shell.c
++++ b/sway/desktop/layer_shell.c
+@@ -18,4 +18,5 @@
+ #include "sway/output.h"
+ #include "sway/server.h"
++#include "sway/odin_menu.h"
+ #include "sway/tree/arrange.h"
+ #include "sway/tree/workspace.h"
+@@ -220,4 +221,5 @@
+ 	struct sway_layer_surface *layer =
+ 		wl_container_of(listener, layer, node_destroy);
++	odin_menu_end(layer);
+ 
+ 	if (layer->output && layer->output->odin_menu == layer) {
+@@ -289,4 +291,5 @@
+ 				surface->scene->layer_surface;
+ 
++	odin_menu_map(surface);
+ 	if (surface->output && !surface->output->odin_menu && layer_surface->namespace &&
+ 			strcmp(layer_surface->namespace, "aurora-game-menu") == 0) {
+@@ -320,4 +323,5 @@
+ 	struct sway_layer_surface *surface = wl_container_of(
+ 			listener, surface, unmap);
++	odin_menu_end(surface);
+ 	if (surface->output && surface->output->odin_menu == surface) {
+ 		surface->output->odin_menu = NULL;
+diff --git a/sway/input/keyboard.c b/sway/input/keyboard.c
+--- a/sway/input/keyboard.c
++++ b/sway/input/keyboard.c
+@@ -16,4 +16,5 @@
+ #include "sway/ipc-server.h"
+ #include "sway/server.h"
++#include "sway/odin_menu.h"
+ #include "log.h"
+ 
+@@ -434,4 +435,8 @@
+ 		struct wlr_keyboard_key_event *event) {
+ 	struct sway_seat *seat = keyboard->seat_device->sway_seat;
++	if (odin_menu_key(keyboard, event)) {
++		seat_idle_notify_activity(seat, IDLE_SOURCE_KEYBOARD);
++		return;
++	}
+ 	struct wlr_seat *wlr_seat = seat->wlr_seat;
+ 	struct wlr_input_device *wlr_device =
+@@ -692,4 +697,7 @@
+ 
+ static void handle_modifier_event(struct sway_keyboard *keyboard) {
++	if (odin_menu_modifiers(keyboard)) {
++		return;
++	}
+ 	if (!keyboard->wlr->group) {
+ 		struct wlr_input_method_keyboard_grab_v2 *kb_grab = keyboard_get_im_grab(keyboard);
+diff --git a/sway/server.c b/sway/server.c
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -62,4 +62,5 @@
+ #include "sway/output.h"
+ #include "sway/server.h"
++#include "sway/odin_menu.h"
+ #include "sway/input/cursor.h"
+ #include "sway/tree/root.h"
+@@ -145,4 +146,7 @@
+ 		wlr_security_context_manager_v1_lookup_client(
+ 		server.security_context_manager_v1, (struct wl_client *)client);
++	if (odin_menu_global(global)) {
++		return !security_context && odin_menu_trusted(client);
++	}
+ 	if (is_privileged(global)) {
+ 		return security_context == NULL;
+@@ -534,4 +538,5 @@
+ 		return false;
+ 	}
++	odin_menu_init(server->wl_display);
+ 	if (!wlr_viewporter_create(server->wl_display)) {
+ 		sway_log(SWAY_ERROR, "Failed to create viewporter");
+diff --git a/include/sway/input/keyboard.h b/include/sway/input/keyboard.h
+--- a/include/sway/input/keyboard.h
++++ b/include/sway/input/keyboard.h
+@@ -67,4 +67,5 @@
+ 	struct sway_shortcut_state state_pressed_sent;
+ 	struct sway_binding *held_binding;
++	bool odin_drain;
+ 
+ 	struct wl_event_source *key_repeat_source;
+diff --git a/protocols/meson.build b/protocols/meson.build
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -8,4 +8,5 @@
+ 
+ protocols = [
++	'aurora-odin-menu-v1.xml',
+ 	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
+ 	wl_protocol_dir / 'stable/xdg-shell/xdg-shell.xml',
+diff --git a/sway/meson.build b/sway/meson.build
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -8,4 +8,5 @@
+ 	'lock.c',
+ 	'main.c',
++	'odin_menu.c',
+ 	'realtime.c',
+ 	'scene_descriptor.c',
+diff --git a/include/sway/odin_menu.h b/include/sway/odin_menu.h
+new file mode 100644
+--- /dev/null
++++ b/include/sway/odin_menu.h
+@@ -0,0 +1,16 @@
++#ifndef SWAY_ODIN_MENU_H
++#define SWAY_ODIN_MENU_H
++#include <stdbool.h>
++#include <wayland-server-core.h>
++struct sway_keyboard;
++struct sway_layer_surface;
++struct wlr_keyboard_key_event;
++
++void odin_menu_init(struct wl_display *display);
++bool odin_menu_global(const struct wl_global *global);
++bool odin_menu_trusted(const struct wl_client *client);
++void odin_menu_map(struct sway_layer_surface *layer);
++void odin_menu_end(struct sway_layer_surface *layer);
++bool odin_menu_key(struct sway_keyboard *keyboard, struct wlr_keyboard_key_event *event);
++bool odin_menu_modifiers(struct sway_keyboard *keyboard);
++#endif
+diff --git a/sway/odin_menu.c b/sway/odin_menu.c
+new file mode 100644
+--- /dev/null
++++ b/sway/odin_menu.c
+@@ -0,0 +1,381 @@
++// One in-process, surface-bound navigation channel. No text, keycodes or
++// modifiers on the wire. No grab, new seat, activation or focus transition.
++#include <limits.h>
++#include <linux/input-event-codes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <wlr/types/wlr_input_method_v2.h>
++#include <wlr/types/wlr_keyboard.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include "aurora-odin-menu-v1-protocol.h"
++#include "sway/odin_menu.h"
++#include "sway/input/cursor.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/keyboard.h"
++#include "sway/layers.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/workspace.h"
++
++static struct stat launcher;
++
++struct navigation {
++	struct wl_resource *resource;
++	struct sway_layer_surface *layer;
++	struct sway_seat *seat;
++	struct wlr_surface *game;
++	struct wl_listener focus, destroy;
++	pid_t owner, pid;
++	uint32_t app;
++	bool used, mapped, revoked;
++};
++
++static struct navigation *active;
++
++static pid_t peer(const struct wl_client *client) {
++	pid_t pid;
++	uid_t uid;
++	wl_client_get_credentials(client, &pid, &uid, NULL);
++	return uid == geteuid() && pid > 1 ? pid : 0;
++}
++
++bool odin_menu_global(const struct wl_global *global) {
++	// wl_global_create advertises the new global before returning.
++	return wl_global_get_interface(global) == &aurora_odin_menu_v1_interface;
++}
++
++bool odin_menu_trusted(const struct wl_client *client) {
++	pid_t pid = peer(client);
++	char path[64];
++	snprintf(path, sizeof(path), "/proc/%d/exe", (int)pid);
++	struct stat st;
++	return pid && stat(path, &st) == 0 &&
++		st.st_dev == launcher.st_dev && st.st_ino == launcher.st_ino;
++}
++
++static bool in_scope(const struct navigation *nav) {
++	char path[64], expected[96], line[4097];
++	snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)nav->pid);
++	snprintf(expected, sizeof(expected), "app-aurora-game%u-%d.scope",
++		nav->app, (int)nav->owner);
++	FILE *f = fopen(path, "re");
++	if (!f) {
++		return false;
++	}
++	bool valid = fgets(line, sizeof(line), f) && strchr(line, '\n') &&
++		fgetc(f) == EOF && !ferror(f) && strncmp(line, "0::/", 4) == 0;
++	fclose(f);
++	if (!valid) {
++		return false;
++	}
++	char *save = NULL;
++	bool found = false;
++	for (char *p = strtok_r(line + 4, "/\n", &save); p;
++			p = strtok_r(NULL, "/\n", &save)) {
++		if (strncmp(p, "app-aurora-game", strlen("app-aurora-game")) == 0) {
++			if (found || strcmp(p, expected) != 0) {
++				return false;
++			}
++			found = true;
++		} else if (!found && strstr(p, ".scope")) {
++			return false;
++		}
++	}
++	return found;
++}
++
++struct views {
++	struct navigation *nav;
++	int launcher, game, other;
++};
++
++static void check_view(struct sway_container *con, void *data) {
++	struct views *v = data;
++	struct sway_view *view = con->view;
++	if (!view) {
++		return;
++	}
++	if (view->surface == v->nav->game) {
++		v->game++;
++	} else if (view->pid == v->nav->owner && view->surface &&
++			view->surface->mapped && view->type == SWAY_VIEW_XDG_SHELL &&
++			peer(wl_resource_get_client(view->surface->resource)) == v->nav->owner &&
++			view_get_app_id(view) && strcmp(view_get_app_id(view), "SteamInRust") == 0) {
++		v->launcher++;
++	} else {
++		v->other++;
++	}
++}
++
++static bool neutral(struct sway_keyboard *kb) {
++	return !kb || (!kb->wlr->num_keycodes && !kb->wlr->modifiers.depressed &&
++		!kb->wlr->modifiers.latched && !kb->state_pressed_sent.npressed &&
++		!kb->held_binding && !kb->repeat_binding && !kb->odin_drain);
++}
++
++static bool all_up(struct sway_seat *seat) {
++	struct sway_seat_device *dev;
++	wl_list_for_each(dev, &seat->devices, link) {
++		if (!neutral(dev->keyboard)) {
++			return false;
++		}
++	}
++	struct sway_keyboard_group *group;
++	wl_list_for_each(group, &seat->keyboard_groups, link) {
++		if (!neutral(group->seat_device->keyboard)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool eligible(struct navigation *nav) {
++	struct sway_seat *seat = nav->seat;
++	if (server.session_lock.lock || wl_list_length(&server.input->seats) != 1 ||
++			seat->focused_layer || seat->has_exclusive_layer ||
++			seat->cursor->active_constraint || wlr_seat_keyboard_has_grab(seat->wlr_seat) ||
++			(seat->im_relay.input_method && seat->im_relay.input_method->keyboard_grab) ||
++			!nav->game || seat->wlr_seat->keyboard_state.focused_surface != nav->game) {
++		return false;
++	}
++	struct sway_container *con = seat_get_focused_container(seat);
++	if (!con || !con->view || con->view->type != SWAY_VIEW_XDG_SHELL ||
++			con->view->surface != nav->game || !nav->game->mapped ||
++			!con->view->wlr_xdg_toplevel->current.activated ||
++			con->view->pid != nav->pid || peer(wl_resource_get_client(
++			nav->game->resource)) != nav->pid ||
++			con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++			con->current.fullscreen_mode != FULLSCREEN_WORKSPACE) {
++		return false;
++	}
++	struct sway_workspace *ws = con->pending.workspace;
++	struct wlr_layer_surface_v1 *ls = nav->layer->layer_surface;
++	if (!ws || ws->fullscreen != con || ws->layout != L_STACKED ||
++			strcmp(ws->name, "1") || !ws->output || ws->output != nav->layer->output ||
++			ls->current.layer != ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ||
++			ls->current.anchor != 15 || ls->current.exclusive_zone != -1 ||
++			!ls->namespace || strcmp(ls->namespace, "aurora-game-menu")) {
++		return false;
++	}
++	struct sway_layer_surface *other;
++	wl_list_for_each(other, &ws->output->layer_surfaces, link) {
++		if (other != nav->layer && other->layer_surface->surface->mapped &&
++				other->layer_surface->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) {
++			return false;
++		}
++	}
++	struct views views = { .nav = nav };
++	workspace_for_each_container(ws, check_view, &views);
++	return views.launcher == 1 && views.game == 1 && !views.other;
++}
++
++static void finish(struct navigation *nav, bool revoke) {
++	if (active != nav) {
++		return;
++	}
++	active = NULL;
++	wl_list_remove(&nav->focus.link);
++	wl_list_remove(&nav->destroy.link);
++	if (revoke && !nav->revoked) {
++		aurora_odin_menu_v1_send_revoked(nav->resource);
++	}
++}
++
++static void lose_focus(struct wl_listener *listener, void *data) {
++	struct navigation *nav = wl_container_of(listener, nav, focus);
++	finish(nav, true);
++}
++
++static void lose_seat(struct wl_listener *listener, void *data) {
++	struct navigation *nav = wl_container_of(listener, nav, destroy);
++	finish(nav, true);
++}
++
++void odin_menu_end(struct sway_layer_surface *layer) {
++	if (active && active->layer == layer) {
++		finish(active, false);
++	}
++}
++
++// If a grant becomes unusable, stop sending immediately. While the layer
++// is closing, do not reroute its keys to the still focused game.
++static void revoke_menu(void) {
++	if (!active->revoked) {
++		active->revoked = true;
++		aurora_odin_menu_v1_send_revoked(active->resource);
++	}
++}
++
++void odin_menu_map(struct sway_layer_surface *layer) {
++	if (!active) {
++		return;
++	}
++	if (!eligible(active) || (active->layer == layer &&
++			(layer->layer_surface->current.keyboard_interactive !=
++			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE ||
++			!odin_menu_trusted(wl_resource_get_client(active->resource)) ||
++			!in_scope(active)))) {
++		revoke_menu();
++	} else if (active->layer == layer) {
++		active->mapped = true;
++	}
++}
++
++static uint32_t navigation_key(uint32_t key) {
++	switch (key) {
++	case KEY_ESC: return AURORA_ODIN_MENU_V1_NAVIGATION_ESCAPE;
++	case KEY_ENTER:
++	case KEY_KPENTER: return AURORA_ODIN_MENU_V1_NAVIGATION_ENTER;
++	case KEY_SPACE: return AURORA_ODIN_MENU_V1_NAVIGATION_SPACE;
++	case KEY_F1: return AURORA_ODIN_MENU_V1_NAVIGATION_F1;
++	case KEY_F2: return AURORA_ODIN_MENU_V1_NAVIGATION_F2;
++	case KEY_HOME: return AURORA_ODIN_MENU_V1_NAVIGATION_HOME;
++	case KEY_UP: return AURORA_ODIN_MENU_V1_NAVIGATION_UP;
++	case KEY_PAGEUP: return AURORA_ODIN_MENU_V1_NAVIGATION_PAGE_UP;
++	case KEY_LEFT: return AURORA_ODIN_MENU_V1_NAVIGATION_LEFT;
++	case KEY_RIGHT: return AURORA_ODIN_MENU_V1_NAVIGATION_RIGHT;
++	case KEY_DOWN: return AURORA_ODIN_MENU_V1_NAVIGATION_DOWN;
++	case KEY_PAGEDOWN: return AURORA_ODIN_MENU_V1_NAVIGATION_PAGE_DOWN;
++	default: return 0;
++	}
++}
++
++static bool routing(struct sway_keyboard *kb) {
++	if (!active || kb->seat_device->sway_seat != active->seat) {
++		return false;
++	}
++	if (server.session_lock.lock || active->seat->focused_layer ||
++			active->seat->wlr_seat->keyboard_state.focused_surface != active->game) {
++		finish(active, true);
++		return false;
++	}
++	if (!active->revoked && (!eligible(active) || (active->mapped &&
++			active->layer->layer_surface->current.keyboard_interactive !=
++			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE))) {
++		revoke_menu();
++	}
++	return true;
++}
++
++// Keep the pressed-keys snapshot used by a late get_keyboard request out
++// of the game as well. set_keyboard only changes the seat's keymap source,
++// never its focused_surface. wlroots updates num_keycodes before events.key,
++// and XKB modifiers afterwards. No list of private keys is stored here.
++static void isolate(struct sway_keyboard *kb) {
++	struct wlr_seat *seat = kb->seat_device->sway_seat->wlr_seat;
++	kb->odin_drain = kb->wlr->num_keycodes || kb->wlr->modifiers.depressed;
++	if (kb->odin_drain && wlr_seat_get_keyboard(seat) == kb->wlr) {
++		wlr_seat_set_keyboard(seat, NULL);
++	} else if (!kb->odin_drain && !kb->wlr->group && !wlr_seat_get_keyboard(seat)) {
++		wlr_seat_set_keyboard(seat, kb->wlr);
++	}
++}
++
++bool odin_menu_key(struct sway_keyboard *kb, struct wlr_keyboard_key_event *event) {
++	bool menu = routing(kb);
++	if (server.session_lock.lock) {
++		kb->odin_drain = false;
++		return false;
++	}
++	if (!menu && !kb->odin_drain) {
++		return false;
++	}
++	isolate(kb);
++	// The aggregate owns navigation; never also forward its member event.
++	if (menu && active->mapped && !active->revoked && !kb->wlr->group) {
++		uint32_t code = navigation_key(event->keycode);
++		if (code) {
++			aurora_odin_menu_v1_send_action(active->resource, code,
++				event->state == WL_KEYBOARD_KEY_STATE_PRESSED ?
++				AURORA_ODIN_MENU_V1_BUTTON_STATE_PRESSED :
++				AURORA_ODIN_MENU_V1_BUTTON_STATE_RELEASED);
++		}
++	}
++	return true;
++}
++
++bool odin_menu_modifiers(struct sway_keyboard *kb) {
++	if (!routing(kb) && (!kb->odin_drain || server.session_lock.lock)) {
++		return false;
++	}
++	isolate(kb);
++	return true;
++}
++
++static void acquire(struct wl_client *client, struct wl_resource *resource,
++		struct wl_resource *surface, uint32_t pid, uint32_t app) {
++	struct navigation *nav = wl_resource_get_user_data(resource);
++	struct wlr_layer_surface_v1 *ls = wlr_layer_surface_v1_try_from_wlr_surface(
++		wlr_surface_from_resource(surface));
++	if (nav->used || active || !odin_menu_trusted(client) ||
++			wl_resource_get_client(surface) != client || !ls || !ls->data ||
++			!ls->initialized || ls->surface->mapped ||
++			ls->current.keyboard_interactive !=
++			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE ||
++			!app || pid <= 1 || pid > INT_MAX || !server.input ||
++			wl_list_length(&server.input->seats) != 1) {
++		goto deny;
++	}
++	nav->layer = ls->data;
++	nav->owner = peer(client);
++	nav->pid = (pid_t)pid;
++	nav->app = app;
++	nav->seat = wl_container_of(server.input->seats.next, nav->seat, link);
++	nav->game = nav->seat->wlr_seat->keyboard_state.focused_surface;
++	if (nav->pid == nav->owner || !eligible(nav) || !all_up(nav->seat) ||
++			!in_scope(nav)) {
++		goto deny;
++	}
++	nav->focus.notify = lose_focus;
++	nav->destroy.notify = lose_seat;
++	wl_signal_add(&nav->seat->wlr_seat->keyboard_state.events.focus_change, &nav->focus);
++	wl_signal_add(&nav->seat->wlr_seat->events.destroy, &nav->destroy);
++	active = nav;
++	nav->used = true;
++	aurora_odin_menu_v1_send_granted(resource);
++	return;
++deny:
++	nav->used = true;
++	aurora_odin_menu_v1_send_denied(resource);
++}
++
++static void destroy_request(struct wl_client *client, struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static void unbind(struct wl_resource *resource) {
++	struct navigation *nav = wl_resource_get_user_data(resource);
++	finish(nav, false);
++	free(nav);
++}
++
++static const struct aurora_odin_menu_v1_interface implementation = {
++	.acquire = acquire,
++	.destroy = destroy_request,
++};
++
++static void bind_menu(struct wl_client *client, void *data, uint32_t version,
++		uint32_t id) {
++	struct navigation *nav = calloc(1, sizeof(*nav));
++	if (!nav || !(nav->resource = wl_resource_create(client,
++			&aurora_odin_menu_v1_interface, version, id))) {
++		free(nav);
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(nav->resource, &implementation, nav, unbind);
++}
++
++void odin_menu_init(struct wl_display *display) {
++	const char *enable = getenv("WLR_ODIN_MENU_NAV");
++	const char *exe = getenv("AURORA_SWAY_EXECUTABLE");
++	if (enable && strcmp(enable, "1") == 0 && exe && exe[0] == '/' &&
++			stat(exe, &launcher) == 0 && S_ISREG(launcher.st_mode) &&
++			(launcher.st_mode & 0111) && !(launcher.st_mode & 0022)) {
++		(void)wl_global_create(display, &aurora_odin_menu_v1_interface,
++			1, NULL, bind_menu);
++	}
++}
