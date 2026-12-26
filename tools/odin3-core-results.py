@@ -36,6 +36,8 @@ REQUIRED = {
         "connection::tests::cm_stages_preserve_proxy_errors_and_leave_retry_to_the_caller",
     ],
     "ui": [
+        "widgets::cover_frost_tests::w119_cover_retry_episode_is_scoped_to_context_and_actual_texture_uri",
+        "widgets::cover_frost_tests::w119_cover_resident_hint_tracks_original_animation_uri",
         "widgets::cover_frost_tests::w114_paint_cover_state_pending_then_ready_and_missing_uses_one_poll_per_paint",
         "theme::tests::w114_osk_regular_family_is_independent_of_default_heavy_weight",
         "theme::tests::w114_osk_regular_family_preserves_custom_faces_and_balanced_fallback",
@@ -144,6 +146,9 @@ REQUIRED = {
         "bigpicture::screens::re5_download_tests::w116_downloads_transition_reacquires_hero_only_from_current_worker_and_real_receipt",
         "bigpicture::screens::re5_download_tests::w118_downloads_header_uses_locale_density_and_single_draw_state",
         "bigpicture::steam_ui::osk::tests::w118_osk_plain_regular_does_not_change_heavy_dual_legends_or_the_unlabeled_space",
+        "bigpicture::steam_ui::home::tests::w119_home_hero_rapid_pending_selections_keep_the_original_resident_mesh",
+        "bigpicture::steam_ui::home::hero_motion::tests::w119_home_hero_pending_reverse_does_not_rewrite_an_inflight_outgoing_pose",
+        "odin_sway::ipc::tests::w119_re8_part_e_launch_receipt_requires_popup_acceptance_and_exact_readback",
         "bigpicture::steam_skin_switch::tests::re8_g1_production_policy_rejects_explicit_legacy_skin_requests",
         "bigpicture::steam_skin_views::tests::w115_re8_downloads_graph_wrapper_owns_mask_and_svg_units",
         "bigpicture::steam_skin_views::tests::w115_re8_downloads_paused_hero_uses_same_button_with_play_vector",

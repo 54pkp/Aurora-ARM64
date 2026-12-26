@@ -693,8 +693,8 @@ jobs:
             move_probe_keeps builtin::chat_render::tests:: builtin::hub::demo::tests:: builtin::profile::themes::tests:: \
             builtin::profile::showcases::tests:: community_home::tests::broadcast_ builtin::price_label_tests:: default_library_counts_games_but_not_soundtracks \
             image_cache::tests::localized_art_ perf_trace::tests:: \
-            startup_flag_tests::w113_ w114_ w115_ w116_ w118_ qa_present::tests:: qa_root_observer::tests::
-          checked ui -p ui --lib -- w114_
+            startup_flag_tests::w113_ w114_ w115_ w116_ w118_ w119_ qa_present::tests:: qa_root_observer::tests::
+          checked ui -p ui --lib -- w114_ w119_
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
