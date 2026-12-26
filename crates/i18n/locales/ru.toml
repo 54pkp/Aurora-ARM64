@@ -5768,4 +5768,5 @@
 "Select a Proton host for this game in Compatibility first." = "Сначала выберите среду Proton в настройках совместимости этой игры."
 "No verified Wine version for this Proton host." = "Для этой среды Proton нет подтверждённой версии Wine."
 "Clear Wine version" = "Сбросить выбор версии Wine"
+"This game's custom launch wrapper prevents Wine version verification. Temporarily remove the wrapper in Properties > Launch Options, or leave the Wine version unset." = "Из-за пользовательской программы-обёртки этой игры нельзя проверить версию Wine. Временно уберите обёртку в разделе «Свойства > Параметры запуска» или оставьте версию Wine незаданной."
 "Wine version was not confirmed. Check the current selection." = "Не удалось подтвердить изменение версии Wine. Проверьте текущий выбор."

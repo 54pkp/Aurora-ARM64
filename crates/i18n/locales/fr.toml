@@ -5659,4 +5659,5 @@
 "Select a Proton host for this game in Compatibility first." = "Choisissez d’abord un hôte Proton dans les paramètres de compatibilité de ce jeu."
 "No verified Wine version for this Proton host." = "Aucune version de Wine vérifiée pour cet hôte Proton."
 "Clear Wine version" = "Effacer le choix de la version de Wine"
+"This game's custom launch wrapper prevents Wine version verification. Temporarily remove the wrapper in Properties > Launch Options, or leave the Wine version unset." = "Le lanceur personnalisé de ce jeu empêche de vérifier la version de Wine. Retirez-le temporairement dans Propriétés > Options de lancement ou ne spécifiez pas de version de Wine."
 "Wine version was not confirmed. Check the current selection." = "Le changement de version de Wine n’a pas été confirmé. Vérifiez la sélection actuelle."

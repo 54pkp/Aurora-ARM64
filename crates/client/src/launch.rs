@@ -1045,6 +1045,18 @@ impl LaunchArgs {
         spawn_non_steam_inner(exe, &self.user, steam_app_id, start_dir, &self.plugin_wrappers)
     }
 
+    /// For the Wine picker only: the per-game Launch Options actually insert an
+    /// outer program before the game. Plain assignments and game arguments
+    /// are not wrappers. Do not expose the player's commands or values.
+    pub fn wine_version_has_custom_wrapper(&self) -> bool {
+        if UserOptions::parse(&self.user).wrapper.is_empty() {
+            return false;
+        }
+        // The same composer as Play can remove an ineffective prefix. If it
+        // rejects a custom wrapper, it cannot attest the selected Wine either.
+        self.prepared_options().map_or(true, |opts| !opts.wrapper.is_empty())
+    }
+
     fn prepared_options(&self) -> Result<UserOptions, String> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {

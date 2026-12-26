@@ -5639,4 +5639,5 @@
 "Select a Proton host for this game in Compatibility first." = "请先在此游戏的“兼容性”设置中选择 Proton 宿主。"
 "No verified Wine version for this Proton host." = "此 Proton 宿主没有可验证的 Wine 版本。"
 "Clear Wine version" = "清除 Wine 版本设置"
+"This game's custom launch wrapper prevents Wine version verification. Temporarily remove the wrapper in Properties > Launch Options, or leave the Wine version unset." = "此游戏的自定义启动包装程序使 Aurora 无法验证实际使用的 Wine 版本。请在“属性 > 启动选项”中暂时移除该程序，或在这里不指定 Wine 版本。"
 "Wine version was not confirmed. Check the current selection." = "未能确认 Wine 版本更改，请核对当前选择。"

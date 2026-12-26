@@ -60,6 +60,16 @@ fn target(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>) -> Option<
     .flatten()
 }
 
+// Read the same per-game Launch Options as Play, only on open, refresh or
+// activation. Keep only the conflict bit here; never display or persist argv.
+fn custom_wrapper(f: &mut Frame<'_>, target: &Target) -> Option<bool> {
+    screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
+        (ctx.state.steam_id == target.owner && ctx.state.phase == client::state::Phase::LoggedIn
+            && lib.visible_to_plugins(target.app))
+            .then(|| lib.launch_args_for(target.app).wine_version_has_custom_wrapper())
+    }).flatten()
+}
+
 pub(super) fn is_dashboard(plugin: &Plugin) -> bool {
     plugin.name == "Wine Cellar"
         && plugin.version.as_deref() == Some("0.1.7")
@@ -72,6 +82,7 @@ pub(super) struct Picker {
     entry: P08Entry,
     open: bool,
     snapshot: Option<WineVersionSnapshot>,
+    custom_wrapper: Option<bool>,
     pending: Option<Receiver<std::io::Result<WineVersionSnapshot>>>,
     notice: Option<&'static str>,
 }
@@ -81,10 +92,12 @@ fn allowed(
     available: &[String],
     current: Option<&str>,
     request: Option<&str>,
+    custom_wrapper: Option<bool>,
 ) -> bool {
     match request {
         Some(value) => {
-            !value.is_empty()
+            custom_wrapper == Some(false)
+                && !value.is_empty()
                 && host.is_some_and(|h| !h.is_empty())
                 && current != Some(value)
                 && available.iter().any(|known| known == value)
@@ -118,8 +131,9 @@ impl Picker {
         None
     }
 
-    fn refresh(&mut self, f: &Frame<'_>, ctx: &egui::Context, app: u32) {
+    fn refresh(&mut self, f: &mut Frame<'_>, ctx: &egui::Context, app: u32) {
         self.snapshot = None;
+        self.custom_wrapper = self.target.as_ref().and_then(|target| custom_wrapper(f, target));
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let ctx = ctx.clone();
@@ -223,7 +237,11 @@ impl Picker {
             snap.current.as_deref().unwrap_or(t!("Not set"))
         ));
         let mut request = None;
-        if snap.host.as_deref().is_none_or(str::is_empty) {
+        if self.custom_wrapper == Some(true) {
+            rows.note(t!("This game's custom launch wrapper prevents Wine version verification. Temporarily remove the wrapper in Properties > Launch Options, or leave the Wine version unset."));
+        } else if self.custom_wrapper.is_none() {
+            rows.note(t!("Wine version information is unavailable."));
+        } else if snap.host.as_deref().is_none_or(str::is_empty) {
             rows.note(t!(
                 "Select a Proton host for this game in Compatibility first."
             ));
@@ -261,12 +279,19 @@ impl Picker {
         }
         if let Some(choice) = request {
             let value = choice.as_deref();
+            // A launch option can change while the drawer is open. Do not
+            // persist a stale choice; clearing never depends on that option.
+            if value.is_some() {
+                self.custom_wrapper = custom_wrapper(f, target);
+            }
             if !allowed(
                 snap.host.as_deref(),
                 &snap.available,
                 snap.current.as_deref(),
                 value,
+                self.custom_wrapper,
             ) {
+                rows.ui.ctx().request_repaint();
                 return true;
             }
             // One explicit native activation, exact snapshot and AppID. The backend
@@ -320,21 +345,46 @@ mod tests {
     #[test]
     fn only_versions_from_an_explicit_host_can_be_selected() {
         let versions = vec!["test-version".to_string()];
-        assert!(!allowed(None, &versions, None, Some("test-version")));
-        assert!(!allowed(Some("host-a"), &versions, None, Some("host-a")));
+        let clear = Some(false);
+        assert!(!allowed(None, &versions, None, Some("test-version"), clear));
+        assert!(!allowed(Some("host-a"), &versions, None, Some("host-a"), clear));
         assert!(!allowed(
             Some("host-a"),
             &versions,
             None,
-            Some("other-version")
+            Some("other-version"),
+            clear
         ));
         assert!(allowed(
             Some("host-a"),
             &versions,
             None,
-            Some("test-version")
+            Some("test-version"),
+            clear
         ));
-        assert!(allowed(None, &[], Some("old-version"), None));
-        assert!(!allowed(Some("host-a"), &versions, None, None));
+        assert!(allowed(None, &[], Some("old-version"), None, clear));
+        assert!(!allowed(Some("host-a"), &versions, None, None, clear));
+    }
+
+    #[test]
+    fn custom_wrapper_blocks_setting_but_never_clearing_a_wine_version() {
+        let versions = vec![String::from("11.0")];
+        for (raw, conflict) in [
+            ("custom-launcher %command%", true),
+            ("LABEL=demo custom-launcher %COMMAND% --windowed", true),
+            ("LABEL=demo %command% --windowed", false),
+            ("%command% custom-launcher", false),
+            ("--windowed", false),
+            ("", false),
+        ] {
+            let args = client::LaunchArgs::user(raw);
+            let status = Some(args.wine_version_has_custom_wrapper());
+            assert_eq!(status, Some(conflict));
+            assert_eq!(allowed(Some("host"), &versions, None, Some("11.0"), status), !conflict);
+            assert!(allowed(None, &[], Some("11.0"), None, status));
+            assert_eq!(args.user, raw);
+        }
+        assert!(!allowed(Some("host"), &versions, None, Some("11.0"), None));
+        assert!(allowed(None, &[], Some("11.0"), None, None));
     }
 }
