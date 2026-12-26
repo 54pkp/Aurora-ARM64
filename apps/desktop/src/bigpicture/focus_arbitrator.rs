@@ -328,8 +328,6 @@ impl FocusArbitratorState {
             }
             FocusEvent::GameExited { app_id } => {
                 refocus_launcher_window = self.finish_game(app_id);
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if refocus_launcher_window { crate::odin_session::game_focus_transition(true); }
             }
             #[cfg(test)]
             FocusEvent::GameCrashedSigkill { app_id } => {

@@ -1863,8 +1863,15 @@ async fn restore_now<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + 
 /// A fullscreen command can affect every Sway seat. Our managed transition
 /// is valid only with one actual seat, not an unrelated concurrent focus.
 pub(super) async fn one_seat<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S) -> Result<bool> {
+    Ok(single_seat(commands).await?.is_some())
+}
+pub(super) async fn single_seat<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S) -> Result<Option<Value>> {
     const GET_SEATS: u32 = 101;
-    Ok(request(commands, GET_SEATS, "").await?.as_array().is_some_and(|s| s.len() == 1))
+    let reply = request(commands, GET_SEATS, "").await?;
+    Ok(match reply.as_array().map(Vec::as_slice) {
+        Some([seat]) => Some(seat.clone()),
+        _ => None,
+    })
 }
 /// Called only after our managed menu's native teardown barrier, on a
 /// recorded original 1->0. No app-wide chooser and no standalone focus.
@@ -1891,7 +1898,7 @@ pub(super) async fn fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut
     Ok(reply[0]["success"] == true)
 }
 
-async fn focus_and_fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
+pub(super) async fn focus_and_fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
     let reply = run_command(
         commands,
         &format!("[con_id={} pid={} tiling] focus, fullscreen enable", v.id, v.pid),

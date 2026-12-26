@@ -740,6 +740,16 @@ impl BigPicture {
         ev: focus_arbitrator::FocusEvent,
     ) -> focus_arbitrator::FocusTransitionEffect {
         let eff = self.focus_arbitrator.apply_event(ev);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if eff.refocus_launcher_window && let focus_arbitrator::FocusEvent::GameExited { app_id } = ev {
+            // finish_game accepted this owner. Existing modal/lock state must
+            // never authorize a new focus claim; later OpenModal revokes it.
+            if self.pin_modal_open() || self.is_lock_screen_active() || self.launch_dialog || self.cloud_conflict.is_open() {
+                crate::odin_session::game_focus_transition(true);
+            } else {
+                crate::odin_session::stopped_game_home_return(app_id);
+            }
+        }
         if eff.layer_changed || eff.routing_changed || eff.intercept_changed || eff.refocus_launcher_window {
             tracing::debug!(
                 ?ev,

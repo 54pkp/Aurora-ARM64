@@ -604,6 +604,15 @@ fn commit_acknowledged(
     }
 }
 
+// A hidden warm worker has no live surface. Count only interactive roles,
+// from creation through the compositor's destruction barrier. On an aborted
+// barrier leave the optional exit-focus recovery disabled for this process.
+static INTERACTIVE_ROLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn interactive_layers_released() -> bool {
+    INTERACTIVE_ROLES.load(std::sync::atomic::Ordering::Acquire) == 0
+}
+
 fn worker(
     state: &mut State,
     mut wake: UnixStream,
@@ -684,6 +693,7 @@ fn worker(
             surface.set_input_region(Some(&empty));
             empty.destroy();
         }
+        if !passive { INTERACTIVE_ROLES.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
         let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, namespace.into(), &q, ());
         layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         layer.set_size(0, 0);
@@ -1009,6 +1019,7 @@ fn worker(
         // surface. Only an exact, directly focused original game can be
         // restored now. Input mode, controller capture and OSK stay unchanged.
         if let Some(lease) = fullscreen_return { lease.after_unmap(); }
+        if !passive { INTERACTIVE_ROLES.fetch_sub(1, std::sync::atomic::Ordering::Release); }
         if let Some(close) = close {
             close.released();
         }

@@ -917,6 +917,10 @@ impl SoleHome {
 }
 
 fn sole_active_home(root: &serde_json::Value, owner: u32) -> Option<SoleHome> {
+    selected_home(root, owner, None)
+}
+
+fn selected_home(root: &serde_json::Value, owner: u32, seat_focus: Option<u64>) -> Option<SoleHome> {
     let mut ws = root;
     let mut path = [0; 2];
     for (i, kind) in ["root", "output"].into_iter().enumerate() {
@@ -967,9 +971,18 @@ fn sole_active_home(root: &serde_json::Value, owner: u32) -> Option<SoleHome> {
     }
     let focused = home["focused"].as_bool()?;
     let fullscreen = home["fullscreen_mode"].as_u64()?;
-    // Never focus a window on behalf of another surface. A stacked Home
-    // repair is only the observed top decoration gap on the active panel.
-    if !focused || fullscreen > 1 { return None; }
+    if fullscreen > 1 { return None; }
+    if !focused {
+        // After the last outer game unmaps, Sway may focus the workspace
+        // itself. A selected stack alone is NOT evidence of seat ownership.
+        if seat_focus? != path[1] || stacked_parent.is_none() || fullscreen != 0
+            || ws["output"] != "DSI-1" || ws["layout"] != "stacked"
+            || !node["name"].is_null() || node["fullscreen_mode"] != 0 || node["rect"] != home["rect"]
+            || home["name"] != "Aurora" || !home["window"].is_null() || !home["window_properties"].is_null()
+            || home["scratchpad_state"] != "none" || !home["focus"].as_array()?.is_empty()
+            || !exclusive_home_tree(root, path[1], view.id)
+        { return None; }
+    }
     if stacked_parent.is_some() {
         let rect = &home["rect"];
         let want = &ws["rect"];
@@ -990,7 +1003,54 @@ fn sole_active_home(root: &serde_json::Value, owner: u32) -> Option<SoleHome> {
     })
 }
 
-pub(crate) async fn settle_home_return(target: &(String, u32), current: impl Fn() -> bool) {
+// GET_TREE includes the hidden scratch workspace. Require it (and every
+// other branch) to contain no floating or native/X11 competitor, even hidden.
+fn exclusive_home_tree(tree: &serde_json::Value, focused: u64, home: u64) -> bool {
+    let mut pending = vec![tree];
+    let mut ids = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        let Some(id) = node["id"].as_u64() else { return false };
+        let Some(children) = node["nodes"].as_array() else { return false };
+        if id == 0 || !ids.insert(id) || node["focused"].as_bool() != Some(id == focused)
+            || !node["floating_nodes"].as_array().is_some_and(Vec::is_empty)
+            || (id != home && (!node["pid"].is_null() || !node["app_id"].is_null()
+                || !node["shell"].is_null() || !node["window"].is_null() || !node["window_properties"].is_null()))
+        { return false; }
+        pending.extend(children);
+    }
+    ids.contains(&focused) && ids.contains(&home)
+}
+
+fn exit_scope_gone(app_id: u32, owner: u32) -> bool {
+    if app_id == 0 { return false; }
+    // Same --user scope as odin_observer. An inaccessible hierarchy is
+    // never proof that systemd collected the particular launch.
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let slice = PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice"));
+    let unit = slice.join(format!("app-aurora-game{app_id}-{owner}.scope"));
+    fs::symlink_metadata(unit).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        && fs::read_to_string(slice.join("cgroup.events"))
+            .is_ok_and(|events| events.lines().any(|s| s == "populated 1" || s == "populated 0"))
+}
+
+async fn reclaim_workspace_home<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S, tree: &serde_json::Value, seat: &serde_json::Value, home: SoleHome,
+    current: impl Fn() -> bool, released: impl Fn() -> bool,
+) -> Result<bool> {
+    if home.focused || !current() || !released() || ipc::window_tree(stream).await? != *tree
+        || ipc::single_seat(stream).await?.as_ref() != Some(seat) || !released() || !current()
+    { return Ok(false); }
+    if !ipc::focus_and_fullscreen(stream, home.view).await? { return Ok(false); }
+    let after = ipc::window_tree(stream).await?;
+    Ok(sole_active_home(&after, home.view.pid).is_some_and(|shown| shown.same_target(home) && shown.shown())
+        && exclusive_home_tree(&after, home.view.id, home.view.id)
+        && ipc::single_seat(stream).await?
+            .is_some_and(|s| s["focus"] == home.view.id && s["name"] == seat["name"])
+        && released() && current())
+}
+
+pub(crate) async fn settle_home_return(target: &(String, u32), current: impl Fn() -> bool, stopped: Option<u32>) {
     use ipc::CommandSocket as _;
     let _ = timeout(Duration::from_millis(1800), async {
         // Give the existing focus/parking event stream first refusal. Explicit
@@ -1002,16 +1062,27 @@ pub(crate) async fn settle_home_return(target: &(String, u32), current: impl Fn(
         for wait in [0, 160, 320] {
             tokio::time::sleep(Duration::from_millis(wait)).await;
             if !current() { return; }
-            if !matches!(ipc::one_seat(&mut stream).await, Ok(true)) { return; }
+            let Ok(Some(seat)) = ipc::single_seat(&mut stream).await else { return };
             let Ok(tree) = ipc::window_tree(&mut stream).await else { return };
-            let Some(home) = sole_active_home(&tree, owner) else { continue };
+            let seat_focus = stopped.filter(|_| seat["name"].as_str().is_some_and(|n| !n.is_empty()))
+                .and_then(|_| seat["focus"].as_u64());
+            let Some(home) = selected_home(&tree, owner, seat_focus) else { continue };
             if home.shown() { return; }
+            let released = || stopped.is_some_and(|app| exit_scope_gone(app, owner))
+                && crate::odin_layer::interactive_layers_released();
+            if !home.focused {
+                if !released() { continue; }
+                if matches!(reclaim_workspace_home(&mut stream, &tree, &seat, home, &current, released).await, Ok(true)) {
+                    tracing::debug!(con_id = home.view.id, "stopped game returned workspace focus to Home");
+                }
+                return; // Never replay on drift, ambiguous command or failed readback.
+            }
             let Ok(fresh) = ipc::window_tree(&mut stream).await else { return };
             if !current() || sole_active_home(&fresh, owner) != Some(home) { return; }
             if matches!(ipc::fullscreen(&mut stream, home.view).await, Ok(true))
                 && let Ok(after) = ipc::window_tree(&mut stream).await
-                && current()
                 && sole_active_home(&after, owner).is_some_and(|shown| shown.same_target(home) && shown.shown())
+                && current()
             {
                 tracing::debug!(con_id = home.view.id, "restore-home focus and fullscreen verified");
             }
