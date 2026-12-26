@@ -2257,10 +2257,19 @@ mod game_resolution {
             || is("AURORA_ISOLATED_PROBE", "1")
             || env("AURORA_WAYLAND_PROBE").is_some()
             || nonempty("AURORA_KWIN_SESSION")
-            || (nonempty("AURORA_WAYLAND_SESSION") && !drm)
-            || nonempty("GAMESCOPE_WAYLAND_DISPLAY")
             || !nonempty("WAYLAND_DISPLAY")
         {
+            return false;
+        }
+        // Older dedicated launchers lack AURORA_COMPOSITOR. A Sway socket
+        // and an Odin Wayland parent still identify the nested handoff, even
+        // with a stale game-only compatibility socket in the parent.
+        let nested = is("AURORA_WAYLAND_SESSION", "nested");
+        let role_missing = !nonempty("AURORA_WAYLAND_SESSION");
+        if odin && nonempty("SWAYSOCK") && (role_missing || drm || nested) {
+            return true;
+        }
+        if (!role_missing && !drm) || nonempty("GAMESCOPE_WAYLAND_DISPLAY") {
             return false;
         }
         // A role marker alone is not a compositor identity. With no current
@@ -2426,6 +2435,44 @@ mod game_resolution {
     #[test]
     fn odin_sway_public_gate_is_false_on_other_platforms() {
         assert!(!super::odin_sway_direct_resolution());
+    }
+
+    #[test]
+    fn odin_sway_legacy_socket_beats_alias_only_for_an_owned_wayland_parent() {
+        let identity = |extra: &[(&str, &str)], omit: &str| {
+            let parent = [
+                ("AURORA_ODIN_SESSION", "1"),
+                ("WAYLAND_DISPLAY", "wayland-2"),
+                ("SWAYSOCK", "/run/user/1000/sway-ipc.1000.1234.sock"),
+                ("GAMESCOPE_WAYLAND_DISPLAY", "wayland-old"),
+            ];
+            odin_sway_parent(|key| {
+                extra.iter().chain(parent.iter())
+                    .find(|(name, _)| *name == key && *name != omit)
+                    .map(|(_, value)| (*value).into())
+            })
+        };
+        for role in ["", "drm", "nested"] {
+            let role = [("AURORA_WAYLAND_SESSION", role)];
+            assert!(identity(&role, ""));
+            for omit in ["AURORA_ODIN_SESSION", "SWAYSOCK", "WAYLAND_DISPLAY"] {
+                assert!(!identity(&role, omit));
+            }
+        }
+        assert!(identity(&[], ""));
+        assert!(identity(&[("AURORA_WAYLAND_SESSION", "nested")], "GAMESCOPE_WAYLAND_DISPLAY"));
+        for exclusion in [
+            ("AURORA_COMPOSITOR", "kwin"),
+            ("AURORA_COMPOSITOR", "gamescope"),
+            ("AURORA_COMPOSITOR", "unknown"),
+            ("AURORA_WAYLAND_SESSION", "probe"),
+            ("AURORA_KWIN_SESSION", "drm"),
+            ("AURORA_WAYLAND_PROBE", "1"),
+            ("AURORA_DESKTOP_FALLBACK_ACTIVE", "1"),
+            ("AURORA_ISOLATED_PROBE", "1"),
+        ] {
+            assert!(!identity(&[exclusion], ""));
+        }
     }
 
     #[test]
