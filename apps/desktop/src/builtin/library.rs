@@ -1067,10 +1067,18 @@ impl<T: Copy + PartialEq,C> QaRequestSlot<T,C> {
 type QaCheckRequest = QaRequestSlot<client::VerifyQaRequest,QaVerifyCopy>;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-struct AppliedReport {
+struct AppliedReport<T = client::VerifyQaRequest> {
     report: VerifyReport,
     // The receipt cannot outlive clear/remove/replace of this exact report.
-    qa_check: Option<(QaVerifyCopy, client::VerifyQaRequest)>,
+    qa_check: Option<(QaVerifyCopy, T)>,
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl<T: Copy + PartialEq> QaRequestSlot<T, QaVerifyCopy> {
+    fn invalidate(&mut self, id: AppId, reports: &mut HashMap<AppId, AppliedReport<T>>) {
+        if id != 3029110 { return; }
+        self.retire();
+        if let Some(r) = reports.get_mut(&id) { r.qa_check = None; }
+    }
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl std::ops::Deref for AppliedReport {
@@ -1083,6 +1091,38 @@ type AppliedReport = VerifyReport;
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 mod w124_verify_lifetime {
     use super::*;
+    #[test]
+    fn scope_cleared_on_target_invalidation_and_report_replacement_only() {
+        let id = 3029110;
+        let scope = QaVerifyCopy { owner: 9, root: "/primary".into(), library: "/primary".into(),
+            dir: "/primary/steamapps/common/fixture".into(), updated: Some(17) };
+        // Use the real invalidation path with an opaque surrogate for the
+        // client-issued token. No test-only token constructor in the client API.
+        let mut slot = QaRequestSlot::default();
+        let mut reports = HashMap::new();
+        let row = || AppliedReport { report: VerifyReport::default(), qa_check: Some((scope.clone(), 2u64)) };
+        reports.insert(id, row());
+        slot.start(2, scope.clone());
+        slot.invalidate(1, &mut reports);
+        assert_eq!(reports[&id].qa_check.as_ref().map(|(_, s)| *s), Some(2));
+        assert!(slot.0.is_some());
+        slot.invalidate(id, &mut reports);
+        assert!(reports[&id].qa_check.is_none());
+        assert!(slot.0.is_none());
+        assert!(slot.consume(Some(2)).is_none());
+        slot.start(3, scope.clone());
+        assert!(slot.consume(Some(3)) == Some(scope.clone()));
+        slot.start(4, scope.clone());
+        slot.start(5, scope.clone());
+        assert!(slot.consume(None).is_none());
+        assert!(slot.consume(Some(4)).is_none());
+        assert!(slot.consume(Some(5)) == Some(scope.clone()));
+        reports.insert(id, row());
+        reports.insert(id, AppliedReport { report: VerifyReport::default(), qa_check: None });
+        assert!(reports[&id].qa_check.is_none());
+        assert!(Library::default().game_manage_snapshot(id).qa_verify_seq.is_none());
+    }
+
     #[test]
     fn w124_exact_request_recovery_and_stale_generation_never_consume_new_scope() {
         let mut slot = QaRequestSlot::<u64, u64>::default();
@@ -5686,9 +5726,7 @@ impl Library {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn invalidate_qa_check(&mut self, id: AppId) {
-        if id != 3029110 { return; }
-        self.qa_verify_request.retire();
-        if let Some(r) = self.reports.get_mut(&id) { r.qa_check = None; }
+        self.qa_verify_request.invalidate(id, &mut self.reports);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

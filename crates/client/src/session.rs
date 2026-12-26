@@ -144,6 +144,8 @@ pub mod qa_verify {
             true
         }
         fn consume(&mut self, app: AppId, request: VerifyQaRequest, counts: Counts) -> bool {
+            // An unrelated application must not invalidate another request.
+            if self.pending.get(&request).is_none_or(|(id, _)| *id != app) { return false; }
             self.pending.remove(&request) == Some((app, Stage::Emitted(counts)))
         }
     }
@@ -244,6 +246,10 @@ pub mod qa_verify {
             report_outcome = c.outcome, "QA_VERIFY_FINISHED");
     }
 
+    fn observed_sequence(app: AppId, request: Option<VerifyQaRequest>, success: bool) -> Option<VerifyQaRequest> {
+        request.filter(|_| app == 3029110 && success)
+    }
+
     pub fn ui_observed(app_id: AppId, request: Option<VerifyQaRequest>, result: &Result<VerifyReport, String>,
         outcome: Option<Outcome>, applied: bool, scope_matches: bool) -> Option<VerifyQaRequest> {
         if !enabled() { return None; }
@@ -257,7 +263,7 @@ pub mod qa_verify {
             corrupt = c.corrupt, unchecked = c.unchecked, cancelled = c.cancelled,
             report_outcome = c.outcome, ui_outcome = outcome.map(outcome_name).unwrap_or("error"),
             success, "QA_VERIFY_UI");
-        request.filter(|_| success)
+        observed_sequence(app_id, request, success)
     }
 
 
@@ -272,6 +278,58 @@ pub mod qa_verify {
 
         fn token(seq: u64, epoch: u64) -> VerifyQaRequest {
             VerifyQaRequest { seq: NonZeroU64::new(seq).unwrap(), epoch: VerifyQaEpoch { login: NonZeroU64::new(epoch).unwrap(), ui: NonZeroU64::new(epoch).unwrap() } }
+        }
+
+        fn complete(ledger: &mut Ledger, request: VerifyQaRequest, counts: Counts) {
+            assert!(ledger.accept(3029110, request));
+            assert!(ledger.advance(3029110, request, Stage::Accepted, Stage::WorkerDone));
+            assert!(ledger.advance(3029110, request, Stage::WorkerDone, Stage::Emitted(counts)));
+        }
+
+        #[test]
+        fn w121_qa_verify_correlates_unique_app_and_counts_fail_closed() {
+            let app = 3029110;
+            let c = Counts::from_result(&Ok(full()));
+            let different = Counts::from_result(&Ok(VerifyReport::default()));
+            let mut l = Ledger::default();
+            assert!(!l.accept(0, token(1, 1)));
+            assert!(!l.accept(7, token(1, 1)));
+            let first = token(1, 1);
+            complete(&mut l, first, c);
+            assert!(!l.consume(8, first, c));
+            assert!(l.consume(app, first, c));
+            assert!(!l.consume(app, first, c));
+            let second = token(2, 1);
+            complete(&mut l, second, c);
+            assert!(!l.consume(app, second, different));
+            assert!(!l.consume(app, second, c));
+            assert!(!l.accept(app, second));
+            // Duplicate counts are never sufficient: both identities must match.
+            for n in 3..=67 { complete(&mut l, token(n, 1), c); }
+            assert_eq!(l.pending.len(), 64);
+            assert!(!l.consume(app, token(3, 1), c));
+            assert!(!l.accept(app, token(3, 1)));
+            assert!(!l.accept(app, token(67, 1)));
+            assert!(!l.consume(app, token(67, 2), c));
+            assert!(l.consume(app, token(67, 1), c));
+            assert!(l.consume(app, token(66, 1), c));
+        }
+
+        #[test]
+        fn w124_display_sequence_is_the_consumed_success_only() {
+            let app = 3029110;
+            let counts = Counts::from_result(&Ok(full()));
+            let first = token(1, 1);
+            let mut ledger = Ledger::default();
+            complete(&mut ledger, first, counts);
+            let consumed = ledger.consume(app, first, counts);
+            let success = paired_success(counts, Some(Outcome::Passed), true, consumed);
+            assert_eq!(observed_sequence(app, Some(first), success), Some(first));
+            assert!(observed_sequence(app, Some(first), ledger.consume(app, first, counts)).is_none());
+            assert!(observed_sequence(app, Some(first), false).is_none());
+            assert!(observed_sequence(7, Some(first), true).is_none());
+            assert!(observed_sequence(app, None, true).is_none());
+            assert_eq!(next(&AtomicU64::new(u64::MAX)), None);
         }
 
         #[test]
