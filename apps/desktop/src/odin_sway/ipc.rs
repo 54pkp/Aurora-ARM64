@@ -2296,6 +2296,115 @@ fn restore_target_ignoring(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // W127: the last game unmaps, the workspace itself keeps seat focus,
+    // and one undecorated native leaf is below a retained 54px tab strip.
+    fn workspace_exit_tree() -> Value {
+        let panel = json!({"x":0,"y":0,"width":1920,"height":1080});
+        let inset = json!({"x":0,"y":54,"width":1920,"height":1026});
+        let leaf = json!({"id":7,"type":"con","name":"Aurora","pid":57,"app_id":"SteamInRust",
+            "shell":"xdg_shell","visible":true,"focused":false,"fullscreen_mode":0,"rect":inset,
+            "sticky":false,"scratchpad_state":"none","nodes":[],"floating_nodes":[],"focus":[]});
+        let stack = json!({"id":8,"type":"con","name":null,"layout":"stacked","focused":false,
+            "fullscreen_mode":0,"rect":inset,"sticky":false,"scratchpad_state":"none",
+            "nodes":[leaf],"floating_nodes":[],"focus":[7]});
+        let ws = json!({"id":11,"type":"workspace","name":"1","output":"DSI-1","layout":"stacked",
+            "rect":panel,"focused":true,"nodes":[stack],"floating_nodes":[],"focus":[8]});
+        let output = json!({"id":10,"type":"output","name":"DSI-1","focused":false,"active":true,
+            "current_workspace":"1","nodes":[ws],"floating_nodes":[],"focus":[11]});
+        let hidden = json!({"type":"output","id":12,"name":"__i3","focused":false,"nodes":[],
+            "floating_nodes":[]});
+        json!({"type":"root","id":1,"focused":false,"nodes":[hidden,output],"floating_nodes":[],"focus":[10]})
+    }
+
+    #[test]
+    fn w129_workspace_focus_requires_unique_native_home_after_stopped_game() {
+        use super::super::selected_home;
+        let tree = workspace_exit_tree();
+        let home = selected_home(&tree, 57, Some(11)).unwrap();
+        assert!(!home.focused && !home.shown());
+        assert_eq!(home.view, View { id: 7, pid: 57 });
+        for seat in [None, Some(0), Some(7), Some(8), Some(10)] {
+            assert!(selected_home(&tree, 57, seat).is_none());
+        }
+        assert!(selected_home(&tree, 58, Some(11)).is_none());
+        for (ptr, value) in [
+            ("/focused", json!(false)), ("/layout", json!("splith")),
+            ("/floating_nodes", json!([{"pid":58}])), ("/nodes/0/focused", json!(true)),
+            ("/nodes/0/name", json!("Other")), ("/nodes/0/nodes/0/pid", json!(58)),
+            ("/nodes/0/nodes/0/shell", json!("xwayland")), ("/nodes/0/nodes/0/app_id", json!("Steam")),
+            ("/nodes/0/nodes/0/visible", json!(false)), ("/nodes/0/nodes/0/fullscreen_mode", json!(1)),
+        ] {
+            let mut bad = tree.clone();
+            *bad["nodes"][1]["nodes"][0].pointer_mut(ptr).unwrap() = value;
+            assert!(selected_home(&bad, 57, Some(11)).is_none(), "{ptr}");
+        }
+        for (key, val) in [("height",1025), ("width",960), ("x",1), ("y",0)] {
+            let mut bad = tree.clone();
+            let stack = &mut bad["nodes"][1]["nodes"][0]["nodes"][0];
+            stack["rect"][key] = json!(val);
+            stack["nodes"][0]["rect"][key] = json!(val);
+            assert!(selected_home(&bad, 57, Some(11)).is_none(), "{key}");
+        }
+        let mut foreign = tree.clone();
+        foreign["nodes"][0]["nodes"] = json!([{"id":19,"type":"con","focused":false,
+            "pid":58,"visible":false,"nodes":[],"floating_nodes":[]}]);
+        assert!(selected_home(&foreign, 57, Some(11)).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w129_workspace_return_rechecks_seat_tree_epoch_and_release() {
+        use super::super::{reclaim_workspace_home, selected_home};
+        use std::cell::Cell;
+        for case in ["ok","epoch","layer","live_scope","drift","seat","multi","no_ack","unchanged","wrong_seat"] {
+            let first = workspace_exit_tree();
+            let seat = json!({"name":"seat0","focus":11});
+            let home = selected_home(&first, 57, Some(11)).unwrap();
+            let mut second = first.clone();
+            if case == "drift" { second["nodes"][1]["nodes"][0]["urgent"] = json!(true); }
+            let mut after = first.clone();
+            let ws = &mut after["nodes"][1]["nodes"][0];
+            let rect = ws["rect"].clone();
+            ws["focused"] = json!(false);
+            let leaf = &mut ws["nodes"][0]["nodes"][0];
+            leaf["focused"] = json!(true);
+            leaf["fullscreen_mode"] = json!(1);
+            leaf["rect"] = rect;
+            let (mut server, mut client) = tokio::io::duplex(16384);
+            let epoch = Cell::new(true);
+            let released = Cell::new(case != "live_scope");
+            let action = async {
+                let ok = reclaim_workspace_home(&mut client, &first, &seat, home,
+                    || epoch.get(), || released.get()).await.unwrap();
+                assert_eq!(ok, case == "ok", "{case}");
+            };
+            let peer = async {
+                if case == "live_scope" { return; }
+                ipc_exchange(&mut server, GET_TREE, "", &second).await;
+                if case == "drift" { return; }
+                if case == "epoch" { epoch.set(false); }
+                if case == "layer" { released.set(false); }
+                let seats = match case {
+                    "seat" => json!([{"name":"seat0","focus":8}]),
+                    "multi" => json!([seat,seat]),
+                    _ => json!([seat]),
+                };
+                ipc_exchange(&mut server, 101, "", &seats).await;
+                if matches!(case, "seat" | "multi" | "layer" | "epoch") { return; }
+                ipc_exchange(&mut server, RUN_COMMAND, "[con_id=7 pid=57 tiling] focus, fullscreen enable",
+                    &json!([{"success":case != "no_ack"},{"success":true}])).await;
+                if case == "no_ack" { return; }
+                ipc_exchange(&mut server, GET_TREE, "", if case == "unchanged" { &first } else { &after }).await;
+                if case == "unchanged" { return; }
+                let focus = if case == "wrong_seat" { 11 } else { 7 };
+                ipc_exchange(&mut server, 101, "", &json!([{"name":"seat0","focus":focus}])).await;
+            };
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(action, peer); }).await.unwrap();
+            drop(client);
+            assert!(server.read_u8().await.is_err(), "unexpected command: {case}");
+        }
+    }
+
     #[test]
     fn w34_tree_requires_owned_visible_focused_launcher() {
         let v = json!({"id":7,"pid":57,"type":"con","shell":"xdg_shell","app_id":"Home",
