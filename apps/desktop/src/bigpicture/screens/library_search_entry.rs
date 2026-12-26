@@ -793,6 +793,10 @@ impl Entry {
         let owned_visible = qa_tool.is_some() && !self.owner.demo && self.owner.account != 0
             && self.owner.account == f.app.state.steam_id && visibility.as_ref().is_some_and(|v|
                 v.owner == self.owner.account && !v.hidden.contains(&qa_tools::TARGET));
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let qa_stamp = visibility.as_ref().filter(|_| owned_visible && bp.query.is_empty() && self.ext.tab == SearchTab::Tools)
+            .map(|v| qa_tools::ScopeStamp::new(self.owner.clone(), v.clone(), bp.page_focus_epoch,
+                bp.page_since.to_bits(), epoch, self.visit.key(Source::Library, qa_tools::TARGET).generation));
         let mut next_tab = if browse && self.accepts_inputs() {
             self.ext.tab.shoulder(f.lb, f.rb, tabs).unwrap_or(self.ext.tab)
         } else {
@@ -1021,6 +1025,8 @@ impl Entry {
                     }
                 }
                 SearchTab::Tools => {
+                    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+                    if let Some(q) = &mut qa_tool { q.tools_branch(); }
                     for (id, title) in &lib_tools {
                         cards.push(UnifiedCard::Library { id: *id, title, source: Source::Library });
                     }
@@ -1048,6 +1054,10 @@ impl Entry {
                             });
                             if browse && bp.focus.current == Some(focus_id(anchor)) {
                                 focus_candidates[0] = Some(anchor);
+                                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+                                if hit.focused && let Some(q) = &mut qa_tool {
+                                    q.tools_focus(focus_id(anchor), card.container);
+                                }
                             }
                             if hit.focused {
                                 bp.focus.hide_ring();
@@ -1057,6 +1067,12 @@ impl Entry {
                                 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                                 let qa_start = (qa_tool.is_some() && matches!(&lib_rows, Projection::Ready(_))
                                     && qa_tools::Draw::is_target(bp.query.is_empty(), self.ext.tab, id, source, owned_visible))
+                                    .then(|| qa_tools::cursor(&p));
+                                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+                                let qa_grid_start = (qa_stamp.is_some() && self.ext.tab == SearchTab::Tools
+                                    && source == Source::Library && matches!(&lib_rows, Projection::Ready(_))
+                                    && qa_tool.as_ref().is_some_and(|q| q.needs_grid_paint() || (browse && hit.focused))
+                                    && clip.contains_rect(card.container))
                                     .then(|| qa_tools::cursor(&p));
                                 re5_paint_game_art(&p, card.art_rect, title, s, qa_covers.as_mut().map(|q| &mut q.counts), || {
                                     w::paint_cover_state(ui, card.art_rect, &model::art::header(id), CornerRadius::ZERO)
@@ -1073,6 +1089,10 @@ impl Entry {
                                 if let (Some(q),Some(start))=(qa_tool.as_mut(),qa_start) {
                                     q.card(&p,start,card,focus_id(anchor),hit.focused,
                                         activate && self.allowed(bp, f, identity, epoch));
+                                }
+                                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+                                if let (Some(q),Some(start))=(qa_tool.as_mut(),qa_grid_start) {
+                                    q.grid_paint(&p,start,card,focus_id(anchor));
                                 }
                             }
                             if activate && hit.activated && self.allowed(bp, f, identity, epoch) {
@@ -1382,7 +1402,9 @@ impl Entry {
         }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if let Some(q)=qa_tool && !switched && transition.is_none() && qa_tools::enabled(ui,bp,f) {
-            q.finish(ui,bp,self.ext.tab,tabs,activate);
+            let stamp = qa_stamp.filter(|_| self.owner == owner(bp,f)
+                && bp.query_changed.to_bits() == epoch && !self.transitioned);
+            q.finish(ui,bp,self.ext.tab,tabs,activate,stamp);
         }
         if let Some(transition) = transition {
             transition.finish(ui, bp.page() != Page::Search || bp.search_osk_open);

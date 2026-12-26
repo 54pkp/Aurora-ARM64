@@ -79,6 +79,7 @@ impl Foot {
         })
     }
 }
+#[derive(Clone)]
 struct Proof {
     region: Rect,
     base: Rect,
@@ -153,13 +154,42 @@ impl Proof {
     }
 }
 
+// Internal equality only: never serialize, format or emit this stamp. The
+// complete visibility proof uses its existing Arc, not a new ID inventory.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ScopeStamp {
+    owner: Owner,
+    visibility: LibraryVisibility,
+    visit: u64,
+    arrival: u64,
+    edit_epoch: u64,
+    generation: u64,
+}
+impl ScopeStamp {
+    pub(super) fn new(owner: Owner, visibility: LibraryVisibility, visit: u64,
+        arrival: u64, edit_epoch: u64, generation: u64) -> Self {
+        Self { owner, visibility, visit, arrival, edit_epoch, generation }
+    }
+    fn current(&self, bp: &BigPicture) -> bool {
+        self.visit == bp.page_focus_epoch && self.arrival == bp.page_since.to_bits()
+            && self.edit_epoch == bp.query_changed.to_bits() && bp.query.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Draw {
     pill: Option<Proof>,
+    pill_above: bool,
     card: Option<(Id, bool, bool, Proof)>,
     saw_target: bool,
+    invalid_target: bool,
     verified_partition: bool,
     grid_focus: Option<(Id, Rect)>,
+    tools_branch: bool,
+    tools_focus: Option<(Id, Rect)>,
+    ambiguous_focus: bool,
+    grid_paint: Option<Proof>,
+    focus_paint: Option<(Id, Proof)>,
 }
 pub(super) fn cursor(p: &egui::Painter) -> usize {
     p.ctx()
@@ -171,6 +201,38 @@ impl Draw {
     }
     pub(super) fn pill(&mut self, p: &egui::Painter, start: usize, rect: Rect) {
         self.pill = Proof::capture(p, start, rect, rect);
+        // Only vertical scroll past the top of the real viewport may use the
+        // separate deep witness. A fully visible but unproved pill, lateral
+        // clipping, transforms or a different layer cannot do so.
+        let clip = p.clip_rect().intersect(p.ctx().content_rect());
+        self.pill_above = above_clip(rect, clip)
+            && p.layer_id() == LayerId::background()
+            && p.ctx().layer_transform_to_global(p.layer_id()).unwrap_or_default()
+                == egui::emath::TSTransform::IDENTITY;
+    }
+    pub(super) fn tools_branch(&mut self) {
+        self.tools_branch = true;
+    }
+    pub(super) fn needs_grid_paint(&self) -> bool {
+        self.tools_branch && self.verified_partition && self.grid_paint.is_none()
+    }
+    pub(super) fn grid_paint(&mut self, p: &egui::Painter, start: usize, c: &ssv::SearchCardLayout, fid: Id) {
+        if !self.tools_branch || !self.verified_partition { return; }
+        let focus = self.tools_focus == Some((fid, c.container));
+        if !focus && !self.needs_grid_paint() { return; }
+        if let Some(proof) = Proof::capture(p, start, c.container, c.art_rect) {
+            // Only painter geometry of a visible grid cell and, if distinct,
+            // the actual focused cell. No application identity, text, image,
+            // index or count is retained or logged; the focus ID is private
+            // equality for this pass only, like the existing target proof.
+            if self.grid_paint.is_none() { self.grid_paint = Some(proof.clone()); }
+            if focus { self.focus_paint = Some((fid, proof)); }
+        }
+    }
+    pub(super) fn tools_focus(&mut self, fid: Id, rect: Rect) {
+        if self.tools_branch {
+            self.ambiguous_focus |= self.tools_focus.replace((fid, rect)).is_some();
+        }
     }
     pub(super) fn observe_grid(&mut self, bp: &BigPicture, cells: &[ssv::SearchCardLayout]) {
         if let (Some(id), Some((rect, Place::Page))) = (bp.focus.current, bp.focus.focused())
@@ -199,11 +261,18 @@ impl Draw {
     ) {
         if self.saw_target {
             self.card = None;
+            self.invalid_target = true;
             return;
         }
         self.saw_target = true;
         self.card = Proof::capture(p, start, c.container, c.art_rect)
             .map(|proof| (fid, focused, allowed, proof));
+        // A normally clipped target is not negative evidence and may slide
+        // into view on a later pass. A full-sized but inexplicably missing
+        // paint, or a duplicate, invalidates the independent chain instead.
+        self.invalid_target = self.card.is_none()
+            && p.clip_rect().contains_rect(c.container)
+            && p.ctx().content_rect().contains_rect(c.container);
     }
     pub(super) fn finish(
         self,
@@ -212,8 +281,8 @@ impl Draw {
         tab: SearchTab,
         tabs: &[SearchTab],
         ready: bool,
+        stamp: Option<ScopeStamp>,
     ) {
-        let Some(pill) = self.pill else { return };
         // An incomplete or unverified Tools result is unknown, not an absent target.
         if bp.query.is_empty() && tab == SearchTab::Tools && !self.verified_partition {
             return;
@@ -259,7 +328,8 @@ impl Draw {
                 };
                 (true, focused, allowed, dir, Some(proof))
             }
-            _ if self.saw_target => return, // ambiguous, transformed or clipped: not negative evidence
+            // Retain this flag below: legacy QA never emits negative evidence
+            // for an ambiguous, transformed or clipped target.
             _ => (false, false, false, None, None),
         };
         let row = Row {
@@ -277,12 +347,38 @@ impl Draw {
             dir,
         };
         let ctx = ui.ctx();
+        let ambiguous = self.saw_target && card.is_none();
+        let focused_grid = self.tools_focus.filter(|(id, rect)| !self.ambiguous_focus
+            && rect.is_finite() && rect.is_positive() && bp.focus.current == Some(*id)
+            && bp.focus.focused() == Some((*rect, Place::Page)));
+        let valid_focus = focus != "other" && bp.focus.focused().is_some_and(|(r, _)|
+            r.is_finite() && r.is_positive()) && !self.ambiguous_focus
+            && (focus != "grid" || focused_grid.is_some());
+        let deep = stamp.filter(|s| s.current(bp) && ready && self.verified_partition
+            && self.tools_branch && tab == SearchTab::Tools && bp.query.is_empty())
+            .map(|stamp| DeepFrame {
+                stamp,
+                above: self.pill_above,
+                seed_focus: valid_focus,
+                grid_focus: focused_grid.is_some(),
+                // Offscreen focus is routinely registered during scrolling;
+                // it is not actionable. Keep continuity, but only emit when
+                // the actual focus and target are both completely visible.
+                focus_visible: focused_grid.is_some_and(|(_, rect)|
+                    ui.clip_rect().contains_rect(rect) && ctx.content_rect().contains_rect(rect)),
+                grid: self.grid_paint,
+                focus_paint: self.focus_paint.filter(|(id, _)|
+                    focused_grid.is_some_and(|(focus, _)| focus == *id)).map(|(_, proof)| proof),
+                invalid_target: self.invalid_target,
+            });
         let pending = Pending {
             pass: ctx.cumulative_pass_nr(),
             visit: bp.page_focus_epoch,
             row,
-            pill,
+            pill: self.pill,
             card,
+            ambiguous,
+            deep,
         };
         ctx.plugin_or_default::<Retained>().lock().pending = Some(pending);
     }
@@ -292,13 +388,61 @@ struct Pending {
     pass: u64,
     visit: u64,
     row: Row,
-    pill: Proof,
+    pill: Option<Proof>,
     card: Option<Proof>,
+    ambiguous: bool,
+    deep: Option<DeepFrame>,
+}
+struct DeepFrame {
+    stamp: ScopeStamp,
+    above: bool,
+    seed_focus: bool,
+    grid_focus: bool,
+    focus_visible: bool,
+    grid: Option<Proof>,
+    focus_paint: Option<Proof>,
+    invalid_target: bool,
+}
+struct Confirmed {
+    stamp: ScopeStamp,
+    pill_pass: u64,
+    last_pass: u64,
+}
+#[derive(Default)]
+struct Chain {
+    confirmed: Option<Confirmed>,
+    last_target: Option<Row>,
+}
+impl Chain {
+    fn observe(&mut self, pass: u64, stamp: ScopeStamp, seed: bool, scrolled: bool) -> Option<u64> {
+        let mut prior = self.confirmed.take().filter(|c|
+            c.stamp == stamp && c.last_pass.checked_add(1) == Some(pass));
+        if prior.is_none() || !scrolled { self.last_target = None; }
+        if seed {
+            let pill_pass = prior.as_ref().map_or(pass, |c| c.pill_pass);
+            self.confirmed = Some(Confirmed {stamp, pill_pass, last_pass: pass});
+            return None; // a deep sample may only claim a previous retained pill
+        }
+        if scrolled && let Some(mut c) = prior.take() {
+            c.last_pass = pass;
+            let pill_pass = c.pill_pass;
+            self.confirmed = Some(c);
+            return Some(pill_pass);
+        }
+        self.last_target = None;
+        None
+    }
 }
 #[derive(Default)]
 struct Retained {
     pending: Option<Pending>,
     last: Option<(u64, Row)>,
+    chain: Chain,
+}
+fn above_clip(rect: Rect, clip: Rect) -> bool {
+    rect.is_finite() && rect.is_positive() && clip.is_finite() && clip.is_positive()
+        && rect.top() < clip.top() && rect.bottom() <= clip.bottom()
+        && rect.left() >= clip.left() && rect.right() <= clip.right()
 }
 fn final_root(root: bool, pass: u64, completed: u64, discard: bool, authorized: bool) -> bool {
     root && !discard && authorized && pass.checked_add(1) == Some(completed)
@@ -311,35 +455,62 @@ impl egui::Plugin for Retained {
         // A nested viewport must neither emit nor consume the waiting ROOT sample.
         let root = ctx.viewport_id() == ViewportId::ROOT;
         let completed = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
-        if !root
-            || !self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.pass.checked_add(1) == Some(completed))
-        {
+        if !root { return; }
+        // Even a ROOT pass outside Search, or one that never finishes drawing,
+        // retires the private continuity chain. No stale geometry can seed it.
+        let Some(p) = self.pending.take() else {
+            self.chain = Chain::default();
             return;
-        }
-        let Some(p) = self.pending.take() else { return };
+        };
         if !final_root(
             root,
             p.pass,
             completed,
             out.platform_output.requested_discard(),
             admitted() && crate::bigpicture::handoff::focused(ctx),
-        ) || !p.pill.retained(&out.shapes)
-            || p.card.as_ref().is_some_and(|c| !c.retained(&out.shapes))
-        {
+        ) {
+            self.chain = Chain::default();
             return;
         }
+        let card_retained = p.card.as_ref().is_some_and(|c| c.retained(&out.shapes));
+        let legacy = !p.ambiguous && p.pill.as_ref().is_some_and(|c| c.retained(&out.shapes))
+            && (p.card.is_none() || card_retained);
         let r = p.row;
-        let old = self.last.replace((p.visit, r));
-        if !changed(old, p.visit, r) {
+        if legacy {
+            // Preserve the original same-pass pill and target proof and its
+            // deduplication. The new branch never changes this event.
+            let old = self.last.replace((p.visit, r));
+            if changed(old, p.visit, r) {
+                tracing::info!(target: "aurora::qa_local_tool", pid=std::process::id(),egui_pass=p.pass,
+                    query_empty=r.empty,tab=r.tab,ready=r.ready,focus=r.focus,target_visible=r.visible,
+                    target_focused=r.focused,target_allowed=r.allowed,next_dir=r.dir,"QA_SEARCH_TOOLS");
+            }
+        }
+        let Some(deep) = p.deep else { self.chain = Chain::default(); return; };
+        if deep.invalid_target || (p.card.is_some() && !card_retained) {
+            self.chain = Chain::default();
             return;
         }
+        let seed = legacy && deep.seed_focus;
+        let focus_retained = deep.focus_paint.as_ref().is_some_and(|g| g.retained(&out.shapes));
+        let scrolled = deep.above && deep.grid_focus
+            && (!deep.focus_visible || focus_retained)
+            && deep.grid.as_ref().is_some_and(|g| g.retained(&out.shapes));
+        let Some(pill_pass) = self.chain.observe(p.pass, deep.stamp, seed, scrolled) else { return; };
+        if !deep_sample(r, deep.focus_visible && focus_retained, card_retained, p.ambiguous) {
+            self.chain.last_target = None;
+            return;
+        }
+        if self.chain.last_target.replace(r) == Some(r) { return; }
         tracing::info!(target: "aurora::qa_local_tool", pid=std::process::id(),egui_pass=p.pass,
-            query_empty=r.empty,tab=r.tab,ready=r.ready,focus=r.focus,target_visible=r.visible,
-            target_focused=r.focused,target_allowed=r.allowed,next_dir=r.dir,"QA_SEARCH_TOOLS");
+            prior_pill_pass=pill_pass,query_empty=r.empty,tab=r.tab,ready=r.ready,focus=r.focus,
+            target_visible=r.visible,target_focused=r.focused,target_allowed=r.allowed,next_dir=r.dir,
+            "QA_SEARCH_TOOLS_DEEP_TARGET");
     }
+}
+fn deep_sample(row: Row, visible_focus: bool, retained_target: bool, ambiguous: bool) -> bool {
+    row.empty && row.tab == "tools" && row.ready && row.focus == "grid"
+        && row.visible && row.allowed && visible_focus && retained_target && !ambiguous
 }
 fn hint(from: Rect, to: Rect, dir: Option<Dir>) -> Option<&'static str> {
     let offset = to.center() - from.center();
@@ -366,6 +537,116 @@ fn changed(old: Option<(u64, Row)>, visit: u64, row: Row) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn stamp() -> ScopeStamp {
+        ScopeStamp::new(Owner {account: 17, language: "english", country: None, online: true,
+            demo: false, store_allowed: true}, LibraryVisibility::new(17, 3, Default::default()),
+            11, 12, 13, 14)
+    }
+    fn row() -> Row {
+        Row {empty: true, tab: "tools", ready: true, focus: "grid", visible: true,
+            focused: false, allowed: true, dir: Some("down")}
+    }
+    #[test]
+    fn w124_deep_tools_chain_requires_prior_consecutive_same_scope() {
+        let s = stamp();
+        let mut c = Chain::default();
+        assert_eq!(c.observe(10, s.clone(), false, true), None); // no full pill yet
+        assert_eq!(c.observe(11, s.clone(), true, false), None);
+        assert_eq!(c.observe(12, s.clone(), false, true), Some(11));
+        assert_eq!(c.observe(13, s.clone(), false, true), Some(11));
+        // A missing ROOT pass, failed gate or unretained grid cuts the chain.
+        assert_eq!(c.observe(15, s.clone(), false, true), None);
+        assert_eq!(c.observe(16, s.clone(), false, true), None);
+        c.observe(20, s.clone(), true, false);
+        assert_eq!(c.observe(21, s.clone(), false, false), None);
+        assert_eq!(c.observe(22, s.clone(), false, true), None);
+        for changed in [
+            ScopeStamp {owner: Owner {account: 18, ..s.owner.clone()}, ..s.clone()},
+            ScopeStamp {visibility: LibraryVisibility::new(17, 3, [22].into_iter().collect()), ..s.clone()},
+            ScopeStamp {visit: 21, ..s.clone()}, ScopeStamp {arrival: 22, ..s.clone()},
+            ScopeStamp {edit_epoch: 23, ..s.clone()}, ScopeStamp {generation: 24, ..s.clone()},
+        ] {
+            let mut c = Chain::default();
+            c.observe(1, s.clone(), true, false);
+            assert_eq!(c.observe(2, changed, false, true), None);
+            assert_eq!(c.observe(3, s.clone(), false, true), None); // no resurrection
+        }
+        let mut c = Chain::default();
+        c.observe(u64::MAX, s.clone(), true, false);
+        assert_eq!(c.observe(0, s, false, true), None);
+    }
+    #[test]
+    fn w124_deep_target_requires_real_retained_visible_grid_and_card() {
+        let ctx = Context::default();
+        let stamp = stamp();
+        let mut c = Chain::default();
+        let mut pill = None;
+        let clip = Rect::from_min_max(pos2(30., 80.), pos2(500., 400.));
+        let pill_rect = Rect::from_min_size(pos2(60., 95.), vec2(80., 30.));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter().with_clip_rect(clip);
+            let n = cursor(&p);
+            p.rect_filled(pill_rect, 0, Color32::WHITE);
+            pill = Proof::capture(&p, n, pill_rect, pill_rect);
+        });
+        out.textures_delta.clear();
+        assert!(pill.unwrap().retained(&out.shapes));
+        assert_eq!(c.observe(1, stamp.clone(), true, false), None);
+        // Draw the same branch after the header scrolls beyond the clip.
+        let above = pill_rect.translate(vec2(0., -75.));
+        assert!(above_clip(above, clip));
+        assert!(!above_clip(pill_rect, clip));
+        assert!(!above_clip(above.translate(vec2(-90., 0.)), clip));
+        let mut draw = Draw::default();
+        let visible = Rect::from_min_size(pos2(200., 220.), vec2(100., 45.));
+        let target = ssv::SearchCardLayout {container: visible, art_rect: visible,
+            caption_rect: visible};
+        let clipped = Rect::from_min_size(pos2(200., 390.), vec2(100., 45.));
+        let fid = Id::new("qa-fixture-target");
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter().with_clip_rect(clip);
+            draw.partition(true);
+            draw.tools_branch();
+            let start = cursor(&p);
+            p.rect_filled(above, 0, Color32::WHITE);
+            draw.pill(&p, start, above);
+            let start = cursor(&p);
+            p.rect_filled(clipped, 0, Color32::WHITE);
+            assert!(Proof::capture(&p, start, clipped, clipped).is_none());
+            let mut clipped_draw = Draw::default();
+            let clipped_target = ssv::SearchCardLayout {container: clipped, art_rect: clipped,
+                caption_rect: clipped};
+            clipped_draw.card(&p,start,&clipped_target,fid,true,true);
+            assert!(clipped_draw.saw_target && clipped_draw.card.is_none() && !clipped_draw.invalid_target);
+            draw.tools_focus(fid, visible);
+            let start = cursor(&p);
+            p.rect_filled(visible, 0, Color32::WHITE);
+            draw.card(&p,start,&target,fid,true,true);
+            draw.grid_paint(&p,start,&target,fid);
+        });
+        out.textures_delta.clear();
+        assert!(draw.pill_above && draw.pill.is_none()); // old event cannot fire
+        let grid = draw.grid_paint.unwrap();
+        let focus = draw.focus_paint.unwrap().1;
+        let card = draw.card.unwrap().3;
+        assert!(grid.retained(&out.shapes) && focus.retained(&out.shapes) && card.retained(&out.shapes));
+        assert_eq!(c.observe(2, stamp.clone(), false, draw.pill_above && grid.retained(&out.shapes)), Some(1));
+        let r = row();
+        assert!(deep_sample(r, focus.retained(&out.shapes), card.retained(&out.shapes), false));
+        for r in [Row {empty:false,..r}, Row {tab:"other",..r}, Row {ready:false,..r},
+            Row {focus:"other",..r}, Row {visible:false,..r}, Row {allowed:false,..r}] {
+            assert!(!deep_sample(r,true,true,false));
+        }
+        assert!(!deep_sample(r,false,true,false));
+        assert!(!deep_sample(r,true,false,false));
+        assert!(!deep_sample(r,true,true,true));
+        let mut covered = out.shapes.clone();
+        covered.push(ClippedShape {clip_rect:visible, shape:Shape::rect_filled(visible,0,Color32::BLACK),
+            transform_after_tessellation:egui::emath::TSTransform::IDENTITY});
+        assert!(!card.retained(&covered));
+        assert_eq!(c.observe(3, stamp.clone(), false, grid.retained(&covered)), None);
+        assert_eq!(c.observe(4, stamp, false, true), None);
+    }
     #[test]
     fn w123_tools_only_fixed_owned_nonhidden_empty_query_source() {
         for tab in SearchTab::WITH_HIDDEN {
