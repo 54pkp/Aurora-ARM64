@@ -239,6 +239,8 @@ pub struct OskState {
     pub avoid_rect: Option<Rect>,
     function_key: Option<egui::Key>,
     key_pop: Option<(Id, f64)>,
+    // MT-29 is a press-edge effect, independent of release-time text editing.
+    launcher_key_shine: Option<(Id, f64)>,
     last_caps: Vec<(Id, Rect)>,
 }
 
@@ -300,6 +302,7 @@ impl Default for OskState {
             avoid_rect: None,
             function_key: None,
             key_pop: None,
+            launcher_key_shine: None,
             last_caps: Vec::new(),
         }
     }
@@ -351,6 +354,7 @@ impl OskState {
         self.confirm_hold = None;
         self.extended_popup = None;
         self.key_pop = None;
+        self.launcher_key_shine = None;
         // egui can still report a click when an old pointer press ends.
         self.ignore_pointer_release = true;
     }
@@ -2310,6 +2314,12 @@ pub fn draw_overlay(
     let dock_top_before_input = steam_metrics.map(|g| g.dock_top(screen, state));
     let surface_clip = screen.intersect(ui.clip_rect());
     let reduced_motion = is_reduced_motion(ui.ctx(), state);
+    if reduced_motion || !steam_skin || state.cancel_owner || !ui.is_enabled() || !ui.is_visible()
+        || state.extended_popup.is_some()
+        || state.launcher_key_shine.is_some_and(|(_, at)| steam_osk::osk_motion_tick(now - at).is_none())
+    {
+        state.launcher_key_shine = None;
+    }
     let elapsed = state.opened_at.map_or(0.0, |opened_at| now - opened_at);
     // Private game/Web draft surfaces keep their exact existing geometry and
     // animation. Their input/cancellation policy must not inherit MT-28/29.
@@ -3606,10 +3616,17 @@ fn draw_panel(
     }
 
     // Dual-trackpad rising clicks & long-press holds.
+    let pad_shine = steam_skin && !cancel_owner && osk_colors.reference_action_label
+        && !is_reduced_motion(ui.ctx(), state) && ui.is_visible();
     for (index, finger) in state.pad_clicks.drain(..) {
         let pos = project_trackpad_pos_with_sensitivity(keys_rect, index, finger.x, finger.y, tp_sensitivity);
         if screen.contains(pos) && let Some(cap) = find_key_at(&caps, pos) {
             state.focus.current = Some(cap.id);
+            if pad_shine && state.extended_popup.is_none() && cap.rect.intersect(ui.clip_rect()).is_positive() {
+                state.launcher_key_shine = Some((cap.id, now));
+                // The pad is resolved after the cap paint; show the first sample next frame.
+                ui.ctx().request_repaint();
+            }
             if let Some(sec) = cap.secondary_op && state.touchpads[index].click {
                 // If an earlier hold was still pending, commit its primary before starting the new hold.
                 if let Some(prev) = state.pad_holds[index].take() && !prev.long_fired {
@@ -4146,6 +4163,15 @@ fn paint_key_cap_with_face(
         .filter(|elapsed| elapsed.is_finite() && *elapsed >= 0.0);
     let visible_motion = !reduced_motion && visible_and_armed && ui.is_visible()
         && rect.intersect(key_clip).is_positive();
+    if default_shine && visible_motion && state.extended_popup.is_none() {
+        let pointer_clicked = hit.response.as_ref()
+            .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let pointer_press = (ptr_down || pointer_clicked) && ui.input(|i| i.pointer.primary_pressed());
+        let controller_press = activated && !hit.response.as_ref().is_some_and(|r| r.clicked());
+        if pointer_press || controller_press {
+            state.launcher_key_shine = Some((id, now));
+        }
+    }
     let pop = key_elapsed
         .filter(|elapsed| visible_motion && !default_shine && *elapsed < 0.14)
         .map(|elapsed| (elapsed / 0.14) as f32);
@@ -4218,7 +4244,9 @@ fn paint_key_cap_with_face(
         let family = Some(steam_osk_family(hint, id, reference_face));
         let swapped = super::input::swapped_ab();
         if default_shine && visible_motion && state.extended_popup.is_none()
-            && let Some(elapsed) = key_elapsed
+            && let Some((key, at)) = state.launcher_key_shine
+            && key == id
+            && let elapsed = now - at
             && let Some(delay) = steam_osk::osk_motion_tick(elapsed)
         {
             steam_osk::paint_host_cap_with_shine(
@@ -7058,6 +7086,73 @@ mod tests {
         fingers[pad] = client::TouchpadFinger { x, y, down: true, click: true };
         state.update_touchpads(fingers, true);
         state.update_touchpads(Default::default(), true);
+    }
+
+    #[test]
+    fn w120_default_launcher_shine_begins_on_pointer_press_and_never_restarts_on_release() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let step = |state: &mut OskState, now, events| {
+            let mut pending = Some(OskInput::default());
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+            }, |ui| {
+                if let Some(input) = pending.take() {
+                    actions = draw_overlay(state, ui, &Theme::default(), 1.0, screen, now, "Search", input);
+                }
+            });
+            output.textures_delta.clear();
+            (actions, output.shapes)
+        };
+        let _ = step(&mut state, 1.0, vec![]);
+        let _ = step(&mut state, 1.4, vec![]);
+        let key = Id::unique(("bp-osk-k", 0usize, 0usize));
+        let cap = state.last_caps.iter().find(|(id, _)| *id == key).unwrap().1;
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: cap.center(), button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let has_shine = |shapes: &[egui::epaint::ClippedShape], alpha| {
+            shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == Color32::from_white_alpha(alpha) && r.rect.contains(cap.center())))
+        };
+        let (actions, pressed) = step(&mut state, 1.5, vec![egui::Event::PointerMoved(cap.center()), pointer(true)]);
+        assert!(actions.is_empty(), "down still must not type");
+        assert_eq!(state.launcher_key_shine, Some((key, 1.5)));
+        assert!(has_shine(&pressed, 204), "pressed frame paints the MT-29 shine");
+        let (_, held) = step(&mut state, 1.65, vec![]);
+        assert_eq!(state.launcher_key_shine, Some((key, 1.5)));
+        assert!(has_shine(&held, 40), "held frame advances, not restarts, the CSS ease");
+        let (actions, released) = step(&mut state, 1.85, vec![pointer(false)]);
+        assert_eq!(actions, [OverlayAction::Char('`')]);
+        assert!(state.launcher_key_shine.is_none());
+        assert!(!has_shine(&released, 204), "long-held release does not trigger a new shine");
+    }
+
+    #[test]
+    fn w120_default_launcher_trackpad_shine_obeys_new_press_and_reduced_motion() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockTop, false);
+        let step = |state: &mut OskState, t| w112_tail_frame(
+            &ctx, state, t, OskInput::default(), vec![], true);
+        let first = Id::unique(("bp-osk-k", 0usize, 0usize));
+        assert!(step(&mut state, 1.0).is_empty());
+        assert!(step(&mut state, 1.4).is_empty());
+        w112_pad_tap(&mut state, 0, 0.0, 0.0);
+        assert_eq!(step(&mut state, 1.5), [OverlayAction::Char('`')]);
+        assert_eq!(state.launcher_key_shine, Some((first, 1.5)));
+        assert!(step(&mut state, 1.6).is_empty());
+        assert_eq!(state.launcher_key_shine, Some((first, 1.5)));
+
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_reduced_motion"), true));
+        w112_pad_tap(&mut state, 0, 0.0, 0.0);
+        assert_eq!(step(&mut state, 1.7), [OverlayAction::Char('`')]);
+        assert!(state.launcher_key_shine.is_none());
+        ctx.data_mut(|d| d.remove::<bool>(Id::unique("aurora_reduced_motion")));
+        assert!(step(&mut state, 1.72).is_empty());
+        assert!(state.launcher_key_shine.is_none(), "re-enabling motion cannot replay a retired press");
     }
 
     #[test]
