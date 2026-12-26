@@ -139,6 +139,8 @@ REQUIRED = {
         "bigpicture::screens::re5_download_tests::w122_downloads_producer_uses_popped_worker_not_first_pending_id",
         "bigpicture::qa_state::w114_downloads_observation_tests::w122_downloads_end_pass_drops_late_discard_and_never_replays_it",
         "bigpicture::qa_state::w114_downloads_observation_tests::w122_downloads_staging_refuses_sibling_discarded_hidden_late_and_foreign_frames",
+        "bigpicture::qa_state::w114_downloads_observation_tests::w122_query_origin_rejects_foreign_covered_and_unadmitted_pages",
+        "bigpicture::qa_state::w114_downloads_observation_tests::w122_query_origin_keeps_first_visible_pass_and_edges_only",
         "bigpicture::qa_state::w114_downloads_observation_tests::w114_downloads_draw_pass_requires_the_original_retained_root",
         "bigpicture::qa_state::w114_downloads_observation_tests::w114_downloads_absence_is_not_empty_and_eight_fields_are_exact",
         "bigpicture::qa_state::w114_downloads_observation_tests::w114_downloads_retires_hidden_duplicate_transition_and_private_receipts",

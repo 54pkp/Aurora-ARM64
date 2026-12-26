@@ -3907,9 +3907,12 @@ impl BigPicture {
             (start,list.next_idx())
         }));
         if qa_state::downloads_frame_enabled() {
-            qa_state::begin_downloads_draw(self, steam_skin && !overlay_blocks_bg && !top_block_body
+            let visible_body = steam_skin && !overlay_blocks_bg && !top_block_body
                 && content.is_enabled() && content.is_visible() && content.is_rect_visible(page_view)
-                && content.opacity() >= 0.99 && handoff::focused(&ctx));
+                && content.opacity() >= 0.99 && handoff::focused(&ctx);
+            qa_state::begin_downloads_draw(self, visible_body);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            qa_state::mark_search_origin(&ctx, self, visible_body);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             qa_state::mark_downloads_pass(&ctx);
         }
@@ -8193,6 +8196,93 @@ mod qa_state {
         if let Ok(mut latest) = LATEST.lock() { latest.retire_downloads(); }
     }
 
+    // A pre-navigation QA witness only. Keep the public snapshot unchanged.
+    // Never copy, trim or derive a fingerprint from the global Search buffer.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct SearchOrigin {
+        page: &'static str,
+        visit: DownloadsStamp,
+        query_empty: bool,
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn search_origin(bp: &BigPicture, visible: bool, admitted: bool) -> Option<SearchOrigin> {
+        if !admitted || !visible || !bp.active || bp.in_game() || bp.is_lock_screen_active()
+            || bp.chat_input_blocked || bp.guide_chord_sheet || bp.osk_open() || !may_capture(bp)
+        { return None; }
+        let page = bp.page();
+        if modal(bp, &page).is_some() { return None; }
+        let page = match page {
+            Page::Tab(Tab::Home) => "Home",
+            Page::Tab(Tab::Downloads) => "Downloads",
+            _ => return None,
+        };
+        Some(SearchOrigin { page, visit: DownloadsStamp::of(bp), query_empty: bp.query.is_empty() })
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn stage_search_origin(ctx: &egui::Context, sample: Option<SearchOrigin>) {
+        let key = egui::Id::unique("qa-search-origin-draw");
+        let pass = ctx.cumulative_pass_nr();
+        let sample = sample.filter(|_| ctx.viewport_id() == egui::ViewportId::ROOT && !ctx.will_discard());
+        ctx.data_mut(|d| d.insert_temp(key, sample.map(|s| (pass, s))));
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn finish_search_origin(ctx: &egui::Context, current: Option<SearchOrigin>,
+        emit: fn(&egui::Context, u64, SearchOrigin)) {
+        let key = egui::Id::unique("qa-search-origin-draw");
+        let pass = ctx.cumulative_pass_nr();
+        let Some(now) = current else { return };
+        let Some((mark, drawn)) = ctx.data_mut(|d|
+            d.remove_temp::<Option<(u64, SearchOrigin)>>(key).flatten()) else { return };
+        if now != drawn || !matching_downloads_pass(Some(mark), pass,
+            ctx.viewport_id() == egui::ViewportId::ROOT, ctx.will_discard()) { return; }
+        let pending = key.with("pending");
+        let installed = key.with("installed");
+        let frame = ctx.cumulative_frame_nr();
+        let index = ctx.current_pass_index();
+        let install = ctx.data_mut(|d| {
+            d.insert_temp(pending, Some((pass, frame, index, now)));
+            if d.get_temp::<bool>(installed).unwrap_or(false) { return false; }
+            d.insert_temp(installed, true);
+            true
+        });
+        if !install { return; }
+        ctx.on_end_pass("qa-search-origin-retained", std::sync::Arc::new(move |ui| {
+            let ctx = ui.ctx();
+            let row = ctx.data_mut(|d| d.remove_temp::<Option<(u64,u64,usize,SearchOrigin)>>(pending).flatten());
+            let Some((mark, frame, index, row)) = row else { return };
+            let pass = ctx.cumulative_pass_nr();
+            if !matching_downloads_pass(Some(mark), pass, ctx.viewport_id() == egui::ViewportId::ROOT,
+                ctx.will_discard()) || frame != ctx.cumulative_frame_nr() || index != ctx.current_pass_index()
+                || !super::handoff::focused(ctx) { return; }
+            // No repeated events during continuous visible passes. Gaps, visits,
+            // page transitions and boolean changes each start a fresh observation.
+            let changed = ctx.data_mut(|d| {
+                let last = key.with("retained");
+                let old = d.get_temp::<(u64, SearchOrigin)>(last);
+                d.insert_temp(last, (pass, row));
+                !old.is_some_and(|(prev, prior)| prior == row && prev.checked_add(1) == Some(pass))
+            });
+            if changed { emit(ctx, pass, row); }
+        }));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn search_origin_admitted() -> bool {
+        client::store::qa_transfers_active()
+            && std::env::var_os("AURORA_QA_PRESENT").as_deref() == Some(std::ffi::OsStr::new("1"))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn mark_search_origin(ctx: &egui::Context, bp: &BigPicture, visible: bool) {
+        if search_origin_admitted() {
+            stage_search_origin(ctx, search_origin(bp, visible, true));
+        }
+    }
+
     fn downloads_visible(bp: &BigPicture, page: &Page, modal: Option<&str>) -> bool {
         *page == Page::Tab(Tab::Downloads) && bp.active && !bp.in_game()
             && modal.is_none() && !bp.is_lock_screen_active()
@@ -8350,6 +8440,75 @@ mod qa_state {
             active: false, upcoming: 0, scheduled: 0, unscheduled: 0, completed: 0,
             skip_policies: 0, has_warning: false, paused: false,
         };
+
+        #[test]
+        fn w122_query_origin_rejects_foreign_covered_and_unadmitted_pages() {
+            let mut bp = bp();
+            bp.library_query = "unrelated".into();
+            assert!(search_origin(&bp, true, true).unwrap().query_empty);
+            bp.query = " ".into();
+            assert!(!search_origin(&bp, true, true).unwrap().query_empty);
+            bp.query = "private".into();
+            assert!(!search_origin(&bp, true, true).unwrap().query_empty);
+            assert!(search_origin(&bp, false, true).is_none());
+            assert!(search_origin(&bp, true, false).is_none());
+            bp.launch_dialog = true;
+            assert!(search_origin(&bp, true, true).is_none());
+            bp.launch_dialog = false;
+            bp.stack.push(Page::Search);
+            assert!(search_origin(&bp, true, true).is_none());
+            bp.stack.clear();
+            bp.tab = Tab::Library;
+            assert!(search_origin(&bp, true, true).is_none());
+            bp.tab = Tab::Home;
+            assert_eq!(search_origin(&bp, true, true).unwrap().page, "Home");
+            bp.active = false;
+            assert!(search_origin(&bp, true, true).is_none());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            assert!(!search_origin_admitted());
+        }
+
+        #[test]
+        fn w122_query_origin_keeps_first_visible_pass_and_edges_only() {
+            type Events = Vec<(u64, &'static str, bool)>;
+            fn emit(ctx: &egui::Context, pass: u64, row: SearchOrigin) {
+                ctx.data_mut(|d| d.get_temp_mut_or_default::<Events>(egui::Id::unique("fixture-query"))
+                    .push((pass, row.page, row.query_empty)));
+            }
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+            let mut bp = bp();
+            bp.tab = Tab::Home;
+            let run = |bp: &BigPicture, valid: bool, discard: bool| {
+                let mut raw = egui::RawInput { focused: true, ..Default::default() };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                let mut pass = 0;
+                ctx.run_ui(raw, |ui| {
+                    let ctx = ui.ctx();
+                    pass = ctx.cumulative_pass_nr();
+                    stage_search_origin(ctx, search_origin(bp, true, true));
+                    finish_search_origin(ctx, search_origin(bp, valid, true), emit);
+                    if discard && ctx.current_pass_index() == 0 { ctx.request_discard("late cover"); }
+                }).textures_delta.clear();
+                pass
+            };
+            let first = run(&bp, true, false);
+            run(&bp, true, false);
+            bp.query = " ".into();
+            let text = run(&bp, true, false);
+            bp.query = "private".into();
+            run(&bp, true, false);
+            bp.tab = Tab::Downloads;
+            let page = run(&bp, true, false);
+            run(&bp, false, false);
+            let fresh = run(&bp, true, false);
+            bp.query.clear();
+            let kept = run(&bp, true, true);
+            assert_eq!(ctx.data(|d| d.get_temp::<Events>(egui::Id::unique("fixture-query"))).unwrap(),
+                vec![(first,"Home",true),(text,"Home",false),(page,"Downloads",false),
+                    (fresh,"Downloads",false),(kept,"Downloads",true)]);
+            assert!(!matching_downloads_pass(Some(kept),kept,false,false));
+        }
 
         #[test]
         fn w122_downloads_end_pass_drops_late_discard_and_never_replays_it() {
@@ -9121,6 +9280,15 @@ mod qa_state {
         snapshot.downloads_state = downloads_report(bp, page, modal, capture);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         trace_downloads_draw(ctx, bp, app.state.steam_id, snapshot.downloads_state);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if search_origin_admitted() {
+            finish_search_origin(ctx, search_origin(bp, capture, true), |_ctx, pass, row| {
+                if search_origin_admitted() {
+                    tracing::info!(target: "aurora::qa_present", pid = std::process::id(),
+                        egui_pass = pass, page = row.page, query_empty = row.query_empty, "QA_SEARCH_QUERY");
+                }
+            });
+        }
         if capture && modal.is_none() && let Page::Tab(tab) = page {
             snapshot.cover_paint = super::qa_cover::finish(*tab);
         }
