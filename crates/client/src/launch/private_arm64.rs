@@ -13,6 +13,9 @@ use local::compat::{self, CompatTool};
 const DENIED: &str = "Private QA Play cannot verify the selected ARM64 tool and runtime; launch stopped.";
 const SLR: u32 = 4185400;
 const PRELOADER: &str = "files/lib/wine/aarch64-unix/wine-preloader";
+// Exact existing guest preflight input (tools/odin3-guest-preflight.py).
+// Do not infer a different Wine layout or follow an unreviewed link.
+const WINE: &str = "files/bin-arm64/wine";
 const MAX_INPUT: u64 = 16 * 1024 * 1024;
 
 fn denied() -> String { DENIED.into() }
@@ -46,7 +49,7 @@ fn stamp(path: &Path, file: &File, meta: &Metadata, digest: Option<[u8; 32]>) ->
         ctime: (meta.ctime(), meta.ctime_nsec()), digest })
 }
 
-fn verified_fd(path: &Path, directory: bool, executable: bool) -> Result<(File, Metadata), String> {
+fn verified_path_fd(path: &Path, directory: bool, executable: bool) -> Result<(File, Metadata), String> {
     if !path.is_absolute() || fs::canonicalize(path).ok().as_deref() != Some(path) { return Err(denied()); }
     // O_PATH first: never open an unknown FIFO, device or linked replacement
     // for reading. Compare the actual FD's path and mount before reading.
@@ -66,7 +69,13 @@ fn verified_fd(path: &Path, directory: bool, executable: bool) -> Result<(File, 
     let flags = unsafe { stat.assume_init() }.f_flag;
     if flags & libc::ST_RDONLY == 0 || (executable && flags & libc::ST_NOEXEC != 0) { return Err(denied()); }
     if executable { super::odin_launch::executable_for_user(path).map_err(|_| denied())?; }
+    Ok((pin, m))
+}
+
+fn verified_fd(path: &Path, directory: bool, executable: bool) -> Result<(File, Metadata), String> {
+    let (pin, m) = verified_path_fd(path, directory, executable)?;
     if directory { return Ok((pin, m)); }
+    let fd_path = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
     let file = OpenOptions::new().read(true).custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(&fd_path).map_err(|_| denied())?;
     let meta = file.metadata().map_err(|_| denied())?;
@@ -77,6 +86,16 @@ fn verified_fd(path: &Path, directory: bool, executable: bool) -> Result<(File, 
 fn pin_dir(path: &Path) -> Result<Stamp, String> {
     let (fd, m) = verified_fd(path, true, false)?;
     stamp(path, &fd, &m, None)
+}
+
+// Game paths are metadata-only. Do not open the game's bytes, scan its
+// resources or touch its prefix. Hold O_PATH only during identity sampling.
+fn pin_game_path(path: &Path, directory: bool) -> Result<Stamp, String> {
+    let (first, m) = verified_path_fd(path, directory, false)?;
+    let expected = stamp(path, &first, &m, None)?;
+    let (current, m) = verified_path_fd(path, directory, false)?;
+    if expected != stamp(path, &current, &m, None)? { return Err(denied()); }
+    Ok(expected)
 }
 
 fn pin_file(path: &Path, executable: bool) -> Result<(Stamp, Vec<u8>), String> {
@@ -108,14 +127,41 @@ fn native_payload(bytes: &[u8]) -> bool {
     let count = usize::from(u16::from_le_bytes([bytes[56], bytes[57]]));
     let Some(end) = count.checked_mul(56).and_then(|len| offset.checked_add(len)) else { return false; };
     if count == 0 || end > bytes.len() { return false; }
-    bytes[offset..end].chunks_exact(56).any(|p| {
-        if p[..4] != [1, 0, 0, 0] || p[4] & 1 == 0 { return false; }
+    let entry = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    if entry == 0 || entry % 4 != 0 { return false; }
+    let Some(entry_end) = entry.checked_add(4) else { return false; };
+    let mut executable_entry = false;
+    for p in bytes[offset..end].chunks_exact(56) {
+        if p[..4] != [1, 0, 0, 0] { continue; }
         let start = u64::from_le_bytes(p[8..16].try_into().unwrap());
+        let vaddr = u64::from_le_bytes(p[16..24].try_into().unwrap());
         let file_len = u64::from_le_bytes(p[32..40].try_into().unwrap());
         let mem_len = u64::from_le_bytes(p[40..48].try_into().unwrap());
-        file_len != 0 && mem_len >= file_len
-            && start.checked_add(file_len).is_some_and(|end| end <= bytes.len() as u64)
-    })
+        let align = u64::from_le_bytes(p[48..56].try_into().unwrap());
+        let Some(file_end) = start.checked_add(file_len) else { return false; };
+        let Some(backed_end) = vaddr.checked_add(file_len) else { return false; };
+        if file_end > bytes.len() as u64 || mem_len < file_len || vaddr.checked_add(mem_len).is_none()
+            || (align > 1 && (!align.is_power_of_two() || start % align != vaddr % align))
+        { return false; }
+        // One complete instruction at the actual e_entry must be backed by
+        // the executable load segment's file bytes, not BSS or another segment.
+        if p[4] & 1 != 0 && entry >= vaddr && entry_end <= backed_end { executable_entry = true; }
+    }
+    executable_entry
+}
+
+// A declared wrapper is not itself native-Wine evidence. When it is ELF it
+// must pass the same executable predicate; when a script, accept only the
+// existing absolute shebang form with a body. Never resolve an interpreter.
+fn launcher_payload(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x7fELF") { return native_payload(bytes); }
+    if !bytes.starts_with(b"#!") { return false; }
+    let Some(n) = bytes.iter().take(256).position(|&b| b == b'\n') else { return false; };
+    let line = &bytes[2..n];
+    if line.contains(&0) || line.contains(&b'\r') { return false; }
+    let interpreter = line.split(|b| b.is_ascii_whitespace()).find(|s| !s.is_empty());
+    interpreter.is_some_and(|s| s.starts_with(b"/") && s.len() > 1)
+        && bytes[n + 1..].iter().any(|b| !b.is_ascii_whitespace())
 }
 
 fn read_vdf_pin(path: &Path) -> Result<(Stamp, vdf::Obj), String> {
@@ -184,6 +230,10 @@ pub(super) struct Binding {
     cwd: PathBuf,
     game_args: Vec<String>,
     input: Vec<Stamp>,
+    game_input: [Stamp; 3],
+    tool_paths: OsString,
+    library_paths: OsString,
+    library_input: Vec<Stamp>,
 }
 
 // qa_play_root itself is pinned to one process-lifetime scope by store's
@@ -209,12 +259,41 @@ impl Binding {
         if doc.obj("manifest").and_then(|d| d.u64("require_tool_appid")) != Some(u64::from(SLR)) { return Err(denied()); }
         let (payload, bytes) = pin_file(&tool.dir.join(PRELOADER), true)?;
         if !native_payload(&bytes) { return Err(denied()); }
+        let (wine, bytes) = pin_file(&tool.dir.join(WINE), true)?;
+        if !native_payload(&bytes) { return Err(denied()); }
+        let (proton_pin, bytes) = pin_file(&script, true)?;
+        if !launcher_payload(&bytes) { return Err(denied()); }
+        let (runtime_pin, bytes) = pin_file(runtime, true)?;
+        if !launcher_payload(&bytes) { return Err(denied()); }
         let input = vec![pin_dir(&tool.dir)?, pin_registration(tool)?, manifest,
-            pin_file(&script, true)?.0, payload, pin_dir(runtime_dir)?,
-            pin_app_manifest(runtime_dir, SLR)?, pin_file(runtime, true)?.0];
+            proton_pin, payload, wine, pin_dir(runtime_dir)?, pin_app_manifest(runtime_dir, SLR)?, runtime_pin];
+        if !target.starts_with(install) || !cwd.starts_with(install) { return Err(denied()); }
+        let game_input = [pin_game_path(install, true)?, pin_game_path(target, false)?, pin_game_path(cwd, true)?];
+        // Bind the exact existing runtime/tool/library environment without
+        // creating new mounts or permitting inherited path lists. Every
+        // resulting library root must itself remain a canonical RO input.
+        let tool_paths = super::odin_launch::compat_tool_paths(&tool.dir, Some(runtime), None).ok_or_else(denied)?;
+        if std::env::split_paths(&tool_paths).collect::<Vec<_>>() != vec![tool.dir.clone(), runtime_dir.to_owned()] {
+            return Err(denied());
+        }
+        let game_library = install.parent().and_then(Path::parent).ok_or_else(denied)?;
+        let library_paths = super::odin_launch::compat_library_paths(Some(game_library),
+            steam_root, &tool.dir, Some(runtime), None).ok_or_else(denied)?;
+        let mut required = vec![game_library.to_owned(), steam_root.join("steamapps")];
+        for dir in [tool.dir.as_path(), runtime_dir] {
+            if let Some(common) = dir.parent().filter(|p| p.file_name() == Some(OsStr::new("common"))) {
+                required.push(common.parent().ok_or_else(denied)?.to_owned());
+            }
+        }
+        let actual: Vec<_> = std::env::split_paths(&library_paths).collect();
+        if required.iter().any(|p| !actual.contains(p)) || actual.iter().any(|p| !required.contains(p)) {
+            return Err(denied()); // a rejected required source is not permission to fall back
+        }
+        let library_input = actual.iter().map(|p| pin_dir(p)).collect::<Result<Vec<_>, _>>()?;
         Ok(Self { private: private.to_owned(), app, steam_root: steam_root.to_owned(), key: key.to_owned(),
             tool: tool.clone(), script, template, runtime: runtime.to_owned(),
-            install: install.to_owned(), target: target.to_owned(), cwd: cwd.to_owned(), game_args: game_args.to_vec(), input })
+            install: install.to_owned(), target: target.to_owned(), cwd: cwd.to_owned(), game_args: game_args.to_vec(), input,
+            game_input, tool_paths, library_paths, library_input })
     }
 
     pub(super) fn recheck(&self) -> Result<(), String> {
@@ -248,6 +327,16 @@ impl Binding {
 
     pub(super) fn game_command(&self) -> Command { self.command(self.target.as_os_str(), &self.game_args) }
 
+    pub(super) fn verify_path_env(&self, cmd: &Command) -> Result<(), String> {
+        let check = |key: &str, expected: &OsStr| cmd.get_envs().any(|(k,v)| k == OsStr::new(key) && v == Some(expected));
+        if !check("STEAM_COMPAT_TOOL_PATHS", &self.tool_paths)
+            || !check("STEAM_COMPAT_LIBRARY_PATHS", &self.library_paths)
+            || !check("STEAM_COMPAT_INSTALL_PATH", self.install.as_os_str())
+            || !check("STEAM_COMPAT_APP_ID", OsStr::new(&self.app.to_string()))
+        { return Err(denied()); }
+        Ok(())
+    }
+
     pub(super) fn command(&self, program: &OsStr, args: &[String]) -> Command {
         let mut cmd = Command::new(&self.runtime);
         cmd.arg("--verb=waitforexitandrun").arg("--").arg(&self.script)
@@ -270,9 +359,9 @@ mod tests {
         // Only bytes for a pure parser exercise; never create or run an image.
         let mut header = [0u8; 128];
         header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-        header[16] = 3; header[18] = 183; header[20] = 1; header[32] = 64;
+        header[16] = 3; header[18] = 183; header[20] = 1; header[24] = 120; header[32] = 64;
         header[52] = 64; header[54] = 56; header[56] = 1;
-        header[64] = 1; header[68] = 1; header[72] = 120;
+        header[64] = 1; header[68] = 1; header[72] = 120; header[80] = 120;
         header[96] = 8; header[104] = 8;
         assert!(native_payload(&header));
         assert!(!native_payload(&[]));
@@ -286,6 +375,20 @@ mod tests {
         }
         let mut wrong = header; wrong[5] = 2;
         assert!(!native_payload(&wrong));
+        // A valid machine and executable segment are insufficient when the
+        // actual entry is zero, unaligned, outside file-backed bytes or BSS.
+        for entry in [0u8, 119, 121, 128] {
+            let mut wrong = header; wrong[24] = entry; wrong[104] = 32;
+            assert!(!native_payload(&wrong));
+        }
+        let mut wrong = header; wrong[68] = 0; assert!(!native_payload(&wrong));
+        let mut wrong = header; wrong[104] = 4; assert!(!native_payload(&wrong));
+        let mut wrong = header; wrong[112] = 3; assert!(!native_payload(&wrong));
+        let mut wrong = header; wrong[24..32].fill(255); assert!(!native_payload(&wrong));
+        assert!(launcher_payload(b"#!/bin/sh\nexit 0\n"));
+        assert!(!launcher_payload(b"#!/bin/sh\n"));
+        assert!(!launcher_payload(b"#!sh\nexit 0\n"));
+        assert!(launcher_payload(&header));
     }
 
     #[test]
@@ -295,7 +398,9 @@ mod tests {
         let bound = Binding { private: "/qa/private".into(), app: 99, steam_root: "/qa/steam".into(), key: "arm64".into(),
             tool: CompatTool { app_id: None, name: "arm64".into(), display: "ARM64".into(), dir: "/qa/tool".into(), runtime_app: Some(SLR) },
             script: "/qa/tool/proton".into(), template: vec![], runtime: "/qa/slr/_v2-entry-point".into(),
-            install: "/qa/game".into(), target: "/qa/game/game.exe".into(), cwd: "/qa/game".into(), game_args: vec![], input: vec![stamp] };
+            install: "/qa/game".into(), target: "/qa/game/game.exe".into(), cwd: "/qa/game".into(), game_args: vec![],
+            input: vec![stamp.clone()], game_input: [stamp.clone(), stamp.clone(), stamp.clone()],
+            tool_paths: "/qa/tool:/qa/slr".into(), library_paths: "/qa/library".into(), library_input: vec![stamp] };
         let mut changed = bound.clone();
         changed.input[0].ino += 1;
         assert_ne!(changed, bound);
@@ -307,6 +412,21 @@ mod tests {
         assert_ne!(changed, bound);
         changed = bound.clone(); changed.target = "/qa/game/other.exe".into();
         assert_ne!(changed, bound);
+        changed = bound.clone(); changed.game_input[1].ino += 1;
+        assert_ne!(changed, bound);
+        changed = bound.clone(); changed.game_input[2].mount += 1;
+        assert_ne!(changed, bound);
+        changed = bound.clone(); changed.library_input[0].mount += 1;
+        assert_ne!(changed, bound);
+        let mut cmd = bound.command(OsStr::new("cmd"), &[]);
+        assert!(bound.verify_path_env(&cmd).is_err());
+        cmd.env("STEAM_COMPAT_TOOL_PATHS", &bound.tool_paths).env("STEAM_COMPAT_LIBRARY_PATHS", &bound.library_paths)
+            .env("STEAM_COMPAT_INSTALL_PATH", &bound.install).env("STEAM_COMPAT_APP_ID", "99");
+        assert!(bound.verify_path_env(&cmd).is_ok());
+        cmd.env("STEAM_COMPAT_LIBRARY_PATHS", "/qa/library:/other");
+        assert!(bound.verify_path_env(&cmd).is_err());
+        cmd.env("STEAM_COMPAT_LIBRARY_PATHS", &bound.library_paths).env_remove("STEAM_COMPAT_TOOL_PATHS");
+        assert!(bound.verify_path_env(&cmd).is_err());
     }
 
     #[test]

@@ -1848,16 +1848,6 @@ pub fn spawn_with_steamclient(
         // hook DXGI/D3D11 and contend for the same overlay socket.
         cmd.env(crate::ipc::protocol::ENV_IPC, strip_ipc_overlay_port(ipc_env));
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Some(root) = private.as_deref() {
-        if odin_launch::private_play_root(app.app_id)?.as_deref() != Some(root) { return Err(odin_launch::PRIVATE_PLAY.into()); }
-        linux::verify_private_shim_files(root)?;
-        // Re-read the selected plan (including the read-only input mounts)
-        // and check what survived the wrappers, not the pre-wrap Command.
-        let plan = linux::plan(app, install_dir)?;
-        linux::verify_private_child(&cmd, root, app.app_id, &plan.cwd(install_dir))?;
-        plan.verify_private_game_command(&cmd, app, install_dir)?;
-    }
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1865,6 +1855,17 @@ pub fn spawn_with_steamclient(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
     bind_launch_generation(&mut cmd, app.app_id, args.generation.as_ref());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(root) = private.as_deref() {
+        if odin_launch::private_play_root(app.app_id)?.as_deref() != Some(root) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        linux::verify_private_shim_files(root)?;
+        // Last command boundary: after all wrapper and generation bindings,
+        // compare the complete selected plan, path env and exact argv again.
+        // This source check still does not attest a descendant mount namespace.
+        let plan = linux::plan(app, install_dir)?;
+        plan.verify_private_game_command(&cmd, app, install_dir)?;
+        linux::verify_private_child(&cmd, root, app.app_id, &plan.cwd(install_dir))?;
+    }
     cmd.spawn().map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
@@ -6029,6 +6030,8 @@ mod linux {
 
     fn pin_private_child(cmd: &mut Command, root: &Path, app_id: u32, data: &Path, install: &Path, cwd: &Path) -> Result<(), String> {
         if odin_launch::private_play_root(app_id)?.as_deref() != Some(root) { return Err(odin_launch::PRIVATE_PLAY.into()); }
+        #[cfg(target_os = "linux")]
+        super::private_arm64::Binding::prepared(root, app_id)?.verify_path_env(cmd)?;
         cmd.current_dir(cwd);
         // Same fallible shader preparation for setup and game, before private
         // env verification. No shader-directory work for ordinary helpers.
@@ -6039,6 +6042,11 @@ mod linux {
 
     pub(super) fn verify_private_child(cmd: &Command, root: &Path, app_id: u32, cwd: &Path) -> Result<(), String> {
         odin_launch::verify_private_env(cmd, root, app_id)?;
+        // Wrappers and queued helpers must retain the exact selected tool,
+        // runtime and library environment. Recheck all source stamps (including
+        // install, target and cwd) before accepting these bindings.
+        #[cfg(target_os = "linux")]
+        super::private_arm64::Binding::prepared(root, app_id)?.verify_path_env(cmd)?;
         let cache = root.join("shadercache").join(app_id.to_string());
         if cmd.get_current_dir() != Some(cwd) || !private_shader_bindings(cmd, &cache) { return Err(odin_launch::PRIVATE_PLAY.into()); }
         Ok(())
@@ -6061,6 +6069,9 @@ mod linux {
         for path in [install, script, runtime, runtime.parent().ok_or(odin_launch::RUNTIME)?] {
             if !path.is_absolute() || !private_read_only(path) { return Err(odin_launch::PRIVATE_PLAY.into()); }
         }
+        // prepared() now compares the live O_PATH source stamps for the bound
+        // install, game file and declared cwd too, even though this helper's
+        // actual cwd is the private tmp directory and argv targets only cmd.
         let bound = super::private_arm64::Binding::prepared(&root, id)?;
         if !bound.matches_install(install) { return Err(odin_launch::PRIVATE_PLAY.into()); }
         let expected = bound.command(OsStr::new("cmd"), &super::prefix_setup_args());
