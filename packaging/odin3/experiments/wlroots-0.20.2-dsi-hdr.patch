@@ -12,24 +12,28 @@ diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
  #include <stdlib.h>
  #include <stdio.h>
  #include <unistd.h>
-@@ -106,6 +111,8 @@
+@@ -106,6 +111,9 @@
  		atom->failed = true;
  	}
  }
 +
 +#include "odin_dsi_hdr.h"
++#include "odin_dsi_native.h"
  
  static bool create_mode_blob(struct wlr_drm_connector *conn,
  		const struct wlr_drm_connector_state *state, uint32_t *blob_id) {
-@@ -427,6 +434,7 @@
+@@ -427,6 +435,10 @@
  		close(state->primary_in_fence_fd);
  	}
  
 +	crtc->primary->odin_hdr_bound = state->odin_hdr_bound;
++	crtc->primary->odin_native_kind=state->odin_native_kind;
++	memcpy(crtc->primary->odin_native_saved_bypass,state->odin_native_saved_bypass,
++		sizeof(state->odin_native_saved_bypass));
  	conn->colorspace = state->colorspace;
  }
  
-@@ -537,6 +545,17 @@
+@@ -537,6 +549,27 @@
  	if (active && !clean_all && !drm->odin_takeover_clean_done &&
  			crtc->primary->props.color_pipeline != 0) {
  		atomic_add(atom, crtc->primary->id, crtc->primary->props.color_pipeline, 0);
@@ -37,9 +41,19 @@ diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
 +	// Reset v2 exclusively owns the first full takeover and partial pre-takeover
 +	// primary bypass; HDR never adds DATA or a second COLOR_PIPELINE to either.
 +	state->odin_hdr_bound = false;
++	state->odin_native_kind=ODIN_NATIVE_NONE;
++	state->odin_native_change=false;
++	memset(state->odin_native_saved_bypass,0,sizeof(state->odin_native_saved_bypass));
 +	if (clean_all || !drm->odin_takeover_clean_done) {
-+		if (state->base->committed & OUTPUT_ODIN_DSI_HDR_LUT) {
++		if (state->base->committed & (OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT)) {
 +			atom->failed = true;
++		}
++	} else if ((state->base->committed & OUTPUT_ODIN_NATIVE_LUT) || crtc->primary->odin_native_kind) {
++		// Never add both native and standard-PQ properties in a transaction.
++		if ((state->base->committed & OUTPUT_ODIN_DSI_HDR_LUT) || crtc->primary->odin_hdr_bound) {
++			atom->failed=true;
++		} else {
++			odin_set_native_pipeline(atom,state);
 +		}
 +	} else if ((state->base->committed & OUTPUT_ODIN_DSI_HDR_LUT) ||
 +			crtc->primary->odin_hdr_bound) {
@@ -47,77 +61,19 @@ diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
  	}
  	if (active) {
  		if (crtc->props.gamma_lut != 0) {
-diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
---- a/include/backend/drm/drm.h
-+++ b/include/backend/drm/drm.h
-@@ -22,6 +22,8 @@
- };
- 
- struct wlr_drm_plane {
-+	bool odin_hdr_probed, odin_hdr_bound;
-+	uint32_t odin_hdr_op[2], odin_hdr_data[2], odin_hdr_bypass[2], odin_hdr_blob[2];
- 	uint32_t odin_rotations; // Allowed quarter turns, zero unless opted in
- 	uint32_t odin_fail_streak; // Failed rotated attempts since success/cooldown
- 	uint64_t odin_cooldown_until_ns; // CLOCK_MONOTONIC deadline before re-arming
-@@ -94,6 +96,7 @@
- };
- 
- struct wlr_drm_backend {
-+	bool odin_hdr_board_checked, odin_hdr_board;
- 	struct wlr_backend backend;
- 
- 	struct wlr_drm_backend *parent;
-@@ -153,6 +156,7 @@
- };
- 
- struct wlr_drm_connector_state {
-+	bool odin_hdr_bound; // applied only after a successful non-TEST_ONLY commit
- 	struct wlr_drm_connector *connector;
- 	const struct wlr_output_state *base;
- 	bool active;
-diff --git a/include/types/wlr_output.h b/include/types/wlr_output.h
---- a/include/types/wlr_output.h
-+++ b/include/types/wlr_output.h
-@@ -9,6 +9,9 @@
- #define OUTPUT_ODIN_ROTATE_90 (1u << 29)
- #define OUTPUT_ODIN_ROTATE_270 (1u << 30)
- #define OUTPUT_ODIN_ROTATION (OUTPUT_ODIN_ROTATE_90 | OUTPUT_ODIN_ROTATE_270)
-+
-+#define OUTPUT_ODIN_DSI_HDR_LUT (1u << 28)
-+bool drm_output_odin_hdr_ready(struct wlr_output *output, const struct wlr_output_state *state);
- 
- bool drm_output_can_rotate_odin(struct wlr_output *output, uint32_t flag);
- 
-diff --git a/types/output/state.c b/types/output/state.c
---- a/types/output/state.c
-+++ b/types/output/state.c
-@@ -79,7 +79,7 @@
- 
- void wlr_output_state_set_buffer(struct wlr_output_state *state,
- 		struct wlr_buffer *buffer) {
--	state->committed &= ~OUTPUT_ODIN_ROTATION;
-+	state->committed &= ~(OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT);
- 	state->committed |= WLR_OUTPUT_STATE_BUFFER;
- 	wlr_buffer_unlock(state->buffer);
- 	state->buffer = wlr_buffer_lock(buffer);
-@@ -145,7 +145,7 @@
- bool wlr_output_state_copy(struct wlr_output_state *dst,
- 		const struct wlr_output_state *src) {
- 	struct wlr_output_state copy = *src;
--	copy.committed &= ~(WLR_OUTPUT_STATE_BUFFER | OUTPUT_ODIN_ROTATION |
-+	copy.committed &= ~(WLR_OUTPUT_STATE_BUFFER | OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT |
- 		WLR_OUTPUT_STATE_DAMAGE |
- 		WLR_OUTPUT_STATE_WAIT_TIMELINE |
- 		WLR_OUTPUT_STATE_SIGNAL_TIMELINE |
-@@ -162,7 +162,7 @@
- 
- 	if (src->committed & WLR_OUTPUT_STATE_BUFFER) {
- 		wlr_output_state_set_buffer(&copy, src->buffer);
--		copy.committed |= src->committed & OUTPUT_ODIN_ROTATION;
-+		copy.committed |= src->committed & (OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT);
- 		copy.buffer_src_box = src->buffer_src_box;
- 		copy.buffer_dst_box = src->buffer_dst_box;
+@@ -737,6 +770,12 @@
+ 		}
  	}
+ 
++	for(size_t i=0;i<state->connectors_len;i++) {
++		if(state->connectors[i].odin_native_change) {
++			flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
++			if(page_flip) page_flip->async=false;
++		}
++	}
+ 	if (test_only) {
+ 		// A probe cannot request a completion event or an asynchronous flip.
+ 		flags &= ~(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC);
 diff --git a/backend/drm/drm.c b/backend/drm/drm.c
 --- a/backend/drm/drm.c
 +++ b/backend/drm/drm.c
@@ -126,21 +82,23 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  
  static const uint32_t SUPPORTED_OUTPUT_STATE =
 -	WLR_OUTPUT_STATE_BACKEND_OPTIONAL | COMMIT_OUTPUT_STATE | OUTPUT_ODIN_ROTATION;
-+	WLR_OUTPUT_STATE_BACKEND_OPTIONAL | COMMIT_OUTPUT_STATE | OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT;
++	WLR_OUTPUT_STATE_BACKEND_OPTIONAL | COMMIT_OUTPUT_STATE | OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT;
  
  bool check_drm_features(struct wlr_drm_backend *drm) {
  	if (drmGetCap(drm->fd, DRM_CAP_CURSOR_WIDTH, &drm->cursor_width)) {
-@@ -462,6 +462,9 @@
+@@ -462,6 +462,11 @@
  
  	for (size_t i = 0; i < drm->num_planes; ++i) {
  		struct wlr_drm_plane *plane = &drm->planes[i];
 +		for (size_t j = 0; j < 2; j++) {
 +			if (plane->odin_hdr_blob[j]) drmModeDestroyPropertyBlob(drm->fd, plane->odin_hdr_blob[j]);
++			for(size_t k=0;k<4;k++) if(plane->odin_native_blob[k][j])
++				drmModeDestroyPropertyBlob(drm->fd,plane->odin_native_blob[k][j]);
 +		}
  		drm_plane_finish_surface(plane);
  		wlr_drm_format_set_finish(&plane->formats);
  		free(plane->cursor_sizes);
-@@ -966,6 +969,10 @@
+@@ -966,6 +971,15 @@
  			!drm_output_can_rotate_odin(output, rotation))) {
  		return false;
  	}
@@ -148,243 +106,29 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
 +	if ((state->committed & OUTPUT_ODIN_DSI_HDR_LUT) &&
 +			(!(state->committed & WLR_OUTPUT_STATE_BUFFER) || (state->committed & WLR_OUTPUT_STATE_LAYERS) ||
 +			 !drm_output_odin_hdr_ready(output, state))) return false;
++
++	uint32_t native=state->committed & OUTPUT_ODIN_NATIVE_LUT;
++	if(native && ((native & (native-1)) || !(state->committed & WLR_OUTPUT_STATE_BUFFER) ||
++		(state->committed & (OUTPUT_ODIN_DSI_HDR_LUT | WLR_OUTPUT_STATE_LAYERS)) ||
++		!drm_output_odin_native_ready(output,state))) return false;
  
  	uint32_t unsupported = state->committed & ~SUPPORTED_OUTPUT_STATE;
  	if (unsupported != 0) {
-@@ -1131,7 +1138,7 @@
+@@ -1131,7 +1145,8 @@
  	}
  
  	bool preflight_failed = false;
 -	if (!test_only && (state->committed & OUTPUT_ODIN_ROTATION)) {
-+	if (!test_only && (state->committed & (OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT))) {
++	if (!test_only && ((state->committed & (OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT)) ||
++			(conn->crtc && conn->crtc->primary && conn->crtc->primary->odin_native_kind))) {
  		// Test the same FB/viewport, without borrowing the live event, flags
  		// or connector scratch (blob IDs/fence fd are rolled back by tests).
  		struct wlr_drm_connector_state test_conn = pending;
-diff --git a/include/render/color.h b/include/render/color.h
---- a/include/render/color.h
-+++ b/include/render/color.h
-@@ -4,6 +4,9 @@
- #include <stdint.h>
- #include <wlr/render/color.h>
- #include <wlr/util/addon.h>
-+
-+// Private texture-draw selector. This is never advertised as a transfer function.
-+#define ODIN_TEXTURE_GAMMA22_650 ((enum wlr_color_transfer_function)(1u << 22))
- 
- enum wlr_color_transform_type {
- 	COLOR_TRANSFORM_INVERSE_EOTF,
-diff --git a/include/render/vulkan.h b/include/render/vulkan.h
---- a/include/render/vulkan.h
-+++ b/include/render/vulkan.h
-@@ -161,6 +161,7 @@
- 	WLR_VK_TEXTURE_TRANSFORM_ST2084_PQ = 2,
- 	WLR_VK_TEXTURE_TRANSFORM_GAMMA22 = 3,
- 	WLR_VK_TEXTURE_TRANSFORM_BT1886 = 4,
-+	WLR_VK_TEXTURE_TRANSFORM_ODIN_650 = 5,
- };
- 
- enum wlr_vk_shader_source {
-diff --git a/render/vulkan/pass.c b/render/vulkan/pass.c
---- a/render/vulkan/pass.c
-+++ b/render/vulkan/pass.c
-@@ -835,7 +835,9 @@
- 
- 	bool srgb_image_view = false;
- 	enum wlr_vk_texture_transform tex_transform = 0;
--	switch (tf) {
-+	if (tf == ODIN_TEXTURE_GAMMA22_650) {
-+		tex_transform = WLR_VK_TEXTURE_TRANSFORM_ODIN_650;
-+	} else switch (tf) {
- 	case WLR_COLOR_TRANSFER_FUNCTION_SRGB:
- 		if (texture->using_mutable_srgb) {
- 			tex_transform = WLR_VK_TEXTURE_TRANSFORM_IDENTITY;
-diff --git a/render/vulkan/shaders/texture.frag b/render/vulkan/shaders/texture.frag
---- a/render/vulkan/shaders/texture.frag
-+++ b/render/vulkan/shaders/texture.frag
-@@ -20,6 +20,23 @@
- #define TEXTURE_TRANSFORM_ST2084_PQ 2
- #define TEXTURE_TRANSFORM_GAMMA22 3
- #define TEXTURE_TRANSFORM_BT1886 4
-+#define TEXTURE_TRANSFORM_ODIN_650 5
-+
-+// Same neutral BT.2446-A inverse curve as Aurora's 100/650 Rust model.
-+vec3 odin_expand(vec3 linear) {
-+	float peak = max(max(linear.r, linear.g), linear.b);
-+	if (peak <= 0.0) return vec3(0.0);
-+	float sr = 32.0 * pow(0.01, 1.0 / 2.4);
-+	float hr = 32.0 * pow(0.065, 1.0 / 2.4);
-+	float c = log(1.0 + sr * pow(min(peak, 1.0), 1.0 / 2.4)) / log(1.0 + sr);
-+	float code;
-+	if (c <= 1.077 * 0.7399) code = c / 1.077;
-+	else if (c >= 0.5 * (1.0 + 0.9909)) code = 2.0 * c - 1.0;
-+	else code = clamp(2.0 * (0.6302 + c) / (2.7811 +
-+		sqrt(max(0.0, 2.7811 * 2.7811 - 4.0 * 1.151 * (0.6302 + c)))), 0.7399, 0.9909);
-+	float expanded = pow(max((exp(code * log(1.0 + hr)) - 1.0) / hr, 0.0), 2.4);
-+	return clamp(linear / peak, 0.0, 1.0) * clamp(expanded, 0.0, 1.0);
-+}
- 
- float srgb_channel_to_linear(float x) {
- 	return mix(x / 12.92,
-@@ -78,6 +95,8 @@
- 		rgb = pq_color_to_linear(rgb);
- 	} else if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_GAMMA22) {
- 		rgb = pow(rgb, vec3(2.2));
-+	} else if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_ODIN_650) {
-+		rgb = odin_expand(pow(clamp(rgb, 0.0, 1.0), vec3(2.2)));
- 	} else if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_BT1886) {
- 		rgb = bt1886_color_to_linear(rgb);
- 	}
-diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
---- a/types/scene/wlr_scene.c
-+++ b/types/scene/wlr_scene.c
-@@ -23,6 +23,12 @@
- #include "util/time.h"
- 
- #include <wlr/config.h>
-+#if WLR_HAS_DRM_BACKEND && WLR_HAS_VULKAN_RENDERER
-+#include <drm_fourcc.h>
-+#include <wlr/render/vulkan.h>
-+#include <wlr/types/wlr_buffer.h>
-+#include <wlr/types/wlr_xdg_shell.h>
-+#endif
- 
- #if WLR_HAS_XWAYLAND
- #include <wlr/xwayland/xwayland.h>
-@@ -329,6 +335,7 @@
- 	int trans_width, trans_height;
- 
- 	struct wlr_scene_output *output;
-+	struct wlr_scene_node *odin_hdr_base; // non-owning within this render pass
- 
- 	struct wlr_render_pass *render_pass;
- 	pixman_region32_t damage;
-@@ -1443,6 +1450,56 @@
- 	int x, y;
- };
- 
-+// Only one full-output, opaque, explicitly tagged SDR client may be converted.
-+static struct wlr_scene_node *odin_hdr_base(const struct render_data *data,
-+		struct render_list_entry *list, int count, const struct wlr_output_state *state) {
-+#if WLR_HAS_DRM_BACKEND && WLR_HAS_VULKAN_RENDERER
-+	struct wlr_output *out = data->output->output;
-+	if (!drm_output_odin_hdr_ready(out, state) || !out->renderer ||
-+			!wlr_renderer_is_vk(out->renderer)) return NULL;
-+	struct wlr_scene_node *base = NULL;
-+	for (int i = 0; i < count; i++) {
-+		struct render_list_entry *e = &list[i];
-+		if (e->node->type != WLR_SCENE_NODE_BUFFER || e->x != data->logical.x ||
-+				e->y != data->logical.y) continue;
-+		struct wlr_scene_buffer *b = wlr_scene_buffer_from_node(e->node);
-+		if (!b->buffer || b->opacity != 1.0f ||
-+				b->transfer_function != WLR_COLOR_TRANSFER_FUNCTION_GAMMA22 ||
-+				b->primaries != WLR_COLOR_NAMED_PRIMARIES_SRGB) continue;
-+		if (!((b->color_encoding == WLR_COLOR_ENCODING_NONE && b->color_range == WLR_COLOR_RANGE_NONE) ||
-+				(b->color_encoding == WLR_COLOR_ENCODING_IDENTITY && b->color_range == WLR_COLOR_RANGE_FULL))) continue;
-+		int width, height;
-+		scene_node_get_size(e->node, &width, &height);
-+		pixman_box32_t box = {0, 0, width, height};
-+		if (width != data->logical.width || height != data->logical.height ||
-+				(!b->buffer_is_opaque && pixman_region32_contains_rectangle(&b->opaque_region, &box) != PIXMAN_REGION_IN)) continue;
-+		struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(b);
-+		if (!ss) continue;
-+		// scene/surface.c supplies gamma22/sRGB defaults for untagged clients.
-+		// Only an explicit, current Wayland description qualifies.
-+		const struct wlr_image_description_v1_data *tag =
-+			wlr_surface_get_image_description_v1_data(ss->surface);
-+		if (!tag || tag->tf_named != WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22 ||
-+				tag->primaries_named != WP_COLOR_MANAGER_V1_PRIMARIES_SRGB) continue;
-+		struct wlr_xdg_toplevel *xdg = wlr_xdg_toplevel_try_from_wlr_surface(ss->surface);
-+		bool fullscreen = xdg && xdg->current.fullscreen;
-+#if WLR_HAS_XWAYLAND
-+		struct wlr_xwayland_surface *x = wlr_xwayland_surface_try_from_wlr_surface(ss->surface);
-+		fullscreen |= x && x->fullscreen;
-+#endif
-+		struct wlr_dmabuf_attributes fb;
-+		if (!fullscreen || !wlr_buffer_get_dmabuf(b->buffer, &fb) ||
-+				(fb.format != DRM_FORMAT_XRGB8888 && fb.format != DRM_FORMAT_ARGB8888 &&
-+				fb.format != DRM_FORMAT_XRGB2101010 && fb.format != DRM_FORMAT_ARGB2101010)) continue;
-+		if (base) return NULL; // ambiguous, including a second fullscreen client
-+		base = e->node;
-+	}
-+	return base;
-+#else
-+	return NULL;
-+#endif
-+}
-+
- static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum,
- 		const struct wlr_color_luminances *dst_lum) {
- 	return (dst_lum->reference / src_lum->reference) * (src_lum->max / dst_lum->max);
-@@ -1537,6 +1594,13 @@
- 		wlr_color_transfer_function_get_default_luminance(
- 			WLR_COLOR_TRANSFER_FUNCTION_SRGB, &srgb_lum);
- 		float luminance_multiplier = get_luminance_multiplier(&src_lum, &srgb_lum);
-+		bool odin_hdr = data->odin_hdr_base == node;
-+		if (odin_hdr) {
-+			struct wlr_color_luminances pq;
-+			wlr_color_transfer_function_get_default_luminance(WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ, &pq);
-+			// The normal output shader scales scene-linear white by PQ.reference / 10000.
-+			luminance_multiplier = 650.f / pq.reference;
-+		}
- 
- 		wlr_render_pass_add_texture(data->render_pass, &(struct wlr_render_texture_options) {
- 			.texture = texture,
-@@ -1549,7 +1613,7 @@
- 			.blend_mode = !data->output->scene->calculate_visibility ||
- 					!pixman_region32_empty(&opaque) ?
- 				WLR_RENDER_BLEND_MODE_PREMULTIPLIED : WLR_RENDER_BLEND_MODE_NONE,
--			.transfer_function = scene_buffer->transfer_function,
-+			.transfer_function = odin_hdr ? ODIN_TEXTURE_GAMMA22_650 : scene_buffer->transfer_function,
- 			.primaries = scene_buffer->primaries != 0 ? &primaries : NULL,
- 			.color_encoding = scene_buffer->color_encoding,
- 			.color_range = scene_buffer->color_range,
-@@ -2149,7 +2213,7 @@
- 	}
- 
- 	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
--	if (!color_management_is_scanout_allowed(img_desc, buffer)) {
-+	if (data->odin_hdr_base != node && !color_management_is_scanout_allowed(img_desc, buffer)) {
- 		return SCANOUT_INELIGIBLE;
- 	}
- 
-@@ -2200,6 +2264,7 @@
- 	}
- 
- 	wlr_output_state_set_buffer(&pending, wlr_buffer);
-+	if (data->odin_hdr_base == node) pending.committed |= OUTPUT_ODIN_DSI_HDR_LUT;
- 	if (odin_rotation) {
- 		// transform_output_box already produced the physical KMS rectangle.
- 		// Accept native 1:1 and TEST_ONLY-validated hardware-scaled
-@@ -2458,6 +2523,13 @@
- 
- 	struct render_list_entry *list_data = list_con.render_list->data;
- 	int list_len = list_con.render_list->size / sizeof(*list_data);
-+	if (!options->color_transform && !scene_output->gamma_lut_color_transform &&
-+			!(state->committed & WLR_OUTPUT_STATE_LAYERS)) {
-+		render_data.odin_hdr_base = odin_hdr_base(&render_data, list_data, list_len, state);
-+	}
-+	bool hdr_base = render_data.odin_hdr_base != NULL;
-+	if (hdr_base != scene_output->odin_hdr_had_base) scene_output_damage_whole(scene_output);
-+	scene_output->odin_hdr_had_base = hdr_base;
- 
- 	if (debug_damage == WLR_SCENE_DEBUG_DAMAGE_RERENDER) {
- 		scene_output_damage_whole(scene_output);
-diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
---- a/include/wlr/types/wlr_scene.h
-+++ b/include/wlr/types/wlr_scene.h
-@@ -270,6 +270,7 @@
- 		uint64_t in_point;
- 		struct wlr_drm_syncobj_timeline *out_timeline;
- 		uint64_t out_point;
-+		bool odin_hdr_had_base;
- 	} WLR_PRIVATE;
- };
- 
 diff --git a/backend/drm/odin_dsi_hdr.h b/backend/drm/odin_dsi_hdr.h
 new file mode 100644
 --- /dev/null
 +++ b/backend/drm/odin_dsi_hdr.h
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,199 @@
 +/* Experiment for wlroots 0.20.2 + Aurora's rotation patch. Included only
 + * after atomic_add() in atomic.c; no public ABI or install-time hook. */
 +#ifndef DRM_MODE_OBJECT_COLOROP
@@ -410,6 +154,8 @@ new file mode 100644
 +
 +bool drm_output_odin_hdr_ready(struct wlr_output *out, const struct wlr_output_state *state) {
 +	const char *gate = getenv("WLR_ODIN_DSI_HDR"), *nits = getenv("ARMADA_HDR_NITS");
++	const char *native = getenv("WLR_ODIN_DSI_NATIVE_HDR");
++	if (native && !strcmp(native, "1")) return false;
 +	if (!gate || strcmp(gate, "1") || !nits || strcmp(nits, "650") ||
 +			!wlr_output_is_drm(out) || !out->name || strcmp(out->name, "DSI-1")) return false;
 +	struct wlr_drm_connector *conn = wl_container_of(out, conn, output);
@@ -582,6 +328,185 @@ new file mode 100644
 +		atomic_add(atom, pl->id, pl->props.color_pipeline, 0);
 +	}
 +}
+diff --git a/backend/drm/odin_dsi_native.h b/backend/drm/odin_dsi_native.h
+new file mode 100644
+--- /dev/null
++++ b/backend/drm/odin_dsi_native.h
+@@ -0,0 +1,174 @@
++/* Native encoded internal-panel experiment, independent of standard PQ output.
++ * Included in atomic.c after odin_dsi_hdr.h. No connector signaling or modeset. */
++#include "odin_native_policy.h"
++
++static enum odin_native_kind odin_native_flag_kind(uint32_t bits) {
++	switch(bits & OUTPUT_ODIN_NATIVE_LUT) {
++	case OUTPUT_ODIN_NATIVE_UNIFORM:return ODIN_NATIVE_UNIFORM;
++	case OUTPUT_ODIN_NATIVE_PQ:return ODIN_NATIVE_PQ;
++	case OUTPUT_ODIN_NATIVE_SRGB:return ODIN_NATIVE_SRGB;
++	case OUTPUT_ODIN_NATIVE_G22_709:return ODIN_NATIVE_G22_709;
++	default:return ODIN_NATIVE_NONE;
++	}
++}
++bool drm_output_odin_native_ready(struct wlr_output *out,const struct wlr_output_state *state) {
++	const char *gate=getenv("WLR_ODIN_DSI_NATIVE_HDR"),*nits=getenv("ARMADA_HDR_NITS");
++	const char *standard=getenv("WLR_ODIN_DSI_HDR");
++	if(standard && !strcmp(standard,"1")) return false;
++	if(!gate || strcmp(gate,"1") || !nits || strcmp(nits,"650") ||
++			!wlr_output_is_drm(out) || !out->name || strcmp(out->name,"DSI-1")) return false;
++	struct wlr_drm_connector *conn=wl_container_of(out,conn,output);
++	struct wlr_drm_backend *drm=conn->backend;
++	if(drm->iface!=&atomic_iface || !drm->odin_color_pipeline_cap ||
++			!drm->odin_takeover_clean_done || drm->odin_stale_color_pipeline ||
++			drm->parent || drm->mgpu_renderer.wlr_rend || conn->lease ||
++			!conn->crtc || !conn->crtc->primary || out->non_desktop || !out->enabled ||
++			!odin_dsi_mode_ready(out->width,out->height,out->refresh) ||
++			conn->props.hdr_output_metadata || conn->hdr_output_metadata || conn->colorspace ||
++			!conn->crtc->primary->props.color_pipeline ||
++			(state->committed & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED |
++			WLR_OUTPUT_STATE_IMAGE_DESCRIPTION | WLR_OUTPUT_STATE_COLOR_TRANSFORM |
++			WLR_OUTPUT_STATE_LAYERS | OUTPUT_ODIN_DSI_HDR_LUT)) ||
++			output_pending_image_description(out,state)) return false;
++	struct wlr_drm_connector *other;
++	wl_list_for_each(other,&drm->connectors,link) {
++		if(other->lease || (other!=conn && other->output.enabled)) return false;
++	}
++	// Same upstream profile conditions: exact Odin SM8750 board, internal
++	// connected DSI and no physical EDID. No PQ or synthesized EDID claims.
++	drmModeConnector *current=drmModeGetConnectorCurrent(drm->fd,conn->id);
++	bool internal=current && current->connector_type==DRM_MODE_CONNECTOR_DSI &&
++		current->connection==DRM_MODE_CONNECTED;
++	if(current) drmModeFreeConnector(current);
++	uint64_t edid=0;
++	if(!internal || (conn->props.edid && (!get_drm_prop(drm->fd,conn->id,conn->props.edid,&edid) || edid))) return false;
++	if(!drm->odin_hdr_board_checked) {
++		drmVersionPtr ver=drmGetVersion(drm->fd);
++		drm->odin_hdr_board=ver && ver->name_len==3 && !memcmp(ver->name,"msm",3) && odin_board();
++		if(ver) drmFreeVersion(ver);
++		drm->odin_hdr_board_checked=true;
++	}
++	return drm->odin_hdr_board;
++}
++static bool odin_native_trusted_dir(int fd) {
++	struct stat s;
++	return fd>=0 && !fstat(fd,&s) && S_ISDIR(s.st_mode) && !s.st_uid && !(s.st_mode&022);
++}
++static int odin_native_open(enum odin_native_kind kind) {
++	const char *name=odin_native_file(kind);
++	if(!name) return -1;
++	const char *const parts[]={"etc","aurora","odin3"};
++	int dir=open("/",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
++	for(size_t i=0;i<3;i++) {
++		if(!odin_native_trusted_dir(dir)) {if(dir>=0)close(dir);return -1;}
++		int next=openat(dir,parts[i],O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
++		close(dir);dir=next;
++	}
++	if(!odin_native_trusted_dir(dir)) {if(dir>=0)close(dir);return -1;}
++	int fd=openat(dir,name,O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
++	close(dir);return fd;
++}
++static bool odin_native_cache(struct wlr_drm_backend *drm,struct wlr_drm_plane *pl,enum odin_native_kind kind) {
++	if(kind<=ODIN_NATIVE_NONE || kind>=ODIN_NATIVE_COUNT) return false;
++	uint32_t *blobs=pl->odin_native_blob[kind-1];
++	if(blobs[0] && blobs[1]) return true;
++	struct odin_op ops[2];
++	if(!odin_find_pair(drm->fd,pl,ops)) return false;
++	if(pl->odin_native_op[0] &&
++		(pl->odin_native_op[0]!=ops[0].id || pl->odin_native_op[1]!=ops[1].id ||
++		 pl->odin_native_data[0]!=ops[0].data || pl->odin_native_data[1]!=ops[1].data ||
++		 pl->odin_native_bypass[0]!=ops[0].bypass || pl->odin_native_bypass[1]!=ops[1].bypass)) return false;
++	const uint16_t endian=1;
++	if(*(const uint8_t *)&endian!=1) return false;
++	int fd=odin_native_open(kind);
++	if(fd<0) return false;
++	struct stat before,after;
++	bool safe=!fstat(fd,&before) && S_ISREG(before.st_mode) && !before.st_uid &&
++		before.st_nlink==1 && !(before.st_mode&022) &&
++		before.st_size==(off_t)(ODIN_ENTRIES*sizeof(struct odin_rgb));
++	FILE *f=safe?fdopen(fd,"rb"):NULL;
++	if(!f){close(fd);return false;}
++	struct odin_rgb *lut=calloc(ODIN_ENTRIES,sizeof(*lut));
++	bool ok=lut && fread(lut,sizeof(*lut),ODIN_ENTRIES,f)==ODIN_ENTRIES &&
++		fgetc(f)==EOF && !ferror(f) && !fstat(fd,&after) &&
++		before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
++		before.st_size==after.st_size && before.st_mode==after.st_mode &&
++		before.st_uid==after.st_uid && before.st_nlink==after.st_nlink &&
++		before.st_mtim.tv_sec==after.st_mtim.tv_sec && before.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
++		before.st_ctim.tv_sec==after.st_ctim.tv_sec && before.st_ctim.tv_nsec==after.st_ctim.tv_nsec &&
++		odin_native_tables(lut,ODIN_ENTRIES,kind);
++	fclose(f);
++	uint32_t ids[2]={0};
++	if(ok) ok=!drmModeCreatePropertyBlob(drm->fd,lut,ODIN_1D*sizeof(*lut),&ids[0]) &&
++		!drmModeCreatePropertyBlob(drm->fd,lut+ODIN_1D,ODIN_3D*sizeof(*lut),&ids[1]);
++	free(lut);
++	if(!ok){for(size_t i=0;i<2;i++) if(ids[i]) drmModeDestroyPropertyBlob(drm->fd,ids[i]);return false;}
++	for(size_t i=0;i<2;i++){
++		pl->odin_native_op[i]=ops[i].id;pl->odin_native_data[i]=ops[i].data;
++		pl->odin_native_bypass[i]=ops[i].bypass;blobs[i]=ids[i];
++	}
++	return true;
++}
++static bool odin_native_snapshot(struct wlr_drm_backend *drm,struct wlr_drm_plane *pl,
++		uint64_t *head,uint64_t data[2],uint64_t bypass[2]) {
++	if(!get_drm_prop(drm->fd,pl->id,pl->props.color_pipeline,head)) return false;
++	for(size_t i=0;i<2;i++) {
++		drmModeObjectProperties *p=drmModeObjectGetProperties(drm->fd,pl->odin_native_op[i],DRM_MODE_OBJECT_COLOROP);
++		if(!p) return false;
++		unsigned found=0;
++		for(uint32_t j=0;j<p->count_props;j++){
++			if(p->props[j]==pl->odin_native_data[i]) {data[i]=p->prop_values[j];found|=1;}
++			if(p->props[j]==pl->odin_native_bypass[i]) {bypass[i]=p->prop_values[j];found|=2;}
++		}
++		drmModeFreeObjectProperties(p);
++		if(found!=3) return false;
++	}
++	return true;
++}
++static void odin_set_native_pipeline(struct atomic *atom,struct wlr_drm_connector_state *s) {
++	struct wlr_drm_connector *conn=s->connector;
++	struct wlr_drm_backend *drm=conn->backend;
++	struct wlr_drm_plane *pl=conn->crtc->primary;
++	uint32_t changed=s->base->committed;
++	enum odin_native_kind requested=odin_native_flag_kind(changed),prior=pl->odin_native_kind;
++	bool replaced=changed & (WLR_OUTPUT_STATE_BUFFER | WLR_OUTPUT_STATE_MODE |
++		WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_COLOR_TRANSFORM |
++		WLR_OUTPUT_STATE_IMAGE_DESCRIPTION | WLR_OUTPUT_STATE_LAYERS);
++	enum odin_native_kind want=s->active?(requested?requested:replaced?ODIN_NATIVE_NONE:prior):ODIN_NATIVE_NONE;
++	if((changed&OUTPUT_ODIN_NATIVE_LUT) && (!requested || !want)) {atom->failed=true;return;}
++	if(want && !drm_output_odin_native_ready(&conn->output,s->base)) {
++		if(requested) {atom->failed=true;return;}
++		want=ODIN_NATIVE_NONE;
++	}
++	if(want && !odin_native_cache(drm,pl,want)) {atom->failed=true;return;}
++	if(!want && !prior) return;
++	uint64_t head=0,data[2]={0},bypass[2]={0};
++	if(!odin_native_snapshot(drm,pl,&head,data,bypass)) {atom->failed=true;return;}
++	if(prior) {
++		if(!odin_native_owns(head,data,bypass,pl->odin_native_op[0],pl->odin_native_blob[prior-1])) {
++			// An external state no longer belongs to us. Do not touch it.
++			if(want) atom->failed=true;
++			return;
++		}
++		memcpy(s->odin_native_saved_bypass,pl->odin_native_saved_bypass,sizeof(s->odin_native_saved_bypass));
++	}else{
++		if(!odin_native_unoccupied(head,data,bypass)){atom->failed=true;return;}
++		for(size_t i=0;i<2;i++)s->odin_native_saved_bypass[i]=bypass[i]!=0;
++	}
++	s->odin_native_kind=want;
++	if(want==prior)return;
++	s->odin_native_change=true;
++	if(want){
++		for(size_t i=0;i<2;i++){
++			atomic_add(atom,pl->odin_native_op[i],pl->odin_native_data[i],pl->odin_native_blob[want-1][i]);
++			atomic_add(atom,pl->odin_native_op[i],pl->odin_native_bypass[i],0);
++		}
++		atomic_add(atom,pl->id,pl->props.color_pipeline,pl->odin_native_op[0]);
++	}else{
++		for(size_t i=0;i<2;i++){
++			atomic_add(atom,pl->odin_native_op[i],pl->odin_native_data[i],0);
++			atomic_add(atom,pl->odin_native_op[i],pl->odin_native_bypass[i],s->odin_native_saved_bypass[i]);
++		}
++		atomic_add(atom,pl->id,pl->props.color_pipeline,0);
++	}
++}
 diff --git a/backend/drm/odin_hdr_policy.h b/backend/drm/odin_hdr_policy.h
 new file mode 100644
 --- /dev/null
@@ -627,16 +552,361 @@ new file mode 100644
 +}
 +
 +#endif
+diff --git a/backend/drm/odin_native_policy.h b/backend/drm/odin_native_policy.h
+new file mode 100644
+--- /dev/null
++++ b/backend/drm/odin_native_policy.h
+@@ -0,0 +1,96 @@
++/* Independent native-P3/D65/Gamma22 table identities. No DRM or I/O. */
++#ifndef ODIN_NATIVE_POLICY_H
++#define ODIN_NATIVE_POLICY_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include "odin_hdr_policy.h"
++
++#include "../../include/types/odin_native_source.h"
++
++static const char *odin_native_file(enum odin_native_kind k) {
++	switch (k) {
++	case ODIN_NATIVE_UNIFORM: return "uniform.lut";
++	case ODIN_NATIVE_PQ: return "pq2020-to-native.lut";
++	case ODIN_NATIVE_SRGB: return "srgb-to-native.lut";
++	case ODIN_NATIVE_G22_709: return "g22-709-to-native.lut";
++	default: return NULL;
++	}
++}
++static const char *odin_native_digest(enum odin_native_kind k) {
++	/* Reviewed model reference digests; release still requires byte parity
++	 * with the actual Rust generator. The old dsi650-pq.lut is not accepted. */
++	switch (k) {
++	case ODIN_NATIVE_UNIFORM: return "43cbac736fbf0758ce8a1c9692dc3ea9db4b7369e789ef2304ba728dd5981db1";
++	case ODIN_NATIVE_PQ: return "775d1f2f49780f729fe8bd24985c120ae065d907b0f9bd0afe5b5cb885de9d4a";
++	case ODIN_NATIVE_SRGB: return "448ac8086ca9110fb4d32b288d98a83e15a9ae86daf671920ac6c8e1ec74e727";
++	case ODIN_NATIVE_G22_709: return "be36f3559dec61e75ddef20e49060f85ae586124544f9d1aec6ec9bfc1563f4f";
++	default: return NULL;
++	}
++}
++
++static uint32_t odin_ror(uint32_t x, unsigned n) { return (x >> n) | (x << (32-n)); }
++static void odin_hash_block(uint32_t h[8], const uint8_t b[64]) {
++	static const uint32_t k[64] = {
++		0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
++		0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
++		0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
++		0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
++		0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
++		0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
++		0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
++		0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2 };
++	uint32_t w[64];
++	for (unsigned i=0;i<16;i++) {
++		w[i]=(uint32_t)b[4*i]<<24 | (uint32_t)b[4*i+1]<<16 | (uint32_t)b[4*i+2]<<8 | b[4*i+3];
++	}
++	for (unsigned i=16;i<64;i++) {
++		uint32_t s0=odin_ror(w[i-15],7)^odin_ror(w[i-15],18)^(w[i-15]>>3);
++		uint32_t s1=odin_ror(w[i-2],17)^odin_ror(w[i-2],19)^(w[i-2]>>10);
++		w[i]=w[i-16]+s0+w[i-7]+s1;
++	}
++	uint32_t a=h[0],c=h[2],e=h[4],g=h[6],bb=h[1],dd=h[3],ff=h[5],hh=h[7];
++	for (unsigned i=0;i<64;i++) {
++		uint32_t s1=odin_ror(e,6)^odin_ror(e,11)^odin_ror(e,25);
++		uint32_t t1=hh+s1+((e&ff)^(~e&g))+k[i]+w[i];
++		uint32_t s0=odin_ror(a,2)^odin_ror(a,13)^odin_ror(a,22);
++		uint32_t t2=s0+((a&bb)^(a&c)^(bb&c));
++		hh=g;g=ff;ff=e;e=dd+t1;dd=c;c=bb;bb=a;a=t1+t2;
++	}
++	h[0]+=a;h[1]+=bb;h[2]+=c;h[3]+=dd;h[4]+=e;h[5]+=ff;h[6]+=g;h[7]+=hh;
++}
++static void odin_sha256(const void *data, size_t n, char hex[65]) {
++	static const char digits[]="0123456789abcdef";
++	uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
++	const uint8_t *p=data;
++	uint64_t bits=(uint64_t)n*8;
++	while(n>=64){odin_hash_block(h,p);p+=64;n-=64;}
++	uint8_t tail[128]={0};
++	memcpy(tail,p,n);tail[n]=0x80;
++	size_t length=n<56?64:128;
++	for(unsigned i=0;i<8;i++) tail[length-1-i]=(uint8_t)(bits>>(i*8));
++	odin_hash_block(h,tail);
++	if(length==128) odin_hash_block(h,tail+64);
++	for(unsigned i=0;i<64;i++) hex[i]=digits[(h[i/8]>>(28-4*(i%8)))&15];
++	hex[64]=0;
++}
++static bool odin_native_tables(const struct odin_rgb *lut,size_t count,enum odin_native_kind kind) {
++	const char *digest=odin_native_digest(kind);
++	if(!digest || !lut || count!=ODIN_ENTRIES) return false;
++	for(size_t i=0;i<count;i++) if(lut[i].reserved) return false;
++	char hash[65];
++	odin_sha256(lut,count*sizeof(*lut),hash);
++	return !strcmp(hash,digest);
++}
++/* Do not write a pipeline owned by another caller. A disabled plane may
++ * still contain loaded external DATA; zero is required before acquisition. */
++static bool odin_native_unoccupied(uint64_t head,const uint64_t data[2],const uint64_t bypass[2]) {
++	return !head && !data[0] && !data[1] && bypass[0]<=1 && bypass[1]<=1;
++}
++static bool odin_native_owns(uint64_t head,const uint64_t data[2],const uint64_t bypass[2],
++		uint32_t ours,const uint32_t blobs[2]) {
++	return ours && head==ours && blobs[0] && blobs[1] &&
++		data[0]==blobs[0] && data[1]==blobs[1] && !bypass[0] && !bypass[1];
++}
++#endif
+diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
+--- a/include/backend/drm/drm.h
++++ b/include/backend/drm/drm.h
+@@ -22,6 +22,14 @@
+ };
+ 
+ struct wlr_drm_plane {
++	bool odin_hdr_probed, odin_hdr_bound;
++	uint32_t odin_hdr_op[2], odin_hdr_data[2], odin_hdr_bypass[2], odin_hdr_blob[2];
++	// Independent native-output cache. Applied kind and baseline are updated
++	// only by a successful, real atomic commit.
++	unsigned odin_native_kind;
++	bool odin_native_saved_bypass[2];
++	uint32_t odin_native_op[2], odin_native_data[2], odin_native_bypass[2];
++	uint32_t odin_native_blob[4][2];
+ 	uint32_t odin_rotations; // Allowed quarter turns, zero unless opted in
+ 	uint32_t odin_fail_streak; // Failed rotated attempts since success/cooldown
+ 	uint64_t odin_cooldown_until_ns; // CLOCK_MONOTONIC deadline before re-arming
+@@ -94,6 +102,7 @@
+ };
+ 
+ struct wlr_drm_backend {
++	bool odin_hdr_board_checked, odin_hdr_board;
+ 	struct wlr_backend backend;
+ 
+ 	struct wlr_drm_backend *parent;
+@@ -153,6 +162,9 @@
+ };
+ 
+ struct wlr_drm_connector_state {
++	bool odin_hdr_bound; // applied only after a successful non-TEST_ONLY commit
++	unsigned odin_native_kind;
++	bool odin_native_saved_bypass[2], odin_native_change;
+ 	struct wlr_drm_connector *connector;
+ 	const struct wlr_output_state *base;
+ 	bool active;
+diff --git a/include/render/color.h b/include/render/color.h
+--- a/include/render/color.h
++++ b/include/render/color.h
+@@ -4,6 +4,9 @@
+ #include <stdint.h>
+ #include <wlr/render/color.h>
+ #include <wlr/util/addon.h>
++
++// Private texture-draw selector. This is never advertised as a transfer function.
++#define ODIN_TEXTURE_GAMMA22_650 ((enum wlr_color_transfer_function)(1u << 22))
+ 
+ enum wlr_color_transform_type {
+ 	COLOR_TRANSFORM_INVERSE_EOTF,
+diff --git a/include/render/vulkan.h b/include/render/vulkan.h
+--- a/include/render/vulkan.h
++++ b/include/render/vulkan.h
+@@ -161,6 +161,7 @@
+ 	WLR_VK_TEXTURE_TRANSFORM_ST2084_PQ = 2,
+ 	WLR_VK_TEXTURE_TRANSFORM_GAMMA22 = 3,
+ 	WLR_VK_TEXTURE_TRANSFORM_BT1886 = 4,
++	WLR_VK_TEXTURE_TRANSFORM_ODIN_650 = 5,
+ };
+ 
+ enum wlr_vk_shader_source {
+diff --git a/include/types/odin_native_source.h b/include/types/odin_native_source.h
+new file mode 100644
+--- /dev/null
++++ b/include/types/odin_native_source.h
+@@ -0,0 +1,22 @@
++#ifndef ODIN_NATIVE_SOURCE_H
++#define ODIN_NATIVE_SOURCE_H
++#include <stdbool.h>
++enum odin_native_kind {
++	ODIN_NATIVE_NONE, ODIN_NATIVE_UNIFORM, ODIN_NATIVE_PQ,
++	ODIN_NATIVE_SRGB, ODIN_NATIVE_G22_709, ODIN_NATIVE_COUNT
++};
++enum odin_native_primaries { ODIN_PRIM_UNKNOWN, ODIN_PRIM_P3, ODIN_PRIM_709, ODIN_PRIM_2020 };
++enum odin_native_tf { ODIN_TF_UNKNOWN, ODIN_TF_G22, ODIN_TF_PQ, ODIN_TF_SRGB };
++static inline enum odin_native_kind odin_native_source(bool authorized, bool sole, bool tagged,
++		bool allow_untagged, bool default_709_g22, bool contradiction,
++		enum odin_native_primaries p, enum odin_native_tf tf) {
++	if (!authorized || !sole) return ODIN_NATIVE_NONE;
++	if (!tagged) return allow_untagged && default_709_g22 && !contradiction ?
++		ODIN_NATIVE_G22_709 : ODIN_NATIVE_NONE;
++	if (p == ODIN_PRIM_P3 && tf == ODIN_TF_G22) return ODIN_NATIVE_UNIFORM;
++	if (p == ODIN_PRIM_2020 && tf == ODIN_TF_PQ) return ODIN_NATIVE_PQ;
++	if (p == ODIN_PRIM_709 && tf == ODIN_TF_SRGB) return ODIN_NATIVE_SRGB;
++	if (p == ODIN_PRIM_709 && tf == ODIN_TF_G22) return ODIN_NATIVE_G22_709;
++	return ODIN_NATIVE_NONE;
++}
++#endif
+diff --git a/include/types/wlr_output.h b/include/types/wlr_output.h
+--- a/include/types/wlr_output.h
++++ b/include/types/wlr_output.h
+@@ -9,6 +9,15 @@
+ #define OUTPUT_ODIN_ROTATE_90 (1u << 29)
+ #define OUTPUT_ODIN_ROTATE_270 (1u << 30)
+ #define OUTPUT_ODIN_ROTATION (OUTPUT_ODIN_ROTATE_90 | OUTPUT_ODIN_ROTATE_270)
++
++#define OUTPUT_ODIN_DSI_HDR_LUT (1u << 28)
++#define OUTPUT_ODIN_NATIVE_UNIFORM (1u << 27)
++#define OUTPUT_ODIN_NATIVE_PQ (1u << 26)
++#define OUTPUT_ODIN_NATIVE_SRGB (1u << 25)
++#define OUTPUT_ODIN_NATIVE_G22_709 (1u << 24)
++#define OUTPUT_ODIN_NATIVE_LUT (OUTPUT_ODIN_NATIVE_UNIFORM | OUTPUT_ODIN_NATIVE_PQ | OUTPUT_ODIN_NATIVE_SRGB | OUTPUT_ODIN_NATIVE_G22_709)
++bool drm_output_odin_native_ready(struct wlr_output *output, const struct wlr_output_state *state);
++bool drm_output_odin_hdr_ready(struct wlr_output *output, const struct wlr_output_state *state);
+ 
+ bool drm_output_can_rotate_odin(struct wlr_output *output, uint32_t flag);
+ 
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -270,6 +270,8 @@
+ 		uint64_t in_point;
+ 		struct wlr_drm_syncobj_timeline *out_timeline;
+ 		uint64_t out_point;
++		bool odin_hdr_had_base;
++		uint32_t odin_native_last_flag;
+ 	} WLR_PRIVATE;
+ };
+ 
+@@ -597,6 +599,15 @@
+ 
+ struct wlr_scene_output_state_options {
+ 	struct wlr_scene_timer *timer;
++	/* Private compositor opt-in: the current authorized, focused game's
++	 * exact root surface, borrowed only for this build_state call. NULL
++	 * on unknown ownership, menus/OSK, focus loss, or non-game frames.
++	 * The compositor must damage/schedule output on eligibility changes.
++	 * Never use a client title, app_id or fullscreen alone as authorization. */
++	struct wlr_surface *odin_native_game_surface;
++	// Explicit per-launch user selection only; NULL current description
++	// is not proof of SDR or HDR. The default (false) never infers a tag.
++	bool odin_native_untagged_sdr;
+ 
+ 	/**
+ 	 * Color transform to apply before the output's color transform. Cannot be
+diff --git a/render/vulkan/pass.c b/render/vulkan/pass.c
+--- a/render/vulkan/pass.c
++++ b/render/vulkan/pass.c
+@@ -835,7 +835,9 @@
+ 
+ 	bool srgb_image_view = false;
+ 	enum wlr_vk_texture_transform tex_transform = 0;
+-	switch (tf) {
++	if (tf == ODIN_TEXTURE_GAMMA22_650) {
++		tex_transform = WLR_VK_TEXTURE_TRANSFORM_ODIN_650;
++	} else switch (tf) {
+ 	case WLR_COLOR_TRANSFER_FUNCTION_SRGB:
+ 		if (texture->using_mutable_srgb) {
+ 			tex_transform = WLR_VK_TEXTURE_TRANSFORM_IDENTITY;
+diff --git a/render/vulkan/shaders/texture.frag b/render/vulkan/shaders/texture.frag
+--- a/render/vulkan/shaders/texture.frag
++++ b/render/vulkan/shaders/texture.frag
+@@ -20,6 +20,23 @@
+ #define TEXTURE_TRANSFORM_ST2084_PQ 2
+ #define TEXTURE_TRANSFORM_GAMMA22 3
+ #define TEXTURE_TRANSFORM_BT1886 4
++#define TEXTURE_TRANSFORM_ODIN_650 5
++
++// Same neutral BT.2446-A inverse curve as Aurora's 100/650 Rust model.
++vec3 odin_expand(vec3 linear) {
++	float peak = max(max(linear.r, linear.g), linear.b);
++	if (peak <= 0.0) return vec3(0.0);
++	float sr = 32.0 * pow(0.01, 1.0 / 2.4);
++	float hr = 32.0 * pow(0.065, 1.0 / 2.4);
++	float c = log(1.0 + sr * pow(min(peak, 1.0), 1.0 / 2.4)) / log(1.0 + sr);
++	float code;
++	if (c <= 1.077 * 0.7399) code = c / 1.077;
++	else if (c >= 0.5 * (1.0 + 0.9909)) code = 2.0 * c - 1.0;
++	else code = clamp(2.0 * (0.6302 + c) / (2.7811 +
++		sqrt(max(0.0, 2.7811 * 2.7811 - 4.0 * 1.151 * (0.6302 + c)))), 0.7399, 0.9909);
++	float expanded = pow(max((exp(code * log(1.0 + hr)) - 1.0) / hr, 0.0), 2.4);
++	return clamp(linear / peak, 0.0, 1.0) * clamp(expanded, 0.0, 1.0);
++}
+ 
+ float srgb_channel_to_linear(float x) {
+ 	return mix(x / 12.92,
+@@ -78,6 +95,8 @@
+ 		rgb = pq_color_to_linear(rgb);
+ 	} else if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_GAMMA22) {
+ 		rgb = pow(rgb, vec3(2.2));
++	} else if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_ODIN_650) {
++		rgb = odin_expand(pow(clamp(rgb, 0.0, 1.0), vec3(2.2)));
+ 	} else if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_BT1886) {
+ 		rgb = bt1886_color_to_linear(rgb);
+ 	}
 diff --git a/tests/odin-dsi-hdr-policy.c b/tests/odin-dsi-hdr-policy.c
 new file mode 100644
 --- /dev/null
 +++ b/tests/odin-dsi-hdr-policy.c
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,100 @@
 +/* Standalone C11 test: no wlroots, DRM fd, dependencies or hardware. */
 +#include <assert.h>
 +#include "../backend/drm/odin_hdr_policy.h"
++#include "../backend/drm/odin_native_policy.h"
++
++
++static void native_policy_cases(void) {
++    char hash[65];
++    odin_sha256("abc", 3, hash);
++    assert(!strcmp(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
++    odin_sha256("", 0, hash);
++    assert(!strcmp(hash, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
++    const char *long_fixture="abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
++    odin_sha256(long_fixture,strlen(long_fixture),hash);
++    assert(!strcmp(hash,"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
++    for(int p=ODIN_PRIM_UNKNOWN;p<=ODIN_PRIM_2020;p++) {
++        for(int tf=ODIN_TF_UNKNOWN;tf<=ODIN_TF_SRGB;tf++) {
++            enum odin_native_kind want=ODIN_NATIVE_NONE;
++            if(p==ODIN_PRIM_P3 && tf==ODIN_TF_G22)want=ODIN_NATIVE_UNIFORM;
++            if(p==ODIN_PRIM_2020 && tf==ODIN_TF_PQ)want=ODIN_NATIVE_PQ;
++            if(p==ODIN_PRIM_709 && tf==ODIN_TF_SRGB)want=ODIN_NATIVE_SRGB;
++            if(p==ODIN_PRIM_709 && tf==ODIN_TF_G22)want=ODIN_NATIVE_G22_709;
++            assert(odin_native_source(true,true,true,true,true,false,p,tf)==want);
++            assert(odin_native_source(false,true,true,true,true,false,p,tf)==ODIN_NATIVE_NONE);
++            assert(odin_native_source(true,false,true,true,true,false,p,tf)==ODIN_NATIVE_NONE);
++        }
++    }
++    for(int bits=0;bits<32;bits++) {
++        bool authorized=bits&1, sole=bits&2, allow=bits&4, defaults=bits&8, conflict=bits&16;
++        enum odin_native_kind want=(authorized&&sole&&allow&&defaults&&!conflict)?ODIN_NATIVE_G22_709:ODIN_NATIVE_NONE;
++        assert(odin_native_source(authorized,sole,false,allow,defaults,conflict,ODIN_PRIM_UNKNOWN,ODIN_TF_UNKNOWN)==want);
++    }
++    // Explicit conflicting/unsupported source must not silently take SDR fallback.
++    assert(odin_native_source(true,true,true,true,true,false,ODIN_PRIM_2020,ODIN_TF_G22)==ODIN_NATIVE_NONE);
++    uint64_t data[2]={0}, bypass[2]={1,0};
++    uint32_t blobs[2]={88,99};
++    assert(odin_native_unoccupied(0,data,bypass));
++    assert(!odin_native_unoccupied(7,data,bypass));
++    data[0]=88; data[1]=99; bypass[0]=0;
++    assert(!odin_native_unoccupied(0,data,bypass));
++    assert(odin_native_owns(7,data,bypass,7,blobs));
++    assert(!odin_native_owns(6,data,bypass,7,blobs));
++    data[1]=100; assert(!odin_native_owns(7,data,bypass,7,blobs));data[1]=99;
++    bypass[1]=1; assert(!odin_native_owns(7,data,bypass,7,blobs));
++    static struct odin_rgb fake[ODIN_ENTRIES];
++    assert(sizeof(fake)==82720);
++    for(int k=ODIN_NATIVE_UNIFORM;k<ODIN_NATIVE_COUNT;k++) {
++        assert(strlen(odin_native_digest(k))==64);
++        assert(odin_native_file(k));
++        assert(!odin_native_tables(fake,ODIN_ENTRIES,k));
++        assert(!odin_native_tables(fake,ODIN_ENTRIES-1,k));
++        fake[0].reserved=1;
++        assert(!odin_native_tables(fake,ODIN_ENTRIES,k));
++        fake[0].reserved=0;
++        for(int other=k+1;other<ODIN_NATIVE_COUNT;other++) {
++            assert(strcmp(odin_native_file(k),odin_native_file(other)));
++            assert(strcmp(odin_native_digest(k),odin_native_digest(other)));
++        }
++    }
++    assert(!odin_native_file(ODIN_NATIVE_NONE));
++    assert(!odin_native_digest(ODIN_NATIVE_NONE));
++}
 +
 +int main(void) {
++    native_policy_cases();
 +	assert(odin_dsi_mode_ready(1080, 1920, 120000));
 +	assert(!odin_dsi_mode_ready(1080, 1920, 0));
 +	assert(!odin_dsi_mode_ready(1080, 1920, 60000));
@@ -672,3 +942,249 @@ new file mode 100644
 +	assert(!odin_valid_tables(table, ODIN_ENTRIES));
 +	return 0;
 +}
+diff --git a/types/output/state.c b/types/output/state.c
+--- a/types/output/state.c
++++ b/types/output/state.c
+@@ -79,7 +79,7 @@
+ 
+ void wlr_output_state_set_buffer(struct wlr_output_state *state,
+ 		struct wlr_buffer *buffer) {
+-	state->committed &= ~OUTPUT_ODIN_ROTATION;
++	state->committed &= ~(OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT);
+ 	state->committed |= WLR_OUTPUT_STATE_BUFFER;
+ 	wlr_buffer_unlock(state->buffer);
+ 	state->buffer = wlr_buffer_lock(buffer);
+@@ -145,7 +145,7 @@
+ bool wlr_output_state_copy(struct wlr_output_state *dst,
+ 		const struct wlr_output_state *src) {
+ 	struct wlr_output_state copy = *src;
+-	copy.committed &= ~(WLR_OUTPUT_STATE_BUFFER | OUTPUT_ODIN_ROTATION |
++	copy.committed &= ~(WLR_OUTPUT_STATE_BUFFER | OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT |
+ 		WLR_OUTPUT_STATE_DAMAGE |
+ 		WLR_OUTPUT_STATE_WAIT_TIMELINE |
+ 		WLR_OUTPUT_STATE_SIGNAL_TIMELINE |
+@@ -162,7 +162,7 @@
+ 
+ 	if (src->committed & WLR_OUTPUT_STATE_BUFFER) {
+ 		wlr_output_state_set_buffer(&copy, src->buffer);
+-		copy.committed |= src->committed & OUTPUT_ODIN_ROTATION;
++		copy.committed |= src->committed & (OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT);
+ 		copy.buffer_src_box = src->buffer_src_box;
+ 		copy.buffer_dst_box = src->buffer_dst_box;
+ 	}
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -17,12 +17,19 @@
+ #include <wlr/util/transform.h>
+ #include "render/color.h"
+ #include "types/wlr_output.h"
++#include "types/odin_native_source.h"
+ #include "types/wlr_scene.h"
+ #include "util/array.h"
+ #include "util/env.h"
+ #include "util/time.h"
+ 
+ #include <wlr/config.h>
++#if WLR_HAS_DRM_BACKEND && WLR_HAS_VULKAN_RENDERER
++#include <drm_fourcc.h>
++#include <wlr/render/vulkan.h>
++#include <wlr/types/wlr_buffer.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#endif
+ 
+ #if WLR_HAS_XWAYLAND
+ #include <wlr/xwayland/xwayland.h>
+@@ -329,6 +336,8 @@
+ 	int trans_width, trans_height;
+ 
+ 	struct wlr_scene_output *output;
++	struct wlr_scene_node *odin_hdr_base; // non-owning within this render pass
++	uint32_t odin_native_flag; // only for the sole verified direct-scanout entry
+ 
+ 	struct wlr_render_pass *render_pass;
+ 	pixman_region32_t damage;
+@@ -1443,6 +1452,121 @@
+ 	int x, y;
+ };
+ 
++// Only one full-output, opaque, explicitly tagged SDR client may be converted.
++static struct wlr_scene_node *odin_hdr_base(const struct render_data *data,
++		struct render_list_entry *list, int count, const struct wlr_output_state *state) {
++#if WLR_HAS_DRM_BACKEND && WLR_HAS_VULKAN_RENDERER
++	struct wlr_output *out = data->output->output;
++	if (!drm_output_odin_hdr_ready(out, state) || !out->renderer ||
++			!wlr_renderer_is_vk(out->renderer)) return NULL;
++	struct wlr_scene_node *base = NULL;
++	for (int i = 0; i < count; i++) {
++		struct render_list_entry *e = &list[i];
++		if (e->node->type != WLR_SCENE_NODE_BUFFER || e->x != data->logical.x ||
++				e->y != data->logical.y) continue;
++		struct wlr_scene_buffer *b = wlr_scene_buffer_from_node(e->node);
++		if (!b->buffer || b->opacity != 1.0f ||
++				b->transfer_function != WLR_COLOR_TRANSFER_FUNCTION_GAMMA22 ||
++				b->primaries != WLR_COLOR_NAMED_PRIMARIES_SRGB) continue;
++		if (!((b->color_encoding == WLR_COLOR_ENCODING_NONE && b->color_range == WLR_COLOR_RANGE_NONE) ||
++				(b->color_encoding == WLR_COLOR_ENCODING_IDENTITY && b->color_range == WLR_COLOR_RANGE_FULL))) continue;
++		int width, height;
++		scene_node_get_size(e->node, &width, &height);
++		pixman_box32_t box = {0, 0, width, height};
++		if (width != data->logical.width || height != data->logical.height ||
++				(!b->buffer_is_opaque && pixman_region32_contains_rectangle(&b->opaque_region, &box) != PIXMAN_REGION_IN)) continue;
++		struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(b);
++		if (!ss) continue;
++		// scene/surface.c supplies gamma22/sRGB defaults for untagged clients.
++		// Only an explicit, current Wayland description qualifies.
++		const struct wlr_image_description_v1_data *tag =
++			wlr_surface_get_image_description_v1_data(ss->surface);
++		if (!tag || tag->tf_named != WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22 ||
++				tag->primaries_named != WP_COLOR_MANAGER_V1_PRIMARIES_SRGB) continue;
++		struct wlr_xdg_toplevel *xdg = wlr_xdg_toplevel_try_from_wlr_surface(ss->surface);
++		bool fullscreen = xdg && xdg->current.fullscreen;
++#if WLR_HAS_XWAYLAND
++		struct wlr_xwayland_surface *x = wlr_xwayland_surface_try_from_wlr_surface(ss->surface);
++		fullscreen |= x && x->fullscreen;
++#endif
++		struct wlr_dmabuf_attributes fb;
++		if (!fullscreen || !wlr_buffer_get_dmabuf(b->buffer, &fb) ||
++				(fb.format != DRM_FORMAT_XRGB8888 && fb.format != DRM_FORMAT_ARGB8888 &&
++				fb.format != DRM_FORMAT_XRGB2101010 && fb.format != DRM_FORMAT_ARGB2101010)) continue;
++		if (base) return NULL; // ambiguous, including a second fullscreen client
++		base = e->node;
++	}
++	return base;
++#else
++	return NULL;
++#endif
++}
++
++// Native path never follows the PQ output shader or changes output signaling.
++// With no actual compositor authorization or current description, it stays off.
++static uint32_t odin_native_scanout(const struct render_data *data,
++		struct render_list_entry *list,int count,const struct wlr_output_state *state,
++		struct wlr_surface *authorized, bool untagged_sdr) {
++#if WLR_HAS_DRM_BACKEND && WLR_HAS_VULKAN_RENDERER
++	if(!authorized || count!=1 || !drm_output_odin_native_ready(data->output->output,state)) return 0;
++	struct render_list_entry *e=&list[0];
++	if(e->node->type!=WLR_SCENE_NODE_BUFFER || e->x!=data->logical.x || e->y!=data->logical.y) return 0;
++	struct wlr_scene_buffer *b=wlr_scene_buffer_from_node(e->node);
++	struct wlr_scene_surface *ss=wlr_scene_surface_try_from_buffer(b);
++	if(!ss || !b->buffer || b->opacity!=1.0f) return 0;
++	struct wlr_surface *actual=ss->surface;
++	if(wlr_surface_get_root_surface(actual)!=authorized ||
++		!actual->resource || !authorized->resource ||
++		wl_resource_get_client(actual->resource)!=wl_resource_get_client(authorized->resource)) return 0;
++	int width,height;
++	scene_node_get_size(e->node,&width,&height);
++	pixman_box32_t box={0,0,width,height};
++	if(width!=data->logical.width || height!=data->logical.height ||
++			(!b->buffer_is_opaque && pixman_region32_contains_rectangle(&b->opaque_region,&box)!=PIXMAN_REGION_IN)) return 0;
++	if(!((b->color_encoding==WLR_COLOR_ENCODING_NONE && b->color_range==WLR_COLOR_RANGE_NONE) ||
++		(b->color_encoding==WLR_COLOR_ENCODING_IDENTITY && b->color_range==WLR_COLOR_RANGE_FULL))) return 0;
++	struct wlr_xdg_toplevel *xdg=wlr_xdg_toplevel_try_from_wlr_surface(authorized);
++	bool full=xdg && xdg->current.fullscreen;
++#if WLR_HAS_XWAYLAND
++	struct wlr_xwayland_surface *x=wlr_xwayland_surface_try_from_wlr_surface(authorized);
++	full |= x && x->fullscreen;
++#endif
++	struct wlr_dmabuf_attributes fb;
++	if(!full || !wlr_buffer_get_dmabuf(b->buffer,&fb)) return 0;
++	bool ten=fb.format==DRM_FORMAT_XRGB2101010 || fb.format==DRM_FORMAT_ARGB2101010;
++	if(!ten && fb.format!=DRM_FORMAT_XRGB8888 && fb.format!=DRM_FORMAT_ARGB8888) return 0;
++	const struct wlr_image_description_v1_data *tag=wlr_surface_get_image_description_v1_data(actual);
++	enum odin_native_primaries p=ODIN_PRIM_UNKNOWN;
++	enum odin_native_tf tf=ODIN_TF_UNKNOWN;
++	bool default_709_g22=b->primaries==WLR_COLOR_NAMED_PRIMARIES_SRGB &&
++		b->transfer_function==WLR_COLOR_TRANSFER_FUNCTION_GAMMA22;
++	bool contradiction=actual!=authorized && wlr_surface_get_image_description_v1_data(authorized)!=NULL;
++	if(tag) {
++		if(tag->primaries_named==WP_COLOR_MANAGER_V1_PRIMARIES_SRGB &&
++			b->primaries==WLR_COLOR_NAMED_PRIMARIES_SRGB) p=ODIN_PRIM_709;
++		if(ten && tag->primaries_named==WP_COLOR_MANAGER_V1_PRIMARIES_BT2020 &&
++			b->primaries==WLR_COLOR_NAMED_PRIMARIES_BT2020) p=ODIN_PRIM_2020;
++		if(tag->tf_named==WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4 &&
++			b->transfer_function==WLR_COLOR_TRANSFER_FUNCTION_SRGB) tf=ODIN_TF_SRGB;
++		if(tag->tf_named==WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22 &&
++			b->transfer_function==WLR_COLOR_TRANSFER_FUNCTION_GAMMA22) tf=ODIN_TF_G22;
++		if(ten && tag->tf_named==WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ &&
++			b->transfer_function==WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ) tf=ODIN_TF_PQ;
++	}
++	switch(odin_native_source(true,true,tag!=NULL,untagged_sdr,default_709_g22,contradiction,p,tf)) {
++	case ODIN_NATIVE_PQ:return OUTPUT_ODIN_NATIVE_PQ;
++	case ODIN_NATIVE_SRGB:return OUTPUT_ODIN_NATIVE_SRGB;
++	case ODIN_NATIVE_G22_709:return OUTPUT_ODIN_NATIVE_G22_709;
++	default:break;
++	}
++	// The upstream 0.20.2 color manager does not admit Display P3. Keep this
++	// precise source branch dormant until a real current tag is supported.
++	// No P3 wlr enum/matrix exists in 0.20.2, so do not emit even the
++	// uniform flag until an upstream implementation can represent it.
++#endif
++	return 0;
++}
++
+ static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum,
+ 		const struct wlr_color_luminances *dst_lum) {
+ 	return (dst_lum->reference / src_lum->reference) * (src_lum->max / dst_lum->max);
+@@ -1537,6 +1661,13 @@
+ 		wlr_color_transfer_function_get_default_luminance(
+ 			WLR_COLOR_TRANSFER_FUNCTION_SRGB, &srgb_lum);
+ 		float luminance_multiplier = get_luminance_multiplier(&src_lum, &srgb_lum);
++		bool odin_hdr = data->odin_hdr_base == node;
++		if (odin_hdr) {
++			struct wlr_color_luminances pq;
++			wlr_color_transfer_function_get_default_luminance(WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ, &pq);
++			// The normal output shader scales scene-linear white by PQ.reference / 10000.
++			luminance_multiplier = 650.f / pq.reference;
++		}
+ 
+ 		wlr_render_pass_add_texture(data->render_pass, &(struct wlr_render_texture_options) {
+ 			.texture = texture,
+@@ -1549,7 +1680,7 @@
+ 			.blend_mode = !data->output->scene->calculate_visibility ||
+ 					!pixman_region32_empty(&opaque) ?
+ 				WLR_RENDER_BLEND_MODE_PREMULTIPLIED : WLR_RENDER_BLEND_MODE_NONE,
+-			.transfer_function = scene_buffer->transfer_function,
++			.transfer_function = odin_hdr ? ODIN_TEXTURE_GAMMA22_650 : scene_buffer->transfer_function,
+ 			.primaries = scene_buffer->primaries != 0 ? &primaries : NULL,
+ 			.color_encoding = scene_buffer->color_encoding,
+ 			.color_range = scene_buffer->color_range,
+@@ -2149,7 +2280,7 @@
+ 	}
+ 
+ 	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
+-	if (!color_management_is_scanout_allowed(img_desc, buffer)) {
++	if (!data->odin_native_flag && data->odin_hdr_base != node && !color_management_is_scanout_allowed(img_desc, buffer)) {
+ 		return SCANOUT_INELIGIBLE;
+ 	}
+ 
+@@ -2200,6 +2331,8 @@
+ 	}
+ 
+ 	wlr_output_state_set_buffer(&pending, wlr_buffer);
++	if (data->odin_hdr_base == node) pending.committed |= OUTPUT_ODIN_DSI_HDR_LUT;
++	pending.committed |= data->odin_native_flag;
+ 	if (odin_rotation) {
+ 		// transform_output_box already produced the physical KMS rectangle.
+ 		// Accept native 1:1 and TEST_ONLY-validated hardware-scaled
+@@ -2458,6 +2591,20 @@
+ 
+ 	struct render_list_entry *list_data = list_con.render_list->data;
+ 	int list_len = list_con.render_list->size / sizeof(*list_data);
++	if (!options->color_transform && !scene_output->gamma_lut_color_transform &&
++			!(state->committed & WLR_OUTPUT_STATE_LAYERS)) {
++		render_data.odin_hdr_base = odin_hdr_base(&render_data, list_data, list_len, state);
++	}
++	bool hdr_base = render_data.odin_hdr_base != NULL;
++	if (hdr_base != scene_output->odin_hdr_had_base) scene_output_damage_whole(scene_output);
++	scene_output->odin_hdr_had_base = hdr_base;
++	if(!hdr_base && !options->color_transform && !scene_output->gamma_lut_color_transform &&
++		!(state->committed & WLR_OUTPUT_STATE_LAYERS)) {
++		render_data.odin_native_flag=odin_native_scanout(&render_data,list_data,list_len,state,
++			options->odin_native_game_surface, options->odin_native_untagged_sdr);
++	}
++	if(render_data.odin_native_flag!=scene_output->odin_native_last_flag) scene_output_damage_whole(scene_output);
++	scene_output->odin_native_last_flag=render_data.odin_native_flag;
+ 
+ 	if (debug_damage == WLR_SCENE_DEBUG_DAMAGE_RERENDER) {
+ 		scene_output_damage_whole(scene_output);
