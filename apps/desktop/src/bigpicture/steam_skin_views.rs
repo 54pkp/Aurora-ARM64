@@ -3207,9 +3207,10 @@ mod tests {
         let data = ActiveTopSectionData { net_rate_text: "0".into(), peak_rate_text: "2".into(),
             disk_rate_text: "0".into(), throttle_text: None, net_bar: None, disk_bar: None,
             fallback_status: Some("Paused".into()), eta_text: None, paused: true };
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(top), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(top), ..Default::default() }, |ui| {
             paint_downloads_top_progress(ui.painter(), &layout, &data, true, 1.0, None, Some(21));
         });
+        output.textures_delta.clear();
         let status = layout.fallback_status_rect;
         assert_eq!(output.shapes.iter().filter(|x| matches!(&x.shape, Shape::Text(t)
             if t.galley.job.text == "Paused")).count(), 1);
