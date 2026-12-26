@@ -8732,7 +8732,7 @@ mod qa_state {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn record_keyboard_focus(ctx: &egui::Context, osk: &super::osk::OskState, visible: egui::Rect) {
         clear_keyboard_focus(ctx);
-        if osk.extended_popup().is_some() || !visible.is_finite() || !visible.is_positive() { return; }
+        if osk.has_extended_popup() || !visible.is_finite() || !visible.is_positive() { return; }
         let Some((id, (rect, place))) = osk.focus.current.zip(osk.focus.focused()) else { return; };
         if place != super::focus::Place::Page || !rect.is_finite() || !rect.intersect(visible).is_positive()
             || !ctx.read_response(id).is_some_and(|r| r.enabled() && r.interact_rect.intersect(visible).is_positive())
@@ -9364,6 +9364,12 @@ mod qa_state {
             ctx.run_ui(raw, |ui| {
                 keyboard.focus.current = Some(q);
                 let _ = osk::draw_overlay(&mut keyboard, ui, &::ui::Theme::default(), 1.0, screen, 2.8, "Insert text", OskInput::default());
+                record_keyboard_focus(ui.ctx(), &keyboard, screen);
+                assert!(ui.ctx().data(|d| d.get_temp::<KeyboardFocus>(keyboard_focus_key())).is_some());
+                assert!(keyboard.open_extended_popup(q, screen, 'a'));
+                record_keyboard_focus(ui.ctx(), &keyboard, screen);
+                assert!(take_keyboard_focus(ui.ctx()).is_none());
+                assert!(keyboard.extended_popup_cancel());
                 record_keyboard_focus(ui.ctx(), &keyboard, screen);
                 assert!(ui.ctx().data(|d| d.get_temp::<KeyboardFocus>(keyboard_focus_key())).is_some());
             }).textures_delta.clear();

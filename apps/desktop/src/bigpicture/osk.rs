@@ -359,6 +359,12 @@ impl OskState {
         self.ignore_pointer_release = true;
     }
 
+    /// Suppress the underlying focus witness without exposing the popup's text.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn has_extended_popup(&self) -> bool {
+        self.extended_popup.is_some()
+    }
+
     /// Return the currently open extended accented-character popup, if any.
     #[cfg(test)]
     pub(crate) fn extended_popup(&self) -> Option<&ExtendedKeysPopup> {
