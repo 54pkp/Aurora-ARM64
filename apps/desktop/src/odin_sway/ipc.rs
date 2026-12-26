@@ -237,6 +237,9 @@ const DEFAULT_LAUNCHER_APP_ID: &str = "SteamInRust";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StackingSelfHealPlan {
     workspace_id: Option<u64>,
+    workspace_output: Option<String>,
+    launcher_pid: Option<u32>,
+    launcher_app_id: String,
     verified_at_read: bool,
     pub(super) workspace_1_layout: Option<String>,
     pub(super) workspace_1_populated: bool,
@@ -395,6 +398,9 @@ pub(super) fn plan_workspace_stacking_self_heal(
     let Some(ws1) = active_workspace_one(tree) else {
         return StackingSelfHealPlan {
             workspace_id: None,
+            workspace_output: None,
+            launcher_pid,
+            launcher_app_id: launcher_app_id.to_owned(),
             verified_at_read: false,
             workspace_1_layout: None,
             workspace_1_populated: false,
@@ -424,7 +430,10 @@ pub(super) fn plan_workspace_stacking_self_heal(
 
     StackingSelfHealPlan {
         workspace_id: ws1["id"].as_u64(),
-        verified_at_read: stacked_scene(ws1),
+        workspace_output: ws1["output"].as_str().map(str::to_owned),
+        launcher_pid,
+        launcher_app_id: launcher_app_id.to_owned(),
+        verified_at_read: stacked_scene(ws1) && bordered_games.is_empty(),
         workspace_1_layout,
         workspace_1_populated,
         workspace_1_needs_stacking: !stacked_scene(ws1),
@@ -451,8 +460,15 @@ async fn apply_stacking_self_heal_plan<S: AsyncRead + AsyncWrite + Unpin>(
     if !all_accepted { return Ok(false); }
     if plan.commands.is_empty() { return Ok(plan.verified_at_read); }
     let fresh = window_tree(commands).await?;
-    Ok(active_workspace_one(&fresh).is_some_and(|ws|
-        ws["id"].as_u64() == plan.workspace_id && stacked_scene(ws)))
+    // Rebuild the read-only plan from the exact active output/workspace and
+    // original launcher identity. An ACK does not prove borders disappeared,
+    // and another output's otherwise healthy stack cannot satisfy this repair.
+    let observed = plan_workspace_stacking_self_heal(
+        &fresh, plan.launcher_pid, &plan.launcher_app_id,
+    );
+    Ok(observed.workspace_id == plan.workspace_id
+        && observed.workspace_output == plan.workspace_output
+        && observed.verified_at_read && observed.commands.is_empty())
 }
 
 fn stacking_drop_plan<F:Fn(u32)->Option<Process>>(tree:&Value,watch:&Watch<F>,drop:StackingDrop)
@@ -496,6 +512,19 @@ async fn repair_stacking_drop<F:Fn(u32)->Option<Process>,S:AsyncRead+AsyncWrite+
     Ok(verified)
 }
 
+#[derive(Debug)]
+pub(super) struct StackingSelfHealReceipt {
+    plan: StackingSelfHealPlan,
+    popup_accepted: bool,
+    layout_verified: bool,
+}
+
+impl StackingSelfHealReceipt {
+    fn verified(&self) -> bool {
+        self.popup_accepted && self.layout_verified
+    }
+}
+
 /// Idempotently enforce runtime-valid anti-split-screen Sway IPC invariants on
 /// startup/connect/reconnect:
 /// 1. `popup_during_fullscreen smart`
@@ -506,27 +535,27 @@ pub(super) async fn self_heal_compositor_layout<S: AsyncRead + AsyncWrite + Unpi
     commands: &mut S,
     launcher_pid: Option<u32>,
     launcher_app_id: &str,
-) -> Result<StackingSelfHealPlan> {
+) -> Result<StackingSelfHealReceipt> {
     debug_assert!(!super::command_toggles_dpms(SELF_HEAL_POPUP_CMD));
     let popup_reply = run_command(commands, SELF_HEAL_POPUP_CMD).await?;
-    if !popup_reply
+    let popup_accepted = popup_reply
         .as_array()
-        .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|r| r["success"] == true))
-    {
+        .is_some_and(|rows| rows.len() == 1 && rows[0]["success"] == true);
+    if !popup_accepted {
         eprintln!(
             "aurora-sway: self-heal command not applied ({SELF_HEAL_POPUP_CMD}): {popup_reply}"
         );
     }
     let tree = window_tree(commands).await?;
     let plan = plan_workspace_stacking_self_heal(&tree, launcher_pid, launcher_app_id);
-    let _ = apply_stacking_self_heal_plan(commands, &plan).await?;
-    Ok(plan)
+    let layout_verified = apply_stacking_self_heal_plan(commands, &plan).await?;
+    Ok(StackingSelfHealReceipt { plan, popup_accepted, layout_verified })
 }
 
 async fn initialize_ipc_session<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     commands: &mut S,
-) -> Result<StackingSelfHealPlan> {
+) -> Result<StackingSelfHealReceipt> {
     if request(stream, SUBSCRIBE, r#"["window","workspace","output"]"#).await?["success"] != true {
         return Err("window event subscription failed".into());
     }
@@ -716,7 +745,20 @@ impl Events<UnixStream> {
         if startup && !prepare_empty_workspace(&mut commands).await? {
             return Err("Odin startup: no verified empty stacked workspace 1".into());
         }
-        let _ = initialize_ipc_session(&mut stream, &mut commands).await?;
+        let receipt = initialize_ipc_session(&mut stream, &mut commands).await?;
+        // Before the launcher exists, the private compositor must actually
+        // accept popup-smart and still show the verified stacked workspace.
+        // On reconnect a live game may still be correcting an observed edge;
+        // retain observation without claiming success or forcing a retry loop.
+        if !receipt.verified() {
+            eprintln!(
+                "aurora-sway: RE8 layout gate unverified (popup_accepted={}, layout_verified={}, workspace={:?})",
+                receipt.popup_accepted, receipt.layout_verified, receipt.plan.workspace_id
+            );
+            if startup {
+                return Err("Odin startup: popup smart or stacked workspace readback unverified".into());
+            }
+        }
         Ok(Self {
             stream,
             commands,
@@ -4136,9 +4178,76 @@ mod tests {
         })
         .await
         .unwrap();
-        let plan = plan.unwrap();
-        assert!(plan.workspace_1_needs_stacking);
-        assert_eq!(plan.commands.len(), 2);
+        let receipt = plan.unwrap();
+        assert!(receipt.plan.workspace_1_needs_stacking);
+        assert_eq!(receipt.plan.commands.len(), 2);
+        assert!(receipt.popup_accepted);
+        assert!(!receipt.layout_verified && !receipt.verified());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w119_re8_part_e_launch_receipt_requires_popup_acceptance_and_exact_readback() {
+        let game = json!({
+            "type": "con", "id": 8, "pid": 201, "shell": "xwayland",
+            "window_properties": {"class": "steam_app_1299360"},
+            "border": "none", "visible": true,
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "nodes": [], "floating_nodes": []
+        });
+        let empty = ws1_tree("stacked", true, vec![]);
+        let mut bordered = game.clone();
+        bordered["border"] = json!("pixel");
+        let before = ws1_tree("stacked", false, vec![bordered]);
+        let healthy = ws1_tree("stacked", false, vec![game]);
+        let mut bad_border = healthy.clone();
+        bad_border["nodes"][1]["nodes"][0]["nodes"][0]["border"] = json!("pixel");
+        let mut half = healthy.clone();
+        half["nodes"][1]["nodes"][0]["nodes"][0]["rect"]["width"] = json!(960);
+        let mut moved = healthy.clone();
+        moved["nodes"][1]["name"] = json!("HEADLESS-1");
+        moved["nodes"][1]["nodes"][0]["output"] = json!("HEADLESS-1");
+        let mut reused = healthy.clone();
+        reused["nodes"][1]["nodes"][0]["id"] = json!(99);
+
+        // Popup ACK and layout readback are distinct; the command protocol
+        // must never retry or repair an unrelated workspace after a bad receipt.
+        for (popup, initial, after, border_ack, expected_layout, expected_gate) in [
+            (true, empty.clone(), None, true, true, true),
+            (false, empty, None, true, true, false),
+            (true, before.clone(), Some(healthy), true, true, true),
+            (true, before.clone(), Some(bad_border), true, false, false),
+            (true, before.clone(), Some(half), true, false, false),
+            (true, before.clone(), Some(moved), true, false, false),
+            (true, before.clone(), Some(reused), true, false, false),
+            (true, before, None, false, false, false),
+        ] {
+            let (mut event_server, mut event_client) = tokio::io::duplex(4096);
+            let (mut server, mut client) = tokio::io::duplex(16384);
+            let replay = async {
+                ipc_exchange(&mut event_server, SUBSCRIBE, r#"["window","workspace","output"]"#,
+                    &json!({"success": true})).await;
+                ipc_exchange(&mut server, RUN_COMMAND, SELF_HEAL_POPUP_CMD,
+                    &json!([{"success": popup}])).await;
+                ipc_exchange(&mut server, GET_TREE, "", &initial).await;
+                if initial["nodes"][1]["nodes"][0]["nodes"].as_array().is_some_and(|a| !a.is_empty()) {
+                    ipc_exchange(&mut server, RUN_COMMAND,
+                        r#"[con_id=8 pid=201 workspace="^1$" tiling] border none"#,
+                        &json!([{"success": border_ack}])).await;
+                }
+                if let Some(after) = &after {
+                    ipc_exchange(&mut server, GET_TREE, "", after).await;
+                }
+                assert!(tokio::time::timeout(Duration::from_millis(20), server.read_u8()).await.is_err(),
+                    "bad receipt must not cause a second command");
+            };
+            let (receipt, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(initialize_ipc_session(&mut event_client, &mut client), replay)
+            }).await.unwrap();
+            let receipt = receipt.unwrap();
+            assert_eq!(receipt.popup_accepted, popup);
+            assert_eq!(receipt.layout_verified, expected_layout);
+            assert_eq!(receipt.verified(), expected_gate);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4178,9 +4287,10 @@ mod tests {
             })
             .await
             .unwrap();
-            let plan = plan.unwrap();
-            assert!(!plan.workspace_1_needs_stacking);
-            assert!(plan.commands.is_empty());
+            let receipt = plan.unwrap();
+            assert!(!receipt.plan.workspace_1_needs_stacking);
+            assert!(receipt.plan.commands.is_empty());
+            assert!(receipt.popup_accepted && receipt.layout_verified && receipt.verified());
         }
 
         // Part 2: Reconnect path invoking `initialize_ipc_session` heals stale `splitv` workspace 1.
