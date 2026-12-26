@@ -137,6 +137,12 @@ pub(crate) fn cubic_bezier_steam_toggle(t: f32) -> f32 {
     eval_cubic_bezier_unclamped(0.1, 0.12, 0.53, 1.72, t)
 }
 
+/// Standard CSS ease-out for bounded control translation/scale.
+#[inline]
+pub(super) fn css_ease_out(t: f32) -> f32 {
+    eval_cubic_bezier(0.0, 0.0, 0.58, 1.0, t)
+}
+
 #[inline]
 fn css_ease(t: f32) -> f32 {
     eval_cubic_bezier(0.25, 0.1, 0.25, 1.0, t)

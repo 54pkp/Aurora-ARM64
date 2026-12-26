@@ -145,7 +145,7 @@ pub(crate) fn paint_sp_slider_track(
     on_light_bg: bool,
     scale: f32,
 ) {
-    paint_sp_slider(p, rect, fraction, notch_count, focused, on_light_bg, scale, false);
+    paint_sp_slider_control(p, rect, fraction, notch_count, focused, on_light_bg, scale, false, None);
 }
 
 /// Paint the rail across its full outer bounds, as on the wide QAM, but
@@ -157,11 +157,58 @@ pub(crate) fn paint_sp_slider_full_track(
     focused: bool,
     scale: f32,
 ) -> Rect {
-    paint_sp_slider(p, rect, fraction, None, focused, false, scale, true)
+    paint_sp_slider_control(p, rect, fraction, None, focused, false, scale, true, None)
 }
 
+const SLIDER_FOCUS_POP_SECS: f64 = 0.2;
+
+#[derive(Clone, Copy)]
+pub(crate) struct SpSliderFocus {
+    pub id: Id,
+    pub animate: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SliderFocusPop {
+    last_frame: u64,
+    since: Option<f64>,
+}
+
+fn slider_handle_scale(p: &Painter, rect: Rect, focused: bool, motion: Option<SpSliderFocus>) -> f32 {
+    let Some(motion) = motion else { return 1.0; };
+    let ctx = p.ctx();
+    let key = motion.id.with(("sp-slider-focus-pop", ctx.viewport_id(), p.layer_id()));
+    if !focused {
+        ctx.data_mut(|data| { data.remove::<SliderFocusPop>(key); });
+        return 1.0;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let now = ctx.input(|i| i.time);
+    let moving = motion.animate && !paint::is_reduced_motion_ctx(ctx)
+        && rect.intersect(p.clip_rect()).is_positive() && super::super::handoff::focused(ctx);
+    let progress = ctx.data_mut(|data| {
+        let previous = data.get_temp::<SliderFocusPop>(key)
+            .filter(|previous| frame.saturating_sub(previous.last_frame) <= 1);
+        let since = if !moving {
+            None
+        } else if let Some(previous) = previous {
+            previous.since
+        } else {
+            Some(now)
+        };
+        let progress = since.and_then(|since| control_window_progress(since, now, SLIDER_FOCUS_POP_SECS));
+        data.insert_temp(key, SliderFocusPop { last_frame: frame, since: since.filter(|_| progress.is_some()) });
+        progress
+    });
+    progress.map_or(1.0, |t| {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        ui_motion::lerp(1.4, 1.0, ui_motion::css_ease_out(t))
+    })
+}
+
+/// Paint the interactive slim or full rail without altering thumb travel/input geometry.
 #[allow(clippy::too_many_arguments)]
-fn paint_sp_slider(
+pub(crate) fn paint_sp_slider_control(
     p: &Painter,
     rect: Rect,
     fraction: f32,
@@ -170,6 +217,7 @@ fn paint_sp_slider(
     on_light_bg: bool,
     scale: f32,
     full_track: bool,
+    motion: Option<SpSliderFocus>,
 ) -> Rect {
     if !rect_is_finite(rect) {
         return Rect::NOTHING;
@@ -238,8 +286,10 @@ fn paint_sp_slider(
     }
 
     if geom.handle_radius > 0.0 {
+        let scale = slider_handle_scale(p, rect, focused, motion);
+        let radius = geom.handle_radius * scale;
         if focused {
-            let halo_w = SpMetrics::SLIDER_FOCUS_HALO_PX * s;
+            let halo_w = SpMetrics::SLIDER_FOCUS_HALO_PX * s * scale;
             let halo_color = if on_light_bg {
                 SpPalette::BLUE_8.gamma_multiply(if high_contrast { 0.65 } else { 0.35 })
             } else if high_contrast {
@@ -249,12 +299,12 @@ fn paint_sp_slider(
             };
             p.circle_stroke(
                 geom.handle_center,
-                geom.handle_radius + halo_w * 0.5,
+                radius + halo_w * 0.5,
                 Stroke::new(halo_w, halo_color),
             );
         }
 
-        p.circle_filled(geom.handle_center, geom.handle_radius, SpPalette::FOCUS_BG);
+        p.circle_filled(geom.handle_center, radius, SpPalette::FOCUS_BG);
         let rim_color = if high_contrast && focused {
             SpPalette::FOCUS_INK
         } else {
@@ -262,8 +312,8 @@ fn paint_sp_slider(
         };
         p.circle_stroke(
             geom.handle_center,
-            geom.handle_radius,
-            Stroke::new((1.0 * s).max(1.0), rim_color),
+            radius,
+            Stroke::new((1.0 * s).max(1.0) * scale, rim_color),
         );
     }
     geom.track
@@ -293,21 +343,38 @@ pub(crate) fn sp_toggle(
     anim_t: f32,
     scale: f32,
 ) {
-    let t = toggle_thumb_fraction(enabled, anim_t, paint::is_reduced_motion_ctx(p.ctx()));
-    paint_toggle_at_fraction(p, rect, enabled, focused, t, scale);
+    let reduced = paint::is_reduced_motion_ctx(p.ctx());
+    let position = TogglePosition {
+        thumb: toggle_thumb_fraction(enabled, anim_t, reduced),
+        rail: toggle_fraction_with_curve(enabled, anim_t, reduced, ui_motion::css_ease_out),
+    };
+    paint_toggle_at_fraction(p, rect, enabled, focused, position, scale);
 }
 
 // anim_t is the caller's normalized OFF-to-ON coordinate. Ease in the
 // direction of travel; on the reverse path the overshoot is to the left.
 fn toggle_thumb_fraction(enabled: bool, anim_t: f32, reduced_motion: bool) -> f32 {
+    toggle_fraction_with_curve(enabled, anim_t, reduced_motion, ui_motion::cubic_bezier_steam_toggle)
+}
+
+fn toggle_fraction_with_curve(enabled: bool, anim_t: f32, reduced_motion: bool, ease: fn(f32) -> f32) -> f32 {
     if reduced_motion || !anim_t.is_finite() {
-        return if enabled { 1.0 } else { 0.0 };
+        return f32::from(u8::from(enabled));
     }
     let t = anim_t.clamp(0.0, 1.0);
-    if enabled {
-        ui_motion::cubic_bezier_steam_toggle(t)
-    } else {
-        1.0 - ui_motion::cubic_bezier_steam_toggle(1.0 - t)
+    if enabled { ease(t) } else { 1.0 - ease(1.0 - t) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TogglePosition {
+    thumb: f32,
+    rail: f32,
+}
+
+impl TogglePosition {
+    fn endpoint(enabled: bool) -> Self {
+        let end = f32::from(u8::from(enabled));
+        Self { thumb: end, rail: end }
     }
 }
 
@@ -316,7 +383,7 @@ fn paint_toggle_at_fraction(
     rect: Rect,
     enabled: bool,
     focused: bool,
-    t: f32,
+    position: TogglePosition,
     scale: f32,
 ) {
     if !rect_is_finite(rect) {
@@ -333,16 +400,25 @@ fn paint_toggle_at_fraction(
     let high_contrast = is_high_contrast_ctx(p.ctx());
     // A reversed mid-flight transition can start at the elastic extremum.
     // Bound its geometry independently of the timing curve.
-    let t = if t.is_finite() { t.clamp(-0.25, 1.25) } else if enabled { 1.0 } else { 0.0 };
-
-    let track_fill = if enabled {
-        SpPalette::BLUE_8
-    } else if focused {
-        SpPalette::GREYNEUTRAL_6
+    let end = TogglePosition::endpoint(enabled);
+    let t = if position.thumb.is_finite() { position.thumb.clamp(-0.25, 1.25) } else { end.thumb };
+    let rail = if position.rail.is_finite() { position.rail.clamp(0.0, 1.0) } else { end.rail };
+    let off_fill = if focused { SpPalette::GREYNEUTRAL_6 } else { SpPalette::SURFACE_TRANSLUCENT_15 };
+    if rail >= 1.0 {
+        super::settings_paint::paint_switch_track(p, track, SpPalette::BLUE_8);
     } else {
-        SpPalette::SURFACE_TRANSLUCENT_15
-    };
-    super::settings_paint::paint_switch_track(p, track, track_fill);
+        super::settings_paint::paint_switch_track(p, track, off_fill);
+        if rail > 0.0 && track.is_positive() {
+            // The leading edge of Valve's blue ::before layer moves from
+            // -27px to -11px on a 38px rail. Preserve the settled endpoints
+            // (the remaining blue is covered by the thumb), and clip the moving
+            // rectangular edge against the same rounded track as the base.
+            let edge = track.left() + track.width() * ui_motion::lerp(11.0, 27.0, rail) / 38.0;
+            let reveal = Rect::from_min_max(track.min, pos2(edge, track.bottom()));
+            let rail_painter = p.with_clip_rect(reveal.intersect(p.clip_rect()));
+            super::settings_paint::paint_switch_track(&rail_painter, track, SpPalette::BLUE_8);
+        }
+    }
 
     if focused && high_contrast {
         let outline_rect = track.expand(1.5 * s);
@@ -1424,6 +1500,99 @@ pub(crate) enum SpButtonKind {
     IconSquare,
 }
 
+const DIALOG_PRESS_SECS: f64 = 0.04;
+
+#[derive(Clone, Copy, Default)]
+struct DialogPressMotion {
+    held: bool,
+    from: f32,
+    since: f64,
+    pulse_at: Option<f64>,
+}
+
+fn control_window_progress(since: f64, now: f64, duration: f64) -> Option<f32> {
+    if !now.is_finite() || !since.is_finite() || now < since {
+        return None;
+    }
+    // Test the same f32 sample consumed by the painter. At a decimal deadline
+    // such as 1.10s + 40ms, f64 addition can otherwise arm one idle frame
+    // even though the visual amount has already rounded to its endpoint.
+    let progress = ((now - since) / duration) as f32;
+    (0.0..1.0).contains(&progress).then_some(progress)
+}
+
+impl DialogPressMotion {
+    fn held_strength(self, now: f64) -> f32 {
+        let target = f32::from(u8::from(self.held));
+        control_window_progress(self.since, now, DIALOG_PRESS_SECS)
+            .filter(|_| self.from != target)
+            .map_or(target, |t| ui_motion::lerp(self.from, target, ui_motion::css_ease_out(t)))
+    }
+
+    fn advance(&mut self, held: bool, activated: bool, now: f64) -> (f32, bool) {
+        if !now.is_finite() || now < self.since {
+            *self = Self::default();
+            return (f32::from(u8::from(held || activated)), false);
+        }
+        // An A/keyboard edge (or a quick pointer tap between frames) has no
+        // held frame. Show it immediately and decay in the same finite window.
+        if activated && !held && !self.held {
+            self.pulse_at = Some(now);
+        }
+        if held != self.held {
+            self.from = self.held_strength(now);
+            self.since = now;
+            self.held = held;
+        }
+        let pulse = self.pulse_at.and_then(|at| control_window_progress(at, now, DIALOG_PRESS_SECS));
+        if pulse.is_none() {
+            self.pulse_at = None;
+        }
+        let transitioning = self.from != f32::from(u8::from(self.held))
+            && control_window_progress(self.since, now, DIALOG_PRESS_SECS).is_some();
+        let strength = self.held_strength(now).max(pulse.map_or(0.0, |t| 1.0 - ui_motion::css_ease_out(t)));
+        (strength, transitioning || pulse.is_some())
+    }
+}
+
+fn dialog_press_strength(ui: &Ui, id: Id, hit: &Hit, rect: Rect, clip: Rect) -> f32 {
+    let ctx = ui.ctx();
+    let key = id.with("sp-dialog-press");
+    let visible = ui.is_enabled() && ui.opacity() >= 0.99
+        && rect.intersect(clip).intersect(ui.clip_rect()).is_positive()
+        && super::super::handoff::focused(ctx);
+    let held = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on())
+        && ui.input(|i| i.pointer.primary_down());
+    if !visible || paint::is_reduced_motion_ctx(ctx) {
+        ctx.data_mut(|data| { data.remove::<DialogPressMotion>(key); });
+        // A reduced-motion pointer may show the held color state, but no
+        // synthetic one-frame pulse needs a timer to clear it.
+        return f32::from(u8::from(visible && held));
+    }
+    let now = ui.input(|i| i.time);
+    let (strength, animating) = ctx.data_mut(|data| {
+        let Some(mut motion) = data.get_temp::<DialogPressMotion>(key).or_else(|| {
+            (held || hit.activated).then_some(DialogPressMotion::default())
+        }) else { return (0.0, false); };
+        let sample = motion.advance(held, hit.activated, now);
+        if held || sample.1 {
+            data.insert_temp(key, motion);
+        } else {
+            data.remove::<DialogPressMotion>(key);
+        }
+        sample
+    });
+    if animating {
+        ctx.request_repaint_after(std::time::Duration::from_millis(12));
+    }
+    strength
+}
+
+fn dialog_color_mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let channel = |a: u8, b: u8| ui_motion::lerp(f32::from(a), f32::from(b), t).round() as u8;
+    Color32::from_rgba_premultiplied(channel(a.r(), b.r()), channel(a.g(), b.g()), channel(a.b(), b.b()), channel(a.a(), b.a()))
+}
+
 /// SteamOS gamepad-native button (`2px` radius, focus inversion/glow, optional `0.0..=1.0` progress fill).
 /// Registers `focus.item(ui, id, rect, clip, Place::Page)` and calls `focus.hide_ring()` when focused.
 /// Live callers: `steam_ui::detail::draw`, `steam_ui::library::draw`, `steam_ui::game_menus`.
@@ -1458,16 +1627,31 @@ pub(crate) fn sp_button(
 
     let p = ui.painter();
     paint::qa_record_control(p, rect.intersect(clip), label);
-    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
     let high_contrast = is_high_contrast_ctx(ui.ctx());
+    let active = dialog_press_strength(ui, id, &hit, rect, clip);
+    let visual_scale = if high_contrast && !paint::is_reduced_motion_ctx(ui.ctx()) {
+        ui_motion::lerp(1.0, 0.9, active)
+    } else { 1.0 };
+    // Only the painting shrinks: input, navigation and QA keep the original bounds.
+    let rect = Rect::from_center_size(rect.center(), rect.size() * visual_scale);
+    let s = s * visual_scale;
+    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
+    let pressed_bg = if high_contrast { Color32::WHITE } else { Color32::from_rgb(0x39, 0x3f, 0x49) };
+    let bg = |color| dialog_color_mix(color, pressed_bg, active);
 
     if hit.focused {
         focus.hide_ring();
+    }
+    if hit.focused || active > 0.0 {
         let drop = Shadow {
-            offset: [0, (3.0 * s).clamp(0.0, 127.0) as i8],
-            blur: (12.0 * s).clamp(1.0, 255.0) as u8,
+            offset: [0, (ui_motion::lerp(3.0, 1.0, active) * s).clamp(0.0, 127.0) as i8],
+            blur: (ui_motion::lerp(12.0, 4.0, active) * s).clamp(1.0, 255.0) as u8,
             spread: 0,
-            color: SpPalette::SHADOW_SUBTLE,
+            color: dialog_color_mix(
+                if hit.focused { SpPalette::SHADOW_SUBTLE } else { Color32::TRANSPARENT },
+                Color32::from_black_alpha(153),
+                active,
+            ),
         };
         p.add(drop.as_shape(rect, cr));
     }
@@ -1479,7 +1663,7 @@ pub(crate) fn sp_button(
         } else {
             0.0
         };
-        p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_6);
+        p.rect_filled(rect, cr, bg(SpPalette::GREYNEUTRAL_6));
         if frac > 0.001 {
             let done = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
             let fill_col = match kind {
@@ -1498,11 +1682,11 @@ pub(crate) fn sp_button(
                     p,
                     rect,
                     cr,
-                    SpPalette::PLAY_GRADIENT_START,
-                    SpPalette::PLAY_GRADIENT_END,
+                    dialog_color_mix(SpPalette::PLAY_GRADIENT_START, if high_contrast { pressed_bg } else { Color32::from_rgb(138, 195, 41) }, active),
+                    dialog_color_mix(SpPalette::PLAY_GRADIENT_END, if high_contrast { pressed_bg } else { Color32::from_rgb(74, 122, 22) }, active),
                 );
-                if hit.focused {
-                    p.rect_filled(rect, cr, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+                if hit.focused && active < 1.0 {
+                    p.rect_filled(rect, cr, Color32::from_white_alpha((28.0 * (1.0 - active)).round() as u8));
                 }
                 SpPalette::HIGH_EMPHASIS
             }
@@ -1511,29 +1695,30 @@ pub(crate) fn sp_button(
                     p,
                     rect,
                     cr,
-                    SpPalette::INSTALL_GRADIENT_START,
-                    SpPalette::INSTALL_GRADIENT_END,
+                    dialog_color_mix(SpPalette::INSTALL_GRADIENT_START, if high_contrast { pressed_bg } else { SpPalette::INSTALL_GRADIENT_END }, active),
+                    dialog_color_mix(SpPalette::INSTALL_GRADIENT_END, pressed_bg, active * if high_contrast { 1.0 } else { 0.25 }),
                 );
-                if hit.focused {
-                    p.rect_filled(rect, cr, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+                if hit.focused && active < 1.0 {
+                    p.rect_filled(rect, cr, Color32::from_white_alpha((28.0 * (1.0 - active)).round() as u8));
                 }
                 SpPalette::HIGH_EMPHASIS
             }
             SpButtonKind::Neutral => {
                 if hit.focused {
-                    p.rect_filled(rect, cr, SpPalette::FOCUS_BG);
-                    SpPalette::FOCUS_INK
+                    p.rect_filled(rect, cr, bg(SpPalette::FOCUS_BG));
+                    dialog_color_mix(SpPalette::FOCUS_INK, SpPalette::HIGH_EMPHASIS, active)
                 } else {
-                    p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_7);
+                    p.rect_filled(rect, cr, bg(SpPalette::GREYNEUTRAL_7));
                     SpPalette::HIGH_EMPHASIS
                 }
             }
             SpButtonKind::Danger => {
+                let danger_bg = |color| dialog_color_mix(color, if high_contrast { pressed_bg } else { Color32::from_rgb(162, 40, 20) }, active);
                 if hit.focused {
-                    p.rect_filled(rect, cr, SpPalette::DESTRUCTIVE_RED);
+                    p.rect_filled(rect, cr, danger_bg(SpPalette::DESTRUCTIVE_RED));
                     SpPalette::HIGH_EMPHASIS
                 } else {
-                    p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_7);
+                    p.rect_filled(rect, cr, danger_bg(SpPalette::GREYNEUTRAL_7));
                     p.rect_stroke(
                         rect,
                         cr,
@@ -1545,15 +1730,16 @@ pub(crate) fn sp_button(
             }
             SpButtonKind::IconSquare => {
                 if hit.focused {
-                    p.rect_filled(rect, cr, SpPalette::FOCUS_BG);
-                    SpPalette::FOCUS_INK
+                    p.rect_filled(rect, cr, bg(SpPalette::FOCUS_BG));
+                    dialog_color_mix(SpPalette::FOCUS_INK, SpPalette::HIGH_EMPHASIS, active)
                 } else {
-                    p.rect_filled(rect, cr, SpPalette::ICON_BTN_BG);
+                    p.rect_filled(rect, cr, bg(SpPalette::ICON_BTN_BG));
                     SpPalette::FIELD_LABEL
                 }
             }
         }
     };
+    let ink = if high_contrast { dialog_color_mix(ink, Color32::BLACK, active) } else { ink };
 
     if hit.focused {
         let needs_white_outline = has_progress
@@ -1801,30 +1987,29 @@ pub(crate) fn sp_row_action(
 #[derive(Clone, Copy)]
 struct ToggleMotion {
     enabled: bool,
-    from: f32,
+    from: TogglePosition,
     started: f64,
 }
 
 impl ToggleMotion {
     fn settled(enabled: bool, now: f64) -> Self {
-        Self { enabled, from: if enabled { 1.0 } else { 0.0 }, started: now }
+        Self { enabled, from: TogglePosition::endpoint(enabled), started: now }
     }
 
-    fn sample(self, now: f64) -> (f32, bool) {
-        let target = if self.enabled { 1.0 } else { 0.0 };
+    fn sample(self, now: f64) -> (TogglePosition, bool) {
+        let target = TogglePosition::endpoint(self.enabled);
         let elapsed = now - self.started;
-        if self.from == target || !elapsed.is_finite() || elapsed < 0.0
-            || elapsed >= f64::from(SpMotion::TOGGLE_SECS)
-        {
+        let duration = f64::from(SpMotion::TOGGLE_SECS);
+        if self.from == target || !elapsed.is_finite() || elapsed < 0.0 || now >= self.started + duration {
             return (target, false);
         }
-        let progress = ui_motion::cubic_bezier_steam_toggle(
-            (elapsed / f64::from(SpMotion::TOGGLE_SECS)) as f32,
-        );
-        ((self.from + (target - self.from) * progress).clamp(-0.25, 1.25), true)
+        let t = (elapsed / duration) as f32;
+        let thumb = self.from.thumb + (target.thumb - self.from.thumb) * ui_motion::cubic_bezier_steam_toggle(t);
+        let rail = ui_motion::lerp(self.from.rail, target.rail, ui_motion::css_ease_out(t));
+        (TogglePosition { thumb: thumb.clamp(-0.25, 1.25), rail }, true)
     }
 
-    fn advance(&mut self, enabled: bool, now: f64, moving: bool) -> (f32, bool) {
+    fn advance(&mut self, enabled: bool, now: f64, moving: bool) -> (TogglePosition, bool) {
         if !moving || !now.is_finite() || now < self.started {
             *self = Self::settled(enabled, now);
         } else if self.enabled != enabled {
@@ -1903,7 +2088,7 @@ pub(crate) fn sp_row_toggle(
         && ui.is_enabled() && ui.opacity() >= 0.99
         && toggle_rect.intersect(clip).intersect(ui.clip_rect()).is_positive()
         && super::super::handoff::focused(ui.ctx());
-    let (thumb, animating) = ui.ctx().data_mut(|data| {
+    let (position, animating) = ui.ctx().data_mut(|data| {
         let key = id.with("sp-toggle-css");
         let mut motion = data.get_temp::<ToggleMotion>(key)
             .unwrap_or_else(|| ToggleMotion::settled(enabled, now));
@@ -1914,7 +2099,7 @@ pub(crate) fn sp_row_toggle(
     if animating {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
-    paint_toggle_at_fraction(p, toggle_rect, enabled, hit.focused, thumb, s);
+    paint_toggle_at_fraction(p, toggle_rect, enabled, hit.focused, position, s);
 
     let title_color = if hit.focused {
         SpPalette::HIGH_EMPHASIS
@@ -2527,13 +2712,14 @@ mod tests {
         assert_eq!(toggle_thumb_fraction(true, 0.75, true), 1.0);
         assert_eq!(toggle_thumb_fraction(false, f32::NAN, false), 0.0);
         let mut motion = ToggleMotion::settled(false, 1.0);
-        assert_eq!(motion.advance(true, 1.0, true), (0.0, true));
+        assert_eq!(motion.advance(true, 1.0, true), (TogglePosition::endpoint(false), true));
         let (overshoot, active) = motion.advance(true, 1.15, true);
-        assert!(active && overshoot > 1.1);
+        assert!(active && overshoot.thumb > 1.1);
+        assert!((0.75..1.0).contains(&overshoot.rail));
         assert_eq!(motion.advance(false, 1.15, true), (overshoot, true));
-        assert_eq!(motion.advance(false, 1.36, true), (0.0, false));
-        assert_eq!(motion.advance(true, 1.4, false), (1.0, false));
-        assert_eq!(motion.advance(true, 1.5, true), (1.0, false));
+        assert_eq!(motion.advance(false, 1.36, true), (TogglePosition::endpoint(false), false));
+        assert_eq!(motion.advance(true, 1.4, false), (TogglePosition::endpoint(true), false));
+        assert_eq!(motion.advance(true, 1.5, true), (TogglePosition::endpoint(true), false));
     }
 
     #[test]
@@ -2667,6 +2853,101 @@ mod tests {
         });
         out_nan.textures_delta.clear();
         assert!(out_nan.shapes.is_empty());
+    }
+
+    #[test]
+    fn w120_toggle_rail_is_distinct_from_elastic_thumb_and_clipped_at_eased_edge() {
+        let track = Rect::from_min_size(pos2(40.0, 30.0), vec2(38.0, 22.0));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            sp_toggle(ui.painter(), track, true, false, 0.5, 1.0);
+        });
+        out.textures_delta.clear();
+        let blue = out.shapes.iter().find(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == track && r.fill == SpPalette::BLUE_8)
+        }).expect("visible transitioning blue overlay");
+        // Standard CSS ease-out(0.5) ~= 0.684643, independent of the thumb.
+        let expected = track.left() + 11.0 + 16.0 * 0.684643;
+        assert!((blue.clip_rect.right() - expected).abs() < 0.002);
+        assert!(track.contains_rect(blue.clip_rect));
+        let (off_rail, _) = ToggleMotion::settled(false, 0.0).sample(0.0);
+        assert_eq!(off_rail.rail, 0.0);
+    }
+
+    #[test]
+    fn w120_slider_focus_pop_is_edge_triggered_and_preserves_travel() {
+        let ctx = egui::Context::default();
+        let track = Rect::from_min_size(pos2(60.0, 70.0), vec2(220.0, 6.0));
+        let id = Id::new("slider-pop-w120");
+        let draw = |time: f64, focused: bool, animate: bool, shift: f32| {
+            let rect = track.translate(vec2(0.0, shift));
+            let mut travel = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                travel = paint_sp_slider_control(ui.painter(), rect, 0.5, None, focused, false, 1.0, true,
+                    Some(SpSliderFocus { id, animate }));
+            });
+            out.textures_delta.clear();
+            let geom = compute_sp_slider_geometry(rect, 0.5, 1.0);
+            assert_eq!(travel, geom.track);
+            let thumb = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG => Some(*c),
+                _ => None,
+            }).expect("visible thumb");
+            assert_eq!(thumb.center, geom.handle_center);
+            thumb.radius
+        };
+        assert_eq!(draw(1.00, false, true, 0.0), 12.0);
+        assert!((draw(1.01, true, true, 0.0) - 16.8).abs() < 0.001);
+        let halfway = draw(1.11, true, true, 15.0);
+        assert!((12.0..15.0).contains(&halfway), "scrolling must not restart the pop: {halfway}");
+        assert_eq!(draw(1.21, true, true, 15.0), 12.0);
+        assert_eq!(draw(2.00, true, true, 15.0), 12.0);
+        assert_eq!(draw(2.02, false, true, 15.0), 12.0);
+        assert!((draw(2.03, true, true, 15.0) - 16.8).abs() < 0.001);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        assert_eq!(draw(2.04, true, true, 15.0), 12.0);
+        paint::set_reduced_motion_ctx(&ctx, false);
+        assert_eq!(draw(2.05, true, true, 15.0), 12.0, "disable/enable does not replay retained focus");
+        assert_eq!(draw(2.06, false, true, 15.0), 12.0);
+        assert_eq!(draw(2.07, true, false, 15.0), 12.0, "non-interactive outgoing content is static");
+    }
+
+    #[test]
+    fn w120_dialog_button_press_is_40_ms_and_does_not_move_input_bounds() {
+        let mut state = DialogPressMotion::default();
+        assert_eq!(state.advance(true, false, 1.0), (0.0, true));
+        assert!((0.0..1.0).contains(&state.advance(true, false, 1.02).0));
+        assert_eq!(state.advance(true, false, 1.04), (1.0, false));
+        assert_eq!(state.advance(false, true, 1.1), (1.0, true));
+        assert_eq!(state.advance(false, false, 1.14), (0.0, false));
+
+        let ctx = egui::Context::default();
+        ctx.data_mut(|data| data.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+        let rect = Rect::from_min_size(pos2(60.0, 70.0), vec2(120.0, 48.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let id = Id::new("press-w120");
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        let mut surface = |time, activate| {
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, activate);
+                let hit = sp_button(ui, &mut focus, id, rect, screen, None, "Button", SpButtonKind::Neutral, None, 1.0);
+                assert_eq!(hit.activated, activate);
+                assert_eq!(focus.focused().expect("original focus bounds").0, rect);
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == Color32::WHITE => Some(r.rect),
+                _ => None,
+            }).expect("white high-contrast surface")
+        };
+        let pressed = surface(2.00, true);
+        assert!((pressed.width() - 108.0).abs() < 0.001);
+        assert_eq!(pressed.center(), rect.center());
+        assert!(surface(2.02, false).width() > pressed.width());
+        assert_eq!(surface(2.04, false), rect);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        assert_eq!(surface(2.06, true), rect);
     }
 
     #[test]
@@ -4073,14 +4354,14 @@ mod tests {
                 }
                 SpButtonKind::Neutral | SpButtonKind::IconSquare => {
                     assert!(
-                        flat.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG)),
-                        "{kind:?} focused must invert to #ffffff"
+                        flat.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == Color32::from_rgb(0x39, 0x3f, 0x49))),
+                        "{kind:?} must paint the pressed slate on the activation frame"
                     );
                 }
                 SpButtonKind::Danger => {
                     assert!(
-                        flat.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::DESTRUCTIVE_RED)),
-                        "Danger focused must fill with #de3618"
+                        flat.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == Color32::from_rgb(162, 40, 20))),
+                        "Danger activation must use the darker destructive fill"
                     );
                 }
             }
