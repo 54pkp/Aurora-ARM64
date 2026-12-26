@@ -6033,12 +6033,13 @@ mod tests {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let theme = Theme::default();
         let mut action = None;
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), events, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), events, ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, press);
             let metrics = shortcut_grid_metrics(view, 1.0);
             action = draw_non_steam_grid(bp, ui, metrics.gutter, 0.0, view.width() - 2.0 * metrics.gutter,
                 view, &base_draw_input(view, &theme), &metrics, model, 1.0).1;
         });
+        out.textures_delta.clear();
         action
     }
 
