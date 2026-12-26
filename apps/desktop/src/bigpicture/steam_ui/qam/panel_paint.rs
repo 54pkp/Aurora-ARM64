@@ -838,18 +838,36 @@ pub fn paint_qam_rail_tab(
     unread_count: usize,
     scale: f32,
 ) {
+    let icon_scale = if selected && rail_focused { 26.5 / 24.0 } else { 1.0 };
+    paint_qam_rail_tab_scaled(p, slot, icon, selected, rail_focused, orange_dot, unread_count, scale, icon_scale);
+}
+
+/// Live focus progress changes only the centered icon geometry. The rail
+/// underlay, hit band, and unread marker stay at the calibrated positions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_qam_rail_tab_scaled(
+    p: &Painter,
+    slot: Rect,
+    icon: QamTabIcon,
+    selected: bool,
+    rail_focused: bool,
+    orange_dot: bool,
+    unread_count: usize,
+    scale: f32,
+    icon_scale: f32,
+) {
     let visible = slot.intersect(p.clip_rect());
     if !visible.is_positive() {
         return;
     }
     let s = sanitize_scale(scale);
     let sp = p.with_clip_rect(visible);
-    let (bg, ink, icon_scale) = if selected && rail_focused {
-        (Some(QamPalette::RAIL_TAB_FOCUSED_BG), QamPalette::WHITE, 26.5 / 24.0)
+    let (bg, ink) = if selected && rail_focused {
+        (Some(QamPalette::RAIL_TAB_FOCUSED_BG), QamPalette::WHITE)
     } else if selected {
-        (Some(QamPalette::RAIL_TAB_UNFOCUSED_BG), QamPalette::RAIL_ICON_IDLE, 1.0)
+        (Some(QamPalette::RAIL_TAB_UNFOCUSED_BG), QamPalette::RAIL_ICON_IDLE)
     } else {
-        (None, QamPalette::RAIL_ICON_IDLE, 1.0)
+        (None, QamPalette::RAIL_ICON_IDLE)
     };
     if let Some(fill) = bg {
         sp.rect_filled(slot, 0.0, fill);

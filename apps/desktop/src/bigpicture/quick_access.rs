@@ -79,6 +79,76 @@ const STATUSES: [PersonaState; 5] =
 const QAM_TAB_EXIT: f64 = 0.080;
 const QAM_TAB_WINDOW: f64 = 0.400;
 const QAM_TAB_SNAPSHOT_LIMIT: usize = 512;
+const QAM_RAIL_FOCUS_SECS: f64 = 0.320;
+const QAM_RAIL_FOCUSED_SCALE: f32 = 1.1;
+
+#[derive(Clone, Copy)]
+struct QamRailIconFrame {
+    now: f64,
+    frame: u64,
+    epoch: u64,
+    animate: bool,
+}
+
+#[derive(Clone, Copy)]
+struct QamRailIconTween {
+    frame: QamRailIconFrame,
+    target: f32,
+    // (monotonic start, scale at retarget). No perpetual egui animation.
+    from: Option<(f64, f32)>,
+}
+
+impl QamRailIconTween {
+    fn scale(self, now: f64) -> f32 {
+        self.from.map_or(self.target, |(start, scale)| {
+            let time = ((now - start) / QAM_RAIL_FOCUS_SECS) as f32;
+            super::ui_motion::lerp(scale, self.target, super::ui_motion::cubic_bezier_steam_focus(time))
+        })
+    }
+
+    fn sample(
+        state: &mut Option<Self>,
+        focused: bool,
+        frame: QamRailIconFrame,
+    ) -> (f32, Option<Duration>) {
+        let target = if focused { QAM_RAIL_FOCUSED_SCALE } else { 1.0 };
+        if !frame.animate || !frame.now.is_finite() {
+            *state = None;
+            return (target, None);
+        }
+        let Some(tween) = state.as_mut().filter(|tween| {
+            let prior = tween.frame;
+            prior.epoch == frame.epoch && frame.now >= prior.now
+                && (prior.frame..=prior.frame.saturating_add(1)).contains(&frame.frame)
+        }) else {
+            *state = Some(Self { frame, target, from: None });
+            return (target, None);
+        };
+        if tween.target != target {
+            let scale = tween.scale(frame.now);
+            tween.from = (scale != target).then_some((frame.now, scale));
+            tween.target = target;
+        }
+        tween.frame = frame;
+        if let Some((start, _)) = tween.from {
+            let remaining = start + QAM_RAIL_FOCUS_SECS - frame.now;
+            if remaining > 0.0 {
+                return (
+                    tween.scale(frame.now),
+                    Some(Duration::from_secs_f64(remaining.min(1.0 / 60.0))),
+                );
+            }
+            tween.from = None;
+        }
+        (target, None)
+    }
+}
+
+struct QamRailIconPaint<'a> {
+    tweens: &'a mut [Option<QamRailIconTween>; STEAM_RAIL_TABS.len()],
+    frame: QamRailIconFrame,
+    wake_after: Option<Duration>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct QamTabPose {
@@ -768,6 +838,7 @@ pub struct QuickAccess {
     help_active: bool,
     steam_mode: bool,
     tab_motion: QamTabMotion,
+    rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS.len()],
     body_input_gate: QamBodyInputGate,
     pending_sound: Option<Cue>,
     friend_cache: FriendRowsCache,
@@ -858,6 +929,7 @@ impl QuickAccess {
             // Input can arrive before the first paint publishes a context skin.
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
             tab_motion: QamTabMotion::default(),
+            rail_icon_tweens: [None; STEAM_RAIL_TABS.len()],
             body_input_gate: QamBodyInputGate::default(),
             pending_sound: None,
             friend_cache: FriendRowsCache::default(),
@@ -933,6 +1005,7 @@ impl QuickAccess {
             self.pending_sound = Some(Cue::Back);
         }
         self.tab_motion = QamTabMotion::default();
+        self.rail_icon_tweens.fill(None);
         self.body_input_gate = QamBodyInputGate::default();
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
@@ -2075,6 +2148,43 @@ fn w112_qam_body_pointer_press_during_slide_cannot_activate_on_release() {
 }
 
 #[test]
+fn w120_qam_mt27_icon_focus_obeys_320ms_bezier_and_stops_waking() {
+    let mut icon = None;
+    let frame = |frame, now| QamRailIconFrame { now, frame, epoch: 1, animate: true };
+    assert_eq!(QamRailIconTween::sample(&mut icon, false, frame(1, 0.0)), (1.0, None));
+    let (start, wait) = QamRailIconTween::sample(&mut icon, true, frame(2, 0.0));
+    assert_eq!(start, 1.0);
+    assert!(wait.is_some());
+    let (middle, wait) = QamRailIconTween::sample(&mut icon, true, frame(3, 0.160));
+    // Independent CSS Bézier reference for x = 0.5: y is ~0.833.
+    assert!((middle - 1.08326).abs() < 0.001, "{middle}");
+    assert!(wait.is_some());
+    assert_eq!(QamRailIconTween::sample(&mut icon, true, frame(4, 0.320)), (1.1, None));
+    assert_eq!(QamRailIconTween::sample(&mut icon, true, frame(5, 7.0)), (1.1, None));
+}
+
+#[test]
+fn w120_qam_mt27_retargets_without_jump_and_disables_stale_motion() {
+    let mut icon = None;
+    let frame = |frame, now| QamRailIconFrame { now, frame, epoch: 1, animate: true };
+    QamRailIconTween::sample(&mut icon, false, frame(1, 0.0));
+    QamRailIconTween::sample(&mut icon, true, frame(2, 0.0));
+    let (mid, _) = QamRailIconTween::sample(&mut icon, true, frame(3, 0.100));
+    let (reversed, wait) = QamRailIconTween::sample(&mut icon, false, frame(3, 0.100));
+    assert_eq!(reversed, mid);
+    assert!(wait.is_some());
+    let (shrinking, _) = QamRailIconTween::sample(&mut icon, false, frame(4, 0.180));
+    assert!(shrinking > 1.0 && shrinking < mid);
+    let off = QamRailIconFrame { animate: false, ..frame(5, 0.211) };
+    assert_eq!(QamRailIconTween::sample(&mut icon, false, off), (1.0, None));
+    assert!(icon.is_none());
+    assert_eq!(QamRailIconTween::sample(&mut icon, true, frame(6, 0.220)), (1.1, None));
+    assert_eq!(QamRailIconTween::sample(&mut icon, false, frame(8, 0.230)), (1.0, None));
+    let new_page = QamRailIconFrame { epoch: 2, ..frame(9, 0.240) };
+    assert_eq!(QamRailIconTween::sample(&mut icon, true, new_page), (1.1, None));
+}
+
+#[test]
 fn w113_qam_mt26_scope_retarget_and_no_wake_after_completion() {
     let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
     let scope = |owner, epoch, ppp| QamTabScope {
@@ -2339,6 +2449,23 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let outer_clip = steam_layout.map_or(screen, |l| l.bounds);
     let mut header_ui = clipped_child(ui, panel, panel.intersect(outer_clip));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
+    let qam_motion_foreground = steam_skin && active && bp.active && !bp.in_game() && !animating
+        && !decky_subpage && !f.app.exiting && !qam_reduced_motion && !acc_high_contrast
+        && !qam_tab_motion_low_power() && ui.is_visible() && ui.opacity() >= 0.99
+        && !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
+        && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none();
+    let mut rail_icon_paint = QamRailIconPaint {
+        tweens: &mut drawer.rail_icon_tweens,
+        frame: QamRailIconFrame {
+            now,
+            frame: ui.ctx().cumulative_frame_nr(),
+            epoch: bp.page_focus_epoch,
+            animate: qam_motion_foreground,
+        },
+        wake_after: None,
+    };
     let (header_close, tab_clicked, steam_rail_activation) = if let Some(layout) = steam_layout {
         let rail_click = draw_steam_header_and_rail_calibrated(
             active_rail_tabs,
@@ -2352,9 +2479,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             steam_rail_badges(&f.app.state),
             decky_rail_focus,
             acc_high_contrast,
+            Some(&mut rail_icon_paint),
         );
         (false, None, rail_click)
     } else {
+        rail_icon_paint.tweens.fill(None);
         let (closed, top_click) = draw_header(
             drawer.tabs,
             active_section,
@@ -2368,7 +2497,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         );
         (closed, top_click, None)
     };
-    let tab_motion_foreground = active && !header_close;
+    let rail_icon_wake = rail_icon_paint.wake_after;
     let steam_tab_clicked = steam_rail_activation.filter(|a| a.tab != active_steam_tab);
     let active = active && !header_close && tab_clicked.is_none() && steam_tab_clicked.is_none();
 
@@ -2503,14 +2632,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if !color_visible {
         drawer.panel_rate = None;
     }
-    let motion_allowed = steam_skin && tab_motion_foreground && bp.active && !animating
-        && !close && !decky_subpage && !f.app.exiting && !qam_reduced_motion
-        && !acc_high_contrast && !qam_tab_motion_low_power() && ui.is_visible()
-        && ui.opacity() >= 0.99 && body_ui.is_rect_visible(body_clip)
-        && !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
-        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
-        && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
-        && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none();
+    let motion_allowed =
+        qam_motion_foreground && !close && body_ui.is_rect_visible(body_clip);
     let motion_layer = body_ui.layer_id();
     let motion_scope = motion_allowed.then_some(QamTabScope {
         owner: (f.app.state.steam_id, f.app.state.phase == client::state::Phase::LoggedIn),
@@ -2717,6 +2840,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.perf_status.leave();
     }
     let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
+    if !close && bp.active && bp.page_focus_epoch == motion_epoch && let Some(wait) = rail_icon_wake {
+        ui.ctx().request_repaint_after(wait);
+    }
     if let Some((start, live_start, incoming)) = tab_paint {
         if close || !bp.active || bp.page_focus_epoch != motion_epoch {
             // The active row may close or leave QAM while it is being drawn.
@@ -3070,6 +3196,7 @@ fn draw_steam_header_and_rail_calibrated(
     badges: (usize, usize),
     decky_rail_focus: Option<Id>,
     acc_high_contrast: bool,
+    mut icon_paint: Option<&mut QamRailIconPaint<'_>>,
 ) -> Option<SteamRailActivation> {
     let p = ui
         .painter()
@@ -3109,7 +3236,7 @@ fn draw_steam_header_and_rail_calibrated(
     let (notifications, friend_messages) = badges;
     let slots = rail::compute_calibrated_rail_slots(layout.rail_rect, rail_tabs, s);
     let mut clicked = None;
-    for rail::QamRailSlot { tab, rect } in slots {
+    for (index, rail::QamRailSlot { tab, rect }) in slots.into_iter().enumerate() {
         let id = tab.tab_id();
         let enter_decky_body = decky_rail_focus == Some(id)
             && rect.intersect(clip).is_positive()
@@ -3131,16 +3258,24 @@ fn draw_steam_header_and_rail_calibrated(
             SteamRailTab::Friends => friend_messages,
             _ => 0,
         };
-        qam::panel_paint::paint_qam_rail_tab(
-            &p,
-            rect,
-            tab.panel_icon(),
-            selected,
-            hit.focused,
-            false,
-            unread,
-            s,
-        );
+        if let Some(paint) = icon_paint.as_deref_mut() {
+            let frame = QamRailIconFrame {
+                animate: paint.frame.animate && rect.intersect(p.clip_rect()).is_positive(),
+                ..paint.frame
+            };
+            let controller_focused = hit.focused && !focus.by_pointer;
+            let (scale, wait) = QamRailIconTween::sample(&mut paint.tweens[index], controller_focused, frame);
+            if let Some(wait) = wait {
+                paint.wake_after = Some(paint.wake_after.map_or(wait, |prior| prior.min(wait)));
+            }
+            qam::panel_paint::paint_qam_rail_tab_scaled(
+                &p, rect, tab.panel_icon(), selected, hit.focused, false, unread, s, scale,
+            );
+        } else {
+            qam::panel_paint::paint_qam_rail_tab(
+                &p, rect, tab.panel_icon(), selected, hit.focused, false, unread, s,
+            );
+        }
     }
     clicked
 }
@@ -8109,6 +8244,7 @@ fn w92_calibrated_steam_qam_layout_is_492px_wide_with_calibrated_rail_slots_and_
                     (0, 0),
                     None,
                     false,
+                    None,
                 )
                 .is_none());
             });
@@ -8359,6 +8495,7 @@ fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
                 (0, 0),
                 None,
                 false,
+                None,
             )
             .is_none());
         });
@@ -8420,6 +8557,7 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
                     (0, 0),
                     None,
                     false,
+                    None,
                 );
             });
             out.textures_delta.clear();
@@ -8529,6 +8667,7 @@ fn sh2_qam_has_zero_legacy_tab_split_stock_exclusion_or_redundant_decky_header()
                 (0, 0),
                 None,
                 false,
+                None,
             );
         });
         out_cal.textures_delta.clear();
