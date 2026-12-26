@@ -746,6 +746,22 @@ jobs:
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
           checked video -p video --lib -- live::tests::broadcast_ checks_probe_exit empty_decode_cannot_loop requires_media_segments
           checked steamclient-standalone -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
+      - name: Test the four pure Odin Play scope policies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            tests::w121_rust_scope_wire_rejects_malformed_replay_extra_and_wrong_ack
+            tests::w121_rust_scope_process_policy_rejects_wrong_parent_caps_and_network
+            tests::w121_rust_scope_mounts_reject_host_alias_shared_nested_and_missing_policy
+            tests::w121_rust_scope_seed_tree_and_lock_policy_rejects_non_fixture
+          )
+          log="$RUNNER_TEMP/odin3-play-scope-tests.log"
+          cargo test --locked -p client --example odin3_play_scope -- --test-threads=1 --exact "${cases[@]}" | tee "$log"
+          for case_name in "${cases[@]}"; do
+            grep -Fxq "test $case_name ... ok" "$log"
+          done
+          grep -Fq 'test result: ok. 4 passed; 0 failed; 0 ignored;' "$log"
       # The resume fixture runs offline, after the workspace tests populate Cargo's registry.
       - name: Exercise suspend and resume with a private D-Bus peer
         run: python3 -B tools/test_odin3_resume.py
