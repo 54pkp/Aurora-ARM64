@@ -246,67 +246,45 @@ mod arm {
             .map_err(|_| invalid("concurrent maintenance or unavailable guard"))
     }
 
-    fn relevant_name(bytes: &[u8]) -> bool {
-        let bytes = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
-        let bare = bytes
-            .rsplit(|b| *b == b'/')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let name = bare.as_slice();
-        [
-            b"aurora".as_slice(),
-            b"lepton",
-            b"liblepton",
-            b"podman",
-            b"conmon",
-            b"crun",
-            b"runc",
-            b"containerd-shim",
-            b"rootlessport",
-        ]
-        .iter()
-        .any(|p| {
-            name.strip_prefix(*p).is_some_and(|rest| {
-                rest.is_empty() || matches!(rest.first(), Some(b'-' | b'.' | b'_'))
+    use super::process::{active_command, game_scope, host_service};
+
+    fn process_ids(status: &str, label: &str) -> io::Result<[u32; 4]> {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(label))
+            .and_then(|s| {
+                s.split_whitespace()
+                    .map(str::parse)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
             })
-        })
+            .and_then(|fields| fields.try_into().ok())
+            .ok_or_else(|| invalid("could not identify process owner"))
     }
 
-    fn game_scope(value: &[u8]) -> bool {
-        value.split(|&b| matches!(b, b'/' | b'=' | b':')).any(|s| {
-            let s = s.strip_suffix(b".scope").unwrap_or(s);
-            s.starts_with(b"app-aurora-game")
-                || s.starts_with(b"libpod-")
-                || s.starts_with(b"docker-")
-                || s.starts_with(b"cri-containerd-")
-        })
-    }
-
-    fn active_command(exe: &[u8], cmd: &[u8], cgroup: &[u8]) -> bool {
-        relevant_name(exe)
-            || cgroup.split(|&b| b == b'\n').any(game_scope)
-            || cmd.split(|&b| b == 0).enumerate().any(|(i, arg)| {
-                (i == 0 && relevant_name(arg))
-                    || game_scope(arg)
-                    || arg.split(|&b| matches!(b, b'/' | b'=')).any(|part| {
-                        part.eq_ignore_ascii_case(b"lepton")
-                            || part.eq_ignore_ascii_case(b"lepton-armada")
-                            || part.eq_ignore_ascii_case(b"liblepton")
-                            || part.eq_ignore_ascii_case(b"liblepton.sh")
-                    })
-            })
+    fn command(path: &Path) -> io::Result<Vec<u8>> {
+        let mut args = Vec::new();
+        const MAX: u64 = 1 << 20;
+        File::open(path.join("cmdline"))?
+            .take(MAX + 1)
+            .read_to_end(&mut args)?;
+        if args.is_empty() || args.len() as u64 > MAX {
+            return Err(invalid("cannot exclude active Lepton workload"));
+        }
+        Ok(args)
     }
 
     fn inspect_process(path: &Path, uid: u32, self_exe: &fs::Metadata) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // Pin this proc directory so successive reads cannot cross PID reuse.
+        let pid = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let path = PathBuf::from(format!("/proc/self/fd/{}", pid.as_raw_fd()));
         let status = fs::read_to_string(path.join("status"))?;
-        let real: u32 = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Uid:"))
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| invalid("could not identify process owner"))?;
-        if real != uid {
+        let ids = process_ids(&status, "Uid:")?;
+        if ids[0] != uid {
             // A rootless container workload may have a subordinate host UID,
             // but belongs to the Steam user's systemd slice. No other user's
             // executable/arguments are examined.
@@ -330,26 +308,40 @@ mod arm {
             return Ok(());
         }
         let binary = path.join("exe");
-        let info = fs::metadata(&binary)?;
-        if info.ino() == self_exe.ino() && info.dev() == self_exe.dev() {
-            return Err(invalid("another Aurora instance is active"));
-        }
-        let exe = fs::read_link(&binary)?;
+        let executable = fs::metadata(&binary).and_then(|info| {
+            if info.ino() == self_exe.ino() && info.dev() == self_exe.dev() {
+                return Err(invalid("another Aurora instance is active"));
+            }
+            fs::read_link(&binary)
+        });
         let cgroup = fs::read(path.join("cgroup"))?;
-        let mut args = Vec::new();
-        const MAX: u64 = 1 << 20;
-        File::open(path.join("cmdline"))?
-            .take(MAX + 1)
-            .read_to_end(&mut args)?;
-        if args.is_empty() || args.len() as u64 > MAX {
-            return Err(invalid("cannot exclude active Lepton workload"));
-        }
-        if active_command(exe.as_os_str().as_bytes(), &args, &cgroup) {
-            return Err(invalid(
+        let args = command(&path)?;
+        match executable {
+            Ok(exe) if !active_command(exe.as_os_str().as_bytes(), &args, &cgroup) => Ok(()),
+            Ok(_) => Err(invalid(
                 "Aurora, a game, or a container is active; close it first",
-            ));
+            )),
+            // Non-dumpable host services can deny exe access even when owned
+            // by this user. Require independent, stable evidence of their role.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                let groups = process_ids(&status, "Gid:")?;
+                let comm = fs::read(path.join("comm"))?;
+                let after = fs::read_to_string(path.join("status"))?;
+                if host_service(uid, ids, &comm, &args, &cgroup)
+                    && process_ids(&after, "Uid:")? == ids
+                    && process_ids(&after, "Gid:")? == groups
+                    && fs::read(path.join("comm"))? == comm
+                    && fs::read(path.join("cgroup"))? == cgroup
+                    && command(&path)? == args
+                {
+                    return Ok(());
+                }
+                Err(invalid(
+                    "cannot exclude a related process with restricted executable access",
+                ))
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     fn require_idle(uid: u32) -> io::Result<()> {
@@ -416,17 +408,18 @@ mod arm {
         if apply && installed_library(&root, uid)? != lib {
             return Err(invalid("library selection changed"));
         }
-        require_idle(uid)?;
+        require_idle(uid).map_err(|e| io::Error::new(e.kind(), format!("process check: {e}")))?;
         Ok((root, lib, guard))
     }
 
     pub(super) fn run(apply: bool) -> Result<(usize, usize, usize), String> {
         let _executable = super::executable_lease(true)
             .map_err(|e| format!("executable lease unavailable: {e}"))?;
-        let (root, lib, _guard) = preflight(apply).map_err(|e| e.to_string())?;
+        let (root, lib, _guard) = preflight(apply).map_err(|e| format!("preflight: {e}"))?;
         // The backend revalidates app 3029110, installed depot 3029111/GID
         // 5651209366699977846 and trusted manifest under the shared library lock.
         client::download::repair_lepton_rootfs(&root, &lib, apply)
+            .map_err(|e| format!("library: {e}"))
     }
 
     // Use the workspace parser; unlike the GUI scanner, do not silently skip
@@ -492,6 +485,32 @@ mod arm {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn pinned_process_rejects_same_inode_or_missing_exe() {
+            use std::os::unix::fs::symlink;
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let own = fs::metadata("/proc/self/exe").unwrap();
+            fs::write(dir.join("status"), "Uid:\t1000 1000 1000 1000\nState:\tS\n").unwrap();
+            fs::write(dir.join("comm"), "helper\n").unwrap();
+            fs::write(dir.join("cgroup"), "0::/system.slice/host.service\n").unwrap();
+            fs::write(dir.join("cmdline"), b"helper\0").unwrap();
+            let inspect = || inspect_process(dir, 1000, &own);
+            assert_eq!(inspect().unwrap_err().raw_os_error(), Some(libc::ENOENT));
+            symlink("/proc/self/exe", dir.join("exe")).unwrap();
+            assert!(
+                inspect()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("another Aurora")
+            );
+            fs::rename(dir.join("exe"), dir.join("previous")).unwrap();
+            symlink(dir.join("comm"), dir.join("exe")).unwrap();
+            assert!(inspect().is_ok());
+            fs::write(dir.join("cmdline"), b"lepton\0").unwrap();
+            assert!(inspect().is_err());
+        }
+
         #[test]
         fn complete_inventory_or_refusal() {
             let s = r#""libraryfolders" { "0" { "path" "/home/a/.local/share/Steam" "apps" { "3029110" "10" } } "1" "/mnt/games" }"#;
@@ -596,6 +615,254 @@ mod tests {
             vec![CMD, CMD],
         ] {
             assert!(matches!(invoke(&args), Some(Err(_))));
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod process {
+    fn relevant_name(bytes: &[u8]) -> bool {
+        let bytes = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
+        let bare = bytes
+            .rsplit(|b| *b == b'/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let name = bare.as_slice();
+        [
+            b"aurora".as_slice(),
+            b"lepton",
+            b"liblepton",
+            b"podman",
+            b"conmon",
+            b"crun",
+            b"runc",
+            b"containerd-shim",
+            b"rootlessport",
+        ]
+        .iter()
+        .any(|p| {
+            name.strip_prefix(*p).is_some_and(|rest| {
+                rest.is_empty() || matches!(rest.first(), Some(b'-' | b'.' | b'_'))
+            })
+        })
+    }
+
+    pub(super) fn game_scope(value: &[u8]) -> bool {
+        value.split(|&b| matches!(b, b'/' | b'=' | b':')).any(|s| {
+            let s = s.strip_suffix(b".scope").unwrap_or(s);
+            s.starts_with(b"app-aurora-game")
+                || s.starts_with(b"libpod-")
+                || s.starts_with(b"docker-")
+                || s.starts_with(b"cri-containerd-")
+        })
+    }
+
+    pub(super) fn active_command(exe: &[u8], cmd: &[u8], cgroup: &[u8]) -> bool {
+        relevant_name(exe)
+            || cgroup.split(|&b| b == b'\n').any(game_scope)
+            || cmd.split(|&b| b == 0).enumerate().any(|(i, arg)| {
+                (i == 0 && relevant_name(arg))
+                    || game_scope(arg)
+                    || arg.split(|&b| matches!(b, b'/' | b'=')).any(|part| {
+                        part.eq_ignore_ascii_case(b"lepton")
+                            || part.eq_ignore_ascii_case(b"lepton-armada")
+                            || part.eq_ignore_ascii_case(b"liblepton")
+                            || part.eq_ignore_ascii_case(b"liblepton.sh")
+                    })
+            })
+    }
+
+    // Only for denied /proc/PID/exe access. This host uses cgroup v2.
+    // Do not mistake missing or ambiguous proc data for an idle system.
+    pub(super) fn host_service(
+        uid: u32,
+        ids: [u32; 4],
+        comm: &[u8],
+        args: &[u8],
+        cgroup: &[u8],
+    ) -> bool {
+        let Some(name) = comm.strip_suffix(b"\n") else {
+            return false;
+        };
+        let Some(cg) = cgroup
+            .strip_prefix(b"0::/")
+            .and_then(|s| s.strip_suffix(b"\n"))
+        else {
+            return false;
+        };
+        if name.is_empty()
+            || name.contains(&b'\n')
+            || cg.contains(&b'\n')
+            || !args.ends_with(&[0])
+            || active_command(name, args, cgroup)
+        {
+            return false;
+        }
+        let first = args.split(|&b| b == 0).next().unwrap_or_default();
+        let base = first.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        let same = ids == [uid; 4];
+        // Protected system services can legitimately rewrite their title.
+        // The unit must be a service directly below system.slice (or its
+        // child slices), never a session/scope or a delegated subtree.
+        let service = |path: &[u8]| {
+            let mut parts = path.rsplit(|&b| b == b'/');
+            let leaf = parts.next().unwrap_or_default();
+            leaf.len() > 8
+                && leaf.ends_with(b".service")
+                && !relevant_name(leaf)
+                && parts.all(|s| s.len() > 6 && s.ends_with(b".slice") && !relevant_name(s))
+        };
+        if first.is_empty()
+            || args
+                .split(|&b| b == 0 || b.is_ascii_whitespace())
+                .any(|arg| {
+                    arg.split(|&b| matches!(b, b'/' | b'=' | b':'))
+                        .any(relevant_name)
+                })
+        {
+            return false;
+        }
+        if let Some(path) = cg.strip_prefix(b"system.slice/") {
+            return same && service(path);
+        }
+        let prefix = format!("user.slice/user-{uid}.slice/");
+        let manager = format!("user@{uid}.service/init.scope");
+        if let Some(role) = cg.strip_prefix(prefix.as_bytes()) {
+            if role == manager.as_bytes() && same {
+                return (name == b"systemd" && base == name)
+                    || (name == b"(sd-pam)" && first == name);
+            }
+            if let Some(path) = role.strip_prefix(format!("user@{uid}.service/").as_bytes()) {
+                return service(path)
+                    && name == b"fusermount3"
+                    && base == name
+                    && ids[0] == uid
+                    && ids[1] == 0
+                    && ids.iter().all(|&n| n == uid || n == 0);
+            }
+            if role.starts_with(b"session-")
+                && role.ends_with(b".scope")
+                && !role.contains(&b'/')
+                && same
+            {
+                return (name == b"sshd" && first.starts_with(b"sshd: "))
+                    || (name == b"sshd-session" && first.starts_with(b"sshd-session: "));
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        const IDS: [u32; 4] = [1000; 4];
+        const INIT: &[u8] = b"0::/user.slice/user-1000.slice/user@1000.service/init.scope\n";
+        const USER: &[u8] =
+            b"0::/user.slice/user-1000.slice/user@1000.service/app.slice/helper.service\n";
+        const SSH: &[u8] = b"0::/user.slice/user-1000.slice/session-7.scope\n";
+        const SYSTEM: &[u8] = b"0::/system.slice/example.slice/host.service\n";
+
+        #[test]
+        fn protected_host_roles_have_independent_evidence() {
+            assert!(host_service(
+                1000,
+                IDS,
+                b"helper\n",
+                b"rewritten title\0",
+                SYSTEM
+            ));
+            assert!(host_service(
+                1000,
+                IDS,
+                b"systemd\n",
+                b"/usr/lib/systemd/systemd\0--user\0",
+                INIT
+            ));
+            assert!(host_service(1000, IDS, b"(sd-pam)\n", b"(sd-pam)\0", INIT));
+            assert!(host_service(
+                1000,
+                [1000, 0, 0, 0],
+                b"fusermount3\n",
+                b"fusermount3\0",
+                USER
+            ));
+            assert!(host_service(
+                1000,
+                IDS,
+                b"sshd-session\n",
+                b"sshd-session: user@notty\0",
+                SSH
+            ));
+        }
+
+        #[test]
+        fn related_workload_wins_over_host_role() {
+            for argv in [
+                b"aurora.wave127\0".as_slice(),
+                b"sh\0/usr/bin/lepton\0",
+                b"podman\0run\0",
+                b"host\0--scope=app-aurora-game123.scope\0",
+                b"helper: /usr/bin/crun\0",
+                b"host\0--rootfs=/guest/Lepton/images/rootfs\0",
+            ] {
+                assert!(!host_service(1000, IDS, b"helper\n", argv, SYSTEM));
+            }
+            assert!(!host_service(1000, IDS, b"conmon\n", b"helper\0", SYSTEM));
+            assert!(!host_service(
+                1000,
+                IDS,
+                b"helper\n",
+                b"helper\0",
+                b"0::/system.slice/libpod-1.service\n"
+            ));
+            assert!(!host_service(
+                1000,
+                IDS,
+                b"helper\n",
+                b"helper\0",
+                b"0::/system.slice/aurora.service\n"
+            ));
+        }
+
+        #[test]
+        fn ambiguous_or_unbound_role_fails_closed() {
+            for cg in [
+                USER,
+                SSH,
+                INIT,
+                b"",
+                b"0::/system.slice/a.service/child.service\n",
+                b"0::/system.slice/s.session\n",
+                b"0::/system.slice/a.service\n0::/x\n",
+            ] {
+                assert!(!host_service(1000, IDS, b"helper\n", b"helper\0", cg));
+            }
+            assert!(!host_service(1000, IDS, b"systemd\n", b"other\0", INIT));
+            assert!(!host_service(1000, IDS, b"sshd-session\n", b"other\0", SSH));
+            assert!(!host_service(
+                1000,
+                IDS,
+                b"fusermount3\n",
+                b"fusermount3\0",
+                USER
+            ));
+            assert!(!host_service(
+                1000,
+                [1000, 0, 42, 0],
+                b"fusermount3\n",
+                b"fusermount3\0",
+                USER
+            ));
+            assert!(!host_service(
+                1000,
+                [1000, 0, 0, 0],
+                b"helper\n",
+                b"helper\0",
+                SYSTEM
+            ));
+            assert!(!host_service(1000, IDS, b"helper\n", b"", SYSTEM));
+            assert!(!host_service(1000, IDS, b"helper\n", b"helper", SYSTEM));
         }
     }
 }
