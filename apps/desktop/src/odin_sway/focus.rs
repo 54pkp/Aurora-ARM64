@@ -203,6 +203,7 @@ pub(super) struct Watch<F> {
     last_focused: Option<View>,
     returning: Option<View>,
     launcher_focused: bool,
+    late_native: late::Pending,
     // Test-only seam: parking needs a live cgroup on Linux. The IPC flow
     // tests inject a lease so the event loop and restore policy can run
     // without systemd or compositor access.
@@ -222,6 +223,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             last_focused: None,
             returning: None,
             launcher_focused: false,
+            late_native: late::Pending::default(),
             #[cfg(test)]
             pin_override: None,
             #[cfg(test)]
@@ -330,6 +332,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     // fullscreen from window geometry. Carry history only for the exact
     // container and still-identical cgroup/process generation.
     pub(super) fn seed_reconnect(&mut self, tree: &Value, now: Instant) {
+        self.cancel_late_native();
         let old = std::mem::take(&mut self.mapped);
         self.scope_stack.clear();
         self.last_focused = None;
@@ -1037,6 +1040,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     }
 
     pub(super) fn consume(&mut self, reason: Reason) {
+        if self.late_native_target() == Some(reason.game()) {
+            self.cancel_late_native();
+        }
         self.returning = None;
         match reason {
             Reason::Console { console, .. } => {
@@ -1135,9 +1141,10 @@ fn refocus_surface_is_real(v: &Value) -> bool {
 }
 
 pub(super) fn is_transient_or_placeholder_focus(v: &Value) -> bool {
-    if is_placeholder_surface(v) {
-        return true;
-    }
+    is_placeholder_surface(v) || is_secondary_surface(v)
+}
+
+fn is_secondary_surface(v: &Value) -> bool {
     let p = &v["window_properties"];
     let secondary = |value: &Value| value.as_str().is_some_and(|s| matches!(
         s.to_ascii_lowercase().as_str(),
@@ -1390,6 +1397,9 @@ fn scene<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'
     }
     Some(())
 }
+
+#[path = "focus/late.rs"]
+pub(super) mod late;
 
 #[cfg(any(test, target_os = "linux"))]
 #[path = "focus/split.rs"]

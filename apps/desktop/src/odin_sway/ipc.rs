@@ -90,6 +90,7 @@ impl RefocusDedupe {
 #[derive(Clone, Copy)]
 enum Action {
     Focus(Reason),
+    LateNative,
     Park(View),
     RefocusParked(View),
     Restore,
@@ -105,6 +106,7 @@ enum Outcome {
     Parked(Lease),
     Promoted(View),
     RetryNative(Reason),
+    RetryLateNative,
     Restore(RestoreFlow),
 }
 
@@ -991,6 +993,9 @@ impl<S: CommandSocket> Events<S> {
         let mut workspace_1_stacking_verified = false;
         #[cfg(target_os = "linux")]
         if self.reconnect.is_some() {
+            if std::env::var_os("AURORA_GAME_FOCUS").as_deref() != Some(std::ffi::OsStr::new("0")) {
+                watch.enable_late_native(super::focus::late::birth);
+            }
             // One bounded GET_TREE on a real, credential-checked IPC pair; never
             // reuse a partially read reply after a timeout.
             let tree = tokio::time::timeout(ACTION_TIMEOUT, window_tree(&mut self.commands)).await
@@ -1085,6 +1090,7 @@ impl<S: CommandSocket> Events<S> {
                                         correct(&mut self.commands, watch, why).await?,
                                     )
                                 }
+                                Action::LateNative => correct_late_native(&mut self.commands, watch).await,
                                 Action::Park(game) => Ok(park(&mut self.commands, watch, game).await?.map(Outcome::Parked)),
                                 Action::RefocusParked(game) => {
                                     if let Some(lease) = parked.as_ref().filter(|lease| lease.pair.game() == game)
@@ -1157,8 +1163,12 @@ impl<S: CommandSocket> Events<S> {
                             BoundedAction::Ok(Some(Outcome::RetryNative(why))) => {
                                 pending = Some((tokio::time::Instant::now() + Duration::from_millis(200), Action::Focus(why)));
                             }
+                            BoundedAction::Ok(Some(Outcome::RetryLateNative)) => {
+                                pending = Some((tokio::time::Instant::now() + Duration::from_millis(200), Action::LateNative));
+                            }
                             BoundedAction::Ok(None) => {}
                             BoundedAction::TransientTimeout => {
+                                watch.cancel_late_native();
                                 reconnect_commands_after_timeout(
                                     &mut self.commands,
                                     #[cfg(target_os = "linux")]
@@ -1210,6 +1220,10 @@ impl<S: CommandSocket> Events<S> {
                 }
             }
             if kind != WINDOW {
+                if kind == OUTPUT || kind == WORKSPACE {
+                    watch.cancel_late_native();
+                    if matches!(pending, Some((_, Action::LateNative))) { pending = None; }
+                }
                 if kind == WORKSPACE && event["change"] == "focus" {
                     let now_ms = started.elapsed().as_millis() as u64;
                     watchdog.begin_workspace_return(now_ms);
@@ -1341,6 +1355,11 @@ impl<S: CommandSocket> Events<S> {
             let close = event["change"] == "close";
             let view = View::from(&event["container"]);
             let node = &event["container"];
+            let late_revoked = watch.revoke_late_native_on_event(&event);
+            if late_revoked && matches!(pending, Some((_, Action::LateNative))) { pending = None; }
+            if !late_revoked && parked.is_none() && pending.is_none() {
+                watch.reserve_late_native(&event, now);
+            }
             let foreground_event = match event["change"].as_str() {
                 Some("focus") => true,
                 Some("fullscreen_mode") => matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2)),
@@ -1541,6 +1560,8 @@ impl<S: CommandSocket> Events<S> {
             // Never let a same-window title burst postpone the deadline,
             // or a launcher/console event displace a newly mapped main.
             let preserve = match (pending, focus) {
+                (Some((_, Action::LateNative)), Some(Action::Focus(Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game })))
+                    if watch.late_native_target() == Some(game) => true,
                 (Some((_, Action::Focus(a))), Some(Action::Focus(b))) if a == b => true,
                 (Some((_, Action::Focus(Reason::PromoteGameFullscreen { game: cur }))),
                     Some(Action::Focus(Reason::RevealGameWindow { game: next }))) if cur != next => true,
@@ -1562,7 +1583,12 @@ impl<S: CommandSocket> Events<S> {
             if let Some(reason) = reason {
                 // Sway emits new before evaluating floating rules and
                 // fullscreen requests. Coalesce the initial resize burst.
+                if !matches!(reason, Action::Focus(Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game }) if watch.late_native_target() == Some(game)) {
+                    watch.cancel_late_native();
+                }
                 pending = Some((tokio::time::Instant::now() + DEBOUNCE, reason));
+            } else if pending.is_none() && watch.late_native_waiting(now) {
+                pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::LateNative));
             }
             if close {
                 match run_bounded_action(
@@ -1859,6 +1885,80 @@ async fn fullscreen_borderless<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut
     Ok(reply[0]["success"] == true)
 }
 
+/// The same presentation implementation is used for a buffered initial
+/// mapping and ordinary window events. A late mapping adds, not removes,
+/// checks on the two trees and the post-lowering readback.
+async fn correct_presentation<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S, watch: &mut Watch<F>, reason: Reason, tree: &Value, late: bool,
+) -> Result<Option<Outcome>> {
+    let select = |watch: &Watch<F>, tree: &Value| {
+        if late { watch.late_presentation(tree, reason, Instant::now()) }
+        else { watch.presentation(tree, reason) }
+    };
+    let retry = |watch: &mut Watch<F>| {
+        if late { return None; }
+        if watch.retry_initial_native(reason, Instant::now()) {
+            return Some(Outcome::RetryNative(reason));
+        }
+        if matches!(reason, Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game }
+            if watch.late_native_target() == Some(game)) && watch.late_native_waiting(Instant::now()) {
+            return Some(Outcome::RetryLateNative);
+        }
+        None
+    };
+    let Some(plan) = select(watch, tree) else { return Ok(retry(watch)); };
+    if select(watch, &window_tree(commands).await?).as_ref() != Some(&plan) {
+        return Ok(retry(watch));
+    }
+    // Once ANY presentation command may be issued, never replay an early-map
+    // attempt via the fallback. Late commands retain the guard for readback.
+    if !late { watch.cancel_late_native(); }
+    let mut lowered_any = false;
+    if plan.lower_home && let Some(home) = plan.home {
+        if !lower_fullscreen(commands, home).await? { return Ok(None); }
+        lowered_any = true;
+    }
+    for &sibling in &plan.lower_siblings {
+        if !lower_fullscreen(commands, sibling).await? { return Ok(None); }
+        watch.note_sibling_lowered(sibling);
+        lowered_any = true;
+    }
+    if lowered_any {
+        if !select(watch, &window_tree(commands).await?).is_some_and(|p| {
+            p.target == plan.target && p.home == plan.home
+                && !p.lower_home && p.lower_siblings.is_empty()
+        }) { return Ok(None); }
+    }
+    let main = matches!(reason, Reason::PromoteGameFullscreen { .. });
+    if present_owned(commands, plan.target, main).await? {
+        watch.consume(reason);
+        eprintln!("aurora-sway: {} con={} pid={}",
+            if main { "promote-game-fullscreen" } else { "reveal-game-window" },
+            plan.target.id, plan.target.pid);
+        return Ok(main.then_some(Outcome::Promoted(plan.target)));
+    }
+    Ok(None)
+}
+
+async fn correct_late_native<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S, watch: &mut Watch<F>,
+) -> Result<Option<Outcome>> {
+    if !watch.late_native_waiting(Instant::now()) {
+        watch.cancel_late_native();
+        return Ok(None);
+    }
+    let tree = window_tree(commands).await?;
+    match watch.poll_late_native(&tree, Instant::now()) {
+        super::focus::late::Poll::Stop => Ok(None),
+        super::focus::late::Poll::Wait => Ok(Some(Outcome::RetryLateNative)),
+        super::focus::late::Poll::Ready(reason) => {
+            let outcome = correct_presentation(commands, watch, reason, &tree, true).await;
+            watch.cancel_late_native();
+            outcome
+        }
+    }
+}
+
 async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
     commands: &mut S,
     watch: &mut Watch<F>,
@@ -1867,47 +1967,7 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     let tree = window_tree(commands).await?;
     if matches!(reason, Reason::RevealGameWindow { .. } | Reason::PromoteGameFullscreen { .. }) {
         let reason = watch.initial_native_reason(reason, &tree);
-        let Some(plan) = watch.presentation(&tree, reason) else {
-            return Ok(watch.retry_initial_native(reason, Instant::now()).then_some(Outcome::RetryNative(reason)));
-        };
-        if watch.presentation(&window_tree(commands).await?, reason).as_ref() != Some(&plan) {
-            return Ok(watch.retry_initial_native(reason, Instant::now()).then_some(Outcome::RetryNative(reason)));
-        }
-        let mut lowered_any = false;
-        if plan.lower_home
-            && let Some(home) = plan.home
-        {
-            if !lower_fullscreen(commands, home).await? { return Ok(None); }
-            lowered_any = true;
-        }
-        for &sibling in &plan.lower_siblings {
-            if !lower_fullscreen(commands, sibling).await? { return Ok(None); }
-            watch.note_sibling_lowered(sibling);
-            lowered_any = true;
-        }
-        if lowered_any {
-            // Home or a fullscreen sibling may have been lowered while the target
-            // closed, switched sessions or changed size. Never apply a stale presentation.
-            if !watch.presentation(&window_tree(commands).await?, reason)
-                .is_some_and(|p| {
-                    p.target == plan.target
-                        && p.home == plan.home
-                        && !p.lower_home
-                        && p.lower_siblings.is_empty()
-                })
-            {
-                return Ok(None);
-            }
-        }
-        let main = matches!(reason, Reason::PromoteGameFullscreen { .. });
-        if present_owned(commands, plan.target, main).await? {
-            watch.consume(reason);
-            eprintln!("aurora-sway: {} con={} pid={}",
-                if main { "promote-game-fullscreen" } else { "reveal-game-window" },
-                plan.target.id, plan.target.pid);
-            return Ok(main.then_some(Outcome::Promoted(plan.target)));
-        }
-        return Ok(None);
+        return correct_presentation(commands, watch, reason, &tree, false).await;
     }
     let Some(target) = watch.select(&tree, reason, Instant::now()) else {
         return Ok(None);
@@ -3739,6 +3799,175 @@ mod tests {
             state = events.run_with(1384591, watch, false) => panic!("observer ended early: {state:?}"),
             done = tokio::time::timeout(Duration::from_secs(4), replay) => done.unwrap(),
         }
+    }
+
+
+    // W126: real event loop continuation with no subsequent title/focus event.
+    // Neither the initial window label nor a late cgroup alone authorizes it:
+    // the original birth, exact Home, final role, and both fresh trees must agree.
+    #[tokio::test(flavor = "current_thread")]
+    async fn w126_late_owned_game_promotes_once_without_another_event() {
+        use std::cell::Cell;
+        const APP: u32 = 57;
+        const GAME: u32 = 201;
+        let owner = Cell::new(false);
+        let home = json!({"id":5,"pid":APP,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+            "fullscreen_mode":1,"focused":true,"visible":true});
+        let early = json!({"id":9,"pid":GAME,"type":"con","shell":"xdg_shell","app_id":null,
+            "floating":"user_on","fullscreen_mode":0,"focused":false,"visible":false,
+            "rect":{"width":1,"height":1}});
+        let mut mature = early.clone();
+        mature["app_id"] = json!("steam_app_42");
+        mature["rect"] = json!({"width":648,"height":514});
+        let mut lowered = home.clone();
+        lowered["fullscreen_mode"] = json!(0);
+        let ws = |h: &Value, windows: &[Value]| json!({"id":4,"type":"workspace","output":"DSI-1",
+            "layout":"stacked","nodes":[h],"floating_nodes":windows});
+        let mut watch = Watch::new(APP, |pid| (pid == GAME && owner.get())
+            .then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 17)));
+        watch.enable_late_native(|pid, launcher| (pid == GAME && launcher == APP).then_some(17));
+        watch.seed_reconnect(&ws(&home, &[]), Instant::now());
+        let (mut compositor, stream) = tokio::io::duplex(16_384);
+        let (mut control, commands) = tokio::io::duplex(16_384);
+        let mut events = Events::mock_connection(stream, commands);
+        let replay = async {
+            compositor.write_all(&ipc_packet(WINDOW, &json!({"change":"focus","container":home}))).await.unwrap();
+            compositor.write_all(&ipc_packet(WINDOW, &json!({"change":"new","container":early}))).await.unwrap();
+            ipc_exchange(&mut control, GET_TREE, "", &ws(&home, &[early.clone()])).await;
+            owner.set(true);
+            let covered = ws(&home, &[mature.clone()]);
+            ipc_exchange(&mut control, GET_TREE, "", &covered).await;
+            ipc_exchange(&mut control, GET_TREE, "", &covered).await;
+            let ok = json!([{"success":true}]);
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=5 pid=57] fullscreen disable", &ok).await;
+            ipc_exchange(&mut control, GET_TREE, "", &ws(&lowered, &[mature.clone()])).await;
+            ipc_exchange(&mut control, RUN_COMMAND, "[con_id=9 pid=201] border none, focus, fullscreen enable", &ok).await;
+            assert!(tokio::time::timeout(Duration::from_millis(450), control.read_u8()).await.is_err(),
+                "one native window::new may not repeatedly steal focus");
+        };
+        tokio::select! {
+            state = events.run_with(APP, watch, false) => panic!("observer ended: {state:?}"),
+            done = tokio::time::timeout(Duration::from_secs(4), replay) => done.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w126_late_mapping_rejects_identity_focus_popup_and_revocation_before_commands() {
+        use std::cell::Cell;
+        const APP: u32 = 57;
+        const GAME: u32 = 201;
+        let home = json!({"id":5,"pid":APP,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+            "fullscreen_mode":1,"focused":true,"visible":true});
+        let early = json!({"id":9,"pid":GAME,"type":"con","shell":"xdg_shell","app_id":null,
+            "floating":"user_on","fullscreen_mode":0,"focused":false,"visible":false,
+            "rect":{"width":500,"height":514}});
+        let mut mature = early.clone();
+        mature["app_id"] = json!("steam_app_42");
+        mature["rect"] = json!({"width":648,"height":514});
+        let ws = |h: &Value, windows: &[Value]| json!({"id":4,"type":"workspace","output":"DSI-1",
+            "layout":"stacked","nodes":[h],"floating_nodes":windows});
+        for case in ["foreign_scope", "pid_recycled", "popup", "focus_changed",
+            "foreign_window", "revoked_scope", "container_reused", "closed_event"] {
+            let state = Cell::new(0u8);
+            let mut watch = Watch::new(APP, |pid| {
+                if pid != GAME { return None; }
+                match state.get() {
+                    1 => Some(Process::test_game("app.slice/app-aurora-game42-57.scope", 17)),
+                    2 => Some(Process::test_game("app.slice/app-aurora-game42-99.scope", 17)),
+                    3 => Some(Process::test_game("app.slice/app-aurora-game42-57.scope", 18)),
+                    _ => None,
+                }
+            });
+            watch.enable_late_native(|pid, launcher| (pid == GAME && launcher == APP).then_some(17));
+            let now = Instant::now();
+            watch.seed_reconnect(&ws(&home, &[]), now);
+            let event = json!({"change":"new","container":early});
+            watch.reserve_late_native(&event, now);
+            assert!(watch.event_inner(&event, now, true).is_none());
+            if case == "closed_event" {
+                assert!(watch.revoke_late_native_on_event(&json!({"change":"close","container":early})));
+                assert!(!watch.late_native_waiting(now));
+                continue;
+            }
+            state.set(1);
+            let covered = ws(&home, &[mature.clone()]);
+            let mut changed = covered.clone();
+            match case {
+                "foreign_scope" => state.set(2),
+                "pid_recycled" => state.set(3),
+                "popup" => changed["floating_nodes"][0]["popup"] = json!(true),
+                "focus_changed" => {
+                    changed["nodes"][0]["focused"] = json!(false);
+                    changed["floating_nodes"][0]["focused"] = json!(true);
+                    changed["floating_nodes"][0]["visible"] = json!(true);
+                }
+                "foreign_window" => {
+                    let mut foreign = mature.clone();
+                    foreign["id"] = json!(11);
+                    foreign["pid"] = json!(301);
+                    changed["floating_nodes"].as_array_mut().unwrap().push(foreign);
+                }
+                "container_reused" => changed["floating_nodes"][0]["pid"] = json!(301),
+                "revoked_scope" => {},
+                _ => unreachable!(),
+            }
+            let (mut control, mut commands) = tokio::io::duplex(16_384);
+            let action = async {
+                assert!(correct_late_native(&mut commands, &mut watch).await.unwrap().is_none(), "{case}");
+            };
+            let replay = async {
+                if matches!(case, "foreign_scope" | "pid_recycled") {
+                    ipc_exchange(&mut control, GET_TREE, "", &covered).await;
+                } else {
+                    // Identity/focus was valid in tree #1; reject the changed
+                    // second tree before *any* RUN_COMMAND can be issued.
+                    ipc_exchange(&mut control, GET_TREE, "", &covered).await;
+                    if case == "revoked_scope" {
+                        // Read the second tree request before revoking.
+                        let mut header = [0u8; 14];
+                        control.read_exact(&mut header).await.unwrap();
+                        assert_eq!(&header[..6], MAGIC);
+                        assert_eq!(u32::from_ne_bytes(header[6..10].try_into().unwrap()), 0);
+                        assert_eq!(u32::from_ne_bytes(header[10..14].try_into().unwrap()), GET_TREE);
+                        state.set(0);
+                        control.write_all(&ipc_packet(GET_TREE, &changed)).await.unwrap();
+                    } else {
+                        ipc_exchange(&mut control, GET_TREE, "", &changed).await;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(action, replay); }).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(30), control.read_u8()).await.is_err(),
+                "{case}: no command may be issued after a mismatched/revoked tree");
+        }
+    }
+
+    #[test]
+    fn w126_known_early_reveal_without_label_retains_only_bounded_unissued_fallback() {
+        const APP: u32 = 57;
+        let home = json!({"id":5,"pid":APP,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+            "fullscreen_mode":1,"focused":true,"visible":true});
+        let early = json!({"id":9,"pid":201,"type":"con","shell":"xdg_shell","app_id":null,
+            "floating":"user_on","fullscreen_mode":0,"focused":false,"visible":false,
+            "rect":{"width":500,"height":514}});
+        let mut mature = early.clone();
+        mature["app_id"] = json!("steam_app_42");
+        mature["rect"] = json!({"width":648,"height":514});
+        let tree = |game: &Value| json!({"id":4,"type":"workspace","output":"DSI-1",
+            "nodes":[home],"floating_nodes":[game]});
+        let mut watch = Watch::new(APP, |pid| (pid == 201)
+            .then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 17)));
+        watch.enable_late_native(|pid, launcher| (pid == 201 && launcher == APP).then_some(17));
+        let now = Instant::now();
+        watch.seed_reconnect(&json!({"id":4,"type":"workspace","output":"DSI-1","nodes":[home]}), now);
+        let event = json!({"change":"new","container":early});
+        watch.reserve_late_native(&event, now);
+        let reveal = watch.event_inner(&event, now, true).unwrap();
+        assert!(matches!(reveal, Reason::RevealGameWindow { .. }));
+        assert!(watch.presentation(&tree(&mature), reveal).is_none());
+        assert!(!watch.retry_initial_native(reveal, now));
+        assert!(matches!(watch.poll_late_native(&tree(&mature), now),
+            super::super::focus::late::Poll::Ready(Reason::PromoteGameFullscreen { .. })));
     }
 
     #[test]
