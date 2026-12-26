@@ -74,6 +74,107 @@ fn sample_in(request: Option<Domain>, live: Option<Domain>, sample: impl FnOnce(
     sample(pinned.1)
 }
 
+// Independently opt-in diagnostics. Never feed these samples back into the
+// legacy presentation clock window or the original three-row stream.
+fn clock_detail_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+fn detail_sample(enabled: bool, request: Option<Domain>, live: Option<Domain>,
+    sample: impl FnOnce(u32) -> Option<u64>) -> Option<u64> {
+    if !enabled { return None; }
+    sample_in(request, live, sample)
+}
+
+fn request_bounds(begin: Option<u64>, end: Option<u64>) -> (Option<u64>, Option<u64>) {
+    match (begin, end) {
+        (Some(a), Some(b)) if b >= a => (Some(a), Some(b)),
+        _ => (None, None),
+    }
+}
+
+fn detail_attributable(same_domain: bool, swap: Option<bool>, late: bool, matches: Option<bool>) -> bool {
+    same_domain && swap == Some(true) && !late && matches != Some(false)
+}
+
+struct ClockRequest {
+    begin_ns: Option<u64>,
+    return_ns: Option<u64>,
+    feedback: ObjectId,
+}
+
+#[derive(Clone, Copy)]
+struct ClockDetailRow {
+    key: Key,
+    domain: Option<Domain>,
+    request_begin_ns: Option<u64>,
+    request_return_ns: Option<u64>,
+    callback_receive_ns: Option<u64>,
+    kind: &'static str,
+    dispatch_phase: Option<&'static str>,
+    feedback_id: Option<u32>,
+    feedback_matches: Option<bool>,
+    swap_ok: Option<bool>,
+    late: bool,
+}
+
+impl ClockRequest {
+    fn observed(&self, row: &Row, late: bool, kind: &'static str, same_domain: bool,
+        matches: Option<bool>, callback: Option<u64>, dispatch_phase: Option<&'static str>) -> ClockDetailRow {
+        let attributable = detail_attributable(same_domain, row.swap, late, matches);
+        let (begin, end) = if attributable {
+            request_bounds(self.begin_ns, self.return_ns)
+        } else {
+            (None, None)
+        };
+        ClockDetailRow {
+            key: row.key, domain: row.domain(), request_begin_ns: begin, request_return_ns: end,
+            callback_receive_ns: if attributable { callback } else { None }, kind, dispatch_phase,
+            feedback_id: if matches != Some(false) { Some(self.feedback.protocol_id()) } else { None },
+            feedback_matches: matches, swap_ok: row.swap, late,
+        }
+    }
+}
+
+impl ClockDetailRow {
+    fn trace(self) {
+        tracing::info!(target: "aurora::qa_clock_detail", submit_seq = self.key.seq,
+            egui_pass = self.key.pass, paint_pass = ?self.key.paint_pass,
+            surface_generation = ?self.key.surface, manager_generation = ?self.domain.map(|d| d.0),
+            clock_id = ?self.domain.map(|d| d.1), kind = self.kind, dispatch_phase = ?self.dispatch_phase,
+            request_begin_ns = ?self.request_begin_ns, request_return_ns = ?self.request_return_ns,
+            callback_receive_ns = ?self.callback_receive_ns, feedback_id = ?self.feedback_id,
+            feedback_matches = ?self.feedback_matches, swap_ok = ?self.swap_ok,
+            late = self.late, "qa_clock_detail");
+    }
+}
+
+// Do not consume slots in the original presentation sink or backpressure rendering.
+struct ClockDetailSink {
+    tx: SyncSender<ClockDetailRow>,
+    lost: Arc<AtomicU64>,
+}
+
+impl ClockDetailSink {
+    fn start() -> Option<(Self, mpsc::Receiver<()>)> {
+        let (tx, rx) = mpsc::sync_channel::<ClockDetailRow>(TRACE_CAPACITY);
+        let (done, ack) = mpsc::channel();
+        let lost = Arc::new(AtomicU64::new(0));
+        let dropped = lost.clone();
+        let _writer = std::thread::Builder::new().name("qa-clock-detail".into()).spawn(move || {
+            while let Ok(row) = rx.recv() { row.trace(); }
+            tracing::info!(target: "aurora::qa_clock_detail", dropped_detail_rows = dropped.load(Ordering::Relaxed),
+                "qa_clock_detail_end");
+            let _ = done.send(());
+        }).ok()?;
+        Some((Self { tx, lost }, ack))
+    }
+
+    fn put(&self, row: ClockDetailRow) {
+        if self.tx.try_send(row).is_err() { self.lost.fetch_add(1, Ordering::Relaxed); }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Row {
     key: Key,
@@ -162,9 +263,12 @@ impl Sink {
 struct Entry {
     row: Row,
     missing: bool,
+    clock_request: Option<ClockRequest>,
 }
 struct State {
     sink: Sink,
+    clock_detail: Option<ClockDetailSink>,
+    clock_dispatch_phase: Option<&'static str>,
     manager: Option<(u32, wp_presentation::WpPresentation)>,
     manager_generation: u64,
     enumerated: bool,
@@ -178,6 +282,24 @@ impl State {
     fn get(&mut self, seq: u64) -> Option<&mut Entry> {
         self.pending.iter_mut().find(|e| e.row.key.seq == seq)
     }
+    // Callback dispatch time is neither packet-arrival time nor the compositor's
+    // presented timestamp. Sample only a request's original still-live domain.
+    fn clock_event(&self, seq: u64, feedback: &wp_presentation_feedback::WpPresentationFeedback,
+        kind: &'static str) -> Option<ClockDetailRow> {
+        self.clock_detail.as_ref()?;
+        let entry = self.pending.iter().find(|e| e.row.key.seq == seq)?;
+        let request = entry.clock_request.as_ref()?;
+        let matches = feedback.id() == request.feedback;
+        let domain = entry.row.domain();
+        let live = self.domain();
+        let same_domain = domain.is_some() && domain == live;
+        let received = detail_sample(
+            detail_attributable(same_domain, entry.row.swap, entry.missing, Some(matches)),
+            domain, live, sample_clock);
+        Some(request.observed(&entry.row, entry.missing, kind, same_domain, Some(matches),
+            received, self.clock_dispatch_phase))
+    }
+
     fn missing_before(&mut self, newest: u64) {
         for entry in &mut self.pending {
             if !entry.missing && newest.saturating_sub(entry.row.key.seq) >= MISSING_AFTER_SUBMITS {
@@ -248,8 +370,17 @@ impl Dispatch<wp_presentation::WpPresentation, ()> for State {
 }
 
 impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for State {
-    fn event(s: &mut Self, _: &wp_presentation_feedback::WpPresentationFeedback, event: wp_presentation_feedback::Event, seq: &u64, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(s: &mut Self, feedback: &wp_presentation_feedback::WpPresentationFeedback, event: wp_presentation_feedback::Event, seq: &u64, _: &Connection, _: &QueueHandle<Self>) {
         use wp_presentation_feedback::Event;
+        let clock_detail = if s.clock_detail.is_some() {
+            let kind = match &event {
+                Event::SyncOutput { .. } => Some("sync_output_callback"),
+                Event::Presented { .. } => Some("presented_callback"),
+                Event::Discarded => Some("discarded_callback"),
+                _ => None,
+            };
+            kind.and_then(|kind| s.clock_event(*seq, feedback, kind))
+        } else { None };
         match event {
             Event::SyncOutput { output } => {
                 // The event carries an existing host proxy. Keep its numeric ID only as
@@ -271,6 +402,7 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for State {
             Event::Discarded => s.finish(*seq, None),
             _ => {}
         }
+        if let (Some(sink), Some(detail)) = (&s.clock_detail, clock_detail) { sink.put(detail); }
     }
 }
 
@@ -287,15 +419,17 @@ struct Capture {
     broken: bool,
 }
 impl Capture {
-    fn drain(&mut self) {
+    fn drain(&mut self, phase: &'static str) {
         // Guest mode: dispatch_pending also drains the guest's *pending* libwayland
         // events. Only winit reads the socket. No roundtrip, poll, flush wait or repaint.
+        if self.state.clock_detail.is_some() { self.state.clock_dispatch_phase = Some(phase); }
         if !self.broken && self.queue.dispatch_pending(&mut self.state).is_err() {
             self.broken = true;
         }
+        self.state.clock_dispatch_phase = None;
     }
     fn before(&mut self, display: RawDisplayHandle, window: RawWindowHandle, seq: u64, pass: u64, paint_pass: Option<u64>) {
-        self.drain();
+        self.drain("before_swap");
         self.state.missing_before(seq);
         let mut key = Key { seq, pass, paint_pass, surface: None };
         if let Some(old) = self.current.take() {
@@ -306,6 +440,7 @@ impl Capture {
             return;
         }
         self.last_seq = Some(seq);
+        let mut clock_request = None;
         let cause = (|| {
             if self.broken { return Err("missing_dispatch_error"); }
             let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) = (display, window) else {
@@ -332,8 +467,16 @@ impl Capture {
             // Do not guess MONOTONIC or mix two manager generations.
             self.state.clock.ok_or("missing_clock_id")?;
             if self.state.pending.len() >= MAX_PENDING { return Err("missing_pending_capacity"); }
+            let detail = self.state.clock_detail.is_some();
+            let domain = if detail { self.state.domain() } else { None };
+            let request_begin_ns = detail_sample(detail, domain, self.state.domain(), sample_clock);
             let feedback = mgr.feedback(&surface, &self.queue.handle(), seq);
+            let request_return_ns = detail_sample(detail, domain, self.state.domain(), sample_clock);
             if !feedback.is_alive() { return Err("missing_feedback_request_failed"); }
+            if detail {
+                clock_request = Some(ClockRequest { begin_ns: request_begin_ns,
+                    return_ns: request_return_ns, feedback: feedback.id() });
+            }
             Ok(())
         })();
         let mut row = Row {
@@ -344,7 +487,7 @@ impl Capture {
         if row.outcome == "requested" {
             // Sample inside the before hook, after preparing this request, not on the trace writer.
             row.before_swap_ns = sample_in(row.domain(), self.state.domain(), sample_clock);
-            self.state.pending.push(Entry { row, missing: false });
+            self.state.pending.push(Entry { row, missing: false, clock_request });
         }
         self.current = Some(row);
         self.state.sink.put(row);
@@ -371,10 +514,19 @@ impl Capture {
             e.row.after_swap_ns = row.after_swap_ns;
         }
         self.state.sink.put(Row { outcome: if ok { "swap_returned_ok" } else { "swap_failed" }, ..row });
-        self.drain();
+        // Emit only after the original after-swap measurement and trace enqueue.
+        if let Some(sink) = &self.state.clock_detail {
+            if let Some(entry) = self.state.pending.iter().find(|e| e.row.key.seq == seq) {
+                if let Some(request) = &entry.clock_request {
+                    let same_domain = row.domain().is_some() && row.domain() == self.state.domain();
+                    sink.put(request.observed(&row, entry.missing, "feedback_request", same_domain, None, None, None));
+                }
+            }
+        }
+        self.drain("after_swap");
     }
     fn stop(mut self) {
-        self.drain();
+        self.drain("stop");
         // A guest-only final feedback need not wake winit. Never read another
         // socket or request a redraw to make a missing final frame look complete.
         if let Some(row) = self.current.take() { self.state.sink.put(Row { outcome: "missing_swap_result", ..row }); }
@@ -397,12 +549,13 @@ thread_local! {
 // before the owning thread can exit. The same display survives root remaps.
 pub(super) struct Run {
     ack: RefCell<Option<mpsc::Receiver<()>>>,
+    detail_ack: RefCell<Option<mpsc::Receiver<()>>>,
     _main_thread: PhantomData<Rc<()>>,
 }
 impl Run {
     pub(super) fn for_session(validated: bool, requested: Option<&std::ffi::OsStr>, run_and_return: bool) -> Option<Self> {
         (validated && requested == Some(std::ffi::OsStr::new("1")) && run_and_return)
-            .then(|| Self { ack: RefCell::new(None), _main_thread: PhantomData })
+            .then(|| Self { ack: RefCell::new(None), detail_ack: RefCell::new(None), _main_thread: PhantomData })
     }
     pub(super) fn install(&self, cc: &eframe::CreationContext<'_>) {
         let Some(root) = cc.winit_window() else {
@@ -434,7 +587,13 @@ impl Run {
         let qh = queue.handle();
         let _registry = conn.display().get_registry(&qh, ());
         let _async_registry_end = conn.display().sync(&qh, ());
-        let cap = Capture { conn, queue, state: State { sink, manager: None, manager_generation: 0,
+        let clock_detail = if clock_detail_requested(std::env::var_os("AURORA_QA_CLOCK_DETAIL").as_deref()) {
+            ClockDetailSink::start().map(|(sink, ack)| {
+                *self.detail_ack.borrow_mut() = Some(ack);
+                sink
+            })
+        } else { None };
+        let cap = Capture { conn, queue, state: State { sink, clock_detail, clock_dispatch_phase: None, manager: None, manager_generation: 0,
             enumerated: false, clock: None,
             pending: Vec::with_capacity(MAX_PENDING) }, previous: None, generation: 0, last_seq: None, current: None, broken: false };
         *self.ack.borrow_mut() = Some(ack);
@@ -446,6 +605,7 @@ impl Drop for Run {
         CAPTURE.with(|slot| { if let Some(c) = slot.borrow_mut().take() { c.stop(); } });
         // A stalled log sink never blocks a swap or shutdown indefinitely.
         if let Some(ack) = self.ack.get_mut().take() { let _ = ack.recv_timeout(Duration::from_millis(200)); }
+        if let Some(ack) = self.detail_ack.get_mut().take() { let _ = ack.recv_timeout(Duration::from_millis(200)); }
     }
 }
 
@@ -489,12 +649,14 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         let mut state = State {
             sink: Sink { tx, lost: Arc::new(AtomicU64::new(0)) },
+            clock_detail: None,
+            clock_dispatch_phase: None,
             manager: None, manager_generation: 0,
             enumerated: true, clock: None, pending: Vec::new(),
         };
         let key = Key { seq: 11, pass: 28, paint_pass: Some(27), surface: Some(2) };
         state.pending.push(Entry { row: Row { clock: Some(1), swap: Some(true),
-            ..Row::new(key, "requested") }, missing: false });
+            ..Row::new(key, "requested") }, missing: false, clock_request: None });
         state.missing_before(11 + MISSING_AFTER_SUBMITS - 1);
         assert!(rx.try_recv().is_err());
         state.missing_before(11 + MISSING_AFTER_SUBMITS);
@@ -558,6 +720,42 @@ mod tests {
             presentation_bind_version(name, version).map(|version| (name, version))).collect();
         assert_eq!(binds, [("wp_presentation", 1)]);
     }
+    #[test]
+    fn w123_clock_detail_requires_literal_opt_in_and_live_domain() {
+        use std::ffi::OsStr;
+        for off in [None, Some(OsStr::new("")), Some(OsStr::new("0")), Some(OsStr::new("true"))] {
+            assert!(!clock_detail_requested(off));
+        }
+        assert!(clock_detail_requested(Some(OsStr::new("1"))));
+        let domain = Some((7, 1));
+        assert_eq!(detail_sample(false, domain, domain, |_| panic!("default must not sample")), None);
+        assert_eq!(detail_sample(true, domain, Some((8, 1)), |_| panic!("rebound")), None);
+        assert_eq!(detail_sample(true, domain, Some((7, 2)), |_| panic!("changed clock")), None);
+        assert_eq!(detail_sample(true, None, None, |_| panic!("unknown")), None);
+        assert_eq!(detail_sample(true, domain, domain, |_| None), None);
+        assert_eq!(detail_sample(true, domain, domain, |id| { assert_eq!(id, 1); Some(9) }), Some(9));
+        assert_eq!(request_bounds(Some(8), Some(9)), (Some(8), Some(9)));
+        assert_eq!(request_bounds(Some(9), Some(8)), (None, None));
+        assert_eq!(request_bounds(Some(8), None), (None, None));
+        assert_eq!(request_bounds(None, Some(9)), (None, None));
+        assert!(detail_attributable(true, Some(true), false, Some(true)));
+        assert!(detail_attributable(true, Some(true), false, None));
+        assert!(!detail_attributable(false, Some(true), false, Some(true)));
+        assert!(!detail_attributable(true, Some(true), false, Some(false)));
+        assert!(!detail_attributable(true, Some(false), false, Some(true)));
+        assert!(!detail_attributable(true, None, false, Some(true)));
+        assert!(!detail_attributable(true, Some(true), true, Some(true)));
+    }
+
+    #[test]
+    fn w123_earlier_request_bracket_does_not_rescue_invalid_legacy_presentation() {
+        let row = Row { manager_generation: Some(7), clock: Some(1), swap: Some(true),
+            before_swap_ns: Some(10), after_swap_ns: Some(20),
+            timing: Some(Timing { nanos: 9, ..Timing::default() }), ..Row::new(Key::default(), "presented") };
+        assert_eq!(request_bounds(Some(5), Some(8)), (Some(5), Some(8)));
+        assert_eq!(row.clock_window_valid(), Some(false));
+    }
+
     #[test]
     fn saturated_sink_records_loss_instead_of_waiting() {
         let (tx, rx) = mpsc::sync_channel(1);
