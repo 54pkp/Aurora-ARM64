@@ -1114,13 +1114,13 @@ fn draw_confirm_modal_with_style(
 
     // The D01 shell owns the entire backdrop: a same-frame blur followed by
     // one 85% veil. Never darken the captured background a second time.
-    // This renderer already receives its host entrance extent and owns all
-    // confirm outcomes. Keep the existing visual timing/geometry, but require
-    // a prior fully presented review-frame before returning confirmation.
+    // The host extent still owns the veil (including dismissal). The D01
+    // content has its own bounded 500 ms entrance. Neither clock can arm a
+    // positive action before the fully settled review has been presented.
     let review_id = Id::new((spec.cancel_id, spec.confirm_id, spec.title.as_str(),
         spec.body_lines.as_slice(), spec.warning_callout.as_deref(), spec.destructive, uninstall));
     let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
-        ui, screen, card, s, active, review_id, false, extent,
+        ui, screen, card, s, active, review_id, true, extent,
     );
     let clip = card.intersect(screen);
     let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, card.height());
@@ -3105,24 +3105,36 @@ pub(crate) mod zoo {
         }
     }
 
+    const D01_ENTRANCE_SECS: f64 = 0.5;
+
     #[derive(Clone, Copy)]
     struct EntranceVisit {
         identity: Id,
         frame: u64,
-        opened: f64,
+        open_since: f64,
+        sampled_through: f64,
         settled: bool,
+    }
+
+    impl EntranceVisit {
+        fn elapsed(self) -> f64 { self.sampled_through - self.open_since }
     }
 
     fn entrance_visit(previous: Option<EntranceVisit>, identity: Id, frame: u64, now: f64, enabled: bool)
         -> (EntranceVisit, f32)
     {
         let mut visit = previous.filter(|v| v.identity == identity && frame >= v.frame
-            && frame <= v.frame.saturating_add(1) && now >= v.opened)
-            .unwrap_or(EntranceVisit { identity, frame, opened: now, settled: false });
+            && frame <= v.frame.saturating_add(1))
+            .unwrap_or(EntranceVisit { identity, frame, open_since: now, sampled_through: now, settled: false });
         visit.frame = frame;
-        visit.settled |= !enabled || !now.is_finite() || now - visit.opened >= 0.5;
+        // A regressed clock cannot rewind or extend the same entrance window.
+        // Finish visually, keeping the independent completed-frame review gate.
+        let regressed = now < visit.sampled_through;
+        visit.sampled_through = visit.sampled_through.max(now);
+        visit.settled |= !enabled || !now.is_finite() || regressed
+            || visit.elapsed() >= D01_ENTRANCE_SECS;
         let p = if visit.settled { 1.0 } else {
-            css_motion_progress(((now-visit.opened)/0.5) as f32,0.16,0.86,0.43,0.99)
+            css_motion_progress((visit.elapsed()/D01_ENTRANCE_SECS) as f32,0.16,0.86,0.43,0.99)
         };
         (visit,p)
     }
@@ -3201,10 +3213,16 @@ pub(crate) mod zoo {
         let (first,p)=entrance_visit(None,key,10,1.0,true);
         assert_eq!(p,0.0);
         let (middle,p)=entrance_visit(Some(first),key,11,1.25,true);
-        assert!(p>0.5 && p<1.0);
+        assert!((p - 0.917647).abs() < 0.00005);
+        let (regressed,p)=entrance_visit(Some(middle),key,12,1.03,true);
+        assert!(regressed.settled);
+        assert_eq!(p,1.0);
+        assert_eq!(entrance_visit(Some(regressed),key,13,1.10,true).1,1.0);
+        assert_eq!(entrance_visit(Some(middle),key,12,0.95,true).1,1.0);
         let (settled,p)=entrance_visit(Some(middle),key,12,1.5,true);
         assert_eq!(p,1.0);
         assert!(settled.settled);
+        assert_eq!(entrance_visit(Some(settled),key,13,0.95,true).1,1.0);
         let (covered,p)=entrance_visit(Some(first),key,11,1.05,false);
         assert_eq!(p,1.0);
         assert_eq!(entrance_visit(Some(covered),key,12,1.10,true).1,1.0);
@@ -3384,7 +3402,9 @@ pub(crate) mod zoo {
         let card=card.translate(vec2(0.0,dy));
         let (chrome,card_start)=paint_d01_shell_inner(ui,screen,card,backdrop_extent,scale,active,Some(identity));
         let fade=if !visit.settled {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64((0.5-(now-visit.opened)).min(1.0/60.0).max(0.0)));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                (D01_ENTRANCE_SECS - visit.elapsed()).clamp(0.0, 1.0 / 60.0),
+            ));
             card_start.map(|start|(ctx.clone(),ui.layer_id(),start,alpha))
         } else { None };
         // The first completely presented frame must be followed by a frame
@@ -4329,6 +4349,7 @@ mod tests {
     fn w24_uninstall_paints_official_shape_without_changing_the_safe_default() {
         let spec = uninstall_confirm_spec(42, "Fixture title", "72 MB", "games/fixture-copy".to_owned(), false);
         let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -4399,6 +4420,7 @@ mod tests {
         let path = format!("fixture/copy/{}/last", "deep-folder/".repeat(40));
         let spec = uninstall_confirm_spec(43, "Narrow fixture", "1 MB", path.clone(), false);
         let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 300.0));
@@ -4485,6 +4507,7 @@ mod tests {
             destructive: true,
         };
         let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let mut outcome = None;
@@ -4856,6 +4879,70 @@ mod tests {
         assert_eq!(active_pin_error_secs(Some(start), start + Duration::from_millis(500), false), None);
         let elapsed = active_pin_error_secs(Some(start), middle, false).unwrap();
         assert!(pin_error_shake_offset_px(elapsed, false).abs() > 0.0);
+    }
+
+    #[test]
+    fn w120_d01_confirm_content_entrance_keeps_single_full_backdrop_and_review_gate() {
+        let bounds = screen();
+        let spec = restart_confirm_spec();
+        for reduced in [false, true] {
+            let ctx = egui::Context::default();
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, reduced);
+            let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let animated = !reduced && !zoo::motion_low_power();
+            let mut sample = |now, press| {
+                let mut approved = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(now),
+                    focused: true, ..Default::default() }, |ui| {
+                    focus.current = Some(spec.confirm_id);
+                    focus.begin(ui, None, press);
+                    let result = draw_confirm_modal(ui, &mut focus, &mut scroll, bounds, 1.0,
+                        1.0, 0.0, true, &spec);
+                    approved = result.confirm_activated;
+                    assert!(!focus.take_press(), "blocked confirm must not carry into the next frame");
+                });
+                out.textures_delta.clear();
+                let shapes = flat_shapes(&out);
+                let callbacks: Vec<_> = shapes.iter().enumerate().filter_map(|(i, shape)| {
+                    matches!(shape, egui::Shape::Callback(cb) if cb.rect == bounds
+                        && cb.callback.is::<eframe::egui_glow::CallbackFn>()).then_some(i)
+                }).collect();
+                let veils: Vec<_> = shapes.iter().enumerate().filter_map(|(i, shape)| {
+                    matches!(shape, egui::Shape::Rect(r) if r.rect == bounds
+                        && r.fill == Color32::from_black_alpha(217)).then_some(i)
+                }).collect();
+                assert_eq!(callbacks.len(), 1);
+                assert_eq!(veils.len(), 1);
+                assert!(callbacks[0] < veils[0]);
+                let card = shapes.iter().find_map(|shape| match shape {
+                    // The preceding shadow can have the same width and is
+                    // black throughout the fade, unlike the slate card fill.
+                    egui::Shape::Rect(r) if (r.rect.width() - CONFIRM_CARD_WIDTH).abs() < 0.5
+                        && r.fill.b() > 0 && r.stroke.width == 0.0 => Some((r.rect, r.fill)),
+                    _ => None,
+                });
+                (approved, card)
+            };
+            let first = sample(1.0, true);
+            let middle = sample(1.125, false);
+            let end = sample(1.5, animated);
+            let fresh = sample(1.516, true);
+            assert!(!first.0 && !middle.0 && !end.0);
+            assert!(fresh.0, "only a new press after a completed settled frame can confirm");
+            let (settled_rect, settled_color) = end.1.expect("settled card");
+            assert_eq!(settled_color, SpPalette::GREYNEUTRAL_2);
+            if animated {
+                assert_eq!(first.1, None, "opening content begins transparent");
+                let (rect, color) = middle.1.expect("in-flight card");
+                assert!((rect.top() - settled_rect.top() - 50.0 * (1.0 - 0.711145)).abs() < 0.03);
+                assert_eq!(color, settled_color.gamma_multiply(0.711145));
+            } else {
+                assert_eq!(first.1, end.1, "reduced-motion card is immediately visible");
+                assert_eq!(middle.1, end.1);
+            }
+        }
     }
 
     #[test]
