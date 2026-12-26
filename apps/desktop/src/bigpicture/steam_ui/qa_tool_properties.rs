@@ -1,5 +1,6 @@
 //! Private, fixed-target painter evidence. Never attests an input, a swap or physical scanout.
-use super::{AppId, BigPicture, Focus, GamePropertiesTab, Id, Rect, Ui};
+use super::{AppId, BigPicture, Focus, GamePropertiesTab, Id, Place, Rect, Ui};
+use std::num::NonZeroU64;
 use egui::{Context, LayerId, Shape, ViewportId};
 use std::path::Path;
 
@@ -59,6 +60,7 @@ pub(super) enum Action {
     TabOther,
     Browse,
     Verify,
+    LastCheck,
 }
 impl Action {
     fn token(self) -> &'static str {
@@ -69,6 +71,7 @@ impl Action {
             Self::TabOther => "other_tab",
             Self::Browse => "browse",
             Self::Verify => "verify",
+            Self::LastCheck => "last_check",
         }
     }
 }
@@ -186,17 +189,20 @@ pub(super) fn gear_scope(ctx: &Context, opened: f64) -> Option<(u64, u64)> {
         .map(|p| (p.1, p.2))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Mark {
     pass: u64,
     layer: LayerId,
-    id: Id,
+    id: Option<Id>,
     index: usize,
+    origin: usize,
     end: usize,
     rect: Rect,
     ink: Rect,
     action: Action,
 }
+#[derive(Clone,Default)]
+struct Originals { pass: Option<u64>, glyphs: Vec<std::sync::Weak<egui::Galley>> }
 pub(super) struct Cursor(usize);
 impl Cursor {
     pub(super) fn start(ui: &Ui, app: AppId, focused: bool) -> Option<Self> {
@@ -208,6 +214,19 @@ impl Cursor {
         })))
     }
     pub(super) fn finish(self, ui: &Ui, id: Id, rect: Rect, clip: Rect, action: Action) {
+        if let Some(m) = self.mark(ui, Some(id), rect, clip, action, None) {
+            ui.ctx().data_mut(|d| d.insert_temp(key().with("paint"), Some(m)));
+        }
+    }
+
+    // Observe only the actual bounded value span; legacy and wide layouts paint title/value in opposite order.
+    pub(super) fn last_check(self, ui: &Ui, visit: (u64, u64), seq: NonZeroU64, rect: Rect, clip: Rect, value: &str) {
+        if let Some(m) = self.mark(ui, None, rect, clip, Action::LastCheck, Some(value)) {
+            ui.ctx().data_mut(|d| d.insert_temp(key().with("last-check"), Some((visit, seq, m))));
+        }
+    }
+
+    fn mark(self, ui: &Ui, id: Option<Id>, rect: Rect, clip: Rect, action: Action, value: Option<&str>) -> Option<Mark> {
         let ctx = ui.ctx();
         if !rect.is_finite()
             || !rect.is_positive()
@@ -216,46 +235,111 @@ impl Cursor {
                 .intersect(ctx.content_rect())
                 .contains_rect(rect)
         {
-            return;
+            return None;
         }
         let pass = ctx.cumulative_pass_nr();
         let layer = ui.layer_id();
-        let mark = ctx.graphics(|g| {
+        let (mut mark, glyph) = ctx.graphics(|g| {
             let p = g.get(layer)?;
-            let (index, ink) = p
+            let mut glyphs = p
                 .all_entries()
                 .enumerate()
                 .skip(self.0)
-                .find_map(|(idx, e)| {
+                .filter_map(|(idx, e)| {
                     let Shape::Text(t) = &e.shape else {
                         return None;
                     };
                     let ink = e.shape.visual_bounding_rect();
-                    (t.galley.num_vertices != 0
+                    (value.is_none_or(|s| !s.is_empty() && !t.galley.elided && t.galley.job.text == s)
+                        && t.galley.num_vertices != 0
                         && t.opacity_factor > 0.
                         && ink.is_finite()
                         && ink.is_positive()
                         && rect.contains_rect(ink)
                         && e.clip_rect.contains_rect(ink)
                         && e.transform_after_tessellation == egui::emath::TSTransform::IDENTITY)
-                        .then_some((idx, ink))
-                })?;
-            Some(Mark {
+                        .then(|| (idx, ink, std::sync::Arc::downgrade(&t.galley)))
+                });
+            let (index, ink, glyph) = glyphs.next()?;
+            if value.is_some() && glyphs.next().is_some() { return None; }
+            Some((Mark {
                 pass,
                 layer,
                 id,
                 index,
+                origin: 0,
                 end: p.next_idx().0,
                 rect,
                 ink,
                 action,
-            })
+            }, glyph))
+        })?;
+        mark.origin = ctx.data_mut(|d| {
+            let orig = d.get_temp_mut_or_default::<Originals>(key().with("original-glyphs"));
+            if orig.pass != Some(pass) { orig.pass = Some(pass); orig.glyphs.clear(); }
+            let n = orig.glyphs.len();
+            orig.glyphs.push(glyph);
+            n
         });
-        if let Some(mark) = mark {
-            ctx.data_mut(|d| d.insert_temp(key().with("paint"), Some(mark)));
-        }
+        Some(mark)
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction { Up, Down, Lb, Rb }
+impl Direction {
+    fn token(self) -> &'static str {
+        match self { Self::Up => "up", Self::Down => "down", Self::Lb => "lb", Self::Rb => "rb" }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hop { phase: Phase, from: Mark, next: Mark, goal: Mark, dir: Direction }
+type NavRow = (Id, Action, Option<Mark>);
+pub(super) struct Nav { phase: Phase, rows: Vec<NavRow> }
+impl Nav {
+    pub(super) fn start(ui: &Ui, app: AppId, phase: Phase, eligible: bool) -> Option<Self> {
+        (eligible && enabled(app) && visible(ui)).then(|| Self { phase, rows: Vec::new() })
+    }
+    // Called only following the actual Focus::item registration, including clipped rows.
+    pub(super) fn row(&mut self, cursor: Option<Cursor>, ui: &Ui, id: Id, rect: Rect, clip: Rect, action: Action, focused: bool) {
+        let mark = cursor.and_then(|c| c.mark(ui, Some(id), rect, clip, action, None));
+        if focused && let Some(m) = mark {
+            ui.ctx().data_mut(|d| d.insert_temp(key().with("paint"), Some(m)));
+        }
+        self.rows.push((id, action, mark));
+    }
+    pub(super) fn finish(self, ui: &Ui, focus: &Focus) {
+        let hop = (|| {
+            if focus.by_pointer || focus.current_place()? != if self.phase == Phase::Gear { Place::Page } else { Place::Bar } { return None; }
+            let (at, step, target, dir) = registered_hop(self.phase, focus.current?, &self.rows, |id| focus.exists(id))?;
+            Some(Hop { phase: self.phase, from: self.rows[at].2?, next: self.rows[step].2?, goal: self.rows[target].2?, dir })
+        })();
+        ui.ctx().data_mut(|d| d.insert_temp(key().with("route"), hop));
+    }
+}
+
+// Gear Up/Down follows begin_drawer's registration order. On the Properties rail use ONLY
+// the explicit LB/RB GamePropertiesTab::step path, not a guessed global geometric neighbour.
+fn registered_hop(phase: Phase, from: Id, rows: &[NavRow], exists: impl Fn(Id) -> bool)
+    -> Option<(usize, usize, usize, Direction)> {
+    let (goal, other, backward, forward) = match phase {
+        Phase::Gear => (Action::GearProperties, Action::GearOther, Direction::Up, Direction::Down),
+        Phase::Properties => (Action::TabInstalled, Action::TabOther, Direction::Lb, Direction::Rb),
+        Phase::Installed => return None,
+    };
+    let mut target = None;
+    for (i, &(id, a, _)) in rows.iter().enumerate() {
+        if !exists(id) || rows[..i].iter().any(|r| r.0 == id) || (a != goal && a != other) { return None; }
+        if a == goal && target.replace(i).is_some() { return None; }
+    }
+    let at = rows.iter().position(|r| r.0 == from)?;
+    let target = target?;
+    if at < target { Some((at, at + 1, target, forward)) }
+    else if at > target { Some((at, at - 1, target, backward)) }
+    else { None }
+}
+
 pub(super) fn tab_action(t: GamePropertiesTab) -> Action {
     if t == GamePropertiesTab::InstalledFiles {
         Action::TabInstalled
@@ -269,18 +353,23 @@ struct State {
     phase: Phase,
     action: Action,
     copy: Option<CopyProof>,
+    nav: Option<(Id, Direction)>, // the ID is private dedup state, never logged
 }
+fn exact_result(stage: (u64,u64), painted: (u64,u64), phase: Phase, live: Option<NonZeroU64>, seq: NonZeroU64) -> bool {
+    painted == stage && phase == Phase::Installed && live == Some(seq)
+}
+
 fn edge(last: Option<(u64, State)>, frame: u64, current: State) -> bool {
     !last.is_some_and(|(n, v)| v == current && (n == frame || n.checked_add(1) == Some(frame)))
 }
 fn unblocked(ctx: &Context, m: Mark) -> bool {
-    let Some(r) = ctx.read_response(m.id) else {
+    if let Some(id) = m.id {
+        let Some(r) = ctx.read_response(id) else { return false };
+        if !r.enabled() || r.layer_id != m.layer || !r.interact_rect.contains_rect(m.rect) { return false; }
+    } else if m.action != Action::LastCheck {
         return false;
-    };
-    if !r.enabled()
-        || r.layer_id != m.layer
-        || !r.interact_rect.contains_rect(m.rect)
-        || ctx
+    }
+    if ctx
             .layer_transform_to_global(m.layer)
             .is_some_and(|t| t != egui::emath::TSTransform::IDENTITY)
     {
@@ -349,32 +438,34 @@ pub(super) fn stage(
     visit: (u64, u64),
     phase: Phase,
     copy: Option<CopyProof>,
+    live_seq: Option<NonZeroU64>,
 ) {
     let ctx = ui.ctx();
     let pass = ctx.cumulative_pass_nr();
-    let Some(mark) = ctx
+    let mark = ctx
         .data_mut(|d| d.remove_temp::<Option<Mark>>(key().with("paint")).flatten())
         .filter(|m| {
             m.pass == pass
                 && m.layer == ui.layer_id()
-                && Some(m.id) == focus.current
+                && m.id.is_some() && m.id == focus.current
                 && focus.focused().is_some_and(|(r, _)| r == m.rect)
                 && phase.accepts(m.action)
-        })
-    else {
-        return;
-    };
-    if !visible(ui) || (phase != Phase::Gear && copy.is_none()) {
-        return;
-    }
-    let state = State {
-        visit,
-        phase,
-        action: mark.action,
-        copy,
-    };
+        });
+    let (route, result) = ctx.data_mut(|d| (
+        d.remove_temp::<Option<Hop>>(key().with("route")).flatten(),
+        d.remove_temp::<Option<((u64, u64), NonZeroU64, Mark)>>(key().with("last-check")).flatten(),
+    ));
+    if !visible(ui) || (phase != Phase::Gear && copy.is_none()) { return; }
+    let route = route.filter(|h| h.phase == phase && mark == Some(h.from)
+        && [h.next, h.goal].iter().all(|m| m.pass == pass && m.layer == ui.layer_id()
+            && m.id.is_some_and(|id| focus.exists(id))));
+    let result = result.filter(|(seen, seq, m)| exact_result(visit,*seen,phase,live_seq,*seq)
+        && copy.is_some_and(|c| c.installed_match) && m.pass == pass && m.layer == ui.layer_id()
+        && m.id.is_none() && m.action == Action::LastCheck).map(|(_, seq, m)| (seq, m));
+    if mark.is_none() && result.is_none() { return; }
+    let pending = Pending { visit, phase, copy, mark, route, result };
     let install = ctx.data_mut(|d| {
-        d.insert_temp(key().with("pending"), Some((mark, state)));
+        d.insert_temp(key().with("pending"), Some(pending));
         if d.get_temp::<bool>(key()).unwrap_or(false) {
             return false;
         }
@@ -382,6 +473,7 @@ pub(super) fn stage(
         true
     });
     if install {
+        let _ = ctx.plugin_or_default::<Retained>();
         ctx.on_end_pass("private-tool-properties", std::sync::Arc::new(finish_pass));
     }
 }
@@ -390,40 +482,111 @@ fn current_root(view: ViewportId, discard: bool, current: u64, candidate: u64) -
     view == ViewportId::ROOT && !discard && current == candidate
 }
 
+#[derive(Clone, Copy)]
+struct Pending { visit: (u64,u64), phase: Phase, copy: Option<CopyProof>, mark: Option<Mark>, route: Option<Hop>, result: Option<(NonZeroU64, Mark)> }
+
+#[derive(PartialEq)]
+struct Tail(std::mem::Discriminant<Shape>, Rect, Rect);
+fn tail(e: &egui::epaint::ClippedShape) -> Option<Tail> {
+    (e.transform_after_tessellation == egui::emath::TSTransform::IDENTITY)
+        .then(|| Tail(std::mem::discriminant(&e.shape), e.shape.visual_bounding_rect(), e.clip_rect))
+}
+fn covers(e: &egui::epaint::ClippedShape, rect: Rect) -> bool {
+    !matches!(e.shape, Shape::Noop) && (e.transform_after_tessellation * e.shape.visual_bounding_rect())
+        .intersect(e.clip_rect).intersect(rect).is_positive()
+}
+struct OutputInk {
+    // Weak identity only: never retain/log another row's contents.
+    glyph: std::sync::Weak<egui::Galley>, ink: Rect, rect: Rect, clip: Rect, tail: Vec<Tail>,
+}
+impl OutputInk {
+    fn capture(ctx: &Context, m: Mark) -> Option<Self> {
+        if !unblocked(ctx, m) { return None; }
+        let original = ctx.data_mut(|d| {
+            let orig = d.get_temp_mut_or_default::<Originals>(key().with("original-glyphs"));
+            (orig.pass == Some(m.pass)).then(|| orig.glyphs.get(m.origin).cloned()).flatten()
+        })?;
+        ctx.graphics(|g| {
+            let list = g.get(m.layer)?;
+            let mut entries = list.all_entries().skip(m.index);
+            let e = entries.next()?;
+            let Shape::Text(t) = &e.shape else { return None };
+            if !original.ptr_eq(&std::sync::Arc::downgrade(&t.galley)) { return None; }
+            let rest = entries.take(m.end.checked_sub(m.index + 1)?)
+                .map(|s| (!covers(s,m.ink)).then(|| tail(s)).flatten()).collect::<Option<Vec<_>>>()?;
+            Some(Self { glyph: original, ink: m.ink, rect: m.rect, clip: e.clip_rect, tail: rest })
+        })
+    }
+    fn retained(&self, shapes: &[egui::epaint::ClippedShape]) -> bool {
+        let mut matches = shapes.iter().enumerate().filter(|(_,e)| {
+            matches!(&e.shape, Shape::Text(t) if self.glyph.ptr_eq(&std::sync::Arc::downgrade(&t.galley)) && t.galley.num_vertices != 0 && t.opacity_factor > 0.)
+                && e.clip_rect == self.clip && e.shape.visual_bounding_rect() == self.ink
+                && e.transform_after_tessellation == egui::emath::TSTransform::IDENTITY
+        });
+        let Some((at,_)) = matches.next() else { return false; };
+        if matches.next().is_some() { return false; }
+        let after = at + 1;
+        let Some(end) = after.checked_add(self.tail.len()) else { return false; };
+        let Some(suffix) = shapes.get(after..end) else { return false; };
+        self.tail.iter().zip(suffix).all(|(f,s)| tail(s).as_ref() == Some(f) && !covers(s,self.ink))
+            && !shapes[end..].iter().any(|e| covers(e,self.rect))
+    }
+}
+struct Checked {
+    p: Pending, frame: u64, pass: u64, focus: Option<OutputInk>,
+    nav: Option<(OutputInk,OutputInk)>, result: Option<OutputInk>,
+}
+#[derive(Default)]
+struct Retained { check: Option<Checked>, last: Option<(u64,State)>, last_result: Option<(u64,(u64,u64),NonZeroU64)> }
+impl egui::Plugin for Retained {
+    fn debug_name(&self) -> &'static str { "Private Tool Properties retained paint" }
+    fn output_hook(&mut self, ctx: &Context, out: &mut egui::FullOutput) {
+        if ctx.viewport_id() != ViewportId::ROOT { return; }
+        let Some(c) = self.check.take() else { return; };
+        if c.pass.checked_add(1) != Some(ctx.cumulative_pass_nr_for(ViewportId::ROOT))
+            || out.platform_output.requested_discard() || !admitted() || !super::super::super::handoff::focused(ctx) { return; }
+        let p = c.p;
+        if let Some(m) = p.mark && c.focus.is_some_and(|f| f.retained(&out.shapes)) {
+            let nav = c.nav.and_then(|(step,goal)| (step.retained(&out.shapes) && goal.retained(&out.shapes)).then_some(()))
+                .and_then(|()| p.route).and_then(|h| Some((m.id?,h.dir)));
+            let state = State { visit: p.visit, phase: p.phase, action: m.action, copy: p.copy, nav };
+            let old = self.last.replace((c.frame, state));
+            if edge(old, c.frame, state) {
+                tracing::info!(target:"aurora::qa_local_tool", pid=std::process::id(), egui_pass=c.pass,
+                    phase=state.phase.token(), focused_action=state.action.token(),
+                    installed_match=state.copy.map(|v| v.installed_match), primary_library_match=state.copy.map(|v| v.primary_library),
+                    next_dir=nav.map(|(_,d)| d.token()), "QA_TOOL_PROPERTIES");
+            }
+        }
+        if let Some((seq,_)) = p.result && c.result.is_some_and(|f| f.retained(&out.shapes)) {
+            let old = self.last_result.replace((c.frame,p.visit,seq));
+            if !old.is_some_and(|(f,v,s)| v==p.visit && s==seq && (f==c.frame || f.checked_add(1)==Some(c.frame))) {
+                tracing::info!(target:"aurora::qa_local_tool", pid=std::process::id(), app_id=TARGET, egui_pass=c.pass,
+                    phase="installed", installed_match=p.copy.map(|c|c.installed_match),
+                    primary_library_match=p.copy.map(|c|c.primary_library), verify_seq=seq.get(),
+                    last_check_drawn=true, "QA_TOOL_PROPERTIES");
+            }
+        }
+    }
+}
+
 fn finish_pass(ui: &mut Ui) {
     let ctx = ui.ctx();
     if ctx.viewport_id() != ViewportId::ROOT {
         return;
     }
-    let Some((m, state)) = ctx.data_mut(|d| {
-        d.remove_temp::<Option<(Mark, State)>>(key().with("pending"))
-            .flatten()
-    }) else {
-        return;
-    };
+    let Some(p) = ctx.data_mut(|d| d.remove_temp::<Option<Pending>>(key().with("pending")).flatten()) else { return; };
     let pass = ctx.cumulative_pass_nr();
-    if !admitted()
-        || !current_root(ctx.viewport_id(), ctx.will_discard(), pass, m.pass)
-        || !super::super::super::handoff::focused(ctx)
-        || !unblocked(ctx, m)
-    {
-        return;
-    }
-    let frame = ctx.cumulative_frame_nr();
-    let changed = ctx.data_mut(|d| {
-        let k = key().with("retained");
-        let old = d.get_temp::<(u64, State)>(k);
-        d.insert_temp(k, (frame, state));
-        edge(old, frame, state)
+    let capture = |m: Mark| current_root(ctx.viewport_id(),ctx.will_discard(),pass,m.pass)
+        .then(|| OutputInk::capture(ctx,m)).flatten();
+    if !admitted() || !super::super::super::handoff::focused(ctx) { return; }
+    let focus = p.mark.and_then(capture);
+    let result = p.result.and_then(|(_,m)| capture(m));
+    if focus.is_none() && result.is_none() { return; }
+    let nav = p.route.filter(|_| focus.is_some()).and_then(|h| Some((capture(h.next)?,capture(h.goal)?)));
+    ctx.plugin_or_default::<Retained>().lock().check = Some(Checked {
+        p, frame: ctx.cumulative_frame_nr(), pass, focus, nav, result,
     });
-    if changed {
-        tracing::info!(
-            target: "aurora::qa_local_tool", pid = std::process::id(), egui_pass = pass,
-            phase = state.phase.token(), focused_action = state.action.token(),
-            installed_match = state.copy.map(|v| v.installed_match),
-            primary_library_match = state.copy.map(|v| v.primary_library), "QA_TOOL_PROPERTIES"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -487,12 +650,78 @@ mod tests {
         ));
     }
     #[test]
+    fn w124_one_registered_hop_only_and_no_neighbor_disclosure() {
+        let ids = [1, 2, 3, 4].map(Id::new);
+        for (phase, other, goal, forward, backward) in [
+            (Phase::Gear, Action::GearOther, Action::GearProperties, Direction::Down, Direction::Up),
+            (Phase::Properties, Action::TabOther, Action::TabInstalled, Direction::Rb, Direction::Lb),
+        ] {
+            let rows = [(ids[0],other,None),(ids[1],other,None),(ids[2],goal,None),(ids[3],other,None)];
+            assert_eq!(registered_hop(phase,ids[0],&rows,|_|true),Some((0,1,2,forward)));
+            assert_eq!(registered_hop(phase,ids[3],&rows,|_|true),Some((3,2,2,backward)));
+            for absent in ids { assert_eq!(registered_hop(phase,ids[0],&rows,|id|id!=absent),None); }
+            assert_eq!(registered_hop(phase,ids[2],&rows,|_|true),None);
+            assert_eq!(registered_hop(phase,Id::new(9),&rows,|_|true),None);
+            assert_eq!(registered_hop(phase,ids[0],&rows[..2],|_|true),None);
+            let mut duplicate = rows;
+            duplicate[3].1 = goal;
+            assert_eq!(registered_hop(phase,ids[0],&duplicate,|_|true),None);
+            duplicate[3] = duplicate[0];
+            assert_eq!(registered_hop(phase,ids[0],&duplicate,|_|true),None);
+            assert_eq!(registered_hop(Phase::Installed,ids[0],&rows,|_|true),None);
+        }
+    }
+    #[test]
+    fn w124_last_check_stale_copy_visit_and_replacement_never_match() {
+        let old = NonZeroU64::new(11).unwrap();
+        let new = NonZeroU64::new(12).unwrap();
+        assert!(exact_result((3,9),(3,9),Phase::Installed,Some(old),old));
+        assert!(!exact_result((3,9),(3,9),Phase::Installed,None,old));
+        assert!(!exact_result((3,9),(3,9),Phase::Installed,Some(new),old));
+        assert!(!exact_result((4,9),(3,9),Phase::Installed,Some(old),old));
+        assert!(!exact_result((3,9),(3,9),Phase::Properties,Some(old),old));
+    }
+    #[test]
+    fn w124_result_is_the_complete_actual_glyph_not_title_or_overlap() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_max(egui::pos2(20.,20.),egui::pos2(240.,64.));
+        let mut proof = None;
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(320.,180.))), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(rect);
+            let first = ctx.graphics(|g| g.get(ui.layer_id()).map_or(0,|l|l.next_idx().0));
+            p.text(rect.center(),egui::Align2::CENTER_CENTER,"Last check fixture",egui::FontId::proportional(13.),egui::Color32::WHITE);
+            let probe = |clip, value: &str| Cursor(first).mark(ui,None,rect,clip,Action::LastCheck,Some(value));
+            assert!(probe(rect,"Title only").is_none());
+            assert!(probe(rect.shrink(1.),"Last check fixture").is_none());
+            let mark = probe(rect,"Last check fixture").expect("actual complete value");
+            proof = Some(ctx.graphics(|g| {
+                let e = g.get(mark.layer).unwrap().all_entries().nth(mark.index).unwrap();
+                let Shape::Text(t) = &e.shape else { panic!("not text") };
+                OutputInk { glyph: std::sync::Arc::downgrade(&t.galley), ink:mark.ink,rect,clip:e.clip_rect,tail:vec![] }
+            }));
+            p.text(rect.center(),egui::Align2::CENTER_CENTER,"Last check fixture",egui::FontId::proportional(13.),egui::Color32::WHITE);
+            assert!(probe(rect,"Last check fixture").is_none(), "ambiguous result");
+        });
+        let proof = proof.unwrap();
+        let mut single: Vec<_> = out.shapes.into_iter().filter(|e| matches!(&e.shape, Shape::Text(t) if proof.glyph.ptr_eq(&std::sync::Arc::downgrade(&t.galley)))).take(1).collect();
+        assert!(proof.retained(&single));
+        single.push(single[0].clone());
+        assert!(!proof.retained(&single));
+        single[1].shape = Shape::rect_filled(rect,egui::CornerRadius::ZERO,egui::Color32::BLACK);
+        assert!(!proof.retained(&single));
+        single.pop();
+        single[0].clip_rect = Rect::NOTHING;
+        assert!(!proof.retained(&single));
+        assert!(!proof.retained(&[]));
+    }
+    #[test]
     fn w123_properties_edges_and_phase_binding() {
         let s = State {
             visit: (1, 3),
             phase: Phase::Gear,
             action: Action::GearProperties,
             copy: None,
+            nav: None,
         };
         assert!(edge(None, 11, s));
         assert!(!edge(Some((10, s)), 11, s));

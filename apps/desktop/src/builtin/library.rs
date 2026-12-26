@@ -1017,6 +1017,110 @@ mod managed_hidden_policy {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, PartialEq, Eq)]
+struct QaVerifyCopy {
+    owner: model::SteamId,
+    root: PathBuf,
+    library: PathBuf,
+    dir: PathBuf,
+    updated: Option<u64>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl QaVerifyCopy {
+    fn current(account: Option<u64>, ctx: &Ctx, game: &InstalledGame) -> Option<Self> {
+        if game.app_id != 3029110 || !client::session::qa_verify::enabled()
+            || std::env::var_os("AURORA_QA_PRESENT").as_deref() != Some(std::ffi::OsStr::new("1"))
+            || !ctx.local.incomplete_scans.is_empty() { return None; }
+        let owner = client::family::viewer(ctx.state)?;
+        if account != Some(owner) || !ctx.state.apps.as_ref()?.get(&game.app_id).is_some_and(|a| a.app_id == game.app_id && !a.is_dlc())
+            || !matches!(game.state, model::InstallState::Installed) { return None; }
+        // A Tool catalog entry or an installed directory does not prove personal ownership.
+        let personal = ctx.state.player_games.get(&owner).is_some_and(|v| v.as_ref().is_ok_and(|games| games.iter().any(|g| g.app_id == game.app_id)));
+        if !personal && !matches!(client::family::inspect(ctx.state, game.app_id).ownership,
+            client::family::Ownership::Owned { .. } | client::family::Ownership::Excluded { owned_by_viewer: true }) { return None; }
+        let mut copies = ctx.local.installations.iter().filter(|g| g.app_id == game.app_id);
+        let only = copies.next()?;
+        if copies.next().is_some() || only.library != game.library || only.install_dir != game.install_dir
+            || only.last_updated != game.last_updated || !matches!(only.state, model::InstallState::Installed)
+            || !ctx.local.libraries.contains(&game.library) { return None; }
+        Some(Self { owner, root: ctx.local.steam_root.clone(), library: game.library.clone(),
+            dir: game.install_dir.clone(), updated: game.last_updated })
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Default)]
+enum QaCheckRequest {
+    #[default]
+    Idle,
+    // An unbound request must still drain its own completion before a future valid start.
+    Waiting(Option<QaVerifyCopy>),
+    // Overlapping starts cannot be disambiguated by an AppID-only completion.
+    Ambiguous,
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl QaCheckRequest {
+    fn start(&mut self, scope: Option<QaVerifyCopy>) {
+        *self = if matches!(self, Self::Idle) { Self::Waiting(scope) } else { Self::Ambiguous };
+    }
+    fn retire(&mut self) {
+        if matches!(self, Self::Waiting(_)) { *self = Self::Waiting(None); }
+    }
+    fn consume(&mut self) -> Option<QaVerifyCopy> {
+        if !matches!(self, Self::Waiting(_)) { return None; }
+        let Self::Waiting(scope) = std::mem::take(self) else { return None };
+        scope
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct AppliedReport {
+    report: VerifyReport,
+    // The receipt cannot outlive clear/remove/replace of this exact report.
+    qa_check: Option<(QaVerifyCopy, std::num::NonZeroU64)>,
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl std::ops::Deref for AppliedReport {
+    type Target = VerifyReport;
+    fn deref(&self) -> &VerifyReport { &self.report }
+}
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+type AppliedReport = VerifyReport;
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod w124_verify_lifetime {
+    use super::*;
+    #[test]
+    fn scope_cleared_on_target_invalidation_and_report_replacement_only() {
+        let id = 3029110;
+        let scope = QaVerifyCopy { owner: 9, root: "/primary".into(), library: "/primary".into(),
+            dir: "/primary/steamapps/common/fixture".into(), updated: Some(17) };
+        let seq = std::num::NonZeroU64::new(2).unwrap();
+        let mut lib = Library::default();
+        let row = || AppliedReport { report: VerifyReport::default(), qa_check: Some((scope.clone(),seq)) };
+        lib.reports.insert(id,row());
+        lib.qa_verify_request.start(Some(scope.clone()));
+        lib.invalidate_qa_check(1);
+        assert_eq!(lib.reports[&id].qa_check.as_ref().map(|(_,s)|*s),Some(seq));
+        lib.invalidate_qa_check(id);
+        assert!(lib.reports[&id].qa_check.is_none());
+        assert!(matches!(lib.qa_verify_request,QaCheckRequest::Waiting(None)));
+        assert!(lib.qa_verify_request.consume().is_none());
+        lib.qa_verify_request.start(Some(scope.clone()));
+        assert!(lib.qa_verify_request.consume() == Some(scope.clone()));
+        lib.qa_verify_request.start(Some(scope.clone()));
+        lib.qa_verify_request.start(Some(scope.clone()));
+        assert!(matches!(lib.qa_verify_request,QaCheckRequest::Ambiguous));
+        assert!(lib.qa_verify_request.consume().is_none());
+        lib.reports.insert(id,row());
+        lib.reports.insert(id,AppliedReport { report: VerifyReport::default(), qa_check:None });
+        assert!(lib.reports[&id].qa_check.is_none());
+        assert!(lib.game_manage_snapshot(id).qa_verify_seq.is_none());
+    }
+}
+
 #[derive(Default)]
 pub struct Library {
     /// Declarative library layout tree from the active theme (empty = default Aurora library).
@@ -1060,7 +1164,9 @@ pub struct Library {
     uninstalling: HashMap<AppId, Uninstalling>,
     /// Installed build and branch per game, read from disk now and then.
     builds: HashMap<AppId, HashMap<std::path::PathBuf, (std::time::Instant, Option<u64>, u64, String)>>,
-    reports: HashMap<AppId, VerifyReport>,
+    reports: HashMap<AppId, AppliedReport>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    qa_verify_request: QaCheckRequest,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
     news_language: &'static str,
@@ -1255,6 +1361,7 @@ impl Extension for Library {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 self.retire_account_prompts();
+                self.invalidate_qa_check(3029110);
                 self.reports.clear();
                 self.switch_collections(None);
                 self.bump_collections_rev();
@@ -1270,7 +1377,7 @@ impl Extension for Library {
             client::Event::VerifyFinished { app_id, result } => self.verify_finished(ctx, *app_id, result),
             client::Event::MoveFinished { app_id, result } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                self.reports.remove(app_id);
+                { self.invalidate_qa_check(*app_id); self.reports.remove(app_id); }
                 let name = ctx
                     .state
                     .app_name(*app_id)
@@ -1488,6 +1595,8 @@ impl Extension for Library {
             _ => {}
         }
         if let client::Event::DownloadFinished { app_id, result } = event {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.invalidate_qa_check(*app_id);
             {
                 self.builds.remove(app_id);
                 self.seen_finished.insert(*app_id);
@@ -5566,7 +5675,7 @@ impl Library {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.reports.remove(&g.app_id);
+        { self.reports.remove(&g.app_id); self.arm_qa_check(ctx, g); }
         ctx.send(Command::VerifyGame {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             selection: local::odin_storage::scanned_library(&g.library),
@@ -5582,8 +5691,38 @@ impl Library {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn invalidate_qa_check(&mut self, id: AppId) {
+        if id != 3029110 { return; }
+        self.qa_verify_request.retire();
+        if let Some(r) = self.reports.get_mut(&id) { r.qa_check = None; }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn arm_qa_check(&mut self, ctx: &Ctx, game: &InstalledGame) {
+        if game.app_id != 3029110 || !client::session::qa_verify::enabled() { return; }
+        self.qa_verify_request.start(QaVerifyCopy::current(self.account, ctx, game));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn qa_checked_seq(&mut self, ctx: &Ctx, id: AppId, selected: Option<&InstalledGame>) -> Option<std::num::NonZeroU64> {
+        if id != 3029110 { return None; }
+        if !matches!(&self.qa_verify_request, QaCheckRequest::Waiting(Some(_)))
+            && !self.reports.get(&id).is_some_and(|r| r.qa_check.is_some()) { return None; }
+        let current = selected.and_then(|g| QaVerifyCopy::current(self.account, ctx, g));
+        if matches!(&self.qa_verify_request, QaCheckRequest::Waiting(Some(bound)) if current.as_ref() != Some(bound)) {
+            self.qa_verify_request.retire();
+        }
+        let r = self.reports.get_mut(&id)?;
+        if let Some((owner, seq)) = &r.qa_check && current.as_ref() == Some(owner)
+            && selected.is_some_and(|g| r.report.applies_to(g)) { return Some(*seq); }
+        r.qa_check = None;
+        None
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn verify_finished(&mut self, ctx: &mut Ctx, id: AppId, result: &Result<VerifyReport, String>) {
         use local::odin_verify::Outcome;
+        let armed = if id == 3029110 { self.qa_verify_request.consume() } else { None };
 
         // A receipt must never choose a repair destination after a rescan.
         self.reports.remove(&id);
@@ -5596,7 +5735,7 @@ impl Library {
                     tracing::warn!(app_id = id, error = %e, "Game verification failed");
                 }
                 ctx.toast(format_generic_io_error(e));
-                client::session::qa_verify::ui_observed(id, result, None, false);
+                let _ = client::session::qa_verify::ui_observed(id, result, None, false);
                 return;
             }
         };
@@ -5613,10 +5752,16 @@ impl Library {
         };
         ctx.toast(message);
         let applied = if matches!(outcome, Outcome::Passed | Outcome::NeedsReview(_)) {
-            self.reports.insert(id, report.clone());
+            self.reports.insert(id, AppliedReport { report: report.clone(), qa_check: None });
             true
         } else { false };
-        client::session::qa_verify::ui_observed(id, result, Some(outcome), applied);
+        let seq = client::session::qa_verify::ui_observed(id, result, Some(outcome), applied);
+        if let (Some(seq), Some(bound)) = (seq, armed)
+            && let Some(g) = ctx.local.installations.iter().find(|g| g.app_id == id)
+            && QaVerifyCopy::current(self.account, ctx, g).as_ref() == Some(&bound) && report.applies_to(g)
+            && let Some(row) = self.reports.get_mut(&id) {
+            row.qa_check = Some((bound, seq));
+        }
     }
 
     /// Like Steam: report the check, and download damaged or missing files again.
@@ -6462,6 +6607,8 @@ impl Library {
         let done: Vec<AppId> = self.uninstalling.iter().filter(|(_, j)| j.result.lock().unwrap().is_some()).map(|(id, _)| *id).collect();
         for id in done {
             let Some(job) = self.uninstalling.remove(&id) else { continue };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.invalidate_qa_check(id);
             let name = job.name;
             match job.result.lock().unwrap().take() {
                 Some(Ok(())) => {
@@ -9821,6 +9968,8 @@ impl Library {
             enabled_dlc: s.map(|g| g.enabled_dlc.clone()).unwrap_or_default(),
             uninstalling: self.uninstalling.contains_key(&id),
             verify_report,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            qa_verify_seq: None,
         }
     }
 
@@ -10103,7 +10252,7 @@ impl Library {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.reports.remove(&g.app_id);
+        { self.reports.remove(&g.app_id); self.arm_qa_check(ctx, g); }
         ctx.send(Command::VerifyGame {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             selection: local::odin_storage::scanned_library(&g.library),
@@ -10193,6 +10342,8 @@ pub(crate) struct GameManageSnapshot {
     pub enabled_dlc: BTreeSet<AppId>,
     pub uninstalling: bool,
     pub verify_report: Option<(usize, usize, bool)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub qa_verify_seq: Option<std::num::NonZeroU64>,
 }
 
 fn uninstall_block(state: &client::State, uninstalling: bool, id: AppId) -> Option<&'static str> {

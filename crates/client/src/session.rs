@@ -194,9 +194,15 @@ pub mod qa_verify {
             report_outcome = c.outcome, "QA_VERIFY_FINISHED");
     }
 
+    fn observed_sequence(app: AppId, success: bool, consumed: Option<u64>) -> Option<std::num::NonZeroU64> {
+        if app != 3029110 || !success { return None; }
+        consumed.and_then(std::num::NonZeroU64::new)
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub fn ui_observed(app_id: AppId, result: &Result<VerifyReport, String>, outcome: Option<Outcome>, applied: bool) {
-        if !enabled() { return; }
+    pub fn ui_observed(app_id: AppId, result: &Result<VerifyReport, String>, outcome: Option<Outcome>, applied: bool)
+        -> Option<std::num::NonZeroU64> {
+        if !enabled() { return None; }
         let c = Counts::from_result(result);
         let seq = ledger().lock().ok().and_then(|mut l| l.consume(app_id, c));
         let matched = seq.is_some();
@@ -207,6 +213,7 @@ pub mod qa_verify {
             corrupt = c.corrupt, unchecked = c.unchecked, cancelled = c.cancelled,
             report_outcome = c.outcome, ui_outcome = outcome.map(outcome_name).unwrap_or("error"),
             success, "QA_VERIFY_UI");
+        observed_sequence(app_id, success, seq)
     }
 
     #[cfg(test)]
@@ -239,6 +246,19 @@ pub mod qa_verify {
             assert!(!l.record(65, c).1);
             assert_eq!(l.consume(1, c), None);
             assert!(!l.record(66, c).1);
+        }
+
+        #[test]
+        fn w124_display_sequence_is_the_consumed_success_only() {
+            let counts = Counts::from_result(&Ok(full()));
+            let mut ledger = Ledger::default();
+            let (first, _) = ledger.record(3029110, counts);
+            let consumed = ledger.consume(3029110, counts);
+            assert_eq!(observed_sequence(3029110, true, consumed).map(|n| n.get()), Some(first));
+            assert!(observed_sequence(3029110, true, ledger.consume(3029110, counts)).is_none());
+            assert!(observed_sequence(3029110, false, consumed).is_none());
+            assert!(observed_sequence(7, true, consumed).is_none());
+            assert!(observed_sequence(3029110, true, Some(0)).is_none());
         }
 
         #[test]
