@@ -1974,13 +1974,17 @@ fn draw_capsule_grid(
     let material = measured.zip(focused).and_then(|(unit, (_, index))| {
         let entry = visible_cells.iter().find(|(i, _, hit)| *i == index && hit.focused)?;
         let resting = entry.1;
-        let settled = input.reduced_motion || input.now - bp.focus.changed_at >= 0.55;
-        if !settled || !resting.intersects(clip) { return None; }
+        if !resting.intersects(clip) { return None; }
         let game = &model.games[index];
-        let (capsule, glow) = recent_focus_textures(ui, input.game_art?, game.app_id, resting)?;
-        gallery_paint::paint_focus_glow(ui.painter(), resting, unit, glow.id());
-        Some((index, unit, capsule))
+        let art = input.game_art?;
+        let (capsule, glow) = recent_focus_textures(ui, art, game.app_id, resting)?;
+        let owner = Id::unique((art.2, bp.page_since.to_bits(), model.active_tab, game.app_id, glow.id()));
+        Some((index, unit, capsule, owner, glow, resting))
     });
+    // MT-12: fade only resolved local art. Neither its arrival nor its timer
+    // changes the card's input rectangle, focus clock or 550 ms capsule settle.
+    let ready = material.as_ref().map(|(_, unit, _, owner, glow, rect)| (*owner, glow.id(), *rect, *unit));
+    paint_ready_library_glow(ui.painter(), ready, input.now, input.motion.is_some() && !input.reduced_motion);
     // Pass 1: Paint ALL unfocused `2:3` capsules first.
     let mut focused_entry: Option<usize> = None;
     for (entry_idx, &(item_idx, rect, ref hit)) in visible_cells.iter().enumerate() {
@@ -2040,8 +2044,9 @@ fn draw_capsule_grid(
             inside_pixel_cover_input(resting, clip, hit.glow,
                 paint::is_reduced_motion_ctx(ui.ctx()), ui.pixels_per_point())
         } else { resting };
-        let ready_material = material.as_ref().filter(|(i, _, _)| *i == item_idx && spread == 0.0);
-        let shown = if let Some((_, unit, capsule)) = ready_material {
+        let settled = input.reduced_motion || input.now - bp.focus.changed_at >= 0.55;
+        let ready_material = material.as_ref().filter(|(i, ..)| *i == item_idx && spread == 0.0 && settled);
+        let shown = if let Some((_, unit, capsule, ..)) = ready_material {
             let shown = gallery_paint::settled_recent_focus_rect(resting, *unit, input.reduced_motion);
             let shown = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
             gallery_paint::paint_recent_card_art(ui.painter(), shown, capsule.id(), capsule.size(), true);
@@ -2289,6 +2294,57 @@ fn paint_recent_date_strip(
     let p = p.with_clip_rect(clip);
     let text = format_recent_card_date(unix, today);
     super::library_material_paint::paint_recent_date_face(&p, rect, s, focused, Some(text.as_ref()));
+}
+
+// LibraryImageBackgroundGlow: opacity 400 ms, CSS ease-in-out (.42,0,.58,1).
+// No texture handles or user content are kept by the motion state.
+#[derive(Clone, Copy)]
+struct LibraryGlowEntrance {
+    owner: Id,
+    last_frame: u64,
+    since: Option<f64>,
+}
+
+fn paint_ready_library_glow(
+    painter: &Painter, ready: Option<(Id, egui::TextureId, Rect, f32)>, now: f64, animate: bool,
+) {
+    let ctx = painter.ctx();
+    let key = Id::unique("steam-library-ready-glow-entrance");
+    let Some((owner, texture, rect, unit)) = ready else {
+        ctx.data_mut(|d| d.remove::<LibraryGlowEntrance>(key));
+        return;
+    };
+    let frame = ctx.cumulative_frame_nr();
+    let elapsed = ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_insert_with(key, || LibraryGlowEntrance {
+            owner, last_frame: frame, since: Some(now),
+        });
+        if owner != state.owner || frame.saturating_sub(state.last_frame) > 1 {
+            state.owner = owner;
+            state.since = Some(now);
+        }
+        state.last_frame = frame;
+        let t = state.since.map_or(1.0, |start| (now - start) / 0.400);
+        if animate && (0.0..1.0).contains(&t) { Some(t as f32) }
+        else { state.since = None; None }
+    });
+    let mut ink = painter.clone();
+    if let Some(t) = elapsed {
+        // Invert Bezier x(u), then sample y(u). Smoothstep(t) alone is
+        // not the measured CSS curve: e.g. its quarter point is too bright.
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..14 {
+            let u = (lo + hi) * 0.5;
+            let v = 1.0 - u;
+            if (3.0 * v * v * 0.42 + 3.0 * v * u * 0.58 + u * u) * u < t {
+                lo = u;
+            } else { hi = u; }
+        }
+        let u = (lo + hi) * 0.5;
+        ink.multiply_opacity(u * u * (3.0 - 2.0 * u));
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    gallery_paint::paint_focus_glow(&ink, rect, unit, texture);
 }
 
 /// Read only the already-resolved local portrait for this active owner/app.
@@ -5928,6 +5984,76 @@ mod tests {
             remote_active_count: None,
             motion: None,
         }
+    }
+
+    #[test]
+    fn w120_re9_library_ready_glow_fades_actual_texture_then_idles_without_reusing_old_ink() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let card = Rect::from_min_size(pos2(288.0, 152.0), vec2(130.0, 195.0));
+        let texture = egui::TextureId::User(37);
+        let frame = |now: f64, owner: Option<u64>, animate: bool| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now), ..Default::default() }, |ui| {
+                paint_ready_library_glow(ui.painter(), owner.map(|o| (Id::unique(o), texture, card, 1.0)), now, animate);
+            });
+            out.textures_delta.clear();
+            let alpha = flatten_clipped_shapes(&out.shapes).into_iter().find_map(|shape| {
+                if let Shape::Mesh(m) = shape && m.texture_id == texture {
+                    assert_eq!(m.calc_bounds(), gallery_paint::focus_glow_rect(card, 1.0));
+                    return Some(m.vertices[0].color.a());
+                }
+                None
+            }).unwrap_or(0);
+            let ticking = ctx.data(|d| d.get_temp::<LibraryGlowEntrance>(Id::unique("steam-library-ready-glow-entrance")))
+                .is_some_and(|g| g.since.is_some());
+            (alpha, ticking)
+        };
+        assert_eq!(frame(0.0, None, true), (0, false)); // pending art never starts a timer
+        assert_eq!(frame(2.0, Some(1), true), (0, true)); // late arrival starts now
+        let (quarter, ticking) = frame(2.1, Some(1), true);
+        assert!(ticking && (31..=35).contains(&quarter), "quarter alpha {quarter}");
+        assert!((126..=129).contains(&frame(2.2, Some(1), true).0));
+        assert!((220..=224).contains(&frame(2.3, Some(1), true).0));
+        assert_eq!(frame(2.401, Some(1), true), (255, false));
+        assert_eq!(frame(3.0, Some(1), true), (255, false));
+        assert_eq!(frame(3.1, Some(2), true), (0, true)); // replaced app/tab/account or texture
+        assert_eq!(frame(3.2, None, true), (0, false));
+        assert_eq!(frame(3.3, Some(2), true), (0, true)); // lost focus, then reacquired
+        assert_eq!(frame(3.4, Some(2), false), (255, false)); // reduced motion snaps
+        assert_eq!(frame(3.5, Some(2), true), (255, false));
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear(); // no Library paint on another page
+        assert_eq!(frame(3.7, Some(2), true), (0, true));
+    }
+
+    #[test]
+    fn w120_re9_library_live_tab_switches_and_shortcuts_survive_exit_and_enter() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = Theme::default();
+        let mut bp = BigPicture::default();
+        let mut frame = |now, tab, rb, x| {
+            let model = sample_model(tab);
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let mut i = base_draw_input(view, &theme);
+                i.now = now;
+                i.motion = Some((Id::unique("real-library-host"), x));
+                i.reduced_motion = false;
+                i.rb = rb;
+                i.x = x;
+                action = draw_inner(&mut bp, ui, i, &model).1;
+            });
+            out.textures_delta.clear();
+            action
+        };
+        use LibraryTab::{AllGames, Favorites, Installed};
+        assert_eq!(frame(1.0, AllGames, true, false), Some(LibraryAction::SelectTab(Installed)));
+        assert_eq!(frame(1.02, Installed, false, false), None); // outgoing ink only; active model is new
+        assert_eq!(frame(1.04, Installed, true, false), Some(LibraryAction::SelectTab(Favorites)));
+        assert_eq!(frame(1.15, Favorites, false, false), None); // incoming phase
+        assert_eq!(frame(1.18, Favorites, false, true), Some(LibraryAction::ToggleFilterDrawer));
+        assert_eq!(frame(1.65, Favorites, false, false), None); // action never replays
     }
 
     #[test]
