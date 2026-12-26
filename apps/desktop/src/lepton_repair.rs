@@ -274,6 +274,32 @@ mod arm {
         Ok(args)
     }
 
+    // An SSH session title can be imitated. Only the login session in
+    // this maintenance process's actual parent chain qualifies. The proc
+    // directory of the candidate remains pinned and is rechecked afterward.
+    fn ssh_ancestor(candidate: &str) -> io::Result<bool> {
+        let number = |status: &str, key: &str| -> io::Result<u32> {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| invalid("could not establish session parent"))
+        };
+        let target = number(candidate, "Pid:")?;
+        let mut cursor = std::process::id();
+        for _ in 0..64 {
+            let status = fs::read_to_string(format!("/proc/{cursor}/status"))?;
+            cursor = number(&status, "PPid:")?;
+            if cursor <= 1 {
+                return Ok(false);
+            }
+            if cursor == target {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn inspect_process(path: &Path, uid: u32, self_exe: &fs::Metadata) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         // Pin this proc directory so successive reads cannot cross PID reuse.
@@ -326,8 +352,10 @@ mod arm {
             Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
                 let groups = process_ids(&status, "Gid:")?;
                 let comm = fs::read(path.join("comm"))?;
+                let login = matches!(comm.as_slice(), b"sshd-session\n" | b"sshd\n")
+                    && ssh_ancestor(&status)?;
                 let after = fs::read_to_string(path.join("status"))?;
-                if host_service(uid, ids, &comm, &args, &cgroup)
+                if host_service(uid, ids, &comm, &args, &cgroup, login)
                     && process_ids(&after, "Uid:")? == ids
                     && process_ids(&after, "Gid:")? == groups
                     && fs::read(path.join("comm"))? == comm
@@ -681,6 +709,7 @@ mod process {
         comm: &[u8],
         args: &[u8],
         cgroup: &[u8],
+        login_ancestor: bool,
     ) -> bool {
         let Some(name) = comm.strip_suffix(b"\n") else {
             return false;
@@ -741,7 +770,8 @@ mod process {
                     && ids[1] == 0
                     && ids.iter().all(|&n| n == uid || n == 0);
             }
-            if role.starts_with(b"session-")
+            if login_ancestor
+                && role.starts_with(b"session-")
                 && role.ends_with(b".scope")
                 && !role.contains(&b'/')
                 && same
@@ -755,13 +785,45 @@ mod process {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
         const IDS: [u32; 4] = [1000; 4];
         const INIT: &[u8] = b"0::/user.slice/user-1000.slice/user@1000.service/init.scope\n";
         const USER: &[u8] =
             b"0::/user.slice/user-1000.slice/user@1000.service/app.slice/helper.service\n";
         const SSH: &[u8] = b"0::/user.slice/user-1000.slice/session-7.scope\n";
         const SYSTEM: &[u8] = b"0::/system.slice/example.slice/host.service\n";
+
+        fn host_service(uid: u32, ids: [u32; 4], comm: &[u8], args: &[u8], cgroup: &[u8]) -> bool {
+            super::host_service(uid, ids, comm, args, cgroup, false)
+        }
+
+        #[test]
+        fn session_role_requires_the_maintenance_login_ancestor() {
+            let login = |ancestor, cg: &[u8]| {
+                super::host_service(
+                    1000,
+                    IDS,
+                    b"sshd-session\n",
+                    b"sshd-session: user@notty\0",
+                    cg,
+                    ancestor,
+                )
+            };
+            assert!(login(true, SSH));
+            assert!(!login(false, SSH));
+            assert!(!login(true, USER));
+            assert!(!login(
+                true,
+                b"0::/user.slice/user-1001.slice/session-7.scope\n"
+            ));
+            assert!(!super::host_service(
+                1000,
+                IDS,
+                b"sshd-session\n",
+                b"sshd-session: user\0podman\0",
+                SSH,
+                true
+            ));
+        }
 
         #[test]
         fn protected_host_roles_have_independent_evidence() {
@@ -786,13 +848,6 @@ mod process {
                 b"fusermount3\n",
                 b"fusermount3\0",
                 USER
-            ));
-            assert!(host_service(
-                1000,
-                IDS,
-                b"sshd-session\n",
-                b"sshd-session: user@notty\0",
-                SSH
             ));
         }
 
