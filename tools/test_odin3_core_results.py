@@ -124,6 +124,21 @@ class Results(unittest.TestCase):
                     self.assertTrue(any(selector in exact for selector in filters[suite]))
                     self.assertRegex(source, rf"#\[test\]\s+fn\s+{re.escape(name)}\s*\(")
 
+    def test_w121_mandatory_arm64_paths(self):
+        for name in (
+            "launch::runtime_config::w121_private_parent_edits_are_atomic_and_reset_preserves_display",
+            "store::qa_transfers::tests::w121_private_parent_requires_live_generation_and_matching_app",
+            "store::qa_transfers::tests::w121_private_parent_live_routes_never_touch_disk_or_exported_overrides",
+        ):
+            self.assertEqual(gate.REQUIRED["client"].count(name), 1, name)
+        for name in (
+            "bigpicture::qa_state::w46_layer_tests::qa_state_w120_g11_keyboard_public_focus_is_real_fresh_and_private_safe",
+            "bigpicture::odin::game_keyboard::tests::w120_g11_editor_focus_privacy_and_cancel",
+            "bigpicture::quick_access::decky::host::runtime::tests::store_shortcut_guard_is_host_owned_and_only_published_for_the_audited_document",
+            "bigpicture::quick_access::decky::host::shortcuts::tests::w121_p04b_remove_preserves_unattributed_runtime_pins",
+        ):
+            self.assertEqual(gate.REQUIRED["aurora"].count(name), 1, name)
+
     def test_all_required_names_are_reachable_by_arm64_selectors(self):
         root = Path(__file__).resolve().parents[1]
         workflow = (root / ".github/workflows/linux-arm64.yml").read_text(encoding="utf-8")

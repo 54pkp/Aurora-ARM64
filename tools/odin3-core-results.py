@@ -43,6 +43,9 @@ REQUIRED = {
         "theme::tests::w114_osk_regular_family_preserves_custom_faces_and_balanced_fallback",
     ],
     "client": [
+        "launch::runtime_config::w121_private_parent_edits_are_atomic_and_reset_preserves_display",
+        "store::qa_transfers::tests::w121_private_parent_requires_live_generation_and_matching_app",
+        "store::qa_transfers::tests::w121_private_parent_live_routes_never_touch_disk_or_exported_overrides",
         "download::tests::w115_existing_stage_resume_only_for_cloud_without_transfer_or_play",
         "detail_social::tests::w118_detail_social_news_language_keeps_platform_scope_across_dispatch",
         "pics::tests::w115_21074_previous_two_public_three_inline_reconfirm_once",
@@ -118,6 +121,10 @@ REQUIRED = {
         "workshop::tests::l11_08_sync_isolates_item_and_cdn_failures_while_preserving_siblings_and_gaps",
     ],
     "aurora": [
+        "bigpicture::qa_state::w46_layer_tests::qa_state_w120_g11_keyboard_public_focus_is_real_fresh_and_private_safe",
+        "bigpicture::odin::game_keyboard::tests::w120_g11_editor_focus_privacy_and_cancel",
+        "bigpicture::quick_access::decky::host::runtime::tests::store_shortcut_guard_is_host_owned_and_only_published_for_the_audited_document",
+        "bigpicture::quick_access::decky::host::shortcuts::tests::w121_p04b_remove_preserves_unattributed_runtime_pins",
         "bigpicture::qa_state::w114_downloads_observation_tests::w114_downloads_draw_pass_requires_the_original_retained_root",
         "bigpicture::qa_state::w114_downloads_observation_tests::w114_downloads_absence_is_not_empty_and_eight_fields_are_exact",
         "bigpicture::qa_state::w114_downloads_observation_tests::w114_downloads_retires_hidden_duplicate_transition_and_private_receipts",
