@@ -21,6 +21,7 @@ mod image_cache;
 mod sized_images;
 mod ingame;
 mod launch_popup;
+mod lepton_repair;
 mod links;
 mod login;
 mod offline_ui;
@@ -51,6 +52,28 @@ mod updater;
 mod wayland_activate;
 
 fn main() -> eframe::Result {
+    // Read process arguments once so normal GUI launches avoid repeated OS argv
+    // scans and UTF-8 panics on the critical path to first frame.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = lepton_repair::entry(&raw_args) {
+        std::process::exit(code);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let _lepton_executable_lease = match lepton_repair::executable_lease(false) {
+        Ok(lease) => Some(lease),
+        // On filesystems without flock support the maintenance command itself
+        // refuses; ordinary GUI/IPC startup must still work.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EROFS)) => {
+            eprintln!("Lepton maintenance unavailable on this filesystem: {e}");
+            None
+        }
+        Err(e) => {
+            eprintln!("Aurora cannot enter startup while the executable lease is unavailable: {e}");
+            std::process::exit(1);
+        }
+    };
+
     // Consume QA opt-ins at process entry. Helpers and launched games
     // must never inherit a request to open this process's private queues.
     let transfers = std::env::var_os("AURORA_QA_TRANSFER_DIR");
@@ -75,9 +98,6 @@ fn main() -> eframe::Result {
             return Err(qa_scope_error());
         }
     }
-    // Read process arguments once so normal GUI launches avoid repeated OS argv
-    // scans and UTF-8 panics on the critical path to first frame.
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(first) = raw_args.first().map(std::ffi::OsString::as_os_str) {
