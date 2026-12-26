@@ -439,7 +439,7 @@ mod tests {
             last_updated: None,
             last_update_bytes: None,
             last_played: None,
-            playtime_minutes: 0,
+            playtime_minutes: Some(0),
             state: model::InstallState::Installed,
         }
     }
