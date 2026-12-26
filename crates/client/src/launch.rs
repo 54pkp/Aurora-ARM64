@@ -2205,6 +2205,18 @@ pub fn previous_shortcut_prefix(exe: &str, id: u32) -> bool {
     linux::previous_shortcut_prefix(Path::new(exe.trim().trim_matches('"')), &root, dirs.data_dir(), id)
 }
 
+/// True for the Odin Sway launch environment, where Aurora must not add a
+/// nested Gamescope merely to implement a saved resolution preference.
+/// This reads the launcher's environment, not user-controlled game argv/env.
+pub fn odin_sway_direct_resolution() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        return game_resolution::odin_sway_parent(|key| std::env::var_os(key));
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 #[cfg(any(test, target_os = "linux"))]
 mod game_resolution {
     use std::{
@@ -2219,6 +2231,43 @@ mod game_resolution {
         pub(super) external_only: bool,
         // First advertised (preferred) mode only when there is exactly one enabled output.
         pub(super) native: Option<(u16, u16)>,
+    }
+
+    /// Current supervisor identity wins over any stale Gamescope socket alias
+    /// or child backend. A legacy dedicated native Wayland session may have
+    /// consumed its "drm" role before exec; retain that identification only
+    /// when there is no explicit contradictory compositor/desktop/probe role.
+    pub(super) fn odin_sway_parent(
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> bool {
+        let is = |key: &str, value: &str| env(key).as_deref() == Some(OsStr::new(value));
+        let nonempty = |key: &str| env(key).is_some_and(|v| !v.is_empty());
+        let odin = is("AURORA_ODIN_SESSION", "1");
+        let drm = is("AURORA_WAYLAND_SESSION", "drm");
+        let compositor = env("AURORA_COMPOSITOR");
+        if let Some(kind) = compositor.as_deref().filter(|v| !v.is_empty()) {
+            let sway = kind.to_str().is_some_and(|name| {
+                let name = name.trim();
+                name.eq_ignore_ascii_case("sway") || name.eq_ignore_ascii_case("sway-vk")
+            });
+            return sway && (odin || drm);
+        }
+
+        if is("AURORA_DESKTOP_FALLBACK_ACTIVE", "1")
+            || is("AURORA_ISOLATED_PROBE", "1")
+            || env("AURORA_WAYLAND_PROBE").is_some()
+            || nonempty("AURORA_KWIN_SESSION")
+            || (nonempty("AURORA_WAYLAND_SESSION") && !drm)
+            || nonempty("GAMESCOPE_WAYLAND_DISPLAY")
+            || !nonempty("WAYLAND_DISPLAY")
+        {
+            return false;
+        }
+        // A role marker alone is not a compositor identity. With no current
+        // role marker, the old Odin/native-Wayland contract is sufficient.
+        let sway_hint = nonempty("SWAYSOCK")
+            || is("XDG_CURRENT_DESKTOP", "sway");
+        odin || (drm && sway_hint)
     }
 
     /// Shared with Settings/Display. Default, malformed and unknown values have no effect.
@@ -2293,12 +2342,14 @@ mod game_resolution {
         }
     }
 
-    /// Wrap only this title's argv. Never transact a global xrandr or compositor mode.
+    /// Wrap only this title's argv on supported non-Odin-Sway sessions. Never
+    /// transact a global xrandr or compositor mode.
     pub(super) fn prepare(
         cmd: Command,
         selection: Option<&str>,
         internal: bool,
         player_wrapper: &[String],
+        odin_sway_direct: bool,
         outputs: impl FnOnce() -> Outputs,
         compositor: impl FnOnce() -> Option<PathBuf>,
     ) -> Command {
@@ -2310,6 +2361,20 @@ mod game_resolution {
                 .any(|w| Path::new(w).file_name() == Some(OsStr::new("gamescope")))
             || Path::new(cmd.get_program()).file_name() == Some(OsStr::new("gamescope"))
         {
+            return cmd;
+        }
+        if odin_sway_direct {
+            // Sway's physical DRM preferred mode is not its logical output
+            // size. There is no general per-title virtual render-size cap in
+            // this launch path. Preserve the selected policy and start the
+            // original game rather than implying the cap was applied.
+            if mode == "Native" || mode == "1920x1080" {
+                tracing::info!(resolution = mode, apply_to_internal = internal,
+                    "Odin Sway direct launch: no nested compositor or forced resolution");
+            } else {
+                tracing::warn!(resolution = mode, apply_to_internal = internal,
+                    "per-game resolution not applied: Odin Sway has no per-title resolution override; using existing game/compositor resolution");
+            }
             return cmd;
         }
         let dims = if !internal || mode == "Native" {
@@ -2357,6 +2422,163 @@ mod game_resolution {
         wrapped
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn odin_sway_public_gate_is_false_on_other_platforms() {
+        assert!(!super::odin_sway_direct_resolution());
+    }
+
+    #[test]
+    fn odin_sway_parent_identity_is_independent_of_game_backend_and_old_aliases() {
+        let classify = |vars: &[(&str, &str)]| {
+            odin_sway_parent(|key| {
+                vars.iter().find(|(name, _)| *name == key).map(|(_, v)| (*v).into())
+            })
+        };
+        for kind in ["sway", "sway-vk"] {
+            // Current supervisor identity remains authoritative on X11/Proton
+            // and if a stale/liblepton-compatible Gamescope alias is present.
+            assert!(classify(&[
+                ("AURORA_ODIN_SESSION", "1"), ("AURORA_COMPOSITOR", kind),
+                ("DISPLAY", ":2"), ("GAMESCOPE_WAYLAND_DISPLAY", "wayland-old"),
+            ]));
+            assert!(classify(&[
+                ("AURORA_WAYLAND_SESSION", "drm"), ("AURORA_COMPOSITOR", kind),
+                ("WAYLAND_DISPLAY", "wayland-1"),
+            ]));
+        }
+        assert!(classify(&[
+            ("AURORA_ODIN_SESSION", "1"), ("WAYLAND_DISPLAY", "wayland-1"),
+            ("GAMESCOPE_WAYLAND_DISPLAY", ""),
+        ]));
+        assert!(classify(&[
+            ("AURORA_WAYLAND_SESSION", "drm"), ("SWAYSOCK", "/run/sway"),
+            ("WAYLAND_DISPLAY", "wayland-1"),
+        ]));
+        for other in ["gamescope", "kwin", "unknown"] {
+            assert!(!classify(&[
+                ("AURORA_ODIN_SESSION", "1"), ("AURORA_COMPOSITOR", other),
+                ("WAYLAND_DISPLAY", "wayland-1"),
+            ]));
+        }
+        for flag in ["AURORA_DESKTOP_FALLBACK_ACTIVE", "AURORA_ISOLATED_PROBE", "AURORA_WAYLAND_PROBE"] {
+            assert!(!classify(&[
+                ("AURORA_ODIN_SESSION", "1"), ("WAYLAND_DISPLAY", "wayland-1"),
+                (flag, "1"),
+            ]));
+        }
+        assert!(!classify(&[
+            ("AURORA_ODIN_SESSION", "1"), ("WAYLAND_DISPLAY", "wayland-1"),
+            ("AURORA_WAYLAND_PROBE", ""),
+        ]));
+        assert!(!classify(&[("AURORA_ODIN_SESSION", "1"), ("DISPLAY", ":2")]));
+        assert!(!classify(&[
+            ("AURORA_ODIN_SESSION", "1"), ("WAYLAND_DISPLAY", "wayland-1"),
+            ("GAMESCOPE_WAYLAND_DISPLAY", "wayland-gamescope"),
+        ]));
+        assert!(!classify(&[
+            ("AURORA_COMPOSITOR", "sway"), ("WAYLAND_DISPLAY", "wayland-1"),
+        ]));
+        assert!(!classify(&[
+            ("AURORA_WAYLAND_SESSION", "drm"), ("WAYLAND_DISPLAY", "wayland-1"),
+        ]));
+        assert!(!classify(&[
+            ("AURORA_ODIN_SESSION", "1"), ("WAYLAND_DISPLAY", "wayland-1"),
+            ("AURORA_WAYLAND_SESSION", "probe"),
+        ]));
+        assert!(!classify(&[
+            ("AURORA_ODIN_SESSION", "1"), ("WAYLAND_DISPLAY", "wayland-1"),
+            ("AURORA_KWIN_SESSION", "drm"),
+        ]));
+        assert!(!classify(&[]));
+    }
+
+    #[test]
+    fn odin_sway_saved_game_and_global_modes_preserve_exact_native_and_compat_command() {
+        let direct = odin_sway_parent(|key| match key {
+            "AURORA_ODIN_SESSION" => Some("1".into()),
+            "AURORA_COMPOSITOR" => Some("sway-vk".into()),
+            _ => None,
+        });
+        assert!(direct);
+        let dir = tempfile::tempdir().unwrap();
+        let global_path = dir.path().join("display_max_resolution.json");
+        for mode in ["Default", "Native", "1920x1080", "1280x720", "1280x800", "2560x1440", "3840x2160", "bad"] {
+            for internal in [false, true] {
+                for global in [false, true] {
+                    for compat in [false, true] {
+                        for installed in [false, true] {
+                            if global {
+                                std::fs::write(&global_path, serde_json::json!({
+                                    "resolution_override": mode,
+                                    "apply_resolution_to_internal": internal,
+                                }).to_string()).unwrap();
+                            }
+                            let policy = select_policy(
+                                (!global).then_some(mode), internal, || {
+                                    assert!(global);
+                                    global_policy_at(&global_path)
+                                },
+                            );
+                            let expected_selection = if global
+                                && matches!(mode, "Default" | "Native" | "bad") { None } else { Some(mode) };
+                            assert_eq!(policy.as_ref().map(|(v, _)| v.as_str()), expected_selection);
+                            let mut game = Command::new(if compat { "proton" } else { "game" });
+                            game.args(["--user-size", "1280x720"]).current_dir("title dir");
+                            // Game-provided overrides are applied later and must
+                            // not override the real parent's compositor identity.
+                            game.env_remove("AURORA_ODIN_SESSION")
+                                .env("AURORA_COMPOSITOR", "gamescope");
+                            if compat {
+                                game.env("PROTON_ENABLE_WAYLAND", "0")
+                                    .env("DISPLAY", ":2").env_remove("WAYLAND_DISPLAY");
+                            } else {
+                                game.env("WAYLAND_DISPLAY", "wayland-1");
+                            }
+                            let original_program = game.get_program().to_owned();
+                            let original_args: Vec<_> = game.get_args().map(OsStr::to_owned).collect();
+                            let original_env: Vec<_> = game.get_envs().map(|(k,v)|
+                                (k.to_owned(),v.map(OsStr::to_owned))).collect();
+                            let called = std::cell::Cell::new(false);
+                            let result = prepare(game, policy.as_ref().map(|(v, _)| v.as_str()),
+                                policy.as_ref().is_some_and(|(_, apply)| *apply), &[], direct,
+                                || panic!("must never probe a physical mode on Odin Sway"),
+                                || { called.set(true); installed.then(|| "gamescope".into()) });
+                            assert!(!called.get());
+                            assert_eq!(result.get_program(), original_program.as_os_str());
+                            assert_eq!(result.get_args().collect::<Vec<_>>(),
+                                original_args.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+                            assert_eq!(result.get_envs().map(|(k,v)|
+                                (k.to_owned(),v.map(OsStr::to_owned))).collect::<Vec<_>>(), original_env);
+                            assert_eq!(result.get_current_dir(), Some(Path::new("title dir")));
+                        }
+                    }
+                }
+            }
+        }
+        // Absence of a selection and explicitly player-owned wrappers/programs
+        // are not converted into new Aurora-owned compositor commands.
+        for mode in [None, Some("Native"), Some("1280x720")] {
+            let wrapper = vec!["/usr/bin/gamescope".to_owned(), "--custom".to_owned()];
+            let cmd = prepare(Command::new("game"), mode, true, &wrapper, direct,
+                || panic!("no probe"), || panic!("no nested wrap"));
+            assert_eq!(cmd.get_program(), "game");
+            let mut explicit = Command::new("/usr/bin/gamescope");
+            explicit.args(["--custom", "--", "my-game"]);
+            let cmd = prepare(explicit, mode, true, &[], direct,
+                || panic!("no probe"), || panic!("no nested wrap"));
+            assert_eq!(cmd.get_program(), "/usr/bin/gamescope");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--custom", "--", "my-game"]);
+        }
+        // A non-Odin parent is not turned into Sway by the game's own env.
+        let other = odin_sway_parent(|_| None);
+        let mut game = Command::new("game");
+        game.env("AURORA_ODIN_SESSION", "1").env("AURORA_COMPOSITOR", "sway");
+        let cmd = prepare(game, Some("1280x720"), true, &[], other,
+            || panic!("no probe for explicit internal mode"), || Some("gamescope".into()));
+        assert_eq!(cmd.get_program(), "gamescope");
+    }
+
     #[test]
     fn global_fallback_is_typed_and_explicit_game_policy_is_authoritative() {
         let dir = tempfile::tempdir().unwrap();
@@ -2380,7 +2602,7 @@ mod game_resolution {
         }
         game.env_remove("VK_INSTANCE_LAYERS");
         let expected: Vec<_> = game.get_envs().map(|(k,v)|(k.to_owned(),v.map(OsStr::to_owned))).collect();
-        let cmd = prepare(game,Some("1280x800"),true,&[],|| panic!("no display probe for explicit internal mode"),
+        let cmd = prepare(game,Some("1280x800"),true,&[],false,|| panic!("no display probe for explicit internal mode"),
             ||Some("gamescope".into()));
         assert_eq!(cmd.get_program(),"gamescope");
         assert_eq!(cmd.get_envs().map(|(k,v)|(k.to_owned(),v.map(OsStr::to_owned))).collect::<Vec<_>>(),expected);
@@ -2397,6 +2619,7 @@ mod game_resolution {
             Some("1920x1080"),
             false,
             &[],
+            false,
             || Outputs {
                 external_only: true,
                 native: None,
@@ -2433,6 +2656,7 @@ mod game_resolution {
                 mode,
                 internal,
                 w,
+                false,
                 || Outputs {
                     external_only: external,
                     native: Some((1600, 900)),
@@ -2518,7 +2742,8 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
             || game_resolution::global_policy_at(&crate::store::config_dir().join("display_max_resolution.json")),
         );
         game_resolution::prepare(cmd, policy.as_ref().map(|(v, _)| v.as_str()),
-            policy.as_ref().is_some_and(|(_, internal)| *internal), &opts.wrapper, game_resolution::active_outputs, || {
+            policy.as_ref().is_some_and(|(_, internal)| *internal), &opts.wrapper,
+            odin_sway_direct_resolution(), game_resolution::active_outputs, || {
                 let exe = Path::new("/usr/bin/gamescope");
                 use std::os::unix::fs::PermissionsExt;
                 if exe.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) { Some(exe.to_owned()) } else {
