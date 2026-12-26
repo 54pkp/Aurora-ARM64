@@ -1584,6 +1584,73 @@ fn private_snapshot(app_id: AppId) -> std::io::Result<RuntimeFile> {
     Ok(file.clone())
 }
 
+/// Bind a Wine Cellar readback to the already admitted AppID and the private
+/// parent's exact runtime snapshot. In this process the scope is a OnceLock;
+/// its address is an opaque identity, never a path or an exported credential.
+pub(crate) struct PrivateCompatReadback {
+    app_id: AppId,
+    runtime: &'static Mutex<RuntimeFile>,
+}
+
+impl PrivateCompatReadback {
+    pub(crate) fn bind(app_id: AppId) -> std::io::Result<Self> {
+        let runtime = crate::store::qa_play_runtime(app_id)?;
+        Ok(Self { app_id, runtime })
+    }
+
+    pub(crate) fn read(&self) -> std::io::Result<Option<String>> {
+        read_bound_private_compat(self.runtime, || crate::store::qa_play_runtime(self.app_id))
+    }
+}
+
+// Validate both before reading and after releasing the lock. A missing,
+// replaced or retired generation is an error, NOT an explicit tool reset.
+// In particular, neither get()'s default fallback nor the global pin may be
+// consulted when this private snapshot is no longer valid.
+fn read_bound_private_compat<'a>(
+    expected: &'a Mutex<RuntimeFile>,
+    current: impl Fn() -> std::io::Result<&'a Mutex<RuntimeFile>>,
+) -> std::io::Result<Option<String>> {
+    let require_same = || {
+        if std::ptr::eq(current()?, expected) {
+            Ok(())
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        }
+    };
+    require_same()?;
+    let tool = expected.lock().map_err(|_| std::io::ErrorKind::PermissionDenied)?
+        .runtime.compat_tool.clone();
+    require_same()?;
+    Ok(tool)
+}
+
+#[test]
+fn w124_bound_private_compat_read_requires_same_live_generation() {
+    use std::cell::Cell;
+    use std::io::ErrorKind;
+    let original = Mutex::new(RuntimeFile::default());
+    let replacement = Mutex::new(RuntimeFile::default());
+    assert_eq!(read_bound_private_compat(&original, || Ok(&original)).unwrap(), None);
+    original.lock().unwrap().runtime.compat_tool = Some("fixture".into());
+    assert_eq!(
+        read_bound_private_compat(&original, || Ok(&original)).unwrap().as_deref(),
+        Some("fixture")
+    );
+    replacement.lock().unwrap().runtime.compat_tool = Some("fixture".into());
+    assert!(read_bound_private_compat(&original, || Ok(&replacement)).is_err());
+    let passes = Cell::new(0);
+    assert!(read_bound_private_compat(&original, || {
+        let pass = passes.get();
+        passes.set(pass + 1);
+        if pass == 0 { Ok(&original) } else { Err(ErrorKind::PermissionDenied.into()) }
+    }).is_err());
+    assert_eq!(passes.get(), 2);
+    original.lock().unwrap().runtime.compat_tool = None;
+    assert_eq!(read_bound_private_compat(&original, || Ok(&original)).unwrap(), None);
+    assert!(read_bound_private_compat(&original, || Err(ErrorKind::PermissionDenied.into())).is_err());
+}
+
 fn update_private(
     runtime: &Mutex<RuntimeFile>,
     edit: impl FnOnce(&mut RuntimeFile),

@@ -21,7 +21,7 @@ use super::protocol;
 use crate::bigpicture::system::accessibility::fixed_label;
 use client::compat::{
     ActiveSession, CompatToolEntry, CompatWriteAction, CompatWriteContext, CompatWriteError,
-    CompatWritePlan, ToolChoice, ToolHealth, WritePolicy, confine_compat_tool_dir_shallow,
+    CompatWritePlan, LocalSelectionReadback, ToolChoice, ToolHealth, WritePolicy, confine_compat_tool_dir_shallow,
     find_installed_tool,
     inspect_tool_selection, is_valid_dir_name, is_valid_tool_name, pick_fallback_tool,
     plan_compat_write, verified_compat_tools_dir,
@@ -102,17 +102,16 @@ impl SelectionTarget {
         }
     }
 
-    fn matches(&self, global: impl FnOnce() -> Option<String>,
-               per_app: impl FnOnce(u32) -> Option<String>) -> bool {
+    fn matches(&self, observed: Option<&str>) -> bool {
         match self {
-            Self::App(id, expected) => per_app(*id).as_deref() == expected.as_deref(),
-            Self::Global(expected) => global().as_deref() == expected.as_deref(),
+            Self::App(_, expected) | Self::Global(expected) => observed == expected.as_deref(),
         }
     }
 }
 
 struct RecentSelection {
     target: SelectionTarget,
+    source: LocalSelectionReadback,
     requested: Instant,
     last: Option<(Instant, bool)>,
 }
@@ -123,34 +122,67 @@ struct RecentSelection {
 static LAST_SELECTION: std::sync::Mutex<Option<RecentSelection>> = std::sync::Mutex::new(None);
 
 /// Record only after an explicitly reviewed local selection has returned Ok.
-/// The production write gate remains closed; a later rollout still needs
-/// owner/view binding and a durable configuration receipt.
+/// The existing write policy and approval gate are unchanged. If the private
+/// generation cannot be bound, do not retain an older matching diagnostic.
 pub(super) fn remember_applied_selection(action: &CompatWriteAction) {
-    if let Some(target) = SelectionTarget::from_action(action)
-        && let Ok(mut cell) = LAST_SELECTION.lock()
-    {
-        *cell = Some(RecentSelection { target, requested: Instant::now(), last: None });
+    if let Ok(mut cell) = LAST_SELECTION.lock() {
+        *cell = SelectionTarget::from_action(action).and_then(|target| {
+            let source = LocalSelectionReadback::bind(action).ok()?;
+            Some(RecentSelection { target, source, requested: Instant::now(), last: None })
+        });
     }
+}
+
+fn selection_match(
+    target: &SelectionTarget,
+    last: &mut Option<(Instant, bool)>,
+    now: Instant,
+    cacheable: bool,
+    read: impl FnOnce() -> std::io::Result<Option<String>>,
+) -> std::io::Result<bool> {
+    if cacheable
+        && let Some((at, value)) = *last
+        && now.checked_duration_since(at).is_some_and(|age| age < Duration::from_millis(500))
+    {
+        return Ok(value);
+    }
+    // Even within the ordinary throttle window, private generation checks
+    // cannot reuse a previous match. An unknown observation is not None/reset.
+    *last = None;
+    let value = target.matches(read()?.as_deref());
+    if cacheable {
+        *last = Some((now, value));
+    }
+    Ok(value)
+}
+
+fn selection_is_fresh(requested: Instant, now: Instant) -> bool {
+    now.checked_duration_since(requested)
+        .is_some_and(|age| age <= Duration::from_secs(60))
 }
 
 fn native_selection_readback(now: Instant) -> Option<(String, bool)> {
     let mut cell = LAST_SELECTION.lock().ok()?;
     let latest = cell.as_mut()?;
-    if now.checked_duration_since(latest.requested)? > Duration::from_secs(60) {
+    if !selection_is_fresh(latest.requested, now) {
         *cell = None;
         return None;
     }
-    let matched = match latest.last {
-        Some((at, value)) if now.checked_duration_since(at)? < Duration::from_millis(500) => value,
-        _ => {
-            // Read the exact in-memory selection, not an effective Steam fallback,
-            // an echo from the webpage, or the selected tool from a different app.
-            let value = latest.target.matches(client::proton_override,
-                |app| client::app_protons().get(&app).cloned());
-            latest.last = Some((now, value));
-            value
+    let source = &latest.source;
+    let cacheable = source.allows_ordinary_cache();
+    let matched = match selection_match(
+        &latest.target, &mut latest.last, now, cacheable, || source.read(),
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            *cell = None;
+            return None;
         }
     };
+    if cacheable && !source.allows_ordinary_cache() {
+        *cell = None;
+        return None;
+    }
     let scope = match &latest.target {
         SelectionTarget::Global(_) => t!("Global default").to_owned(),
         SelectionTarget::App(id, _) => t!("App {id}", id = id),
@@ -2181,13 +2213,33 @@ mod tests {
         for (choice, expected) in [(ToolChoice::Default, None), (ToolChoice::Native, Some(client::NATIVE)),
                 (ToolChoice::DefaultProton, Some(client::DEFAULT_PROTON)), (ToolChoice::Named("GE".into()), Some("GE"))] {
             let target = SelectionTarget::from_action(&CompatWriteAction::SelectAppTool { app_id: 7, choice }).unwrap();
-            assert!(target.matches(|| panic!("global must not be consulted"),
-                |id| { assert_eq!(id, 7); expected.map(str::to_owned) }));
-            assert!(!target.matches(|| None, |_| Some("wrong".into())));
+            assert!(target.matches(expected));
+            assert!(!target.matches(Some("wrong")));
         }
         let global = SelectionTarget::from_action(&CompatWriteAction::SetGlobalDefault { tool: None }).unwrap();
-        assert!(global.matches(|| None, |_| panic!("per-app must not be consulted")));
-        assert!(!global.matches(|| Some("GE".into()), |_| None));
+        assert!(global.matches(None));
+        assert!(!global.matches(Some("GE")));
+    }
+
+    #[test]
+    fn w124_private_selection_readback_does_not_cache_or_equate_unknown_to_reset() {
+        let target = SelectionTarget::App(7, None);
+        let now = Instant::now();
+        assert!(selection_is_fresh(now, now + Duration::from_secs(60)));
+        assert!(!selection_is_fresh(now, now + Duration::from_millis(60_001)));
+        assert!(!selection_is_fresh(now + Duration::from_millis(1), now));
+        let mut last = Some((now, true));
+        assert!(selection_match(&target, &mut last, now, false, || Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(last.is_none());
+        assert!(selection_match(&target, &mut last, now, false, || Ok(None)).unwrap());
+        assert!(last.is_none());
+        assert!(!selection_match(&target, &mut last, now, false, || Ok(Some("changed".into()))).unwrap());
+        assert!(last.is_none());
+        assert!(selection_match(&target, &mut last, now, true, || Ok(None)).unwrap());
+        assert!(selection_match(&target, &mut last, now + Duration::from_millis(499), true,
+            || panic!("ordinary short cache should remain")).unwrap());
+        assert!(!selection_match(&target, &mut last, now + Duration::from_millis(500), true,
+            || Ok(Some("changed".into()))).unwrap());
     }
 
     #[test]

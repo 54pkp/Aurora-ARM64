@@ -1604,8 +1604,8 @@ pub fn apply_local_selection(
                     Some(name.clone())
                 }
             };
-            crate::set_app_proton(*app_id, value);
-            Ok(())
+            crate::try_set_app_proton(*app_id, value)
+                .map_err(|error| CompatWriteError::IoFailed(error.to_string()))
         }
         CompatWriteAction::SetGlobalDefault { tool } => {
             if let Some(name) = tool
@@ -1621,6 +1621,57 @@ pub fn apply_local_selection(
                 method: plan.permission_method(),
             })
         }
+    }
+}
+
+/// Native-only readback of a successful local selection. Binding identifies
+/// the AppID and private parent generation, not the requested tool value.
+/// It is not a write approval or a receipt of durable ordinary persistence.
+pub struct LocalSelectionReadback {
+    source: LocalSelectionSource,
+}
+
+enum LocalSelectionSource {
+    OrdinaryApp(AppId),
+    OrdinaryGlobal,
+    PrivateApp(crate::runtime_config::PrivateCompatReadback),
+}
+
+impl LocalSelectionReadback {
+    pub fn bind(action: &CompatWriteAction) -> std::io::Result<Self> {
+        use LocalSelectionSource::*;
+        let private = crate::store::qa_play_active();
+        let source = match action {
+            CompatWriteAction::SelectAppTool { app_id, .. } if private =>
+                PrivateApp(crate::runtime_config::PrivateCompatReadback::bind(*app_id)?),
+            CompatWriteAction::SelectAppTool { app_id, .. } => OrdinaryApp(*app_id),
+            CompatWriteAction::SetGlobalDefault { .. } if !private => OrdinaryGlobal,
+            _ => return Err(ErrorKind::PermissionDenied.into()),
+        };
+        Ok(Self { source })
+    }
+
+    /// A private observation must be revalidated on every call, and a
+    /// previously ordinary selection must not be reused after scope admission.
+    pub fn allows_ordinary_cache(&self) -> bool {
+        !matches!(&self.source, LocalSelectionSource::PrivateApp(_))
+            && !crate::store::qa_play_active()
+    }
+
+    /// Ok(None) is an actual default/reset in the bound scope. Err is unknown;
+    /// it may not be compared as None or retried by consulting ordinary pins.
+    pub fn read(&self) -> std::io::Result<Option<String>> {
+        use LocalSelectionSource::*;
+        let value = match &self.source {
+            PrivateApp(binding) => return binding.read(),
+            _ if crate::store::qa_play_active() => return Err(ErrorKind::PermissionDenied.into()),
+            OrdinaryApp(app_id) => crate::app_protons().get(app_id).cloned(),
+            OrdinaryGlobal => crate::proton_override(),
+        };
+        if crate::store::qa_play_active() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(value)
     }
 }
 
@@ -1711,6 +1762,107 @@ mod tests {
         fs::create_dir_all(&tool_dir).unwrap();
         fs::write(tool_dir.join("proton"), b"#!/bin/sh\n").unwrap();
         (tmp, root, compat)
+    }
+
+    /// The real checked setter and observer share the same admitted parent
+    /// snapshot. Isolate process-lifetime scope and ordinary pins from every
+    /// other test, using only a fresh synthetic /tmp directory and no login.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w124_local_selection_checked_private_write_and_readback() {
+        use std::{ffi::OsStr, io::Write as _, os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _}};
+        const CHILD: &str = "AURORA_TEST_W124_COMPAT_READBACK";
+        const FILTER: &str = "compat::tests::w124_local_selection_checked_private_write_and_readback";
+        const APP: AppId = 4_000_000_124;
+        let Some(path) = std::env::var_os(CHILD) else {
+            let root = tempfile::Builder::new().prefix("agy-qa-w124-").tempdir_in("/tmp").unwrap();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", FILTER, "--test-threads=1", "--nocapture"])
+                .env_clear()
+                .env(CHILD, root.path())
+                .env("HOME", root.path())
+                .env("XDG_CONFIG_HOME", root.path())
+                .env("AURORA_ODIN_SESSION", "1")
+                .env("AURORA_QA_STATE_FILE", root.path().join("state.json"))
+                .env("AURORA_PERSISTENCE_PATH", root.path().join("qa-app.ron"))
+                .output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("W124_COMPAT_READBACK_OK"));
+            return;
+        };
+        let root = Path::new(&path);
+        assert_eq!(root.parent(), Some(Path::new("/tmp")));
+        assert!(root.file_name().unwrap().to_str().unwrap().starts_with("agy-qa-w124-"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::env::var_os("HOME").as_deref(), Some(root.as_os_str()));
+        assert_eq!(std::env::var_os("XDG_CONFIG_HOME").as_deref(), Some(root.as_os_str()));
+        assert!(fs::read_dir(root).unwrap().next().is_none());
+        let base = crate::store::config_dir_for_read();
+        assert!(base.starts_with(root) && !base.exists());
+
+        let action = |app_id, choice| CompatWriteAction::SelectAppTool { app_id, choice };
+        let apply = |action| {
+            let plan = CompatWritePlan { action, confined_path: None, fallback_notice: None };
+            apply_local_selection(&plan, &WriteApproval::for_plan(&plan), &ActiveSession::idle())
+        };
+        let named = || ToolChoice::Named("fixture-same".into());
+        apply(action(APP, named())).unwrap();
+        crate::set_proton_override(Some("fixture-same".into()));
+        let ordinary = LocalSelectionReadback::bind(&action(APP, named())).unwrap();
+        let ordinary_other = LocalSelectionReadback::bind(&action(APP + 1, ToolChoice::Default)).unwrap();
+        let global_action = CompatWriteAction::SetGlobalDefault { tool: Some("fixture-same".into()) };
+        let ordinary_global = LocalSelectionReadback::bind(&global_action).unwrap();
+        assert!(ordinary.allows_ordinary_cache());
+        assert_eq!(ordinary.read().unwrap().as_deref(), Some("fixture-same"));
+        assert_eq!(ordinary_other.read().unwrap(), None); // never inherits the global pin
+        assert_eq!(ordinary_global.read().unwrap().as_deref(), Some("fixture-same"));
+        let old_map = crate::app_protons();
+        let config = crate::runtime_config::config_path_in(&base, APP);
+        assert!(!config.exists());
+
+        let ron = root.join("qa-app.ron");
+        let cloud = root.join("cloud");
+        fs::DirBuilder::new().create(&cloud).unwrap();
+        fs::set_permissions(&cloud, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut seed = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&ron).unwrap();
+        seed.write_all(b"()").unwrap();
+        drop(seed);
+        let seed = fs::File::open(&ron).unwrap();
+        assert_eq!(std::env::var_os("AURORA_PERSISTENCE_PATH").as_deref(), Some(ron.as_os_str()));
+        let id = APP.to_string();
+        crate::store::begin_qa_transfers(Some(&seed), None, Some(cloud.as_os_str()), Some(OsStr::new(&id))).unwrap();
+
+        assert!(!ordinary.allows_ordinary_cache());
+        assert!(ordinary.read().is_err());
+        assert!(ordinary_other.read().is_err());
+        assert!(ordinary_global.read().is_err());
+        assert!(LocalSelectionReadback::bind(&global_action).is_err());
+        let private = LocalSelectionReadback::bind(&action(APP, named())).unwrap();
+        assert!(!private.allows_ordinary_cache());
+        assert_eq!(private.read().unwrap(), None); // stale ordinary same-name pin must not match
+        apply(action(APP, named())).unwrap();
+        assert_eq!(private.read().unwrap().as_deref(), Some("fixture-same"));
+        for choice in [named(), ToolChoice::Default] {
+            assert!(matches!(apply(action(APP + 1, choice)), Err(CompatWriteError::IoFailed(_))));
+        }
+        assert!(LocalSelectionReadback::bind(&action(APP + 1, ToolChoice::Default)).is_err());
+        assert_eq!(private.read().unwrap().as_deref(), Some("fixture-same"));
+        apply(action(APP, ToolChoice::Default)).unwrap();
+        assert_eq!(private.read().unwrap(), None); // valid, explicit reset
+
+        // A second hard link invalidates only the synthetic pinned seed.
+        fs::hard_link(&ron, root.join("w124-fixture-alias")).unwrap();
+        assert!(private.read().is_err()); // NOT Ok(None), even though last value was a reset.
+        assert!(LocalSelectionReadback::bind(&action(APP, ToolChoice::Default)).is_err());
+        for choice in [named(), ToolChoice::Default] {
+            assert!(matches!(apply(action(APP, choice)), Err(CompatWriteError::IoFailed(_))));
+        }
+        assert_eq!(crate::app_protons(), old_map);
+        assert!(!config.exists());
+        assert_eq!(fs::read(&ron).unwrap(), b"()");
+        println!("W124_COMPAT_READBACK_OK");
     }
 
     #[test]
