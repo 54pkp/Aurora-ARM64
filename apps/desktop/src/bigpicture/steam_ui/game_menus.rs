@@ -33,6 +33,9 @@ pub(crate) fn active_pad_swap_face_ink(pad_mode: bool) -> bool {
         && super::super::input::active_pad_glyph_family().is_some()
         && super::super::input::swapped_ab()
 }
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "qa_tool_properties.rs"]
+mod qa_tool_properties;
 #[path = "gear_detail_profile.rs"]
 mod gear_detail_profile;
 #[path = "gear_manage_paint.rs"]
@@ -1007,6 +1010,8 @@ pub(crate) fn paint_launcher_detail_gear_header(
     state: &GameGearMenuState,
 ) {
     let launcher = bp.is_steam_skin() && !bp.in_game();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if launcher { qa_tool_properties::gear_visit(bp, ui, state.app_id, state.opened_at); }
     paint_launcher_detail_gear_header_if_eligible(
         bp, ui, screen, scale, now, state, launcher,
     );
@@ -1366,6 +1371,10 @@ pub(crate) fn draw_gear_menu(
         } else {
             GearRowTone::Normal
         };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let tool_ink = qa_tool_properties::Cursor::start(&body_ui, model.app_id,
+            hit.focused && !hit.activated && view == GearMenuView::Root && !animating
+            && !model.hidden && !model.is_soundtrack && model.can_manage_controller_defaults);
         let ink = paint_gear_row_face(p, rect, tone, hit.focused, hit.glow);
 
         let cy = rect.center().y;
@@ -1443,6 +1452,11 @@ pub(crate) fn draw_gear_menu(
         let cell = Rect::from_min_max(pos2(text_x, rect.top()), pos2(text_x + max_w, bottom));
         super::chrome::paint_cell_label(p, cell, &row.label, font, ink);
 
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(start) = tool_ink {
+            let action = if row.key == "properties" { qa_tool_properties::Action::GearProperties } else { qa_tool_properties::Action::GearOther };
+            start.finish(&body_ui, id, rect, body_clip, action);
+        }
         let next = rows.get(idx + 1);
         if flat && current.gaps[idx] {
             paint_flat_context_gap(p, Rect::from_min_size(
@@ -1600,6 +1614,13 @@ pub(crate) fn draw_gear_menu(
     if let Some(GameGearAction::OpenProperties(app, tab)) = &emitted_action {
         let source = (model.steam_account, *tab, ui.ctx().cumulative_frame_nr());
         ui.ctx().data_mut(|d| d.insert_temp(gear_destination_key(*app), source));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if qa_tool_properties::enabled(model.app_id) && emitted_action.is_none() && !close_menu
+        && state.view == GearMenuView::Root && !state.focus.moved && !animating
+        && let Some(visit) = qa_tool_properties::gear_scope(ui.ctx(), state.opened_at) {
+        // The gear model has no selected library identity: emit no install claims here.
+        qa_tool_properties::stage(ui, &state.focus, visit, qa_tool_properties::Phase::Gear, None);
     }
     (emitted_action, close_menu)
 }
@@ -2408,6 +2429,8 @@ fn paint_properties_left_rail(
             resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
 
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let tool_ink = qa_tool_properties::Cursor::start(ui, app_id, hit.focused && !hit.activated && !locked_tab && active_tab == tab);
         let active = tab == active_tab;
         let focused_here = hit.focused;
         let emphasized = focused_here || active;
@@ -2442,6 +2465,8 @@ fn paint_properties_left_rail(
             (rect.width() - leading - pad_x).max(1.0),
         );
 
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(start) = tool_ink { start.finish(ui, tab_id, rect, clip, qa_tool_properties::tab_action(tab)); }
         if !locked_tab && (hit.activated || (hit.focused && !focus.by_pointer && active_tab != tab)) {
             chosen = Some(tab);
         }
@@ -5555,6 +5580,8 @@ fn draw_properties_inner(
 
                 let browse_id = Id::unique(("bp-manage-browse", id));
                 bp.preferred = Some(browse_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(browse_id));
                 let browse_act = if odin_body {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                     y += card_detail_h + card_gap;
@@ -5570,11 +5597,18 @@ fn draw_properties_inner(
                         t!("Browse local files"), None, None, false, s,
                     ).activated
                 };
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(start) = tool_ink && !browse_act && bp.focus.current == Some(browse_id)
+                    && let Some((rect, Place::Page)) = bp.focus.focused() {
+                    start.finish(ui, browse_id, rect, clip, qa_tool_properties::Action::Browse);
+                }
                 if browse_act {
                     local::open_folder(&g.install_dir);
                 }
 
                 let verify_id = Id::unique(("bp-manage-verify", id));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(verify_id));
                 let verify_act = if odin_body {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                     y += card_detail_h + card_gap;
@@ -5592,6 +5626,11 @@ fn draw_properties_inner(
                         if op_busy { Some(t!("Busy")) } else { None }, false, s,
                     ).activated
                 };
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(start) = tool_ink && !verify_act && bp.focus.current == Some(verify_id)
+                    && let Some((rect, Place::Page)) = bp.focus.focused() {
+                    start.finish(ui, verify_id, rect, clip, qa_tool_properties::Action::Verify);
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if has_manage_snapshot && g.app_id == id {
                     drawn.verify = Some((clip, op_busy, verify_act));
@@ -7022,6 +7061,17 @@ fn draw_properties_inner(
         }
     });
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if qa_tool_properties::enabled(id) && properties_owner.is_some() && has_manage_snapshot
+        && qa_tool_properties::clear(bp, ui) && property_view_clear(bp, ui, id, has_inline_confirm)
+        && !drawn.dropdown && !retired_dropdown && !bp.focus.moved && !focus_rebased && !controller_handoff
+        && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y && !f.app.exiting && !f.app.demo
+        && let Some(g) = installed.as_ref()
+        && let Some(copy) = qa_tool_properties::selected(id, g, &f.app.local) {
+        let phase = if active_tab == GamePropertiesTab::InstalledFiles { qa_tool_properties::Phase::Installed }
+            else { qa_tool_properties::Phase::Properties };
+        qa_tool_properties::stage(ui, &bp.focus, (bp.page_focus_epoch, bp.page_since.to_bits()), phase, Some(copy));
+    }
     if compact {
         let frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| d.insert_temp(reveal_key, (frame, 62.0 * unit)));
