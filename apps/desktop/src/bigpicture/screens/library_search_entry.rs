@@ -3,6 +3,9 @@
 
 #[path = "library_search_projection.rs"]
 mod projection;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "library_search_qa_tools.rs"]
+mod qa_tools;
 pub(super) use projection::LibraryVisibility;
 use projection::{
     AppId, FocusAnchor, Owner, PartialStatus, Projection, Scope, Source, Visit,
@@ -784,6 +787,12 @@ impl Entry {
             bp.preferred = Some(tab_focus_id(self.ext.tab));
         }
 
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let mut qa_tool = qa_tools::enabled(ui, bp, f).then(qa_tools::Draw::default);
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let owned_visible = qa_tool.is_some() && !self.owner.demo && self.owner.account != 0
+            && self.owner.account == f.app.state.steam_id && visibility.as_ref().is_some_and(|v|
+                v.owner == self.owner.account && !v.hidden.contains(&qa_tools::TARGET));
         let mut next_tab = if browse && self.accepts_inputs() {
             self.ext.tab.shoulder(f.lb, f.rb, tabs).unwrap_or(self.ext.tab)
         } else {
@@ -799,6 +808,8 @@ impl Entry {
             if hit.focused {
                 bp.focus.hide_ring();
             }
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            let qa_pill = (qa_tool.is_some() && tab == self.ext.tab).then(|| qa_tools::cursor(&p));
             re5_paint_pill(
                 &p,
                 pill_rect,
@@ -808,6 +819,8 @@ impl Entry {
                 hit.focused,
                 s,
             );
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            if let (Some(q),Some(start))=(qa_tool.as_mut(),qa_pill) { q.pill(&p,start,pill_rect); }
             if browse && self.accepts_inputs() && hit.activated {
                 next_tab = tab;
             }
@@ -869,6 +882,10 @@ impl Entry {
                 } else { global_library_hits_verified(bp, ui, f, &query, proof) }),
                 |hits| hits.is_empty(),
             );
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            if let Some(q) = &mut qa_tool {
+                q.partition(owned_visible && matches!(&lib_rows, Projection::Ready(_) | Projection::Empty));
+            }
             let lib_partial = lib_rows.partial_status();
             let (lib_games, lib_tools): (Vec<(AppId, String)>, Vec<(AppId, String)>) = match &lib_rows {
                 Projection::Ready(local) | Projection::Partial(local, _) => {
@@ -1037,6 +1054,10 @@ impl Entry {
                                 bp.bg_want = Some(id);
                             }
                             if card.container.intersects(clip) {
+                                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+                                let qa_start = (qa_tool.is_some() && matches!(&lib_rows, Projection::Ready(_))
+                                    && qa_tools::Draw::is_target(bp.query.is_empty(), self.ext.tab, id, source, owned_visible))
+                                    .then(|| qa_tools::cursor(&p));
                                 re5_paint_game_art(&p, card.art_rect, title, s, qa_covers.as_mut().map(|q| &mut q.counts), || {
                                     w::paint_cover_state(ui, card.art_rect, &model::art::header(id), CornerRadius::ZERO)
                                 });
@@ -1048,6 +1069,11 @@ impl Entry {
                                     hit.focused,
                                     s,
                                 );
+                                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+                                if let (Some(q),Some(start))=(qa_tool.as_mut(),qa_start) {
+                                    q.card(&p,start,card,focus_id(anchor),hit.focused,
+                                        activate && self.allowed(bp, f, identity, epoch));
+                                }
                             }
                             if activate && hit.activated && self.allowed(bp, f, identity, epoch) {
                                 self.visit.remember_focus(anchor);
@@ -1202,6 +1228,8 @@ impl Entry {
                         }
                     }
                 }
+                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+                if let Some(q) = &mut qa_tool { q.observe_grid(bp, &grid.cards); }
                 y = grid.bottom + 24.0 * s;
             } else {
                 // Empty / status notices for the active tab when zero unified cards exist.
@@ -1351,6 +1379,10 @@ impl Entry {
         if outgoing {
             self.ext.tab = next_tab;
             self.visit.scope = next_tab.projection_scope();
+        }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if let Some(q)=qa_tool && !switched && transition.is_none() && qa_tools::enabled(ui,bp,f) {
+            q.finish(ui,bp,self.ext.tab,tabs,activate);
         }
         if let Some(transition) = transition {
             transition.finish(ui, bp.page() != Page::Search || bp.search_osk_open);
