@@ -41,6 +41,7 @@ use super::detail_body_paint::{
     detail_reference_scale, paint_detail_activity_date_header,
     paint_detail_activity_event_surface, paint_detail_canvas, paint_detail_hero_veil,
     paint_detail_icon_face, paint_detail_installed_play_face, paint_detail_logo,
+    paint_detail_playbar_background, DetailPlayBarSurface,
     paint_detail_hero_art, detail_sample_wash, paint_detail_sampled_wash, DetailWash,
     detail_blur_reflection_rect, paint_detail_reflected_body, detail_activity_body_area,
     paint_detail_activity_friends, paint_detail_stock_friends_heading, DetailFriendCard,
@@ -627,7 +628,18 @@ impl DetailPaintStyle {
 // One presentation entry per egui context, never one per game in a large library.
 // Cache only inert paint data: artwork readiness, focus routing and mutations remain live.
 type CtaPaint = (Option<&'static str>, String, SpButtonKind, Option<f32>);
-type FactPaint = (String, String, Option<f32>);
+struct FactPaint {
+    label: String,
+    value: String,
+    progress: Option<f32>,
+    cloud: bool,
+}
+
+impl FactPaint {
+    fn new(label: String, value: String, progress: Option<f32>) -> Self {
+        Self { label, value, progress, cloud: false }
+    }
+}
 
 struct DetailTabItem {
     id: Id,
@@ -1027,6 +1039,46 @@ fn draw_inner(
     let clip = detail_body_paint_clip(page_clip, view, input.steam_launcher);
     ui.set_clip_rect(clip);
 
+    // The action-row PlayBar and the pinned surface use one visit-local 210ms
+    // background extent. Resolve their geometry before any controls are painted.
+    let (content_left, content_w) = super::tab_band_paint::detail_tab_content_span(view, s);
+    let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
+    let family_note = (input.family_shared && style.native_rail)
+        .then(|| detail_family_note_rect(view, layout.play_btn_rect, s));
+    if let Some(row) = family_note {
+        strip_top = strip_top.max(row.bottom() + 16.0 * s);
+    }
+    let caption = caption_below_cover
+        .then(|| Rect::from_min_size(pos2(content_left, strip_top), vec2(content_w, 53.0 * s)));
+    if let Some(caption) = caption {
+        strip_top = caption.bottom();
+    }
+    let flow_strip = super::tab_band_paint::detail_tab_flow(content_left, strip_top, content_w, s);
+    let native_playbar = style.native_rail && input.interface_high_contrast.is_some();
+    let sticky_tabs = native_playbar && super::gap2_wide(view, s);
+    let gap2 = style.native_ambient && sticky_tabs && matches!(model.active_tab, DetailTab::Activity | DetailTab::Community);
+    // Pin the stock band, leaving the body at its natural scroll origin.
+    let natural_band = if sticky_tabs {
+        super::tab_band_paint::detail_stock_tab_band(flow_strip, s)
+    } else {
+        flow_strip
+    };
+    let (tab_bar_rect, body_clip) = gap2_strip_and_clip(natural_band, clip, view, sticky_tabs);
+    let pinned = sticky_tabs && tab_bar_rect.top() > natural_band.top();
+    let band = Rect::from_min_max(pos2(view.left(), tab_bar_rect.top()), pos2(view.right(), tab_bar_rect.bottom()));
+    let live_surface = input.steam_launcher && input.interface_high_contrast.is_some()
+        && !gear_owns_input && ui.is_enabled() && ui.opacity() >= 0.999
+        && super::super::handoff::focused(ui.ctx());
+    let live_glass = live_surface && !style.high_contrast && sticky_tabs && band.intersect(clip).is_positive();
+    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
+    let motion_scope = Id::unique((ui.ctx().viewport_id(), model.app_id, bp.page_focus_epoch, bp.page_since.to_bits()));
+    let glass = sticky_glass_alpha(ui.ctx(), motion_scope, pinned, live_glass && !reduced_motion);
+    if native_playbar && !style.high_contrast && !gear_owns_input {
+        paint_detail_playbar_background(
+            ui.painter(), layout.action_row_rect, s, glass, DetailPlayBarSurface::Inline,
+        );
+    }
+
     // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
     let play_id = detail_play_id(model.app_id);
     bp.preferred = Some(play_id);
@@ -1055,11 +1107,8 @@ fn draw_inner(
     }
 
     // Middle inline metadata on the same horizontal row.
-    let cloud_motion = (model.cloud_syncing && input.steam_launcher
-        && input.interface_high_contrast == Some(false) && ui.is_enabled()
-        && ui.opacity() >= 0.999 && !paint::is_reduced_motion_ctx(ui.ctx())
-        && super::super::handoff::focused(ui.ctx()))
-        .then(|| ui.ctx().input(|i| i.time));
+    let cloud_motion = (model.cloud_syncing && live_surface && !style.high_contrast && !reduced_motion)
+        .then_some(motion_scope);
     paint_detail_facts(ui.painter(), layout.stats_rect, &prepared.facts, style, cloud_motion);
 
     // Right-aligned `48×48px` icon-only squares (strictly ZERO text pills).
@@ -1104,44 +1153,15 @@ fn draw_inner(
     }
 
     // 4. Lower 4 Official Tabs (`Activity`, `Your stuff`, `Community`, `Game Info`) flanked by `[LB]`/`[RB]`.
-    let (content_left, content_w) = super::tab_band_paint::detail_tab_content_span(view, s);
-
-    // The detail strip has no full-width rules. Leave the measured air
-    // between the action buttons and the selected, rounded label.
-    let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
-    if input.family_shared && style.native_rail {
+    if let Some(row) = family_note.filter(|row| row.intersects(clip)) {
         let note = i18n::steam_loc_or("#FamilyGroup_GameAvailable", "From your Steam Family library");
-        let row = detail_family_note_rect(view, layout.play_btn_rect, s);
-        if row.intersects(clip) {
-            paint::line(ui.painter(),pos2(row.left(),row.center().y),Align2::LEFT_CENTER,&note,
-                w::font(16.0*s),Color32::from_rgb(137,149,154),row.width());
-        }
-        strip_top = strip_top.max(row.bottom() + 16.0 * s);
+        paint::line(ui.painter(),pos2(row.left(),row.center().y),Align2::LEFT_CENTER,&note,
+            w::font(16.0*s),Color32::from_rgb(137,149,154),row.width());
     }
-    if caption_below_cover {
-        let caption = Rect::from_min_size(pos2(content_left, strip_top), vec2(content_w, 53.0 * s));
-        if caption.intersect(clip).is_positive() {
-            paint::wrapped(ui.painter(), caption.min, &prepared.title, w::font_bold(20.0 * s),
-                SpPalette::HIGH_EMPHASIS, content_w, 2);
-        }
-        strip_top = caption.bottom();
+    if let Some(caption) = caption.filter(|caption| caption.intersect(clip).is_positive()) {
+        paint::wrapped(ui.painter(), caption.min, &prepared.title, w::font_bold(20.0 * s),
+            SpPalette::HIGH_EMPHASIS, content_w, 2);
     }
-    let flow_strip = super::tab_band_paint::detail_tab_flow(content_left, strip_top, content_w, s);
-
-    // The sticky strip belongs to the scroll pane, not to one tab's data.
-    // Keep gap2 card/timeline rules scoped to the two tabs that use them.
-    let sticky_tabs = style.native_rail && input.interface_high_contrast.is_some() && super::gap2_wide(view, s);
-    let gap2 = style.native_ambient && sticky_tabs && matches!(model.active_tab, DetailTab::Activity | DetailTab::Community);
-    // Both stock DOM states have 12 CSS px above and below the 34 CSS px face.
-    // Pin this entire band, not the narrower flow slot. Keep the body at its
-    // natural scroll origin; the hit regions, shoulders and clip use the same band.
-    let natural_band = if sticky_tabs {
-        super::tab_band_paint::detail_stock_tab_band(flow_strip, s)
-    } else {
-        flow_strip
-    };
-    let (tab_bar_rect, body_clip) = gap2_strip_and_clip(natural_band, clip, view, sticky_tabs);
-    let pinned = sticky_tabs && tab_bar_rect.top() > natural_band.top();
     // Retire even an earlier pass for the same app when disabled/covered.
     let reveal_key = Id::unique("native-detail-reveal");
     ui.ctx().data_mut(|d| d.remove::<DetailReveal>(reveal_key));
@@ -1154,13 +1174,6 @@ fn draw_inner(
         };
         ui.ctx().data_mut(|d| d.insert_temp(reveal_key, geometry));
     }
-    let band = Rect::from_min_max(pos2(view.left(), tab_bar_rect.top()), pos2(view.right(), tab_bar_rect.bottom()));
-    let glass_visible = sticky_tabs && band.intersect(clip).is_positive()
-        && ui.is_enabled() && ui.opacity() >= 0.999 && super::super::handoff::focused(ui.ctx());
-    let glass_motion = glass_visible && !style.high_contrast
-        && !paint::is_reduced_motion_ctx(ui.ctx());
-    let glass_scope = Id::new((model.app_id, bp.page_since.to_bits()));
-    let glass = sticky_glass_alpha(ui.ctx(), glass_scope, pinned, glass_motion);
     if sticky_tabs && glass > 0.0 && band.intersect(clip).is_positive() {
         let p = ui.painter().with_clip_rect(band.intersect(clip));
         // Real same-frame Glow sampling with the bounded 8px kernel.
@@ -1168,20 +1181,18 @@ fn draw_inner(
         static QAM_TRACE_ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let trace = *QAM_TRACE_ACTIVE.get_or_init(|| std::env::var_os("AURORA_QAM_BACKDROP_TRACE")
             .is_some_and(|v| matches!(v.to_str(), Some("1" | "sample-once" | "roi-once" | "stages-once"))));
-        let blur = if glass_motion && !trace {
+        let blur = if live_glass && !trace {
             // If this viewport lacks a Glow callback, use the explicit solid
             // low-perf fallback; don't pretend that a translucent fill blurs.
             let count = || p.ctx().graphics(|g| g.get(p.layer_id()).map_or(0, |l| l.next_idx().0));
             let before = count();
-            super::modal_backdrop_gl::paint_launcher_side_drawer_blur(&p, band, 8.0, s, 1.0);
+            super::modal_backdrop_gl::paint_launcher_side_drawer_blur(&p, band, 8.0, s, glass);
             count() > before
         } else { false };
-        let ink = if style.high_contrast {
-            Color32::from_black_alpha((255.0*glass).round() as u8)
-        } else {
-            Color32::from_rgba_unmultiplied(39,44,53,((if blur { 0.70 } else { 0.96 })*255.0*glass).round() as u8)
-        };
-        p.rect_filled(band, CornerRadius::ZERO, ink);
+        paint_detail_playbar_background(
+            &p, band, s, glass,
+            DetailPlayBarSurface::Sticky { blurred: blur, high_contrast: style.high_contrast },
+        );
     }
 
 
@@ -2179,10 +2190,10 @@ fn detail_last_played_label(native: bool) -> String {
 
 fn detail_metadata_entries(
     model: &GameDetailModel, native_rail: bool, now_unix: Option<u64>,
-) -> Vec<(String, String, Option<f32>)> {
+) -> Vec<FactPaint> {
     let mut entries = Vec::with_capacity(4);
     if model.is_soundtrack {
-        entries.push((
+        entries.push(FactPaint::new(
             t!("Soundtracks").to_uppercase(),
             if model.developer_publisher.is_empty() {
                 t!("Details").to_string()
@@ -2192,26 +2203,41 @@ fn detail_metadata_entries(
             None,
         ));
     } else {
-        if !model.cloud_status.is_empty() && (!native_rail || model.cloud_requires_attention) {
-            entries.push((
-                t!("Steam Cloud").to_uppercase(),
-                model.cloud_status.clone(),
-                None,
-            ));
+        if model.cloud_syncing || (!model.cloud_status.is_empty() && (!native_rail || model.cloud_requires_attention)) {
+            let label = if native_rail {
+                i18n::steam_loc_or("#AppDetails_SectionTitle_CloudStatus", t!("Steam Cloud"))
+            } else {
+                t!("Steam Cloud").to_owned()
+            };
+            entries.push(FactPaint {
+                label: label.to_uppercase(),
+                // CloudSyncing is AppID-only. The stock Uploading/Downloading
+                // tokens imply a direction the live event does not resolve.
+                // Keep other official status labels from the model intact.
+                value: if model.cloud_syncing && native_rail {
+                    i18n::steam_loc_or("#LaunchApp_Action_SynchronizingCloud", t!("Syncing…"))
+                } else if model.cloud_syncing {
+                    t!("Syncing…").to_owned()
+                } else {
+                    model.cloud_status.clone()
+                },
+                progress: None,
+                cloud: true,
+            });
         }
         let date = model.last_played_unix.and_then(|ts| detail_last_played_date(ts, native_rail, now_unix));
         if let Some(last) = date.or_else(|| (!model.last_played.is_empty()).then(|| model.last_played.clone())) {
-            entries.push((detail_last_played_label(native_rail).to_uppercase(), last, None));
+            entries.push(FactPaint::new(detail_last_played_label(native_rail).to_uppercase(), last, None));
         }
         if !model.play_time.is_empty() {
-            entries.push((
+            entries.push(FactPaint::new(
                 t!("Play time").to_uppercase(),
                 model.play_time.clone(),
                 None,
             ));
         }
         if let Some((unlocked, fraction)) = inline_achievement_progress(model.achievements_unlocked, model.achievements_total) {
-            entries.push((
+            entries.push(FactPaint::new(
                 t!("Achievements").to_uppercase(),
                 format!("{unlocked}/{}", model.achievements_total),
                 Some(fraction),
@@ -2231,7 +2257,7 @@ fn paint_inline_metadata(
 }
 
 fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], style: DetailPaintStyle,
-    cloud_motion: Option<f64>) {
+    cloud_motion: Option<Id>) {
     let DetailPaintStyle { scale: s, native_rail, high_contrast, .. } = style;
     if !primitives::rect_is_finite(stats_rect) || stats_rect.width() < 60.0 * s {
         return;
@@ -2266,17 +2292,15 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
     let label_y = stats_rect.center().y - (if native_rail { 12.0 } else { 9.0 }) * s;
     let value_y = stats_rect.center().y + (if native_rail { 9.0 } else { 10.0 }) * s;
     let clipped = p.with_clip_rect(stats_rect.intersect(p.clip_rect()));
-    let cloud_header = t!("Steam Cloud").to_uppercase();
-
     let mut x = stats_rect.left();
-    for (i, (label, value, progress)) in entries.iter().enumerate() {
+    for (i, FactPaint { label, value, progress, cloud }) in entries.iter().enumerate() {
         let remaining = stats_rect.right() - x;
         if remaining < 56.0 * s {
             break;
         }
         let lw = paint::text_width(p, label, label_font.clone());
         let vw = paint::text_width(p, value, value_font.clone());
-        let is_cloud = *label == cloud_header;
+        let is_cloud = *cloud;
         // Before painting a long status/date, reserve readable slots for all
         // following facts, including when play time is absent. Never fabricate a
         // positive column when the strip cannot actually fit another one.
@@ -2307,12 +2331,9 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
             let base = if native_rail { SpPalette::AMBER } else { SpPalette::BLUE_8 };
             let visible = Rect::from_center_size(center, vec2(12.0*s, 12.0*s))
                 .intersect(fact_painter.clip_rect()).is_positive();
-            let live = cloud_motion.filter(|t| t.is_finite() && visible);
-            let ink = live.map_or(base, |t| cloud_sync_color(base, t));
+            let elapsed = detail_cloud_pulse_elapsed(p.ctx(), cloud_motion.filter(|_| visible));
+            let ink = elapsed.map_or(base, |t| cloud_sync_color(base, t));
             paint_detail_cloud_badge(&fact_painter, center, s, ink);
-            if live.is_some() {
-                p.ctx().request_repaint_after(std::time::Duration::from_millis(32));
-            }
         }
         let _ = paint::line(
             &fact_painter,
@@ -2338,8 +2359,32 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
     }
 }
 
-/// MT-19 SyncAnim: one 1.5s cycle, official midpoint #3d4450. The
-/// caller admits only the visible, actively syncing icon (never a label).
+#[derive(Clone, Copy)]
+struct DetailCloudPulse {
+    owner: Id,
+    frame: u64,
+    began_at: f64,
+}
+
+fn detail_cloud_pulse_elapsed(ctx: &egui::Context, owner: Option<Id>) -> Option<f64> {
+    let key = Id::unique("w120-detail-cloud-pulse");
+    let now = ctx.input(|i| i.time);
+    let Some(owner) = owner.filter(|_| now.is_finite()) else {
+        ctx.data_mut(|d| d.remove::<DetailCloudPulse>(key));
+        return None;
+    };
+    let frame = ctx.cumulative_frame_nr();
+    let began_at = ctx.data(|d| d.get_temp::<DetailCloudPulse>(key))
+        .filter(|p| p.owner == owner && now >= p.began_at
+            && (p.frame..=p.frame.saturating_add(1)).contains(&frame))
+        .map_or(now, |p| p.began_at);
+    ctx.data_mut(|d| d.insert_temp(key, DetailCloudPulse { owner, frame, began_at }));
+    ctx.request_repaint_after(std::time::Duration::from_millis(32));
+    Some(now - began_at)
+}
+
+/// MT-19 SyncAnim: each admitted 1.5s cycle reaches #3d4450 at 750 ms.
+/// Only a visible, actively syncing icon requests another bounded wake.
 fn cloud_sync_color(base: Color32, now: f64) -> Color32 {
     let amount = if now.is_finite() {
         ((1.0 - (now.rem_euclid(1.5) / 1.5 * std::f64::consts::TAU).cos()) * 0.5) as f32
@@ -4862,8 +4907,8 @@ mod tests {
     fn tb2_detail_fact_type_matches_golden_without_affecting_high_contrast_or_legacy() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(920.0, 520.0));
         let facts = [
-            ("LAST PLAYED".into(), "Today".into(), None),
-            ("PLAY TIME".into(), "15.7 hours".into(), None),
+            FactPaint::new("LAST PLAYED".into(), "Today".into(), None),
+            FactPaint::new("PLAY TIME".into(), "15.7 hours".into(), None),
         ];
         for s in [1.0, 1.8] {
             let stats = Rect::from_min_size(pos2(180.0, 96.0), vec2(520.0, 60.0 * s));
@@ -5580,7 +5625,7 @@ mod tests {
             model.play_time.push('!');
             let b = changed(&b, read(&model, narrow, style, true, focus));
             assert_eq!(b.title, model.name);
-            assert!(b.facts.iter().any(|(_,v,_)| v == &model.play_time));
+            assert!(b.facts.iter().any(|fact| fact.value == model.play_time));
             changed(&b, read(&model, narrow, style, false, focus));
         });
         out.textures_delta.clear();
@@ -5667,6 +5712,92 @@ mod tests {
         assert_eq!(glass.value(1.0),1.0);
         let reverse=StickyGlass { from:1.0,target:false,..glass };
         assert_eq!(reverse.value(0.210),0.0);
+    }
+
+    #[test]
+    fn w120_detail_cloud_status_is_typed_and_never_infers_transfer_direction() {
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.cloud_status.clear();
+        model.cloud_syncing = true;
+        for native in [false, true] {
+            let facts = detail_metadata_entries(&model, native, None);
+            let badge = &facts[0];
+            assert!(badge.cloud);
+            let expected = if native {
+                i18n::steam_loc_or("#LaunchApp_Action_SynchronizingCloud", t!("Syncing…"))
+            } else {
+                t!("Syncing…").to_owned()
+            };
+            assert_eq!(badge.value, expected);
+            assert!(badge.progress.is_none());
+            assert_eq!(facts.iter().filter(|fact| fact.cloud).count(), 1);
+        }
+
+        model.cloud_syncing = false;
+        assert!(detail_metadata_entries(&model, true, None).iter().all(|fact| !fact.cloud));
+        model.cloud_requires_attention = true;
+        model.cloud_status = i18n::steam_loc_or("#AppDetails_CloudStatus_Conflict", t!("Cloud conflict"));
+        let facts = detail_metadata_entries(&model, true, None);
+        assert_eq!(facts[0].value, model.cloud_status);
+        assert_eq!(facts[0].label, i18n::steam_loc_or("#AppDetails_SectionTitle_CloudStatus", t!("Steam Cloud")).to_uppercase());
+    }
+
+    #[test]
+    fn w120_detail_cloud_pulse_starts_at_the_visible_icon_and_resets_when_covered() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 180.0));
+        let stats = Rect::from_min_size(pos2(10.0, 45.0), vec2(180.0, 60.0));
+        let value_only = Rect::from_min_max(pos2(10.0, 82.0), stats.max);
+        let mut fact = FactPaint::new("Cloud".into(), "Syncing".into(), None);
+        fact.cloud = true;
+        let visit = Id::unique("w120-cloud-visit");
+        let key = Id::unique("w120-detail-cloud-pulse");
+
+        for (time, clip, live, begin) in [
+            (5.0, value_only, true, None),
+            (7.0, screen, true, Some(7.0)),
+            (7.75, screen, true, Some(7.0)),
+            (8.0, screen, false, None),
+            (8.75, screen, true, Some(8.75)),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), ..Default::default()
+            }, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                paint_detail_facts(&p, stats, std::slice::from_ref(&fact),
+                    DetailPaintStyle::for_frame(ui, 1.0, Some(false)), live.then_some(visit));
+            });
+            out.textures_delta.clear();
+            assert_eq!(ctx.data(|d| d.get_temp::<DetailCloudPulse>(key)).map(|state| state.began_at), begin);
+            if time == 7.75 {
+                let midpoint = Color32::from_rgb(0x3d, 0x44, 0x50);
+                let shapes: Vec<_> = out.shapes.iter().map(|s| &s.shape).collect();
+                assert!(shapes.iter().any(|shape| matches!(shape, Shape::Circle(c) if c.fill == midpoint)));
+            }
+        }
+    }
+
+    #[test]
+    fn w120_detail_playbar_transition_reaches_210ms_and_snaps_when_motion_is_off() {
+        let ctx = egui::Context::default();
+        let visit = Id::unique("w120-visible-detail");
+        for (time, pinned, animate, expected) in [
+            (10.0, false, true, 0.0),
+            (10.05, true, true, 0.0),
+            (10.155, true, true, 0.5),
+            (10.2601, true, true, 1.0),
+            (10.27, false, false, 0.0),
+            (10.28, true, false, 1.0),
+        ] {
+            let mut amount = -1.0;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |_| {
+                amount = sticky_glass_alpha(&ctx, visit, pinned, animate);
+            });
+            out.textures_delta.clear();
+            assert!((amount - expected).abs() < 0.0002, "at {time}: {amount} vs {expected}");
+        }
+        assert!(ctx.data(|d| d.get_temp::<StickyGlass>(Id::new("mt18-detail-sticky-glass"))).is_none());
     }
 
     fn sample_game_model(active_tab: DetailTab) -> GameDetailModel {

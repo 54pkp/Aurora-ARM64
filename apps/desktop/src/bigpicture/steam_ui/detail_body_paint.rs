@@ -397,6 +397,66 @@ pub(super) fn paint_detail_canvas(p: &Painter, viewport: Rect) {
     p.add(mesh);
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DetailPlayBarSurface {
+    Inline,
+    Sticky { blurred: bool, high_contrast: bool },
+}
+
+fn detail_playbar_inks(extent: f32, surface: DetailPlayBarSurface) -> (Color32, [Color32; 4]) {
+    let clear = Color32::TRANSPARENT;
+    let mix = |r, g, b, a, t| w::mix(clear, Color32::from_rgba_unmultiplied(r, g, b, a), t);
+    let (base, rim_mix, low_perf) = match surface {
+        DetailPlayBarSurface::Inline => (mix(39, 44, 53, 245, extent), 1.0, false),
+        DetailPlayBarSurface::Sticky { high_contrast: true, .. } =>
+            return (mix(0, 0, 0, 255, extent), [clear; 4]),
+        DetailPlayBarSurface::Sticky { blurred, high_contrast: false } =>
+            (mix(39, 44, 53, if blurred { 179 } else { 245 }, extent), extent, !blurred),
+    };
+    // Stock Glassy PlayBar: a thin top rim over a translucent gradient.
+    // Premultiplied interpolation retains actual alpha at both endpoints.
+    (base, [
+        mix(29, 29, 29, 77, rim_mix),
+        mix(193, 202, 207, 26, rim_mix),
+        mix(43, 57, 66, if low_perf { 209 } else { 51 }, rim_mix),
+        clear,
+    ])
+}
+
+/// Gray/glass material shared by the live action row and its sticky band.
+/// The caller owns timing, existing scroll geometry, and the real Glow blur.
+pub(super) fn paint_detail_playbar_background(
+    p: &Painter, rect: Rect, scale: f32, extent: f32, surface: DetailPlayBarSurface,
+) {
+    if !primitives::rect_is_finite(rect) || !rect.intersect(p.clip_rect()).is_positive() {
+        return;
+    }
+    let (base, rim) = detail_playbar_inks(extent, surface);
+    if base != Color32::TRANSPARENT {
+        p.rect_filled(rect, egui::CornerRadius::ZERO, base);
+    }
+    if rim.iter().all(|&ink| ink == Color32::TRANSPARENT) {
+        return;
+    }
+    let step = primitives::sanitize_scale(scale).min(rect.height() / 3.0);
+    let mut mesh = egui::Mesh::default();
+    for (row, (y, ink)) in [
+        (rect.top(), rim[0]),
+        (rect.top() + step, rim[1]),
+        (rect.top() + 2.0 * step, rim[2]),
+        (rect.bottom(), rim[3]),
+    ].into_iter().enumerate() {
+        mesh.colored_vertex(pos2(rect.left(), y), ink);
+        mesh.colored_vertex(pos2(rect.right(), y), ink);
+        if row > 0 {
+            let a = (row as u32 - 1) * 2;
+            mesh.add_triangle(a, a + 1, a + 2);
+            mesh.add_triangle(a + 1, a + 3, a + 2);
+        }
+    }
+    p.add(mesh);
+}
+
 pub(super) fn detail_hero_edge_shade(hero: Rect, native_edge: bool) -> (Rect, Color32) {
     let start = if native_edge { 0.84 } else { 0.42 };
     let shade = if native_edge {
@@ -1526,6 +1586,21 @@ mod detail_material_tests {
         }
         assert!(detail_logo_draw_rect(slot, egui::Vec2::ZERO, Align2::CENTER_CENTER, 1.42).is_none());
         assert!(detail_logo_draw_rect(slot, source, Align2::CENTER_CENTER, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn w120_detail_playbar_material_has_glow_fallback_and_high_contrast_endpoints() {
+        let inline = DetailPlayBarSurface::Inline;
+        let glass = DetailPlayBarSurface::Sticky { blurred: true, high_contrast: false };
+        let solid = DetailPlayBarSurface::Sticky { blurred: false, high_contrast: false };
+        let high_contrast = DetailPlayBarSurface::Sticky { blurred: false, high_contrast: true };
+        assert_eq!(detail_playbar_inks(0.0, glass), (Color32::TRANSPARENT, [Color32::TRANSPARENT; 4]));
+        assert_eq!(detail_playbar_inks(0.0, inline).1[1].a(), 26);
+        assert_eq!(detail_playbar_inks(0.5, glass).0.a(), 90);
+        assert_eq!(detail_playbar_inks(1.0, glass).0.a(), 179);
+        assert_eq!(detail_playbar_inks(1.0, solid).0.a(), 245);
+        assert_eq!(detail_playbar_inks(1.0, solid).1[2].a(), 209);
+        assert_eq!(detail_playbar_inks(1.0, high_contrast), (Color32::BLACK, [Color32::TRANSPARENT; 4]));
     }
 
     #[test]
