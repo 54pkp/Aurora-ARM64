@@ -4455,6 +4455,54 @@ mod tests {
     }
 
     #[test]
+    fn w119_home_hero_rapid_pending_selections_keep_the_original_resident_mesh() {
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 400.0));
+        let urls: Vec<_> = model.carousel.iter().map(|c|
+            home_hero_uri(&art::hero(c.app_id), rect.size(), 1.0)).collect();
+        let loader = Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(n, uri)|
+                (uri.clone(), if n == 0 { HeroTestState::Ready(1190) } else { HeroTestState::Pending })).collect()),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let render = |index, at| {
+            let mut meshes = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(rect), time: Some(at), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(rect);
+                let mut shapes = Vec::new();
+                let _ = hero_motion::paint(ui, rect, &model.carousel, Some(index), None, at, 1.0,
+                    true, true, 0, &mut shapes);
+                meshes = shapes.into_iter().filter_map(|s| match s { Shape::Mesh(m) => Some(m), _ => None }).collect();
+            });
+            out.textures_delta.clear();
+            meshes
+        };
+        let initial = render(0, 0.0);
+        let _ = render(0, 24.9);
+        assert_eq!(initial.len(), 1);
+        let first_pending = render(1, 25.0);
+        assert_eq!(first_pending.len(), 1);
+        assert_eq!(first_pending[0].texture_id, egui::TextureId::Managed(1190));
+        assert_ne!(first_pending[0].vertices, initial[0].vertices, "resident art has real Ken Burns zoom");
+        let next_pending = render(2, 25.1);
+        assert_eq!(next_pending.len(), 1);
+        assert_eq!(next_pending[0].texture_id, first_pending[0].texture_id);
+        assert_eq!(next_pending[0].vertices, first_pending[0].vertices, "unloaded B must not reset A's crop");
+        loader.assets.lock().unwrap()[2].1 = HeroTestState::Ready(1192);
+        let ready = render(2, 25.2);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].texture_id, first_pending[0].texture_id);
+        assert_eq!(ready[0].vertices, first_pending[0].vertices, "new fade starts from the exact resident pose");
+        let mid = render(2, 25.35);
+        assert_eq!(mid.iter().map(|m| m.texture_id).collect::<Vec<_>>(),
+            [egui::TextureId::Managed(1190), egui::TextureId::Managed(1192)]);
+    }
+
+    #[test]
     fn w112_hero_non_card_focus_freezes_and_resets_on_owner_or_visit_change() {
         let model = sample_home_model(HomeTab::Friends);
         let ctx = egui::Context::default();

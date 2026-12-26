@@ -42,7 +42,12 @@ struct Scene {
     active: Option<Art>,
     inactive: Option<Art>,
     transition_at: f64,
+    // Freeze the resident active art while later selections are still loading.
     previous_zoom: f32,
+    // Already-visible swaps own their geometry; pending focus moves must not
+    // rewrite the outgoing layer's zoom or reverse its direction mid-flight.
+    outgoing_zoom: f32,
+    transition_direction: i8,
     preloaded: Option<String>,
 }
 fn key() -> Id {
@@ -213,7 +218,13 @@ impl Scene {
             self.selection = Some((id, index));
             return;
         }
-        self.previous_zoom = zoom(now - self.focused_at);
+        if self.active.as_ref().map(|art| art.app) == self.selection.map(|(app, _)| app) {
+            self.previous_zoom = if self.sampled_motion && self.active.is_some() {
+                zoom(now - self.focused_at)
+            } else {
+                1.0
+            };
+        }
         self.direction = if self.selection.is_some_and(|(_, old)| index < old) {
             -1
         } else {
@@ -231,6 +242,8 @@ impl Scene {
             if self.active.as_ref().is_some_and(|old| old.app != next.app) {
                 self.inactive = if moving { self.active.take() } else { None };
                 self.transition_at = now;
+                self.outgoing_zoom = self.previous_zoom;
+                self.transition_direction = self.direction;
             }
             self.active = Some(next);
         } else if !pending
@@ -431,21 +444,23 @@ pub(super) fn paint(
         scene.sampled_motion = moving;
     }
     let mut incoming = SwitchLayer::SETTLED;
+    let mut painted_direction = scene.direction;
     if let Some(old) = scene.inactive.as_ref() {
-        let (enter, exit) = switch_layers(now - scene.transition_at, scene.direction);
+        painted_direction = scene.transition_direction;
+        let (enter, exit) = switch_layers(now - scene.transition_at, painted_direction);
         incoming = enter;
-        if let Some(mesh) = art_mesh(old, rect, clip, scene.previous_zoom, css, exit) {
+        if let Some(mesh) = art_mesh(old, rect, clip, scene.outgoing_zoom, css, exit) {
             shapes.push(egui::Shape::mesh(mesh));
             // At the first switch sample only the outgoing mesh may exist.
             if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
                 let pass = ctx.cumulative_pass_nr();
                 crate::bigpicture::qa_cover::hero_outgoing(
-                    pass, scene.direction, exit.dx_css, exit.scale, exit.alpha,
+                    pass, painted_direction, exit.dx_css, exit.scale, exit.alpha,
                 );
                 tracing::info!(
                     pass = pass,
                     layer = "outgoing",
-                    direction = scene.direction,
+                    direction = painted_direction,
                     slide_css_px = exit.dx_css,
                     switch_scale = exit.scale,
                     alpha = exit.alpha,
@@ -470,7 +485,7 @@ pub(super) fn paint(
                     active.app,
                     scene.inactive.as_ref().map(|old| old.app),
                     z,
-                    scene.direction,
+                    painted_direction,
                     incoming.alpha,
                     incoming.dx_css,
                 );
@@ -568,6 +583,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn w119_home_hero_pending_reverse_does_not_rewrite_an_inflight_outgoing_pose() {
+        let art = |app| Art {
+            app,
+            uri: format!("fixture:{app}"),
+            texture: SizedTexture {
+                id: egui::TextureId::User(u64::from(app)),
+                size: vec2(320.0, 160.0),
+            },
+            _owner: None,
+        };
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(640.0, 320.0));
+        let mut scene = Scene::default();
+        scene.select(11, 0, 0.0);
+        scene.present(Some(art(11)), false, 0.0, true);
+        scene.sampled_motion = true;
+        scene.select(22, 1, 25.0);
+        scene.present(Some(art(22)), false, 25.0, true);
+        let sample = 25.15;
+        let outgoing = |scene: &Scene| {
+            let (_, layer) = switch_layers(sample - scene.transition_at, scene.transition_direction);
+            art_mesh(scene.inactive.as_ref().unwrap(), rect, rect, scene.outgoing_zoom, 1.0, layer).unwrap()
+        };
+        let before = outgoing(&scene);
+        assert_eq!(scene.transition_direction, 1);
+        assert!((scene.outgoing_zoom - 1.1).abs() < 0.00001);
+        // Reverse the focus direction while its new art is still pending.
+        scene.select(33, 0, sample);
+        scene.present(None, true, sample, true);
+        assert_eq!(scene.direction, -1);
+        assert_eq!(scene.transition_direction, 1);
+        assert_eq!(outgoing(&scene).vertices, before.vertices);
+        assert!((scene.outgoing_zoom - 1.1).abs() < 0.00001);
+        // Only readiness starts a new swap in the new direction.
+        scene.present(Some(art(33)), false, 25.2, true);
+        assert_eq!(scene.transition_direction, -1);
+        assert_eq!(scene.inactive.as_ref().unwrap().app, 22);
+        assert_eq!(scene.outgoing_zoom, scene.previous_zoom);
+
+        let mut static_scene = Scene::default();
+        static_scene.select(11, 0, 0.0);
+        static_scene.present(Some(art(11)), false, 0.0, false);
+        static_scene.select(22, 1, 25.0);
+        static_scene.present(Some(art(22)), false, 25.0, true);
+        assert_eq!(static_scene.outgoing_zoom, 1.0, "the last rendered frame was static");
     }
 
     #[test]
