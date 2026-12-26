@@ -12,6 +12,10 @@ use std::sync::atomic::Ordering;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod odin;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod lepton;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use lepton::repair_lepton_rootfs;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub mod auto_guard;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod held;
@@ -1815,7 +1819,11 @@ pub(crate) async fn run_tracked(
         } else {
             parts
         };
-        depot::install::install_recorded(cdn, &dir, jobs, progress, writer.clone(), Arc::new(parts), move |parts| odin::before_write(&check, parts)).await
+        let finish = lepton::install_plan(&req, &folder, &writer, &mut jobs, retained.as_ref())?;
+        depot::install::install_recorded_finishing(
+            cdn, &dir, jobs, progress, writer.clone(), Arc::new(parts),
+            move |parts| odin::before_write(&check, parts), finish,
+        ).await
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let result = depot::install(cdn, &dir, jobs, progress).await;

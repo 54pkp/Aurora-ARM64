@@ -445,7 +445,22 @@ pub async fn install_recorded(
     writer: Arc<File>, parts: Arc<owned_parts::Parts>,
     preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
 ) -> Result<Report> {
-    let result = install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), Some(writer.clone()), Some(parts.clone())).await;
+    install_recorded_finishing(cdn, dir, jobs, progress, writer, parts, preflight, None).await
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub type RecordedFinish = Box<dyn FnOnce() -> Result<()> + Send>;
+
+/// Finish product-specific installation while still holding the original
+/// library lock, after regular permissions and before reporting Done.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub async fn install_recorded_finishing(
+    cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
+    writer: Arc<File>, parts: Arc<owned_parts::Parts>,
+    preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
+    finish: Option<RecordedFinish>,
+) -> Result<Report> {
+    let result = install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), Some(writer.clone()), Some((parts.clone(), finish))).await;
     // Preserve `.sirpart` stage on transient 403/network/pause/suspend errors.
     // Run cleanup() ONLY on successful commit or explicit user cancel.
     let should_cleanup = matches!(result, Ok(_) | Err(Error::Cancelled));
@@ -464,8 +479,13 @@ async fn install_inner(
     cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
     preflight: Option<Preflight>, writer: Option<Arc<File>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    parts: Option<Arc<owned_parts::Parts>>,
+    recorded: Option<(Arc<owned_parts::Parts>, Option<RecordedFinish>)>,
 ) -> Result<Report> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (parts, finish) = match recorded {
+        Some((parts, finish)) => (Some(parts), finish),
+        None => (None, None),
+    };
     progress.set_phase(Phase::Checking);
     wait_if_paused_async(&progress).await?;
     let dir_buf = dir.to_path_buf();
@@ -943,6 +963,8 @@ async fn install_inner(
                 }
             }
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(finish) = finish { finish()?; }
         Ok(removed)
     })
     .await

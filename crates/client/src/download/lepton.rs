@@ -1,0 +1,174 @@
+//! One reviewed, plaintext depotcache encoding. This is a byte pin, not a Valve
+//! signature or authority to apply arbitrary depot symlinks. Never used by Verify.
+use std::collections::HashSet;
+
+const APP: u32 = 3029110;
+const DEPOT: u32 = 3029111;
+const GID: u64 = 5651209366699977846;
+const PREFIX: &str = "images/rootfs/";
+const DENY: &str = "Lepton rootfs identity or link plan changed; no automatic cleanup.";
+type Checked<T> = Result<T, String>;
+
+fn require(ok: bool) -> Checked<()> {
+    if ok { Ok(()) } else { Err(DENY.into()) }
+}
+
+#[derive(Debug)]
+struct Link {
+    name: String,
+    value: String,
+    target: String,
+    projected: bool,
+}
+
+fn ordinary(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 255 && !matches!(s, "." | "..")
+        && !s.contains(['/', '\\', ':']) && !s.chars().any(char::is_control)
+}
+
+fn link(name: &str, raw: &str) -> Checked<Link> {
+    require(name.len() < 4096 && name.split('/').all(ordinary) && raw.len() < 4096)?;
+    let parent = name.rsplit_once('/').map_or("", |(p, _)| p);
+    let mut path: Vec<&str> = parent.split('/').filter(|p| !p.is_empty()).collect();
+    let value = if let Some(abs) = raw.strip_prefix('/') {
+        require(abs.split('/').all(ordinary))?;
+        let relative = "../".repeat(path.len()) + abs;
+        path = abs.split('/').collect();
+        relative
+    } else {
+        let mut descending = false;
+        for part in raw.split('/') {
+            if part == ".." && !descending {
+                path.pop().ok_or(DENY)?;
+            } else {
+                require(ordinary(part))?;
+                descending = true;
+                path.push(part);
+            }
+        }
+        require(descending)?;
+        raw.to_owned()
+    };
+    require(value.len() < 4096)?;
+    Ok(Link { name: name.into(), value, target: path.join("/"), projected: false })
+}
+
+fn disjoint(path: &str, links: &HashSet<String>) -> bool {
+    let key = path.to_lowercase();
+    !links.contains(&key) && key.match_indices('/').all(|(i, _)| !links.contains(&key[..i]))
+}
+
+fn validate_graph(items: &[Link], other: impl Iterator<Item = impl AsRef<str>>) -> Checked<()> {
+    let names: HashSet<_> = items.iter().map(|l| l.name.to_lowercase()).collect();
+    require(names.len() == items.len())?;
+    for l in items {
+        // This specific image contains no link-to-link edges. Refuse chains,
+        // cycles and linked parents, including case-only collisions.
+        require(disjoint(&l.target, &names))?;
+        if let Some((p, _)) = l.name.rsplit_once('/') { require(disjoint(p, &names))?; }
+    }
+    for path in other {
+        let lowered = path.as_ref().to_lowercase();
+        if let Some(name) = lowered.strip_prefix(PREFIX) { require(disjoint(name, &names))?; }
+    }
+    Ok(())
+}
+
+fn decode(bytes: &[u8]) -> Checked<Vec<Link>> {
+    const SHA: &str = "fa1e5ab604ae36538bfe882b439ead5195b622a972849447691015ca0c0d18f9";
+    require(bytes.len() == 488489)?;
+    let digest = crate::launch::sha256_bytes(bytes);
+    require(digest.iter().map(|b| format!("{b:02x}")).collect::<String>() == SHA)?;
+    let m = depot::Manifest::parse(bytes).map_err(|_| DENY)?;
+    require(m.depot == DEPOT && m.gid == GID && !m.encrypted_names && m.files.len() == 4257)?;
+    let mut absolute = 0;
+    let mut items = Vec::new();
+    for f in &m.files {
+        if let Some(raw) = &f.link {
+            let name = f.name.strip_prefix(PREFIX).ok_or(DENY)?;
+            absolute += usize::from(raw.starts_with('/'));
+            items.push(link(name, raw)?);
+        }
+    }
+    require(items.len() == 463 && absolute == 62)?;
+    validate_graph(&items, m.files.iter().filter(|f| f.link.is_none()).map(|f| &f.name))?;
+    let mapped: HashSet<_> = m.files.iter().filter_map(|f| f.name.strip_prefix(PREFIX)).collect();
+    for l in &mut items {
+        l.projected = !mapped.contains(l.target.as_str());
+    }
+    require(items.iter().any(|l| l.name == "init" && l.target == "system/bin/init" && !l.projected))?;
+    Ok(items)
+}
+
+fn installed(bytes: &[u8]) -> Checked<()> {
+    fn field<'a>(obj: &'a vdf::Obj, key: &str) -> Checked<&'a vdf::Value> {
+        let mut fields = obj.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key));
+        let (_, value) = fields.next().ok_or(DENY)?;
+        require(fields.next().is_none())?;
+        Ok(value)
+    }
+    let doc = vdf::parse(std::str::from_utf8(bytes).map_err(|_| DENY)?).map_err(|_| DENY)?;
+    let app = field(&doc, "AppState")?.as_obj().ok_or(DENY)?;
+    require(field(app, "appid")?.as_str() == Some("3029110")
+        && field(app, "StateFlags")?.as_str() == Some("4")
+        && field(app, "installdir")?.as_str() == Some("Lepton"))?;
+    let depots = field(app, "InstalledDepots")?.as_obj().ok_or(DENY)?;
+    let main = field(depots, "3029111")?.as_obj().ok_or(DENY)?;
+    require(field(main, "manifest")?.as_str() == Some("5651209366699977846"))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod native;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use native::repair_lepton_rootfs;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) use native::install_plan;
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w127_guest_rebases_absolute_and_rejects_escape_or_ambiguous_syntax() {
+        assert_eq!(link("init", "/system/bin/init").unwrap().value, "system/bin/init");
+        let abs = link("a/b/link", "/vendor/tool").unwrap();
+        assert_eq!((abs.value.as_str(), abs.target.as_str()), ("../../vendor/tool", "vendor/tool"));
+        let rel = link("a/b/link", "../../private/etc").unwrap();
+        assert_eq!(rel.target, "private/etc");
+        for bad in ["", "..", "a//b", "/a/../b", "../..", "../../../host", "a/../b",
+                    "a\\b", "a\0b", "C:/tool", "//host", "/"] {
+            assert!(link("a/b/link", bad).is_err(), "{bad:?}");
+        }
+        for bad in ["../out", "link/", "a/./x", "/abs", "x\\y"] {
+            assert!(link(bad, "/valid").is_err());
+        }
+    }
+
+    #[test]
+    fn w127_graph_rejects_cross_depot_collision_cycles_and_linked_parents() {
+        for (a,b) in [(("a","b"),("b","a")), (("a","b/c"),("b","other")),
+                      (("d","ok"),("d/link","ok")), (("alias","ok"),("ALIAS","ok"))] {
+            let links = [link(a.0,a.1).unwrap(),link(b.0,b.1).unwrap()];
+            assert!(validate_graph(&links, std::iter::empty::<&str>()).is_err());
+        }
+        let one = [link("some/place", "/guest/mounted").unwrap()];
+        assert!(validate_graph(&one, ["images/rootfs/SOME/place"].into_iter()).is_err());
+        assert!(validate_graph(&one, ["images/rootfs/some/place/file"].into_iter()).is_err());
+        assert!(validate_graph(&one, ["outside/tool", "images/rootfs/some"].into_iter()).is_ok());
+    }
+
+    #[test]
+    fn w127_repair_rejects_foreign_or_incomplete_acf_and_unpinned_cache() {
+        let acf = r#""AppState" { "appid" "3029110" "StateFlags" "4" "installdir" "Lepton"
+            "InstalledDepots" { "3029111" { "manifest" "5651209366699977846" } } }"#;
+        assert!(installed(acf.as_bytes()).is_ok());
+        for (key, value) in [("3029110","3029111"),("3029111","3029112"),
+            ("9977846","9977845"), ("Lepton","../Lepton"), ("\"4\"","\"6\""),
+            ("\"appid\"", "\"AppID\" \"3029110\" \"appid\"")] {
+            assert!(installed(acf.replace(key,value).as_bytes()).is_err());
+        }
+        assert!(decode(&vec![0u8;488489]).is_err());
+        assert!(decode(b"").is_err());
+    }
+}
