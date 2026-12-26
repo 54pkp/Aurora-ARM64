@@ -30,7 +30,8 @@ pub enum ActiveSkin {
 }
 
 impl ActiveSkin {
-    /// All selectable skins in display order.
+    /// Legacy visual regression fixtures only; production has no skin selector.
+    #[cfg(test)]
     pub const ALL: [Self; 2] = [Self::AuroraDefault, Self::SteamGameMode];
 
     /// Returns `true` when the Steam Game Mode skin is active.
@@ -63,11 +64,25 @@ impl ActiveSkin {
     }
 }
 
+/// An old explicit skin is supported only while running legacy visual fixtures.
+const fn live_skin_for_policy(requested: ActiveSkin, allow_legacy_fixture: bool) -> ActiveSkin {
+    if allow_legacy_fixture {
+        requested
+    } else {
+        ActiveSkin::SteamGameMode
+    }
+}
+
+// The production application can never opt out of Game Mode, including when
+// a stale per-context value or an internal caller explicitly requests Aurora.
+const ALLOW_LEGACY_FIXTURE: bool = cfg!(test);
+
 /// Key shared by the frame publisher and all secondary contexts.
 pub(crate) const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
 
 /// Publish an explicit choice; an unpublished context must resolve to Game Mode.
 pub(crate) fn publish_active_skin(ctx: &egui::Context, skin: ActiveSkin) {
+    let skin = live_skin_for_policy(skin, ALLOW_LEGACY_FIXTURE);
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(ACTIVE_SKIN_CTX_KEY), skin));
 }
 
@@ -76,11 +91,15 @@ pub(crate) fn publish_active_skin(ctx: &egui::Context, skin: ActiveSkin) {
 /// before frame-1 sync) defaults to [`ActiveSkin::SteamGameMode`].
 #[inline]
 pub(crate) fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
+    context_skin_for_policy(ctx, ALLOW_LEGACY_FIXTURE).is_steam_game_mode()
+}
+
+fn context_skin_for_policy(ctx: &egui::Context, allow_legacy_fixture: bool) -> ActiveSkin {
+    let stored = ctx.data(|d| {
         d.get_temp::<ActiveSkin>(egui::Id::unique(ACTIVE_SKIN_CTX_KEY))
             .unwrap_or(ActiveSkin::SteamGameMode)
-            .is_steam_game_mode()
-    })
+    });
+    live_skin_for_policy(stored, allow_legacy_fixture)
 }
 
 /// Derives the canonical dark Steam Game Mode [`ui::Theme`] from [`super::steam_skin::SpPalette`],
@@ -122,10 +141,10 @@ pub(crate) fn steam_frame_theme(base: &ui::Theme) -> ui::Theme {
 
 /// Resolves the scoped Big Picture `Frame.t` for `skin` without mutating `base`.
 ///
-/// - [`ActiveSkin::AuroraDefault`] returns `base.clone()` verbatim (100% pixel-identical).
-/// - [`ActiveSkin::SteamGameMode`] returns [`steam_frame_theme(base)`].
+/// In production every request resolves to Steam Game Mode. Explicit Aurora
+/// selections remain available to legacy visual regression fixtures only.
 pub(crate) fn resolved_frame_theme(base: &ui::Theme, skin: ActiveSkin) -> ui::Theme {
-    if skin.is_steam_game_mode() {
+    if live_skin_for_policy(skin, ALLOW_LEGACY_FIXTURE).is_steam_game_mode() {
         steam_frame_theme(base)
     } else {
         base.clone()
@@ -145,7 +164,7 @@ pub(crate) struct SkinPreferenceStore {
     #[serde(default = "default_schema_version")]
     pub(crate) schema_version: u32,
     #[serde(default)]
-    pub(crate) active_skin: ActiveSkin,
+    active_skin: ActiveSkin,
 }
 
 impl Default for SkinPreferenceStore {
@@ -162,19 +181,22 @@ impl SkinPreferenceStore {
     /// [`ActiveSkin::SteamGameMode`] so production Game Mode always boots in
     /// Steam Game Mode.
     fn clamp_to_steam_game_mode(mut self) -> Self {
-        if self.active_skin.is_aurora_default() {
-            self.active_skin = ActiveSkin::SteamGameMode;
-        }
+        self.active_skin = live_skin_for_policy(self.active_skin, false);
         self
     }
 
     /// Currently selected skin.
     pub(crate) const fn active_skin(&self) -> ActiveSkin {
-        self.active_skin
+        live_skin_for_policy(self.active_skin, ALLOW_LEGACY_FIXTURE)
     }
 
     /// Selects a skin live. Returns `true` if the active skin changed.
     pub(crate) fn set_active_skin(&mut self, skin: ActiveSkin) -> bool {
+        self.set_active_skin_for_policy(skin, ALLOW_LEGACY_FIXTURE)
+    }
+
+    fn set_active_skin_for_policy(&mut self, skin: ActiveSkin, allow_legacy_fixture: bool) -> bool {
+        let skin = live_skin_for_policy(skin, allow_legacy_fixture);
         if self.active_skin == skin {
             return false;
         }
@@ -460,7 +482,8 @@ impl Default for SteamSkinSwitcher {
 
 impl SteamSkinSwitcher {
     /// Creates a switcher initialized from an existing preference store.
-    pub(crate) fn new(store: SkinPreferenceStore) -> Self {
+    pub(crate) fn new(mut store: SkinPreferenceStore) -> Self {
+        store.active_skin = store.active_skin();
         Self {
             store,
             style_patch: SkinStylePatch::new(),
@@ -681,6 +704,34 @@ mod tests {
             d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
         });
         assert!(is_steam_skin_ctx(&fresh_ctx));
+    }
+
+    #[test]
+    fn re8_g1_production_policy_rejects_explicit_legacy_skin_requests() {
+        // Exercise the same policy used by non-test builds. An explicit old
+        // value must not activate the retired skin, even after frame-zero.
+        let ctx = egui::Context::default();
+        assert_eq!(context_skin_for_policy(&ctx, false), ActiveSkin::SteamGameMode);
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(ACTIVE_SKIN_CTX_KEY), ActiveSkin::AuroraDefault);
+        });
+        assert_eq!(context_skin_for_policy(&ctx, false), ActiveSkin::SteamGameMode);
+        assert_eq!(context_skin_for_policy(&ctx, true), ActiveSkin::AuroraDefault);
+        assert_eq!(live_skin_for_policy(ActiveSkin::AuroraDefault, false), ActiveSkin::SteamGameMode);
+
+        // Runtime setters cannot take the canonical preference out of Game
+        // Mode, and a stale in-memory preference is normalized on any request.
+        let mut store = SkinPreferenceStore::default();
+        assert!(!store.set_active_skin_for_policy(ActiveSkin::AuroraDefault, false));
+        assert_eq!(store.active_skin, ActiveSkin::SteamGameMode);
+        let mut stale = SkinPreferenceStore {
+            schema_version: SKIN_PREFERENCE_SCHEMA_VERSION,
+            active_skin: ActiveSkin::AuroraDefault,
+        };
+        assert!(stale.set_active_skin_for_policy(ActiveSkin::AuroraDefault, false));
+        assert_eq!(stale.active_skin, ActiveSkin::SteamGameMode);
+        assert!(!stale.set_active_skin_for_policy(ActiveSkin::SteamGameMode, false));
+        assert!(stale.to_json_pretty().unwrap().contains("steam_game_mode"));
     }
 
     #[test]
