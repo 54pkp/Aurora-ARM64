@@ -1062,6 +1062,9 @@ impl Editor {
         &mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, keys: &mut Vec<Press>,
         wait: impl FnOnce(Instant) -> (f64, bool),
     ) {
+        // A waiting, dismissed, invalid-surface or private editor must never
+        // reuse the preceding painted keyboard's public focus witness.
+        super::super::qa_state::clear_keyboard_focus(ui.ctx());
         if self.closed {
             keys.clear();
             return;
@@ -1324,12 +1327,66 @@ impl Editor {
         if self.finish_frame(spelling, &actions) || (osk_h_after - osk_h).abs() > 0.5 {
             ui.ctx().request_repaint();
         }
+        if self.osk.game_layer_back_cancels() && self.qa_visible() && self.qa_public_keys()
+            && ui.is_enabled() && ui.is_visible() && super::super::handoff::focused(ui.ctx())
+        {
+            super::super::qa_state::record_keyboard_focus(ui.ctx(), &self.osk, screen.intersect(ui.clip_rect()));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w120_g11_editor_focus_privacy_and_cancel() {
+        use crate::bigpicture::{BigPicture, qa_state};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let bp = BigPicture::game_drawer();
+        let state = client::State { playing: Some(27), ..Default::default() };
+        let mut editor = Editor::for_game_layer();
+        editor.change(Status::Active);
+        editor.osk.instant_menus = true;
+        editor.osk.nav_sounds = false;
+        let q = Id::unique(("bp-osk-k", 1usize, 1usize));
+        let render = |editor: &mut Editor, now, mut keys: Vec<Press>| {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+            let mut focus = (None, None);
+            ctx.run_ui(raw, |ui| {
+                editor.frame(ui, screen, 1.0, &Theme::default(), now, &mut keys);
+                let fields = editor.qa_public_keys().then(|| (editor.qa_language(), editor.qa_preedit_len()));
+                let view = qa_state::DrawerView::Keyboard(editor.qa_trigger(), fields);
+                focus = qa_state::drawer_frame(view, &bp, &state, ui.ctx()).unwrap().keyboard_focus_for_test();
+            }).textures_delta.clear();
+            focus
+        };
+        let _ = render(&mut editor, 1.0, vec![]);
+        editor.osk.focus.current = Some(q);
+        let focus = render(&mut editor, 1.3, vec![]);
+        assert_eq!(focus, (Some(format!("0x{:016x}", q.value())), Some("key_q".into())));
+        let w = Id::unique(("bp-osk-k", 1usize, 2usize));
+        let focus = render(&mut editor, 1.6, vec![Press::Move(crate::bigpicture::focus::Dir::Right)]);
+        assert_eq!(focus, (Some(format!("0x{:016x}", w.value())), Some("key_w".into())));
+        editor.change(Status::Protected);
+        assert_eq!(render(&mut editor, 1.9, vec![]), (None, None));
+        editor.change(Status::Active);
+        let _ = render(&mut editor, 2.2, vec![]);
+        assert_eq!(render(&mut editor, 2.5, vec![Press::B]), (None, None));
+
+        let mut password = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 27, token: "synthetic".into(), pid: 5, request_id: 1,
+            floating: false, password: true, multiline: false, description: "synthetic".into(),
+            char_max: 32, existing_text: String::new(), rect: None,
+        });
+        password.osk.instant_menus = true;
+        password.osk.nav_sounds = false;
+        assert_eq!(render(&mut password, 2.8, vec![]), (None, None));
+        password.osk.focus.current = Some(q);
+        assert_eq!(render(&mut password, 3.1, vec![]), (None, None));
+    }
 
     // The standby bar and the raised keyboard are separate painters. Assert on
     // their actual fills, not a second call to the production height helper.

@@ -7896,6 +7896,13 @@ mod qa_state {
         snapshot: Snapshot,
     }
 
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    impl LayerFrame {
+        pub(super) fn keyboard_focus_for_test(self) -> (Option<String>, Option<String>) {
+            (self.snapshot.focused_id, self.snapshot.focused_label)
+        }
+    }
+
     struct LayerSnapshot {
         token: u64,
         frame: LayerFrame,
@@ -8654,6 +8661,98 @@ mod qa_state {
         }})
     }
 
+    // The native editor paints before the drawer's QA snapshot, in the same
+    // egui pass. Only a real, visible registered key can supply this receipt;
+    // its label describes a static key or slot, never a draft/IME candidate.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[derive(Clone)]
+    struct KeyboardFocus {
+        pass: u64,
+        viewport: egui::ViewportId,
+        id: egui::Id,
+        label: String,
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn keyboard_focus_key() -> egui::Id { egui::Id::unique("qa-game-keyboard-public-focus") }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn clear_keyboard_focus(ctx: &egui::Context) {
+        ctx.data_mut(|d| d.remove::<KeyboardFocus>(keyboard_focus_key()));
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn keyboard_focus_label(id: egui::Id, latin: bool, composing: bool) -> Option<String> {
+        let cap = |row: usize, col: usize| egui::Id::unique(("bp-osk-k", row, col));
+        for ((row, col), label) in [
+            ((0, 13), "osk_backspace"), ((1, 0), "osk_tab_or_end"),
+            ((2, 0), "osk_caps"), ((2, 12), "osk_confirm"),
+            ((3, 0), "osk_shift"), ((3, 11), "osk_shift"),
+            ((4, 0), "osk_line_start"), ((4, 1), "language"),
+            ((4, 2), "osk_space"), ((4, 3), "osk_previous"),
+            ((4, 4), "osk_next"), ((4, 5), "osk_edit"), ((4, 6), "osk_cancel"),
+        ] {
+            if id == cap(row, col) { return Some(label.into()); }
+        }
+        if id == egui::Id::unique("bp-osk-emoji-tab") { return Some("osk_emoji_or_abc".into()); }
+        if id == egui::Id::unique("bp-steam-osk-symbols-entry") { return Some("osk_symbols".into()); }
+        for col in 3usize..=4 {
+            if id == egui::Id::unique(("bp-osk-vertical", col)) {
+                return Some(if col == 3 { "osk_page_up" } else { "osk_page_down" }.into());
+            }
+        }
+        if composing {
+            for slot in 1usize..=7 {
+                if id == egui::Id::unique(("bp-osk-pinyin", slot)) {
+                    return Some(match slot {
+                        1 => "candidate_previous".into(),
+                        7 => "candidate_next".into(),
+                        _ => format!("candidate_slot_{}", slot - 1),
+                    });
+                }
+            }
+        }
+        // Physical labels for the common QWERTY keys (EN and Pinyin), not
+        // the character being typed. Other keycap positions stay positional.
+        for (row, keys, start, end) in [
+            (0usize, "", 0usize, 12usize), (1, "qwertyuiop", 1, 13),
+            (2, "asdfghjkl", 1, 11), (3, "zxcvbnm", 1, 10),
+        ] {
+            for col in start..=end {
+                if id == cap(row, col) {
+                    return Some(if latin && col >= 1 && let Some(key) = keys.chars().nth(col - 1) {
+                        format!("key_{key}")
+                    } else { format!("key_r{row}_c{col}") });
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn record_keyboard_focus(ctx: &egui::Context, osk: &super::osk::OskState, visible: egui::Rect) {
+        clear_keyboard_focus(ctx);
+        if osk.extended_popup().is_some() || !visible.is_finite() || !visible.is_positive() { return; }
+        let Some((id, (rect, place))) = osk.focus.current.zip(osk.focus.focused()) else { return; };
+        if place != super::focus::Place::Page || !rect.is_finite() || !rect.intersect(visible).is_positive()
+            || !ctx.read_response(id).is_some_and(|r| r.enabled() && r.interact_rect.intersect(visible).is_positive())
+        { return; }
+        let Some(label) = keyboard_focus_label(id, !osk.cyrillic, osk.composing()) else { return; };
+        let receipt = KeyboardFocus { pass: ctx.cumulative_pass_nr(), viewport: ctx.viewport_id(), id, label };
+        ctx.data_mut(|d| d.insert_temp(keyboard_focus_key(), receipt));
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn take_keyboard_focus(ctx: &egui::Context) -> Option<(egui::Id, String)> {
+        let receipt = ctx.data_mut(|d| {
+            let receipt = d.get_temp::<KeyboardFocus>(keyboard_focus_key());
+            d.remove::<KeyboardFocus>(keyboard_focus_key());
+            receipt
+        })?;
+        (receipt.pass == ctx.cumulative_pass_nr() && receipt.viewport == ctx.viewport_id())
+            .then_some((receipt.id, receipt.label))
+    }
+
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     #[derive(Clone, Copy)]
     pub(super) enum DrawerView {
@@ -8664,7 +8763,10 @@ mod qa_state {
     pub(super) fn drawer_frame(view: DrawerView, bp: &BigPicture, state: &client::State,
         ctx: &egui::Context) -> Option<LayerFrame> {
         use super::PictureSurface;
-        if !bp.active || bp.chat_input_blocked { return None; }
+        if !bp.active || bp.chat_input_blocked {
+            clear_keyboard_focus(ctx);
+            return None;
+        }
         let private = bp.is_lock_screen_active() || bp.pin_modal_open() || bp.activate_product.is_open();
         let snapshot = match view {
             DrawerView::Qam => return layer_frame(bp, state),
@@ -8688,10 +8790,12 @@ mod qa_state {
             DrawerView::Pages => return None,
             v => {
                 let (screen, modal, osk, osk_trigger, focused) = match v {
-                    DrawerView::Keyboard(trigger, keys) => (
-                        "InGameKeyboard", "osk", if private { None } else { keys },
-                        (!private).then_some(trigger), None,
-                    ),
+                    DrawerView::Keyboard(trigger, keys) => {
+                        let observed = take_keyboard_focus(ctx);
+                        let focus = if !private && keys.is_some() { observed } else { None };
+                        ("InGameKeyboard", "osk", if private { None } else { keys },
+                            (!private).then_some(trigger), focus)
+                    }
                     DrawerView::Guide if bp.surface == PictureSurface::Drawer => {
                         let focus = bp.menu.as_ref()?.focus();
                         let item = (!private).then(|| focus.current.zip(focus.focused())).flatten()
@@ -9202,6 +9306,72 @@ mod qa_state {
             let j = witness(&bp);
             assert_eq!(j["modal"], "activate_product");
             assert!(j["focused_id"].is_null() && j["focused_label"].is_null());
+        }
+
+        #[test]
+        fn qa_state_w120_g11_keyboard_public_focus_is_real_fresh_and_private_safe() {
+            use super::super::osk::{self, OskInput, OskState};
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+            let state = client::State { playing: Some(27), ..Default::default() };
+            let mut bp = BigPicture::game_drawer();
+            let mut keyboard = OskState::owned_game_layer_draft();
+            keyboard.instant_menus = true;
+            keyboard.nav_sounds = false;
+            let key = |row: usize, col: usize| egui::Id::unique(("bp-osk-k", row, col));
+            let q = key(1, 1);
+            let d = key(2, 3);
+            let view = DrawerView::Keyboard("manual_toggle", Some(("EnUsQwerty", 0)));
+            let capture = |bp: &BigPicture, keyboard: &mut OskState, id, keys, now| {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                let mut snapshot = serde_json::Value::Null;
+                ctx.run_ui(raw, |ui| {
+                    clear_keyboard_focus(ui.ctx());
+                    keyboard.focus.current = id;
+                    let _ = osk::draw_overlay(keyboard, ui, &::ui::Theme::default(), 1.0, screen, now, "Insert text", OskInput::default());
+                    record_keyboard_focus(ui.ctx(), keyboard, screen);
+                    let receipt = drawer_frame(keys, bp, &state, ui.ctx()).unwrap();
+                    snapshot = serde_json::to_value(receipt.snapshot).unwrap();
+                    // An unpainted second read cannot reuse the receipt.
+                    let second = serde_json::to_value(drawer_frame(view, bp, &state, ui.ctx()).unwrap().snapshot).unwrap();
+                    assert!(second["focused_id"].is_null() && second["focused_label"].is_null());
+                }).textures_delta.clear();
+                snapshot
+            };
+            // Seed the actual layout, then observe the same registered key IDs
+            // that the renderer and focus engine use, never a synthetic label.
+            let _ = capture(&bp, &mut keyboard, None, view, 1.0);
+            for (id, label, now) in [(q, "key_q", 1.3), (d, "key_d", 1.6), (key(2, 12), "osk_confirm", 1.9)] {
+                let snapshot = capture(&bp, &mut keyboard, Some(id), view, now);
+                assert_eq!(snapshot["focused_id"], format!("0x{:016x}", id.value()));
+                assert_eq!(snapshot["focused_label"], label);
+            }
+            let private = capture(&bp, &mut keyboard, Some(q), DrawerView::Keyboard("steamworks_modal", None), 2.2);
+            assert!(private["focused_id"].is_null() && private["focused_label"].is_null());
+            bp.activate_product.open(41, 1);
+            let private = capture(&bp, &mut keyboard, Some(q), view, 2.5);
+            assert!(private["focused_id"].is_null() && private["focused_label"].is_null());
+            // Candidate identities describe only their public slot, without
+            // consulting the real word, spelling, draft or the field text.
+            assert_eq!(keyboard_focus_label(egui::Id::unique(("bp-osk-pinyin", 2usize)), true, true).as_deref(), Some("candidate_slot_1"));
+            assert!(keyboard_focus_label(egui::Id::unique(("bp-osk-pinyin", 2usize)), true, false).is_none());
+            assert!(keyboard_focus_label(egui::Id::unique("unregistered"), true, true).is_none());
+            // A pass that was painted but not presented cannot contribute to a
+            // later pass even if its editor remains selected.
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(2.8), focused: true, ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+            ctx.run_ui(raw, |ui| {
+                keyboard.focus.current = Some(q);
+                let _ = osk::draw_overlay(&mut keyboard, ui, &::ui::Theme::default(), 1.0, screen, 2.8, "Insert text", OskInput::default());
+                record_keyboard_focus(ui.ctx(), &keyboard, screen);
+                assert!(ui.ctx().data(|d| d.get_temp::<KeyboardFocus>(keyboard_focus_key())).is_some());
+            }).textures_delta.clear();
+            ctx.run_ui(Default::default(), |ui| assert!(take_keyboard_focus(ui.ctx()).is_none())).textures_delta.clear();
+            keyboard.focus.current = Some(q);
+            keyboard.focus.pause_frame();
+            record_keyboard_focus(&ctx, &keyboard, screen);
+            assert!(take_keyboard_focus(&ctx).is_none());
         }
 
         #[test]
