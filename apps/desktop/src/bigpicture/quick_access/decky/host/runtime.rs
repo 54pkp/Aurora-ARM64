@@ -3472,6 +3472,35 @@ fn native_emulation_shortcut_guard(
             .is_some_and(|loaded| Some(loaded) != plugin.version.as_ref())
 }
 
+// QA-DSH25 stock dist/index.js calls RemoveShortcut without waiting. This flag
+// scopes the renderer timing adapter only; it is not an authorization signal.
+const STORE_ASYNC_SHORTCUT_SOURCE: &str =
+    "ef45c892a5d4c9338f5c38689389467f28e69c4be1dfc2264027abbe4e2d63b0";
+
+fn publish_store_shortcut_guard(
+    document: &mut serde_json::Map<String, Value>,
+    plugin: &Plugin,
+    source_sha256: &str,
+    bridge_eligible: bool,
+    owner: Option<u64>,
+) {
+    use super::super::inventory::Status;
+    const OPTION: &str = "armadaStoreShortcutGuard";
+    document.remove(OPTION);
+    if bridge_eligible
+        && owner.is_some_and(|id| id != 0)
+        && plugin.name == "Armada Store"
+        && plugin.version.as_deref() == Some("0.2.0")
+        && plugin.api_version == Some(1)
+        && plugin.root
+        && matches!(plugin.status, Status::Unknown | Status::Loaded)
+        && !plugin.loaded_version.as_ref().is_some_and(|v| Some(v) != plugin.version.as_ref())
+        && source_sha256 == STORE_ASYNC_SHORTCUT_SOURCE
+    {
+        document.insert(OPTION.into(), Value::Bool(true));
+    }
+}
+
 /// Default (non-strict) product policy: a real local Decky plugin view that
 /// reached the host through the document-token bridge is allowed every method
 /// without native review. A missing document token / bridge (`bridge_ok ==
@@ -3832,6 +3861,9 @@ async fn run_inner(
             obj.remove("qaArmadaDeviceTrace");
             obj.remove("qaArmadaPanelUiTrace");
             obj.remove("armadaPanelSupportGuard");
+            // bridge_eligible already excludes fixtures, previews, synthetic documents
+            // and views without this document's bridge or a verified Loader session.
+            publish_store_shortcut_guard(obj, &plugin, &bundle.sha256, bridge_eligible, owner);
             obj.remove("armadaEmulationShortcutGuard");
             obj.insert("strictConsent".into(), Value::Bool(boot_strict_consent(full_local_allow)));
             if emulation_shortcut_guard {
@@ -7350,6 +7382,62 @@ mod tests {
         assert!(!native_emulation_shortcut_guard(
             &plugin, EMULATION_ASYNC_SHORTCUT_SOURCE, true, false, true, true, false
         ));
+    }
+
+    #[test]
+    fn store_shortcut_guard_is_host_owned_and_only_published_for_the_audited_document() {
+        use super::super::super::inventory::Status;
+        let stock = Plugin {
+            name: "Armada Store".into(), version: Some("0.2.0".into()), api_version: Some(1),
+            root: true, status: Status::Loaded, loaded_version: Some("0.2.0".into()),
+        };
+        // Both directions: an input value is neither authority nor a veto; it
+        // is stripped or replaced by the host boolean. Other options stay intact.
+        let check = |plugin: &Plugin, hash: &str, eligible, owner, expected| {
+            for input in [None, Some(json!(true)), Some(json!(false)), Some(json!("true")), Some(Value::Null)] {
+                let mut data = json!({"armadaEmulationShortcutGuard": false, "strictConsent": true});
+                if let Some(input) = input { data["armadaStoreShortcutGuard"] = input; }
+                publish_store_shortcut_guard(data.as_object_mut().unwrap(), plugin, hash, eligible, owner);
+                let mut want = json!({"armadaEmulationShortcutGuard": false, "strictConsent": true});
+                if expected { want["armadaStoreShortcutGuard"] = Value::Bool(true); }
+                assert_eq!(data, want, "{plugin:?}, eligible={eligible}, owner={owner:?}");
+            }
+        };
+        let hash = STORE_ASYNC_SHORTCUT_SOURCE;
+        let owner = Some(42);
+        for (bridge, fixture, preview, session, synthetic, expected) in [
+            (true, false, false, true, false, true),
+            (false, false, false, true, false, false),
+            (true, true, false, true, false, false),
+            (true, false, true, true, false, false),
+            (true, false, false, false, false, false),
+            (true, false, false, true, true, false),
+        ] {
+            let eligible = runtime_bridge_ok(bridge, fixture, preview, session, synthetic);
+            check(&stock, hash, eligible, owner, expected);
+        }
+        check(&stock, hash, true, None, false);
+        check(&stock, hash, true, Some(0), false);
+        check(&stock, EMULATION_ASYNC_SHORTCUT_SOURCE, true, owner, false);
+        check(&stock, "", true, owner, false);
+        for plugin in [
+            Plugin { name: "Armada Emulation".into(), ..stock.clone() },
+            Plugin { version: Some("0.2.1".into()), loaded_version: Some("0.2.1".into()), ..stock.clone() },
+            Plugin { version: None, loaded_version: None, ..stock.clone() },
+            Plugin { api_version: Some(2), ..stock.clone() },
+            Plugin { api_version: None, ..stock.clone() },
+            Plugin { root: false, ..stock.clone() },
+            Plugin { status: Status::Disabled, ..stock.clone() },
+            Plugin { status: Status::Missing, ..stock.clone() },
+            Plugin { loaded_version: Some("0.1.0".into()), ..stock.clone() },
+        ] {
+            check(&plugin, hash, true, owner, false);
+        }
+        // The initial inventory can be Unknown: only a subsequent live open
+        // makes bridge_eligible true; a stale contrary version never qualifies.
+        let initial = Plugin { status: Status::Unknown, loaded_version: None, ..stock };
+        check(&initial, hash, true, owner, true);
+        check(&initial, hash, false, owner, false);
     }
 
     #[test]
