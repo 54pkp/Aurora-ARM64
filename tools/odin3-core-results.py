@@ -156,6 +156,8 @@ REQUIRED = {
         "bigpicture::pin_modal::tests::w120_pin_unreviewed_pad_drops_entry_and_submission_but_keeps_erase_and_cancel",
         "bigpicture::quick_access::w120_mt39_qam_host_levels_do_not_share_focus_when_reusing_the_same_row",
         "bigpicture::quick_access::host_controls::w120_mt39_muted_host_readout_keeps_its_step_and_focus_on_the_live_painter",
+        "bigpicture::steam_ui::game_menus::tests::w20_uninstall_review_records_only_explicit_focused_unlocked_confirm",
+        "bigpicture::steam_ui::game_menus::tests::w120_uninstall_entrance_keeps_cancel_live_but_never_replays_early_submit",
         "bigpicture::quick_access::w120_qam_mt27_icon_focus_obeys_320ms_bezier_and_stops_waking",
         "bigpicture::quick_access::w120_qam_mt27_retargets_without_jump_and_disables_stale_motion",
         "bigpicture::settings::dropdowns::w120_mt39_settings_wide_focus_preserves_the_real_track_and_disabled_state",

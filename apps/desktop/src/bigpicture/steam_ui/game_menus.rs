@@ -8109,8 +8109,60 @@ mod tests {
     }
 
     #[test]
+    fn w120_uninstall_entrance_keeps_cancel_live_but_never_replays_early_submit() {
+        let game = w20_gear_uninstall_fixture(440);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let animated = !super::super::modals::zoo::motion_low_power();
+        for cancel in [true, false] {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, false);
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut sample = |now, accepted, locked| {
+                let spec = super::super::modals::uninstall_confirm_spec(
+                    game.app_id, &game.name, "512 B", game.install_dir.display().to_string(), locked);
+                let mut intent = UninstallDialogIntent::Stay;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.current = Some(if cancel { spec.cancel_id } else { spec.confirm_id });
+                    focus.begin(ui, None, accepted);
+                    let outcome = super::super::modals::draw_uninstall_confirm_modal(
+                        ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 0.0, true, &spec);
+                    intent = uninstall_dialog_intent(outcome, true, focus.last_dir, locked);
+                    assert!(!focus.take_press(), "review cannot replay a consumed input");
+                });
+                out.textures_delta.clear();
+                let visible = collect_text_strings(&out.shapes).iter().any(|label|
+                    label == &spec.title.to_uppercase() || label == &spec.title);
+                (intent, visible)
+            };
+            use UninstallDialogIntent::{Cancel, Locked, Stay, Submit};
+            if cancel {
+                assert_eq!(sample(1.0, true, false).0, Cancel);
+                continue;
+            }
+            assert_eq!(sample(1.0, true, false), (Stay, !animated));
+            assert_eq!(sample(1.125, animated, false), (Stay, true));
+            assert_eq!(sample(1.5, animated, false), (Stay, true));
+            assert_eq!(sample(1.516, false, false), (Stay, true));
+            // The same install copy becomes locked, then unlocked. Both
+            // changes replace the disclosure and require an independent review.
+            assert_eq!(sample(1.6, true, true), (Stay, !animated));
+            assert_eq!(sample(2.125, false, true), (Stay, true));
+            assert_eq!(sample(2.15, true, true), (Locked, true));
+            assert_eq!(sample(2.2, true, false), (Stay, !animated));
+            assert_eq!(sample(2.75, false, false), (Stay, true));
+            assert_eq!(sample(2.8, true, false), (Submit, true));
+        }
+    }
+
+    #[test]
     fn w20_uninstall_review_records_only_explicit_focused_unlocked_confirm() {
         let ctx = egui::Context::default();
+        // This ten-frame input sequence checks every disclosure immediately.
+        // The moving 500 ms review, including lock changes, is tested above.
+        paint::set_reduced_motion_ctx(&ctx, true);
         let game = w20_gear_uninstall_fixture(440);
         let mut bp = BigPicture::default();
         bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &game), 0.0);
