@@ -230,7 +230,7 @@ fn note_state(url: &str, state: ImageState) {
 type ImageRetryHistory = std::collections::HashMap<String, (u32, f64)>;
 
 fn image_retry_history_id() -> egui::Id {
-    egui::Id::new("ui-image-retry-history")
+    egui::Id::unique("ui-image-retry-history")
 }
 const RETRIES: u32 = 3;
 const IMAGE_HISTORY_LIMIT: usize = 4096;
@@ -255,8 +255,9 @@ fn load_sized(ui: &Ui, url: &str, size: Vec2, cover: bool) -> (ImageState, Optio
     (state, texture)
 }
 
-// The source is the URI which actually owns the texture after an animation
-// falls back to its original image. Retention must expire with that URI.
+// The source is the URI which owns the texture after an animation falls
+// back to its original image (the animation family, not an individual
+// egui frame suffix). Retention must expire with that URI.
 fn load_uri_with_source<'a>(
     ui: &Ui, url: &'a str, uri: &'a str, size: Vec2,
 ) -> (ImageState, Option<egui::load::SizedTexture>, &'a str) {
@@ -811,7 +812,9 @@ mod cover_frost_tests {
                 if parse_sized(uri).is_some_and(|(url, ..)| url == ART) {
                     return Err(LoadError::Loading(USE_ORIGINAL_IMAGE.into()));
                 }
-                if uri == ART {
+                // Image::load_for_size adds a numeric frame suffix for WebP;
+                // the retry/retention owner remains the original family URI.
+                if egui::decode_animated_image_uri(uri).is_ok_and(|(url, index)| url == ART && index == 0) {
                     return Ok(TexturePoll::Ready {
                         texture: SizedTexture::new(egui::TextureId::User(121), vec2(600.0, 900.0)),
                     });
