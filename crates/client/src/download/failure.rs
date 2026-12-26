@@ -40,6 +40,15 @@ pub(crate) struct Failure {
     pub(crate) storage: Option<StorageError>,
 }
 
+impl From<Failure> for crate::DownloadFinishError {
+    fn from(error: Failure) -> Self {
+        match error.kind {
+            FailureKind::Cancelled => Self::Cancelled,
+            _ => Self::Failed(error.message),
+        }
+    }
+}
+
 impl Failure {
     #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
     pub(crate) fn storage_message(message: String) -> Self {
@@ -356,6 +365,17 @@ impl From<depot::Error> for Failure {
             storage: storage_opt,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w127_worker_terminal_preserves_kind_even_for_identical_text() {
+    use crate::DownloadFinishError;
+    let cancelled = Failure::from(depot::Error::Cancelled);
+    let same_text = cancelled.message.clone();
+    assert_eq!(DownloadFinishError::from(cancelled), DownloadFinishError::Cancelled);
+    assert_eq!(DownloadFinishError::from(Failure::from(same_text.clone())),
+        DownloadFinishError::Failed(same_text));
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]

@@ -10554,6 +10554,50 @@ fn active_rate_text(app: &mut SteamApp, actions: &mut Vec<Action>, d: &model::Do
     text
 }
 
+// Determinate progress is a 200 ms linear width transition. Never tween a
+// new job from zero, or replay a previous visit after a gap in visible frames.
+#[derive(Clone, Copy)]
+struct Re5Width {
+    from: f32,
+    to: f32,
+    since: f64,
+    frame: u64,
+}
+
+impl Re5Width {
+    fn at(self, now: f64) -> f32 {
+        let t = ((now - self.since) / 0.200).clamp(0.0, 1.0) as f32;
+        if t >= 1.0 { self.to } else { self.from + (self.to - self.from) * t }
+    }
+
+    fn sample(previous: Option<Self>, target: f32, now: f64, frame: u64, motion: bool) -> (Self, f32) {
+        let target = if target.is_finite() { target.clamp(0.0, 1.0) } else { 0.0 };
+        let Some(mut cur) = previous.filter(|p| motion && now.is_finite() && now >= p.since
+            && frame >= p.frame && frame - p.frame <= 1 && target >= p.to)
+        else {
+            return (Self { from: target, to: target, since: now, frame }, target);
+        };
+        let shown = cur.at(now);
+        if target != cur.to { cur.from = shown; cur.to = target; cur.since = now; }
+        cur.frame = frame;
+        (cur, shown)
+    }
+}
+
+fn re5_shown_width(ctx: &egui::Context, id: Id, target: f32, now: f64, frame: u64, motion: bool) -> f32 {
+    if !motion {
+        ctx.data_mut(|data| data.remove::<Re5Width>(id));
+        return target;
+    }
+    let (next, shown) = ctx.data_mut(|data| {
+        let sample = Re5Width::sample(data.get_temp::<Re5Width>(id), target, now, frame, motion);
+        data.insert_temp(id, sample.0);
+        sample
+    });
+    if motion && shown != next.to { ctx.request_repaint(); }
+    shown
+}
+
 #[derive(Clone, Default)]
 struct DownloadThroughputHistory {
     last_sample: f64,
@@ -11062,6 +11106,11 @@ fn re5_download_preallocating(d: &model::DownloadStatus) -> bool {
     d.phase == model::DownloadPhase::Preparing && !d.paused && d.error.is_none()
 }
 
+fn re5_paused_head_percent(d: &model::DownloadStatus) -> Option<u8> {
+    (re5_paused_transfer(d) && d.shown().1 != 0)
+        .then(|| (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
 fn re5_download_active_bars(
     d: &model::DownloadStatus,
 ) -> (
@@ -11072,6 +11121,9 @@ fn re5_download_active_bars(
     use model::DownloadPhase::*;
     use super::steam_skin_views::{ActiveDiskBarData, ActiveNetBarData};
 
+    if re5_paused_transfer(d) {
+        return (None, None, Some(i18n::steam_loc_or("#Downloads_State_Paused", "Paused")));
+    }
     let net_bar = if d.download_total > 0 && matches!(d.phase, Preparing | Checking | Downloading | Finishing) {
         let clamped = d.downloaded.min(d.download_total);
         let complete = clamped >= d.download_total;
@@ -11794,7 +11846,7 @@ fn steam_downloads(
             top_rect, net_bar.is_some(), disk_bar.is_some(), throttle_text.is_some(), controls, s,
         );
         let title = re5_download_title(f, id);
-        let data = ssv::ActiveTopSectionData {
+        let mut data = ssv::ActiveTopSectionData {
             net_rate_text,
             peak_rate_text,
             disk_rate_text,
@@ -11853,7 +11905,16 @@ fn steam_downloads(
             .then_some(f.now);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let action_start = extra.as_ref().map(|_| super::qa_download::Cursor::at(&p));
-        ssv::paint_downloads_active_right_column(&p, &layout, &data, hero_focused, s, preparing_motion);
+        // Width only: percent/byte labels and the underlying worker remain exact.
+        let motion = visible_transfer && re5_download_is_active(d)
+            && !f.app.prefs.bigpicture_instant_menus && !paint::is_reduced_motion_ctx(ui.ctx());
+        if let Some(bar) = &mut data.net_bar {
+            bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("net-fill", d.download_total)), bar.fraction, f.now, frame, motion);
+        }
+        if let Some(bar) = &mut data.disk_bar && !bar.indeterminate {
+            bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("disk-fill", d.disk_total)), bar.fraction, f.now, frame, motion);
+        }
+        ssv::paint_downloads_top_progress(&p, &layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let (Some(probe), Some(start)) = (&mut extra, action_start) {
             probe.action(start, &p, layout.action_btn);
@@ -12803,6 +12864,42 @@ mod re5_download_tests {
             assert!(re5_download_is_active(&d));
             assert!(!re5_download_is_active(&model::DownloadStatus { paused: true, ..d }));
         }
+    }
+
+    #[test]
+    fn w127_pause_selects_one_mini_progress_not_two_active_bars() {
+        use model::{DownloadPhase::*, DownloadStatus};
+        for phase in [Preparing, Checking, Downloading] {
+            let paused = DownloadStatus { phase, paused: true, downloaded: 21, download_total: 100,
+                disk_done: 2, disk_total: 100, ..Default::default() };
+            let (net, disk, status) = re5_download_active_bars(&paused);
+            assert!(net.is_none() && disk.is_none() && status.is_some());
+            assert_eq!(re5_paused_head_percent(&paused), Some(21));
+            assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, ..paused.clone() }), Some(2));
+            assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, disk_total: 0, ..paused.clone() }), None);
+            for ineligible in [DownloadStatus { paused: false, ..paused.clone() },
+                DownloadStatus { phase: Verifying, ..paused.clone() }, DownloadStatus { phase: Queued, ..paused.clone() },
+                DownloadStatus { error: Some("failed".into()), ..paused }] {
+                assert_eq!(re5_paused_head_percent(&ineligible), None);
+            }
+        }
+    }
+
+    #[test]
+    fn w127_width_is_linear_for_200ms_and_resets_across_discontinuities() {
+        let (start, first) = Re5Width::sample(None, 0.25, 0.0, 1, true);
+        assert_eq!(first, 0.25);
+        let (moving, first) = Re5Width::sample(Some(start), 0.75, 0.0, 2, true);
+        assert_eq!(first, 0.25);
+        assert!((moving.at(0.050) - 0.375).abs() < 0.00001);
+        assert!((moving.at(0.100) - 0.5).abs() < 0.00001);
+        assert_eq!(moving.at(0.200), 0.75);
+        let (retarget, shown) = Re5Width::sample(Some(moving), 1.0, 0.100, 3, true);
+        assert_eq!(shown, 0.5);
+        assert!((retarget.at(0.200) - 0.75).abs() < 0.00001);
+        assert_eq!(Re5Width::sample(Some(retarget), 1.0, 0.12, 4, false).1, 1.0);
+        assert_eq!(Re5Width::sample(Some(retarget), 1.0, 0.12, 6, true).1, 1.0);
+        assert_eq!(Re5Width::sample(Some(retarget), 0.1, 0.12, 4, true).1, 0.1);
     }
 
     #[test]

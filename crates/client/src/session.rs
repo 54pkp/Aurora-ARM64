@@ -7800,7 +7800,7 @@ async fn online(
                 }
                 st.active_req = None;
                 st.auto_paused = false;
-                sink(Event::DownloadFinished { app_id, result: result.map_err(|e| e.message) });
+                sink(Event::DownloadFinished { app_id, result: result.map_err(crate::DownloadFinishError::from) });
                 st.pump(sink, &dl_tx);
                 st.save_downloads(sink);
             }

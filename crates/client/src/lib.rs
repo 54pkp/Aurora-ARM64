@@ -752,6 +752,21 @@ impl std::fmt::Debug for Command {
     }
 }
 
+/// Only an explicit worker cancellation, never its diagnostic text, creates Cancelled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadFinishError {
+    Cancelled,
+    Failed(String),
+}
+
+impl From<String> for DownloadFinishError {
+    fn from(message: String) -> Self { Self::Failed(message) }
+}
+
+impl From<&str> for DownloadFinishError {
+    fn from(message: &str) -> Self { Self::Failed(message.to_owned()) }
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     ChatAttachmentFailed(String),
@@ -982,7 +997,7 @@ pub enum Event {
     DownloadQueue(Vec<AppId>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     HeldDownloads { owner: SteamId, state: download::held::Queue },
-    DownloadFinished { app_id: AppId, result: Result<String, String> },
+    DownloadFinished { app_id: AppId, result: Result<String, DownloadFinishError> },
     WorkshopUnsubscribed { file_id: u64, result: Result<(), String> },
     WorkshopResults { request_id: u64, total: u64, items: Vec<model::WorkshopEntry> },
     WorkshopSubscribed { file_id: u64, result: Result<(), String> },

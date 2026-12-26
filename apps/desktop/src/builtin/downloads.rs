@@ -324,6 +324,27 @@ fn manual_metadata_failure_text(lang: i18n::Lang) -> &'static str {
 }
 
 fn format_download_error_with(error: &str, otherwise: impl FnOnce(&str) -> String) -> String {
+    if cancelled_result(error) {
+        // Legacy untyped status detail only, never a terminal disposition.
+        return t!("Download canceled.").to_owned();
+    }
+    format_download_failure_with(error, otherwise)
+}
+
+pub(super) fn download_finish_notice(error: &client::DownloadFinishError, name: Option<&str>) -> String {
+    match error {
+        client::DownloadFinishError::Cancelled => t!("Download canceled.").to_owned(),
+        client::DownloadFinishError::Failed(message) => {
+            let detail = format_download_failure_with(message, super::library::format_generic_io_error);
+            match name.filter(|n| !n.is_empty()) {
+                Some(name) => t!("{name}: download failed. {error}", name = name, error = detail),
+                None => t!("Download failed: {error}", error = detail),
+            }
+        }
+    }
+}
+
+fn format_download_failure_with(error: &str, otherwise: impl FnOnce(&str) -> String) -> String {
     let trimmed = error.trim();
     if trimmed == MANUAL_METADATA_FAILURE_MESSAGE {
         return manual_metadata_failure_text(i18n::language()).to_owned();
@@ -332,9 +353,6 @@ fn format_download_error_with(error: &str, otherwise: impl FnOnce(&str) -> Strin
         return t!("The last download did not finish.").to_owned();
     }
     let lower = trimmed.to_ascii_lowercase();
-    if cancelled_result(trimmed) {
-        return t!("Download canceled.").to_owned();
-    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let storage = super::library::install_storage::failure(trimmed);
@@ -2248,6 +2266,18 @@ mod download_policy_tests {
         assert!(cancelled_result(" Download CANCELLED. "));
         assert!(cancelled_result("canceled"));
         assert!(!cancelled_result("retry cancelled game"));
+    }
+
+    #[test]
+    fn w127_cancel_is_neutral_but_an_ordinary_failure_with_the_same_text_is_not() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(download_finish_notice(&client::DownloadFinishError::Cancelled, Some("FTL")), t!("Download canceled."));
+            for error in ["cancelled", "connection reset by peer"] {
+                let failure = client::DownloadFinishError::Failed(error.into());
+                assert!(download_finish_notice(&failure, Some("FTL")).starts_with("FTL: download failed."));
+                assert!(download_finish_notice(&failure, None).starts_with("Download failed:"));
+            }
+        });
     }
 
     #[test]

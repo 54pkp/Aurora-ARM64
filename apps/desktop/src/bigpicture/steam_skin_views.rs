@@ -952,6 +952,7 @@ pub(crate) struct ActiveTopSectionData {
 /// 1. Strictly 3 legend stats (`#Downloads_Legend_Network`, `#Downloads_Stats_PeakRate`, `#Downloads_Legend_Disk`)
 /// 2. Dual stacked Network (`#1A9FFF`) + Disk (`#59BF40`) progress bars
 /// 3. Bottom `#Downloads_Time_Remaining` + single `36×36 CSS` SVG icon button (`⏸` / `▶`)
+#[cfg(test)]
 pub(crate) fn paint_downloads_active_right_column(
     p: &Painter,
     layout: &ActiveTopSectionLayout,
@@ -959,6 +960,18 @@ pub(crate) fn paint_downloads_active_right_column(
     action_focused: bool,
     scale: f32,
     preparing_motion: Option<f64>,
+) {
+    paint_downloads_top_progress(p, layout, data, action_focused, scale, preparing_motion, None);
+}
+
+pub(crate) fn paint_downloads_top_progress(
+    p: &Painter,
+    layout: &ActiveTopSectionLayout,
+    data: &ActiveTopSectionData,
+    action_focused: bool,
+    scale: f32,
+    preparing_motion: Option<f64>,
+    paused_percent: Option<u8>,
 ) {
     if !rect_is_finite(layout.right_rect) || !layout.right_rect.is_positive() {
         return;
@@ -1124,15 +1137,16 @@ pub(crate) fn paint_downloads_active_right_column(
         && let Some(status) = data.fallback_status.as_deref()
         && layout.fallback_status_rect.width() > 4.0
     {
-        paint::line(
-            p,
-            layout.fallback_status_rect.left_center(),
-            Align2::LEFT_CENTER,
-            status,
-            w::font(13.0 * s),
-            STEAM_TEXT_PRIMARY,
-            layout.fallback_status_rect.width(),
-        );
+        let band = layout.fallback_status_rect;
+        if let Some(pct) = paused_percent.filter(|_| data.paused) {
+            // Reuse the compact Fe track, not the active network/disk painters.
+            let compact = safe_rect(pos2((band.right() - 217.0 * s).max(band.left()), band.top()),
+                vec2(band.width().min(217.0 * s), band.height()));
+            paint_downloads_paused_mini_bar(p, compact, status, pct, action_focused, s);
+        } else {
+            paint::line(p, band.left_center(), Align2::LEFT_CENTER, status, w::font(13.0 * s),
+                STEAM_TEXT_PRIMARY, band.width());
+        }
     }
 
     // 4. Bottom row: `#Downloads_Time_Remaining` + ONLY a single `36×36 CSS` SVG icon button.
@@ -3183,6 +3197,27 @@ mod tests {
         }
         assert!(bars > 0 && bars < DOWNLOADS_GRAPH_SAMPLES && has_fade && has_solid);
         assert_eq!(disk_segments, disk.len() - 1);
+    }
+
+    #[test]
+    fn w127_paused_header_draws_one_label_one_compact_track_and_no_active_fills() {
+        let ctx = egui::Context::default();
+        let top = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 240.0));
+        let layout = layout_downloads_active_top_section(top, false, false, false, true, 1.0);
+        let data = ActiveTopSectionData { net_rate_text: "0".into(), peak_rate_text: "2".into(),
+            disk_rate_text: "0".into(), throttle_text: None, net_bar: None, disk_bar: None,
+            fallback_status: Some("Paused".into()), eta_text: None, paused: true };
+        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(top), ..Default::default() }, |ui| {
+            paint_downloads_top_progress(ui.painter(), &layout, &data, true, 1.0, None, Some(21));
+        });
+        let status = layout.fallback_status_rect;
+        assert_eq!(output.shapes.iter().filter(|x| matches!(&x.shape, Shape::Text(t)
+            if t.galley.job.text == "Paused")).count(), 1);
+        assert_eq!(output.shapes.iter().filter(|x| matches!(&x.shape, Shape::Rect(r)
+            if status.contains_rect(r.rect) && (r.rect.width() - 217.0).abs() < 0.01
+            && r.fill == Color32::from_rgba_unmultiplied(103, 112, 123, 90))).count(), 1);
+        assert!(!output.shapes.iter().any(|x| matches!(&x.shape, Shape::Rect(r)
+            if status.contains_rect(r.rect) && [STEAM_DOWNLOAD_NET_BLUE, STEAM_DOWNLOAD_DISK_GREEN].contains(&r.fill))));
     }
 
     #[test]

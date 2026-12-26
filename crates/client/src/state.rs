@@ -1141,17 +1141,25 @@ impl State {
             Event::RestoreFinished { .. } => {
                 self.restoring = None;
             }
-            Event::DownloadFinished { app_id, result } => {
-                if let Some(d) = self.downloads.get_mut(app_id) {
-                    match result {
-                        Ok(_) => d.phase = model::DownloadPhase::Done,
-                        Err(e) => {
-                            d.phase = model::DownloadPhase::Failed;
-                            d.error = Some(e.clone());
-                        }
+            Event::DownloadFinished { app_id, result } => match result {
+                Err(crate::DownloadFinishError::Cancelled) => {
+                    // Retire only this download; a verify has its own terminal receipt.
+                    if !self.downloads.get(app_id).is_some_and(model::DownloadStatus::verifying) {
+                        self.downloads.remove(app_id);
                     }
                 }
-            }
+                Err(crate::DownloadFinishError::Failed(message)) => {
+                    if let Some(d) = self.downloads.get_mut(app_id) {
+                        d.phase = model::DownloadPhase::Failed;
+                        d.error = Some(message.clone());
+                    }
+                }
+                Ok(_) => {
+                    if let Some(d) = self.downloads.get_mut(app_id) {
+                        d.phase = model::DownloadPhase::Done;
+                    }
+                }
+            },
             Event::Wishlist(w) => {
                 self.wishlist = Some(w.clone());
                 self.wishlist_status = Default::default();
@@ -1693,6 +1701,25 @@ fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
 fn same_direct_payload(a: &ChatMessage, b: &ChatMessage) -> bool {
     a.from == b.from && a.friend == b.friend && a.text == b.text
         && a.invite == b.invite && a.group_invite == b.group_invite && a.media == b.media
+}
+
+#[cfg(test)]
+#[test]
+fn w127_typed_cancel_retires_only_its_transfer_and_failure_stays_failed() {
+    use crate::DownloadFinishError::{Cancelled, Failed};
+    use model::{DownloadPhase, DownloadStatus};
+    let mut state = State::default();
+    let tick = |app_id, phase| Event::Download(DownloadStatus { app_id, phase, ..Default::default() });
+    state.apply(&tick(1, DownloadPhase::Downloading));
+    state.apply(&tick(2, DownloadPhase::Verifying));
+    state.apply(&Event::DownloadFinished { app_id: 1, result: Err(Cancelled) });
+    assert!(!state.downloads.contains_key(&1));
+    state.apply(&Event::DownloadFinished { app_id: 2, result: Err(Cancelled) });
+    assert!(state.downloads[&2].verifying());
+    state.apply(&tick(1, DownloadPhase::Downloading));
+    state.apply(&Event::DownloadFinished { app_id: 1, result: Err(Failed("cancelled".into())) });
+    assert_eq!(state.downloads[&1].phase, DownloadPhase::Failed);
+    assert_eq!(state.downloads[&1].error.as_deref(), Some("cancelled"));
 }
 
 #[cfg(test)]

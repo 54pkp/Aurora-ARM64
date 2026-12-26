@@ -1638,13 +1638,11 @@ impl Extension for Library {
                         ctx.act(extensions::Action::ReloadLocal);
                         self.shortcut_for_finished(ctx, *app_id);
                     }
-                    Err(e) => {
-                        tracing::warn!(app_id = *app_id, error = %e, "Download finished with error");
-                        let e = super::downloads::format_download_error(e);
-                        match ctx.state.app_name(*app_id).filter(|n| !n.is_empty()) {
-                            Some(name) => ctx.toast(t!("{name}: download failed. {error}", name = name, error = e)),
-                            None => ctx.toast(t!("Download failed: {error}", error = e)),
+                    Err(error) => {
+                        if let client::DownloadFinishError::Failed(detail) = error {
+                            tracing::warn!(app_id = *app_id, error = %detail, "Download finished with error");
                         }
+                        ctx.toast(super::downloads::download_finish_notice(error, ctx.state.app_name(*app_id)));
                     }
                 }
             }
