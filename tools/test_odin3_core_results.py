@@ -216,6 +216,8 @@ class Results(unittest.TestCase):
             "lepton_repair::arm::tests::cannot_hide_an_unmounted_or_second_install",
             "lepton_repair::arm::tests::shared_and_exclusive_inode_leases_do_not_overlap",
             "lepton_repair::arm::tests::related_processes_not_only_tool_appid",
+            "odin_sway::ipc::tests::w129_workspace_focus_requires_unique_native_home_after_stopped_game",
+            "odin_sway::ipc::tests::w129_workspace_return_rechecks_seat_tree_epoch_and_release",
             "launch_popup::tests::w127_steam_abort_uses_one_instance_clock_and_consumes_early_back",
             "lepton_repair::process::tests::session_role_requires_the_maintenance_login_ancestor",
             "lepton_repair::process::tests::protected_host_roles_have_independent_evidence",
