@@ -30,6 +30,8 @@ pub(crate) struct LaunchProgress {
     // LaunchMode -> GameLaunching pair to one visible popup instance.
     window_mode: Option<PendingWindowStart>,
     window_start: Option<PendingWindowStart>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    abort_ticket: Option<(PendingWindowStart, client::LaunchAbortTicket)>,
     progress_modal_owner: Option<u64>,
 }
 
@@ -76,7 +78,18 @@ impl LaunchProgress {
         use client::{Event, LaunchMode};
         self.window_mode = self.window_mode.filter(|b| b.matches(state, popup));
         self.window_start = self.window_start.filter(|b| b.matches(state, popup));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.abort_ticket.as_ref().is_some_and(|(b, _)| Some(*b) != self.window_start)
+            || matches!(event, Event::LaunchMode { .. } | Event::GameLaunching { .. } | Event::GameStarted { .. }) {
+            self.abort_ticket = None;
+        }
         match event {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::LaunchAbortReady(ticket) => {
+                self.abort_ticket = self.window_start
+                    .filter(|b| b.local_observer && ticket.matches(b.app_id, b.account))
+                    .map(|b| (b, ticket.clone()));
+            }
             Event::LaunchMode { app_id, mode } => {
                 self.window_start = None;
                 self.window_mode = popup.filter(|p| p.app_id == *app_id
@@ -918,7 +931,17 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
             // A started game's late B closes this stage only. The session
             // also rejects a CancelLaunch after its own pending scope ends.
             if !steam_skin || app.state.playing != Some(app_id) {
-                app.client.send(Command::cancel_launch(app_id));
+                let command = Command::cancel_launch(app_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let command = if steam_abort == Some(SteamLaunchAbort::Enabled)
+                    && app.state.launching == Some(app_id) && app.state.playing.is_none()
+                    && let Some((binding, ticket)) = app.launch_progress.abort_ticket.take()
+                    && Some(binding) == app.launch_progress.window_start
+                    && binding.matches(&app.state, app.launch_popup.as_ref())
+                    && ticket.matches(app_id, app.state.steam_id) {
+                    Command::AbortPendingLaunch(ticket)
+                } else { command };
+                app.client.send(command);
             }
             app.launch_popup = None;
         }
@@ -945,7 +968,7 @@ impl LaunchDismissNotice {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Cancelled => t!("Game launch cancelled."),
-            Self::CancelledPending => t!("Launch cancelled. Close any open game window before trying again."),
+            Self::CancelledPending => t!("The game may still start. If it does, use Stop Game."),
             Self::Expired => t!("Launch request expired or already handled."),
         }
     }

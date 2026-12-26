@@ -59,6 +59,7 @@ enum Edge {
     LeaderExited(u32),
     Start {
         after_cancel: bool,
+        fresh_direct: Option<Instant>,
         target: Option<odin_stop::Scope>,
         peer: Option<LivePeer>,
         reply: std::sync::mpsc::Sender<Decision<odin_stop::Scope>>,
@@ -110,12 +111,22 @@ fn take_start<T>(after_cancel: bool, ticket: &AtomicBool, target: Option<T>,
 }
 
 impl RunUpdate {
+    // A cancellation recovery, even with a real window, carries no authority.
+    // take_for still checks the exact worker and FIFO on this session turn.
+    pub(super) fn abort_window(&self, app: AppId) -> Option<Instant> {
+        use odin_stop::Owned;
+        match &self.edge {
+            Edge::Start { after_cancel: false, target: Some(scope), peer: Some(peer), fresh_direct, .. }
+                if scope.app() == app && fresh_direct.is_some() && peer.current(scope) => *fresh_direct,
+            _ => None,
+        }
+    }
     pub(super) fn take_for(self, app: AppId, current: Option<&Arc<AtomicBool>>, pending: bool, playing: Option<AppId>) -> Option<LaunchUpdate> {
         let current = current?;
         if !self.run.ptr_eq(&Arc::downgrade(current)) { return None; }
         Some(match self.edge {
             Edge::LeaderExited(pid) => LaunchUpdate::LeaderExited(pid),
-            Edge::Start { after_cancel, target, peer, reply } if pending => {
+            Edge::Start { after_cancel, target, peer, reply, .. } if pending => {
                 use odin_stop::Owned;
                 // Never replace another foreground game's stop route on a late recovery.
                 LaunchUpdate::Started(take_start(after_cancel, current, target, |scope| {
@@ -489,6 +500,8 @@ impl Probe {
         let app_id = self.app_id;
         let send = |edge| tx.send((app_id, LaunchUpdate::Scoped(RunUpdate { run: Arc::downgrade(stop), edge })));
         let mut owned = None;
+        let mut last_clear = None;
+        let mut saw_game = false;
         let mut events = Some(WindowWake::new(self.socket.clone(), self.sway, self.uid));
         while !tx.is_closed() {
             let mut just_exited = false;
@@ -522,7 +535,8 @@ impl Probe {
             // in flight when B is pressed is never promoted to a recovery proof.
             let cancelled = stop.load(Ordering::Acquire);
             let births = std::cell::RefCell::new(BTreeMap::new());
-            let collect = (cancelled && !state.started() && owned.is_some()).then_some(&births);
+            let collect = (!state.started() && owned.is_some()).then_some(&births);
+            let sample = Instant::now();
             let windows = match scope {
                 Scope::Unknown => Windows::Unknown,
                 // Once confirmed the kernel owns liveness. Do not query
@@ -543,6 +557,13 @@ impl Probe {
                     self.views.direct_games.iter().find_map(|pid| LivePeer::pin(s, *pid, *births.get(pid)?))
                 })
             } else { None };
+            // Never abort after a polling gap, a previously seen window, a
+            // transient hint alone, or multiple possible game owners.
+            let fresh_direct = (!saw_game && self.views.direct_games.len() == 1
+                && last_clear.is_some_and(|last| sample.saturating_duration_since(last) < Duration::from_secs(1)))
+                .then_some(sample);
+            saw_game |= windows == Windows::Game;
+            last_clear = (scope == Scope::Active && matches!(windows, Windows::Empty | Windows::Other)).then_some(sample);
             let unknown = leader == Leader::Unknown || scope == Scope::Unknown || windows == Windows::Unknown;
             if unknown && !warned {
                 tracing::warn!(app_id, "game ownership unavailable; deferring launch or exit");
@@ -552,7 +573,7 @@ impl Probe {
                 Some(Change::Started) => {
                     let target = owned.take().filter(|scope| scope.matches(&self.dir, self.identity));
                     let (reply, decision) = std::sync::mpsc::channel();
-                    if send(Edge::Start { after_cancel: cancelled, target, peer, reply }).is_err() { break; }
+                    if send(Edge::Start { after_cancel: cancelled, fresh_direct, target, peer, reply }).is_err() { break; }
                     match decision.recv() {
                         Ok(Decision::Accepted) => {
                             drop(events.take());
@@ -846,7 +867,7 @@ mod waiter_receipts {
         assert!(stop().take_for(7, Some(&next), true, None).is_none());
         let offer = || {
             let (reply, rx) = std::sync::mpsc::channel();
-            (RunUpdate { run: Arc::downgrade(&old), edge: Edge::Start { after_cancel: false, target: None, peer: None, reply } }, rx)
+            (RunUpdate { run: Arc::downgrade(&old), edge: Edge::Start { after_cancel: false, fresh_direct: None, target: None, peer: None, reply } }, rx)
         };
         let (o, rx) = offer();
         assert!(o.take_for(7, Some(&next), true, None).is_none());

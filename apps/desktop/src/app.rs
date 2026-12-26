@@ -2459,6 +2459,16 @@ impl SteamApp {
                         }
                     }
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Event::LaunchAbortStatus { app_id, status } => {
+                    let message = match status {
+                        client::LaunchAbortStatus::Waiting => i18n::t!("Stop requested. Waiting to verify the game window."),
+                        client::LaunchAbortStatus::Unavailable => i18n::t!("The game may still start. If it does, use Stop Game."),
+                        client::LaunchAbortStatus::Stopped => i18n::t!("Stopped"),
+                    };
+                    self.toast(now, message, self.state.app_name(*app_id).unwrap_or_default().to_owned());
+                    ctx.request_repaint();
+                }
                 Event::GameStarted { app_id } => {
                     let progress_retired = if private_odin_launch_ui {
                         crate::launch_popup::retire_verified_start(

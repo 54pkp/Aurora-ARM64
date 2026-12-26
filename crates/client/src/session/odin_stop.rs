@@ -1,4 +1,4 @@
-//! One explicit StopGame can authorize one pass over a proven game scope.
+//! One explicit StopGame or an exact pending launch abort can authorize one pass over a proven game scope.
 //! There is no retry, process-name search, directory fallback or escalation.
 use std::{
     collections::BTreeSet,
@@ -6,7 +6,38 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
+
+/// A slow Proton boot may take over a minute. Never carry that tolerance
+/// over to an already visible window, a queued job, or a different launch.
+pub(super) const ABORT_WAIT: Duration = Duration::from_secs(120);
+const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(2);
+
+pub(super) struct PendingAbort {
+    pub(super) app: u32,
+    run: Weak<std::sync::atomic::AtomicBool>,
+    owner: u64,
+    turn: u64,
+    at: Instant,
+}
+
+impl PendingAbort {
+    pub(super) fn arm(ticket: &crate::LaunchAbortTicket, owner: u64, turn: u64,
+        worker: &Arc<std::sync::atomic::AtomicBool>, now: Instant) -> Option<Self> {
+        (owner != 0 && owner == ticket.owner && turn != 0 && ticket.app != 0
+            && ticket.run.ptr_eq(&Arc::downgrade(worker)) && !worker.load(Ordering::Acquire)
+            && !ticket.claimed.swap(true, Ordering::AcqRel))
+            .then(|| Self { app: ticket.app, owner, turn, run: ticket.run.clone(), at: now })
+    }
+
+    pub(super) fn current(&self, app: u32, owner: u64, turn: u64, worker: Option<&Arc<std::sync::atomic::AtomicBool>>) -> bool {
+        self.app == app && self.owner == owner && self.turn == turn
+            && worker.is_some_and(|w| self.run.ptr_eq(&Arc::downgrade(w)))
+    }
+
+    pub(super) fn deadline(&self) -> Instant { self.at + ABORT_WAIT }
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod system;
@@ -52,6 +83,10 @@ impl Preparations {
 
     pub(super) fn turn(&self, app: u32) -> Option<u64> {
         self.active.get(&app).map(|job| job.turn)
+    }
+
+    pub(super) fn accepts_abort(&self, app: u32, turn: u64, issued: u64) -> bool {
+        self.active.get(&app).is_some_and(|p| p.issued != 0 && issued > p.issued && turn == p.turn)
     }
 
     // Queued work cannot keep an abandoned launch alive.
@@ -207,6 +242,26 @@ impl<T> Gate<T> {
         let Route::Scoped(target) = &mut self.route else {
             return Action::Legacy;
         };
+        Self::take(target, id, current, self.since, &self.live, &mut self.sent, None)
+    }
+
+    /// This is not an ordinary Stop with a fabricated post-start issue stamp.
+    /// The consuming caller has matched the pending worker and a fresh,
+    /// directly owned window. A normal cancellation never creates this permit.
+    pub(super) fn abort(&mut self, intent: PendingAbort, current: Option<u32>, first: Instant, now: Instant) -> Action<T>
+    where T: Owned {
+        let deadline = (first + FIRST_FRAME_LIMIT).min(intent.deadline());
+        if first < intent.at || now < first || now >= deadline || self.sent || self.since == 0
+            || !self.current(self.since) || !intent.run.upgrade().is_some_and(|w| !w.load(Ordering::Acquire)) {
+            return Action::Ignore;
+        }
+        let Route::Scoped(target) = &mut self.route else { return Action::Ignore; };
+        Self::take(target, intent.app, current, self.since, &self.live, &mut self.sent, Some(deadline))
+    }
+
+    fn take(target: &mut Option<T>, id: u32, current: Option<u32>, serial: u64,
+        live: &Arc<Mutex<bool>>, sent: &mut bool, deadline: Option<Instant>) -> Action<T>
+    where T: Owned {
         if current != Some(id) {
             return Action::Ignore;
         }
@@ -216,10 +271,10 @@ impl<T> Gate<T> {
             return Action::Unverified;
         }
         let Some(scope) = target.take() else { return Action::Unverified };
-        self.sent = true;
+        *sent = true;
         Action::Run(Request {
-            serial: self.since,
-            live: Arc::downgrade(&self.live),
+            serial, deadline,
+            live: Arc::downgrade(live),
             scope,
         })
     }
@@ -233,6 +288,7 @@ impl<T> Drop for Gate<T> {
 
 pub(super) struct Request<T> {
     pub(super) serial: u64,
+    deadline: Option<Instant>,
     live: Weak<Mutex<bool>>,
     scope: T,
 }
@@ -241,6 +297,7 @@ impl<T: Owned> Request<T> {
     /// Pin the entire snapshot before sending anything. Never follow a
     /// replacement PID. Only proven exits can shrink the original set.
     pub(super) fn send(self) -> Result<bool, ()> {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) { return Err(()); }
         if !self.live.upgrade().is_some_and(|live| live.lock().is_ok_and(|v| *v)) {
             return Ok(false);
         }
@@ -312,6 +369,7 @@ impl<T: Owned> Request<T> {
                 return Ok(false);
             }
             // Only this bounded syscall shares a lock with retirement.
+            if self.deadline.is_some_and(|d| Instant::now() >= d) { return Err(()); }
             self.scope.terminate(handle)?;
             sent = true;
         }
@@ -524,6 +582,79 @@ mod tests {
             panic!("expected authorized request")
         };
         job
+    }
+
+    fn ticket(run: &Arc<std::sync::atomic::AtomicBool>) -> crate::LaunchAbortTicket {
+        crate::LaunchAbortTicket {
+            app: 11, owner: 23, run: Arc::downgrade(run),
+            claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn w130_pending_abort_requires_original_owner_worker_turn_and_one_user_action() {
+        let mut prep = Preparations::default();
+        let issued = order();
+        prep.begin(11, 7, issued);
+        assert!(!prep.accepts_abort(11, 7, issued));
+        assert!(!prep.accepts_abort(11, 8, order()));
+        assert!(prep.accepts_abort(11, 7, order()));
+        let run = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t = ticket(&run);
+        let now = Instant::now();
+        assert!(PendingAbort::arm(&t, 24, 7, &run, now).is_none());
+        assert!(PendingAbort::arm(&t, 23, 7, &other, now).is_none());
+        let intent = PendingAbort::arm(&t, 23, 7, &run, now).unwrap();
+        assert!(PendingAbort::arm(&t.clone(), 23, 7, &run, now).is_none());
+        assert!(intent.current(11, 23, 7, Some(&run)));
+        assert!(!intent.current(11, 23, 8, Some(&run)));
+        assert!(!intent.current(11, 23, 7, Some(&other)));
+        assert!(!intent.current(12, 23, 7, Some(&run)));
+        assert!(!intent.current(11, 24, 7, Some(&run)));
+        assert!(!intent.current(11, 23, 7, None));
+        run.store(true, Ordering::Release);
+        assert!(PendingAbort::arm(&ticket(&run), 23, 7, &run, now).is_none());
+    }
+
+    #[test]
+    fn w130_deferred_abort_only_on_fresh_verified_window_and_scoped_gate() {
+        let run = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let now = Instant::now();
+        let begin = || PendingAbort::arm(&ticket(&run), 23, 7, &run, now).unwrap();
+        let f = Fake::new(Fault::None);
+        let mut gate = f.start();
+        let first = now + Duration::from_secs(92);
+        assert!(matches!(Gate::<Fake>::legacy().abort(begin(), Some(11), first, first), Action::Ignore));
+        assert!(matches!(Gate::<Fake>::game(None).abort(begin(), Some(11), first, first), Action::Unverified));
+        assert!(matches!(gate.abort(begin(), Some(12), first, first), Action::Ignore));
+        assert!(matches!(gate.abort(begin(), Some(11), first, first + FIRST_FRAME_LIMIT), Action::Ignore));
+        assert!(matches!(gate.abort(begin(), Some(11), now + ABORT_WAIT, now + ABORT_WAIT), Action::Ignore));
+        assert!(f.0.borrow().sent.is_empty());
+        let Action::Run(job) = gate.abort(begin(), Some(11), first, first) else { panic!("missing stop") };
+        assert!(matches!(gate.abort(begin(), Some(11), first, first), Action::Ignore));
+        assert_eq!(job.send(), Ok(true));
+        assert_eq!(f.0.borrow().sent, [(31, 480), (42, 540)]);
+    }
+
+    #[test]
+    fn w130_deferred_abort_drops_queued_or_retired_request_without_signalling() {
+        let run = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let now = Instant::now();
+        let f = Fake::new(Fault::None);
+        for expired in [false, true] {
+            let mut gate = f.start();
+            let intent = PendingAbort::arm(&ticket(&run), 23, 7, &run, now).unwrap();
+            let Action::Run(mut job) = gate.abort(intent, Some(11), now, now) else { panic!("missing stop") };
+            if expired {
+                job.deadline = Some(now);
+                assert_eq!(job.send(), Err(()));
+            } else {
+                gate.revoke();
+                assert_eq!(job.send(), Ok(false));
+            }
+            assert!(f.0.borrow().sent.is_empty());
+        }
     }
 
     #[test]

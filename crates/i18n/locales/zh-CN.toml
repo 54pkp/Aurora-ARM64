@@ -2803,6 +2803,8 @@
 "Managed" = "已接管"
 "Unmanaged" = "未接管"
 "Stopped" = "已停止"
+"Stop requested. Waiting to verify the game window." = "已请求停止，正在核实游戏窗口。"
+"The game may still start. If it does, use Stop Game." = "游戏仍可能启动。若已启动，请选择“停止游戏”。"
 "Running without governor" = "运行中，未接管"
 "Frame generation {fg} · Vela NPU {vela}" = "补帧引擎{fg} · Vela NPU 服务{vela}"
 "The original panel says Max locks voltage and prevents sleep. Version 0.1.1 actually permits sleep." = "原面板将 Max 标为锁定电压并禁止休眠，实际 0.1.1 版仍允许休眠。"

@@ -165,6 +165,36 @@ impl VerifyQaRequest {
     pub fn belongs_to(self, epoch: VerifyQaEpoch) -> bool { self.epoch == epoch }
 }
 
+/// A receipt for a single dispatched local worker. Neither an AppID nor a
+/// cached launch mode can reconstruct it, and it cannot keep a game alive.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+pub struct LaunchAbortTicket {
+    app: AppId,
+    owner: SteamId,
+    run: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl std::fmt::Debug for LaunchAbortTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LaunchAbortTicket")
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl LaunchAbortTicket {
+    pub fn matches(&self, app: AppId, owner: SteamId) -> bool {
+        self.app == app && self.owner == owner && owner != 0 && self.run.strong_count() > 0
+            && !self.claimed.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug)]
+pub enum LaunchAbortStatus { Waiting, Unavailable, Stopped }
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -213,6 +243,9 @@ pub enum Command {
     /// Cancel this preparation only. Never turn a late click into a game stop.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CancelLaunch { app_id: AppId },
+    /// Explicit Abort Game on the currently displayed local launch stage.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    AbortPendingLaunch(LaunchAbortTicket),
     /// Close a running game (and the processes it started).
     StopGame { app_id: AppId },
     /// For developers: let a game started by hand (a debugger, a test probe)
@@ -564,6 +597,8 @@ impl std::fmt::Debug for Command {
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::CancelLaunch { app_id } => f.debug_struct("CancelLaunch").field("app_id", app_id).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::AbortPendingLaunch(_) => f.write_str("AbortPendingLaunch"),
             Command::StopGame { app_id } => f.debug_struct("StopGame").field("app_id", app_id).finish(),
             Command::AttachGame { app_id, install_dir } => f.debug_struct("AttachGame").field("app_id", app_id).field("install_dir", install_dir).finish(),
             Command::JoinRunningGame { app_id, friend, connect } => f.debug_struct("JoinRunningGame").field("app_id", app_id).field("friend", friend).field("connect", connect).finish(),
@@ -807,6 +842,10 @@ pub enum Event {
     AppNames(Vec<(AppId, String)>),
     /// A game has been asked to launch and is preparing (workshop/cloud/host startup).
     GameLaunching { app_id: AppId },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    LaunchAbortReady(LaunchAbortTicket),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    LaunchAbortStatus { app_id: AppId, status: LaunchAbortStatus },
     /// Only a pending launch was cancelled. No assertion about process exit.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LaunchCancelled { app_id: AppId },

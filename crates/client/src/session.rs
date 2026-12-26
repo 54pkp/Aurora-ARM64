@@ -1234,7 +1234,7 @@ impl Queued {
             crate::download::held::ticket()
         } else if matches!(command,
             Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
-            | Command::CancelLaunch { .. } | Command::StopGame { .. }
+            | Command::CancelLaunch { .. } | Command::AbortPendingLaunch(_) | Command::StopGame { .. }
         ) { odin_stop::order() } else { 0 };
         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
         let issued = 0u64;
@@ -1561,6 +1561,8 @@ enum LaunchUpdate {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     StopFailed(u64),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    AbortExpired(std::sync::Weak<std::sync::atomic::AtomicBool>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Observed(odin_observer::Receipt),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Scoped(odin_observer::RunUpdate),
@@ -1572,6 +1574,19 @@ enum LaunchUpdate {
     Exited(Option<std::path::PathBuf>),
 }
 type LaunchTx = mpsc::UnboundedSender<(AppId, LaunchUpdate)>;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn send_verified_stop(app_id: AppId, job: odin_stop::Request<StopScope>,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>, tx: LaunchTx) {
+    tokio::task::spawn_blocking(move || {
+        let serial = job.serial;
+        match job.send() {
+            Ok(true) => flag.store(true, std::sync::atomic::Ordering::Release),
+            Ok(false) => {}
+            Err(()) => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
+        }
+    });
+}
 
 // Preserve the exact request and worker identity until the session retires
 // its reservation. Dropping a queued task must never count as success.
@@ -5864,6 +5879,10 @@ async fn online(
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut preparations = odin_stop::Preparations::default();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut abort: Option<odin_stop::PendingAbort> = None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut stopping = HashMap::<AppId, u64>::new();
     // Installers, Workshop and shaders keep independent worker identities.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<StepMessage<()>>();
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<StepMessage<Sink>>();
@@ -6745,6 +6764,37 @@ async fn online(
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::AbortPendingLaunch(ticket)) => {
+                    let app_id = ticket.app;
+                    // The launch may have completed while B was queued. Never
+                    // convert that race, a stale popup or another login to Stop.
+                    let Some(worker) = st.stop_flags.get(&app_id) else { continue };
+                    if !ticket.matches(app_id, st.me) || !ticket.run.ptr_eq(&std::sync::Arc::downgrade(worker)) {
+                        continue;
+                    }
+                    if abort.as_ref().is_some_and(|a| a.current(app_id, st.me, st.cloud_turn, Some(worker))) {
+                        continue;
+                    }
+                    if st.playing.is_some() || st.running.len() != 1 || !st.running.contains_key(&app_id)
+                        || !st.pending_play.contains(&app_id) || st.stop_routes.contains_key(&app_id)
+                        || !preparations.accepts_abort(app_id, st.cloud_turn, issued) {
+                        sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Unavailable });
+                        continue;
+                    }
+                    let Some(intent) = odin_stop::PendingAbort::arm(&ticket, st.me, st.cloud_turn,
+                        worker, std::time::Instant::now()) else { continue };
+                    let tx = exit_tx.clone();
+                    let until = intent.deadline();
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(until.into()).await;
+                        let _ = tx.send((app_id, LaunchUpdate::AbortExpired(ticket.run)));
+                    });
+                    // Keep observing normally. Do not set the old cancellation
+                    // bit, retire the launch, or claim any process has exited.
+                    abort = Some(intent);
+                    sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Waiting });
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(Command::CancelLaunch { app_id } | Command::StopGame { app_id })
                     if !st.stop_routes.contains_key(&app_id) =>
                 {
@@ -6785,15 +6835,7 @@ async fn online(
                             }
                             odin_stop::Action::Run(job) => {
                                 let Some(flag) = st.stop_flags.get(&app_id).cloned() else { continue };
-                                let tx = exit_tx.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    let serial = job.serial;
-                                    match job.send() {
-                                        Ok(true) => flag.store(true, std::sync::atomic::Ordering::Release),
-                                        Ok(false) => {}
-                                        Err(()) => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
-                                    }
-                                });
+                                send_verified_stop(app_id, job, flag, exit_tx.clone());
                                 // Only the normal observer may declare the game closed.
                                 continue;
                             }
@@ -7895,9 +7937,16 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut clean_exit = false;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut abort_window = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let update = match update {
                     LaunchUpdate::Scoped(receipt) => {
                         let pending = st.pending_play.contains(&app_id) && st.running.contains_key(&app_id);
+                        if pending && st.playing.is_none() && st.running.len() == 1
+                            && preparations.turn(app_id) == Some(st.cloud_turn)
+                            && abort.as_ref().is_some_and(|a| a.current(app_id, st.me, st.cloud_turn, st.stop_flags.get(&app_id))) {
+                            abort_window = receipt.abort_window(app_id);
+                        }
                         let Some(update) = receipt.take_for(app_id, st.stop_flags.get(&app_id), pending, st.playing) else { continue };
                         update
                     }
@@ -7931,8 +7980,18 @@ async fn online(
                         continue;
                     }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::AbortExpired(run) => {
+                        if abort.as_ref().is_some_and(|a| a.app == app_id && a.deadline() <= std::time::Instant::now())
+                            && st.stop_flags.get(&app_id).is_some_and(|w| run.ptr_eq(&std::sync::Arc::downgrade(w))) {
+                            abort = None;
+                            sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Unavailable });
+                        }
+                        continue;
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     LaunchUpdate::StopFailed(serial) => {
                         if st.playing == Some(app_id) && st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)) {
+                            stopping.remove(&app_id);
                             sink(Event::Error(odin_stop::FAILED.into()));
                         }
                         continue;
@@ -7949,6 +8008,18 @@ async fn online(
                             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                             let _ = target;
                             st.confirm_play(app_id, sink);
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            if let Some(intent) = abort.take_if(|a| a.app == app_id)
+                                .filter(|a| a.current(app_id, st.me, st.cloud_turn, st.stop_flags.get(&app_id))) {
+                                if let (Some(first), Some(gate), Some(flag)) = (abort_window,
+                                    st.stop_routes.get_mut(&app_id), st.stop_flags.get(&app_id))
+                                    && let odin_stop::Action::Run(job) = gate.abort(intent, st.playing, first, std::time::Instant::now()) {
+                                    stopping.insert(app_id, job.serial);
+                                    send_verified_stop(app_id, job, flag.clone(), exit_tx.clone());
+                                } else {
+                                    sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Unavailable });
+                                }
+                            }
                         }
                         continue;
                     }
@@ -7971,6 +8042,23 @@ async fn online(
                 };
                 if st.running.remove(&app_id).is_none() {
                     continue;
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    let requested = abort.take_if(|a| a.app == app_id)
+                        .filter(|a| a.current(app_id, st.me, st.cloud_turn, st.stop_flags.get(&app_id)));
+                    let observed = stopping.remove(&app_id)
+                        .is_some_and(|serial| st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)));
+                    if observed || requested.is_some() {
+                        sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Stopped });
+                    }
+                    if requested.is_some() && st.pending_play.contains(&app_id) {
+                        // This worker ended without a verified game start.
+                        if let Some(flag) = st.stop_flags.get(&app_id) {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        sink(Event::LaunchCancelled { app_id });
+                    }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 st.stop_routes.remove(&app_id);
@@ -10594,6 +10682,10 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(probe) = probe {
             self.pending_play.insert(app_id);
+            sink(Event::LaunchAbortReady(crate::LaunchAbortTicket {
+                app: app_id, owner: self.me, run: std::sync::Arc::downgrade(&stop_flag),
+                claimed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }));
             tokio::task::spawn_blocking(move || probe.wait(child, &stop_flag, &tx));
             return Ok(());
         }

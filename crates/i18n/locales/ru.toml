@@ -2936,6 +2936,8 @@
 "Managed" = "Под управлением"
 "Unmanaged" = "Без управления"
 "Stopped" = "Остановлено"
+"Stop requested. Waiting to verify the game window." = "Запрошена остановка. Идёт проверка окна игры."
+"The game may still start. If it does, use Stop Game." = "Игра всё ещё может запуститься. В этом случае выберите «Остановить игру»."
 "Running without governor" = "Работает без регулятора"
 "Frame generation {fg} · Vela NPU {vela}" = "Генерация кадров · {fg} · NPU Vela · {vela}"
 "The original panel says Max locks voltage and prevents sleep. Version 0.1.1 actually permits sleep." = "По описанию на исходной панели режим «Максимум» фиксирует напряжение и запрещает сон. На деле версия 0.1.1 разрешает переход в сон."

@@ -1017,6 +1017,9 @@ impl State {
             Event::GameLaunching { app_id } => {
                 self.launching = Some(*app_id);
             }
+            // These receipts are not game lifecycle events.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::LaunchAbortReady(_) | Event::LaunchAbortStatus { .. } => {}
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Event::LaunchCancelled { app_id } => {
                 if self.launching == Some(*app_id) {

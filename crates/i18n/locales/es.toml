@@ -2827,6 +2827,8 @@
 "Managed" = "Gestionado"
 "Unmanaged" = "Sin gestionar"
 "Stopped" = "Detenido"
+"Stop requested. Waiting to verify the game window." = "Se ha solicitado detener el juego. Verificando la ventana del juego."
+"The game may still start. If it does, use Stop Game." = "El juego aún podría iniciarse. Si lo hace, selecciona «Detener juego»."
 "Running without governor" = "En ejecución sin regulador"
 "Frame generation {fg} · Vela NPU {vela}" = "Generación de fotogramas · {fg} · NPU de Vela · {vela}"
 "The original panel says Max locks voltage and prevents sleep. Version 0.1.1 actually permits sleep." = "El panel original indica que el modo Máximo fija el voltaje e impide el reposo. La versión 0.1.1 sí permite el reposo."
