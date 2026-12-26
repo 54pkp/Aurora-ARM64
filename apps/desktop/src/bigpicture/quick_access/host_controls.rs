@@ -51,9 +51,12 @@ fn host_level(
     let glyph = super::QamLevelGlyph::for_host_level(key, icon);
     let rail = if current.is_some() && glyph.is_some() { super::QamSliderRail::KnownHostLevel }
         else { super::QamSliderRail::Standard };
-    let bar = super::paint_steam_sp_slider_row(rows.ui.painter(), rect, glyph, None, label, value_text,
+    let bar = super::paint_steam_sp_slider_row_with_focus(rows.ui.painter(), rect, glyph, None, label, value_text,
         f32::from(current.unwrap_or(0)) / 100.0, hit.as_ref().is_some_and(|h| h.focused),
-        rows.s, &SteamSkinPalette::steam_deck_dark(), rail);
+        rows.s, &SteamSkinPalette::steam_deck_dark(), rail,
+        (rows.active && rows.ui.is_enabled()).then_some(super::primitives::SpSliderFocus {
+            id: item, animate: hit.is_some() && rect.intersects(rows.clip),
+        }));
     let visible = rect.intersect(rows.clip);
     let hit = hit.filter(|_| rows.active && visible.is_positive())?;
     let dragging = rows.ui.rect_contains_pointer(visible) && rows.ui.input(|i| i.pointer.primary_down());
@@ -74,6 +77,47 @@ fn host_level(
     }
     let pct = (i32::from(current?) + 5 * delta.signum()).clamp(i32::from(minimum), 100) as u8;
     Some(pct).filter(|pct| Some(*pct) != current)
+}
+
+#[test]
+fn w120_mt39_muted_host_readout_keeps_its_step_and_focus_on_the_live_painter() {
+    use super::{Focus, Id, Place, Rangef, SpPalette, Theme};
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+        super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 520.0));
+    let theme = Theme::daylight();
+    let mut focus = Focus::default();
+    let mut frame = |time, target, writable| {
+        let mut change = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(time), ..Default::default()
+        }, |ui| {
+            focus.current = Some(qa_id(target));
+            focus.begin(ui, None, false);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: screen, span: Rangef::new(120.0, 450.0),
+                y: 150.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+            };
+            let step = Step { item: Some(qa_id("volume")), delta: 1 };
+            change = host_level(&mut rows, step, "volume", icons::SPEAKER_X, "Volume",
+                Some(50), 0, writable, Some("Muted"));
+        });
+        out.textures_delta.clear();
+        let knob = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG && c.center.x > 200.0 => Some((c.center, c.radius)),
+            _ => None,
+        }).expect("muted volume knob");
+        (knob, change)
+    };
+    let (rest, disabled) = frame(1.0, "no-focus", false);
+    assert_eq!(disabled, None);
+    let (live, step) = frame(1.01, "volume", true);
+    assert_eq!(live.0, rest.0);
+    assert!((live.1 / rest.1 - 1.4).abs() < 0.001);
+    assert_eq!(step, Some(55));
+    assert_eq!(frame(1.22, "volume", true).0, rest);
 }
 
 #[test]
