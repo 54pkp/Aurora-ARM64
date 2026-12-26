@@ -152,6 +152,15 @@ class Results(unittest.TestCase):
             "bigpicture::qa_state::w114_downloads_observation_tests::w122_downloads_staging_refuses_sibling_discarded_hidden_late_and_foreign_frames",
             "bigpicture::qa_state::w114_downloads_observation_tests::w122_query_origin_rejects_foreign_covered_and_unadmitted_pages",
             "bigpicture::qa_state::w114_downloads_observation_tests::w122_query_origin_keeps_first_visible_pass_and_edges_only",
+            "qa_present::tests::w123_clock_detail_requires_literal_opt_in_and_live_domain",
+            "qa_present::tests::w123_earlier_request_bracket_does_not_rescue_invalid_legacy_presentation",
+            "bigpicture::screens::library_search_entry::qa_tools::tests::w123_tools_only_fixed_owned_nonhidden_empty_query_source",
+            "bigpicture::screens::library_search_entry::qa_tools::tests::w123_tools_retained_shapes_not_occluded_mutated_or_duplicated",
+            "bigpicture::screens::library_search_entry::qa_tools::tests::w123_tools_final_root_and_discard",
+            "bigpicture::screens::library_search_entry::qa_tools::tests::w123_tools_dedup_visit_and_axis",
+            "bigpicture::steam_ui::game_menus::qa_tool_properties::tests::w123_properties_record_not_root_fallback",
+            "bigpicture::steam_ui::game_menus::qa_tool_properties::tests::w123_properties_retained_root_only",
+            "bigpicture::steam_ui::game_menus::qa_tool_properties::tests::w123_properties_edges_and_phase_binding",
         ):
             self.assertEqual(gate.REQUIRED["aurora"].count(name), 1, name)
 
