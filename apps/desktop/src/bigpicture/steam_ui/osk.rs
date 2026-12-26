@@ -415,12 +415,16 @@ pub(crate) fn paint_host_cap_with_shine(
     // Shift and Caps work unchanged; the Emoji Delete cap also carries FaceX.
     let idle_edit_caption = ordinary_reference && !focused && !touched
         && idle_reference_modifier_key(&cap, i18n::steam_loc_or);
-    // Heavy maps Proportional and Medium to bold. Use the theme's dedicated
-    // 400-weight family only for these idle edits. Bare font contexts/headless
-    // fixtures may not register it: never request an unknown named family.
-    let regular = idle_edit_caption.then(ui::theme::regular)
+    // Both stock Latin and Pinyin plain-letter faces use 16 CSS / 400. In
+    // Heavy, Proportional is bold; opt into Regular for those plain characters
+    // as well as idle edit captions. Keep the separately calibrated dual-label
+    // stack, icon badges, compact IME, active modifiers and custom skins intact.
+    let plain_character = ordinary_character && cap.secondary_label.is_none() && cap.badge.is_none();
+    let regular_caption = idle_edit_caption || plain_character;
+    // Bare egui/headless contexts may not have installed the named family.
+    let regular = regular_caption.then(ui::theme::regular)
         .filter(|family| p.fonts_mut(|fonts| fonts.families().contains(family)));
-    let font = |size| if idle_edit_caption {
+    let font = |size| if regular_caption {
             regular.as_ref().map(|family| egui::FontId::new(size, family.clone())).unwrap_or_else(|| w::font(size))
         } else if ordinary_character || spacebar_caption { w::font(size) }
         else if shift_bold { w::font_bold(size) }
@@ -892,7 +896,13 @@ mod tests {
             ("Shift",Modifier,lt,true,false,false,&default,w::font_medium(12.0)),
             ("Shift",Modifier,lt,false,false,false,&other,w::font_semibold(14.0)),
             ("Delete",Modifier,x,false,false,false,&default,w::font_medium(12.0)),
-            ("q",Character,None,false,false,false,&default,w::font(16.0)),
+            // W118: the source DOM has the same 16px/400 plain q/a faces
+            // on both layouts. Focus/touch must not bring back Heavy's 700.
+            ("q",Character,None,false,false,false,&default,egui::FontId::new(16.0,regular.clone())),
+            ("a",Character,None,false,true,false,&default,egui::FontId::new(16.0,regular.clone())),
+            ("Q",Character,None,false,false,true,&default,egui::FontId::new(16.0,regular.clone())),
+            ("a",Character,None,true,false,false,&default,w::font_semibold(20.0)),
+            ("q",Character,None,false,false,false,&other,w::font_semibold(20.0)),
         ] {
             let rect=Rect::from_min_size(pos2(40.0,200.0),vec2(192.0,if compact {24.0}else{44.0}));
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|egui_ui| {
@@ -940,10 +950,14 @@ mod tests {
             assert!(!p.fonts_mut(|f|f.families().contains(&ui::theme::regular())));
             paint_host_cap(p,rect,SteamOskHostKey{label:"Tab",secondary_label:None,badge:None,kind:SteamOskKeyKind::Modifier,compact_ime_face:false},
                 &OskSkinColors::default(),false,false,None,false,1.0);
+            paint_host_cap(p,rect.translate(vec2(0.0,-48.0)),SteamOskHostKey{label:"q",secondary_label:None,badge:None,kind:SteamOskKeyKind::Character,compact_ime_face:false},
+                &OskSkinColors::default(),false,false,None,false,1.0);
         });
         out.textures_delta.clear();
-        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Tab"
-            && t.galley.job.sections.first().is_some_and(|section|section.format.font_id==w::font(12.0)))));
+        for (label,expected) in [("Tab",w::font(12.0)),("q",w::font(16.0))] {
+            assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label
+                && t.galley.job.sections.first().is_some_and(|section|section.format.font_id==expected))));
+        }
     }
 
     #[test]
@@ -969,10 +983,38 @@ mod tests {
             p.fonts_mut(|f|assert_eq!(f.definitions().families[&family].first().map(String::as_str),Some("custom-regular")));
             paint_host_cap(p,rect,SteamOskHostKey{label:"Tab",secondary_label:None,badge:None,kind:SteamOskKeyKind::Modifier,compact_ime_face:false},
                 &OskSkinColors::default(),false,false,None,false,1.0);
+            paint_host_cap(p,rect.translate(vec2(0.0,-48.0)),SteamOskHostKey{label:"a",secondary_label:None,badge:None,kind:SteamOskKeyKind::Character,compact_ime_face:false},
+                &OskSkinColors::default(),false,false,None,false,1.0);
         });
         out.textures_delta.clear();
-        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Tab"
-            && t.galley.job.sections.first().is_some_and(|section|section.format.font_id==expected))));
+        for (label,expected) in [("Tab",expected),("a",egui::FontId::new(16.0,family))] {
+            assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label
+                && t.galley.job.sections.first().is_some_and(|section|section.format.font_id==expected))));
+        }
+    }
+
+    #[test]
+    fn w118_osk_plain_regular_does_not_change_heavy_dual_legends_or_the_unlabeled_space() {
+        let ctx=egui::Context::default();
+        ui::install_fonts_for_theme(&ctx,false,ui::WeightPreset::Heavy,None);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(480.0,300.0));
+        let rect=Rect::from_min_size(pos2(24.0,100.0),vec2(84.5,44.0));
+        let colors=OskSkinColors::default();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|egui_ui| {
+            let p=egui_ui.painter();
+            paint_host_cap(p,rect,SteamOskHostKey{label:"1",secondary_label:Some("!"),badge:None,kind:SteamOskKeyKind::Character,compact_ime_face:false},
+                &colors,false,false,None,false,1.0);
+            paint_host_cap(p,rect.translate(vec2(0.0,48.0)),SteamOskHostKey{label:"",secondary_label:None,badge:Some(SteamGlyph::FaceY),kind:SteamOskKeyKind::Character,compact_ime_face:false},
+                &colors,false,false,None,false,1.0);
+        });
+        out.textures_delta.clear();
+        for label in ["1","!"] {
+            let text=out.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.text()==label=>Some(t),_=>None})
+                .expect("both reference legends still paint");
+            assert!(text.galley.job.sections.iter().all(|s|s.format.font_id.family!=ui::theme::regular()));
+            assert!(rect.contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())));
+        }
+        assert!(!out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if !t.galley.text().is_empty() && t.pos.y>=rect.bottom()+4.0)));
     }
 
     #[test]
