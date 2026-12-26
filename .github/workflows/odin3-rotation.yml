@@ -8,6 +8,7 @@ on:
       - packaging/odin3/experiments/wlroots-0.20.2-rotation.patch
       - packaging/odin3/experiments/sway-1.12-text-input.patch
       - packaging/odin3/experiments/sway-1.12-presentation.patch
+      - packaging/odin3/experiments/sway-1.12-titleless-stack.patch
       - packaging/odin3/experiments/odin-present.h
       - tools/test-odin3-present-history.c
       - tools/test-odin3-touch-edges.c
@@ -65,6 +66,8 @@ jobs:
           ./test-present
           cp packaging/odin3/experiments/odin-present.h "sway-$SWAY_REV/include/sway/"
           patch --batch --fuzz=0 -p1 -d "sway-$SWAY_REV" < packaging/odin3/experiments/sway-1.12-presentation.patch
+          stack_patch="packaging/odin3/experiments/sway-1.12-titleless-stack.patch"
+          patch --batch --fuzz=0 -p1 -d "sway-$SWAY_REV" < "$stack_patch"
           meson setup sway-build "sway-$SWAY_REV" --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C sway-build
@@ -80,6 +83,15 @@ jobs:
           grep -F "libwlroots-0.20.so => $PWD/$name/" dependencies
           if grep 'not found' dependencies; then exit 1; fi
           "$name/sway" --version | grep -F '1.12'
+          # Bind the private-session switch to this exact binary. Keep the
+          # capability receipt outside the restricted rotation bundle.
+          grep -aFq 'AURORA_ODIN_SWAY_TITLELESS_STACKS' "$name/sway"
+          {
+            echo "sway_rev=$SWAY_REV"
+            echo "option=AURORA_ODIN_SWAY_TITLELESS_STACKS=1"
+            echo "default=off"
+            sha256sum "$stack_patch" "$name/sway" "$name/libwlroots-0.20.so"
+          } > "$name.titleless-stack.txt"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v7
@@ -88,6 +100,7 @@ jobs:
           path: |
             Odin3-Sway-Rotation-Lab.tar.gz
             Odin3-Sway-Rotation-Lab.tar.gz.sha256
+            Odin3-Sway-Rotation-Lab.titleless-stack.txt
           if-no-files-found: error
       - name: Compare independent touch and composition changes against the rotation build
         shell: bash

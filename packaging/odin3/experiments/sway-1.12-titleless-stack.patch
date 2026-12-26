@@ -1,0 +1,159 @@
+--- a/include/sway/tree/container.h
++++ b/include/sway/tree/container.h
+@@ -192,6 +192,10 @@
+  * Return the height of a regular title bar.
+  */
+ size_t container_titlebar_height(void);
++
++/* Odin private session only. "current" selects the committed scene tree. */
++void container_init_odin_titleless_stacks(void);
++bool container_odin_titleless_stack(struct sway_container *child, bool current);
+ 
+ void floating_calculate_constraints(int *min_width, int *max_width,
+ 		int *min_height, int *max_height);
+--- a/sway/main.c
++++ b/sway/main.c
+@@ -19,6 +19,7 @@
+ #include "sway/server.h"
+ #include "sway/swaynag.h"
+ #include "sway/desktop/transaction.h"
++#include "sway/tree/container.h"
+ #include "sway/tree/root.h"
+ #include "sway/ipc-server.h"
+ #include "ipc-client.h"
+@@ -224,6 +225,7 @@
+ 	"\n";
+ 
+ int main(int argc, char **argv) {
++	container_init_odin_titleless_stacks();
+ 	bool verbose = false, debug = false, validate = false, allow_unsupported_gpu = false;
+ 
+ 	char *config_path = NULL;
+--- a/sway/tree/container.c
++++ b/sway/tree/container.c
+@@ -2,6 +2,7 @@
+ #include <drm_fourcc.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <wayland-server-core.h>
+ #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
+ #include <wlr/types/wlr_linux_dmabuf_v1.h>
+@@ -772,6 +773,41 @@
+ 	}
+ }
+ 
++static bool odin_titleless_stacks;
++
++void container_init_odin_titleless_stacks(void) {
++	// Startup only. Do not propagate the private compositor option to clients.
++	const char *value = getenv("AURORA_ODIN_SWAY_TITLELESS_STACKS");
++	odin_titleless_stacks = value && strcmp(value, "1") == 0;
++	if (value) {
++		unsetenv("AURORA_ODIN_SWAY_TITLELESS_STACKS");
++	}
++}
++
++bool container_odin_titleless_stack(struct sway_container *child, bool current) {
++	if (!odin_titleless_stacks || config->border != B_NONE || !child) {
++		return false;
++	}
++	// Follow one snapshot only. A transient sibling or a missing app_id must
++	// never add a title row to every other window in this stack.
++	struct sway_container_state *state = current ? &child->current : &child->pending;
++	struct sway_workspace *ws = state->workspace;
++	if (!ws || !ws->name || strcmp(ws->name, "1") != 0 ||
++			(current ? ws->current.layout : ws->layout) != L_STACKED) {
++		return false;
++	}
++	while (state->parent) {
++		child = state->parent;
++		state = current ? &child->current : &child->pending;
++		if (state->layout != L_STACKED || state->workspace != ws) {
++			return false;
++		}
++	}
++	// An entire stacked subtree can itself float. Never change those.
++	list_t *tiling = current ? ws->current.tiling : ws->tiling;
++	return tiling && list_find(tiling, child) >= 0;
++}
++
+ size_t container_titlebar_height(void) {
+ 	return config->font_height + config->titlebar_v_padding * 2;
+ }
+--- a/sway/tree/arrange.c
++++ b/sway/tree/arrange.c
+@@ -202,8 +202,8 @@
+ 	}
+ 	for (int i = 0; i < children->length; ++i) {
+ 		struct sway_container *child = children->items[i];
+-		int parent_offset = child->view ?  0 :
+-			container_titlebar_height() * children->length;
++		int parent_offset = child->view || container_odin_titleless_stack(child, false)
++			? 0 : container_titlebar_height() * children->length;
+ 		child->pending.x = parent->x;
+ 		child->pending.y = parent->y + parent_offset;
+ 		child->pending.width = parent->width;
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -413,7 +413,8 @@
+ 			if (layout == L_TABBED) {
+ 				y_offset = container_titlebar_height();
+ 				con->pending.border_top = false;
+-			} else if (layout == L_STACKED) {
++			} else if (layout == L_STACKED &&
++					!container_odin_titleless_stack(con, false)) {
+ 				y_offset = container_titlebar_height() * siblings->length;
+ 				con->pending.border_top = false;
+ 			}
+--- a/sway/desktop/transaction.c
++++ b/sway/desktop/transaction.c
+@@ -330,6 +330,12 @@
+ 			title_bar_height = 0;
+ 		}
+ 
++		// Height zero disables every title scene node in arrange_title_bar,
++		// including inactive children, before any content is positioned.
++		if (children->length &&
++				container_odin_titleless_stack(children->items[0], true)) {
++			title_bar_height = 0;
++		}
+ 		int title_height = title_bar_height * children->length;
+ 
+ 		int y = 0;
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -553,10 +553,12 @@
+ static void get_deco_rect(struct sway_container *c, struct wlr_box *deco_rect) {
+ 	enum sway_container_layout parent_layout = container_parent_layout(c);
+ 	list_t *siblings = container_get_siblings(c);
+-	bool tab_or_stack = (parent_layout == L_TABBED || parent_layout == L_STACKED)
++	bool odin = container_odin_titleless_stack(c, false);
++	bool tab_or_stack = !odin && (parent_layout == L_TABBED || parent_layout == L_STACKED)
+ 		&& ((siblings && siblings->length > 1) || !config->hide_lone_tab);
++	enum sway_container_border border = odin ? c->pending.border : c->current.border;
+ 	if (((!tab_or_stack || container_is_floating(c)) &&
+-				c->current.border != B_NORMAL) ||
++				border != B_NORMAL) ||
+ 			c->pending.fullscreen_mode != FULLSCREEN_NONE ||
+ 			c->pending.workspace == NULL) {
+ 		deco_rect->x = deco_rect->y = deco_rect->width = deco_rect->height = 0;
+@@ -573,7 +575,7 @@
+ 	deco_rect->width = c->pending.width;
+ 	deco_rect->height = container_titlebar_height();
+ 
+-	if (!container_is_floating(c)) {
++	if (!odin && !container_is_floating(c)) {
+ 		if (parent_layout == L_TABBED) {
+ 			deco_rect->width = c->pending.parent
+ 				? c->pending.parent->pending.width / c->pending.parent->pending.children->length
+@@ -827,7 +829,8 @@
+ 		struct wlr_box deco_rect = {0, 0, 0, 0};
+ 		get_deco_rect(node->sway_container, &deco_rect);
+ 		size_t count = 1;
+-		if (container_parent_layout(node->sway_container) == L_STACKED) {
++		if (container_parent_layout(node->sway_container) == L_STACKED &&
++				!container_odin_titleless_stack(node->sway_container, false)) {
+ 			count = container_get_siblings(node->sway_container)->length;
+ 		}
+ 		box.y += deco_rect.height * count;
