@@ -487,6 +487,13 @@ impl Context {
                     return Err(Error::NotOwned);
                 }
                 save_at_for_mode(&locked.dir, self.owner, &file, self.strict_consent).map_err(|_| Error::Storage)?;
+                // The persisted row's provenance proves only shortcut ownership.
+                // Compatibility overrides live separately and may be deliberate
+                // user choices, including the installation tool's exact name.
+                // Do not infer pin ownership from appid, plugin, executable or
+                // tool equality. A future restoration requires a durable automatic
+                // write receipt (owner + row generation + previous/current value
+                // and revision), conditional restoration and persistence receipt.
                 Ok(Value::Bool(true))
             }
         }
@@ -2674,6 +2681,87 @@ mod tests {
         assert_eq!(store.execute(Operation::Reload).unwrap(), before);
         refresh_plugin_metadata(&mut mixed, "Armada Emulation", std::iter::empty());
         assert_eq!(mixed, vec![user, sibling]);
+    }
+
+    #[test]
+    fn w121_p04b_remove_preserves_unattributed_runtime_pins() {
+        use client::runtime_config::{AppRuntimeConfig, config_path_in, load_from, save_to};
+        // Every file in this regression is created beneath a fresh private test
+        // root. Never call the live compatibility setter (it may load the real
+        // config and update process-global preferences/cache).
+        let tmp = private_root();
+        let home = tmp.path();
+        let store = test_ctx(home, 42, "Armada Store");
+        let peer = test_ctx(home, 42, "Armada Emulation");
+        let foreign = test_ctx(home, 43, "Armada Store");
+        let rpc = |ctx: &Context, method, args: Value| {
+            parse_request_for_mode(method, &args, ctx.strict_consent).and_then(|op| ctx.execute(op))
+        };
+        let add = |ctx: &Context, name, exe| {
+            rpc(ctx, "add_shortcut", json!({"name": name, "exe": exe})).unwrap().as_u64().unwrap() as u32
+        };
+        let same_tool = add(&store, "Fixture same-name choice", "/home/deck/Games/TestA/base.apk");
+        let explicit_tool = add(&store, "Fixture other choice", "/home/deck/Games/TestB/base.apk");
+        let peer_id = add(&peer, "Fixture peer", "/usr/bin/flatpak");
+        let foreign_id = add(&foreign, "Fixture same-name choice", "/home/deck/Games/TestA/base.apk");
+        let pins = [
+            // Same as the installer's usual tool: no provenance to distinguish
+            // a prior or later explicit choice from an automatic pin.
+            (same_tool, "lepton_armada"),
+            (explicit_tool, "GE-Proton-fixture"),
+            (peer_id, "lepton_armada"), (foreign_id, "lepton_armada"),
+            (730, "@native"), // synthetic non-shortcut entry, never live app data
+        ];
+        let mut fixtures = Vec::new();
+        for (appid, tool) in pins {
+            let cfg = AppRuntimeConfig { compat_tool: Some(tool.into()), resolution_override: Some("1280x720".into()), ..Default::default() };
+            save_to(home, appid, &cfg).unwrap();
+            assert_eq!(load_from(home, appid).compat_tool.as_deref(), Some(tool));
+            let path = config_path_in(home, appid);
+            fixtures.push((appid, cfg, fs::read(&path).unwrap(), fs::metadata(&path).unwrap().modified().unwrap(), path));
+        }
+        let unchanged = || {
+            for (appid, cfg, bytes, mtime, path) in &fixtures {
+                assert_eq!(&load_from(home, *appid), cfg);
+                assert_eq!(&fs::read(path).unwrap(), bytes);
+                assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), *mtime);
+            }
+        };
+        let store_before = store.list_owned().unwrap();
+        let peer_before = peer.list_owned().unwrap();
+        let foreign_before = foreign.list_owned().unwrap();
+        let owner_file = home.join("decky-shortcuts").join(format!("{}.json", owner_hash(42)));
+        let owner_before = fs::read(&owner_file).unwrap();
+        let remove = |ctx: &Context, appid| rpc(ctx, "remove_shortcut", json!({"appid": appid}));
+        assert_eq!(remove(&peer, same_tool), Err(Error::NotOwned));
+        assert_eq!(remove(&foreign, same_tool), Err(Error::NotOwned));
+        assert_eq!(remove(&store, 730), Err(Error::Invalid));
+        assert_eq!(fs::read(&owner_file).unwrap(), owner_before);
+        assert_eq!(store.list_owned().unwrap(), store_before);
+        unchanged();
+
+        assert_eq!(remove(&store, same_tool), Ok(json!(true)));
+        // Fresh store readback, not the RPC's success boolean alone.
+        assert_eq!(store.list_owned().unwrap().iter().map(|r| r.appid).collect::<Vec<_>>(), vec![explicit_tool]);
+        assert_eq!(remove(&store, same_tool), Err(Error::NotOwned));
+        unchanged();
+        assert_eq!(remove(&store, explicit_tool), Ok(json!(true)));
+        assert!(store.list_owned().unwrap().is_empty());
+        assert_eq!(peer.list_owned().unwrap(), peer_before);
+        assert_eq!(foreign.list_owned().unwrap(), foreign_before);
+        unchanged();
+
+        // IDs are derived from shortcut identity and can be reused. A newly
+        // allocated row still cannot prove ownership of an existing pin.
+        let reused = add(&store, "Fixture same-name choice", "/home/deck/Games/TestA/base.apk");
+        assert_eq!(reused, same_tool);
+        unchanged();
+        // A failed store read cannot justify resetting a compatibility choice.
+        let invalid = b"synthetic malformed shortcut store";
+        fs::write(&owner_file, invalid).unwrap();
+        assert_eq!(remove(&store, reused), Err(Error::Storage));
+        assert_eq!(fs::read(&owner_file).unwrap(), invalid);
+        unchanged();
     }
 
     #[test]

@@ -515,6 +515,10 @@ impl Host {
                             }
                         }))
                     }
+                    // This generic RPC is also a legitimate explicit compatibility
+                    // choice. The setter records a value, not an install transaction,
+                    // previous value, owner or revision; equality with a later tool
+                    // name is not evidence that a removed shortcut owns this pin.
                     Ok(super::services::HostServiceAction::SetCompatTool { appid, tool_name }) => {
                         if read_only || isolated {
                             return Some(Box::pin(async { Err(t!("Permission denied")) }));
