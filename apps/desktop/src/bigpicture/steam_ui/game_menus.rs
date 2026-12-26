@@ -3704,6 +3704,82 @@ fn properties_column_move(
     }
 }
 
+// Only the installed-files Verify row can produce this QA witness. No
+// localized text, installation paths, user identifiers or key events.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifyFocus {
+    app_id: AppId,
+    enabled: bool,
+    busy: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn visible_verify_focus(
+    ui: &Ui, focus: &Focus, app_id: AppId, clip: Rect, busy: bool, activated: bool, authorized: bool,
+) -> Option<VerifyFocus> {
+    let ctx = ui.ctx();
+    if !authorized || activated || app_id == 0 || !ui.is_visible() || ui.opacity() < 0.99
+        || !super::super::handoff::focused(ctx)
+    { return None; }
+    let id = Id::unique(("bp-manage-verify", app_id));
+    if focus.current != Some(id) { return None; }
+    let (rect, Place::Page) = focus.focused()? else { return None };
+    let visible = clip.intersect(ui.clip_rect()).intersect(ctx.content_rect());
+    if !rect.is_finite() || !rect.is_positive() || !visible.contains(rect.center()) { return None; }
+    let response = ctx.read_response(id)?;
+    if response.layer_id != ui.layer_id() || !response.interact_rect.contains(rect.center()) {
+        return None;
+    }
+    Some(VerifyFocus { app_id, busy, enabled: ui.is_enabled() && response.enabled() && !busy })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn new_verify_focus(last: &mut Option<(u64, AppId)>, frame: u64, now: Option<VerifyFocus>) -> Option<VerifyFocus> {
+    let prior = last.take();
+    let row = now?;
+    *last = Some((frame, row.app_id));
+    if prior.is_some_and(|(n, app)| app == row.app_id && (n == frame || n.checked_add(1) == Some(frame))) {
+        return None;
+    }
+    Some(row)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn observe_verify_focus(ctx: &egui::Context, row: Option<VerifyFocus>) {
+    let installed = Id::unique("qa-verify-observer");
+    let key = Id::unique(("qa-verify-pending", ctx.viewport_id()));
+    let pass = ctx.cumulative_pass_nr();
+    let install = ctx.data_mut(|d| {
+        d.insert_temp(key, (pass, row));
+        if d.get_temp::<bool>(installed).unwrap_or(false) { return false; }
+        d.insert_temp(installed, true);
+        true
+    });
+    if !install { return; }
+    // Discarded layout passes and a hidden/retired page cannot arm QA.
+    ctx.on_end_pass("qa-verify-presented-focus", std::sync::Arc::new(|ui| {
+        let ctx = ui.ctx();
+        if ctx.will_discard() { return; }
+        let key = Id::unique(("qa-verify-pending", ctx.viewport_id()));
+        let prior = key.with("last");
+        let pass = ctx.cumulative_pass_nr();
+        let frame = ctx.cumulative_frame_nr();
+        let edge = ctx.data_mut(|d| {
+            let row = d.remove_temp::<(u64, Option<VerifyFocus>)>(key)
+                .filter(|(n, _)| *n == pass).and_then(|(_, row)| row);
+            let mut last = d.remove_temp::<(u64, AppId)>(prior);
+            let edge = new_verify_focus(&mut last, frame, row);
+            if let Some(last) = last { d.insert_temp(prior, last); }
+            edge
+        });
+        if let Some(row) = edge && client::session::qa_verify::enabled() {
+            tracing::info!(pid = std::process::id(), app_id = row.app_id, frame, target = "verify",
+                enabled = row.enabled, busy = row.busy, "QA_VERIFY_FOCUS");
+        }
+    }));
+}
+
 /// Authoritative SteamOS 2-Column Game Properties Multi-Tab Modal invoked from `manage::page()`
 /// when `bp.is_steam_skin()`. Reuses `manage` business/safety helpers (`manage/runtime_ui`,
 /// `manage/move_ui`, `manage/family_copy`, `manage/install`, `manage/progress`, `manage/retry`,
@@ -3722,6 +3798,11 @@ pub(crate) fn draw_properties(
     // Every return, including soundtrack and modal early exits, must retire
     // old readouts/entrances that this draw did not actually paint.
     let same_page = bp.page() == Page::GameManage(id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some((clip, busy, activated)) = drawn.verify && client::session::qa_verify::enabled() {
+        let row = visible_verify_focus(ui, &bp.focus, id, clip, busy, activated, same_page && !bp.in_game());
+        observe_verify_focus(ui.ctx(), row);
+    }
     if !drawn.performance || !same_page {
         retire_property_performance(ui.ctx());
     }
@@ -3739,6 +3820,8 @@ pub(crate) fn draw_properties(
 
 #[derive(Default)]
 struct PropertiesDrawn {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    verify: Option<(Rect, bool, bool)>,
     performance: bool,
     language: bool,
     dropdown: bool,
@@ -5509,6 +5592,10 @@ fn draw_properties_inner(
                         if op_busy { Some(t!("Busy")) } else { None }, false, s,
                     ).activated
                 };
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if has_manage_snapshot && g.app_id == id {
+                    drawn.verify = Some((clip, op_busy, verify_act));
+                }
                 if verify_act {
                     if op_busy {
                         manage::notify_locked(bp, f, manage::busy_message());
@@ -8106,6 +8193,55 @@ mod tests {
         bp.manage.clear_uninstall_review();
         bp.manage.refresh_if_needed(original.app_id, None, &[], false);
         assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, 7, original.app_id, Some(&original)));
+    }
+
+    #[test]
+    fn w121_verify_focus_requires_authorized_visible_registered_verify_action() {
+        // The regular test process has no admitted private transfer scope.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert!(!client::session::qa_verify::enabled());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(650.0, 72.0));
+        let app = 3029110u32;
+        let id = Id::unique(("bp-manage-verify", app));
+        let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+        ctx.run_ui(raw, |ui| {
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            focus.begin(ui, None, false);
+            assert!(visible_verify_focus(ui, &focus, app, screen, false, false, true).is_none());
+            assert!(!paint_properties_card_action(ui, &mut focus, id, rect, screen,
+                "Verify", None, Some("Verify"), false, 1.0));
+            let sample = |app, clip, busy, activated, authorized|
+                visible_verify_focus(ui, &focus, app, clip, busy, activated, authorized);
+            assert_eq!(sample(app, screen, false, false, true),
+                Some(VerifyFocus { app_id: app, enabled: true, busy: false }));
+            assert_eq!(sample(app, screen, true, false, true),
+                Some(VerifyFocus { app_id: app, enabled: false, busy: true }));
+            assert!(sample(app, screen, false, false, false).is_none());
+            assert!(sample(app, screen, false, true, true).is_none());
+            assert!(sample(app, Rect::NOTHING, false, false, true).is_none());
+            assert!(sample(app + 1, screen, false, false, true).is_none());
+            focus.current = Some(Id::unique(("bp-manage-browse", app)));
+            assert!(visible_verify_focus(ui, &focus, app, screen, false, false, true).is_none());
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w121_verify_focus_reports_once_per_visit_without_replaying_busy_changes() {
+        let row = VerifyFocus { app_id: 3029110, enabled: true, busy: false };
+        let mut last = None;
+        assert_eq!(new_verify_focus(&mut last, 3, Some(row)), Some(row));
+        assert_eq!(new_verify_focus(&mut last, 3, Some(row)), None);
+        assert_eq!(new_verify_focus(&mut last, 4, Some(VerifyFocus { enabled: false, busy: true, ..row })), None);
+        assert_eq!(new_verify_focus(&mut last, 5, Some(row)), None);
+        assert_eq!(new_verify_focus(&mut last, 6, None), None);
+        assert_eq!(new_verify_focus(&mut last, 7, Some(row)), Some(row));
+        assert_eq!(new_verify_focus(&mut last, 10, Some(row)), Some(row));
+        let other = VerifyFocus { app_id: 212680, ..row };
+        assert_eq!(new_verify_focus(&mut last, 11, Some(other)), Some(other));
     }
 
     #[test]

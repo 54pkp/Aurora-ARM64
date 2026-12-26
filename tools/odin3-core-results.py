@@ -132,6 +132,8 @@ REQUIRED = {
         "bigpicture::quick_access::decky::tests::w122_stock_store_picker_private_home_boundary",
         "bigpicture::quick_access::decky::tests::w122_stock_store_picker_rejects_linked_and_stale_rows",
         "builtin::library::w121_verify_ui_receipt_tests::w121_verify_ui_rejects_stale_empty_and_incomplete_reports",
+        "bigpicture::steam_ui::game_menus::tests::w121_verify_focus_requires_authorized_visible_registered_verify_action",
+        "bigpicture::steam_ui::game_menus::tests::w121_verify_focus_reports_once_per_visit_without_replaying_busy_changes",
         "bigpicture::qa_state::w114_downloads_observation_tests::w114_downloads_draw_pass_requires_the_original_retained_root",
         "bigpicture::qa_state::w114_downloads_observation_tests::w114_downloads_absence_is_not_empty_and_eight_fields_are_exact",
         "bigpicture::qa_state::w114_downloads_observation_tests::w114_downloads_retires_hidden_duplicate_transition_and_private_receipts",

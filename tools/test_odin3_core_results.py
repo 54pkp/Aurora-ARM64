@@ -143,6 +143,8 @@ class Results(unittest.TestCase):
             "bigpicture::quick_access::decky::tests::w122_stock_store_picker_private_home_boundary",
             "bigpicture::quick_access::decky::tests::w122_stock_store_picker_rejects_linked_and_stale_rows",
             "builtin::library::w121_verify_ui_receipt_tests::w121_verify_ui_rejects_stale_empty_and_incomplete_reports",
+            "bigpicture::steam_ui::game_menus::tests::w121_verify_focus_requires_authorized_visible_registered_verify_action",
+            "bigpicture::steam_ui::game_menus::tests::w121_verify_focus_reports_once_per_visit_without_replaying_busy_changes",
         ):
             self.assertEqual(gate.REQUIRED["aurora"].count(name), 1, name)
 
