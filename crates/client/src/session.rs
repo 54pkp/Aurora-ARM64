@@ -73,7 +73,7 @@ mod w36b_persona_wake_tests {
 // QA-only observation of the real VerifyFinished event and its UI consumer.
 // No paths, account identity, error strings, file names or manifest IDs enter
 // this channel. The public Event and its business handling are unchanged.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod qa_verify {
     use local::{manage::VerifyReport, odin_verify::{Outcome, classify}};
     use model::AppId;

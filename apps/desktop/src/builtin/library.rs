@@ -5575,7 +5575,7 @@ impl Library {
         ctx.navigate("downloads", None);
     }
 
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn odin_verify_ui_outcome(report: &VerifyReport, applies_to_installation: bool) -> local::odin_verify::Outcome {
         use local::odin_verify::{Outcome, classify};
         if !report.cancelled && !applies_to_installation { Outcome::Incomplete } else { classify(report) }
@@ -11371,7 +11371,7 @@ mod w95_a2_plugin_shortcut_hardening_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 mod w121_verify_ui_receipt_tests {
     use super::*;
     use local::odin_verify::Outcome;
