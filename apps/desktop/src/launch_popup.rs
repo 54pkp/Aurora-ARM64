@@ -856,14 +856,23 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     let pad_mode = app.bigpicture.effective_pad_mode(app.prefs.bigpicture_hints);
     let glyph_family = app.bigpicture.active_glyph_family(pad_mode);
     let swap_face_ink = active_pad_swap_face_ink(pad_mode);
+    // Evaluate once against this popup instance's clock. The footer, pointer
+    // action and B/Escape must all see exactly the same eligibility.
+    let steam_abort = steam_skin.then(|| steam_launch_abort(p, preparation, now));
+    if steam_abort == Some(SteamLaunchAbort::Delayed) {
+        let remaining = p.since + STEAM_ABORT_DELAY - now;
+        if remaining.is_finite() && remaining > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.min(STEAM_ABORT_DELAY)));
+        }
+    }
 
     let (moved, action) = {
         let Some(p) = app.launch_popup.as_mut() else { return };
         let preparing = matches!(p.stage, Stage::Launching);
-        let can_cancel = preparing && preparation == Preparation::Local;
-        let (moved, key_action) = if steam_skin {
+        let can_cancel = steam_abort.map_or(preparing && preparation == Preparation::Local, SteamLaunchAbort::can_cancel);
+        let (moved, key_action) = if let Some(abort) = steam_abort {
             let _ = p.focus.sync(can_cancel, frame);
-            (false, handle_steam_launch_input(ctx, can_cancel, focused, pad))
+            (false, handle_steam_launch_input(ctx, abort, focused, pad))
         } else {
             let armed = p.focus.sync(can_cancel, frame);
             let (mut moved, mut key_action) = if focused && pad.is_some() {
@@ -883,11 +892,12 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
             }
             (moved, key_action)
         };
-        let click_action = progress_card_scaled(
+        let click_action = progress_card_scaled_with_abort(
             ctx,
             &app.prefs.theme,
             p,
             preparation,
+            steam_abort,
             ProgressPresentation {
                 scale: s,
                 reduced_motion,
@@ -921,34 +931,70 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     ctx.request_repaint();
 }
 
-/// Returns `true` when `msg` represents an expired, duplicate, or cancelled
-/// launch/handoff request (`G03.04` / `G03.05` / `G04.06`) that should
-/// auto-dismiss any pending launch popup instead of blocking Big Picture focus.
-fn is_stale_or_cancelled_launch_error(msg: &str) -> bool {
-    let lower = msg.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    lower.contains("launch request expired")
-        || lower.contains("already handled")
-        || lower.contains("duplicate launch")
-        || lower.contains("launch cancelled")
-        || lower.contains("launch canceled")
-        || lower.contains("handoff cancelled")
-        || lower.contains("handoff canceled")
-        || lower.contains("handoff expired")
+/// Session receipts for a revoked launch tail and a genuinely stale request
+/// have different meanings. In particular the dispatched tail can still
+/// produce a verified late game window: never report it as already expired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchDismissNotice {
+    Cancelled,
+    CancelledPending,
+    Expired,
 }
 
-/// Auto-dismisses a stale/cancelled `LaunchPopup` when an expired/duplicate
-/// launch or handoff cancellation error arrives (`G03.04` / `G03.05` / `G04.06`).
-pub(crate) fn dismiss_if_stale_or_cancelled(app: &mut SteamApp, msg: &str) -> bool {
-    if !is_stale_or_cancelled_launch_error(msg) {
-        return false;
+impl LaunchDismissNotice {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Cancelled => t!("Game launch cancelled."),
+            Self::CancelledPending => t!("Launch cancelled. Close any open game window before trying again."),
+            Self::Expired => t!("Launch request expired or already handled."),
+        }
     }
-    if app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, Stage::Launching)) {
+}
+
+fn launch_dismiss_notice(msg: &str) -> Option<LaunchDismissNotice> {
+    use LaunchDismissNotice::*;
+    let lower = msg.trim().to_ascii_lowercase();
+    if lower.contains("launch cancelled. close any open game window before trying again.")
+        || lower.contains("launch canceled. close any open game window before trying again.")
+    {
+        Some(CancelledPending)
+    } else if lower.contains("launch request expired") || lower.contains("already handled")
+        || lower.contains("duplicate launch") || lower.contains("handoff expired")
+    {
+        Some(Expired)
+    } else if lower.contains("launch cancelled") || lower.contains("launch canceled")
+        || lower.contains("handoff cancelled") || lower.contains("handoff canceled")
+    {
+        Some(Cancelled)
+    } else {
+        None
+    }
+}
+
+fn is_stale_or_cancelled_launch_error(msg: &str) -> bool {
+    launch_dismiss_notice(msg).is_some()
+}
+
+/// Auto-dismiss a stale/cancelled popup and return the actual receipt's
+/// localized notice, rather than equating an accepted cancellation to expiry.
+fn should_dismiss_for_notice(steam_stage: bool, msg: &str) -> bool {
+    let text = msg.trim();
+    !steam_stage || !(text.eq_ignore_ascii_case("Game launch cancelled.")
+        || text.eq_ignore_ascii_case("Launch cancelled. Close any open game window before trying again."))
+}
+
+pub(crate) fn dismiss_if_stale_or_cancelled(app: &mut SteamApp, msg: &str) -> Option<LaunchDismissNotice> {
+    let notice = launch_dismiss_notice(msg)?;
+    // The Steam main-stage B action already closed its exact popup. A bare
+    // accepted-cancellation Error has no AppID/instance, so do not tear down
+    // a subsequently opened stage. Keep legacy/stale handling elsewhere.
+    let steam_stage = client::STANDALONE_ARM && app.bigpicture.active && app.bigpicture.is_steam_skin();
+    if should_dismiss_for_notice(steam_stage, msg)
+        && app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, Stage::Launching))
+    {
         app.launch_popup = None;
     }
-    true
+    Some(notice)
 }
 
 pub(crate) fn expire_progress(app: &mut SteamApp, now: f64) {
@@ -1095,12 +1141,47 @@ fn steam_launch_preparation(preparation: Preparation, app_id: AppId, playing: Op
     if playing == Some(app_id) { Preparation::Pending } else { preparation }
 }
 
-/// `B` / `Escape` aborts the local launch (`#Button_AbortGame` -> `ProgressAction::Cancel`)
-/// when cancellable, or dismisses cleanly when cancellation is unavailable.
-/// Directional/confirm keys are consumed without mutating launcher state underneath.
+const STEAM_ABORT_DELAY: f64 = 5.0;
+
+/// Official MainPanelAppRunning delays only its local abort affordance.
+/// This must not become Close during the initial delay. External, already
+/// running and non-cancellable preparations retain their prior close path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamLaunchAbort {
+    Delayed,
+    Enabled,
+    CloseOnly,
+}
+
+impl SteamLaunchAbort {
+    fn can_cancel(self) -> bool { self == Self::Enabled }
+    fn back_action(self) -> Option<ProgressAction> {
+        match self {
+            Self::Delayed => None,
+            Self::Enabled => Some(ProgressAction::Cancel),
+            Self::CloseOnly => Some(ProgressAction::Close),
+        }
+    }
+}
+
+fn steam_launch_abort(popup: &LaunchPopup, preparation: Preparation, now: f64) -> SteamLaunchAbort {
+    if matches!(popup.stage, Stage::Launching) && preparation == Preparation::Local {
+        let elapsed = now - popup.since;
+        if elapsed.is_finite() && elapsed >= STEAM_ABORT_DELAY {
+            SteamLaunchAbort::Enabled
+        } else {
+            SteamLaunchAbort::Delayed
+        }
+    } else {
+        SteamLaunchAbort::CloseOnly
+    }
+}
+
+/// B/Escape is consumed in all three states; directional/confirm keys never
+/// mutate the underlying launcher while this stage owns its input.
 fn handle_steam_launch_input(
     ctx: &egui::Context,
-    can_cancel: bool,
+    abort: SteamLaunchAbort,
     focused: bool,
     pad: Option<(i8, bool, bool)>,
 ) -> Option<ProgressAction> {
@@ -1121,11 +1202,7 @@ fn handle_steam_launch_input(
     };
     let pad_cancel = focused && pad.is_some_and(|(_, _, close)| close);
     if escape || pad_cancel {
-        Some(if can_cancel {
-            ProgressAction::Cancel
-        } else {
-            ProgressAction::Close
-        })
+        abort.back_action()
     } else {
         None
     }
@@ -1368,6 +1445,7 @@ fn progress_card(
     )
 }
 
+#[cfg(test)]
 fn progress_card_scaled(
     ctx: &egui::Context,
     t: &ui::Theme,
@@ -1375,16 +1453,28 @@ fn progress_card_scaled(
     preparation: Preparation,
     presentation: ProgressPresentation,
 ) -> Option<ProgressAction> {
+    let steam_abort = crate::bigpicture::is_steam_skin_ctx(ctx)
+        .then(|| steam_launch_abort(popup, preparation, ctx.input(|i| i.time)));
+    progress_card_scaled_with_abort(ctx, t, popup, preparation, steam_abort, presentation)
+}
+
+fn progress_card_scaled_with_abort(
+    ctx: &egui::Context,
+    t: &ui::Theme,
+    popup: &LaunchPopup,
+    preparation: Preparation,
+    steam_abort: Option<SteamLaunchAbort>,
+    presentation: ProgressPresentation,
+) -> Option<ProgressAction> {
     use egui::PointerButton::Primary;
 
-    let steam_skin = crate::bigpicture::is_steam_skin_ctx(ctx);
     let preparing = matches!(popup.stage, Stage::Launching);
-    let can_cancel = preparing && preparation == Preparation::Local;
     let focused = crate::bigpicture::handoff::focused(ctx);
 
-    if steam_skin {
-        return paint_steam_launch_stage(ctx, popup, can_cancel, focused, presentation);
+    if let Some(abort) = steam_abort {
+        return paint_steam_launch_stage(ctx, popup, abort.can_cancel(), focused, presentation);
     }
+    let can_cancel = preparing && preparation == Preparation::Local;
 
     let ProgressPresentation { scale: s, reduced_motion, focused_action, .. } = presentation;
     let mut action = None;
@@ -1756,6 +1846,19 @@ mod tests {
         let menu_label = i18n::steam_loc_or("#ActionButtonLabelMenu", t!("Menu")).to_uppercase();
         let abort_label = i18n::steam_loc_or("#Button_AbortGame", "Abort Game").to_uppercase();
 
+        let mut early = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(5.999), ..Default::default() },
+            |_| {
+                assert_eq!(progress_card_scaled(&ctx, &theme, &popup, Preparation::Local,
+                    ProgressPresentation { scale: 1.0, reduced_motion: false,
+                        focused_action: Some(ProgressAction::Close), glyph_family: GlyphFamily::SteamDeck,
+                        swap_face_ink: false }), None);
+            },
+        );
+        early.textures_delta.clear();
+        let (_, _, _, early_texts) = collect_shapes_and_texts(&early.shapes);
+        assert!(early_texts.iter().all(|s| !s.eq_ignore_ascii_case(&abort_label)));
+        let mut frame_time = 6.0;
         for family in [
             GlyphFamily::SteamDeck,
             GlyphFamily::Xbox,
@@ -1765,7 +1868,7 @@ mod tests {
             let mut last_out = None;
             for _ in 0..2 {
                 let mut out = ctx.run_ui(
-                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    egui::RawInput { screen_rect: Some(screen), time: Some(frame_time), ..Default::default() },
                     |_| {
                         assert_eq!(
                             progress_card_scaled(
@@ -1785,6 +1888,7 @@ mod tests {
                         );
                     },
                 );
+                frame_time += 0.016;
                 assert_eq!(out.viewport_output.len(), 1);
                 assert!(out.viewport_output.contains_key(&egui::ViewportId::ROOT));
                 assert!(ctx.memory(|m| m.focused()).is_none());
@@ -1958,15 +2062,15 @@ mod tests {
             // A same-AppID running receipt suppresses stale Local prep at
             // the actual fullscreen input/painter caller.
             let prep = steam_launch_preparation(Preparation::Local, popup.app_id, Some(42));
-            let can_cancel = matches!(popup.stage, Stage::Launching) && prep == Preparation::Local;
-            assert!(!can_cancel);
-            assert_eq!(handle_steam_launch_input(&ctx, can_cancel, true, Some((0, false, true))),
+            let abort = steam_launch_abort(&popup, prep, 6.0);
+            assert_eq!(abort, SteamLaunchAbort::CloseOnly);
+            assert_eq!(handle_steam_launch_input(&ctx, abort, true, Some((0, false, true))),
                 Some(ProgressAction::Close));
             // Do not prevent legitimate cancellation of the current prep
             // merely because another game has a running receipt.
             let prep = steam_launch_preparation(Preparation::Local, popup.app_id, Some(7));
             assert_eq!(prep, Preparation::Local);
-            assert_eq!(handle_steam_launch_input(&ctx, prep == Preparation::Local, true, Some((0, false, true))),
+            assert_eq!(handle_steam_launch_input(&ctx, steam_launch_abort(&popup, prep, 6.0), true, Some((0, false, true))),
                 Some(ProgressAction::Cancel));
         });
         out.textures_delta.clear();
@@ -2024,15 +2128,54 @@ mod tests {
     }
 
     #[test]
+    fn w127_steam_abort_uses_one_instance_clock_and_consumes_early_back() {
+        use SteamLaunchAbort::*;
+        let mut slot = Some(LaunchPopup::new(42, "Fixture".into(), 100.0));
+        let instance = slot.as_ref().unwrap().instance;
+        let popup = slot.as_ref().unwrap();
+        assert_eq!(steam_launch_abort(popup, Preparation::Local, 104.999), Delayed);
+        assert_eq!(steam_launch_abort(popup, Preparation::Local, 105.0), Enabled);
+        assert_eq!(steam_launch_abort(popup, Preparation::Local, f64::NAN), Delayed);
+        assert_eq!(steam_launch_abort(popup, Preparation::Steam, 100.0), CloseOnly);
+        assert_eq!(steam_launch_abort(popup, Preparation::Pending, 100.0), CloseOnly);
+        on_library_launch_sent(&mut slot, true, 42, "Fixture", 104.0);
+        let popup = slot.as_ref().unwrap();
+        assert_eq!(popup.instance, instance);
+        assert_eq!(popup.since, 100.0);
+        assert_eq!(steam_launch_abort(popup, Preparation::Local, 105.0), Enabled);
+        slot.take();
+        on_library_launch_sent(&mut slot, true, 42, "Fixture", 105.0);
+        let popup = slot.as_ref().unwrap();
+        assert_ne!(popup.instance, instance);
+        assert_eq!(steam_launch_abort(popup, Preparation::Local, 105.0), Delayed);
+        assert_eq!(steam_launch_abort(popup, Preparation::Local, 110.0), Enabled);
+        let ctx = egui::Context::default();
+        let mut early = ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape, physical_key: Some(egui::Key::Escape),
+                pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |_| {
+            assert_eq!(handle_steam_launch_input(&ctx, Delayed, true, Some((0, false, true))), None);
+            assert!(!ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+            assert_eq!(handle_steam_launch_input(&ctx, Delayed, true, Some((0, false, true))), None);
+            assert_eq!(handle_steam_launch_input(&ctx, Enabled, true, Some((0, false, true))), Some(ProgressAction::Cancel));
+            assert_eq!(handle_steam_launch_input(&ctx, CloseOnly, true, Some((0, false, true))), Some(ProgressAction::Close));
+        });
+        early.textures_delta.clear();
+    }
+
+    #[test]
     fn re8_steam_launch_b_and_escape_cancel_local_launch_cleanly() {
         let ctx = egui::Context::default();
         // Gamepad B cancels when can_cancel == true, closes when false.
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
-            assert_eq!(handle_steam_launch_input(&ctx, true, true, Some((0, false, true))), Some(ProgressAction::Cancel));
-            assert_eq!(handle_steam_launch_input(&ctx, false, true, Some((0, false, true))), Some(ProgressAction::Close));
+            assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, true, Some((0, false, true))), Some(ProgressAction::Cancel));
+            assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::CloseOnly, true, Some((0, false, true))), Some(ProgressAction::Close));
             // Confirm (A) and directional inputs never accidentally cancel or dismiss.
-            assert_eq!(handle_steam_launch_input(&ctx, true, true, Some((1, true, false))), None);
-            assert_eq!(handle_steam_launch_input(&ctx, true, false, Some((0, false, true))), None);
+            assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, true, Some((1, true, false))), None);
+            assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, false, Some((0, false, true))), None);
         });
         out.textures_delta.clear();
 
@@ -2048,7 +2191,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(esc_input, |_| {
-            assert_eq!(handle_steam_launch_input(&ctx, true, true, Some((0, false, false))), Some(ProgressAction::Cancel));
+            assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, true, Some((0, false, false))), Some(ProgressAction::Cancel));
         });
         out.textures_delta.clear();
 
@@ -2064,7 +2207,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(enter_input, |_| {
-            assert_eq!(handle_steam_launch_input(&ctx, true, true, Some((0, false, false))), None);
+            assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, true, Some((0, false, false))), None);
         });
         out.textures_delta.clear();
     }
@@ -2244,6 +2387,21 @@ mod tests {
 
     #[test]
     fn stale_and_cancelled_launch_errors_auto_clear_without_blocking_focus() {
+        use LaunchDismissNotice::*;
+        let accepted = "Game launch cancelled.";
+        let dispatched = "Launch cancelled. Close any open game window before trying again.";
+        let expired = "Launch request expired or already handled.";
+        assert_eq!(launch_dismiss_notice(accepted), Some(Cancelled));
+        assert_eq!(launch_dismiss_notice(dispatched), Some(CancelledPending));
+        assert_eq!(launch_dismiss_notice(expired), Some(Expired));
+        // B already removed the exact Steam stage; a late error for that
+        // request cannot close a replacement. Ordinary legacy paths still
+        // retain their prior dismissal, and true expiry still dismisses.
+        assert!(!should_dismiss_for_notice(true, accepted));
+        assert!(!should_dismiss_for_notice(true, dispatched));
+        assert!(should_dismiss_for_notice(true, expired));
+        assert!(should_dismiss_for_notice(false, accepted));
+        assert!(should_dismiss_for_notice(false, dispatched));
         for msg in [
             "Launch request expired or already handled.",
             "Launch cancelled by user",

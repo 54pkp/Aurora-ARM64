@@ -2663,8 +2663,8 @@ impl SteamApp {
                         self.toast(now, title, body);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         ctx.request_repaint();
-                    } else if crate::launch_popup::dismiss_if_stale_or_cancelled(self, msg) {
-                        self.toast(now, i18n::t!("Launch request expired or already handled."), "");
+                    } else if let Some(notice) = crate::launch_popup::dismiss_if_stale_or_cancelled(self, msg) {
+                        self.toast(now, notice.title(), "");
                         ctx.request_repaint();
                     } else {
                         let online = self.state.online();
