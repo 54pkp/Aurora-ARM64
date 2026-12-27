@@ -149,6 +149,55 @@ fn apply_placeholder_deferral(cmd: &mut Command, headless: bool, value: Option<&
 // flag; never treat its presence as proof of a titleless layout.
 const TITLELESS_STACKS: &str = "AURORA_ODIN_SWAY_TITLELESS_STACKS";
 
+const NATIVE_HDR: &str = "WLR_ODIN_DSI_NATIVE_HDR";
+const UNTAGGED_APP: &str = "WLR_ODIN_DSI_UNTAGGED_SDR_APPID";
+const HDR_REQUEST_APP: &str = "AURORA_ODIN_UNTAGGED_SDR_REQUEST";
+
+fn selected_sdr_app(raw: Option<&OsStr>) -> Option<u32> {
+    let text = raw?.to_str()?;
+    let app = text.parse::<u32>().ok()?;
+    (app != 0 && app.to_string() == text).then_some(app)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeHdrLab {
+    selected_sdr_app: Option<u32>,
+}
+
+// Check the requested CLI before plan::select can auto-enable a rotation lab.
+// No environment-only opt-in, and no invalid native request reaching a retry path.
+fn native_hdr_lab(
+    requested: Settings, enabled: Option<&OsStr>, nits: Option<&OsStr>,
+    pq: Option<&OsStr>, untagged: Option<&OsStr>,
+) -> Result<Option<NativeHdrLab>> {
+    if enabled.is_none() || enabled == Some(OsStr::new("0")) {
+        return Ok(None); // Do not change ordinary SDR or the separate legacy PQ path.
+    }
+    if enabled != Some(OsStr::new("1")) || nits != Some(OsStr::new("650")) || pq.is_some()
+        || requested.headless || requested.stock || requested.lab != Some(true)
+        || !requested.single_attempt || requested.hz != 120
+    {
+        return Err("native DSI HDR requires --drm --lab-on --single-attempt at 120Hz, the native gate, 650 nits and no PQ switch".into());
+    }
+    let selected_sdr_app = match untagged {
+        None => None,
+        Some(raw) => Some(selected_sdr_app(Some(raw)).ok_or("invalid untagged SDR app id")?),
+    };
+    Ok(Some(NativeHdrLab { selected_sdr_app }))
+}
+
+// The raw nomination never reaches either child; only the supervised Aurora
+// gets the request hint, which cannot authorize BIND without the parent's OWNER.
+fn apply_native_hdr_env(cmd: &mut Command, lab: Option<NativeHdrLab>, aurora: bool) {
+    cmd.env_remove(NATIVE_HDR).env_remove(UNTAGGED_APP).env_remove(HDR_REQUEST_APP);
+    if let Some(lab) = lab {
+        cmd.env(NATIVE_HDR, "1").env("ARMADA_HDR_NITS", "650").env_remove("WLR_ODIN_DSI_HDR");
+        if let Some(id) = lab.selected_sdr_app.filter(|_| aurora) {
+            cmd.env(HDR_REQUEST_APP, id.to_string());
+        }
+    }
+}
+
 fn apply_titleless_stacks(cmd: &mut Command, settings: Settings) {
     if settings.lab.is_some() {
         cmd.env(TITLELESS_STACKS, "1");
@@ -205,6 +254,7 @@ struct Settings {
     stock: bool,
     lab: Option<bool>,
     single_attempt: bool,
+    native_hdr: Option<NativeHdrLab>,
     transform: u16,
     hz: u16,
 }
@@ -223,6 +273,7 @@ impl Settings {
             stock: false,
             lab: None,
             single_attempt: false,
+            native_hdr: None,
             transform: 90,
             hz: 120,
         };
@@ -245,7 +296,10 @@ impl Settings {
     }
 
     fn read(args: &[impl AsRef<OsStr>]) -> Result<Self> {
-        let settings = Self::parse(args)?;
+        let mut settings = Self::parse(args)?;
+        settings.native_hdr = native_hdr_lab(settings,
+            env::var_os(NATIVE_HDR).as_deref(), env::var_os("ARMADA_HDR_NITS").as_deref(),
+            env::var_os("WLR_ODIN_DSI_HDR").as_deref(), env::var_os(UNTAGGED_APP).as_deref())?;
         if [
             "WAYLAND_DISPLAY",
             "WAYLAND_SOCKET",
@@ -816,6 +870,7 @@ async fn run_drm_attempt(
         .env_remove("WLR_BACKENDS")
         .env_remove(COMPOSITOR_ENV)
         .env_remove(MENU_CONTROLLER_ENV);
+    apply_native_hdr_env(&mut cmd, settings.native_hdr, false);
     apply_titleless_stacks(&mut cmd, settings);
     // A private Sway extension, never a protocol offered by the desktop.
     cmd.env_remove("WLR_ODIN_MENU_NAV");
@@ -922,7 +977,7 @@ async fn run_drm_attempt(
             .env("AURORA_WAYLAND_SESSION", if settings.headless { "probe" } else { "drm" })
             .env("AURORA_SWAY_PID", pid.to_string())
             .env("AURORA_SWAY_RENDERER", if settings.vulkan { "vulkan" } else { "gles2" })
-            .env("SWAYSOCK", displays.ipc)
+            .env("SWAYSOCK", &displays.ipc)
             .env("WAYLAND_DISPLAY", displays.wayland)
             .env_remove("WLR_ODIN_SCANOUT_ROTATION")
             .env_remove("WLR_ODIN_TRACE_FLIPS")
@@ -957,6 +1012,7 @@ async fn run_drm_attempt(
             .env_remove("RADV_FORCE_VRS_CONFIG_FILE")
             .env_remove("QT_IM_MODULE")
             .env_remove("GTK_IM_MODULE");
+        apply_native_hdr_env(&mut client, settings.native_hdr, true);
         apply_menu_controller(&mut client, settings.headless, env::var_os(MENU_CONTROLLER_ENV).as_deref());
         apply_display_scale_handoff(&mut client, settings.headless, env::var_os(DISPLAY_PPI_ENV).as_deref());
         if let Some(x11) = displays.x11 {
@@ -973,6 +1029,17 @@ async fn run_drm_attempt(
         let launched = Instant::now();
         *started_at = Some(launched);
         eprintln!("aurora-sway: display ownership verified");
+        // This stream belongs to exactly this pair of unreaped children.
+        // A missing lab extension must not tear down a healthy SDR session.
+        let hdr_owner = if let Some(lab) = settings.native_hdr {
+            match ipc::register_hdr_owner(&displays.ipc, pid, app_pid, lab.selected_sdr_app).await {
+                Ok(socket) => Some(socket),
+                Err(err) => {
+                    eprintln!("aurora-sway: native HDR ownership unavailable: {err}");
+                    None
+                }
+            }
+        } else { None };
         // Reset consecutive failures while this verified session is still healthy,
         // not just when it eventually exits. Never touch persistent state in a probe.
         let clear_after_uptime = async {
@@ -1002,6 +1069,7 @@ async fn run_drm_attempt(
             _ = intr.recv() => Ok(()),
             _ = hup.recv() => Ok(()),
         };
+        drop(hdr_owner); // Revoke before asking either verified child to exit.
         stop(&mut app, settings.single_attempt).await?;
         outcome
     }
@@ -1207,6 +1275,74 @@ async fn scanout_diag_cli(args: &[impl AsRef<OsStr>]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untagged_sdr_requires_one_canonical_nonzero_app() {
+        assert_eq!(selected_sdr_app(None), None);
+        for raw in ["", "0", "01", "-1", "+1", " 7", "7 ", "1 2", "1,2", "4294967296"] {
+            assert_eq!(selected_sdr_app(Some(OsStr::new(raw))), None);
+        }
+        assert_eq!(selected_sdr_app(Some(OsStr::new("1299360"))), Some(1299360));
+    }
+
+    #[test]
+    fn native_hdr_needs_explicit_drm_lab_120_and_no_pq_switch() {
+        let settings = Settings::parse(&["--drm", "--lab-on", "--single-attempt"]).unwrap();
+        let on = Some(OsStr::new("1"));
+        let nits = Some(OsStr::new("650"));
+        let apply = |s| native_hdr_lab(s, on, nits, None, None);
+        assert_eq!(apply(settings).unwrap(), Some(NativeHdrLab { selected_sdr_app: None }));
+        for argv in [vec!["--drm"], vec!["--drm", "--lab-on"], vec!["--drm", "--stock"],
+            vec!["--drm", "--lab-off", "--single-attempt"], vec!["--drm", "--lab-on", "--60hz", "--single-attempt"],
+            vec!["--virtual", "--lab-on"]] {
+            assert!(apply(Settings::parse(&argv).unwrap()).is_err(), "{argv:?}");
+        }
+        for bad in [Some(OsStr::new("")), Some(OsStr::new("yes")), Some(OsStr::new("01"))] {
+            assert!(native_hdr_lab(settings, bad, nits, None, None).is_err());
+        }
+        assert!(native_hdr_lab(settings, on, None, None, None).is_err());
+        assert!(native_hdr_lab(settings, on, Some(OsStr::new("649")), None, None).is_err());
+        for pq in [OsStr::new("1"), OsStr::new("0")] {
+            assert!(native_hdr_lab(settings, on, nits, Some(pq), None).is_err());
+        }
+        assert!(native_hdr_lab(settings, on, nits, None, Some(OsStr::new("01"))).is_err());
+        assert_eq!(native_hdr_lab(settings, on, nits, None, Some(OsStr::new("42"))).unwrap(),
+            Some(NativeHdrLab { selected_sdr_app: Some(42) }));
+        for off in [None, Some(OsStr::new("0"))] {
+            assert_eq!(native_hdr_lab(settings, off, None, on, None).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn native_hdr_clears_inherited_nomination_and_scopes_the_request_hint() {
+        let make = |lab, client| {
+            let mut cmd = Command::new("unused");
+            cmd.env(UNTAGGED_APP, "999").env(HDR_REQUEST_APP, "999");
+            apply_native_hdr_env(&mut cmd, lab, client);
+            cmd
+        };
+        fn entry<'a>(cmd: &'a Command, key: &str) -> Option<Option<&'a OsStr>> {
+            cmd.as_std().get_envs().find(|(k, _)| *k == OsStr::new(key)).map(|(_, v)| v)
+        }
+        for client in [false, true] {
+            let off = make(None, client);
+            for key in [UNTAGGED_APP, HDR_REQUEST_APP, NATIVE_HDR] {
+                assert_eq!(entry(&off, key), Some(None));
+            }
+            // No override for the existing PQ path or its brightness environment.
+            assert_eq!(entry(&off, "WLR_ODIN_DSI_HDR"), None);
+            assert_eq!(entry(&off, "ARMADA_HDR_NITS"), None);
+            for selected_sdr_app in [None, Some(42)] {
+                let cmd = make(Some(NativeHdrLab { selected_sdr_app }), client);
+                assert_eq!(entry(&cmd, UNTAGGED_APP), Some(None));
+                assert_eq!(entry(&cmd, HDR_REQUEST_APP),
+                    Some(if client && selected_sdr_app.is_some() { Some(OsStr::new("42")) } else { None }));
+                assert_eq!(entry(&cmd, NATIVE_HDR), Some(Some(OsStr::new("1"))));
+                assert_eq!(entry(&cmd, "ARMADA_HDR_NITS"), Some(Some(OsStr::new("650"))));
+                assert_eq!(entry(&cmd, "WLR_ODIN_DSI_HDR"), Some(None));
+            }
+        }
+    }
 
     #[test]
     fn single_attempt_requires_explicit_private_drm() {

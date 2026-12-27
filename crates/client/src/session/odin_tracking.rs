@@ -290,12 +290,20 @@ pub(super) struct Views {
     // Current snapshot only; never inferred from a class, a missing peer PID
     // or an old fullscreen hint. Used only for cancelled-launch recovery.
     pub(super) direct_games: BTreeSet<u32>,
+    // A PID can own several views. Never choose one by ordering the set.
+    direct_views: BTreeSet<Key>,
     // Only visible, verified native primary windows from the last good tree.
     // A hidden sample can consume the hint once but cannot perpetuate it.
     visible_native: BTreeMap<Key, Instant>,
 }
 
 impl Views {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn unique_direct_view(&self) -> Option<(u64, u32)> {
+        if self.direct_views.len() != 1 { return None; }
+        self.direct_views.first().copied()
+    }
+
     pub(super) fn known(&self) -> bool {
         !self.known.is_empty()
     }
@@ -322,6 +330,7 @@ impl Views {
         is_main: impl Fn(u32) -> bool,
     ) -> Windows {
         self.direct_games.clear();
+        self.direct_views.clear();
         if tree["type"] != "root" || !tree["nodes"].is_array() {
             return Windows::Unknown;
         }
@@ -365,6 +374,7 @@ impl Views {
                             let sized = has_surface_at_least(node, 320, 200);
                             if visible && (fullscreen || ((tiled || named) && sized)) {
                                 self.direct_games.insert(pid);
+                                self.direct_views.insert(key);
                                 visible_native.insert(key, now);
                                 true
                             } else {
@@ -376,7 +386,10 @@ impl Views {
                         Some("xwayland") if visible && is_normal_xwayland(node) => {
                             let main = fullscreen || (matches!(node["type"].as_str(), Some("con" | "floating_con"))
                                 && has_surface_at_least(node, 320, 200));
-                            if main { self.direct_games.insert(pid); }
+                            if main {
+                                self.direct_games.insert(pid);
+                                self.direct_views.insert((id, pid));
+                            }
                             main
                         }
                         _ => false,
@@ -608,6 +621,24 @@ mod tests {
             assert_eq!(owned_path(bad, unit), None);
         }
     }
+    #[test]
+    fn hdr_never_grants_a_hint_or_one_of_two_views_for_the_same_pid() {
+        let mut views = Views::default();
+        let mut leaf = serde_json::json!({"type":"con","id":8,"pid":55,"shell":"xdg_shell",
+            "visible":true,"fullscreen_mode":1,"rect":{"width":1920,"height":1080}});
+        let members = BTreeSet::from([55]);
+        let tree = |nodes| serde_json::json!({"type":"root","nodes":nodes});
+        views.inspect(&tree(vec![leaf.clone()]), &members, |_| true);
+        assert_eq!(views.unique_direct_view(), Some((8,55)));
+        let first = leaf.clone();
+        leaf["id"] = 9.into();
+        views.inspect(&tree(vec![first, leaf.clone()]), &members, |_| true);
+        assert_eq!(views.unique_direct_view(), None);
+        leaf["visible"] = false.into();
+        views.inspect(&tree(vec![leaf]), &members, |_| true);
+        assert_eq!(views.unique_direct_view(), None);
+    }
+
     fn view(shell: &str) -> Value {
         json!({"type":"con","id":55,"shell":shell,"pid":242,"fullscreen_mode":1,"visible":true,
                "window_properties":{"transient_for":null,"window_type":"normal"}})

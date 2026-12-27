@@ -3531,6 +3531,8 @@ struct Online {
     pending_play: HashSet<AppId>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     stop_routes: HashMap<AppId, odin_stop::Gate<StopScope>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    native_hdr: Option<odin_observer::hdr::Lease>,
     /// Per-game stop flags to cancel launch waits or post-exit grace immediately.
     stop_flags: HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     cell_id: u32,
@@ -5779,6 +5781,8 @@ async fn online(
         pending_play: HashSet::new(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         stop_routes: HashMap::new(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        native_hdr: None,
         stop_flags: HashMap::new(),
         cell_id: info.cell_id,
         download_cell: None,
@@ -6835,6 +6839,7 @@ async fn online(
                             }
                             odin_stop::Action::Run(job) => {
                                 let Some(flag) = st.stop_flags.get(&app_id).cloned() else { continue };
+                                st.native_hdr = None;
                                 send_verified_stop(app_id, job, flag, exit_tx.clone());
                                 // Only the normal observer may declare the game closed.
                                 continue;
@@ -7939,13 +7944,20 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut abort_window = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut hdr = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let update = match update {
-                    LaunchUpdate::Scoped(receipt) => {
+                    LaunchUpdate::Scoped(mut receipt) => {
                         let pending = st.pending_play.contains(&app_id) && st.running.contains_key(&app_id);
                         if pending && st.playing.is_none() && st.running.len() == 1
                             && preparations.turn(app_id) == Some(st.cloud_turn)
                             && abort.as_ref().is_some_and(|a| a.current(app_id, st.me, st.cloud_turn, st.stop_flags.get(&app_id))) {
                             abort_window = receipt.abort_window(app_id);
+                        }
+                        if pending && st.playing.is_none() && st.running.len() == 1
+                            && preparations.turn(app_id) == Some(st.cloud_turn)
+                            && !abort.as_ref().is_some_and(|a| a.app == app_id) {
+                            hdr = receipt.take_hdr();
                         }
                         let Some(update) = receipt.take_for(app_id, st.stop_flags.get(&app_id), pending, st.playing) else { continue };
                         update
@@ -8009,6 +8021,10 @@ async fn online(
                             let _ = target;
                             st.confirm_play(app_id, sink);
                             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            if let Some(candidate) = hdr {
+                                st.native_hdr = Some(candidate.activate());
+                            }
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                             if let Some(intent) = abort.take_if(|a| a.app == app_id)
                                 .filter(|a| a.current(app_id, st.me, st.cloud_turn, st.stop_flags.get(&app_id))) {
                                 if let (Some(first), Some(gate), Some(flag)) = (abort_window,
@@ -8062,6 +8078,10 @@ async fn online(
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 st.stop_routes.remove(&app_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if st.playing == Some(app_id) {
+                    st.native_hdr = None;
+                }
                 let upload_allowed = st.auto_cloud.finished(app_id);
                 let cloud_run = st.cloud_runs.remove(&app_id);
                 if !upload_allowed && offline::hold_cloud_pending(st.me, app_id).is_err() {
@@ -10703,6 +10723,8 @@ impl Online {
     }
 
     fn confirm_play(&mut self, app_id: AppId, sink: &Sink) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.native_hdr = None; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(old) = self.playing.filter(|&old| old != app_id)
             && let Some(route) = self.stop_routes.get(&old).filter(|route| route.scoped()) {
