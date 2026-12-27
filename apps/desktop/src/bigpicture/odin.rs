@@ -170,6 +170,7 @@ pub(super) struct GameMenu {
     target_ready: Option<mpsc::Receiver<()>>,
     drawer: Option<Drawer>,
     toast_layer: Option<ToastOverlay>,
+    notice_clock: Option<NoticeClock>,
     warm: Option<WarmLayer>,
     retry: BridgeRetry,
     // InputPlumber and the authenticated compositor can report the same edge.
@@ -510,6 +511,7 @@ struct Drawer {
     dirty: bool,
     hud_timer: super::level_hud::LayerHudTimer,
     hud_wake: Option<Instant>,
+    last_notice_state: Option<(NativeToastSignature, super::system::notif_rules::ToastCorner, Option<u8>)>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
     // Owned by this particular drawer, never by a later game, panel or reader.
@@ -1002,6 +1004,7 @@ impl Drawer {
             dirty: true,
             hud_timer: Default::default(),
             hud_wake: None,
+            last_notice_state: None,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
             unbridged_presses: Vec::new(),
@@ -1029,6 +1032,14 @@ impl Drawer {
 
     fn keyboard_epoch(app: &SteamApp) -> (model::SteamId, bool, u64) {
         (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn, app.state.playing_revision)
+    }
+
+    fn native_battery_input_owner(&self, owner: KeyboardOwner, playing: Playback) -> bool {
+        self.mapped && !self.closing && self.editor.is_none() && owner.1 && owner.0 != 0
+            && self.navigation_owner == Some(owner)
+            && self.navigation.as_ref().is_some_and(|ticket| {
+                ticket.live() && ticket.granted() && playing == Playback::Steam(ticket.game.1)
+            })
     }
 
     fn has_open_text_request(&self, key: &TextRequestKey) -> bool {
@@ -1128,7 +1139,14 @@ impl Drawer {
                     }
                 }
                 Ok(Message::Input(e)) => {
-                    if !self.closing && self.editor.is_some() && super::osk::draft_escape_edge(&e) {
+                    let battery_edge = matches!(&e, egui::Event::Key {
+                        key: egui::Key::Enter | egui::Key::Escape, pressed: true, repeat: false, ..
+                    });
+                    if battery_edge && self.native_battery_input_owner(Self::keyboard_epoch(app), app.state.playing.map_or(Playback::Idle, Playback::Steam))
+                        && app.cancel_critical_battery_countdown() {
+                        self.dirty = true;
+                        main.request_repaint();
+                    } else if !self.closing && self.editor.is_some() && super::osk::draft_escape_edge(&e) {
                         // Unlike a submit, Escape does not need a frame slot.
                         if let Some(reply) = self.close(None) {
                             send_steamworks_text_reply(&app.client, reply);
@@ -1149,6 +1167,8 @@ impl Drawer {
         app: &mut SteamApp,
         actions: &mut Vec<Action>,
         probe: bool,
+        notice_now: f64,
+        game_levels: bool,
     ) -> bool {
         // An account change invalidates a game keyboard even while awaiting
         // EGL or a text commit. Ordinary menus retain their own focus.
@@ -1204,11 +1224,25 @@ impl Drawer {
         let hud_now = root.level_hud.presentation_time(main.input(|i| i.time));
         let show_hud = self.sheet.quick_access.is_none() && root.level_hud.alive(hud_now);
         let drawer_skin = super::steam_skin_switch::ActiveSkin::SteamGameMode;
-        let reduced = show_hud && super::merged_decky_live_accessibility(
+        let reduced = super::merged_decky_live_accessibility(
             &app.prefs, root.settings.ensure_accessibility_loaded()).0;
+        let steam = drawer_skin.is_steam_game_mode();
         let (hud_changed, wait) = self.hud_timer.poll(
-            &root.level_hud, hud_now, show_hud, reduced, drawer_skin.is_steam_game_mode());
+            &root.level_hud, hud_now, show_hud, reduced, steam);
         self.dirty |= hud_changed;
+        let corner = super::system::notif_rules::live_policy().corner;
+        let critical = game_levels.then(|| app.native_critical_battery_remaining()).flatten();
+        let battery_owner = critical.is_some() && self.native_battery_input_owner(owner, root.playback);
+        let (notice_sig, notice_wait) = if self.editor.is_none() && self.sheet.surface != PictureSurface::Pages
+            && app.overlay.ingame.is_none() {
+            let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
+            (native_notice_signature(&notices, app.prefs.hide_chat_previews, steam, reduced),
+                native_notice_wait(&notices, steam, reduced))
+        } else { (Vec::new(), None) };
+        let signature = (notice_sig, corner, critical);
+        self.dirty |= self.last_notice_state.as_ref() != Some(&signature);
+        self.last_notice_state = Some(signature);
+        let wait = [wait, notice_wait, critical.map(|_| Duration::from_secs(1))].into_iter().flatten().min();
         let Some(rt) = self.runtime.as_mut() else { return false };
         if let Some(at) = next_layer_wake(&mut self.hud_wake, Instant::now(), wait) {
             if !rt.host.wake_at(at) { return false; }
@@ -1283,6 +1317,11 @@ impl Drawer {
                 let theme = overlay_hud_theme(&app.prefs.theme, drawer_skin);
                 root.level_hud.paint_frame(ui.ctx(), &theme, hud_now, merged_rm, false, bp.is_steam_skin());
             }
+            let critical_rect = critical.and_then(|secs| {
+                let (cancel, rect) = SteamApp::paint_critical_battery_banner(ui.ctx(), &app.prefs.theme, secs, battery_owner);
+                if cancel && app.cancel_critical_battery_countdown() { ui.ctx().request_repaint(); }
+                rect
+            });
             let qa_front = bp.active && bp.playback != Playback::Idle && self.keyboard_focus != Some(false);
             if let Some(editor) = &mut self.editor {
                 if let Some(qa) = &mut bp.quick_access {
@@ -1453,20 +1492,13 @@ impl Drawer {
                     );
                 }
                 if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
-                    let corner = super::system::notif_rules::live_policy().corner;
-                    paint_ingame_toasts(
-                        ui,
-                        screen,
-                        &app.toasts,
-                        &app.prefs.theme,
-                        app.prefs.hide_chat_previews,
-                        56.0,
-                        corner,
-                        main.input(|i| i.time),
-                        if bp.quick_access.is_none() {
-                            root.level_hud.occupied_rect(screen, super::steam_skin_overlay::policy_toast_anchor(corner), hud_now)
-                        } else { None },
-                    );
+                    let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
+                    let occupied = if bp.quick_access.is_none() {
+                        root.level_hud.occupied_rect(screen, super::steam_skin_overlay::policy_toast_anchor(corner), hud_now)
+                    } else { None };
+                    let footer = 56.0_f32.max(super::steam_ui::chrome::footer_height(screen, s));
+                    paint_ingame_toasts_scoped(ui, screen, &notices, &app.prefs.theme,
+                        app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
                 }
             } else if was_open {
                 self.drawer_opened_at = None;
@@ -1806,7 +1838,7 @@ fn should_show_ingame_toast_layer(
 
 // ROOT creates toast.until = ROOT time + 5 s. A fresh Wayland surface is not
 // a fresh toast: interpolate ROOT time while it is parked, never restart it.
-const NOTICE_MS: u32 = 5_000;
+const NOTICE_MS: u32 = crate::app::Toast::DURATION_MS;
 struct NoticeClock { root: f64, sampled: Instant }
 impl NoticeClock {
     fn sample(&mut self, root: f64, at: Instant) -> f64 {
@@ -1815,10 +1847,49 @@ impl NoticeClock {
     }
 }
 
+#[cfg(test)]
 fn notice_elapsed(until: f64, now: f64) -> Option<u32> {
-    let start = until - f64::from(NOTICE_MS) / 1000.0;
-    (until.is_finite() && now.is_finite() && start <= now && now < until)
-        .then(|| (((now - start) * 1000.0) as u32).min(NOTICE_MS - 1))
+    crate::shell::steam_notice_elapsed_deadline(until, now)
+}
+
+// Drive only the next visible fade boundary or expiry, not a full-rate idle loop.
+fn native_notice_delay(elapsed: u32, steam: bool, reduced: bool) -> Option<Duration> {
+    let remaining = NOTICE_MS.checked_sub(elapsed).filter(|&ms| ms > 0)?;
+    let ms = if reduced { remaining } else if steam {
+        let phase = 300.min(NOTICE_MS / 2);
+        let exit = NOTICE_MS - phase;
+        if elapsed < phase { 16.min(phase - elapsed) }
+        else if elapsed < exit { exit - elapsed }
+        else { 16.min(remaining) }
+    } else if elapsed < 250 || elapsed >= NOTICE_MS - 400 {
+        16.min(remaining)
+    } else { NOTICE_MS - 400 - elapsed };
+    Some(Duration::from_millis(u64::from(ms.max(1))))
+}
+
+fn native_notice_pose(ctx: &Context, elapsed: u32, anchor: egui::Align2, steam: bool, reduced: bool)
+    -> Option<(f32, f32, Duration)> {
+    let delay = native_notice_delay(elapsed, steam, reduced)?;
+    if steam {
+        let pose = super::steam_skin_overlay::SteamToastPose::for_frame(ctx, elapsed, NOTICE_MS, anchor, reduced)?;
+        Some((pose.dx, pose.alpha, delay))
+    } else {
+        let alpha = if reduced { 1.0 } else { super::steam_skin_overlay::toast_opacity(elapsed, NOTICE_MS) };
+        Some((0.0, alpha, delay))
+    }
+}
+
+#[test]
+fn w12_native_notice_wake_uses_original_300ms_phases_and_reduced_motion() {
+    let d = |ms| Some(Duration::from_millis(ms));
+    assert_eq!(native_notice_delay(0, true, false), d(16));
+    assert_eq!(native_notice_delay(299, true, false), d(1));
+    assert_eq!(native_notice_delay(300, true, false), d(4400));
+    assert_eq!(native_notice_delay(4699, true, false), d(1));
+    assert_eq!(native_notice_delay(4700, true, false), d(16));
+    assert_eq!(native_notice_delay(4999, true, false), d(1));
+    assert_eq!(native_notice_delay(5000, true, false), None);
+    assert_eq!(native_notice_delay(125, true, true), d(4875));
 }
 
 fn notice_copy(toast: &crate::app::Toast, private: bool) -> (String, String) {
@@ -1834,7 +1905,23 @@ fn notice_copy(toast: &crate::app::Toast, private: bool) -> (String, String) {
 fn visible_notices(toasts: &[crate::app::Toast], now: f64, feedback_only: bool)
     -> impl Iterator<Item = (&crate::app::Toast, u32)> {
     toasts.iter().rev().filter(move |t| !feedback_only || t.is_feedback())
-        .filter_map(move |t| Some((t, notice_elapsed(t.until, now)?))).take(3)
+        .filter_map(move |t| Some((t, crate::shell::steam_notice_elapsed_ms(t, now)?))).take(3)
+}
+
+type NativeToastSignature = Vec<(String, String, u64, u32)>;
+
+fn native_notice_signature(notices: &[(&crate::app::Toast, u32)], private: bool, steam: bool, reduced: bool) -> NativeToastSignature {
+    notices.iter().map(|(toast, elapsed)| {
+        let (title, body) = notice_copy(toast, private);
+        let motion_key = if reduced { u32::MAX } else if steam {
+            if *elapsed < 300 || *elapsed >= NOTICE_MS - 300 { *elapsed } else { 300 }
+        } else if *elapsed < 250 || *elapsed >= NOTICE_MS - 400 { *elapsed } else { 250 };
+        (title, body, toast.until.to_bits(), motion_key)
+    }).collect()
+}
+
+fn native_notice_wait(notices: &[(&crate::app::Toast, u32)], steam: bool, reduced: bool) -> Option<Duration> {
+    notices.iter().filter_map(|(_, elapsed)| native_notice_delay(*elapsed, steam, reduced)).min()
 }
 
 // Only arm earlier deadlines. The worker keeps the earliest WakeAt: after a stale
@@ -1887,9 +1974,9 @@ struct ToastOverlay {
     closing: bool,
     dirty: bool,
     configure_deadline: Instant,
-    clock: NoticeClock,
     next_wake: Option<Instant>,
-    last_signature: Vec<(String, String, u64, u32)>,
+    last_signature: NativeToastSignature,
+    last_critical: Option<u8>,
     last_corner: Option<super::system::notif_rules::ToastCorner>,
     hud_timer: super::level_hud::LayerHudTimer,
     damage: damage::Damage,
@@ -1907,10 +1994,10 @@ impl ToastOverlay {
         app: &SteamApp,
         playing: Playback,
         allow_scanout_bypass: bool,
-        has_hud: bool,
+        has_passive_feedback: bool,
+        notice_now: f64,
     ) -> std::io::Result<Self> {
-        let main_now = main.input(|i| i.time);
-        if playing == Playback::Idle || (!has_hud && !can_open_toast_overlay(playing, &app.toasts, main_now)) {
+        if playing == Playback::Idle || (!has_passive_feedback && !can_open_toast_overlay(playing, &app.toasts, notice_now)) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "toast overlay requires active game and visible notifications",
@@ -1935,9 +2022,9 @@ impl ToastOverlay {
             closing: false,
             dirty: true,
             configure_deadline: opened + Duration::from_secs(4),
-            clock: NoticeClock { root: main_now, sampled: opened },
             next_wake: None,
             last_signature: Vec::new(),
+            last_critical: None,
             hud_timer: Default::default(),
             last_corner: None,
             damage: damage::Damage::default(),
@@ -1982,7 +2069,7 @@ impl ToastOverlay {
     }
 
     fn draw(&mut self, main: &Context, app: &mut SteamApp, hud: &super::level_hud::LevelHud,
-        steam: bool, reduced: bool, show_hud: bool) -> bool {
+        steam: bool, reduced: bool, show_hud: bool, show_battery: bool, notice_now: f64) -> bool {
         if !self.receive() {
             return false;
         }
@@ -1991,38 +2078,30 @@ impl ToastOverlay {
         }
         let now_instant = Instant::now();
         let root_now = main.input(|i| i.time);
-        let main_now = self.clock.sample(root_now, now_instant);
-        app.toasts.retain(|t| t.until > main_now);
+        let main_now = notice_now;
+        let critical = show_battery.then(|| app.native_critical_battery_remaining()).flatten();
         let suppressed = direct_scanout_toast_suppressed();
-        let toasts: Vec<_> = visible_notices(&app.toasts, main_now, suppressed).collect();
+        let toasts: Vec<_> = if app.overlay.ingame.is_none() { visible_notices(&app.toasts, main_now, suppressed).collect() } else { Vec::new() };
         let hide_chat = app.prefs.hide_chat_previews;
         let corner = super::system::notif_rules::live_policy().corner;
-        let sig = toasts.iter().map(|(t, ms)| {
-            let (title, body) = notice_copy(t, hide_chat);
-            (title, body, t.until.to_bits(), super::steam_skin_overlay::toast_opacity(*ms, NOTICE_MS).to_bits())
-        }).collect::<Vec<_>>();
-        self.dirty |= self.last_signature != sig || self.last_corner != Some(corner);
+        let sig = native_notice_signature(&toasts, hide_chat, steam, reduced);
+        self.dirty |= self.last_signature != sig || self.last_corner != Some(corner) || self.last_critical != critical;
         self.last_signature = sig;
         self.last_corner = Some(corner);
+        self.last_critical = critical;
         let has_renderable = !toasts.is_empty();
         let hud_now = hud.presentation_time(root_now);
         let hud_active = show_hud && hud.alive(hud_now);
         let (hud_changed, hud_delay) = self.hud_timer.poll(hud, hud_now, hud_active, reduced, steam);
         self.dirty |= hud_changed;
-        if !hud_active && (!has_renderable || app.overlay.ingame.is_some()) {
+        if !hud_active && critical.is_none() && (!has_renderable || app.overlay.ingame.is_some()) {
             self.close();
             return true;
         }
         // The launcher's ROOT can be occluded: let the already-active worker
         // wake logic at the next fade/expiry, without forcing a surface swap.
-        let mut delay = None;
-        for (_, ms) in &toasts {
-            let d = if *ms < 250 || *ms >= NOTICE_MS - 400 { 16.min(NOTICE_MS - *ms) }
-                else { NOTICE_MS - 400 - *ms };
-            let d = Duration::from_millis(u64::from(d.max(1)));
-            delay = Some(delay.map_or(d, |old: Duration| old.min(d)));
-        }
-        if let Some(d) = hud_delay { delay = Some(delay.map_or(d, |old| old.min(d))); }
+        let delay = [native_notice_wait(&toasts, steam, reduced), hud_delay, critical.map(|_| Duration::from_secs(1))]
+            .into_iter().flatten().min();
         if let Some(at) = next_layer_wake(&mut self.next_wake, now_instant, delay) {
             if !self.host.wake_at(at) { self.close(); return true; }
         }
@@ -2058,7 +2137,10 @@ impl ToastOverlay {
         let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
         let occupied = if hud_active { hud.occupied_rect(screen, anchor, hud_now) } else { None };
         let mut out = self.ctx.run_ui(raw, |ui| {
-            if app.overlay.ingame.is_none() { paint_ingame_toasts_refs(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied); }
+            let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
+            if app.overlay.ingame.is_none() {
+                paint_ingame_toasts_scoped(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied, critical_rect, steam, reduced);
+            }
             if hud_active {
                 use super::steam_skin_switch::ActiveSkin;
                 let skin = if steam { ActiveSkin::SteamGameMode } else { ActiveSkin::AuroraDefault };
@@ -2232,11 +2314,23 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let odin_session = odin_session_active();
     let probe = app.bigpicture.odin.test.is_some() && app.demo;
     let main_now = main.input(|i| i.time);
-    if app.bigpicture.odin.toast_layer.is_none() && main_now.is_finite() {
-        app.toasts.retain(|t| t.until > main_now);
+    // One clock belongs to this active Odin session, not to the current
+    // drawer or passive surface. Reopening cannot restart a notice.
+    let notice_now = if active && playing != Playback::Idle && odin_session && !probe {
+        let at = Instant::now();
+        app.bigpicture.odin.notice_clock.get_or_insert_with(|| NoticeClock {
+            root: if main_now.is_finite() { main_now } else { 0.0 }, sampled: at,
+        }).sample(main_now, at)
+    } else {
+        app.bigpicture.odin.notice_clock = None;
+        main_now
+    };
+    if notice_now.is_finite() {
+        if app.bigpicture.is_steam_skin() { crate::shell::coalesce_feedback(&mut app.toasts, notice_now); }
+        else { app.toasts.retain(|t| t.until.is_finite() && t.until > notice_now); }
     }
     let toast_suppressed_for_scanout = direct_scanout_toast_suppressed();
-    let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, main_now);
+    let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, notice_now);
     let game_levels = active && playing != Playback::Idle && odin_session && !probe && !app.bigpicture.odin.paused;
     if game_levels {
         main.request_repaint_after_for(Duration::from_secs(4), ViewportId::ROOT);
@@ -2249,13 +2343,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         } else if qam { bp.level_hud.clear(); }
     }
     let has_ingame_hud = game_levels && app.bigpicture.level_hud.alive(app.bigpicture.level_hud.presentation_time(main_now));
+    let has_ingame_battery = game_levels && app.native_critical_battery_remaining().is_some();
     let has_ingame_toasts = should_show_ingame_toast_layer(
         active,
         playing,
         app.bigpicture.odin.paused,
         probe,
         app.overlay.ingame.is_some(),
-        has_visible_toasts(&app.toasts, main_now),
+        has_visible_toasts(&app.toasts, notice_now),
         has_feedback_toasts,
         odin_session,
         toast_suppressed_for_scanout,
@@ -2502,6 +2597,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         && state.toast_layer.is_none()
         && !has_ingame_toasts
         && !has_ingame_hud
+        && !has_ingame_battery
     {
         return;
     }
@@ -2525,6 +2621,18 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch))
             })
         {
+            continue;
+        }
+        if from_bridge && matches!(key, Press::A | Press::B)
+            && game_levels && capture.as_ref().is_some_and(|epoch| {
+                layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch))
+            })
+            && layer.drawer.as_ref().is_some_and(|drawer| drawer.native_battery_input_owner(current_owner, playing))
+            && app.cancel_critical_battery_countdown()
+        {
+            bridge_instant_action = true;
+            if let Some(drawer) = layer.drawer.as_mut() { drawer.dirty = true; }
+            main.request_repaint();
             continue;
         }
         if trigger.is_some_and(|trigger| !layer.overlay_debounce.try_accept(trigger, Instant::now())) {
@@ -2700,7 +2808,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         // ticket only once on the first actual in-game menu submission.
         let missing_ticket = !probe && !drawer.submitted && !drawer.closing && drawer.editor.is_none()
             && drawer.navigation.is_none() && matches!(playing, Playback::Steam(id) if app.state.playing == Some(id));
-        let live = wait_for_capture || drawer.draw(main, &mut bp, app, &mut actions, probe);
+        let live = wait_for_capture || drawer.draw(main, &mut bp, app, &mut actions, probe, notice_now, game_levels);
         if missing_ticket && drawer.submitted {
             eprintln!("aurora-layer: native menu navigation unavailable reason=ticket");
         }
@@ -2784,28 +2892,29 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
         }
     }
-    let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, main_now);
+    let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, notice_now);
     let show_hud = game_levels && layer.drawer.is_none() && bp.level_hud.alive(bp.level_hud.presentation_time(main_now));
-    let want_toast_layer = show_hud || (layer.drawer.is_none()
+    let show_battery = game_levels && layer.drawer.is_none() && app.native_critical_battery_remaining().is_some();
+    let want_toast_layer = show_hud || show_battery || (layer.drawer.is_none()
         && should_show_ingame_toast_layer(
             active,
             playing,
             layer.paused,
             probe,
             app.overlay.ingame.is_some(),
-            has_visible_toasts(&app.toasts, main_now),
+            has_visible_toasts(&app.toasts, notice_now),
             has_feedback_toasts,
             odin_session,
             toast_suppressed_for_scanout,
         ));
     if layer.toast_layer.is_none()
         && want_toast_layer
-        && (show_hud || can_open_toast_overlay(playing, &app.toasts, main_now))
+        && (show_hud || show_battery || can_open_toast_overlay(playing, &app.toasts, notice_now))
     {
         let now = Instant::now();
         if layer.toast_retry.should_retry(now) || layer.toast_retry.remaining(now).is_none() {
-            let allow_scanout_bypass = toast_suppressed_for_scanout && (has_feedback_toasts || show_hud);
-            match ToastOverlay::open(main, app, playing, allow_scanout_bypass, show_hud) {
+            let allow_scanout_bypass = toast_suppressed_for_scanout && (has_feedback_toasts || show_hud || show_battery);
+            match ToastOverlay::open(main, app, playing, allow_scanout_bypass, show_hud || show_battery, notice_now) {
                 Ok(tl) => {
                     layer.toast_layer = Some(tl);
                     layer.toast_retry.on_started();
@@ -2824,7 +2933,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
         let closing = tl.closing;
         let reduced = super::merged_decky_live_accessibility(&app.prefs, bp.settings.ensure_accessibility_loaded()).0;
-        if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), reduced, show_hud) {
+        if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), reduced, show_hud, show_battery, notice_now) {
             if !closing {
                 layer.toast_retry.on_failure(Instant::now());
             }
@@ -2986,6 +3095,17 @@ fn paint_ingame_toasts_refs(
     hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
     occupied: Option<Rect>,
 ) {
+    let steam = menu::is_steam_skin(ui.ctx());
+    let reduced = super::paint::is_reduced_motion_ctx(ui.ctx());
+    paint_ingame_toasts_scoped(ui, screen, toasts, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_ingame_toasts_scoped(
+    ui: &egui::Ui, screen: Rect, toasts: &[(&crate::app::Toast,u32)], t: &ui::Theme,
+    hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
+    occupied: Option<Rect>, critical: Option<Rect>, steam: bool, reduced: bool,
+) {
     use super::system::notif_rules::ToastCorner;
     if toasts.is_empty() || screen.width() < 220.0 || screen.height() < 120.0 {
         return;
@@ -2995,10 +3115,15 @@ fn paint_ingame_toasts_refs(
         screen.left() + 20.0
     } else { screen.right() - 20.0 - card_w };
     let (mut lo, mut hi) = (screen.top() + 20.0, screen.bottom() - footer.max(20.0));
-    if let Some(hud) = occupied.filter(|h| left_x < h.right() && h.left() < left_x + card_w) {
-        if hud.center().y <= screen.center().y { lo = lo.max(hud.bottom() + 8.0); }
-        else { hi = hi.min(hud.top() - 8.0); }
+    for blocker in [occupied, critical].into_iter().flatten().filter(|rect| {
+        rect.is_finite() && rect.is_positive() && left_x < rect.right() && rect.left() < left_x + card_w
+    }) {
+        if blocker.center().y <= screen.center().y { lo = lo.max(blocker.bottom() + 8.0); }
+        else { hi = hi.min(blocker.top() - 8.0); }
     }
+    let clip = Rect::from_min_max(egui::pos2(screen.left(), lo), egui::pos2(screen.right(), hi)).intersect(ui.clip_rect());
+    if !clip.is_positive() { return; }
+    let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
     let pad_left = 22.0;
     let pad_right = 16.0;
     let pad_y = 12.0;
@@ -3009,8 +3134,9 @@ fn paint_ingame_toasts_refs(
     let mut cursor_y = if matches!(corner, ToastCorner::TopRight | ToastCorner::TopLeft) { lo } else { hi };
 
     for &(toast, elapsed) in toasts {
-        let mut p = ui.painter().clone();
-        p.set_opacity(super::steam_skin_overlay::toast_alpha_and_tick(ui.ctx(), elapsed, NOTICE_MS));
+        let Some((dx, alpha, _)) = native_notice_pose(ui.ctx(), elapsed, anchor, steam, reduced) else { continue };
+        let mut p = ui.painter().with_clip_rect(clip);
+        p.set_opacity(alpha);
         let (title, body) = notice_copy(toast, hide_chat_previews);
         let title_galley = p.layout(title, title_font.clone(), t.text, inner_w);
         let body_galley = (!body.is_empty()).then(|| p.layout(body, body_font.clone(), t.text_dim, inner_w));
@@ -3040,7 +3166,8 @@ fn paint_ingame_toasts_refs(
         let card_rect = Rect::from_min_max(
             egui::pos2(left_x, top_y),
             egui::pos2(right_x, bottom_y),
-        );
+        ).translate(egui::vec2(dx, 0.0));
+        if !card_rect.intersect(clip).is_positive() { continue; }
         p.rect_filled(card_rect, t.corner(), bg);
         p.rect_stroke(
             card_rect,
@@ -3403,6 +3530,7 @@ mod tests {
             dirty: false,
             hud_timer: Default::default(),
             hud_wake: None,
+            last_notice_state: None,
             events: Vec::new(),
             keys: Vec::new(),
             unbridged_presses: Vec::new(),

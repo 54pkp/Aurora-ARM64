@@ -1746,13 +1746,18 @@ pub(crate) fn steam_notice_text_factor(ctx: &egui::Context) -> f32 {
 
 /// Same expiry and original age for ROOT and native consumers; expiry never
 /// restarts when a banner is moved, clipped or no longer occluded.
-pub(crate) fn steam_notice_elapsed_ms(toast: &crate::app::Toast, now: f64) -> Option<u32> {
-    (now.is_finite() && toast.until.is_finite() && toast.until > now).then(|| {
-        toast.motion_elapsed_ms(now).min(crate::app::Toast::DURATION_MS - 1)
-    })
+pub(crate) fn steam_notice_elapsed_deadline(until: f64, now: f64) -> Option<u32> {
+    let duration = crate::app::Toast::DURATION_MS;
+    let start = until - f64::from(duration) / 1000.0;
+    (until.is_finite() && now.is_finite() && start <= now && now < until)
+        .then(|| (((now - start) * 1000.0) as u32).min(duration - 1))
 }
 
-fn coalesce_feedback(toasts: &mut Vec<crate::app::Toast>, now: f64) {
+pub(crate) fn steam_notice_elapsed_ms(toast: &crate::app::Toast, now: f64) -> Option<u32> {
+    steam_notice_elapsed_deadline(toast.until, now)
+}
+
+pub(crate) fn coalesce_feedback(toasts: &mut Vec<crate::app::Toast>, now: f64) {
     // Prefer the first still-current deadline. Do not merge chat, downloads,
     // or inbox items merely because preview privacy renders the same text.
     let mut seen = std::collections::HashSet::new();

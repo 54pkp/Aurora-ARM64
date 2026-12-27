@@ -31,17 +31,17 @@ fn w12_critical_battery_reserves_only_its_rendered_surface() {
     let id = egui::Id::unique("critical-battery-sleep-banner");
     let mut rectangle = None;
     for _ in 0..2 {
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::Area::new(id).order(egui::Order::Foreground).fade_in(false)
                 .fixed_pos(egui::pos2(60.0, 160.0)).show(ui.ctx(), |ui| {
                     ui.allocate_space(egui::vec2(240.0, 52.0));
                 });
             rectangle = critical_countdown_rect(ui.ctx());
-        });
+        }).textures_delta.clear();
     }
     assert_eq!(rectangle.unwrap().size(), egui::vec2(240.0, 52.0));
     for _ in 0..2 {
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| rectangle = critical_countdown_rect(ui.ctx()));
+        ctx.run_ui(egui::RawInput::default(), |ui| rectangle = critical_countdown_rect(ui.ctx())).textures_delta.clear();
     }
     assert!(rectangle.is_none());
 }
