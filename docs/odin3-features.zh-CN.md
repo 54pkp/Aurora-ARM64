@@ -189,7 +189,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W17.07 | 逐游戏偏好传入Proton进程 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 TUNIC /proc/environ 实证收到完整 Aurora/Proton ARM64 参数 |
 | W17.08 | 跨接口输入转译 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 原生 Wayland（Aurora）与 XWayland（`VVVVVV`/`TUNIC`）输入均正常无卡键 |
 | W17.09 | 交换链清理 | 通过 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：Vulkan overlay 200 帧，退出码 0。 |
-| W17.10 | 双接口HDR | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · Wayland 与 XWayland 均实证 `DSI-1` `HDR: incapable`，Aurora 如实呈报 SDR |
+| W17.10 | 双接口HDR | 通过 | [W135b 与 W135c 双接口实测](odin3-game-mode.zh-CN.md#w135-双接口自动映射) · 同一款游戏在 Wayland 与 Xwayland 均实测自动 HDR 映射、菜单撤表、原窗恢复与退游归还。仅限软件映射，X11 菜单图像缺陷另列。 |
 | W18.01 | 全屏遮挡后启动器空闲 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W18.02 | 菜单反复开关 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W18.03 | 游戏内即时菜单开关还原 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
