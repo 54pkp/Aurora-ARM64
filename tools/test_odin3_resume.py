@@ -208,20 +208,8 @@ mod bigpicture {
         pub(crate) fn live_output_hdr_active() -> bool { false }
     }
     pub(crate) mod system {
-        pub(crate) mod dock_profile {
-            pub(crate) fn is_external_connector_name(name: &str) -> bool {
-                name.starts_with("DP-") || name.starts_with("HDMI-")
-            }
-            pub(crate) fn live_dock_session() -> bool { false }
-        }
-        pub(crate) mod accessibility {
-            macro_rules! const_label {
-                ($lang:expr, t!($key:literal)) => {
-                    i18n::fixed_label($lang, $key)
-                };
-            }
-            pub(crate) use const_label;
-        }
+        pub(crate) mod dock_profile;
+        pub(crate) mod accessibility;
         pub(crate) mod armada_power;
         pub(crate) mod display_ergonomics;
         pub(crate) mod panel_refresh;
@@ -652,6 +640,54 @@ async fn dynamic_keepalive_inhibitor_acquires_and_releases() {
 """
 
 
+def _policy_span(source: Path, first: str, last: str) -> str:
+    """Read the exact production pure-policy block; reject ambiguous boundaries."""
+    text = source.read_text(encoding="utf-8")
+    if text.count(first) != 1 or text.count(last) != 1:
+        raise ValueError(f"resume fixture policy boundaries changed: {source}")
+    begin, end = text.index(first), text.index(last)
+    if begin >= end:
+        raise ValueError(f"resume fixture policy boundaries reversed: {source}")
+    return text[begin:end]
+
+
+def _write_resume_policy_fixture(system_src: Path, system_dst: Path) -> None:
+    # Keep the existing isolated hardware/locale adapters. Import the real
+    # data models and pure policies, rather than inventing weaker stand-ins.
+    dock = _policy_span(
+        system_src / "dock_profile.rs",
+        "/// Default internal handheld display connector (Odin handheld DSI panel).",
+        "/// Per-connector saved display mode, scaling, and preferred PipeWire audio sink.",
+    )
+    dock_adapter = r"""
+use serde::{Deserialize, Serialize};
+pub(crate) fn is_external_connector_name(name: &str) -> bool {
+    name.starts_with("DP-") || name.starts_with("HDMI-")
+}
+pub(crate) fn live_dock_session() -> bool { false }
+"""
+    (system_dst / "dock_profile.rs").write_text(dock_adapter + dock, encoding="utf-8")
+
+    accessibility = _policy_span(
+        system_src / "accessibility.rs",
+        "// Shared, pure policy compiled from the same source by native and headless painters.",
+        "\n#[cfg(test)]\nmod tests {",
+    )
+    accessibility_adapter = r"""
+use serde::{Deserialize, Serialize};
+macro_rules! const_label {
+    ($lang:expr, t!($key:literal)) => {
+        i18n::fixed_label($lang, $key)
+    };
+}
+pub(crate) use const_label;
+"""
+    (system_dst / "accessibility.rs").write_text(
+        accessibility_adapter + accessibility, encoding="utf-8",
+    )
+    shutil.copyfile(system_src / "ui_text_scale.rs", system_dst / "ui_text_scale.rs")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="odin3-resume-") as temp:
         project = Path(temp)
@@ -666,6 +702,7 @@ def main():
         system_dst.mkdir(parents=True)
         for name in ("armada_power.rs", "display_ergonomics.rs", "panel_refresh.rs"):
             shutil.copyfile(DESKTOP / "bigpicture" / "system" / name, system_dst / name)
+        _write_resume_policy_fixture(DESKTOP / "bigpicture" / "system", system_dst)
         for stub_name, toml_text, lib_text in (
             ("i18n", STUB_I18N_TOML, STUB_I18N_LIB),
             ("client", STUB_CLIENT_TOML, STUB_CLIENT_LIB),
