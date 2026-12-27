@@ -1737,7 +1737,14 @@ impl Panel {
             }
 
             let extra = self.active_extra(active_app);
-            let half_rate_capable = !client::odin_sway_direct_resolution() && is_gamescope_session();
+            // Do not infer half-rate shading or scaling mode from the other
+            // control. Leave frozen compatibility behavior alone; the Steam
+            // native route requires its own backend and readback for each.
+            let half_rate_capable = if steam_skin {
+                native_perf_route(NativePerfControl::HalfRate, false) != NativePerfRoute::Unwired
+            } else {
+                !client::odin_sway_direct_resolution() && is_gamescope_session()
+            };
             if half_rate_capable {
                 if let Some(next) = qa_toggle(rows, step, qa_id("perf-profile-half-rate-shading"),
                     icons::SLIDERS, t!("Half-rate shading"), extra.half_rate_shading) {
@@ -1755,12 +1762,15 @@ impl Panel {
             if steam_skin {
                 // The Odin power preset is not a writable thermal-watt cap.
                 // Keep the standard TDP switch visible without inventing one.
+                debug_assert_eq!(native_perf_route(NativePerfControl::Tdp, false), NativePerfRoute::Unwired);
                 super::qa_disabled_perf_toggle(rows, qa_id("perf-tdp-limit"),
                     icons::LIGHTNING, "TDP");
-                let observed_gpu = self.armada_telemetry.as_ref()
-                    .and_then(|tel| tel.gpu_manual.zip(tel.gpu_clock_mhz));
-                if let Some((_, observed)) = observed_gpu {
+                let observed_gpu = gpu_sample(self.armada_telemetry.as_ref());
+                let gpu_route = native_perf_route(NativePerfControl::Gpu, observed_gpu.is_some());
+                if gpu_route == NativePerfRoute::ArmadaGamePolicy {
+                    let (_, observed) = observed_gpu.expect("route requires usable telemetry");
                     let mut configured = profile.manual_gpu_clock_mhz;
+                    let original = configured;
                     if let Some(on) = qa_toggle(rows, step, qa_id("perf-manual-gpu"),
                         icons::SLIDERS, t!("Manual GPU clock"), configured.is_some()) {
                         configured = on.then_some(observed.clamp(160, 1100));
@@ -1771,11 +1781,38 @@ impl Panel {
                             t!("GPU clock"), &telemetry_quantity(mhz, "MHz"), 95,
                             usize::from((mhz.clamp(160, 1100) - 160 + 5) / 10), None)
                     {
-                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = Some(160 + i as u16 * 10));
+                        configured = Some(160 + i as u16 * 10);
+                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
+                    }
+                    let effective_owner = f.app.state.playing.filter(|&id| id != 0)
+                        .is_some_and(|id| self.store.active_scope(Some(id)) == self.store.active_scope(active_app));
+                    if original != configured {
+                        // Never let a poll initiated before this edit certify it.
+                        self.armada_pending = None;
+                        self.armada_checked = None;
+                        self.armada_telemetry = None;
+                        rows.ui.ctx().request_repaint();
+                    }
+                    if !effective_owner {
+                        rows.note(t!("Applies the next time this game starts."));
+                    } else if original != configured || !gpu_observed_matches(configured, observed_gpu) {
+                        // Request state is not an applied hardware receipt.
+                        // The worker can reconcile only the live game profile.
+                        rows.note(t!("Hardware did not confirm the requested performance settings."));
                     }
                 } else {
-                    super::qa_disabled_perf_toggle(rows, qa_id("perf-manual-gpu"),
-                        icons::SLIDERS, t!("Manual GPU clock"));
+                    let id = qa_id("perf-manual-gpu");
+                    let rect = super::steam_qam_field_rect(rows, 48.0);
+                    super::paint_steam_sp_toggle_row_with_reason(
+                        &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
+                        rect, id, icons::SLIDERS, t!("Manual GPU clock"),
+                        profile.manual_gpu_clock_mhz.is_some(), false, rows.s,
+                        &SteamSkinPalette::steam_deck_dark(), Some(t!("Unavailable")), rows.ui.opacity());
+                    if profile.manual_gpu_clock_mhz.is_some() {
+                        // Keep the paired range visible while telemetry is missing.
+                        // No active target, no stale frequency or forged success.
+                        super::qa_disabled_perf_slider(rows, t!("GPU clock"), &["160 MHz", "1100 MHz"]);
+                    }
                 }
             }
 
@@ -1795,7 +1832,12 @@ impl Panel {
                 }
             }
 
-            if half_rate_capable {
+            let scaling_mode_capable = if steam_skin {
+                native_perf_route(NativePerfControl::ScalingMode, false) != NativePerfRoute::Unwired
+            } else {
+                !client::odin_sway_direct_resolution() && is_gamescope_session()
+            };
+            if scaling_mode_capable {
                 let delta = profile_notches(
                     rows, step, "perf-profile-scaling-mode", icons::MONITOR, t!("Scaling mode"),
                     ScalingMode::ALL, extra.scaling_mode, scaling_mode_label, true,
@@ -1826,6 +1868,8 @@ impl Panel {
             }
             publish_hud(rows, self.store.active_profile(active_app).overlay_level);
 
+            // The existing filter and sharpness exporters are game launch
+            // policies. Do not present these edits as Sway scanout readback.
             let filters = ScalingFilter::ALL;
             let next_filter = if steam_skin {
                 let selected = filters.iter().position(|f| *f == profile.scaling_filter).unwrap_or(0);
@@ -1837,22 +1881,30 @@ impl Panel {
                     t!("Scaling filter"), scaling_filter_label(profile.scaling_filter));
                 (delta != 0).then(|| stepped(&filters, profile.scaling_filter, delta))
             };
-            if let Some(filter) = next_filter {
-                changed |= self.store.update_active(active_app, |p| p.scaling_filter = filter);
+            let mut launch_filter_edit = false;
+            if let Some(filter) = next_filter
+                && (!steam_skin || native_perf_route(NativePerfControl::Filter, false) == NativePerfRoute::NextLaunch)
+            {
+                launch_filter_edit = self.store.update_active(active_app, |p| p.scaling_filter = filter);
+                changed |= launch_filter_edit;
             }
 
             let sharpness = clamp_sharpness(profile.sharpness);
             let sharpness_delta = sharpness_step(rows, step, sharpness);
-            if sharpness_delta != 0 {
+            if sharpness_delta != 0
+                && (!steam_skin || native_perf_route(NativePerfControl::Sharpness, false) == NativePerfRoute::NextLaunch)
+            {
                 let next = stepped(&SHARPNESS_LEVELS, sharpness, sharpness_delta);
-                changed |= self.store.update_active(active_app, |p| p.sharpness = next);
+                let edited = self.store.update_active(active_app, |p| p.sharpness = next);
+                launch_filter_edit |= edited;
+                changed |= edited;
+            }
+            if steam_skin && launch_filter_edit && f.app.state.playing.is_some() {
+                rows.note(t!("Hardware did not confirm the requested performance settings."));
             }
 
             if steam_skin {
-                // No independent Launcher-only setting is wired to the live HUD.
-                // Do not misrepresent the selected game's HUD or global overlay flag.
-                super::qa_disabled_perf_toggle(rows, qa_id("perf-launcher-hud"),
-                    icons::EYE, t!("Show Perf Overlay in Steam"));
+                launcher_hud_row(rows, step, f, isolated);
             }
             let current_profile = self.store.active_profile(active_app);
             if qa_perf_reset(rows, current_profile != PerformanceProfile::default()) && rows.active
@@ -2074,11 +2126,393 @@ fn mark_steam_advanced_tail(rows: &mut DrawerRows<'_>) {
         diagnostics
     } else if rows.focus.exists(reset) {
         reset
+    } else if rows.focus.exists(qa_id("perf-launcher-hud")) {
+        qa_id("perf-launcher-hud")
     } else {
         qa_id("perf-profile-sharpness")
     };
     if rows.focus.exists(anchor) {
         super::steam_footer_extent(rows, anchor);
+    }
+}
+
+
+// Launcher visibility is a separate preference, not a ProfileStore field:
+// selecting/switching/resetting a game must never publish a launcher change.
+const LAUNCHER_HUD_FILE: &str = "launcher_perf_hud.json";
+const LAUNCHER_HUD_CTX_KEY: &str = "aurora_launcher_perf_hud_readback";
+const LAUNCHER_HUD_PREVIEW_KEY: &str = "aurora_launcher_perf_hud_preview";
+const HUD_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LauncherHudFile {
+    version: u8,
+    enabled: bool,
+}
+impl LauncherHudFile {
+    const fn new(enabled: bool) -> Self { Self { version: 1, enabled } }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LauncherHudReadback {
+    pub(crate) enabled: Option<bool>,
+    pub(crate) pending: bool,
+    pub(crate) failed: bool,
+}
+
+// One owner across both launcher and game QAM frames, including QAM teardown.
+// A blocked filesystem operation never starts a second, competing writer.
+// The renderer reads only the last *confirmed* preference, not requested input.
+#[derive(Default)]
+struct LauncherHudPolicy {
+    enabled: Option<bool>,
+    in_flight: Option<Instant>,
+    failed_at: Option<Instant>,
+}
+impl LauncherHudPolicy {
+    fn readback_at(&self, now: Instant) -> LauncherHudReadback {
+        LauncherHudReadback {
+            enabled: self.enabled,
+            pending: self.in_flight.is_some(),
+            failed: self.failed_at.is_some() ||
+                self.in_flight.is_some_and(|t| now.saturating_duration_since(t) >= HUD_IO_TIMEOUT),
+        }
+    }
+
+    fn begin(&mut self, request: Option<(bool, bool)>, now: Instant) -> bool {
+        if self.in_flight.is_some() { return false; }
+        match request {
+            Some((expected, next)) if self.enabled == Some(expected) && expected != next => {}
+            None if self.enabled.is_none() && self.failed_at.is_none_or(|t| now.saturating_duration_since(t) >= HUD_IO_TIMEOUT) => {}
+            _ => return false,
+        }
+        self.in_flight = Some(now);
+        self.failed_at = None;
+        true
+    }
+
+    fn finish(&mut self, value: std::io::Result<bool>, now: Instant) {
+        debug_assert!(self.in_flight.is_some());
+        self.in_flight = None;
+        match value {
+            Ok(observed) => { self.enabled = Some(observed); self.failed_at = None; }
+            Err(_) => {
+                // The write may have failed before OR after rename. Re-read the
+                // actual file on the next load rather than inventing rollback.
+                self.enabled = None;
+                self.failed_at = Some(now);
+            }
+        }
+    }
+}
+static LAUNCHER_HUD_POLICY: Mutex<LauncherHudPolicy> = Mutex::new(LauncherHudPolicy {
+    enabled: None, in_flight: None, failed_at: None,
+});
+
+fn launcher_hud_path_ok(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let Some(parent) = path.parent() else {
+        return Err(Error::new(ErrorKind::InvalidInput, "launcher HUD parent"));
+    };
+    let info = std::fs::symlink_metadata(parent)?;
+    if !info.is_dir() || info.file_type().is_symlink() {
+        return Err(Error::new(ErrorKind::InvalidInput, "unsafe launcher HUD parent"));
+    }
+    // Reject Windows reparse points too (the new production route is native Linux).
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if info.file_attributes() & 0x400 != 0 {
+            return Err(Error::new(ErrorKind::InvalidInput, "unsafe launcher HUD parent"));
+        }
+    }
+    Ok(())
+}
+
+fn read_launcher_hud(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind, Read};
+    launcher_hud_path_ok(path)?;
+    let info = match std::fs::symlink_metadata(path) {
+        Ok(info) => info,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !info.is_file() || info.file_type().is_symlink() || info.len() > 256 {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid launcher HUD file"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if info.file_attributes() & 0x400 != 0 {
+            return Err(Error::new(ErrorKind::InvalidInput, "unsafe launcher HUD file"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if info.nlink() != 1 {
+            return Err(Error::new(ErrorKind::InvalidInput, "linked launcher HUD file"));
+        }
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(257).read_to_end(&mut bytes)?;
+    if bytes.len() > 256 { return Err(Error::new(ErrorKind::InvalidData, "launcher HUD file too large")); }
+    let value = serde_json::from_slice::<LauncherHudFile>(&bytes).map_err(Error::other)?;
+    if value.version != 1 {
+        return Err(Error::new(ErrorKind::InvalidData, "launcher HUD version"));
+    }
+    Ok(value.enabled)
+}
+
+fn update_launcher_hud(path: &std::path::Path, expected: bool, next: bool) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind};
+    if read_launcher_hud(path)? != expected {
+        return Err(Error::new(ErrorKind::InvalidData, "launcher HUD changed since readback"));
+    }
+    let json = serde_json::to_string(&LauncherHudFile::new(next)).map_err(Error::other)?;
+    super::super::system::display_ergonomics::save_json_atomic_private(path, &json)?;
+    let observed = read_launcher_hud(path)?;
+    if observed != next {
+        return Err(Error::new(ErrorKind::InvalidData, "launcher HUD readback mismatch"));
+    }
+    Ok(observed)
+}
+
+fn launcher_hud_request(
+    ctx: &egui::Context, rt: &tokio::runtime::Runtime, request: Option<(bool, bool)>,
+) {
+    if !LAUNCHER_HUD_POLICY.lock().unwrap_or_else(|p| p.into_inner()).begin(request, Instant::now()) {
+        return;
+    }
+    let ctx = ctx.clone();
+    rt.spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            let path = default_profiles_path().with_file_name(LAUNCHER_HUD_FILE);
+            match request {
+                Some((expected, next)) => update_launcher_hud(&path, expected, next),
+                None => read_launcher_hud(&path),
+            }
+        }).await.unwrap_or_else(|_| Err(std::io::Error::other("launcher HUD worker cancelled")));
+        LAUNCHER_HUD_POLICY.lock().unwrap_or_else(|p| p.into_inner()).finish(result, Instant::now());
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint();
+    });
+}
+
+/// Live policy readback for a launcher-root render consumer. No game-profile
+/// mutation; no new worker or file read per frame. Preview is context-local.
+pub(crate) fn launcher_hud_readback(
+    ctx: &egui::Context, rt: &tokio::runtime::Runtime, isolated: bool,
+) -> LauncherHudReadback {
+    let isolated = isolated || client::store::preview_root().is_some()
+        || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
+    let rb = if isolated {
+        LauncherHudReadback {
+            enabled: Some(ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(LAUNCHER_HUD_PREVIEW_KEY))).unwrap_or(false)),
+            ..Default::default()
+        }
+    } else {
+        launcher_hud_request(ctx, rt, None);
+        LAUNCHER_HUD_POLICY.lock().unwrap_or_else(|p| p.into_inner()).readback_at(Instant::now())
+    };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(LAUNCHER_HUD_CTX_KEY), rb));
+    if rb.pending { ctx.request_repaint_after(Duration::from_millis(200)); }
+    rb
+}
+
+fn effective_launcher_hud(
+    rb: LauncherHudReadback, launcher_visible: bool, running: Option<AppId>, level: OverlayLevel,
+) -> PerfOverlayLevel {
+    if rb.enabled != Some(true) || !launcher_visible || running.is_some_and(|id| id != 0) {
+        PerfOverlayLevel::Off
+    } else {
+        PerfOverlayLevel::from_profile_level(level)
+    }
+}
+
+/// Explicit renderer adapter: called on the real launcher ROOT after the
+/// navigation pass, never from an in-game drawer/capture context. Supply the
+/// existing global overlay level and a genuine launcher-native snapshot only.
+/// The caller owns launcher visibility/focus and telemetry cadence; never infer
+/// FPS from panel Hz or the game HUD. Until that call site lands, render is OPEN.
+pub(crate) fn paint_launcher_hud(
+    ctx: &egui::Context, rt: &tokio::runtime::Runtime, isolated: bool,
+    launcher_visible: bool, running: Option<AppId>, global_level: OverlayLevel,
+    snapshot: &super::super::perf_hud_layout::PerfHudSnapshot,
+    corner: super::super::perf_hud_layout::HudCorner,
+) -> bool {
+    if ctx.viewport_id() != egui::ViewportId::ROOT || !launcher_visible
+        || running.is_some_and(|id| id != 0) || client::pads::active_game_app_id() != 0 {
+        return false;
+    }
+    let rb = launcher_hud_readback(ctx, rt, isolated);
+    let level = effective_launcher_hud(rb, launcher_visible, running, global_level);
+    if !level.is_visible() { return false; }
+    // A launcher consumer cannot inherit a game's generated frame counter,
+    // upscale state, or direct-scanout receipt after returning from a game.
+    let mut native = snapshot.clone();
+    native.framegen_output_fps = None;
+    native.generated_frames = None;
+    native.upscale = Default::default();
+    native.direct_scanout = None;
+    super::super::perf_hud_layout::paint_perf_hud_current_locale(ctx, level, &native, corner).is_some()
+}
+
+fn launcher_hud_row(rows: &mut DrawerRows<'_>, step: Step, f: &Frame<'_>, isolated: bool) {
+    let ctx = rows.ui.ctx().clone();
+    let rb = launcher_hud_readback(&ctx, &f.app._rt, isolated);
+    let id = qa_id("perf-launcher-hud");
+    let label = t!("Show Perf Overlay in Steam");
+    if let Some(enabled) = rb.enabled.filter(|_| !rb.pending) {
+        if let Some(next) = qa_toggle(rows, step, id, icons::EYE, label, enabled) {
+            if isolated || client::store::preview_root().is_some() {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(LAUNCHER_HUD_PREVIEW_KEY), next));
+                ctx.request_repaint();
+            } else {
+                launcher_hud_request(&ctx, &f.app._rt, Some((enabled, next)));
+            }
+        }
+    } else {
+        let rect = super::steam_qam_field_rect(rows, 48.0);
+        // Retain focus through a pending write whose prior value was confirmed,
+        // but reject every activation/delta until disk readback returns.
+        let focused = rb.pending && rb.enabled.is_some()
+            && rows.focus.item(rows.ui, id, rect,
+                if rows.active { rows.clip } else { egui::Rect::NOTHING }, rows.place).focused;
+        super::paint_steam_sp_toggle_row_with_reason(
+            &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
+            rect, id, icons::EYE, label, rb.enabled.unwrap_or(false), focused, rows.s,
+            &SteamSkinPalette::steam_deck_dark(),
+            Some(if rb.failed { t!("Unavailable") } else if rb.enabled.is_some() {
+                t!("Saving…")
+            } else { t!("Loading…") }), rows.ui.opacity());
+    }
+}
+
+// These capabilities have different owners. A telemetry getter, an Odin power
+// preset, or a launch-env hint does not establish a live writable native path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativePerfRoute {
+    Unwired,
+    NextLaunch,
+    ArmadaGamePolicy,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativePerfControl { HalfRate, Tdp, Gpu, ScalingMode, Filter, Sharpness }
+fn native_perf_route(control: NativePerfControl, gpu_sample_available: bool) -> NativePerfRoute {
+    match control {
+        NativePerfControl::HalfRate | NativePerfControl::Tdp | NativePerfControl::ScalingMode => NativePerfRoute::Unwired,
+        NativePerfControl::Gpu if gpu_sample_available && cfg!(target_os = "linux") => NativePerfRoute::ArmadaGamePolicy,
+        NativePerfControl::Gpu => NativePerfRoute::Unwired,
+        // Existing exporters deliver owned *next launch* settings; neither is
+        // an active Sway hardware/renderer acknowledgement.
+        NativePerfControl::Filter | NativePerfControl::Sharpness => NativePerfRoute::NextLaunch,
+    }
+}
+fn gpu_sample(tel: Option<&ArmadaPowerTelemetry>) -> Option<(bool, u16)> {
+    tel.and_then(|t| t.gpu_manual.zip(t.gpu_clock_mhz))
+        .filter(|(_, mhz)| (160..=1100).contains(mhz))
+}
+fn gpu_observed_matches(desired: Option<u16>, observed: Option<(bool, u16)>) -> bool {
+    match (desired, observed) {
+        (Some(want), Some((true, actual))) => want == actual,
+        (None, Some((false, _))) => true,
+        _ => false,
+    }
+}
+
+
+#[cfg(test)]
+mod uiw07_native_performance_tests {
+    use super::*;
+
+    #[test]
+    fn uiw07_launcher_hud_commit_readback_and_timeout_are_distinct() {
+        let start = Instant::now();
+        let mut policy = LauncherHudPolicy::default();
+        assert!(policy.begin(None, start));
+        assert!(!policy.begin(None, start + HUD_IO_TIMEOUT));
+        assert!(policy.readback_at(start + HUD_IO_TIMEOUT).failed);
+        assert_eq!(policy.readback_at(start).enabled, None);
+        policy.finish(Ok(false), start);
+        assert!(policy.begin(Some((false, true)), start));
+        assert!(!policy.begin(Some((false, true)), start));
+        assert_eq!(policy.readback_at(start + HUD_IO_TIMEOUT).enabled, Some(false));
+        // Closing the UI or switching games does not mutate this process policy.
+        policy.finish(Ok(true), start + HUD_IO_TIMEOUT);
+        assert_eq!(policy.readback_at(start + HUD_IO_TIMEOUT).enabled, Some(true));
+        assert!(!policy.begin(Some((false, true)), start));
+        assert!(policy.begin(Some((true, false)), start));
+        policy.finish(Err(std::io::Error::other("no commit receipt")), start);
+        assert_eq!(policy.readback_at(start).enabled, None);
+        assert!(policy.readback_at(start).failed);
+        assert!(!policy.begin(None,start));
+        assert!(policy.begin(None,start + HUD_IO_TIMEOUT));
+        policy.finish(Ok(true),start + HUD_IO_TIMEOUT);
+        assert_eq!(policy.readback_at(start + HUD_IO_TIMEOUT).enabled, Some(true));
+    }
+
+    #[test]
+    fn uiw07_launcher_hud_isolated_from_game_profiles_and_runtime_visibility() {
+        let visible = LauncherHudReadback { enabled: Some(true), pending:false, failed:false };
+        let mut store = ProfileStore::default();
+        let before = store.clone();
+        for app in [None, Some(1), Some(2)] {
+            for level in OverlayLevel::ALL {
+                let actual = effective_launcher_hud(visible, true, app, level);
+                assert_eq!(actual, if app.is_none() { PerfOverlayLevel::from_profile_level(level) } else { PerfOverlayLevel::Off });
+                assert_eq!(effective_launcher_hud(visible,false,app,level),PerfOverlayLevel::Off);
+                assert_eq!(effective_launcher_hud(LauncherHudReadback::default(),true,app,level),PerfOverlayLevel::Off);
+            }
+        }
+        assert_eq!(store,before);
+        store.update_active(None, |p| p.overlay_level = OverlayLevel::Detailed);
+        assert_eq!(visible.enabled,Some(true));
+    }
+
+    #[test]
+    fn uiw07_native_routes_do_not_alias_or_infer_hardware_success() {
+        for control in [NativePerfControl::HalfRate, NativePerfControl::Tdp, NativePerfControl::ScalingMode] {
+            assert_eq!(native_perf_route(control,true),NativePerfRoute::Unwired);
+        }
+        for control in [NativePerfControl::Filter, NativePerfControl::Sharpness] {
+            assert_eq!(native_perf_route(control,true),NativePerfRoute::NextLaunch);
+        }
+        assert_eq!(native_perf_route(NativePerfControl::Gpu,false),NativePerfRoute::Unwired);
+        assert!(!gpu_observed_matches(Some(600),Some((false,600))));
+        assert!(!gpu_observed_matches(Some(600),Some((true,590))));
+        assert!(!gpu_observed_matches(Some(600),None));
+        assert!(!gpu_observed_matches(None,Some((true,600))));
+        assert!(gpu_observed_matches(Some(600),Some((true,600))));
+        assert!(gpu_observed_matches(None,Some((false,600))));
+    }
+
+    #[test]
+    fn uiw07_launcher_hud_transaction_and_stale_writer_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LAUNCHER_HUD_FILE);
+        assert!(!read_launcher_hud(&path).unwrap());
+        assert!(update_launcher_hud(&path, false, true).unwrap());
+        assert!(read_launcher_hud(&path).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        assert!(update_launcher_hud(&path, false, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!update_launcher_hud(&path, true, false).unwrap());
+        assert!(!read_launcher_hud(&path).unwrap());
+        std::fs::write(&path, b"{invalid").unwrap();
+        assert!(read_launcher_hud(&path).is_err());
+        assert!(update_launcher_hud(&path, false, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{invalid");
+    }
+
+    #[test]
+    fn uiw07_launcher_hud_preference_is_small_strict_and_independent() {
+        let j = serde_json::to_string(&LauncherHudFile::new(true)).unwrap();
+        assert_eq!(serde_json::from_str::<LauncherHudFile>(&j).unwrap(), LauncherHudFile::new(true));
+        assert!(serde_json::from_str::<LauncherHudFile>(r#"{"version":1,"enabled":true,"overlay_level":4}"#).is_err());
+        assert!(serde_json::from_str::<LauncherHudFile>(r#"{"version":1}"#).is_err());
+        assert!(serde_json::from_str::<LauncherHudFile>(r#"{"version":1,"enabled":4}"#).is_err());
     }
 }
 
