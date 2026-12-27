@@ -939,20 +939,12 @@ impl Editor {
                     self.too_long = true;
                     return true;
                 }
-                if self.osk.selected_all {
-                    self.draft.clear();
-                    self.osk.caret = 0;
-                    self.osk.selected_all = false;
+                if !osk::insert_text_at_caret_with_linebreaks(
+                    &mut self.osk, &mut self.draft, "\n", Some(max_chars), false, true,
+                ) {
+                    self.too_long = true;
+                    return true;
                 }
-                let char_idx = self.osk.caret.min(self.draft.chars().count());
-                let byte_idx = self
-                    .draft
-                    .char_indices()
-                    .nth(char_idx)
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(self.draft.len());
-                self.draft.insert(byte_idx, '\n');
-                self.osk.caret = char_idx + 1;
                 self.delivery_rejected = false;
                 self.osk.shift = false;
                 self.osk.alt = false;
@@ -1172,7 +1164,8 @@ impl Editor {
             input.handle_press(press, false);
         }
         let escape = ui.input(|i| i.events.iter().any(osk::draft_escape_edge));
-        let accept_physical = !self.is_password() && !input.back && !escape && ui.is_enabled();
+        let accept_physical = !self.is_password() && !input.back && !escape
+            && ui.is_enabled() && ui.is_visible() && self.osk.accepts_input(ui.ctx());
         let (physical_text, mut physical_typing) = self.physical.take_frame(ui.ctx(), accept_physical);
         if !physical_text.is_empty() {
             self.osk.retire_for_physical_text();
@@ -1196,6 +1189,32 @@ impl Editor {
         if physical_backspace {
             input.x = true;
             physical_typing = true;
+        }
+        // A real non-repeating Shift+Enter is a newline intent only for a
+        // multiline owner. Consume both edges (including unsupported chords)
+        // while the layer owns the keyboard; never synthesize a system key.
+        let (shift_enter, explicit_newline) = ui.ctx().input_mut(|i| {
+            let mut seen = false;
+            let mut edge = false;
+            i.events.retain(|event| match event {
+                egui::Event::Key { key: egui::Key::Enter, modifiers, pressed, repeat, .. }
+                    if modifiers.shift =>
+                {
+                    seen = true;
+                    edge |= *pressed && !*repeat
+                        && !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd && !modifiers.command;
+                    false
+                }
+                _ => true,
+            });
+            (seen, edge)
+        });
+        let newline = explicit_newline && accept_physical && self.is_multiline() && !physical_typing;
+        if shift_enter {
+            // No simultaneous physical Shift+Enter and RT can submit a draft.
+            input.rt = newline;
+            ui.ctx().input_mut(|i| i.events.retain(|e|
+                !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. })));
         }
         if physical_typing {
             input.rt = false;
@@ -1322,6 +1341,21 @@ impl Editor {
         let mut actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
         if physical_typing {
             actions.retain(|action| *action != osk::OverlayAction::Submit);
+        } else if newline {
+            // RT and hardware Enter share the overlay arbitration: an open
+            // popup or candidate consumes it before this conversion; only a
+            // surviving owner Submit becomes an explicit line break.
+            for action in &mut actions {
+                if *action == osk::OverlayAction::Submit {
+                    *action = osk::OverlayAction::Char('\n');
+                }
+            }
+        }
+        // Final owner fence: a simultaneous local edit may never implicitly
+        // accept the changed field. Keep programmatic apply_actions callers
+        // (isolated fixtures) separate from this actual frame route.
+        if actions.iter().any(|a| *a != osk::OverlayAction::Submit) {
+            actions.retain(|a| *a != osk::OverlayAction::Submit);
         }
         let osk_h_after = osk::overlay_height_for_ctx(ui.ctx(), screen, s, &self.osk);
         if self.finish_frame(spelling, &actions) || (osk_h_after - osk_h).abs() > 0.5 {
@@ -3530,6 +3564,42 @@ mod tests {
 
         assert!(!e.closed);
         assert_eq!(e.osk.theme_preset, OskThemePreset::HighContrast);
+    }
+
+    #[test]
+    fn w11_osk_real_game_multiline_shift_enter_and_competing_rt_do_not_submit() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use egui::{Event, Key, Modifiers};
+        for multiline in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let mut ed = Editor::for_steamworks(SteamworksTextInputRequest {
+                app_id: 1, token: "synthetic".into(), pid: 1, request_id: 1,
+                floating: false, password: false, multiline, description: String::new(),
+                char_max: 32, existing_text: "a\u{301}".into(), rect: None,
+            });
+            ed.osk.instant_menus = true;
+            ed.osk.nav_sounds = false;
+            let edge = |pressed, repeat| Event::Key {
+                key: Key::Enter, physical_key: None, pressed, repeat,
+                modifiers: Modifiers { shift: true, ..Modifiers::NONE },
+            };
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 1.0, vec![], vec![]);
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 1.2, vec![Press::Rt], vec![edge(true, false)]);
+            assert_eq!(ed.draft, if multiline { "a\u{301}\n" } else { "a\u{301}" });
+            assert!(!ed.closed && ed.take_submission().is_none());
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 1.3, vec![Press::Rt], vec![edge(true, true)]);
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 1.4, vec![Press::Rt], vec![edge(false, false)]);
+            assert!(!ed.closed && ed.take_submission().is_none());
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 1.5, vec![Press::X, Press::Rt], vec![]);
+            assert_eq!(ed.draft, if multiline { "a\u{301}" } else { "" });
+            assert!(!ed.closed && ed.take_submission().is_none());
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 1.6, vec![Press::B], vec![]);
+            assert!(ed.closed);
+            let reply = ed.take_submission().unwrap().steamworks_reply.unwrap();
+            assert!(!reply.submitted && reply.text == "a\u{301}");
+        }
     }
 
     #[test]
