@@ -375,6 +375,7 @@ mod tests {
             high_contrast: true,
             reduced_motion: true,
             ui_text_scale_pct: 135,
+            ui_view_scale: Some(crate::bigpicture::system::display_ergonomics::ViewScalePreference::Auto { restore: 1.15 }),
             colorblind_mode: ColorblindFilterMode::Deuteranopia,
             colorblind_strength: 0.65,
             magnifier_zoom: MagnifierZoom::X3_0,
@@ -396,6 +397,7 @@ mod tests {
         assert!(cleaned.high_contrast);
         assert!(!cleaned.reduced_motion);
         assert_eq!(cleaned.ui_text_scale_pct, 150);
+        assert_eq!(cleaned.ui_view_scale, None);
         assert_eq!(cleaned.colorblind_mode, ColorblindFilterMode::Tritanopia);
         assert_eq!(cleaned.colorblind_strength, 1.0);
         assert_eq!(cleaned.magnifier_zoom, MagnifierZoom::X1_5);
