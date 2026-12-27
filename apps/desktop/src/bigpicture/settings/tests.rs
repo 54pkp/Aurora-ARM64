@@ -70,19 +70,19 @@ fn steam_settings_title_is_rail_local_and_actual_split_is_280() {
 #[test]
 fn w11_initial_steam_section_respects_deep_links_and_aurora_keeps_its_display_route() {
     let mut fresh = SettingsState::default();
-    assert!(!fresh.initialize_section(true));
+    assert!(!fresh.initialize_section(true, true));
     assert_eq!(fresh.section, SYSTEM);
 
     let mut skipped = SettingsState::default();
     skipped.open_at(KEYBOARD);
-    assert!(!skipped.initialize_section(true));
+    assert!(!skipped.initialize_section(true, true));
     assert_eq!(skipped.section, KEYBOARD);
 
     let mut legacy = SettingsState::default();
-    assert!(!legacy.initialize_section(false));
+    assert!(!legacy.initialize_section(false, true));
     assert_eq!(legacy.section, GENERAL);
     legacy.open_at(ACCESSIBILITY);
-    assert!(legacy.initialize_section(false));
+    assert!(legacy.initialize_section(false, true));
     assert_eq!(legacy.section, DISPLAY);
 }
 
@@ -2016,11 +2016,8 @@ fn m5_themes_legacy_order_and_original_row_actions_remain() {
     assert!(rows.iter().all(|row| !matches!(row, Row::Choice { key, .. } if key == INTERFACE_SKIN)));
     assert!(matches!(&rows[0], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_DEFAULT));
     assert!(matches!(&rows[1], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_REFRESH));
-    let mut order: Vec<_> = steam_theme_nav::rail_entries()
-        .filter_map(steam_theme_nav::RailEntry::section)
-        .collect();
-    order.sort_unstable();
-    assert_eq!(order, (0..sections().len()).collect::<Vec<_>>());
+    assert!(steam_theme_nav::rail_entries().any(|entry| entry.section() == Some(APPEARANCE)));
+    assert_eq!(sections()[GENERAL].1, t!("General")); // unchanged non-Steam section table
     assert!(!consume_themes_back(&mut bp));
 }
 
@@ -2423,13 +2420,13 @@ fn qa109_prefix_keeps_downloads_hit_inside_list_and_tail_scrollable() {
         };
         assert!(layout.list.contains_rect(row(DOWNLOADS)));
         assert!(row(CLOUD_READOUT).bottom() > layout.list.bottom());
-        assert!(row(ACCOUNT).top() > layout.list.bottom());
+        assert!(row(STORE_SETTINGS).top() > layout.list.bottom());
         let mut scroll = crate::bigpicture::focus::Scroller::default();
-        let account = row(ACCOUNT);
-        scroll.reveal(account.top() - layout.list.top(), account.bottom() - layout.list.top(),
+        let store = row(STORE_SETTINGS);
+        scroll.reveal(store.top() - layout.list.top(), store.bottom() - layout.list.top(),
             layout.list.height(), 0.0);
         scroll.clamp(extent, layout.list.height());
-        assert!(layout.list.expand(0.001).contains_rect(account.translate(vec2(0.0, -scroll.target))));
+        assert!(layout.list.expand(0.001).contains_rect(store.translate(vec2(0.0, -scroll.target))));
     }
 }
 
@@ -2831,19 +2828,22 @@ fn w30_controller_inventory_ink_moves_and_short_group_still_paints_clipped_text(
 }
 
 #[test]
-fn w199_home_library_store_and_recording_keep_distinct_navigation_targets() {
-    use super::steam_skin_settings::SteamSettingsCategory as C;
-    for reference in [false, true] {
-        let live: Vec<_> = steam_theme_nav::rail_entries()
-            .filter_map(|entry| gap1a::reference_slot(entry, reference).section())
-            .collect();
-        let home = live.iter().position(|&s| s == SETTINGS_HOME).unwrap();
-        assert_eq!(&live[home..home + 4], &[SETTINGS_HOME, LIBRARY, STORE_SETTINGS, ACCOUNT]);
-        assert_eq!(live.last(), Some(&GAME_RECORDING));
-        for (s, category) in [(LIBRARY, C::Library), (STORE_SETTINGS, C::Store), (GAME_RECORDING, C::GameRecording)] {
-            assert_eq!(live.iter().filter(|&&id| id == s).count(), 1);
-            assert_eq!(section_to_steam_category(s), category);
+fn ui_w06_legacy_selection_cannot_reach_pc_rows_in_either_steam_surface() {
+    for launcher in [false, true] {
+        let mut state = SettingsState::default();
+        for id in [GENERAL, ACCOUNT, SETTINGS_HOME, INTERFACE, VOICE_READOUT, usize::MAX] {
+            state.open_at(id);
+            assert!(state.initialize_section(true, launcher));
+            assert_eq!(state.section, SYSTEM);
         }
+        for id in [LIBRARY, STORE_SETTINGS, GAME_RECORDING, SECURITY] {
+            state.open_at(id);
+            assert!(!state.initialize_section(true, launcher));
+            assert_eq!(state.section, id);
+        }
+        state.open_at(GENERAL);
+        assert!(!state.initialize_section(false, launcher));
+        assert_eq!(state.section, GENERAL);
     }
 }
 

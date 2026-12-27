@@ -41,36 +41,11 @@ const CAPTURED_PREFIX: &[RailEntry] = &[
     Divider,
 ];
 
-// Still reachable, but the captures do not establish an official order
-// for this tail. Keep the original actions and honest unavailable entries.
-const REMAINING: &[RailEntry] = &[
-    Live(host::GENERAL),
-    Live(host::NOTIFICATIONS),
-    Live(host::FRIENDS_CHAT),
-    Live(host::DOWNLOADS),
-    Live(host::CLOUD_READOUT),
-    Live(host::FAMILY_READOUT),
-    Unavailable("Remote Play"),
-    Live(host::SETTINGS_HOME),
-    Live(host::LIBRARY),
-    Live(host::STORE_SETTINGS),
-    Live(host::ACCOUNT),
-    Live(host::OVERLAY),
-    #[cfg(target_os = "linux")]
-    Live(host::COMPATIBILITY),
-    #[cfg(not(target_os = "linux"))]
-    Unavailable("Compatibility"),
-    Live(host::INTERFACE),
-    Unavailable("Music"),
-    Unavailable("Broadcast"),
-    Unavailable("Voice"),
-    Live(host::GAME_RECORDING),
-];
-
-// qa-dsh45's Settings pages establish the launcher order through Store.
-// Keep existing Aurora-only rows reachable afterwards, without inventing
-// Development/Internal entries or making unavailable rows interactive.
-const LAUNCHER_REMAINING: &[RailEntry] = &[
+// One Steam Game Mode rail for launcher and overlay. Remote Play is promoted
+// to the existing readout only by the launcher's capability projection.
+// The product hides Home by request; Library and Store are captured destinations.
+// There is no supported Settings/Developer backend or capability to dispatch.
+const CAPTURED_TAIL: &[RailEntry] = &[
     Live(host::NOTIFICATIONS),
     Live(host::FRIENDS_CHAT),
     Live(host::DOWNLOADS),
@@ -84,15 +59,8 @@ const LAUNCHER_REMAINING: &[RailEntry] = &[
     Unavailable("Remote Play"),
     Live(host::GAME_RECORDING),
     Divider,
-    Live(host::SETTINGS_HOME),
     Live(host::LIBRARY),
     Live(host::STORE_SETTINGS),
-    Live(host::GENERAL),
-    Live(host::ACCOUNT),
-    Live(host::INTERFACE),
-    Unavailable("Music"),
-    Unavailable("Broadcast"),
-    Live(host::VOICE_READOUT),
 ];
 
 impl RailEntry {
@@ -104,9 +72,6 @@ impl RailEntry {
     pub(crate) fn unavailable_label(self) -> Option<&'static str> {
         Some(match self {
             Self::Unavailable("Remote Play") => t!("Remote Play"),
-            Self::Unavailable("Music") => t!("Music"),
-            Self::Unavailable("Broadcast") => t!("Broadcast"),
-            Self::Unavailable("Voice") => t!("Voice"),
             Self::Unavailable("Compatibility") => t!("Compatibility"),
             Self::Unavailable(name) => i18n::tr(name),
             _ => return None,
@@ -120,11 +85,22 @@ impl RailEntry {
 }
 
 pub(crate) fn rail_entries() -> impl Iterator<Item = RailEntry> {
-    CAPTURED_PREFIX.iter().chain(REMAINING).copied()
+    CAPTURED_PREFIX.iter().chain(CAPTURED_TAIL).copied()
 }
 
 pub(crate) fn launcher_rail_entries() -> impl Iterator<Item = RailEntry> {
-    CAPTURED_PREFIX.iter().chain(LAUNCHER_REMAINING).copied()
+    rail_entries()
+}
+
+// Validate a deep link against the same live entries used for hit registration.
+// Preserve stable host indices (including non-Steam categories) without exposing
+// their row builders as a fallback route in Steam Game Mode.
+fn steam_section(section: usize, launcher: bool) -> usize {
+    if rail_entries().any(|entry| host::gap1a::reference_slot(entry, launcher).section() == Some(section)) {
+        section
+    } else {
+        host::SYSTEM
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -282,26 +258,34 @@ mod tests {
     }
 
     #[test]
-    fn official_visual_order_maps_to_each_unchanged_section_once() {
-        let all: Vec<_> = rail_entries().collect();
-        assert_eq!(&all[..14], &[
+    fn ui_w06_steam_routes_follow_captured_groups_without_pc_destinations() {
+        let expected = [
             Live(host::SYSTEM), Live(host::INTERNET), Live(host::STORAGE), Live(host::BLUETOOTH),
             Divider, Live(host::DISPLAY), Live(host::POWER), Live(host::AUDIO),
             Live(host::CONTROLLER), Live(host::KEYBOARD), Live(host::APPEARANCE),
             Live(host::ACCESSIBILITY), Live(host::SECURITY), Divider,
-        ]);
-        assert_eq!(all[14], Live(host::GENERAL));
-        let mut by_section: Vec<_> = all.into_iter().filter_map(RailEntry::section).collect();
-        assert_eq!(by_section.last(), Some(&host::GAME_RECORDING));
-        by_section.sort_unstable();
-        assert_eq!(by_section, (0..host::sections().len()).collect::<Vec<_>>());
-        let gaps: Vec<_> = rail_entries().filter_map(RailEntry::unavailable_name).collect();
-        assert_eq!(gaps, [
-            "Remote Play",
+            Live(host::NOTIFICATIONS), Live(host::FRIENDS_CHAT), Live(host::DOWNLOADS),
+            Live(host::CLOUD_READOUT), Live(host::OVERLAY),
+            #[cfg(target_os = "linux")]
+            Live(host::COMPATIBILITY),
             #[cfg(not(target_os = "linux"))]
-            "Compatibility",
-            "Music", "Broadcast", "Voice",
-        ]);
+            Unavailable("Compatibility"),
+            Live(host::FAMILY_READOUT), Unavailable("Remote Play"),
+            Live(host::GAME_RECORDING), Divider, Live(host::LIBRARY), Live(host::STORE_SETTINGS),
+        ];
+        assert_eq!(rail_entries().collect::<Vec<_>>(), expected);
+        assert_eq!(launcher_rail_entries().collect::<Vec<_>>(), expected);
+        assert_eq!(expected.iter().filter(|e| **e != Divider).count(), 23);
+        for launcher in [false, true] {
+            for stale in [host::GENERAL, host::SETTINGS_HOME, host::ACCOUNT, host::INTERFACE, host::VOICE_READOUT, usize::MAX] {
+                assert_eq!(steam_section(stale, launcher), host::SYSTEM);
+            }
+            for id in [host::SECURITY, host::LIBRARY, host::STORE_SETTINGS] {
+                assert_eq!(steam_section(id, launcher), id);
+            }
+            assert_eq!(steam_section(host::REMOTE_READOUT, launcher),
+                if launcher { host::REMOTE_READOUT } else { host::SYSTEM });
+        }
     }
 
     #[test]
@@ -317,7 +301,7 @@ mod tests {
         assert_eq!(slots[4].entry.unavailable_name(), None);
         assert_eq!(slots[5].entry.section(), Some(host::DISPLAY));
         assert!((76.0 + slots[11].top - 907.0).abs() < 1.0);
-        assert!(slots[13].entry == Divider && slots[14].entry == Live(host::GENERAL));
+        assert!(slots[13].entry == Divider && slots[14].entry == Live(host::NOTIFICATIONS));
         let last = slots.last().unwrap();
         assert_eq!(extent, last.top + last.height);
 
@@ -328,30 +312,15 @@ mod tests {
     }
 
     #[test]
-    fn w52_launcher_rail_matches_captured_groups_without_losing_aurora_sections() {
+    fn ui_w06_rail_geometry_keeps_group_gaps_and_reveals_scrolled_selection() {
         let entries: Vec<_> = launcher_rail_entries().collect();
-        assert_eq!(&entries[14..27], &[
-            Live(host::NOTIFICATIONS), Live(host::FRIENDS_CHAT), Live(host::DOWNLOADS),
-            Live(host::CLOUD_READOUT), Live(host::OVERLAY),
-            #[cfg(target_os = "linux")]
-            Live(host::COMPATIBILITY),
-            #[cfg(not(target_os = "linux"))]
-            Unavailable("Compatibility"),
-            Live(host::FAMILY_READOUT), Unavailable("Remote Play"),
-            Live(host::GAME_RECORDING), Divider, Live(host::SETTINGS_HOME),
-            Live(host::LIBRARY), Live(host::STORE_SETTINGS),
-        ]);
-        let mut live: Vec<_> = entries.iter().filter_map(|e| e.section()).collect();
-        live.sort_unstable();
-        assert_eq!(live, (0..host::sections().len()).chain([host::VOICE_READOUT]).collect::<Vec<_>>());
-
         for scale in [1.0, 1.25, 1.5] {
             // Normalized CSS geometry; the production input floor remains
             // enforced independently by scaled_rail_row_height.
             let (slots, extent) = layout_launcher_rail_rows(entries.clone(), 42.0 * scale, scale);
             let top = |section| slots.iter().find(|s| s.entry.section() == Some(section)).unwrap().top;
             for (id, css_top) in [(host::DISPLAY, 185.0), (host::NOTIFICATIONS, 537.5),
-                (host::GAME_RECORDING, 873.5), (host::SETTINGS_HOME, 932.5)] {
+                (host::GAME_RECORDING, 873.5), (host::LIBRARY, 932.5)] {
                 assert!((top(id) - css_top * scale).abs() < 0.001);
             }
             assert_eq!(slots.iter().filter(|s| s.entry == Divider).count(), 3);
@@ -360,27 +329,6 @@ mod tests {
             let last = slots.last().unwrap();
             assert!((extent - last.top - last.height).abs() < 0.001);
         }
-        assert_eq!(rail_entries().nth(14), Some(Live(host::GENERAL)));
-    }
-
-    #[test]
-    fn readonly_family_and_cloud_are_unique_live_tail_entries_and_other_gaps_stay_passive() {
-        let all: Vec<_> = rail_entries().collect();
-        for id in [host::FRIENDS_CHAT, host::SETTINGS_HOME, host::INTERFACE, host::CLOUD_READOUT, host::FAMILY_READOUT] {
-            assert_eq!(all.iter().filter(|entry| entry.section() == Some(id)).count(), 1);
-        }
-        let downloads = all.iter().position(|row| *row == Live(host::DOWNLOADS)).unwrap();
-        assert_eq!(all[downloads + 1], Live(host::CLOUD_READOUT));
-        assert_eq!(all[downloads + 2], Live(host::FAMILY_READOUT));
-        assert!(host::is_new_local_steam_category(host::CLOUD_READOUT));
-        assert!(host::is_new_local_steam_category(host::FAMILY_READOUT));
-        for name in ["Remote Play", "Music", "Broadcast", "Voice"] {
-            let row = all.iter().find(|row| row.unavailable_name() == Some(name))
-                .expect("explicit unsupported entry");
-            assert_eq!(row.section(), None);
-        }
-        assert!(all.iter().all(|row| !row.unavailable_name()
-            .is_some_and(|name| matches!(name, "Friends & Chat" | "Home" | "Interface" | "Cloud" | "Family"))));
     }
 
     #[test]
@@ -709,19 +657,17 @@ impl SettingsPageLayout {
     }
 
     fn paint_display_color_action_field(
-        p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>,
-        title_color: Color32, button: &str, focused: bool, s: f32,
+        p: &Painter, field: SettingsActionField, button: &str, focused: bool, s: f32,
     ) {
-        // The reference supplies the relative CSS baseline; live locale and font
-        // remain authoritative, including hardware-specific alternative labels.
+        // This captured row has one caption on the action itself, no left title.
         let font = w::font(16.0 * s);
-        if p.layout_no_wrap(button.to_owned(), font.clone(), title_color).size().x >
-                (field.button.width() - 16.0 * s).max(0.0) {
-            // Keep the existing clipped text fallback in a long locale.
-            Self::paint_settings_action_field(p, field, leading_icon, title, title_color, button, focused, s);
+        let available = (field.button.width() - 16.0 * s).max(0.0);
+        if p.layout_no_wrap(button.to_owned(), font.clone(), Color32::WHITE).size().x > available {
+            let ink = settings_paint::paint_action_button_face(p, field.button, focused, s);
+            let clipped = p.with_clip_rect(field.button.intersect(p.clip_rect()));
+            paint::line(&clipped, field.button.center(), Align2::CENTER_CENTER, button, font, ink, available);
             return;
         }
-        Self::paint_settings_action_title(p, field, leading_icon, title, title_color, s);
         settings_paint::paint_secondary_button(p, field.button, button, font, focused,
             settings_paint::SECONDARY_BASELINE * s, s);
     }
@@ -1033,10 +979,12 @@ mod row_renderer {
                 // Calibrated SteamOS Display & Audio section subheaders matching official
                 // `settings.display.default` (`Night mode`) and `settings.audio.default`
                 // (`Audio output` / `Voice` / `General`), without adding focus stops.
-                if calibrated && section == DISPLAY
-                    && matches!(&row, Row::Toggle { key, .. } if key == "disp-night-mode")
-                {
-                    paint_calibrated_subheader(&mut y, t!("Night mode"), index == 0);
+                if calibrated && section == DISPLAY && let Row::Toggle { key, .. } = &row {
+                    match key.as_str() {
+                        "disp-auto-resolution" => paint_calibrated_subheader(&mut y, t!("Built-in display scaling"), index == 0),
+                        "disp-night-use-schedule" => paint_calibrated_subheader(&mut y, t!("Night mode"), index == 0),
+                        _ => {}
+                    }
                 }
                 if calibrated && section == AUDIO {
                     if index == 0 {
@@ -1630,7 +1578,7 @@ mod row_renderer {
                                 };
                                 if steam_launcher && reference.is_some() && section == DISPLAY && key == DISPLAY_COLOR_DISCLOSURE {
                                     SettingsPageLayout::paint_display_color_action_field(
-                                        &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
+                                        &q, field, button, hit.focused, control_scale,
                                     );
                                 } else {
                                     SettingsPageLayout::paint_settings_action_field(
@@ -1820,7 +1768,8 @@ mod categories {
         pub(in crate::bigpicture::settings) fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
             let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
             let steam_launcher = steam_skin && !bp.in_game();
-            match bp.settings.section {
+            let section = if steam_skin { super::steam_section(bp.settings.section, steam_launcher) } else { bp.settings.section };
+            match section {
                 DOWNLOADS => downloads::downloads_rows(f, flags, steam_launcher),
                 STORAGE => downloads::storage_rows(bp, f, ctx),
                 LIBRARY => account::library_rows(bp, f, flags),
@@ -1831,7 +1780,6 @@ mod categories {
                 REMOTE_READOUT => gap1a::remote_rows(),
                 FAMILY_READOUT => security::family_readout_rows(bp, f, ctx),
                 STORE_SETTINGS => account::store_rows(bp, f, steam_launcher),
-                VOICE_READOUT if steam_launcher => super::readout::voice_rows(),
                 NOTIFICATIONS => notifications::notification_rows(bp, flags),
                 CONTROLLER => controller::controller_rows(bp, f, ctx, steam_skin),
                 OVERLAY => notifications::overlay_rows(flags),
@@ -1928,10 +1876,7 @@ mod categories {
             }
         }
 
-        pub(in crate::bigpicture::settings) fn adapt_category_rows(bp: &mut BigPicture, f: &mut Frame, ui: &Ui, mut list_rows: Vec<Row>, steam_skin: bool, steam_launcher: bool, gap7_screen: bool, gap2: bool, reference: Option<gap1a::Reference>) -> Vec<Row> {
-            if steam_skin && steam_launcher && bp.settings.section == SETTINGS_HOME {
-                w198_home_controls(&mut list_rows, f.app.prefs.bp_home_large_art, f.app.prefs.bp_home_updates_only);
-            }
+        pub(in crate::bigpicture::settings) fn adapt_category_rows(bp: &mut BigPicture, f: &mut Frame, ui: &Ui, mut list_rows: Vec<Row>, gap7_screen: bool, gap2: bool, reference: Option<gap1a::Reference>) -> Vec<Row> {
             if gap7_screen && bp.settings.section == LIBRARY {
                 if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "library-activate")) {
                     let product = list_rows.remove(i);
@@ -1991,16 +1936,6 @@ mod categories {
             let mut list = sections();
             if semantic_rows {
                 list.push((icons::MONITOR, t!("Remote Play")));
-                list.push((icons::SPEAKER_HIGH, t!("Voice")));
-            } else if matches!(bp.settings.section, REMOTE_READOUT | VOICE_READOUT) {
-                // A launcher-only notice was visible; clear its stale focus on scope loss.
-                bp.settings.section = if steam_skin { FAMILY_READOUT } else { GENERAL };
-                bp.focus.current = Some(nav_id(bp.settings.section));
-                bp.settings.last_focus = None;
-                bp.settings.last_row_index = None;
-                let scroll = bp.scroller("rows");
-                scroll.pos = 0.0;
-                scroll.target = 0.0;
             }
             bp.settings.section = bp.settings.section.min(list.len().saturating_sub(1));
             if !steam_skin && is_new_local_steam_category(bp.settings.section) {
@@ -2078,11 +2013,6 @@ mod readout {
     const COLOR_ENTRY: &str = "disp-color-readout";
     const COLOR_BACK: &str = "disp-color-readout-back";
 
-    pub(super) fn voice_rows() -> Vec<Row> {
-        // TC-7 bucket 3: device mixer presence does not prove a voice backend.
-        vec![Row::Info { label: t!("Voice").into(), value: t!("Unavailable").into() }]
-    }
-
     fn color_scope(settings: bool, steam: bool, launcher: bool, section: usize) -> bool {
         settings && steam && launcher && section == DISPLAY
     }
@@ -2109,9 +2039,9 @@ mod readout {
     }
 
     pub(super) fn insert_display_color_entry(rows: &mut Vec<Row>) {
-        // Preserve the existing color disclosure/actions and their relative order.
-        let pos = rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE))
-            .map_or_else(|| rows.iter().position(display_color_group_member).unwrap_or(rows.len()), |i| i + 1);
+        // The root already has the actual color disclosure. Put the readout
+        // after its real expanded controls; never add a second closed-root row.
+        let Some(pos) = rows.iter().rposition(display_color_group_member).map(|i| i + 1) else { return };
         rows.insert(pos, action_row(COLOR_ENTRY, icons::PAINT,
             &format!("{} · {}", t!("Display colors"), t!("Read-only")), act(|bp, _, ctx| {
             if color_scope_for(bp) && !display_color_open(bp) && !settings_dropdown_open(bp) {
@@ -2212,7 +2142,16 @@ mod readout {
             assert!(matches!(&rows[1], Row::Info { value, .. } if value == "4200K"));
             assert!(matches!(&rows[2], Row::Info { value, .. } if value == "1.37×"));
             assert!(matches!(&color_values(None)[2], Row::Info { value, .. } if value == t!("Unknown")));
-            assert!(voice_rows().iter().all(|row| matches!(row, Row::Info { .. })));
+        }
+
+        #[test]
+        fn ui_w06_color_readout_is_nested_after_expanded_real_controls() {
+            let mut closed = vec![action_row(DISPLAY_COLOR_DISCLOSURE, icons::PAINT, "Colors", act(|_, _, _| {}))];
+            insert_display_color_entry(&mut closed);
+            assert_eq!(closed.len(), 1);
+            closed.push(action_row("disp-color-reset", icons::PAINT, "Reset", act(|_, _, _| {})));
+            insert_display_color_entry(&mut closed);
+            assert!(matches!(closed.last(), Some(Row::Button {key, ..}) if key == COLOR_ENTRY));
         }
 
         #[test]
@@ -2234,11 +2173,10 @@ mod readout {
         }
 
         #[test]
-        fn default_readout_has_only_a_navigation_back_action_and_voice_has_no_action() {
+        fn default_readout_has_only_a_navigation_back_action() {
             let rows = display_color_view(&SettingsState::default());
             assert!(matches!(&rows[0], Row::Button { key, .. } if key == COLOR_BACK));
             assert!(rows[1..].iter().all(|row| matches!(row, Row::Info { .. })));
-            assert!(matches!(&voice_rows()[0], Row::Info { value, .. } if value == t!("Unavailable")));
         }
     }
 }
@@ -2451,7 +2389,7 @@ mod columns {
             });
             let color_readout = steam_skin && super::readout::display_color_open(bp);
             let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| semantic_rows);
-            let gap7_screen = reference.is_some() && matches!(bp.settings.section, SETTINGS_HOME | LIBRARY);
+            let gap7_screen = reference.is_some() && bp.settings.section == LIBRARY;
             let gap8_downloads = reference.is_some() && bp.settings.section == DOWNLOADS;
             let order_downloads = bp.settings.section == DOWNLOADS
                 && crate::bigpicture::gap8::order_downloads(steam_skin && steam_launcher, client::STANDALONE_ARM, reference.is_some());
@@ -2547,7 +2485,7 @@ mod columns {
             let security_more_id = Id::unique("bp-w201-security-local-options");
             let security_more_open = gap19_security && ui.ctx().data(|d| d.get_temp::<bool>(security_more_id).unwrap_or(false));
             let security_grouped = gap19_security && security::project(&mut list_rows, security_more_open, w201_security_role);
-            let list_rows = SettingsPageLayout::adapt_category_rows(bp, f, ui, list_rows, steam_skin, steam_launcher, gap7_screen, gap2, reference);
+            let list_rows = SettingsPageLayout::adapt_category_rows(bp, f, ui, list_rows, gap7_screen, gap2, reference);
             let mut list_rows = if color_readout { list_rows }
                 else { Self::settings_rows_for_skin(bp, list_rows, steam_skin) };
             if order_downloads {
@@ -2678,12 +2616,27 @@ mod page_session {
         pub(in crate::bigpicture::settings) fn initialize_section(
             &mut self,
             steam_skin: bool,
+            launcher: bool,
         ) -> bool {
             if !self.section_initialized {
                 self.section_initialized = true;
                 if steam_skin {
                     self.section = SYSTEM;
                 }
+            }
+            if steam_skin && super::steam_section(self.section, launcher) != self.section {
+                self.reset_for_reopen();
+                self.open_at(SYSTEM);
+                return true;
+            }
+            if !steam_skin && self.section > STORE_SETTINGS {
+                let fallback = if matches!(self.section, REMOTE_READOUT | VOICE_READOUT) {
+                    GENERAL
+                } else {
+                    STORE_SETTINGS
+                };
+                self.open_at(fallback);
+                return true;
             }
             if !steam_skin && self.section == ACCESSIBILITY {
                 // The dedicated category is only in SteamSkin. If the live skin
@@ -2699,7 +2652,8 @@ mod page_session {
             self.section_initialized = true;
             self.reset_themes_navigation();
             self.stop_input_test();
-            self.section = section.min(sections().len().saturating_sub(1));
+            // The active skin resolves invalid or retired deep links before painting.
+            self.section = section;
             if self.section != BLUETOOTH {
                 self.bt_scan = None;
             }
@@ -2832,8 +2786,14 @@ mod page_session {
             }
             let s = f.s;
             let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
-            if bp.settings.initialize_section(steam_skin) {
+            let launcher = !bp.in_game();
+            if bp.settings.initialize_section(steam_skin, launcher) {
                 bp.focus.current = None;
+                for key in ["nav", "rows"] {
+                    let scroll = bp.scroller(key);
+                    scroll.pos = 0.0;
+                    scroll.target = 0.0;
+                }
             }
             super::readout::sync_display_color_scope(bp);
             if system::show_bt_pair_modal(bp, ui, f) {
@@ -3017,7 +2977,7 @@ mod wave89_settings_parity_tests {
         let control = steam_settings_control_scale(m.page_scale, true);
         assert!((control - 1.42).abs() < 0.001);
         let layout = steam_settings_paint_layout(view, m.page_scale, true, Some(m.rail_scale));
-        // Every category (incl. Store, Downloads, Security, Cloud, Family, Home, Library,
+        // Every category (incl. Store, Downloads, Security, Cloud, Family, Library,
         // Compatibility, Remote Play, Game Recording) shares the 2.8vw column (`x≈438..1866`).
         assert!((layout.rail.right() - 384.0).abs() < 0.01);
         assert!((layout.content_x - 437.76).abs() < 0.5);
