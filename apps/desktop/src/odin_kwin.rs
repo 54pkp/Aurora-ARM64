@@ -3050,8 +3050,11 @@ mod tests {
                     json!(if expected_vrr { "Automatic" } else { "Never" })
                 );
                 assert_eq!(out["allowTearing"], json!(expected_tearing));
+                // KWin virtual custom modes encode the same exact timing
+                // inside basic; DRM connector modes use the flat structure.
+                let timing = if headless { &out["mode"]["basic"] } else { &out["mode"] };
                 assert_eq!(
-                    out["mode"]["refreshRate"],
+                    timing["refreshRate"],
                     json!(u32::from(expected_hz) * 1000)
                 );
                 if headless {

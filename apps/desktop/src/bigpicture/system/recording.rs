@@ -2323,6 +2323,12 @@ impl RecordingManager {
         source: &Path,
         range: ClipTrimRange,
     ) -> Result<PathBuf, &'static str> {
+        // Validate the range before attempting any I/O or creating a source
+        // identity. An invalid range has the same localized result on every
+        // platform, even for a relative or missing source path.
+        if !range.is_valid() {
+            return Err(i18n::t!("Trim start must be earlier than trim end"));
+        }
         Self::trim_clip_local_checked(source,TrimSourceStamp::read(source)?,range)
     }
     pub(crate) fn trim_clip_local_checked(source:&Path, expected:TrimSourceStamp, range:ClipTrimRange)->Result<PathBuf,&'static str>{

@@ -297,6 +297,7 @@ pub struct OskState {
     last_hovered_key: [Option<Id>; 2],
     pad_holds: [Option<HoldState>; 2],
     pointer_hold: Option<HoldState>,
+    emoji_pointer_nav: Option<(Id, Rect)>,
     // A valid game Cancel capture remains exclusive through its release
     // frame, even if the finger drifts away from the cap without clicking.
     game_cancel_pointer_pending: bool,
@@ -370,6 +371,7 @@ impl Default for OskState {
             last_hovered_key: [None; 2],
             pad_holds: [None; 2],
             pointer_hold: None,
+            emoji_pointer_nav: None,
             game_cancel_pointer_pending: false,
             ignore_pointer_release: false,
             confirm_hold: None,
@@ -432,6 +434,7 @@ impl OskState {
         self.last_hovered_key = [None; 2];
         self.pad_holds = [None; 2];
         self.pointer_hold = None;
+        self.emoji_pointer_nav = None;
         self.game_cancel_pointer_pending = false;
         self.confirm_hold = None;
         self.extended_release_fence |= self.extended_popup.is_some();
@@ -2889,11 +2892,13 @@ fn draw_panel(
 
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
     panel_ui.set_clip_rect(panel.intersect(screen).intersect(ui.clip_rect()));
-    if popup_at_start || modifier_transition {
+    if popup_at_start {
         // Underlying hit responses must not arm while they are covered, even
         // on the frame that closes the popup.
         panel_ui.disable();
     }
+    // Modifier transitions are not covers. Their input is retired below,
+    // but the newly painted legends must be armed for the next fresh press.
     let before_step = state.focus.current;
     state.focus.begin(&panel_ui, input.dir, input.confirm);
     // Compact Steam keys can also match Focus's chip-strip fallback, which
@@ -3685,6 +3690,48 @@ fn draw_panel(
                 op_triggered = None;
             }
         }
+    }
+    // Emoji navigation tabs and page arrows have a semantic, visible
+    // press/release owner. A retained egui response can lag the new page
+    // (or its first layout pass); require press and release on the same
+    // exact current cap, never replay a click across page/owner changes.
+    let nav_cap = |cap: &RenderedCap| matches!(cap.op, KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_));
+    let nav_hit = || {
+        let mut hits = caps.iter().filter(|cap| nav_cap(cap)
+            && cap.rect.intersect(panel_ui.clip_rect()).is_positive()
+            && panel_ui.rect_contains_pointer(cap.rect.intersect(panel_ui.clip_rect())));
+        let cap = hits.next()?;
+        hits.next().is_none().then_some((cap.id, cap.rect, cap.op))
+    };
+    if !in_steam_extra || !panel_ui.is_enabled() || stale_pointer || popup_at_start
+        || modifier_transition || (pressed && released)
+    {
+        state.emoji_pointer_nav = None;
+    } else if pressed {
+        state.emoji_pointer_nav = nav_hit().map(|(id, rect, _)| (id, rect));
+    } else if released {
+        let captured = state.emoji_pointer_nav.take();
+        if let Some((id, rect, op)) = nav_hit()
+            && captured == Some((id, rect))
+        {
+            op_triggered = Some((id, op));
+        } else if op_triggered.is_some_and(|(_, op)|
+            matches!(op, KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_)))
+        {
+            op_triggered = None;
+        }
+    } else if down {
+        if nav_hit().map(|(id, rect, _)| (id, rect)) != state.emoji_pointer_nav {
+            state.emoji_pointer_nav = None;
+        }
+    } else {
+        state.emoji_pointer_nav = None;
+    }
+    // Mixed/retired pointer edges cannot activate even a retained nav response.
+    if released && (stale_pointer || popup_at_start || modifier_transition || pressed)
+        && op_triggered.is_some_and(|(_, op)| matches!(op, KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_)))
+    {
+        op_triggered = None;
     }
     // Remember only an actual current, armed Cancel capture, after the
     // stale-pointer fence above. If a drag ends outside the cap, suppress

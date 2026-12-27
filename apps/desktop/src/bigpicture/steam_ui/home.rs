@@ -4360,9 +4360,9 @@ mod tests {
         let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 350.0));
         let run = |events| {
             let mut out = (false, 0.0);
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
                 out = news_gesture(ui, "fixture", clip, 1.0);
-            });
+            }).textures_delta.clear();
             out
         };
         let start = pos2(100.0, 100.0);

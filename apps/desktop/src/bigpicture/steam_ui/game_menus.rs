@@ -2219,6 +2219,16 @@ fn show_properties_adaptive_picker(
     let row_id = |i: usize| id.with(i);
     let cancel = options.len();
     let fallback = row_id(selected.filter(|&i| i < cancel).unwrap_or(0));
+    // A vertical option stack has no horizontal neighbor. Generic focus
+    // geometry may fall back to another row; keep the real source at the
+    // boundary rather than allowing a lateral move or A to select it.
+    if matches!(focus.last_dir, Some(Dir::Left | Dir::Right))
+        && let Some(source) = focus.direction_source_id()
+        && (0..=cancel).any(|i| row_id(i) == source)
+    {
+        focus.current = Some(source);
+        focus.by_pointer = false;
+    }
     let prior = (0..=cancel).find(|&i| focus.current == Some(row_id(i)));
     let ready = ready && !reset && prior.is_some();
     if !ready {

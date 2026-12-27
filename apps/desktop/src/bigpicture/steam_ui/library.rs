@@ -4307,12 +4307,13 @@ fn draw_sort_menu(
     if reference.is_some() && SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying).label() == W52_SORT_FRIENDS_LABEL {
         w52_queue_sort_friends_face(ui.ctx());
     }
-    let cancel = state.w08_controls
-        .then(|| paint::row_height(44.0, s))
-        .filter(|h| viewport.height() >= *h + row_h.min(*h))
-        .map(|h| Rect::from_min_max(pos2(viewport.left(), viewport.bottom() - h), viewport.max));
-    let list = cancel.map_or(viewport, |r| Rect::from_min_max(viewport.min, pos2(viewport.right(), r.top())));
-    let height = sort_picker_scroll_height(ui, list, row_h, text);
+    // Cancel is an ordinary trailing scroll row, not an overlay stealing
+    // the hit area from the final supported sort. All existing rows keep
+    // their calibrated geometry and can be reached by touch or controller.
+    let list = viewport;
+    let rows_height = sort_picker_scroll_height(ui, list, row_h, text);
+    let cancel_h = state.w08_controls.then(|| paint::row_height(44.0, s));
+    let height = rows_height + cancel_h.unwrap_or_default();
     let touch = if state.w08_controls { state.w08_touch.read(ui, list) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
     // Flat titleless picker, unlike the other titled modal shells.
@@ -4341,14 +4342,14 @@ fn draw_sort_menu(
         let row = SortPickerRow::new(list, i, row_h, state.scroll.pos, reference);
         action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, row, list, current, text));
     }
-    let canceled = cancel.is_some_and(|r| {
-        primitives::sp_button(ui, &mut state.focus, w08_sort_cancel_id(), r, viewport, None,
+    let canceled = cancel_h.is_some_and(|h| {
+        let r = Rect::from_min_size(pos2(list.left(), list.top() + rows_height - state.scroll.pos),
+            vec2(list.width(), h));
+        primitives::sp_button(&body, &mut state.focus, w08_sort_cancel_id(), r, list, None,
             t!("Cancel"), SpButtonKind::Neutral, None, s).activated
     });
     state.focus.end(&[active_id], active_id);
-    if state.focus.current != Some(w08_sort_cancel_id()) || touch.blocks_tap {
-        menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, list, height, 0.0, true, !touch.blocks_tap);
-    }
+    menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, list, height, 0.0, true, !touch.blocks_tap);
     let selected = action.is_some();
     // The existing host's CloseTopOverlay restores the original card. No
     // selection action can accompany an explicit cancel or scrim dismissal.
@@ -4544,10 +4545,9 @@ pub(crate) fn draw_library_overlay(
         return draw_library_options(state, ui, screen, scale);
     }
     if state.is_sort_menu() {
-        let (action, close) = draw_sort_menu(state, ui, screen, scale, model.sort_mode, true);
-        return if state.w08_controls && action == Some(LibraryAction::SetSort(model.sort_mode)) {
-            (None, close)
-        } else { (action, close) };
+        // Choosing the checked row is still a deliberate SetSort intent;
+        // the host already avoids mutating the unchanged stored sort.
+        return draw_sort_menu(state, ui, screen, scale, model.sort_mode, true);
     }
     state.stage_filters = model.active_tab.has_gap16_filter_sheet();
     if state.w08_controls && !state.gap16.advanced
@@ -6814,9 +6814,9 @@ mod tests {
         let model = sample_model(LibraryTab::AllGames);
         let frame = |state: &mut LibraryFilterDrawerState| {
             let mut result = (None, false);
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 result = draw_library_overlay(state, ui, drawer, 1.8, 1.0, &model, true);
-            });
+            }).textures_delta.clear();
             result
         };
         let mut filters = LibraryFilterDrawerState::new(0.0);
@@ -9021,7 +9021,7 @@ mod tests {
         assert!(model.gap16_facets.categories.is_empty());
 
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             assert_eq!(drawer.filter_apply(ui, None), (None, false), "no partial host commit");
             drawer.accepts_filter_batch = true;
             assert_eq!(drawer.filter_apply(ui, None), (None, true));
@@ -9032,7 +9032,7 @@ mod tests {
                 LibraryAction::SetFacetLanguage(Some("english".into())),
             ]);
             assert_eq!(drawer.filter_apply(ui, None), (None, false));
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -9066,13 +9066,13 @@ mod tests {
         let mut drawer = LibraryFilterDrawerState::new(0.0);
         let frame = |drawer: &mut LibraryFilterDrawerState, time| {
             let mut out = (None, false, vec![]);
-            let _ = ctx.run_ui(egui::RawInput {
+            ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(time), ..Default::default()
             }, |ui| {
                 out = draw_library_overlay_with_filter_batch(
                     drawer, ui, screen, 1.0, time, &model, false,
                 );
-            });
+            }).textures_delta.clear();
             out
         };
         assert_eq!(frame(&mut drawer, 1.0), (None, false, vec![]));
