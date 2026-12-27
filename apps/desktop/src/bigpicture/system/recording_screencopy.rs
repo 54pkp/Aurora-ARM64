@@ -1,53 +1,52 @@
-//! Linux display-only recording. No capture request is issued during discovery.
-//! Each user-enabled capture owns one connection, one bounded SHM allocation
-//! and one encoder. Empty/locked/unsupported outputs fail rather than trying
-//! PipeWire, a camera, another session or a different screen mid-recording.
-use super::{CaptureGrant, ReplayLedger, RecordingQuality, VideoEncoder, LIVE_SEGMENT_SECS, media_command};
-use std::{fs::File, io::{self, Read, Write}, os::{fd::{AsFd, AsRawFd, RawFd}, unix::fs::FileExt},
-    path::{Path, PathBuf}, process::{Child, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
-    thread::{self, JoinHandle}, time::{Duration, Instant, SystemTime}};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum,
-    protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool}};
-use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1 as frame,
-    zwlr_screencopy_manager_v1 as manager};
+//! Local recording of an explicitly approved managed game surface.
+//! The transport is the private v1 compositor game stream; there is no
+//! output, desktop, window-title, portal, microphone, or default-sink fallback.
+use super::{CaptureGrant, LIVE_SEGMENT_SECS, RecordingQuality, ReplayLedger, VideoEncoder, media_command};
+use crate::bigpicture::system::recording_audio::{self, GameAudio};
+use crate::odin_sway::game_capture::{AR24, GameFrame, GameFrames, XR24, open_game_frames};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::{fs::FileExt, process::CommandExt}},
+    path::{Path, PathBuf}, process::{Child, Stdio},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering}},
+    thread::{self, JoinHandle}, time::{Duration, Instant, SystemTime},
+};
 
 const FPS: u32 = 30;
 const TICK: Duration = Duration::from_millis(20);
 const TIMEOUT: Duration = Duration::from_secs(3);
+const STARTUP: Duration = Duration::from_secs(14);
+const FRESH_NS: u64 = 150_000_000;
 const MAX_FRAME: usize = 128 * 1024 * 1024;
+const MAX_PCM_BYTES: usize = 48_000 * 4 / 10;
 type Result<T> = io::Result<T>;
 
 pub(super) enum Target { Manual(PathBuf), Ring(PathBuf, Arc<ReplayLedger>) }
-impl Target {fn replay(&self)->Option<&Arc<ReplayLedger>>{match self{Self::Ring(_,ledger)=>Some(ledger),_=>None}}}
-
-/// Probe with synthetic pixels, not a capture. An encoder in `-encoders` (notably
-/// V4L2) can be compiled in without a usable device. Fall through in that case.
-pub(super) fn probe_encoder(path: &Path) -> Option<VideoEncoder> {
-    let list = tempfile::tempfile().ok()?;
-    let mut query = media_command(path);
-    query.args(["-hide_banner", "-encoders"]).stdin(Stdio::null())
-        .stdout(list.try_clone().ok()?).stderr(Stdio::null());
-    if !finish_child(&mut query.spawn().ok()?, TIMEOUT) { return None; }
-    let size = list.metadata().ok()?.len().min(1024*1024) as usize;
-    let mut bytes = vec![0u8; size]; list.read_exact_at(&mut bytes, 0).ok()?;
-    let list = String::from_utf8_lossy(&bytes);
-    VideoEncoder::candidates(&list).find(|e| {
-        let mut cmd = media_command(path);
-        cmd.args(["-hide_banner", "-v", "error", "-nostdin", "-f", "rawvideo",
-            "-pix_fmt", "yuv420p", "-s", "64x64", "-i", "pipe:0", "-frames:v", "1",
-            "-c:v", e.name(), "-f", "null", "-"]);
-        let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-            else { return false; };
-        let written = child.stdin.take().is_some_and(|mut s| {
-            let fd = s.as_raw_fd();
-            set_nonblock(fd).and_then(|_| write_frame(&[128; 6144], 6144, 6144,
-                &AtomicBool::new(false), |data| s.write(data), || poll(fd, libc::POLLOUT).map(|_| ()))).is_ok()
-        });
-        let ok = finish_child(&mut child, TIMEOUT);
-        written && ok
-    })
+impl Target {
+    fn replay(&self)->Option<&Arc<ReplayLedger>>{match self{Self::Ring(_,ledger)=>Some(ledger),_=>None}}
+    fn directory(&self)->Option<&Path>{match self{Self::Manual(p)|Self::Ring(p,_)=>p.parent()}}
 }
 
+fn encoders(path: &Path) -> Option<Vec<VideoEncoder>> {
+    let list=tempfile::tempfile().ok()?;
+    let mut query=media_command(path);
+    query.args(["-hide_banner","-encoders"]).stdin(Stdio::null())
+        .stdout(list.try_clone().ok()?).stderr(Stdio::null());
+    if !finish_child(&mut query.spawn().ok()?,TIMEOUT){return None;}
+    let size=list.metadata().ok()?.len().min(1024*1024) as usize;
+    let mut bytes=vec![0u8;size]; list.read_exact_at(&mut bytes,0).ok()?;
+    Some(VideoEncoder::candidates(&String::from_utf8_lossy(&bytes)).collect())
+}
+
+// Discovery never opens a game or a hardware device. This is only a candidate
+// hint; production runs a real encode + decode for the approved target size.
+pub(super) fn probe_encoder(path: &Path) -> Option<VideoEncoder> {
+    encoders(path)?.into_iter().next()
+}
+pub(super) fn probe_software_encoder(path:&Path)->Option<VideoEncoder>{
+    encoders(path)?.into_iter().find(|e|*e!=VideoEncoder::V4l2)
+}
 fn finish_child(child: &mut Child, wait: Duration) -> bool {
     drop(child.stdin.take());
     let until = Instant::now() + wait;
@@ -61,28 +60,40 @@ fn finish_child(child: &mut Child, wait: Duration) -> bool {
     }
 }
 
-pub(super) struct Capture { stop: Arc<AtomicBool>, worker: Option<JoinHandle<Result<()>>>, finalized: Option<bool> }
+
+pub(super) struct Capture {
+    stop:Arc<AtomicBool>,ready:Arc<AtomicBool>,worker:Option<JoinHandle<Result<()>>>,
+    finalized:Option<bool>,expects_audio:bool,
+}
 impl Capture {
-    pub(super) fn start(path: &Path, encoder: VideoEncoder, quality: RecordingQuality, target: Target, grant:CaptureGrant) -> Result<Self> {
+    pub(super) fn start_pending(path:&Path, _encoder:VideoEncoder,quality:RecordingQuality,target:Target,grant:CaptureGrant)->Result<Self>{
         if !grant.valid(){return Err(cancelled());}
-        let stop = Arc::new(AtomicBool::new(false)); let flag = stop.clone();
-        let (ready, rx) = mpsc::sync_channel(1); let bin=path.to_owned();
-        let worker = thread::Builder::new().name("aurora-rec-screencopy".into())
-            .spawn(move || record(&flag, &bin, encoder, quality, target, ready, &grant))?;
-        let mut handle = Self { stop, worker: Some(worker), finalized: None };
-        // Do not acknowledge capture until the compositor granted a frame and FFmpeg accepted it.
-        if rx.recv_timeout(TIMEOUT + TICK).is_err() {
-            handle.finish(); return Err(io::Error::other("native recording unavailable"));
-        }
-        Ok(handle)
+        let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
+        let ready=Arc::new(AtomicBool::new(false));let ack=ready.clone();
+        let bin=path.to_owned();
+        let expects_audio=grant.audio.is_some();
+        let worker=thread::Builder::new().name("aurora-rec-game".into())
+            .spawn(move||record(flag,&bin,quality,target,&ack,&grant))?;
+        Ok(Self{stop,ready,worker:Some(worker),finalized:None,expects_audio})
     }
-    pub(super) fn running(&self) -> bool { self.worker.as_ref().is_some_and(|h| !h.is_finished()) }
-    pub(super) fn finish(&mut self) -> bool {
-        self.stop.store(true, Ordering::Release);
-        *self.finalized.get_or_insert_with(|| self.worker.take().is_some_and(|h| h.join().is_ok_and(|s| s.is_ok())))
+    pub(super) fn start(path:&Path,encoder:VideoEncoder,quality:RecordingQuality,target:Target,grant:CaptureGrant)->Result<Self>{
+        let mut worker=Self::start_pending(path,encoder,quality,target,grant)?;
+        let until=Instant::now()+STARTUP+TICK;
+        while worker.running() && Instant::now()<until {
+            if worker.ready(){return Ok(worker);}
+            thread::sleep(TICK);
+        }
+        worker.finish();Err(io::Error::other("approved game recording unavailable"))
+    }
+    pub(super) fn audio_expected(&self)->bool{self.expects_audio}
+    pub(super) fn ready(&self)->bool{self.ready.load(Ordering::Acquire)}
+    pub(super) fn running(&self)->bool{self.worker.as_ref().is_some_and(|h|!h.is_finished())}
+    pub(super) fn finish(&mut self)->bool{
+        self.stop.store(true,Ordering::Release);
+        *self.finalized.get_or_insert_with(||self.worker.take().is_some_and(|h|h.join().is_ok_and(|s|s.is_ok())))
     }
 }
-impl Drop for Capture { fn drop(&mut self) { self.finish(); } }
+impl Drop for Capture {fn drop(&mut self){self.finish();}}
 
 fn cancelled() -> io::Error { io::Error::new(io::ErrorKind::Interrupted, "recording stopped") }
 fn check(stop: &AtomicBool, deadline: Instant) -> Result<()> {
@@ -127,7 +138,6 @@ fn write_frame(pixels: &[u8], stride: usize, row: usize, stop: &AtomicBool,
             match write(src) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => src = &src[n..],
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => writable()?,
                 Err(e) => return Err(e),
             }
@@ -136,192 +146,154 @@ fn write_frame(pixels: &[u8], stride: usize, row: usize, stop: &AtomicBool,
     Ok(())
 }
 
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Spec { format: wl_shm::Format, width: u32, height: u32, stride: u32 }
+struct Spec { format:u32,width:u32,height:u32,stride:u32 }
 impl Spec {
-    fn pix_fmt(self) -> Result<&'static str> {
-        if !cfg!(target_endian = "little") { return Err(io::Error::other("unsupported endianness")); }
-        match self.format { wl_shm::Format::Argb8888 => Ok("bgra"), wl_shm::Format::Xrgb8888 => Ok("bgr0"),
-            wl_shm::Format::Abgr8888 => Ok("rgba"), wl_shm::Format::Xbgr8888 => Ok("rgb0"),
-            _ => Err(io::Error::other("unsupported screencopy format")) }
+    fn of(frame:&GameFrame)->Self{Self{format:frame.format,width:frame.width,height:frame.height,stride:frame.stride}}
+    fn pix_fmt(self)->Result<&'static str>{
+        if !cfg!(target_endian="little"){return Err(io::Error::other("unsupported frame endianness"));}
+        match self.format{XR24=>Ok("bgr0"),AR24=>Ok("bgra"),_=>Err(io::Error::other("unsupported game frame format"))}
     }
-    fn size(self) -> Result<usize> {
-        if self.width == 0 || self.height == 0 || self.width>16384 || self.height>16384
-            || self.stride<self.width*4 { return Err(io::Error::other("invalid screencopy geometry")); }
-        (self.stride as usize).checked_mul(self.height as usize).filter(|&n| n <= MAX_FRAME)
-            .ok_or_else(|| io::Error::other("invalid screencopy stride"))
+    fn row(self)->Result<usize>{
+        if self.width==0 || self.height==0 || self.width>16384 || self.height>16384 ||
+            self.stride<self.width*4 || self.stride%4!=0 {return Err(io::Error::other("invalid game frame geometry"));}
+        Ok(self.width as usize*4)
     }
-}
-struct Output {
-    global: u32, object: Option<wl_output::WlOutput>, name: String, current: bool,
-    transform: wl_output::Transform,
-}
-impl Default for Output {
-    fn default() -> Self {
-        Self { global: 0, object: None, name: String::new(), current: false,
-            transform: wl_output::Transform::Normal }
+    fn size(self)->Result<usize>{
+        self.pix_fmt()?; self.row()?;
+        (self.stride as usize).checked_mul(self.height as usize).filter(|n|*n<=MAX_FRAME)
+            .ok_or_else(||io::Error::other("game frame exceeds snapshot limit"))
     }
-}
-impl Output {
-    fn set_transform(&mut self, transform: wl_output::Transform) -> bool {
-        std::mem::replace(&mut self.transform, transform) != transform
-    }
+    fn geometry(self,other:Self)->bool{(self.format,self.width,self.height)==(other.format,other.width,other.height)}
 }
 #[derive(Default)]
-struct State {
-    outputs: Vec<Output>, selected: Option<u32>, shm: Option<wl_shm::WlShm>,
-    manager: Option<manager::ZwlrScreencopyManagerV1>, syncs: u32,
-    spec: Option<Spec>, invert: bool, ready: bool, failed: bool, selected_removed: bool, transform_changed: bool,
-}
-impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(s:&mut Self,r:&wl_registry::WlRegistry,e:wl_registry::Event,_:&(),_:&Connection,q:&QueueHandle<Self>) {
-        match e {
-            wl_registry::Event::Global { name, interface, version } if version>=1 => match interface.as_str() {
-                "wl_shm" if s.shm.is_none() => s.shm=Some(r.bind(name,1,q,())),
-                // v1 offers exactly one shared-memory layout and uses ready/failed as the copy fence.
-                "zwlr_screencopy_manager_v1" if s.manager.is_none() => s.manager=Some(r.bind(name,1,q,())),
-                "wl_output" => {
-                    let o=r.bind(name,version.min(4),q,name);
-                    s.outputs.push(Output{ global:name,object:Some(o),..Default::default() });
-                }
-                _ => {}
-            },
-            wl_registry::Event::GlobalRemove { name } => {
-                if s.selected==Some(name) { s.selected_removed=true; }
-                s.outputs.retain(|o| o.global!=name);
-            },
-            _=>{}
-        }
+struct FrameOrder(Option<(u64,u64,u64,u64)>);
+impl FrameOrder {
+    fn accept(&mut self, epoch:u64,seq:u64,commit:u64,pts:u64)->bool{
+        if epoch==0||seq==0||commit==0||pts==0||self.0.is_some_and(|(e,s,c,p)|
+            epoch!=e||seq<=s||commit<=c||pts<=p){return false;}
+        self.0=Some((epoch,seq,commit,pts));true
     }
 }
-impl Dispatch<wl_output::WlOutput,u32> for State {
-    fn event(s:&mut Self,_:&wl_output::WlOutput,e:wl_output::Event,id:&u32,_:&Connection,_:&QueueHandle<Self>) {
-        let Some(o)=s.outputs.iter_mut().find(|o|o.global==*id) else {return;};
-        match e {
-            wl_output::Event::Geometry{transform:WEnum::Value(t),..} => {
-                // Latch even if another geometry event restores the old value in
-                // this dispatch batch: intermediate buffers may already be in flight.
-                s.transform_changed |= o.set_transform(t) && s.selected == Some(*id);
-            }
-            wl_output::Event::Name{name} => {if s.selected==Some(*id)&&o.name!=name{s.selected_removed=true;}o.name=name;}
-            wl_output::Event::Mode{flags:WEnum::Value(f),..} if f.contains(wl_output::Mode::Current) => o.current=true,
-            _=>{}
-        }
+fn now_monotonic_ns()->Result<u64>{
+    let mut value=libc::timespec{tv_sec:0,tv_nsec:0};
+    // SAFETY: CLOCK_MONOTONIC and one initialized writable result.
+    if unsafe{libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut value)}!=0{return Err(io::Error::last_os_error());}
+    Ok((value.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(value.tv_nsec as u64))
+}
+#[derive(Clone)]
+struct GameStream(Arc<Mutex<GameFrames>>);
+impl GameStream {
+    fn is_live(&self)->bool{self.0.lock().is_ok_and(|game|game.is_live())}
+    fn cancel(&self){if let Ok(game)=self.0.lock(){game.cancel();}}
+    fn next_frame(&self)->Result<Option<GameFrame>>{
+        self.0.lock().map_err(|_|io::Error::other("game stream unavailable"))?.next_frame(TICK)
     }
 }
-impl Dispatch<wl_callback::WlCallback,()> for State {
-    fn event(s:&mut Self,_:&wl_callback::WlCallback,_:wl_callback::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {s.syncs+=1;}
-}
-wayland_client::delegate_noop!(State: ignore wl_shm::WlShm);
-wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
-wayland_client::delegate_noop!(State: ignore wl_buffer::WlBuffer);
-wayland_client::delegate_noop!(State: ignore manager::ZwlrScreencopyManagerV1);
-impl Dispatch<frame::ZwlrScreencopyFrameV1,()> for State {
-    fn event(s:&mut Self,_:&frame::ZwlrScreencopyFrameV1,e:frame::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
-        match e {
-            frame::Event::Buffer{format:WEnum::Value(format),width,height,stride} => {
-                s.spec=Some(Spec{format,width,height,stride});
-            }
-            frame::Event::Flags{flags} => s.invert=match flags {
-                WEnum::Value(f)=>f.contains(frame::Flags::YInvert),WEnum::Unknown(n)=>n&1!=0},
-            frame::Event::Ready{..}=>s.ready=true,
-            frame::Event::Failed=>s.failed=true,
-            _=>{}
-        }
+fn input_current(game:&GameStream,grant:&CaptureGrant,stop:&AtomicBool,pts:u64)->Result<()>{
+    if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
+    if !now_monotonic_ns()?.checked_sub(pts).is_some_and(|age|age<=FRESH_NS) {
+        return Err(io::ErrorKind::TimedOut.into());
     }
+    Ok(())
 }
 
-fn pump(conn:&Connection,q:&mut EventQueue<State>,s:&mut State,stop:&AtomicBool, grant:&CaptureGrant,
-        done:impl Fn(&State)->bool) -> Result<()> {
-    use wayland_client::backend::WaylandError;
-    let deadline=Instant::now()+TIMEOUT;
-    loop {
-        check(stop,deadline)?;
+#[derive(Clone, Copy)]
+struct VerifiedCodec { encode:VideoEncoder, hardware_decode:bool }
+fn target_roundtrip(path:&Path,spec:Spec,dir:&Path,grant:&CaptureGrant,stop:&AtomicBool,until:Instant)->Result<VerifiedCodec>{
+    let available=encoders(path).ok_or_else(||io::Error::other("FFmpeg video encoders unavailable"))?;
+    let attempt=|encoder:VideoEncoder, hard:bool|->Result<bool>{
+        check(stop,until)?;
         if !grant.valid(){return Err(cancelled());}
-        q.dispatch_pending(s).map_err(io::Error::other)?;
-        if s.transform_changed { return Err(cancelled()); }
-        if s.failed {return Err(io::Error::other("display denied or interrupted capture"));}
-        if s.selected_removed { return Err(cancelled()); }
-        if done(s) { return Ok(()); }
-        let mut interest=libc::POLLIN;
-        match conn.flush() {
-            Ok(())=>{},
-            Err(WaylandError::Io(e)) if e.kind()==io::ErrorKind::WouldBlock=>interest|=libc::POLLOUT,
-            Err(e)=>return Err(io::Error::other(e)),
+        let (w,h)=(spec.width.next_multiple_of(2),spec.height.next_multiple_of(2));
+        let bytes=(w as usize).checked_mul(h as usize).and_then(|v|v.checked_mul(3))
+            .map(|v|v/2).filter(|v|*v<=MAX_FRAME).ok_or(io::ErrorKind::InvalidData)?;
+        let temp=tempfile::Builder::new().prefix(".codec-").tempdir_in(dir)?;
+        let output=temp.path().join("roundtrip.mkv");
+        let mut cmd=media_command(path);
+        cmd.args(["-hide_banner","-v","error","-xerror","-nostdin","-n","-f","rawvideo",
+            "-pix_fmt","yuv420p","-video_size",&format!("{w}x{h}"),"-framerate","30",
+            "-i","pipe:0","-frames:v","3","-an","-c:v",encoder.name(),"-pix_fmt","yuv420p"]);
+        match encoder {
+            VideoEncoder::X264=>{cmd.args(["-preset","ultrafast"]);},
+            _=>{cmd.args(["-b:v","8000k"]);},
         }
-        let Some(read)=q.prepare_read() else { continue; };
-        if poll(conn.as_fd().as_raw_fd(),interest)? & libc::POLLIN !=0 {
-            match read.read() {
-                Ok(_)=>{},
-                Err(WaylandError::Io(e)) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>{},
-                Err(e)=>return Err(io::Error::other(e)),
+        let mut child=cmd.arg(&output).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let mut input=child.stdin.take().ok_or_else(||io::Error::other("codec probe input unavailable"))?;
+        let fd=input.as_raw_fd();
+        let sample=vec![128u8;bytes]; // bounded synthetic pixels; never game or desktop bytes
+        let written=set_nonblock(fd).and_then(|_|{
+            for _ in 0..3 {check(stop,until)?;if !grant.valid(){return Err(cancelled());}
+                write_frame(&sample,bytes,bytes,stop,|b|input.write(b),||poll(fd,libc::POLLOUT).map(|_|()))?;
             }
+            Ok(())
+        });
+        drop(input);
+        if written.is_err() || !grant.valid() || Instant::now()>=until {
+            super::terminate_and_reap(&mut child); return Ok(false);
         }
-    }
-}
-struct Shared {
-    spec: Spec, file: File, pool: wl_shm_pool::WlShmPool, buffer: wl_buffer::WlBuffer, pixels: Vec<u8>
-}
-impl Shared {
-    fn new(shm:&wl_shm::WlShm,q:&QueueHandle<State>,spec:Spec)->Result<Self>{
-        let n=spec.size()?; spec.pix_fmt()?;
-        let file=tempfile::tempfile()?;
-        file.set_len(n as u64)?;
-        let pool=shm.create_pool(file.as_fd(),n as i32,q,());
-        let buffer=pool.create_buffer(0,spec.width as i32,spec.height as i32,spec.stride as i32,spec.format,q,());
-        Ok(Self{spec,file,pool,buffer,pixels:vec![0;n]})
-    }
-    fn feed(&mut self,out:&mut std::process::ChildStdin,stop:&AtomicBool)->Result<()> {
-        self.file.read_exact_at(&mut self.pixels,0)?;
-        let row=self.spec.width as usize*4;
-        let fd = out.as_raw_fd();
-        write_frame(&self.pixels, self.spec.stride as usize, row, stop, |data| out.write(data),
-            || poll(fd, libc::POLLOUT).map(|_| ()))
-    }
-}
-impl Drop for Shared {fn drop(&mut self){self.buffer.destroy();self.pool.destroy();}}
-
-// Screencopy flags describe raw buffer rows; wl_output geometry is a
-// separate transform. Apply the raw vflip before orienting, then pad.
-fn capture_filter(invert: bool, transform: wl_output::Transform) -> Result<String> {
-    use wl_output::Transform::*;
-    let orient = match transform {
-        Normal => "", _90 => "transpose=2,", _180 => "hflip,vflip,", _270 => "transpose=1,",
-        Flipped => "hflip,", Flipped90 => "hflip,transpose=2,",
-        Flipped180 => "vflip,", Flipped270 => "hflip,transpose=1,",
-        _ => return Err(io::Error::other("unsupported output transform")),
+        if !finish_child(&mut child, until.saturating_duration_since(Instant::now()).min(TIMEOUT)){return Ok(false);}
+        let mut decode=media_command(path);
+        decode.args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-f","matroska"]);
+        if hard{decode.args(["-c:v","h264_v4l2m2m"]);}
+        decode.arg("-i").arg(&output).args(["-map","0:v:0","-an","-frames:v","1",
+            "-f","framehash","-hash","sha256","pipe:1"]);
+        let result=super::bounded_media_output(&mut decode,until.saturating_duration_since(Instant::now()).min(TIMEOUT));
+        Ok(result.is_some_and(|text|text.lines().any(|line|
+            !line.starts_with('#')&&line.rsplit(',').next().is_some_and(|hex|hex.trim().len()==64)
+        )))
     };
-    Ok(format!("{}{orient}pad=ceil(iw/2)*2:ceil(ih/2)*2", if invert { "vflip," } else { "" }))
+    for codec in available {
+        check(stop,until)?;
+        if codec==VideoEncoder::V4l2 {
+            if attempt(codec,true)? {return Ok(VerifiedCodec{encode:codec,hardware_decode:true});}
+            // A compiled encoder is not a usable hardware route. Keep capture
+            // honestly on a codec which round-tripped at the same actual size.
+            continue;
+        }
+        if attempt(codec,false)? {return Ok(VerifiedCodec{encode:codec,hardware_decode:false});}
+    }
+    Err(io::Error::other("no encoder/decoder roundtrip at approved game geometry"))
 }
 
-fn ffmpeg_args(spec:Spec,invert:bool,transform:wl_output::Transform,encoder:VideoEncoder,quality:RecordingQuality,target:&Target)
-    -> Result<Vec<std::ffi::OsString>> {
-    let mut args=Vec::<std::ffi::OsString>::new();
+fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,quality:RecordingQuality,target:&Target,audio:bool)
+    ->Result<Vec<std::ffi::OsString>>{
+    let mut args=Vec::new();
     let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
-    add(&["-hide_banner","-loglevel","error","-nostdin","-n","-protocol_whitelist","pipe",
-        "-f","rawvideo","-pix_fmt",spec.pix_fmt()?,"-video_size",&format!("{}x{}",spec.width,spec.height),
-        "-framerate",&FPS.to_string(),"-use_wallclock_as_timestamps","1","-i","pipe:0","-an","-map","0:v:0"]);
-    add(&["-vf", &capture_filter(invert, transform)?]);
-    add(&["-c:v",encoder.name(),"-pix_fmt","yuv420p"]);
-    if target.replay().is_some(){add(&["-fps_mode","vfr","-bf","0"]);}else{add(&["-r",&FPS.to_string()]);}
-    match encoder {
-        VideoEncoder::X264=>add(&["-preset","ultrafast","-crf",quality.crf()]),
+    add(&["-hide_banner","-loglevel","error","-xerror","-nostdin","-n","-protocol_whitelist","pipe",
+        "-thread_queue_size","4","-f","rawvideo","-pix_fmt",spec.pix_fmt()?,
+        "-video_size",&format!("{}x{}",spec.width,spec.height),"-framerate",&FPS.to_string(),
+        "-use_wallclock_as_timestamps","1","-i","pipe:0"]);
+    if audio {
+        add(&["-protocol_whitelist","pipe","-thread_queue_size","8","-f","s16le","-ar","48000","-ac","2",
+            "-use_wallclock_as_timestamps","1","-i","pipe:3","-map","0:v:0","-map","1:a:0",
+            "-af","aresample=async=1","-c:a","aac","-b:a","160k"]);
+    }else{add(&["-map","0:v:0","-an"]);}
+    // Snapshot rows already describe game presentation, not wl_output transform.
+    add(&["-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v",encoder.name(),"-pix_fmt","yuv420p",
+        "-fps_mode","vfr","-bf","0"]);
+    match encoder{
+        VideoEncoder::X264=>add(&["-preset","ultrafast","-tune","zerolatency","-crf",quality.crf()]),
         _=>add(&["-b:v",&format!("{}k",quality.bitrate_kbps())]),
     }
-    let out = match target {
-        Target::Manual(out)=>{add(&["-f","matroska"]);out}
+    let out=match target{
+        Target::Manual(out)=>{add(&["-f","matroska"]);out},
         Target::Ring(out,_)=>{
-            // Append-only segment names and FFmpeg's close receipts on stdout.
-            // No filename wrap/restart, and no guessed mtime for clipping.
             add(&["-force_key_frames",&format!("expr:gte(t,n_forced*{LIVE_SEGMENT_SECS})"),
-                "-g",&(FPS*LIVE_SEGMENT_SECS).to_string(),"-f","segment","-segment_time",
-                &LIVE_SEGMENT_SECS.to_string(),"-segment_start_number","0",
-                "-segment_list","pipe:1","-segment_list_type","csv","-segment_list_size","0",
+                "-g",&(FPS*LIVE_SEGMENT_SECS).to_string(),"-f","segment","-segment_time",&LIVE_SEGMENT_SECS.to_string(),
+                "-segment_start_number","0","-segment_list","pipe:1","-segment_list_type","csv","-segment_list_size","0",
                 "-segment_format","mpegts","-reset_timestamps","1"]);out
         }
     };
-    args.push(out.as_os_str().to_owned());
-    Ok(args)
+    args.push(out.as_os_str().to_owned());Ok(args)
+}
+
+fn pcm_pipe()->Result<(OwnedFd,OwnedFd)>{
+    let mut fd=[-1;2];
+    // SAFETY: two writable ints; successful descriptors are owned immediately.
+    if unsafe{libc::pipe2(fd.as_mut_ptr(),libc::O_CLOEXEC)}<0{return Err(io::Error::last_os_error());}
+    Ok(unsafe{(OwnedFd::from_raw_fd(fd[0]),OwnedFd::from_raw_fd(fd[1]))})
 }
 
 fn read_segment_receipts(mut input:impl Read,ledger:&ReplayLedger){
@@ -340,185 +312,253 @@ fn read_segment_receipts(mut input:impl Read,ledger:&ReplayLedger){
     }}
 }
 
-struct Encoder { child: Child, finalized: Option<bool>, receipts:Option<JoinHandle<()>> }
+
+struct Encoder { child:Child,finalized:Option<bool>,receipts:Option<JoinHandle<()>> }
 impl Encoder {
-    fn start(path:&Path,spec:Spec,invert:bool,transform:wl_output::Transform,e:VideoEncoder,quality:RecordingQuality,t:&Target)->Result<Self>{
-        let args=ffmpeg_args(spec,invert,transform,e,quality,t)?;
-        let mut child=media_command(path).args(args).stdin(Stdio::piped())
-            .stdout(if t.replay().is_some(){Stdio::piped()}else{Stdio::null()}).stderr(Stdio::null()).spawn()?;
-        if let Err(e)=child.stdin.as_ref().ok_or_else(|| io::Error::other("missing pipe"))
-            .and_then(|s|set_nonblock(s.as_raw_fd())) {
-            super::terminate_and_reap(&mut child); return Err(e);
+    fn start(path:&Path,spec:Spec,e:VideoEncoder,quality:RecordingQuality,t:&Target,with_pcm:bool)
+        ->Result<(Self,Option<File>)>{
+        let mut cmd=media_command(path);
+        cmd.args(ffmpeg_args(spec,e,quality,t,with_pcm)?).stdin(Stdio::piped())
+            .stdout(if t.replay().is_some(){Stdio::piped()}else{Stdio::null()}).stderr(Stdio::null());
+        let pcm=with_pcm.then(pcm_pipe).transpose()?;
+        let mut pcm_out=None;
+        if let Some((read,write))=pcm {
+            let fd=read.as_raw_fd();
+            set_nonblock(write.as_raw_fd())?;
+            // SAFETY: child setup uses only fcntl/dup2; both original pipe ends
+            // remain close-on-exec, and only descriptor 3 is inherited by FFmpeg.
+            unsafe { cmd.pre_exec(move||{
+                if fd==3 {
+                    if libc::fcntl(fd,libc::F_SETFD,0)<0{return Err(io::Error::last_os_error());}
+                }else if libc::dup2(fd,3)<0{return Err(io::Error::last_os_error());}
+                Ok(())
+            }); }
+            // Keep the read FD alive in the parent until fork/spawn completes.
+            pcm_out=Some((read,File::from(write)));
+        }
+        let mut child=cmd.spawn()?;
+        let pcm_out=pcm_out.map(|(read,write)|{drop(read);write});
+        if let Err(e)=child.stdin.as_ref().ok_or_else(||io::Error::other("missing video pipe"))
+            .and_then(|s|set_nonblock(s.as_raw_fd())){
+            super::terminate_and_reap(&mut child);return Err(e);
         }
         let receipts=if let Some(ledger)=t.replay(){
-            let Some(stdout)=child.stdout.take() else{super::terminate_and_reap(&mut child);return Err(io::Error::other("missing segment close receipt pipe"));};
+            let Some(stdout)=child.stdout.take() else{super::terminate_and_reap(&mut child);return Err(io::Error::other("missing segment close receipts"));};
             let ledger=ledger.clone();
             match thread::Builder::new().name("aurora-rec-segment-receipts".into()).spawn(move||read_segment_receipts(stdout,&ledger)){
                 Ok(worker)=>Some(worker),Err(e)=>{super::terminate_and_reap(&mut child);return Err(e);}
             }
-        }else{None};
-        Ok(Self{child, finalized: None,receipts})
+        } else {None};
+        Ok((Self{child,finalized:None,receipts},pcm_out))
     }
-    fn finish(&mut self) -> bool {
-        *self.finalized.get_or_insert_with(|| {
+    fn finish(&mut self)->bool{
+        *self.finalized.get_or_insert_with(||{
             let ok=finish_child(&mut self.child,TIMEOUT);
             let receipts=self.receipts.take().is_none_or(|h|h.join().is_ok());ok&&receipts
         })
     }
 }
-impl Drop for Encoder { fn drop(&mut self){self.finish();} }
+impl Drop for Encoder{fn drop(&mut self){self.finish();}}
 
-fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQuality,target:Target,
-          ready:mpsc::SyncSender<()>, grant:&CaptureGrant) -> Result<()> {
-    if !grant.valid(){return Err(cancelled());}
-    let conn=Connection::connect_to_env().map_err(io::Error::other)?;
-    let mut q=conn.new_event_queue::<State>();let qh=q.handle();let mut s=State::default();
-    let display=conn.display(); let _registry=display.get_registry(&qh,());
-    // Two bounded barriers: discover globals, then receive output names/modes.
-    for seq in 1..=2 {display.sync(&qh,());pump(&conn,&mut q,&mut s,stop,grant,|s|s.syncs>=seq)?;}
-    let mut scoped=s.outputs.iter().filter(|o|o.current && o.name==grant.scope.output);
-    let output=scoped.next().ok_or_else(||io::Error::other("authorized output unavailable"))?;
-    if scoped.next().is_some(){return Err(io::Error::other("authorized output ambiguous"));}
-    let object=output.object.clone().ok_or_else(||io::Error::other("lost output"))?;
-    let transform=output.transform;
-    s.selected=Some(output.global);
-    let mgr=s.manager.take().ok_or_else(||io::Error::other("no compositor screencopy grant"))?;
-    let shm=s.shm.take().ok_or_else(||io::Error::other("no shared-memory protocol"))?;
-    let mut shared:Option<Shared>=None;
-    let mut encoder:Option<(Encoder,bool)>=None;
-    let mut ready=Some(ready);
-    let started = Instant::now();
-    let mut frames = 0u64;
-    let result=(|| {
-        while !stop.load(Ordering::Acquire) && grant.valid() {
-            if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
-            // Do not continue writing a manual file beyond the space admitted
-            // for this recording. Already captured frames can still finalize.
-            if let Target::Manual(path)=&target && std::fs::metadata(path).is_ok_and(|m|m.len()>=grant.budget()) {break;}
-            let next=Instant::now()+Duration::from_nanos(1_000_000_000/FPS as u64);
-            s.spec=None;s.ready=false;s.invert=false;
-            if !grant.valid(){break;}
-            let frame=mgr.capture_output(0,&object,&qh,());
-            pump(&conn,&mut q,&mut s,stop,grant,|s|s.spec.is_some())?;
-            let spec=s.spec.ok_or_else(||io::Error::other("missing shared-memory format"))?;
-            if shared.is_none(){shared=Some(Shared::new(&shm,&qh,spec)?);}
-            let bytes=shared.as_mut().ok_or_else(||io::Error::other("no frame storage"))?;
-            if bytes.spec!=spec{return Err(io::Error::other("capture output changed layout"));}
-            if !grant.valid(){frame.destroy();break;}
-            frame.copy(&bytes.buffer);
-            pump(&conn,&mut q,&mut s,stop,grant,|s|s.ready)?;
-            // Protocol v1 ready is the read fence. Finish reading/feeding all
-            // bytes before requesting the next frame on the very same storage.
-            let captured_at=Instant::now();let captured_wall=SystemTime::now();
-            frame.destroy();
-            // Ready is the compositor read fence. Do not feed a frame that
-            // arrived after scope revocation, expiry or a changed output.
-            if !grant.valid(){break;}
-            if encoder.is_none(){
-                encoder=Some((Encoder::start(path,spec,s.invert,transform,codec,quality,&target)?, s.invert));
-                // The initial frame preceded process startup. A rolling timeline
-                // begins on the next fresh ready fence, not a stale buffered image.
-                if target.replay().is_some(){continue;}
+struct PcmFeed { stop:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>> }
+impl PcmFeed {
+    fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,latest:Arc<AtomicU64>)->Result<Self>{
+        let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
+        let state=Arc::new(AtomicU8::new(0));let status=state.clone();
+        let worker=thread::Builder::new().name("aurora-rec-game-pcm".into()).spawn(move||{
+            let current=|source:&GameAudio|!flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live()&&source.is_current(epoch);
+            let mut previous=0;
+            let result=(||->Result<()>{
+                while current(&source){
+                    let Some(packet)=source.next_pcm(Instant::now()+TICK)? else {continue;};
+                    if !current(&source){return Err(cancelled());}
+                    if packet.epoch!=epoch || packet.pts_ns<=previous || packet.pcm.is_empty()
+                        || packet.pcm.len()>MAX_PCM_BYTES || packet.pcm.len()%4!=0 {
+                        return Err(io::Error::other("invalid current-game PCM packet"));
+                    }
+                    previous=packet.pts_ns;
+                    let video=latest.load(Ordering::Acquire);
+                    if video==0 || packet.pts_ns.saturating_add(FRESH_NS)<video{continue;}
+                    if packet.pts_ns>video.saturating_add(FRESH_NS){return Err(io::Error::other("game audio/video phase diverged"));}
+                    let mut bytes=packet.pcm.as_slice();
+                    let until=Instant::now()+Duration::from_millis(200);
+                    while !bytes.is_empty(){
+                        if !current(&source){return Err(cancelled());}
+                        check(&flag,until)?;
+                        match grant.submit_if_current(||{
+                            if !game.is_live()||!source.is_current(epoch){return Err(cancelled());}
+                            pipe.write(bytes)
+                        }){
+                            Ok(0)=>return Err(io::ErrorKind::WriteZero.into()),Ok(n)=>bytes=&bytes[n..],
+                            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{poll(pipe.as_raw_fd(),libc::POLLOUT)?;},
+                            Err(e)=>return Err(e),
+                        }
+                    }
+                    status.store(1,Ordering::Release);
+                }
+                Ok(())
+            })();
+            if !flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){status.store(2,Ordering::Release);}
+            source.revoke();
+            if let Err(e)=result && e.kind()!=io::ErrorKind::Interrupted {
+                tracing::warn!(kind=?e.kind(),"scoped game PCM stopped");
             }
-            let (enc,flip)=encoder.as_mut().ok_or_else(||io::Error::other("no encoder"))?;
-            if *flip!=s.invert {return Err(io::Error::other("capture orientation changed"));}
-            let out=enc.child.stdin.as_mut().ok_or_else(||io::Error::other("encoder pipe closed"))?;
-            if !grant.valid(){break;}
-            bytes.feed(out,stop)?;
-            if let Some(ledger)=target.replay(){ledger.note_frame(captured_at,captured_wall).map_err(io::Error::other)?;}
-            frames = frames.saturating_add(1);
-            if enc.child.try_wait()?.is_some(){return Err(io::Error::other("encoder stopped"));}
-            if let Some(ack)=ready.take(){ack.send(()).map_err(io::Error::other)?;}
-            if let Some(delay)=next.checked_duration_since(Instant::now()) {thread::sleep(delay);}
+        })?;
+        Ok(Self{stop,state,worker:Some(worker)})
+    }
+    fn ready(&self)->bool{self.state.load(Ordering::Acquire)==1}
+    fn failed(&self)->bool{self.state.load(Ordering::Acquire)==2}
+    fn finish(&mut self)->bool{
+        self.stop.store(true,Ordering::Release);
+        let joined=self.worker.take().is_none_or(|w|w.join().is_ok());
+        joined&&!self.failed()
+    }
+}
+impl Drop for PcmFeed{fn drop(&mut self){let _=self.finish();}}
+
+fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target,
+    ready:&AtomicBool,grant:&CaptureGrant)->Result<()>{
+    if !grant.valid(){return Err(cancelled());}
+    let game=GameStream(Arc::new(Mutex::new(open_game_frames(&grant.scope)?)));
+    let startup=Instant::now()+STARTUP;
+    let mut order=FrameOrder::default();
+    let mut codec=None;
+    let mut encoder=None::<Encoder>;
+    let mut admitted=None::<Spec>;
+    let mut audio=None::<PcmFeed>;
+    let latest=Arc::new(AtomicU64::new(0));
+    let mut pixels=Vec::new();
+    let mut frames=0u64;
+    let mut last_frame=Instant::now();
+    let result=(||{
+        while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
+            if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
+            if audio.as_ref().is_some_and(PcmFeed::failed){return Err(io::Error::other("game PCM stopped before authorization ended"));}
+            if !ready.load(Ordering::Acquire)&&Instant::now()>=startup{return Err(io::ErrorKind::TimedOut.into());}
+            if let Target::Manual(p)=&target && std::fs::metadata(p).is_ok_and(|m|m.len()>=grant.budget()){break;}
+            let tick=Instant::now();
+            let frame=match game.next_frame(){
+                Ok(Some(frame))=>frame,
+                Ok(None) if last_frame.elapsed()<TIMEOUT||frames==0=>continue,
+                Ok(None)=>return Err(io::Error::other("current game stopped publishing")),
+                Err(e) if !game.is_live()=>{let _=e;break;},
+                Err(e)=>return Err(e),
+            };
+            if !order.accept(frame.epoch,frame.seq,frame.commit,frame.pts_ns){return Err(io::Error::other("game stream identity changed"));}
+            let spec=Spec::of(&frame);let size=spec.size()?;
+            if let Some(initial)=admitted && !initial.geometry(spec) {return Err(io::Error::other("approved game changed layout"));}
+            match input_current(&game,grant,&stop,frame.pts_ns) {
+                Ok(())=>{},
+                Err(e) if e.kind()==io::ErrorKind::TimedOut=>continue,
+                Err(e)=>return Err(e),
+            }
+            if encoder.is_none(){
+                let epoch=frame.epoch;
+                drop(frame); // Release metadata probe frame without reading any pixels.
+                admitted=Some(spec);
+                let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
+                let checked=target_roundtrip(path,spec,dir,grant,&stop,startup)?;
+                if !grant.valid()||!game.is_live(){return Err(cancelled());}
+                let audio_src=grant.audio.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose()?;
+                let (enc,pcm)=Encoder::start(path,spec,checked.encode,quality,&target,audio_src.is_some())?;
+                if let Some(source)=audio_src {
+                    let fd=pcm.ok_or_else(||io::Error::other("PCM transport unavailable"))?;
+                    audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,latest.clone())?);
+                }
+                codec=Some(checked);encoder=Some(enc);
+                continue; // the next frame must still match the same live epoch.
+            }
+            pixels.resize(size,0);
+            input_current(&game,grant,&stop,frame.pts_ns)?;
+            frame.file().read_exact_at(&mut pixels,0)?; // exact immutable read-only snapshot supplied by 02
+            input_current(&game,grant,&stop,frame.pts_ns)?;
+            let captured_at=Instant::now();let wall=SystemTime::now();
+            let out=encoder.as_mut().and_then(|e|e.child.stdin.as_mut())
+                .ok_or_else(||io::Error::other("encoder video pipe closed"))?;
+            let fd=out.as_raw_fd();
+            let mut first=true;
+            write_frame(&pixels,spec.stride as usize,spec.row()?,&stop,|bytes|{
+                if first {
+                    input_current(&game,grant,&stop,frame.pts_ns)?;
+                    let n=grant.submit_if_current(||{
+                        if !game.is_live(){return Err(cancelled());} out.write(bytes)
+                    })?;
+                    first=n==0;Ok(n)
+                }else{out.write(bytes)}
+            },||poll(fd,libc::POLLOUT).map(|_|()))?;
+            latest.store(frame.pts_ns,Ordering::Release);
+            drop(frame);
+            if let Some(ledger)=target.replay(){ledger.note_frame(captured_at,wall).map_err(io::Error::other)?;}
+            frames=frames.saturating_add(1);last_frame=Instant::now();
+            if encoder.as_mut().is_none_or(|e|!e.child.try_wait().is_ok_and(|s|s.is_none())) {return Err(io::Error::other("video encoder stopped"));}
+            if audio.as_ref().is_none_or(PcmFeed::ready){ready.store(true,Ordering::Release);}
+            if let Some(delay)=(tick+Duration::from_nanos(1_000_000_000/FPS as u64)).checked_duration_since(Instant::now()){
+                thread::sleep(delay);
+            }
         }
         Ok(())
     })();
-    let flushed=encoder.as_mut().is_some_and(|(enc,_)|enc.finish());
-    let end = capture_end(result, stop.load(Ordering::Acquire) || !grant.valid(), s.selected_removed || s.transform_changed, ready.is_none(), flushed);
+    let expected=stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live();
+    game.cancel();
+    let audio_ok=audio.as_mut().is_none_or(PcmFeed::finish);
+    let flushed=encoder.as_mut().is_some_and(Encoder::finish);
+    let end=capture_end(result,expected,ready.load(Ordering::Acquire),flushed&&audio_ok);
     if let Some(ledger)=target.replay(){if end.is_err(){ledger.fail("Replay capture ended unsuccessfully");}else{ledger.finish();}}
-    if let Err(err) = &end {
-        tracing::warn!(codec = codec.name(), frames, elapsed_ms = ?started.elapsed().as_millis(),
-            kind = ?err.kind(), finalized = flushed, "native recording interrupted");
+    if let Some(codec)=codec {
+        tracing::debug!(codec=codec.encode.name(),hardware_decode=codec.hardware_decode,frames,finalized=flushed,
+            "approved game recording ended; synthetic target roundtrip path");
     }
     end
 }
-
-// Output removal or transform change ends this segment; never mix orientations or outputs.
-// A missing first frame, capture denial or failed muxer is not a success.
-fn capture_end(result: Result<()>, stop: bool, output_ended: bool, first_frame: bool, flushed: bool) -> Result<()> {
-    let expected = result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
-        && (stop || output_ended);
-    if !expected { result?; }
-    if !first_frame || !flushed { return Err(io::Error::other("encoder did not finalize video")); }
+fn capture_end(result:Result<()>,expected_stop:bool,first_frame:bool,flushed:bool)->Result<()>{
+    if !(expected_stop&&result.as_ref().is_err_and(|e|e.kind()==io::ErrorKind::Interrupted)){result?;}
+    if !first_frame||!flushed{return Err(io::Error::other("encoder did not finalize an approved recording"));}
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+mod tests{
     use super::*;
-    fn spec(format:wl_shm::Format)->Spec{Spec{format,width:640,height:480,stride:640*4+8}}
-    #[test] fn geometry_pixel_order_flip_and_bounded_mux() {
-        for (fmt,name) in [(wl_shm::Format::Argb8888,"bgra"),(wl_shm::Format::Abgr8888,"rgba"),
-            (wl_shm::Format::Xrgb8888,"bgr0"),(wl_shm::Format::Xbgr8888,"rgb0")] {
-            let desc=spec(fmt);assert_eq!(desc.pix_fmt().unwrap(),name);
-            assert_eq!(desc.size().unwrap(),(640*4+8)*480);
-            for flip in [false,true] {
-                let args=ffmpeg_args(desc,flip,wl_output::Transform::Normal,VideoEncoder::X264,RecordingQuality::Medium,
-                    &Target::Ring("ring_%06d.ts".into(),Arc::new(ReplayLedger::new(PathBuf::new(),"ring_1_".into())))).unwrap();
-                let args:Vec<_>=args.iter().map(|s|s.to_str().unwrap()).collect();
-                assert!(args.windows(2).any(|p|p==["-pix_fmt",name]));
-                assert!(args.windows(2).any(|p|p==["-segment_time","2"]));
-                assert!(args.windows(2).any(|p|p==["-segment_list","pipe:1"]));
-                assert!(!args.iter().any(|s|*s=="-segment_wrap"));
-                assert!(args.windows(2).any(|p|p==["-fps_mode","vfr"]));
-                assert!(args.iter().any(|s|*s=="-n"));assert!(args.iter().any(|s|*s=="-an"));
-                assert_eq!(args.iter().any(|s|s.starts_with("vflip")),flip);
+    fn spec(format:u32)->Spec{Spec{format,width:640,height:480,stride:640*4+8}}
+    #[test]
+    fn ui_w12_recording_privacy_format_and_explicit_audio_pipe(){
+        let ring=Target::Ring("ring_%06d.ts".into(),Arc::new(ReplayLedger::new(PathBuf::new(),"ring_1_".into())));
+        for (format,name) in [(AR24,"bgra"),(XR24,"bgr0")]{
+            let layout=spec(format);
+            assert_eq!(layout.pix_fmt().unwrap(),name);
+            assert_eq!(layout.size().unwrap(),(640*4+8)*480);
+            for audio in [false,true]{
+                let args=ffmpeg_args(layout,VideoEncoder::X264,RecordingQuality::Medium,&ring,audio).unwrap();
+                let v:Vec<_>=args.iter().map(|s|s.to_str().unwrap()).collect();
+                assert!(v.windows(2).any(|p|p==["-pix_fmt",name]));
+                assert!(v.windows(2).any(|p|p==["-segment_list","pipe:1"]));
+                assert_eq!(v.contains(&"pipe:3"),audio);
+                assert_eq!(v.contains(&"-an"),!audio);
+                assert!(!v.contains(&"-segment_wrap"));
             }
         }
-        assert!(Spec{stride:200,..spec(wl_shm::Format::Argb8888)}.size().is_err());
-        assert!(Spec{stride:u32::MAX,..spec(wl_shm::Format::Argb8888)}.size().is_err());
+        assert!(spec(u32::from_le_bytes(*b"XB24")).size().is_err());
+        assert!(Spec{stride:12,..spec(XR24)}.size().is_err());
+        assert!(Spec{stride:u32::MAX,..spec(XR24)}.size().is_err());
     }
     #[test]
-    fn geometry_transition_only_ends_a_finalizable_segment() {
-        use wl_output::Transform::{Normal, _90};
-        let mut out = Output::default();
-        assert!(!out.set_transform(Normal));
-        assert!(out.set_transform(_90));
-        assert!(!out.set_transform(_90));
-        assert_eq!(out.transform, _90);
-        let changed = out.set_transform(Normal);
-        assert!(capture_end(Err(cancelled()), false, changed, true, true).is_ok());
-        assert!(capture_end(Err(cancelled()), false, changed, false, true).is_err());
-        assert!(capture_end(Err(cancelled()), false, changed, true, false).is_err());
+    fn ui_w12_recording_rejects_foreign_epoch_replay_and_out_of_order_timestamp(){
+        let mut order=FrameOrder::default();
+        assert!(!order.accept(0,1,1,1));
+        assert!(order.accept(7,1,11,21));
+        assert!(!order.accept(8,2,12,22));
+        assert!(!order.accept(7,1,13,23));
+        assert!(!order.accept(7,2,11,24));
+        assert!(!order.accept(7,2,12,21));
+        assert!(order.accept(7,2,12,22));
     }
-
     #[test]
-    fn portrait_frame_args_all_transforms_and_raw_row_orders() {
-        use wl_output::Transform::*;
-        let desc = Spec {format: wl_shm::Format::Xrgb8888, width:1080, height:1920, stride:4320};
-        for (t, chain) in [(Normal,""), (_90,"transpose=2,"), (_180,"hflip,vflip,"),
-            (_270,"transpose=1,"), (Flipped,"hflip,"), (Flipped90,"hflip,transpose=2,"),
-            (Flipped180,"vflip,"), (Flipped270,"hflip,transpose=1,")] {
-            for invert in [false,true] {
-                let args=ffmpeg_args(desc,invert,t,VideoEncoder::X264,RecordingQuality::Medium,
-                    &Target::Manual("synthetic.mkv".into())).unwrap();
-                let strings:Vec<_>=args.iter().map(|s|s.to_str().unwrap()).collect();
-                assert!(strings.windows(2).any(|p|p==["-video_size","1080x1920"]));
-                let vf=strings.windows(2).find(|p|p[0]=="-vf").unwrap()[1];
-                let rows=if invert {"vflip,"} else {""};
-                assert_eq!(vf,format!("{rows}{chain}pad=ceil(iw/2)*2:ceil(ih/2)*2"));
-            }
-        }
-    }
-
-    #[test]
-    fn removal_or_stop_only_accepts_finalized_recording_with_a_frame() {
-        assert!(capture_end(Err(cancelled()), false, true, true, true).is_ok());
-        assert!(capture_end(Err(cancelled()), true, false, true, true).is_ok());
-        assert!(capture_end(Err(cancelled()), false, true, false, true).is_err());
-        assert!(capture_end(Err(cancelled()), false, true, true, false).is_err());
-        assert!(capture_end(Err(io::ErrorKind::PermissionDenied.into()), false, true, true, true).is_err());
-        assert!(capture_end(Err(cancelled()), false, false, true, true).is_err());
+    fn ui_w12_recording_revocation_requires_a_frame_and_verified_mux(){
+        assert!(capture_end(Err(cancelled()),true,true,true).is_ok());
+        assert!(capture_end(Err(cancelled()),true,false,true).is_err());
+        assert!(capture_end(Err(cancelled()),true,true,false).is_err());
+        assert!(capture_end(Err(cancelled()),false,true,true).is_err());
+        assert!(capture_end(Err(io::ErrorKind::PermissionDenied.into()),true,true,true).is_err());
     }
 
     #[test]

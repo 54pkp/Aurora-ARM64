@@ -1,7 +1,7 @@
 //! Steam Game Recording backend (SGM-08).
 //!
 //! Provides local-only manual and background ring-buffer game clip recording on
-//! Linux Wayland/Sway (external recorders or native wlroots screencopy) and local
+//! Linux Wayland/Sway (owner-authorized game surface only) and local
 //! `ffmpeg` clip trimming. All configuration lives under
 //! `$XDG_CONFIG_HOME/aurora/recording.json` and all media clips live strictly
 //! under `$XDG_DATA_HOME/aurora/recordings/`. Never reads or mutates any Steam
@@ -11,6 +11,8 @@
 #[path = "recording_screencopy.rs"]
 mod screencopy;
 
+#[cfg(target_os = "linux")]
+use crate::bigpicture::system::recording_audio::{RecordingAudioReceipt, RecordingAudioScope};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
@@ -27,7 +29,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const CAPTURE_LEASE_MS: u64 = 750;
 /// Only the trusted runtime observer may construct/publish this exact current
 /// account, game launch generation, and compositor-verified exclusive output.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RecordingScope {
     pub account: u64,
     pub app_id: u32,
@@ -39,6 +41,10 @@ impl RecordingScope {
         self.account != 0 && self.app_id != 0 && self.session != 0 && !self.output.is_empty()
             && self.output.len() <= 128 && self.output.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.'))
     }
+}
+#[cfg(target_os = "linux")]
+impl RecordingAudioScope for RecordingScope {
+    fn recording_audio_key(&self) -> (u64, u32, u64, &str) { (self.account,self.app_id,self.session,&self.output) }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecordingSaveAdmission {
@@ -52,10 +58,24 @@ struct CaptureGrant {
     /// None is irreversible revocation; a late heartbeat cannot resurrect it.
     seen: Arc<Mutex<Option<Instant>>>,
     max_bytes:Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    audio: Option<RecordingAudioReceipt>,
 }
 impl CaptureGrant {
-    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),max_bytes:Arc::new(AtomicU64::new(u64::MAX)) } }
+    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),
+        #[cfg(target_os = "linux")]
+        audio: None,
+    } }
     fn valid(&self) -> bool { self.seen.lock().is_ok_and(|s| s.is_some_and(|t| t.elapsed().as_millis() <= CAPTURE_LEASE_MS as u128)) }
+    #[cfg(target_os = "linux")]
+    fn submit_if_current<T>(&self, submit: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let last = self.seen.lock().map_err(|_|io::Error::other("recording lease unavailable"))?;
+        if !last.is_some_and(|t| t.elapsed().as_millis() <= CAPTURE_LEASE_MS as u128) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        // The lease lock spans ONE nonblocking first-byte write, not a frame.
+        submit()
+    }
     fn renew(&self, now: Instant) -> bool {
         let Ok(mut last) = self.seen.lock() else { return false; };
         if last.is_some_and(|t| now.saturating_duration_since(t).as_millis() <= CAPTURE_LEASE_MS as u128) {
@@ -235,7 +255,7 @@ enum RecorderBackend {
     #[cfg(any(target_os = "linux", test))]
     WlScreenrec(PathBuf),
     #[cfg(any(target_os = "linux", test))]
-    NativeScreencopyFfmpeg { ffmpeg: PathBuf, encoder: VideoEncoder },
+    NativeGameCaptureFfmpeg { ffmpeg: PathBuf, encoder: VideoEncoder },
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -249,7 +269,7 @@ impl VideoEncoder {
             Self::OpenH264 => "libopenh264", Self::Mpeg4 => "mpeg4" }
     }
     fn candidates(list: &str) -> impl Iterator<Item = Self> + '_ {
-        [Self::X264, Self::V4l2, Self::OpenH264, Self::Mpeg4].into_iter().filter(move |e| {
+        [Self::V4l2, Self::X264, Self::OpenH264, Self::Mpeg4].into_iter().filter(move |e| {
             list.lines().any(|l| {
                 let mut fields = l.split_whitespace();
                 fields.next().is_some_and(|f| f.len() == 6 && f.starts_with('V'))
@@ -264,6 +284,8 @@ impl VideoEncoder {
 enum BackendUnavailableReason {
     #[default]
     Generic,
+    #[cfg(target_os = "linux")]
+    GameCaptureOnly,
     #[cfg(any(target_os = "linux", test))]
     MissingPipeWirePlugin,
     #[cfg(any(target_os = "linux", test))]
@@ -284,6 +306,8 @@ impl BackendCaps {
     fn unavailable_reason_text(&self) -> &'static str {
         match self.unavailable_reason {
             BackendUnavailableReason::Generic => unavailable_reason(),
+            #[cfg(target_os = "linux")]
+            BackendUnavailableReason::GameCaptureOnly => "Recording requires the approved Sway game stream",
             #[cfg(any(target_os = "linux", test))]
             BackendUnavailableReason::PortalSelectionRequired => i18n::t!("A portal-selected screen is required"),
             #[cfg(any(target_os = "linux", test))]
@@ -308,6 +332,31 @@ static BACKEND_PROBE: OnceLock<Arc<Mutex<ProbeCell>>> = OnceLock::new();
 static GLOBAL_MANAGER: OnceLock<Mutex<RecordingManager>> = OnceLock::new();
 static CLIP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static RECORDING_SAVE_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+fn next_recording_save_job() -> u64 {
+    let ns=SystemTime::now().duration_since(UNIX_EPOCH)
+        .ok().and_then(|t|u64::try_from(t.as_nanos()).ok()).unwrap_or(1);
+    let mut issued=0;
+    let _=RECORDING_SAVE_JOB_SEQ.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
+        |last|{issued=last.saturating_add(1).max(ns);Some(issued)});
+    issued
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RecordingAssetContainer { Mp4, Matroska }
+
+/// Persistent, owner-scoped receipt for the actual verified file, not the
+/// expected output name originally presented when admitting the save.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecordingAssetReceipt {
+    pub scope: RecordingScope,
+    pub job_id: u64,
+    pub path: PathBuf,
+    pub duration_ms: u64,
+    pub container: RecordingAssetContainer,
+    pub sha256: String,
+    stamp: TrimSourceStamp,
+}
 
 /// Completion order, not submission order. Scope is captured at admission,
 /// never inferred from an app being browsed or the current login at completion.
@@ -350,6 +399,12 @@ impl Capture {
             Self::External(child) => matches!(wait_through_interrupt(|| child.try_wait()), Ok(None)),
             Self::Native(worker) => worker.running(),
         }
+    }
+    fn ready(&self) -> bool {
+        match self { Self::External(_) => true, Self::Native(capture) => capture.ready() }
+    }
+    fn audio_expected(&self) -> bool {
+        match self { Self::External(_) => false, Self::Native(capture) => capture.audio_expected() }
     }
     fn finish(&mut self) -> bool {
         match self {
@@ -458,11 +513,28 @@ impl ReplayLedger{
         let end=s.latest_ms;
         let begin=end.saturating_sub(u64::from(seconds)*1000);
         s.readers+=1;
-        Ok(ReplayReadLease{ledger:self.clone(),begin,end})
+        Ok(ReplayReadLease{ledger:self.clone(),begin,end,sealed:None})
+    }
+    fn seal_closed_prefix(self:&Arc<Self>)->Result<ReplayReadLease,&'static str>{
+        let mut state=self.state.lock().map_err(|_|"Replay ledger unavailable")?;
+        if state.error.is_some()||state.ended||state.readers>=4
+            || state.last_frame.is_none_or(|seen|seen.elapsed().as_millis()>MAX_CAPTURE_GAP_MS as u128){
+            return Err("No healthy current replay interval to seal");
+        }
+        let end=state.last_end.ok_or("Replay has not closed a segment")?.min(state.latest_ms);
+        let oldest=state.closed.front().ok_or("Replay has not closed a segment")?.start_ms;
+        let begin=oldest.max(end.saturating_sub(u64::from(DEFAULT_CLIP_DURATION_SECS)*1000));
+        let frozen=select_replay_span(&state.closed,begin,end)?.ok_or("Replay interval has not closed")?;
+        state.readers+=1;
+        Ok(ReplayReadLease{ledger:self.clone(),begin,end,sealed:Some(frozen)})
     }
 }
 #[cfg(any(target_os="linux",test))]
-struct ReplayReadLease{ledger:Arc<ReplayLedger>,begin:u64,end:u64}
+struct ReplayReadLease{ledger:Arc<ReplayLedger>,begin:u64,end:u64,sealed:Option<Vec<ClosedReplaySegment>>}
+#[cfg(target_os="linux")]
+struct SealedReplay{
+    scope:RecordingScope, expires:Instant, directory:Arc<tempfile::TempDir>, pin:ReplayReadLease,
+}
 #[cfg(any(target_os="linux",test))]
 impl Drop for ReplayReadLease{
     fn drop(&mut self){
@@ -483,7 +555,18 @@ fn select_replay_span(closed:&std::collections::VecDeque<ClosedReplaySegment>,be
 }
 #[cfg(any(target_os="linux",test))]
 impl ReplayReadLease{
+    fn shorter_sealed_tail(&self,seconds:u32)->Result<Self,&'static str>{
+        let frozen=self.sealed.as_ref().ok_or("No sealed replay")?;
+        let begin=self.begin.max(self.end.saturating_sub(u64::from(seconds)*1000));
+        let selected=select_replay_span(&frozen.iter().cloned().collect(),begin,self.end)?
+            .ok_or("Sealed replay has a gap")?;
+        let mut state=self.ledger.state.lock().map_err(|_|"Replay ledger unavailable")?;
+        if state.readers>=4{return Err("Replay save is busy");}
+        state.readers+=1;
+        Ok(Self{ledger:self.ledger.clone(),begin,end:self.end,sealed:Some(selected)})
+    }
     fn wait_closed(&self)->Result<Vec<ClosedReplaySegment>,&'static str>{
+        if let Some(frozen)=&self.sealed{return Ok(frozen.clone());}
         let until=Instant::now()+std::time::Duration::from_secs(u64::from(LIVE_SEGMENT_SECS)+4);
         let mut s=self.ledger.state.lock().unwrap_or_else(|e|e.into_inner());
         loop{
@@ -635,37 +718,22 @@ fn resolve_backend_caps() -> BackendCaps {
 fn detect_backends_sync() -> BackendCaps {
     #[cfg(target_os = "linux")]
     {
-        let wayland_display = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        let is_wlroots = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty());
-        let is_non_wlroots_wayland = wayland_display
-            && !is_wlroots
-            && std::env::var("XDG_CURRENT_DESKTOP")
-                .ok()
-                .is_some_and(|v| is_non_wlroots_desktop(&v));
-        // Scoped capture must have frame-level revocation and exact output
-        // selection. Prefer native even when an external recorder is installed.
-        if wayland_display && is_wlroots && !is_non_wlroots_wayland
-            && let Some(bin)=find_executable_in_path("ffmpeg")
-            && let Some(encoder)=screencopy::probe_encoder(&bin) {
-            return BackendCaps { recorder:Some(RecorderBackend::NativeScreencopyFfmpeg { ffmpeg:bin.clone(),encoder }), ffmpeg:Some(bin), unavailable_reason:BackendUnavailableReason::Generic };
+        let ffmpeg=find_executable_in_path("ffmpeg");
+        let sway=std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v|!v.is_empty())
+            && std::env::var_os("SWAYSOCK").is_some_and(|v|!v.is_empty());
+        if sway && let Some(bin)=ffmpeg.as_ref()
+            && let Some(encoder)=screencopy::probe_encoder(bin){
+            return BackendCaps{recorder:Some(RecorderBackend::NativeGameCaptureFfmpeg{
+                ffmpeg:bin.clone(),encoder}),ffmpeg,unavailable_reason:BackendUnavailableReason::Generic};
         }
-        detect_backends_with(
-            find_executable_in_path,
-            gst_inspect_has_element,
-            screencopy::probe_encoder,
-            wayland_display,
-            is_wlroots,
-            is_non_wlroots_wayland,
-        )
+        // Capability discovery cannot enable any legacy output capture backend.
+        BackendCaps{recorder:None,ffmpeg,unavailable_reason:BackendUnavailableReason::GameCaptureOnly}
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        BackendCaps::default()
-    }
+    {BackendCaps::default()}
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn is_non_wlroots_desktop(xdg_current_desktop: &str) -> bool {
     xdg_current_desktop.split(':').any(|part| {
         let token = part.trim();
@@ -675,7 +743,7 @@ fn is_non_wlroots_desktop(xdg_current_desktop: &str) -> bool {
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn detect_backends_with<F, G, E>(
     mut find_bin: F,
     mut has_gst_element: G,
@@ -716,7 +784,7 @@ where
         && let Some(bin) = ffmpeg.as_ref()
         && let Some(encoder) = encoder_for(bin)
     {
-        return BackendCaps { recorder: Some(RecorderBackend::NativeScreencopyFfmpeg {
+        return BackendCaps { recorder: Some(RecorderBackend::NativeGameCaptureFfmpeg {
             ffmpeg: bin.clone(), encoder }), ffmpeg, unavailable_reason: BackendUnavailableReason::Generic };
     }
 
@@ -766,17 +834,6 @@ where
         ffmpeg,
         unavailable_reason,
     }
-}
-
-#[cfg(target_os = "linux")]
-fn gst_inspect_has_element(gst_inspect: &Path, element: &str) -> bool {
-    std::process::Command::new(gst_inspect)
-        .arg(element)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
 }
 
 #[cfg(target_os = "linux")]
@@ -1199,7 +1256,7 @@ fn validate_trim_source(root: &Path, source: &Path) -> Result<PathBuf, &'static 
 }
 
 /// File identity and content-change witness; no media bytes or paths are recorded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TrimSourceStamp {
     len: u64,
     modified: SystemTime,
@@ -1504,6 +1561,8 @@ pub(crate) struct RecordingManager {
     #[cfg(target_os = "linux")]
     ring: Option<RingCapture>,
     #[cfg(target_os = "linux")]
+    sealed_replay: Option<SealedReplay>,
+    #[cfg(target_os = "linux")]
     child: Mutex<Option<Capture>>,
 }
 
@@ -1567,6 +1626,8 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
+            sealed_replay: None,
+            #[cfg(target_os = "linux")]
             child: Mutex::new(None),
         }
     }
@@ -1607,6 +1668,8 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
+            sealed_replay: None,
+            #[cfg(target_os = "linux")]
             child: Mutex::new(None),
         }
     }
@@ -1625,6 +1688,9 @@ impl RecordingManager {
     pub(crate) fn observe_running_scope(&mut self, scope: Option<RecordingScope>) {
         let now = Instant::now();
         let next = scope.filter(RecordingScope::valid);
+        #[cfg(target_os="linux")]
+        if self.sealed_replay.as_ref().is_some_and(|s|now>=s.expires
+            ||next.as_ref().is_some_and(|new|new!=&s.scope)){self.sealed_replay=None;}
         let same = self.observed.as_ref().is_some_and(|(old, seen)| next.as_ref()==Some(old)
             && now.saturating_duration_since(*seen).as_millis() <= CAPTURE_LEASE_MS as u128);
         if same && self.consent.as_ref().is_none_or(|g| g.renew(now)) {
@@ -1663,12 +1729,21 @@ impl RecordingManager {
     pub(crate) fn save_receipt(&self, scope: &RecordingScope, job_id: u64) -> Option<RecordingSaveReceipt> {
         self.async_save.lock().unwrap_or_else(|e|e.into_inner()).completed.get(&job_id).filter(|r|r.scope.as_ref()==Some(scope)).cloned()
     }
+    /// Owner is the currently authenticated account, never the view's profile.
+    pub(crate) fn published_asset(&self,owner:u64,job_id:u64)->Option<RecordingAssetReceipt>{
+        #[cfg(target_os="linux")]
+        { read_published_asset(self.recordings_dir.as_deref()?,owner,job_id) }
+        #[cfg(not(target_os="linux"))]
+        { let _=(owner,job_id);None }
+    }
     fn authorize_scope(&mut self, scope: &RecordingScope) -> Result<CaptureGrant,&'static str> {
         let Some((observed,seen)) = self.observed.as_ref().filter(|(s,t)|s==scope && t.elapsed().as_millis()<=CAPTURE_LEASE_MS as u128) else {
             return Err("Recording requires confirmation of the currently running game and exclusive output");
         };
         if self.capture_scope.is_some() || self.manual_recording() || self.background_armed { return Err("Recording is busy"); }
+
         let grant=CaptureGrant::new(observed.clone(),*seen);
+        self.clear_sealed_replay();
         self.capture_scope=Some(scope.clone()); self.consent=Some(grant.clone()); Ok(grant)
     }
     fn revoke_capture(&mut self) {
@@ -1740,6 +1815,16 @@ impl RecordingManager {
         if result.is_err(){self.revoke_capture();}
         result
     }
+    #[cfg(target_os="linux")]
+    pub(crate) fn start_background_capture_scoped_with_audio(&mut self,scope:&RecordingScope,
+        audio:RecordingAudioReceipt)->Result<(),&'static str>{
+        self.sync_async_state();
+        let mut grant=self.authorize_scope(scope)?;
+        grant.audio=Some(audio);
+        let result=self.start_background_capture_inner(grant);
+        if result.is_err(){self.revoke_capture();}
+        result
+    }
     fn start_background_capture_inner(&mut self, grant: CaptureGrant) -> Result<(), &'static str> {
         self.poll_ring_start();
         if self.config.mode != RecordingMode::Background { return Err(i18n::t!("Enable background recording in Settings first")); }
@@ -1752,7 +1837,7 @@ impl RecordingManager {
             let caps = self.backend_override.clone().or_else(cached_backend_caps)
                 .ok_or(i18n::t!("Checking recording support"))?;
             if caps.recorder.is_none() { return Err(caps.unavailable_reason_text()); }
-            if !matches!(caps.recorder,Some(RecorderBackend::NativeScreencopyFfmpeg{..})) { return Err("Exclusive output recording backend is unavailable"); }
+            if !matches!(caps.recorder,Some(RecorderBackend::NativeGameCaptureFfmpeg{..})) { return Err("Approved game recording backend is unavailable"); }
             let dir = self.recordings_dir.clone().ok_or("Local recording directory is unavailable")?;
             let cfg = self.config.clone();
             let report = self.async_save.clone();
@@ -1857,8 +1942,8 @@ impl RecordingManager {
             .ok_or(i18n::t!("Checking recording support"))?;
         match caps.recorder.as_ref(){
             #[cfg(any(target_os="linux",test))]
-            Some(RecorderBackend::NativeScreencopyFfmpeg{..})=>Ok(()),
-            Some(_)=>Err("Exclusive output recording backend is unavailable"),
+            Some(RecorderBackend::NativeGameCaptureFfmpeg{..})=>Ok(()),
+            Some(_)=>Err("Approved game recording backend is unavailable"),
             None=>Err(caps.unavailable_reason_text()),
         }
     }
@@ -1946,6 +2031,7 @@ impl RecordingManager {
         }
         self.config = clamped;
         if self.config.mode == RecordingMode::Off {
+            self.clear_sealed_replay();
             self.stop_background_capture();
             if matches!(self.state,RecordingState::Recording{..}) { self.stop_and_save_inner().map_err(io::Error::other)?; }
         } else {
@@ -2008,6 +2094,9 @@ impl RecordingManager {
                             reason: capture_exited_reason(),
                         };
                     }
+                    if child_guard.as_ref().is_some_and(|child| !child.ready()) {
+                        return RecordingState::Unavailable { reason: "Waiting for the approved game stream" };
+                    }
                 }
             }
             RecordingState::Unavailable { .. } => {}
@@ -2029,13 +2118,9 @@ impl RecordingManager {
             }
             let exited = {
                 let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-                let exited = child_guard
-                    .as_mut()
-                    .is_some_and(|c| !c.running());
-                if exited {
-                    *child_guard = None;
-                }
-                exited
+                // Keep the stopped capture until the finalize worker consumes
+                // its real terminal status; never publish a failed capture as OK.
+                child_guard.as_mut().is_some_and(|c| !c.running())
             };
             if !exited {
                 return None;
@@ -2044,6 +2129,7 @@ impl RecordingManager {
                 // Enqueue validation for the old owner, retaining on error.
                 let _=self.stop_and_save_inner();
             } else {
+                *self.child.lock().unwrap_or_else(|e|e.into_inner())=None;
                 self.active_output=None;self.active_staging=None;
                 let _=preserve_capture_dir(self.capture_dir.take());
                 self.state=RecordingState::Idle;
@@ -2141,6 +2227,16 @@ impl RecordingManager {
         if result.is_err(){self.revoke_capture();}
         result
     }
+    #[cfg(target_os="linux")]
+    pub(crate) fn start_manual_scoped_with_audio(&mut self,scope:&RecordingScope,now_unix_secs:u64,
+        audio:RecordingAudioReceipt)->Result<(),&'static str>{
+        self.sync_async_state();
+        let mut grant=self.authorize_scope(scope)?;
+        grant.audio=Some(audio);
+        let result=self.start_manual_inner(Some(scope.app_id),now_unix_secs,grant);
+        if result.is_err(){self.revoke_capture();}
+        result
+    }
     fn start_manual_inner(&mut self, app_id:Option<u32>,now_unix_secs:u64,grant:CaptureGrant)->Result<(),&'static str> {
         self.sync_async_state();
         #[cfg(target_os = "linux")]
@@ -2172,8 +2268,7 @@ impl RecordingManager {
 
         #[cfg(target_os = "linux")]
         {
-            // Pause any background ring capture so two wf-recorder instances do not
-            // contend for screencopy; stop_and_save resumes it if Background mode is active.
+            // Do not let manual and background capture share an authorization.
             self.stop_ring_capture();
 
             let Some(ref dir) = self.recordings_dir else {
@@ -2268,7 +2363,7 @@ impl RecordingManager {
 
         let expected = output.clone();
         let receipt_path = expected.clone();
-        let job_id = RECORDING_SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let job_id = next_recording_save_job();
         if let Some(scope)=receipt_scope.clone(){async_save.lock().unwrap_or_else(|e|e.into_inner()).scoped_pending.insert(job_id,scope);}
         let worker_scope=receipt_scope.clone();
         let spawn = std::thread::Builder::new()
@@ -2290,8 +2385,20 @@ impl RecordingManager {
                     let _=output;
                     Err("Recording encoder unavailable on this device")
                 };
-                let (result,ms)=match result{Ok((path,ms))=>(Ok(Some(path)),Some(ms)),Err(e)=>(Err(e),None)};
-                let recovery=if result.is_err(){preserve_capture_dir(staging_lease)}else{None};
+                let (result,ms,recovery)=match result{
+                    #[cfg(target_os="linux")]
+                    Ok((path,ms))=>{
+                        // Drop the staging link before taking the final ctime.
+                        drop(staging_lease);
+                        let indexed=worker_scope.as_ref().and_then(|scope|
+                            path.parent().and_then(|root|persist_published_asset(root,scope,job_id,&path,ms).ok()));
+                        if indexed.is_some(){(Ok(Some(path)),Some(ms),None)}
+                        else{(Err("Recording asset index could not be committed; decoded file retained"),None,Some(path))}
+                    }
+                    #[cfg(not(target_os="linux"))]
+                    Ok((path,ms))=>(Ok(Some(path)),Some(ms),None),
+                    Err(e)=>(Err(e),None,preserve_capture_dir(staging_lease)),
+                };
                 record_scoped_save_receipt(&async_save,job_id,requested_app_id,receipt_path,worker_scope,result,ms,recovery);
             });
 
@@ -2326,37 +2433,91 @@ impl RecordingManager {
     pub(crate) fn save_recent_clip_scoped(&mut self,scope:&RecordingScope,duration_secs:u32)->Result<RecordingSaveAdmission,&'static str>{
         self.sync_async_state();
         if self.active_scope().as_ref()!=Some(scope){return Err("Recording scope changed or expired");}
-        #[cfg(not(target_os="linux"))] { let _=duration_secs; return Err(unavailable_reason()); }
+        #[cfg(not(target_os="linux"))] {let _=duration_secs;Err(unavailable_reason())}
         #[cfg(target_os="linux")] {
-            let duration=duration_secs.clamp(1,3600);
-            let caps=self.effective_caps();
-            let Some(RecorderBackend::NativeScreencopyFfmpeg {ffmpeg,encoder})=caps.recorder else{return Err("Scoped clip export requires the native recording backend");};
-            let dir=self.recordings_dir.clone().ok_or(unavailable_reason())?;
-            let probe=find_executable_in_path("ffprobe").ok_or("Replay duration validation requires ffprobe")?;
-            if recording_usage(&dir).map_err(|_|"Unable to read recording usage")?.saved_bytes>=self.config.max_storage_bytes(){return Err("Recording storage limit reached");}
-            let Some(ring)=self.ring.as_ref() else{return Err("No active replay buffer; start background recording first");};
-            if !ring.healthy(){return Err("Replay capture stopped unexpectedly");}
-            // Freeze the requested media cutoff now, not at worker scheduling
-            // or a later closed segment. The same ring/encoder keeps capturing.
-            if self.async_save.lock().unwrap_or_else(|e|e.into_inner()).in_flight>=2{return Err("Replay save is busy");}
-            let read=ring.ledger.admit(duration)?;
+            let ring=self.ring.as_ref().filter(|r|r.healthy())
+                .ok_or("No active replay buffer; start background recording first")?;
+            let read=ring.ledger.admit(duration_secs.clamp(1,3600))?;
             let directory=ring.directory.clone();
-            let expected=unique_clip_path(&dir,"aurora_replay",scope.app_id,now_unix_secs());
-            let job_id=RECORDING_SAVE_JOB_SEQ.fetch_add(1,Ordering::Relaxed);
-            let admission=RecordingSaveAdmission{job_id,expected_path:expected.clone(),scope:scope.clone()};
-            let shared=self.async_save.clone();let worker_shared=shared.clone();let worker_scope=scope.clone();let worker_path=expected.clone();
-            {let mut status=shared.lock().unwrap_or_else(|e|e.into_inner());status.in_flight+=1;status.scoped_pending.insert(job_id,scope.clone());}
-            let spawn=std::thread::Builder::new().name("aurora-rec-scoped-tail".into()).spawn(move||{
-                let (result,recovery)=export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path);
-                let (path,ms)=match result{Ok((p,ms))=>(Ok(Some(p)),Some(ms)),Err(e)=>(Err(e),None)};
-                record_scoped_save_receipt(&worker_shared,job_id,Some(worker_scope.app_id),Some(worker_path),Some(worker_scope),path,ms,recovery);
-            });
-            if spawn.is_err(){
-                record_scoped_save_receipt(&shared,job_id,Some(scope.app_id),Some(expected),Some(scope.clone()),Err("Failed to spawn clip export worker"),None,None);
-                return Err("Failed to spawn clip export worker");
-            }
-            Ok(admission)
+            self.enqueue_replay(scope,read,directory)
         }
+    }
+    /// Freeze only already-closed fragments and stop the stream before cover.
+    /// This never authorizes a new frame, even if it fails to obtain a tail.
+    pub(crate) fn seal_replay_for_cover(&mut self,scope:&RecordingScope)->Result<(),&'static str>{
+        #[cfg(not(target_os="linux"))] {let _=scope;Err(unavailable_reason())}
+        #[cfg(target_os="linux")] {
+            self.poll_ring_start();
+            if self.capture_scope.as_ref()!=Some(scope)||!self.background_armed{
+                return Err("No background capture for this game session");
+            }
+            let frozen=if self.active_scope().as_ref()==Some(scope){
+                self.ring.as_ref().ok_or("No active replay to seal")
+                    .and_then(|ring|Ok((ring.directory.clone(),ring.ledger.seal_closed_prefix()?)))
+            }else{Err("Recording scope changed or expired")};
+            self.stop_background_capture();
+            self.sealed_replay=None;
+            let (directory,pin)=frozen?;
+            self.sealed_replay=Some(SealedReplay{scope:scope.clone(),
+                expires:Instant::now()+Duration::from_secs(20),directory,pin});
+            Ok(())
+        }
+    }
+    /// Call on logout/handoff even if visual observation remains None.
+    pub(crate) fn clear_sealed_replay(&mut self){
+        #[cfg(target_os="linux")]
+        { self.sealed_replay=None; }
+    }
+    /// Only the independently verified original owner and launch may save a tail.
+    pub(crate) fn save_sealed_recent_clip(&mut self,scope:&RecordingScope,duration_secs:u32)
+        ->Result<RecordingSaveAdmission,&'static str>{
+        #[cfg(not(target_os="linux"))] {let _=(scope,duration_secs);Err(unavailable_reason())}
+        #[cfg(target_os="linux")] {
+            if self.sealed_replay.as_ref().is_some_and(|s|Instant::now()>=s.expires){self.clear_sealed_replay();}
+            let seal=self.sealed_replay.as_ref().filter(|s|&s.scope==scope).ok_or("No sealed replay for this game session")?;
+            let read=seal.pin.shorter_sealed_tail(duration_secs.clamp(1,DEFAULT_CLIP_DURATION_SECS))?;
+            let directory=seal.directory.clone();
+            self.enqueue_replay(scope,read,directory)
+        }
+    }
+    #[cfg(target_os="linux")]
+    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>)
+        ->Result<RecordingSaveAdmission,&'static str>{
+        let caps=self.effective_caps();
+        let Some(RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder})=caps.recorder
+            else{return Err("Scoped clip export requires the native recording backend");};
+        let dir=self.recordings_dir.clone().ok_or(unavailable_reason())?;
+        let probe=find_executable_in_path("ffprobe").ok_or("Replay duration validation requires ffprobe")?;
+        if recording_usage(&dir).map_err(|_|"Unable to read recording usage")?.saved_bytes>=self.config.max_storage_bytes(){
+            return Err("Recording storage limit reached");
+        }
+        let expected=unique_clip_path(&dir,"aurora_replay",scope.app_id,now_unix_secs());
+        let job_id=next_recording_save_job();
+        let admission=RecordingSaveAdmission{job_id,expected_path:expected.clone(),scope:scope.clone()};
+        let shared=self.async_save.clone();let worker_shared=shared.clone();
+        let worker_scope=scope.clone();let worker_path=expected.clone();
+        {
+            let mut status=shared.lock().unwrap_or_else(|e|e.into_inner());
+            if status.in_flight>=2{return Err("Replay save is busy");}
+            status.in_flight+=1;status.scoped_pending.insert(job_id,scope.clone());
+        }
+        let spawn=std::thread::Builder::new().name("aurora-rec-scoped-tail".into()).spawn(move||{
+            let (result,recovery)=export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path);
+            let (path,ms,recovery)=match result{
+                Ok((p,ms)) if persist_published_asset(&dir,&worker_scope,job_id,&p,ms).is_ok()
+                    =>(Ok(Some(p)),Some(ms),None),
+                Ok((p,_))=>(Err("Replay asset index could not be committed; decoded file retained"),None,Some(p)),
+                Err(e)=>(Err(e),None,recovery),
+            };
+            record_scoped_save_receipt(&worker_shared,job_id,Some(worker_scope.app_id),
+                Some(worker_path),Some(worker_scope),path,ms,recovery);
+        });
+        if spawn.is_err(){
+            record_scoped_save_receipt(&shared,job_id,Some(scope.app_id),Some(expected),Some(scope.clone()),
+                Err("Failed to spawn clip export worker"),None,None);
+            return Err("Failed to spawn clip export worker");
+        }
+        Ok(admission)
     }
     #[cfg(test)]
     fn save_recent_clip_fixture(
@@ -2423,7 +2584,7 @@ impl RecordingManager {
 
         let expected = out_path.clone();
         let receipt_path = Some(expected.clone());
-        let job_id = RECORDING_SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let job_id = next_recording_save_job();
         let spawn = std::thread::Builder::new()
             .name("aurora-rec-replay".into())
             .spawn(move || {
@@ -2524,7 +2685,7 @@ fn unique_clip_path(dir: &Path, prefix: &str, app_tag: u32, ts: u64) -> PathBuf 
 
 #[cfg(test)]
 fn record_async_save_outcome(async_save: &Mutex<AsyncSaveStatus>, result: Result<Option<PathBuf>, &'static str>) {
-    record_async_save_receipt(async_save, RECORDING_SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed), None, None, result);
+    record_async_save_receipt(async_save, next_recording_save_job(), None, None, result);
 }
 
 #[cfg(test)]
@@ -2563,6 +2724,93 @@ fn record_scoped_save_receipt(
             guard.completed.insert(job_id,receipt.clone());guard.pending_delivery.push_back(receipt);
         }
     }
+}
+
+#[cfg(target_os="linux")]
+fn published_asset_dir(root:&Path,create:bool)->io::Result<PathBuf>{
+    use std::os::unix::fs::{DirBuilderExt,MetadataExt};
+    if !root.is_absolute(){return Err(io::ErrorKind::InvalidInput.into());}
+    for ancestor in root.ancestors(){
+        let m=fs::symlink_metadata(ancestor)?;
+        if !m.is_dir()||m.file_type().is_symlink(){return Err(io::ErrorKind::PermissionDenied.into());}
+    }
+    let index=root.join(".assets-v1");
+    if create {
+        match fs::DirBuilder::new().mode(0o700).create(&index){
+            Ok(())=>{fs::File::open(root)?.sync_all()?;}
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e),
+        }
+    }
+    let m=fs::symlink_metadata(&index)?;
+    // SAFETY: no arguments; returns only the current process UID.
+    if !m.is_dir()||m.file_type().is_symlink()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(index)
+}
+#[cfg(target_os="linux")]
+fn actual_container(path:&Path)->Option<RecordingAssetContainer>{
+    let ext=path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("mp4"){Some(RecordingAssetContainer::Mp4)}
+    else if ext.eq_ignore_ascii_case("mkv"){Some(RecordingAssetContainer::Matroska)}else{None}
+}
+#[cfg(target_os="linux")]
+fn verified_asset_digest(path:&Path,stamp:TrimSourceStamp)->io::Result<String>{
+    use sha2::{Digest,Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
+    let mut file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path)?;
+    let m=file.metadata()?;
+    if !m.is_file()||(m.dev(),m.ino(),m.ctime(),m.ctime_nsec())!=stamp.unix{return Err(io::ErrorKind::InvalidData.into());}
+    let mut bytes=[0u8;32*1024]; let mut length=0u64; let mut digest=Sha256::new();
+    loop {
+        let n=file.read(&mut bytes)?;
+        if n==0{break;}
+        length=length.saturating_add(n as u64);
+        if length>stamp.len{return Err(io::ErrorKind::InvalidData.into());}
+        digest.update(&bytes[..n]);
+    }
+    if length!=stamp.len||TrimSourceStamp::read(path).ok()!=Some(stamp){return Err(io::ErrorKind::InvalidData.into());}
+    Ok(format!("{:x}",digest.finalize()))
+}
+#[cfg(target_os="linux")]
+fn persist_published_asset(root:&Path,scope:&RecordingScope,job_id:u64,path:&Path,ms:u64)
+    ->io::Result<RecordingAssetReceipt>{
+    use std::io::Write;
+    if !scope.valid()||job_id==0||ms==0||path.parent()!=Some(root){
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let container=actual_container(path).ok_or(io::ErrorKind::InvalidData)?;
+    let stamp=TrimSourceStamp::read(path).map_err(io::Error::other)?;
+    let sha256=verified_asset_digest(path,stamp)?;
+    let receipt=RecordingAssetReceipt{scope:scope.clone(),job_id,path:path.to_owned(),duration_ms:ms,container,sha256,stamp};
+    let dir=published_asset_dir(root,true)?;
+    let mut tmp=tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(&mut tmp,&receipt).map_err(io::Error::other)?;
+    tmp.flush()?;tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(dir.join(format!("{}-{job_id}.json",scope.account))).map_err(|e|e.error)?;
+    fs::File::open(&dir)?.sync_all()?;
+    read_published_asset(root,scope.account,job_id).filter(|loaded|loaded==&receipt)
+        .ok_or_else(||io::Error::other("asset manifest readback failed"))
+}
+#[cfg(target_os="linux")]
+fn read_published_asset(root:&Path,owner:u64,job_id:u64)->Option<RecordingAssetReceipt>{
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
+    if owner==0||job_id==0{return None;}
+    let dir=published_asset_dir(root,false).ok()?;
+    let file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
+        .open(dir.join(format!("{owner}-{job_id}.json"))).ok()?;
+    let m=file.metadata().ok()?;
+    if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.len()>16*1024{return None;}
+    let mut bytes=Vec::new();file.take(16*1024+1).read_to_end(&mut bytes).ok()?;
+    if bytes.len()>16*1024{return None;}
+    let r:RecordingAssetReceipt=serde_json::from_slice(&bytes).ok()?;
+    (r.scope.account==owner&&r.scope.valid()&&r.job_id==job_id&&r.path.parent()==Some(root)
+        &&actual_container(&r.path)==Some(r.container)&&r.duration_ms>0
+        &&r.sha256.len()==64&&r.sha256.bytes().all(|b|b.is_ascii_hexdigit())
+        &&TrimSourceStamp::read(&r.path).ok()==Some(r.stamp)).then_some(r)
 }
 
 fn is_valid_non_empty_file(path: &Path) -> bool {
@@ -2610,13 +2858,26 @@ fn measured_video_duration(probe:&Path,path:&Path)->Option<u64>{
     (secs.is_finite()&&secs>0.0&&secs<=f64::from(u32::MAX)).then(||(secs*1000.0).round() as u64).filter(|v|*v>0)
 }
 #[cfg(target_os="linux")]
+fn encoded_game_audio(probe:&Path,path:&Path)->Option<bool>{
+    let text=bounded_media_output(media_command(probe).args(["-v","error","-protocol_whitelist","file",
+        "-select_streams","a:0","-show_entries","stream=channels,sample_rate","-of","json","-i"]).arg(path),
+        Duration::from_secs(8))?;
+    let json:serde_json::Value=serde_json::from_str(&text).ok()?;
+    let streams=json.get("streams")?.as_array()?;
+    match streams.as_slice(){
+        []=>Some(false),
+        [one] if one.get("channels")?.as_u64()==Some(2)&&one.get("sample_rate")?.as_str()==Some("48000")=>Some(true),
+        _=>None,
+    }
+}
+#[cfg(target_os="linux")]
 fn verified_video(ffmpeg:&Path,probe:&Path,path:&Path)->Option<u64>{
     if !is_valid_non_empty_file(path){return None;}
     let stamp=TrimSourceStamp::read(path).ok()?;
     let ms=measured_video_duration(probe,path)?;
     let timeout=Duration::from_secs((ms/1000).saturating_mul(2).clamp(30,240));
     let text=bounded_media_output(media_command(ffmpeg).args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-format_whitelist",TRIM_FORMATS,"-i"])
-        .arg(path).args(["-map","0:v:0","-an","-progress","pipe:1","-f","null","-"]),timeout)?;
+        .arg(path).args(["-map","0:v:0","-map","0:a:0?","-progress","pipe:1","-f","null","-"]),timeout)?;
     let frames=text.lines().filter_map(|s|s.strip_prefix("frame=")?.trim().parse::<u64>().ok()).max()?;
     (frames>0 && TrimSourceStamp::read(path).ok()==Some(stamp)).then_some(ms)
 }
@@ -2652,7 +2913,10 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         // and encode on the private copies. No ring access after this point.
         drop(read);drop(directory);
         let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|_|"Failed to prepare replay")?;
+        let mut audio=None;
         for (index,(seg,snap)) in selected.iter().zip(&snapshots).enumerate(){
+            let has_audio=encoded_game_audio(probe,snap).ok_or("Replay audio layout could not be verified")?;
+            if audio.replace(has_audio).is_some_and(|prior|prior!=has_audio){return Err("Replay changed audio layout");}
             let duration=measured_video_duration(probe,snap).ok_or("Replay segment duration unavailable")?;
             let interval=seg.end_ms.checked_sub(seg.start_ms).ok_or("Invalid segment timestamp")?;
             if duration.abs_diff(interval)>250{return Err("Replay segment duration disagrees with encoder close receipt");}
@@ -2668,15 +2932,18 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         // Capture and quota pruning continue while we encode and verify.
         let stage=work.path().join("tail.mp4");
         let offset=format!("{:.3}",offset as f64/1000.0);let duration=format!("{:.3}",length as f64/1000.0);
-        let export_encoder=if encoder==VideoEncoder::V4l2{VideoEncoder::Mpeg4}else{encoder};
+        let export_encoder=if encoder==VideoEncoder::V4l2{
+            screencopy::probe_software_encoder(ffmpeg).ok_or("No independent software encoder for replay")?
+        }else{encoder};
         // Avoid competing for the sole native hardware encoder; explicit failure
         // is preferable to interrupting capture or restarting to save a clip.
         let mut cmd=media_command(ffmpeg);
         cmd.args(["-nostdin","-n","-v","error","-xerror","-protocol_whitelist","file","-f","concat","-safe","1","-i"]).arg(&list)
-            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-an","-c:v",export_encoder.name(),"-pix_fmt","yuv420p","-fps_mode","vfr","-movflags","+faststart"]).arg(&stage);
+            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name(),"-pix_fmt","yuv420p","-fps_mode","vfr","-movflags","+faststart"]).arg(&stage);
         bounded_media_output(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240))).ok_or("Failed to export actual replay interval")?;
         let measured=verified_video(ffmpeg,probe,&stage).ok_or("Replay output could not be decoded")?;
         if !tail_output_duration_ok(measured,length){return Err("Replay output duration differs from requested captured interval");}
+        if encoded_game_audio(probe,&stage)!=audio{return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
         fs::hard_link(&stage,target).map_err(|_|"Could not publish clip without overwriting media")?;
         Ok((target.to_owned(),measured))
@@ -2690,6 +2957,7 @@ fn finalize_manual_recording_worker(
     mut child:Option<Capture>,staging:Option<PathBuf>,output:Option<PathBuf>,
     recordings_dir:Option<PathBuf>,_max_bytes:u64,ffmpeg:Option<PathBuf>,
 )->Result<(PathBuf,u64),&'static str>{
+    let expected_audio=child.as_ref().map(Capture::audio_expected);
     if let Some(proc)=child.as_mut() && !proc.finish(){return Err("Recording encoder could not finalize the stream");}
     let (Some(part),Some(out),Some(root))=(staging,output,recordings_dir) else{return Err("Recording produced no video data");};
     if !is_valid_non_empty_file(&part){return Err("Recording produced no video data");}
@@ -2698,13 +2966,16 @@ fn finalize_manual_recording_worker(
     let probe=find_executable_in_path("ffprobe").ok_or("Recording verification requires ffprobe")?;
     let stamp=TrimSourceStamp::read(&part)?;
     let raw_ms=verified_video(&ffmpeg,&probe,&part).ok_or("Recording source could not be decoded")?;
+    let source_audio=encoded_game_audio(&probe,&part).ok_or("Recording audio layout could not be verified")?;
+    if expected_audio.is_some_and(|wanted|wanted!=source_audio){return Err("Recording did not contain the approved audio layout");}
     let work=tempfile::tempdir_in(&root).map_err(|_|"Cannot create a private export directory")?;
     let tmp=work.path().join("remux.mp4");
     let remux=bounded_media_output(media_command(&ffmpeg)
         .args(["-nostdin","-n","-v","error","-protocol_whitelist","file","-f","matroska","-i"]).arg(&part)
-        .args(["-map","0:v:0","-an","-c","copy","-movflags","+faststart"]).arg(&tmp),Duration::from_secs((raw_ms/1000+15).clamp(30,240))).is_some();
+        .args(["-map","0:v:0","-map","0:a:0?","-c","copy","-movflags","+faststart"]).arg(&tmp),Duration::from_secs((raw_ms/1000+15).clamp(30,240))).is_some();
     if TrimSourceStamp::read(&part)?!=stamp{return Err("Recording source changed during export");}
-    if remux && let Some(ms)=verified_video(&ffmpeg,&probe,&tmp).filter(|d|tail_output_duration_ok(*d,raw_ms))
+    if remux && encoded_game_audio(&probe,&tmp)==Some(source_audio)
+        && let Some(ms)=verified_video(&ffmpeg,&probe,&tmp).filter(|d|tail_output_duration_ok(*d,raw_ms))
         && fs::File::open(&tmp).and_then(|f|f.sync_all()).is_ok() && fs::hard_link(&tmp,&out).is_ok(){return Ok((out,ms));}
     // Preserve only a decoded complete raw Matroska source, never overwrite
     // either existing destination. On dual failure caller pins private source.
@@ -2914,7 +3185,7 @@ pub(crate) fn media_command(bin: &Path) -> std::process::Command {
 fn spawn_linux_ring_recorder(recorder:&RecorderBackend,quality:RecordingQuality,ledger:Arc<ReplayLedger>,grant:CaptureGrant)
 ->Result<Vec<Capture>,&'static str>{
     if !grant.valid(){return Err("Current recording authorization expired");}
-    let RecorderBackend::NativeScreencopyFfmpeg{ffmpeg,encoder}=recorder else{return Err("Exclusive output recording backend is unavailable");};
+    let RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder}=recorder else{return Err("Approved game recording backend is unavailable");};
     let pattern=ledger.root.join(format!("{}%06d.ts",ledger.prefix));
     screencopy::Capture::start(ffmpeg,*encoder,quality,screencopy::Target::Ring(pattern,ledger),grant)
         .map(|h|vec![Capture::Native(h)]).map_err(|_|unavailable_reason())
@@ -2922,40 +3193,15 @@ fn spawn_linux_ring_recorder(recorder:&RecorderBackend,quality:RecordingQuality,
 
 #[cfg(target_os = "linux")]
 fn spawn_linux_recorder(
-    recorder: &RecorderBackend,
-    output: &Path,
-    quality: RecordingQuality,
-    grant:CaptureGrant,
-) -> Result<Capture, &'static str> {
-    let is_mkv = output
-        .extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
-    if !grant.valid() || !matches!(recorder,RecorderBackend::NativeScreencopyFfmpeg{..}) { return Err("Exclusive output recording backend is unavailable"); }
-    let mut cmd = match recorder {
-        RecorderBackend::NativeScreencopyFfmpeg { ffmpeg, encoder } =>
-            return screencopy::Capture::start(ffmpeg, *encoder, quality, screencopy::Target::Manual(output.to_owned()),grant)
-                .map(Capture::Native).map_err(|_| unavailable_reason()),
-        RecorderBackend::WfRecorder(bin) => {
-            let mut c = media_command(bin);
-            c.arg("-f")
-                .arg(output)
-                .args(["-c", "libx264", "-p", &format!("crf={}", quality.crf())]);
-            if is_mkv {
-                c.args(["-m", "matroska"]);
-            }
-            c
-        }
-        RecorderBackend::WlScreenrec(bin) => {
-            let mut c = media_command(bin);
-            c.arg("-f").arg(output);
-            c
-        }
-    };
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null()).spawn().map(Capture::External)
-        .map_err(|_| unavailable_reason())
+    recorder:&RecorderBackend,output:&Path,quality:RecordingQuality,grant:CaptureGrant,
+)->Result<Capture,&'static str>{
+    let RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder}=recorder
+        else{return Err("Approved managed game recording backend is unavailable");};
+    if !grant.valid(){return Err("Current recording authorization expired");}
+    // Do not block the main observer that renews the exact launch lease.
+    screencopy::Capture::start_pending(ffmpeg,*encoder,quality,
+        screencopy::Target::Manual(output.to_owned()),grant)
+        .map(Capture::Native).map_err(|_|unavailable_reason())
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -3817,7 +4063,7 @@ mod tests {
             |bin| (bin == "ffmpeg").then(|| PathBuf::from("/usr/bin/ffmpeg")), |_, _| false,
             |_| verified, wl, sway, non_wlroots);
         assert!(matches!(probe(true, true, false, Some(VideoEncoder::Mpeg4)).recorder,
-            Some(RecorderBackend::NativeScreencopyFfmpeg { encoder: VideoEncoder::Mpeg4, .. })));
+            Some(RecorderBackend::NativeGameCaptureFfmpeg { encoder: VideoEncoder::Mpeg4, .. })));
         for (wl, sway, other) in [(false, true, false), (true, false, true), (true, false, false)] {
             assert_eq!(probe(wl, sway, other, Some(VideoEncoder::Mpeg4)).recorder, None);
         }
@@ -4144,6 +4390,21 @@ mod ui_w10_rolling_replay_tests{
         assert!(l.admit_at(30,base+Duration::from_millis(4100)).is_err());assert!(!l.healthy());
     }
     #[test]
+    fn ui_w12_sealed_tail_does_not_wait_for_or_admit_post_cover_frames(){
+        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());
+        let base=Instant::now();let wall=SystemTime::now();
+        assert!(l.seal_closed_prefix().is_err());
+        frame_range(&l,base,wall,0,20);closed(&l,0,0,2000);
+        frame_range(&l,base,wall,21,25);
+        let pin=l.seal_closed_prefix().unwrap();
+        assert_eq!((pin.begin,pin.end),(0,2000));
+        l.fail("source revoked");
+        let tail=pin.shorter_sealed_tail(1).unwrap();
+        assert_eq!((tail.begin,tail.end),(1000,2000));
+        assert_eq!(tail.wait_closed().unwrap().iter().map(|s|s.seq).collect::<Vec<_>>(),[0]);
+        assert!(l.admit(30).is_err());
+    }
+    #[test]
     fn ui_w10_rolling_capture_gap_and_revoked_timeline_cannot_rearm(){
         let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let base=Instant::now();let wall=SystemTime::now();
         frame_range(&l,base,wall,0,20);closed(&l,0,0,2000);frame_range(&l,base,wall,21,25);
@@ -4155,5 +4416,30 @@ mod ui_w10_rolling_replay_tests{
         let b=ledger(dir.path());frame_range(&b,base,wall,0,1);
         assert!(b.note_frame(base+Duration::from_millis(500),wall+Duration::from_millis(500)).is_err());
         assert!(!b.healthy());
+    }
+}
+
+
+#[cfg(all(test,target_os="linux"))]
+mod ui_w12_publication_tests{
+    use super::*;
+    #[test]
+    fn fixture_asset_is_owner_bound_no_overwrite_and_detects_replaced_bytes(){
+        let dir=tempfile::tempdir().unwrap();
+        let scope=RecordingScope{account:7,app_id:42,session:3,output:"DSI-1".to_owned()};
+        let actual=dir.path().join("actual.mkv");
+        // Test the index only. These are not media and never claim decode success.
+        fs::write(&actual,b"synthetic receipt fixture").unwrap();
+        let job=next_recording_save_job();
+        assert!(next_recording_save_job()>job);
+        let receipt=persist_published_asset(dir.path(),&scope,job,&actual,2000).unwrap();
+        assert_eq!(receipt.container,RecordingAssetContainer::Matroska);
+        assert_eq!(receipt.path,actual);
+        assert_eq!(receipt.sha256.len(),64);
+        assert_eq!(read_published_asset(dir.path(),7,job),Some(receipt));
+        assert!(read_published_asset(dir.path(),8,job).is_none());
+        assert!(persist_published_asset(dir.path(),&scope,job,&actual,5000).is_err());
+        fs::write(&actual,b"different synthetic bytes").unwrap();
+        assert!(read_published_asset(dir.path(),7,job).is_none());
     }
 }
