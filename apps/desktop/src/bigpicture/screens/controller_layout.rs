@@ -1282,6 +1282,9 @@ enum View {
     TemplatePreview(ControllerTemplateId),
     R5(R5Page),
     Gap4RightPad(Gap4Touch),
+    KeyBinding(client::Control, bool),
+    ActionSetHelp,
+    CachedCommunity,
     GyroIntro,
     GyroChoices,
     Preview,
@@ -1301,7 +1304,7 @@ enum Notice {
 }
 
 enum Reply {
-    Items(Vec<Item>),
+    Items(Vec<Item>, game_input::CommunityCache),
     Document(Option<Preview>),
     Checked(bool),
 }
@@ -1312,6 +1315,12 @@ struct Preview {
     document: LayoutDocument,
     native: usize,
     rows: Vec<(&'static str, Vec<Option<String>>)>,
+}
+
+fn scoped_items(root: &Path, scope: Visit) -> Reply {
+    let items = game_input::catalog(client::managed_options(root, model::account_id(scope.owner), scope.game));
+    let state = game_input::community_cache(scope, &items);
+    Reply::Items(items, state)
 }
 
 impl Preview {
@@ -1345,6 +1354,7 @@ pub(in crate::bigpicture) struct Picker {
     document: Option<Preview>,
     notice: Option<Notice>,
     return_choice: Option<BindingChoice>,
+    return_template: Option<ControllerTemplateId>,
     return_from_undo: bool,
     return_keep: Option<client::LayoutRequest>,
     return_to_entry: bool,
@@ -1358,6 +1368,15 @@ pub(in crate::bigpicture) struct Picker {
     steam_section: ControllerBindingSection,
     steam_nav_tab: Option<cfg_paint::ConfiguratorNavTab>,
     choose_tab: usize,
+    community_state: game_input::CommunityCache,
+    return_catalog: Option<BindingChoice>,
+    catalog_opener: Option<BindingChoice>,
+    after_catalog_tab: Option<usize>,
+    key_base: Option<LayoutDocument>,
+    key_draft: Option<LayoutDocument>,
+    key_failed: bool,
+    key_return: Option<(client::Control, bool)>,
+    help_return: bool,
     preview_kind: VirtualMenuPreviewKind,
     preview_slot: usize,
     r5_save_failed: bool,
@@ -1373,7 +1392,31 @@ pub(in crate::bigpicture) struct Picker {
     gap4_touch_failed: bool,
 }
 
+const FACE_KEYS: [client::Control; 4] = [client::Control::A, client::Control::B, client::Control::X, client::Control::Y];
+const DPAD_KEYS: [client::Control; 4] = [client::Control::Up, client::Control::Down, client::Control::Left, client::Control::Right];
+
+fn key_card(key: client::Control) -> Option<(cfg_paint::ConfiguratorNavTab, usize)> {
+    FACE_KEYS.iter().position(|&k| k == key).map(|i| (cfg_paint::ConfiguratorNavTab::Buttons, i))
+        .or_else(|| DPAD_KEYS.iter().position(|&k| k == key).map(|i| (cfg_paint::ConfiguratorNavTab::Dpad, i)))
+}
+
+fn editable_key_source(choice: &BindingChoice) -> bool {
+    matches!(choice, BindingChoice::Auto | BindingChoice::Custom(_) | BindingChoice::Template(_) | BindingChoice::Community(_))
+}
+
+fn key_source(root: &Path, scope: Visit, saved: &BindingChoice) -> Option<LayoutDocument> {
+    if scope.owner == 0 || scope.game == 0 || !editable_key_source(saved) { return None; }
+    if *saved == BindingChoice::Auto { return Some(LayoutDocument::automatic()); }
+    client::binding_document(saved, root, model::account_id(scope.owner), scope.game)
+}
+
 impl Picker {
+    fn open_key(&mut self, key: client::Control, gear: bool, saved: &BindingChoice, root: &Path, scope: Visit) {
+        self.key_base = key_source(root, scope, saved);
+        self.key_draft = self.key_base.clone();
+        self.key_failed = false;
+        self.switch(View::KeyBinding(key, gear));
+    }
     fn record_controller_save(&mut self, saved: bool) {
         if !saved {
             self.notice = Some(Notice::ControllerSaveFailed);
@@ -1456,6 +1499,7 @@ impl Picker {
         self.pending = None;
         self.verifying = false;
         self.displayed_request = None;
+        self.return_template = None;
         self.epoch = self.epoch.wrapping_add(1);
         self.view = view;
     }
@@ -1496,11 +1540,39 @@ impl Picker {
         self.return_from_undo = false;
         self.return_keep = None;
         self.return_to_entry = true;
+        self.key_base = None;
+        self.key_draft = None;
+        self.key_return = None;
+        self.help_return = false;
+        self.catalog_opener = None;
+        self.return_catalog = None;
+        self.after_catalog_tab = None;
     }
 
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
         if self.view == View::Closed {
             return false;
+        }
+        if let View::KeyBinding(key, gear) = self.view {
+            self.key_base = None;
+            self.key_draft = None;
+            self.key_failed = false;
+            self.key_return = Some((key, gear));
+            self.switch(View::Browse);
+            return true;
+        }
+        if self.view == View::ActionSetHelp {
+            self.switch(View::Browse);
+            self.help_return = true;
+            return true;
+        }
+        if self.view == View::CachedCommunity ||
+            (self.catalog_opener.is_some() && matches!(self.view, View::Preview | View::Failed | View::Loading)) {
+            self.return_catalog = self.catalog_opener.take();
+            self.document = None;
+            self.selection.preview = None;
+            self.switch(View::Templates);
+            return true;
         }
         if let View::Gap4RightPad(page) = self.view {
             self.gap4_touch_source=None;
@@ -1529,8 +1601,9 @@ impl Picker {
             self.switch(View::Preview);
             return true;
         }
-        if matches!(self.view, View::TemplatePreview(_)) {
+        if let View::TemplatePreview(template) = self.view {
             self.switch(View::Templates);
+            self.return_template = Some(template);
             return true;
         }
         if self.view == View::Templates || self.view == View::Calibration {
@@ -1571,9 +1644,8 @@ impl Picker {
         self.return_from_undo = false;
         self.return_keep = None;
         let root = root.to_path_buf();
-        self.load(ctx, move || Reply::Items(game_input::catalog(
-            client::managed_options(&root, model::account_id(scope.owner), scope.game),
-        )));
+        self.community_state = game_input::CommunityCache::NotLoaded;
+        self.load(ctx, move || scoped_items(&root, scope));
     }
 
     // Each request has a private receiver. Closing or replacing the picker
@@ -1595,9 +1667,15 @@ impl Picker {
     fn poll(&mut self) {
         let Some(receiver) = self.pending.as_ref() else { return };
         match receiver.try_recv() {
-            Ok(Reply::Items(items)) if !self.verifying => {
+            Ok(Reply::Items(items, cache_state)) if !self.verifying => {
                 self.selection.items = items;
-                self.switch(View::Browse);
+                self.community_state = cache_state;
+                if let Some(tab) = self.after_catalog_tab.take() {
+                    self.choose_tab = tab;
+                    self.switch(View::Templates);
+                } else {
+                    self.switch(View::Browse);
+                }
             }
             Ok(Reply::Document(Some(doc))) if !self.verifying => {
                 self.document = Some(doc);
@@ -2077,13 +2155,13 @@ fn draw_steam_configurator_editor(
     ];
 
     // Register all 8 rail tabs first so D-pad focus & pointer clicks work on the rail.
-    let mut rail_focused = false;
+    let mut focused_rail_tab = None;
     for (idx, tab) in Tab::ALL.into_iter().enumerate() {
         let tab_rect = layout.rail_tab_rect(tab);
         let tab_id = Id::unique(("bp-steam-cfg-rail", scope.owner, id, scope.opened, epoch, idx));
         let hit = bp.focus.item(ui, tab_id, tab_rect, ui.clip_rect(), Place::Page);
         if hit.focused {
-            rail_focused = true;
+            focused_rail_tab = Some(tab);
             bp.focus.hide_ring();
         }
         if ready && hit.activated {
@@ -2094,12 +2172,13 @@ fn draw_steam_configurator_editor(
     }
 
     let header_title = format!("{} · {}", spec.game_title, spec.active_template_name);
-    cfg_paint::paint_editor_shell(
+    let active_tab = picker.steam_nav_tab.unwrap_or(active_tab);
+    cfg_paint::paint_editor_shell_focused(
         ui.painter(),
         &layout,
         &header_title,
         active_tab,
-        rail_focused,
+        focused_rail_tab,
         tab_labels,
         family,
     );
@@ -2108,7 +2187,13 @@ fn draw_steam_configurator_editor(
     let mut help_focused = false;
     if show_help {
         let help_id = Id::unique(("bp-steam-cfg-help", scope.owner, id, epoch));
+        if std::mem::take(&mut picker.help_return) { restore_template_focus(bp, help_id); }
         let hit = bp.focus.item(ui, help_id, layout.help_btn_rect, ui.clip_rect(), Place::Page);
+        if ready && !bp.focus.moved && hit.activated {
+            picker.switch(View::ActionSetHelp);
+            ui.ctx().request_repaint();
+            return view.height();
+        }
         if hit.focused {
             help_focused = true;
             bp.focus.hide_ring();
@@ -2125,6 +2210,17 @@ fn draw_steam_configurator_editor(
         Id::unique(("bp-steam-cfg-card", scope.owner, id, scope.opened, epoch, tab_idx, tag, idx))
     };
 
+    if let Some((key, gear)) = picker.key_return.take() {
+        if let Some((tab, idx)) = key_card(key) {
+            if tab == active_tab {
+                let tag = match (tab == Tab::Dpad, gear) {
+                    (true, true) => "igear", (true, false) => "iprim",
+                    (false, true) => "gear", (false, false) => "prim",
+                };
+                restore_template_focus(bp, row_key(tag, idx));
+            }
+        }
+    }
     let paint_binding_glyph = |bp: &mut BigPicture,
                                    y: &mut f32,
                                    idx: usize,
@@ -2242,16 +2338,26 @@ fn draw_steam_configurator_editor(
                 picker.record_controller_save(toggle_face_saved(id));
                 ui.ctx().request_repaint();
             }
-            for (idx, (glyph, label, val)) in [
-                (SteamGlyph::FaceConfirm, t!("A Button"), "A"),
-                (SteamGlyph::FaceBack, t!("B Button"), "B"),
-                (SteamGlyph::FaceX, t!("X Button"), "X"),
-                (SteamGlyph::FaceY, t!("Y Button"), "Y"),
+            for (idx, (glyph, label)) in [
+                (SteamGlyph::FaceConfirm, t!("A Button")), (SteamGlyph::FaceBack, t!("B Button")),
+                (SteamGlyph::FaceX, t!("X Button")), (SteamGlyph::FaceY, t!("Y Button")),
             ]
             .into_iter()
             .enumerate()
             {
-                let _ = paint_binding_glyph(bp, &mut y, idx, Some(glyph), label, val, false);
+                if !editable_key_source(saved) {
+                    let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+                    cfg_paint::paint_binding_row_card(ui.painter(), card, cs, false, Some(glyph), family,
+                        label, t!("External layout (read-only)"), false, State::Disabled, State::Disabled);
+                    y += card_h + card_gap;
+                    continue;
+                }
+                let (primary, gear) = paint_binding_glyph(bp, &mut y, idx, Some(glyph), label, t!("Edit binding"), false);
+                if (primary || gear) && !bp.focus.moved {
+                    picker.open_key(FACE_KEYS[idx], gear, saved, &f.app.local.steam_root, scope);
+                    ui.ctx().request_repaint();
+                    return view.height();
+                }
             }
             y += section_gap;
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Back Grip Buttons"));
@@ -2284,16 +2390,23 @@ fn draw_steam_configurator_editor(
         }
         Tab::Dpad => {
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Directional Pad"));
-            for (idx, (ic, lbl, val)) in [
-                (Icon::DpadUp, t!("D-Pad Up"), "Up"),
-                (Icon::DpadDown, t!("D-Pad Down"), "Down"),
-                (Icon::DpadLeft, t!("D-Pad Left"), "Left"),
-                (Icon::DpadRight, t!("D-Pad Right"), "Right"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let _ = paint_binding_icon(bp, &mut y, idx, ic, lbl, val, false);
+            for (idx, (ic, lbl)) in [
+                (Icon::DpadUp, t!("D-Pad Up")), (Icon::DpadDown, t!("D-Pad Down")),
+                (Icon::DpadLeft, t!("D-Pad Left")), (Icon::DpadRight, t!("D-Pad Right")),
+            ].into_iter().enumerate() {
+                if !editable_key_source(saved) {
+                    let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+                    cfg_paint::paint_binding_row_card_icon(ui.painter(), card, cs, false, Some(ic), family,
+                        lbl, t!("External layout (read-only)"), false, State::Disabled, State::Disabled);
+                    y += card_h + card_gap;
+                    continue;
+                }
+                let (primary, gear) = paint_binding_icon(bp, &mut y, idx, ic, lbl, t!("Edit binding"), false);
+                if (primary || gear) && !bp.focus.moved {
+                    picker.open_key(DPAD_KEYS[idx], gear, saved, &f.app.local.steam_root, scope);
+                    ui.ctx().request_repaint();
+                    return view.height();
+                }
             }
         }
         Tab::Triggers => {
@@ -2536,8 +2649,12 @@ fn draw_steam_choose_config(
     let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
     let family = bp.active_glyph_family(bp.pads > 0);
-    let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current")];
-    if ready && f.lb {
+    let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community")];
+    let return_catalog = picker.return_catalog.take();
+    let return_template = picker.return_template.take();
+    if return_template.is_some() {
+        picker.choose_tab = 0;
+    } else if ready && f.lb {
         picker.choose_tab = picker.choose_tab.saturating_sub(1);
         ui.ctx().request_repaint();
     } else if ready && f.rb {
@@ -2560,6 +2677,10 @@ fn draw_steam_choose_config(
     let mut focused_tab = None;
     for (idx, &rect) in probe.pill_rects.iter().enumerate() {
         let tab_id = Id::unique(("bp-steam-choose-tab", scope.owner, id, picker.epoch, idx));
+        if idx == active_tab && return_catalog.as_ref().is_some_and(|choice|
+            !picker.selection.items.iter().any(|it| &it.choice == choice)) {
+            restore_template_focus(bp, tab_id);
+        }
         let hit = bp.focus.item(ui, tab_id, rect, ui.clip_rect(), Place::Page);
         if hit.focused {
             focused_tab = Some(idx);
@@ -2582,6 +2703,9 @@ fn draw_steam_choose_config(
         for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
             let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
             let cid = Id::unique(("bp-steam-choose-tpl", scope.owner, id, picker.epoch, idx));
+            if return_template == Some(tpl_id) {
+                restore_template_focus(bp, cid);
+            }
             let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
             if hit.focused {
                 bp.focus.hide_ring();
@@ -2599,10 +2723,12 @@ fn draw_steam_choose_config(
             ));
             y += card_h + card_gap;
         }
-    } else if active_tab == 1 {
-        for (idx, item) in picker.selection.items.iter().enumerate() {
+    } else if active_tab == 1 || active_tab == 3 {
+        for (idx, item) in picker.selection.items.iter().enumerate().filter(|(_, item)|
+            matches!(item.choice, BindingChoice::Community(_)) == (active_tab == 3)) {
             let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
             let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, idx));
+            if return_catalog.as_ref() == Some(&item.choice) { restore_template_focus(bp, cid); }
             let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
             if hit.focused {
                 bp.focus.hide_ring();
@@ -2616,14 +2742,9 @@ fn draw_steam_choose_config(
             y += card_h + card_gap;
         }
     } else {
+        // Current is a description, not a selectable layout.
         let current_lbl = describe_saved(&picker.selection, saved);
-        let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
-        let cid = Id::unique(("bp-steam-choose-cur", scope.owner, id, picker.epoch));
-        let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
-        if hit.focused {
-            bp.focus.hide_ring();
-        }
-        cards.push((current_lbl, t!("Current").to_owned(), None, true, hit.focused));
+        cards.push((current_lbl, t!("Current").to_owned(), None, true, false));
         y += card_h + card_gap;
     }
 
@@ -2648,15 +2769,24 @@ fn draw_steam_choose_config(
         family,
         tabs[active_tab],
         &card_refs,
-        t!("No saved layouts available."),
+        if active_tab == 3 {
+            match picker.community_state {
+                game_input::CommunityCache::NotLoaded => t!("Community cache not loaded."),
+                game_input::CommunityCache::Denied => t!("No permission to read the community cache."),
+                game_input::CommunityCache::Unavailable => t!("Community cache unreadable or invalid."),
+                _ => t!("No cached community layouts for this game."),
+            }
+        } else { t!("No saved layouts available.") },
     );
+    let hints = [(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))];
+    let can_select = focused_tab.is_some() || (active_tab != 2 && !cards.is_empty());
     cfg_paint::paint_controller_footer_bar(
         ui.painter(),
         layout.view,
         cs,
         family,
         t!("Menu"),
-        &[(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))],
+        if can_select { &hints[..] } else { &hints[1..] },
     );
 
     if let Some(tpl_id) = activated_tpl {
@@ -2665,7 +2795,18 @@ fn draw_steam_choose_config(
     } else if let Some(idx) = activated_catalog {
         picker.return_from_undo = false;
         if picker.selection.select(idx) {
-            picker.preview(ui, f, scope);
+            picker.catalog_opener = picker.selection.preview.as_ref().map(|v| v.choice.clone());
+            if active_tab == 3 {
+                // This tab has no save/apply/import/download controls; resolve the selected
+                // managed record for this exact account and game, never the Workshop network.
+                picker.document = picker.selection.preview.as_ref().and_then(|it|
+                    client::binding_document(&it.choice, &f.app.local.steam_root, model::account_id(scope.owner), id)
+                        .filter(|d| it.matches_header(d.title(), d.mappings().str("controller_type"))))
+                    .map(Preview::new);
+                picker.switch(View::CachedCommunity);
+            } else {
+                picker.preview(ui, f, scope);
+            }
         }
     }
     (y - top + cfg_paint::FOOTER_HEIGHT_CSS * cs + 16.0 * cs).max(view.height())
@@ -2803,18 +2944,15 @@ fn draw_steam_summary_preview(
         }
     }
 
-    let action_prompt = if can_apply {
-        if confirm { t!("Confirm") } else { t!("Apply") }
-    } else {
-        t!("Select")
-    };
+    let action_prompt = if confirm { t!("Confirm") } else { t!("Apply") };
+    let hints = [(SteamGlyph::FaceConfirm, action_prompt), (SteamGlyph::FaceBack, t!("Back"))];
     cfg_paint::paint_controller_footer_bar(
         ui.painter(),
         layout.view,
         cs,
         family,
         t!("Menu"),
-        &[(SteamGlyph::FaceConfirm, action_prompt), (SteamGlyph::FaceBack, t!("Back"))],
+        if can_apply { &hints[..] } else { &hints[1..] },
     );
     view.height()
 }
@@ -2949,6 +3087,14 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
     ControllerQuickSummary { rear_bound, gyro_mode: cfg.gyro_behavior.label(), action_set: cfg.action_set_name() }
 }
 
+fn restore_template_focus(bp: &mut BigPicture, card: Id) {
+    // The new view's epoch gives this card a new ID. Resolve it after registration
+    // and let normal page focus reveal it without activating it on the Back frame.
+    bp.focus.current = None;
+    bp.focus.moved = true;
+    bp.preferred = Some(card);
+}
+
 pub(super) fn prepare_overview_return(bp: &mut BigPicture, ui: &Ui, id: AppId) {
     use super::super::steam_ui::controller::choose_layout_id;
     if interactive(bp, ui) && std::mem::take(&mut bp.settings.layout.return_to_entry) {
@@ -3013,9 +3159,8 @@ pub(super) fn open_from_overview(
         ui.ctx().request_repaint();
         return;
     }
-    picker.load(ui.ctx(), move || Reply::Items(game_input::catalog(
-        client::managed_options(&root, model::account_id(scope.owner), id),
-    )));
+    picker.community_state = game_input::CommunityCache::NotLoaded;
+    picker.load(ui.ctx(), move || scoped_items(&root, scope));
     ui.ctx().request_repaint();
 }
 fn with_settings<R>(
@@ -3303,11 +3448,95 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     .layout_inactive_note();
     let cancel = layout_action_row(bp, ui, f, key(0), rect(y), icons::CARET_LEFT, t!("Back"), "");
     y += step;
-    if cancel.activated {
+    let new_detail = matches!(picker.view, View::KeyBinding(..) | View::ActionSetHelp | View::CachedCommunity);
+    if cancel.activated && (!new_detail || ready) {
         picker.back();
     } else {
         match picker.view {
             View::Loading => note(ui, f, &mut y, t!("Loading…")),
+            View::ActionSetHelp => {
+                heading(ui, f, &mut y, t!("Action Sets"));
+                note(ui, f, &mut y, t!("An action set groups bindings for a game context. Layers override a subset of those bindings."));
+                let cfg = controller_config(id);
+                if let Some(name) = ACTION_SET_NAMES.get(cfg.active_action_set) {
+                    note(ui, f, &mut y, &format!("{}: {}", t!("Current"), i18n::tr(name)));
+                }
+                let (store, status) = templates::load_store();
+                if matches!(status, templates::LayoutLoadStatus::Loaded | templates::LayoutLoadStatus::Missing) {
+                    note(ui, f, &mut y, &action_layers_summary(&store.layout_for(id)));
+                }
+            }
+            View::CachedCommunity => {
+                heading(ui, f, &mut y, t!("Cached community layout (read-only)"));
+                if let Some(item) = picker.selection.preview.as_ref() { note(ui, f, &mut y, &item.label()); }
+                if let Some(preview) = picker.document.as_ref() {
+                    for (control, values) in preview.rows.iter().take(LONG_PREVIEW_ROWS) {
+                        let labels: Vec<_> = values.iter().map(|v| v.as_deref().unwrap_or(t!("Game actions"))).collect();
+                        note(ui, f, &mut y, &format!("{}: {}", control, labels.join(", ")));
+                    }
+                    if preview.rows.is_empty() { note(ui, f, &mut y, t!("No legacy button mappings in this layout.")); }
+                } else { note(ui, f, &mut y, t!("Cached layout unavailable or changed.")); }
+            }
+            View::KeyBinding(control, gear) => {
+                heading(ui, f, &mut y, &format!("{} · {}", control.name(),
+                    if gear { t!("Binding settings") } else { t!("Edit binding") }));
+                let mut save = false;
+                if let Some(doc) = picker.key_draft.as_mut() {
+                    if saved == BindingChoice::Auto {
+                        note(ui, f, &mut y, t!("Starting from a new automatic gamepad layout."));
+                    }
+                    let value = doc.legacy_map().0.get(&control).map(|outputs| outputs.iter()
+                        .map(|v| v.display_label()).collect::<Vec<_>>().join(", "))
+                        .filter(|v| !v.is_empty()).unwrap_or_else(|| t!("Default").to_owned());
+                    note(ui, f, &mut y, &format!("{}: {}", t!("Current binding"), value));
+                    if gear {
+                        let has_override = doc.overrides().any(|(k, _)| k == control);
+                        if has_override {
+                            let clear = layout_action_row(bp, ui, f, key(1), rect(y), icons::RESTORE, t!("Remove this override"), "");
+                            y += step;
+                            if ready && clear.activated { doc.clear_binding(control); }
+                        } else { note(ui, f, &mut y, t!("No custom override to remove.")); }
+                    } else {
+                        for (i, &out) in FACE_KEYS.iter().chain(DPAD_KEYS.iter()).enumerate() {
+                            let row = layout_action_row(bp, ui, f, key(i + 1), rect(y), icons::CONTROLLER, out.name(), "");
+                            y += step;
+                            if ready && row.activated { doc.set_binding(control, &client::Output::Pad(out)); }
+                        }
+                    }
+                    if picker.key_base.as_ref() != Some(doc) {
+                        let hit = layout_action_row(bp, ui, f, key(20), rect(y), icons::CHECK,
+                            t!("Save a local copy"), t!("Current layout stays active"));
+                        y += step;
+                        save = ready && hit.activated;
+                    }
+                } else { note(ui, f, &mut y, t!("Source layout unavailable. No changes can be saved.")); }
+                if picker.key_failed { note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout.")); }
+                if save && !picker.key_failed {
+                    let do_save = || {
+                        let account = model::account_id(scope.owner);
+                        if client::app_binding(id) != saved || key_source(&f.app.local.steam_root, scope, &saved) != picker.key_base {
+                            return None;
+                        }
+                        let mut draft = picker.key_draft.clone()?;
+                        let name = format!("{} · {}", t!("Local Layouts"), control.name());
+                        draft.set_title(&name);
+                        let result = client::save_custom_layout(account, id, &draft).ok()?;
+                        (client::binding_document(&result, &f.app.local.steam_root, account, id).as_ref() == Some(&draft)).then_some(result)
+                    };
+                    let result = match (input.as_ref(), wake) {
+                        (Some(source), Some(stamp)) => source.if_current(stamp, do_save).flatten(),
+                        (None, None) => do_save(), _ => None,
+                    };
+                    if let Some(choice) = result {
+                        picker.key_base = None;
+                        picker.key_draft = None;
+                        picker.catalog_opener = None;
+                        picker.return_catalog = Some(choice);
+                        picker.after_catalog_tab = Some(1);
+                        picker.reload_catalog(ui.ctx(), &f.app.local.steam_root, scope);
+                    } else { picker.key_failed = true; }
+                }
+            }
             View::Failed => {
                 note(ui, f, &mut y, t!("Layout unavailable. Reopen the list to refresh."));
                 let refresh = layout_action_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Refresh"), "");
@@ -4292,13 +4521,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         ui.ctx().request_repaint();
                     }
                 }
+                let return_template = picker.return_template.take();
                 for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
+                    let card = key(idx + 2);
+                    if return_template == Some(tpl_id) {
+                        restore_template_focus(bp, card);
+                    }
                     let (icon, value) = template_snapshot_badge(&tpl_store, id, tpl_id);
                     let hit = layout_action_row(
                         bp,
                         ui,
                         f,
-                        key(idx + 2),
+                        card,
                         rect(y),
                         icon,
                         i18n::tr(tpl_id.name_en()),
@@ -4366,6 +4600,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         super::controller_view::remember_parsed_document(bp, origin, &saved, &doc.document);
     }
     if picker.view == View::Verified {
+        picker.catalog_opener = None;
         let mut commit = || picker.selection.commit(scope, &saved, |choice| {
             with_settings(f, scope, |settings| settings.save_controller_layout(scope.owner, id, &saved, choice))
                 .unwrap_or(false)
@@ -4636,7 +4871,7 @@ mod tests {
         assert!(late.send(Reply::Document(None)).is_err());
         current.send(Reply::Items(vec![Item {
             choice: BindingChoice::Auto, title: String::new(), kind: String::new(),
-        }])).unwrap();
+        }], game_input::CommunityCache::Empty)).unwrap();
         picker.poll();
         assert!(picker.view == View::Browse);
         assert!(picker.selection.select(0));
@@ -4715,7 +4950,7 @@ mod tests {
         assert!(picker.view == View::Loading && picker.displayed.is_none());
         tx.send(Reply::Items(vec![Item {
             choice: BindingChoice::Auto, title: String::new(), kind: String::new(),
-        }])).unwrap();
+        }], game_input::CommunityCache::Empty)).unwrap();
         picker.poll();
         assert!(picker.view == View::Browse && picker.selection.items.len() == 1);
 
@@ -4860,7 +5095,7 @@ mod tests {
         picker.view = View::Loading;
         picker.verifying = true;
         picker.pending = Some(rx2);
-        tx2.send(Reply::Items(game_input::catalog(Vec::new()))).unwrap();
+        tx2.send(Reply::Items(game_input::catalog(Vec::new()), game_input::CommunityCache::Empty)).unwrap();
         picker.poll();
         assert!(picker.view == View::Failed && !picker.verifying);
     }
@@ -5114,8 +5349,44 @@ mod tests {
             ..Default::default()
         };
         assert!(picker.back() && picker.view == View::Templates);
+        assert_eq!(picker.return_template, Some(ControllerTemplateId::WebBrowser));
         assert!(picker.back() && picker.view == View::Browse);
+        assert_eq!(picker.return_template, None);
         assert!(picker.back() && picker.view == View::Closed);
+    }
+
+    #[test]
+    fn ui_w05_c06_key_controls_restore_exact_opener_and_back_discards_draft() {
+        for (tab, keys) in [(cfg_paint::ConfiguratorNavTab::Buttons, FACE_KEYS), (cfg_paint::ConfiguratorNavTab::Dpad, DPAD_KEYS)] {
+            for (idx, key) in keys.into_iter().enumerate() {
+                assert!(key_card(key) == Some((tab, idx)));
+                for gear in [false, true] {
+                    let base = LayoutDocument::automatic();
+                    let mut draft = base.clone();
+                    draft.set_binding(key, &client::Output::Pad(client::Control::Y));
+                    assert!(draft != base);
+                    let mut picker = Picker { view: View::KeyBinding(key, gear), key_base: Some(base), key_draft: Some(draft), ..Default::default() };
+                    assert!(picker.back() && picker.view == View::Browse);
+                    assert_eq!(picker.key_return, Some((key, gear)));
+                    assert!(picker.key_base.is_none() && picker.key_draft.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ui_w05_c06_community_detail_and_help_back_have_no_apply_route() {
+        let mut p = Picker { view: View::ActionSetHelp, ..Default::default() };
+        assert!(p.back() && p.view == View::Browse && p.help_return);
+        p.choose_tab = 3;
+        p.view = View::CachedCommunity;
+        p.catalog_opener = Some(BindingChoice::Community(41));
+        let (tx, rx) = mpsc::channel();
+        p.pending = Some(rx);
+        assert!(p.back() && p.view == View::Templates);
+        assert_eq!(p.choose_tab, 3);
+        assert_eq!(p.return_catalog, Some(BindingChoice::Community(41)));
+        assert!(tx.send(Reply::Checked(true)).is_err());
     }
 
     #[test]

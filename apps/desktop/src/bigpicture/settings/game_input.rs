@@ -540,6 +540,34 @@ fn caption(raw: &str) -> String {
         .to_owned()
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::bigpicture) enum CommunityCache { #[default] NotLoaded, Empty, Present, Denied, Unavailable }
+
+pub(in crate::bigpicture) fn community_cache(scope: Visit, items: &[Item]) -> CommunityCache {
+    use CommunityCache::*;
+    use std::{fs, io::ErrorKind};
+    if scope.owner == 0 || scope.game == 0 { return Denied; }
+    if items.iter().any(|entry| matches!(entry.choice, BindingChoice::Community(_))) { return Present; }
+    // managed_options deliberately hides I/O failures. Distinguish inaccessible data from an
+    // empty cache; do not read files or cross links to make this diagnostic.
+    let dir = client::managed_bindings_dir(model::account_id(scope.owner), scope.game).join("community");
+    let classify = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => Empty, ErrorKind::PermissionDenied => Denied, _ => Unavailable,
+    };
+    for ancestor in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let metadata = match fs::symlink_metadata(ancestor) { Ok(m) => m, Err(e) => return classify(e) };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() { return Unavailable; }
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 { return Unavailable; }
+        }
+    }
+    match fs::read_dir(&dir).map(|mut files| files.next()) {
+        Ok(None) => Empty, Ok(Some(Ok(_))) => Unavailable,
+        Ok(Some(Err(e))) | Err(e) => classify(e),
+    }
+}
+
 pub(in crate::bigpicture) fn catalog(options: Vec<client::BindingOption>) -> Vec<Item> {
     let mut entries = vec![Item { choice: BindingChoice::Auto, title: String::new(), kind: String::new() }];
     for option in options {
@@ -735,6 +763,14 @@ mod tests {
         assert_eq!(store, old);
         assert_eq!(store.effective_global_target(EmulatedDevice::DeckUhid), EmulatedDevice::Xbox360);
         assert_eq!(store.effective_face_layout(17), FaceButtonLayout::XboxABXY);
+    }
+
+    #[test]
+    fn ui_w05_c06_cached_community_never_counts_templates_or_guests() {
+        let owner = Visit { owner: 1, game: 7, opened: 1 };
+        assert!(community_cache(Visit { owner: 0, ..owner }, &[]) == CommunityCache::Denied);
+        let cached = Item { choice: BindingChoice::Community(7), title: "Test".into(), kind: "Pad".into() };
+        assert!(community_cache(owner, &[cached]) == CommunityCache::Present);
     }
 
     #[test]

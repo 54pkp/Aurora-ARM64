@@ -1676,6 +1676,15 @@ pub(crate) fn paint_editor_shell(
     tab_labels: [&str; 8],
     family: paint::GlyphFamily,
 ) {
+    paint_editor_shell_focused(p, layout, header_title, active_tab, rail_focused.then_some(active_tab), tab_labels, family);
+}
+
+/// The active pane follows activation, not D-pad navigation through the rail.
+pub(crate) fn paint_editor_shell_focused(
+    p: &Painter, layout: &EditorShellLayout, header_title: &str,
+    active_tab: ConfiguratorNavTab, focused_tab: Option<ConfiguratorNavTab>,
+    tab_labels: [&str; 8], family: paint::GlyphFamily,
+) {
     let s = layout.scale;
     let clip = p.clip_rect().intersect(layout.view);
     let p = p.with_clip_rect(clip);
@@ -1705,8 +1714,8 @@ pub(crate) fn paint_editor_shell(
         .enumerate()
     {
         let row = layout.rail_tab_rect(tab);
-        let active = tab == active_tab;
-        if active {
+        let (active, rail_focused) = rail_states(active_tab, focused_tab, tab);
+        if active || rail_focused {
             let grad_start = if rail_focused {
                 SpPalette::ACTIVE_TAB_BLUE_40
             } else {
@@ -1752,6 +1761,10 @@ pub(crate) fn paint_editor_shell(
             label_w,
         );
     }
+}
+
+fn rail_states(active: ConfiguratorNavTab, focused: Option<ConfiguratorNavTab>, tab: ConfiguratorNavTab) -> (bool, bool) {
+    (active == tab, focused == Some(tab))
 }
 
 pub(crate) fn paint_editor_page_title(
@@ -2431,6 +2444,14 @@ pub(crate) fn paint_choose_config_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_w05_c06_rail_focus_does_not_select_a_different_pane() {
+        use ConfiguratorNavTab::{Buttons, Dpad};
+        assert_eq!(rail_states(Buttons, Some(Dpad), Buttons), (true, false));
+        assert_eq!(rail_states(Buttons, Some(Dpad), Dpad), (false, true));
+        assert_eq!(rail_states(Dpad, None, Dpad), (true, false));
+    }
 
     fn steamos_1080p_screen() -> Rect {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0))
