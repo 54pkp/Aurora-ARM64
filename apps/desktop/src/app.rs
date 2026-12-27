@@ -1293,7 +1293,270 @@ struct PendingThemeTexture {
     rx: mpsc::Receiver<Result<egui::ColorImage, String>>,
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod voice_root_ptt {
+    // App-side adapter for the PTT contract from SteamInRust
+    // (0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8).
+    // Copyright (c) 2026 SteamInRust contributors. MIT; see crates/voice/LICENSE.
+    use egui::{Event, Key, PointerButton, RawInput, ViewportId};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Input {
+        Key(Key),
+        Mouse(PointerButton),
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct Binding {
+        input: Input,
+        name: &'static str,
+    }
+
+    impl Binding {
+        pub(super) fn from_name(saved: &str) -> Option<Self> {
+            let name = client::voice::ptt::KEYS.iter().copied().find(|key| *key == saved)?;
+            let input = match name {
+                "MouseMiddle" => Input::Mouse(PointerButton::Middle),
+                "Mouse4" => Input::Mouse(PointerButton::Extra1),
+                "Mouse5" => Input::Mouse(PointerButton::Extra2),
+                // egui's key events cannot convey left/right modifier edges.
+                "LeftCtrl" | "RightCtrl" | "LeftShift" | "RightShift" | "LeftAlt" | "RightAlt" => return None,
+                _ => Input::Key(Key::from_name(name)?),
+            };
+            Some(Self { input, name })
+        }
+
+        fn edge(self, event: &Event) -> Option<(bool, bool)> {
+            match (self.input, event) {
+                (Input::Key(want), Event::Key { physical_key: Some(key), pressed, repeat, .. })
+                    if want == *key => Some((*pressed, *repeat)),
+                (Input::Mouse(want), Event::PointerButton { button, pressed, .. })
+                    if want == *button => Some((*pressed, false)),
+                _ => None,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct Scope {
+        pub(super) owner: model::SteamId,
+        pub(super) target: model::voice::CallTarget,
+        pub(super) binding: Binding,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub(super) enum Change {
+        Reset,
+        Key(&'static str, bool),
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn publish(change: Change) {
+        match change {
+            Change::Reset => { client::voice::ptt::reset(); }
+            Change::Key(key, down) => { client::voice::ptt::set_key(key, down); }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Press {
+        binding: Binding,
+        captured: bool,
+    }
+
+    #[derive(Default)]
+    pub(super) struct RootPtt {
+        scope: Option<Scope>,
+        published: Option<Binding>,
+        // Retain only observed edges of the configured binding. In raw egui-winit
+        // input repeat is not populated yet; a down we already saw cannot re-arm
+        // a fresh scope after focus loss, a call change, or a settings change.
+        presses: Vec<Press>,
+    }
+
+    impl RootPtt {
+        pub(super) fn scope(&self) -> Option<Scope> { self.scope }
+
+        pub(super) fn reset(&mut self, mut emit: impl FnMut(Change)) {
+            self.scope = None;
+            self.published = None;
+            emit(Change::Reset);
+        }
+
+        pub(super) fn before_navigation(
+            &mut self,
+            raw: &mut RawInput,
+            binding: Option<Binding>,
+            scope: Option<Scope>,
+            mut emit: impl FnMut(Change),
+        ) -> bool {
+            if raw.viewport_id != ViewportId::ROOT {
+                return false;
+            }
+            let closing = raw.viewports.get(&ViewportId::ROOT)
+                .is_some_and(|root| root.close_requested() || root.focused == Some(false));
+            let blurred = raw.events.iter().any(|event| matches!(event, Event::WindowFocused(false)));
+            let refocused = raw.events.iter().any(|event| matches!(event, Event::WindowFocused(true)));
+            let pointer_lost = self.published.is_some_and(|held| matches!(held.input, Input::Mouse(_)))
+                && raw.events.iter().any(|event| matches!(event, Event::PointerGone));
+            let focused = raw.focused && !closing && !blurred && !pointer_lost;
+            let active = if focused { scope } else { None };
+            if self.scope != active {
+                self.reset(&mut emit);
+                self.scope = active;
+            }
+            let mut fresh_press = false;
+            raw.events.retain(|event| {
+                if let Some(i) = self.presses.iter().position(|press| press.binding.edge(event).is_some()) {
+                    let press = self.presses[i];
+                    if press.binding.edge(event).is_some_and(|(down, _)| !down) {
+                        self.presses.remove(i);
+                        if self.published == Some(press.binding) {
+                            self.published = None;
+                            emit(Change::Key(press.binding.name, false));
+                        }
+                    }
+                    // Suppress both edges of the same consumed press; don't
+                    // steal the release of an earlier press passed to egui.
+                    return !press.captured;
+                }
+                let Some(binding) = binding else { return true };
+                let Some((down, repeat)) = binding.edge(event) else { return true };
+                if !down {
+                    return true;
+                }
+                let captured = focused && !refocused && !repeat
+                    && active.is_some_and(|scope| scope.binding == binding);
+                self.presses.push(Press { binding, captured });
+                if captured {
+                    fresh_press = true;
+                    self.published = Some(binding);
+                    emit(Change::Key(binding.name, true));
+                }
+                !captured
+            });
+            fresh_press
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn scope(name: &str, owner: model::SteamId) -> Scope {
+            Scope { owner, target: model::voice::CallTarget::Friend(42), binding: Binding::from_name(name).unwrap() }
+        }
+
+        fn key(key: Key, physical_key: Option<Key>, pressed: bool, repeat: bool) -> Event {
+            Event::Key { key, physical_key, pressed, repeat, modifiers: egui::Modifiers::NONE }
+        }
+
+        fn mouse(button: PointerButton, pressed: bool) -> Event {
+            Event::PointerButton { button, pressed, pos: egui::Pos2::ZERO, modifiers: egui::Modifiers::NONE }
+        }
+
+        fn frame(ptt: &mut RootPtt, scope: Option<Scope>, binding: Binding, focused: bool, events: Vec<Event>)
+            -> (Vec<Event>, Vec<Change>)
+        {
+            let mut raw = RawInput { focused, events, ..Default::default() };
+            let mut out = Vec::new();
+            ptt.before_navigation(&mut raw, Some(binding), scope, |e| out.push(e));
+            (raw.events, out)
+        }
+
+        #[test]
+        fn w08_ptt_root_mouse_edges_are_exclusive_to_the_active_binding() {
+            for (name, button) in [("Mouse4", PointerButton::Extra1), ("Mouse5", PointerButton::Extra2)] {
+                let scope = scope(name, 7);
+                let mut ptt = RootPtt::default();
+                let other = mouse(PointerButton::Primary, true);
+                let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true,
+                    vec![mouse(button, true), mouse(button, true), other.clone(), mouse(button, false)]);
+                assert_eq!(left, vec![other]);
+                assert_eq!(out, vec![Change::Reset, Change::Key(name, true), Change::Key(name, false)]);
+                let (left, out) = frame(&mut ptt, None, scope.binding, true,
+                    vec![mouse(button, true), mouse(button, false)]);
+                assert_eq!(left.len(), 2);
+                assert_eq!(out, vec![Change::Reset]);
+            }
+        }
+
+        #[test]
+        fn w08_ptt_root_focus_loss_blocks_raw_repeat_until_release() {
+            let scope = scope("V", 7);
+            let mut ptt = RootPtt::default();
+            let press = key(Key::V, Some(Key::V), true, false);
+            let release = key(Key::V, Some(Key::V), false, false);
+            let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![press.clone()]);
+            assert_eq!(out, vec![Change::Reset, Change::Key("V", true)]);
+            // Loss and re-entry may be coalesced while RawInput::focused is true.
+            let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true,
+                vec![Event::WindowFocused(false), Event::WindowFocused(true), press.clone()]);
+            assert_eq!(out, vec![Change::Reset]);
+            let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![press.clone()]);
+            assert!(left.is_empty());
+            assert_eq!(out, vec![Change::Reset]);
+            let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![release, press]);
+            assert_eq!(out, vec![Change::Key("V", true)]);
+            let (_, out) = frame(&mut ptt, Some(scope), scope.binding, false, vec![]);
+            assert_eq!(out, vec![Change::Reset]);
+        }
+
+        #[test]
+        fn w08_ptt_secondary_cannot_open_or_clear_root_and_pointer_loss_closes_it() {
+            let scope = scope("Mouse4", 7);
+            let press = mouse(PointerButton::Extra1, true);
+            let release = mouse(PointerButton::Extra1, false);
+            let mut ptt = RootPtt::default();
+            let mut secondary = RawInput {
+                viewport_id: ViewportId::from_hash_of("w08-ptt-test"),
+                focused: false,
+                events: vec![press.clone(), Event::WindowFocused(false)],
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            assert!(!ptt.before_navigation(&mut secondary, Some(scope.binding), Some(scope), |e| out.push(e)));
+            assert!(out.is_empty());
+            assert_eq!(secondary.events.len(), 2);
+            let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![press.clone()]);
+            assert_eq!(out, vec![Change::Reset, Change::Key("Mouse4", true)]);
+            let mut out = Vec::new();
+            ptt.before_navigation(&mut secondary, Some(scope.binding), Some(scope), |e| out.push(e));
+            assert!(out.is_empty());
+            let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![Event::PointerGone, press.clone()]);
+            assert_eq!(out, vec![Change::Reset]);
+            let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![release, press]);
+            assert_eq!(out, vec![Change::Reset, Change::Key("Mouse4", true)]);
+        }
+
+        #[test]
+        fn w08_ptt_root_rebinding_preserves_old_release_and_never_transmits_old_down() {
+            let first = scope("V", 7);
+            let other_owner = scope("V", 8);
+            let mut ptt = RootPtt::default();
+            let synthetic = key(Key::V, None, true, false);
+            let press = key(Key::V, Some(Key::V), true, false);
+            let release = key(Key::V, Some(Key::V), false, false);
+            let (left, out) = frame(&mut ptt, None, first.binding, true, vec![press.clone()]);
+            assert_eq!(left.len(), 1);
+            assert!(out.is_empty());
+            let (left, out) = frame(&mut ptt, Some(first), first.binding, true, vec![release.clone(), synthetic, press.clone()]);
+            assert_eq!(left.len(), 2);
+            assert_eq!(out, vec![Change::Reset, Change::Key("V", true)]);
+            let (left, out) = frame(&mut ptt, Some(other_owner), other_owner.binding, true, vec![press.clone()]);
+            assert!(left.is_empty());
+            assert_eq!(out, vec![Change::Reset]);
+            let (_, out) = frame(&mut ptt, Some(other_owner), other_owner.binding, true, vec![release, press]);
+            assert_eq!(out, vec![Change::Key("V", true)]);
+            assert!(Binding::from_name("LeftCtrl").is_none());
+            assert!(Binding::from_name("not-a-binding").is_none());
+        }
+    }
+}
+
 pub struct SteamApp {
+    #[cfg(target_os = "linux")]
+    voice_ptt: voice_root_ptt::RootPtt,
     power_backdrop: crate::bigpicture::steam_ui::modal_backdrop_gl::PowerBackdrop,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     drm_root_quiet: Arc<std::sync::atomic::AtomicBool>,
@@ -1785,6 +2048,8 @@ impl SteamApp {
         let (local_tx, local_rx) = mpsc::channel();
         let isolated_links = client::store::qa_transfers_active();
         let mut app = Self {
+            #[cfg(target_os = "linux")]
+            voice_ptt: voice_root_ptt::RootPtt::default(),
             power_backdrop: crate::bigpicture::steam_ui::modal_backdrop_gl::PowerBackdrop::new(
                 &cc.egui_ctx,
                 cc.gl.is_some(),
@@ -2244,6 +2509,14 @@ impl SteamApp {
             if !self.login.admit_event(&e) {
                 continue;
             }
+            #[cfg(target_os = "linux")]
+            if matches!(&e, Event::LoggedIn { .. } | Event::LoggedOut { .. }
+                | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. })
+                || matches!(&e, Event::Link(link) if *link != client::Link::Online)
+            {
+                // Includes re-authentication of the same account.
+                self.reset_voice_ptt();
+            }
             // Compare against the previous identity before applying the event.
             let switched = matches!(&e, Event::LoggedIn { steam_id, .. }
                 if self.state.steam_id != 0 && self.state.steam_id != *steam_id);
@@ -2329,6 +2602,10 @@ impl SteamApp {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let resumed_play = window_start == crate::launch_popup::StartReceipt::TransportResumed;
             self.state.apply(&e);
+            #[cfg(target_os = "linux")]
+            if matches!(&e, Event::Voice(model::voice::VoiceEvent::State(_) | model::voice::VoiceEvent::Settings(_))) {
+                self.revoke_stale_voice_ptt();
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if prev_steam_id != self.state.steam_id || !resumed_play && matches!(&e,
                 Event::LaunchMode { .. } | Event::GameLaunching { .. } | Event::GameStarted { .. }
@@ -2748,6 +3025,18 @@ impl SteamApp {
                                 }
                             }
                         }
+                    }
+                }
+                // The authenticated client owns the terminal receipt and its reason.
+                Event::Voice(model::voice::VoiceEvent::Ended(why)) => {
+                    #[cfg(target_os = "linux")]
+                    self.reset_voice_ptt();
+                    use model::voice::CallEnd;
+                    match why {
+                        CallEnd::Finished => {}
+                        CallEnd::Declined => self.toast(now, i18n::t!("Call declined"), ""),
+                        CallEnd::NoAnswer => self.toast(now, i18n::t!("No answer"), ""),
+                        CallEnd::Failed(e) => self.toast(now, i18n::t!("Voice chat ended"), i18n::tr_dyn(e)),
                     }
                 }
                 Event::ChatTextUnconfirmed => {
@@ -3775,6 +4064,8 @@ impl SteamApp {
 
     /// Hide the main window while a tray host can bring it back.
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        self.reset_voice_ptt();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.state.held.leave();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3990,6 +4281,8 @@ impl SteamApp {
 
     /// Exit the app, asking first if a download is in progress (like Steam).
     pub fn request_exit(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        self.reset_voice_ptt();
         if let Some(dialog) = begin_exit_request(&self.state, ctx, &mut self.exiting) {
             self.open_exit_confirm(dialog);
         }
@@ -4950,13 +5243,52 @@ impl SteamApp {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl SteamApp {
+    fn voice_ptt_binding(&self) -> Option<voice_root_ptt::Binding> {
+        let settings = &self.state.voice_settings;
+        if !self.tray.wayland() || !self.bigpicture.active || self.demo || !settings.push_to_talk {
+            return None;
+        }
+        voice_root_ptt::Binding::from_name(&settings.push_to_talk_key)
+    }
+
+    fn voice_ptt_scope(&self, binding: Option<voice_root_ptt::Binding>) -> Option<voice_root_ptt::Scope> {
+        let binding = binding?;
+        if self.hidden || self.exiting || self.confirm_exit || self.login.cancelling || self.login.signing_in.is_some()
+            || self.state.phase != Phase::LoggedIn || self.state.link != client::Link::Online || self.state.steam_id == 0
+        {
+            return None;
+        }
+        let call = self.state.voice.call.as_ref()?;
+        (call.phase == model::voice::CallPhase::InCall && !call.muted && call.mic_problem.is_none())
+            .then_some(voice_root_ptt::Scope { owner: self.state.steam_id, target: call.target, binding })
+    }
+
+    fn reset_voice_ptt(&mut self) {
+        if self.tray.wayland() {
+            self.voice_ptt.reset(voice_root_ptt::publish);
+        }
+    }
+
+    fn revoke_stale_voice_ptt(&mut self) {
+        if self.voice_ptt.scope().is_some()
+            && self.voice_ptt.scope() != self.voice_ptt_scope(self.voice_ptt_binding())
+        {
+            self.reset_voice_ptt();
+        }
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
     /// in-game overlay and handles the window overlay's shortcut.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.consume_resume(ctx);
+        if self.consume_resume(ctx) && self.voice_ptt.scope().is_some() {
+            self.reset_voice_ptt();
+        }
         let mut actions = Vec::new();
         self.drain_events(ctx, &mut actions);
         self.handle_tray(ctx, frame, &mut actions);
@@ -5059,6 +5391,16 @@ impl eframe::App for SteamApp {
 
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         crate::perf_trace::end_swap();
+        #[cfg(target_os = "linux")]
+        if ctx.viewport_id() == egui::ViewportId::ROOT {
+            if self.voice_ptt.scope().is_some()
+                && (!frame.is_window_attached() || !ctx.input(|i| i.raw.focused))
+            {
+                self.reset_voice_ptt();
+            } else {
+                self.revoke_stale_voice_ptt();
+            }
+        }
         // Includes viewport close, shell/tray toggles, navigation and early UI returns.
         self.sync_client_wake_routes();
         let now_ms = self.startup_boot.elapsed().as_millis() as u64;
@@ -5099,13 +5441,25 @@ impl eframe::App for SteamApp {
             }
             let discard = std::mem::take(&mut self.discard_resume_input);
             if paused || discard {
+                if raw_input.viewport_id == egui::ViewportId::ROOT {
+                    self.reset_voice_ptt();
+                }
                 raw_input.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
                 raw_input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
                 return;
             }
         }
+        #[cfg(target_os = "linux")]
+        let voice_press = {
+            let binding = self.voice_ptt_binding();
+            let scope = self.voice_ptt_scope(binding);
+            // This is the native ROOT stream, before gamepad/nav synthesis.
+            self.voice_ptt.before_navigation(raw_input, binding, scope, voice_root_ptt::publish)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let voice_press = false;
         self.bigpicture.feed_input(raw_input);
-        let saw_action_input = raw_input.events.iter().any(|e| {
+        let saw_action_input = voice_press || raw_input.events.iter().any(|e| {
             matches!(
                 e,
                 egui::Event::Key { pressed: true, .. }
@@ -5671,6 +6025,8 @@ impl eframe::App for SteamApp {
     /// left an invisible process behind, and the next launch handed itself to
     /// that stuck copy. Give the tasks a moment and stop waiting for them.
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        self.reset_voice_ptt();
         self.power_backdrop.on_exit(gl);
         self.close_community_broadcast();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
