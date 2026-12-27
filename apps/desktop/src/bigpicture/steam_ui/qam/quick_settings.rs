@@ -554,7 +554,7 @@ mod tests {
         let mut frame = |events| {
             let mut intent = None;
             time += 0.02;
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     time: Some(time),
@@ -573,7 +573,7 @@ mod tests {
                         },
                     );
                 },
-            );
+            ).textures_delta.clear();
             intent
         };
         let press = |pos, pressed| Event::PointerButton {
