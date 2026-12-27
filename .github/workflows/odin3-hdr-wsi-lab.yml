@@ -44,12 +44,18 @@ jobs:
           mkdir "$lab"
           cd "$lab"
           get() {
-            curl --proto '=https' --fail --silent --show-error --retry 2 \
-              --connect-timeout 15 --max-time 90 "$1" --output "$2"
+            local status
+            status=$(curl --disable --proto '=https' --fail --silent --show-error --retry 2 \
+              --connect-timeout 15 --max-time 90 --output "$2" --write-out '%{http_code}' "$1")
+            if [ "$status" != 200 ]; then
+              printf 'Expected direct HTTP 200 for %s, got %s\n' "$2" "$status" >&2
+              return 1
+            fi
           }
           api=https://api.github.com/repos
           get "$api/Zamundaaa/VK_hdr_layer/git/commits/$HDR_REV" layer-commit.json
-          get "$api/Joshua-Ashton/vkroots/git/commits/$VKROOTS_REV" roots-commit.json
+          # The historical vkroots owner/name API redirects; its repository ID survives transfers.
+          get "https://api.github.com/repositories/488022269/git/commits/$VKROOTS_REV" roots-commit.json
           tree=$(python3 -I - <<'PY'
           import json, os, re
           for file, key in [('roots-commit.json', 'VKROOTS_REV'), ('layer-commit.json', 'HDR_REV')]:
