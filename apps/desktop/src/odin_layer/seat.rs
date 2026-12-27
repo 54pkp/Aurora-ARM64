@@ -105,6 +105,11 @@ impl State {
         if self.seat.keyboard_focus == next || (next == Some(false) && self.seat.keyboard_focus != Some(true)) {
             return;
         }
+        // A real loss of our seat revokes the in-flight contact. An
+        // intentional no-focus lease never pretends to own keyboard focus.
+        if self.seat.keyboard_focus == Some(true) && next != Some(true) {
+            self.cancel_touch();
+        }
         self.seat.keyboard_focus = next;
         self.send(Message::KeyboardFocus(next));
     }

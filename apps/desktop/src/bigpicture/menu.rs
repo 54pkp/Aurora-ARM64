@@ -229,15 +229,38 @@ fn review_snapshot(view: View, state: &client::State, power: &PowerStatus) -> (R
 struct RunningWindowMenu {
     identity: Option<(SteamId, AppId, u64)>,
     next_probe: Option<std::time::Instant>,
-    probe: Option<std::sync::mpsc::Receiver<Option<crate::odin_sway::text_target::GameWindowSwitch>>>,
+    probe: Option<(std::time::Instant, std::sync::mpsc::Receiver<Option<crate::odin_sway::text_target::GameWindowSwitch>>)>,
     plan: Option<crate::odin_sway::text_target::GameWindowSwitch>,
-    switching: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Receiver<bool>)>,
+    switching: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Receiver<bool>, std::time::Instant)>,
+    recover_identity: Option<(SteamId, AppId, u64)>,
+    restore_focus: bool,
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod running_window_menu_contract {
+    use super::*;
+    use std::{sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, time::{Duration, Instant}};
+
+    #[test]
+    fn w12_window_switch_timeout_cancels_and_requires_fresh_proof() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_sender, rx) = mpsc::channel();
+        let mut window = RunningWindowMenu::default();
+        window.identity = Some((7, 42, 9));
+        window.switching = Some((cancel.clone(), rx, Instant::now() - Duration::from_secs(2)));
+        assert_eq!(window.poll(7, 42, 9, &egui::Context::default()), Some(false));
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(window.switching.is_none());
+        assert_eq!(window.identity, None);
+        assert_eq!(window.recover_identity, Some((7, 42, 9)));
+        assert!(!window.restore_focus);
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl Drop for RunningWindowMenu {
     fn drop(&mut self) {
-        if let Some((cancelled, _)) = &self.switching {
+        if let Some((cancelled, _, _)) = &self.switching {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
     }
@@ -246,18 +269,20 @@ impl Drop for RunningWindowMenu {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl RunningWindowMenu {
     fn poll(&mut self, owner: SteamId, id: AppId, revision: u64, ctx: &egui::Context) -> Option<bool> {
-        use std::sync::mpsc::{self, TryRecvError};
+        use std::{sync::mpsc::{self, TryRecvError}, time::{Duration, Instant}};
         let key = (owner, id, revision);
         if self.identity != Some(key) {
+            let recovering = self.recover_identity == Some(key);
             *self = Self::default();
             self.identity = Some(key);
+            self.recover_identity = recovering.then_some(key);
         }
         if owner == 0 || id == 0 { return None; }
-        // A second native window may appear (or disappear) without a new game event.
-        let now = std::time::Instant::now();
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        // A second window can appear or disappear without a new game event.
+        let now = Instant::now();
+        ctx.request_repaint_after(Duration::from_secs(1));
         if self.probe.is_none() && self.switching.is_none() && self.next_probe.is_none_or(|due| due <= now) {
-            self.next_probe = Some(now + std::time::Duration::from_secs(1));
+            self.next_probe = Some(now + Duration::from_secs(1));
             let (tx, rx) = mpsc::channel();
             let repaint = ctx.clone();
             let thread = std::thread::Builder::new().name("running-window-probe".into()).spawn(move || {
@@ -267,37 +292,66 @@ impl RunningWindowMenu {
                 }
             });
             if thread.is_ok() {
-                self.probe = Some(rx);
+                self.probe = Some((Instant::now(), rx));
+                ctx.request_repaint_after(Duration::from_millis(1000));
             }
         }
-        if let Some(probe) = &self.probe {
+        if let Some((started, probe)) = &self.probe {
             match probe.try_recv() {
                 Ok(plan) => {
                     self.plan = plan;
                     self.probe = None;
+                    self.restore_focus = self.recover_identity.take() == Some(key) && self.plan.is_some();
                 }
-                Err(TryRecvError::Disconnected) => self.probe = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.probe = None;
+                    self.plan = None;
+                    self.recover_identity = None;
+                }
+                Err(TryRecvError::Empty) if started.elapsed() >= Duration::from_millis(1000) => {
+                    self.probe = None;
+                    self.plan = None;
+                    self.recover_identity = None;
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let result = match self.switching.as_ref()?.1.try_recv() {
+        let (cancelled, reply, started) = self.switching.as_ref()?;
+        let result = match reply.try_recv() {
             Ok(success) => success,
             Err(TryRecvError::Disconnected) => false,
+            Err(TryRecvError::Empty) if started.elapsed() >= Duration::from_millis(1500) => {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                false
+            }
             Err(TryRecvError::Empty) => return None,
         };
         self.switching = None;
         if !result {
-            self.next_probe = None; // Refresh after a stale or rejected switch.
+            // Refresh read-only proof after failure; never retry the write or
+            // reuse a stale plan across owner, AppId or launch generations.
+            self.plan = None;
+            self.probe = None;
+            self.next_probe = None;
+            self.recover_identity = Some(key);
+            self.identity = None;
+            ctx.request_repaint();
         }
         Some(result)
     }
 
     fn request_switch(&mut self, owner: SteamId, id: AppId, revision: u64, ctx: &egui::Context) {
         use std::sync::{Arc, atomic::AtomicBool, mpsc};
-        if self.identity != Some((owner, id, revision)) || owner == 0 || self.switching.is_some() {
+        if self.identity != Some((owner, id, revision)) || owner == 0 || id == 0 || self.switching.is_some() {
             return;
         }
         let Some(plan) = self.plan.take() else { return };
+        // A parallel read proof cannot authorize a second write or restore
+        // focus over this in-flight request. Only a fresh post-failure read may.
+        self.probe = None;
+        self.next_probe = None;
+        self.restore_focus = false;
+        self.recover_identity = None;
         let cancelled = Arc::new(AtomicBool::new(false));
         let guard = cancelled.clone();
         let repaint = ctx.clone();
@@ -309,9 +363,15 @@ impl RunningWindowMenu {
             }
         });
         if thread.is_ok() {
-            self.switching = Some((cancelled, rx));
+            self.switching = Some((cancelled, rx, std::time::Instant::now()));
+            ctx.request_repaint_after(std::time::Duration::from_millis(1500));
         } else {
+            self.plan = None;
+            self.probe = None;
             self.next_probe = None;
+            self.recover_identity = Some((owner, id, revision));
+            self.identity = None;
+            ctx.request_repaint();
         }
     }
 }
@@ -745,12 +805,13 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        let wait_pointer_up = self.wait_pointer_up | self.scroll.cancel_drawer_gesture();
         self.cancel_native_pad();
         self.lifecycle_stamp = None;
         if !matches!(view, View::RunningGame(_) | View::RunningNotes(_) | View::RunningRecording(_) | View::ConfirmStop(_)) { self.running_origin = None; }
         self.running_recorder.review = None;
         if view != self.view { self.running_notes = None; self.running_recorder = RunningRecorder::default(); }
-        self.wait_pointer_up = false;
+        self.wait_pointer_up = wait_pointer_up;
         self.pad_target = None;
         self.key_down = None;
         self.key_requested = false;
@@ -1307,15 +1368,29 @@ pub(super) fn show_with_picture_scale(
     }
     let (t, s, now) = (f.t.clone(), f.s, f.now);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (can_switch_windows, switched_window) = if let View::RunningGame(id) = menu.view
+    let (can_switch_windows, switched_window, switch_failed) = if let View::RunningGame(id) = menu.view
         && menu.closing.is_none()
         && bp.surface == super::PictureSurface::Drawer
         && f.app.state.playing == Some(id)
     {
-        let switched = menu.game_windows.poll(f.app.state.steam_id, id, f.app.state.playing_revision, ui.ctx()) == Some(true);
-        (switched || menu.game_windows.plan.is_some() || menu.game_windows.switching.is_some(), switched)
+        let result = menu.game_windows.poll(f.app.state.steam_id, id, f.app.state.playing_revision, ui.ctx());
+        let switched = result == Some(true);
+        let failed = result == Some(false);
+        if failed {
+            // A stale click/press must not activate the fallback row.
+            menu.cancel_native_pad();
+            menu.wait_pointer_up = true;
+        }
+        if std::mem::take(&mut menu.game_windows.restore_focus) && menu.dir.is_none() {
+            menu.focus.current = Some(menu_id("running-windows"));
+            menu.press = false;
+        }
+        if menu.dir.is_some() {
+            menu.game_windows.recover_identity = None;
+        }
+        (switched || menu.game_windows.plan.is_some() || menu.game_windows.switching.is_some(), switched, failed)
     } else {
-        (false, false)
+        (false, false, false)
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let can_switch_windows = false;
@@ -1390,7 +1465,7 @@ pub(super) fn show_with_picture_scale(
     if cancelled || (pointer_blocked && released) { ui.ctx().request_repaint(); }
     let active = !cancelled && !pointer_blocked && focused && menu.closing.is_none();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let active = active && !switched_window && menu.game_windows.switching.is_none();
+    let active = active && !switched_window && !switch_failed && menu.game_windows.switching.is_none();
 
     let action = if steam_skin {
         let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
@@ -1672,7 +1747,7 @@ pub(super) fn show_with_picture_scale(
         }
         Some(MenuAction::RunningRecording(id)) => {
             // Opening this control never starts audio/video or grants capture.
-            if !f.app.demo && f.app.state.steam_id != 0 && f.app.state.playing == Some(id) {
+            if !f.app.demo && id != 0 && f.app.state.steam_id != 0 && f.app.state.playing == Some(id) {
                 menu.set_view(View::RunningRecording(id));
                 menu.running_recorder.identity = Some((f.app.state.steam_id, id, f.app.state.playing_revision));
             }
@@ -2433,6 +2508,9 @@ fn build_main_menu_model(
             .map(|hash| model::art::icon(app_id, hash)),
         in_game: bp.in_game(),
         notes_available: !app.demo && state.steam_id != 0 && app_id != 0,
+        // W12 has a real generation-scoped native recording control; its
+        // review/confirm path, rather than an overlay bridge, owns permission.
+        recording_available: !app.demo && state.steam_id != 0 && app_id != 0,
         can_switch_windows,
     });
 
@@ -4660,7 +4738,7 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: Some(MainMenuRunningGame {
                 app_id, name: "Anonymous game".into(), icon_uri: None,
-                in_game: true, notes_available: false, can_switch_windows: false,
+                in_game: true, notes_available: false, recording_available: false, can_switch_windows: false,
             }),
             settings_update_pending: false,
         };

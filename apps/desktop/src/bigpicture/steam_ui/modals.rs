@@ -523,6 +523,8 @@ fn draw_context_menu_modal(
 
     let viewport = Rect::from_min_max(pos2(card.left(), card.top() + header_h), card.max);
     let clip = viewport.intersect(screen);
+    scroll.clamp(content_h, viewport.height());
+    let drag_blocked = scroll.drawer_gesture(ui, focus, clip, active);
     let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, viewport.height());
     let mut y = viewport.top() - offset + pad_y;
     for note in notes {
@@ -565,13 +567,13 @@ fn draw_context_menu_modal(
     // Let D-pad focus reveal its row; a manual stick gesture still takes precedence.
     if active && content_h > viewport.height() {
         let before = scroll.target;
-        scroll.follow_drawer(focus, viewport, stick_delta.is_finite() && stick_delta != 0.0);
+        scroll.follow_drawer(focus, viewport, drag_blocked || (stick_delta.is_finite() && stick_delta != 0.0));
         scroll.clamp(content_h, viewport.height());
         if (before - scroll.target).abs() > 0.01 {
             ui.ctx().request_repaint();
         }
     }
-    let dismissed = active && chrome.dismissed_outside;
+    let dismissed = active && !drag_blocked && chrome.dismissed_outside;
     (if dismissed { None } else { action }, dismissed)
 }
 

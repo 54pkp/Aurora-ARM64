@@ -83,6 +83,7 @@ pub(crate) struct MainMenuRunningGame {
     pub icon_uri: Option<String>,
     pub in_game: bool,
     pub notes_available: bool,
+    pub recording_available: bool,
     /// Set only when the host can revalidate an owned alternate window.
     pub can_switch_windows: bool,
 }
@@ -309,7 +310,9 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
     if running.notes_available {
         add("running-notes", icons::NOTE, t!("Notes"), Target::Notes(id), false);
     }
-    add("running-recording", icons::CAMERA, t!("Game Recording"), Target::GameRecording(id), false);
+    if running.recording_available {
+        add("running-recording", icons::CAMERA, t!("Game Recording"), Target::GameRecording(id), false);
+    }
     add("game", icons::INFO, t!("View game details"), Target::GameDetails(id), false);
     if running.can_switch_windows {
         add("running-windows", icons::MONITOR, t!("Switch Windows"), Target::SwitchWindows(id), false);
@@ -533,7 +536,15 @@ pub(crate) fn draw(
             + rows.len().saturating_sub(1) as f32 * row_gap;
         (rows, height)
     });
-    scroll.clamp(controls.as_ref().map_or(content_h, |(_, h)| *h), viewport.height());
+    let height = controls.as_ref().map_or(content_h, |(_, h)| *h);
+    let drag_pane = if running_panel {
+        Rect::from_min_max(viewport.right_top(), panel.max)
+    } else {
+        viewport
+    }.intersect(layout.bounds);
+    scroll.clamp(height, viewport.height());
+    let drag_blocked = scroll.drawer_gesture(ui, focus, drag_pane, active);
+    scroll.clamp(height, viewport.height());
     let scroll_pos = scroll.pos;
     let mut y = viewport.top() + top_offset + pad_y
         - if running_panel { 0.0 } else { scroll_pos };
@@ -612,7 +623,7 @@ pub(crate) fn draw(
         menu::scroll_body(&body_ui, focus, scroll, viewport, content_h, stick_delta, active);
     }
 
-    (activated, dismissed_outside)
+    (activated, dismissed_outside && !drag_blocked)
 }
 
 #[cfg(test)]
@@ -710,6 +721,7 @@ mod tests {
                 icon_uri: None,
                 in_game: true,
                 notes_available: false,
+                recording_available: false,
                 can_switch_windows: false,
             }),
             ..idle.clone()
@@ -900,7 +912,7 @@ mod tests {
     fn w29_long_running_title_stays_on_one_line_before_the_caret() {
         let running = MainMenuRunningGame {
             app_id: 440, name: "正在运行的超长游戏名称".repeat(32), icon_uri: None,
-            in_game: true, notes_available: false, can_switch_windows: false,
+            in_game: true, notes_available: false, recording_available: false, can_switch_windows: false,
         };
         let entry = running_game_entry(&running, false);
         let ctx = egui::Context::default();
@@ -933,7 +945,7 @@ mod tests {
         let app = 440;
         let mut running = MainMenuRunningGame {
             app_id: app, name: "Team Fortress 2".to_owned(), icon_uri: None,
-            in_game: true, notes_available: true, can_switch_windows: false,
+            in_game: true, notes_available: true, recording_available: true, can_switch_windows: false,
         };
         let normal = [
             Target::ResumeGame, Target::ControllerSettings(app), Target::Achievements(app),
@@ -946,7 +958,10 @@ mod tests {
         assert_eq!(targets(&running).as_slice(), &normal);
         running.notes_available = false;
         assert!(!targets(&running).contains(&Target::Notes(app)));
+        running.recording_available = false;
+        assert!(!targets(&running).contains(&Target::GameRecording(app)));
         running.notes_available = true;
+        running.recording_available = true;
         running.in_game = false;
         assert_eq!(targets(&running).as_slice(), &normal[1..]);
         running.in_game = true;
