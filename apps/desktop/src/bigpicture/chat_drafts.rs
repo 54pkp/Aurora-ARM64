@@ -1070,9 +1070,16 @@ mod tests {
     #[test]
     fn no_delayed_dispatch_or_whitespace_draft() {
         let mut d = ready();
-        d.select(Some(Friend(2)));
+        let original = d.text.clone();
+        assert!(d.pending.is_some());
+        // Leaving the editor is a real boundary, even when returning to the
+        // same peer. A redundant same-peer render is not a navigation event.
+        assert!(d.try_select(None));
+        assert!(d.has(Friend(2)));
+        assert!(d.try_select(Some(Friend(2))));
         d.rendered(Friend(2));
         assert!(d.take_send(1, Friend(2), true, false).is_none());
+        assert_eq!(d.text, original);
         d.text = " \n ".into();
         d.request(Friend(2));
         assert!(d.take_send(1, Friend(2), true, false).is_none());
@@ -1093,7 +1100,14 @@ mod tests {
                 d.text = "B".into();
                 d.rendered(from);
                 d.request(from);
-                d.select(Some(to));
+                assert!(d.pending.is_some());
+                if from == to {
+                    // Revisit through the actual close/back boundary, not
+                    // the ordinary same-target selection on every render.
+                    assert!(d.try_select(None));
+                    assert!(d.has(from));
+                }
+                assert!(d.try_select(Some(to)));
                 d.rendered(to);
                 assert!(d.take_send(7, to, true, false).is_none());
                 assert!(d.has(from));
