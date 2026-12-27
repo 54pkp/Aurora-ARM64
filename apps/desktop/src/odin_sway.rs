@@ -527,7 +527,7 @@ struct HeadroomActuator {
 impl HeadroomActuator {
     fn new(target: u32) -> Option<Self> {
         use std::sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc};
-        let (tx, rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::sync_channel::<(u64, bool)>(4);
         let revision = Arc::new(AtomicU64::new(0));
         let latest = Arc::clone(&revision);
         let (done, drained) = tokio::sync::oneshot::channel();
