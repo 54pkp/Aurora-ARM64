@@ -538,6 +538,52 @@ pub(crate) fn reserved_header_height(
     header_height(screen, chrome_s)
 }
 
+/// The launcher text selector is not the hosted view multiplier and must
+/// not be applied again to QAM, Decky, the game-side drawer, or the OSK.
+fn launcher_footer_text_factor(bp: &mut BigPicture) -> f32 {
+    if bp.in_game() || bp.quick_access.is_some() || bp.osk_open() {
+        1.0
+    } else {
+        bp.settings.ensure_accessibility_loaded().ui_text_scale_factor()
+    }
+}
+
+fn launcher_footer_view_scale(
+    bp: &BigPicture, ui: &Ui, screen: Rect, scale: f32, steam_skin: bool, high_contrast: bool,
+) -> Option<f32> {
+    (steam_skin && !high_contrast && !bp.in_game() && ui.ctx().viewport_id() == egui::ViewportId::ROOT)
+        .then(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
+}
+
+fn launcher_footer_rect(viewport: Rect, height: f32) -> Rect {
+    Rect::from_min_max(pos2(viewport.left(), viewport.bottom() - height), viewport.max)
+}
+
+fn footer_cover_owns_input(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    bp.osk_open() || bp.guide_chord_sheet || bp.is_lock_screen_active()
+        || super::super::system::power::critical_countdown_rect(ctx).is_some()
+}
+
+fn publish_footer_footprint(bp: &BigPicture, ui: &Ui, bar: Rect, text_factor: f32) {
+    crate::shell::set_steam_chrome_footprint(
+        ui.ctx(),
+        bar.intersect(ui.clip_rect()),
+        text_factor,
+        bp.focus.focused().map(|(r, _)| r),
+        bp.osk_open() || bp.guide_chord_sheet || bp.is_lock_screen_active(),
+    );
+}
+
+/// Invalidate a held pointer even if the next foreground's slot has exactly
+/// the same label (e.g. Select on a page vs Select in a dialog).
+fn footer_action_scope(bp: &BigPicture) -> (String, u16, Option<Id>) {
+    let owners = [bp.in_game(), bp.quick_access.is_some(), bp.menu.is_some(), bp.game_gear_menu.is_some(),
+        bp.library_filter_drawer.is_some(), bp.cloud_conflict.is_open(), bp.activate_product.is_open(),
+        bp.pin_modal_open(), bp.shortcut_picker.is_some()];
+    let flags = owners.into_iter().enumerate().fold(0, |mask, (bit, set)| mask | ((set as u16) << bit));
+    (bp.page().key(), flags, bp.focus.current)
+}
+
 /// Unified reserved `<BasicFooter>` height shared by `mod.rs::frame` (`hint_h`),
 /// `chrome::draw_footer_items`, and `home_footer_art_band`.
 pub(crate) fn reserved_footer_height(
@@ -548,12 +594,17 @@ pub(crate) fn reserved_footer_height(
 ) -> f32 {
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp);
-    if let Some(css_s) =
-        standard_launcher_chrome_scale(bp, ui, screen, scale, steam_skin, high_contrast)
-    {
-        standard_launcher_footer_height(screen, css_s)
+    let standard = launcher_footer_view_scale(bp, ui, screen, scale, steam_skin, high_contrast);
+    let base = standard.map_or_else(|| footer_height(screen, scale),
+        |css| standard_launcher_footer_height(screen, css));
+    let text_factor = launcher_footer_text_factor(bp);
+    if text_factor <= 1.0 || !primitives::rect_is_finite(screen) || !screen.is_positive() {
+        base
     } else {
-        footer_height(screen, scale)
+        // Preserve all stock 100% coordinates. Give larger captions/keys
+        // vertical room in the same reserve used by page, material and hits.
+        let s = primitives::sanitize_scale(standard.unwrap_or(scale));
+        (base + 18.0 * s * (text_factor - 1.0)).min(screen.height() * 0.25)
     }
 }
 
@@ -1041,10 +1092,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         top_download_fraction(d.downloaded, d.download_total)
             .map(|ratio| (ratio, format!("{:.0}%", ratio * 100.0)))
     });
-    let recording = HeaderRecording::from_probe(
-        super::super::system::recording::RecordingManager::global()
-            .try_lock().ok().map(|m| m.is_recording()),
-    );
+    let recording = bp.playback.profile().filter(|id| signed_in && *id != 0)
+        .map_or(HeaderRecording::Stopped, |app_id| {
+            let readback = super::super::system::recording::RecordingManager::global()
+                .try_lock().ok().map(|m| m.state());
+            HeaderRecording::from_target_probe(app_id, readback)
+        });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let bluetooth = HeaderBluetooth::from_probe(
         bp.sys_status.bluetooth_active(),
@@ -1410,7 +1463,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
 /// Compute a readable logical unit; actual translated labels are measured before painting.
 pub(in crate::bigpicture) fn gap6_keyboard_unit(bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, keyboard: bool) -> Option<f32> {
     let eligible = keyboard && !bp.in_game() && bp.is_steam_skin()
-        && !bp.launch_dialog && bp.menu.as_ref().is_none_or(|m| m.gap6_main_root()) && bp.quick_access.is_none()
+        && !bp.launch_dialog && !footer_cover_owns_input(bp, ui.ctx())
+        && bp.menu.as_ref().is_none_or(|m| m.gap6_main_root()) && bp.quick_access.is_none()
         && bp.library_filter_drawer.is_none() && !bp.cloud_conflict.is_open()
         && !bp.activate_product.is_open() && !bp.pin_modal_open() && !bp.osk_open()
         && bp.shortcut_picker.is_none() && ui.is_enabled()
@@ -1445,6 +1499,8 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     } else { gap6_keyboard_unit(bp, ui, screen, f.s, keyboard) };
     let Some(u) = profile else { return false; };
     let bar_h = reserved_footer_height(bp, ui, screen, f.s);
+    let text_factor = if sort { 1.0 } else { launcher_footer_text_factor(bp) };
+    let font = w::font(29.0 * u * text_factor);
     let mut card = None;
     let options = if overlay { false } else if home {
         match bp.steam_home_navigation.footer(&bp.focus) {
@@ -1457,7 +1513,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
         card = painted;
         card.is_some()
     } else { true };
-    let bar = Rect::from_min_max(pos2(screen.left(),screen.bottom()-bar_h), screen.max);
+    let bar = launcher_footer_rect(screen, bar_h);
     let p = ui.painter().with_clip_rect(bar);
     let command = |key| match key {
             Key::Menu => ("Home", t!("Menu"), Some(Press::Guide)),
@@ -1469,10 +1525,12 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
         };
     let Some(slots) = footer_flow::fitted_slots(library && !overlay, options, bar.width() / u, |key| {
         let (cap,label,_) = command(key);
-        let width = |v: &str| p.layout_no_wrap(v.to_owned(), w::font(29.0 * u), Color32::WHITE).size().x / u;
+        let width = |v: &str| p.layout_no_wrap(v.to_owned(), font.clone(), Color32::WHITE).size().x / u;
         (width(cap),width(label))
     }) else { return false; };
     let odin = Some(if home { PageChrome::Home } else if library { PageChrome::Library } else { PageChrome::Detail });
+    publish_footer_footprint(bp, ui, bar, text_factor);
+    let scope = footer_action_scope(bp);
     if sort {
         // Measured bottom strip is near-neutral charcoal, not solid black.
         p.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(6));
@@ -1484,17 +1542,21 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let last = bp.flash.filter(|(_, at)| (0.0..0.3).contains(&(f.now - at))).map(|(press,_)| press);
     for (key,l,kw,tx,r) in slots {
         let (cap,label,press) = command(key);
-        let key_rect = Rect::from_min_size(pos2(x(l),cy-22.5*u), vec2(kw*u,45.0*u));
-        let hit = Rect::from_min_max(pos2(x(l),bar.top()),pos2(x(r),bar.bottom()));
-        let resp = ui.interact(hit, Id::unique(("w195-gap6-footer",cap)), Sense::click());
+        let key_h = (45.0 * u * text_factor).min(bar.height());
+        let key_rect = Rect::from_min_size(pos2(x(l), cy - key_h * 0.5), vec2(kw * u, key_h));
+        let hit = Rect::from_min_max(pos2(x(l),bar.top()),pos2(x(r),bar.bottom()))
+            .intersect(ui.clip_rect());
+        if !hit.is_positive() { continue; }
+        let resp = ui.interact(hit, Id::unique(("w195-gap6-footer",&scope,cap)), Sense::click());
         let active = resp.is_pointer_button_down_on() || (press.is_some() && last==press);
         let ink = Color32::from_rgb(35,38,46);
         p.rect_filled(key_rect, primitives::corner_radius(5.0*u),
             if active { Color32::from_rgb(180,210,237) } else { Color32::WHITE });
-        p.text(key_rect.center(), Align2::CENTER_CENTER, cap, w::font(29.0*u), ink);
+        p.with_clip_rect(hit.intersect(key_rect)).text(key_rect.center(), Align2::CENTER_CENTER,
+            cap, font.clone(), ink);
         p.with_clip_rect(hit).text(pos2(x(tx),cy), Align2::LEFT_CENTER, label,
-            w::font(29.0*u), Color32::WHITE);
-        if resp.clicked() {
+            font.clone(), Color32::WHITE);
+        if !footer_cover_owns_input(bp, ui.ctx()) && resp.clicked() && bp.pointer_hint.is_none() {
             if let Some(press) = press { bp.pointer_hint = Some(press); }
             else if let Some(id) = card { bp.open_game_gear_menu(id, f.now); }
             ui.ctx().request_repaint();
@@ -1632,10 +1694,13 @@ pub(crate) fn draw_footer_items(
 ) {
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp);
-    let standard_footer_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
+    let standard_footer_s = launcher_footer_view_scale(bp, ui, screen, s, steam_skin, high_contrast);
     let footer_s = standard_footer_s.unwrap_or(s);
     let bar_h = reserved_footer_height(bp, ui, screen, s);
-    let bar_rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - bar_h), screen.max);
+    let bar_rect = launcher_footer_rect(screen, bar_h);
+    if !bar_rect.is_positive() { return; }
+    let text_factor = launcher_footer_text_factor(bp);
+    publish_footer_footprint(bp, ui, bar_rect, text_factor);
     let family = bp.active_glyph_family(pad_mode);
     // Preserve physical A/B labels under the existing input preference.
     let swap_face_ink = pad_mode && super::super::input::active_pad_glyph_family().is_some()
@@ -1700,7 +1765,7 @@ pub(crate) fn draw_footer_items(
         && bp.steam_library_tab == super::library::LibraryTab::Installed
         && !bp.library_search_open)
         .then_some(super::library_backplate_paint::paint_live_library_footer_glass as fn(&Painter, Rect));
-    let hit_rects = paint_footer_chrome_with_material(
+    let hit_rects = paint_footer_chrome_with_text(
         &p,
         bar_rect,
         &prompts,
@@ -1710,8 +1775,11 @@ pub(crate) fn draw_footer_items(
         home,
         appearance,
         library_material,
+        text_factor,
     );
 
+    if !ui.is_enabled() || footer_cover_owns_input(bp, ui.ctx()) { return; }
+    let owner = footer_action_scope(bp);
     let min_target = (44.0 * footer_s).max(paint::MIN_HIT_TARGET_PX);
     for (i, &(hint_index, item_rect)) in hit_rects.iter().enumerate() {
         let Some((press, label)) = hints.get(hint_index) else {
@@ -1728,14 +1796,15 @@ pub(crate) fn draw_footer_items(
             (hit_rects[j].1.right() + item_rect.left()) * 0.5);
         let right = hit_rects.get(i + 1).map_or(bar_rect.right(), |(_, next)|
             (item_rect.right() + next.left()) * 0.5);
-        let hit = hit.intersect(Rect::from_min_max(pos2(left, bar_rect.top()), pos2(right, bar_rect.bottom())));
+        let hit = hit.intersect(Rect::from_min_max(pos2(left, bar_rect.top()), pos2(right, bar_rect.bottom())))
+            .intersect(ui.clip_rect());
         if !hit.is_positive() { continue; }
         let resp = ui.interact(
             hit,
-            Id::unique(("bp-steam-footer", hint_index, label)),
+            Id::unique(("bp-steam-footer", &owner, hint_index, label)),
             Sense::click(),
         );
-        if resp.clicked() {
+        if resp.clicked() && bp.pointer_hint.is_none() {
             bp.pointer_hint = Some(if bp.in_game() && *press == Press::Guide {
                 Press::Start
             } else {
@@ -2896,6 +2965,7 @@ mod tests {
                 &home, false, false, false, (None, Some(t!("Manage").into())), t!("Back"), Some(region),
             );
             assert_eq!(hints.iter().map(|(press, _)| *press).collect::<Vec<_>>(), want_presses);
+            let scope = footer_action_scope(&bp);
             let mut frame = |events| {
                 let mut out = ctx.run_ui(
                     egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
@@ -2918,7 +2988,7 @@ mod tests {
                         && bar.contains(text.visual_bounding_rect().center()))), "{hint}");
             }
             let (index, (_, label)) = hints.iter().enumerate().find(|(_, (press, _))| *press == click).unwrap();
-            let id = Id::unique(("bp-steam-footer", index, label));
+            let id = Id::unique(("bp-steam-footer", &scope, index, label));
             let pos = ctx.read_response(id).expect("painted footer prompt hit target").rect.center();
             assert!(bar.contains(pos));
             let pointer = |pressed| vec![

@@ -85,8 +85,13 @@ pub(super) struct LevelHud {
 /// scaled displays. On portrait screens where both cannot fit side by side,
 /// put the hardware value at the opposite vertical edge.
 fn level_rect(screen: Rect, toast_anchor: Align2) -> Option<Rect> {
+    level_rect_scaled(screen, toast_anchor, 1.0)
+}
+
+fn level_rect_scaled(screen: Rect, toast_anchor: Align2, text_factor: f32) -> Option<Rect> {
     use super::steam_skin_overlay::compute_toast_rect_in_corner;
-    if !screen.is_finite() || screen.width() < 108.0 || screen.height() < 48.0 { return None; }
+    let height = 44.0 + 18.0 * (text_factor - 1.0);
+    if !screen.is_finite() || screen.width() < 108.0 || screen.height() < height + 4.0 { return None; }
     let card = compute_toast_rect_in_corner(screen, toast_anchor, 0.0);
     let left = screen.left() + 12.0;
     let right = screen.right() - 12.0;
@@ -95,17 +100,17 @@ fn level_rect(screen: Rect, toast_anchor: Align2) -> Option<Rect> {
     } else {
         (left, (card.left() - 8.0).min(right))
     };
-    let inset = (screen.height() * 0.05).clamp(4.0, 36.0).min(screen.height() - 44.0);
+    let inset = (screen.height() * 0.05).clamp(4.0, 36.0).min(screen.height() - height);
     let (lo, hi, y) = if hi - lo >= 84.0 {
         (lo, hi, screen.top() + inset)
     } else {
-        let y = if toast_anchor.y() == egui::Align::Min { screen.bottom() - inset - 44.0 }
+        let y = if toast_anchor.y() == egui::Align::Min { screen.bottom() - inset - height }
             else { screen.top() + inset };
         (left, right, y)
     };
-    let width = (hi - lo).min(280.0);
+    let width = (hi - lo).min(280.0 * text_factor);
     let x = (screen.center().x - width * 0.5).clamp(lo, (hi - width).max(lo));
-    Some(Rect::from_min_size(pos2(x, y), vec2(width, 44.0)))
+    Some(Rect::from_min_size(pos2(x, y), vec2(width, height)))
 }
 
 impl LevelHud {
@@ -217,8 +222,13 @@ impl LevelHud {
         let (label, value, percent) = e.kind.display();
         let corner = super::system::notif_rules::live_policy().corner;
         let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
-        let screen = ctx.content_rect();
-        let bounds = self.occupied_rect(screen, anchor, now);
+        let mut screen = ctx.content_rect();
+        let text_factor = if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 };
+        if steam && let Some(footer) = crate::shell::steam_footer_safe_rect(ctx) {
+            screen.max.y = screen.bottom().min(footer.top());
+        }
+        let bounds = if text_factor == 1.0 { self.occupied_rect(screen, anchor, now) }
+            else { level_rect_scaled(screen, anchor, text_factor) };
         crate::shell::set_level_hud_exclusion(ctx, bounds);
         let Some(bounds) = bounds else { return };
         // The portrait fallback parks at the opposite edge of a top toast stack.
@@ -238,18 +248,19 @@ impl LevelHud {
                 let p = ui.painter().with_clip_rect(slot);
                 p.rect_filled(r, 22, bg.gamma_multiply(alpha));
                 let fg = fg.gamma_multiply(alpha);
-                let font = FontId::proportional(14.0);
+                let font = FontId::proportional(14.0 * text_factor);
+                let extra = size.y - 44.0;
                 let text_rect = Rect::from_min_max(r.min + vec2(16.0, 0.0),
-                    pos2(r.right() - 16.0, r.top() + 26.0));
+                    pos2(r.right() - 16.0, r.top() + 26.0 + extra));
                 let value_w = p.layout_no_wrap(value.clone(), font.clone(), fg).size().x.min(text_rect.width() * 0.56);
                 let split = text_rect.right() - value_w;
                 let left = Rect::from_min_max(text_rect.min, pos2((split - 5.0).max(text_rect.left()), text_rect.bottom()));
                 let right = Rect::from_min_max(pos2(split, text_rect.top()), text_rect.max);
-                p.with_clip_rect(slot.intersect(left)).text(r.min + vec2(16.0, 14.0),
+                p.with_clip_rect(slot.intersect(left)).text(r.min + vec2(16.0, 14.0 + extra * 0.5),
                     Align2::LEFT_CENTER, label, font.clone(), fg);
-                p.with_clip_rect(slot.intersect(right)).text(pos2(r.right() - 16.0, r.top() + 14.0),
+                p.with_clip_rect(slot.intersect(right)).text(pos2(r.right() - 16.0, r.top() + 14.0 + extra * 0.5),
                     Align2::RIGHT_CENTER, value, font, fg);
-                let bar = Rect::from_min_max(r.min + vec2(16.0, 29.0), pos2(r.right() - 16.0, r.top() + 33.0));
+                let bar = Rect::from_min_max(r.min + vec2(16.0, 29.0 + extra), pos2(r.right() - 16.0, r.top() + 33.0 + extra));
                 p.rect_filled(bar, 2, rail.gamma_multiply(alpha));
                 if let Some(pct) = percent.filter(|&p| p > 0) {
                     p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f32::from(pct) / 100.0, bar.height())), 2, fill.gamma_multiply(alpha));
@@ -305,6 +316,18 @@ mod tests {
     use crate::bigpicture::focus::Focus;
 
     fn volume(p: u8) -> Kind { Kind::Volume { percent: Some(p), muted: false, available: true } }
+
+    #[test]
+    fn w12_hardware_hud_has_room_for_each_native_text_step() {
+        let screen = Rect::from_min_size(pos2(17.0, 8.0), vec2(420.0, 460.0));
+        let mut last = 0.0;
+        for pct in [100_u8, 110, 120, 130, 140, 150] {
+            let r = level_rect_scaled(screen, Align2::RIGHT_TOP, f32::from(pct) / 100.0).unwrap();
+            assert!(screen.contains_rect(r));
+            assert!(r.height() > last);
+            last = r.height();
+        }
+    }
 
     #[test]
     fn latest_level_extends_without_stacking_and_respects_motion_and_qam() {
