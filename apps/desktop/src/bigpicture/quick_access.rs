@@ -6232,7 +6232,7 @@ fn recording_rows(
     if qa_button(rows, qa_id("recording-settings"), icons::GEAR, t!("Game Recording settings"), "", false) {
         f.app.recording_ui.cancel_unconfirmed();
         play_sound(bp, f, Cue::Confirm);
-        bp.open_recording_authorization(f.now);
+        bp.open_settings_from_qam(super::settings::GAME_RECORDING, Section::System, f.now);
         return true;
     }
     false

@@ -2037,10 +2037,6 @@ impl BigPicture {
         self.open(Page::Settings, now);
     }
 
-    pub(crate) fn open_recording_authorization(&mut self, now: f64) {
-        self.open_settings_from_qam(settings::GAME_RECORDING, quick_access::Section::System, now);
-    }
-
     pub(crate) fn open_settings_from_qam(&mut self, section: usize, return_qam: quick_access::Section, now: f64) {
         let depth = self.stack.len();
         self.open_settings_at(section, now);
