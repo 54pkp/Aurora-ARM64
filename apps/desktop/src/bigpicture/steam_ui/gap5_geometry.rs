@@ -50,7 +50,7 @@ pub(super) fn picker_metrics(
     let room_h = height - 2.0 * gutter.min((height - min_hit) * 0.5);
     let desired_w = menu.width() * unit;
     let card_w = desired_w.max(3.0 * min_hit).min(room_w);
-    let font_size = (30.0 * unit).max(16.0) * f32::from(text_pct.clamp(100, 150)) / 100.0;
+    let font_size = (30.0 * unit).max(16.0) * super::settings_paint::text_scale_factor(text_pct);
     if !font_size.is_finite() {
         return None;
     }

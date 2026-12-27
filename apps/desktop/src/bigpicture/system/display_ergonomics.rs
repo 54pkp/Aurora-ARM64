@@ -1372,6 +1372,180 @@ mod tests {
 }
 
 
+/// Persistent view state V. Text scale T remains a separate field. Unity in
+/// Auto delegates to the existing viewport/DPI algorithm rather than fixing
+/// any particular effective factor, and manual unity is a different state.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ViewScalePreference {
+    Manual(f32),
+    Auto { restore: f32 },
+}
+
+impl ViewScalePreference {
+    pub(crate) fn from_manual(value: f32) -> Option<Self> {
+        (0.85..=1.5).contains(&value).then_some(Self::Manual(value))
+    }
+
+    pub(crate) fn is_auto(self) -> bool {
+        matches!(self, Self::Auto { .. })
+    }
+
+    pub(crate) fn effective_multiplier(self) -> f32 {
+        match self { Self::Manual(value) => value, Self::Auto { .. } => 1.0 }
+    }
+
+    pub(crate) fn request_auto(self, enable: bool) -> Option<Self> {
+        match (self, enable) {
+            (Self::Manual(value), true) if Self::from_manual(value).is_some() =>
+                Some(Self::Auto { restore: value }),
+            (Self::Auto { restore }, false) => Self::from_manual(restore),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn request_manual(self, manual: f32) -> Option<Self> {
+        Self::from_manual(manual).filter(|&candidate| candidate != self)
+    }
+
+    fn valid(self) -> bool {
+        match self { Self::Manual(value) | Self::Auto { restore: value } =>
+            Self::from_manual(value).is_some() }
+    }
+}
+
+use super::accessibility::AccessibilityConfig;
+
+// This is the existing accessibility.json, not a second settings sidecar.
+// Serialise in-process edits shared by Display, QAM and Interface.
+static ACCESSIBILITY_PREFS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn accessibility_preferences_path() -> PathBuf {
+    client::store::config_dir().join("accessibility.json")
+}
+
+fn read_accessibility_preferences_at(path: &Path, allow_missing: bool) -> std::io::Result<AccessibilityConfig> {
+    use std::io::{Error, ErrorKind};
+    match std::fs::symlink_metadata(path) {
+        Err(error) if allow_missing && error.kind() == ErrorKind::NotFound => return Ok(AccessibilityConfig::default()),
+        Err(error) => return Err(error),
+        Ok(meta) if !meta.is_file() || meta.len() > 64 * 1024 =>
+            return Err(Error::new(ErrorKind::InvalidData, "invalid accessibility preference file")),
+        Ok(_) => {}
+    }
+    let config = AccessibilityConfig::from_json(&std::fs::read_to_string(path)?)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+    if config.ui_view_scale.is_some_and(|value| !value.valid()) {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid view scale preference"));
+    }
+    Ok(config)
+}
+
+pub(crate) fn view_scale_preference(
+    config: &AccessibilityConfig, legacy_manual: f32,
+) -> Option<ViewScalePreference> {
+    match config.ui_view_scale {
+        Some(value) => value.valid().then_some(value),
+        None => ViewScalePreference::from_manual(legacy_manual),
+    }
+}
+
+pub(crate) fn read_view_scale_preference(legacy_manual: f32) -> std::io::Result<ViewScalePreference> {
+    view_scale_preference(&read_accessibility_preferences_at(&accessibility_preferences_path(), true)?, legacy_manual)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid view scale preference"))
+}
+
+fn write_accessibility_confirmed(
+    path: &Path, candidate: &AccessibilityConfig,
+) -> std::io::Result<AccessibilityConfig> {
+    use std::io::{Error, ErrorKind};
+    let json = candidate.to_json_pretty().map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+    save_json_atomic_private(path, &json)?;
+    let observed = read_accessibility_preferences_at(path, false)?;
+    if &observed == candidate {
+        Ok(observed)
+    } else {
+        Err(Error::new(ErrorKind::InvalidData, "accessibility preference readback differed"))
+    }
+}
+
+fn commit_view_scale_at(
+    path: &Path, legacy_manual: f32, expected: ViewScalePreference, next: ViewScalePreference,
+) -> std::io::Result<AccessibilityConfig> {
+    use std::io::{Error, ErrorKind};
+    let _guard = ACCESSIBILITY_PREFS_WRITE.lock().map_err(|_| Error::other("accessibility store unavailable"))?;
+    let mut config = read_accessibility_preferences_at(path, true)?;
+    if !next.valid() || view_scale_preference(&config, legacy_manual) != Some(expected) {
+        return Err(Error::new(ErrorKind::WouldBlock, "view scale preference changed"));
+    }
+    if next == expected { return Ok(config); }
+    config.ui_view_scale = Some(next);
+    write_accessibility_confirmed(path, &config)
+}
+
+pub(crate) fn commit_view_scale_preference(
+    legacy_manual: f32, expected: ViewScalePreference, next: ViewScalePreference,
+) -> std::io::Result<AccessibilityConfig> {
+    commit_view_scale_at(&accessibility_preferences_path(), legacy_manual, expected, next)
+}
+
+/// Appearance writers cannot replace V or clobber a newer accessibility edit.
+pub(crate) fn commit_accessibility_appearance(
+    path: &Path, expected: &AccessibilityConfig, desired: &AccessibilityConfig,
+) -> std::io::Result<AccessibilityConfig> {
+    use std::io::{Error, ErrorKind};
+    let _guard = ACCESSIBILITY_PREFS_WRITE.lock().map_err(|_| Error::other("accessibility store unavailable"))?;
+    let observed = read_accessibility_preferences_at(path, true)?;
+    if observed != *expected || desired.ui_view_scale != expected.ui_view_scale {
+        return Err(Error::new(ErrorKind::WouldBlock, "accessibility preference changed"));
+    }
+    write_accessibility_confirmed(path, &desired.clone().sanitized())
+}
+
+#[cfg(test)]
+mod w11_view_scale_tests {
+    use super::*;
+    #[test]
+    fn w11_view_auto_round_trip_and_text_independence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accessibility.json");
+        for manual in [0.85, 1.0, 1.15, 1.3, 1.5] {
+            let source = ViewScalePreference::Manual(manual);
+            let old = read_accessibility_preferences_at(&path, true).unwrap();
+            let expected = view_scale_preference(&old, manual).unwrap();
+            let saved = commit_view_scale_at(&path, manual, expected, source).unwrap();
+            let mode = source.request_auto(true).unwrap();
+            assert_ne!(source, mode);
+            let entered = commit_view_scale_at(&path, manual, source, mode).unwrap();
+            assert_eq!(entered.ui_text_scale_pct, saved.ui_text_scale_pct);
+            assert_eq!(mode.effective_multiplier(), 1.0);
+            let mut next = entered.clone();
+            next.set_ui_text_scale_pct(if entered.ui_text_scale_pct == 150 { 100 } else { 150 });
+            assert_eq!(commit_accessibility_appearance(&path, &entered, &next).unwrap(), next);
+            assert_eq!(view_scale_preference(&read_accessibility_preferences_at(&path, true).unwrap(), 1.0), Some(mode));
+            assert!(commit_view_scale_at(&path, 1.0, source, mode).is_err());
+            let restored = mode.request_auto(false).unwrap();
+            assert_eq!(restored, source);
+            let cfg = commit_view_scale_at(&path, 1.0, mode, restored).unwrap();
+            assert_eq!(cfg.ui_view_scale, Some(source));
+            assert_eq!(cfg.ui_text_scale_pct, next.ui_text_scale_pct);
+        }
+    }
+
+    #[test]
+    fn w11_view_stale_or_corrupt_file_never_publishes_or_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accessibility.json");
+        let manual = ViewScalePreference::Manual(1.15);
+        let auto = manual.request_auto(true).unwrap();
+        std::fs::write(&path, "{malformed").unwrap();
+        assert!(commit_view_scale_at(&path, 1.15, manual, auto).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{malformed");
+        assert!(ViewScalePreference::from_manual(f32::NAN).is_none());
+        assert!(auto.request_manual(1.6).is_none());
+    }
+}
+
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn responsive_scale_restore(actual: f32, restore: Option<f32>) -> Option<f32> {
     if actual == 1.0 {

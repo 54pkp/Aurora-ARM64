@@ -147,7 +147,8 @@ fn display_save_error(actions: &mut Vec<Action>, message: &'static str, error: s
 
 pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     ensure_display_color_loaded(&mut bp.settings, ctx);
-    let _ = bp.settings.ensure_accessibility_loaded();
+    let text_pct = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
+    super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let wake_epoch = current_wake_epoch();
@@ -305,10 +306,13 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     panel_refresh::reconcile_active_game_refresh_background(f.app.state.playing);
     let saved_rate = panel_refresh::PanelRefreshStore::global().lock().ok().map(|s| s.baseline());
     bp.settings.panel_refresh_rate = saved_rate;
-    let is_120hz = saved_rate == Some(panel_refresh::OdinRefreshRate::Hz120);
+    let selected_rate = saved_rate.map(|rate| if rate == panel_refresh::OdinRefreshRate::Hz120 { 1 } else { 0 });
+    let (request, readback_after) = panel_change_snapshot();
+    let live_mode = panel_mode_readback(ctx, request.is_none(), readback_after);
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
     );
+    let refresh_note = panel_refresh_note(cal_status_text, request, live_mode.as_deref());
     let mut out = vec![
         Row::ColorPreview {
             params: preview_params,
@@ -317,12 +321,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         choice(
             "disp-refresh-rate",
             t!("Refresh rate"),
-            &format!("{} · {}", t!("Saved settings"), cal_status_text),
+            &refresh_note,
             saved_rate.map(refresh_rate_label).unwrap_or_else(|| t!("Unknown").to_owned()),
-            !is_120hz,
-            is_120hz,
+            request.is_some() || selected_rate == Some(0),
+            request.is_some() || selected_rate == Some(1),
             menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(refresh_rate_label),
-                Some(is_120hz as usize), |bp, f, _, change| {
+                selected_rate, |bp, f, _, change| {
                 let cur = panel_refresh::PanelRefreshStore::global()
                     .lock()
                     .map(|s| s.baseline())
@@ -1250,24 +1254,66 @@ pub(super) fn start_panel_cal_probe(
     rx
 }
 
-#[derive(Default)]
-struct PanelChange { pending: bool, notice: Option<String> }
+struct PanelChange {
+    requested: Option<panel_refresh::OdinRefreshRate>,
+    readback_after: Option<Instant>,
+    notice: Option<String>,
+}
 static PANEL_CHANGE: std::sync::Mutex<PanelChange> =
-    std::sync::Mutex::new(PanelChange { pending: false, notice: None });
+    std::sync::Mutex::new(PanelChange { requested: None, readback_after: None, notice: None });
 
 fn panel_change_notice(ctx: &egui::Context) -> Option<String> {
     let mut change = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-    if change.pending { ctx.request_repaint_after(Duration::from_millis(100)); }
+    if change.requested.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
     change.notice.take()
+}
+
+fn panel_change_snapshot() -> (Option<panel_refresh::OdinRefreshRate>, Option<Instant>) {
+    let change = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+    (change.requested, change.readback_after)
+}
+
+fn panel_refresh_note(calibration: &str, request: Option<panel_refresh::OdinRefreshRate>, live: Option<&str>) -> String {
+    let saved = t!("Saved settings");
+    let current = t!("Current");
+    let live = live.unwrap_or_else(|| t!("Unknown"));
+    if let Some(rate) = request {
+        format!("{saved} · {calibration}\n{}: {} · {current}: {live}",
+            t!("Requested refresh rate"), refresh_rate_label(rate))
+    } else {
+        format!("{saved} · {calibration}\n{current}: {live}")
+    }
+}
+
+fn panel_mode_readback(ctx: &egui::Context, no_request: bool, readback_after: Option<Instant>) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if no_request && dock_profile::live_dock_session() {
+        let key = Id::unique("display-live-output-snapshot");
+        return ctx.data(|d| {
+            let cache = d.get_temp::<OutputCache>(key)?;
+            if cache.pending || cache.wake_epoch != current_wake_epoch()
+                || cache.at.is_none_or(|at| at.elapsed() > Duration::from_secs(6))
+                || readback_after.is_some_and(|after| cache.began.is_none_or(|began| began < after))
+            {
+                return None;
+            }
+            let mut panels = cache.outputs.iter().filter(|output| output.id.0 == "DSI-1");
+            let (_, _, mhz) = panels.next()?.mode?;
+            if mhz == 0 || panels.next().is_some() { return None; }
+            Some(format!("{:.3} Hz", f64::from(mhz) / 1000.0))
+        });
+    }
+    let _ = (ctx, no_request, readback_after);
+    None
 }
 
 // Applying and then saving is a transaction. Do not change the saved baseline
 // on an IPC refusal, an unverified readback, or while a game owns the output.
 pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRate) {
     let mut state = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-    if state.pending || f.app.demo { return; }
+    if state.requested.is_some() || f.app.demo { return; }
     let playing = f.app.state.playing.is_some();
-    state.pending = true;
+    state.requested = Some(rate);
     drop(state);
     f.app._rt.spawn_blocking(move || {
         let result = (|| -> Result<(), String> {
@@ -1296,8 +1342,9 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
             save()
         })();
         let mut state = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-        state.pending=false;
-        state.notice=result.err();
+        state.requested = None;
+        state.readback_after = Some(Instant::now());
+        state.notice = result.err();
     });
 }
 
@@ -1306,6 +1353,8 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
 struct OutputCache {
     pending: bool,
     at: Option<Instant>,
+    began: Option<Instant>,
+    wake_epoch: u64,
     outputs: Vec<display_ergonomics::live_output::Output>,
     notice: Option<String>,
 }
@@ -1318,6 +1367,9 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
 )>) {
     use display_ergonomics::live_output;
     let key = Id::unique("display-live-output-snapshot");
+    let began = Instant::now();
+    let wake_epoch = current_wake_epoch();
+    let (_, readback_after) = panel_change_snapshot();
     let start = ctx.data_mut(|d| {
         // Keep output snapshots and explicit VRR/rotation changes outside the
         // image policy's apply/readback window.
@@ -1325,7 +1377,10 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
             return false;
         }
         let cache = d.get_temp_mut_or_default::<OutputCache>(key);
-        if cache.pending || (change.is_none() && cache.at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))) {
+        if cache.pending || (change.is_none() && cache.wake_epoch == wake_epoch
+            && cache.at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            && readback_after.is_none_or(|after| cache.began.is_some_and(|sample| sample >= after)))
+        {
             return false;
         }
         cache.pending = true;
@@ -1339,7 +1394,9 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
     f.app._rt.spawn_blocking(move || {
         let notice = change.and_then(|(id, old, new)| live_output::apply(&id,old,new).err().map(str::to_owned));
         let outputs = live_output::snapshot();
-        ctx.data_mut(|d| d.insert_temp(key,OutputCache{ pending:false, at:Some(Instant::now()), outputs, notice }));
+        ctx.data_mut(|d| d.insert_temp(key, OutputCache {
+            pending:false, at:Some(Instant::now()), began:Some(began), wake_epoch, outputs, notice,
+        }));
         ctx.request_repaint();
     });
 }
@@ -1696,6 +1753,9 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                     Ok(true) => {
                         // The separately persisted Interface size and the
                         // current responsive-mode lease are both untouched.
+                        super::super::steam_ui::settings_paint::publish_native_text_scale(
+                            ctx, bp.settings.accessibility_cfg.ui_text_scale_pct,
+                        );
                         let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                             ctx, &f.app.prefs, &bp.settings.accessibility_cfg,
                         );
@@ -1844,6 +1904,18 @@ mod refresh_subtitle_tests {
     }
 
     #[test]
+    fn w11_refresh_note_does_not_render_a_request_as_current_or_saved() {
+        let request = panel_refresh::OdinRefreshRate::Hz120;
+        let note = panel_refresh_note("calibration", Some(request), Some("59.940 Hz"));
+        assert!(note.contains("59.940 Hz"));
+        assert!(note.contains(&refresh_rate_label(request)));
+        assert!(note.contains(t!("Requested refresh rate")));
+        let unknown = panel_refresh_note("calibration", None, None);
+        assert!(unknown.contains(t!("Unknown")));
+        assert!(!unknown.contains(&refresh_rate_label(request)));
+    }
+
+    #[test]
     fn live_register_counts_are_not_refresh_rate_choices() {
         let factory = panel_refresh::PanelCalibrationStatus {
             supported: true, live_120: Some(56), live_60: Some(2006), ..Default::default()
@@ -1876,7 +1948,15 @@ pub(in crate::bigpicture) fn persist_display_color_parts(
         color_settings,
         night_mode,
     };
-    save_display_color_to_path(&path, &data)
+    save_display_color_to_path(&path, &data)?;
+    let observed: DisplayColorPersist = serde_json::from_slice(&std::fs::read(&path)?)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let mut expected = data;
+    expected.color_settings = expected.color_settings.sanitized();
+    expected.night_mode.color_temp_kelvin = expected.night_mode.clamped_kelvin();
+    if observed == expected { Ok(()) } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "display color preference readback differed"))
+    }
 }
 
 /// The live display setting is already applied. Only persistence changes the notice.
@@ -2019,7 +2099,8 @@ impl SettingsState {
         clock_hm: &str,
     ) -> color_pass::ColorPassPlan {
         ensure_display_color_loaded(self, ctx);
-        let _ = self.ensure_accessibility_loaded();
+        let text_pct = self.ensure_accessibility_loaded().ui_text_scale_pct;
+        super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
         if let Some(cfg) = ctx.data(|d| {
             d.get_temp::<display_ergonomics::NightModeConfig>(Id::unique("aurora_night_mode_config"))
         }) && cfg != self.night_mode

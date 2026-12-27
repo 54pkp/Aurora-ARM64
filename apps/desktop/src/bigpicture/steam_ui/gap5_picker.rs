@@ -23,6 +23,7 @@ use ui::{icons, widgets as w};
 pub(crate) fn unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -> Option<f32> {
     if !bp.is_steam_skin() || bp.in_game() { return None; }
     let a = bp.settings.ensure_accessibility_loaded();
+    super::settings_paint::publish_native_text_scale(ui.ctx(), a.ui_text_scale_pct);
     if a.high_contrast || a.ui_text_scale_pct > 100 { return None; }
     let u = super::gap14::reference(view, ui.ctx().pixels_per_point(), scale, true)?
         .min(view.width()/752.0).min(view.height()/178.0);
@@ -55,13 +56,13 @@ struct PickerAccess {
     contrast: bool,
     text_pct: u8,
 }
-
 impl PickerAccess {
     fn from_ui(ui: &Ui) -> Self {
-        ui.ctx().data(|d| Self {
-            contrast: d.get_temp(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false),
-            text_pct: d.get_temp(Id::unique("aurora_decky_live_scale_pct")).unwrap_or(100),
-        })
+        Self {
+            contrast: ui.ctx().data(|d| d.get_temp(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)),
+            // Native text T must not use the combined view/Decky scale.
+            text_pct: super::settings_paint::native_text_scale_pct(ui.ctx()),
+        }
     }
 }
 
@@ -328,7 +329,7 @@ pub(crate) fn show_with_title(
         }
     }
     if total > body.height() + 0.5 {
-        let h = (body.height() * body.height() / total).clamp(12.0, body.height());
+        let h = (body.height() * body.height() / total).clamp(12.0_f32.min(body.height()), body.height());
         let top = body.top() + (body.height() - h) * offset / (total - body.height());
         let right = body.right() - 2.0;
         let thumb = Rect::from_min_size(pos2(right - 3.0, top), vec2(3.0, h));
@@ -409,7 +410,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.data_mut(|data| {
             data.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true);
-            data.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 150u8);
+            data.insert_temp(Id::unique(super::super::settings_paint::NATIVE_TEXT_SCALE_KEY), 150u8);
         });
         let mut frame_output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let style = PickerAccess::from_ui(ui);
@@ -436,7 +437,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(285.0, 198.0));
         for menu in [Menu::Gyro, Menu::Proton, Menu::Language, Menu::Resolution] {
             let ctx = test_context();
-            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 150u8));
+            super::super::settings_paint::publish_native_text_scale(&ctx, 150);
             let mut focus = Focus::default();
             let origin = Id::unique("source control");
             let key = origin.with("option sheet");

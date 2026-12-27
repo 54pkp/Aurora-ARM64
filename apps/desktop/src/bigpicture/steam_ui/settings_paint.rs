@@ -9,6 +9,24 @@ use egui::{
     vec2,
 };
 
+pub(crate) const NATIVE_TEXT_SCALE_KEY: &str = "aurora_native_display_text_scale_pct";
+
+/// Keep native T independent of either the responsive viewport unit or
+/// Decky's merged zoom/high-contrast projection.
+pub(crate) fn publish_native_text_scale(ctx: &egui::Context, pct: u8) {
+    let pct = crate::bigpicture::system::accessibility::clamp_ui_text_scale_pct(pct);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(NATIVE_TEXT_SCALE_KEY), pct));
+}
+
+pub(crate) fn native_text_scale_pct(ctx: &egui::Context) -> u8 {
+    ctx.data(|data| data.get_temp::<u8>(egui::Id::unique(NATIVE_TEXT_SCALE_KEY)))
+        .unwrap_or(crate::bigpicture::system::accessibility::DEFAULT_UI_TEXT_SCALE_PCT)
+}
+
+pub(crate) fn text_scale_factor(pct: u8) -> f32 {
+    f32::from(crate::bigpicture::system::accessibility::clamp_ui_text_scale_pct(pct)) / 100.0
+}
+
 pub(crate) const CARD_GAP: f32 = 6.0;
 pub(crate) const CATEGORY_SCALE: f32 = 1.1;
 pub(crate) const CATEGORY_LINE: f32 = 22.0 * CATEGORY_SCALE;
@@ -560,10 +578,11 @@ pub(crate) fn launcher_category_content(
 pub(crate) fn launcher_category_galley(
     p: &Painter, label: &str, mut font: FontId, ink: Color32, width: f32, ink_scale: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    font.size = 16.0 * ink_scale;
+    let text_scale = text_scale_factor(native_text_scale_pct(p.ctx()));
+    font.size = 16.0 * ink_scale * text_scale;
     let mut job = LayoutJob::simple(label.to_owned(), font, ink, width.max(1.0));
     for section in &mut job.sections {
-        section.format.line_height = Some(22.0 * ink_scale);
+        section.format.line_height = Some(22.0 * ink_scale * text_scale);
         section.format.valign = egui::Align::Center;
     }
     job.wrap.max_rows = 1;
@@ -2065,4 +2084,23 @@ fn footer_blur_blends_scrolling_card_column_only_when_cards_reach_footer() {
     }).expect("short-page footer seam blur mesh");
     let max_x = short_mesh.vertices.iter().map(|v| v.pos.x).fold(0.0_f32, f32::max);
     assert!(max_x < 650.0, "short page blur should stay localized to the rail seam, got max_x={max_x}");
+}
+
+#[test]
+fn w11_native_text_metrics_consume_all_six_t_values_independent_of_decky_v() {
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for t in [100u8, 110, 120, 130, 140, 150] {
+            publish_native_text_scale(ui.ctx(), t);
+            for view in [85u8, 100, 115, 130, 150] {
+                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("aurora_decky_live_scale_pct"), view));
+                let galley = launcher_category_galley(ui.painter(), "Display", FontId::proportional(20.0),
+                    Color32::WHITE, 180.0, 1.42);
+                let scale = 1.42 * f32::from(t) / 100.0;
+                let format = &galley.job.sections[0].format;
+                assert!((format.font_id.size - 16.0 * scale).abs() < 0.005);
+                assert!((format.line_height.unwrap() - 22.0 * scale).abs() < 0.005);
+            }
+        }
+    });
 }
