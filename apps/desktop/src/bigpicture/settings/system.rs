@@ -98,6 +98,78 @@ impl SettingsClockReadback {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+pub(super) enum WifiOrigin {
+    Hidden,
+    Scan,
+    AccessPoint { bssid: String, ssid: String, security: net_diag::WifiSecurity },
+    Forget(String),
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const WIFI_SCAN_ROWS: usize = 16;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const WIFI_SAVED_ROWS: usize = 12;
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_row(key: &str) -> Id {
+    Id::unique(("bp-set-row", INTERNET, key))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_ap_key(index: usize, bssid: &str) -> String {
+    // Steam's scan-row painter consumes the current index and BSSID, not a persistent identity.
+    format!("net-wifi-ap-{index}-{bssid}")
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_saved_forget_key(index: usize, uuid: &str) -> String {
+    format!("net-wifi-saved-forget-{index}-{uuid}")
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn unique_wifi_index<T>(rows: &[T], matches: impl Fn(&T) -> bool) -> Option<usize> {
+    let mut hits = rows.iter().enumerate().filter(|(_, row)| matches(row));
+    let first = hits.next()?.0;
+    hits.next().is_none().then_some(first)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiOrigin {
+    fn ap(net: &net_diag::WifiNetwork, scan: &[net_diag::WifiNetwork]) -> Self {
+        if !bluez_manager::is_valid_mac(&net.bssid) || net.bssid == "00:00:00:00:00:00"
+            || net.bssid.eq_ignore_ascii_case("ff:ff:ff:ff:ff:ff")
+            || unique_wifi_index(scan, |n| n.bssid.eq_ignore_ascii_case(&net.bssid)).is_none()
+        { return Self::Scan; }
+        Self::AccessPoint { bssid: net.bssid.clone(), ssid: net.ssid.clone(), security: net.security }
+    }
+
+    fn forget(uuid: &str, profiles: &[net_diag::SavedWifiNetwork]) -> Self {
+        if net_diag::is_valid_nmcli_uuid(uuid)
+            && unique_wifi_index(profiles, |p| p.uuid.eq_ignore_ascii_case(uuid)).is_some()
+        { Self::Forget(uuid.to_owned()) } else { Self::Scan }
+    }
+
+    fn resolve(&self, scan: &[net_diag::WifiNetwork], profiles: &[net_diag::SavedWifiNetwork]) -> Id {
+        match self {
+            Self::Hidden => return wifi_row("net-wifi-hidden"),
+            Self::AccessPoint { bssid, ssid, security } => {
+                if let Some(i) = unique_wifi_index(scan, |n| n.bssid.eq_ignore_ascii_case(bssid))
+                    && i < WIFI_SCAN_ROWS && scan[i].ssid == *ssid && scan[i].security == *security
+                { return wifi_row(&wifi_ap_key(i, &scan[i].bssid)); }
+            }
+            Self::Forget(uuid) => {
+                if let Some(i) = unique_wifi_index(profiles, |p| p.uuid.eq_ignore_ascii_case(uuid))
+                    && i < WIFI_SAVED_ROWS
+                { return wifi_row(&wifi_saved_forget_key(i, &profiles[i].uuid)); }
+            }
+            Self::Scan => {}
+        }
+        wifi_row("net-wifi-scan")
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) enum WifiModalState {
     Connect {
         ssid: String,
@@ -108,7 +180,7 @@ pub(super) enum WifiModalState {
         active_field: u8,
         osk_open: bool,
         open_network: bool,
-        origin: Id,
+        origin: WifiOrigin,
         // A job receipt arrives asynchronously; never lose the field contents on rejection.
         submitted_at: Option<(Instant, Option<String>, bool)>,
         show_psk: bool,
@@ -117,7 +189,7 @@ pub(super) enum WifiModalState {
     ForgetConfirm {
         name: String,
         uuid: String,
-        origin: Id,
+        origin: WifiOrigin,
         /// Default `false` (Cancel-default safety).
         focus_confirm: bool,
     },
@@ -1181,7 +1253,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     osk_open: true,
                     open_network: false,
                     submitted_at: None,
-                    origin: Id::unique(("bp-set-row", INTERNET, "net-wifi-hidden")),
+                    origin: WifiOrigin::Hidden,
                     show_psk: false,
                     error: None,
                 });
@@ -1199,7 +1271,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 }),
             });
         }
-        for (idx, net) in ctrl.wifi_networks.iter().take(16).enumerate() {
+        for (idx, net) in ctrl.wifi_networks.iter().take(WIFI_SCAN_ROWS).enumerate() {
             let band = net.band.label();
             let band_part = if band.is_empty() {
                 String::new()
@@ -1219,9 +1291,9 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             let saved_uuid = net.saved_uuid.clone();
             let in_use = net.in_use;
             let signal_text = net.signal.map_or_else(|| t!("Unknown").to_owned(), |n| format!("{n}%"));
-            let origin = Id::unique(("bp-set-row", INTERNET, format!("net-wifi-ap-{idx}-{}", net.bssid).as_str()));
+            let origin = WifiOrigin::ap(net, &ctrl.wifi_networks);
             out.push(Row::Button {
-                key: format!("net-wifi-ap-{idx}-{}", net.bssid),
+                key: wifi_ap_key(idx, &net.bssid),
                 icon: icons::LINK,
                 label: format!(
                     "{} ({}{band_part} · {}{state_badge})",
@@ -1248,7 +1320,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                             active_field: 1,
                             osk_open: true,
                             open_network: false,
-                            origin,
+                            origin: origin.clone(),
                             submitted_at: None,
                             show_psk: false,
                             error: None,
@@ -1257,13 +1329,14 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 }),
             });
         }
-        for (idx, saved) in ctrl.saved_wifi.iter().take(12).enumerate() {
+        for (idx, saved) in ctrl.saved_wifi.iter().take(WIFI_SAVED_ROWS).enumerate() {
             let uuid_conn = saved.uuid.clone();
             let uuid_forget = saved.uuid.clone();
             let name_forget = saved.name.clone();
+            let origin = WifiOrigin::forget(&saved.uuid, &ctrl.saved_wifi);
             if !saved.active {
                 out.push(Row::Button {
-                    key: format!("net-wifi-saved-conn-{idx}"),
+                    key: format!("net-wifi-saved-conn-{idx}-{}", saved.uuid),
                     icon: icons::LINK,
                     label: format!("{} · {}", t!("Connect"), saved.name),
                     danger: false,
@@ -1274,7 +1347,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 });
             }
             out.push(Row::Button {
-                key: format!("net-wifi-saved-forget-{idx}"),
+                key: wifi_saved_forget_key(idx, &saved.uuid),
                 icon: icons::TRASH,
                 label: format!("{} · {}", t!("Forget"), saved.name),
                 danger: true,
@@ -1283,7 +1356,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
                         name: name_forget.clone(),
                         uuid: uuid_forget.clone(),
-                        origin: Id::unique(("bp-set-row", INTERNET, format!("net-wifi-saved-forget-{idx}").as_str())),
+                        origin: origin.clone(),
                         focus_confirm: false,
                     });
                 }),
@@ -2402,6 +2475,16 @@ fn wifi_back_layer(open: &mut bool) -> bool {
 fn wifi_field(field: u8) -> Id { Id::unique(("bp-wifi-edit", field)) }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn restore_wifi_origin(bp: &mut BigPicture, origin: &WifiOrigin) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let target = origin.resolve(&bp.sys_status.controls.wifi_networks, &bp.sys_status.controls.saved_wifi);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let target = origin.resolve(&[], &[]); // No NetworkManager controls on this host.
+    bp.settings.last_row_index = None;
+    restore_modal_origin(bp, target);
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn wifi_back(bp: &mut BigPicture) -> bool {
     let Some(mut modal) = bp.settings.wifi_modal.take() else { return false };
     let origin = match &mut modal {
@@ -2414,12 +2497,12 @@ pub(super) fn wifi_back(bp: &mut BigPicture) -> bool {
                 bp.settings.wifi_modal = Some(modal);
                 return true;
             }
-            *origin
+            origin
         }
-        WifiModalState::ForgetConfirm { origin, .. } => *origin,
+        WifiModalState::ForgetConfirm { origin, .. } => origin,
     };
     bp.osk.reset_focus();
-    restore_modal_origin(bp, origin);
+    restore_wifi_origin(bp, origin);
     true
 }
 
@@ -2499,12 +2582,14 @@ pub(super) fn show_wifi_modal(
             );
             let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
             if esc || cancel_hit.activated {
-                restore_modal_origin(bp, *origin);
+                restore_wifi_origin(bp, origin);
                 return true;
             }
             if forget_hit.activated {
                 bp.system.forget_saved_wifi(uuid.clone(), ui.ctx());
-                restore_modal_origin(bp, *origin);
+                // The worker removes the row asynchronously; do not leave a
+                // dangerous index-based fallback behind after explicit Forget.
+                restore_wifi_origin(bp, &WifiOrigin::Scan);
                 return true;
             }
         }
@@ -2527,7 +2612,7 @@ pub(super) fn show_wifi_modal(
                 *saw_busy |= ctrl.wifi_busy;
                 if !ctrl.wifi_busy && ctrl.wifi_status.is_some() && (*saw_busy || ctrl.wifi_status != *before) {
                     if ctrl.wifi_status.as_deref() == Some(format!("Connected to {ssid}").as_str()) {
-                        bp.osk.reset_focus(); restore_modal_origin(bp, *origin); return true;
+                        bp.osk.reset_focus(); restore_wifi_origin(bp, origin); return true;
                     }
                     *submitted_at = None;
                     *error = Some(t!("Could not connect. Check the network and try again.").into());
@@ -3209,8 +3294,83 @@ mod wave8_settings_tests {
     }
 
     #[test]
+    fn wifi_cancel_resolves_unique_live_rows_and_never_an_unrelated_forget() {
+        let ap = |ssid: &str, bssid: &str| net_diag::WifiNetwork {
+            ssid: ssid.into(), bssid: bssid.into(), security: net_diag::WifiSecurity::Wpa2,
+            signal: None, band: Default::default(), in_use: false, saved: false, saved_uuid: None,
+        };
+        let a = ap("A", "02:00:00:00:00:AA");
+        let b = ap("B", "02:00:00:00:00:BB");
+        let origin = WifiOrigin::ap(&a, &[a.clone(), b.clone()]);
+        let safe = wifi_row("net-wifi-scan");
+        let same_ssid = ap("A", &b.bssid);
+        let moved = ap("A", &a.bssid.to_ascii_lowercase());
+        assert_eq!(
+            origin.resolve(&[same_ssid, moved.clone()], &[]),
+            wifi_row(&wifi_ap_key(1, &moved.bssid)),
+        );
+        assert_eq!(origin.resolve(std::slice::from_ref(&b), &[]), safe);
+        assert_eq!(origin.resolve(&[a.clone(), ap("B", &moved.bssid)], &[]), safe);
+        assert_eq!(origin.resolve(&[ap("B", &a.bssid)], &[]), safe);
+        assert_eq!(
+            origin.resolve(&[net_diag::WifiNetwork { security: net_diag::WifiSecurity::Open, ..a.clone() }], &[]),
+            safe,
+        );
+        for invalid_bssid in ["--", "00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"] {
+            let invalid = [ap("A", invalid_bssid)];
+            assert_eq!(WifiOrigin::ap(&invalid[0], &invalid).resolve(&invalid, &[]), safe);
+        }
+        let mut clipped = vec![b; WIFI_SCAN_ROWS];
+        clipped.push(a);
+        assert_eq!(origin.resolve(&clipped, &[]), safe);
+
+        let profile = |uuid: &str| net_diag::SavedWifiNetwork { name: "same label".into(), uuid: uuid.into(), active: false };
+        let a = profile("00000000-0000-4000-8000-000000000001");
+        let b = profile("00000000-0000-4000-8000-000000000002");
+        let origin = WifiOrigin::forget(&a.uuid, &[a.clone(), b.clone()]);
+        assert_eq!(
+            origin.resolve(&[], &[b.clone(), a.clone()]),
+            wifi_row(&wifi_saved_forget_key(1, &a.uuid)),
+        );
+        assert_eq!(origin.resolve(&[], std::slice::from_ref(&b)), safe);
+        assert_eq!(origin.resolve(&[], &[a.clone(), a.clone()]), safe);
+        let invalid = [profile("not-a-connection-uuid")];
+        assert_eq!(WifiOrigin::forget(&invalid[0].uuid, &invalid).resolve(&[], &invalid), safe);
+        let mut clipped = vec![b; WIFI_SAVED_ROWS];
+        clipped.push(a);
+        assert_eq!(origin.resolve(&[], &clipped), safe);
+    }
+
+    #[test]
+    fn wifi_forget_back_uses_scan_when_the_profile_is_missing() {
+        let mut bp = BigPicture::default();
+        let saved = [net_diag::SavedWifiNetwork {
+            name: "fixture".into(),
+            uuid: "00000000-0000-4000-8000-000000000001".into(),
+            active: false,
+        }];
+        bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
+            name: saved[0].name.clone(),
+            uuid: saved[0].uuid.clone(),
+            origin: WifiOrigin::forget(&saved[0].uuid, &saved),
+            focus_confirm: true,
+        });
+        bp.focus.current = Some(Id::unique("bp-set-wifi-forget-confirm"));
+        bp.settings.last_row_index = Some(19);
+
+        assert!(wifi_back(&mut bp));
+        let scan = Some(wifi_row("net-wifi-scan"));
+        assert!(bp.settings.wifi_modal.is_none());
+        assert_eq!(bp.focus.current, scan);
+        assert_eq!(bp.preferred, scan);
+        assert_eq!(bp.settings.last_focus, scan);
+        assert_eq!(bp.settings.last_row_index, None);
+        assert!(!wifi_back(&mut bp));
+    }
+
+    #[test]
     fn keyboard_y_space_then_reveal_then_return_to_network() {
-        let origin = Id::unique(("bp-set-row", INTERNET, "fixture-network"));
+        let origin = wifi_row("net-wifi-scan");
         let mut bp = BigPicture::default();
         let mut secret = String::from("test");
         bp.osk.caret = secret.len();
@@ -3221,7 +3381,7 @@ mod wave8_settings_tests {
         assert!(edit.changed); assert_eq!(secret, "test ");
         bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
             security: net_diag::WifiSecurity::Wpa2, psk: secret, hidden: false, active_field: 1,
-            osk_open: true, open_network: false, origin, submitted_at: None, show_psk: false, error: None });
+            osk_open: true, open_network: false, origin: WifiOrigin::Scan, submitted_at: None, show_psk: false, error: None });
         assert!(wifi_back(&mut bp));
         let Some(WifiModalState::Connect { psk, osk_open, show_psk, .. }) = &mut bp.settings.wifi_modal else { panic!() };
         assert!(!*osk_open && !*show_psk);
@@ -3247,7 +3407,7 @@ mod wave8_settings_tests {
         let origin = Id::unique(("bp-set-row", INTERNET, "net-wifi-hidden"));
         bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
             security: net_diag::WifiSecurity::Wpa2, psk: raw.into(), hidden: true, active_field: 1,
-            osk_open: false, open_network: false, origin, submitted_at: None, show_psk: false, error: None });
+            osk_open: false, open_network: false, origin: WifiOrigin::Hidden, submitted_at: None, show_psk: false, error: None });
         wifi_retry_focus(&mut bp,1);
         assert_eq!(bp.focus.current,Some(wifi_field(1)));
         assert_eq!(bp.preferred,Some(wifi_field(1)));
