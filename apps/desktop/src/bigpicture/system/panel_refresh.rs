@@ -662,25 +662,23 @@ pub(crate) fn parse_sway_get_outputs_refresh(
     raw: &str,
     output_name: &str,
 ) -> Option<OdinRefreshRate> {
+    OdinRefreshRate::from_mhz(parse_sway_get_outputs_mhz(raw, output_name)?)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_sway_get_outputs_mhz(raw: &str, output_name: &str) -> Option<u32> {
     let root: Value = serde_json::from_str(raw).ok()?;
     let outputs = root.as_array()?;
-    for out in outputs {
-        let obj = out.as_object()?;
-        if obj.get("name").and_then(Value::as_str) != Some(output_name) {
-            continue;
-        }
-        if obj.get("active").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        let refresh_mhz = obj
-            .get("current_mode")
-            .and_then(Value::as_object)
-            .and_then(|m| m.get("refresh"))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())?;
-        return OdinRefreshRate::from_mhz(refresh_mhz);
-    }
-    None
+    let mut matching = outputs.iter().filter(|out| out["name"].as_str() == Some(output_name));
+    let out = matching.next()?;
+    if matching.next().is_some() || out["active"].as_bool() != Some(true)
+        || out["power"].as_bool() == Some(false) { return None; }
+    let mode = out["current_mode"].as_object()?;
+    if output_name == ODIN3_SWAY_OUTPUT &&
+        (mode.get("width")?.as_u64()? != u64::from(ODIN3_NATIVE_WIDTH)
+        || mode.get("height")?.as_u64()? != u64::from(ODIN3_NATIVE_HEIGHT)) { return None; }
+    let mhz = u32::try_from(mode.get("refresh")?.as_u64()?).ok()?;
+    OdinRefreshRate::from_mhz(mhz).map(|_| mhz)
 }
 
 /// Strip ANSI CSI escape sequences (`\x1b[...m`) emitted by `kscreen-doctor -o`.
@@ -789,11 +787,12 @@ pub(crate) fn probe_live_odin3_refresh_rate() -> Option<OdinRefreshRate> {
 /// validated `kscreen-doctor` fallback when running under Plasma/KWin.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_odin3_refresh_rate(rate: OdinRefreshRate) -> Result<(), &'static str> {
-    if let Some(swaysock) = resolve_swaysock() {
-        SwayRefreshApplier::odin3().apply_rate_with_socket(rate, Some(&swaysock))
-    } else {
-        KScreenDoctorRefreshApplier::odin3().apply_rate(rate)
-    }
+    let _writer = REFRESH_APPLY_LOCK.lock().map_err(|_| "panel writer unavailable")?;
+    let endpoint = BoundRefresh::open().ok_or("panel endpoint unavailable")?;
+    let previous = endpoint.probe().ok_or("current panel mode unavailable; no write")?;
+    switch_refresh(previous, rate, &mut |next| endpoint.apply(next), &mut || endpoint.probe())
+        .map(|_| ()).map_err(|_| "panel refresh not confirmed")
+
 }
 
 /// Persisted global baseline refresh rate plus optional per-game `AppId` overrides
@@ -1058,12 +1057,43 @@ fn plan_config_update(
 fn apply_platform_refresh_rate(rate: OdinRefreshRate) -> Result<(), &'static str> {
     #[cfg(target_os = "linux")]
     {
-        apply_odin3_refresh_rate(rate)
+        KScreenDoctorRefreshApplier::odin3().apply_rate(rate)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = rate;
         Err("panel refresh switching is only supported on Linux")
+    }
+}
+
+// Return a verified rollback only if the old mode is observed again.
+// A missing readback may indicate a write took effect. The bound endpoint
+// itself must still be the same one before a rollback command can be sent.
+fn restore_refresh(
+    previous: OdinRefreshRate,
+    apply: &mut impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
+    probe: &mut impl FnMut() -> Option<OdinRefreshRate>,
+) -> bool {
+    if probe() == Some(previous) { return true; }
+    let _ = apply(previous);
+    probe() == Some(previous)
+}
+
+fn switch_refresh(
+    previous: OdinRefreshRate, target: OdinRefreshRate,
+    apply: &mut impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
+    probe: &mut impl FnMut() -> Option<OdinRefreshRate>,
+) -> Result<OdinRefreshRate, PanelRefreshError> {
+    if previous == target { return Ok(target); }
+    let result = apply(target);
+    let observed = probe();
+    if result.is_ok() && observed == Some(target) { return Ok(target); }
+    if !restore_refresh(previous, apply, probe) {
+        return Err(PanelRefreshError::ApplyFailed("refresh change failed; previous mode could not be verified"));
+    }
+    match result {
+        Err(detail) => Err(PanelRefreshError::ApplyFailed(detail)),
+        Ok(()) => Err(PanelRefreshError::ReadbackMismatch { requested: target, observed }),
     }
 }
 
@@ -1075,51 +1105,30 @@ fn apply_and_persist_candidate(
     apply_hardware: bool,
     mut apply_fn: impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
     mut probe_fn: impl FnMut() -> Option<OdinRefreshRate>,
+    still_current: impl Fn() -> bool,
 ) -> Result<(PanelRefreshConfig, PanelRefreshReceipt), PanelRefreshError> {
     let (candidate, target) = plan_config_update(current, scope, request)?;
-    let mut switched_from: Option<OdinRefreshRate> = None;
+    if !still_current() { return Err(PanelRefreshError::ApplyFailed("refresh selection superseded")); }
+    let mut switched_from = None;
     let observed_live = if apply_hardware {
-        let previous = probe_fn();
-        if previous == Some(target) {
-            Some(target)
-        } else {
-            apply_fn(target).map_err(PanelRefreshError::ApplyFailed)?;
-            let observed = probe_fn();
-            if observed != Some(target) {
-                return Err(PanelRefreshError::ReadbackMismatch {
-                    requested: target,
-                    observed,
-                });
-            }
-            if let Some(prev) = previous
-                && prev != target
-            {
-                switched_from = Some(prev);
-            }
-            observed
+        let previous = probe_fn().ok_or(PanelRefreshError::ApplyFailed("current panel mode unavailable; no write"))?;
+        if !still_current() { return Err(PanelRefreshError::ApplyFailed("refresh selection superseded")); }
+        let observed = switch_refresh(previous, target, &mut apply_fn, &mut probe_fn)?;
+        if previous != target { switched_from = Some(previous); }
+        Some(observed)
+    } else { None };
+    if !still_current() {
+        if switched_from.is_some_and(|prev| !restore_refresh(prev, &mut apply_fn, &mut probe_fn)) {
+            return Err(PanelRefreshError::ApplyFailed("refresh superseded; previous mode could not be verified"));
         }
-    } else {
-        None
-    };
+        return Err(PanelRefreshError::ApplyFailed("refresh selection superseded"));
+    }
 
     if let Err(err) = save_config_verified(path, &candidate) {
         let mut detail = err.to_string();
         if let Some(prev) = switched_from {
-            match apply_fn(prev) {
-                Ok(()) => {
-                    if probe_fn() != Some(prev) {
-                        detail.push_str("; hardware rollback could not be confirmed");
-                    }
-                }
-                Err(rb_err) => {
-                    tracing::warn!(
-                        target_hz = prev.as_hz(),
-                        error = rb_err,
-                        "failed to roll back panel refresh rate after persistence error"
-                    );
-                    detail.push_str("; rollback failed: ");
-                    detail.push_str(rb_err);
-                }
+            if !restore_refresh(prev, &mut apply_fn, &mut probe_fn) {
+                detail.push_str("; hardware rollback could not be confirmed");
             }
         }
         return Err(PanelRefreshError::PersistFailed(detail));
@@ -1135,6 +1144,78 @@ fn apply_and_persist_candidate(
     ))
 }
 
+#[cfg(target_os = "linux")]
+struct BoundRefresh {
+    path: Option<PathBuf>,
+    stamp: Option<(u64, u64)>,
+}
+#[cfg(target_os = "linux")]
+impl BoundRefresh {
+    fn stamp(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let m = std::fs::symlink_metadata(path).ok()?;
+        (m.file_type().is_socket() && m.uid() == unsafe { libc::geteuid() })
+            .then_some((m.dev(), m.ino()))
+    }
+    fn open() -> Option<Self> {
+        if let Some(path) = resolve_swaysock() {
+            let stamp = Self::stamp(&path)?;
+            let uid = unsafe { libc::geteuid() };
+            let pid = parse_sway_ipc_socket_pid(path.file_name()?.to_str()?, uid)?;
+            if !is_live_sway_ipc_socket(&path, uid, pid) { return None; }
+            return Some(Self { path: Some(path), stamp: Some(stamp) });
+        }
+        // Preserve the existing nonmanaged Plasma path only. Never switch
+        // compositor after a managed Sway socket disappears.
+        (std::env::var_os("SWAYSOCK").is_none()
+            && std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1")
+            && std::env::var_os("KDE_FULL_SESSION").is_some())
+            .then_some(Self { path: None, stamp: None })
+    }
+    fn valid(&self) -> bool {
+        match &self.path {
+            Some(path) => resolve_swaysock().as_ref() == Some(path)
+                && Self::stamp(path) == self.stamp
+                && parse_sway_ipc_socket_pid(path.file_name().and_then(|n| n.to_str()).unwrap_or(""), unsafe { libc::geteuid() })
+                    .is_some_and(|pid| is_live_sway_ipc_socket(path, unsafe { libc::geteuid() }, pid)),
+            None => resolve_swaysock().is_none() && std::env::var_os("SWAYSOCK").is_none(),
+        }
+    }
+    fn probe_mhz(&self) -> Option<u32> {
+        if !self.valid() { return None; }
+        let path = self.path.as_ref()?;
+        let out = build_sway_get_outputs_command(&resolve_swaymsg_bin(), Some(path)).output().ok()?;
+        if !out.status.success() { return None; }
+        let mhz = parse_sway_get_outputs_mhz(std::str::from_utf8(&out.stdout).ok()?, ODIN3_SWAY_OUTPUT)?;
+        self.valid().then_some(mhz)
+    }
+    fn probe(&self) -> Option<OdinRefreshRate> {
+        if !self.valid() { return None; }
+        let rate = match &self.path {
+            Some(path) => {
+                let out = build_sway_get_outputs_command(&resolve_swaymsg_bin(), Some(path)).output().ok()?;
+                if !out.status.success() { return None; }
+                parse_sway_get_outputs_refresh(std::str::from_utf8(&out.stdout).ok()?, ODIN3_SWAY_OUTPUT)
+            }
+            None => probe_live_odin3_refresh_rate(),
+        };
+        self.valid().then_some(rate).flatten()
+    }
+    fn apply(&self, rate: OdinRefreshRate) -> Result<(), &'static str> {
+        if !self.valid() || self.probe().is_none() {
+            return Err("panel compositor/mode identity changed");
+        }
+        match &self.path {
+            Some(path) => SwayRefreshApplier::odin3().apply_rate_with_socket(rate, Some(path)),
+            None => apply_platform_refresh_rate(rate),
+        }
+    }
+}
+
+/// Exact current native mode frequency, not a requested preference.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_native_panel_mhz() -> Option<u32> { BoundRefresh::open()?.probe_mhz() }
+
 /// Unified, readback-verified, error-propagating entry point for persisting
 /// `panel_refresh.json` and (when `apply_hardware` is true on Linux) applying
 /// the discrete 60/120 Hz mode to Odin 3 `DSI-1`.
@@ -1145,21 +1226,45 @@ pub(crate) fn apply_and_persist_refresh_global(
     request: PanelRefreshRequest,
     apply_hardware: bool,
 ) -> Result<PanelRefreshReceipt, PanelRefreshError> {
-    let _writer = REFRESH_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    apply_and_persist_refresh_global_checked(scope, request, apply_hardware, || true)
+}
+
+pub(crate) fn apply_and_persist_refresh_global_checked(
+    scope: PanelRefreshScope, request: PanelRefreshRequest, apply_hardware: bool,
+    current_selection: impl Fn() -> bool,
+) -> Result<PanelRefreshReceipt, PanelRefreshError> {
+    let _writer = REFRESH_APPLY_LOCK.lock().map_err(|_| PanelRefreshError::StoreLockPoisoned)?;
     let (path, current) = {
-        let store = PanelRefreshStore::global()
-            .lock()
-            .map_err(|_| PanelRefreshError::StoreLockPoisoned)?;
+        let store = PanelRefreshStore::global().lock().map_err(|_| PanelRefreshError::StoreLockPoisoned)?;
         (store.path.clone(), store.config.clone())
     };
+    let still_current = || {
+        if !current_selection() { return false; }
+        if !apply_hardware { return true; }
+        let Ok(store) = PanelRefreshStore::global().lock() else { return false; };
+        #[cfg(any(test, target_os = "linux"))]
+        let active = store.last_active_app;
+        #[cfg(not(any(test, target_os = "linux")))]
+        let active: Option<u32> = None;
+        #[cfg(target_os = "linux")]
+        if active != Some(client::pads::active_game_app_id()).filter(|v| *v != 0) { return false; }
+        match scope {
+            PanelRefreshScope::Global => active.is_none_or(|id| !store.config.per_game.contains_key(&id)),
+            PanelRefreshScope::PerGame(id) => active == Some(id),
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let endpoint = if apply_hardware { Some(BoundRefresh::open().ok_or(PanelRefreshError::ApplyFailed("panel endpoint unavailable"))?) } else { None };
+    #[cfg(target_os = "linux")]
     let (candidate, receipt) = apply_and_persist_candidate(
-        &path,
-        &current,
-        scope,
-        request,
-        apply_hardware,
-        apply_platform_refresh_rate,
-        probe_live_odin3_refresh_rate,
+        &path, &current, scope, request, apply_hardware,
+        |rate| endpoint.as_ref().ok_or("panel endpoint unavailable")?.apply(rate),
+        || endpoint.as_ref()?.probe(), still_current,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let (candidate, receipt) = apply_and_persist_candidate(
+        &path, &current, scope, request, apply_hardware,
+        apply_platform_refresh_rate, probe_live_odin3_refresh_rate, still_current,
     )?;
     let mut store = PanelRefreshStore::global()
         .lock()
@@ -1242,6 +1347,7 @@ impl PanelRefreshStore {
             apply_hardware,
             apply_fn,
             probe_fn,
+            || true,
         )?;
         self.commit_verified(candidate);
         Ok(receipt)
@@ -1392,37 +1498,18 @@ pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) 
                     // one queued worker. Always converge on C in that case.
                     store.effective_rate(store.last_active_app)
                 };
-                match probe_live_odin3_refresh_rate() {
-                    Some(live) if live == rate => {
-                        tracing::info!(target_hz = rate.as_hz(), "panel already at requested mode");
-                        return;
-                    }
-                    Some(_) => {}
-                    None => {
-                        tracing::warn!("panel refresh skipped: DSI-1 mode unavailable");
-                        return;
-                    }
-                }
-                match apply_odin3_refresh_rate(rate) {
-                    Ok(()) => match probe_live_odin3_refresh_rate() {
-                        Some(observed) if observed == rate => {
-                            tracing::info!(target_hz = rate.as_hz(), "panel refresh confirmed");
-                        }
-                        observed => {
-                            tracing::warn!(
-                                target_hz = rate.as_hz(),
-                                observed_hz = ?observed.map(OdinRefreshRate::as_hz),
-                                "panel refresh readback mismatch"
-                            );
-                        }
-                    },
-                    Err(err) => {
-                        tracing::warn!(
-                            target_hz = rate.as_hz(),
-                            error = err,
-                            "panel refresh apply failed"
-                        );
-                    }
+                let Some(endpoint) = BoundRefresh::open() else { return; };
+                let Some(previous) = endpoint.probe() else {
+                    tracing::warn!("panel refresh skipped: DSI-1 mode unavailable");
+                    return;
+                };
+                let still_current = PanelRefreshStore::global().lock().is_ok_and(|store|
+                    store.effective_rate(store.last_active_app) == rate
+                        && store.last_active_app == Some(client::pads::active_game_app_id()).filter(|id| *id != 0));
+                if !still_current { return; }
+                match switch_refresh(previous, rate, &mut |next| endpoint.apply(next), &mut || endpoint.probe()) {
+                    Ok(_) => tracing::info!(target_hz = rate.as_hz(), "panel refresh confirmed"),
+                    Err(err) => tracing::warn!(%err, "panel refresh failed"),
                 }
             })
         {
@@ -1955,13 +2042,11 @@ mod w94_p02b05_refresh_tests {
                     },
                 )
                 .unwrap_err();
-            assert_eq!(
-                err,
-                PanelRefreshError::ReadbackMismatch {
-                    requested: OdinRefreshRate::Hz60,
-                    observed: bad_readback,
-                }
-            );
+            if bad_readback.is_none() {
+                assert_eq!(err, PanelRefreshError::ApplyFailed("refresh change failed; previous mode could not be verified"));
+            } else {
+                assert_eq!(err, PanelRefreshError::ReadbackMismatch { requested: OdinRefreshRate::Hz60, observed: bad_readback });
+            }
             assert_eq!(store.baseline(), OdinRefreshRate::Hz120);
             assert_eq!(read_config_from_path(&path).unwrap().baseline, OdinRefreshRate::Hz120);
         }
@@ -1996,6 +2081,31 @@ mod w94_p02b05_refresh_tests {
         assert_eq!(live.get(), Some(OdinRefreshRate::Hz120));
         assert_eq!(blocked_store.baseline(), OdinRefreshRate::Hz120);
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn w12_panel_unknown_or_partial_apply_and_stale_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel_refresh.json");
+        let store = PanelRefreshConfig::default();
+        let target = PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60);
+        assert!(apply_and_persist_candidate(&path, &store, PanelRefreshScope::Global, target,
+            true, |_| panic!("unknown old mode"), || None, || true).is_err());
+        assert!(!path.exists());
+        assert!(apply_and_persist_candidate(&path, &store, PanelRefreshScope::Global, target,
+            true, |_| panic!("superseded"), || panic!("superseded"), || false).is_err());
+        let live = Cell::new(Some(OdinRefreshRate::Hz120));
+        let mut writes = vec![];
+        let result = apply_and_persist_candidate(&path, &store, PanelRefreshScope::Global, target, true,
+            |rate| { writes.push(rate); live.set(Some(rate)); if rate == OdinRefreshRate::Hz60 { Err("lost ACK") } else { Ok(()) } },
+            || live.get(), || true);
+        assert_eq!(result.unwrap_err(), PanelRefreshError::ApplyFailed("lost ACK"));
+        assert_eq!(writes, [OdinRefreshRate::Hz60, OdinRefreshRate::Hz120]);
+        assert_eq!(live.get(), Some(OdinRefreshRate::Hz120));
+        assert!(!path.exists());
+        let duplicate = r#"[{"name":"DSI-1","active":true,"current_mode":{"width":1080,"height":1920,"refresh":60000}},
+            {"name":"DSI-1","active":true,"current_mode":{"width":1080,"height":1920,"refresh":120000}}]"#;
+        assert_eq!(parse_sway_get_outputs_refresh(duplicate, "DSI-1"), None);
     }
 
     #[test]

@@ -157,6 +157,20 @@ pub(crate) fn draw_battery_hero(
     );
 }
 
+/// The mode switch owns no state; the host retains the stable focus item.
+pub(crate) fn draw_view_mode_button(ui: &Ui, rect: Rect, clip: Rect, scale: f32, focused: bool, label: &str) {
+    let visible = rect.intersect(clip).intersect(ui.clip_rect());
+    if !primitives::rect_is_finite(rect) || !visible.is_positive() { return; }
+    let s = primitives::sanitize_scale(scale);
+    let p = ui.painter().with_clip_rect(visible);
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let face = rect.shrink2(egui::vec2(0.0, 5.0 * s));
+    p.rect_filled(face, paint::radius(2.0 * s), if focused { palette.focus_fill } else { palette.value_pill_bg });
+    let ink = if focused { egui::Color32::from_rgb(23, 27, 32) } else { SpPalette::HIGH_EMPHASIS };
+    paint::line(&p, face.center(), Align2::CENTER_CENTER, label,
+        w::font_medium(SpTypography::FIELD_LABEL * s), ink, (face.width() - 12.0 * s).max(1.0));
+}
+
 /// Read-only row kinds, using existing resolved host values and stable host IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadoutKind {

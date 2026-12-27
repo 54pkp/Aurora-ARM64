@@ -1310,29 +1310,21 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
     drop(state);
     f.app._rt.spawn_blocking(move || {
         let result = (|| -> Result<(), String> {
-            let save = || panel_refresh::PanelRefreshStore::global().lock()
-                .map_err(|_| "Panel refresh preferences unavailable.".to_owned())
-                .and_then(|mut store| saved_display::commit(&mut *store, |s| s.set_baseline(rate))
-                    .map_err(|_| t!("Could not save the display refresh rate.").to_string()));
             #[cfg(target_os = "linux")]
-            if !playing && (dock_profile::live_dock_session() || (std::env::var_os("SWAYSOCK").is_none()
-                && std::env::var_os("KDE_FULL_SESSION").is_some() && panel_refresh::probe_live_odin3_refresh_rate().is_some())) {
-                use display_ergonomics::live_output::change;
-                let probe = panel_refresh::probe_live_odin3_refresh_rate;
-                let apply = |value| panel_refresh::apply_odin3_refresh_rate(value).is_ok();
-                let previous = probe().ok_or("Current panel mode unknown; no setting applied.")?;
-                change(previous,rate,probe,apply).map_err(str::to_owned)?;
-                if let Err(error) = save() {
-                    return match change(rate,previous,probe,apply) {
-                        Ok(()) => Err(format!("{error} Previous panel mode restored.")),
-                        Err(detail) => Err(format!("{error} {detail}")),
-                    };
-                }
-                return Ok(());
-            }
-            let _ = playing;
-            // Off hardware these are saved preferences, not a successful live switch.
-            save()
+            let hardware = !playing && (dock_profile::live_dock_session()
+                || (std::env::var_os("SWAYSOCK").is_none() && std::env::var_os("KDE_FULL_SESSION").is_some()
+                    && panel_refresh::probe_live_odin3_refresh_rate().is_some()));
+            #[cfg(not(target_os = "linux"))]
+            let hardware = false;
+            panel_refresh::apply_and_persist_refresh_global_checked(
+                panel_refresh::PanelRefreshScope::Global,
+                panel_refresh::PanelRefreshRequest::Explicit(rate), hardware,
+                || {
+                    #[cfg(target_os = "linux")]
+                    if hardware && client::pads::active_game_app_id() != 0 { return false; }
+                    true
+                },
+            ).map(|_| ()).map_err(|err| err.to_string())
         })();
         let mut state = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
         state.requested = None;
