@@ -242,7 +242,6 @@ pub(crate) struct PowerModalModel {
     pub shutdown_available: bool,
     pub restart_available: bool,
     pub show_exit_big_picture: bool,
-    pub desktop_switch_available: bool,
     pub status_notes: Vec<String>,
 }
 
@@ -303,7 +302,7 @@ pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalR
     if model.show_exit_big_picture {
         nav("exit-big-picture", icons::SIGN_OUT, t!("Exit Big Picture Mode"), PowerModalItemAction::ExitBigPicture, true, false);
     }
-    nav("leave", icons::DESKTOP, t!("Switch to Desktop"), PowerModalItemAction::SwitchToDesktop, model.desktop_switch_available, true);
+    nav("leave", icons::DESKTOP, t!("Switch to Desktop"), PowerModalItemAction::SwitchToDesktop, true, true);
     nav("power-cancel", icons::BACK, t!("Cancel"), PowerModalItemAction::Back, true, false);
     rows
 }
@@ -3971,7 +3970,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
         let model = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: true, shutdown_available: true,
-            restart_available: true, show_exit_big_picture: false, desktop_switch_available: true, status_notes: Vec::new(),
+            restart_available: true, show_exit_big_picture: false, status_notes: Vec::new(),
         };
         let rows = build_power_modal_rows(&model);
         assert_eq!(rows.len(), 6);
@@ -4053,60 +4052,6 @@ mod tests {
     }
 
     #[test]
-    fn w02_power_unavailable_desktop_is_not_registered_or_activated() {
-        let ctx = egui::Context::default();
-        let screen = screen();
-        let mut focus = Focus::default();
-        let mut scroll = Scroller::default();
-        let model = PowerModalModel {
-            in_game: false, power_supported: false, sleep_available: false,
-            shutdown_available: false, restart_available: false,
-            show_exit_big_picture: false, desktop_switch_available: false,
-            status_notes: vec![t!("No trusted desktop handoff is available.").to_owned()],
-        };
-        let blocked = build_power_modal_rows(&model);
-        let desktop = blocked.iter().find(|r| r.id == menu_id("leave")).unwrap();
-        assert!(!desktop.enabled);
-        assert_eq!(desktop.trailing_value, Some(t!("Unavailable")));
-        let available = PowerModalModel { desktop_switch_available: true, ..model.clone() };
-        let mut center = Pos2::ZERO;
-        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            focus.current = Some(menu_id("leave"));
-            focus.begin(ui, None, false);
-            assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &available), (None, false));
-            center = ui.ctx().read_response(menu_id("leave")).unwrap().rect.center();
-        });
-        frame.textures_delta.clear();
-        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            focus.current = Some(menu_id("leave"));
-            focus.begin(ui, None, true);
-            assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &available),
-                (Some(PowerModalItemAction::SwitchToDesktop), false));
-        });
-        frame.textures_delta.clear();
-        // Capability disappears: stale A must not activate a replacement row.
-        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            focus.current = Some(menu_id("leave"));
-            focus.begin(ui, None, true);
-            assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &model), (None, false));
-            assert!(!focus.exists(menu_id("leave")));
-            assert_eq!(focus.current, Some(menu_id("power-cancel")));
-        });
-        frame.textures_delta.clear();
-        for pressed in [true, false] {
-            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
-                events: vec![egui::Event::PointerMoved(center), egui::Event::PointerButton {
-                    pos: center, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-                }], ..Default::default() }, |ui| {
-                    focus.begin(ui, None, false);
-                    assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &model), (None, false));
-                    assert!(!focus.exists(menu_id("leave")));
-            });
-            frame.textures_delta.clear();
-        }
-    }
-
-    #[test]
     fn s07_10_power_lists_only_implemented_commands_and_defaults_to_sleep() {
         use PowerModalItemAction::*;
         let model = PowerModalModel {
@@ -4116,7 +4061,7 @@ mod tests {
             shutdown_available: true,
             restart_available: true,
             show_exit_big_picture: false,
-            desktop_switch_available: true, status_notes: Vec::new(),
+            status_notes: Vec::new(),
         };
         let rows = build_power_modal_rows(&model);
         assert_eq!(rows.iter().map(|row| row.action).collect::<Vec<_>>(), [
@@ -4161,7 +4106,7 @@ mod tests {
         let model = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: true,
             shutdown_available: true, restart_available: true,
-            show_exit_big_picture: true, desktop_switch_available: true, status_notes: Vec::new(),
+            show_exit_big_picture: true, status_notes: Vec::new(),
         };
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
@@ -4190,7 +4135,7 @@ mod tests {
         let model = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: true,
             shutdown_available: true, restart_available: true,
-            show_exit_big_picture: false, desktop_switch_available: true, status_notes: Vec::new(),
+            show_exit_big_picture: false, status_notes: Vec::new(),
         };
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -4227,7 +4172,7 @@ mod tests {
         let model = PowerModalModel {
             in_game: true, power_supported: true, sleep_available: true,
             shutdown_available: true, restart_available: true,
-            show_exit_big_picture: true, desktop_switch_available: true, status_notes: Vec::new(),
+            show_exit_big_picture: true, status_notes: Vec::new(),
         };
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -4252,7 +4197,7 @@ mod tests {
         let model = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: true,
             shutdown_available: true, restart_available: true,
-            show_exit_big_picture: true, desktop_switch_available: true, status_notes: Vec::new(),
+            show_exit_big_picture: true, status_notes: Vec::new(),
         };
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
@@ -4276,7 +4221,7 @@ mod tests {
         use super::super::super::paint;
         let model = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: true,
-            shutdown_available: true, restart_available: true, show_exit_big_picture: true, desktop_switch_available: true, status_notes: Vec::new(),
+            shutdown_available: true, restart_available: true, show_exit_big_picture: true, status_notes: Vec::new(),
         };
         let rows = build_power_modal_rows(&model);
         let rect = Rect::from_min_size(pos2(4.0, 8.0), vec2(240.0, 48.0));
@@ -4338,7 +4283,7 @@ mod tests {
         let model = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: false,
             shutdown_available: false, restart_available: true, show_exit_big_picture: false,
-            desktop_switch_available: true, status_notes: vec![t!("Unavailable").to_owned()],
+            status_notes: vec![t!("Unavailable").to_owned()],
         };
         let mut frame = |dir, accept, active| {
             let mut result = ((None, false), false, None);
@@ -5497,7 +5442,7 @@ mod tests {
             shutdown_available: true,
             restart_available: true,
             show_exit_big_picture: false,
-            desktop_switch_available: true, status_notes: Vec::new(),
+            status_notes: Vec::new(),
         };
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();

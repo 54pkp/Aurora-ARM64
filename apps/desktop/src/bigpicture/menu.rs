@@ -355,7 +355,6 @@ pub struct Menu {
     steam_power_origin: SteamPowerOrigin,
     // Do not steal a user-selected row when the capability probe completes.
     power_focus_touched: bool,
-    power_opener: Option<Id>,
     cancelled: bool,
     parent_focus: Option<Id>,
     navigated: bool,
@@ -400,7 +399,6 @@ impl Menu {
             desktop_switch: None,
             steam_power_origin: SteamPowerOrigin::None,
             power_focus_touched: false,
-            power_opener: None,
             cancelled: false,
             parent_focus: None,
             navigated: false,
@@ -465,7 +463,6 @@ impl Menu {
         { self.game_windows = RunningWindowMenu::default(); }
         self.view = view;
         self.power_focus_touched = false;
-        self.power_opener = None;
         self.focus = Focus::default();
         self.focus.current = Some(view.default_item());
         self.scroll = Scroller::default();
@@ -485,21 +482,7 @@ impl Menu {
 
     fn open_action_view(&mut self, view: View, steam_skin: bool) {
         let from_power = steam_skin && self.view == View::Power && matches!(view, View::ConfirmSystem(_));
-        let opener = if self.view == View::Power {
-            match view {
-                View::ConfirmDesktop => Some(menu_id(if steam_skin { "leave" } else { "managed-desktop" })),
-                View::ConfirmSignOut => Some(menu_id("signout")),
-                View::ConfirmQuit => Some(menu_id("quit")),
-                View::ConfirmLeave { from_power: true } => Some(menu_id(
-                    if steam_skin && self.focus.current == Some(menu_id("exit-big-picture")) {
-                        "exit-big-picture"
-                    } else { "leave" }
-                )),
-                _ => None,
-            }
-        } else { None };
         self.set_view(view);
-        self.power_opener = opener;
         if from_power {
             self.steam_power_origin = SteamPowerOrigin::InlineConfirmation;
         }
@@ -549,10 +532,6 @@ impl Menu {
                     _ => menu_id("system"),
                 };
                 (default_parent, Some(row))
-            }
-            View::Power => (default_parent, Some(menu_id("power"))),
-            View::ConfirmDesktop | View::ConfirmSignOut | View::ConfirmQuit | View::ConfirmLeave { from_power: true } => {
-                (default_parent, self.power_opener)
             }
             _ => (default_parent, None),
         };
@@ -1520,13 +1499,11 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &
         if footer_exit(rows, true) {
             return Some(MenuAction::Leave);
         }
-        return rows.menu_button(menu_id("back"), icons::BACK, t!("Back"), "", false).then_some(MenuAction::Cancel);
+        return rows.menu_button(menu_id("back"), icons::BACK, t!("Back"), "", false).then_some(MenuAction::View(View::Main));
     }
     let mut action = None;
     if managed && rows.menu_button(menu_id("managed-desktop"), icons::DESKTOP, t!("Switch to Desktop"), "", false) {
         action = Some(MenuAction::View(View::ConfirmDesktop));
-    } else if !managed && managed_desktop_session() {
-        rows.note(t!("No trusted desktop handoff is available."));
     }
     let fullscreen = if windowed { t!("Off") } else { t!("On") };
     for (key, icon, label, danger, result) in [
@@ -1556,7 +1533,7 @@ fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &
     }
     for (key, icon, label, danger, result) in [
         ("quit", icons::POWER, t!("Quit Aurora"), true, MenuAction::View(View::ConfirmQuit)),
-        ("back", icons::BACK, t!("Back"), false, MenuAction::Cancel),
+        ("back", icons::BACK, t!("Back"), false, MenuAction::View(View::Main)),
     ] {
         if rows.menu_button(menu_id(key), icon, label, "", danger) {
             action = Some(result);
@@ -2018,28 +1995,10 @@ fn map_main_menu_target(
     }
 }
 
-fn managed_desktop_session() -> bool {
-    std::env::var_os("AURORA_SESSION_HANDOFF").is_some()
-        || std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
-}
-
-// The advertised row and dispatched navigation use the same checked capability.
-// A managed session never falls back to the unmanaged viewport action.
-fn desktop_switch_intent(managed_session: bool, trusted_target: bool) -> Option<MenuAction> {
-    if trusted_target {
-        Some(MenuAction::View(View::ConfirmDesktop))
-    } else if managed_session {
-        None
-    } else {
-        Some(MenuAction::View(View::ConfirmLeave { from_power: true }))
-    }
-}
-
 fn steam_power_model(
     in_game: bool,
     power: &PowerStatus,
     show_exit_big_picture: bool,
-    desktop_switch_available: bool,
 ) -> steam_ui::modals::PowerModalModel {
     // Reuse the confirmation capability gate: no in-flight, unavailable,
     // or indeterminate request can become a focusable host action.
@@ -2062,9 +2021,6 @@ fn steam_power_model(
     } else if power.supported && (power.loading || power.capabilities.is_none()) {
         notes.push(t!("Checking what system power actions are available…").to_owned());
     }
-    if !in_game && !desktop_switch_available {
-        notes.push(t!("No trusted desktop handoff is available.").to_owned());
-    }
     steam_ui::modals::PowerModalModel {
         in_game,
         power_supported: power.supported,
@@ -2072,7 +2028,6 @@ fn steam_power_model(
         shutdown_available: host_available(PowerAction::ShutDown),
         restart_available: host_available(PowerAction::Restart),
         show_exit_big_picture,
-        desktop_switch_available,
         status_notes: notes,
     }
 }
@@ -2120,8 +2075,7 @@ fn show_steam_modal(
             let show_exit_big_picture = std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
                 && !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("gamescope"))
                 && std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1");
-            let desktop_intent = desktop_switch_intent(managed_desktop_session(), managed);
-            let model = steam_power_model(bp.in_game(), power, show_exit_big_picture, desktop_intent.is_some());
+            let model = steam_power_model(bp.in_game(), power, show_exit_big_picture);
             menu.prepare_steam_power_focus(&model, dir, press);
             let prior_focus = menu.focus.current;
             let (item, dismissed) = steam_ui::modals::draw_power_modal(
@@ -2146,13 +2100,11 @@ fn show_steam_modal(
                 // Direct host rows still pass through the ConfirmSystem
                 // review page; nothing executes from the Power modal.
                 PowerModalItemAction::ConfirmSystem(action) => Some(MenuAction::View(View::ConfirmSystem(action))),
-                PowerModalItemAction::SwitchToDesktop => {
-                    // Pointer and controller select the same stable opener.
-                    if desktop_intent.is_some() { menu.focus.current = Some(menu_id("leave")); }
-                    desktop_intent
-                }
-                PowerModalItemAction::ExitBigPicture => {
-                    menu.focus.current = Some(menu_id("exit-big-picture"));
+                PowerModalItemAction::SwitchToDesktop if managed => Some(MenuAction::View(View::ConfirmDesktop)),
+                // Preserve the pre-existing Big Picture UI action in unmanaged sessions.
+                // It must never dispatch the managed executable.
+                PowerModalItemAction::SwitchToDesktop if std::env::var_os("AURORA_SESSION_HANDOFF").is_some() => None,
+                PowerModalItemAction::SwitchToDesktop | PowerModalItemAction::ExitBigPicture => {
                     Some(MenuAction::View(View::ConfirmLeave { from_power: true }))
                 }
                 PowerModalItemAction::ChangeAccount => Some(MenuAction::View(View::ConfirmSignOut)),
@@ -2398,45 +2350,6 @@ fn steam_confirm_intent(
             && (outcome.confirm_clicked_primary || (pressed_on_confirm && outcome.confirm_focused)))
             .then_some(intent)
     }
-}
-
-#[cfg(test)]
-#[test]
-fn w02_power_desktop_capability_and_parent_restore_use_safe_navigation_only() {
-    assert!(desktop_switch_intent(true, false).is_none());
-    assert!(matches!(desktop_switch_intent(true, true), Some(MenuAction::View(View::ConfirmDesktop))));
-    assert!(matches!(desktop_switch_intent(false, false),
-        Some(MenuAction::View(View::ConfirmLeave { from_power: true }))));
-    let power = PowerStatus::default();
-    let blocked = steam_power_model(false, &power, false, false);
-    assert!(!blocked.desktop_switch_available);
-    assert!(blocked.status_notes.iter().any(|n| n.as_str() == t!("No trusted desktop handoff is available.")));
-    for (steam, confirm, opener) in [
-        (true, View::ConfirmDesktop, "leave"),
-        (false, View::ConfirmDesktop, "managed-desktop"),
-        (true, View::ConfirmSignOut, "signout"),
-        (false, View::ConfirmSignOut, "signout"),
-        (true, View::ConfirmLeave { from_power: true }, "exit-big-picture"),
-        (false, View::ConfirmLeave { from_power: true }, "leave"),
-    ] {
-        let mut menu = Menu::new(0.0);
-        menu.nav_sounds = false;
-        menu.open_action_view(View::Power, steam);
-        menu.focus.current = Some(menu_id(opener));
-        menu.open_action_view(confirm, steam);
-        assert_eq!(menu.focus.current, Some(menu_id("cancel")));
-        assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
-        assert_eq!(menu.view, View::Power);
-        assert_eq!(menu.focus.current, Some(menu_id(opener)));
-        let _ = menu.input(&[(Press::B, false)], 2.0);
-        assert_eq!(menu.view, View::Main);
-        assert_eq!(menu.focus.current, Some(menu_id("power")));
-    }
-    let mut unbound = Menu::new(0.0);
-    unbound.set_view(View::ConfirmDesktop);
-    assert!(unbound.leave_to_parent());
-    assert_eq!(unbound.view, View::Power);
-    assert_eq!(unbound.focus.current, Some(menu_id("power-cancel")));
 }
 
 #[cfg(test)]
@@ -3416,7 +3329,7 @@ mod power_tests {
         let loading = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: false,
             shutdown_available: false, restart_available: false,
-            show_exit_big_picture: false, desktop_switch_available: true, status_notes: Vec::new(),
+            show_exit_big_picture: false, status_notes: Vec::new(),
         };
         let ready = PowerModalModel { sleep_available: true, ..loading.clone() };
         let mut m = Menu::new(0.0);
@@ -3546,7 +3459,7 @@ mod power_tests {
     fn w07_steam_power_back_candidate_is_focusable_only_with_a_fresh_capability() {
         let action = PowerAction::Restart;
         for (status, in_game, can_restore) in w07_power_back_snapshots() {
-            let model = steam_power_model(in_game, &status, false, true);
+            let model = steam_power_model(in_game, &status, false);
             let rows = steam_ui::modals::build_power_modal_rows(&model);
             assert!(!rows.iter().any(|row| row.id == menu_id("system")));
             assert!(rows.iter().any(|row| row.id == menu_id("leave") && row.enabled));
@@ -3567,7 +3480,7 @@ mod power_tests {
             assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
 
             let ctx = egui::Context::default();
-            let model = steam_power_model(in_game, &status, false, true);
+            let model = steam_power_model(in_game, &status, false);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
                 |ui| {
@@ -4293,7 +4206,7 @@ mod power_tests {
             shutdown_available: true,
             restart_available: true,
             show_exit_big_picture: false,
-            desktop_switch_available: true, status_notes: Vec::new(),
+            status_notes: Vec::new(),
         };
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(full), ..Default::default() },

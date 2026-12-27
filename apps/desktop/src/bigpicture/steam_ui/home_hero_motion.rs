@@ -234,12 +234,6 @@ impl Scene {
         self.selection = Some((id, index));
     }
 
-    fn backdrop_uri(&self, picked: Option<String>) -> Option<String> {
-        // Keep the displayed texture hot in Home's bounded cache. Rapid
-        // pending choices must not evict the texture we still draw.
-        self.active.as_ref().map(|a| a.uri.clone()).or(picked)
-    }
-
     fn present(&mut self, next: Option<Art>, pending: bool, now: f64, moving: bool) {
         if !moving {
             self.inactive = None;
@@ -252,8 +246,10 @@ impl Scene {
                 self.transition_direction = self.direction;
             }
             self.active = Some(next);
-        } else if !pending {
-            // Preserve resident art while loading, even for a snap swap.
+        } else if !pending
+            || (!moving
+                && self.active.as_ref().map(|a| a.app) != self.selection.map(|(app, _)| app))
+        {
             self.active = None;
             self.inactive = None;
         }
@@ -516,7 +512,7 @@ pub(super) fn paint(
         }
         scene.preloaded = preload;
     }
-    let uri = scene.backdrop_uri(picked);
+    let uri = picked.or_else(|| scene.active.as_ref().map(|a| a.uri.clone()));
     ui.ctx().data_mut(|d| d.insert_temp(key(), scene));
     uri
 }
@@ -587,41 +583,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn home_hero_reduced_motion_keeps_resident_art_until_ready() {
-        let art = |app| Art {
-            app,
-            uri: format!("fixture:{app}"),
-            texture: SizedTexture {
-                id: egui::TextureId::User(u64::from(app)),
-                size: vec2(320.0, 160.0),
-            },
-            _owner: None,
-        };
-        let mut scene = Scene::default();
-        scene.select(11, 0, 0.0);
-        scene.present(Some(art(11)), false, 0.0, false);
-
-        scene.select(22, 1, 0.1);
-        scene.present(None, true, 0.1, false);
-        assert_eq!(scene.active.as_ref().map(|a| a.app), Some(11));
-        assert!(scene.inactive.is_none());
-
-        // An interrupted selection must not blank the already-visible image.
-        scene.select(33, 2, 0.15);
-        scene.present(None, true, 0.15, false);
-        assert_eq!(scene.active.as_ref().map(|a| a.app), Some(11));
-        assert_eq!(scene.backdrop_uri(Some("fixture:33".into())).as_deref(), Some("fixture:11"));
-
-        scene.present(Some(art(33)), false, 0.2, false);
-        assert_eq!(scene.active.as_ref().map(|a| a.app), Some(33));
-        assert!(scene.inactive.is_none(), "ready swaps without animation");
-
-        scene.select(44, 3, 0.25);
-        scene.present(None, false, 0.3, false);
-        assert!(scene.active.is_none(), "terminal failures still clear");
     }
 
     #[test]
