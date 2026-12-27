@@ -1,0 +1,46 @@
+//! Idle tracking for the connected reader instance. No persistent hardware
+//! policy lives here: an idle polling tier is not a controller power-off.
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct Activity {
+    last_input: Option<Instant>,
+}
+
+impl Activity {
+    pub fn observe(&mut self, now: Instant, active: bool) {
+        if active {
+            self.last_input = Some(now);
+        }
+    }
+
+    pub fn last_input(&self) -> Option<Instant> {
+        self.last_input
+    }
+
+    pub fn is_recent(&self, now: Instant, duration: Duration) -> bool {
+        self.last_input.is_some_and(|last| now.saturating_duration_since(last) < duration)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w08_k6_idle_is_per_instance_and_reconnect_starts_without_old_timer() {
+        let now = Instant::now();
+        let limit = Duration::from_millis(250);
+        let mut first = Activity::default();
+        let mut twin = Activity::default();
+        first.observe(now, true);
+        twin.observe(now, false);
+        assert!(first.is_recent(now + limit / 2, limit));
+        assert!(!twin.is_recent(now + limit / 2, limit));
+        assert!(!first.is_recent(now + limit, limit));
+        twin.observe(now + limit, true);
+        assert!(twin.is_recent(now + limit, limit));
+        let replacement = Activity::default();
+        assert!(!replacement.is_recent(now + limit, limit));
+    }
+}

@@ -161,11 +161,109 @@ impl RumbleConfig {
 pub enum PulseFeedback { Requested, DriverAccepted, NotDelivered }
 
 impl PulseFeedback {
-    #[cfg(not(windows))]
     pub(super) fn observed(self, elapsed: std::time::Duration) -> Option<Self> {
         if elapsed.as_secs() >= 8 { return None; }
         Some(if self == Self::Requested && elapsed.as_secs() >= 2 { Self::NotDelivered } else { self })
     }
+}
+
+/// Queue one bounded pulse and one receipt per live connection, not per
+/// hardware model. The stamp also fences late driver completion callbacks.
+pub(super) type PulseStamp = u64;
+
+#[derive(Default)]
+pub(super) struct InstancePulses {
+    entries: std::collections::BTreeMap<String, PulseEntry>,
+    sequence: PulseStamp,
+}
+struct PulseEntry {
+    stamp: PulseStamp,
+    created: std::time::Instant,
+    state: PulseFeedback,
+    queued: bool,
+}
+impl InstancePulses {
+    pub fn request(&mut self, id: &str, now: std::time::Instant) -> bool {
+        self.entries.retain(|_, entry| now.saturating_duration_since(entry.created).as_secs() < 8);
+        if self.entries.get(id).is_some_and(|entry| {
+            now.saturating_duration_since(entry.created).as_millis() < 350
+        }) || (self.entries.len() >= 32 && !self.entries.contains_key(id)) {
+            return false;
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        self.entries.insert(id.to_owned(), PulseEntry {
+            stamp: self.sequence, created: now, state: PulseFeedback::Requested, queued: true,
+        });
+        true
+    }
+
+    pub fn take(&mut self, now: std::time::Instant) -> std::collections::BTreeMap<String, PulseStamp> {
+        self.entries.iter_mut().filter_map(|(id, entry)| {
+            if !std::mem::take(&mut entry.queued) { return None; }
+            if now.saturating_duration_since(entry.created).as_secs() >= 2 {
+                entry.state = PulseFeedback::NotDelivered;
+                return None;
+            }
+            Some((id.clone(), entry.stamp))
+        }).collect()
+    }
+
+    pub fn cancel(&mut self, id: &str) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.queued = false;
+            if entry.state == PulseFeedback::Requested {
+                entry.state = PulseFeedback::NotDelivered;
+            }
+        }
+    }
+
+    pub fn active(&self, stamp: PulseStamp, now: std::time::Instant) -> bool {
+        self.entries.values().any(|entry| entry.stamp == stamp
+            && entry.state == PulseFeedback::Requested
+            && now.saturating_duration_since(entry.created).as_secs() < 2)
+    }
+
+    pub fn record(&mut self, stamp: PulseStamp, success: bool, now: std::time::Instant) {
+        if self.active(stamp, now)
+            && let Some(entry) = self.entries.values_mut().find(|entry| entry.stamp == stamp)
+        {
+            entry.state = if success { PulseFeedback::DriverAccepted } else { PulseFeedback::NotDelivered };
+        }
+    }
+
+    pub fn feedback(&self, id: &str, now: std::time::Instant) -> Option<PulseFeedback> {
+        let entry = self.entries.get(id)?;
+        entry.state.observed(now.saturating_duration_since(entry.created))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w08_k6_identify_routes_by_connection_and_ignores_cancelled_late_receipt() {
+    use PulseFeedback::{DriverAccepted, NotDelivered, Requested};
+    let now = std::time::Instant::now();
+    let mut queue = InstancePulses::default();
+    assert!(queue.request("sdl-dual-1", now));
+    assert!(queue.request("sdl-dual-2", now));
+    assert!(!queue.request("sdl-dual-2", now));
+    let batch = queue.take(now);
+    assert_eq!(batch.len(), 2);
+    assert!(queue.take(now).is_empty());
+    let mut recorded = Vec::new();
+    queue.cancel("sdl-dual-1");
+    for (id, stamp) in batch {
+        if queue.active(stamp, now) {
+            recorded.push(id.clone()); // recorder driver, never SDL/evdev
+            queue.record(stamp, true, now);
+        } else {
+            queue.record(stamp, true, now); // simulate a late completion
+        }
+    }
+    assert_eq!(recorded, vec!["sdl-dual-2"]);
+    assert_eq!(queue.feedback("sdl-dual-1", now), Some(NotDelivered));
+    assert_eq!(queue.feedback("sdl-dual-2", now), Some(DriverAccepted));
+    assert!(queue.request("sdl-dual-3", now)); // same model, new instance
+    assert_eq!(queue.feedback("sdl-dual-3", now), Some(Requested));
 }
 
 // ------------------------------------------------------------------ Thumbstick LED Preset

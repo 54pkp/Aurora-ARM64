@@ -30,6 +30,7 @@ pub mod reorder;
 pub mod templates;
 pub mod chords;
 pub mod haptics;
+mod idle;
 mod sdl_mapping;
 
 pub(crate) use sdl_mapping::repair_sdl_mapping_line;
@@ -1254,56 +1255,62 @@ fn build_live_input_runtime(
 
 /// A real angular velocity frame, not a synthesized zero from an absent IMU.
 #[derive(Clone, Copy)]
-struct GyroPadFrame {
-    config: gyro::GyroConfig,
-    corrected_deg_s: [f32; 3],
-    touch: bool,
+/// Resolve the game's explicit value before checking Off; the physical
+/// per-device enable gate still wins over all profiles.
+fn effective_gyro_config(
+    enabled: bool,
+    mut config: gyro::GyroConfig,
+    game: Option<&crate::input_config::GameControllerRuntimeConfig>,
+) -> Option<gyro::GyroConfig> {
+    if !enabled { return None; }
+    if let Some(game) = game {
+        use crate::input_config::GyroBehaviorMode;
+        config.behavior = match game.gyro_behavior {
+            GyroBehaviorMode::Off => gyro::GyroBehavior::Off,
+            GyroBehaviorMode::AsRightStick => gyro::GyroBehavior::AsRightStick,
+            GyroBehaviorMode::AsMouse => gyro::GyroBehavior::AsMouse,
+        };
+    }
+    config.behavior.is_enabled().then_some(config)
 }
 
-impl GyroPadFrame {
-    fn capture(
-        enabled: bool, raw_deg_s: Option<[f32; 3]>, bias: gyro::GyroBias, touch: bool,
-        game: Option<&crate::input_config::GameControllerRuntimeConfig>,
-    ) -> Option<Self> {
-        if !enabled { return None; }
-        let rate = raw_deg_s.filter(|r| r.iter().all(|x| x.is_finite()))?;
-        let mut config = gyro_config();
-        if !config.behavior.is_enabled() { return None; }
-        if let Some(g) = game {
-            use crate::input_config::GyroBehaviorMode;
-            config.behavior = match g.gyro_behavior {
-                GyroBehaviorMode::Off => return None,
-                GyroBehaviorMode::AsRightStick => gyro::GyroBehavior::AsRightStick,
-                GyroBehaviorMode::AsMouse => gyro::GyroBehavior::AsMouse,
-            };
+fn apply_gyro_to_pad(output: Option<gyro::GyroOutput>, live: &mut LiveInput) {
+    match output {
+        Some(gyro::GyroOutput::RightStick { x, y }) => {
+            live.rx = (live.rx + x).clamp(-1.0, 1.0);
+            live.ry = (live.ry + y).clamp(-1.0, 1.0);
         }
-        Some(Self { config, corrected_deg_s: apply_gyro_bias(rate, bias), touch })
+        Some(gyro::GyroOutput::LeftStick { x, y }) => {
+            live.lx = (live.lx + x).clamp(-1.0, 1.0);
+            live.ly = (live.ly + y).clamp(-1.0, 1.0);
+        }
+        Some(gyro::GyroOutput::Dpad(dpad)) => {
+            // Physical directions win on their own axis.
+            let bits = dpad.to_xinput_bits();
+            if live.buttons & 0x03 == 0 { live.buttons |= bits & 0x03; }
+            if live.buttons & 0x0c == 0 { live.buttons |= bits & 0x0c; }
+        }
+        _ => {} // Relative output never enters a gamepad report.
     }
+}
 
-    fn apply(self, live: &mut LiveInput) {
-        // No configured physical binding exists for ButtonHold; never invent one.
-        let trigger = gyro::GyroTriggerState::from_live_input(live, self.touch, 0);
-        let processor = gyro::GyroProcessor::new(self.config, true);
-        match processor.step(self.corrected_deg_s, trigger, 0.0) {
-            gyro::GyroOutput::RightStick { x, y } => {
-                live.rx = (live.rx + x).clamp(-1.0, 1.0);
-                live.ry = (live.ry + y).clamp(-1.0, 1.0);
-            }
-            gyro::GyroOutput::LeftStick { x, y } => {
-                live.lx = (live.lx + x).clamp(-1.0, 1.0);
-                live.ly = (live.ly + y).clamp(-1.0, 1.0);
-            }
-            gyro::GyroOutput::Dpad(dpad) => {
-                // Physical directions win on their own axis.
-                let bits = dpad.to_xinput_bits();
-                if live.buttons & 0x03 == 0 { live.buttons |= bits & 0x03; }
-                if live.buttons & 0x0c == 0 { live.buttons |= bits & 0x0c; }
-            }
-            // A gamepad report has no mouse channel. Do not inject system input.
-            gyro::GyroOutput::Inactive | gyro::GyroOutput::NoImuSensor
-                | gyro::GyroOutput::MouseDelta { .. } => {}
-        }
-    }
+fn gyro_trigger(
+    triggers: [i16; 2],
+    paddles: PaddleSample,
+    cal: &PadCalibration,
+    ergo: &haptics::ControllerErgonomicsProfile,
+    game: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    touch: bool,
+) -> gyro::GyroTriggerState {
+    let cal = cal.clamped();
+    let curve = game.map(|g| g.trigger_curve);
+    let [lt, rt] = triggers.map(|v| (v.max(0) as f32 / 32767.0).clamp(0.0, 1.0));
+    gyro::GyroTriggerState::from_live_input(&LiveInput {
+        lt: apply_trigger_ergonomics(lt, cal.trigger_threshold, ergo.left_trigger, curve),
+        rt: apply_trigger_ergonomics(rt, cal.trigger_threshold, ergo.right_trigger, curve),
+        paddles: paddles.physical,
+        ..Default::default()
+    }, touch, 0) // ButtonHold has no binding; never invent one.
 }
 
 /// Build a [`crate::vpad::VirtualPadState`] applying calibration, ergonomics stick curves,
@@ -1318,12 +1325,10 @@ fn build_virtual_pad_state(
     ergo: &haptics::ControllerErgonomicsProfile,
     game_cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
     paddle_mapping: Option<reorder::PaddleMapping>,
-    gyro_frame: Option<GyroPadFrame>,
+    gyro_output: Option<gyro::GyroOutput>,
 ) -> crate::vpad::VirtualPadState {
     let c = cal.clamped();
-    let sample = paddles.into();
-    let paddles = sample.physical;
-    let effective = sample.effective;
+    let effective = paddles.into().effective;
     let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(effective));
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
@@ -1342,19 +1347,14 @@ fn build_virtual_pad_state(
     let rt = apply_trigger_ergonomics(raw_rt, c.trigger_threshold, ergo.right_trigger, game_trig);
     let to_i16 = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
     let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8;
-    let (buttons, lx, ly, rx, ry) = if let Some(frame) = gyro_frame.filter(|_| c.gyro_enabled) {
-        let mut live = LiveInput { buttons: mapped_buttons, paddles, lt, rt, lx, ly, rx, ry, ..Default::default() };
-        frame.apply(&mut live);
-        (live.buttons, live.lx, live.ly, live.rx, live.ry)
-    } else {
-        (mapped_buttons, lx, ly, rx, ry)
-    };
+    let mut live = LiveInput { buttons: mapped_buttons, lt, rt, lx, ly, rx, ry, ..Default::default() };
+    if c.gyro_enabled { apply_gyro_to_pad(gyro_output, &mut live); }
     crate::vpad::VirtualPadState {
-        buttons,
-        lx: to_i16(lx),
-        ly: to_i16(ly),
-        rx: to_i16(rx),
-        ry: to_i16(ry),
+        buttons: live.buttons,
+        lx: to_i16(live.lx),
+        ly: to_i16(live.ly),
+        rx: to_i16(live.rx),
+        ry: to_i16(live.ry),
         lt: to_u8(lt),
         rt: to_u8(rt),
     }
@@ -1412,6 +1412,12 @@ mod sdl_dyn {
         pub has_sensor: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
         pub set_sensor_enabled: Option<unsafe extern "C" fn(Gp, i32, bool) -> bool>,
         pub get_sensor_data: Option<unsafe extern "C" fn(Gp, i32, *mut f32, i32) -> bool>,
+        #[cfg(target_os = "linux")]
+        set_event_enabled: Option<unsafe extern "C" fn(u32, bool)>,
+        #[cfg(target_os = "linux")]
+        peep_events: Option<unsafe extern "C" fn(*mut SdlEvent, i32, i32, u32, u32) -> i32>,
+        #[cfg(target_os = "linux")]
+        flush_event: Option<unsafe extern "C" fn(u32)>,
         pub connection_state: Option<unsafe extern "C" fn(Gp) -> i32>,
         pub power_info: Option<unsafe extern "C" fn(Gp, *mut i32) -> i32>,
         pub get_path: Option<unsafe extern "C" fn(Gp) -> *const c_char>,
@@ -1550,6 +1556,12 @@ mod sdl_dyn {
             has_sensor: opt!("SDL_GamepadHasSensor"),
             set_sensor_enabled: opt!("SDL_SetGamepadSensorEnabled"),
             get_sensor_data: opt!("SDL_GetGamepadSensorData"),
+            #[cfg(target_os = "linux")]
+            set_event_enabled: opt!("SDL_SetEventEnabled"),
+            #[cfg(target_os = "linux")]
+            peep_events: opt!("SDL_PeepEvents"),
+            #[cfg(target_os = "linux")]
+            flush_event: opt!("SDL_FlushEvent"),
             connection_state: opt!("SDL_GetGamepadConnectionState"),
             power_info: opt!("SDL_GetGamepadPowerInfo"),
             get_path: opt!("SDL_GetGamepadPath"),
@@ -1720,6 +1732,78 @@ mod sdl_dyn {
         (buttons, misc, touchpad, paddles, sticks, triggers, motion)
     }
 
+    // SDL3 SDL_Event is a 128-byte union with 64-bit timestamps. Read
+    // SDL_GamepadSensorEvent only after SDL_PeepEvents selected that type.
+    #[cfg(target_os = "linux")]
+    const GAMEPAD_SENSOR_UPDATE: u32 = 0x659;
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GamepadSensorEvent {
+        kind: u32,
+        reserved: u32,
+        timestamp_ns: u64,
+        joystick: u32,
+        sensor: i32,
+        data: [f32; 3],
+        sensor_timestamp_ns: u64,
+    }
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union SdlEvent {
+        sensor: GamepadSensorEvent,
+        padding: [u8; 128],
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn enable_timed_gyro(sdl: &Sdl) -> bool {
+        if let (Some(toggle), Some(_), Some(flush)) = (sdl.set_event_enabled, sdl.peep_events, sdl.flush_event) {
+            unsafe {
+                flush(GAMEPAD_SENSOR_UPDATE);
+                toggle(GAMEPAD_SENSOR_UPDATE, true);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn gyro_events(sdl: &Sdl, out: &mut Vec<(u32, super::gyro::TimedRate)>) -> bool {
+        out.clear();
+        let (Some(peep), Some(flush)) = (sdl.peep_events, sdl.flush_event) else { return false; };
+        let mut buf = [SdlEvent { padding: [0; 128] }; 32];
+        for _ in 0..8 {
+            let n = unsafe { peep(buf.as_mut_ptr(), 32, 2, GAMEPAD_SENSOR_UPDATE, GAMEPAD_SENSOR_UPDATE) };
+            if !(0..=32).contains(&n) {
+                out.clear();
+                return false;
+            }
+            for item in &buf[..n as usize] {
+                let e = unsafe { item.sensor };
+                if e.kind != GAMEPAD_SENSOR_UPDATE || e.sensor != SENSOR_GYRO { continue; }
+                // Prefer the per-device sensor clock. SDL's own monotonically
+                // stamped receipt is used only when the driver has no clock.
+                let (clock, ns) = if e.sensor_timestamp_ns != 0 {
+                    (super::gyro::MotionClock::SdlDevice, e.sensor_timestamp_ns)
+                } else {
+                    (super::gyro::MotionClock::Sdl, e.timestamp_ns)
+                };
+                out.push((e.joystick, super::gyro::TimedRate {
+                    clock,
+                    ns,
+                    degrees_per_second: e.data.map(f32::to_degrees),
+                }));
+            }
+            if n < 32 { return true; }
+        }
+        // Under a stalled reader do not replay a backlog into a new session.
+        unsafe { flush(GAMEPAD_SENSOR_UPDATE) };
+        out.clear();
+        false
+    }
+
     pub fn read_touchpads(sdl: &Sdl, gp: Gp, touchpad_btn: bool) -> [super::TouchpadFinger; 2] {
         let mut out = [super::TouchpadFinger::default(); 2];
         let (Some(n_pads), Some(n_fingers), Some(get_finger)) =
@@ -1785,8 +1869,8 @@ static UI_LAST_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static FORCE_RESCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SOFT_REPROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static FLUSH_NEUTRAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TEST_RUMBLE_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static RUMBLE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEST_PULSES: std::sync::LazyLock<Mutex<haptics::InstancePulses>> =
+    std::sync::LazyLock::new(Default::default);
 enum LauncherSubscriber {
     Plain(std::sync::mpsc::Sender<LauncherPadFrame>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1820,10 +1904,6 @@ fn summary_lock() -> &'static Mutex<ConnectedPadSummary> {
     SUMMARY.get_or_init(|| Mutex::new(ConnectedPadSummary::default()))
 }
 
-fn rumble_lock() -> &'static Mutex<Option<String>> {
-    TEST_RUMBLE_ID.get_or_init(|| Mutex::new(None))
-}
-
 fn launcher_sub_lock() -> &'static Mutex<Option<LauncherSubscriber>> {
     LAUNCHER_SUB.get_or_init(|| Mutex::new(None))
 }
@@ -1847,11 +1927,21 @@ fn begin_launcher_sample(output: &mut inspection::LauncherOutput) {
     }
 }
 
-fn take_test_rumble() -> Option<String> {
-    if !RUMBLE_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        return None;
-    }
-    rumble_lock().lock().unwrap_or_else(|e| e.into_inner()).take()
+type PulseStamp = haptics::PulseStamp;
+
+fn take_test_rumble() -> BTreeMap<String, PulseStamp> {
+    TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).take(std::time::Instant::now())
+}
+
+fn cancel_pulse(id: &str) {
+    TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).cancel(id);
+}
+
+#[cfg(not(windows))]
+fn pulse_active(stamp: Option<PulseStamp>) -> bool {
+    stamp.is_none_or(|stamp| {
+        TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).active(stamp, std::time::Instant::now())
+    })
 }
 
 fn emit_launcher_frame(output: &mut inspection::LauncherOutput, mut frame: LauncherPadFrame) -> bool {
@@ -2092,11 +2182,20 @@ impl TouchpadHaptic {
 
 #[derive(Default)]
 struct HapticQueue {
+    target: Option<String>,
     pending: std::collections::VecDeque<(HapticSide, TouchpadHaptic)>,
     last_cross: [Option<std::time::Instant>; 2],
 }
 
 impl HapticQueue {
+    fn bind(&mut self, target: Option<String>) {
+        if self.target != target {
+            self.target = target;
+            self.pending.clear();
+            self.last_cross = [None; 2];
+        }
+    }
+
     fn push(&mut self, mut side: HapticSide, kind: TouchpadHaptic, now: std::time::Instant) {
         if kind == TouchpadHaptic::KeyCross {
             let ready = |i: usize| self.last_cross[i].is_none_or(|last| now.duration_since(last).as_millis() >= 28);
@@ -2127,6 +2226,38 @@ fn haptics_pending() -> bool {
     HAPTICS_PENDING.load(std::sync::atomic::Ordering::Acquire)
 }
 
+fn unique_haptic_target(targets: impl IntoIterator<Item = (String, u8)>) -> Option<String> {
+    let mut best = None;
+    let mut best_priority = 0;
+    let mut ambiguous = false;
+    for (id, priority) in targets {
+        if best.is_none() || priority > best_priority {
+            best = Some(id);
+            best_priority = priority;
+            ambiguous = false;
+        } else if priority == best_priority && best.as_deref() != Some(id.as_str()) {
+            ambiguous = true;
+        }
+    }
+    if ambiguous { None } else { best }
+}
+
+fn update_haptic_scope(targets: impl IntoIterator<Item = (String, u8)>) {
+    let target = unique_haptic_target(targets);
+    let mut queue = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
+    queue.bind(target);
+    HAPTICS_PENDING.store(!queue.pending.is_empty(), std::sync::atomic::Ordering::Release);
+}
+
+fn sdl_haptic_priority(sdl: &sdl_dyn::Sdl, gp: sdl_dyn::Gp, vendor: u16,
+    touchpads: &[TouchpadFinger; 2]) -> Option<u8>
+{
+    let touch_device = vendor == 0x28de || sdl.num_touchpads.is_some_and(|count| unsafe { count(gp) > 0 });
+    (touch_device || sdl_dyn::has_rumble(sdl, gp)).then(|| {
+        if touchpads.iter().any(|t| t.down || t.click) { 3 } else if touch_device { 2 } else { 1 }
+    })
+}
+
 /// Queue feedback for the controller reader. Device I/O stays on its polling thread.
 pub fn trigger_touchpad_haptic(side: HapticSide, kind: TouchpadHaptic) {
     if !ui_haptics_enabled() {
@@ -2134,7 +2265,7 @@ pub fn trigger_touchpad_haptic(side: HapticSide, kind: TouchpadHaptic) {
     }
     {
         let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
-        q.push(side, kind, std::time::Instant::now());
+        if q.target.is_some() { q.push(side, kind, std::time::Instant::now()); }
         if !q.pending.is_empty() {
             HAPTICS_PENDING.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -2143,7 +2274,7 @@ pub fn trigger_touchpad_haptic(side: HapticSide, kind: TouchpadHaptic) {
     platform::ensure_ui_reader();
 }
 
-fn next_haptic() -> Option<(HapticSide, TouchpadHaptic)> {
+fn next_haptic() -> Option<(String, HapticSide, TouchpadHaptic)> {
     if !HAPTICS_PENDING.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
@@ -2152,51 +2283,26 @@ fn next_haptic() -> Option<(HapticSide, TouchpadHaptic)> {
     if q.pending.is_empty() {
         HAPTICS_PENDING.store(false, std::sync::atomic::Ordering::Release);
     }
-    item
+    let (side, kind) = item?;
+    q.target.clone().map(|id| (id, side, kind))
 }
 
-fn dispatch_sdl_haptic(sdl: &sdl_dyn::Sdl, pads: impl Iterator<Item = (sdl_dyn::Gp, u16)> + Clone) -> bool {
-    let Some((side, kind)) = next_haptic() else { return false };
-    let ui_haptics = ergonomics().rumble.ui_haptics;
-    let Some((low, high, ms)) = scale_haptic_pulse(kind.pulse(side), ui_haptics) else {
+fn dispatch_sdl_haptic(mut deliver: impl FnMut(&str, u16, u16, u32, HapticSide, TouchpadHaptic) -> bool) -> bool {
+    let Some((target, side, kind)) = next_haptic() else { return false; };
+    let Some((low, high, ms)) = scale_haptic_pulse(kind.pulse(side), ergonomics().rumble.ui_haptics) else {
         return false;
     };
-    let preferred = |(gp, vendor): &(sdl_dyn::Gp, u16)| {
-        *vendor == 0x28de || sdl.num_touchpads.is_some_and(|count| unsafe { count(*gp) > 0 })
-    };
-    let has_preferred = pads.clone().any(|pad| preferred(&pad));
-    let mut delivered = false;
-    let mut deck_failed = false;
-    for (gp, vendor) in pads.filter(|pad| !has_preferred || preferred(pad)) {
-        let ok = unsafe { (sdl.rumble)(gp, low, high, ms) };
-        delivered |= ok;
-        deck_failed |= vendor == 0x28de && !ok;
-    }
-    if deck_failed || !delivered {
-        #[cfg(target_os = "linux")]
-        platform::hidraw_haptic(side, kind);
-    }
-    true
+    // Readers route to this exact connection ID and revalidate it before I/O.
+    deliver(&target, low, high, ms, side, kind)
 }
 
-#[cfg(not(windows))]
-type PulseStamp = std::time::Instant;
-#[cfg(not(windows))]
-static PULSE_FEEDBACK: Mutex<Option<(String, PulseStamp, haptics::PulseFeedback)>> = Mutex::new(None);
-
-#[cfg(not(windows))]
 pub fn diagnostic_pulse_feedback(id: &str) -> Option<haptics::PulseFeedback> {
-    let feedback = PULSE_FEEDBACK.lock().unwrap_or_else(|e|e.into_inner());
-    let (key, when, state) = feedback.as_ref()?;
-    if key != id { return None; }
-    state.observed(when.elapsed())
+    TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).feedback(id, std::time::Instant::now())
 }
 
-#[cfg(not(windows))]
 fn record_pulse(stamp: Option<PulseStamp>, success: bool) {
-    let mut feedback = PULSE_FEEDBACK.lock().unwrap_or_else(|e|e.into_inner());
-    if let Some((_, when, state)) = feedback.as_mut() && Some(*when) == stamp {
-        *state = if success { haptics::PulseFeedback::DriverAccepted } else { haptics::PulseFeedback::NotDelivered };
+    if let Some(stamp) = stamp {
+        TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).record(stamp, success, std::time::Instant::now());
     }
 }
 
@@ -2205,15 +2311,17 @@ fn record_pulse(stamp: Option<PulseStamp>, success: bool) {
 pub fn odin_source_paths() -> [Option<String>; 2] { platform::odin_source_paths() }
 
 pub fn trigger_test_rumble(controller_id: &str) {
-    #[cfg(not(windows))]
+    // Only a live observation may identify a hardware connection. A later
+    // unplug is fenced again at dispatch and before any asynchronous write.
+    if !snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()).controllers.iter()
+        .any(|pad| pad.id == controller_id)
     {
-        let mut feedback = PULSE_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
-        // Bound repeated key autorepeat as well as the individual pulse.
-        if feedback.as_ref().is_some_and(|(_, at, _)| at.elapsed() < std::time::Duration::from_millis(350)) { return; }
-        *feedback = Some((controller_id.to_owned(), std::time::Instant::now(), haptics::PulseFeedback::Requested));
+        return;
     }
-    *rumble_lock().lock().unwrap_or_else(|e| e.into_inner()) = Some(controller_id.to_string());
-    RUMBLE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    if TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).request(controller_id, std::time::Instant::now()) {
+        UI_LAST_POLL_MS.store(shm::now_ms(), std::sync::atomic::Ordering::Relaxed);
+        platform::ensure_ui_reader();
+    }
 }
 
 #[cfg(any(not(windows), test))]
@@ -2339,6 +2447,11 @@ mod platform {
         }
     }
 
+    fn next_connection() -> u32 {
+        static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    }
+
     struct OpenPad {
         r5: super::action_layers::R5Runtime,
         extended_gate: super::action_layers::ExtendedButtonsGate,
@@ -2353,6 +2466,7 @@ mod platform {
         product: u16,
         mapping: Option<String>,
         has_gyro: bool,
+        aim: super::gyro::AimStream,
         rumble: (u16, u16),
         rumbled: Instant,
         vpad: Option<crate::vpad::VirtualXboxPad>,
@@ -2468,6 +2582,7 @@ mod platform {
                 if !reader_needed() {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                     for o in pads.drain(..) {
+                        super::cancel_pulse(&o.conn_id);
                         drop(o.vpad);
                         unsafe { (sdl.close)(o.gp) };
                     }
@@ -2550,7 +2665,7 @@ mod platform {
                         has_hid_path
                     );
                     let cal_key = device_calibration_key(vendor, product, &name);
-                    let conn_id = super::with_hardware_token(format!("sdl-{id}"), sdl_dyn::serial(sdl, gp).as_deref());
+                    let conn_id = super::with_hardware_token(format!("sdl-{id}-{}", next_connection()), sdl_dyn::serial(sdl, gp).as_deref());
                     pads.push(OpenPad {
                         r5: Default::default(),
                         extended_gate: Default::default(),
@@ -2565,6 +2680,7 @@ mod platform {
                         product,
                         mapping,
                         has_gyro,
+                        aim: Default::default(),
                         rumble: (0, 0),
                         rumbled: Instant::now(),
                         vpad: None,
@@ -2576,6 +2692,7 @@ mod platform {
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
             let gyro_bias = super::gyro_bias();
+            let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
@@ -2589,19 +2706,21 @@ mod platform {
                 last_families = Some(cfg.families);
                 summary_dirty = true;
             }
-            let rumble_target = take_test_rumble();
+            let mut rumble_targets = take_test_rumble();
             let game_active = USERS.load(Ordering::Acquire) > 0;
             let virtual_on = vpad_active();
             let virtual_include_xbox = vpad_include_xbox();
             let ui_on = ui_active();
             let mut ui_list = if ui_on { Vec::with_capacity(pads.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(pads.len());
+            let mut haptic_targets = Vec::new();
             let mut shm_idx = 0usize;
             let mut vpad_idx = 0usize;
             let mut xbox_skipped = 0usize;
 
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
+                    super::cancel_pulse(&o.conn_id);
                     tracing::info!("controllers: {} disconnected", o.name);
                     drop(o.vpad.take());
                     unsafe { (sdl.close)(o.gp) };
@@ -2619,6 +2738,9 @@ mod platform {
                 let lt_f = triggers[0].max(0) as f32 / 32767.0;
                 let rt_f = triggers[1].max(0) as f32 / 32767.0;
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
+                if pad_cal.rumble_enabled && let Some(priority) = super::sdl_haptic_priority(sdl, o.gp, o.vendor, &touchpads) {
+                    haptic_targets.push((o.conn_id.clone(), priority));
+                }
                 launcher_pads.push(build_launcher_sample(
                     o.id,
                     super::runtime_configured_paddles(game_cfg.as_ref(), paddle_mapping, buttons, paddles.effective),
@@ -2633,6 +2755,11 @@ mod platform {
                     &pad_cal,
                 ).with_glyph_family(super::LauncherGlyphFamily::from_device(o.family, o.vendor, &o.name)));
 
+                let touch = touchpads.iter().any(|t| t.down);
+                let trigger = super::gyro_trigger(triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(), touch);
+                o.aim.configure(game_id,
+                    super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref()), gyro_bias);
+                let gyro_output = o.aim.gamepad(motion.map(|(_, rate)| rate.map(f32::to_degrees)), trigger);
                 let mut vstate = build_virtual_pad_state(
                     buttons,
                     paddles,
@@ -2642,9 +2769,7 @@ mod platform {
                     &ergo,
                     game_cfg.as_ref(),
                     paddle_mapping,
-                    super::GyroPadFrame::capture(pad_cal.gyro_enabled,
-                        motion.map(|(_, rate)| rate.map(f32::to_degrees)),
-                        gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()),
+                    gyro_output,
                 );
                 vstate.buttons |= r5_mask;
                 let raw_state = {
@@ -2669,12 +2794,11 @@ mod platform {
                     st
                 };
 
-                if rumble_target.as_deref() == Some(o.conn_id.as_str()) {
-                    let (low, high) =
-                        ergo.rumble.test_motors(pad_cal.rumble_enabled);
-                    if low != 0 || high != 0 {
-                        unsafe { (sdl.rumble)(o.gp, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS) };
-                    }
+                if let Some(stamp) = rumble_targets.remove(&o.conn_id) {
+                    let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
+                    let accepted = (low != 0 || high != 0)
+                        && unsafe { (sdl.rumble)(o.gp, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS) };
+                    super::record_pulse(Some(stamp), accepted);
                 }
 
                 // Publish enabled controllers not already backed by a native XInput slot.
@@ -2765,10 +2889,7 @@ mod platform {
                         game_cfg.as_ref(),
                         paddle_mapping,
                     );
-                    if let Some(frame) = super::GyroPadFrame::capture(live.has_motion,
-                        Some(live.raw_gyro), gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()) {
-                        frame.apply(&mut live);
-                    }
+                    super::apply_gyro_to_pad(gyro_output, &mut live);
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     ui_list.push(DetectedController {
@@ -2789,7 +2910,12 @@ mod platform {
                 true
             });
 
-            let _ = super::dispatch_sdl_haptic(sdl, pads.iter().map(|pad| (pad.gp, pad.vendor)));
+            for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
+            super::update_haptic_scope(haptic_targets);
+            let _ = super::dispatch_sdl_haptic(|id, low, high, ms, _, _| {
+                pads.iter().find(|pad| pad.conn_id == id && unsafe { (sdl.connected)(pad.gp) })
+                    .is_some_and(|pad| unsafe { (sdl.rumble)(pad.gp, low, high, ms) })
+            });
             if summary_dirty {
                 summary_dirty = false;
                 let summary = build_sdl_summary(&pads, &cfg.families);
@@ -2833,13 +2959,12 @@ mod platform {
             ry: i16,
         }
         type GetState = unsafe extern "system" fn(u32, *mut XPad) -> u32;
-        type SetState = unsafe extern "system" fn(u32, *mut [u16; 2]) -> u32;
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn LoadLibraryW(name: *const u16) -> *mut c_void;
             fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
         }
-        let mut funcs: Option<(GetState, Option<SetState>)> = None;
+        let mut input: Option<GetState> = None;
         for dll in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
             let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
             let m = unsafe { LoadLibraryW(wide.as_ptr()) };
@@ -2852,10 +2977,7 @@ mod platform {
                 g = unsafe { GetProcAddress(m, c"XInputGetState".as_ptr()) };
             }
             if !g.is_null() {
-                let s = unsafe { GetProcAddress(m, c"XInputSetState".as_ptr()) };
-                let get: GetState = unsafe { std::mem::transmute(g) };
-                let set = (!s.is_null()).then(|| unsafe { std::mem::transmute(s) });
-                funcs = Some((get, set));
+                input = Some(unsafe { std::mem::transmute::<*mut c_void, GetState>(g) });
                 break;
             }
         }
@@ -2865,9 +2987,8 @@ mod platform {
             "Xbox Controller #3",
             "Xbox Controller #4",
         ];
-        const XINPUT_IDS: [&str; 4] = ["xinput-0", "xinput-1", "xinput-2", "xinput-3"];
+        let mut connection_epochs = [None; 4];
         const XINPUT_CAL_KEY: &str = "045e:0000";
-        let mut test_until = [None::<Instant>; 4];
 
         let mut last_launcher = super::inspection::LauncherOutput::default();
         let mut settings_cache = SettingsCache::new();
@@ -2877,11 +2998,6 @@ mod platform {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
-                    if let Some((_, Some(set))) = funcs {
-                        for (i, until) in test_until.iter().enumerate() {
-                            if until.is_some() { unsafe { set(i as u32, &mut [0, 0]) }; }
-                        }
-                    }
                     *running = false;
                     return;
                 }
@@ -2890,18 +3006,16 @@ mod platform {
             let ergo = super::ergonomics();
             let gyro_bias = super::gyro_bias();
             let game_cfg = crate::input_config::active_game_controller_config();
-            let rumble_target = take_test_rumble();
+            let mut rumble_targets = take_test_rumble();
             let ui_on = ui_active();
             let mut list = Vec::new();
             let mut launcher_pads = Vec::new();
-            if let Some((get, set)) = funcs {
+            if let Some(get) = input {
                 for i in 0..4usize {
-                    if test_until[i].is_some_and(|until| Instant::now() >= until) {
-                        if let Some(set) = set { unsafe { set(i as u32, &mut [0, 0]) }; }
-                        test_until[i] = None;
-                    }
                     let mut xp = XPad::default();
                     if unsafe { get(i as u32, &mut xp) } == 0 {
+                        let epoch = connection_epochs[i].get_or_insert_with(next_connection);
+                        let conn_id = format!("xinput-{i}-{epoch}");
                         let pad_cal = cfg.calibration_for(XINPUT_CAL_KEY);
                         let lx_f = (xp.lx as f32 / 32767.0).clamp(-1.0, 1.0);
                         let ly_f = (xp.ly as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -2922,16 +3036,10 @@ mod platform {
                             Default::default(),
                             &pad_cal,
                         ).with_glyph_family(Some(super::LauncherGlyphFamily::Xbox)));
-                        if rumble_target.as_deref() == Some(XINPUT_IDS[i])
-                            && let Some(set_fn) = set
-                        {
-                            let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
-                            if low != 0 || high != 0 {
-                                let mut v = [low, high];
-                                if unsafe { set_fn(i as u32, &mut v) } == 0 {
-                                    test_until[i] = Some(Instant::now() + Duration::from_millis(u64::from(super::haptics::RumbleConfig::TEST_PULSE_MS)));
-                                }
-                            }
+                        if let Some(stamp) = rumble_targets.remove(&conn_id) {
+                            // XInput exposes a slot, not a verifiable hardware identity.
+                            // An invisible same-slot replacement must not receive a diagnostic.
+                            super::record_pulse(Some(stamp), false);
                         }
                         if ui_on {
                             let live = build_live_input_runtime(
@@ -2955,7 +3063,7 @@ mod platform {
                                 None,
                             );
                             list.push(DetectedController {
-                                id: XINPUT_IDS[i].to_owned(),
+                                id: conn_id.clone(),
                                 name: XINPUT_NAMES[i].to_owned(),
                                 family: ControllerFamily::Xbox,
                                 vendor_id: 0x045e,
@@ -2964,14 +3072,17 @@ mod platform {
                                 slot: Some(i),
                                 battery_percent: None,
                                 backend: "XInput",
-                                has_rumble: set.is_some(),
+                                has_rumble: false,
                                 has_gyro: false,
                                 live,
                             });
                         }
+                    } else if let Some(epoch) = connection_epochs[i].take() {
+                        super::cancel_pulse(&format!("xinput-{i}-{epoch}"));
                     }
                 }
             }
+            for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
             let total = launcher_pads.len();
             publish_summary_if_changed(
                 &mut last_summary,
@@ -3179,10 +3290,19 @@ mod platform {
                 .map(|(p, _)| p.display().to_string()))
     }
 
+    #[derive(Clone, Copy)]
+    struct OdinMotionSample {
+        accel: [f32; 3],
+        rate_deg_s: [f32; 3],
+        fresh: Option<super::gyro::TimedRate>,
+    }
+
     struct OdinMotion {
         kernel: PathBuf,
         file: File,
         last_report: Option<Instant>,
+        clock: Option<super::gyro::MotionClock>,
+        lost_report: bool,
     }
     impl OdinMotion {
         // Only the IMU of this specific virtual HID input parent is eligible. A
@@ -3204,16 +3324,35 @@ mod platform {
             }
             found
         }
-        fn sample(&mut self) -> Option<([f32; 3], [f32; 3])> {
+        fn sample(&mut self) -> Option<OdinMotionSample> {
+            let mut fresh_ns = None;
             let size = std::mem::size_of::<InputEvent>();
             let mut buf = [0u8; std::mem::size_of::<InputEvent>() * 32];
             for _ in 0..8 {
-                let n = input_batch(&mut self.file, &mut buf, size).ok()?;
+                let Ok(n) = input_batch(&mut self.file, &mut buf, size) else {
+                    self.last_report = None;
+                    self.lost_report = true;
+                    return None;
+                };
                 if n == 0 { break; }
                 for b in buf[..n].chunks_exact(size) {
                     let e = unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<InputEvent>()) };
-                    if e.kind == 0 && e.code == 0 { self.last_report = Some(Instant::now()); }
-                    if e.kind == 0 && e.code == 3 { self.last_report = None; }
+                    if e.kind == 0 && e.code == 3 { // SYN_DROPPED
+                        self.last_report = None;
+                        self.lost_report = true;
+                        fresh_ns = None;
+                    }
+                    if e.kind == 0 && e.code == 0 { // SYN_REPORT
+                        self.last_report = Some(Instant::now());
+                        let (sec, usec) = (u64::try_from(e.time.tv_sec).ok(), u64::try_from(e.time.tv_usec).ok());
+                        fresh_ns = sec.zip(usec).filter(|(_, us)| *us < 1_000_000)
+                            .and_then(|(s, us)| s.checked_mul(1_000_000_000)?.checked_add(us * 1000));
+                        if self.lost_report {
+                            // The clock generation is different after a desync; no integration crosses it.
+                            self.clock = self.clock.map(|_| super::gyro::MotionClock::Evdev(u64::from(next_sdl_connection())));
+                            self.lost_report = false;
+                        }
+                    }
                 }
             }
             if self.last_report.is_none_or(|t| t.elapsed() > Duration::from_millis(150)) { return None; }
@@ -3228,7 +3367,8 @@ mod platform {
                 (Some(x), Some(y), Some(z)) => [x, y, z].map(|v| v * 9.80665),
                 _ => [0.; 3],
             };
-            Some((accel, rate))
+            Some(OdinMotionSample { accel, rate_deg_s: rate, fresh: self.clock.zip(fresh_ns)
+                .map(|(clock, ns)| super::gyro::TimedRate { clock, ns, degrees_per_second: rate }) })
         }
     }
 
@@ -3255,7 +3395,13 @@ mod platform {
             if self.imu.as_ref().map(|m| &m.kernel) != imu.as_ref().map(|(_, key)| key) {
                 self.imu = imu.and_then(|(path, kernel)| {
                     let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(&path).ok()?;
-                    (evdev_identity(&path).as_ref() == Some(&kernel)).then_some(OdinMotion { kernel, file, last_report: None })
+                    if evdev_identity(&path).as_ref() != Some(&kernel) { return None; }
+                    let clock_id = libc::CLOCK_MONOTONIC;
+                    // EVIOCSCLOCKID changes only this already-owned read fd.
+                    let request = libc::_IOW::<libc::c_int>(u32::from(b'E'), 0xa0);
+                    let clock = (unsafe { libc::ioctl(file.as_raw_fd(), request, &clock_id) } >= 0)
+                        .then(|| super::gyro::MotionClock::Evdev(u64::from(next_sdl_connection())));
+                    Some(OdinMotion { kernel, file, last_report: None, clock, lost_report: false })
                 });
             }
             self.motor = endpoint("qcom-hv-haptics").filter(|(_, kernel)| advertises_ff_rumble(Some(kernel)));
@@ -3389,6 +3535,11 @@ mod platform {
         has_rumble: bool,
         kernel_input: Option<PathBuf>,
         vpad: Option<crate::vpad::VirtualXboxPad>,
+        aim: super::gyro::AimStream,
+        pointer: Option<crate::vpad::RelativePointer>,
+        pointer_retry: Option<Instant>,
+        last_aim_game: Option<model::AppId>,
+        idle: super::idle::Activity,
     }
 
     fn build_sdl_linux_summary(pads: &[SdlPad], families: &FamilyToggles, pair: &OdinPair) -> ConnectedPadSummary {
@@ -3529,16 +3680,24 @@ mod platform {
     fn bounded_evdev_pulse(ev_path: PathBuf, kernel: PathBuf, strong_magnitude: u16, weak_magnitude: u16,
         stamp: Option<super::PulseStamp>) {
         if strong_magnitude == 0 && weak_magnitude == 0 { super::record_pulse(stamp, false); return; }
-        static RUMBLE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if RUMBLE_BUSY.swap(true, Ordering::AcqRel) { super::record_pulse(stamp, false); return; }
+        static RUMBLE_BUSY: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> =
+            std::sync::LazyLock::new(Default::default);
+        if !super::pulse_active(stamp) { return; }
+        let lease = kernel.clone();
+        if !RUMBLE_BUSY.lock().unwrap_or_else(|e| e.into_inner()).insert(lease.clone()) {
+            super::record_pulse(stamp, false);
+            return;
+        }
         if std::thread::Builder::new().name("pad-ff".into()).spawn(move || {
-            struct ClearGuard;
+            struct ClearGuard(PathBuf, Option<super::PulseStamp>);
             impl Drop for ClearGuard {
                 fn drop(&mut self) {
-                    RUMBLE_BUSY.store(false, Ordering::Release);
+                    RUMBLE_BUSY.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+                    // Won't clobber an accepted result.
+                    super::record_pulse(self.1, false);
                 }
             }
-            let _guard = ClearGuard;
+            let _guard = ClearGuard(kernel.clone(), stamp);
             use std::io::Write;
             let Ok(mut f) = File::options().read(true).write(true).open(&ev_path) else {
                 tracing::debug!("controllers: evdev rumble cannot open {} rw", ev_path.display());
@@ -3546,7 +3705,7 @@ mod platform {
             };
             // Recheck after opening. If the event number changed hands,
             // never send an effect to the replacement device.
-            if evdev_identity(&ev_path).as_deref() != Some(kernel.as_path()) {
+            if evdev_identity(&ev_path).as_deref() != Some(kernel.as_path()) || !super::pulse_active(stamp) {
                 return;
             }
             // Use libc's target ABI: the rumble union is aligned after replay, not
@@ -3573,11 +3732,17 @@ mod platform {
             let bytes = unsafe {
                 std::slice::from_raw_parts((&play as *const InputEvent).cast::<u8>(), std::mem::size_of::<InputEvent>())
             };
-            super::record_pulse(stamp, f.write_all(bytes).is_ok());
-            std::thread::sleep(Duration::from_millis(u64::from(super::haptics::RumbleConfig::TEST_PULSE_MS) + 50));
+            if super::pulse_active(stamp) {
+                let accepted = f.write_all(bytes).is_ok();
+                super::record_pulse(stamp, accepted);
+                if accepted {
+                    std::thread::sleep(Duration::from_millis(u64::from(super::haptics::RumbleConfig::TEST_PULSE_MS) + 50));
+                }
+            }
             let _ = unsafe { libc::ioctl(f.as_raw_fd(), eviocrmff, eff.id as libc::c_int) };
         }).is_err() {
-            RUMBLE_BUSY.store(false, Ordering::Release);
+            RUMBLE_BUSY.lock().unwrap_or_else(|e| e.into_inner()).remove(&lease);
+            super::record_pulse(stamp, false);
         }
     }
 
@@ -3775,6 +3940,8 @@ mod platform {
         let mut summary_dirty = true;
         let mut last_activity: Option<Instant> = None;
         let mut scanned: Option<Instant> = None;
+        let mut timed_gyro = sdl_dyn::enable_timed_gyro(sdl);
+        let mut gyro_events = Vec::new();
         let init_flags = sdl_dyn::INIT_GAMEPAD | sdl_dyn::INIT_HAPTIC;
         loop {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3785,6 +3952,8 @@ mod platform {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                     parked_vpads.clear();
                     for o in pads.drain(..) {
+                        super::cancel_pulse(&o.conn_id);
+                        super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
                         if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
                         unsafe { (sdl.close)(o.gp) };
                     }
@@ -3803,6 +3972,8 @@ mod platform {
             if flush_neutral {
                 for o in &mut pads {
                     o.r5 = Default::default();
+                    o.aim.reset_motion();
+                    o.pointer = None;
                     let mut needs_recreate = false;
                     if let Some(vp) = o.vpad.as_mut() {
                         if let Err(e) = vp.flush_neutral() {
@@ -3826,6 +3997,8 @@ mod platform {
                 summary_dirty = true;
                 parked_vpads.clear();
                 for o in pads.drain(..) {
+                    super::cancel_pulse(&o.conn_id);
+                    super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
                     if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
                     unsafe { (sdl.close)(o.gp) };
                 }
@@ -3844,6 +4017,7 @@ mod platform {
                     (sdl.update)();
                 }
                 sdl_dyn::load_user_mappings(sdl);
+                timed_gyro = sdl_dyn::enable_timed_gyro(sdl);
                 scanned = None;
             } else if soft_reprobe {
                 // Non-destructive in-game SoftReprobe: never tear down live VirtualXboxPad
@@ -3936,6 +4110,11 @@ mod platform {
                         has_rumble: sdl_dyn::has_rumble(sdl, gp) || advertises_ff_rumble(kernel_input.as_deref()),
                         kernel_input,
                         vpad: None,
+                        aim: Default::default(),
+                        pointer: None,
+                        pointer_retry: None,
+                        last_aim_game: None,
+                        idle: Default::default(),
                     });
                     summary_dirty = true;
                 }
@@ -3947,6 +4126,7 @@ mod platform {
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
             let gyro_bias = super::gyro_bias();
+            let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
@@ -3959,19 +4139,19 @@ mod platform {
                 last_families = Some(cfg.families);
                 summary_dirty = true;
             }
-            let rumble_target = take_test_rumble();
-            let pulse_stamp = super::PULSE_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-                .filter(|(id, _, _)| Some(id.as_str()) == rumble_target.as_deref()).map(|(_, stamp, _)| *stamp);
+            let mut rumble_targets = take_test_rumble();
             let virtual_on = vpad_active();
             let virtual_include_xbox = vpad_include_xbox();
             let ui_on = ui_active();
-            let imu_frame = if ui_on && pair.source_bound {
+            let imu_frame = if (ui_on || virtual_on) && pair.source_bound {
                 pair.aux.imu.as_mut().and_then(OdinMotion::sample)
             } else { None };
             let mut ui_list = if ui_on { Vec::with_capacity(pads.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(pads.len());
+            let mut haptic_targets = Vec::new();
             let mut slot_idx = 0usize;
             let mut vpad_idx = 0usize;
+            let gyro_stream_ok = timed_gyro && sdl_dyn::gyro_events(sdl, &mut gyro_events);
             let companion_rumble = pads.iter().any(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble);
             let mut motor_requests = Vec::new();
             if !virtual_on {
@@ -3981,6 +4161,8 @@ mod platform {
             }
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
+                    super::cancel_pulse(&o.conn_id);
+                    super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
                     if virtual_on && let Some(mut vp) = o.vpad.take() {
                         let _ = vp.flush_neutral();
                         tracing::info!(
@@ -4005,13 +4187,17 @@ mod platform {
                 if pair.defer_input(o.kernel_input.as_deref()) {
                     if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
                     o.r5 = Default::default();
+                    o.aim.reset_motion();
+                    o.pointer = None;
                     return true; // Keep the verified output handle for rumble, not input.
                 }
                 let pad_cal = cfg.calibration_for(&o.cal_key);
-                if rumble_target.as_deref().is_some_and(|id| id == pair.bound_id(o.kernel_input.as_deref(), &o.conn_id)) {
+                if let Some(stamp) = rumble_targets.remove(pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).as_ref()) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if low != 0 || high != 0 {
-                        motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS, pulse_stamp));
+                        motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS, Some(stamp)));
+                    } else {
+                        super::record_pulse(Some(stamp), false);
                     }
                 }
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
@@ -4025,7 +4211,10 @@ mod platform {
                 let lt_f = (triggers[0].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
                 let rt_f = (triggers[1].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
-                launcher_pads.push(build_launcher_sample(
+                if pad_cal.rumble_enabled && let Some(priority) = super::sdl_haptic_priority(sdl, o.gp, o.vendor, &touchpads) {
+                    haptic_targets.push((pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned(), priority));
+                }
+                let launcher_sample = build_launcher_sample(
                     o.launcher_id,
                     super::runtime_configured_paddles(game_cfg.as_ref(), paddle_mapping, buttons, paddles.effective),
                     misc,
@@ -4037,7 +4226,9 @@ mod platform {
                     rt_f,
                     touchpads,
                     &pad_cal,
-                ).with_glyph_family(super::LauncherGlyphFamily::from_device(o.family, o.vendor, &o.name)));
+                ).with_glyph_family(super::LauncherGlyphFamily::from_device(o.family, o.vendor, &o.name));
+                o.idle.observe(Instant::now(), has_active_launcher_input(std::slice::from_ref(&launcher_sample)));
+                launcher_pads.push(launcher_sample);
 
                 // Drive /dev/uinput virtual Xbox 360 gamepad when active for a game launch.
                 let want_vpad = virtual_on
@@ -4045,6 +4236,17 @@ mod platform {
                     && cfg.families.is_enabled(o.family)
                     && !(pair.verified && pair.is_primary(o.kernel_input.as_deref()))
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
+                let bound_imu = imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()));
+                let sdl_gyro_selected = o.has_gyro && motion.is_some();
+                let degree_rate = motion.map(|(_, rate)| rate.map(f32::to_degrees))
+                    .or_else(|| bound_imu.map(|m| m.rate_deg_s));
+                let gyro_config = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
+                let trigger = super::gyro_trigger(triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
+                    touchpads.iter().any(|t| t.down));
+                let gyro_changed = o.aim.configure(game_id, gyro_config, gyro_bias);
+                let gyro_output = o.aim.gamepad(degree_rate, trigger);
+                // Don't duplicate the verified InputPlumber-owned game device.
+                // Relative motion may only accompany Aurora's own vpad route.
                 if want_vpad {
                     if o.vpad.is_none() {
                         let reused = o.conn_id.split_once("#hw=").and_then(|(_, key)| {
@@ -4081,12 +4283,7 @@ mod platform {
                             &ergo,
                             game_cfg.as_ref(),
                             paddle_mapping,
-                            super::GyroPadFrame::capture(pad_cal.gyro_enabled,
-                                motion.map(|(_, rate)| rate.map(f32::to_degrees)).or_else(|| {
-                                    imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()))
-                                        .map(|(_, rate)| rate)
-                                }),
-                                gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()),
+                            gyro_output,
                         );
                         vstate.buttons |= r5_mask;
                         if let Err(e) = vp.update(vstate) {
@@ -4095,10 +4292,13 @@ mod platform {
                                 o.name
                             );
                             match crate::vpad::VirtualXboxPad::create(&o.name) {
-                                Ok(mut fresh) => {
-                                    let _ = fresh.update(vstate);
-                                    *vp = fresh;
-                                }
+                                Ok(mut fresh) => match fresh.update(vstate) {
+                                    Ok(()) => *vp = fresh,
+                                    Err(write_err) => {
+                                        tracing::warn!("controllers: recreated virtual pad write failed for {}: {write_err}", o.name);
+                                        recreate_failed = true;
+                                    }
+                                },
                                 Err(create_err) => {
                                     tracing::warn!("controllers: virtual pad recreate for {} failed: {create_err}", o.name);
                                     recreate_failed = true;
@@ -4125,13 +4325,49 @@ mod platform {
                     o.vpad = None;
                 }
 
+                let owns_relative = want_vpad && o.vpad.is_some() && game_id != 0 && !flush_neutral
+                    && gyro_config.is_some_and(|cfg| cfg.behavior == super::gyro::GyroBehavior::AsMouse)
+                    && (if sdl_gyro_selected { gyro_stream_ok } else { bound_imu.is_some() });
+                if !owns_relative || o.last_aim_game != Some(game_id) || flush_neutral {
+                    o.pointer = None;
+                    o.pointer_retry = None;
+                    o.aim.reset_motion();
+                } else if o.pointer.is_none()
+                    && o.pointer_retry.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                {
+                    match crate::vpad::RelativePointer::create(&o.conn_id) {
+                        Ok(pointer) => o.pointer = Some(pointer),
+                        Err(err) => {
+                            o.pointer_retry = Some(Instant::now());
+                            tracing::warn!("controllers: relative gyro driver unavailable for {}: {err}", o.name);
+                        }
+                    }
+                }
+                o.last_aim_game = Some(game_id);
+                if o.aim.begin_relative(owns_relative && o.pointer.is_some() && !gyro_changed, trigger) {
+                    let mut relative = crate::vpad::RelativeMotion::default();
+                    if sdl_gyro_selected {
+                        for (_, sample) in gyro_events.iter().filter(|(id, _)| *id == o.id) {
+                            relative.accumulate(o.aim.relative(*sample, trigger));
+                        }
+                    } else if let Some(sample) = bound_imu.and_then(|m| m.fresh) {
+                        relative = o.aim.relative(sample, trigger);
+                    }
+                    if !relative.is_empty() && let Some(pointer) = o.pointer.as_mut()
+                        && let Err(err) = pointer.emit(relative)
+                    {
+                        tracing::warn!("controllers: relative gyro delivery failed for {}: {err}", o.name);
+                        o.pointer = None;
+                        o.pointer_retry = Some(Instant::now());
+                        o.aim.reset_motion();
+                    }
+                }
+
                 if ui_on {
                     let (conn, batt) = sdl_dyn::connection_and_battery(sdl, o.gp);
                     let (accel, gyro, has_m) = match motion {
                         Some((a, g)) => (a, g.map(f32::to_degrees), true),
-                        None if pair.bound_primary(o.kernel_input.as_deref()) => imu_frame
-                            .map_or(([0.; 3], [0.; 3], false), |(a, g)| (a, g, true)),
-                        None => ([0.0; 3], [0.0; 3], false),
+                        None => bound_imu.map_or(([0.; 3], [0.; 3], false), |m| (m.accel, m.rate_deg_s, true)),
                     };
                     let mut live = build_live_input_runtime(
                         buttons,
@@ -4153,10 +4389,7 @@ mod platform {
                         game_cfg.as_ref(),
                         paddle_mapping,
                     );
-                    if let Some(frame) = super::GyroPadFrame::capture(live.has_motion,
-                        Some(live.raw_gyro), gyro_bias, touchpads.iter().any(|t| t.down), game_cfg.as_ref()) {
-                        frame.apply(&mut live);
-                    }
+                    super::apply_gyro_to_pad(gyro_output, &mut live);
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     let slot = (slot_idx < 4).then(|| {
@@ -4185,7 +4418,11 @@ mod platform {
             // replacement or a purported companion that wasn't verified with this composite.
             let rumble_dispatched = !motor_requests.is_empty();
             for (id, low, high, ms, stamp) in motor_requests {
-                let Some(origin) = pads.iter().find(|p| p.launcher_id == id) else { continue; };
+                let Some(origin) = pads.iter().find(|p| p.launcher_id == id && unsafe { (sdl.connected)(p.gp) }) else {
+                    super::record_pulse(stamp, false);
+                    continue;
+                };
+                if !super::pulse_active(stamp) { continue; }
                 let target = if pair.is_primary(origin.kernel_input.as_deref()) {
                     pads.iter().find(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble)
                 } else { None }.unwrap_or(origin);
@@ -4198,20 +4435,28 @@ mod platform {
                     evdev_rumble_fallback(target.kernel_input.as_deref(), target.vendor, target.product, low, high, stamp);
                 }
             }
-            let dispatched_haptic = super::dispatch_sdl_haptic(sdl, pads.iter()
-                .filter(|p| !pair.defer_input(p.kernel_input.as_deref())).map(|pad| (pad.gp, pad.vendor)));
+            for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
+            super::update_haptic_scope(haptic_targets);
+            let dispatched_haptic = super::dispatch_sdl_haptic(|id, low, high, ms, side, kind| {
+                let Some(pad) = pads.iter().find(|pad| !pair.defer_input(pad.kernel_input.as_deref())
+                    && pair.bound_id(pad.kernel_input.as_deref(), &pad.conn_id) == id
+                    && unsafe { (sdl.connected)(pad.gp) }) else { return false; };
+                if unsafe { (sdl.rumble)(pad.gp, low, high, ms) } { return true; }
+                pad.kernel_input.as_deref().is_some_and(|kernel| hidraw_haptic(kernel, side, kind))
+            });
             if summary_dirty {
                 summary_dirty = false;
                 let summary = build_sdl_linux_summary(&pads, &cfg.families, &pair);
                 publish_summary_if_changed(&mut last_summary, summary);
             }
-            let any_active_input = has_active_launcher_input(&launcher_pads);
+            let now = Instant::now();
+            let input_activity = pads.iter().filter(|pad| pad.idle.is_recent(now,
+                Duration::from_millis(super::SDL_ACTIVE_HOLD_MS))).filter_map(|pad| pad.idle.last_input()).max();
             let frame_changed = emit_launcher_frame(
                 &mut last_launcher,
                 LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads },
             );
-            let now = Instant::now();
-            if frame_changed || any_active_input || dispatched_haptic || rumble_dispatched {
+            if frame_changed || dispatched_haptic || rumble_dispatched {
                 last_activity = Some(now);
             }
             if ui_on {
@@ -4221,7 +4466,8 @@ mod platform {
                     note: pair.note(),
                 });
             }
-            let interval = adaptive_sdl_interval_ms(virtual_on, pads.is_empty(), last_activity, now);
+            let interval = adaptive_sdl_interval_ms(virtual_on, pads.is_empty(),
+                last_activity.max(input_activity), now);
             if !FORCE_RESCAN.load(Ordering::Acquire)
                 && !SOFT_REPROBE.load(Ordering::Acquire)
                 && !FLUSH_NEUTRAL.load(Ordering::Acquire)
@@ -4681,7 +4927,7 @@ mod platform {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn hidraw_haptic(side: super::HapticSide, kind: super::TouchpadHaptic) {
+    fn hidraw_haptic(kernel: &Path, side: super::HapticSide, kind: super::TouchpadHaptic) -> bool {
         use super::{HapticSide, TouchpadHaptic};
 
         // hid-steam's 0x8f feature report uses swapped pad indices, a pulse
@@ -4698,21 +4944,26 @@ mod platform {
             TouchpadHaptic::PressClick => 0,
             TouchpadHaptic::LongPress => 4,
         };
-        let Ok(nodes) = std::fs::read_dir("/sys/class/hidraw") else { return };
-        for node in nodes.flatten() {
-            let Ok(info) = std::fs::read_to_string(node.path().join("device/uevent")) else { continue };
+        let Ok(nodes) = std::fs::read_dir("/sys/class/hidraw") else { return false; };
+        let mut target = None;
+        for node in nodes.flatten().take(128) {
+            let Ok(identity) = node.path().join("device").canonicalize() else { continue; };
+            if !kernel.starts_with(&identity) { continue; }
+            let Ok(info) = std::fs::read_to_string(identity.join("uevent")) else { continue; };
             if !info.lines().filter_map(|line| line.strip_prefix("HID_ID=")).any(|id| {
                 matches!(id.split_once(':').map(|(_, ids)| ids), Some("000028DE:00001205" | "000028DE:00001206"))
             }) {
                 continue;
             }
-            let Ok(fd) = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK)
-                .open(Path::new("/dev").join(node.file_name())) else { continue };
-            let request = libc::_IOWR::<[u8; 65]>(u32::from(b'H'), 6);
-            if unsafe { libc::ioctl(fd.as_raw_fd(), request, report.as_mut_ptr()) } >= 0 {
-                return;
-            }
+            if target.is_some() { return false; }
+            target = Some((node.path().join("device"), node.file_name(), identity));
         }
+        let Some((sysfs, name, identity)) = target else { return false; };
+        let Ok(fd) = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK)
+            .open(Path::new("/dev").join(name)) else { return false; };
+        if sysfs.canonicalize().ok().as_ref() != Some(&identity) { return false; }
+        let request = libc::_IOWR::<[u8; 65]>(u32::from(b'H'), 6);
+        unsafe { libc::ioctl(fd.as_raw_fd(), request, report.as_mut_ptr()) >= 0 }
     }
 
     /// A slot is presentation order, not identity. Devices shift slots when a
@@ -4860,7 +5111,14 @@ mod platform {
         nodes: &[(SysfsPad, OpenNode)],
         pad_keys: &mut HashMap<u32, (String, String)>,
     ) {
-        pad_keys.retain(|id, _| nodes.iter().any(|(pad, _)| pad.launcher_id == *id));
+        pad_keys.retain(|id, (_, connection)| {
+            let attached = nodes.iter().any(|(pad, _)| pad.launcher_id == *id);
+            if !attached {
+                super::cancel_pulse(connection);
+                super::cancel_pulse(&format!("{connection}#ip=odin-0"));
+            }
+            attached
+        });
         for (pad, _) in nodes {
             pad_keys.entry(pad.launcher_id).or_insert_with(|| {
                 (
@@ -4889,6 +5147,7 @@ mod platform {
         let mut last_summary: Option<ConnectedPadSummary> = None;
         let mut last_families: Option<FamilyToggles> = None;
         let mut summary_dirty = true;
+        let mut native_aim = std::collections::BTreeMap::<u32, super::gyro::AimStream>::new();
         loop {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             super::begin_launcher_sample(&mut last_launcher);
@@ -4941,9 +5200,8 @@ mod platform {
             }
             let mut list = if ui_on { Vec::with_capacity(nodes.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(nodes.len());
-            let rumble_target = take_test_rumble();
-            let pulse_stamp = super::PULSE_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-                .filter(|(id, _, _)| Some(id.as_str()) == rumble_target.as_deref()).map(|(_, stamp, _)| *stamp);
+            let mut haptic_targets = Vec::new();
+            let mut rumble_targets = take_test_rumble();
             let mut any_readonly = false;
             // Existing periodic discovery will assign a fresh launcher ID
             // on reopen. Never busy-loop on a permanently failed node.
@@ -4955,10 +5213,12 @@ mod platform {
             }
             let ergo = super::ergonomics();
             let gyro_bias = super::gyro_bias();
+            let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             extended_gates.retain(|id, _| nodes.iter().any(|(pad, _)| pad.launcher_id == *id));
+            native_aim.retain(|id, _| nodes.iter().any(|(pad, _)| pad.launcher_id == *id));
             for (idx, (pad, node)) in nodes.iter_mut().enumerate() {
                 let backend = match node {
                     OpenNode::Evdev { .. } => "evdev",
@@ -4974,7 +5234,8 @@ mod platform {
                 };
                 let bound = conn_id.map(|id| pair.bound_id(pad.kernel_path.as_deref(), id));
                 let pad_cal = cfg.calibration_for(cal_key);
-                if rumble_target.is_some() && rumble_target.as_deref() == bound.as_deref() {
+                if let Some(stamp) = bound.as_deref().and_then(|id| rumble_targets.remove(id)) {
+                    let pulse_stamp = Some(stamp);
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if pair.is_primary(pad.kernel_path.as_deref()) && let Some((path, vid, pid)) = &companion_ff {
                         evdev_rumble_fallback(Some(path), *vid, *pid, low, high, pulse_stamp);
@@ -4988,6 +5249,12 @@ mod platform {
                 if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
                     // Always observe the actual release, including during an OFF period
                     // with UI closed and no reorder mapping. Do not synthesize neutral.
+                    if pad_cal.rumble_enabled && pad.vendor_id == 0x28de && pad.kernel_path.is_some()
+                        && let Some(id) = bound.as_deref()
+                    {
+                        let priority = if raw.touchpads.iter().any(|t| t.down || t.click) { 3 } else { 2 };
+                        haptic_targets.push((id.to_owned(), priority));
+                    }
                     let physical = pair.paddles(pad.kernel_path.as_deref(), raw.paddles);
                     paddles = super::PaddleSample::gated(extended_gates.entry(pad.launcher_id).or_default(),
                         game_cfg.as_ref(), physical);
@@ -5007,7 +5274,7 @@ mod platform {
                 }
                 if ui_on {
                     let motion = imu_frame.filter(|_| pair.bound_primary(pad.kernel_path.as_deref()));
-                    let (accel, degrees) = motion.unwrap_or(([0.; 3], [0.; 3]));
+                    let (accel, degrees) = motion.map_or(([0.; 3], [0.; 3]), |m| (m.accel, m.rate_deg_s));
                     let mut live = match node {
                         OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } => build_live_input_runtime(
                             raw.buttons,
@@ -5031,10 +5298,13 @@ mod platform {
                         ),
                         OpenNode::MetadataOnly => LiveInput::default(),
                     };
-                    if let Some(frame) = super::GyroPadFrame::capture(live.has_motion,
-                        Some(live.raw_gyro), gyro_bias, false, game_cfg.as_ref()) {
-                        frame.apply(&mut live);
-                    }
+                    // No native virtual-output owner here; keep this as an inspection projection.
+                    let aim = native_aim.entry(pad.launcher_id).or_default();
+                    aim.configure(game_id, super::effective_gyro_config(live.has_motion,
+                        gyro_config, game_cfg.as_ref()), gyro_bias);
+                    let trigger = super::gyro::GyroTriggerState::from_live_input(&live, false, 0);
+                    let output = aim.gamepad(motion.map(|m| m.rate_deg_s), trigger);
+                    super::apply_gyro_to_pad(output, &mut live);
                     live.gyro = live.gyro.map(f32::to_radians);
                     list.push(DetectedController {
                         id: bound
@@ -5055,11 +5325,18 @@ mod platform {
                     });
                 }
             }
+            for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
+            super::update_haptic_scope(haptic_targets);
             #[cfg(target_os = "linux")]
-            if let Some((side, kind)) = super::next_haptic()
+            if let Some((target, side, kind)) = super::next_haptic()
                 && super::ui_haptics_enabled()
+                && let Some(kernel) = nodes.iter().find_map(|(pad, _)| {
+                    let (_, id) = pad_keys.get(&pad.launcher_id)?;
+                    let kernel = pad.kernel_path.as_deref()?;
+                    (pair.bound_id(Some(kernel), id) == target).then_some(kernel)
+                })
             {
-                hidraw_haptic(side, kind);
+                let _ = hidraw_haptic(kernel, side, kind);
             }
             if summary_dirty {
                 summary_dirty = false;
@@ -6032,9 +6309,11 @@ mod tests {
     #[test]
     fn gamepad_gyro_sticks_dpad_and_neutral_gates() {
         use gyro::{GyroActivation, GyroBehavior, GyroConfig};
-        let sample = |behavior, activation| GyroPadFrame {
-            config: GyroConfig { behavior, activation, deadzone_deg_s: 0.0, ..Default::default() },
-            corrected_deg_s: [0.0, -90.0, 0.0], touch: false,
+        let sample = |behavior, activation| {
+            let mut aim = gyro::AimStream::default();
+            aim.configure(1, Some(GyroConfig { behavior, activation, deadzone_deg_s: 0.0, ..Default::default() }),
+                gyro::GyroBias::default());
+            aim.gamepad(Some([0.0, -90.0, 0.0]), gyro::GyroTriggerState::default()).unwrap()
         };
         let pad = |enabled, frame, buttons| build_virtual_pad_state(
             buttons, [false; 4], [0, 0, 20_000, 0], [0; 2],
@@ -6051,7 +6330,34 @@ mod tests {
         let dpad = sample(GyroBehavior::AsDpad, GyroActivation::AlwaysOn);
         assert_eq!(pad(true, Some(dpad), 0x1000).buttons, 0x1008);
         assert_eq!(pad(true, Some(dpad), 0x1004).buttons, 0x1004);
-        assert!(GyroPadFrame::capture(true, None, gyro::GyroBias::default(), false, None).is_none());
+        assert!(gyro::AimStream::default().gamepad(None, gyro::GyroTriggerState::default()).is_none());
+    }
+
+    #[test]
+    fn w08_k6_touch_haptics_reject_ambiguous_twins_and_cancel_pending_on_reconnect() {
+        let twins = || [("sdl-1-a".into(), 2), ("sdl-2-b".into(), 2)];
+        assert_eq!(unique_haptic_target(twins()), None);
+        let touch = [("sdl-1-a".into(), 2), ("sdl-2-b".into(), 3)];
+        let mut queue = HapticQueue::default();
+        queue.bind(unique_haptic_target(touch));
+        assert_eq!(queue.target.as_deref(), Some("sdl-2-b"));
+        queue.push(HapticSide::Left, TouchpadHaptic::PressClick, std::time::Instant::now());
+        assert_eq!(queue.pending.len(), 1);
+        queue.bind(Some("sdl-2-c".into())); // same controller model or SDL ID, new connection
+        assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn w08_k6_override_resolves_before_off_but_never_enables_disabled_hardware() {
+        use crate::input_config::{GameControllerRuntimeConfig, GyroBehaviorMode};
+        let global = gyro::GyroConfig::default();
+        let game = GameControllerRuntimeConfig { gyro_behavior: GyroBehaviorMode::AsMouse, ..Default::default() };
+        let effective = effective_gyro_config(true, global, Some(&game)).unwrap();
+        assert_eq!(effective.behavior, gyro::GyroBehavior::AsMouse);
+        assert!(effective_gyro_config(false, global, Some(&game)).is_none());
+        assert!(effective_gyro_config(true, global, None).is_none());
+        let game_off = GameControllerRuntimeConfig { gyro_behavior: GyroBehaviorMode::Off, ..game };
+        assert!(effective_gyro_config(true, effective, Some(&game_off)).is_none());
     }
 
     #[test]

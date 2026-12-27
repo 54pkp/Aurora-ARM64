@@ -811,6 +811,112 @@ impl GyroProcessor {
     }
 }
 
+/// Timestamp from one identified input source. SDL events and monotonic evdev
+/// reports deliberately have different clock domains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MotionClock {
+    Sdl,
+    SdlDevice,
+    Evdev(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TimedRate {
+    pub clock: MotionClock,
+    pub ns: u64,
+    pub degrees_per_second: [f32; 3],
+}
+
+/// One processor and relative remainder per live connection, never per model
+/// or slot. No input samples are persisted here.
+#[derive(Default)]
+pub(super) struct AimStream {
+    context: Option<model::AppId>,
+    processor: Option<GyroProcessor>,
+    stamp: Option<(MotionClock, u64)>,
+    remainder: [f64; 2],
+}
+
+impl AimStream {
+    pub fn configure(&mut self, game: model::AppId, config: Option<GyroConfig>, bias: GyroBias) -> bool {
+        let next = config.map(|config| GyroProcessor::with_bias(config, bias, true));
+        let changed = self.context != Some(game) || self.processor != next;
+        if changed {
+            self.reset_motion();
+            self.context = Some(game);
+            self.processor = next;
+        }
+        changed
+    }
+
+    pub fn reset_motion(&mut self) {
+        self.stamp = None;
+        self.remainder = [0.0; 2];
+    }
+
+    /// Stick/D-pad are absolute projections of the current calibrated reading.
+    /// Never convert an untimed SDL getter into a fictitious mouse sample.
+    pub fn gamepad(&self, rate: Option<[f32; 3]>, trigger: GyroTriggerState) -> Option<GyroOutput> {
+        let processor = self.processor.as_ref()?;
+        if processor.config().behavior == GyroBehavior::AsMouse { return None; }
+        let rate = rate.filter(|rate| rate.iter().all(|v| v.is_finite()))?;
+        Some(processor.step(rate, trigger, 0.0))
+    }
+
+    pub fn begin_relative(&mut self, owned: bool, trigger: GyroTriggerState) -> bool {
+        if owned && self.processor.as_ref().is_some_and(|processor| {
+            let cfg = processor.config();
+            cfg.behavior == GyroBehavior::AsMouse
+                && trigger.is_active(cfg.activation, cfg.trigger_threshold)
+        }) {
+            true
+        } else {
+            self.reset_motion();
+            false
+        }
+    }
+
+    pub fn relative(&mut self, sample: TimedRate, trigger: GyroTriggerState) -> crate::vpad::RelativeMotion {
+        let zero = crate::vpad::RelativeMotion::default();
+        if !self.begin_relative(true, trigger) {
+            return zero;
+        }
+        if sample.ns == 0 || !sample.degrees_per_second.iter().all(|v| v.is_finite()) {
+            self.reset_motion();
+            return zero;
+        }
+        let previous = self.stamp;
+        // Stale/replayed records cannot move or rewind this connection's clock.
+        if matches!(previous, Some((clock, ns)) if clock == sample.clock && sample.ns <= ns) {
+            return zero;
+        }
+        self.stamp = Some((sample.clock, sample.ns));
+        let Some((clock, ns)) = previous else { return zero; };
+        let delta = std::time::Duration::from_nanos(
+            if clock == sample.clock { sample.ns - ns } else { 0 },
+        );
+        if delta.is_zero() || delta > std::time::Duration::from_secs_f32(MAX_DT_SECS) {
+            self.remainder = [0.0; 2];
+            return zero;
+        }
+        match self.processor.as_ref().expect("active relative processor").step(
+            sample.degrees_per_second, trigger, delta.as_secs_f32(),
+        ) {
+            GyroOutput::MouseDelta { dx, dy } => {
+                let [x, y] = [dx, dy].map(f64::from);
+                self.remainder[0] += x;
+                self.remainder[1] += y;
+                let counts = self.remainder.map(|v| v.round() as i32);
+                for (remainder, count) in self.remainder.iter_mut().zip(counts) {
+                    *remainder -= f64::from(count);
+                }
+                crate::vpad::RelativeMotion { dx: counts[0], dy: counts[1] }
+            }
+            _ => zero,
+        }
+    }
+}
+
 fn apply_radial_deadzone(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
     let dz = if deadzone.is_finite() {
         deadzone.max(0.0)
@@ -871,6 +977,84 @@ fn sanitize_or_default(v: f32, default: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mouse_cfg() -> GyroConfig {
+        GyroConfig { behavior: GyroBehavior::AsMouse, deadzone_deg_s: 0.,
+            ..Default::default() }
+    }
+
+    fn motion(ns: u64, clock: MotionClock, degrees_per_second: [f32; 3]) -> TimedRate {
+        TimedRate { ns, clock, degrees_per_second }
+    }
+
+    #[test]
+    fn w08_k6_same_velocity_has_same_integral_60_120_hz() {
+        let exercise = |hz: u64| {
+            let mut stream = AimStream::default();
+            stream.configure(12, Some(mouse_cfg()), GyroBias::default());
+            let input = GyroTriggerState::default();
+            let mut recorded = Vec::new();
+            for frame in 0..=hz {
+                let sample = motion(1 + frame * 1_000_000_000 / hz, MotionClock::Sdl, [1.25, -19.75, 0.]);
+                let out = stream.relative(sample, input);
+                if !out.is_empty() { recorded.push(out); }
+                assert!(stream.relative(sample, input).is_empty());
+            }
+            let mut total = crate::vpad::RelativeMotion::default();
+            for event in recorded { total.accumulate(event); }
+            total
+        };
+        assert_eq!(exercise(60), crate::vpad::RelativeMotion { dx: 20, dy: -1 });
+        assert_eq!(exercise(120), exercise(60));
+    }
+
+    #[test]
+    fn w08_k6_relative_resets_on_gap_source_game_suspend_and_unplug() {
+        let mut stream = AimStream::default();
+        let input = GyroTriggerState::default();
+        let sample = |ms, clock| motion(ms * 1_000_000, clock, [0., -8., 0.]);
+        stream.configure(3, Some(mouse_cfg()), GyroBias::default());
+        assert!(stream.relative(sample(10_u64, MotionClock::Sdl), input).is_empty()); // anchor only
+        assert!(stream.relative(sample(60, MotionClock::Sdl), input).is_empty()); // +0.4
+        assert!(stream.relative(sample(520, MotionClock::Sdl), input).is_empty()); // old fraction discarded
+        assert_eq!(stream.relative(sample(620, MotionClock::Sdl), input).dx, 1);
+        assert!(stream.relative(sample(610, MotionClock::Sdl), input).is_empty());
+        assert!(stream.relative(sample(630, MotionClock::Evdev(1)), input).is_empty());
+        assert!(stream.relative(sample(680, MotionClock::Evdev(1)), input).is_empty());
+        stream.configure(4, Some(mouse_cfg()), GyroBias::default());
+        assert!(stream.relative(sample(730, MotionClock::Evdev(1)), input).is_empty());
+        assert!(!stream.begin_relative(false, input));
+        assert!(stream.relative(sample(800, MotionClock::Evdev(1)), input).is_empty());
+        let mut replacement = AimStream::default();
+        replacement.configure(4, Some(mouse_cfg()), GyroBias::default());
+        assert!(replacement.relative(sample(820, MotionClock::Evdev(1)), input).is_empty());
+    }
+
+    #[test]
+    fn w08_k6_pointer_and_gamepad_outputs_do_not_duplicate_the_other_channel() {
+        let mut first = AimStream::default();
+        let mut twin = AimStream::default();
+        let input = GyroTriggerState::default();
+        let bias = GyroBias { calibrated: true, offset_deg_s: [0., -1., 0.] };
+        first.configure(3, Some(mouse_cfg()), bias);
+        twin.configure(3, Some(GyroConfig { behavior: GyroBehavior::AsRightStick,
+            ..mouse_cfg() }), bias);
+        let rate = [0., -16., 0.];
+        let mut pointer_record = Vec::new();
+        let mut pad_record = Vec::new();
+        for timestamp in [10_000_000, 110_000_000] {
+            let sensor = motion(timestamp, MotionClock::Sdl, rate);
+            assert!(first.gamepad(Some(rate), input).is_none());
+            let rel = first.relative(sensor, input);
+            if !rel.is_empty() { pointer_record.push(rel); }
+            assert!(twin.relative(sensor, input).is_empty());
+            pad_record.extend(twin.gamepad(Some(rate), input));
+        }
+        assert_eq!(pointer_record, vec![crate::vpad::RelativeMotion { dx: 2, dy: 0 }]);
+        assert!(pad_record.iter().all(|out| matches!(out, GyroOutput::RightStick { x, .. } if *x > 0.)));
+        assert_eq!(pad_record.len(), 2);
+    }
+
 
     #[test]
     fn config_roundtrip_clamps_and_invalid_or_oversized_files_disable_output() {

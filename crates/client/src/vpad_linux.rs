@@ -1,4 +1,4 @@
-use super::VirtualPadState;
+use super::{RelativeMotion, VirtualPadState};
 use libc::{_IO, _IOW, _IOWR, input_event, uinput_ff_erase, uinput_ff_upload, uinput_user_dev};
 use std::{
     fs::{File, OpenOptions},
@@ -8,7 +8,10 @@ use std::{
 
 const U: u32 = b'U' as u32;
 const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
 const EV_FF: u16 = 21;
 const FF_RUMBLE: u16 = 0x50;
 const EV_UINPUT: u16 = 0x101;
@@ -215,6 +218,63 @@ impl VirtualXboxPad {
     }
 }
 
+/// A separate libinput-recognizable relative pointer with no click producer.
+/// It is opened only while the physical source is owned by the virtual route.
+pub(crate) struct RelativePointer(File);
+
+impl RelativePointer {
+    pub fn create(connection: &str) -> io::Result<Self> {
+        let file = open()?;
+        let fd = file.as_raw_fd();
+        let phys = std::ffi::CString::new(format!("aurora-vpad/gyro-{connection}"))?;
+        checked(unsafe { libc::ioctl(fd, _IOW::<*const libc::c_char>(U, 108), phys.as_ptr()) })?;
+        let enable = |nr, bit: u16| {
+            checked(unsafe { libc::ioctl(fd, _IOW::<i32>(U, nr), libc::c_int::from(bit)) })
+        };
+        enable(100, EV_REL)?;
+        enable(100, EV_KEY)?;
+        enable(101, 0x110)?; // BTN_LEFT capability identifies a mouse; never emitted.
+        enable(102, REL_X)?;
+        enable(102, REL_Y)?;
+        let mut dev: uinput_user_dev = unsafe { std::mem::zeroed() };
+        dev.id.bustype = 6; // BUS_VIRTUAL
+        for (dst, src) in dev.name.iter_mut().zip(b"Aurora Gyro Relative Pointer") {
+            *dst = *src as _;
+        }
+        write_records(&file, std::slice::from_ref(&dev))?;
+        checked(unsafe { libc::ioctl(fd, _IO(U, 1)) })?;
+        Ok(Self(file))
+    }
+
+    pub fn emit(&mut self, motion: RelativeMotion) -> io::Result<()> {
+        if motion.is_empty() { return Ok(()); }
+        let (events, len) = relative_records(motion);
+        // Relative movement isn't idempotent: never replay a partial write.
+        write_records(&self.0, &events[..len])
+    }
+}
+
+fn relative_records(motion: RelativeMotion) -> ([input_event; 3], usize) {
+    let mut events = [unsafe { std::mem::zeroed::<input_event>() }; 3];
+    let mut n = 0;
+    for (code, value) in [(REL_X, motion.dx), (REL_Y, motion.dy)] {
+        if value != 0 {
+            events[n].type_ = EV_REL;
+            events[n].code = code;
+            events[n].value = value;
+            n += 1;
+        }
+    }
+    // The zero event is EV_SYN / SYN_REPORT.
+    (events, n + 1)
+}
+
+impl Drop for RelativePointer {
+    fn drop(&mut self) {
+        unsafe { libc::ioctl(self.0.as_raw_fd(), _IO(U, 2)) };
+    }
+}
+
 fn write_records<T>(file: &File, records: &[T]) -> io::Result<()> {
     let bytes = std::mem::size_of_val(records);
     let rc = unsafe { libc::write(file.as_raw_fd(), records.as_ptr().cast(), bytes) };
@@ -236,6 +296,18 @@ impl Drop for VirtualXboxPad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w08_k6_relative_records_have_only_axes_and_one_sync() {
+        let (events, len) = relative_records(RelativeMotion { dx: -3, dy: 0 });
+        assert_eq!(len, 2);
+        assert_eq!((events[0].type_, events[0].code, events[0].value), (EV_REL, REL_X, -3));
+        assert_eq!((events[1].type_, events[1].code, events[1].value), (0, 0, 0));
+        let (events, len) = relative_records(RelativeMotion { dx: 3, dy: -4 });
+        assert_eq!(len, 3);
+        assert_eq!((events[1].type_, events[1].code, events[1].value), (EV_REL, REL_Y, -4));
+        assert_eq!(events[2].type_, 0);
+    }
+
     #[test]
     fn sticks_and_hats() {
         for bits in 0..16 {

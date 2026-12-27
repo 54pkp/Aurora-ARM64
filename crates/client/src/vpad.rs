@@ -10,6 +10,24 @@ pub struct VirtualPadState {
     pub rt: u8,
 }
 
+/// Mouse reports never ride the Xbox/SHM event channel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RelativeMotion {
+    pub dx: i32,
+    pub dy: i32,
+}
+
+impl RelativeMotion {
+    pub fn is_empty(self) -> bool {
+        self.dx == 0 && self.dy == 0
+    }
+
+    pub fn accumulate(&mut self, next: Self) {
+        self.dx = self.dx.saturating_add(next.dx);
+        self.dy = self.dy.saturating_add(next.dy);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[path = "vpad_linux.rs"]
 mod linux;
@@ -19,6 +37,8 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{VirtualXboxPad, is_available};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::RelativePointer;
 #[cfg(windows)]
 pub use windows::{VirtualXboxPad, is_available};
 
