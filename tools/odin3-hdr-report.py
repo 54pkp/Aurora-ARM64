@@ -2,6 +2,7 @@
 """Compare offline Odin 3 color and scanout evidence without opening a display."""
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -501,10 +502,124 @@ def observations(data):
     return result
 
 
+# This is a separate, explicitly opted-in lab contract. Do not use its
+# classification as the legacy native-gamma Lab verdict.
+DSI650_SCHEMA = "odin3-hdr-dsi650-pq-observations-v1"
+LUT32 = struct.Struct("<4I")
+DSI650_COUNTS = (257, 17**3)
+DSI650_SIZES = tuple(n * LUT32.size for n in DSI650_COUNTS)
+
+
+def dsi650_reference(raw, pin):
+    require(re.fullmatch(r"[0-9a-f]{64}", pin) and len(raw) == sum(DSI650_SIZES))
+    require(hashlib.sha256(raw).hexdigest() == pin)
+    split = DSI650_SIZES[0]
+    # Mirror shape, gray order and exact endpoint of the candidate C guard.
+    peak = 46200 * 65537
+    for i, (r, g, b, pad) in enumerate(LUT32.iter_unpack(raw[:split])):
+        v = ((i * 65535 + 128) // 256) * 65537
+        require((r, g, b, pad) == (v, v, v, 0))
+    cube = tuple(LUT32.iter_unpack(raw[split:]))
+    require(all(pad == 0 and all(ch <= peak and ch % 65537 == 0 for ch in (r, g, b))
+                for r, g, b, pad in cube))
+    gray = cube[::1 + 17 + 17**2]
+    require(gray[0] == (0, 0, 0, 0) and gray[-1] == (peak, peak, peak, 0))
+    require(all(r == g == b for r, g, b, _ in gray)
+            and all(a[0] < b[0] for a, b in zip(gray, gray[1:])))
+    return tuple(hashlib.sha256(blob).hexdigest() for blob in (raw[:split], raw[split:]))
+
+
+def dsi650_binding(frame, stop, expected):
+    color = frame.get("color")
+    if not isinstance(color, dict):
+        return None
+    flip = flip_key(frame["flip"])
+    _, at, crtc, _, _, _ = flip
+    sample = uint(color["t_ns"], 1, 2**63)
+    selected = [p["t_ns"] for p in frame["planes"] if
+                (p["crtc"], p["plane"], p["fb"]) == flip[2:5]]
+    if flip_key(color["flip"]) != flip or not at <= sample < stop or selected != [sample]:
+        return None
+    signal = color["signal"]
+    conn = uint(signal["connector"], 1)
+    if not (uint(signal["crtc"], 1) == crtc and signal["colorspace"] == "BT2020_RGB"
+            and signal["source_explicit"] is True
+            and tuple(uint(signal[key]) for key in ("source_tf", "source_primaries",
+                                                   "output_tf", "output_primaries")) == (2, 1, 11, 6)):
+        return None
+    # A name/summary alone, or metadata fetched from a different frame, is
+    # not a bound connector property. Require the nonzero ID and raw bytes.
+    blob = color.get("metadata")
+    if not isinstance(blob, dict) or "raw_hex" not in blob or metadata(blob) != "pq-static":
+        return None
+    pipeline = uint(color["pipeline"], 1)
+    first, last = array(color["ops"], 2)
+    ids = [uint(op["id"], 1) for op in (first, last)]
+    blobs = [uint(op["data_blob_id"], 1) for op in (first, last)]
+    if pipeline != ids[0] or ids[0] == ids[1] or blobs[0] == blobs[1]:
+        return None
+    for i, op in enumerate((first, last)):
+        if not (uint(op["type"]) == (1, 4)[i] and uint(op["size"]) == (257, 17)[i]
+                and uint(op["next"]) == (ids[1], 0)[i] and uint(op["interp"]) == 0
+                and op["bypass"] is False and uint(op["data_bytes"]) == DSI650_SIZES[i]
+                and op["data_sha256"] == expected[i]):
+            return None
+    return (conn, pipeline, *ids, *blobs, blob["blob_id"], blob["raw_hex"].lower())
+
+
+def dsi650_pq(data, expected, pin):
+    """Cross-check saved state, never collect it or authorize a lab."""
+    require(data["schema"] == DSI650_SCHEMA)
+    frames = array(data["frames"])
+    # Reuse strict direct/feedback/geometry/identity checks, but not the
+    # old native-gamma table classifier. Unknown source cannot inherit it.
+    evidence = dict(data, schema="odin3-hdr-observations-v1", source="unknown",
+                    frames=[{k: f[k] for k in ("feedback", "flip", "direct", "planes")}
+                            for f in frames])
+    scanout = observations(evidence)["scanout"]
+    issues = set()
+    if (data["hz"] != 120 or data["source"] != "sdr-gamma22-bt709"
+            or data["path"] != "plane"):
+        issues.add("wrong-dsi650-stage")
+    if scanout != "primary-aligned":
+        issues.add("no-primary-scanout")
+    bindings = set()
+    for i, frame in enumerate(frames):
+        _, at, crtc, plane, fb, _ = flip_key(frame["flip"])
+        stop = at + (10**9 - 1) // 120
+        if i + 1 < len(frames):
+            stop = min(stop, flip_key(frames[i + 1]["flip"])[1])
+        formats = [p.get("fourcc") for p in frame["planes"] if
+                   (p["crtc"], p["plane"], p["fb"]) == (crtc, plane, fb)]
+        if formats not in (["AR24"], ["XR24"]):
+            issues.add("source-framebuffer-not-reviewed")
+        try:
+            bindings.add(dsi650_binding(frame, stop, expected))
+        except (ValueError, TypeError, LookupError, AttributeError):
+            bindings.add(None)
+    if len(bindings) != 1 or None in bindings:
+        issues.add("same-flip-pq-state-unconfirmed")
+    return {
+        "scope": data["scope"], "frames": len(frames), "scanout": scanout,
+        "pq_binding": "unverified" if issues else "same-flip-indicators-aligned",
+        "candidate_lut_sha256": pin, "device_acceptance": "not_verified",
+        "issues": sorted(issues),
+    }
+
+
+def dsi650_saved(path):
+    # The reference is a saved build artifact, never a DRM/sysfs/live input.
+    require(path != "-" and not path.startswith(("//", "\\\\")))
+    p = Path(path).resolve(strict=True)
+    require(not str(p).startswith("\\\\") and p.is_file()
+            and not (p.anchor == "/" and p.parts[1] in {"dev", "proc", "sys"}))
+    return p
+
+
 def read_input(stream, key, handlers):
     if key == "hdr_blob":
         return standalone_blob(stream.read(HDR_BLOB.size + 1))
-    limit = 8 * MAX_SIZE if key == "observations" else MAX_SIZE
+    limit = 8 * MAX_SIZE if key in ("observations", "dsi650_pq") else MAX_SIZE
     return handlers[key](load(stream, limit))
 
 
@@ -525,14 +640,31 @@ def main():
                             help=description + " (file or - for stdin)")
     parser.add_argument("--hdr-blob", action="append", metavar="BINARY",
                         help="unbound DRM hdr_output_metadata (ARM64 LE file or -)")
+    parser.add_argument("--dsi650-pq", action="append", metavar="JSON",
+                        help="saved experimental same-flip PQ observations")
+    parser.add_argument("--candidate-lut", metavar="FILE",
+                        help="reviewed candidate LUT export (not observation input)")
+    parser.add_argument("--candidate-lut-sha256", metavar="SHA256",
+                        help="digest from independently reviewed build provenance")
+    options = vars(parser.parse_args())
+    reference, pin = options.pop("candidate_lut"), options.pop("candidate_lut_sha256")
     paths = {}
-    for key, values in vars(parser.parse_args()).items():
+    for key, values in options.items():
         if values:
             if len(values) != 1:
                 parser.error(f"expected one --{key.replace('_', '-')} input")
             paths[key] = values[0]
     if not any(paths.values()) or list(paths.values()).count("-") > 1:
         parser.error("specify at least one file, with at most one stdin")
+    if "dsi650_pq" in paths or reference is not None or pin is not None:
+        if "dsi650_pq" not in paths or not reference or not pin:
+            parser.error("DSI650 PQ requires observations, reviewed LUT and SHA-256 pin")
+        try:
+            with dsi650_saved(reference).open("rb") as source:
+                expected = dsi650_reference(source.read(sum(DSI650_SIZES) + 1), pin)
+        except (OSError, ValueError, RuntimeError):
+            parser.error("invalid candidate LUT reference or SHA-256 pin")
+        handlers["dsi650_pq"] = lambda data: dsi650_pq(data, expected, pin)
     result = {"schema": "odin3-hdr-report-v1", "visual_effect": "unverified",
               "frame_generation": "unverified"}
     for key, path in paths.items():
@@ -540,8 +672,9 @@ def main():
             if path == "-":
                 result[key] = read_input(sys.stdin.buffer, key, handlers)
             else:
-                require(Path(path).is_file())
-                with open(path, "rb") as stream:
+                path = dsi650_saved(path) if key == "dsi650_pq" else Path(path)
+                require(path.is_file())
+                with path.open("rb") as stream:
                     result[key] = read_input(stream, key, handlers)
         except (OSError, ValueError, TypeError, LookupError, AttributeError,
                 RuntimeError, OverflowError):

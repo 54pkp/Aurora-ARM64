@@ -22,6 +22,8 @@ use tokio::{
     net::UnixStream,
 };
 
+pub(super) mod hdr;
+
 const UNAVAILABLE: &str = "Cannot verify this game's private display or launch scope.";
 const BUSY: &str = "The previous launch is still closing. Try again in a moment.";
 
@@ -62,6 +64,7 @@ enum Edge {
         fresh_direct: Option<Instant>,
         target: Option<odin_stop::Scope>,
         peer: Option<LivePeer>,
+        hdr: Option<Box<hdr::Candidate>>,
         reply: std::sync::mpsc::Sender<Decision<odin_stop::Scope>>,
     },
     Stopped,
@@ -111,6 +114,15 @@ fn take_start<T>(after_cancel: bool, ticket: &AtomicBool, target: Option<T>,
 }
 
 impl RunUpdate {
+    // Extract a proposal only. The recipient must still accept this exact
+    // ticket via take_for and confirm_play before activating it.
+    pub(super) fn take_hdr(&mut self) -> Option<Box<hdr::Candidate>> {
+        match &mut self.edge {
+            Edge::Start { after_cancel: false, hdr, .. } => hdr.take(),
+            _ => None,
+        }
+    }
+
     // A cancellation recovery, even with a real window, carries no authority.
     // take_for still checks the exact worker and FIFO on this session turn.
     pub(super) fn abort_window(&self, app: AppId) -> Option<Instant> {
@@ -573,7 +585,12 @@ impl Probe {
                 Some(Change::Started) => {
                     let target = owned.take().filter(|scope| scope.matches(&self.dir, self.identity));
                     let (reply, decision) = std::sync::mpsc::channel();
-                    if send(Edge::Start { after_cancel: cancelled, fresh_direct, target, peer, reply }).is_err() { break; }
+                    let hdr = match (&target, &peer) {
+                        (Some(scope), Some(peer)) if !cancelled =>
+                            hdr::Candidate::capture(&self, scope, peer, Arc::downgrade(stop)).map(Box::new),
+                        _ => None,
+                    };
+                    if send(Edge::Start { after_cancel: cancelled, fresh_direct, target, peer, hdr, reply }).is_err() { break; }
                     match decision.recv() {
                         Ok(Decision::Accepted) => {
                             drop(events.take());
@@ -867,7 +884,7 @@ mod waiter_receipts {
         assert!(stop().take_for(7, Some(&next), true, None).is_none());
         let offer = || {
             let (reply, rx) = std::sync::mpsc::channel();
-            (RunUpdate { run: Arc::downgrade(&old), edge: Edge::Start { after_cancel: false, fresh_direct: None, target: None, peer: None, reply } }, rx)
+            (RunUpdate { run: Arc::downgrade(&old), edge: Edge::Start { after_cancel: false, fresh_direct: None, target: None, peer: None, hdr: None, reply } }, rx)
         };
         let (o, rx) = offer();
         assert!(o.take_for(7, Some(&next), true, None).is_none());

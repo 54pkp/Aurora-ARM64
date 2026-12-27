@@ -600,6 +600,20 @@ async fn connect_verified_socket(path: &str, pid: u32, role: &str) -> Result<Uni
 }
 
 #[cfg(target_os = "linux")]
+pub(super) async fn register_hdr_owner(path: &str, sway: u32, app: u32, selected: Option<u32>) -> Result<UnixStream> {
+    let mut socket = connect_verified_socket(path, sway, "native HDR owner").await?;
+    let owner = match selected {
+        Some(id) => format!("OWNER {app} {id}"),
+        None => format!("OWNER {app}"),
+    };
+    let reply = request(&mut socket, 0x4f44_494e, &owner).await?;
+    if reply != serde_json::json!([{"success": true}]) {
+        return Err("native HDR owner refused".into());
+    }
+    Ok(socket)
+}
+
+#[cfg(target_os = "linux")]
 impl CommandSocket for UnixStream {
     async fn reconnect_command_socket(target: Option<&(String, u32)>) -> Option<Result<Self>> {
         let (path, pid) = target?;

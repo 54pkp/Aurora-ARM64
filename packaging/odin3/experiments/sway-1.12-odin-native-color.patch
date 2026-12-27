@@ -1,0 +1,647 @@
+diff --git a/include/sway/ipc-server.h b/include/sway/ipc-server.h
+--- a/include/sway/ipc-server.h
++++ b/include/sway/ipc-server.h
+@@ -7,6 +7,13 @@
+ #include "ipc.h"
+ 
+ struct sway_server;
++struct sway_output;
++struct timespec;
++struct wlr_surface;
++
++void ipc_odin_focus_changed(void);
++struct wlr_surface *ipc_odin_game_surface(struct sway_output *out, bool *auto_sdr,
++		struct timespec *g22_apply_after);
+ 
+ void ipc_init(struct sway_server *server);
+ 
+diff --git a/sway/ipc-server.c b/sway/ipc-server.c
+--- a/sway/ipc-server.c
++++ b/sway/ipc-server.c
+@@ -1,3 +1,6 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
+ // See https://i3wm.org/docs/ipc.html for protocol information
+ #include <linux/input-event-codes.h>
+ #include <assert.h>
+@@ -19,6 +22,7 @@
+ #include "sway/desktop/transaction.h"
+ #include "sway/ipc-json.h"
+ #include "sway/ipc-server.h"
++#include "sway/odin_menu.h"
+ #include "sway/output.h"
+ #include "sway/server.h"
+ #include "sway/input/input-manager.h"
+@@ -55,6 +59,441 @@
+ 	enum ipc_command_type pending_type;
+ };
+ 
++// Private to the matched Odin Sway/wlroots pair. Included only by ipc-server.c.
++// OWNER is the supervisor's connection. BIND belongs to its Aurora child.
++// Neither an app_id, an IPC selector nor an untrusted window name is a grant.
++#include <limits.h>
++#include <poll.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <wlr/types/wlr_xdg_shell.h>
++
++#define ODIN_NATIVE_REQUEST 0x4f44494eu
++#define ODIN_G22_PREVIEW_SECONDS 170
++
++struct odin_watch {
++	int fd;
++	struct wl_event_source *source;
++};
++
++enum odin_g22_policy {
++	ODIN_G22_LEGACY, ODIN_G22_NATIVE, ODIN_G22_PREVIEW,
++};
++
++static struct {
++	bool enabled, auto_sdr, used_auto;
++	enum odin_g22_policy g22_policy;
++	struct timespec g22_apply_after;
++	uint64_t allowed_app;
++	pid_t supervisor, owner, game;
++	struct ipc_client *control, *binding;
++	struct odin_watch app_watch, game_watch;
++	struct wl_listener unmap;
++	uint64_t app_id, dev, ino, view_id;
++} odin_color;
++
++static void odin_init(void) {
++	const char *gate = getenv("WLR_ODIN_DSI_NATIVE_HDR");
++	const char *nits = getenv("ARMADA_HDR_NITS");
++	odin_color.supervisor = getppid();
++	odin_color.enabled = gate && !strcmp(gate, "1") && nits &&
++		!strcmp(nits, "650") && !getenv("WLR_ODIN_DSI_HDR") &&
++		odin_color.supervisor > 1 && geteuid() != 0;
++	if (!odin_color.enabled) {
++		return;
++	}
++	// The supervisor only passes a render preference; the game grant
++	// comes exclusively from the verified OWNER and AUTO_SDR BIND.
++	const char *policy = getenv("WLR_ODIN_DSI_G22_POLICY");
++	if (policy && !strcmp(policy, "native")) {
++		odin_color.g22_policy = ODIN_G22_NATIVE;
++	} else if (policy && !strcmp(policy, "native-preview")) {
++		odin_color.g22_policy = ODIN_G22_PREVIEW;
++	}
++}
++
++static void odin_damage(void) {
++	if (!odin_color.enabled || !root || !root->outputs) {
++		return;
++	}
++	for (int i = 0; i < root->outputs->length; ++i) {
++		struct sway_output *out = root->outputs->items[i];
++		if (out->enabled && out->scene_output && out->wlr_output &&
++				!strcmp(out->wlr_output->name, "DSI-1")) {
++			wlr_damage_ring_add_whole(&out->scene_output->damage_ring);
++			wlr_output_schedule_frame(out->wlr_output);
++		}
++	}
++}
++
++static void odin_unwatch(struct odin_watch *watch) {
++	if (watch->source) {
++		wl_event_source_remove(watch->source);
++		watch->source = NULL;
++		close(watch->fd);
++	}
++}
++
++static void odin_native_color_clear_binding(void) {
++	if (odin_color.binding) {
++		odin_color.binding = NULL;
++		odin_color.auto_sdr = false;
++		odin_color.g22_apply_after = (struct timespec){0};
++		if (root && root->root_scene) {
++			root->root_scene->WLR_PRIVATE.odin_native_g22_content_root = NULL;
++			root->root_scene->WLR_PRIVATE.odin_native_g22_uniform_committed = false;
++		}
++		wl_list_remove(&odin_color.unmap.link);
++		odin_unwatch(&odin_color.game_watch);
++		odin_damage();
++	}
++}
++
++static void odin_disconnect(struct ipc_client *client) {
++	if (client == odin_color.control) {
++		odin_color.control = NULL;
++		odin_color.allowed_app = 0;
++		odin_unwatch(&odin_color.app_watch);
++		odin_native_color_clear_binding();
++	} else if (client == odin_color.binding) {
++		odin_native_color_clear_binding();
++	}
++}
++
++static int odin_dead(int fd, uint32_t mask, void *data) {
++	odin_disconnect(data);
++	return 0;
++}
++
++static bool odin_alive(struct odin_watch *watch) {
++	struct pollfd pfd = { .fd = watch->fd, .events = POLLIN };
++	return watch->source && poll(&pfd, 1, 0) == 0;
++}
++
++static bool odin_watch_pid(struct odin_watch *watch, pid_t pid,
++		struct ipc_client *client, pid_t parent, uint64_t ticks) {
++	int fd = syscall(SYS_pidfd_open, pid, 0);
++	if (fd < 0) {
++		return false;
++	}
++	char path[64], line[4096];
++	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
++	FILE *file = fopen(path, "re");
++	struct stat st;
++	bool ok = file && !fstat(fileno(file), &st) && st.st_uid == geteuid() &&
++		fgets(line, sizeof(line), file) && strchr(line, '\n');
++	if (file) {
++		fclose(file);
++	}
++	char *end = ok ? strrchr(line, ')') : NULL;
++	char *save = NULL;
++	char *field = end ? strtok_r(end + 1, " ", &save) : NULL;
++	for (int i = 3; i <= 22 && field; ++i) {
++		if ((i == 4 && parent && strtol(field, NULL, 10) != parent) ||
++				(i == 22 && ticks && strtoull(field, NULL, 10) != ticks)) {
++			field = NULL;
++			break;
++		}
++		if (i != 22) {
++			field = strtok_r(NULL, " ", &save);
++		}
++	}
++	if (field) {
++		watch->source = wl_event_loop_add_fd(client->server->wl_event_loop,
++			fd, WL_EVENT_READABLE, odin_dead, client);
++	}
++	if (!watch->source) {
++		close(fd);
++		return false;
++	}
++	watch->fd = fd;
++	if (!odin_alive(watch)) {
++		odin_unwatch(watch);
++		return false;
++	}
++	return true;
++}
++
++// The observed game may be a pressure-vessel descendant. The grant names
++// the exact launch scope inode, never a suffix or a PID-derived directory.
++static bool odin_scope(void) {
++	char path[PATH_MAX], raw[PATH_MAX], unit[96];
++	snprintf(path, sizeof(path), "/proc/%d/cgroup", odin_color.game);
++	FILE *file = fopen(path, "re");
++	if (!file) {
++		return false;
++	}
++	bool ok = fgets(raw, sizeof(raw), file) && !strncmp(raw, "0::/", 4) &&
++		strchr(raw, '\n') && fgetc(file) == EOF && !ferror(file);
++	fclose(file);
++	if (!ok) {
++		return false;
++	}
++	raw[strcspn(raw, "\n")] = 0;
++	snprintf(unit, sizeof(unit), "app-aurora-game%u-%d.scope",
++		(unsigned)odin_color.app_id, odin_color.owner);
++	char *dir = raw + 3;
++	char *found = NULL;
++	for (char *part = dir + 1; part; ) {
++		char *next = strchr(part, '/');
++		if (next) {
++			*next = 0;
++		}
++		if (!*part || !strcmp(part, ".") || !strcmp(part, "..")) {
++			return false;
++		}
++		if (!strncmp(part, "app-aurora-game", 15)) {
++			if (found || strcmp(part, unit)) {
++				return false;
++			}
++			found = part + strlen(part);
++		}
++		if (next) {
++			*next++ = '/';
++		}
++		part = next;
++	}
++	if (!found) {
++		return false;
++	}
++	*found = 0;
++	int n = snprintf(path, sizeof(path), "/sys/fs/cgroup%s", dir);
++	struct stat st;
++	return n > 0 && (size_t)n < sizeof(path) && !stat(path, &st) &&
++		S_ISDIR(st.st_mode) && st.st_dev == odin_color.dev && st.st_ino == odin_color.ino;
++}
++
++static void odin_unmapped(struct wl_listener *listener, void *data) {
++	odin_native_color_clear_binding();
++}
++
++static bool odin_matches_view(struct sway_container *con, void *data) {
++	struct sway_view *view = con->view;
++	if (con->node.id != odin_color.view_id || con->node.destroying || !view ||
++			view->destroying || !view->surface || !view->surface->mapped ||
++			view->pid != odin_color.game) {
++		return false;
++	}
++	if (view->type == SWAY_VIEW_XDG_SHELL) {
++		struct wlr_xdg_toplevel *top = view->wlr_xdg_toplevel;
++		if (!top || top->parent || top->base->surface != view->surface) {
++			return false;
++		}
++		pid_t pid;
++		uid_t uid;
++		wl_client_get_credentials(wl_resource_get_client(view->surface->resource),
++			&pid, &uid, NULL);
++		return pid == odin_color.game && uid == geteuid();
++	}
++#if WLR_HAS_XWAYLAND
++	// wlroots 0.20.2 xwm.c obtains this pid via XRes LOCAL_CLIENT_PID.
++	// Do not substitute _NET_WM_PID, class, app_id or Xwayland's own pid.
++	if (view->type == SWAY_VIEW_XWAYLAND) {
++		struct wlr_xwayland_surface *x = view->wlr_xwayland_surface;
++		return x && x->pid == odin_color.game && x->surface == view->surface &&
++			!x->override_redirect && !x->modal && !x->parent;
++	}
++#endif
++	return false;
++}
++
++static bool odin_fields(const char *p, size_t count, uint64_t *values) {
++	for (size_t i = 0; i < count; ++i) {
++		if (*p < '1' || *p > '9') {
++			return false;
++		}
++		char *end;
++		errno = 0;
++		values[i] = strtoull(p, &end, 10);
++		if (errno || *end != (i + 1 == count ? '\0' : ' ')) {
++			return false;
++		}
++		p = end + 1;
++	}
++	return true;
++}
++
++static bool odin_request(struct ipc_client *client, char *buf, size_t size) {
++	struct ucred peer;
++	socklen_t length = sizeof(peer);
++	if (!odin_color.enabled || size > 160 || strlen(buf) != size ||
++			getppid() != odin_color.supervisor ||
++			getsockopt(client->fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) ||
++			length != sizeof(peer) || peer.uid != geteuid()) {
++		return false;
++	}
++	uint64_t v[6] = {0};
++	if (!strncmp(buf, "OWNER ", 6)) {
++		bool request_sdr = strchr(buf + 6, ' ') != NULL;
++		if (peer.pid != odin_color.supervisor || odin_color.control ||
++				!odin_fields(buf + 6, request_sdr ? 2 : 1, v) ||
++				v[0] <= 1 || v[0] > INT_MAX || v[1] > UINT32_MAX ||
++				(request_sdr && odin_color.used_auto) ||
++				v[0] == (uint64_t)getpid() ||
++				!odin_watch_pid(&odin_color.app_watch, v[0], client, peer.pid, 0)) {
++			return false;
++		}
++		odin_color.control = client;
++		odin_color.owner = v[0];
++		odin_color.allowed_app = v[1];
++		return true;
++	}
++	if (!odin_color.control || peer.pid != odin_color.owner ||
++			!odin_alive(&odin_color.app_watch)) {
++		return false;
++	}
++	if (!strcmp(buf, "CLEAR") && client == odin_color.binding) {
++		odin_native_color_clear_binding();
++		return true;
++	}
++	static const char suffix[] = " AUTO_SDR";
++	bool request_sdr = size > sizeof(suffix) - 1 && !strcmp(buf + size - (sizeof(suffix) - 1), suffix);
++	if (request_sdr) {
++		buf[size - (sizeof(suffix) - 1)] = 0;
++	}
++	if (odin_color.binding || strncmp(buf, "BIND ", 5) ||
++			!odin_fields(buf + 5, 6, v) || v[0] > UINT32_MAX ||
++			(request_sdr && (odin_color.used_auto || v[0] != odin_color.allowed_app)) ||
++			v[1] <= 1 || v[1] > INT_MAX || v[1] == (uint64_t)peer.pid ||
++			v[1] == (uint64_t)getpid() || v[1] == (uint64_t)odin_color.supervisor) {
++		return false;
++	}
++	odin_color.app_id = v[0];
++	odin_color.game = v[1];
++	odin_color.dev = v[3];
++	odin_color.ino = v[4];
++	odin_color.view_id = v[5];
++	if (!odin_watch_pid(&odin_color.game_watch, odin_color.game, client, 0, v[2])) {
++		return false;
++	}
++	struct sway_container *con = root_find_container(odin_matches_view, NULL);
++	if (!con || !odin_scope() || !odin_alive(&odin_color.game_watch)) {
++		odin_unwatch(&odin_color.game_watch);
++		return false;
++	}
++	struct timespec g22_apply_after = {0};
++	if (request_sdr && odin_color.g22_policy != ODIN_G22_LEGACY) {
++		// The AUTO_SDR app, owner and live game have been verified above.
++		// No timer or repaint at expiry: a new game buffer applies the LUT.
++		if (!root->root_scene || clock_gettime(CLOCK_MONOTONIC, &g22_apply_after) ||
++				(odin_color.g22_policy == ODIN_G22_PREVIEW &&
++				__builtin_add_overflow(g22_apply_after.tv_sec, ODIN_G22_PREVIEW_SECONDS,
++					&g22_apply_after.tv_sec)) ||
++				(!g22_apply_after.tv_sec && !g22_apply_after.tv_nsec)) {
++			odin_unwatch(&odin_color.game_watch);
++			return false;
++		}
++		root->root_scene->WLR_PRIVATE.odin_native_g22_content_root = con->view->surface;
++		root->root_scene->WLR_PRIVATE.odin_native_g22_uniform_committed = false;
++	}
++	odin_color.unmap.notify = odin_unmapped;
++	wl_signal_add(&con->view->surface->events.unmap, &odin_color.unmap);
++	odin_color.binding = client;
++	odin_color.auto_sdr = request_sdr;
++	odin_color.g22_apply_after = g22_apply_after;
++	if (request_sdr) {
++		odin_color.used_auto = true;
++		odin_color.allowed_app = 0;
++	}
++	odin_damage();
++	return true;
++}
++
++struct odin_visible {
++	struct wlr_surface *surface;
++	bool seen;
++	bool other;
++};
++
++static void odin_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
++	struct odin_visible *visible = data;
++	if (!buffer->buffer) {
++		return;
++	}
++	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buffer);
++	// A mapped xdg root may be completely occluded by its own opaque
++	// child. Count rendered buffers, not that hidden backing surface.
++	if (ss && ss->surface == visible->surface &&
++			!pixman_region32_not_empty(&buffer->node.WLR_PRIVATE.visible)) {
++		return;
++	}
++	// Only the single rendered surface of this exact tree is eligible.
++	// A different X11 window also shares the Xwayland client, so checking
++	// just the Wayland client would be insufficient.
++	if (!ss || !ss->surface->mapped || visible->seen ||
++			wlr_surface_get_root_surface(ss->surface) != visible->surface ||
++			wl_resource_get_client(ss->surface->resource) !=
++			wl_resource_get_client(visible->surface->resource)) {
++		visible->other = true;
++	} else {
++		visible->seen = true;
++	}
++}
++
++static bool odin_open(struct ipc_client *client) {
++	// A queued CLEAR or EOF revokes this frame, even before IPC dispatch.
++	struct pollfd pfd = { .fd = client->fd, .events = POLLIN | POLLRDHUP };
++	return !client->pending_length && poll(&pfd, 1, 0) == 0;
++}
++
++// Borrow the verified toplevel for this build only. wlroots rechecks the
++// actual scanout surface and source metadata before any transform.
++struct wlr_surface *ipc_odin_game_surface(struct sway_output *out, bool *auto_sdr,
++		struct timespec *g22_apply_after) {
++	*auto_sdr = false;
++	*g22_apply_after = (struct timespec){0};
++	if (!odin_color.binding || !odin_color.control || !odin_open(odin_color.control) ||
++			!odin_open(odin_color.binding) || getppid() != odin_color.supervisor ||
++			!odin_alive(&odin_color.app_watch) || !odin_alive(&odin_color.game_watch) ||
++			odin_menu_active() || !out->enabled || !out->wlr_output->enabled ||
++			root->outputs->length != 1 || root->outputs->items[0] != out ||
++			strcmp(out->wlr_output->name, "DSI-1") || root->fullscreen_global ||
++			server.session_lock.lock || !server.input ||
++			wl_list_length(&server.input->seats) != 1) {
++		return NULL;
++	}
++	struct sway_workspace *ws = out->current.active_workspace;
++	if (!ws || ws->node.destroying || strcmp(ws->name, "1") ||
++			ws->output != out || ws->current.output != out ||
++			ws->layout != L_STACKED || ws->current.layout != L_STACKED ||
++			!ws->floating || ws->floating->length ||
++			!ws->current.floating || ws->current.floating->length ||
++			ws != output_get_active_workspace(out)) {
++		return NULL;
++	}
++	struct sway_container *con = ws->current.fullscreen;
++	if (!con || ws->fullscreen != con || !odin_matches_view(con, NULL) ||
++			con->pending.workspace != ws || con->current.workspace != ws ||
++			con->current.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++			con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++			con->view->saved_surface_tree || !view_is_visible(con->view)) {
++		return NULL;
++	}
++	struct sway_seat *seat = wl_container_of(server.input->seats.next, seat, link);
++	if (seat->focused_layer || seat->has_exclusive_layer ||
++			seat_get_focus(seat) != &con->node ||
++			seat->wlr_seat->keyboard_state.focused_surface != con->view->surface) {
++		return NULL;
++	}
++	struct odin_visible visible = { .surface = con->view->surface };
++	wlr_scene_output_for_each_buffer(out->scene_output, odin_buffer, &visible);
++	if (!visible.seen || visible.other || !odin_scope()) {
++		return NULL;
++	}
++	// This permission is scoped to one game lifetime. It is never a
++	// source tag: wlroots must prefer every explicit image description.
++	*auto_sdr = odin_color.auto_sdr;
++	*g22_apply_after = odin_color.g22_apply_after;
++	return visible.surface;
++}
++
++void ipc_odin_focus_changed(void) {
++	if (odin_color.binding) {
++		odin_damage();
++	}
++}
++
+ int ipc_handle_connection(int fd, uint32_t mask, void *data);
+ int ipc_client_handle_readable(int client_fd, uint32_t mask, void *data);
+ int ipc_client_handle_writable(int client_fd, uint32_t mask, void *data);
+@@ -65,6 +504,7 @@
+ 	const char *payload, uint32_t payload_length);
+ 
+ static void handle_display_destroy(struct wl_listener *listener, void *data) {
++	odin_color.enabled = false;
+ 	if (ipc_event_source) {
+ 		wl_event_source_remove(ipc_event_source);
+ 	}
+@@ -82,6 +522,7 @@
+ }
+ 
+ void ipc_init(struct sway_server *server) {
++	odin_init();
+ 	ipc_socket = socket(AF_UNIX, SOCK_STREAM, 0);
+ 	if (ipc_socket == -1) {
+ 		sway_abort("Unable to create IPC socket");
+@@ -565,6 +1006,7 @@
+ 		return;
+ 	}
+ 
++	odin_disconnect(client);
+ 	shutdown(client->fd, SHUT_RDWR);
+ 
+ 	sway_log(SWAY_INFO, "IPC Client %d disconnected", client->fd);
+@@ -615,6 +1057,12 @@
+ 		return;
+ 	}
+ 
++	const bool native = (uint32_t)payload_type == ODIN_NATIVE_REQUEST;
++	if ((native && (!odin_color.enabled || !payload_length || payload_length > 160)) ||
++			(!native && (client == odin_color.control || client == odin_color.binding))) {
++		ipc_client_disconnect(client);
++		return;
++	}
+ 	char *buf = malloc(payload_length + 1);
+ 	if (!buf) {
+ 		sway_log_errno(SWAY_INFO, "Unable to allocate IPC payload");
+@@ -624,7 +1072,7 @@
+ 	if (payload_length > 0) {
+ 		// Payload should be fully available
+ 		ssize_t received = recv(client->fd, buf, payload_length, 0);
+-		if (received == -1)
++		if (received == -1 || (native && received != (ssize_t)payload_length))
+ 		{
+ 			sway_log_errno(SWAY_INFO, "Unable to receive payload from IPC client");
+ 			ipc_client_disconnect(client);
+@@ -634,6 +1082,16 @@
+ 	}
+ 	buf[payload_length] = '\0';
+ 
++	if (native) {
++		bool ok = odin_request(client, buf, payload_length);
++		free(buf);
++		if (!ok) {
++			odin_disconnect(client);
++		}
++		const char *reply = ok ? "[{\"success\":true}]" : "[{\"success\":false}]";
++		ipc_send_reply(client, payload_type, reply, strlen(reply));
++		return;
++	}
+ 	switch (payload_type) {
+ 	case IPC_COMMAND:
+ 	{
+diff --git a/sway/input/seat.c b/sway/input/seat.c
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -187,6 +187,7 @@
+  * keyboard input on any.
+  */
+ static void seat_send_focus(struct sway_node *node, struct sway_seat *seat) {
++	ipc_odin_focus_changed();
+ 	seat_send_activate(node, seat);
+ 
+ 	struct sway_view *view = node->type == N_CONTAINER ?
+@@ -1087,6 +1088,7 @@
+ 
+ // Unfocus the container and any children (eg. when leaving `focus parent`)
+ static void seat_send_unfocus(struct sway_node *node, struct sway_seat *seat) {
++	ipc_odin_focus_changed();
+ 	sway_cursor_constrain(seat->cursor, NULL);
+ 	wlr_seat_keyboard_notify_clear_focus(seat->wlr_seat);
+ 	if (node->type == N_WORKSPACE) {
+@@ -1291,6 +1293,7 @@
+ 
+ void seat_set_focus_surface(struct sway_seat *seat,
+ 		struct wlr_surface *surface, bool unfocus) {
++	ipc_odin_focus_changed();
+ 	if (seat->has_focus && unfocus) {
+ 		struct sway_node *focus = seat_get_focus(seat);
+ 		seat_send_unfocus(focus, seat);
+diff --git a/include/sway/output.h b/include/sway/output.h
+--- a/include/sway/output.h
++++ b/include/sway/output.h
+@@ -41,6 +41,7 @@
+ 
+ 	struct wlr_output *wlr_output;
+ 	struct wlr_scene_output *scene_output;
++	bool odin_game_selected;
+ 	struct sway_server *server;
+ 	struct wl_list link;
+ 
+diff --git a/sway/desktop/output.c b/sway/desktop/output.c
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -281,6 +281,15 @@
+ 		.color_transform = output->color_transform,
+ 	};
+ 
++	opts.odin_native_game_surface = ipc_odin_game_surface(output,
++		&opts.odin_native_untagged_sdr, &opts.odin_native_g22_apply_after);
++	bool selected = opts.odin_native_game_surface != NULL;
++	if (output->odin_game_selected != selected) {
++		output->odin_game_selected = selected;
++		wlr_damage_ring_add_whole(&output->scene_output->damage_ring);
++		wlr_output_schedule_frame(output->wlr_output);
++	}
++
+ 	struct wlr_scene_output *scene_output = output->scene_output;
+ 	if (!wlr_scene_output_needs_frame(scene_output)) {
+ 		return 0;
+diff --git a/include/sway/odin_menu.h b/include/sway/odin_menu.h
+--- a/include/sway/odin_menu.h
++++ b/include/sway/odin_menu.h
+@@ -17,6 +17,8 @@
+ struct wlr_surface;
+ enum odin_stream_kind { ODIN_BUTTON, ODIN_GESTURE, ODIN_TOUCH };
+ enum odin_edge { ODIN_BEGIN, ODIN_UPDATE, ODIN_END };
++// Side-effect-free; color selection must not route input or revoke a grant.
++bool odin_menu_active(void);
+ bool odin_menu_shields(struct sway_seat *seat);
+ bool odin_menu_accepts(struct sway_seat *seat, struct wlr_surface *surface);
+ bool odin_menu_default_op(struct sway_seat *seat);
+diff --git a/sway/odin_menu.c b/sway/odin_menu.c
+--- a/sway/odin_menu.c
++++ b/sway/odin_menu.c
+@@ -15,6 +15,7 @@
+ #include "aurora-odin-menu-v1-protocol.h"
+ #include "log.h"
+ #include "sway/odin_menu.h"
++#include "sway/ipc-server.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/keyboard.h"
+@@ -306,6 +307,7 @@
+ 	}
+ 	odin_menu_mouse_leave(nav->seat);
+ 	active = NULL;
++	ipc_odin_focus_changed(); // re-evaluate SDR/HDR on the next scene frame
+ 	cancel_touch(nav);
+ 	wl_list_remove(&nav->game_destroy.link);
+ 	nav->game = NULL;
+@@ -355,6 +357,10 @@
+ 		cancel_touch(active);
+ 		aurora_odin_menu_v1_send_revoked(active->resource);
+ 	}
++}
++
++bool odin_menu_active(void) {
++	return active != NULL;
+ }
+ 
+ bool odin_menu_shields(struct sway_seat *seat) {
+@@ -817,6 +823,7 @@
+ 	wl_signal_add(&nav->seat->wlr_seat->events.destroy, &nav->destroy);
+ 	nav->locked_at_acquire = nav->seat->cursor->active_constraint != NULL;
+ 	active = nav;
++	ipc_odin_focus_changed(); // gate before the NONE layer can map
+ 	nav->used = true;
+ 	aurora_odin_menu_v1_send_granted(resource);
+ 	return;

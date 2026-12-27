@@ -1,8 +1,18 @@
 # Odin 3 上的 Sway 直出与自动 HDR 验证
 
-对应[游戏模式清单](odin3-game-mode.zh-CN.md)的 W06、W21，也可复核 W08、W15 和 S03。**当前只能确认无特效下的内屏直出。自动 HDR、补帧、直出三者同帧生效仍待实测。**
+对应[游戏模式清单](odin3-game-mode.zh-CN.md)的 W06、W17、W21，也可复核 W08、W15 和 S03。**《Mighty Goose》已在内屏验证 Wayland 与 Xwayland 的 SDR 自动映射，并在 Wayland 下验证映射与补帧同时运行。** 这些记录没有逐帧证明直出、映射和补帧三者同时生效，也没有测量面板峰值亮度与功耗。
 
 2026-12-15 的[内屏记录](archive/odin3-compositors.zh-CN.md#内屏色彩能力与原生直出)显示 DSI-1 缺少标准连接器属性 `HDR_OUTPUT_METADATA`，但 3 个主平面和 5 个叠加平面具备匹配的色彩管线。两条路径要分别保留。不能为得到 HDR 标记强制切换输出、覆盖色彩配置、修改屏幕亮度或关闭已有自动 HDR。
+
+## W135 实验范围与入口
+
+主线收录 [W135c 构建](https://github.com/54pkp/Aurora-ARM64/actions/runs/52085643414)（`ba23a11e`）的受控色彩路径，**默认关闭**。普通构建与正式安装沿用原有 Sway 配置。[双接口记录](odin3-game-mode.zh-CN.md#w135-双接口自动映射)分别列出菜单打开时撤表、关闭时恢复和退出归还的结果。Xwayland 打开菜单时的背景缩小与黑边仍需修复。[映射与补帧记录](odin3-game-mode.zh-CN.md#w135b-自动映射与补帧)来自 W135b（`bcdb45de`）。
+
+实验会话需要同一版本的 [Sway 补丁](../packaging/odin3/experiments/sway-1.12-odin-native-color.patch)和 [wlroots 补丁](../packaging/odin3/experiments/wlroots-0.20.2-dsi-hdr.patch)。[启动检查](../apps/desktop/src/odin_sway.rs)要求专用 DRM 会话、内屏 DSI-1、120 Hz、`--drm --lab-on --single-attempt`、`WLR_ODIN_DSI_NATIVE_HDR=1` 与 `ARMADA_HDR_NITS=650`，且未设置 `WLR_ODIN_DSI_HDR`。650 是[映射表](../apps/desktop/src/odin_sway/color/native.rs)的配置参数，不能用作实测亮度。
+
+无色彩标签的 SDR 游戏须经 `WLR_ODIN_DSI_UNTAGGED_SDR_APPID` 单独指定。[会话观察器](../crates/client/src/session/odin_observer/hdr.rs)与 Sway 核对 `OWNER` 和 `BIND` 后才允许映射。原生色域策略 `WLR_ODIN_DSI_G22_POLICY` 可选 `native`，或用 `native-preview` 在绑定成功 170 秒后收到的首个有效新帧上切换。
+
+[独立 HDR WSI 层](https://github.com/54pkp/Aurora-ARM64/actions/runs/52071945900)（`7bff2c66`，`VK_LAYER_hdr_wsi`）与 [Vulkan 客户端](https://github.com/54pkp/Aurora-ARM64/actions/runs/52087586157)（`851bd193`）均为独立实验产物。主线不附带这些二进制，也不全局注册 WSI 层。构建成功只确认产物可用，原生 PQ 输入、面板输出与光度需要分别取证。
 
 ## 如何读结果
 
@@ -97,7 +107,7 @@ swaymsg -s "$SWAYSOCK" -t get_outputs -r | python3 -B tools/odin3-hdr-report.py 
 
 ## 上机验收与回退边界
 
-以下项目尚未在本轮执行。沿用原有掌机控制和用户设置，先取得所需的实体会话许可。工具不启动游戏、Steam、插件或合成器，不设置环境偏好，不切换任何模式。
+以下列出复核与补测项目。沿用原有掌机控制和用户设置，先取得所需的实体会话许可。工具不启动游戏、Steam、插件或合成器，不设置环境偏好，不切换任何模式。
 
 | 场景 | 核对重点 |
 | --- | --- |
@@ -106,4 +116,4 @@ swaymsg -s "$SWAYSOCK" -t get_outputs -r | python3 -B tools/odin3-hdr-report.py 
 | 自动 HDR 加补帧 | 需要独立的补帧开关与生成帧身份，关联同一游戏、时间与最终翻页。补帧器的最终缓冲直出只证明最后一段，帧率翻倍不能单独证明补帧。另测手柄、触摸坐标、延迟、整机功耗 |
 | 协议缺失、分配或提交失败、菜单覆盖 | 保留可用的 SDR、原生 HDR 或已有自动 HDR 路径。优先保持呈现，允许合成并说明未直出。缺少可验证的替代变换时说明缺口，保留用户偏好，不写入关闭状态，不循环重试 |
 
-退出后分别复核亮度、刷新率、方向、色彩、手柄归属与原控制方式。截图和源缓冲往往早于扫描输出变换，画质验收还需面板侧观测。W06 的其他功能以及 W21 的实际补帧与功耗仍需独立记录。
+退出后分别复核亮度、刷新率、方向、色彩、手柄归属与原控制方式。截图和源缓冲往往早于扫描输出变换，画质验收还需面板侧观测。W06 各项以游戏模式清单为准，W21 的同负载功耗仍需独立记录。
