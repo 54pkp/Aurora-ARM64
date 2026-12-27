@@ -877,7 +877,8 @@ fn m5_storage_details_host_replacement_removal_ambiguity_and_pending_do_not_reta
             _ => false,
         }
     }
-    assert!(output.shapes.iter().any(|shape| contains(&shape.shape, t!("Unavailable"))));
+    assert!(output.shapes.iter().any(|shape| contains(&shape.shape, t!("Storage changed"))),
+        "an obsolete receipt exposes the specific stale-storage reason");
     assert!(!output.shapes.iter().any(|shape| contains(&shape.shape, "Same game title")));
     output.textures_delta.clear();
     bp.back(2.0);

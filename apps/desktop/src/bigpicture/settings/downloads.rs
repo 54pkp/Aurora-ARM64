@@ -1391,7 +1391,7 @@ pub(super) fn usable_storage_cache<'a>(
         return None;
     }
     let (receipt, entries, _) = settings.storage_cache.as_ref()?;
-    if now.saturating_duration_since(*receipt) > STORAGE_DETAILS_MAX_AGE
+    if now.checked_duration_since(*receipt).is_none_or(|age| age > STORAGE_DETAILS_MAX_AGE)
         || entries.len() != current_roots.len()
         || !entries.iter().all(|entry| current_roots.iter().filter(|root| **root == entry.path).count() == 1)
         || !current_roots.iter().all(|root| entries.iter().filter(|entry| entry.path == *root).count() == 1)
@@ -1568,27 +1568,123 @@ pub(super) fn check_storage_return_row(bp: &mut BigPicture, rows: &[Row]) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn storage_details_view(
     settings: &SettingsState, current_roots: &[PathBuf], now: Instant,
     selected: &storage_details::ReadOnlyLibrarySelection,
 ) -> Option<(Instant, storage_details::DetailView)> {
-    let (receipt, entries) = usable_storage_cache(settings, current_roots, now)?;
-    let entry = selected.resolve(Some(receipt), entries, storage_entry_root).ok()?;
-    let mut games: Vec<_> = entry.cached_copies.iter().map(|copy| {
-        let extra = entry.per_game.get(&copy.app_id).copied().unwrap_or_default();
-        storage_details::GameLine {
-            app_id: copy.app_id,
-            name: copy.name.clone(),
-            bytes: copy.base_bytes.saturating_add(extra.shader_cache_bytes)
-                .saturating_add(extra.compatdata_bytes).saturating_add(extra.workshop_bytes),
+    let snapshot = storage_volume_snapshot(settings, current_roots, now, selected);
+    let storage_details::VolumeSnapshot::Ready { receipt, entries } = snapshot else { return None };
+    let view = storage_details::observed_view_for_test(selected,
+        storage_details::VolumeSnapshot::Ready { receipt, entries }, observed_storage_summary)?;
+    Some((receipt, view))
+}
+
+fn observed_storage_summary(entry: &StorageEntry) -> String {
+    format_storage_detail(entry.summary, entry.breakdown.free_space_bytes
+        .filter(|_| entry.breakdown.library == entry.path))
+}
+
+/// Observe only the receipt the user opened; a newer pass must be opened anew.
+fn storage_volume_snapshot<'a>(
+    settings: &'a SettingsState, current_roots: &[PathBuf], now: Instant,
+    selected: &storage_details::ReadOnlyLibrarySelection,
+) -> storage_details::VolumeSnapshot<'a> {
+    use storage_details::{Unavailable, VolumeSnapshot};
+    let root = selected.root();
+    if root.as_os_str().is_empty()
+        || root.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || !current_roots.iter().any(|candidate| candidate.as_path() == root)
+    {
+        return VolumeSnapshot::RootMissing;
+    }
+    if current_roots.iter().enumerate().any(|(i, root)| current_roots[..i].contains(root)) {
+        return VolumeSnapshot::Duplicate;
+    }
+    if settings.storage_rx.is_some() {
+        return VolumeSnapshot::Scanning;
+    }
+    if settings.cache_clearing {
+        return VolumeSnapshot::Unavailable;
+    }
+    let Some((receipt, entries, _)) = settings.storage_cache.as_ref() else {
+        return VolumeSnapshot::Unavailable;
+    };
+    if now.checked_duration_since(*receipt).is_none_or(|age| age > STORAGE_DETAILS_MAX_AGE) {
+        return VolumeSnapshot::Expired;
+    }
+    if entries.iter().enumerate().any(|(i, entry)| {
+        entries[..i].iter().any(|other| other.path == entry.path)
+    }) {
+        return VolumeSnapshot::Duplicate;
+    }
+    let entry = match selected.resolve(Some(*receipt), entries, storage_entry_root) {
+        Ok(entry) => entry,
+        Err(Unavailable::NoUsableSnapshot) => return VolumeSnapshot::Unavailable,
+        Err(Unavailable::SnapshotChanged) => return VolumeSnapshot::Expired,
+        Err(Unavailable::RootMissing) => return VolumeSnapshot::RootMissing,
+        Err(Unavailable::DuplicateRoot) => return VolumeSnapshot::Duplicate,
+    };
+    if entries.len() != current_roots.len()
+        || entries.iter().any(|entry| !current_roots.contains(&entry.path))
+    {
+        return VolumeSnapshot::Unavailable;
+    }
+    VolumeSnapshot::Ready { receipt: *receipt, entries: std::slice::from_ref(entry) }
+}
+
+#[cfg(test)]
+mod volume_snapshot_tests {
+    use super::*;
+    use storage_details::VolumeSnapshot;
+
+    fn entry(path: &std::path::Path) -> StorageEntry {
+        StorageEntry {
+            path: path.to_owned(), free_bytes: None, summary: Default::default(),
+            breakdown: Default::default(), per_game: Default::default(), cached_copies: vec![],
+            orphaned: Default::default(), mount_summary: Default::default(),
+            verified_removable_mount: None,
         }
-    }).collect();
-    games.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.app_id.cmp(&b.app_id)));
-    Some((receipt, storage_details::DetailView {
-        library: entry.path.display().to_string(),
-        summary: format_storage_detail(entry.summary, entry.free_bytes),
-        games,
-    }))
+    }
+
+    #[test]
+    fn w12_root_details_expose_only_its_received_slice_and_never_retarget() {
+        let mut bp = BigPicture::default();
+        let now = Instant::now();
+        let roots = [PathBuf::from("/fixture/internal"), PathBuf::from("/fixture/removable")];
+        let selected = storage_details::ReadOnlyLibrarySelection::from_visible_row(now, &roots[1]);
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Unavailable));
+        bp.settings.storage_cache = Some((now, roots.iter().map(|r| entry(r)).collect(), 0));
+        let VolumeSnapshot::Ready { receipt, entries } = storage_volume_snapshot(&bp.settings, &roots, now, &selected)
+        else { panic!("current same-root receipt"); };
+        assert_eq!(receipt, now);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, roots[1]);
+
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots[..1], now, &selected), VolumeSnapshot::RootMissing));
+        let duplicate = [roots[1].clone(), roots[1].clone()];
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &duplicate, now, &selected), VolumeSnapshot::Duplicate));
+        bp.settings.storage_cache.as_mut().unwrap().1.push(entry(&roots[1]));
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Duplicate));
+        bp.settings.storage_cache.as_mut().unwrap().1.pop();
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        bp.settings.storage_rx = Some(rx);
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Scanning));
+        bp.settings.storage_rx = None;
+        bp.settings.cache_clearing = true;
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Unavailable));
+        bp.settings.cache_clearing = false;
+        let expired = now + STORAGE_DETAILS_MAX_AGE + Duration::from_millis(1);
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, expired, &selected), VolumeSnapshot::Expired));
+
+        let replacement = now + Duration::from_secs(1);
+        bp.settings.storage_cache.as_mut().unwrap().0 = replacement;
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Expired));
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, replacement, &selected), VolumeSnapshot::Expired));
+        let new_selection = storage_details::ReadOnlyLibrarySelection::from_visible_row(replacement, &roots[1]);
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, replacement, &new_selection), VolumeSnapshot::Ready { .. }));
+    }
 }
 
 pub(super) fn draw_cached_storage_details(
@@ -1597,11 +1693,7 @@ pub(super) fn draw_cached_storage_details(
 ) {
     let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return };
     let selection = parent.selected.clone();
-    let detail = storage_details_view(&bp.settings, current_roots, now, &selection);
-    if let Some((receipt, _)) = detail.as_ref() {
-        let next = STORAGE_DETAILS_MAX_AGE.saturating_sub(now.saturating_duration_since(*receipt));
-        ui.ctx().request_repaint_after(next.max(Duration::from_millis(5)));
-    }
+
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
     if !clip.is_positive() { return; }
@@ -1617,8 +1709,15 @@ pub(super) fn draw_cached_storage_details(
     bp.preferred = Some(storage_details::back_id());
     let pos = bp.scroller("storage-details").pos;
     let origin = body.top() - pos;
-    let result = storage_details::draw(ui, &mut bp.focus, body, origin, s, ui.is_enabled(),
-        selection.root(), detail.as_ref().map(|(_, view)| view));
+    let snapshot = storage_volume_snapshot(&bp.settings, current_roots, now, &selection);
+    if let storage_details::VolumeSnapshot::Ready { receipt, .. } = &snapshot {
+        let next = STORAGE_DETAILS_MAX_AGE.saturating_sub(now.saturating_duration_since(*receipt));
+        ui.ctx().request_repaint_after(next.max(Duration::from_millis(5)));
+    }
+    let result = storage_details::draw_observed(
+        ui, &mut bp.focus, body, origin, s, ui.is_enabled(), &selection, snapshot,
+        observed_storage_summary,
+    );
     if result.back {
         if close_storage_details(bp) {
             ui.ctx().request_repaint();

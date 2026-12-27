@@ -116,7 +116,6 @@ pub(super) struct BodyResult {
 }
 
 /// A root-page receipt, not an index into a sorted list or stale cache.
-#[allow(dead_code)] // root Settings caller is maintained in the partner lane
 pub(super) enum VolumeSnapshot<'a> {
     Scanning,
     Expired,
@@ -202,7 +201,17 @@ fn storage_issue_label(issue: VolumeIssue) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+pub(super) fn observed_view_for_test(
+    selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
+    summarize: impl FnOnce(&StorageEntry) -> String,
+) -> Option<DetailView> {
+    let (mut view, _) = observed_detail(selected, snapshot, summarize).ok()?;
+    view.games.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.app_id.cmp(&b.app_id)));
+    Some(view)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_observed(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, active: bool,
     selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
@@ -273,8 +282,9 @@ fn compact_library_label(path: &Path, full: &str, fits: bool) -> String {
 /// Rows expose the existing received inventory only. The sorting action is
 /// presentation-local and never dispatches a storage, mount or app mutation.
 /// The only host transition returned by this read-only child remains Back.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw(
+fn draw(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
     active: bool, requested_root: &Path, view: Option<&DetailView>,
 ) -> BodyResult {
