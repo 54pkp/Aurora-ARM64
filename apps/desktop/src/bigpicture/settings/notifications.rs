@@ -14,8 +14,8 @@ impl NotifRead {
         match self {
             Self::Saved => None,
             Self::FirstUse => Some(t!("No saved notification settings were found. Using defaults.")),
-            Self::Corrupt => Some(t!("Saved notification settings are damaged. Showing the active policy.")),
-            Self::Unreadable => Some(t!("Could not read saved notification settings. Showing the active policy.")),
+            Self::Corrupt => Some(t!("Saved notification settings are damaged. Showing a protected edit view.")),
+            Self::Unreadable => Some(t!("Could not read saved notification settings. Showing a protected edit view.")),
         }
     }
 }
@@ -322,46 +322,157 @@ fn toast_corner_label(corner: notif_rules::ToastCorner) -> &'static str {
     }
 }
 
+use notif_rules::{NotificationCategory as EventCategory, PopupSchedule, PresentationChannel as Channel};
+
+fn popup_schedule_label(schedule: PopupSchedule) -> &'static str {
+    match schedule {
+        PopupSchedule::Always => t!("Always"),
+        PopupSchedule::OutsideGames => t!("Outside games"),
+        PopupSchedule::Never => t!("Never"),
+    }
+}
+
+fn channel_disabled_note(
+    policy: &notif_rules::NotificationPolicy,
+    category: EventCategory,
+    channel: Channel,
+) -> Option<&'static str> {
+    if policy.cell_value(category, channel).is_none() {
+        return Some(t!("This event does not have an independent notification channel."));
+    }
+    if channel == Channel::Sound {
+        if !policy.play_popup_sounds {
+            return Some(t!("Enable the notification sound setting above first."));
+        }
+        if !policy.rule_for(category).show_toast {
+            return Some(t!("Enable the pop-up for this event first."));
+        }
+    }
+    None
+}
+
+// Every retained row is paired to a channel consumed by the live dispatcher.
+// Its ID and order do not depend on focus, DND, current event data or save outcome.
+fn local_notification_cell(
+    policy: &notif_rules::NotificationPolicy,
+    key: &'static str,
+    label: &'static str,
+    category: EventCategory,
+    channel: Channel,
+    note: &'static str,
+) -> Row {
+    let disabled = channel_disabled_note(policy, category, channel);
+    // All callers are explicit provider-backed cells. Unsupported callers
+    // must not render a fabricated checked/unchecked control.
+    let Some(on) = policy.cell_value(category, channel) else {
+        return Row::Info {
+            label: label.into(),
+            value: disabled.unwrap_or(t!("Unavailable")).into(),
+        };
+    };
+    toggle_enabled(
+        key, label, disabled.unwrap_or(note), on, disabled.is_none(),
+        act(move |bp, f, _| {
+            // Recheck dependencies against the actual settings state at activation.
+            if channel_disabled_note(&bp.settings.notif_policy, category, channel).is_none() {
+                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                    next.toggle_cell(category, channel);
+                }, save_notif_policy_to_disk));
+            }
+        }),
+    )
+}
+
+fn local_notification_event_rows(policy: &notif_rules::NotificationPolicy) -> Vec<Row> {
+    let mut rows = Vec::new();
+    rows.push(Row::Info {
+        label: t!("Client notifications").into(),
+        value: t!("Pop-ups and sound").into(),
+    });
+    rows.extend([
+        local_notification_cell(policy, "notif-achievements",
+            t!("Achievement unlocked pop-ups"), EventCategory::AchievementUnlocked, Channel::Popup,
+            t!("Show a toast when you earn an achievement.")),
+        local_notification_cell(policy, "notif-achievements-ingame",
+            t!("Achievement pop-ups while playing"), EventCategory::AchievementUnlocked, Channel::WhilePlaying,
+            t!("The pop-up and quiet-mode settings still apply.")),
+        local_notification_cell(policy, "notif-downloads",
+            t!("Download complete pop-ups"), EventCategory::DownloadComplete, Channel::Popup,
+            t!("Show a toast when a game download finishes.")),
+        local_notification_cell(policy, "notif-downloads-sound",
+            t!("Download complete sound"), EventCategory::DownloadComplete, Channel::Sound,
+            t!("Play a sound for this pop-up unless notifications are muted.")),
+        local_notification_cell(policy, "notif-downloads-ingame",
+            t!("Download complete pop-ups while playing"), EventCategory::DownloadComplete, Channel::WhilePlaying,
+            t!("The pop-up and quiet-mode settings still apply.")),
+        local_notification_cell(policy, "notif-screenshot",
+            t!("Screenshot saved pop-ups"), EventCategory::ScreenshotSaved, Channel::Popup,
+            t!("Show confirmation when a screenshot is saved.")),
+        local_notification_cell(policy, "notif-screenshot-ingame",
+            t!("Screenshot pop-ups while playing"), EventCategory::ScreenshotSaved, Channel::WhilePlaying,
+            t!("Screenshot confirmation can remain visible during Do Not Disturb.")),
+    ]);
+    rows.push(Row::Info {
+        label: t!("Friends notifications").into(),
+        value: t!("Pop-ups").into(),
+    });
+    rows.extend([
+        local_notification_cell(policy, "notif-chat-message-toast",
+            t!("Direct chat message pop-ups"), EventCategory::ChatMessage, Channel::Popup,
+            t!("The shared chat, Steam inbox and quiet-mode settings still apply.")),
+        local_notification_cell(policy, "notif-chat-message-ingame",
+            t!("Chat pop-ups while playing"), EventCategory::ChatMessage, Channel::WhilePlaying,
+            t!("The pop-up and quiet-mode settings still apply.")),
+    ]);
+    rows
+}
+
 pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row> {
-    let [chat_popup, chat_preview] = local_chat_notification_rows(
-        flags.toast_messages, flags.hide_chat_previews,
-        flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),
-    );
     if !bp.settings.notif_policy_loaded {
         bp.settings.notif_policy_loaded = true;
         let (policy, read) = notif_load_view(load_notif_policy_from_disk(), notif_rules::live_policy);
         bp.settings.notif_policy = policy;
         NOTIF_FILE_STATE.set((read, false));
     }
-    let corner = bp.settings.notif_policy.corner;
+    let policy = &bp.settings.notif_policy;
+    let schedule = policy.popup_schedule();
+    let schedule_idx = PopupSchedule::ALL.iter().position(|mode| *mode == schedule).unwrap_or(0);
+    let corner = policy.corner;
     let corner_idx = TOAST_CORNERS.iter().position(|c| *c == corner).unwrap_or(0);
-    let ach_rule = bp
-        .settings
-        .notif_policy
-        .rule_for(notif_rules::NotificationCategory::AchievementUnlocked);
-    let dl_rule = bp
-        .settings
-        .notif_policy
-        .rule_for(notif_rules::NotificationCategory::DownloadComplete);
-    let mut rows = Vec::new();
-    rows.extend([
+    let mut rows = vec![
+        choice(
+            "notif-popup-schedule",
+            t!("Show routine pop-ups..."),
+            t!("Choose when to permit routine notifications. Screenshot confirmations and independent safety alerts are separate."),
+            popup_schedule_label(schedule).to_string(),
+            schedule_idx == 0,
+            schedule_idx + 1 >= PopupSchedule::ALL.len(),
+            menu_step(PopupSchedule::ALL.map(popup_schedule_label), Some(schedule_idx), |bp, f, _, change| {
+                let target = change.item(&PopupSchedule::ALL, bp.settings.notif_policy.popup_schedule());
+                if target != bp.settings.notif_policy.popup_schedule() {
+                    f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                        next.set_popup_schedule(target);
+                    }, save_notif_policy_to_disk));
+                }
+            }),
+        ),
+        toggle(
+            "notif-master-sound",
+            t!("Play notification toast sounds"),
+            t!("Mute the app's toast sounds without changing individual event preferences."),
+            policy.play_popup_sounds,
+            act(|bp, f, _| {
+                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                    next.play_popup_sounds = !next.play_popup_sounds;
+                }, save_notif_policy_to_disk));
+            }),
+        ),
         toggle(
             "notif-quiet",
             t!("Do Not Disturb"),
-            t!("Pause chat, Steam and achievement pop-ups without changing the settings below."),
+            t!("The shared Quick Access setting can mute routine pop-ups independently of the schedule."),
             flags.do_not_disturb,
             flag(|x| &mut x.do_not_disturb),
-        ),
-        toggle(
-            "notif-auto-dnd-ingame",
-            t!("Auto Do Not Disturb in games"),
-            t!("Suppress non-critical pop-ups during gameplay (critical low-battery alerts still show)."),
-            bp.settings.notif_policy.auto_dnd_in_game,
-            act(|bp, f, _| {
-                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
-                    next.auto_dnd_in_game = !next.auto_dnd_in_game;
-                }, save_notif_policy_to_disk));
-            }),
         ),
         choice(
             "notif-toast-corner",
@@ -376,54 +487,50 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
                 }, save_notif_policy_to_disk));
             }),
         ),
-        chat_popup,
-        chat_preview,
+        toggle(
+            "notif-chat",
+            t!("Allow chat pop-ups"),
+            t!("Shared chat setting; direct chat also has an event preference below."),
+            flags.toast_messages,
+            flag(|x| &mut x.toast_messages),
+        ),
+        toggle(
+            "notif-hide-chat",
+            t!("Hide chat previews"),
+            t!("Hide names and messages in pop-ups. Notification history stays visible."),
+            flags.hide_chat_previews,
+            flag(|x| &mut x.hide_chat_previews),
+        ),
         toggle(
             "notif-steam",
             t!("Steam notifications"),
-            t!("Show a pop-up for gifts, items, friend requests, sales and more."),
+            t!("Master setting for Steam, achievement and download pop-ups."),
             flags.toast_notifications,
             flag(|x| &mut x.toast_notifications),
         ),
-        toggle(
-            "notif-achievements",
-            t!("Achievement unlocked pop-ups"),
-            t!("Display a toast notification when an achievement unlocks."),
-            ach_rule.show_toast,
-            act(|bp, f, _| {
-                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
-                    let category = notif_rules::NotificationCategory::AchievementUnlocked;
-                    let mut rule = next.rule_for(category);
-                    rule.show_toast = !rule.show_toast;
-                    next.rules.insert(category, rule);
-                }, save_notif_policy_to_disk));
-            }),
-        ),
-        toggle(
-            "notif-downloads",
-            t!("Download complete pop-ups"),
-            t!("Display a toast notification when a game download finishes."),
-            dl_rule.show_toast,
-            act(|bp, f, _| {
-                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
-                    let category = notif_rules::NotificationCategory::DownloadComplete;
-                    let mut rule = next.rule_for(category);
-                    rule.show_toast = !rule.show_toast;
-                    next.rules.insert(category, rule);
-                }, save_notif_policy_to_disk));
-            }),
-        ),
-        Row::Button {
-            key: "notif-open-inbox".into(),
-            icon: icons::BELL,
-            label: t!("Open notifications").into(),
-            danger: false,
-            checked: false,
-            act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
-        },
-    ]);
-    // Diagnostics are non-selectable. Appending them keeps existing controls
-    // at the same indices on first load, a failed save, and a later retry.
+    ];
+    rows.extend(local_notification_event_rows(policy));
+    rows.push(Row::Button {
+        key: "notif-open-inbox".into(),
+        icon: icons::BELL,
+        label: t!("Open notifications").into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
+    });
+    // These channels require account/provider read and write support. Do not
+    // manufacture local checkboxes whose value does not affect delivery.
+    rows.push(Row::Info {
+        label: t!("Account notification preferences").into(),
+        value: t!("Email, mobile and push notification preferences cannot be edited here.").into(),
+    });
+    // Diagnostic rows are non-selectable and appended, preserving cell indices.
+    if policy.hide_chat_previews {
+        rows.push(Row::Info {
+            label: t!("Chat previews").into(),
+            value: t!("The saved notification policy also hides previews.").into(),
+        });
+    }
     let (read, write_failed) = NOTIF_FILE_STATE.get();
     if let Some(message) = read.message() {
         rows.push(Row::Info { label: t!("Notifications").into(), value: message.into() });
@@ -808,6 +915,73 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
 #[cfg(test)]
 mod notif_persist_tests {
     use super::*;
+
+    #[test]
+    fn local_matrix_rows_keep_stable_ids_and_distinct_sound_dependency_reasons() {
+        let mut policy = notif_rules::NotificationPolicy::default();
+        let cells = |rows: &[Row]| rows.iter().filter_map(|row| {
+            if let Row::Toggle { key, on, enabled, .. } = row {
+                Some((key.clone(), *on, *enabled))
+            } else { None }
+        }).collect::<Vec<_>>();
+        let normal = cells(&local_notification_event_rows(&policy));
+        assert_eq!(normal.len(), 9);
+        assert!(normal.iter().all(|(_, _, enabled)| *enabled));
+        let keys = normal.iter().map(|(key, _, _)| key.clone()).collect::<Vec<_>>();
+        let mut unique = keys.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len());
+
+        policy.play_popup_sounds = false;
+        let muted = local_notification_event_rows(&policy);
+        let read_sound = |rows: &[Row]| {
+            rows.iter().find_map(|row| match row {
+                Row::Toggle { key, note, on, enabled, .. } if key == "notif-downloads-sound" =>
+                    Some((note.clone(), *on, *enabled)),
+                _ => None,
+            }).unwrap()
+        };
+        let (master_reason, stored_sound, enabled) = read_sound(&muted);
+        assert!(!enabled && stored_sound);
+        policy.play_popup_sounds = true;
+        assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::Popup));
+        let (popup_reason, stored_sound, enabled) = read_sound(&local_notification_event_rows(&policy));
+        assert!(!enabled && stored_sound);
+        assert_ne!(master_reason, popup_reason);
+        // A DND transition does not remap any saved cell or its navigation ID.
+        policy.set_popup_schedule(PopupSchedule::Never);
+        assert_eq!(cells(&local_notification_event_rows(&policy)).into_iter()
+            .map(|(key, _, _)| key).collect::<Vec<_>>(), keys);
+        assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::Popup));
+        assert!(read_sound(&local_notification_event_rows(&policy)).2);
+    }
+
+    #[test]
+    fn event_cell_save_rollback_reopen_and_bad_revision_preserve_other_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local-matrix.json");
+        let mut policy = notif_rules::NotificationPolicy::default();
+        let original = policy.clone();
+        let edit = |next: &mut notif_rules::NotificationPolicy| {
+            assert!(next.toggle_cell(EventCategory::ChatMessage, Channel::Popup));
+        };
+        assert!(matches!(apply_notif_change(&mut policy, edit,
+            |_| Err(std::io::ErrorKind::PermissionDenied.into())), Some(Action::Toast(_))));
+        assert_eq!(policy, original);
+        assert!(apply_notif_change(&mut policy, edit, |next|
+            save_notif_policy_to_path(&path, next)).is_none());
+        let reopened = load_notif_policy_from_path(&path).unwrap();
+        assert_eq!(reopened, policy);
+        assert!(!reopened.allows_category(EventCategory::ChatMessage, false));
+        assert!(reopened.allows_category(EventCategory::DownloadComplete, false));
+        assert_eq!(reopened.cell_value(EventCategory::ChatMessage, Channel::WhilePlaying), Some(true));
+        std::fs::write(&path, b"{").unwrap();
+        let (protected, read) = notif_load_view(load_notif_policy_from_path(&path), || reopened.clone());
+        assert_eq!(read, NotifRead::Corrupt);
+        assert!(protected.do_not_disturb && protected.hide_chat_previews);
+        assert_eq!(protected.rules, reopened.rules);
+    }
 
     #[test]
     fn first_use_corrupt_and_unreadable_policies_have_distinct_session_receipts() {

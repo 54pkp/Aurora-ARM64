@@ -106,12 +106,69 @@ fn default_rules() -> BTreeMap<NotificationCategory, CategoryNotifRule> {
         .collect()
 }
 
+/// The controls below are deliberately limited to independently consumed
+/// local channels. Other persisted category bits are kept for compatibility,
+/// not exposed as if an account or native event provider existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentationChannel {
+    Popup,
+    Sound,
+    WhilePlaying,
+}
+
+impl PresentationChannel {
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 3] = [Self::Popup, Self::Sound, Self::WhilePlaying];
+
+    pub(crate) const fn supported(self, category: NotificationCategory) -> bool {
+        use NotificationCategory::*;
+        match self {
+            Self::Popup | Self::WhilePlaying => matches!(
+                category, ChatMessage | AchievementUnlocked | DownloadComplete | ScreenshotSaved
+            ),
+            // PopupPolicy::download_sound is independent. Chat/Steam sound
+            // currently shares an OR gate; do not claim a per-event sound control.
+            Self::Sound => matches!(category, DownloadComplete),
+        }
+    }
+
+    fn value(self, rule: CategoryNotifRule) -> bool {
+        match self {
+            Self::Popup => rule.show_toast,
+            Self::Sound => rule.play_sound,
+            Self::WhilePlaying => rule.show_in_game,
+        }
+    }
+
+    fn set(self, rule: &mut CategoryNotifRule, value: bool) {
+        match self {
+            Self::Popup => rule.show_toast = value,
+            Self::Sound => rule.play_sound = value,
+            Self::WhilePlaying => rule.show_in_game = value,
+        }
+    }
+}
+
+/// Routine popup scheduling, independent from the shared Quick Access DND flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PopupSchedule {
+    Always,
+    OutsideGames,
+    Never,
+}
+
+impl PopupSchedule {
+    pub(crate) const ALL: [Self; 3] = [Self::Always, Self::OutsideGames, Self::Never];
+}
+
 /// Persisted Steam Game Mode notification and Do-Not-Disturb policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationPolicy {
     pub do_not_disturb: bool,
     pub auto_dnd_in_game: bool,
+    /// Master gate for the app's notification toast sound dispatcher.
+    pub play_popup_sounds: bool,
     /// Redact chat sender name and message body in live toasts and history.
     pub hide_chat_previews: bool,
     /// Defaults to `true` so low-battery safety warnings still surface during DND.
@@ -127,6 +184,7 @@ impl Default for NotificationPolicy {
         Self {
             do_not_disturb: false,
             auto_dnd_in_game: false,
+            play_popup_sounds: true,
             hide_chat_previews: false,
             critical_battery_bypasses_dnd: true,
             corner: ToastCorner::BottomRight,
@@ -148,6 +206,43 @@ impl NotificationPolicy {
             .get(&category)
             .copied()
             .unwrap_or_else(|| category.default_rule())
+    }
+
+    pub(crate) fn popup_schedule(&self) -> PopupSchedule {
+        if self.do_not_disturb {
+            PopupSchedule::Never
+        } else if self.auto_dnd_in_game {
+            PopupSchedule::OutsideGames
+        } else {
+            PopupSchedule::Always
+        }
+    }
+
+    // Changing the schedule does not rewrite any event rule, corner or
+    // redaction preference. The existing safety/screenshot exceptions remain.
+    pub(crate) fn set_popup_schedule(&mut self, schedule: PopupSchedule) {
+        self.do_not_disturb = schedule == PopupSchedule::Never;
+        self.auto_dnd_in_game = schedule == PopupSchedule::OutsideGames;
+    }
+
+    pub(crate) fn cell_value(
+        &self,
+        category: NotificationCategory,
+        channel: PresentationChannel,
+    ) -> Option<bool> {
+        channel.supported(category).then(|| channel.value(self.rule_for(category)))
+    }
+
+    pub(crate) fn toggle_cell(
+        &mut self,
+        category: NotificationCategory,
+        channel: PresentationChannel,
+    ) -> bool {
+        let Some(value) = self.cell_value(category, channel) else { return false; };
+        let mut rule = self.rule_for(category);
+        channel.set(&mut rule, !value);
+        self.rules.insert(category, rule);
+        true
     }
 
     /// True when Do-Not-Disturb is currently active (either globally or via
@@ -177,7 +272,8 @@ impl NotificationPolicy {
     /// True when a notification sound for `category` is permitted under this policy.
     #[must_use]
     pub fn allows_sound(&self, category: NotificationCategory, in_game: bool) -> bool {
-        self.allows_category(category, in_game)
+        self.play_popup_sounds
+            && self.allows_category(category, in_game)
             && self.rule_for(category).play_sound
             && !self.effective_dnd(in_game)
     }
@@ -290,6 +386,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_event_cells_are_independent_and_unsupported_channels_never_mutate() {
+        for category in NotificationCategory::ALL {
+            for channel in PresentationChannel::ALL {
+                let mut actual = NotificationPolicy::default();
+                let mut expected = actual.clone();
+                if channel.supported(category) {
+                    let old = expected.rule_for(category);
+                    let new = match channel {
+                        PresentationChannel::Popup => CategoryNotifRule { show_toast: !old.show_toast, ..old },
+                        PresentationChannel::Sound => CategoryNotifRule { play_sound: !old.play_sound, ..old },
+                        PresentationChannel::WhilePlaying => CategoryNotifRule { show_in_game: !old.show_in_game, ..old },
+                    };
+                    expected.rules.insert(category, new);
+                    assert!(actual.toggle_cell(category, channel));
+                    assert_eq!(actual, expected);
+                    assert!(actual.toggle_cell(category, channel));
+                    assert_eq!(actual, NotificationPolicy::default());
+                } else {
+                    assert_eq!(actual.cell_value(category, channel), None);
+                    assert!(!actual.toggle_cell(category, channel));
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_master_sound_and_gameplay_gate_keep_independent_event_preferences() {
+        use NotificationCategory::*;
+        use PresentationChannel::*;
+        let mut policy = NotificationPolicy::default();
+        assert!(policy.toggle_cell(ChatMessage, WhilePlaying));
+        assert!(policy.allows_category(ChatMessage, false));
+        assert!(!policy.allows_category(ChatMessage, true));
+        let saved = policy.rules.clone();
+
+        policy.set_popup_schedule(PopupSchedule::OutsideGames);
+        assert!(!policy.effective_dnd(false) && policy.effective_dnd(true));
+        assert!(policy.allows_category(DownloadComplete, false));
+        assert!(!policy.allows_category(DownloadComplete, true));
+        policy.set_popup_schedule(PopupSchedule::Never);
+        assert!(policy.effective_dnd(false));
+        assert!(policy.allows_category(ScreenshotSaved, true));
+        assert!(policy.allows_category(LowBattery, true));
+        assert!(!policy.allows_sound(DownloadComplete, false));
+        policy.set_popup_schedule(PopupSchedule::Always);
+        assert!(!policy.effective_dnd(true));
+        assert!(policy.allows_category(DownloadComplete, true));
+        assert!(!policy.allows_category(ChatMessage, true));
+        assert_eq!(policy.rules, saved);
+
+        policy.play_popup_sounds = false;
+        for category in NotificationCategory::ALL {
+            assert!(!policy.allows_sound(category, false));
+        }
+        assert!(policy.allows_category(DownloadComplete, false));
+        assert_eq!(policy.cell_value(DownloadComplete, Sound), Some(true));
+        policy.play_popup_sounds = true;
+        assert!(policy.allows_sound(DownloadComplete, false));
+        assert!(policy.toggle_cell(DownloadComplete, Sound));
+        assert!(policy.allows_category(DownloadComplete, false));
+        assert!(!policy.allows_sound(DownloadComplete, false));
+        assert_eq!(policy.cell_value(DownloadComplete, Popup), Some(true));
+    }
+
+    #[test]
     fn default_policy_matches_steamos_safety_and_corner() {
         let policy = NotificationPolicy::default();
         assert!(!policy.do_not_disturb);
@@ -305,6 +467,7 @@ mod tests {
         let mut policy = NotificationPolicy {
             do_not_disturb: true,
             auto_dnd_in_game: true,
+            play_popup_sounds: false,
             hide_chat_previews: true,
             critical_battery_bypasses_dnd: false,
             corner: ToastCorner::BottomLeft,
@@ -327,6 +490,7 @@ mod tests {
         let from_empty: NotificationPolicy =
             serde_json::from_str("{}").expect("deserialize empty object");
         assert_eq!(from_empty, NotificationPolicy::default());
+        assert!(from_empty.play_popup_sounds);
         assert!(from_empty.critical_battery_bypasses_dnd);
         assert_eq!(from_empty.corner, ToastCorner::BottomRight);
     }
