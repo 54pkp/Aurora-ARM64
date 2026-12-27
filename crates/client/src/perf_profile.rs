@@ -249,6 +249,11 @@ pub enum ScalingFilter {
 
 impl ScalingFilter {
     pub const ALL: [Self; 4] = [Self::Linear, Self::Nearest, Self::Integer, Self::Fsr];
+
+    /// Main filter choices have distinct launch contracts. Integer scaling is
+    /// retained as an explicit extension rather than renamed "sharpen".
+    /// FSR is not evidence of a native Sway sharpening pass.
+    pub const PRIMARY_FILTERS: [Self; 3] = [Self::Linear, Self::Nearest, Self::Fsr];
 }
 
 /// Portable power profile preset mapped 1:1 with `armada_power::ArmadaPowerProfile`
@@ -404,6 +409,13 @@ impl ProfileStore {
             Some(id) if self.per_game.get(&id).is_some_and(|entry| entry.enabled) => ProfileScope::PerGame(id),
             _ => ProfileScope::Global,
         }
+    }
+
+    /// Whether the edited scope is the one the current running game actually
+    /// inherits. A global setting must not borrow the live readback of another
+    /// game's enabled override.
+    pub fn scope_applies_live(&self, scope: ProfileScope, running: Option<AppId>) -> bool {
+        self.active_scope(running) == scope
     }
 
     /// Resolve the active profile for `app_id`. Falls back cleanly to `global`

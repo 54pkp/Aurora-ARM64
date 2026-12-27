@@ -46,7 +46,6 @@ use egui::{Align2, pos2, vec2};
 use egui::Rect;
 use i18n::t;
 use model::AppId;
-#[cfg(test)]
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -296,6 +295,90 @@ pub(super) fn nearest_fps_limit(limits: &[FpsLimit], fps: f32) -> Option<FpsLimi
     limits.iter().copied().filter_map(|limit| {
         Some((limit, (limit.as_u32()? as f32 - fps).abs()))
     }).min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(value, _)| value)
+}
+
+// Pair a configured cap with an independent, current compositor observation.
+// Never use the requested refresh target or the cap itself as observed Hz.
+fn observed_refresh_for_scope(
+    store: &ProfileStore, scope: ProfileScope, running: Option<AppId>, revision: u64,
+    sample: Option<super::framegen_status::TimingSample>, floor: Option<Instant>, now: Instant,
+) -> Option<u32> {
+    let sample = sample?;
+    let at = sample.sampled_at?;
+    if !store.scope_applies_live(scope, running) || sample.app != running || sample.revision != revision
+        || !sample.current(now) || floor.is_some_and(|lower| at < lower) {
+        return None;
+    }
+    sample.refresh_mhz.filter(|mhz| (20_000..=360_000).contains(mhz))
+}
+
+fn fps_and_observed_refresh(limit: FpsLimit, enabled: bool, refresh_mhz: Option<u32>) -> String {
+    let fps = if enabled { fps_limit_label(limit) } else { t!("Off").to_owned() };
+    let hz = refresh_mhz.map(|mhz| {
+        if mhz % 1000 == 0 { format!("{} Hz", mhz / 1000) }
+        else { format!("{:.2} Hz", f64::from(mhz) / 1000.0) }
+    }).unwrap_or_else(|| format!("{} Hz", t!("Unknown")));
+    format!("{fps} ({hz})")
+}
+
+// Preserve the production proportional rail, press-origin capture and exact
+// existing focus key; only its right-side value gains the observed Hz pair.
+fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
+    selected: FpsLimit, enabled: bool, refresh_mhz: Option<u32>) -> Option<FpsLimit> {
+    let min = limits.first()?.as_u32()?;
+    let max = limits.last()?.as_u32()?;
+    let current = selected.as_u32()?;
+    if min >= max { return None; }
+    let item = qa_id("perf-profile-fps-limit");
+    let rect = super::steam_qam_field_rect(rows, 76.0);
+    let visible = rect.intersect(rows.clip);
+    let interactive = enabled && rows.active && rows.ui.is_enabled();
+    let focused = if enabled {
+        rows.focus.mark_steppable(item);
+        rows.focus.item(rows.ui, item, rect,
+            if interactive { rows.clip } else { egui::Rect::NOTHING }, rows.place).focused
+    } else { false };
+    let mut painter = rows.ui.painter().clone();
+    if !enabled { painter.set_opacity(rows.ui.opacity() * 0.55); }
+    let fraction = (current.saturating_sub(min) as f32 / (max - min) as f32).clamp(0.0, 1.0);
+    let min_text = min.to_string();
+    let max_text = max.to_string();
+    let ticks = [min_text.as_str(), max_text.as_str()];
+    let bar = super::paint_steam_sp_slider_row_with_focus(
+        &painter, rect, None, Some(&ticks), t!("FPS limit"),
+        &fps_and_observed_refresh(selected, enabled, refresh_mhz),
+        fraction, focused, rows.s, &SteamSkinPalette::steam_deck_dark(),
+        super::QamSliderRail::Standard,
+        interactive.then_some(super::primitives::SpSliderFocus { id: item, animate: visible.is_positive() }),
+    );
+    if !interactive || !visible.is_positive() { return None; }
+    if let Some(pointer) = super::steam_perf_track_pointer(rows, visible, bar, false) {
+        let x = ((pointer.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+        rows.focus.current = Some(item);
+        rows.focus.by_pointer = true;
+        return nearest_fps_limit(limits, min as f32 + x * (max - min) as f32)
+            .filter(|next| *next != selected);
+    }
+    let delta = step.for_item(item, false);
+    (delta != 0).then(|| stepped(limits, selected, delta.signum()))
+        .filter(|next| *next != selected)
+}
+
+fn primary_filter_label(filter: ScalingFilter) -> &'static str {
+    match filter {
+        ScalingFilter::Nearest => t!("Pixel"),
+        ScalingFilter::Fsr => "FSR",
+        _ => scaling_filter_label(filter),
+    }
+}
+
+fn reset_profile_row(rows: &mut DrawerRows<'_>, has_override: bool) -> bool {
+    if has_override || !super::is_steam_skin(rows.ui.ctx()) {
+        return qa_perf_reset(rows, has_override);
+    }
+    qa_perf_reset(rows, false);
+    rows.note(t!("Already using default settings"));
+    false
 }
 
 fn refresh_target_label(target: RefreshTarget) -> &'static str {
@@ -982,7 +1065,9 @@ pub(super) struct Panel {
     pub(super) preset_preview: PresetDropdown,
     steam_basic_view: bool,
     steam_diagnostics_open: bool,
-    last_limited_fps: Option<(ProfileScope, FpsLimit)>,
+    last_limited_fps: BTreeMap<Option<AppId>, FpsLimit>,
+    refresh_observation_floor: Option<Instant>,
+    live_context: Option<(u64, Option<AppId>, u64)>,
     loaded: bool,
     pending_load: Option<oneshot::Receiver<Result<(ProfileStore, LoadStatus), std::io::ErrorKind>>>,
     load_retry: Option<Instant>,
@@ -1058,7 +1143,9 @@ impl Panel {
         self.preset_preview.dismiss();
         self.saver.flush();
         self.steam_diagnostics_open = false;
-        self.last_limited_fps = None;
+        self.last_limited_fps.clear();
+        self.refresh_observation_floor = Some(Instant::now());
+        self.live_context = None;
         self.loaded = false;
         self.pending_load = None;
         self.load_retry = None;
@@ -1110,6 +1197,7 @@ impl Panel {
             self.preset_preview.dismiss();
             self.saver.request_flush_async();
             self.last_app = normalized;
+            self.refresh_observation_floor = Some(Instant::now());
             if self.store_ready() { trace_scope(&self.store, normalized, "observe_app", true, None); }
             self.armada_pending = None;
             self.armada_telemetry = None; // A's readback must not be displayed for B or Home.
@@ -1136,6 +1224,31 @@ impl Panel {
         }
     }
 
+    fn observe_live_context(&mut self, owner: u64, running: Option<AppId>, revision: u64) {
+        let context = (owner, running.filter(|&id| id != 0), revision);
+        if self.live_context != Some(context) {
+            if self.live_context.is_some() {
+                self.preset_preview.dismiss();
+                self.armada_pending = None;
+                self.armada_apply_pending = None;
+                self.armada_telemetry = None;
+                self.armada_unconfirmed = None;
+                self.armada_requested = false;
+                self.armada_checked = None;
+                self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
+                self.refresh_apply_pending = None;
+                self.refresh_error = None;
+                #[cfg(target_os = "linux")]
+                self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.live_context.is_some_and(|(previous_owner, _, _)| previous_owner != owner) {
+                self.last_limited_fps.clear();
+            }
+            self.live_context = Some(context);
+            self.refresh_observation_floor = Some(Instant::now());
+        }
+    }
+
     fn accept_armada_sample(&mut self, sample: Option<ArmadaPowerTelemetry>) {
         if let Some(profile) = sample.as_ref().and_then(|t| t.profile)
             && self.armada_unconfirmed == Some(profile)
@@ -1150,7 +1263,7 @@ impl Panel {
     ) -> ArmadaPowerProfile {
         // The bus describes this device *now*, not a stopped game's saved settings.
         let live = match scope {
-            ProfileScope::Global => true,
+            ProfileScope::Global => self.store.scope_applies_live(scope, running),
             ProfileScope::PerGame(id) => running == Some(id),
         };
         if live {
@@ -1194,6 +1307,7 @@ impl Panel {
     }
 
     fn accept_refresh_reply(&mut self, reply: Result<PanelRefreshReceipt, PanelRefreshError>) {
+        self.refresh_observation_floor = Some(Instant::now());
         match reply {
             Ok(receipt) => {
                 tracing::info!(
@@ -1492,6 +1606,7 @@ impl Panel {
             return;
         }
         self.refresh_error = None;
+        self.refresh_observation_floor = Some(Instant::now());
         let seq = Arc::clone(&self.refresh_write_seq);
         let ticket = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let (tx, rx) = oneshot::channel();
@@ -1583,14 +1698,21 @@ impl Panel {
         let profile = self.store.active_profile(active_app);
         // Re-resolve after the per-game checkbox; a scope switch takes effect this frame.
         let scope = self.store.active_scope(active_app);
-        let displayed_armada = self.displayed_armada(profile.armada_power_profile, scope, state.playing);
+        let configured_armada = profile.armada_power_profile.or(self.store.global.armada_power_profile);
+        let displayed_armada = if pre_launch_target(active_app, state.playing).is_some() {
+            configured_armada.map(armada_from_preset).unwrap_or_default()
+        } else {
+            self.displayed_armada(configured_armada, scope, state.playing)
+        };
         let owner = PresetOwner { user: state.steam_id, active_app, running: state.playing,
             revision: state.playing_revision, scope };
         let pending = self.preset_preview.take_selection(owner);
         let armada_capable = self.armada_telemetry.as_ref().and_then(|sample| sample.profile).is_some()
             && !demo && self.armada_apply_pending.is_none();
         let (armada_delta, open_dropdown) = if steam_skin && !armada_capable {
-            let reason = if demo || self.armada_apply_pending.is_some() {
+            let reason = if self.armada_apply_pending.is_some() {
+                t!("Applying…")
+            } else if demo {
                 t!("Unavailable")
             } else {
                 super::steam_perf_unavailable_reason()
@@ -1612,11 +1734,17 @@ impl Panel {
         } else {
             None
         };
-        if let Some(next) = next.filter(|next| *next != displayed_armada) {
-            changed |= store_armada_choice(&mut self.store, active_app, next);
-            scope_changed = true;
-            live_edit |= active_app.is_some() && active_app == state.playing && self.store.is_per_game_enabled(active_app);
-            if !live_edit && (active_app.is_none() || state.playing == active_app) {
+        if let Some(next) = next {
+            // Explicit selection of the currently observed preset may still
+            // be a new persisted intent (for example previously inherited).
+            let edited = store_armada_choice(&mut self.store, active_app, next);
+            changed |= edited;
+            scope_changed |= edited;
+            let owns_live = self.store.scope_applies_live(scope, state.playing)
+                && pre_launch_target(active_app, state.playing).is_none();
+            let request_live = edited || next != displayed_armada;
+            live_edit |= request_live && owns_live && state.playing.is_some();
+            if request_live && owns_live && state.playing.is_none() {
                 apply = Some(next);
             }
             rows.ui.ctx().request_repaint();
@@ -1644,6 +1772,7 @@ impl Panel {
         let active_app = playing.filter(|&id| id != 0);
         // Drop in-flight receipts before polling, including when exiting to Home.
         self.observe_app(active_app);
+        self.observe_live_context(f.app.state.steam_id, f.app.state.playing, f.app.state.playing_revision);
         self.poll_background();
         self.ensure_loaded(isolated, f, rows.ui.ctx().clone());
         if !self.store_ready() {
@@ -1674,7 +1803,7 @@ impl Panel {
             apply,
             refresh_sync,
             displayed_armada,
-        } = self.profile_header(rows, step, active_app, &f.app.state, steam_skin, f.app.demo);
+        } = self.profile_header(rows, step, active_app, &f.app.state, steam_skin, isolated);
         let mut pending_refresh_sync = refresh_sync;
         if let Some(next) = apply {
             self.apply_armada_profile(next, isolated, f, rows.ui.ctx().clone());
@@ -1700,21 +1829,34 @@ impl Panel {
         if show_advanced {
             let scope = self.store.active_scope(active_app);
             if steam_skin {
+                qa_caption(rows, t!("Performance settings"));
+                rows.note(match scope {
+                    ProfileScope::Global => t!("Global profile"),
+                    ProfileScope::PerGame(_) => t!("Per-game profile"),
+                });
+                rows.note(t!("Frame limit and tearing apply on next game launch."));
+                let running = f.app.state.playing.filter(|&id| id != 0);
+                let sample = if isolated || self.refresh_apply_pending.is_some() { None } else {
+                    rows.ui.ctx().data(|d| d.get_temp::<super::framegen_status::TimingSample>(
+                        egui::Id::unique(super::framegen_status::TIMING_SAMPLE_KEY)))
+                };
+                let refresh = observed_refresh_for_scope(&self.store, scope, running,
+                    f.app.state.playing_revision, sample, self.refresh_observation_floor, Instant::now());
                 let limits = finite_fps_limits();
                 let current = profile.fps_limit.as_u32().map(|_| profile.fps_limit);
-                let remembered = self.last_limited_fps.filter(|(owner, _)| *owner == scope)
-                    .map(|(_, limit)| limit);
+                let scope_key = match scope { ProfileScope::Global => None, ProfileScope::PerGame(id) => Some(id) };
+                let remembered = self.last_limited_fps.get(&scope_key).copied();
                 let chosen = current.or(remembered).or_else(|| limits.last().copied());
                 if let Some(chosen) = chosen {
-                    if let Some(next) = super::qa_steam_fps_slider(rows, step, &limits, chosen, current.is_some()) {
-                        self.last_limited_fps = Some((scope, next));
+                    if let Some(next) = paired_fps_slider(rows, step, &limits, chosen, current.is_some(), refresh) {
+                        self.last_limited_fps.insert(scope_key, next);
                         changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
                     }
                     if let Some(disabled) = qa_toggle(rows, step, qa_id("perf-profile-fps-disabled"),
                         icons::CHART_BAR, t!("Disable Frame Limit"), current.is_none())
                     {
                         if disabled {
-                            self.last_limited_fps = Some((scope, chosen));
+                            self.last_limited_fps.insert(scope_key, chosen);
                         }
                         let next = if disabled { FpsLimit::Off } else { chosen };
                         changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
@@ -1870,13 +2012,26 @@ impl Panel {
 
             // The existing filter and sharpness exporters are game launch
             // policies. Do not present these edits as Sway scanout readback.
-            let filters = ScalingFilter::ALL;
             let next_filter = if steam_skin {
-                let selected = filters.iter().position(|f| *f == profile.scaling_filter).unwrap_or(0);
-                qa_notch_slider(rows, step, "perf-profile-scaling", icons::SPARKLE, t!("Scaling filter"),
-                    scaling_filter_label(profile.scaling_filter), filters.len(), selected,
-                    Some(&filters.map(scaling_filter_label))).and_then(|i| filters.get(i).copied())
+                let filters = ScalingFilter::PRIMARY_FILTERS;
+                let integer = profile.scaling_filter == ScalingFilter::Integer;
+                let primary = if let Some(selected) = filters.iter().position(|f| *f == profile.scaling_filter) {
+                    qa_notch_slider(rows, step, "perf-profile-scaling", icons::SPARKLE, t!("Scaling filter"),
+                        primary_filter_label(profile.scaling_filter), filters.len(), selected,
+                        Some(&filters.map(primary_filter_label))).and_then(|i| filters.get(i).copied())
+                } else {
+                    // Do not falsely place an existing Integer filter on a
+                    // Linear/Pixel/FSR notch.
+                    super::qa_disabled_perf_slider(rows, t!("Scaling filter"), &filters.map(primary_filter_label));
+                    None
+                };
+                let extension = qa_toggle(rows, step, qa_id("perf-profile-integer-filter"), icons::MONITOR,
+                    t!("Integer scaling filter"), integer)
+                    .map(|on| if on { ScalingFilter::Integer } else { ScalingFilter::Linear });
+                rows.note(t!("FSR is a launch filter; native sharpening is unavailable."));
+                extension.or(primary)
             } else {
+                let filters = ScalingFilter::ALL;
                 let delta = qa_choice(rows, step, qa_id("perf-profile-scaling"), icons::SPARKLE,
                     t!("Scaling filter"), scaling_filter_label(profile.scaling_filter));
                 (delta != 0).then(|| stepped(&filters, profile.scaling_filter, delta))
@@ -1899,19 +2054,23 @@ impl Panel {
                 launch_filter_edit |= edited;
                 changed |= edited;
             }
-            if steam_skin && launch_filter_edit && f.app.state.playing.is_some() {
-                rows.note(t!("Hardware did not confirm the requested performance settings."));
+            if steam_skin && launch_filter_edit {
+                rows.note(t!("Applies the next time this game starts."));
             }
 
             if steam_skin {
                 launcher_hud_row(rows, step, f, isolated);
             }
             let current_profile = self.store.active_profile(active_app);
-            if qa_perf_reset(rows, current_profile != PerformanceProfile::default()) && rows.active
+            if reset_profile_row(rows, current_profile != PerformanceProfile::default()) && rows.active
             {
                 let before_scope = self.store.active_scope(active_app);
                 let before_refresh = current_profile.refresh_target;
                 let (edited, request) = edit_scope(&mut self.store, active_app, f.app.state.playing, ScopeEdit::Reset);
+                if edited {
+                    let key = match before_scope { ProfileScope::Global => None, ProfileScope::PerGame(id) => Some(id) };
+                    self.last_limited_fps.remove(&key);
+                }
                 changed |= edited;
                 scope_changed |= edited;
                 live_edit |= edited && active_app.is_some() && active_app == f.app.state.playing && self.store.is_per_game_enabled(active_app);
@@ -1933,7 +2092,10 @@ impl Panel {
                     }
                     trace_scope(&self.store, active_app, "reset", self.loaded && self.pending_load.is_none(), request);
                 }
-                if !live_edit && let Some(next_armada) = request {
+                let owns_live = self.store.scope_applies_live(self.store.active_scope(active_app), f.app.state.playing)
+                    && pre_launch_target(active_app, f.app.state.playing).is_none();
+                live_edit |= edited && owns_live && f.app.state.playing.is_some();
+                if !live_edit && owns_live && f.app.state.playing.is_none() && let Some(next_armada) = request {
                     self.apply_armada_profile(next_armada, isolated, f, rows.ui.ctx().clone());
                 }
             }
@@ -2028,7 +2190,7 @@ impl Panel {
         }
 
         #[cfg(target_os = "linux")]
-        if !isolated && live_edit && let Some(game) = active_app {
+        if !isolated && live_edit && let Some(game) = f.app.state.playing.filter(|&id| id != 0) {
             self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
             self.armada_apply_pending = None;
             self.armada_pending = None;
@@ -2588,6 +2750,36 @@ fn gpu_observed_matches(desired: Option<u16>, observed: Option<(bool, u16)>) -> 
 #[cfg(test)]
 mod uiw07_native_performance_tests {
     use super::*;
+
+    #[test]
+    fn uiw09_fps_hz_pair_is_only_current_observed_scope() {
+        let now = Instant::now();
+        let mut store = ProfileStore::default();
+        store.set_per_game_enabled(42, true);
+        let sample = super::super::framegen_status::TimingSample {
+            app: Some(42), revision: 3, direct: true, refresh_mhz: Some(120_000), sampled_at: Some(now)
+        };
+        let scope = ProfileScope::PerGame(42);
+        assert_eq!(observed_refresh_for_scope(&store, scope, Some(42), 3, Some(sample), None, now), Some(120_000));
+        assert_eq!(observed_refresh_for_scope(&store, ProfileScope::Global, Some(42), 3, Some(sample), None, now), None);
+        assert_eq!(observed_refresh_for_scope(&store, scope, Some(42), 4, Some(sample), None, now), None);
+        assert_eq!(observed_refresh_for_scope(&store, scope, Some(42), 3, Some(sample), Some(now + Duration::from_millis(1)), now), None);
+        assert_eq!(observed_refresh_for_scope(&store, scope, Some(42), 3, Some(sample), None, now + Duration::from_secs(10)), None);
+        let label = fps_and_observed_refresh(FpsLimit::Fps24, true, Some(120_000));
+        assert_eq!(label, "24 FPS (120 Hz)");
+        assert!(!fps_and_observed_refresh(FpsLimit::Fps120, true, None).contains("120 Hz"));
+        assert_eq!(ScalingFilter::PRIMARY_FILTERS, [ScalingFilter::Linear, ScalingFilter::Nearest, ScalingFilter::Fsr]);
+        assert!(ScalingFilter::ALL.contains(&ScalingFilter::Integer));
+        let mut panel = Panel::default();
+        panel.observe_live_context(7, Some(42), 3);
+        panel.last_limited_fps.insert(Some(42), FpsLimit::Fps24);
+        panel.last_limited_fps.insert(Some(43), FpsLimit::Fps90);
+        panel.observe_live_context(7, Some(43), 4);
+        assert_eq!(panel.last_limited_fps.get(&Some(42)), Some(&FpsLimit::Fps24));
+        assert_eq!(panel.last_limited_fps.get(&Some(43)), Some(&FpsLimit::Fps90));
+        panel.observe_live_context(8, Some(43), 5);
+        assert!(panel.last_limited_fps.is_empty());
+    }
 
     #[test]
     fn uiw07_launcher_hud_commit_readback_and_timeout_are_distinct() {

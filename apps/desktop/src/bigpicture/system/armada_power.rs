@@ -1826,54 +1826,183 @@ pub(crate) fn read_tuning(tel: &mut ArmadaPowerTelemetry) {
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
-struct AppliedTuning { gpu: Option<u16>, scheduler: Option<(bool, bool)> }
+struct AppliedTuning {
+    // Only a verified/owned manual value may be released back to auto.
+    gpu: Option<u16>,
+    scheduler: Option<(bool, bool)>,
+    gpu_revoked: Option<u16>,
+    scheduler_revoked: Option<bool>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_gpu_tuning(execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> Option<String>)
+    -> Option<(bool, String, u16)> {
+    let mode = parse_busctl_string(&execute(TuneProperty::GpuLevel.get())?).ok()?;
+    let manual = match mode.as_str() { "auto" => false, "manual" => true, _ => return None };
+    let raw = execute(TuneProperty::GpuClock.get())?;
+    let (sig, clock) = parse_clock(&raw)?;
+    (160..=1100).contains(&clock).then_some((manual, sig.to_owned(), clock))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_cpu_tuning(execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> Option<String>)
+    -> Option<bool> {
+    match parse_busctl_string(&execute(TuneProperty::CpuScheduler.get())?).ok()?.as_str() {
+        "lavd" => Some(true), "none" => Some(false), _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cpu_tuning_token(value: bool) -> &'static str { if value { "lavd" } else { "none" } }
 
 #[cfg(any(target_os = "linux", test))]
 impl AppliedTuning {
-    /// Only undo an override we actually applied. If setting the frequency
-    /// fails after entering manual mode, roll back immediately and retry cleanup.
+    // Exit/reset is conditional on the current property still matching the
+    // value this writer leased. Do not disable another tool's manual mode or
+    // overwrite a scheduler changed by the user. No successful exit status
+    // on its own certifies the restore.
+    fn release_gpu(&mut self,
+        execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> Option<String>) -> bool {
+        let Some(owned) = self.gpu else { return true };
+        let mode = execute(TuneProperty::GpuLevel.get()).and_then(|s| parse_busctl_string(&s).ok());
+        match mode.as_deref() {
+            Some("auto") => { self.gpu = None; return true; }
+            Some("manual") => {}
+            _ => return false,
+        }
+        let Some((true, _, actual)) = read_gpu_tuning(execute) else { return false };
+        if actual != owned {
+            self.gpu = None;
+            return false;
+        }
+        if execute(TuneProperty::GpuLevel.set("s", "auto")).is_none() { return false; }
+        if execute(TuneProperty::GpuLevel.get()).and_then(|s| parse_busctl_string(&s).ok()).as_deref() == Some("auto") {
+            self.gpu = None;
+            true
+        } else { false }
+    }
+
+    fn reconcile_gpu(&mut self, desired: Option<u16>,
+        execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> Option<String>) -> bool {
+        let Some(want) = desired else {
+            self.gpu_revoked = None;
+            return self.release_gpu(execute);
+        };
+        if !(160..=1100).contains(&want) { return false; }
+        if self.gpu_revoked == Some(want) { return false; }
+        self.gpu_revoked = None;
+        let Some((manual, sig, actual)) = read_gpu_tuning(execute) else { return false };
+        let acquired = self.gpu.is_none();
+        if let Some(owned) = self.gpu {
+            if !manual || actual != owned {
+                // Someone else changed the device. Retire the lease and do
+                // not fight the same requested setting on periodic retries.
+                self.gpu = None;
+                self.gpu_revoked = Some(want);
+                return false;
+            }
+            if owned == want { return true; }
+        } else {
+            if manual {
+                // The user/another service owns pre-existing manual tuning.
+                self.gpu_revoked = Some(want);
+                return false;
+            }
+            if execute(TuneProperty::GpuLevel.set("s", "manual")).is_none() { return false; }
+            // A setter ACK is only an attempted lease; preserve the observed
+            // original frequency as the sole safe cleanup candidate.
+            self.gpu = Some(actual);
+            match read_gpu_tuning(execute) {
+                Some((true, _, observed)) if observed == actual => {}
+                Some((_, _, _)) => {
+                    self.gpu = None;
+                    self.gpu_revoked = Some(want);
+                    return false;
+                }
+                None => return false,
+            }
+        }
+
+        // Changing an owned manual clock does not re-enter manual mode.
+        let acknowledged = execute(TuneProperty::GpuClock.set(&sig, &want.to_string())).is_some();
+        match read_gpu_tuning(execute) {
+            Some((true, _, observed)) if observed == want => {
+                self.gpu = Some(observed);
+                if acknowledged { true }
+                else {
+                    // Uncertain setter response: do not report success;
+                    // permit only conditional cleanup of the known request.
+                    if acquired { let _ = self.release_gpu(execute); }
+                    false
+                }
+            }
+            Some((true, _, observed)) if self.gpu == Some(observed) => {
+                if acquired { let _ = self.release_gpu(execute); }
+                false
+            }
+            Some(_) => {
+                self.gpu = None;
+                self.gpu_revoked = Some(want);
+                false
+            }
+            // Without a fresh readback no new value is confirmed. Keep only
+            // the previous known value for conditional release.
+            None => false,
+        }
+    }
+
+    fn reconcile_scheduler(&mut self, desired: Option<bool>,
+        execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> Option<String>) -> bool {
+        if desired.is_none() { self.scheduler_revoked = None; }
+        if let Some(want) = desired {
+            if self.scheduler_revoked == Some(want) { return false; }
+            self.scheduler_revoked = None;
+            let Some(actual) = read_cpu_tuning(execute) else { return false };
+            let original = if let Some((owned, original)) = self.scheduler {
+                if actual != owned {
+                    self.scheduler = None;
+                    self.scheduler_revoked = Some(want);
+                    return false;
+                }
+                original
+            } else { actual };
+            if actual == want { return true; }
+            if execute(TuneProperty::CpuScheduler.set("s", cpu_tuning_token(want))).is_none() {
+                return false;
+            }
+            // Preserve the original value, but certify only matching readback.
+            self.scheduler = Some((want, original));
+            match read_cpu_tuning(execute) {
+                Some(actual) if actual == want => true,
+                Some(_) => {
+                    self.scheduler = None;
+                    self.scheduler_revoked = Some(want);
+                    false
+                }
+                None => false,
+            }
+        } else if let Some((owned, old)) = self.scheduler {
+            let Some(actual) = read_cpu_tuning(execute) else { return false };
+            if actual != owned {
+                self.scheduler = None;
+                return false;
+            }
+            if execute(TuneProperty::CpuScheduler.set("s", cpu_tuning_token(old))).is_some()
+                && read_cpu_tuning(execute) == Some(old)
+            {
+                self.scheduler = None;
+                true
+            } else { false }
+        } else { true }
+    }
+
     fn reconcile(&mut self, clock: Option<u16>, lavd: Option<bool>,
         mut execute: impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> Option<String>) -> bool {
-        let level = TuneProperty::GpuLevel;
-        let freq = TuneProperty::GpuClock;
-        let cpu = TuneProperty::CpuScheduler;
-        let mut ok = true;
-        if let Some(mhz) = clock.filter(|n| (160..=1100).contains(n)) {
-            if self.gpu != Some(mhz) {
-                let raw = execute(freq.get());
-                let mode = execute(level.get()).and_then(|s| parse_busctl_string(&s).ok());
-                if let Some((sig, _)) = raw.as_deref().and_then(parse_clock)
-                    && matches!(mode.as_deref(), Some("manual" | "auto"))
-                    && execute(level.set("s", "manual")).is_some()
-                {
-                    self.gpu = Some(0); // owns cleanup even if the next write fails
-                    if execute(freq.set(sig, &mhz.to_string())).is_some() {
-                        self.gpu = Some(mhz);
-                    } else {
-                        if execute(level.set("s", "auto")).is_some() { self.gpu = None; }
-                        ok = false;
-                    }
-                } else { ok = false; }
-            }
-        } else if self.gpu.is_some() {
-            if execute(level.set("s", "auto")).is_some() { self.gpu = None; } else { ok = false; }
-        }
-        let token = |v| if v { "lavd" } else { "none" };
-        if let Some(want) = lavd {
-            if !self.scheduler.is_some_and(|(active, _)| active == want) {
-                let original = self.scheduler.map(|(_, old)| old).or_else(|| {
-                    match parse_busctl_string(&execute(cpu.get())?).ok()?.as_str() {
-                        "lavd" => Some(true), "none" => Some(false), _ => None,
-                    }
-                });
-                if let Some(old) = original && execute(cpu.set("s", token(want))).is_some() {
-                    self.scheduler = Some((want, old));
-                } else { ok = false; }
-            }
-        } else if let Some((_, old)) = self.scheduler {
-            if execute(cpu.set("s", token(old))).is_some() { self.scheduler = None; } else { ok = false; }
-        }
-        ok
+        // Evaluate both separately so a failed clock never suppresses
+        // scheduler cleanup, and vice versa.
+        let gpu = self.reconcile_gpu(clock, &mut execute);
+        let scheduler = self.reconcile_scheduler(lavd, &mut execute);
+        gpu && scheduler
     }
 }
 
@@ -2314,36 +2443,82 @@ fn parse_quoted_token(input: &str) -> Option<(String, &str)> {
 mod tests {
     use super::*;
 
+    // Exact in-memory bus simulation. Successful command status is distinct
+    // from property state and an external actor may change a property.
+    #[derive(Default)]
+    struct FakeTuningBus {
+        manual: bool,
+        clock: u16,
+        lavd: bool,
+        fail_clock: bool,
+        ignore_clock: bool,
+        writes: Vec<(String, String)>,
+    }
+    impl FakeTuningBus {
+        fn execute(&mut self, request: Result<ArgvCommand, ArmadaPowerError>) -> Option<String> {
+            let cmd = request.ok()?;
+            let prop = &cmd.args[6];
+            if cmd.args[2] == "get-property" {
+                return match prop.as_str() {
+                    "GpuPerformanceLevel" => Some(format!("s \"{}\"", if self.manual {"manual"} else {"auto"})),
+                    "ManualGpuClock" => Some(format!("u {}", self.clock)),
+                    "CpuScheduler" => Some(format!("s \"{}\"", cpu_tuning_token(self.lavd))),
+                    _ => None,
+                };
+            }
+            let value = cmd.args.last()?.clone();
+            self.writes.push((prop.clone(), value.clone()));
+            match prop.as_str() {
+                "GpuPerformanceLevel" => self.manual = value == "manual",
+                "ManualGpuClock" if self.fail_clock => return None,
+                "ManualGpuClock" if !self.ignore_clock => self.clock = value.parse().ok()?,
+                "ManualGpuClock" => {}
+                "CpuScheduler" => self.lavd = value == "lavd",
+                _ => return None,
+            }
+            Some(String::new())
+        }
+    }
+
     #[test]
     fn owned_tuning_enter_exit_and_failed_clock_rollback() {
         let mut applied = AppliedTuning::default();
-        let mut writes = Vec::new();
-        let mut run = |clock, scheduler, fail, applied: &mut AppliedTuning| {
-            applied.reconcile(clock, scheduler, |request| {
-                let cmd = request.ok()?;
-                let prop = &cmd.args[6];
-                if cmd.args[2] == "get-property" {
-                    return match prop.as_str() {
-                        "GpuPerformanceLevel" => Some("s \"auto\"".into()),
-                        "ManualGpuClock" => Some("u 320".into()),
-                        "CpuScheduler" => Some("s \"none\"".into()),
-                        _ => None,
-                    };
-                }
-                let value = cmd.args.last()?.clone();
-                writes.push((prop.clone(), value));
-                (!(fail && prop == "ManualGpuClock")).then(String::new)
-            })
-        };
-        assert!(run(None, None, false, &mut applied));
-        assert!(run(Some(600), Some(true), false, &mut applied));
-        assert!(run(Some(600), Some(true), false, &mut applied));
-        assert!(run(None, None, false, &mut applied));
-        assert!(!run(Some(900), None, true, &mut applied));
-        assert_eq!(writes.iter().map(|(p, v)| (p.as_str(),v.as_str())).collect::<Vec<_>>(), vec![
+        let mut bus = FakeTuningBus { clock: 320, ..Default::default() };
+        assert!(applied.reconcile(None, None, |r| bus.execute(r)));
+        assert!(applied.reconcile(Some(600), Some(true), |r| bus.execute(r)));
+        assert!(applied.reconcile(Some(600), Some(true), |r| bus.execute(r)));
+        assert!(applied.reconcile(None, None, |r| bus.execute(r)));
+        bus.fail_clock = true;
+        assert!(!applied.reconcile(Some(900), None, |r| bus.execute(r)));
+        assert_eq!(bus.writes.iter().map(|(p, v)| (p.as_str(), v.as_str())).collect::<Vec<_>>(), vec![
             ("GpuPerformanceLevel","manual"),("ManualGpuClock","600"),("CpuScheduler","lavd"),
             ("GpuPerformanceLevel","auto"),("CpuScheduler","none"),
             ("GpuPerformanceLevel","manual"),("ManualGpuClock","900"),("GpuPerformanceLevel","auto")]);
+    }
+
+    #[test]
+    fn managed_tuning_rejects_ack_without_readback_and_does_not_steal_or_restore_external_owner() {
+        let mut applied = AppliedTuning::default();
+        let mut bus = FakeTuningBus { manual: true, clock: 500, ..Default::default() };
+        assert!(!applied.reconcile(Some(600), None, |r| bus.execute(r)));
+        assert!(bus.writes.is_empty());
+        assert!(applied.reconcile(None, None, |r| bus.execute(r)));
+        bus.manual = false;
+        bus.ignore_clock = true;
+        assert!(!applied.reconcile(Some(600), None, |r| bus.execute(r)));
+        assert!(!bus.manual);
+        bus.ignore_clock = false;
+        assert!(applied.reconcile(Some(600), Some(true), |r| bus.execute(r)));
+        bus.clock = 700;
+        bus.lavd = false;
+        let n = bus.writes.len();
+        assert!(!applied.reconcile(Some(600), Some(true), |r| bus.execute(r)));
+        assert!(!applied.reconcile(Some(600), Some(true), |r| bus.execute(r)));
+        assert!(applied.reconcile(None, None, |r| bus.execute(r)));
+        assert_eq!(bus.writes.len(), n);
+        assert!(bus.manual);
+        assert_eq!(bus.clock, 700);
+        assert!(!bus.lavd);
     }
 
     #[test]
