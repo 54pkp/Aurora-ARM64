@@ -23,8 +23,47 @@ pub struct ActiveGroups {
 struct GroupSubscriptions {
     interested: BTreeSet<GroupChatId>,
     voice_rooms: BTreeMap<GroupChatId, BTreeMap<ChatRoomId, u64>>,
+    // Authenticated membership identity is distinct from a reused room ID.
+    members: BTreeMap<GroupChatId, MemberEpoch>,
     revision: u64,
     retired: bool,
+    // One active group call per authenticated actor. The callback may only
+    // revoke its own capture/egress; it never takes the registry lock.
+    live_capture: Option<(GroupChatId, ChatRoomId, u64, Box<dyn Fn() + Send + Sync>)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct MemberEpoch {
+    joined: u32,
+    rank: i32,
+    default_role: u64,
+    roles: BTreeSet<u64>,
+    chat_policy: BTreeSet<(u64, bool)>,
+}
+
+impl From<&ChatGroup> for MemberEpoch {
+    fn from(group: &ChatGroup) -> Self {
+        Self { joined: group.time_joined, rank: group.my_rank, default_role: group.default_role_id,
+            roles: group.my_role_ids.iter().copied().collect(),
+            // Change detection only, never infer voice admission from text permission.
+            chat_policy: group.role_actions.iter().map(|a| (a.role_id, a.can_chat)).collect() }
+    }
+}
+
+impl GroupSubscriptions {
+    fn lease(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
+        if self.retired { return None; }
+        self.voice_rooms.get(&group)?.get(&room).copied()
+    }
+
+    fn changed(&mut self, notify: &tokio::sync::watch::Sender<()>) {
+        if self.live_capture.as_ref().is_some_and(|(g, r, v, _)| self.lease(*g, *r) != Some(*v))
+            && let Some((_, _, _, revoke)) = self.live_capture.take()
+        {
+            revoke(); // Cut capture before the asynchronous leave is queued.
+        }
+        notify.send_modify(|_| {});
+    }
 }
 
 impl Default for ActiveGroups {
@@ -41,9 +80,24 @@ impl ActiveGroups {
     }
 
     pub(crate) fn voice_room_lease(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
+        self.state.lock().unwrap().lease(group, room)
+    }
+
+    pub(crate) fn arm_voice_capture_stop(&self, group: GroupChatId, room: ChatRoomId, lease: u64,
+        revoke: impl Fn() + Send + Sync + 'static) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.lease(group, room) != Some(lease) { return false; }
+        state.live_capture = Some((group, room, lease, Box::new(revoke)));
+        true
+    }
+
+    /// Lock order: roster, then capture. Revocation and authorization cannot
+    /// race a check followed by a microphone grant on another thread.
+    pub(crate) fn with_voice_lease(&self, group: GroupChatId, room: ChatRoomId, lease: u64, f: impl FnOnce()) -> bool {
         let state = self.state.lock().unwrap();
-        if state.retired { return None; }
-        state.voice_rooms.get(&group)?.get(&room).copied()
+        if state.lease(group, room) != Some(lease) { return false; }
+        f();
+        true
     }
 
     pub(crate) fn watch_voice_rooms(&self) -> tokio::sync::watch::Receiver<()> {
@@ -57,8 +111,9 @@ impl ActiveGroups {
         if state.retired { return; }
         state.retired = true;
         state.interested.clear();
+        state.members.clear();
         state.voice_rooms.clear();
-        self.changed.send_modify(|_| {});
+        state.changed(&self.changed);
     }
 
     fn snapshot_revision(&self) -> u64 {
@@ -74,7 +129,7 @@ impl ActiveGroups {
         let revision = state.revision;
         if let Some(existing) = state.voice_rooms.get_mut(&group) {
             *existing = voice_room_leases(rooms, Some(existing), revision);
-            self.changed.send_modify(|_| {});
+            state.changed(&self.changed);
         }
     }
 
@@ -84,7 +139,7 @@ impl ActiveGroups {
         if let Some(existing) = state.voice_rooms.get_mut(&group)
             && existing.remove(&room).is_some()
         {
-            self.changed.send_modify(|_| {});
+            state.changed(&self.changed);
         }
     }
 
@@ -92,7 +147,8 @@ impl ActiveGroups {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
         state.voice_rooms.clear();
-        self.changed.send_modify(|_| {});
+        state.members.clear();
+        state.changed(&self.changed);
     }
 }
 
@@ -101,10 +157,16 @@ fn voice_room_leases(
     previous: Option<&BTreeMap<ChatRoomId, u64>>,
     revision: u64,
 ) -> BTreeMap<ChatRoomId, u64> {
-    rooms.iter().filter(|room| room.id != 0 && room.voice_allowed).map(|room| {
-        let lease = previous.and_then(|old| old.get(&room.id)).copied().unwrap_or(revision);
-        (room.id, lease)
-    }).collect()
+    // Repeated/conflicting room IDs cannot identify a unique voice target.
+    let mut seen = BTreeSet::new();
+    let mut next = BTreeMap::new();
+    for room in rooms {
+        if !seen.insert(room.id) { next.remove(&room.id); continue; }
+        if room.id != 0 && room.voice_allowed {
+            next.insert(room.id, previous.and_then(|old| old.get(&room.id)).copied().unwrap_or(revision));
+        }
+    }
+    next
 }
 
 fn active_snapshot(active: &ActiveGroups, extra: Option<GroupChatId>) -> Vec<GroupChatId> {
@@ -123,9 +185,20 @@ fn replace_active(active: &ActiveGroups, revision: u64, groups: &[ChatGroup]) ->
     }
     guard.interested = groups.iter().map(|g| g.id).filter(|id| *id != 0).collect();
     let old = std::mem::take(&mut guard.voice_rooms);
-    guard.voice_rooms = groups.iter().filter(|g| g.id != 0)
-        .map(|g| (g.id, voice_room_leases(&g.rooms, old.get(&g.id), revision))).collect();
-    active.changed.send_modify(|_| {});
+    let members = std::mem::take(&mut guard.members);
+    let mut seen = BTreeSet::new();
+    for group in groups.iter().filter(|group| group.id != 0) {
+        if !seen.insert(group.id) {
+            guard.members.remove(&group.id);
+            guard.voice_rooms.remove(&group.id);
+            continue;
+        }
+        let key = MemberEpoch::from(group);
+        let previous = if members.get(&group.id) == Some(&key) { old.get(&group.id) } else { None };
+        guard.voice_rooms.insert(group.id, voice_room_leases(&group.rooms, previous, revision));
+        guard.members.insert(group.id, key);
+    }
+    guard.changed(&active.changed);
     true
 }
 
@@ -134,7 +207,8 @@ fn remove_active(active: &ActiveGroups, id: GroupChatId) {
     guard.revision += 1;
     guard.interested.remove(&id);
     guard.voice_rooms.remove(&id);
-    active.changed.send_modify(|_| {});
+    guard.members.remove(&id);
+    guard.changed(&active.changed);
 }
 
 const PERSONA_FLAGS: u32 = 1 | 2 | 4 | 8 | 16 | 64 | 128 | 256 | 512 | 4096;
@@ -502,6 +576,7 @@ pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink:
                 let mut need_personas = HashSet::new();
                 for pair in &r.chat_room_groups {
                     let Some(summary) = &pair.group_summary else { continue };
+                    if summary.disabled() || summary.chat_group_id() == 0 { continue; }
                     let g = group_from_summary(summary, pair.user_chat_group_state.as_ref());
                     need_personas.extend(g.top_members.iter().copied());
                     for ch in &g.rooms {
@@ -1144,8 +1219,17 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             let member = member_from_proto(m);
             let id = member.steam_id;
             // EChatRoomMemberStateChange: 2 Parted, 3 Kicked, 10 Banned.
-            if id == me && matches!(n.change() as i32, 2 | 3 | 10) {
-                remove_active(active, n.chat_group_id());
+            if id == me {
+                match n.change() as i32 {
+                    2 | 3 | 10 => remove_active(active, n.chat_group_id()),
+                    // Joined, rank/role change, or mute. An old lease never
+                    // crosses this membership transition even when IDs match.
+                    1 | 7 | 9 | 12 => {
+                        remove_active(active, n.chat_group_id());
+                        load_my_groups(conn.clone(), me, active.clone(), sink.clone());
+                    }
+                    _ => {}
+                }
             }
             sink(Event::GroupMemberChanged {
                 group_id: n.chat_group_id(),
@@ -1175,7 +1259,10 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
         let n: ChatRoomClientNotifyChatGroupUserStateChangedNotification = p.body()?;
         let gid = n.chat_group_id();
         // EChatRoomMemberStateChange: 2 Parted, 3 Kicked, 10 Banned.
-        if matches!(n.user_action() as i32, 2 | 3 | 10) {
+        if matches!(n.user_action() as i32, 1 | 7 | 9 | 12) {
+            remove_active(active, gid);
+        }
+        if matches!(n.user_action() as i32, 2 | 3 | 10) || n.group_summary.as_ref().is_some_and(|g| g.disabled()) {
             remove_active(active, gid);
             sink(Event::ChatGroupRemoved(gid));
         } else if let Some(summary) = &n.group_summary {
@@ -1275,6 +1362,54 @@ mod tests {
         let new = active.snapshot_revision();
         assert!(replace_active(&active, new, &[group]));
         assert_ne!(active.voice_room_lease(7, 8), Some(original_lease));
+    }
+
+    #[test]
+    fn ui_w12_changed_self_membership_renews_even_if_room_id_matches() {
+        let registry = ActiveGroups::default();
+        let mut group = ChatGroup { id: 1, rooms: vec![ChatRoomChannel { id: 2, voice_allowed: true,
+            ..Default::default() }], my_role_ids: vec![3, 4], time_joined: 7, ..Default::default() };
+        let snapshot = |g: &ChatGroup| {
+            assert!(replace_active(&registry, registry.snapshot_revision(), std::slice::from_ref(g)));
+            registry.voice_room_lease(1, 2).unwrap()
+        };
+        let first = snapshot(&group);
+        group.my_role_ids.reverse();
+        assert_eq!(snapshot(&group), first);
+        group.my_role_ids.pop();
+        let new_role = snapshot(&group);
+        assert_ne!(new_role, first);
+        group.time_joined += 1;
+        assert_ne!(snapshot(&group), new_role);
+        assert!(replace_active(&registry, registry.snapshot_revision(), &[group.clone(), group]));
+        assert_eq!(registry.voice_room_lease(1, 2), None);
+    }
+
+    #[test]
+    fn ui_w12_synchronous_voice_revoke_and_old_lease_cannot_rearm() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = ActiveGroups::default();
+        let room = ChatRoomChannel { id: 3, voice_allowed: true, ..Default::default() };
+        let group = ChatGroup { id: 7, rooms: vec![room.clone()], ..Default::default() };
+        let count = Arc::new(AtomicUsize::new(0));
+        assert!(replace_active(&active, active.snapshot_revision(), &[group.clone()]));
+        let lease = active.voice_room_lease(7, 3).unwrap();
+        let seen = count.clone();
+        assert!(active.arm_voice_capture_stop(7, 3, lease, move || { seen.fetch_add(1, Ordering::SeqCst); }));
+        assert!(active.with_voice_lease(7, 3, lease, || ()));
+        // Same ID now denotes a text room as well; ambiguity cannot authorize.
+        active.update_voice_rooms(7, &[room.clone(), ChatRoomChannel { id: 3, ..Default::default() }]);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(!active.with_voice_lease(7, 3, lease, || panic!("old authorization")));
+        assert!(replace_active(&active, active.snapshot_revision(), &[group]));
+        let fresh = active.voice_room_lease(7, 3).unwrap();
+        assert_ne!(lease, fresh);
+        assert!(!active.arm_voice_capture_stop(7, 3, lease, || panic!("stale hook")));
+        let seen = count.clone();
+        assert!(active.arm_voice_capture_stop(7, 3, fresh, move || { seen.fetch_add(1, Ordering::SeqCst); }));
+        active.retire();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(!active.with_voice_lease(7, 3, fresh, || panic!("retired")));
     }
 
     #[test]

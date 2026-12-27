@@ -21,9 +21,19 @@ fn member_count(ids: &[u32]) -> usize {
 }
 
 pub(super) fn rooms(state: &State, group: u64) -> Vec<Room> {
-    let Some(group) = state.chat_groups.get(&group) else { return Vec::new(); };
+    // Cached group panels may survive disconnect or account replacement.
+    // The voice route must not offer those rows as current admissions.
+    if group == 0 || !state.online() || !state.voice_session_scope.is_some_and(|scope|
+        scope.account != 0 && scope.account == state.steam_id && scope.epoch != 0) { return Vec::new(); }
+    let Some(snapshot) = state.chat_groups.get(&group).filter(|g| g.id == group) else { return Vec::new(); };
+    visible_rooms(snapshot)
+}
+
+fn visible_rooms(group: &model::ChatGroup) -> Vec<Room> {
     let mut seen = std::collections::HashSet::new();
-    group.voice_channels().filter(|room| room.id != 0 && seen.insert(room.id)).map(|room| Room {
+    let mut ambiguous = std::collections::HashSet::new();
+    for ch in &group.rooms { if !seen.insert(ch.id) { ambiguous.insert(ch.id); } }
+    group.voice_channels().filter(|r| r.id != 0 && !ambiguous.contains(&r.id)).map(|room| Room {
         id: room.id, name: if room.name.is_empty() { i18n::t!("Voice channel").to_string() } else { room.name.clone() },
         members: member_count(&room.members_in_voice),
     }).collect()
@@ -35,6 +45,41 @@ pub(super) fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, gr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ui_w12_only_unique_voice_channels_are_actionable() {
+        use model::{ChatGroup, ChatRoomChannel};
+        let row = |id, voice_allowed| ChatRoomChannel { id, voice_allowed, name: "test".into(), ..Default::default() };
+        let group = ChatGroup { id: 1, rooms: vec![row(0, true), row(7, true), row(8, true),
+            row(7, false), row(9, false), row(10, true), row(10, true)], ..Default::default() };
+        let rooms = super::visible_rooms(&group);
+        assert_eq!(rooms.into_iter().map(|r| r.id).collect::<Vec<_>>(), vec![8]);
+    }
+
+    #[test]
+    fn ui_w12_group_voice_rows_require_current_group_and_connection() {
+        use model::{ChatGroup, ChatRoomChannel, voice::VoiceSessionScope};
+        let mut state = client::State::default();
+        state.steam_id = 76561197960265829;
+        state.chat_groups.insert(1, ChatGroup {
+            id: 1,
+            rooms: vec![ChatRoomChannel { id: 8, voice_allowed: true, ..Default::default() }],
+            ..Default::default()
+        });
+        state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id, epoch: 8 });
+        assert!(super::rooms(&state, 1).is_empty(), "a cached offline group is not admissible");
+        state.link = client::Link::Online;
+        assert_eq!(super::rooms(&state, 1)[0].id, 8);
+        assert!(super::rooms(&state, 0).is_empty());
+
+        state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id + 1, epoch: 8 });
+        assert!(super::rooms(&state, 1).is_empty());
+        state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id, epoch: 0 });
+        assert!(super::rooms(&state, 1).is_empty());
+        state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id, epoch: 9 });
+        state.chat_groups.get_mut(&1).unwrap().id = 2;
+        assert!(super::rooms(&state, 1).is_empty(), "the cached group id must match the view");
+    }
+
     #[test]
     fn ui_w08_voice_room_count_never_uses_ssrc_or_duplicate_members() {
         assert_eq!(super::member_count(&[0, 21, 21, 22, 0]), 2);

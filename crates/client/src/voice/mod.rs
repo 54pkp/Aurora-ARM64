@@ -70,6 +70,8 @@ enum Msg {
     Disconnected(VoiceSessionScope),
     Groups(VoiceSessionScope, ActiveGroups),
     MembershipChanged(VoiceSessionScope),
+    JoinRoom(VoiceSessionScope, u64, u64, Option<u64>),
+    RejoinRoom(VoiceCallScope, u64, u64),
     Op(VoiceSessionScope, VoiceOp),
     CallOp(VoiceCallScope, VoiceOp, u64),
     RevokeFriend(VoiceSessionScope, SteamId),
@@ -94,6 +96,7 @@ enum Wire {
 #[derive(Default)]
 struct Ingress {
     session: Option<VoiceSessionScope>,
+    groups: Option<ActiveGroups>,
 }
 
 /// Synchronous stop handle: revoke before waiting for queued CM work.
@@ -162,6 +165,7 @@ impl Voice {
             account: me,
             epoch: previous + 1,
         };
+        ingress.groups = None;
         ingress.session = Some(scope);
         self.epoch.store(scope.epoch, Ordering::Release);
         self.capture.revoke(|_| true);
@@ -174,7 +178,12 @@ impl Voice {
     }
 
     pub fn set_groups(&self, groups: ActiveGroups) {
-        self.current(|scope| Msg::Groups(scope, groups));
+        let mut ingress = self.ingress.lock().unwrap();
+        let Some(scope) = ingress.session else { return; };
+        // bind installs exactly one authenticated membership source per transport.
+        if ingress.groups.is_none() && self.tx.send(Msg::Groups(scope, groups.clone())).is_ok() {
+            ingress.groups = Some(groups);
+        }
     }
 
     /// Use the scoped form in code which may see a retired connection exit.
@@ -192,6 +201,7 @@ impl Voice {
             && expected.is_none_or(|old| old == scope)
         {
             ingress.session = None;
+            ingress.groups = None;
             self.epoch.store(0, Ordering::Release);
             self.capture.revoke(|call| call.session == scope);
             let _ = self.tx.send(Msg::Disconnected(scope));
@@ -223,10 +233,15 @@ impl Voice {
     /// J1 checks the current friend relationship before the selected action.
     pub fn op_session_scoped(&self, origin: VoiceSessionScope, op: VoiceOp) {
         let ingress = self.ingress.lock().unwrap();
+        if ingress.session != Some(origin) { return; }
+        if let VoiceOp::JoinRoom { group, room } = &op {
+            let lease = ingress.groups.as_ref().and_then(|g| g.voice_room_lease(*group, *room));
+            let _ = self.tx.send(Msg::JoinRoom(origin, *group, *room, lease));
+            return;
+        }
         if matches!(
             op,
             VoiceOp::CallFriend(_)
-                | VoiceOp::JoinRoom { .. }
                 | VoiceOp::Accept(_)
                 | VoiceOp::Decline(_)
                 | VoiceOp::ListDevices
@@ -317,7 +332,17 @@ impl Voice {
             if let Some(scope) = ingress.session
                 && expected.is_none_or(|origin| origin == scope)
             {
-                let _ = self.tx.send(Msg::Notice(scope, notice));
+                if let Wire::Call(Notice::Rejoin { group, room }) = &notice {
+                    // The wire has no call ID. Pin it to the *receiving* active
+                    // engine; never look up a replacement call at consumption.
+                    if let Some((origin, _)) = self.capture.current.lock().unwrap().as_ref()
+                        && origin.session == scope
+                        && origin.target == (CallTarget::Room { group: *group, room: *room }) {
+                        let _ = self.tx.send(Msg::RejoinRoom(*origin, *group, *room));
+                    }
+                } else {
+                    let _ = self.tx.send(Msg::Notice(scope, notice));
+                }
             }
         }
         true
@@ -628,6 +653,21 @@ impl Transport {
     }
 }
 
+/// Untagged wire moves may apply at most once to the very first admission
+/// of a room on this CM transport. An ambiguous late move cannot displace a
+/// new call to the same (group, room). Explicit joins are never restricted.
+#[derive(Default)]
+struct RoomVisits {
+    rooms: BTreeSet<(u64, u64)>,
+    move_allowed: bool,
+}
+impl RoomVisits {
+    fn begin(&mut self, group: u64, room: u64) {
+        self.move_allowed = self.rooms.len() < 256 && self.rooms.insert((group, room));
+    }
+    fn take_move(&mut self) -> bool { std::mem::take(&mut self.move_allowed) }
+}
+
 struct Runner {
     conn: Option<Connection>,
     epoch: Arc<AtomicU64>,
@@ -638,6 +678,7 @@ struct Runner {
     sink: Sink,
     groups: Option<ActiveGroups>,
     room_lease: Option<(u64, u64, u64)>,
+    visits: RoomVisits,
     watcher: Option<tokio::task::JoinHandle<()>>,
     link: Option<Link>,
     engine: Option<(VoiceCallScope, Arc<Engine>)>,
@@ -747,6 +788,7 @@ impl Runner {
         }
         self.groups = None;
         self.room_lease = None;
+        self.visits = RoomVisits::default();
     }
 
     fn engine(&self, f: impl FnOnce(&Engine)) {
@@ -757,22 +799,40 @@ impl Runner {
 
     fn transmit(&self, on: bool, machine: &Machine) {
         if let Some((scope, engine)) = self.engine.as_ref() {
-            let _sync = self.capture.current.lock().unwrap();
-            let allowed = on
-                && machine.call_scope() == Some(*scope)
-                && self.is_current(machine, scope.session)
-                && machine.microphone_authorized()
-                && self.capture_ticket == Some((*scope, self.capture.ticket()))
-                && machine
-                    .state()
-                    .call
-                    .is_some_and(|call| call.phase == CallPhase::InCall);
-            if allowed {
-                engine.grant_microphone();
-                engine.set_muted(false);
-                engine.set_transmit(true);
-            } else {
+            let apply = || {
+                let _sync = self.capture.current.lock().unwrap();
+                let allowed = on
+                    && machine.call_scope() == Some(*scope)
+                    && self.is_current(machine, scope.session)
+                    && machine.microphone_authorized()
+                    && self.capture_ticket == Some((*scope, self.capture.ticket()))
+                    && machine
+                        .state()
+                        .call
+                        .is_some_and(|call| call.phase == CallPhase::InCall);
+                if allowed {
+                    engine.grant_microphone_scoped(ptt::PadCall {
+                        owner: scope.session.account,
+                        epoch: scope.session.epoch,
+                        generation: scope.generation,
+                        target: match scope.target {
+                            CallTarget::Friend(id) => ptt::PadTarget::Friend(id),
+                            CallTarget::Room { group, room } => ptt::PadTarget::Room { group, room },
+                        },
+                    });
+                    engine.set_muted(false);
+                    engine.set_transmit(true);
+                } else {
+                    stop_capture(engine);
+                }
+            };
+            if on && let CallTarget::Room { group, room } = scope.target {
+                // No capture lock is held while taking the roster lock.
+                if self.room_lease.is_some_and(|(g, r, lease)| g == group && r == room
+                    && self.groups.as_ref().is_some_and(|registry| registry.with_voice_lease(g, r, lease, apply))) { return; }
                 stop_capture(engine);
+            } else {
+                apply();
             }
         }
     }
@@ -817,6 +877,17 @@ impl Runner {
         ));
         *self.capture.current.lock().unwrap() = Some((call, Arc::downgrade(&engine)));
         self.engine = Some((call, engine));
+        if let CallTarget::Room { group, room } = call.target {
+            let capture = Arc::downgrade(&self.capture);
+            let armed = self.room_lease.is_some_and(|(g, r, lease)| g == group && r == room
+                && self.groups.as_ref().is_some_and(|registry| registry.arm_voice_capture_stop(g, r, lease, move || {
+                    if let Some(capture) = capture.upgrade() { capture.revoke(|live| live == call); }
+                })));
+            if !armed {
+                self.capture.revoke(|live| live == call);
+                return Err("Voice room membership changed".into());
+            }
+        }
         if let Some(early) = t.early.take()
             && let Some(session) = t.session_notice(early)
         {
@@ -1210,18 +1281,15 @@ impl Runner {
                 if busy {
                     return;
                 }
-                let Some(lease) = self
-                    .groups
-                    .as_ref()
-                    .and_then(|g| g.voice_room_lease(group, room))
-                else {
+                if !self.allows_room(group, room) {
+                    self.room_lease = None;
                     (self.sink)(Event::VoiceRejected(
                         "You must be a member of this voice room".into(),
                     ));
                     return;
                 };
                 self.drop_other_invites(machine, session, None);
-                self.room_lease = Some((group, room, lease));
+                self.visits.begin(group, room);
                 VoiceOp::JoinRoom { group, room }
             }
             VoiceOp::Accept(friend) => {
@@ -1360,7 +1428,7 @@ impl Runner {
             {
                 return;
             }
-            Wire::Call(Notice::Rejoin { group, room }) if !self.allows_room(group, room) => return,
+            Wire::Call(Notice::Rejoin { .. }) => return, // Only the pinned RejoinRoom message may request a move.
             Wire::Call(Notice::Ended { voice_chat }) => {
                 self.pending.retain(|_, id| *id != voice_chat);
                 if voice_chat != 0 {
@@ -1473,6 +1541,7 @@ async fn run(
         capture_ticket: None,
         groups: None,
         room_lease: None,
+        visits: RoomVisits::default(),
         watcher: None,
         link: None,
         engine: None,
@@ -1513,6 +1582,23 @@ async fn run(
             }
             Msg::MembershipChanged(scope) if runner.is_current(&machine, scope) => {
                 runner.end_unauthorized_room(&mut machine);
+            }
+            Msg::JoinRoom(scope, group, room, lease) if runner.is_current(&machine, scope) => {
+                runner.end_unauthorized_room(&mut machine);
+                if machine.call_scope().is_none() {
+                    runner.room_lease = lease.map(|v| (group, room, v));
+                    runner.op(&mut machine, scope, VoiceOp::JoinRoom { group, room });
+                }
+            }
+            Msg::RejoinRoom(call, group, room) if runner.is_current(&machine, call.session) => {
+                runner.end_unauthorized_room(&mut machine);
+                if machine.call_scope() == Some(call) && runner.allows_room(group, room)
+                    && machine.state().call.is_some_and(|c| c.phase == CallPhase::InCall)
+                    && runner.visits.take_move() {
+                    runner.capture.revoke(|live| live == call);
+                    let actions = machine.handle_session(call.session, Input::Notice(Notice::Rejoin { group, room }));
+                    runner.actions(actions, &machine);
+                }
             }
             Msg::Op(scope, op) if runner.is_current(&machine, scope) => {
                 runner.end_unauthorized_room(&mut machine);
@@ -1606,6 +1692,21 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_w12_untagged_room_move_cannot_restart_repeat_admission() {
+        let mut visits = RoomVisits::default();
+        visits.begin(7, 8);
+        assert!(visits.take_move());
+        assert!(!visits.take_move());
+        visits.begin(7, 9);
+        assert!(visits.take_move());
+        visits.begin(7, 8);
+        assert!(!visits.take_move());
+        for n in 0..300 { visits.begin(9, n); }
+        assert_eq!(visits.rooms.len(), 256);
+        assert!(!visits.take_move());
+    }
 
     fn room_generation() -> Transport {
         let scope = VoiceCallScope {
