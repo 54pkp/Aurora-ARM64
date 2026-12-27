@@ -170,16 +170,22 @@ pub(crate) fn localized_price_label(label: &str) -> String {
 /// structured 0-cent/paid `Price` values as well as raw `price_text`
 /// fallbacks and `is_free`.
 pub(crate) fn localized_details_price(details: &::store::Details) -> Option<String> {
+    let known_paid = details.price.as_ref().and_then(|p| p.final_).is_some_and(|c| c > 0);
     if let Some(price) = &details.price {
-        Some(localized_price_label(&price.label()))
-    } else if let Some(text) = details.price_text.as_deref() {
-        let trimmed = text.trim();
-        (!trimmed.is_empty()).then(|| localized_price_label(trimmed))
-    } else if details.is_free {
-        Some(i18n::tr("Free").to_string())
-    } else {
-        None
+        let label = price.label();
+        if !label.trim().is_empty() {
+            return Some(localized_price_label(&label));
+        }
     }
+    // An empty structured label is not a quote: it must not mask an explicit
+    // raw label or free flag. A known positive amount still cannot become Free
+    // merely because its currency is missing or another source contradicts it.
+    if let Some(text) = details.price_text.as_deref().map(str::trim) {
+        if !text.is_empty() && !(known_paid && free_price_key(text).is_some()) {
+            return Some(localized_price_label(text));
+        }
+    }
+    (details.is_free && !known_paid).then(|| i18n::tr("Free").to_string())
 }
 
 #[cfg(test)]
@@ -267,7 +273,7 @@ mod price_label_tests {
             assert_eq!(localized_price_label("FREE TO PLAY"), "免费");
             assert_eq!(localized_price_label(" Free to Play "), "免费");
 
-            // 0-cent and missing-price store::Price values localize to "免费".
+            // Only the explicit zero-cent quote is free; missing stays unknown.
             let zero_cent = ::store::Price {
                 initial: Some(0),
                 final_: Some(0),
@@ -275,7 +281,9 @@ mod price_label_tests {
                 currency: "CNY".into(),
             };
             assert_eq!(localized_price_label(&zero_cent.label()), "免费");
-            assert_eq!(localized_price_label(&::store::Price::default().label()), "免费");
+            let missing = ::store::Price::default();
+            assert_eq!(localized_price_label(&missing.label()), "");
+            assert_ne!(localized_price_label(&missing.label()), "免费");
 
             // 100%-off giveaway keeps original price & discount badge while localizing final price.
             let giveaway = ::store::Price {
@@ -319,6 +327,30 @@ mod price_label_tests {
             assert_eq!(localized_details_price(&details).as_deref(), Some("免费"));
             details.price = Some(discounted);
             assert_eq!(localized_details_price(&details).as_deref(), Some("¥ 34.00"));
+
+            // Unknown structured data is not a free quote and cannot hide
+            // explicit raw or is_free evidence, including blank raw text.
+            details.price = Some(missing);
+            details.price_text = None;
+            details.is_free = false;
+            assert_eq!(localized_details_price(&details), None);
+            details.price_text = Some("  ".into());
+            assert_eq!(localized_details_price(&details), None);
+            details.is_free = true;
+            assert_eq!(localized_details_price(&details).as_deref(), Some("免费"));
+            details.is_free = false;
+            details.price_text = Some("Free to Play".into());
+            assert_eq!(localized_details_price(&details).as_deref(), Some("免费"));
+            details.price_text = Some("¥ 68.00".into());
+            assert_eq!(localized_details_price(&details).as_deref(), Some("¥ 68.00"));
+
+            // A positive amount with unknown currency cannot become free.
+            details.price = Some(::store::Price { final_: Some(6800), ..Default::default() });
+            details.price_text = Some("Free".into());
+            details.is_free = true;
+            assert_eq!(localized_details_price(&details), None);
+            details.price_text = Some("¥ 68.00".into());
+            assert_eq!(localized_details_price(&details).as_deref(), Some("¥ 68.00"));
         });
     }
 }
