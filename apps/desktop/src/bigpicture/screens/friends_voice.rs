@@ -327,6 +327,20 @@ impl Controls {
             if dispatched != Some(self.frame) {
                 if let Some(cmd) = route(&f.app.state, session, intent) {
                     ui.ctx().data_mut(|d| d.insert_temp(dispatch_key, self.frame));
+                    // Stop any old held PTT at the actual authorized dispatch,
+                    // without waiting for an asynchronous readback. The native
+                    // root adapter still quarantines an old physical down.
+                    let revoke_ptt = match &cmd {
+                        Command::VoiceScoped(_, VoiceOp::Leave | VoiceOp::SetMuted(_))
+                        | Command::VoiceSessionScoped(_, VoiceOp::CallFriend(_) | VoiceOp::JoinRoom { .. } | VoiceOp::Accept(_)) => true,
+                        Command::VoiceSessionScoped(_, VoiceOp::SetSettings(next)) => {
+                            let old = &f.app.state.voice_settings;
+                            old.push_to_talk != next.push_to_talk || old.push_to_talk_key != next.push_to_talk_key
+                                || old.input != next.input
+                        }
+                        _ => false,
+                    };
+                    if revoke_ptt { crate::bigpicture::input::reset_voice_ptt(); }
                     f.app.client.send(cmd);
                     ui.ctx().request_repaint();
                 }

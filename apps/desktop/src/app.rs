@@ -1319,6 +1319,7 @@ mod voice_root_ptt {
                 "MouseMiddle" => Input::Mouse(PointerButton::Middle),
                 "Mouse4" => Input::Mouse(PointerButton::Extra1),
                 "Mouse5" => Input::Mouse(PointerButton::Extra2),
+                "Backquote" => Input::Key(Key::Backtick),
                 // egui's key events cannot convey left/right modifier edges.
                 "LeftCtrl" | "RightCtrl" | "LeftShift" | "RightShift" | "LeftAlt" | "RightAlt" => return None,
                 _ => Input::Key(Key::from_name(name)?),
@@ -1339,8 +1340,7 @@ mod voice_root_ptt {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(super) struct Scope {
-        pub(super) owner: model::SteamId,
-        pub(super) target: model::voice::CallTarget,
+        pub(super) call: model::voice::VoiceCallScope,
         pub(super) binding: Binding,
     }
 
@@ -1368,9 +1368,9 @@ mod voice_root_ptt {
     pub(super) struct RootPtt {
         scope: Option<Scope>,
         published: Option<Binding>,
-        // Retain only observed edges of the configured binding. In raw egui-winit
-        // input repeat is not populated yet; a down we already saw cannot re-arm
-        // a fresh scope after focus loss, a call change, or a settings change.
+        // Retain only supported, actually delivered root input edges, including
+        // unconsumed presses before PTT is enabled or rebound. Raw egui-winit
+        // repeat is not populated yet; an observed down never re-arms a new scope.
         presses: Vec<Press>,
     }
 
@@ -1420,18 +1420,23 @@ mod voice_root_ptt {
                     // steal the release of an earlier press passed to egui.
                     return !press.captured;
                 }
-                let Some(binding) = binding else { return true };
-                let Some((down, repeat)) = binding.edge(event) else { return true };
+                // Observe only bounded canonical root edges; no global input
+                // monitor. A press passed to navigation stays unconsumed until
+                // its matching release even if PTT is enabled/rebound meanwhile.
+                let Some(observed) = binding.filter(|b| b.edge(event).is_some()).or_else(||
+                    client::voice::ptt::KEYS.iter().filter_map(|name| Binding::from_name(name))
+                        .find(|b| b.edge(event).is_some())) else { return true };
+                let Some((down, repeat)) = observed.edge(event) else { return true };
                 if !down {
                     return true;
                 }
-                let captured = focused && !refocused && !repeat
-                    && active.is_some_and(|scope| scope.binding == binding);
-                self.presses.push(Press { binding, captured });
+                let captured = focused && !refocused && !repeat && binding == Some(observed)
+                    && active.is_some_and(|scope| scope.binding == observed);
+                self.presses.push(Press { binding: observed, captured });
                 if captured {
                     fresh_press = true;
-                    self.published = Some(binding);
-                    emit(Change::Key(binding.name, true));
+                    self.published = Some(observed);
+                    emit(Change::Key(observed.name, true));
                 }
                 !captured
             });
@@ -1444,7 +1449,10 @@ mod voice_root_ptt {
         use super::*;
 
         fn scope(name: &str, owner: model::SteamId) -> Scope {
-            Scope { owner, target: model::voice::CallTarget::Friend(42), binding: Binding::from_name(name).unwrap() }
+            Scope { call: model::voice::VoiceCallScope {
+                session: model::voice::VoiceSessionScope { account: owner, epoch: 1 },
+                generation: 1, target: model::voice::CallTarget::Friend(42),
+            }, binding: Binding::from_name(name).unwrap() }
         }
 
         fn key(key: Key, physical_key: Option<Key>, pressed: bool, repeat: bool) -> Event {
@@ -1550,6 +1558,55 @@ mod voice_root_ptt {
             assert_eq!(out, vec![Change::Key("V", true)]);
             assert!(Binding::from_name("LeftCtrl").is_none());
             assert!(Binding::from_name("not-a-binding").is_none());
+        }
+
+        #[test]
+        fn w08_ptt_same_account_target_new_generation_requires_new_edge() {
+            let first = scope("V", 7);
+            let mut next = first;
+            next.call.generation += 1;
+            let mut reauth = next;
+            reauth.call.session.epoch += 1;
+            let press = key(Key::V, Some(Key::V), true, false);
+            let release = key(Key::V, Some(Key::V), false, false);
+            let mut ptt = RootPtt::default();
+            let (_, out) = frame(&mut ptt, Some(first), first.binding, true, vec![press.clone()]);
+            assert_eq!(out, vec![Change::Reset, Change::Key("V", true)]);
+            let (left, out) = frame(&mut ptt, Some(next), next.binding, true, vec![press.clone()]);
+            assert!(left.is_empty());
+            assert_eq!(out, vec![Change::Reset]);
+            let (_, out) = frame(&mut ptt, Some(reauth), reauth.binding, true, vec![press.clone()]);
+            assert_eq!(out, vec![Change::Reset]);
+            let (_, out) = frame(&mut ptt, Some(reauth), reauth.binding, true, vec![release, press]);
+            assert_eq!(out, vec![Change::Key("V", true)]);
+        }
+
+        #[test]
+        fn w08_ptt_enable_or_rebind_does_not_steal_a_preexisting_held_key() {
+            let scope = scope("V", 7);
+            let mut ptt = RootPtt::default();
+            let press = key(Key::V, Some(Key::V), true, false);
+            let release = key(Key::V, Some(Key::V), false, false);
+            let mut raw = RawInput { focused: true, events: vec![press.clone()], ..Default::default() };
+            let mut out = Vec::new();
+            assert!(!ptt.before_navigation(&mut raw, None, None, |e| out.push(e)));
+            assert_eq!(raw.events, vec![press.clone()]);
+            assert!(out.is_empty());
+            let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![press.clone()]);
+            assert_eq!(left, vec![press.clone()]);
+            assert_eq!(out, vec![Change::Reset]);
+            let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![release.clone(), press]);
+            assert_eq!(left, vec![release]);
+            assert_eq!(out, vec![Change::Key("V", true)]);
+        }
+
+        #[test]
+        fn w08_ptt_each_canonical_key_has_a_real_root_binding() {
+            for name in client::voice::ptt::KEYS {
+                assert!(Binding::from_name(name).is_some(), "missing root mapping for {name}");
+            }
+            assert_eq!(Binding::from_name("Backquote").unwrap().edge(
+                &key(Key::Backtick, Some(Key::Backtick), true, false)), Some((true, false)));
         }
     }
 }
@@ -2603,7 +2660,8 @@ impl SteamApp {
             let resumed_play = window_start == crate::launch_popup::StartReceipt::TransportResumed;
             self.state.apply(&e);
             #[cfg(target_os = "linux")]
-            if matches!(&e, Event::Voice(model::voice::VoiceEvent::State(_) | model::voice::VoiceEvent::Settings(_))) {
+            if matches!(&e, Event::Voice(model::voice::VoiceEvent::State(_) | model::voice::VoiceEvent::Settings(_))
+                | Event::VoiceScope(_) | Event::VoiceSessionScope(_)) {
                 self.revoke_stale_voice_ptt();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3036,7 +3094,14 @@ impl SteamApp {
                         CallEnd::Finished => {}
                         CallEnd::Declined => self.toast(now, i18n::t!("Call declined"), ""),
                         CallEnd::NoAnswer => self.toast(now, i18n::t!("No answer"), ""),
-                        CallEnd::Failed(e) => self.toast(now, i18n::t!("Voice chat ended"), i18n::tr_dyn(e)),
+                        CallEnd::Failed(e) => {
+                            let reason = match e.as_str() {
+                                "The connection to Steam was lost" => i18n::t!("The connection to Steam was lost"),
+                                "the connection to the voice server was lost" => i18n::t!("the connection to the voice server was lost"),
+                                _ => i18n::t!("Voice chat failed. Try again."),
+                            };
+                            self.toast(now, i18n::t!("Voice chat ended"), reason);
+                        }
                     }
                 }
                 Event::ChatTextUnconfirmed => {
@@ -5261,8 +5326,11 @@ impl SteamApp {
             return None;
         }
         let call = self.state.voice.call.as_ref()?;
+        let session = self.state.voice_session_scope.filter(|s| s.account == self.state.steam_id && s.epoch != 0)?;
+        let call_scope = self.state.voice_call_scope.filter(|s|
+            s.session == session && s.generation != 0 && s.target == call.target)?;
         (call.phase == model::voice::CallPhase::InCall && !call.muted && call.mic_problem.is_none())
-            .then_some(voice_root_ptt::Scope { owner: self.state.steam_id, target: call.target, binding })
+            .then_some(voice_root_ptt::Scope { call: call_scope, binding })
     }
 
     fn reset_voice_ptt(&mut self) {
@@ -5450,12 +5518,12 @@ impl eframe::App for SteamApp {
             }
         }
         #[cfg(target_os = "linux")]
-        let voice_press = {
+        let voice_press = if self.tray.wayland() {
             let binding = self.voice_ptt_binding();
             let scope = self.voice_ptt_scope(binding);
             // This is the native ROOT stream, before gamepad/nav synthesis.
             self.voice_ptt.before_navigation(raw_input, binding, scope, voice_root_ptt::publish)
-        };
+        } else { false };
         #[cfg(not(target_os = "linux"))]
         let voice_press = false;
         self.bigpicture.feed_input(raw_input);
