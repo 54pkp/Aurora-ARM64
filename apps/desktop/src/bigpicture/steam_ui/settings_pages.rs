@@ -1877,12 +1877,17 @@ mod categories {
             }
             // Manage uses the same existing Media surface as the launcher menu,
             // which already owns per-file review/confirmation. Never bulk-delete here.
-            let reason = (f.app.demo || f.app.state.steam_id==0 || bp.in_game()).then_some(t!("Available in the launcher"));
-            out.push(button("rec-manage",t!("Manage recordings"),reason,act(|bp,f,_|{
-                if !f.app.demo && f.app.state.steam_id!=0 && !bp.in_game() {
-                    bp.open(Page::Media(f.app.state.playing.unwrap_or(0)),f.now);
-                }
-            })));
+            #[cfg(target_os = "linux")]
+            {
+                let reason = (f.app.demo || f.app.state.steam_id==0 || bp.in_game()).then_some(t!("Available in the launcher"));
+                out.push(button("rec-manage",t!("Manage recordings"),reason,act(|bp,f,_|{
+                    if !f.app.demo && f.app.state.steam_id!=0 && !bp.in_game() {
+                        bp.open(Page::Media(f.app.state.playing.unwrap_or(0)),f.now);
+                    }
+                })));
+            }
+            #[cfg(not(target_os = "linux"))]
+            out.push(info(t!("Manage recordings"),t!("Unavailable").into()));
             let help_id = Id::unique("bp-rec-local-help");
             let show_help = ctx.data(|d| d.get_temp::<bool>(help_id)).unwrap_or(false);
             out.push(button("rec-help",t!("View FAQ"),None,act(move|_,_,ctx|{
