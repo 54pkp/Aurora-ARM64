@@ -789,6 +789,8 @@ struct PendingInput {
     block_activate: bool,
     // Back retired the preset, but its input drain and paint still belong to it.
     preset_back: bool,
+    // Consume the whole input drain while a Help detail goes back.
+    help_back: bool,
     // Focus-only handoff after changing tabs; never carry the A press.
     enter_decky_body: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -836,6 +838,8 @@ pub struct QuickAccess {
     sections: [SectionState; SECTIONS.len() + 1],
     help_state: SectionState,
     help_active: bool,
+    help_visit: HelpVisit,
+    help_owner: Option<model::SteamId>,
     steam_mode: bool,
     tab_motion: QamTabMotion,
     rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS.len()],
@@ -926,6 +930,8 @@ impl QuickAccess {
             sections: Default::default(),
             help_state: SectionState::default(),
             help_active: false,
+            help_visit: HelpVisit::default(),
+            help_owner: None,
             // Input can arrive before the first paint publishes a context skin.
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
             tab_motion: QamTabMotion::default(),
@@ -1001,6 +1007,7 @@ impl QuickAccess {
         }
         self.perf_status.leave();
         self.perf_profile.preset_preview.dismiss();
+        self.reset_help_visit();
         if self.closing.is_none() {
             self.pending_sound = Some(Cue::Back);
         }
@@ -1151,7 +1158,22 @@ impl QuickAccess {
         }
     }
 
+    fn reset_help_visit(&mut self) {
+        if let Some(origin) = self.help_visit.origin() {
+            enter_help_view(&mut self.help_state, origin.id());
+            self.help_visit = HelpVisit::Root;
+        }
+    }
+
+    fn queue_help_back(&mut self) {
+        self.pending = PendingInput { help_back: true, block_activate: true, ..Default::default() };
+        self.stop.0 = None;
+    }
+
     fn leave_current_section(&mut self) {
+        if self.help_active {
+            self.reset_help_visit();
+        }
         #[cfg(target_os = "linux")]
         if !self.help_active && self.section == Section::Decky {
             if self.decky.has_always_render_host() {
@@ -1381,6 +1403,7 @@ impl QuickAccess {
             return false;
         }
         match press {
+            Press::B if self.help_active && self.help_visit.origin().is_some() => self.queue_help_back(),
             Press::B | Press::QuickAccess => self.close(now),
             Press::Lb => self.step_section(-1, true),
             Press::Rb => self.step_section(1, true),
@@ -1396,6 +1419,12 @@ impl QuickAccess {
 
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) {
         if self.closing.is_some() {
+            return;
+        }
+        if self.pending.help_back {
+            if presses.iter().any(|&(p, _)| p == Press::QuickAccess) {
+                self.close(now);
+            }
             return;
         }
         // Before receipt/preset/direct plugin routes, which may otherwise
@@ -1514,6 +1543,10 @@ impl QuickAccess {
                 Press::Move(d) => {
                     self.block_navigation_activation();
                     self.pending.dir = Some(*d);
+                }
+                Press::B if self.help_active && self.help_visit.origin().is_some() => {
+                    self.queue_help_back();
+                    return;
                 }
                 Press::A => self.pending.press = !self.pending.block_activate,
                 Press::Scroll(delta) => self.pending.stick += f32::from(*delta),
@@ -1650,7 +1683,7 @@ fn initial_focus_candidates(section: Section, help_active: bool, playing: Option
         ids.push(Id::unique(("bp-qa-view", id)));
     }
     if help_active {
-        ids.push(qa_id("help-chord-0"));
+        ids.extend(HelpEntry::ALL.map(HelpEntry::id));
         return ids;
     }
     match section {
@@ -2372,6 +2405,20 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.pending = PendingInput::default();
         drawer.stop.0 = None;
     }
+    let help_owner = if f.app.demo { None } else { super::identity::viewer(&f.app.state) };
+    let help_support = HelpSupport::from_session(help_owner, f.app.state.online());
+    if drawer.help_owner != help_owner || !focused || !bp.active
+        || bp.pin_modal_open() || bp.is_lock_screen_active() || current_wake_epoch() != drawer.last_wake_epoch
+    {
+        if drawer.help_visit.origin().is_some() {
+            // A text draft belongs to one visit and one current foreground owner.
+            drawer.queue_help_back();
+        }
+    }
+    drawer.help_owner = help_owner;
+    if !matches!(drawer.help_visit, HelpVisit::Report { preview: false, .. }) {
+        ui.ctx().memory_mut(|m| m.surrender_focus(qa_id("help-draft-edit")));
+    }
     let allow_preset_preview = steam_skin && focused && bp.active && !editing
         && !drawer.body_input_gate.blocked() && !drawer.protect_decky && !drawer.help_active && drawer.section == Section::Performance
         && drawer.closing.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
@@ -2388,7 +2435,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         ui.ctx().request_repaint();
     }
     let active = focused && !std::mem::take(&mut drawer.protect_decky) && !editing
-        && drawer.closing.is_none() && !preset_owns_frame;
+        && drawer.closing.is_none() && !preset_owns_frame && !drawer.pending.help_back;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = if !drawer.help_active && drawer.section == Section::System {
         if !bp.in_game() { drawer.system_focus(focused); }
@@ -2441,10 +2488,14 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none(),
         decky_subpage, &input, active_rail_tabs, section.focus.current,
     );
+    let help_focus = help_active.then(|| drawer.help_visit.default_focus()).flatten();
     let preferred_entry = if steam_skin && active && !decky_subpage && input.dir == Some(Dir::Right)
         && section.focus.current.is_some_and(|id| active_rail_ids.contains(&id))
     {
-        initial_focus_candidates(active_section, help_active, playing)
+        help_focus.map_or_else(
+            || initial_focus_candidates(active_section, help_active, playing),
+            |id| vec![id],
+        )
     } else {
         Vec::new()
     };
@@ -2681,16 +2732,20 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             (start, list.next_idx(), incoming)
         })
     });
+    let mut help_nav = None;
     close |= if help_active {
-        // Route to the existing local support page, never auto-open the web or
-        // invent Report Bug / Replay Tour bindings that this host doesn't expose.
-        if gap12.is_some_and(|style| f.app.state.steam_id != 0 &&
-            style.action(&mut rows, qa_id("gap12-support"), t!("Steam Support"))) {
+        let nav = draw_help_visit(&mut rows, gap12, &mut drawer.help_visit, bp, f, pad_mode);
+        help_nav = if input.help_back { Some(HelpNav::Back) } else { nav };
+        if help_nav == Some(HelpNav::Enter(HelpEntry::Support))
+            && let HelpSupport::Local(owner) = help_support
+        {
+            // This page is local. Its existing external Steam Support action
+            // has a separate consent surface; Help never opens a browser.
+            help_nav = None;
             play_sound(bp, f, Cue::Confirm);
-            bp.open(Page::Support(f.app.state.steam_id, None), f.now);
+            bp.open(Page::Support(owner, None), f.now);
             true
         } else {
-            steam_help_rows(&mut rows, bp, f, pad_mode);
             false
         }
     } else {
@@ -2924,7 +2979,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     };
     #[cfg(not(target_os = "linux"))]
     let fallback_focus: Option<Id> = None;
-    let initial_assigned = if let Some(target) = fallback_focus {
+    let initial_assigned = if let Some(target) = fallback_focus.or(help_focus) {
         section.focus.end(&[target], target)
     } else if let Some(assigned) = finish_decky_rail_entry(
         &mut section.focus, active_steam_tab, decky_rail_focus.filter(|_| active && !close),
@@ -2983,6 +3038,13 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     #[cfg(target_os = "linux")]
     if let Some(nav) = decky_nav {
         drawer.decky.navigate(nav, section);
+        ui.ctx().request_repaint();
+    }
+    if !close && steam_tab_clicked.is_none() && let Some(nav) = help_nav {
+        ui.ctx().memory_mut(|m| m.surrender_focus(qa_id("help-draft-edit")));
+        apply_help_nav(&mut drawer.help_visit, section, nav, help_support);
+        if steam_skin { drawer.body_input_gate.selected(SteamRailTab::Help); }
+        play_sound(bp, f, if nav == HelpNav::Back { Cue::Back } else { Cue::Confirm });
         ui.ctx().request_repaint();
     }
     if !bp.active {
@@ -6769,6 +6831,392 @@ fn friend_rows(
     false
 }
 
+/// The calibrated Help root owns exactly the three stock entry points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpEntry {
+    Support,
+    Report,
+    Guide,
+}
+
+impl HelpEntry {
+    const ALL: [Self; 3] = [Self::Support, Self::Report, Self::Guide];
+
+    fn id(self) -> Id {
+        qa_id(match self {
+            Self::Support => "gap12-support",
+            Self::Report => "gap12-report",
+            Self::Guide => "gap12-replay",
+        })
+    }
+
+    fn label(self) -> String {
+        // Use installed Steam UI localization; the zh-CN fallback is the
+        // local qam.help.default label, even without an installed catalog.
+        let (token, english, chinese) = match self {
+            Self::Support => ("#QuickAccess_Tab_Help_HelpSite", "Visit Help Site", "访问客服站点"),
+            Self::Report => ("#QuickAccess_Tab_Help_ReportABug", "Report a Bug", "报告错误"),
+            Self::Guide => ("#QuickAccess_Tab_Help_ReplayTour", "Replay Guided Tour", "重放导览"),
+        };
+        i18n::steam_loc_or(token, if i18n::language() == i18n::Lang::SimplifiedChinese { chinese } else { english })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpSupport {
+    SignIn,
+    Offline,
+    Local(model::SteamId),
+}
+
+impl HelpSupport {
+    fn from_session(owner: Option<model::SteamId>, online: bool) -> Self {
+        match (owner, online) {
+            (None, _) => Self::SignIn,
+            (Some(_), false) => Self::Offline,
+            (Some(owner), true) => Self::Local(owner),
+        }
+    }
+}
+
+#[derive(Default)]
+enum HelpVisit {
+    #[default]
+    Root,
+    Support { needs_sign_in: bool },
+    Report { draft: String, preview: bool },
+    Guide { shortcuts: bool },
+}
+
+impl HelpVisit {
+    fn origin(&self) -> Option<HelpEntry> {
+        match self {
+            Self::Root => None,
+            Self::Support { .. } => Some(HelpEntry::Support),
+            Self::Report { .. } => Some(HelpEntry::Report),
+            Self::Guide { .. } => Some(HelpEntry::Guide),
+        }
+    }
+
+    fn default_focus(&self) -> Option<Id> {
+        match self {
+            Self::Root => None,
+            Self::Support { .. } | Self::Guide { shortcuts: true } => Some(qa_id("help-detail-back")),
+            Self::Report { preview: true, .. } => Some(qa_id("help-draft-button")),
+            Self::Report { preview: false, .. } => Some(qa_id("help-draft-field")),
+            Self::Guide { shortcuts: false } => Some(qa_id("help-guide-next")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpNav {
+    Enter(HelpEntry),
+    TogglePreview,
+    ShowShortcuts,
+    Back,
+}
+
+fn enter_help_view(state: &mut SectionState, id: Id) {
+    state.focus = Focus::default();
+    state.focus.current = Some(id);
+    state.scroll = Scroller::default();
+    state.steam_manual_row = None;
+}
+
+fn apply_help_nav(visit: &mut HelpVisit, state: &mut SectionState, nav: HelpNav, support: HelpSupport) {
+    match nav {
+        HelpNav::Enter(entry) if matches!(visit, HelpVisit::Root) => {
+            *visit = match entry {
+                HelpEntry::Support => match support {
+                    HelpSupport::SignIn => HelpVisit::Support { needs_sign_in: true },
+                    HelpSupport::Offline => HelpVisit::Support { needs_sign_in: false },
+                    HelpSupport::Local(_) => return, // The existing Page::Support owns this route.
+                },
+                HelpEntry::Report => HelpVisit::Report { draft: String::new(), preview: false },
+                HelpEntry::Guide => HelpVisit::Guide { shortcuts: false },
+            };
+        }
+        HelpNav::TogglePreview => {
+            if let HelpVisit::Report { preview, .. } = visit { *preview = !*preview; }
+        }
+        HelpNav::ShowShortcuts => {
+            if let HelpVisit::Guide { shortcuts } = visit { *shortcuts = true; }
+        }
+        HelpNav::Back => {
+            if let Some(entry) = visit.origin() {
+                *visit = HelpVisit::Root;
+                enter_help_view(state, entry.id());
+            }
+            return;
+        }
+        HelpNav::Enter(_) => return,
+    }
+    if let Some(id) = visit.default_focus() { enter_help_view(state, id); }
+}
+
+fn help_button(rows: &mut DrawerRows<'_>, style: Option<Gap12>, id: Id, label: &str) -> bool {
+    let activated = if let Some(style) = style {
+        style.action(rows, id, label)
+    } else {
+        qa_button(rows, id, icons::INFO, label, "", false)
+    };
+    rows.active && activated
+}
+
+fn help_root_rows(rows: &mut DrawerRows<'_>, style: Option<Gap12>) -> Option<HelpNav> {
+    let mut next = None;
+    for entry in HelpEntry::ALL {
+        if help_button(rows, style, entry.id(), &entry.label()) && next.is_none() {
+            next = Some(HelpNav::Enter(entry));
+        }
+    }
+    next
+}
+
+fn help_draft_field(rows: &mut DrawerRows<'_>, draft: &mut String, preview: bool) {
+    let text_id = qa_id("help-draft-edit");
+    if preview {
+        // No editable hit target and no external destination. The full draft
+        // can be read by scrolling the normal panel, even at large UI scales.
+        let p = rows.ui.painter().clone();
+        let pad = 10.0 * rows.s;
+        let text = if draft.trim().is_empty() { t!("Description") } else { draft.as_str() };
+        let galley = p.layout(text.to_owned(), w::font(18.0 * rows.s), rows.theme.text,
+            (rows.span.span() - 2.0 * pad).max(1.0));
+        let height = (galley.size().y + 2.0 * pad).max(52.0 * rows.s) / rows.s;
+        let rect = rows.next_rect(height);
+        let p = p.with_clip_rect(rows.clip.intersect(rect));
+        p.rect_filled(rect, paint::radius(4.0 * rows.s), rows.theme.surface);
+        p.galley(rect.min + vec2(pad, pad), galley, rows.theme.text);
+        rows.ui.ctx().memory_mut(|m| m.surrender_focus(text_id));
+        return;
+    }
+    let rect = rows.next_rect(116.0);
+    let field_id = qa_id("help-draft-field");
+    let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, field_id, rect, clip, rows.place);
+    let mut child = egui::Ui::new(
+        rows.ui.ctx().clone(), text_id.with("editor"),
+        egui::UiBuilder::new().max_rect(rect).layer_id(rows.ui.layer_id()),
+    );
+    child.set_clip_rect(rows.clip.intersect(rect));
+    if !rows.active { child.disable(); }
+    if !rows.active || !hit.focused {
+        child.ctx().memory_mut(|m| m.surrender_focus(text_id));
+    }
+    let response = child.add_sized(
+        rect.size(),
+        egui::TextEdit::multiline(draft)
+            .id(text_id)
+            .font(w::font(18.0 * rows.s))
+            .hint_text(t!("Description"))
+            .char_limit(1024),
+    );
+    if rows.active && response.clicked() {
+        rows.focus.current = Some(field_id);
+        rows.focus.by_pointer = false;
+    }
+    if rows.active && hit.activated { response.request_focus(); }
+    if rows.focus.current == Some(field_id) {
+        rows.focus.ring_around_clipped(rect, 4.0 * rows.s, rows.clip);
+    }
+}
+
+fn help_guide_intro(rows: &mut DrawerRows<'_>) {
+    let caption = match i18n::language() {
+        i18n::Lang::SimplifiedChinese => "快速访问菜单可让你在不退出游戏的情况下查看通知及调整设置。",
+        i18n::Lang::French => "Consultez les notifications et modifiez les réglages sans quitter le jeu.",
+        i18n::Lang::Spanish => "Consulta las notificaciones y ajusta la configuración sin salir del juego.",
+        i18n::Lang::Russian => "Проверяйте уведомления и меняйте настройки, не выходя из игры.",
+        i18n::Lang::English => "Check notifications and change settings without leaving your game.",
+    };
+    help_paragraph(rows, caption);
+}
+
+fn help_paragraph(rows: &mut DrawerRows<'_>, caption: &str) {
+    let p = rows.ui.painter().clone();
+    let pad = 4.0 * rows.s;
+    let galley = p.layout(caption.to_owned(), w::font(18.0 * rows.s), rows.theme.text,
+        (rows.span.span() - 2.0 * pad).max(1.0));
+    let rect = rows.next_rect(galley.size().y / rows.s);
+    p.with_clip_rect(rows.clip.intersect(rect))
+        .galley(rect.min + vec2(pad, 0.0), galley, rows.theme.text);
+}
+
+fn draw_help_visit(
+    rows: &mut DrawerRows<'_>, style: Option<Gap12>, visit: &mut HelpVisit,
+    bp: &BigPicture, f: &Frame<'_>, pad_mode: bool,
+) -> Option<HelpNav> {
+    let Some(origin) = visit.origin() else { return help_root_rows(rows, style); };
+    rows.caption(&origin.label());
+    let mut next = None;
+    match visit {
+        HelpVisit::Root => unreachable!(),
+        HelpVisit::Support { needs_sign_in } => {
+            rows.caption(if *needs_sign_in { t!("Sign in") } else { t!("You're offline") });
+        }
+        HelpVisit::Report { draft, preview } => {
+            rows.caption(&format!("{} · {}", t!("Draft"), t!("Not sent")));
+            help_paragraph(rows, match i18n::language() {
+                i18n::Lang::SimplifiedChinese => "仅在此窗口保留，离开时丢弃，不会发送。",
+                i18n::Lang::French => "Ce brouillon ne sera pas envoyé et disparaîtra en quittant cet écran.",
+                i18n::Lang::Spanish => "Este borrador no se enviará y se descartará al salir de esta pantalla.",
+                i18n::Lang::Russian => "Черновик не отправляется и удаляется при выходе с этого экрана.",
+                i18n::Lang::English => "This draft is not sent and is discarded when you leave this screen.",
+            });
+            help_draft_field(rows, draft, *preview);
+            let label = if *preview { t!("Draft") } else { t!("Preview") };
+            if help_button(rows, style, qa_id("help-draft-button"), label) {
+                next = Some(HelpNav::TogglePreview);
+            }
+        }
+        HelpVisit::Guide { shortcuts: false } => {
+            rows.caption(&format!("1. {}", t!("Quick Access")));
+            help_guide_intro(rows);
+            if help_button(rows, style, qa_id("help-guide-next"), t!("STEAM Shortcuts")) {
+                next = Some(HelpNav::ShowShortcuts);
+            }
+        }
+        HelpVisit::Guide { shortcuts: true } => {
+            // Keep Back before the scrollable list so it remains the landing
+            // target; the guide reuses the production route-aware chords.
+            let back = help_button(rows, style, qa_id("help-detail-back"), t!("Back"));
+            steam_help_rows(rows, bp, f, pad_mode);
+            return back.then_some(HelpNav::Back);
+        }
+    }
+    let back = help_button(rows, style, qa_id("help-detail-back"), t!("Back"));
+    if back { Some(HelpNav::Back) } else { next }
+}
+
+
+#[test]
+fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    for (percentage, dpr, raw_scale) in [(100, 1.42, 1.42), (125, 1.0, 1.495), (150, 1.0, 1.495)] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let (layout, s) = rail::compute_calibrated_qam_layout(full, raw_scale, dpr, percentage, false, 1.0, false);
+        let style = Gap12::for_surface(full, full, dpr, s, true).unwrap();
+        let clip = layout.viewport.intersect(layout.visible_panel());
+        let span = qam::panel_paint::qam_content_span(layout.content_pane, s);
+        let y = clip.top() + style.px(19.0);
+        let theme = Theme::daylight();
+        let mut focus = Focus::default();
+        let mut paint_frame = |preferred: Option<Id>, pressed: bool, active: bool, events: Vec<egui::Event>| {
+            if preferred.is_some() { focus.current = preferred; }
+            let mut nav = None;
+            let _ = ctx.run_ui(egui::RawInput { events, focused: true, screen_rect: Some(full), ..Default::default() }, |ui| {
+                let body = clipped_child(ui, clip, clip);
+                focus.begin(&body, None, pressed);
+                let mut rows = DrawerRows {
+                    ui: &body, theme: &theme, focus: &mut focus, clip, span, y, s, active,
+                    place: Place::Page, open_style: true,
+                };
+                nav = help_root_rows(&mut rows, Some(style));
+                for entry in HelpEntry::ALL { assert!(rows.focus.exists(entry.id())); }
+                assert!(!rows.focus.exists(qa_id("help-chord-0")));
+                assert!((rows.y - y - style.px(342.0)).abs() < 0.01);
+            });
+            nav
+        };
+        assert_eq!(paint_frame(None, false, true, vec![]), None);
+        for (i, entry) in HelpEntry::ALL.into_iter().enumerate() {
+            let entered = Some(HelpNav::Enter(entry));
+            assert_eq!(paint_frame(Some(entry.id()), true, true, vec![]), entered);
+            assert_eq!(paint_frame(Some(entry.id()), true, false, vec![]), None);
+            let pos = pos2((span.min + span.max) * 0.5, y + style.px(114.0 * i as f32 + 38.0));
+            assert!(clip.contains(pos));
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(paint_frame(None, false, true, vec![]), None);
+            assert_eq!(paint_frame(None, false, true, vec![egui::Event::PointerMoved(pos), pointer(true)]), None);
+            assert_eq!(paint_frame(None, false, true, vec![pointer(false)]), entered);
+        }
+    }
+}
+
+#[test]
+fn w07_qam_help_offline_back_restores_exact_origin_and_blocks_same_frame_confirm() {
+    let mut drawer = QuickAccess::new(0.0, Section::System);
+    drawer.steam_mode = true;
+    drawer.help_active = true;
+    let signed_out = HelpSupport::from_session(None, false);
+    let offline = HelpSupport::from_session(Some(7), false);
+    assert_eq!(signed_out, HelpSupport::SignIn);
+    assert_eq!(offline, HelpSupport::Offline);
+    assert_eq!(HelpSupport::from_session(Some(7), true), HelpSupport::Local(7));
+    assert_eq!(HelpSupport::from_session(None, true), HelpSupport::SignIn);
+
+    for (entry, support) in [
+        (HelpEntry::Support, signed_out), (HelpEntry::Support, offline),
+        (HelpEntry::Report, signed_out), (HelpEntry::Guide, signed_out),
+    ] {
+        apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, HelpNav::Enter(entry), support);
+        assert_eq!(drawer.help_visit.origin(), Some(entry));
+        match &mut drawer.help_visit {
+            HelpVisit::Support { needs_sign_in } => assert_eq!(*needs_sign_in, support == signed_out),
+            HelpVisit::Report { draft, .. } => draft.push_str("local fixture only"),
+            HelpVisit::Guide { shortcuts } => {
+                assert!(!*shortcuts);
+                apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, HelpNav::ShowShortcuts, support);
+                assert!(matches!(drawer.help_visit, HelpVisit::Guide { shortcuts: true }));
+            }
+            HelpVisit::Root => panic!("entry must render a real subview"),
+        }
+        drawer.input(&[(Press::B, false)], 0.1);
+        drawer.input(&[(Press::A, false)], 0.1);
+        assert!(drawer.pending.help_back && !drawer.pending.press);
+        assert!(drawer.closing.is_none());
+        drawer.pending = PendingInput::default();
+        apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, HelpNav::Back, support);
+        assert!(matches!(drawer.help_visit, HelpVisit::Root));
+        assert_eq!(drawer.help_state.focus.current, Some(entry.id()));
+    }
+
+    apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, HelpNav::Enter(HelpEntry::Report), offline);
+    assert!(matches!(&drawer.help_visit, HelpVisit::Report { draft, preview: false } if draft.is_empty()));
+    drawer.input(&[(Press::QuickAccess, false)], 0.2);
+    assert!(matches!(drawer.help_visit, HelpVisit::Root));
+    assert!(drawer.closing.is_some());
+}
+
+#[test]
+fn w07_qam_help_report_is_editable_and_preview_cannot_change_draft() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+    let theme = Theme::daylight();
+    let mut visit = HelpVisit::Root;
+    let mut state = SectionState::default();
+    let close = HelpSupport::SignIn;
+    let frame = |state: &mut SectionState, visit: &mut HelpVisit, pressed, events| {
+        let _ = ctx.run_ui(egui::RawInput { events, focused: true, screen_rect: Some(bounds), ..Default::default() }, |ui| {
+            let child = clipped_child(ui, bounds, bounds);
+            state.focus.begin(&child, None, pressed);
+            let mut rows = DrawerRows {
+                ui: &child, theme: &theme, focus: &mut state.focus, clip: bounds,
+                span: Rangef::new(40.0, 480.0), y: 30.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+            };
+            let HelpVisit::Report { draft, preview } = visit else { panic!("missing report"); };
+            help_draft_field(&mut rows, draft, *preview);
+        });
+    };
+    apply_help_nav(&mut visit, &mut state, HelpNav::Enter(HelpEntry::Report), close);
+    frame(&mut state, &mut visit, false, vec![]);
+    frame(&mut state, &mut visit, true, vec![]);
+    frame(&mut state, &mut visit, false, vec![egui::Event::Text("ui fixture".to_owned())]);
+    assert!(matches!(&visit, HelpVisit::Report { draft, preview: false } if draft == "ui fixture"));
+    apply_help_nav(&mut visit, &mut state, HelpNav::TogglePreview, close);
+    frame(&mut state, &mut visit, false, vec![egui::Event::Text("not inserted".to_owned())]);
+    assert!(matches!(&visit, HelpVisit::Report { draft, preview: true } if draft == "ui fixture"));
+    assert!(!ctx.memory(|m| m.has_focus(qa_id("help-draft-edit"))));
+    apply_help_nav(&mut visit, &mut state, HelpNav::TogglePreview, close);
+    assert!(matches!(&visit, HelpVisit::Report { draft, preview: false } if draft == "ui fixture"));
+}
+
 /// Read-only data for the same launcher and dedicated game shortcut routes.
 /// A chord being recognized doesn't imply that the current surface handles it.
 #[derive(Clone, Copy, Default)]
@@ -7310,7 +7758,7 @@ fn initial_focus_candidates_prioritize_running_game_and_cover_all_sections() {
     assert_eq!(running.first().copied(), Some(Id::unique(("bp-qa-view", 570u32))));
 
     let help = initial_focus_candidates(Section::System, true, None);
-    assert_eq!(help.first().copied(), Some(qa_id("help-chord-0")));
+    assert_eq!(help, HelpEntry::ALL.map(HelpEntry::id));
 
     let perf = initial_focus_candidates(Section::Performance, false, None);
     assert_eq!(perf.first(), Some(&qa_id("perf-profile-scope")));
