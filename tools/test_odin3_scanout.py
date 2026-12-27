@@ -1349,6 +1349,8 @@ class Bundle(unittest.TestCase):
                     item.type, item.mode = tarfile.DIRTYPE, 0o755
                     archive.addfile(item)
                 content = str(file).encode()
+                if isinstance(mode, tuple):
+                    mode, content = mode
                 item = tarfile.TarInfo(str(file))
                 item.mode, item.size = mode, len(content)
                 archive.addfile(item, io.BytesIO(content))
@@ -1411,6 +1413,34 @@ class Bundle(unittest.TestCase):
                 bundle["build"](args)
             with tarfile.open(args.output) as archive:
                 self.assertFalse(any("/decky" in name for name in archive.getnames()))
+
+    def test_voice_notice_checks_ci_and_private_copy_exactly(self):
+        name = bundle["VOICE_NOTICE"]
+        original = (tools.parent / "crates/voice/LICENSE").read_bytes().replace(b"\r\n", b"\n")
+        base = {"aurora": 0o755, **self.host}
+        with tempfile.TemporaryDirectory() as folder:
+            legacy = self.component(folder, self.root, base)
+            bundle["check_aurora"](legacy[0])
+            valid = self.component(folder, self.root, {**base, name: (0o644, original)})
+            bundle["check_aurora"](valid[0])
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w") as out:
+                bundle["add"](out, {}, valid, self.root, "")
+            stream.seek(0)
+            with tarfile.open(fileobj=stream, mode="r:") as out:
+                member = out.getmember("Aurora/" + name)
+                self.assertEqual(member.mode, 0o644)
+                self.assertEqual(out.extractfile(member).read(), original)
+            for extra in ({name: (0o755, original)},
+                          {name: (0o644, original[:-1] + b"x")},
+                          {name: (0o644, b"")},
+                          {name + ".extra": (0o644, original)}):
+                bad = self.component(folder, self.root, {**base, **extra})
+                with self.assertRaises(ValueError):
+                    bundle["check_aurora"](bad[0])
+                with tarfile.open(fileobj=io.BytesIO(), mode="w") as out:
+                    with self.assertRaises(ValueError):
+                        bundle["add"](out, {}, bad, self.root, "")
 
     def test_bundle_rejects_incomplete_unsafe_or_private_content(self):
         def entries():

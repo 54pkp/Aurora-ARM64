@@ -16,6 +16,9 @@ NOTICES = {
     "LICENSE": "32b43c0dfa92ce2764cef00e59f6d5abf7ea02ce26bad83190fedfe62c9a1db7",
     "PINYIN-NOTICE.txt": "349a6afa85a41453d5d45b0ce649afca68fc2ace58bd46d3ed05c2c6af559539",
 }
+# Optional for historical archives, but exact canonical LF bytes when present.
+VOICE_NOTICE = "STEAMINRUST-VOICE-LICENSE.txt"
+VOICE_NOTICE_SHA256 = "cc1f5ecab8a1cb95ffc8d6f39ee91505d5c68b7e6a6cd057bcb2d1ea30fbfc12"
 # Reflect .github/workflows/linux-arm64.yml and tools/odin3-bundle.py.
 BASE = {
     "aurora": "elf",
@@ -232,6 +235,8 @@ def layout(archive, *, guest_pins=None, archive_pin=None, allow_ci_guests=False)
     # Older verified archives only shipped the English README.
     if "README.zh-CN.md" in files:
         expected["README.zh-CN.md"] = "data"
+    if VOICE_NOTICE in files:
+        expected[VOICE_NOTICE] = "data"
     lab = private and "libexec/sway-rotation" in directories
     if private:
         expected.update(SWAY)
@@ -279,6 +284,8 @@ def layout(archive, *, guest_pins=None, archive_pin=None, allow_ci_guests=False)
                 "linux-guest-matches-host")
     for path, digest in NOTICES.items():
         require(files[path].sha256 == digest, "notice-mismatch")
+    if VOICE_NOTICE in files:
+        require(files[VOICE_NOTICE].sha256 == VOICE_NOTICE_SHA256, "voice-notice-mismatch")
     require(files["libexec/decky/NOTICE"].head.startswith(b"react "), "decky-notice")
     require(files["icon.png"].head.startswith(b"\x89PNG\r\n\x1a\n"), "bad-icon")
     if private:

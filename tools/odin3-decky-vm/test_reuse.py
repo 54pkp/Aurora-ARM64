@@ -77,6 +77,26 @@ class Reuse(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             prepare(self.app, self.check, self.out, self.home)
 
+    def test_voice_notice_is_exact_optional_and_never_staged(self):
+        key = reuse["VOICE_NOTICE"]
+        original = (Path(__file__).resolve().parents[2] / "crates/voice/LICENSE").read_bytes().replace(b"\r\n", b"\n")
+        collect = reuse["collect"]
+        row = (key, original, 0o644, b"0")
+        # Both old and new source artifacts have the same staged Decky bytes.
+        old = collect(self.app, False)
+        pack(self.app, self.product + [row], False)
+        self.assertEqual(collect(self.app, False), old)
+        for extra in (
+            [(key, original, 0o755, b"0")],
+            [(key, original[:-1] + b"x", 0o644, b"0")],
+            [(key, b"", 0o644, b"0")],
+            [(key, b"", 0o644, b"2")],
+            [row, row],
+            [(key + ".extra", original, 0o644, b"0")],
+        ):
+            pack(self.app, self.product + extra, False)
+            self.rejected()
+
     def test_digests_and_cross_artifact_binding(self):
         for file in (self.app, self.check):
             side = file.with_name(file.name + ".sha256")

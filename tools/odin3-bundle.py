@@ -41,6 +41,10 @@ def component(arg):
 
 AURORA = "Aurora-Linux-aarch64"
 DECKY = "libexec/decky"
+# Canonical LF bytes from crates/voice/LICENSE; older archives may omit it.
+VOICE_NOTICE = "STEAMINRUST-VOICE-LICENSE.txt"
+VOICE_NOTICE_SIZE = 1224
+VOICE_NOTICE_SHA256 = "cc1f5ecab8a1cb95ffc8d6f39ee91505d5c68b7e6a6cd057bcb2d1ea30fbfc12"
 DECKY_FILES = {
     f"{DECKY}/start-host": 0o755,
     f"{DECKY}/bridge.py": 0o644,
@@ -62,6 +66,7 @@ AURORA_FILES = {
     "README.md",
     "README.zh-CN.md",
     "PINYIN-NOTICE.txt",
+    "STEAMINRUST-VOICE-LICENSE.txt",
     "libexec/aurora-html-helper",
     "libexec/odin3-planes",
     "libexec/odin3-fex-wayland.json",
@@ -142,6 +147,9 @@ def aurora_payload(archive, legacy_no_decky=False):
                 member.isfile() and member.size > 0 and member.mode == DECKY_FILES[rel],
                 f"invalid Decky file or mode: {rel}",
             )
+        elif rel == VOICE_NOTICE:
+            require(member.isfile() and member.mode == 0o644
+                    and member.size == VOICE_NOTICE_SIZE, "invalid voice notice or mode")
         elif rel in AURORA_GUEST_FILES:
             require(
                 member.isfile()
@@ -184,6 +192,13 @@ def aurora_payload(archive, legacy_no_decky=False):
     )
 
 
+def read_voice_notice(archive, member):
+    raw = archive.extractfile(member).read()
+    require(len(raw) == VOICE_NOTICE_SIZE and hashlib.sha256(raw).hexdigest() == VOICE_NOTICE_SHA256,
+            "voice notice checksum mismatch")
+    return raw
+
+
 def check_aurora(path):
     guest_digests = {}
     linux_guest_digests = {}
@@ -191,7 +206,9 @@ def check_aurora(path):
         for member in aurora_payload(archive):
             parts = PurePosixPath(member.name).parts
             rel = "/".join(parts[1:])
-            if rel in AURORA_GUEST_FILES:
+            if rel == VOICE_NOTICE:
+                read_voice_notice(archive, member)
+            elif rel in AURORA_GUEST_FILES:
                 raw = archive.extractfile(member).read()
                 validate_guest_pe(raw, AURORA_GUEST_FILES[rel])
                 guest_digests[rel] = hashlib.sha256(raw).hexdigest()
@@ -332,7 +349,10 @@ def add(
                     out.addfile(info, io.BytesIO(raw))
                     recorded[new] = info
                     continue
-                data = archive.extractfile(member) if member.isfile() else None
+                if prefix == AURORA and rel_path == VOICE_NOTICE:
+                    data = io.BytesIO(read_voice_notice(archive, member))
+                else:
+                    data = archive.extractfile(member) if member.isfile() else None
                 out.addfile(info, data)
                 recorded[new] = info
             if guest_digests:

@@ -37,6 +37,10 @@ for mode, names in (
     PRODUCT.update({ROOT + "/" + name: mode for name in names})
 PREFIX = ROOT + "/" + HOST
 PRODUCT.update({PREFIX + k: v for k, v in ASSETS.items()})
+# A pre-voice historical artifact may omit this exact notice; never stage it.
+VOICE_NOTICE = ROOT + "/STEAMINRUST-VOICE-LICENSE.txt"
+VOICE_NOTICE_SIZE = 1224
+VOICE_NOTICE_SHA256 = "cc1f5ecab8a1cb95ffc8d6f39ee91505d5c68b7e6a6cd057bcb2d1ea30fbfc12"
 
 
 class Invalid(ValueError):
@@ -107,6 +111,7 @@ def collect(path, fixture):
         return result
 
     remaining = {**STAGE, "SHA256SUMS": 0o644} if fixture else PRODUCT.copy()
+    optional = {} if fixture else {VOICE_NOTICE: 0o644}
     files = {}
     while True:
         raw = take(512)
@@ -127,6 +132,8 @@ def collect(path, fixture):
         member = tarfile.TarInfo.frombuf(raw, "ascii", "strict")
         key = raw[:100].rstrip(b"\0").decode("ascii")
         mode = remaining.pop(key, None)
+        if mode is None:
+            mode = optional.pop(key, None)
         need(mode is not None and member.mode in (mode if isinstance(mode, tuple) else (mode,)),
              "unexpected or duplicate path or mode")
         if key.endswith("/"):
@@ -138,7 +145,10 @@ def collect(path, fixture):
             limit = {BIN: 128 * MIB, "SHA256SUMS": 2048, "NOTICE": MIB,
                      "host.js": 8 * MIB}.get(key.rsplit("/", 1)[-1], 128 * 1024)
         need(raw[156:157] == b"0" and 0 < member.size <= limit, "invalid file")
-        if keep:
+        if not fixture and key == VOICE_NOTICE:
+            need(member.size == VOICE_NOTICE_SIZE, "invalid voice notice size")
+            need(sha(take(member.size)) == VOICE_NOTICE_SHA256, "voice notice checksum mismatch")
+        elif keep:
             files[key] = take(member.size)
         else:
             for offset in range(0, member.size, 65536):

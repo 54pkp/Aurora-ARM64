@@ -16,7 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check
 from archive_guard import ArchiveError
-from policy import CheckError, WEBKIT_METADATA
+from policy import CheckError, WEBKIT_METADATA, VOICE_NOTICE
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = "Aurora-Linux-aarch64"
@@ -47,7 +47,8 @@ def fixture(private=False, lab=False):
     data["icon.png"] = (0o644, b"\x89PNG\r\n\x1a\n")
     data["libexec/decky/NOTICE"] = (0o644, b"react fixture notice\n")
     for name, local in (("LICENSE", "LICENSE"),
-                        ("PINYIN-NOTICE.txt", "apps/desktop/src/bigpicture/pinyin/NOTICE.txt")):
+                        ("PINYIN-NOTICE.txt", "apps/desktop/src/bigpicture/pinyin/NOTICE.txt"),
+                        (VOICE_NOTICE, "crates/voice/LICENSE")):
         data[name] = (0o644, (ROOT / local).read_bytes().replace(b"\r\n", b"\n"))
     if private:
         for name in ("sway", "swaymsg"):
@@ -179,6 +180,28 @@ class Check(unittest.TestCase):
                 self.verify()
             data["README.extra.md"] = (0o644, b"unrelated")
             del data["README.zh-CN.md"]
+            synthesize(self.dir, data, private=private)
+            with self.assertRaisesRegex(CheckError, "unexpected-component"):
+                self.verify()
+
+    def test_voice_notice_exact_for_ci_and_private_and_old_archives(self):
+        original = (ROOT / "crates/voice/LICENSE").read_bytes().replace(b"\r\n", b"\n")
+        for private in (False, True):
+            data = fixture(private)
+            digest = synthesize(self.dir, data, private=private)
+            self.assertEqual(self.verify(sha256=digest)["checksum"], "sidecar+pin")
+            del data[VOICE_NOTICE]
+            synthesize(self.dir, data, private=private)
+            self.assertFalse(self.verify()["executed"])
+            for bad in ((0o755, original), (0o644, original[:-1] + b"x"),
+                        (0o644, b""), (0o644, "LICENSE")):
+                with self.subTest(private=private, mode=bad[0], kind=type(bad[1])):
+                    data[VOICE_NOTICE] = bad
+                    changed = synthesize(self.dir, data, private=private)
+                    with self.assertRaises((CheckError, ArchiveError)):
+                        self.verify(sha256=changed)
+            del data[VOICE_NOTICE]
+            data[VOICE_NOTICE + ".extra"] = (0o644, original)
             synthesize(self.dir, data, private=private)
             with self.assertRaisesRegex(CheckError, "unexpected-component"):
                 self.verify()
