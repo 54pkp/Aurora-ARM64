@@ -1542,6 +1542,12 @@ impl QuickAccess {
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Press::B if !self.help_active && self.section == Section::System && self.controls.dismiss_mixer() => {
+                    self.sections[Section::System.index()].focus.current = Some(host_controls::Panel::mixer_button_id());
+                    self.pending = PendingInput { block_activate: true, ..Default::default() };
+                    return;
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Press::B if !self.help_active && self.section == Section::System && self.controls.cancel() => {
                     // The layer dispatches each key separately before one draw.
                     // A repeat after Back must not recreate the cancelled preview.
@@ -5345,26 +5351,21 @@ fn steam_radio_toggle_allowed(disables_wifi: bool, ssh_active: bool) -> bool {
     !(disables_wifi && ssh_active)
 }
 
-/// Synchronize the drawer's cached microphone gain with real live provider
-/// readings. Never fabricates a synthetic fallback level when the backend
-/// reports `None`; displays `Some(0)` while muted when a live mic exists.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn observed_mic_mute(source: Option<&str>, muted: Option<bool>) -> Option<(&str, bool)> {
+    source.filter(|name| !name.is_empty()).zip(muted)
+}
+
+/// Microphone gain is the provider value, not the mute state or a previous
+/// device's cached percentage. Muted gain remains visible and editable;
+/// missing gain must not look like zero or a late successful write.
 fn resolve_microphone_pct(
     cached: &mut Option<u8>,
     live_pct: Option<u8>,
-    mic_muted: bool,
     can_set_mic: bool,
 ) -> Option<u8> {
-    if let Some(live) = live_pct {
-        *cached = Some(live.min(100));
-    } else if !can_set_mic {
-        *cached = None;
-    }
-    let effective = live_pct.map(|v| v.min(100)).or(*cached);
-    if mic_muted {
-        effective.map(|_| 0).or_else(|| can_set_mic.then_some(0))
-    } else {
-        effective
-    }
+    *cached = live_pct.filter(|_| can_set_mic).map(|v| v.min(100));
+    *cached
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5392,31 +5393,23 @@ fn steam_quick_settings_rows(
         airplane_mode,
         wifi_enabled,
         mic_live_pct,
-        mic_muted,
         can_set_brightness,
         can_set_volume,
         can_set_mic,
     ) = (
         sys.airplane_mode_is_on().unwrap_or(false),
         !sys.wifi_known_disconnected(),
-        if f.app.demo || sys.controls.unavailable {
-            None
-        } else {
-            sys.mic_volume_percent.or(sys.controls.mic_volume_pct)
-        },
-        !f.app.demo
-            && !sys.controls.unavailable
-            && (sys.mic_muted || sys.controls.mic_muted.unwrap_or(false)),
+        sys.controls.mic_volume_pct,
         !f.app.demo && !sys.controls.unavailable && sys.can_set_brightness && sys.controls.light.is_some(),
         !f.app.demo && !sys.controls.unavailable && sys.can_set_volume && sys.controls.current.is_some(),
-        !f.app.demo && !sys.controls.unavailable && sys.can_set_mic && sys.controls.mic_source_id.is_some(),
+        !f.app.demo && !sys.controls.unavailable && !sys.controls.loading && !sys.controls.switching
+            && sys.controls.mic_source_id.is_some() && sys.can_set_mic,
     );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (
         airplane_mode,
         wifi_enabled,
         mic_live_pct,
-        mic_muted,
         can_set_brightness,
         can_set_volume,
         can_set_mic,
@@ -5424,12 +5417,11 @@ fn steam_quick_settings_rows(
         false,
         f.app.state.online(),
         sys.mic_volume_percent,
-        sys.mic_muted,
         sys.can_set_brightness && sys.brightness_percent.is_some(),
         sys.can_set_volume && sys.volume_percent.is_some(),
         sys.can_set_mic && sys.mic_volume_percent.is_some(),
     );
-    let microphone_pct = resolve_microphone_pct(mic_level_pct, mic_live_pct, mic_muted, can_set_mic);
+    let microphone_pct = resolve_microphone_pct(mic_level_pct, mic_live_pct, can_set_mic);
     let model = QuickSettingsSectionsModel {
         brightness_pct: sys.brightness_percent.unwrap_or(50).min(100),
         can_set_brightness,
@@ -5460,8 +5452,11 @@ fn steam_quick_settings_rows(
     rows.y = end_y;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let volume_action = controls.show_game_volume(rows, bp, f, step, action.is_none());
-        recording.show(rows, bp, f, action.is_none() && !volume_action);
+        let mut free = action.is_none();
+        free &= !controls.show_game_volume(rows, bp, f, step, free);
+        free &= !controls.show_mic_mute(rows, bp, f, step, free);
+        free &= !controls.show_mixer(rows, bp, f, step, free);
+        recording.show(rows, bp, f, free);
     }
     let Some(action) = action else {
         return false;
@@ -5502,18 +5497,21 @@ fn steam_quick_settings_rows(
         QuickSettingsSectionIntent::SetMicrophone(pct) => {
             let clamped = pct.min(100);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !f.app.demo
-                && !bp.sys_status.controls.unavailable
+            if can_set_mic
+                && rows.active
+                && !f.app.exiting
+                && !bp.sys_status.controls.pending_mixer
+                && super::handoff::focused(&ctx)
                 && let Some(source_id) = bp.sys_status.controls.mic_source_id.clone()
             {
-                *mic_level_pct = Some(clamped);
+                // The host writer owns the concrete device-generation check.
+                // Do not claim success optimistically or change its mute state.
                 play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_mic_gain(&source_id, clamped, &ctx);
                 ctx.request_repaint();
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if bp.sys_status.can_set_mic {
-                *mic_level_pct = Some(clamped);
+            if can_set_mic {
                 play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_mic_volume(clamped, Some(ctx.clone()));
                 ctx.request_repaint();
@@ -9862,6 +9860,21 @@ fn w105_decky_sticky_header_dpad_down_up_and_scroll_reveal() {
 
 #[cfg(test)]
 #[test]
+fn w10_k7_microphone_unknown_mute_never_becomes_an_action() {
+    assert_eq!(observed_mic_mute(Some("current-source"), None), None);
+    assert_eq!(observed_mic_mute(None, Some(true)), None);
+    assert_eq!(observed_mic_mute(Some(""), Some(false)), None);
+    assert_eq!(observed_mic_mute(Some("current-source"), Some(true)), Some(("current-source", true)));
+    assert_eq!(observed_mic_mute(Some("current-source"), Some(false)), Some(("current-source", false)));
+    let mut shown = None;
+    // A known mute is independent from the known gain, including real 0.
+    assert_eq!(resolve_microphone_pct(&mut shown, Some(0), true), Some(0));
+    assert_eq!(resolve_microphone_pct(&mut shown, Some(42), true), Some(42));
+    assert_eq!(resolve_microphone_pct(&mut shown, None, true), None);
+}
+
+#[cfg(test)]
+#[test]
 fn w105_qam_mic_level_never_fabricates_77_and_tracks_live_provider_state() {
     use super::steam_skin_switch::ActiveSkin;
     use quick_settings::QuickSettingsSectionsModel;
@@ -9871,28 +9884,14 @@ fn w105_qam_mic_level_never_fabricates_77_and_tracks_live_provider_state() {
     assert_eq!(drawer.mic_level_pct, None);
     assert_ne!(drawer.mic_level_pct, Some(77));
 
-    // 2. Unavailable provider stays None (never invents a fallback value).
-    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, None, false, false), None);
+    // The independent mute state never fabricates a gain, and a stale gain
+    // from another source or a prior write must not survive missing readback.
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, None, false), None);
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(64), true), Some(64));
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(135), true), Some(100));
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, None, true), None);
     assert_eq!(drawer.mic_level_pct, None);
-
-    // 3. Live provider reading (e.g. parsed from wpctl/pactl) populates and clamps cleanly.
-    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(64), false, true), Some(64));
-    assert_eq!(drawer.mic_level_pct, Some(64));
-    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(135), false, true), Some(100));
-    assert_eq!(drawer.mic_level_pct, Some(100));
-
-    // 4. Muted live source displays 0 while keeping underlying live gain in cache.
-    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(64), true, true), Some(0));
-    assert_eq!(drawer.mic_level_pct, Some(64));
-    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(64), false, true), Some(64));
-
-    // 5. Muted live source without explicit gain reading still reflects 0 when controllable.
-    let mut unknown_muted = None;
-    assert_eq!(resolve_microphone_pct(&mut unknown_muted, None, true, true), Some(0));
-
-    // 6. Disconnected / unavailable mic clears stale cached value to None.
-    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, None, false, false), None);
-    assert_eq!(drawer.mic_level_pct, None);
+    assert_eq!(resolve_microphone_pct(&mut drawer.mic_level_pct, Some(64), false), None);
 
     // 7. Quick Settings 4-section layout renders cleanly with microphone_pct == None.
     let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));

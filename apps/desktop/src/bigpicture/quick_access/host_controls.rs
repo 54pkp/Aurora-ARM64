@@ -407,10 +407,14 @@ impl FrontLevelRhythm {
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
     app_volume: super::app_volume_target::Gate,
-    game_audio_owner: Option<(u64, u32)>,
+    mixer: super::app_volume_target::Mixer,
+    mixer_open: bool,
+    mixer_button_frame: Option<u64>,
+    audio_owner: Option<(u64, Option<u32>)>,
     last_output: Option<Output>,
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
+    last_mic_mute: Option<(u64, String, bool)>,
     last_bluetooth: Option<(Option<bool>, bool)>,
     last_airplane: Option<bool>,
     last_brightness: Option<u8>,
@@ -462,15 +466,16 @@ impl Panel {
         step: Step,
         action_free: bool,
     ) -> bool {
-        let Some(game) = f.app.state.playing.filter(|id| *id != 0) else {
+        let game = f.app.state.playing.filter(|id| *id != 0);
+        let owner = (f.app.state.steam_id, game);
+        if self.audio_owner != Some(owner) {
             self.reset_app_volume();
+            self.audio_owner = Some(owner);
+        }
+        let Some(game) = game else {
+            self.app_volume.reset();
             return false;
         };
-        let owner = (f.app.state.steam_id, game);
-        if self.game_audio_owner != Some(owner) {
-            self.reset_app_volume();
-            self.game_audio_owner = Some(owner);
-        }
         let control = &bp.sys_status.controls;
         let publication = (!f.app.demo && !control.unavailable && !control.switching)
             .then(|| control.app_stream_backend.map(|backend| super::app_volume_target::Publication {
@@ -491,9 +496,110 @@ impl Panel {
         false
     }
 
+    pub(super) fn show_mixer(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        bp: &mut BigPicture,
+        f: &Frame<'_>,
+        step: Step,
+        action_free: bool,
+    ) -> bool {
+        let ctx = rows.ui.ctx().clone();
+        let eligible = rows.active && !f.app.exiting && !f.app.demo
+            && super::super::handoff::focused(&ctx);
+        if !eligible {
+            self.dismiss_mixer();
+        }
+        let activated = qa_button(
+            rows, Self::mixer_button_id(), icons::SPEAKER_HIGH, t!("Per-app volume"),
+            if self.mixer_open { "-" } else { icons::CARET_RIGHT }, false,
+        );
+        let frame = ctx.cumulative_frame_nr();
+        let toggled = eligible && action_free && activated && self.mixer_button_frame != Some(frame);
+        if toggled {
+            self.mixer_button_frame = Some(frame);
+            self.mixer.reset();
+            self.mixer_open = !self.mixer_open;
+            play_sound(bp, f, Cue::Confirm);
+            ctx.request_repaint();
+        }
+        if !self.mixer_open {
+            return toggled;
+        }
+        let control = &bp.sys_status.controls;
+        let publication = (!control.unavailable && !control.loading && !control.switching)
+            .then(|| control.app_stream_backend.map(|backend| super::app_volume_target::Publication {
+                backend, streams: &control.app_streams,
+            }))
+            .flatten();
+        let intent = self.mixer.draw(
+            rows, step, publication, eligible && action_free && !toggled, control.pending_mixer,
+        );
+        if let Some(intent) = intent {
+            if bp.system.set_qam_stream_volume(intent, &ctx) {
+                play_sound(bp, f, Cue::FocusMove);
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        toggled
+    }
+
+    pub(super) fn mixer_button_id() -> egui::Id {
+        qa_id("audio-mixer")
+    }
+
+    pub(super) fn dismiss_mixer(&mut self) -> bool {
+        // Drop row leases synchronously before returning to the parent row.
+        self.mixer.reset();
+        std::mem::take(&mut self.mixer_open)
+    }
+
     pub(super) fn reset_app_volume(&mut self) {
         self.app_volume.reset();
-        self.game_audio_owner = None;
+        self.dismiss_mixer();
+        self.audio_owner = None;
+        self.last_mic_mute = None;
+    }
+
+    pub(super) fn show_mic_mute(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        bp: &mut BigPicture,
+        f: &Frame<'_>,
+        step: Step,
+        action_free: bool,
+    ) -> bool {
+        let control = &bp.sys_status.controls;
+        let Some((source, muted)) = super::observed_mic_mute(
+            control.mic_source_id.as_deref(), control.mic_muted,
+        ).filter(|_| !control.unavailable && !control.loading && !control.switching
+                && !control.pending_mixer && !f.app.demo && !f.app.exiting && rows.active)
+        else {
+            self.last_mic_mute = None;
+            return false;
+        };
+        let frame = rows.ui.ctx().cumulative_frame_nr();
+        let settled = self.last_mic_mute.as_ref().is_some_and(|(last, id, is_muted)| {
+            last.checked_add(1) == Some(frame) && id == source && *is_muted == muted
+        });
+        self.last_mic_mute = Some((frame, source.to_owned(), muted));
+        let key = format!("mic-mute:{source}:{muted}");
+        if let Some(next) = qa_toggle(
+            rows, step, qa_id(&key),
+            if muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH },
+            t!("Microphone mute"), muted,
+        ) && action_free && settled
+          && Self::directed_at(rows, step, &key)
+          && super::super::handoff::focused(rows.ui.ctx())
+        {
+            let ctx = rows.ui.ctx().clone();
+            bp.system.set_mic_mute(source, next, &ctx);
+            play_sound(bp, f, Cue::Confirm);
+            ctx.request_repaint();
+            return true;
+        }
+        false
     }
 
     pub(super) fn cancel(&mut self) -> bool {
@@ -916,17 +1022,19 @@ impl Panel {
                 play_sound(bp, f, Cue::FocusMove);
                 ctx.request_repaint();
             }
-            if let Some(source_id) = controls.mic_source_id.as_deref() {
-                let mic_muted = controls.mic_muted.unwrap_or(false);
+            if let Some((source_id, mic_muted)) =
+                super::observed_mic_mute(controls.mic_source_id.as_deref(), controls.mic_muted)
+            {
                 let mic_icon = if mic_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
+                let key = format!("mic-mute:{source_id}");
                 if let Some(next_muted) = qa_toggle(
                     rows,
                     step,
-                    qa_id("mic-mute"),
+                    qa_id(&key),
                     mic_icon,
                     t!("Microphone mute"),
                     mic_muted,
-                ) && !controls.pending_mixer
+                ) && !controls.pending_mixer && Self::directed_at(rows, step, &key)
                 {
                     play_sound(bp, f, Cue::Confirm);
                     bp.system.set_mic_mute(source_id, next_muted, &ctx);

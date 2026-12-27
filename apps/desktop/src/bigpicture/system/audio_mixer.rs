@@ -210,6 +210,15 @@ pub struct AppAudioStream {
     pub muted: bool,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl AppAudioStream {
+    /// The legacy percentage stays wire-compatible. A receipt proves that
+    /// this percentage came from a valid Volume field on the same Pulse node.
+    pub(in crate::bigpicture) fn observed_pulse_volume(&self) -> Option<u8> {
+        self.pulse_receipt.map(|_| self.volume_pct)
+    }
+}
+
 /// Persistent user preferences for the Game Mode Audio UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -599,6 +608,8 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
         };
     }
     let mut streams = Vec::new();
+    let mut seen_serials = std::collections::HashSet::new();
+    let mut duplicate_serials = std::collections::HashSet::new();
 
     for block in split_pactl_blocks(raw, "Sink Input #") {
         let stream_id = block.header_id.trim();
@@ -607,7 +618,7 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
         }
 
         let mut muted = false;
-        let mut volume_pct: u8 = 100;
+        let mut volume_fields = 0_u8;
         let mut volume_buf = String::new();
         let mut in_volume = false;
         let mut app_name = String::new();
@@ -672,14 +683,18 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
             } else if let Some(val) = trimmed.strip_prefix("Mute:") {
                 muted = parse_pactl_bool(val);
             } else if let Some(val) = trimmed.strip_prefix("Volume:") {
+                volume_fields = volume_fields.saturating_add(1);
                 volume_buf.clear();
                 volume_buf.push_str(val);
                 in_volume = true;
             }
         }
-        if let Some(pct) = parse_pactl_volume_pct(&volume_buf) {
-            volume_pct = pct;
-        }
+        let observed_volume = (volume_fields == 1
+            && volume_buf.split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+                .filter_map(|token| token.strip_suffix('%'))
+                .all(|pct| pct.parse::<u32>().is_ok()))
+            .then(|| parse_pactl_volume_pct(&volume_buf))
+            .flatten();
 
         if app_id.is_none() {
             app_id = extract_steam_app_id_hint(&app_name)
@@ -688,22 +703,37 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
         }
 
         let resolved_name = first_non_empty(&[&app_name, &media_name, &binary_name, "Unknown App"]);
+        if let Some(serial) = serial.flatten()
+            && !seen_serials.insert(serial)
+        {
+            // Even a row whose gain was unreadable competes for this serial.
+            duplicate_serials.insert(serial);
+        }
 
         streams.push(AppAudioStream {
             stream_id: stream_id.to_string(),
             app_name: resolved_name.to_string(),
             binary_name,
             app_id,
-            pulse_receipt: sink.flatten().zip(serial.flatten()).map(|(sink, serial)| PulseStreamReceipt {
-                sink,
-                serial,
-                game: explicit_game.flatten(),
-            }),
-            volume_pct,
+            pulse_receipt: observed_volume
+                .and(sink.flatten().zip(serial.flatten()))
+                .map(|(sink, serial)| PulseStreamReceipt {
+                    sink,
+                    serial,
+                    game: explicit_game.flatten(),
+                }),
+            // Keep the legacy data shape for existing consumers; native
+            // mixers never read this fallback as an observed percentage.
+            volume_pct: observed_volume.unwrap_or(100),
             muted,
         });
     }
 
+    for stream in &mut streams {
+        if stream.pulse_receipt.is_some_and(|receipt| duplicate_serials.contains(&receipt.serial)) {
+            stream.pulse_receipt = None;
+        }
+    }
     streams
 }
 

@@ -1,4 +1,5 @@
 //! QAM per-application volume. A readback is an observation, not a CAS.
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -56,50 +57,26 @@ fn transient_source(stream: &AppAudioStream) -> bool {
     })
 }
 
-// Never offer a launcher/system stream as a substitute for a running game.
-fn display(playing: Option<AppId>, latest: Publication<'_>) -> Option<&AppAudioStream> {
-    let game = playing.filter(|id| *id != 0)?;
-    if latest.backend == StreamBackend::ObservedPulseSinkInput {
-        // An unnamed or transient stream tagged with this same game still
-        // contests ownership. Do not hide the ambiguity by filtering it out.
-        let mut candidates = latest.streams.iter().filter(|s| s.app_id == Some(game));
-        return candidates.next().filter(|s| has_label(s) && !transient_source(s) && candidates.next().is_none());
+impl StreamBackend {
+    fn is_pulse(self) -> bool {
+        matches!(self, Self::PulseSinkInput | Self::ObservedPulseSinkInput)
     }
-    let mut candidates = latest.streams.iter().filter(|s| s.app_id == Some(game) && has_label(s) && !transient_source(s));
-    candidates.next().filter(|_| candidates.next().is_none())
 }
 
-/// A legacy snapshot inserts 100% when Volume was absent or malformed.
-/// Preserve the complete stream inventory (including competing owners) or
-/// reject the publication; never infer an observation from that default.
+// Never offer a launcher/system stream as a substitute for a running game.
+// An unnamed or transient same-game contender still makes the game shortcut
+// ambiguous: this differs from choosing a specific row in the full mixer.
+fn display(playing: Option<AppId>, latest: Publication<'_>) -> Option<&AppAudioStream> {
+    let game = playing.filter(|id| *id != 0)?;
+    let mut candidates = latest.streams.iter().filter(|s| s.app_id == Some(game));
+    candidates.next().filter(|s| has_label(s) && !transient_source(s) && candidates.next().is_none())
+}
+
+/// Preserve all competing rows and never interpret an unproven legacy
+/// default as a value. The same shared parser now vouches per stream, so an
+/// unrelated unreadable stream cannot block a known, exact mixer target.
 pub(in crate::bigpicture) fn parse_observed_pulse_streams(raw: &str) -> Vec<AppAudioStream> {
-    use std::collections::BTreeMap;
-    let mut observed = BTreeMap::new();
-    let mut seen = None;
-    for line in raw.lines() {
-        if let Some(id) = line.strip_prefix("Sink Input #") {
-            let id = id.trim();
-            let Some(number) = numeric_id(id) else { return Vec::new() };
-            if observed.insert(number, false).is_some() { return Vec::new(); }
-            seen = Some(number);
-        } else if let Some(volume) = line.trim().strip_prefix("Volume:")
-            && let Some(id) = seen
-        {
-            let levels: Vec<_> = volume.split(|c: char| c.is_whitespace() || c == ',' || c == '/')
-                .filter_map(|token| token.strip_suffix('%'))
-                .collect();
-            if levels.is_empty() || levels.iter().any(|p| p.parse::<u32>().is_err())
-                || observed.insert(id, true) != Some(false)
-            {
-                return Vec::new();
-            }
-        }
-    }
-    let streams = parse_pactl_list_sink_inputs(raw);
-    if observed.len() != streams.len() || observed.values().any(|has| !has) {
-        return Vec::new();
-    }
-    streams
+    parse_pactl_list_sink_inputs(raw)
 }
 
 impl Binding {
@@ -122,43 +99,28 @@ impl Binding {
         qa_id(&self.row_key())
     }
 
-    fn same_owner(&self, stream: &AppAudioStream) -> bool {
-        match self.app_id {
-            Some(id) => stream.app_id == Some(id),
-            None => {
-                stream.app_id.is_none()
-                    && stream.app_name == self.app_name
-                    && stream.binary_name == self.binary_name
-            }
-        }
-    }
-
     fn verified_stream<'a>(&self, latest: Publication<'a>) -> Option<&'a AppAudioStream> {
-        if !matches!(latest.backend, StreamBackend::PulseSinkInput | StreamBackend::ObservedPulseSinkInput) {
+        if !latest.backend.is_pulse() {
             return None;
         }
-        let stream = display(self.scope, latest)?;
-        if stream.stream_id != self.numeric_id.to_string()
+        let mut matching_id = latest.streams.iter()
+            .filter(|s| numeric_id(&s.stream_id) == Some(self.numeric_id));
+        let stream = matching_id.next()?;
+        if matching_id.next().is_some()
+            || stream.stream_id != self.numeric_id.to_string()
             || stream.pulse_receipt != Some(self.receipt)
             || stream.app_id != self.app_id
             || stream.app_name != self.app_name
             || stream.binary_name != self.binary_name
-            || latest.streams.iter().filter(|s| self.same_owner(s) && !transient_source(s)).count() != 1
-            || latest
-                .streams
-                .iter()
-                .filter(|s| numeric_id(&s.stream_id) == Some(self.numeric_id))
-                .count()
-                != 1
-            || latest
-                .streams
-                .iter()
-                .filter(|s| {
-                    s.pulse_receipt
-                        .is_some_and(|r| r.serial == self.receipt.serial)
-                })
-                .count()
-                != 1
+            || !has_label(stream)
+            || transient_source(stream)
+            || self.scope.is_some_and(|game| {
+                self.receipt.game != Some(game)
+                    || !display(Some(game), latest).is_some_and(|selected| std::ptr::eq(selected, stream))
+            })
+            || latest.streams.iter().filter(|s| {
+                s.pulse_receipt.is_some_and(|r| r.serial == self.receipt.serial)
+            }).count() != 1
         {
             return None;
         }
@@ -167,7 +129,14 @@ impl Binding {
 }
 
 fn select(playing: Option<AppId>, latest: Publication<'_>) -> Option<Binding> {
-    let stream = display(playing, latest)?;
+    select_stream(playing, latest, display(playing, latest)?)
+}
+
+fn select_stream(
+    playing: Option<AppId>,
+    latest: Publication<'_>,
+    stream: &AppAudioStream,
+) -> Option<Binding> {
     let receipt = stream.pulse_receipt?;
     if !has_label(stream) || playing.is_some_and(|id| receipt.game != Some(id)) {
         return None;
@@ -252,7 +221,7 @@ pub(in crate::bigpicture) fn execute_pulse(
     let applied = requested.min(clamp_safe_volume_ceiling(ceiling));
     fresh() && intent.visit.load(Ordering::Acquire) && intent.binding.verified_stream(Publication {
         backend: StreamBackend::ObservedPulseSinkInput, streams: &observed,
-    }).is_some_and(|stream| stream.volume_pct.abs_diff(applied) <= 1)
+    }).and_then(AppAudioStream::observed_pulse_volume).is_some_and(|volume| volume.abs_diff(applied) <= 1)
 }
 
 #[derive(Default)]
@@ -347,7 +316,7 @@ impl Gate {
         pending: bool,
     ) -> Option<Intent> {
         let scope = Some(game);
-        let latest = latest.filter(|p| p.backend == StreamBackend::ObservedPulseSinkInput);
+        let latest = latest.filter(|p| p.backend.is_pulse());
         if latest.and_then(|p| display(scope, p)).is_none() {
             self.reset();
             level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
@@ -375,8 +344,6 @@ impl Gate {
         usable: bool,
         pending: bool,
     ) -> Option<Intent> {
-        let ctx = rows.ui.ctx().clone();
-        let frame = ctx.cumulative_frame_nr();
         let Some(latest) = latest else {
             self.reset();
             return None;
@@ -388,9 +355,6 @@ impl Gate {
         let binding = (usable && rows.active)
             .then(|| select(playing, latest))
             .flatten();
-        let key = binding
-            .as_ref()
-            .map_or_else(|| "app-volume-readonly".to_owned(), Binding::row_key);
         let name = if has_label(stream) {
             format!(
                 "{} \u{00b7} {}",
@@ -400,6 +364,27 @@ impl Gate {
         } else {
             super::t!("Per-app volume").to_owned()
         };
+        self.draw_stream(rows, step, stream, latest.backend, &name, binding, pending)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_stream(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        step: Step,
+        stream: &AppAudioStream,
+        backend: StreamBackend,
+        name: &str,
+        binding: Option<Binding>,
+        pending: bool,
+    ) -> Option<Intent> {
+        let ctx = rows.ui.ctx().clone();
+        let frame = ctx.cumulative_frame_nr();
+        let key = binding.as_ref().map_or_else(
+            || "app-volume-readonly".to_owned(),
+            Binding::row_key,
+        );
+        let current = backend.is_pulse().then(|| stream.observed_pulse_volume()).flatten();
         let (pressed, down, released) = ctx.input(|i| {
             (
                 i.pointer.button_pressed(egui::PointerButton::Primary),
@@ -409,7 +394,9 @@ impl Gate {
         });
         // Pointer ownership and controller direction must not be combined.
         // Keep capture possible while this same stream has pending readback.
-        let level_step = if pressed || down || released {
+        let level_step = if pressed || down || released
+            || (step.delta > 0 && current.is_some_and(|pct| pct > 100))
+        {
             Step {
                 item: None,
                 delta: 0,
@@ -422,8 +409,8 @@ impl Gate {
             level_step,
             &key,
             super::icons::SPEAKER_HIGH,
-            &name,
-            Some(stream.volume_pct.min(100)),
+            name,
+            current,
             0,
             binding.is_some(),
         );
@@ -445,6 +432,91 @@ impl Gate {
             }
         };
         self.reduce(frame, binding.as_ref(), gesture, pending, proposed)
+    }
+}
+
+/// Rows belong to the actual sink-input, not its position or a guessed app
+/// name. Retiring a row drops its Gate and revokes any queued worker lease.
+#[derive(Default)]
+pub(super) struct Mixer {
+    rows: BTreeMap<u32, Gate>,
+}
+
+fn active_tracks(latest: Publication<'_>) -> Vec<&AppAudioStream> {
+    let mut result: Vec<_> = latest.streams.iter()
+        .filter(|s| !transient_source(s))
+        .collect();
+    result.sort_by_key(|s| numeric_id(&s.stream_id));
+    result
+}
+
+impl Mixer {
+    pub(super) fn reset(&mut self) {
+        self.rows.clear();
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        step: Step,
+        publication: Option<Publication<'_>>,
+        usable: bool,
+        pending: bool,
+    ) -> Option<Intent> {
+        let Some(latest) = publication else {
+            self.reset();
+            rows.note(super::t!("Cannot read audio output."));
+            return None;
+        };
+        let tracks = active_tracks(latest);
+        if tracks.is_empty() {
+            self.reset();
+            rows.note(super::t!("Unavailable"));
+            return None;
+        }
+        let active_ids: std::collections::BTreeSet<_> = tracks.iter()
+            .filter_map(|s| numeric_id(&s.stream_id))
+            .collect();
+        self.rows.retain(|id, _| active_ids.contains(id));
+        let mut duplicates = BTreeMap::new();
+        for stream in &tracks {
+            if has_label(stream) {
+                *duplicates.entry(stream.app_name.as_str()).or_insert(0_usize) += 1;
+            }
+        }
+        let mut ordinals = BTreeMap::new();
+        let mut intent = None;
+        for stream in tracks {
+            let binding = (usable && rows.active)
+                .then(|| select_stream(None, latest, stream))
+                .flatten();
+            let name = if !has_label(stream) {
+                std::borrow::Cow::Borrowed(super::t!("Per-app volume"))
+            } else if let Some(total) = duplicates.get(stream.app_name.as_str()).filter(|n| **n > 1) {
+                let ordinal = ordinals.entry(stream.app_name.as_str()).or_insert(0_usize);
+                *ordinal += 1;
+                std::borrow::Cow::Owned(format!("{} ({ordinal}/{total})", stream.app_name))
+            } else {
+                std::borrow::Cow::Borrowed(stream.app_name.as_str())
+            };
+            // An invalid or duplicate ID must never inherit any persistent
+            // row state. Still show the observed inventory without its input.
+            let mut temporary = Gate::default();
+            let gate = numeric_id(&stream.stream_id)
+                .map(|id| self.rows.entry(id).or_default())
+                .unwrap_or(&mut temporary);
+            let next = gate.draw_stream(
+                rows, step, stream, latest.backend, &name,
+                binding, pending || intent.is_some(),
+            );
+            if intent.is_none() {
+                intent = next;
+            }
+        }
+        if pending {
+            rows.note(super::t!("Applying the confirmed change…"));
+        }
+        intent
     }
 }
 
@@ -873,13 +945,84 @@ mod tests {
         assert!(select(Some(42), publish(&valid)).is_some());
         let missing = one.replace("100%", "unknown");
         assert_eq!(parse_pactl_list_sink_inputs(&missing)[0].volume_pct, 100);
-        assert!(parse_observed_pulse_streams(&missing).is_empty());
+        assert!(!parse_observed_pulse_streams(&missing).is_empty());
+        assert!(select(Some(42), publish(&parse_observed_pulse_streams(&missing))).is_none());
         let duplicate = one.replace("\tProperties:", "\tVolume: front-left: 2000 / 3%\n\tProperties:");
-        assert!(parse_observed_pulse_streams(&duplicate).is_empty());
+        assert!(select(Some(42), publish(&parse_observed_pulse_streams(&duplicate))).is_none());
         let both = one + raw("42", 7, 342, Some(42), "Unknown App").as_str();
         let both = parse_observed_pulse_streams(&both);
         assert_eq!(both.len(), 2);
         assert!(select(Some(42), publish(&both)).is_none());
+    }
+
+    #[test]
+    fn w10_k7_mixer_lists_later_tracks_and_unknown_does_not_poison_other_receipts() {
+        let known: String = (1..=6).map(|id|
+            raw(&id.to_string(), 7, 340+id, None, &format!("App {id}"))
+        ).collect();
+        let missing = raw("7", 7, 347, None, "Unreadable").replace("26%", "unknown");
+        let alternate = raw("8", 7, 348, None, "Real 100").replace("26%", "100%");
+        let streams = parse_observed_pulse_streams(&format!("{known}{missing}{alternate}"));
+        let publication = pulse(&streams);
+        let tracks = active_tracks(publication);
+        assert_eq!(tracks.len(), 8);
+        assert_eq!(tracks[4].stream_id, "5");
+        assert_eq!(tracks[6].observed_pulse_volume(), None);
+        assert_eq!(tracks[7].observed_pulse_volume(), Some(100));
+        assert!(select_stream(None, publication, tracks[6]).is_none());
+        let selected = select_stream(None, publication, tracks[4]).unwrap();
+        assert_eq!(selected.numeric_id, 5);
+        assert!(selected.verified_stream(publication).is_some());
+
+        let collision = missing.replace("object.serial = \"347\"", "object.serial = \"345\"");
+        let duplicate = parse_observed_pulse_streams(&format!("{known}{collision}"));
+        assert!(selected.verified_stream(pulse(&duplicate)).is_none());
+    }
+
+    #[test]
+    fn w10_k7_mixer_worker_rejects_recycled_row_and_checks_real_readback() {
+        let first = raw("5", 7, 345, None, "Fixture");
+        let snapshot = parse_observed_pulse_streams(&first);
+        let b = select_stream(None, pulse(&snapshot), &snapshot[0]).unwrap();
+        let mut gate = Gate::default();
+        let focused = Gesture::Pad { previous: Some(b.row_id()), current: Some(b.row_id()) };
+        assert!(gate.reduce(1, Some(&b), focused, false, Some(65)).is_none());
+        let intent = gate.reduce(2, Some(&b), focused, false, Some(65)).unwrap();
+        let replaced = raw("5", 7, 440, None, "Fixture");
+        let mut reads = 0;
+        assert!(!execute_pulse(&intent, 80, || true, |tool, args| {
+            assert_eq!((tool, args), ("pactl", ["list", "sink-inputs"].as_slice()));
+            reads += 1;
+            Some(replaced.clone())
+        }));
+        assert_eq!(reads, 1);
+
+        let mut writes = 0;
+        assert!(!execute_pulse(&intent, 80, || true, |tool, args| {
+            assert_eq!(tool, "pactl");
+            if args == ["list", "sink-inputs"] {
+                // The server accepted the action but did not apply the level.
+                Some(first.clone())
+            } else {
+                assert_eq!(args, ["set-sink-input-volume", "5", "65%"]);
+                writes += 1;
+                Some(String::new())
+            }
+        }));
+        assert_eq!(writes, 1);
+        assert!(execute_pulse(&intent, 80, || true, |tool, args| {
+            assert_eq!(tool, "pactl");
+            if args == ["list", "sink-inputs"] {
+                Some(if writes == 1 { first.clone() } else { first.replace("26%", "65%") })
+            } else {
+                assert_eq!(args, ["set-sink-input-volume", "5", "65%"]);
+                writes += 1;
+                Some(String::new())
+            }
+        }));
+        assert_eq!(writes, 2);
+        gate.reset();
+        assert!(!execute_pulse(&intent, 80, || true, |_, _| panic!("retired row issued a command")));
     }
 
     #[test]
