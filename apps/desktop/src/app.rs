@@ -1605,8 +1605,20 @@ mod voice_root_ptt {
 
         #[test]
         fn w08_ptt_each_canonical_key_has_a_real_root_binding() {
-            for name in client::voice::ptt::KEYS {
-                assert!(Binding::from_name(name).is_some(), "missing root mapping for {name}");
+            use client::voice::ptt;
+            let roots: Vec<_> = ptt::root_keys().collect();
+            assert!(!roots.is_empty());
+            assert_eq!(ptt::PAD_KEYS, &["PadL3", "PadR3"]);
+            for name in ptt::KEYS {
+                if ptt::PAD_KEYS.contains(name) {
+                    // The native controller adapter owns these real press/release
+                    // inputs. They must never acquire a keyboard/mouse fallback.
+                    assert!(Binding::from_name(name).is_none(), "pad routed through root keys: {name}");
+                    assert!(!roots.contains(name), "pad exposed in the root key picker: {name}");
+                } else {
+                    assert!(Binding::from_name(name).is_some(), "missing root mapping for {name}");
+                    assert!(roots.contains(name), "real root mapping omitted from picker: {name}");
+                }
             }
             assert_eq!(Binding::from_name("Backquote").unwrap().edge(
                 &key(Key::Backtick, Some(Key::Backtick), true, false)), Some((true, false)));

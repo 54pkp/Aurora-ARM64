@@ -5673,7 +5673,7 @@ mod overlay_return_tests {
     #[test]
     fn returning_to_game_drops_editor_focus_and_popup() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             let id = egui::Id::unique("overlay-draft");
             ui.memory_mut(|m| m.request_focus(id));
             egui::Popup::open_id(ui.ctx(), id);
@@ -5682,7 +5682,7 @@ mod overlay_return_tests {
             assert!(egui::Popup::is_any_open(ui.ctx()));
             release_overlay_focus(ui.ctx(), true);
             assert!(!egui::Popup::is_any_open(ui.ctx()));
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -5761,7 +5761,7 @@ mod overlay_return_tests {
                 events: vec![key(Key::BrowserBack, false), key(Key::Escape, false)],
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 if ui.ctx().current_pass_index() != 0 { return; }
                 ui.input_mut(|i| prepare_overlay_return(&mut i.events, true, false));
                 if child_consumed {
@@ -5769,7 +5769,7 @@ mod overlay_return_tests {
                 }
                 assert_eq!(take_overlay_back(ui.ctx(), nested), close);
                 assert!(!take_overlay_back(ui.ctx(), false));
-            });
+            }).textures_delta.clear();
         }
     }
 }
@@ -5842,9 +5842,11 @@ mod overlay_page_tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 200.0))),
             ..Default::default()
         };
-        let out = ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             assert_eq!(overlay_page_picker(ui, &Theme::default(), &pages), None);
         });
+        // This fixture inspects retained shapes, with no texture renderer.
+        out.textures_delta.clear();
         let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
             _ => None,
@@ -5862,14 +5864,14 @@ mod overlay_page_tests {
             let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             let (side, cell) = strip_lanes(width, true);
             let mid = screen.shrink2(vec2(side, 0.0));
-            let _ = ctx.run_ui(raw, |ui| {
+            ctx.run_ui(raw, |ui| {
                 let mut row = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(Layout::left_to_right(Align::Center)));
                 row.spacing_mut().item_spacing.x = 6.0;
                 for _ in 0..9 {
                     let response = strip_button(&mut row, &theme, "", "An exceptionally long title", false, 0, cell);
                     assert!(response.rect.right() <= mid.right() + 0.5);
                 }
-            });
+            }).textures_delta.clear();
         }
     }
 
@@ -5879,10 +5881,10 @@ mod overlay_page_tests {
         let b = link_editor_id(2);
         assert_ne!(a, b);
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             ui.memory_mut(|m| m.request_focus(a));
             assert!(!ui.memory(|m| m.has_focus(b)));
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -5918,12 +5920,12 @@ mod overlay_page_tests {
 
         let ctx = egui::Context::default();
         let vp = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
             for level in PerfOverlayLevel::ALL {
                 let res = paint_perf_hud_current_locale(ui.ctx(), level, &snap, HudCorner::TopLeft);
                 assert_eq!(res.is_some(), level.is_visible());
             }
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -6556,39 +6558,39 @@ mod overlay_page_tests {
         };
 
         // AuroraDefault (steam_skin = false): F1 does not open chord sheet.
-        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(!handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, false, true, false));
-        });
+        }).textures_delta.clear();
         assert!(!overlay.show_chord_sheet);
 
         // SteamGameMode: F1 opens chord sheet.
-        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
-        });
+        }).textures_delta.clear();
         assert!(overlay.show_chord_sheet);
 
         // Pressing Esc while chord sheet is open dismisses ONLY the sheet (overlay stays open).
-        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
             assert!(!overlay.show_chord_sheet);
             assert!(!take_overlay_back(ui.ctx(), false));
-        });
+        }).textures_delta.clear();
 
         // Subsequent Esc with chord sheet closed passes through to take_overlay_back.
-        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(!handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
             assert!(take_overlay_back(ui.ctx(), false));
-        });
+        }).textures_delta.clear();
 
         // F1 toggles open and close; Overlay::close() and game_stopped() reset show_chord_sheet.
-        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
-        });
+        }).textures_delta.clear();
         assert!(overlay.show_chord_sheet);
         overlay.close();
         assert!(!overlay.show_chord_sheet);
