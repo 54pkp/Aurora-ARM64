@@ -53,7 +53,7 @@ jobs:
           # Use the MSYS2 that ships with the runner instead of downloading it
           # (the download often fails with HTTP 504).
           release: false
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-x86_64-cmake mingw-w64-x86_64-make
 
       - name: Put MinGW on PATH
         shell: pwsh
@@ -83,7 +83,7 @@ jobs:
           # Use the MSYS2 that ships with the runner instead of downloading it
           # (the download often fails with HTTP 504).
           release: false
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-i686-gcc mingw-w64-i686-binutils
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-x86_64-cmake mingw-w64-x86_64-make mingw-w64-i686-gcc mingw-w64-i686-binutils
 
       - name: Put MinGW on PATH
         shell: pwsh

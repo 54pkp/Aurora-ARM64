@@ -77,6 +77,7 @@ jobs:
           mkdir -p dist/$name
           cp target/release/aurora target/release/steamhost target/release/libVkLayer_aurora_overlay.so target/release/libaurora_htmlsurface.so target/release/aurora-html-helper "$RUNNER_TEMP/libSDL3.so.0" README.md LICENSE dist/$name/
           cp "$RUNNER_TEMP/SDL3-LICENSE.txt" dist/$name/
+          install -m644 crates/voice/LICENSE "dist/$name/STEAMINRUST-VOICE-LICENSE.txt"
           tar -C dist -czf dist/$name.tar.gz $name
           (cd dist && sha256sum $name.tar.gz > $name.tar.gz.sha256)
 
@@ -106,7 +107,7 @@ jobs:
           update: false
           # The MSYS2 that ships with the runner (downloading it often fails).
           release: false
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-i686-gcc mingw-w64-i686-binutils
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-x86_64-cmake mingw-w64-x86_64-make mingw-w64-i686-gcc mingw-w64-i686-binutils
 
       - name: Put MinGW on PATH
         shell: pwsh

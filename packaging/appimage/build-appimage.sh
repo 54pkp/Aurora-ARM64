@@ -61,6 +61,7 @@ done
 ln -s ../../opt/aurora/aurora "$appdir/usr/bin/aurora"
 
 install -m644 "$src/LICENSE" "$appdir/usr/share/licenses/aurora/LICENSE"
+install -m644 "$src/STEAMINRUST-VOICE-LICENSE.txt" "$appdir/usr/share/licenses/aurora/STEAMINRUST-VOICE-LICENSE.txt"
 install -m644 "$src/README.md" "$appdir/usr/share/doc/aurora/README.md"
 install -m644 "$src/icon-256.png" "$appdir/usr/share/icons/hicolor/256x256/apps/$id.png"
 cp "$src/icon-256.png" "$appdir/$id.png"
@@ -78,6 +79,9 @@ install -m644 "$root/packaging/appimage/$id.appdata.xml" \
 
 # Execute aurora directly without altering LD_LIBRARY_PATH so host Steam,
 # Proton, Steamworks, and Vulkan overlay integration stay native.
+# Voice likewise uses the host's pw-cat and pw-dump (pipewire-bin on Debian,
+# pipewire-utils on Fedora, pipewire/pipewire-audio on Arch) and an existing
+# PipeWire session. The backend explicitly reports missing commands/session.
 cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 set -eu

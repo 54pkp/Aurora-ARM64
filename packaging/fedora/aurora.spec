@@ -13,6 +13,8 @@ Source0:        Aurora-Linux-x86_64.tar.gz
 ExclusiveArch:  x86_64
 Requires:       libglvnd-glx, libxkbcommon, libxkbcommon-x11
 Requires:       libX11, libXcursor, libXi, libXrandr, libwayland-client
+# Native voice runs pw-cat and pw-dump from pipewire-utils.
+Requires:       pipewire-utils
 Recommends:     (ffmpeg-free or ffmpeg)
 Recommends:     pulseaudio-libs
 
@@ -50,7 +52,7 @@ StartupWMClass=SteamInRust
 DESKTOP
 
 %files
-%license LICENSE
+%license LICENSE STEAMINRUST-VOICE-LICENSE.txt
 %doc README.md
 /opt/aurora/
 %{_bindir}/aurora

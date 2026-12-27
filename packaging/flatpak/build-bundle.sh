@@ -33,6 +33,7 @@ if [[ -f "$src/SDL3-LICENSE.txt" ]]; then
     install -Dm644 "$src/SDL3-LICENSE.txt" "$build/files/share/licenses/$id/SDL3-LICENSE.txt"
 fi
 install -Dm644 "$src/LICENSE" "$build/files/share/licenses/$id/LICENSE"
+install -Dm644 "$src/STEAMINRUST-VOICE-LICENSE.txt" "$build/files/share/licenses/$id/STEAMINRUST-VOICE-LICENSE.txt"
 install -Dm644 "$src/icon-256.png" \
     "$build/files/share/icons/hicolor/256x256/apps/$id.png"
 install -Dm644 "$root/packaging/flatpak/$id.desktop" \
@@ -42,6 +43,9 @@ install -Dm644 "$root/packaging/flatpak/$id.metainfo.xml" \
 
 # Steam lives outside the sandbox. Keep Aurora's files private and use
 # desktop portals for opening links and selecting files.
+# Native voice requires pw-cat/pw-dump in the runtime and an accessible
+# PipeWire session. Keep the existing sandbox; the backend reports failures
+# rather than invoking host-spawn or adding unrestricted PipeWire access.
 devices=(--device=dri)
 # Older build hosts can still package a keyboard/mouse build.
 flatpak_version=$(flatpak --version)

@@ -351,6 +351,7 @@ jobs:
           guides=$(mktemp -d)
           python3 -I -B tools/odin3-package-guide.py --sha "$GITHUB_SHA" --out "$guides"
           install -m 644 LICENSE "$guides/README.md" "$guides/README.zh-CN.md" "dist/$name/"
+          install -m 644 crates/voice/LICENSE "dist/$name/STEAMINRUST-VOICE-LICENSE.txt"
           cp assets/icon-256.png "dist/$name/icon.png"
           cp apps/desktop/src/bigpicture/pinyin/NOTICE.txt "dist/$name/PINYIN-NOTICE.txt"
           mkdir -p "dist/$name/libexec"
