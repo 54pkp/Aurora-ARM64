@@ -456,6 +456,18 @@ mod tests {
     }
 
     #[test]
+    fn w08_voice_terminal_toasts_are_localized() {
+        // J5 maps real call outcomes to these fixed application strings.
+        for lang in Lang::ALL.into_iter().filter(|l| *l != Lang::English) {
+            for key in ["Call declined", "No answer", "Voice chat ended"] {
+                let text = tr_for_language(lang, key);
+                assert!(!text.trim().is_empty(), "empty {key:?} in {lang:?}");
+                assert_ne!(text, key, "untranslated {key:?} in {lang:?}");
+            }
+        }
+    }
+
+    #[test]
     fn simplified_chinese_includes_dynamic_strings() {
         // The t! scanner below cannot see keys passed to tr_dyn at runtime.
         let zh = table(Lang::SimplifiedChinese).unwrap();
