@@ -668,6 +668,12 @@ pub(crate) fn install_entry(
     y: &mut f32,
     width: f32,
 ) -> bool {
+    if progress::worker_active(&f.app.state, id) || local_storage_worker_active(&f.app.state, id) {
+        return false; // True worker receipt owns progress and cancellation.
+    }
+    if guard_missing_move_source(bp, ui, f, id, false, y, width) {
+        return true;
+    }
     install::entry(bp, ui, f, id, y, width)
 }
 
@@ -709,6 +715,28 @@ fn secondary_copy_selected(bp: &BigPicture, f: &Frame, id: AppId) -> bool {
         })
 }
 
+pub(super) fn local_storage_worker_active(state: &client::State, id: AppId) -> bool {
+    state.moving.contains_key(&id)
+        || state.backing_up.contains_key(&id)
+        || state.restoring.as_ref().is_some_and(|job| job.app_id == id)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn guard_missing_move_source(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, busy: bool,
+    y: &mut f32, width: f32,
+) -> bool {
+    if progress::worker_active(&f.app.state, id) || local_storage_worker_active(&f.app.state, id) {
+        return false;
+    }
+    let blocked = busy || f.app.state.playing == Some(id) || f.app.state.launching == Some(id);
+    if move_ui::missing_source_before_actions(bp, ui, f, id, blocked, y, width) {
+        bp.manage.repair = None;
+        return true;
+    }
+    false
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn retry_show(
     bp: &mut BigPicture,
@@ -720,13 +748,14 @@ pub(crate) fn retry_show(
     y: &mut f32,
     width: f32,
 ) -> bool {
+    // A previously inspected installed copy disappearing is not a fresh install
+    // or a retry on whichever copy the scanner now picks.
+    if guard_missing_move_source(bp, ui, f, id, busy, y, width) {
+        return true;
+    }
     if reviewed || bp.manage.repair.is_some() {
         let blocked = busy || progress::worker_active(&f.app.state, id)
             || f.app.state.playing == Some(id) || f.app.state.launching == Some(id);
-        if move_ui::missing_source_before_actions(bp, ui, f, id, blocked, y, width) {
-            bp.manage.repair = None;
-            return true;
-        }
         return install::repair_review(bp, ui, f, id, blocked, y, width);
     }
     // An ordinary failed transfer can still use Retry. A verify report never

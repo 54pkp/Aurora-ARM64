@@ -69,7 +69,7 @@ use super::super::focus::{Focus, Place};
 use super::super::paint;
 use super::super::steam_skin::{SpPalette, SpTypography};
 use super::super::steam_ui::primitives;
-use super::STORAGE;
+use super::{STORAGE, StorageEntry, storage_top_apps};
 
 pub(super) fn entry_key(root: &Path) -> String {
     use std::fmt::Write;
@@ -113,6 +113,105 @@ pub(super) struct DetailView {
 pub(super) struct BodyResult {
     pub next_y: f32,
     pub back: bool,
+}
+
+/// A root-page receipt, not an index into a sorted list or stale cache.
+#[allow(dead_code)] // root Settings caller is maintained in the partner lane
+pub(super) enum VolumeSnapshot<'a> {
+    Scanning,
+    Expired,
+    Unavailable,
+    RootMissing,
+    Duplicate,
+    Ready { receipt: Instant, entries: &'a [StorageEntry] },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VolumeUsage {
+    // Games, shaders, compatdata, Workshop, other on this volume, free.
+    observed: [Option<u64>; 6],
+    omitted_copies: usize,
+}
+
+impl VolumeUsage {
+    fn from_entry(entry: &StorageEntry, omitted_copies: usize) -> Self {
+        let b = &entry.breakdown;
+        // The breakdown's unavailable fallback is all zero with no free-space
+        // observation. Neither it nor the host's separate fallback free value
+        // proves an empty folder or a full volume.
+        let Some(free) = b.free_space_bytes.filter(|_| b.library == entry.path) else {
+            return Self { omitted_copies, ..Self::default() };
+        };
+        let occupied = [b.games_bytes, b.shader_cache_bytes, b.compat_prefixes_bytes, b.workshop_bytes];
+        let total = entry.mount_summary.total_bytes;
+        // The legacy host substitutes total_accounted_bytes when fs4 has no
+        // total. Only a distinct total can attest the residual "Other".
+        let other = (total != b.total_accounted_bytes()).then_some(total)
+            .and_then(|total| total.checked_sub(free))
+            .and_then(|used| occupied.into_iter().try_fold(used, u64::checked_sub));
+        Self {
+            observed: [Some(occupied[0]), Some(occupied[1]), Some(occupied[2]), Some(occupied[3]), other, Some(free)],
+            omitted_copies,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VolumeIssue {
+    Scanning,
+    Expired,
+    Unavailable,
+    RootMissing,
+    Duplicate,
+}
+
+fn observed_detail(
+    selected: &ReadOnlyLibrarySelection,
+    snapshot: VolumeSnapshot<'_>,
+    summarize: impl FnOnce(&StorageEntry) -> String,
+) -> Result<(DetailView, VolumeUsage), VolumeIssue> {
+    let (receipt, entries) = match snapshot {
+        VolumeSnapshot::Scanning => return Err(VolumeIssue::Scanning),
+        VolumeSnapshot::Expired => return Err(VolumeIssue::Expired),
+        VolumeSnapshot::Unavailable => return Err(VolumeIssue::Unavailable),
+        VolumeSnapshot::RootMissing => return Err(VolumeIssue::RootMissing),
+        VolumeSnapshot::Duplicate => return Err(VolumeIssue::Duplicate),
+        VolumeSnapshot::Ready { receipt, entries } => (receipt, entries),
+    };
+    let entry = selected.resolve(Some(receipt), entries, |e| e.path.as_path()).map_err(|e| match e {
+        Unavailable::NoUsableSnapshot => VolumeIssue::Unavailable,
+        Unavailable::SnapshotChanged => VolumeIssue::Expired,
+        Unavailable::RootMissing => VolumeIssue::RootMissing,
+        Unavailable::DuplicateRoot => VolumeIssue::Duplicate,
+    })?;
+    let (games, omitted) = storage_top_apps::detail_games(entry);
+    Ok((DetailView {
+        library: entry.path.display().to_string(),
+        summary: summarize(entry),
+        games,
+    }, VolumeUsage::from_entry(entry, omitted)))
+}
+
+fn storage_issue_label(issue: VolumeIssue) -> &'static str {
+    match issue {
+        VolumeIssue::Scanning => t!("Scanning…"),
+        VolumeIssue::Expired => t!("Storage changed"),
+        VolumeIssue::Unavailable => t!("Unavailable"),
+        VolumeIssue::RootMissing => t!("Drive unavailable"),
+        VolumeIssue::Duplicate => t!("Duplicate library entries"),
+    }
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(super) fn draw_observed(
+    ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, active: bool,
+    selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
+    summarize: impl FnOnce(&StorageEntry) -> String,
+) -> BodyResult {
+    match observed_detail(selected, snapshot, summarize) {
+        Ok((view, use_)) => draw_detail(ui, focus, clip, origin, s, active, selected.root(), Some(&view), Some(use_), None),
+        Err(issue) => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(issue)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -179,6 +278,15 @@ pub(super) fn draw(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
     active: bool, requested_root: &Path, view: Option<&DetailView>,
 ) -> BodyResult {
+    draw_detail(ui, focus, clip, origin, s, active, requested_root, view, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_detail(
+    ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
+    active: bool, requested_root: &Path, view: Option<&DetailView>,
+    usage: Option<VolumeUsage>, issue: Option<VolumeIssue>,
+) -> BodyResult {
     let span = clip.x_range();
     let clip = clip.intersect(ui.clip_rect());
     let painter = ui.painter().with_clip_rect(clip);
@@ -209,6 +317,24 @@ pub(super) fn draw(
     if let Some(view) = view {
         paint::wrapped(&painter, pos2(left, header.top() + 16.0 * s + path_h), &view.summary,
             meta, SpPalette::FIELD_LABEL, width, 2);
+        if let Some(usage) = usage {
+            for (label, bytes) in [
+                t!("Games"), t!("Shader cache"), t!("Compatdata"), t!("Workshop"),
+                t!("Other"), t!("Free space"),
+            ].into_iter().zip(usage.observed) {
+                let rect = row(y, 43.0);
+                let value = bytes.map(|n| ui::bytes(n).to_string())
+                    .unwrap_or_else(|| t!("Unknown").to_owned());
+                primitives::sp_row_info(&painter, rect, label, &value, s);
+                y = rect.bottom();
+            }
+            if usage.omitted_copies > 0 {
+                let rect = row(y, 43.0);
+                let value = usage.omitted_copies.to_string();
+                primitives::sp_row_info(&painter, rect, t!("Duplicate or unknown entries"), &value, s);
+                y = rect.bottom();
+            }
+        }
         let list_header = row(y, 48.0);
         y = list_header.bottom();
         let sort = sort_id(requested_root);
@@ -261,7 +387,10 @@ pub(super) fn draw(
         }
     } else {
         let rect = row(y, 60.0);
-        primitives::sp_row_info(&painter, rect, t!("Library details"), t!("Unavailable"), s);
+        let state = sort_id(requested_root).with("order");
+        if active { ui.ctx().data_mut(|data| { data.remove::<(u64, DetailOrder)>(state); }); }
+        let reason = issue.map_or(t!("Unavailable"), storage_issue_label);
+        primitives::sp_row_info(&painter, rect, t!("Library details"), reason, s);
         y = rect.bottom();
     }
     BodyResult { next_y: y, back: active && hit.activated }
@@ -445,6 +574,43 @@ mod tests {
             selected.resolve(Some(receipt), &[removable.clone(), removable.clone()], root),
             Err(Unavailable::DuplicateRoot)
         );
+    }
+
+    #[test]
+    fn w11_volume_receipt_binds_all_six_observations_to_the_selected_root() {
+        let root = PathBuf::from("/fixture/library/a");
+        let mut entry = StorageEntry {
+            path: root.clone(),
+            free_bytes: Some(50),
+            summary: Default::default(),
+            breakdown: local::storage_breakdown::LibraryStorageBreakdown {
+                library: root.clone(), games_bytes: 10, soundtracks_bytes: 2, shader_cache_bytes: 3,
+                compat_prefixes_bytes: 4, workshop_bytes: 1, free_space_bytes: Some(50),
+            },
+            per_game: Default::default(), cached_copies: vec![], orphaned: Default::default(),
+            mount_summary: Default::default(),
+            verified_removable_mount: None,
+        };
+        entry.mount_summary.total_bytes = 90;
+        let receipt = Instant::now();
+        let selection = ReadOnlyLibrarySelection::from_visible_row(receipt, &root);
+        let render = |snapshot| observed_detail(&selection, snapshot, |_| "fixture".into())
+            .map(|(view, usage)| (view.library, usage.observed));
+        let mut wrong = entry.clone();
+        wrong.path = PathBuf::from("/fixture/library/wrong");
+        let entries = [wrong, entry.clone()];
+        assert_eq!(render(VolumeSnapshot::Ready { receipt, entries: &entries }),
+            Ok((root.display().to_string(), [Some(10), Some(3), Some(4), Some(1), Some(22), Some(50)])));
+        assert_eq!(render(VolumeSnapshot::Scanning), Err(VolumeIssue::Scanning));
+        assert_eq!(render(VolumeSnapshot::Ready { receipt: receipt + Duration::from_secs(1), entries: &entries }),
+            Err(VolumeIssue::Expired));
+        let duplicate = [entry.clone(), entry.clone()];
+        assert_eq!(render(VolumeSnapshot::Ready { receipt, entries: &duplicate }), Err(VolumeIssue::Duplicate));
+        let mut fallback = entry;
+        fallback.mount_summary.total_bytes = fallback.breakdown.total_accounted_bytes();
+        assert_eq!(VolumeUsage::from_entry(&fallback, 0).observed[4], None);
+        fallback.breakdown.free_space_bytes = None; // host free fallback must not act as evidence
+        assert_eq!(VolumeUsage::from_entry(&fallback, 0).observed, [None; 6]);
     }
 
     #[test]

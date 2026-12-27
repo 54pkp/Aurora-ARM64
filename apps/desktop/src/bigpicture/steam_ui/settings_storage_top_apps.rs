@@ -53,6 +53,49 @@ struct Aggregate<'a> {
     name_root: &'a Path,
 }
 
+/// One copy identity per root/AppId. Repeated identical rows contribute only
+/// once; conflicting directories or byte observations withhold that AppId.
+fn distinct_copies(entry: &StorageEntry) -> Vec<&CachedCopy> {
+    let mut by_library_app: BTreeMap<AppId, Option<&CachedCopy>> = BTreeMap::new();
+    for copy in &entry.cached_copies {
+        if copy.app_id == 0 {
+            continue;
+        }
+        by_library_app
+            .entry(copy.app_id)
+            .and_modify(|observed| {
+                let Some(previous) = *observed else { return };
+                // One manifest per Steam library/AppId. A different directory,
+                // missing identity, or conflicting sizes does not authorize
+                // attaching these auxiliary bytes to either observation.
+                if copy.install_dir != previous.install_dir
+                    || copy.base_bytes != previous.base_bytes
+                    || copy.install_dir.as_os_str().is_empty()
+                {
+                    *observed = None;
+                } else if copy.name < previous.name {
+                    *observed = Some(copy);
+                }
+            })
+            .or_insert_with(|| (!copy.install_dir.as_os_str().is_empty()).then_some(copy));
+    }
+    by_library_app.into_values().flatten().collect()
+}
+
+pub(super) fn detail_games(entry: &StorageEntry) -> (Vec<super::storage_details::GameLine>, usize) {
+    let copies = distinct_copies(entry);
+    let omitted = entry.cached_copies.len().saturating_sub(copies.len());
+    let games = copies.into_iter().map(|copy| {
+        let aux = entry.per_game.get(&copy.app_id).filter(|value| value.app_id == copy.app_id);
+        let bytes = aux.map_or(copy.base_bytes, |a| copy.base_bytes
+            .saturating_add(a.shader_cache_bytes)
+            .saturating_add(a.compatdata_bytes)
+            .saturating_add(a.workshop_bytes));
+        super::storage_details::GameLine { app_id: copy.app_id, name: copy.name.clone(), bytes }
+    }).collect();
+    (games, omitted)
+}
+
 /// Aggregate the already-received storage snapshot, not an unrelated latest
 /// installed-list join. Physical bytes are recorded best-known totals, not a
 /// claim about unreadable directories, allocation, or shared hardlinks.
@@ -67,30 +110,7 @@ pub(super) fn project(entries: &[StorageEntry]) -> Vec<TopApp<'_>> {
         if root_counts.get(root) != Some(&1) {
             continue;
         }
-        let mut by_library_app: BTreeMap<AppId, Option<&CachedCopy>> = BTreeMap::new();
-        for copy in &entry.cached_copies {
-            if copy.app_id == 0 {
-                continue;
-            }
-            by_library_app
-                .entry(copy.app_id)
-                .and_modify(|observed| {
-                    let Some(previous) = *observed else { return };
-                    // One manifest per Steam library/AppId. A different directory,
-                    // missing identity, or conflicting sizes does not authorize
-                    // attaching these auxiliary bytes to either observation.
-                    if copy.install_dir != previous.install_dir
-                        || copy.base_bytes != previous.base_bytes
-                        || copy.install_dir.as_os_str().is_empty()
-                    {
-                        *observed = None;
-                    } else if copy.name < previous.name {
-                        *observed = Some(copy);
-                    }
-                })
-                .or_insert_with(|| (!copy.install_dir.as_os_str().is_empty()).then_some(copy));
-        }
-        for copy in by_library_app.into_values().flatten() {
+        for copy in distinct_copies(entry) {
             let aggregate = by_app.entry(copy.app_id).or_insert_with(|| Aggregate {
                 app: TopApp {
                     app_id: copy.app_id,
@@ -244,6 +264,20 @@ mod tests {
         let old_aux_42 = 30 + 36 + 46;
         assert_eq!((100 + old_aux_42, 180 + old_aux_42), (212, 292));
         assert_eq!(212 + 292 - expected[0].7, 112);
+    }
+
+    #[test]
+    fn w11_detail_volume_uses_only_unambiguous_copy_and_its_same_root_aux() {
+        let copy_a = copy(17, 50, "One");
+        let mut conflicted = copy(33, 8, "Conflicting");
+        conflicted.install_dir = PathBuf::from("fixtures/steamapps/common/different");
+        let volume = entry("/fixture/volume", vec![
+            copy_a.clone(), copy_a, copy(33, 8, "Other"), conflicted,
+        ], [(17, aux(17, 2, 3, 5)), (33, aux(33, 1000, 0, 0))]);
+        let (games, omitted) = detail_games(&volume);
+        assert_eq!(omitted, 3);
+        assert_eq!(games.len(), 1);
+        assert_eq!((games[0].app_id, games[0].bytes), (17, 60));
     }
 
     #[test]

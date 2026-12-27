@@ -705,7 +705,11 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     let state = &f.app.state;
     let name = state.app_name(id).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("#{id}"));
     let result = outcome(d);
+    // The download row is still historical while a separate local move,
+    // backup or restore owns this AppId. Do not relabel it as that worker or
+    // route a stale Retry CTA into its progress/confirmation UI.
     let manage = result == Outcome::Failed
+        && !super::super::manage::local_storage_worker_active(state, id)
         && state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|app| !app.is_dlc())
         && !super::is_soundtrack_app(state, &f.app.local, id);
     let (icon, label) = match result {
