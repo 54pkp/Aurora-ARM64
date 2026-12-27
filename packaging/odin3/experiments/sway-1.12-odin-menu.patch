@@ -105,15 +105,33 @@ diff --git a/include/sway/odin_menu.h b/include/sway/odin_menu.h
 new file mode 100644
 --- /dev/null
 +++ b/include/sway/odin_menu.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,34 @@
 +#ifndef SWAY_ODIN_MENU_H
 +#define SWAY_ODIN_MENU_H
 +#include <stdbool.h>
++#include <stdint.h>
 +#include <wayland-server-core.h>
 +struct sway_keyboard;
 +struct sway_layer_surface;
 +struct wlr_keyboard_key_event;
 +
++struct sway_seat;
++struct sway_seat_device;
++struct wlr_input_device;
++struct wlr_surface;
++enum odin_stream_kind { ODIN_BUTTON, ODIN_GESTURE, ODIN_TOUCH };
++enum odin_edge { ODIN_BEGIN, ODIN_UPDATE, ODIN_END };
++bool odin_menu_shields(struct sway_seat *seat);
++bool odin_menu_accepts(struct sway_seat *seat, struct wlr_surface *surface);
++bool odin_menu_default_op(struct sway_seat *seat);
++bool odin_menu_pointer_drain(struct sway_seat *seat, struct wlr_input_device *device);
++bool odin_menu_input(struct sway_seat *seat, struct wlr_input_device *device,
++		enum odin_stream_kind kind, uint32_t code, enum odin_edge edge);
++bool odin_menu_touch(struct sway_seat *seat, struct wlr_input_device *device,
++		int32_t id, enum odin_edge edge, bool cancel, uint32_t time, double x, double y);
++bool odin_menu_defer_tablet(struct sway_seat_device *dev);
++void odin_menu_forget_device(struct sway_seat_device *dev);
++void odin_menu_forget_seat(struct sway_seat *seat);
 +void odin_menu_init(struct wl_display *display);
 +bool odin_menu_global(const struct wl_global *global);
 +bool odin_menu_trusted(const struct wl_client *client);
@@ -126,7 +144,7 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/odin_menu.c
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,728 @@
 +// One in-process, surface-bound navigation channel. No text, keycodes or
 +// modifiers on the wire. No grab, new seat, activation or focus transition.
 +#include <limits.h>
@@ -136,6 +154,7 @@ new file mode 100644
 +#include <string.h>
 +#include <sys/stat.h>
 +#include <unistd.h>
++#include <wlr/types/wlr_cursor.h>
 +#include <wlr/types/wlr_input_method_v2.h>
 +#include <wlr/types/wlr_keyboard.h>
 +#include <wlr/types/wlr_xdg_shell.h>
@@ -151,13 +170,18 @@ new file mode 100644
 +#include "sway/tree/workspace.h"
 +
 +static struct stat launcher;
++static bool enabled;
 +
 +struct navigation {
 +	struct wl_resource *resource;
 +	struct sway_layer_surface *layer;
 +	struct sway_seat *seat;
 +	struct wlr_surface *game;
-+	struct wl_listener focus, destroy;
++	struct wl_listener focus, destroy, game_destroy;
++	// Live only until up, explicit cancel, device/seat destruction or grant loss.
++	struct wlr_input_device *touch_device;
++	int32_t touch_id;
++	bool seat_dying;
 +	pid_t owner, pid;
 +	uint32_t app;
 +	bool used, mapped, revoked;
@@ -220,6 +244,7 @@ new file mode 100644
 +struct views {
 +	struct navigation *nav;
 +	int launcher, game, other;
++	struct sway_workspace *parked;
 +};
 +
 +static void check_view(struct sway_container *con, void *data) {
@@ -234,7 +259,17 @@ new file mode 100644
 +			view->surface->mapped && view->type == SWAY_VIEW_XDG_SHELL &&
 +			peer(wl_resource_get_client(view->surface->resource)) == v->nav->owner &&
 +			view_get_app_id(view) && strcmp(view_get_app_id(view), "SteamInRust") == 0) {
-+		v->launcher++;
++		struct sway_workspace *parked = v->parked;
++		if (parked && (con->node.destroying || con->pending.workspace != parked ||
++				con->current.workspace != parked || container_is_sticky_or_child(con) ||
++				container_is_floating_or_child(con) ||
++				con->pending.fullscreen_mode != FULLSCREEN_NONE ||
++				con->current.fullscreen_mode != FULLSCREEN_NONE || view_is_visible(view) ||
++				!odin_menu_trusted(wl_resource_get_client(view->surface->resource)))) {
++			v->other++;
++		} else {
++			v->launcher++;
++		}
 +	} else {
 +		v->other++;
 +	}
@@ -246,10 +281,22 @@ new file mode 100644
 +		!kb->held_binding && !kb->repeat_binding && !kb->odin_drain);
 +}
 +
++static bool quiet(const struct odin_streams *s) {
++	return !s->count && !s->excess[ODIN_BUTTON] && !s->excess[ODIN_TOUCH] &&
++		!s->excess[ODIN_GESTURE];
++}
++
 +static bool all_up(struct sway_seat *seat) {
++	if (!quiet(&seat->odin_synthetic) || seat->cursor->pressed_button_count ||
++			seat->wlr_seat->pointer_state.button_count || wlr_seat_touch_num_points(seat->wlr_seat) ||
++			seat->cursor->simulating_pointer_from_touch || seat->cursor->pointer_touch_up ||
++			seat->cursor->simulating_pointer_from_tool_tip ||
++			seat->cursor->simulating_pointer_from_tool_button || seat->cursor->tool_buttons) {
++		return false;
++	}
 +	struct sway_seat_device *dev;
 +	wl_list_for_each(dev, &seat->devices, link) {
-+		if (!neutral(dev->keyboard)) {
++		if (!quiet(&dev->odin_inputs) || !neutral(dev->keyboard)) {
 +			return false;
 +		}
 +	}
@@ -271,9 +318,6 @@ new file mode 100644
 +	}
 +	if (seat->focused_layer || seat->has_exclusive_layer) {
 +		return "focused_layer";
-+	}
-+	if (seat->cursor->active_constraint) {
-+		return "pointer_constraint";
 +	}
 +	if (wlr_seat_keyboard_has_grab(seat->wlr_seat)) {
 +		return "grab";
@@ -297,6 +341,23 @@ new file mode 100644
 +	if (con->view->pid != nav->pid || peer(wl_resource_get_client(
 +			nav->game->resource)) != nav->pid) {
 +		return "game_peer";
++	}
++	// Sway owns the live reference. Never retain, deactivate or warp a constraint.
++	struct wlr_pointer_constraint_v1 *c = seat->cursor->active_constraint;
++	if (c && (!server.pointer_constraints || c->pointer_constraints != server.pointer_constraints ||
++			c->seat != seat->wlr_seat || c->surface != nav->game || !c->resource ||
++			wl_resource_get_client(c->resource) != wl_resource_get_client(nav->game->resource) ||
++			(c->type != WLR_POINTER_CONSTRAINT_V1_LOCKED &&
++			 c->type != WLR_POINTER_CONSTRAINT_V1_CONFINED) ||
++			wlr_pointer_constraints_v1_constraint_for_surface(server.pointer_constraints,
++				nav->game, seat->wlr_seat) != c)) {
++		return "pointer_constraint";
++	}
++	if (wlr_seat_pointer_has_grab(seat->wlr_seat) ||
++			wlr_seat_touch_has_grab(seat->wlr_seat) || seat->wlr_seat->drag ||
++			!odin_menu_default_op(seat) || !wl_list_empty(&seat->cursor->tablets) ||
++			!wl_list_empty(&seat->cursor->tablet_pads)) {
++		return "pointer_grab";
 +	}
 +	if (con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE ||
 +			con->current.fullscreen_mode != FULLSCREEN_WORKSPACE) {
@@ -322,7 +383,39 @@ new file mode 100644
 +	}
 +	struct views views = { .nav = nav };
 +	workspace_for_each_container(ws, check_view, &views);
-+	return views.launcher == 1 && views.game == 1 && !views.other ? NULL : "views";
++	if (views.launcher == 1 && views.game == 1 && !views.other) {
++		return NULL; // existing same-workspace contract
++	}
++	if (views.launcher || views.game != 1 || views.other || ws->node.destroying ||
++			con->node.destroying || con->current.workspace != ws ||
++			ws->current.output != ws->output || ws->current.layout != L_STACKED ||
++			ws->current.fullscreen != con || !ws->output->enabled ||
++			output_get_active_workspace(ws->output) != ws ||
++			ws->output->current.active_workspace != ws || !view_is_visible(con->view)) {
++		return "views";
++	}
++	struct sway_workspace *parked = workspace_by_name("9001");
++	if (!parked || strcmp(parked->name, "9001") || parked->node.destroying ||
++			parked->output != ws->output || parked->current.output != ws->output ||
++			workspace_is_visible(parked)) {
++		return "views";
++	}
++	struct views home = { .nav = nav, .parked = parked };
++	workspace_for_each_container(parked, check_view, &home);
++	return home.launcher == 1 && !home.game && !home.other ? NULL : "views";
++}
++
++static void cancel_touch(struct navigation *nav) {
++	if (!nav->touch_device) {
++		return;
++	}
++	nav->touch_device = NULL;
++	struct wlr_seat *seat = nav->seat->wlr_seat;
++	struct wlr_seat_client *client =
++		wlr_seat_client_for_wl_client(seat, wl_resource_get_client(nav->resource));
++	if (client) {
++		wlr_seat_touch_notify_cancel(seat, client);
++	}
 +}
 +
 +static void finish(struct navigation *nav, bool revoke) {
@@ -330,15 +423,32 @@ new file mode 100644
 +		return;
 +	}
 +	active = NULL;
++	cancel_touch(nav);
++	wl_list_remove(&nav->game_destroy.link);
++	nav->game = NULL;
 +	wl_list_remove(&nav->focus.link);
 +	wl_list_remove(&nav->destroy.link);
 +	if (revoke && !nav->revoked) {
 +		aurora_odin_menu_v1_send_revoked(nav->resource);
 +	}
++	if (!nav->seat_dying) {
++		struct sway_seat_device *dev;
++		wl_list_for_each(dev, &nav->seat->devices, link) {
++			if (dev->odin_tablet_deferred) {
++				dev->odin_tablet_deferred = false;
++				seat_configure_device(nav->seat, dev->input_device);
++			}
++		}
++	}
 +}
 +
 +static void lose_focus(struct wl_listener *listener, void *data) {
 +	struct navigation *nav = wl_container_of(listener, nav, focus);
++	finish(nav, true);
++}
++
++static void lose_game(struct wl_listener *listener, void *data) {
++	struct navigation *nav = wl_container_of(listener, nav, game_destroy);
 +	finish(nav, true);
 +}
 +
@@ -358,8 +468,205 @@ new file mode 100644
 +static void revoke_menu(void) {
 +	if (!active->revoked) {
 +		active->revoked = true;
++		cancel_touch(active);
 +		aurora_odin_menu_v1_send_revoked(active->resource);
 +	}
++}
++
++bool odin_menu_shields(struct sway_seat *seat) {
++	if (!active || active->seat != seat) {
++		return false;
++	}
++	if (server.session_lock.lock || seat->focused_layer ||
++			seat->wlr_seat->keyboard_state.focused_surface != active->game) {
++		finish(active, true);
++		return false; // never steal fresh input from the lock or a different seat owner
++	}
++	return true;
++}
++
++bool odin_menu_accepts(struct sway_seat *seat, struct wlr_surface *surface) {
++	if (!odin_menu_shields(seat)) {
++		return true; // no custom routing
++	}
++	if (active->revoked || !active->mapped || !surface ||
++			surface != active->layer->layer_surface->surface) {
++		return false;
++	}
++	if (active->layer->layer_surface->current.keyboard_interactive !=
++			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE || ineligible(active)) {
++		revoke_menu();
++		return false;
++	}
++	return seat_is_input_allowed(seat, surface);
++}
++
++bool odin_menu_defer_tablet(struct sway_seat_device *dev) {
++	if (!odin_menu_shields(dev->sway_seat)) {
++		return false;
++	}
++	// A tablet/pad can deliver directly, outside cursor pointer routing.
++	// Do not attach a newly hot-plugged one during this grant. Never detach
++	// or change an existing tool; acquisition rejects those seats outright.
++	dev->odin_tablet_deferred = true;
++	revoke_menu();
++	return true;
++}
++
++static void refresh_drain(struct sway_seat *seat);
++
++void odin_menu_forget_device(struct sway_seat_device *dev) {
++	if (active && active->seat == dev->sway_seat &&
++			active->touch_device == dev->input_device->wlr_device) {
++		cancel_touch(active);
++	}
++	// No retained device or input identifier survives disconnection.
++	memset(&dev->odin_inputs, 0, sizeof(dev->odin_inputs));
++	refresh_drain(dev->sway_seat);
++}
++
++void odin_menu_forget_seat(struct sway_seat *seat) {
++	if (active && active->seat == seat) {
++		active->seat_dying = true;
++		finish(active, true);
++	}
++}
++
++static struct odin_streams *streams(struct sway_seat *seat, struct wlr_input_device *device) {
++	struct sway_seat_device *dev;
++	wl_list_for_each(dev, &seat->devices, link) {
++		if (dev->input_device->wlr_device == device) {
++			return &dev->odin_inputs;
++		}
++	}
++	return &seat->odin_synthetic; // swaymsg or keyboard-group pointer emulation
++}
++
++static bool withheld_button(const struct odin_streams *s) {
++	if (s->excess[ODIN_BUTTON] && s->excess_swallowed[ODIN_BUTTON]) {
++		return true;
++	}
++	for (size_t i = 0; i < s->count; ++i) {
++		if (s->held[i].kind == ODIN_BUTTON && s->held[i].swallowed) {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool odin_menu_pointer_drain(struct sway_seat *seat, struct wlr_input_device *device) {
++	return seat->odin_check_drain && withheld_button(streams(seat, device));
++}
++
++static void refresh_drain(struct sway_seat *seat) {
++	if (!seat->odin_check_drain || withheld_button(&seat->odin_synthetic)) {
++		return;
++	}
++	struct sway_seat_device *dev;
++	wl_list_for_each(dev, &seat->devices, link) {
++		if (withheld_button(&dev->odin_inputs)) {
++			return;
++		}
++	}
++	seat->odin_check_drain = false;
++}
++
++bool odin_menu_input(struct sway_seat *seat, struct wlr_input_device *device,
++		enum odin_stream_kind kind, uint32_t code, enum odin_edge edge) {
++	if (!enabled) {
++		return false;
++	}
++	bool menu = odin_menu_shields(seat);
++	if (menu && edge == ODIN_BEGIN && kind == ODIN_BUTTON) {
++		seat->odin_check_drain = true;
++	}
++	struct odin_streams *s = streams(seat, device);
++	for (size_t i = 0; i < s->count; ++i) {
++		if (s->held[i].kind != (uint32_t)kind || s->held[i].code != code) {
++			continue;
++		}
++		bool swallowed = s->held[i].swallowed;
++		if (edge == ODIN_END) {
++			s->held[i] = s->held[--s->count];
++			if (kind == ODIN_BUTTON && swallowed) {
++				refresh_drain(seat);
++			}
++		}
++		return swallowed;
++	}
++	if (s->excess[kind] || (edge == ODIN_BEGIN &&
++			s->count == sizeof(s->held) / sizeof(s->held[0]))) {
++		// More simultaneous inputs than fit: keep this family in one
++		// domain until neutral; it cannot span a new grant (all_up).
++		if (edge == ODIN_BEGIN) {
++			if (!s->excess[kind]) {
++				s->excess_swallowed[kind] = menu;
++			}
++			++s->excess[kind];
++		} else if (edge == ODIN_END) {
++			--s->excess[kind];
++			if (kind == ODIN_BUTTON) {
++				refresh_drain(seat);
++			}
++		}
++		return s->excess_swallowed[kind];
++	}
++	if (edge == ODIN_BEGIN) {
++		s->held[s->count].kind = kind;
++		s->held[s->count].code = code;
++		s->held[s->count++].swallowed = menu;
++	}
++	return menu;
++}
++
++bool odin_menu_touch(struct sway_seat *seat, struct wlr_input_device *device,
++		int32_t id, enum odin_edge edge, bool cancel, uint32_t time, double x, double y) {
++	if (!odin_menu_input(seat, device, ODIN_TOUCH, (uint32_t)id, edge)) {
++		return false;
++	}
++	if (!active || active->seat != seat || active->revoked || !active->mapped) {
++		return true;
++	}
++	struct wlr_seat *wlr = seat->wlr_seat;
++	if (!odin_menu_accepts(seat, active->layer->layer_surface->surface)) {
++		return true;
++	}
++	if (edge != ODIN_BEGIN && (active->touch_device != device || active->touch_id != id)) {
++		return true;
++	}
++	if (edge == ODIN_END) {
++		if (cancel) {
++			cancel_touch(active);
++		} else {
++			active->touch_device = NULL;
++			wlr_seat_touch_notify_up(wlr, time, id);
++			wlr_seat_touch_notify_frame(wlr);
++		}
++		return true;
++	}
++	double lx, ly, sx, sy;
++	struct wlr_surface *hit = NULL;
++	wlr_cursor_absolute_to_layout_coords(seat->cursor->cursor, device, x, y, &lx, &ly);
++	node_at_coords(seat, lx, ly, &hit, &sx, &sy);
++	if (hit != active->layer->layer_surface->surface || !wlr_surface_accepts_touch(hit, wlr)) {
++		if (edge == ODIN_UPDATE) {
++			cancel_touch(active); // the original touch never migrates to the game
++		}
++		return true;
++	}
++	if (edge == ODIN_BEGIN) {
++		if (!active->touch_device && !wlr_seat_touch_get_point(wlr, id) &&
++				wlr_seat_touch_notify_down(wlr, hit, time, id, sx, sy)) {
++			active->touch_device = device;
++			active->touch_id = id;
++		}
++	} else {
++		struct wlr_touch_point *point = wlr_seat_touch_get_point(wlr, id);
++		if (point && point->surface == hit) {
++			wlr_seat_touch_notify_motion(wlr, time, id, sx, sy);
++		}
++	}
++	return true;
 +}
 +
 +void odin_menu_map(struct sway_layer_surface *layer) {
@@ -510,6 +817,9 @@ new file mode 100644
 +		reason = "scope";
 +		goto deny;
 +	}
++	nav->seat->odin_check_drain = false; // all_up proved there are no tails
++	nav->game_destroy.notify = lose_game;
++	wl_signal_add(&nav->game->events.destroy, &nav->game_destroy);
 +	nav->focus.notify = lose_focus;
 +	nav->destroy.notify = lose_seat;
 +	wl_signal_add(&nav->seat->wlr_seat->keyboard_state.events.focus_change, &nav->focus);
@@ -559,7 +869,311 @@ new file mode 100644
 +	if (enable && strcmp(enable, "1") == 0 && exe && exe[0] == '/' &&
 +			stat(exe, &launcher) == 0 && S_ISREG(launcher.st_mode) &&
 +			(launcher.st_mode & 0111) && !(launcher.st_mode & 0022)) {
-+		(void)wl_global_create(display, &aurora_odin_menu_v1_interface,
-+			1, NULL, bind_menu);
++		enabled = wl_global_create(display, &aurora_odin_menu_v1_interface,
++			1, NULL, bind_menu) != NULL;
 +	}
 +}
+diff --git a/include/sway/input/seat.h b/include/sway/input/seat.h
+--- a/include/sway/input/seat.h
++++ b/include/sway/input/seat.h
+@@ -55,7 +55,18 @@
+ 	bool allow_set_cursor;
+ };
+ 
++// Per seat/device: mirrored stream starts for admission and exact release drains.
++struct odin_streams {
++	struct { uint32_t kind, code; bool swallowed; } held[32];
++	size_t count;
++	// Non-recorded excess in the same device/family drains to neutral.
++	size_t excess[3];
++	bool excess_swallowed[3];
++};
++
+ struct sway_seat_device {
++	struct odin_streams odin_inputs;
++	bool odin_tablet_deferred;
+ 	struct sway_seat *sway_seat;
+ 	struct sway_input_device *input_device;
+ 	struct sway_keyboard *keyboard;
+@@ -81,6 +92,8 @@
+ };
+ 
+ struct sway_seat {
++	struct odin_streams odin_synthetic;
++	bool odin_check_drain;
+ 	struct wlr_seat *wlr_seat;
+ 	struct sway_cursor *cursor;
+ 
+diff --git a/sway/input/seat.c b/sway/input/seat.c
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -19,6 +19,7 @@
+ #include "sway/config.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/input/cursor.h"
++#include "sway/odin_menu.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/libinput.h"
+@@ -40,6 +41,7 @@
+ 		return;
+ 	}
+ 
++	odin_menu_forget_device(seat_device);
+ 	sway_keyboard_destroy(seat_device->keyboard);
+ 	sway_tablet_destroy(seat_device->tablet);
+ 	sway_tablet_pad_destroy(seat_device->tablet_pad);
+@@ -73,6 +75,7 @@
+ static void handle_seat_destroy(struct wl_listener *listener, void *data) {
+ 	struct sway_seat *seat = wl_container_of(listener, seat, destroy);
+ 
++	odin_menu_forget_seat(seat);
+ 	if (seat == config->handler_context.seat) {
+ 		config->handler_context.seat = input_manager_get_default_seat();
+ 	}
+@@ -878,9 +881,15 @@
+ 			seat_configure_touch(seat, seat_device);
+ 			break;
+ 		case WLR_INPUT_DEVICE_TABLET:
++			if (odin_menu_defer_tablet(seat_device)) {
++				return;
++			}
+ 			seat_configure_tablet_tool(seat, seat_device);
+ 			break;
+ 		case WLR_INPUT_DEVICE_TABLET_PAD:
++			if (odin_menu_defer_tablet(seat_device)) {
++				return;
++			}
+ 			seat_configure_tablet_pad(seat, seat_device);
+ 			break;
+ 	}
+diff --git a/sway/input/seatop_default.c b/sway/input/seatop_default.c
+--- a/sway/input/seatop_default.c
++++ b/sway/input/seatop_default.c
+@@ -7,6 +7,7 @@
+ #include "gesture.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
++#include "sway/odin_menu.h"
+ #include "sway/input/seat.h"
+ #include "sway/input/tablet.h"
+ #include "sway/layers.h"
+@@ -1110,6 +1111,9 @@
+ 	e->previous_node = node_at_coords(seat,
+ 			cursor->cursor->x, cursor->cursor->y, &surface, &sx, &sy);
+ 
++	if (!odin_menu_accepts(seat, surface)) {
++		return; // map/rebase is not necessarily a hardware event
++	}
+ 	if (surface) {
+ 		if (seat_is_input_allowed(seat, surface) && !cursor->hidden) {
+ 			wlr_seat_pointer_notify_enter(seat->wlr_seat, surface, sx, sy);
+@@ -1140,6 +1144,10 @@
+ 	.allow_set_cursor = true,
+ };
+ 
++bool odin_menu_default_op(struct sway_seat *seat) {
++	return seat->seatop_impl == &seatop_impl;
++}
++
+ void seatop_begin_default(struct sway_seat *seat) {
+ 	seatop_end(seat);
+ 
+diff --git a/sway/input/cursor.c b/sway/input/cursor.c
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -20,6 +20,7 @@
+ #include "util.h"
+ #include "sway/commands.h"
+ #include "sway/input/cursor.h"
++#include "sway/odin_menu.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/tablet.h"
+ #include "sway/layers.h"
+@@ -290,6 +291,18 @@
+ void pointer_motion(struct sway_cursor *cursor, uint32_t time_msec,
+ 		struct wlr_input_device *device, double dx, double dy,
+ 		double dx_unaccel, double dy_unaccel) {
++	if (odin_menu_pointer_drain(cursor->seat, device)) {
++		return;
++	}
++	if (odin_menu_shields(cursor->seat)) {
++		// Leave LOCKED/CONFINED and ONESHOT state untouched. No relative
++		// event, seatop motion or focus-follows-mouse into the game.
++		if (!cursor->active_constraint && device && device->type == WLR_INPUT_DEVICE_POINTER) {
++			wlr_cursor_move(cursor->cursor, device, dx, dy);
++			cursor_rebase(cursor); // only the mapped, authenticated menu can receive this
++		}
++		return;
++	}
+ 	wlr_relative_pointer_manager_v1_send_relative_motion(
+ 		server.relative_pointer_manager,
+ 		cursor->seat->wlr_seat, (uint64_t)time_msec * 1000,
+@@ -352,6 +365,12 @@
+ void dispatch_cursor_button(struct sway_cursor *cursor,
+ 		struct wlr_input_device *device, uint32_t time_msec, uint32_t button,
+ 		enum wl_pointer_button_state state) {
++	// Physical buttons were recorded before cursor->pressed_button_count.
++	if ((!device || device->type != WLR_INPUT_DEVICE_POINTER) &&
++			odin_menu_input(cursor->seat, device, ODIN_BUTTON, button,
++				state == WL_POINTER_BUTTON_STATE_PRESSED ? ODIN_BEGIN : ODIN_END)) {
++		return;
++	}
+ 	if (time_msec == 0) {
+ 		time_msec = get_current_time_in_msec();
+ 	}
+@@ -362,6 +381,10 @@
+ static void handle_pointer_button(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, button);
+ 	struct wlr_pointer_button_event *event = data;
++	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_BUTTON, event->button,
++			event->state == WL_POINTER_BUTTON_STATE_PRESSED ? ODIN_BEGIN : ODIN_END)) {
++		return; // no wlroots button down, so its real up never reaches a new owner
++	}
+ 
+ 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+ 		cursor->pressed_button_count++;
+@@ -380,6 +403,10 @@
+ 
+ void dispatch_cursor_axis(struct sway_cursor *cursor,
+ 		struct wlr_pointer_axis_event *event) {
++	if (odin_menu_shields(cursor->seat) || odin_menu_pointer_drain(cursor->seat,
++			event->pointer ? &event->pointer->base : NULL)) {
++		return;
++	}
+ 	seatop_pointer_axis(cursor->seat, event);
+ }
+ 
+@@ -392,12 +419,19 @@
+ 
+ static void handle_pointer_frame(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, frame);
++	if (!odin_menu_accepts(cursor->seat, cursor->seat->wlr_seat->pointer_state.focused_surface)) {
++		return;
++	}
+ 	wlr_seat_pointer_notify_frame(cursor->seat->wlr_seat);
+ }
+ 
+ static void handle_touch_down(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, touch_down);
+ 	struct wlr_touch_down_event *event = data;
++	if (odin_menu_touch(cursor->seat, &event->touch->base, event->touch_id,
++			ODIN_BEGIN, false, event->time_msec, event->x, event->y)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
+ 	cursor_hide(cursor);
+ 
+@@ -417,6 +451,10 @@
+ static void handle_touch_up(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, touch_up);
+ 	struct wlr_touch_up_event *event = data;
++	if (odin_menu_touch(cursor->seat, &event->touch->base, event->touch_id,
++			ODIN_END, false, event->time_msec, 0, 0)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+@@ -435,6 +473,10 @@
+ static void handle_touch_cancel(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, touch_cancel);
+ 	struct wlr_touch_cancel_event *event = data;
++	if (odin_menu_touch(cursor->seat, &event->touch->base, event->touch_id,
++			ODIN_END, true, event->time_msec, 0, 0)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+@@ -454,6 +496,10 @@
+ 	struct sway_cursor *cursor =
+ 		wl_container_of(listener, cursor, touch_motion);
+ 	struct wlr_touch_motion_event *event = data;
++	if (odin_menu_touch(cursor->seat, &event->touch->base, event->touch_id,
++			ODIN_UPDATE, false, event->time_msec, event->x, event->y)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+@@ -897,6 +943,9 @@
+ 	struct sway_cursor *cursor = wl_container_of(
+ 			listener, cursor, hold_begin);
+ 	struct wlr_pointer_hold_begin_event *event = data;
++	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_GESTURE, 0, ODIN_BEGIN)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
+ 	seatop_hold_begin(cursor->seat, event);
+ }
+@@ -905,6 +954,9 @@
+ 	struct sway_cursor *cursor = wl_container_of(
+ 			listener, cursor, hold_end);
+ 	struct wlr_pointer_hold_end_event *event = data;
++	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_GESTURE, 0, ODIN_END)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
+ 	seatop_hold_end(cursor->seat, event);
+ }
+@@ -913,6 +965,9 @@
+ 	struct sway_cursor *cursor = wl_container_of(
+ 			listener, cursor, pinch_begin);
+ 	struct wlr_pointer_pinch_begin_event *event = data;
++	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_GESTURE, 1, ODIN_BEGIN)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
+ 	seatop_pinch_begin(cursor->seat, event);
+ }
+@@ -921,6 +976,9 @@
+ 	struct sway_cursor *cursor = wl_container_of(
+ 			listener, cursor, pinch_update);
+ 	struct wlr_pointer_pinch_update_event *event = data;
++	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_GESTURE, 1, ODIN_UPDATE)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
+ 	seatop_pinch_update(cursor->seat, event);
+ }
+@@ -929,6 +987,9 @@
+ 	struct sway_cursor *cursor = wl_container_of(
+ 			listener, cursor, pinch_end);
+ 	struct wlr_pointer_pinch_end_event *event = data;
++	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_GESTURE, 1, ODIN_END)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
+ 	seatop_pinch_end(cursor->seat, event);
+ }
+@@ -937,6 +998,9 @@
+ 	struct sway_cursor *cursor = wl_container_of(
+ 			listener, cursor, swipe_begin);
+ 	struct wlr_pointer_swipe_begin_event *event = data;
++	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_GESTURE, 2, ODIN_BEGIN)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
+ 	seatop_swipe_begin(cursor->seat, event);
+ }
+@@ -945,6 +1009,9 @@
+ 	struct sway_cursor *cursor = wl_container_of(
+ 			listener, cursor, swipe_update);
+ 	struct wlr_pointer_swipe_update_event *event = data;
++	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_GESTURE, 2, ODIN_UPDATE)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
+ 	seatop_swipe_update(cursor->seat, event);
+ }
+@@ -953,6 +1020,9 @@
+ 	struct sway_cursor *cursor = wl_container_of(
+ 			listener, cursor, swipe_end);
+ 	struct wlr_pointer_swipe_end_event *event = data;
++	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_GESTURE, 2, ODIN_END)) {
++		return;
++	}
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
+ 	seatop_swipe_end(cursor->seat, event);
+ }
