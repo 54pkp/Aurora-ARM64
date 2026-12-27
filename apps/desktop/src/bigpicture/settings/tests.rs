@@ -4497,11 +4497,16 @@ fn settings_slim_zero_focus_loss_on_skin_switch_and_section_reentry() {
         let (_clock_sender, clock_receiver) = std::sync::mpsc::channel();
         bp.settings.clock_rx = Some(clock_receiver);
         for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+            // A legacy fixture may publish either context value, but the live
+            // Big Picture frame must republish its canonical SteamGameMode.
             apply_live_skin_with_path(ctx, &mut bp.settings, skin, None);
+            assert_eq!(current_active_skin(ctx, &mut bp.settings), skin);
+            assert_eq!(bp.focus.current, Some(version), "publishing a context must not move focus");
             bp.sync_skin_with_ctx(ctx);
             draw(ctx, app, &mut bp, None, &mut now);
-            assert_eq!(current_active_skin(ctx, &mut bp.settings), skin);
-            assert_eq!(bp.focus.current, Some(version), "both skins must keep the same real status row");
+            assert_eq!(bp.skin.active_skin(), ActiveSkin::SteamGameMode);
+            assert_eq!(current_active_skin(ctx, &mut bp.settings), ActiveSkin::SteamGameMode);
+            assert_eq!(bp.focus.current, Some(version), "normalizing either request must keep the same real status row");
             assert_system_readouts(ctx, app, &mut bp, now);
         }
         draw(ctx, app, &mut bp, Some(Dir::Left), &mut now);

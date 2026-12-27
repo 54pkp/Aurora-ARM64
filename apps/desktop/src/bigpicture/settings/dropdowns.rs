@@ -1228,10 +1228,12 @@ fn w06_cap_display_unknown_backlight_paints_locked_rail_and_visible_reason() {
     let card = Rect::from_min_size(pos2(30.0, 35.0), vec2(450.0, 86.0));
     let slider = WideSlider { kind: WideSliderKind::Brightness, steps: 21, enabled: false };
     let mut track = Rect::NOTHING;
-    let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         track = paint_settings_wide_slider_with_focus(ui.painter(), card, slider, None,
             "Brightness", "", "Backlight unavailable", false, 1.0, true, None);
     });
+    // This shape-only fixture does not submit textures to a renderer.
+    out.textures_delta.clear();
     let geometry = primitives::compute_sp_slider_geometry(track, 0.0, 1.0);
     assert!(geometry.track.is_positive());
     assert!(out.shapes.iter().any(|s| matches!(&s.shape,
