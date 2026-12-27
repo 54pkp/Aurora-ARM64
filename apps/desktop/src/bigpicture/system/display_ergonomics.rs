@@ -321,6 +321,22 @@ impl NightModeSchedule {
         self.end_minute % MINUTES_PER_DAY
     }
 
+    /// Change just the chosen hour; keep both the selected time's minute
+    /// and the opposite endpoint unchanged.
+    pub(crate) const fn with_start_hour(self, hour: u8) -> Self {
+        Self::new(
+            (hour as u16 % 24) * 60 + self.start_minute() % 60,
+            self.end_minute(),
+        )
+    }
+
+    pub(crate) const fn with_end_hour(self, hour: u8) -> Self {
+        Self::new(
+            self.start_minute(),
+            (hour as u16 % 24) * 60 + self.end_minute() % 60,
+        )
+    }
+
     /// Returns `true` if `minute_of_day` (normalized modulo `1440`) falls inside
     /// `start_minute..end_minute`, handling midnight wrap-around cleanly.
     pub(crate) const fn is_active_at(&self, minute_of_day: u16) -> bool {
@@ -1356,6 +1372,50 @@ mod tests {
 }
 
 
+/// Unity leaves the native launcher viewport/DPI scaling in charge. Remember
+/// the previous multiplier separately; don't let a stale lease replace a
+/// manual change made through a different settings surface.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn toggle_responsive_scale(
+    actual: f32,
+    restore: Option<f32>,
+) -> Option<(f32, Option<f32>)> {
+    let valid = |value: f32| (0.85..=1.5).contains(&value);
+    if !valid(actual) {
+        return None;
+    }
+    if actual == 1.0 && let Some(manual) = restore.filter(|value| valid(*value)) {
+        return Some((manual, None));
+    }
+    Some((1.0, Some(actual)))
+}
+
+#[cfg(test)]
+mod w08_responsive_scale_tests {
+    use super::*;
+
+    #[test]
+    fn responsive_override_restores_manual_and_does_not_reuse_stale_baseline() {
+        assert_eq!(toggle_responsive_scale(1.3, None), Some((1.0, Some(1.3))));
+        assert_eq!(toggle_responsive_scale(1.0, Some(1.3)), Some((1.3, None)));
+        assert_eq!(toggle_responsive_scale(1.1, Some(1.3)), Some((1.0, Some(1.1))));
+        assert_eq!(toggle_responsive_scale(f32::NAN, None), None);
+    }
+
+    #[test]
+    fn night_edges_preserve_minutes_and_each_other_across_midnight() {
+        let window = NightModeSchedule::from_hm(22, 37, 6, 19);
+        let later = window.with_start_hour(23);
+        assert_eq!(later.start_minute(), 23 * 60 + 37);
+        assert_eq!(later.end_minute(), 6 * 60 + 19);
+        let updated = later.with_end_hour(8);
+        assert_eq!(updated.start_minute(), 23 * 60 + 37);
+        assert_eq!(updated.end_minute(), 8 * 60 + 19);
+        assert!(updated.is_active_at(0));
+        assert!(!updated.is_active_at(8 * 60 + 19));
+    }
+}
+
 /// Only touch a setting whose last value and connector identity were read back.
 /// Unrecognized values (including an unknown VRR state) are never assumed off.
 #[cfg(any(test, target_os = "linux"))]
@@ -1363,14 +1423,99 @@ pub(crate) mod live_output {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) struct Identity(pub String, pub [String; 3]);
 
+    impl Identity {
+        pub(crate) fn stable_external(&self) -> bool {
+            let serial = self.1[2].trim();
+            super::super::dock_profile::is_external_connector_name(&self.0)
+                && !serial.eq_ignore_ascii_case("unknown")
+                && !serial.eq_ignore_ascii_case("n/a")
+                && serial.bytes().any(|b| b.is_ascii_alphanumeric() && b != b'0')
+        }
+    }
+
+    use super::super::dock_profile::{self, ActiveOutputPlan, ScalingMode};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ImageFilter {
+        Smart,
+        Linear,
+        Nearest,
+    }
+
     #[derive(Clone, Debug)]
     pub(crate) struct Output {
         pub id: Identity,
         pub mode: Option<(u32, u32, u32)>,
         pub scale: Option<f64>,
+        pub scale_filter: Option<ImageFilter>,
         pub rotation: Option<&'static str>,
         pub vrr: Option<bool>,
         pub vrr_capable: bool,
+    }
+
+    impl Output {
+        /// Confirm the numeric scanout scale against the dock writer's
+        /// policy, never a desired value alone. Sway builds that don't
+        /// expose scale_filter still only prove the numeric readback.
+        pub(crate) fn image_scale_for(&self, plan: &ActiveOutputPlan) -> Option<f64> {
+            if !self.id.stable_external() || self.id.0 != plan.connector_id
+                || !matches!(&plan.mode_state, dock_profile::DockMode::Docked { connector_id, .. } if connector_id == &self.id.0)
+            {
+                return None;
+            }
+            let (w, h, mhz) = self.mode?;
+            if (w, h) != (plan.display_mode.width, plan.display_mode.height)
+                || mhz.abs_diff(plan.display_mode.refresh_hz.checked_mul(1_000)?) >= 500
+            {
+                return None;
+            }
+            let (sx, sy) = (
+                f64::from(w) / f64::from(dock_profile::HANDHELD_DEFAULT_WIDTH),
+                f64::from(h) / f64::from(dock_profile::HANDHELD_DEFAULT_HEIGHT),
+            );
+            let (scale, expected_filter) = match plan.scaling {
+                ScalingMode::Auto => (sx.min(sy).round().max(1.0), ImageFilter::Smart),
+                ScalingMode::Native => (1.0, ImageFilter::Nearest),
+                ScalingMode::Integer => (sx.min(sy).floor().max(1.0), ImageFilter::Nearest),
+                ScalingMode::Fit => (sx.min(sy), ImageFilter::Linear),
+                ScalingMode::Fill => (sx.max(sy), ImageFilter::Linear),
+                ScalingMode::Stretch if (sx - sy).abs() < f64::EPSILON => (sx, ImageFilter::Linear),
+                ScalingMode::Stretch => return None,
+            };
+            let actual = self.scale?;
+            let filter_matches = self.scale_filter.is_none_or(|observed| {
+                observed == expected_filter
+                    // This Auto policy always picks an integer factor. Sway
+                    // may report Smart's resolved nearest-neighbor filter.
+                    || (expected_filter == ImageFilter::Smart && observed == ImageFilter::Nearest)
+            });
+            ((actual - scale).abs() <= 1.0 / 120.0 && filter_matches).then_some(actual)
+        }
+
+        pub(crate) fn may_restore_image(&self, previous: &Self, attempted: &ActiveOutputPlan) -> bool {
+            self.id == previous.id
+                && self.mode == previous.mode
+                && (self.same_image_as(previous) || self.image_scale_for(attempted).is_some())
+        }
+
+        pub(crate) fn same_image_as(&self, previous: &Self) -> bool {
+            self.id == previous.id
+                && self.mode.is_some()
+                && self.mode == previous.mode
+                && self.scale.zip(previous.scale).is_some_and(|(a, b)| (a-b).abs() <= 1.0 / 120.0)
+                && self.scale_filter == previous.scale_filter
+        }
+    }
+
+    /// A duplicate connector name cannot safely identify the target even
+    /// when one of the entries happens to match the previous EDID.
+    pub(crate) fn unique_image_output<'a>(outputs: &'a [Output], id: &Identity) -> Option<&'a Output> {
+        if !id.stable_external() {
+            return None;
+        }
+        let mut candidates = outputs.iter().filter(|out| out.id.0 == id.0);
+        let found = candidates.next()?;
+        (&found.id == id && candidates.next().is_none()).then_some(found)
     }
 
     pub(crate) const ROTATIONS: [&str; 4] = ["normal", "90", "180", "270"];
@@ -1387,6 +1532,12 @@ pub(crate) mod live_output {
                 id: Identity(name.into(), ["make", "model", "serial"].map(|key| o[key].as_str().unwrap_or("").to_owned())),
                 mode: number("width").zip(number("height")).zip(number("refresh")).map(|((w,h),r)| (w,h,r)),
                 scale: o["scale"].as_f64().filter(|s| s.is_finite() && *s > 0.0),
+                scale_filter: match o["scale_filter"].as_str() {
+                    Some("smart") => Some(ImageFilter::Smart),
+                    Some("linear") => Some(ImageFilter::Linear),
+                    Some("nearest") => Some(ImageFilter::Nearest),
+                    _ => None,
+                },
                 rotation: ROTATIONS.iter().copied().find(|r| Some(*r) == o["transform"].as_str()),
                 vrr_capable: o["adaptive_sync_status"].as_str() == Some("enabled")
                     || o["adaptive_sync_supported"].as_bool() == Some(true) || o["vrr_capable"].as_bool() == Some(true),
@@ -1486,6 +1637,51 @@ pub(crate) mod live_output {
             assert_eq!(rows[1].vrr,Some(false));
             assert!(!rows[1].vrr_capable); // disabled is not capability evidence
         }
+        #[test]
+        fn w08_external_image_readback_uses_live_mode_scale_and_available_filter() {
+            let fixture = |name: &str, serial: &str, scale: f64, filter: Option<&str>| {
+                serde_json::json!({"name":name,"serial":serial,"active":true,
+                    "current_mode":{"width":3840,"height":2160,"refresh":59940},
+                    "scale":scale,"scale_filter":filter})
+            };
+            let auto = ActiveOutputPlan {
+                mode_state: dock_profile::DockMode::Docked { connector_id: "DP-1".into() },
+                connector_id: "DP-1".into(),
+                display_mode: dock_profile::DisplayMode::new(3840,2160,60),
+                scaling: ScalingMode::Auto,
+                audio_sink: String::new(),
+                auto_hdr_preserved: true,
+            };
+            let id = Identity("DP-1".into(), ["".into(), "".into(), "serial-A".into()]);
+            let correct = fixture("DP-1", "serial-A", 2.0, Some("nearest"));
+            for (sample, expected) in [
+                (correct.clone(), Some(2.0)),
+                (fixture("DP-1", "serial-A", 2.0, None), Some(2.0)),
+                (fixture("DP-1", "serial-A", 2.0, Some("linear")), None),
+                (fixture("DP-1", "serial-A", 1.0, Some("nearest")), None),
+                (fixture("DP-1", "serial-B", 2.0, Some("nearest")), None),
+                (fixture("DSI-1", "serial-A", 2.0, Some("nearest")), None),
+            ] {
+                let outputs = parse(&serde_json::json!([sample]));
+                assert_eq!(unique_image_output(&outputs, &id).and_then(|o| o.image_scale_for(&auto)), expected);
+            }
+            let prior = parse(&serde_json::json!([fixture("DP-1", "serial-A", 1.0, Some("nearest"))]));
+            let applied = parse(&serde_json::json!([correct.clone()]));
+            assert!(applied[0].may_restore_image(&prior[0], &auto));
+            assert!(prior[0].may_restore_image(&prior[0], &auto));
+            let mut third_party = applied[0].clone();
+            third_party.scale = Some(1.75);
+            assert!(!third_party.may_restore_image(&prior[0], &auto));
+            third_party = applied[0].clone();
+            third_party.id.1[2] = "serial-B".into();
+            assert!(!third_party.may_restore_image(&prior[0], &auto));
+            third_party = applied[0].clone();
+            third_party.mode = Some((3840, 2160, 60000));
+            assert!(!third_party.may_restore_image(&prior[0], &auto));
+            let outputs = parse(&serde_json::json!([correct, fixture("DP-1", "serial-B", 2.0, None)]));
+            assert!(unique_image_output(&outputs, &id).is_none());
+        }
+
         #[test]
         fn denied_receipt_after_mutation_restores_and_verifies_prior_value() {
             let old=Property::Rotation("90"); let new=Property::Rotation("normal");

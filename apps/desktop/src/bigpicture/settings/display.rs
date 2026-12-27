@@ -45,6 +45,14 @@ fn night_preview_active(cfg: display_ergonomics::NightModeConfig, minute: impl F
     cfg.enabled && (!cfg.use_schedule || minute().is_some_and(|m| cfg.schedule.is_active_at(m)))
 }
 
+fn night_hour_label(hour_of_day: u8, minute: u8) -> String {
+    if minute == 0 {
+        hour(hour_of_day)
+    } else {
+        format!("{hour_of_day:02}:{minute:02}")
+    }
+}
+
 fn refresh_rate_label(rate: panel_refresh::OdinRefreshRate) -> String {
     t!("{hz} Hz", hz = rate.as_hz())
 }
@@ -418,42 +426,47 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         ),
     ];
     if night_cfg.use_schedule || (steam_skin && !bp.in_game()) {
-        let start_h = (night_cfg.schedule.start_minute() / 60) as u8;
-        let end_h = (night_cfg.schedule.end_minute() / 60) as u8;
+        let (start, end) = (night_cfg.schedule.start_minute(), night_cfg.schedule.end_minute());
+        let (start_h, end_h) = ((start / 60) as u8, (end / 60) as u8);
+        let (start_m, end_m) = ((start % 60) as u8, (end % 60) as u8);
         out.push(choice(
             "disp-night-from",
             t!("From"),
             t!("Night Mode Schedule"),
-            hour(start_h),
+            night_hour_label(start_h, start_m),
             !night_cfg.use_schedule || start_h == 0,
             !night_cfg.use_schedule || start_h == 23,
-            menu_step((0u8..24).map(hour), Some(start_h as usize), |bp, f, ctx, change| {
-                if !bp.settings.night_mode.use_schedule { return; }
-                let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as usize;
-                let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as u8;
-                let next_start = change.index(24, cur_start) as u8;
-                edit_display_color(&mut bp.settings, ctx, f.actions, |_, night| {
-                    night.schedule =
-                    display_ergonomics::NightModeSchedule::from_hm(next_start, 0, cur_end, 0);
-                });
+            menu_step((0u8..24).map(|h| night_hour_label(h, start_m)), Some(start_h as usize), |bp, f, ctx, change| {
+                if !bp.settings.night_mode.use_schedule || !crate::bigpicture::handoff::focused(ctx) {
+                    return;
+                }
+                let current = (bp.settings.night_mode.schedule.start_minute() / 60) as usize;
+                let next = change.index(24, current) as u8;
+                if usize::from(next) != current {
+                    edit_display_color(&mut bp.settings, ctx, f.actions, |_, night| {
+                        night.schedule = night.schedule.with_start_hour(next);
+                    });
+                }
             }),
         ));
         out.push(choice(
             "disp-night-to",
             t!("To"),
             t!("Night Mode Schedule"),
-            hour(end_h),
+            night_hour_label(end_h, end_m),
             !night_cfg.use_schedule || end_h == 0,
             !night_cfg.use_schedule || end_h == 23,
-            menu_step((0u8..24).map(hour), Some(end_h as usize), |bp, f, ctx, change| {
-                if !bp.settings.night_mode.use_schedule { return; }
-                let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as u8;
-                let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as usize;
-                let next_end = change.index(24, cur_end) as u8;
-                edit_display_color(&mut bp.settings, ctx, f.actions, |_, night| {
-                    night.schedule =
-                    display_ergonomics::NightModeSchedule::from_hm(cur_start, 0, next_end, 0);
-                });
+            menu_step((0u8..24).map(|h| night_hour_label(h, end_m)), Some(end_h as usize), |bp, f, ctx, change| {
+                if !bp.settings.night_mode.use_schedule || !crate::bigpicture::handoff::focused(ctx) {
+                    return;
+                }
+                let current = (bp.settings.night_mode.schedule.end_minute() / 60) as usize;
+                let next = change.index(24, current) as u8;
+                if usize::from(next) != current {
+                    edit_display_color(&mut bp.settings, ctx, f.actions, |_, night| {
+                        night.schedule = night.schedule.with_end_hour(next);
+                    });
+                }
             }),
         ));
     }
@@ -555,6 +568,17 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     #[cfg(target_os = "linux")]
     if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
         live_output_rows(&mut out, f, ctx);
+        if steam_skin {
+            // Having a writable backlight does not establish that Aurora can
+            // observe ambient light. Keep manual levels usable until an
+            // actual sensor source is integrated and verified.
+            out.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"),
+                t!("Ambient light sensor not verified"), false, false, act(|_, _, _| {})));
+            out.push(responsive_ui_row(f, ctx));
+            if let Some(row) = automatic_image_row(&plan, f, ctx) {
+                out.push(row);
+            }
+        }
     }
     if !bp.in_game() {
         out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution));
@@ -566,6 +590,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             overview
         } else {
             let scale = accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, true).remove(0);
+            #[cfg(target_os = "linux")]
+            let scale = if !f.app.demo && dock_profile::live_dock_session() && responsive_ui_active(f, ctx) {
+                interlock_manual_scale(scale)
+            } else {
+                scale
+            };
             steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
                 !bp.settings.display_hdr_protected(), vib_idx, temp_idx, night_temp_idx)
         }
@@ -743,6 +773,65 @@ pub(super) fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row
     rows
 }
 
+#[cfg(target_os = "linux")]
+const UI_SCALE_RESTORE: &str = "w08-display-ui-scale-restore";
+
+#[cfg(target_os = "linux")]
+fn responsive_ui_active(f: &Frame, ctx: &egui::Context) -> bool {
+    f.app.prefs.bigpicture_scale == 1.0
+        && ctx.data(|d| d.get_temp::<f32>(Id::unique(UI_SCALE_RESTORE))).is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn responsive_ui_row(f: &Frame, ctx: &egui::Context) -> Row {
+    let active = responsive_ui_active(f, ctx);
+    let note = if active {
+        t!("Responsive launcher scale: {scale}×. Turn off to restore the previous manual scale.",
+            scale = format!("{:.2}", f.s))
+    } else {
+        t!("Use the launcher's responsive scale for the current display.").to_owned()
+    };
+    toggle("disp-auto-ui-scale", t!("Automatically Scale User Interface"), &note, active,
+        act(move |bp, f, ctx| {
+            if f.app.demo || bp.in_game() || !dock_profile::live_dock_session()
+                || !crate::bigpicture::handoff::focused(ctx) || responsive_ui_active(f, ctx) != active
+            {
+                return;
+            }
+            let key = Id::unique(UI_SCALE_RESTORE);
+            let restore = ctx.data(|d| d.get_temp::<f32>(key));
+            let Some((effective, restore)) = display_ergonomics::toggle_responsive_scale(
+                f.app.prefs.bigpicture_scale, restore,
+            ) else { return; };
+            f.app.prefs.bigpicture_scale = effective;
+            ctx.data_mut(|d| {
+                if let Some(value) = restore { d.insert_temp(key, value); }
+                else { d.remove::<f32>(key); }
+            });
+            // The launcher consumes this multiplier in its next draw. Do not
+            // change DPI, magnifier, saved accessibility or compositor scale.
+            let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
+                ctx, &f.app.prefs, &bp.settings.accessibility_cfg,
+            );
+            ctx.request_repaint();
+        }))
+}
+
+#[cfg(target_os = "linux")]
+fn interlock_manual_scale(mut row: Row) -> Row {
+    if let Row::Choice { note, step, at_start, at_end, wide_slider, .. } = &mut row {
+        *note = t!("Turn off automatic UI scaling to select a manual scale.").into();
+        *at_start = true;
+        *at_end = true;
+        step.menu = None;
+        step.run = Box::new(|_, _, _, _| {});
+        if let Some(slider) = wide_slider {
+            slider.enabled = false;
+        }
+    }
+    row
+}
+
 /// Project the launcher-only Display inventory. Keep the existing effects and
 /// saved values; unsupported hardware or automatic scaling is explicitly disabled.
 fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_editable: bool,
@@ -752,11 +841,18 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
     let mut night = Vec::new();
     let mut colors = Vec::new();
     let mut advanced = Vec::new();
+    let mut adaptive_brightness = None;
+    let mut auto_ui = None;
+    let mut auto_image = None;
     for mut row in rows {
         if let Row::Choice { key, label, note, step, at_start, at_end, .. } = &mut row {
             if matches!(key.as_str(), "disp-night-from" | "disp-night-to") {
                 note.clear();
-                if !sdr_editable { *at_start = true; *at_end = true; }
+                if !sdr_editable || (*at_start && *at_end) {
+                    *at_start = true;
+                    *at_end = true;
+                    step.menu = None;
+                }
             }
             let range = match key.as_str() {
                 "disp-vibrancy" => Some((WideSliderKind::ColorVibrance, vib_idx, DISPLAY_VIBRANCY_STEPS.len())),
@@ -772,6 +868,9 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
                 // The real setters accept absolute selections, including large
                 // jumps from the track. Reuse edit_display_color and its guards.
                 step.run = Box::new(move |bp, f, ctx, change| {
+                    if kind == WideSliderKind::NightWarmth && !crate::bigpicture::handoff::focused(ctx) {
+                        return;
+                    }
                     let idx = change.index(steps, index);
                     if idx == index { return; }
                     edit_display_color(&mut bp.settings, ctx, f.actions, |engine, night| {
@@ -792,6 +891,9 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
         let color_group_member = display_color_group_member(&row);
         match &mut row {
             Row::Choice { key, .. } if key == "disp-brightness" => brightness.push(row),
+            Row::Toggle { key, .. } if key == "disp-adaptive-brightness" => adaptive_brightness = Some(row),
+            Row::Toggle { key, .. } if key == "disp-auto-ui-scale" => auto_ui = Some(row),
+            Row::Toggle { key, .. } if key == "disp-auto-image-scale" => auto_image = Some(row),
             Row::Toggle { key, note, .. } if key == "disp-auto-resolution" => {
                 note.clear();
                 resolution.push(row);
@@ -816,8 +918,10 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
     }
     // Keep native locked controls in place, with an explanation visible without hover.
     let unsupported = t!("Not supported on this device");
-    brightness.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"),
-        unsupported, false, false, act(|_, _, _| {})));
+    brightness.push(adaptive_brightness.unwrap_or_else(|| toggle_enabled(
+        "disp-adaptive-brightness", t!("Enable Adaptive Brightness"),
+        unsupported, false, false, act(|_, _, _| {}),
+    )));
     // The actual color editor remains reachable. Its additional read-only
     // route is inserted by settings_pages.rs and should move to Advanced.
     brightness.push(action_row(DISPLAY_COLOR_DISCLOSURE, "",
@@ -830,10 +934,14 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
         brightness.extend(colors);
     }
     brightness.extend(resolution);
-    brightness.push(toggle_enabled("disp-auto-ui-scale", t!("Automatically Scale User Interface"),
-        unsupported, false, false, act(|_, _, _| {})));
-    brightness.push(toggle_enabled("disp-auto-image-scale", t!("Automatically Scale Image"),
-        unsupported, false, false, act(|_, _, _| {})));
+    brightness.push(auto_ui.unwrap_or_else(|| toggle_enabled(
+        "disp-auto-ui-scale", t!("Automatically Scale User Interface"),
+        unsupported, false, false, act(|_, _, _| {}),
+    )));
+    brightness.push(auto_image.unwrap_or_else(|| toggle_enabled(
+        "disp-auto-image-scale", t!("Automatically Scale Image"),
+        unsupported, false, false, act(|_, _, _| {}),
+    )));
     brightness.push(scale);
     night.sort_by_key(|row| match row {
         Row::Toggle { key, .. } if key == "disp-night-use-schedule" => 0,
@@ -1177,6 +1285,11 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
     use display_ergonomics::live_output;
     let key = Id::unique("display-live-output-snapshot");
     let start = ctx.data_mut(|d| {
+        // Keep output snapshots and explicit VRR/rotation changes outside the
+        // image policy's apply/readback window.
+        if d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)) == Some(true) {
+            return false;
+        }
         let cache = d.get_temp_mut_or_default::<OutputCache>(key);
         if cache.pending || (change.is_none() && cache.at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))) {
             return false;
@@ -1244,8 +1357,101 @@ fn live_output_rows(rows: &mut Vec<Row>, f: &mut Frame, ctx: &egui::Context) {
     }
 }
 
+#[cfg(target_os = "linux")]
+const IMAGE_POLICY_BUSY: &str = "w08-image-policy-busy";
+
+#[cfg(target_os = "linux")]
+const IMAGE_MANUAL_BASELINES: &str = "w08-image-policy-manual-baselines";
+
+#[cfg(target_os = "linux")]
+type ImageManualBaselines = Vec<(display_ergonomics::live_output::Identity, dock_profile::ScalingMode)>;
+
+#[cfg(target_os = "linux")]
+struct ImageModeEdit {
+    previous: dock_profile::ActiveOutputPlan,
+    observed: display_ergonomics::live_output::Output,
+    next: dock_profile::ScalingMode,
+}
+
+#[cfg(target_os = "linux")]
+fn image_route_confirmed(plan: &dock_profile::ActiveOutputPlan, receipt: &dock_profile::DockReceipt) -> bool {
+    receipt.requested.as_ref() == Some(plan)
+        && receipt.detail.strip_prefix(plan.connector_id.as_str()).is_some_and(|tail| tail.starts_with(':'))
+        && !saved_display::dock_save_failed(&receipt.detail)
+}
+
+#[cfg(target_os = "linux")]
+fn automatic_image_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &egui::Context) -> Option<Row> {
+    use display_ergonomics::live_output::unique_image_output;
+    use dock_profile::ScalingMode;
+    if !matches!(plan.mode_state, dock_profile::DockMode::Docked { .. }) {
+        return None;
+    }
+    let snapshot = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
+    let busy = ctx.data(|d| d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY))) == Some(true)
+        || snapshot.as_ref().is_some_and(|cache| cache.pending);
+    let confirmed = snapshot
+        .filter(|cache| cache.at.is_some_and(|at| at.elapsed() <= Duration::from_secs(8)))
+        .filter(|_| image_route_confirmed(plan, &dock_profile::dock_receipt()))
+        .and_then(|cache| {
+            let id = &cache.outputs.iter().find(|out| out.id.0 == plan.connector_id)?.id;
+            let observed = unique_image_output(&cache.outputs, id)?;
+            Some((observed.clone(), observed.image_scale_for(plan)?))
+        });
+    let label = t!("Automatically Scale Image");
+    let key = "disp-auto-image-scale";
+    let Some((observed, scale)) = confirmed else {
+        return Some(toggle_enabled(key, label, &t!("External display scale not confirmed"),
+            false, false, act(|_, _, _| {})));
+    };
+    let automatic = plan.scaling == ScalingMode::Auto;
+    let previous = plan.clone();
+    let saved = ctx.data(|d| d.get_temp::<ImageManualBaselines>(Id::unique(IMAGE_MANUAL_BASELINES)))
+        .and_then(|entries| entries.into_iter().find(|(id, _)| id == &observed.id))
+        .map(|(_, mode)| mode);
+    let next = if automatic { saved.unwrap_or(ScalingMode::Native) } else { ScalingMode::Auto };
+    let note = if busy {
+        t!("Display update in progress; try again.").to_owned()
+    } else {
+        let mut note = t!("Sway scale: {scale}×.", scale = format!("{scale:.2}"));
+        if observed.scale_filter.is_none() {
+            note.push(' ');
+            note.push_str(t!("Filter readback unavailable."));
+        }
+        if automatic {
+            note.push(' ');
+            note.push_str(&t!("Turning off selects {mode}.", mode = dock_scaling_label(next)));
+        }
+        note
+    };
+    Some(toggle_enabled(key, label, &note, automatic, !busy && !f.app.demo,
+        act(move |bp, f, ctx| {
+            if f.app.demo || bp.in_game() || !dock_profile::live_dock_session()
+                || !crate::bigpicture::handoff::focused(ctx)
+            {
+                return;
+            }
+            if ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")))
+                .is_none_or(|cache| cache.pending)
+            {
+                f_busy_notice(ctx);
+                return;
+            }
+            let edit = dock_profile::DockEdit::Scale(observed.id.0.clone(), next);
+            queue_external_edit_inner(bp, f, ctx, edit, Some(ImageModeEdit { previous, observed, next }));
+        })))
+}
+
 #[cfg(target_os="linux")]
 fn queue_external_edit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit: dock_profile::DockEdit) {
+    queue_external_edit_inner(bp, f, ctx, edit, None);
+}
+
+#[cfg(target_os = "linux")]
+fn queue_external_edit_inner(
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit: dock_profile::DockEdit,
+    image: Option<ImageModeEdit>,
+) {
     // Keep one owner of apply/readback/rollback. A previous click must not
     // restore its old settings over a newer edit for the same connector.
     static APPLYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1254,6 +1460,9 @@ fn queue_external_edit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit
         f_busy_notice(ctx);
         return;
     }
+    if image.is_some() {
+        ctx.data_mut(|d| d.insert_temp(Id::unique(IMAGE_POLICY_BUSY), true));
+    }
     let (tx,rx)=std::sync::mpsc::channel();
     bp.settings.dock_revision=bp.settings.dock_revision.wrapping_add(1);
     let rev=bp.settings.dock_revision;
@@ -1261,12 +1470,79 @@ fn queue_external_edit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit
     bp.settings.dock_rx=Some(rx);
     let ctx=ctx.clone();
     f.app._rt.spawn_blocking(move || {
-        use display_ergonomics::live_output::snapshot;
+        use display_ergonomics::live_output::{snapshot, unique_image_output};
         let id=match &edit {
             dock_profile::DockEdit::Mode(id,_) | dock_profile::DockEdit::Scale(id,_) => id.clone()
         };
-        let previous=dock_profile::DockStateMachine::load_from_disk().active_plan().clone();
-        let before=snapshot().into_iter().find(|out|out.id.0==id);
+        let persisted = dock_profile::DockStateMachine::load_from_disk();
+        let previous = persisted.active_plan().clone();
+        let outputs = snapshot();
+        if let Some(image) = image {
+            let mut notice = None;
+            let mut result = (persisted, Vec::new());
+            let old = unique_image_output(&outputs, &image.observed.id)
+                .filter(|out| out.same_image_as(&image.observed) && out.image_scale_for(&previous).is_some());
+            if previous != image.previous || old.is_none() || !image_route_confirmed(&previous, &dock_profile::dock_receipt()) {
+                notice = Some(t!("External display changed; no image scaling setting was applied.").to_owned());
+            } else if let Some(old) = old {
+                let mut expected = previous.clone();
+                expected.scaling = image.next;
+                dock_profile::enqueue_dock_edit(edit);
+                result = dock_profile::refresh_dock_linux();
+                let receipt = dock_profile::dock_receipt();
+                let after = snapshot();
+                let seen = unique_image_output(&after, &old.id);
+                if result.0.active_plan() == &expected && image_route_confirmed(&expected, &receipt)
+                    && seen.is_some_and(|out| out.mode == old.mode && out.image_scale_for(&expected).is_some())
+                {
+                    if image.next == dock_profile::ScalingMode::Auto {
+                        ctx.data_mut(|d| {
+                            let manual = d.get_temp_mut_or_default::<ImageManualBaselines>(Id::unique(IMAGE_MANUAL_BASELINES));
+                            manual.retain(|(id, _)| id != &old.id);
+                            if manual.len() >= 8 { manual.remove(0); }
+                            manual.push((old.id.clone(), previous.scaling));
+                        });
+                    }
+                } else {
+                    // The dock worker remains the only writer. If the same
+                    // monitor is gone or its mode/scale drifted to a third
+                    // value, don't restore a stale preference onto it.
+                    let mut restored = false;
+                    if seen.is_some_and(|out| out.may_restore_image(old, &expected))
+                        && receipt.requested.as_ref() == Some(&expected)
+                    {
+                        dock_profile::enqueue_dock_edit(dock_profile::DockEdit::Scale(id, previous.scaling));
+                        result = dock_profile::refresh_dock_linux();
+                        let rollback_outputs = snapshot();
+                        restored = result.0.active_plan() == &previous
+                            && image_route_confirmed(&previous, &dock_profile::dock_receipt())
+                            && unique_image_output(&rollback_outputs, &old.id)
+                                .is_some_and(|out| out.same_image_as(old));
+                    }
+                    notice = Some(format!("{} ({})", if restored {
+                        t!("Image scaling failed; previous setting restored.")
+                    } else {
+                        t!("Image scaling failed; previous setting could not be verified.")
+                    }, receipt.detail));
+                }
+            }
+            let _ = tx.send((rev, result.0, result.1));
+            ctx.data_mut(|d| {
+                d.remove::<bool>(Id::unique(IMAGE_POLICY_BUSY));
+                // Don't show the old snapshot as applied after the worker
+                // returns. Invalidate the sample and let the normal poll
+                // acquire a new one after publishing this receipt.
+                let cache = d.get_temp_mut_or_default::<OutputCache>(Id::unique("display-live-output-snapshot"));
+                cache.at = None;
+                if let Some(notice) = notice {
+                    d.insert_temp(Id::unique("display-route-notice"), notice);
+                }
+            });
+            APPLYING.store(false, Ordering::Release);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
+        let before=outputs.into_iter().find(|out|out.id.0==id);
         let old_valid=before.as_ref().is_some_and(|out|out.mode.is_some_and(|(w,h,mhz)|
             w==previous.display_mode.width && h==previous.display_mode.height &&
             mhz.abs_diff(previous.display_mode.refresh_hz.saturating_mul(1000))<500)
@@ -1360,6 +1636,10 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                     return;
                 }
                 f.app.prefs.bigpicture_scale = clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
+                // A successful explicit accessibility edit takes ownership
+                // from the launcher-only automatic multiplier.
+                #[cfg(target_os = "linux")]
+                ctx.data_mut(|d| d.remove::<f32>(Id::unique(UI_SCALE_RESTORE)));
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
