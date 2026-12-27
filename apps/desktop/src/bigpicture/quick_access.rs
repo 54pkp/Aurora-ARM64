@@ -69,6 +69,276 @@ mod perf_status;
 
 const OPEN_SECS: f32 = 0.24;
 const STOP_CONFIRM_SECS: f64 = 4.0;
+
+
+// The three surfaces use the same draft and the same observed Link receipt.
+// Nothing writes preference, radio or Steam from the initial row activation.
+pub(super) mod steam_offline_switch {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Surface { Account, Internet, QuickAccess }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Scope {
+        owner: SteamId,
+        page: u64,
+        visit: u64,
+        surface: Surface,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Review {
+        scope: Scope,
+        offline: bool,
+        opened: f64,
+        last_seen: f64,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Pending {
+        owner: SteamId,
+        visit: u64,
+        offline: bool,
+        deadline: f64,
+    }
+
+    #[derive(Default)]
+    struct Transition {
+        review: Option<Review>,
+        pending: Option<Pending>,
+        unconfirmed: Option<(SteamId, u64, bool)>,
+    }
+
+    // Settings account has no egui context at row construction. This ephemeral
+    // UI-thread state is never serialized and scopes cohere on all three surfaces.
+    thread_local! {
+        static SWITCH: std::cell::RefCell<Transition> = Default::default();
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct View {
+        pub offline: Option<bool>,
+        pub available: bool,
+        pub review: Option<bool>,
+        pub note: &'static str,
+    }
+
+    impl Review {
+        fn current(self, scope: Scope, actual: Option<bool>, now: f64) -> bool {
+            self.scope == scope && actual == Some(!self.offline) && now.is_finite()
+                && now >= self.opened && now - self.opened <= 12.0
+                && now >= self.last_seen && now - self.last_seen <= 0.75
+        }
+    }
+
+    fn live_scope(bp: &BigPicture, f: &Frame<'_>, surface: Surface) -> Option<Scope> {
+        let owner = crate::offline_ui::session_owner(&f.app.state)?;
+        (!f.app.demo && !f.app.exiting && bp.active && !bp.is_lock_screen_active()).then_some(Scope {
+            owner,
+            page: bp.page_focus_epoch,
+            visit: bp.entered_at.to_bits(),
+            surface,
+        })
+    }
+
+    fn known(link: client::Link) -> Option<bool> {
+        match link {
+            client::Link::Online => Some(false),
+            client::Link::Offline => Some(true),
+            _ => None,
+        }
+    }
+
+    fn scope_input(bp: &BigPicture, surface: Surface) -> bool {
+        !bp.osk_open() && !bp.pin_modal_open() && !bp.cloud_conflict.is_open()
+            && !bp.launch_dialog && bp.menu.is_none()
+            && (surface == Surface::QuickAccess || bp.quick_access.is_none())
+    }
+
+    impl Transition {
+        fn observe(&mut self, scope: Option<Scope>, actual: Option<bool>, now: f64) -> Option<bool> {
+            if self.unconfirmed.is_some_and(|(owner, visit, want)| {
+                !scope.is_some_and(|s| s.owner == owner && s.visit == visit) || actual == Some(want)
+            }) {
+                self.unconfirmed = None;
+            }
+            if let Some(p) = self.pending {
+                if !scope.is_some_and(|s| s.owner == p.owner && s.visit == p.visit) {
+                    self.pending = None;
+                } else if actual == Some(p.offline) {
+                    self.pending = None;
+                    return Some(p.offline);
+                } else if !now.is_finite() || now >= p.deadline {
+                    self.pending = None;
+                    self.unconfirmed = Some((p.owner, p.visit, p.offline));
+                }
+            }
+            None
+        }
+
+        fn arm(&mut self, scope: Scope, actual: Option<bool>, now: f64) -> bool {
+            let Some(actual) = actual.filter(|_| self.pending.is_none() && now.is_finite()) else {
+                return false;
+            };
+            self.review = Some(Review { scope, offline: !actual, opened: now, last_seen: now });
+            true
+        }
+
+        fn take(&mut self, scope: Scope, actual: Option<bool>, now: f64, confirm: bool) -> Option<bool> {
+            let r = self.review?;
+            if r.scope.surface != scope.surface { return None; }
+            if !confirm || !r.current(scope, actual, now) {
+                self.review = None;
+                return None;
+            }
+            if now <= r.opened || self.pending.is_some() { return None; }
+            self.review = None;
+            self.unconfirmed = None;
+            self.pending = Some(Pending {
+                owner: scope.owner, visit: scope.visit, offline: r.offline, deadline: now + 20.0,
+            });
+            Some(r.offline)
+        }
+    }
+
+    pub(crate) fn view(bp: &BigPicture, f: &mut Frame<'_>, surface: Surface, active: bool) -> View {
+        let scope = live_scope(bp, f, surface);
+        let actual = known(f.app.state.link);
+        let owns_input = active && scope_input(bp, surface);
+        let now = f.now;
+        let (view, observed) = SWITCH.with(|slot| {
+            let mut switch = slot.borrow_mut();
+            let observed = switch.observe(scope, actual, now);
+            let review = switch.review.and_then(|r| {
+                // Passive paint of a sibling surface cannot discard a visible review.
+                if r.scope.surface != surface { return None; }
+                if owns_input && scope.is_some_and(|s| r.current(s, actual, now)) {
+                    switch.review = Some(Review { last_seen: now, ..r });
+                    Some(r.offline)
+                } else {
+                    switch.review = None;
+                    None
+                }
+            });
+            let note = if scope.is_none() {
+                t!("Unavailable")
+            } else if switch.pending.is_some() || matches!(f.app.state.link, client::Link::Reconnecting { .. }) {
+                t!("Reconnecting…")
+            } else if switch.unconfirmed.is_some() {
+                t!("Unknown")
+            } else if actual.is_none() {
+                t!("Unavailable")
+            } else {
+                ""
+            };
+            (View {offline: actual.filter(|_| scope.is_some()), available: owns_input && scope.is_some()
+                && actual.is_some() && switch.pending.is_none(), review, note}, observed)
+        });
+        if let Some(offline) = observed && !f.app.login.offline_once.protected() {
+            f.app.prefs.wants_offline = offline;
+        }
+        view
+    }
+
+    pub(crate) fn begin(
+        bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context, surface: Surface, painted: Option<bool>,
+    ) -> bool {
+        if !super::super::handoff::focused(ctx) || !scope_input(bp, surface) { return false; }
+        let Some(scope) = live_scope(bp, f, surface) else { return false; };
+        let actual = known(f.app.state.link);
+        if painted != actual { return false; }
+        let armed = SWITCH.with(|slot| slot.borrow_mut().arm(scope, actual, f.now));
+        if armed { ctx.request_repaint(); }
+        armed
+    }
+
+    pub(crate) fn finish(
+        bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context, surface: Surface, confirm: bool,
+    ) -> bool {
+        let safe = super::super::handoff::focused(ctx) && scope_input(bp, surface)
+            && !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let scope = live_scope(bp, f, surface);
+        let decision = SWITCH.with(|slot| {
+            let mut switch = slot.borrow_mut();
+            match scope {
+                Some(scope) => switch.take(scope, known(f.app.state.link), f.now, confirm && safe),
+                None => { switch.review = None; None }
+            }
+        });
+        ctx.request_repaint();
+        if let Some(offline) = decision {
+            f.app.client.send(if offline { Command::GoOffline } else { Command::GoOnline });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn cancel_surface(surface: Surface) -> bool {
+        SWITCH.with(|slot| {
+            let mut switch = slot.borrow_mut();
+            if switch.review.is_some_and(|r| r.scope.surface == surface) {
+                switch.review = None;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// To be called by Settings' existing Back coordinator before the root
+    /// body/rail fallback, never when a higher-priority modal owns the input.
+    #[allow(dead_code)] // The root settings router is integration-owned.
+    pub(crate) fn cancel_settings_review(bp: &mut BigPicture) -> bool {
+        let source = SWITCH.with(|slot| {
+            let r = slot.borrow().review?;
+            (r.scope.page == bp.page_focus_epoch && r.scope.visit == bp.entered_at.to_bits())
+                .then_some(r.scope.surface)
+        });
+        let (surface, page, key) = match source {
+            Some(Surface::Account) => (Surface::Account, settings::ACCOUNT, "acct-offline"),
+            Some(Surface::Internet) => (Surface::Internet, settings::INTERNET, "net-offline-mode"),
+            _ => return false,
+        };
+        if cancel_surface(surface) {
+            bp.focus.current = Some(Id::unique(("bp-set-row", page, key)));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn direction(offline: bool) -> &'static str {
+        if offline { t!("Go offline") } else { t!("Go online") }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w11_offline_switch_admits_only_later_explicit_confirm_and_observed_link() {
+        use client::Link::{Offline, Online, Reconnecting};
+        let mut tx = Transition::default();
+        let scope = Scope { owner: 7, page: 2, visit: 1, surface: Surface::Account };
+        assert!(tx.arm(scope, known(Online), 10.0));
+        assert_eq!(tx.take(scope, known(Online), 10.0, true), None);
+        assert_eq!(tx.take(scope, known(Online), 10.1, false), None);
+        assert_eq!(tx.take(scope, known(Online), 10.2, true), None);
+        assert!(tx.arm(scope, known(Online), 11.0));
+        assert_eq!(tx.take(Scope { page: 3, ..scope }, known(Online), 11.1, true), None);
+        assert!(tx.arm(scope, known(Online), 12.0));
+        assert_eq!(tx.take(scope, known(Online), 12.1, true), Some(true));
+        assert!(!tx.arm(scope, known(Online), 12.2));
+        assert_eq!(tx.observe(Some(scope), known(Online), 12.2), None);
+        assert_eq!(tx.observe(Some(scope), known(Reconnecting { attempt: 1, retry_in: 3 }), 12.3), None);
+        assert_eq!(tx.observe(Some(scope), known(Offline), 12.4), Some(true));
+        assert!(tx.arm(scope, known(Offline), 13.0));
+        assert_eq!(tx.take(scope, known(Offline), 13.1, true), Some(false));
+        assert_eq!(tx.observe(Some(scope), known(Offline), 33.2), None);
+        assert_eq!(tx.unconfirmed, Some((7, 1, false)));
+        assert_eq!(tx.observe(Some(Scope { owner: 9, ..scope }), known(Online), 34.0), None);
+        assert!(tx.unconfirmed.is_none());
+    }
+}
 const SECTIONS: &[Section] = &[
     Section::System,
     Section::Performance,
@@ -879,7 +1149,6 @@ pub struct QuickAccess {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     steam_recording: SteamQamRecording,
     mic_level_pct: Option<u8>,
-    auto_scale_ui: bool,
     opened: f64,
     closing: Option<f64>,
     pending: PendingInput,
@@ -975,7 +1244,6 @@ impl QuickAccess {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             steam_recording: SteamQamRecording::default(),
             mic_level_pct: None,
-            auto_scale_ui: true,
             opened: now,
             closing: None,
             pending: PendingInput::default(),
@@ -1003,6 +1271,7 @@ impl QuickAccess {
     }
 
     pub fn close(&mut self, now: f64) {
+        steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess);
         #[cfg(target_os = "linux")]
         {
             self.decky.pause_or_cancel();
@@ -1557,6 +1826,13 @@ impl QuickAccess {
                 Press::Move(d) => {
                     self.block_navigation_activation();
                     self.pending.dir = Some(*d);
+                }
+                Press::B if !self.help_active && self.section == Section::System
+                    && steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess) =>
+                {
+                    self.sections[Section::System.index()].focus.current = Some(qa_id("offline"));
+                    self.pending = PendingInput { block_activate: true, ..Default::default() };
+                    return;
                 }
                 Press::B if self.help_active && self.help_visit.origin().is_some() => {
                     self.queue_help_back();
@@ -2605,6 +2881,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let steam_tab_clicked = steam_rail_activation.filter(|a| a.tab != active_steam_tab);
     let active = active && !header_close && tab_clicked.is_none() && steam_tab_clicked.is_none();
 
+    if !active || drawer.closing.is_some() || drawer.help_active || drawer.section != Section::System {
+        steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !active || drawer.help_active || drawer.section != Section::System {
         drawer.controls.reset_app_volume();
@@ -2797,10 +3076,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         content_pane,
                         viewport,
                         section.scroll.pos > 0.5,
-                        ui_text_scale_pct == 100,
                         &mut drawer.night_mode,
                         &mut drawer.mic_level_pct,
-                        &mut drawer.auto_scale_ui,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.controls,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5377,16 +5654,17 @@ fn steam_quick_settings_rows(
     content_pane: Rect,
     viewport: Rect,
     allow_partial_bottom: bool,
-    standard_ui_scale: bool,
     night_mode: &mut NightModeConfig,
     mic_level_pct: &mut Option<u8>,
-    auto_scale_ui: &mut bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] controls: &mut host_controls::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] recording: &mut SteamQamRecording,
 ) -> bool {
     use quick_settings::{QuickSettingsSectionIntent, QuickSettingsSectionsModel};
 
     let ctx = rows.ui.ctx().clone();
+    let _ = bp.settings.ensure_accessibility_loaded();
+    let view_scale = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    let auto_scale_disabled = (f.app.demo || f.app.exiting || view_scale.is_none()).then(|| t!("Unavailable"));
     let sys = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (
@@ -5398,7 +5676,7 @@ fn steam_quick_settings_rows(
         can_set_mic,
     ) = (
         sys.airplane_mode_is_on().unwrap_or(false),
-        !sys.wifi_known_disconnected(),
+        sys.controls.radios.wifi == super::system::RadioState::On,
         sys.controls.mic_volume_pct,
         !f.app.demo && !sys.controls.unavailable && sys.can_set_brightness && sys.controls.light.is_some(),
         !f.app.demo && !sys.controls.unavailable && sys.can_set_volume && sys.controls.current.is_some(),
@@ -5415,12 +5693,41 @@ fn steam_quick_settings_rows(
         can_set_mic,
     ) = (
         false,
-        f.app.state.online(),
+        false,
         sys.mic_volume_percent,
         sys.can_set_brightness && sys.brightness_percent.is_some(),
         sys.can_set_volume && sys.volume_percent.is_some(),
         sys.can_set_mic && sys.mic_volume_percent.is_some(),
     );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let availability = {
+        let controls = &sys.controls;
+        let busy = controls.pending_radio || controls.wifi_busy || controls.loading;
+        let denied = |unknown, remote_block| {
+            if f.app.demo || f.app.exiting || controls.unavailable {
+                Some(t!("Unavailable"))
+            } else if remote_block {
+                Some(t!("Wi-Fi changes blocked while SSH is active"))
+            } else if busy {
+                Some(t!("Wi-Fi operation pending"))
+            } else if unknown {
+                Some(t!("Unknown"))
+            } else {
+                None
+            }
+        };
+        quick_settings::QuickSettingsAvailability {
+            airplane_disabled: denied(sys.airplane_mode_is_on().is_none(), !airplane_mode && controls.radios.ssh_active),
+            wifi_disabled: denied(controls.wifi_toggle_target().is_none(), wifi_enabled && controls.radios.ssh_active),
+            auto_scale_disabled,
+        }
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let availability = quick_settings::QuickSettingsAvailability {
+        airplane_disabled: Some(t!("Unavailable")),
+        wifi_disabled: Some(t!("Unavailable")),
+        auto_scale_disabled,
+    };
     let microphone_pct = resolve_microphone_pct(mic_level_pct, mic_live_pct, can_set_mic);
     let model = QuickSettingsSectionsModel {
         brightness_pct: sys.brightness_percent.unwrap_or(50).min(100),
@@ -5433,9 +5740,9 @@ fn steam_quick_settings_rows(
         wifi_enabled,
         bluetooth_enabled: sys.bluetooth_active(),
         night_mode: night_mode.enabled,
-        auto_scale_ui: *auto_scale_ui && standard_ui_scale,
+        auto_scale_ui: view_scale.is_some_and(super::system::display_ergonomics::ViewScalePreference::is_auto),
     };
-    let (end_y, action) = quick_settings::draw_quick_settings_sections(
+    let (end_y, action) = quick_settings::draw_quick_settings_sections_with_availability(
         rows.ui,
         rows.focus,
         step.item,
@@ -5448,6 +5755,7 @@ fn steam_quick_settings_rows(
         allow_partial_bottom,
         rows.place,
         &model,
+        availability,
     );
     rows.y = end_y;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5458,6 +5766,7 @@ fn steam_quick_settings_rows(
         free &= !controls.show_mixer(rows, bp, f, step, free);
         recording.show(rows, bp, f, free);
     }
+    draw_offline_switch(rows, bp, f, action.is_none());
     let Some(action) = action else {
         return false;
     };
@@ -5528,7 +5837,12 @@ fn steam_quick_settings_rows(
                 } else if !f.app.demo
                     && !controls.unavailable
                     && !controls.pending_radio
-                    && bp.sys_status.airplane_mode_is_on().is_some()
+                    && !controls.wifi_busy
+                    && !controls.loading
+                    && !f.app.exiting
+                    && rows.active
+                    && super::handoff::focused(&ctx)
+                    && bp.sys_status.airplane_mode_is_on() == Some(!desired)
                 {
                     play_sound(bp, f, Cue::Confirm);
                     bp.system.set_airplane_mode(desired, &ctx);
@@ -5544,29 +5858,20 @@ fn steam_quick_settings_rows(
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 let controls = &bp.sys_status.controls;
-                if !steam_radio_toggle_allowed(!desired, controls.radios.ssh_active) {
-                    play_sound(bp, f, Cue::Back);
+                // The native radio actuator rechecks identity, pending state and
+                // remote-administration safety. Never select a saved profile,
+                // and never reinterpret an unobserved Wi-Fi state as connected.
+                if !f.app.demo && !f.app.exiting && rows.active
+                    && super::handoff::focused(&ctx)
+                    && controls.wifi_toggle_target() == Some(desired)
+                {
+                    play_sound(bp, f, Cue::Confirm);
+                    bp.system.set_wifi(desired, &ctx);
                     ctx.request_repaint();
-                } else if !f.app.demo && !controls.unavailable && !controls.wifi_busy {
-                    if !desired {
-                        play_sound(bp, f, Cue::Confirm);
-                        bp.system.disconnect_wifi(&ctx);
-                        ctx.request_repaint();
-                    } else if let Some(saved) = controls.saved_wifi.first().cloned() {
-                        play_sound(bp, f, Cue::Confirm);
-                        bp.system.reconnect_saved_wifi(saved.uuid, &ctx);
-                        ctx.request_repaint();
-                    } else {
-                        play_sound(bp, f, Cue::Confirm);
-                        bp.open_settings_from_qam(settings::INTERNET, Section::System, f.now);
-                        return true;
-                    }
                 }
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            {
-                let _ = desired;
-            }
+            { let _ = desired; }
         }
         QuickSettingsSectionIntent::ToggleBluetooth(desired) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5600,15 +5905,92 @@ fn steam_quick_settings_rows(
             ctx.request_repaint();
         }
         QuickSettingsSectionIntent::ToggleAutoScaleUi => {
-            *auto_scale_ui = !model.auto_scale_ui;
-            if *auto_scale_ui {
-                f.app.prefs.bigpicture_scale = 1.0;
+            if rows.active && let Some(expected) = view_scale
+                && let Some(next) = expected.request_auto(!expected.is_auto())
+                && apply_view_scale_preference(bp, f, &ctx, expected, next)
+            {
+                play_sound(bp, f, Cue::Confirm);
             }
-            play_sound(bp, f, Cue::Confirm);
-            ctx.request_repaint();
         }
     }
     false
+}
+
+/// Shared Interface/QAM write to the existing accessibility authority. The
+/// callback's observed expected mode must still match the real stored mode.
+pub(super) fn apply_view_scale_preference(
+    bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context,
+    expected: super::system::display_ergonomics::ViewScalePreference,
+    next: super::system::display_ergonomics::ViewScalePreference,
+) -> bool {
+    if f.app.demo || f.app.exiting || !super::handoff::focused(ctx) { return false; }
+    let legacy = f.app.prefs.bigpicture_scale;
+    if bp.settings.cached_view_scale_preference(legacy) != Some(expected) { return false; }
+    match super::system::display_ergonomics::commit_view_scale_preference(legacy, expected, next) {
+        Ok(observed) => {
+            f.app.prefs.bigpicture_scale = next.effective_multiplier();
+            let _ = super::publish_decky_live_accessibility_keys(ctx, &f.app.prefs, &observed);
+            bp.settings.publish_view_scale_config(observed);
+            ctx.request_repaint();
+            true
+        }
+        Err(_) => {
+            f.actions.push(Action::Toast(t!("Could not save accessibility settings.").into()));
+            false
+        }
+    }
+}
+
+fn offline_switch_button(
+    rows: &mut DrawerRows<'_>, id: Id, icon: &str, label: &str, note: &str, enabled: bool,
+) -> bool {
+    if !is_steam_skin(rows.ui.ctx()) {
+        return if enabled && rows.active { rows.button(id, icon, label, note, false) }
+            else { rows.note(if note.is_empty() { label } else { note }); false };
+    }
+    let rect = steam_qam_field_rect(rows, 48.0);
+    let clip = rows.clip.intersect(rows.ui.clip_rect());
+    let visible = rect.intersect(clip);
+    if !visible.is_positive() { return false; }
+    let can_input = enabled && rows.active && rows.ui.is_enabled()
+        && rail::visible_whole_row(rect, rows.clip, rows.ui.clip_rect(), false).is_some();
+    let hit = can_input.then(|| rows.focus.item(rows.ui, id, rect, visible, rows.place));
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    if focused { rows.focus.hide_ring(); }
+    let mut painter = rows.ui.painter().with_clip_rect(visible);
+    if !enabled { painter.set_opacity(rows.ui.opacity() * 0.55); }
+    steam_skin_panels::paint_qam_action_row(&painter, rect, icon, label, note, focused,
+        false, rows.s, &SteamSkinPalette::steam_deck_dark());
+    hit.is_some_and(|h| h.activated)
+}
+
+fn draw_offline_switch(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, action_free: bool) {
+    use steam_offline_switch::{self as transition, Surface};
+    if f.app.demo { return; }
+    let ctx = rows.ui.ctx().clone();
+    let active = rows.active && rows.ui.is_enabled() && super::handoff::focused(&ctx);
+    let view = transition::view(bp, f, Surface::QuickAccess, active);
+    let id = qa_id("offline");
+    let cancel_id = qa_id("offline-cancel");
+    let confirm_id = qa_id("offline-confirm");
+    if let Some(offline) = view.review {
+        rows.note(transition::direction(offline));
+        let cancelled = offline_switch_button(rows, cancel_id, icons::X, t!("Cancel"), "", active && action_free);
+        let confirmed = offline_switch_button(rows, confirm_id, icons::CHECK, t!("Confirm"), "", active && action_free);
+        if cancelled || confirmed {
+            if transition::finish(bp, f, &ctx, Surface::QuickAccess, confirmed && !cancelled) {
+                play_sound(bp, f, Cue::Confirm);
+            }
+            rows.focus.current = Some(id);
+        }
+    } else {
+        let label = view.offline.map(|v| transition::direction(!v)).unwrap_or(t!("Offline mode"));
+        if offline_switch_button(rows, id, icons::GLOBE, label, view.note, view.available && action_free)
+            && transition::begin(bp, f, &ctx, Surface::QuickAccess, view.offline)
+        {
+            rows.focus.current = Some(cancel_id);
+        }
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -5991,17 +6373,7 @@ fn system_rows(
         bp.leave(rows.ui.ctx());
         return true;
     }
-    if !f.app.demo {
-        let online = f.app.state.online();
-        let label = if online { t!("Go offline") } else { t!("Go online") };
-        if qa_button(rows, qa_id("offline"), icons::GLOBE, label, "", false) {
-            play_sound(bp, f, Cue::Confirm);
-            if !f.app.login.offline_once.protected() {
-                f.app.prefs.wants_offline = online;
-            }
-            f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
-        }
-    }
+    draw_offline_switch(rows, bp, f, true);
     let status = f.app.state.me().map_or(PersonaState::Online, |p| p.state);
     let item = qa_id("status");
     let delta = qa_choice(rows, step, item, icons::USER_CIRCLE, t!("Status"), &i18n::tr_dyn(status.label()));

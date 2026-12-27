@@ -179,6 +179,13 @@ pub(crate) enum QuickSettingsSectionIntent {
     ToggleAutoScaleUi,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct QuickSettingsAvailability {
+    pub airplane_disabled: Option<&'static str>,
+    pub wifi_disabled: Option<&'static str>,
+    pub auto_scale_disabled: Option<&'static str>,
+}
+
 /// Render the canonical 4-section SteamOS Quick Settings controls using the single
 /// shared [`panel_paint`] geometry (`1.42×` calibrated scale, `42.5 CSS px` toggles,
 /// `44 CSS px` sliders, whole-row bottom-clip guard). Returns `(next_y, intent)`.
@@ -196,6 +203,28 @@ pub(crate) fn draw_quick_settings_sections(
     allow_partial_bottom: bool,
     place: Place,
     model: &QuickSettingsSectionsModel,
+) -> (f32, Option<QuickSettingsSectionIntent>) {
+    draw_quick_settings_sections_with_availability(
+        ui, focus, step_item, step_delta, content_pane, viewport, start_y, scale,
+        active, allow_partial_bottom, place, model, QuickSettingsAvailability::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_quick_settings_sections_with_availability(
+    ui: &Ui,
+    focus: &mut Focus,
+    step_item: Option<Id>,
+    step_delta: i32,
+    content_pane: Rect,
+    viewport: Rect,
+    start_y: f32,
+    scale: f32,
+    active: bool,
+    allow_partial_bottom: bool,
+    place: Place,
+    model: &QuickSettingsSectionsModel,
+    availability: QuickSettingsAvailability,
 ) -> (f32, Option<QuickSettingsSectionIntent>) {
     use QuickSettingsSectionIntent as Intent;
     let s = panel_paint::sanitize_scale(scale);
@@ -265,35 +294,39 @@ pub(crate) fn draw_quick_settings_sections(
             egui::pos2(content_pane.right(), *y + panel_paint::SLIDER_ROW_HEIGHT_CSS * s),
         );
         *y = rect.bottom();
+        // Geometry/visibility admits registration, not just painting. A clipped
+        // row must not steal A, create navigation geometry, or play a focus cue.
+        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
+        let interactive = active && visible.intersect(clip).is_positive();
         let id = row_id(key);
-        // A read-only level still belongs in the drawer's reading order,
-        // but Left must return to the rail rather than trying a dead step.
-        if active && writable {
+        // A read-only visible level may remain in the reading order, but must
+        // not claim the actionable step geometry of a writable slider.
+        if interactive && writable {
             focus.mark_steppable(id);
         }
-        let hit = focus.item(ui, id, rect, clip, place);
-        if hit.focused {
+        let hit = interactive.then(|| focus.item(ui, id, rect, visible.intersect(clip), place));
+        let focused = hit.as_ref().is_some_and(|h| h.focused);
+        if focused {
             focus.hide_ring();
         }
-        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
         let pct = pct.min(100);
         let frac = f32::from(pct) / 100.0;
         let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
         let painter = ui.painter().with_clip_rect(border_clip);
-        let knob_scale = primitives::slider_handle_scale(&painter, rect, hit.focused,
-            active.then_some(primitives::SpSliderFocus { id, animate: writable }));
+        let knob_scale = primitives::slider_handle_scale(&painter, rect, focused,
+            interactive.then_some(primitives::SpSliderFocus { id, animate: writable }));
         let track = panel_paint::paint_qam_slider_row_at_scale(
             &painter,
             rect,
             span,
             icon,
             frac,
-            hit.focused,
+            focused,
             true,
             s,
             knob_scale,
         );
-        if !(active && writable) {
+        if !(interactive && writable) {
             return None;
         }
         let target = Rect::from_center_size(
@@ -304,7 +337,7 @@ pub(crate) fn draw_quick_settings_sections(
         let inside = target.is_positive() && ui.rect_contains_pointer(target);
         let begins_here = inside && pointer_pressed && pointer_down
             && pointer_origin.is_some_and(|origin| target.contains(origin))
-            && hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+            && hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(|r| r.is_pointer_button_down_on());
         if begins_here || may_continue.is_some_and(|(owner, _)| owner == id) {
             drag_owner = Some(id);
             // A later slider may be under the held cursor, but it is not
@@ -313,7 +346,7 @@ pub(crate) fn draw_quick_settings_sections(
         }
         // A fast tap may begin and end in one frame and never become held.
         let tap = pointer_pressed && !pointer_down
-            && hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+            && hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         if let Some(pos) = pointer_pos.filter(|pos| {
             inside && target.contains(*pos) && (drag_owner == Some(id) || tap)
         }) {
@@ -339,32 +372,32 @@ pub(crate) fn draw_quick_settings_sections(
                        key: &'static str,
                        icon: QamRowIcon,
                        label: &str,
-                       on: bool|
+                       on: bool,
+                       disabled_reason: Option<&str>|
      -> Option<bool> {
         let rect = Rect::from_min_max(
             egui::pos2(content_pane.left(), *y),
             egui::pos2(content_pane.right(), *y + panel_paint::TOGGLE_ROW_HEIGHT_CSS * s),
         );
         *y = rect.bottom();
-        let id = row_id(key);
-        let hit = focus.item(ui, id, rect, clip, place);
-        if hit.focused {
+        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
+        let interactive = active && disabled_reason.is_none() && visible.intersect(clip).is_positive();
+        let hit = interactive.then(|| focus.item(ui, row_id(key), rect, visible.intersect(clip), place));
+        let focused = hit.as_ref().is_some_and(|h| h.focused);
+        if focused {
             focus.hide_ring();
         }
-        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
         let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
+        let mut painter = ui.painter().with_clip_rect(border_clip);
+        let disabled_title = disabled_reason.map(|reason| format!("{label} · {reason}"));
+        if disabled_title.is_some() {
+            painter.set_opacity(ui.opacity() * 0.55);
+        }
         panel_paint::paint_qam_toggle_row(
-            &ui.painter().with_clip_rect(border_clip),
-            rect,
-            span,
-            icon,
-            label,
-            on,
-            hit.focused,
-            true,
-            s,
+            &painter, rect, span, icon, disabled_title.as_deref().unwrap_or(label),
+            on, focused, true, s,
         );
-        (active && hit.activated).then_some(!on)
+        hit.is_some_and(|h| h.activated).then_some(!on)
     };
 
     // 1. 亮度
@@ -429,6 +462,7 @@ pub(crate) fn draw_quick_settings_sections(
         QamRowIcon::Airplane,
         t!("Airplane mode"),
         model.airplane_mode,
+        availability.airplane_disabled,
     ) && intent.is_none()
     {
         intent = Some(Intent::ToggleAirplaneMode(next));
@@ -440,6 +474,7 @@ pub(crate) fn draw_quick_settings_sections(
         QamRowIcon::Wifi,
         t!("Wi-Fi"),
         model.wifi_enabled,
+        availability.wifi_disabled,
     ) && intent.is_none()
     {
         intent = Some(Intent::ToggleWifi(next));
@@ -451,6 +486,7 @@ pub(crate) fn draw_quick_settings_sections(
         QamRowIcon::Bluetooth,
         t!("Bluetooth"),
         model.bluetooth_enabled,
+        None,
     ) && intent.is_none()
     {
         intent = Some(Intent::ToggleBluetooth(next));
@@ -462,6 +498,7 @@ pub(crate) fn draw_quick_settings_sections(
         QamRowIcon::NightMode,
         t!("Night mode"),
         model.night_mode,
+        None,
     )
     .is_some()
         && intent.is_none()
@@ -479,6 +516,7 @@ pub(crate) fn draw_quick_settings_sections(
         QamRowIcon::None,
         t!("Automatically scale UI"),
         model.auto_scale_ui,
+        availability.auto_scale_disabled,
     )
     .is_some()
         && intent.is_none()
@@ -779,6 +817,43 @@ mod tests {
         for s in [0.8_f32, 1.0, 1.5, 2.0] {
             assert!(compact_navigation(140.0 * s, 105.0 * s, 10.0 * s, s));
             assert!(!compact_navigation(140.0 * s, 42.0 * s, 10.0 * s, s));
+        }
+    }
+
+    #[test]
+    fn w11_qam_hidden_slider_and_toggle_do_not_register_or_consume_input() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let pane = Rect::from_min_size(Pos2::new(400.0, 0.0), vec2(365.0, 600.0));
+        let model = QuickSettingsSectionsModel {
+            brightness_pct: 50, can_set_brightness: true, volume_pct: 50,
+            volume_muted: false, can_set_volume: true, microphone_pct: None,
+            airplane_mode: false, wifi_enabled: true, bluetooth_enabled: false,
+            night_mode: false, auto_scale_ui: false,
+        };
+        let header = panel_paint::SECTION_HEADER_HEIGHT_CSS + panel_paint::SECTION_HEADER_GAP_CSS;
+        let wifi_top = 3.0 * header + 2.0 * (panel_paint::SLIDER_ROW_HEIGHT_CSS
+            + panel_paint::SECTION_GAP_CSS) + panel_paint::TOGGLE_ROW_HEIGHT_CSS;
+        for (key, partial_bottom, disabled, full, expected) in [
+            ("brightness", header + 6.0, false, false, None),
+            ("system-wifi", wifi_top + 6.0, false, false, None),
+            ("system-wifi", wifi_top + 6.0, true, true, None),
+            ("brightness", header + 6.0, false, true, Some(QuickSettingsSectionIntent::SetBrightness(45))),
+            ("system-wifi", wifi_top + 6.0, false, true, Some(QuickSettingsSectionIntent::ToggleWifi(false))),
+        ] {
+            let viewport = if full { pane } else { Rect::from_min_max(pane.min, Pos2::new(pane.right(), partial_bottom)) };
+            let ctx = egui::Context::default();
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let id = row_id(key);
+                let mut focus = Focus::default();
+                focus.current = Some(id);
+                focus.begin(ui, None, true);
+                let (_, actual) = draw_quick_settings_sections_with_availability(
+                    ui, &mut focus, Some(id), -1, pane, viewport, 0.0, 1.0, true, false, Place::Page, &model,
+                    QuickSettingsAvailability { wifi_disabled: disabled.then_some("Unavailable"), ..Default::default() },
+                );
+                assert_eq!(actual, expected, "{key}, full={full}, disabled={disabled}");
+                assert_eq!(focus.exists(id), full && !disabled);
+            }).textures_delta.clear();
         }
     }
 

@@ -169,8 +169,15 @@ pub(super) fn ensure_library_product_row(rows: &mut Vec<Row>) {
 }
 
 /// Shared host rows: no new preference names, backend or duplicated mutation.
-pub(super) fn local_interface_rows(f: &Frame, saved_scroll_speed: f32, smooth_scroll: bool) -> [Row; 6] {
-    let bp_scale = clamp_bp_scale(f.app.prefs.bigpicture_scale);
+pub(super) fn local_interface_rows(bp: &BigPicture, f: &Frame, saved_scroll_speed: f32, smooth_scroll: bool) -> [Row; 6] {
+    use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+    let scale_pref = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    let is_auto = scale_pref.is_some_and(ViewScalePreference::is_auto);
+    let bp_scale = clamp_bp_scale(match scale_pref {
+        Some(ViewScalePreference::Auto { restore }) => restore,
+        Some(ViewScalePreference::Manual(value)) => value,
+        None => f.app.prefs.bigpicture_scale,
+    });
     let size_idx = nearest_f32_index(&SIZES, bp_scale);
     let scroll_speed = clamp_scroll_speed(saved_scroll_speed);
     let scroll_idx = nearest_f32_index(&SCROLL_SPEEDS, scroll_speed);
@@ -179,15 +186,23 @@ pub(super) fn local_interface_rows(f: &Frame, saved_scroll_speed: f32, smooth_sc
             "gen-scale",
             t!("Interface size"),
             t!("Scales Big Picture text and tiles for your TV or handheld screen."),
-            format!("{}%", (bp_scale * 100.0).round() as u32),
-            size_idx == 0,
-            size_idx + 1 >= SIZES.len(),
-            menu_step(SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)), SIZES.iter().position(|size| *size == bp_scale), |_, f, _, change| {
-                f.app.prefs.bigpicture_scale = match change {
-                    ChoiceChange::Step(delta) => step_bp_scale(f.app.prefs.bigpicture_scale, delta),
-                    ChoiceChange::Pick(i) => SIZES[i],
-                };
-            }),
+            if is_auto { t!("Automatic").into() } else { format!("{}%", (bp_scale * 100.0).round() as u32) },
+            size_idx == 0 && !is_auto,
+            size_idx + 1 >= SIZES.len() && !is_auto,
+            menu_step(
+                SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)),
+                (!is_auto).then(|| SIZES.iter().position(|size| *size == bp_scale)).flatten(),
+                move |bp, f, ctx, change| {
+                    let Some(expected) = scale_pref else { return; };
+                    let manual = match change {
+                        ChoiceChange::Step(delta) => step_bp_scale(bp_scale, delta),
+                        ChoiceChange::Pick(i) => SIZES[i],
+                    };
+                    if let Some(next) = expected.request_manual(manual) {
+                        crate::bigpicture::quick_access::apply_view_scale_preference(bp, f, ctx, expected, next);
+                    }
+                },
+            ),
         ),
         toggle(
             "gen-instant-menus",
@@ -325,7 +340,7 @@ pub(super) fn home_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> 
 
 pub(super) fn interface_rows(bp: &BigPicture, f: &Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
     interface_rows_for_surface(
-        local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll),
+        local_interface_rows(bp, f, flags.scroll_speed, flags.smooth_scroll),
         steam_launcher,
         client::STANDALONE_ARM,
         || startup_big_picture_row(bp, f),
@@ -449,31 +464,52 @@ fn account_status_row(
     )
 }
 
-fn account_offline_row(steam_launcher: bool, owner: Option<model::SteamId>, link: client::Link) -> Row {
-    if steam_launcher {
-        let notice = match (owner, link) {
-            (None, _) => Some(t!("Unavailable")),
-            (_, client::Link::Reconnecting { .. }) => Some(t!("Reconnecting…")),
-            _ => None,
-        };
-        if let Some(value) = notice {
-            return Row::Info { label: t!("Offline mode").into(), value: value.into() };
-        }
+pub(super) fn session_offline_rows(
+    bp: &BigPicture, f: &mut Frame, internet: bool,
+) -> Vec<Row> {
+    use crate::bigpicture::quick_access::steam_offline_switch::{self as transition, Surface};
+    let (surface, page, origin, cancel, confirm) = if internet {
+        (Surface::Internet, INTERNET, "net-offline-mode", "net-offline-cancel", "net-offline-confirm")
+    } else {
+        (Surface::Account, ACCOUNT, "acct-offline", "acct-offline-cancel", "acct-offline-confirm")
+    };
+    let cancel_id = Id::unique(("bp-set-row", page, cancel));
+    let confirm_id = Id::unique(("bp-set-row", page, confirm));
+    let origin_id = Id::unique(("bp-set-row", page, origin));
+    // Rail/subpage Back or a focus change retires the consent draft, even if
+    // the surrounding Settings root remains the same Page.
+    if !matches!(bp.focus.current, Some(id) if id == cancel_id || id == confirm_id) {
+        transition::cancel_surface(surface);
     }
-    let online = link == client::Link::Online;
-    toggle(
-        "acct-offline",
-        t!("Offline mode"),
-        t!("Disconnect from Steam and play installed games offline."),
-        !online,
-        act(move |_, f, _| {
-            if !account_edit_matches(&f.app.state, owner, steam_launcher, link) { return; }
-            if !f.app.login.offline_once.protected() {
-                f.app.prefs.wants_offline = online;
-            }
-            f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
+    let view = transition::view(bp, f, surface, true);
+    let mut rows = vec![toggle_enabled(
+        origin, t!("Offline mode"),
+        if view.note.is_empty() { t!("Disconnect from Steam and play installed games offline.") } else { view.note },
+        view.offline.unwrap_or(false), view.available && view.review.is_none(),
+        act(move |bp, f, ctx| {
+            if transition::begin(bp, f, ctx, surface, view.offline) { bp.focus.current = Some(cancel_id); }
         }),
-    )
+    )];
+    if let Some(offline) = view.review {
+        rows.extend([
+            Row::Button {
+                key: cancel.into(), icon: icons::X, label: t!("Cancel").into(), danger: false, checked: false,
+                act: act(move |bp, f, ctx| {
+                    transition::finish(bp, f, ctx, surface, false);
+                    bp.focus.current = Some(origin_id);
+                }),
+            },
+            Row::Button {
+                key: confirm.into(), icon: icons::CHECK, label: transition::direction(offline).into(),
+                danger: false, checked: false,
+                act: act(move |bp, f, ctx| {
+                    transition::finish(bp, f, ctx, surface, true);
+                    bp.focus.current = Some(origin_id);
+                }),
+            },
+        ]);
+    }
+    rows
 }
 
 pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
@@ -551,7 +587,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         }),
     });
     if !f.app.demo {
-        out.push(account_offline_row(steam_launcher, owner, link));
+        out.extend(session_offline_rows(bp, f, false));
     }
     out.extend([
         toggle(
@@ -681,16 +717,9 @@ fn launcher_account_does_not_show_fabricated_status_or_offline_toggle() {
     ] {
         assert!(matches!(account_status_row(true, owner, link, presence), Row::Info { value, .. } if value == expected));
     }
-    assert!(matches!(account_offline_row(true, None, Online), Row::Info { value, .. } if value == t!("Unavailable")));
-    assert!(matches!(account_offline_row(true, Some(7), reconnecting), Row::Info { value, .. } if value == t!("Reconnecting…")));
     assert!(matches!(account_status_row(true, Some(7), Online, Some(PersonaState::Away)),
         Row::Choice { key, value, .. } if key == "acct-status" && value == i18n::tr_dyn(PersonaState::Away.label())));
-    for (link, expected_on) in [(Online, false), (Offline, true)] {
-        assert!(matches!(account_offline_row(true, Some(7), link), Row::Toggle { key, on, .. }
-            if key == "acct-offline" && on == expected_on));
-    }
     assert!(matches!(account_status_row(false, None, Online, None), Row::Choice { .. }));
-    assert!(matches!(account_offline_row(false, Some(7), reconnecting), Row::Toggle { .. }));
 }
 
 #[cfg(test)]
@@ -783,7 +812,7 @@ fn startup_big_picture_row(bp: &BigPicture, f: &Frame) -> Row {
 
 pub(super) fn general_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
     let [scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling] =
-        local_interface_rows(f, flags.scroll_speed, flags.smooth_scroll);
+        local_interface_rows(bp, f, flags.scroll_speed, flags.smooth_scroll);
     vec![
         scale,
         animations,

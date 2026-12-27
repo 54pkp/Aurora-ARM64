@@ -1756,6 +1756,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             bp.settings.wifi_scanned_once = true;
             bp.system.scan_wifi(ctx);
         }
+        if !f.app.demo && !f.app.exiting { bp.system.refresh_network_details(ctx); }
         let ctrl = &bp.sys_status.controls;
         let now = Instant::now();
         if let Some(attempt) = &bp.settings.wifi_card_attempt
@@ -1787,7 +1788,10 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                         act(move |bp, f, ctx| {
                             // Reject a stale rendered row. The monitor independently
                             // rechecks pending/SSH and observes actual readback.
-                            if !f.app.demo && bp.sys_status.controls.wifi_toggle_target() == Some(!on) {
+                            if !f.app.demo && !f.app.exiting
+                                && crate::bigpicture::handoff::focused(ctx)
+                                && bp.sys_status.controls.wifi_toggle_target() == Some(!on)
+                            {
                                 bp.settings.wifi_card_attempt = None;
                                 bp.system.set_wifi(!on, ctx);
                                 ctx.request_repaint();
@@ -1796,7 +1800,15 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     ));
                 }
                 RadioState::Unknown | RadioState::Unavailable => {
-                    out.push(Row::Info { label: t!("Enable Wi-Fi").into(), value: t!("Unavailable").into() });
+                    let reason = if ctrl.pending_radio || ctrl.wifi_busy || ctrl.loading {
+                        t!("Wi-Fi operation pending")
+                    } else if ctrl.radios.wifi == RadioState::Unknown {
+                        t!("Unknown")
+                    } else {
+                        t!("Unavailable")
+                    };
+                    out.push(toggle_enabled("net-wifi-enable", t!("Enable Wi-Fi"), reason, false, false,
+                        act(|_, _, _| {})));
                 }
             }
             out.push(Row::Info { label: t!("Connection").into(), value: bp.sys_status.wifi_detail().into() });
@@ -1804,15 +1816,16 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             out.push(Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
         } else {
             let health = &bp.sys_status.health;
-            let unsettled = ctrl.wifi_busy || ctrl.pending_radio
+            let unsettled = ctrl.wifi_busy || ctrl.pending_radio || ctrl.loading || ctrl.unavailable
                 || health.wifi_details.rfkill_blocked || health.wifi_details.airplane_mode;
-            // The existing Controls address worker has no attested
-            // same-interface association/lease generation. Its
-            // NetworkManager profile name is not a broadcast SSID.
-            out.extend(aurora_default_wifi_rows(
-                health.wifi, health.wifi_details.ssid.as_deref(),
-                health.wifi_details.signal, unsettled, None, None,
-            ));
+            // The W11-09 worker brackets both addresses and proxy profile mode
+            // with the same service/device/activation. The profile name never
+            // substitutes for the broadcast SSID.
+            let readback = (!f.app.demo && !f.app.exiting).then(|| ctrl.wifi_network_details()).flatten();
+            let projection = default_network_details::project_scoped(
+                health.wifi, health.wifi_details.ssid.as_deref(), unsettled, readback,
+            );
+            out.extend(default_network_readout_rows(projection, health.wifi_details.signal));
         }
         if let Some(notice) = internet_wifi_notice(
             ctrl.radio_error == crate::bigpicture::system::RadioError::SshSessionActive,
@@ -2027,18 +2040,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         ]);
     }
     if !f.app.demo {
-        out.push(toggle(
-            "net-offline-mode",
-            t!("Offline mode"),
-            t!("Disconnect from Steam and play installed games offline."),
-            !online,
-            act(move |_, f, _| {
-                if !f.app.login.offline_once.protected() {
-                    f.app.prefs.wants_offline = online;
-                }
-                f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
-            }),
-        ));
+        out.extend(super::account::session_offline_rows(bp, f, true));
     }
     out
 }
@@ -3706,6 +3708,12 @@ pub(super) fn aurora_default_wifi_rows<'a>(
     // preserve definite disconnected/connecting/disabled states otherwise.
     let link = if published == Wifi::Connected && unsettled { Wifi::Unknown } else { published };
     let projection = default_network_details::project(link, broadcast_ssid, unsettled, current, cached);
+    default_network_readout_rows(projection, signal)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn default_network_readout_rows(projection: default_network_details::RootWifiReadout<'_>, signal: Option<u8>) -> [Row; 2] {
+    use default_network_details::Wifi;
     let status: String = match projection.link {
         Wifi::Connected => match (projection.ssid, signal.filter(|s| *s <= 100)) {
             (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
@@ -3798,29 +3806,66 @@ pub(super) fn draw_cached_network_details(
 }
 
 pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame) {
-    // Only the already-published health snapshot is read by this page. The
-    // worker address report provides no connection or lease receipt, so even
-    // a matching SSID is not a license to expose a previous address.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (observed, status) = (
-        bp.sys_status.health.wifi_details.ssid.clone(),
-        Some(bp.sys_status.wifi_detail()),
-    );
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let (observed, status): (Option<String>, Option<String>) = (None, None);
     let clock = cached_network_clock_status(bp);
-    let link = if observed.is_some() { network_details::Link::Connected } else { network_details::Link::Unknown };
-    let snapshot = network_details::CachedNetwork {
-        link,
-        status_label: status.as_deref(),
-        observed_ssid: observed.as_deref(),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if ui.is_enabled() && !f.app.demo && !f.app.exiting {
+            bp.system.refresh_network_details(ui.ctx());
+        }
+        let control = &bp.sys_status.controls;
+        let health = &bp.sys_status.health;
+        let unsettled = f.app.demo || f.app.exiting || control.unavailable || control.loading
+            || control.wifi_busy || control.pending_radio
+            || health.wifi_details.rfkill_blocked || health.wifi_details.airplane_mode;
+        let readback = (!unsettled).then(|| control.wifi_network_details()).flatten();
+        let projection = default_network_details::project_scoped(
+            health.wifi, health.wifi_details.ssid.as_deref(), unsettled, readback,
+        );
+        let connected = projection.link == default_network_details::Wifi::Connected;
+        let status = bp.sys_status.wifi_detail();
+        let status = if let Some(receipt) = readback.filter(|_| connected) {
+            let proxy = match receipt.proxy {
+                net_diag::HttpProxyState::Unknown => t!("Unknown"),
+                net_diag::HttpProxyState::NotConfigured => t!("None"),
+                net_diag::HttpProxyState::Automatic => t!("Automatic"),
+            };
+            format!("{status} · {}: {proxy}", t!("Configured proxy"))
+        } else { status };
+        // Own the projected fields before the painter mutably takes BigPicture.
+        let observed_ssid = projection.ssid.map(str::to_owned);
+        let ipv4 = projection.ipv4.unwrap_or_default().to_owned();
+        let gateway = projection.gateway.unwrap_or_default().to_owned();
+        let dns: Vec<String> = projection.dns.into_iter().map(str::to_owned).collect();
+        let receipt_current = connected && readback.is_some();
+        let snapshot = network_details::CachedNetwork {
+            link: if connected { network_details::Link::Connected } else { network_details::Link::Unknown },
+            status_label: Some(&status),
+            observed_ssid: observed_ssid.as_deref(),
+            // Both the displayed SSID and the scoped readback must be current,
+            // never human-readable NetworkManager profile aliases.
+            cache_active_ssid: observed_ssid.as_deref().filter(|_| receipt_current),
+            cache_unsettled: unsettled,
+            address_receipt_current: receipt_current,
+            addresses: receipt_current.then_some(network_details::CachedAddresses {
+                ipv4: &ipv4,
+                gateway: &gateway,
+                dns: &dns,
+            }),
+            clock_status: clock,
+        };
+        draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &snapshot);
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &network_details::CachedNetwork {
+        link: network_details::Link::Unknown,
+        status_label: None,
+        observed_ssid: None,
         cache_active_ssid: None,
         cache_unsettled: true,
         address_receipt_current: false,
         addresses: None,
         clock_status: clock,
-    };
-    draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &snapshot);
+    });
 }
 
 #[cfg(test)]
