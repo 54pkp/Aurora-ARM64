@@ -3960,17 +3960,21 @@ fn qa_perf_reset(rows: &mut DrawerRows<'_>, has_override: bool) -> bool {
     false
 }
 
-fn qa_steam_perf_preset(rows: &mut DrawerRows<'_>, step: Step, label: &str, value: &str) -> (i32, bool) {
+// Both states share the two-line profile field. A read-only profile must not
+// register a focus, pointer or step target while the backend is unavailable.
+fn qa_steam_perf_preset(rows: &mut DrawerRows<'_>, step: Step, label: &str, value: &str, enabled: bool) -> (i32, bool) {
     let item = qa_id("perf-armada-profile");
-    let rect = steam_qam_field_rect(rows, 48.0);
+    let rect = steam_qam_field_rect(rows, 86.0);
+    if !enabled {
+        let mut painter = rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip));
+        painter.set_opacity(rows.ui.opacity() * 0.55);
+        qam::panel_paint::paint_qam_dropdown_row(&painter, rect, rows.span, label, value, false, rows.s);
+        return (0, false);
+    }
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     rows.focus.mark_steppable(item);
     let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
-    steam_skin_panels::paint_qam_action_row(
-        rows.ui.painter(), rect, icons::LIGHTNING, label,
-        &format!("{value}  {}", icons::CARET_DOWN), hit.focused, false, rows.s,
-        &SteamSkinPalette::steam_deck_dark(),
-    );
+    qam::panel_paint::paint_qam_dropdown_row(rows.ui.painter(), rect, rows.span, label, value, hit.focused, rows.s);
     if rows.active && rect.intersect(rows.clip).is_positive() {
         let delta = step.for_item(item, false);
         (delta, delta == 0 && hit.activated)
@@ -4261,7 +4265,7 @@ fn w06_cap_unsupported_perf_widgets_are_painted_without_hover_or_focus_targets()
     let panel = Rect::from_min_size(pos2(50.0, 30.0), vec2(330.0, 280.0));
     let toggle_id = qa_id("perf-tdp-limit");
     let slider_id = qa_id("perf-profile-scaling-mode");
-    let out = ctx.run_ui(
+    let mut out = ctx.run_ui(
         egui::RawInput { screen_rect: Some(screen), ..Default::default() },
         |ui| {
             let body = clipped_child(ui, panel, panel);
@@ -4279,15 +4283,22 @@ fn w06_cap_unsupported_perf_widgets_are_painted_without_hover_or_focus_targets()
             assert!((rows.y - top - 124.0).abs() < 0.01);
             assert!(!rows.focus.exists(toggle_id));
             assert!(!rows.focus.exists(slider_id));
+            let preset_id = qa_id("perf-armada-profile");
+            assert_eq!(qa_steam_perf_preset(&mut rows, Step { item: Some(preset_id), delta: 1 }, "Profile",
+                steam_perf_unavailable_reason(), false), (0, false));
+            assert!(!rows.focus.exists(preset_id));
+            assert!((rows.y - top - 210.0).abs() < 0.01);
         },
     );
+    out.textures_delta.clear();
     let captions: Vec<_> = out.shapes.iter().filter_map(|shape| {
         let egui::Shape::Text(text) = &shape.shape else { return None; };
         Some(text.galley.text())
     }).collect();
     assert!(captions.contains(&"TDP"));
     assert!(captions.contains(&"Scaling mode"));
-    assert_eq!(captions.iter().filter(|&&s| s == steam_perf_unavailable_reason()).count(), 2);
+    assert!(captions.contains(&"Profile"));
+    assert_eq!(captions.iter().filter(|&&s| s == steam_perf_unavailable_reason()).count(), 3);
 }
 
 #[test]

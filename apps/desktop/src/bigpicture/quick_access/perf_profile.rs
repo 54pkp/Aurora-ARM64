@@ -1590,8 +1590,12 @@ impl Panel {
         let armada_capable = self.armada_telemetry.as_ref().and_then(|sample| sample.profile).is_some()
             && !demo && self.armada_apply_pending.is_none();
         let (armada_delta, open_dropdown) = if steam_skin && !armada_capable {
-            super::qa_disabled_perf_action(rows, icons::LIGHTNING, t!("Performance profile"));
-            (0, false)
+            let reason = if demo || self.armada_apply_pending.is_some() {
+                t!("Unavailable")
+            } else {
+                super::steam_perf_unavailable_reason()
+            };
+            qa_steam_perf_preset(rows, step, t!("Performance profile"), reason, false)
         } else {
             armada_power_choice(rows, step, displayed_armada.label(i18n::language()))
         };
@@ -2135,7 +2139,7 @@ fn store_armada_choice(store: &mut ProfileStore, active_app: Option<AppId>, next
 
 fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> (i32, bool) {
     if super::is_steam_skin(rows.ui.ctx()) {
-        qa_steam_perf_preset(rows, step, t!("Performance profile"), value)
+        qa_steam_perf_preset(rows, step, t!("Performance profile"), value, true)
     } else {
         (qa_choice(rows, step, qa_id("perf-armada-profile"), icons::LIGHTNING, t!("Power"), value), false)
     }
