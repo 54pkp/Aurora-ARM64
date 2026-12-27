@@ -1563,6 +1563,7 @@ fn wifi_ssh_guard_blocks_switching_disconnecting_or_forgetting_active_wifi() {
                     gateway: "192.168.1.1".into(),
                     dns: vec!["1.1.1.1".into()],
                 }),
+                scan_device: None,
             }
         }
         fn wifi_connect(
@@ -1666,17 +1667,21 @@ fn a_named_source_write_is_not_a_confirmed_switch() {
 }
 
 #[test]
-fn mixer_snapshot_reads_live_mic_gain_from_wpctl_status_without_extra_probe() {
+fn w09_a1_mixer_snapshot_exposes_a_concrete_generation_for_writes() {
     let mut script = Script::default();
     script.push(
         "wpctl status",
         Some("Audio\n ├─ Sources:\n │  * 55. Built-in Mic [vol: 0.64]\n"),
     );
+    script.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", Some(W09_SOURCE));
+    script.push("wpctl get-volume 55", Some("Volume: 0.64\n"));
+    script.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", Some(W09_SOURCE));
     script.push("pactl list sink-inputs", Some(""));
     script.push("pactl list cards", Some(""));
     let mut host = script.host();
     let snap = Backend::mixer_snapshot(&mut host);
-    assert_eq!(snap.mic_source_id.as_deref(), Some("55"));
+    assert_eq!(snap.mic_source_id.as_deref(), Some("wire:55:590:fixture_mic"));
+    assert_eq!(snap.mic_target, Some(w09_target()));
     assert_eq!(snap.mic_volume_pct, Some(64));
     assert_eq!(snap.mic_muted, Some(false));
     assert!(host.exec.0.is_empty());
@@ -1691,6 +1696,7 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
         Some("Audio\n ├─ Sources:\n │  * 55. Built-in Mic\n"),
     );
     script.push("wpctl get-volume 55", Some("Volume: 0.82 [MUTED]\n"));
+    script.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
     script.push("pactl list sink-inputs", Some(""));
     script.push("pactl list cards", Some(""));
     let mut host = script.host();
@@ -1709,6 +1715,7 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
         Some("Volume: mono: 32768 /  50% / -18.06 dB\n"),
     );
     pulse.push("pactl get-source-mute @DEFAULT_SOURCE@", Some("Mute: no\n"));
+    pulse.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
     pulse.push("pactl list sink-inputs", Some(""));
     pulse.push("pactl list cards", Some(""));
     let mut host = pulse.host();
@@ -1723,6 +1730,7 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
     none.push("wpctl status", None);
     none.push("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", None);
     none.push("pactl get-source-volume @DEFAULT_SOURCE@", None);
+    none.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
     none.push("pactl list sink-inputs", None);
     none.push("pactl list cards", None);
     let mut host = none.host();
@@ -1733,19 +1741,113 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
     assert!(host.exec.0.is_empty());
 }
 
+
+const W09_SOURCE: &str = "id 55, type PipeWire:Interface:Node\n * node.name = \"fixture_mic\"\n * media.class = \"Audio/Source\"\n * object.serial = \"590\"";
+const W09_DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/7";
+const W09_BSSID: &str = "02:00:00:00:00:01";
+const W09_OTHER_BSSID: &str = "02:00:00:00:00:02";
+const W09_INSPECT: &str = "wpctl inspect @DEFAULT_AUDIO_SOURCE@";
+const W09_WIFI_OBJECT: &str = "/usr/bin/nmcli --wait 2 --colors no -g GENERAL.DBUS-PATH device show wlan0";
+
+fn w09_target() -> Target {
+    Target::Wire { id: 55, serial: 590, name: "fixture_mic".into() }
+}
+
 #[test]
-fn set_mic_gain_writes_wpctl_or_pactl_and_syncs_mute() {
+fn w09_a1_gain_never_unmutes_even_from_zero() {
+    for (pct, before, after) in [(45, "0.00", "0.45"), (0, "0.45", "0.00")] {
+        let mut script = Script::default();
+        script.push(W09_INSPECT, Some(W09_SOURCE));
+        script.push("wpctl get-volume 55", Some(&format!("Volume: {before} [MUTED]\n")));
+        script.push(W09_INSPECT, Some(W09_SOURCE));
+        script.push(&format!("wpctl set-volume 55 {pct}%"), Some(""));
+        script.push("wpctl get-volume 55", Some(&format!("Volume: {after} [MUTED]\n")));
+        script.push(W09_INSPECT, Some(W09_SOURCE));
+        let mut h = script.host();
+        assert!(Backend::set_mic_gain(&mut h, &w09_target(), pct, &|| true));
+        assert!(h.exec.0.is_empty(), "gain issued an extra command");
+    }
+}
+
+#[test]
+fn w09_a1_explicit_unmute_checks_identity_before_and_after() {
     let mut script = Script::default();
-    script.push("wpctl set-volume 55 45%", Some(""));
+    script.push(W09_INSPECT, Some(W09_SOURCE));
+    script.push("wpctl get-volume 55", Some("Volume: 0.55 [MUTED]\n"));
+    script.push(W09_INSPECT, Some(W09_SOURCE));
     script.push("wpctl set-mute 55 0", Some(""));
-    script.push("wpctl set-volume 55 0%", Some(""));
-    script.push("wpctl set-mute 55 1", Some(""));
-    script.push("pactl set-source-volume @DEFAULT_SOURCE@ 80%", Some(""));
-    script.push("pactl set-source-mute @DEFAULT_SOURCE@ 0", Some(""));
-    let mut host = script.host();
-    assert!(Backend::set_mic_gain(&mut host, "55", 45));
-    assert!(Backend::set_mic_gain(&mut host, "55", 0));
-    assert!(Backend::set_mic_gain(&mut host, "@DEFAULT_SOURCE@", 80));
-    assert!(!Backend::set_mic_gain(&mut host, "--bad-flag", 50));
-    assert!(host.exec.0.is_empty());
+    script.push("wpctl get-volume 55", Some("Volume: 0.55\n"));
+    script.push(W09_INSPECT, Some(W09_SOURCE));
+    let mut h = script.host();
+    assert!(Backend::set_mic_mute(&mut h, &w09_target(), false, &|| true));
+    assert!(h.exec.0.is_empty());
+
+    let mut script = Script::default();
+    script.push(W09_INSPECT, Some(W09_SOURCE));
+    script.push("wpctl get-volume 55", Some("Volume: 0.55 [MUTED]\n"));
+    script.push(W09_INSPECT, Some(&W09_SOURCE.replace("590", "591")));
+    let mut h = script.host();
+    assert!(!Backend::set_mic_mute(&mut h, &w09_target(), false, &|| true));
+    assert!(h.exec.0.is_empty(), "an identity change must not write");
+}
+
+fn w09_dev() -> WifiScanDevice { WifiScanDevice { name: "wlan0".into(), object: W09_DEVICE_PATH.into() } }
+fn w09_ap(bssid: &str, in_use: bool) -> WifiNetwork {
+    WifiNetwork { ssid: "fixture".into(), bssid: bssid.into(), signal: Some(70),
+        band: super::super::net_diag::WifiBand::Ghz5, security: WifiSecurity::Open,
+        in_use, saved: false, saved_uuid: None }
+}
+
+#[test]
+fn w09_a1_wifi_exact_ap_rejects_changed_device_duplicate_and_wrong_active_bssid() {
+    let ap = WifiAp { device: w09_dev(), bssid: W09_BSSID.into(), ssid: "fixture".into(),
+        security: WifiSecurity::Open, saved_uuid: None };
+    let mut scan = WifiSnapshot { scan_device: Some(w09_dev()),
+        networks: vec![w09_ap(W09_BSSID, false), w09_ap(W09_OTHER_BSSID, true)], ..Default::default() };
+    assert_eq!(ap.matches(&scan), Some(false), "equal SSID is not the requested active BSSID");
+    scan.networks[1].in_use = false;
+    scan.networks[0].in_use = true;
+    assert_eq!(ap.matches(&scan), Some(true));
+    assert!(!ap.readback_confirmed(&scan));
+    scan.detail = Some(WifiConnectionDetail { device: "wlan0".into(), ..Default::default() });
+    assert!(ap.readback_confirmed(&scan));
+    let mut reordered = scan.clone();
+    reordered.networks.reverse();
+    reordered.networks[0].signal = Some(25);
+    assert!(scan.same_scan(&reordered));
+    scan.scan_device.as_mut().unwrap().object.push('8');
+    assert_eq!(ap.matches(&scan), None);
+    assert!(!scan.same_scan(&reordered));
+    scan.scan_device = Some(w09_dev());
+    scan.networks.push(w09_ap(W09_BSSID, false));
+    assert_eq!(ap.matches(&scan), None);
+}
+
+#[test]
+fn w09_a1_open_wifi_argv_targets_bssid_and_never_names_the_ssid() {
+    let ap = WifiAp { device: w09_dev(), bssid: W09_BSSID.into(), ssid: "fixture".into(),
+        security: WifiSecurity::Open, saved_uuid: None };
+    let mut script = Script::default();
+    script.push(W09_WIFI_OBJECT, Some(W09_DEVICE_PATH));
+    script.push("/usr/bin/nmcli --wait 15 --colors no device wifi connect 02:00:00:00:00:01 ifname wlan0", Some(""));
+    let mut h = script.host();
+    assert_eq!(Backend::wifi_connect_ap(&mut h, &ap, None, &|| true), Ok(()));
+    assert!(h.exec.0.is_empty());
+    let mut other_generation = Script::default();
+    other_generation.push(W09_WIFI_OBJECT, Some("/org/freedesktop/NetworkManager/Devices/8"));
+    let mut h = other_generation.host();
+    assert!(Backend::wifi_connect_ap(&mut h, &ap, None, &|| true).is_err());
+    assert!(h.exec.0.is_empty());
+}
+
+#[test]
+fn w09_a1_saved_wifi_profile_label_cannot_substitute_for_real_ssid() {
+    let ap = WifiAp { device: w09_dev(), bssid: W09_BSSID.into(), ssid: "fixture".into(),
+        security: WifiSecurity::Open, saved_uuid: Some("550e8400-e29b-41d4-a716-446655440000".into()) };
+    let mut script = Script::default();
+    script.push(W09_WIFI_OBJECT, Some(W09_DEVICE_PATH));
+    script.push("/usr/bin/nmcli --wait 2 --colors no --escape no -g 802-11-wireless.ssid connection show uuid 550e8400-e29b-41d4-a716-446655440000", Some("different\n"));
+    let mut h = script.host();
+    assert!(Backend::wifi_connect_ap(&mut h, &ap, None, &|| true).is_err());
+    assert!(h.exec.0.is_empty());
 }

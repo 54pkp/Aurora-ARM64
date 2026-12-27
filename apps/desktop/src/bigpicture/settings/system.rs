@@ -181,8 +181,9 @@ pub(super) enum WifiModalState {
         osk_open: bool,
         open_network: bool,
         origin: WifiOrigin,
+        scan_epoch: Option<u64>,
         // A job receipt arrives asynchronously; never lose the field contents on rejection.
-        submitted_at: Option<(Instant, Option<String>, bool)>,
+        submitted_at: Option<(Instant, u64)>,
         show_psk: bool,
         error: Option<String>,
     },
@@ -1044,6 +1045,8 @@ fn steam_master_volume(bp: &BigPicture, ceiling: u8) -> Option<Row> {
 }
 
 pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.demo { bp.system.request_settings_mixer(ctx); }
     if drain_receipts(f, &AUDIO_RECEIPTS) {
         bp.settings.audio_rx = None;
         bp.settings.audio_snapshot = None;
@@ -1088,13 +1091,8 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         .map(|(_, s)| s.clone())
         .unwrap_or_default();
     let live_snap = probe_snap.wpctl;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let bt_cards = if !probe_snap.bt_cards.is_empty() {
-        probe_snap.bt_cards
-    } else {
-        bp.sys_status.controls.bt_audio_cards.clone()
-    };
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    // A successful empty as well as an unavailable current probe supersedes
+    // the other worker's older Bluetooth card inventory.
     let bt_cards = probe_snap.bt_cards;
     let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
     let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
@@ -1103,11 +1101,11 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         .min_by_key(|&(_, &v)| v.abs_diff(safe_ceil))
         .map(|(i, _)| i)
         .unwrap_or(5);
-    let mic_gain = bp
-        .settings
-        .audio_input_gain_pct
-        .unwrap_or(100)
-        .min(audio_mixer::MAX_VOLUME_PCT);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let observed_mic_gain = bp.sys_status.controls.mic_volume_pct;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let observed_mic_gain = bp.settings.audio_input_gain_pct;
+    let mic_gain = observed_mic_gain.unwrap_or(100).min(audio_mixer::MAX_VOLUME_PCT);
     let mic_gain_idx = AUDIO_GAIN_STEPS_PCT
         .iter()
         .enumerate()
@@ -1179,10 +1177,13 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         });
         if card.profiles.len() > 1 {
             let profiles = card.profiles.clone();
-            let cur_prof_idx = profiles
-                .iter()
-                .position(|p| p.name == card.active_profile)
-                .unwrap_or(0);
+            let Some(cur_prof_idx) = unique_bt_active_profile(&profiles, &card.active_profile, |p| p.name.as_str()) else {
+                out.push(Row::Info {
+                    label: format!("{} · {}", t!("Bluetooth audio profile"), card.device_name),
+                    value: t!("Unknown").into(),
+                });
+                continue;
+            };
             let cur_prof = &profiles[cur_prof_idx];
             let card_name = card.card_name.clone();
             let val_label = if cur_prof.description.is_empty() {
@@ -1200,26 +1201,28 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                 keyed_menu_step(profiles.iter().map(|profile| {
                     let label = if profile.description.is_empty() { profile.name.clone() } else { profile.description.clone() };
                     (format!("{card_name}:{}", profile.name), label)
-                }).collect::<Vec<_>>(), Some(cur_prof_idx), move |bp, f, _, change| {
-                    let next_idx =
-                        change.index(profiles.len(), cur_prof_idx);
-                    let next_prof = profiles[next_idx].name.clone();
-                    spawn_wpctl_or_pactl(
-                        f,
-                        audio_mixer::set_card_profile(&card_name, &next_prof),
-                        None,
-                    );
+                }).collect::<Vec<_>>(), Some(cur_prof_idx), move |bp, f, ctx, change| {
+                    let next_idx = change.index(profiles.len(), cur_prof_idx);
+                    let next = &profiles[next_idx];
+                    if f.app.demo || !next.available { return; }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    bp.system.set_bt_audio_profile(&card_name, &next.name, ctx);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    spawn_wpctl_or_pactl(f, audio_mixer::set_card_profile(&card_name, &next.name), None);
                     bp.settings.audio_snapshot = None;
                 }),
             ));
         }
     }
 
-    let default_source_id = live_snap
-        .sources
-        .iter()
-        .find(|s| s.is_default)
-        .map(|s| s.id.clone());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let default_source_id = {
+        let controls = &bp.sys_status.controls;
+        (bp.sys_status.can_set_mic && controls.mic_muted.is_some() && observed_mic_gain.is_some())
+            .then(|| controls.mic_source_id.clone()).flatten()
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let default_source_id = live_snap.sources.iter().find(|s| s.is_default).map(|s| s.id.clone());
     if !live_snap.sources.is_empty() {
         let sources = live_snap.sources.clone();
         let cur_src_idx = sources
@@ -1234,9 +1237,13 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             cur_src.friendly_name.clone(),
             cur_src_idx == 0,
             cur_src_idx + 1 >= sources.len(),
-            keyed_menu_step(sources.iter().map(|source| (source.id.clone(), source.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_src_idx), move |bp, f, _, change| {
+            keyed_menu_step(sources.iter().map(|source| (source.id.clone(), source.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_src_idx), move |bp, f, ctx, change| {
+                if f.app.demo { return; }
                 let next_idx = change.index(sources.len(), cur_src_idx);
                 let target_id = sources[next_idx].id.clone();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                bp.system.set_default_source(&target_id, ctx);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 audio_action(f, audio_mixer::set_default_source(&target_id),
                     Some(vec!["set-default".into(), target_id]), Some(sources[next_idx].friendly_name.clone()));
                 bp.settings.audio_snapshot = None;
@@ -1245,23 +1252,33 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     }
     if let Some(default_source_id) = default_source_id {
     let mute_src_id = default_source_id.clone();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shown_mute = bp.sys_status.controls.mic_muted.unwrap_or(true);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let shown_mute = bp.settings.audio_input_muted;
     out.push(toggle(
         "audio-mic-mute",
         t!("Microphone mute"),
         t!("Mute the default capture microphone across games and voice chat."),
-        bp.settings.audio_input_muted,
-        act(move |bp, f, _| {
-            let muted = !bp.settings.audio_input_muted;
-            let target = mute_src_id;
-            spawn_wpctl_or_pactl(
-                f,
-                audio_mixer::set_source_mute(&target, muted),
-                Some(vec![
-                    "set-mute".into(),
-                    target,
-                    if muted { "1" } else { "0" }.into(),
-                ]),
-            );
+        shown_mute,
+        act(move |bp, f, ctx| {
+            if f.app.demo { return; }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let controls = &bp.sys_status.controls;
+                if !controls.pending_mixer
+                    && controls.mic_source_id.as_deref() == Some(mute_src_id.as_str())
+                    && controls.mic_muted == Some(shown_mute)
+                {
+                    bp.system.set_mic_mute(&mute_src_id, !shown_mute, ctx);
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                let muted = !shown_mute;
+                spawn_wpctl_or_pactl(f, audio_mixer::set_source_mute(&mute_src_id, muted),
+                    Some(vec!["set-mute".into(), mute_src_id, if muted { "1" } else { "0" }.into()]));
+            }
         }),
     ));
     let gain_src_id = default_source_id;
@@ -1272,7 +1289,16 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         format!("{mic_gain}%"),
         mic_gain_idx == 0,
         mic_gain_idx + 1 >= AUDIO_GAIN_STEPS_PCT.len(),
-        step_act(move |bp, f, _, delta| {
+        step_act(move |bp, f, ctx, delta| {
+            if f.app.demo { return; }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let cur = {
+                let controls = &bp.sys_status.controls;
+                if controls.mic_source_id.as_deref() != Some(gain_src_id.as_str()) { return; }
+                let Some(cur) = controls.mic_volume_pct else { return };
+                cur
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let cur = bp.settings.audio_input_gain_pct.unwrap_or(100);
             let idx = AUDIO_GAIN_STEPS_PCT
                 .iter()
@@ -1283,16 +1309,24 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             let next = AUDIO_GAIN_STEPS_PCT
                 [step_index(AUDIO_GAIN_STEPS_PCT.len(), idx, delta, delta > 1)];
             let clamped = next.min(audio_mixer::MAX_VOLUME_PCT);
-            let target = gain_src_id;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            bp.system.set_mic_gain(&gain_src_id, clamped, ctx);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             spawn_wpctl_or_pactl(
                 f,
-                audio_mixer::set_source_gain_clamped(&target, u16::from(clamped)),
-                Some(vec!["set-volume".into(), target, format!("{clamped}%")]),
+                audio_mixer::set_source_gain_clamped(&gain_src_id, u16::from(clamped)),
+                Some(vec!["set-volume".into(), gain_src_id, format!("{clamped}%")]),
             );
         }),
     ));
     } else {
-        out.push(Row::Info { label: t!("Microphone input").into(), value: t!("No active microphone").into() });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let source_note = if bp.sys_status.controls.mic_source_id.is_some() {
+            t!("Audio backend unavailable")
+        } else { t!("No active microphone") };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let source_note = t!("No active microphone");
+        out.push(Row::Info { label: t!("Microphone input").into(), value: source_note.into() });
     }
     for stream in live_snap.streams.iter().take(4) {
         let stream_id = stream.id.clone();
@@ -1407,13 +1441,20 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             if let Row::Choice { key, note, slider_fraction, .. } = row {
                 if key == "audio-output-device" || key == "audio-input-source" { note.clear(); }
                 if key == "audio-mic-gain" {
-                    *slider_fraction = bp.settings.audio_input_gain_pct.map(|v| f32::from(v.min(150)) / 150.);
+                    *slider_fraction = observed_mic_gain.map(|v| f32::from(v.min(150)) / 150.);
                 }
             }
         }
         out.sort_by_key(steam_audio_priority);
     }
     out
+}
+
+fn unique_bt_active_profile<T>(profiles: &[T], active: &str, name: impl Fn(&T) -> &str) -> Option<usize> {
+    if active.is_empty() { return None; }
+    let mut matches = profiles.iter().enumerate().filter(|(_, profile)| name(profile) == active);
+    let (first, _) = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 fn bluetooth_refresh_label() -> &'static str { t!("Refresh Bluetooth devices") }
@@ -1713,6 +1754,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     open_network: false,
                     submitted_at: None,
                     origin: WifiOrigin::Hidden,
+                    scan_epoch: None,
                     show_psk: false,
                     error: None,
                 });
@@ -1754,6 +1796,8 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             let in_use = net.in_use;
             let signal_text = net.signal.map_or_else(|| t!("Unknown").to_owned(), |n| format!("{n}%"));
             let origin = WifiOrigin::ap(net, &ctrl.wifi_networks);
+            let bssid = net.bssid.clone();
+            let scan_epoch = ctrl.wifi_scan_epoch;
             out.push(Row::Button {
                 key: wifi_ap_key(idx, &net.bssid),
                 icon: icons::LINK,
@@ -1765,14 +1809,19 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 ),
                 danger: false,
                 checked: in_use,
-                act: act(move |bp, _, ctx| {
-                    if in_use {
+                act: act(move |bp, f, ctx| {
+                    if in_use || f.app.demo { return; }
+                    let live = &bp.sys_status.controls;
+                    if live.wifi_busy || !live.wifi_scan_device_ready || live.wifi_scan_epoch != scan_epoch
+                        || !matches!(&origin, WifiOrigin::AccessPoint { .. })
+                    {
+                        f.actions.push(Action::Toast(t!("Wi-Fi connection not confirmed.").into()));
                         return;
                     }
-                    if let Some(uuid) = saved_uuid.clone() {
-                        bp.system.reconnect_saved_wifi(uuid, ctx);
-                    } else if !sec.requires_password() {
-                        bp.system.connect_wifi(ssid.clone(), None, sec, false, ctx);
+                    if saved_uuid.is_some() || !sec.requires_password() {
+                        if !bp.system.connect_wifi_ap(scan_epoch, &bssid, &ssid, sec, None, ctx) {
+                            f.actions.push(Action::Toast(t!("Wi-Fi connection not confirmed.").into()));
+                        }
                     } else {
                         bp.settings.wifi_modal = Some(WifiModalState::Connect {
                             ssid: ssid.clone(),
@@ -1783,6 +1832,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                             osk_open: true,
                             open_network: false,
                             origin: origin.clone(),
+                            scan_epoch: Some(scan_epoch),
                             submitted_at: None,
                             show_psk: false,
                             error: None,
@@ -3073,15 +3123,15 @@ pub(super) fn show_wifi_modal(
             osk_open,
             open_network,
             origin,
+            scan_epoch,
             submitted_at,
             show_psk,
             error,
         } => {
             // Only accept a fresh receipt for this target. A previous status is not this job.
-            if let Some((at, before, saw_busy)) = submitted_at.as_mut() {
+            if let Some((at, before)) = submitted_at.as_mut() {
                 let ctrl = &bp.sys_status.controls;
-                *saw_busy |= ctrl.wifi_busy;
-                if !ctrl.wifi_busy && ctrl.wifi_status.is_some() && (*saw_busy || ctrl.wifi_status != *before) {
+                if !ctrl.wifi_busy && ctrl.wifi_status.is_some() && ctrl.wifi_receipt_epoch != *before {
                     if ctrl.wifi_status.as_deref() == Some(format!("Connected to {ssid}").as_str()) {
                         bp.osk.reset_focus(); restore_wifi_origin(bp, origin); return true;
                     }
@@ -3294,13 +3344,29 @@ pub(super) fn show_wifi_modal(
                     bp.focus.current = Some(wifi_field(*active_field));
                 } else if bp.sys_status.controls.wifi_busy {
                     *error = Some(t!("Another Wi-Fi change is pending.").into());
-                } else {
-                    *submitted_at = Some((Instant::now(), bp.sys_status.controls.wifi_status.clone(), false));
-                    *error = Some(t!("Connecting…").into()); *osk_open = false; *show_psk = false;
+                } else if !f.app.demo {
+                    let before = bp.sys_status.controls.wifi_receipt_epoch;
                     let mode = if empty_hidden { net_diag::WifiSecurity::Open } else { *security };
-                    bp.system.connect_wifi(ssid.clone(), needs_key.then(|| psk.clone()), mode, *hidden, ui.ctx());
-                    bp.focus.current = Some(wifi_field(*active_field));
-                    bp.osk.reset_focus();
+                    let accepted = if *hidden {
+                        bp.system.connect_wifi(ssid.clone(), needs_key.then(|| psk.clone()), mode, true, ui.ctx());
+                        true
+                    } else {
+                        match (*scan_epoch, &*origin) {
+                            (Some(epoch), WifiOrigin::AccessPoint { bssid, .. }) => bp.system.connect_wifi_ap(
+                                epoch, bssid, ssid, mode, needs_key.then(|| psk.clone()), ui.ctx()),
+                            _ => false,
+                        }
+                    };
+                    *osk_open = false; *show_psk = false;
+                    if accepted {
+                        *submitted_at = Some((Instant::now(), before));
+                        *error = Some(t!("Connecting…").into());
+                        bp.focus.current = Some(wifi_field(*active_field));
+                        bp.osk.reset_focus();
+                    } else {
+                        *error = Some(t!("Wi-Fi connection not confirmed.").into());
+                        wifi_retry_focus(bp, *active_field);
+                    }
                 }
             }
         }
@@ -3852,7 +3918,7 @@ mod wave8_settings_tests {
         assert!(edit.changed); assert_eq!(secret, "test ");
         bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
             security: net_diag::WifiSecurity::Wpa2, psk: secret, hidden: false, active_field: 1,
-            osk_open: true, open_network: false, origin: WifiOrigin::Scan, submitted_at: None, show_psk: false, error: None });
+            osk_open: true, open_network: false, origin: WifiOrigin::Scan, scan_epoch: None, submitted_at: None, show_psk: false, error: None });
         assert!(wifi_back(&mut bp));
         let Some(WifiModalState::Connect { psk, osk_open, show_psk, .. }) = &mut bp.settings.wifi_modal else { panic!() };
         assert!(!*osk_open && !*show_psk);
@@ -3878,7 +3944,7 @@ mod wave8_settings_tests {
         let origin = Id::unique(("bp-set-row", INTERNET, "net-wifi-hidden"));
         bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
             security: net_diag::WifiSecurity::Wpa2, psk: raw.into(), hidden: true, active_field: 1,
-            osk_open: false, open_network: false, origin: WifiOrigin::Hidden, submitted_at: None, show_psk: false, error: None });
+            osk_open: false, open_network: false, origin: WifiOrigin::Hidden, scan_epoch: None, submitted_at: None, show_psk: false, error: None });
         wifi_retry_focus(&mut bp,1);
         assert_eq!(bp.focus.current,Some(wifi_field(1)));
         assert_eq!(bp.preferred,Some(wifi_field(1)));
@@ -4057,4 +4123,12 @@ mod uiw06_system_controls {
         bp.sys_status.can_set_volume = false;
         assert!(steam_master_volume(&bp, 100).is_none());
     }
+}
+
+#[test]
+fn w09_a1_bluetooth_profile_does_not_choose_first_when_unknown_or_ambiguous() {
+    assert_eq!(unique_bt_active_profile(&["a2dp", "hfp"], "hfp", |s| *s), Some(1));
+    assert_eq!(unique_bt_active_profile(&["a2dp", "hfp"], "off", |s| *s), None);
+    assert_eq!(unique_bt_active_profile(&["a2dp", "a2dp"], "a2dp", |s| *s), None);
+    assert_eq!(unique_bt_active_profile::<&str>(&[], "a2dp", |s| *s), None);
 }

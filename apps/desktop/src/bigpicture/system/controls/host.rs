@@ -1,6 +1,6 @@
 use super::{
     Audio, Backend, Backlight, Light, MixerSnapshot, Output, RadioRequest, RadioState, Radios,
-    Target, WifiSnapshot,
+    Target, WifiAp, WifiScanDevice, WifiSnapshot, selectable_bssid,
 };
 use super::super::audio_mixer::{
     AppAudioStream, WpctlStatusSnapshot, parse_pactl_list_cards_bluetooth,
@@ -815,10 +815,6 @@ fn sane_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-fn valid_mic_source_id(source_id: &str) -> bool {
-    matches!(source_id, DEFAULT_SOURCE | DEFAULT_PULSE_SOURCE) || sane_name(source_id)
-}
-
 fn sane_port(port: &str) -> bool {
     !port.trim().is_empty()
         && port.len() <= 255
@@ -926,6 +922,10 @@ fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
 }
 
 fn wire_output(text: &str) -> Option<Output> {
+    wire_node(text, "Audio/Sink")
+}
+
+fn wire_node(text: &str, media_class: &str) -> Option<Output> {
     let id = text.lines().next()?.trim().strip_prefix("id ")?.split_once(',')?.0.parse().ok()?;
     let property = |key: &str| {
         text.lines().find_map(|line| {
@@ -933,7 +933,7 @@ fn wire_output(text: &str) -> Option<Output> {
             (k.trim() == key).then(|| v.trim().trim_matches('"'))
         })
     };
-    if property("media.class")? != "Audio/Sink" {
+    if property("media.class")? != media_class {
         return None;
     }
     let name = property("node.name")?;
@@ -1315,7 +1315,24 @@ impl<E: Executor> Host<E> {
             .command("wpctl", &["status"])
             .as_deref()
             .map(parse_wpctl_status);
-        let (mic_source_id, mic_volume_pct, mic_muted) = self.read_default_mic(wpctl_snap.as_ref());
+        let (mut mic_source_id, mut mic_volume_pct, mut mic_muted) = self.read_default_mic(wpctl_snap.as_ref());
+        // Aliases are valid for observations, not writes. Bind a mutable control
+        // only when a concrete default-source generation and its levels agree.
+        let mic_target = self.default_mic_target().and_then(|target| {
+            let Target::Wire { id, serial, name } = &target else { return None };
+            let concrete = id.to_string();
+            if mic_source_id.as_deref().is_some_and(|source|
+                source.bytes().all(|b| b.is_ascii_digit()) && source != concrete.as_str())
+            {
+                return None;
+            }
+            let (volume, muted) = wire_levels(&self.exec.command("wpctl", &["get-volume", &concrete])?)?;
+            if self.default_mic_target().as_ref() != Some(&target) { return None; }
+            mic_source_id = Some(format!("wire:{id}:{serial}:{name}"));
+            mic_volume_pct = Some(volume.min(u16::from(super::super::audio_mixer::MAX_VOLUME_PCT)) as u8);
+            mic_muted = Some(muted);
+            Some(target)
+        });
 
         let mut streams = self
             .exec
@@ -1355,6 +1372,7 @@ impl<E: Executor> Host<E> {
             mic_source_id,
             mic_volume_pct,
             mic_muted,
+            mic_target,
             bt_audio_cards,
         }
     }
@@ -1372,6 +1390,29 @@ impl<E: Executor> Host<E> {
                 .any(|c| c.card_name == card_name && c.active_profile == profile_name))
     }
 
+    fn wifi_device_object(&mut self, device: &str) -> Option<String> {
+        if !net_diag::is_valid_net_device(device) { return None; }
+        let raw = self.exec.command("/usr/bin/nmcli", &[
+            "--wait", "2", "--colors", "no", "-g", "GENERAL.DBUS-PATH", "device", "show", device,
+        ])?;
+        let path = raw.trim();
+        let id = path.strip_prefix("/org/freedesktop/NetworkManager/Devices/")?;
+        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| path.to_owned())
+    }
+
+    fn unique_wifi_device(&mut self) -> Option<WifiScanDevice> {
+        let raw = self.exec.command("/usr/bin/nmcli", &[
+            "--wait", "2", "--colors", "no", "-t", "-f", "DEVICE,TYPE", "device", "status",
+        ])?;
+        let mut wifi = raw.lines().filter_map(|row| {
+            let (name, kind) = row.trim().split_once(':')?;
+            (kind == "wifi").then_some(name)
+        });
+        let name = wifi.next()?;
+        if wifi.next().is_some() { return None; }
+        Some(WifiScanDevice { name: name.to_owned(), object: self.wifi_device_object(name)? })
+    }
+
     fn read_wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
         let saved_args = build_nmcli_saved_wifi_args();
         let saved_refs: Vec<&str> = saved_args.iter().map(String::as_str).collect();
@@ -1382,14 +1423,30 @@ impl<E: Executor> Host<E> {
             .map(parse_nmcli_saved_wifi)
             .unwrap_or_default();
 
-        let scan_args = build_nmcli_wifi_scan_args(rescan);
+        let mut scan_device = self.unique_wifi_device();
+        let mut scan_args = build_nmcli_wifi_scan_args(rescan);
+        if let Some(device) = &scan_device {
+            scan_args.extend(["ifname".into(), device.name.clone()]);
+        }
         let scan_refs: Vec<&str> = scan_args.iter().map(String::as_str).collect();
-        let networks = self
-            .exec
-            .command("/usr/bin/nmcli", &scan_refs)
-            .as_deref()
-            .map(|raw| parse_nmcli_wifi_scan(raw, &saved))
-            .unwrap_or_default();
+        let scan_raw = self.exec.command("/usr/bin/nmcli", &scan_refs);
+        if scan_raw.is_none() || scan_device.as_ref().is_some_and(|device|
+            self.wifi_device_object(&device.name).as_ref() != Some(&device.object))
+        {
+            scan_device = None;
+        }
+        // The general diagnostic parser collapses by SSID. Parse one physical
+        // row at a time here so the production picker keeps distinct APs.
+        let mut networks: Vec<_> = scan_raw.as_deref().unwrap_or("").lines()
+            .flat_map(|line| parse_nmcli_wifi_scan(line, &saved)).collect();
+        networks.retain(|ap| selectable_bssid(&ap.bssid));
+        for ap in &mut networks {
+            let mut profiles = saved.iter().filter(|profile| profile.name == ap.ssid);
+            let first = profiles.next();
+            ap.saved_uuid = first.filter(|_| profiles.next().is_none()).map(|profile| profile.uuid.clone());
+        }
+        networks.sort_by(|a, b| b.in_use.cmp(&a.in_use).then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.ssid.cmp(&b.ssid)).then_with(|| a.bssid.cmp(&b.bssid)));
 
         let detail = self
             .exec
@@ -1410,7 +1467,7 @@ impl<E: Executor> Host<E> {
             .as_deref()
             .and_then(parse_nmcli_device_detail);
 
-        WifiSnapshot { networks, saved, detail }
+        WifiSnapshot { networks, saved, detail, scan_device }
     }
 
     fn write_wifi_connect(
@@ -1465,6 +1522,75 @@ impl<E: Executor> Host<E> {
         Ok(())
     }
 
+    fn activate_wifi_ap(
+        &mut self, ap: &WifiAp, uuid: &str, passwd_file: Option<&str>, fresh: &dyn Fn() -> bool,
+    ) -> Result<(), &'static str> {
+        let mut args = build_nmcli_up_uuid_args(uuid, passwd_file)?;
+        args.extend(["ifname".into(), ap.device.name.clone(), "ap".into(), ap.bssid.clone()]);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if !fresh() || self.wifi_device_object(&ap.device.name).as_ref() != Some(&ap.device.object)
+            || !fresh()
+        {
+            return Err("Wi-Fi device changed. Scan and select the access point again.");
+        }
+        self.exec.command("/usr/bin/nmcli", &refs).map(|_| ())
+            .ok_or("Failed to connect to Wi-Fi network")
+    }
+
+    fn write_wifi_connect_ap(
+        &mut self, ap: &WifiAp, psk: Option<&str>, fresh: &dyn Fn() -> bool,
+    ) -> Result<(), &'static str> {
+        if !selectable_bssid(&ap.bssid) || !net_diag::is_valid_net_device(&ap.device.name) {
+            return Err("Invalid Wi-Fi access point");
+        }
+        let ssid = validate_wifi_ssid(&ap.ssid)?;
+        if !fresh() || self.wifi_device_object(&ap.device.name).as_ref() != Some(&ap.device.object)
+            || !fresh()
+        {
+            return Err("Wi-Fi device changed. Scan and select the access point again.");
+        }
+        if let Some(uuid) = ap.saved_uuid.as_deref().filter(|_| psk.is_none()) {
+            if !net_diag::is_valid_nmcli_uuid(uuid) { return Err("Invalid NetworkManager connection UUID"); }
+            // Profile labels are not broadcast SSIDs. Read only the profile's
+            // configured network identity, without requesting any secrets.
+            let read = self.exec.command("/usr/bin/nmcli", &[
+                "--wait", "2", "--colors", "no", "--escape", "no", "-g", "802-11-wireless.ssid",
+                "connection", "show", "uuid", uuid,
+            ]);
+            if !read.as_deref().is_some_and(|raw| raw.trim_end_matches(['\r','\n']) == ssid) {
+                return Err("Saved Wi-Fi profile no longer matches the selected network");
+            }
+            return self.activate_wifi_ap(ap, uuid, None, fresh);
+        }
+        if ap.security == WifiSecurity::Open && psk.is_none() {
+            return self.exec.command("/usr/bin/nmcli", &[
+                "--wait", "15", "--colors", "no", "device", "wifi", "connect",
+                &ap.bssid, "ifname", &ap.device.name,
+            ]).map(|_| ()).ok_or("Failed to connect to Wi-Fi network");
+        }
+        let secret = psk.ok_or("Password is required for this network")?;
+        let mut args = build_nmcli_add_profile_args(ssid, ap.security, false)?;
+        let passwd_file = EphemeralPasswdFile::create(secret)?;
+        let path = passwd_file.path_str().ok_or("Invalid passwd-file path")?;
+        // This profile may not auto-associate before the explicitly targeted
+        // activation. Do not permanently pin later roaming to this AP.
+        args.extend(["connection.autoconnect".into(), "no".into()]);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if !fresh() { return Err("Wi-Fi connection request expired"); }
+        let added = self.exec.command("/usr/bin/nmcli", &refs)
+            .ok_or("Failed to create Wi-Fi profile")?;
+        let uuid = extract_nmcli_added_uuid(&added)
+            .ok_or("NetworkManager did not return a valid profile UUID")?;
+        let result = self.activate_wifi_ap(ap, &uuid, Some(path), fresh);
+        drop(passwd_file);
+        if result.is_err() && let Ok(args) = build_nmcli_delete_uuid_args(&uuid) {
+            // Only roll back the profile created by this attempt, not a saved one.
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = self.exec.command("/usr/bin/nmcli", &refs);
+        }
+        result
+    }
+
     fn write_wifi_reconnect_saved(&mut self, uuid: &str) -> Result<(), &'static str> {
         let args = build_nmcli_up_uuid_args(uuid, None)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1504,46 +1630,35 @@ impl<E: Executor> Host<E> {
         self.exec.command(&cmd.program, &args).is_some()
     }
 
-    fn write_mic_mute(&mut self, source_id: &str, muted: bool) -> bool {
-        if !valid_mic_source_id(source_id) {
-            return false;
-        }
-        let flag = if muted { "1" } else { "0" };
-        if source_id == DEFAULT_SOURCE || source_id.bytes().all(|b| b.is_ascii_digit()) {
-            self.exec.command("wpctl", &["set-mute", source_id, flag]).is_some()
-        } else {
-            self.exec.command("pactl", &["set-source-mute", source_id, flag]).is_some()
-        }
+    fn default_mic_target(&mut self) -> Option<Target> {
+        let raw = self.exec.command("wpctl", &["inspect", DEFAULT_SOURCE])?;
+        Some(wire_node(&raw, "Audio/Source")?.target)
     }
 
-    fn write_mic_gain(&mut self, source_id: &str, volume_pct: u8) -> bool {
-        if !valid_mic_source_id(source_id) {
-            return false;
-        }
-        let pct = volume_pct.min(100);
-        let pct_arg = format!("{pct}%");
-        let mute_flag = if pct == 0 { "1" } else { "0" };
-        if source_id == DEFAULT_SOURCE || source_id.bytes().all(|b| b.is_ascii_digit()) {
-            let vol_ok = self
-                .exec
-                .command("wpctl", &["set-volume", source_id, &pct_arg])
-                .is_some();
-            let mute_ok = self
-                .exec
-                .command("wpctl", &["set-mute", source_id, mute_flag])
-                .is_some();
-            vol_ok && mute_ok
-        } else {
-            let vol_ok = self
-                .exec
-                .command("pactl", &["set-source-volume", source_id, &pct_arg])
-                .is_some();
-            let mute_ok = self
-                .exec
-                .command("pactl", &["set-source-mute", source_id, mute_flag])
-                .is_some();
-            vol_ok && mute_ok
-        }
+    fn write_mic_change(
+        &mut self, expected: &Target, gain: Option<u8>, mute: Option<bool>, fresh: &dyn Fn() -> bool,
+    ) -> bool {
+        let Target::Wire { id, .. } = expected else { return false };
+        let concrete = id.to_string();
+        if !fresh() || self.default_mic_target().as_ref() != Some(expected) { return false; }
+        let Some((_, was_muted)) = self.exec.command("wpctl", &["get-volume", &concrete])
+            .as_deref().and_then(wire_levels) else { return false };
+        if self.default_mic_target().as_ref() != Some(expected) || !fresh() { return false; }
+        let wanted_gain = gain.map(|v| v.min(super::super::audio_mixer::MAX_VOLUME_PCT));
+        let wrote = match (wanted_gain, mute) {
+            (Some(volume), None) =>
+                self.exec.command("wpctl", &["set-volume", &concrete, &format!("{volume}%")]).is_some(),
+            (None, Some(value)) =>
+                self.exec.command("wpctl", &["set-mute", &concrete, if value { "1" } else { "0" }]).is_some(),
+            _ => false,
+        };
+        // A gain change never writes mute, including gain=0. Confirm both the
+        // requested level and the original mute state on the same source.
+        wrote && fresh() && self.exec.command("wpctl", &["get-volume", &concrete])
+            .as_deref().and_then(wire_levels)
+            .is_some_and(|(actual, muted)| muted == mute.unwrap_or(was_muted)
+                && wanted_gain.is_none_or(|v| actual.abs_diff(u16::from(v)) <= 1))
+            && self.default_mic_target().as_ref() == Some(expected) && fresh()
     }
 
     fn write_default_source(&mut self, source_id: &str) -> bool {
@@ -1862,11 +1977,11 @@ impl<E: Executor> Backend for Host<E> {
     fn set_stream_mute(&mut self, stream_id: &str, muted: bool) -> bool {
         self.write_stream_mute(stream_id, muted)
     }
-    fn set_mic_mute(&mut self, source_id: &str, muted: bool) -> bool {
-        self.write_mic_mute(source_id, muted)
+    fn set_mic_mute(&mut self, target: &Target, muted: bool, fresh: &dyn Fn() -> bool) -> bool {
+        self.write_mic_change(target, None, Some(muted), fresh)
     }
-    fn set_mic_gain(&mut self, source_id: &str, volume_pct: u8) -> bool {
-        self.write_mic_gain(source_id, volume_pct)
+    fn set_mic_gain(&mut self, target: &Target, volume_pct: u8, fresh: &dyn Fn() -> bool) -> bool {
+        self.write_mic_change(target, Some(volume_pct), None, fresh)
     }
     fn set_default_source(&mut self, source_id: &str) -> bool {
         self.write_default_source(source_id)
@@ -1885,6 +2000,11 @@ impl<E: Executor> Backend for Host<E> {
         hidden: bool,
     ) -> Result<(), &'static str> {
         self.write_wifi_connect(ssid, psk, security, hidden)
+    }
+    fn wifi_connect_ap(
+        &mut self, ap: &WifiAp, psk: Option<&str>, fresh: &dyn Fn() -> bool,
+    ) -> Result<(), &'static str> {
+        self.write_wifi_connect_ap(ap, psk, fresh)
     }
     fn wifi_reconnect_saved(&mut self, uuid: &str) -> Result<(), &'static str> {
         self.write_wifi_reconnect_saved(uuid)

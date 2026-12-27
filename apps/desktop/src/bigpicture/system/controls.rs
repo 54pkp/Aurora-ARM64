@@ -224,6 +224,9 @@ pub struct Controls {
     pub pending_mixer: bool,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
     pub wifi_networks: Vec<WifiNetwork>,
+    pub wifi_scan_epoch: u64,
+    pub wifi_receipt_epoch: u64,
+    pub wifi_scan_device_ready: bool,
     pub saved_wifi: Vec<SavedWifiNetwork>,
     pub wifi_detail: Option<WifiConnectionDetail>,
     pub wifi_busy: bool,
@@ -278,6 +281,7 @@ pub(super) struct MixerSnapshot {
     pub mic_source_id: Option<String>,
     pub mic_volume_pct: Option<u8>,
     pub mic_muted: Option<bool>,
+    pub mic_target: Option<Target>,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
 }
 
@@ -286,9 +290,61 @@ pub(super) struct WifiSnapshot {
     pub networks: Vec<WifiNetwork>,
     pub saved: Vec<SavedWifiNetwork>,
     pub detail: Option<WifiConnectionDetail>,
+    pub scan_device: Option<WifiScanDevice>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct WifiScanDevice {
+    pub name: String,
+    pub object: String,
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct WifiAp {
+    device: WifiScanDevice,
+    bssid: String,
+    ssid: String,
+    security: WifiSecurity,
+    saved_uuid: Option<String>,
+}
+
+fn selectable_bssid(bssid: &str) -> bool {
+    super::bluez_manager::is_valid_mac(bssid)
+        && bssid != "00:00:00:00:00:00"
+        && u8::from_str_radix(&bssid[..2], 16).is_ok_and(|byte| byte & 1 == 0)
+}
+
+impl WifiSnapshot {
+    fn exact_ap(&self, bssid: &str) -> Option<&WifiNetwork> {
+        if !selectable_bssid(bssid) { return None; }
+        let mut rows = self.networks.iter().filter(|row| row.bssid.eq_ignore_ascii_case(bssid));
+        let row = rows.next()?;
+        rows.next().is_none().then_some(row)
+    }
+
+    fn same_scan(&self, other: &Self) -> bool {
+        self.scan_device == other.scan_device
+            && self.networks.len() == other.networks.len()
+            && self.networks.iter().all(|left| other.exact_ap(&left.bssid).is_some_and(|r|
+                left.ssid == r.ssid && left.security == r.security && left.saved_uuid == r.saved_uuid))
+    }
+}
+
+impl WifiAp {
+    fn matches(&self, scan: &WifiSnapshot) -> Option<bool> {
+        if scan.scan_device.as_ref() != Some(&self.device) { return None; }
+        let live = scan.exact_ap(&self.bssid)?;
+        if live.ssid != self.ssid || live.security != self.security { return None; }
+        Some(live.in_use)
+    }
+
+    fn readback_confirmed(&self, scan: &WifiSnapshot) -> bool {
+        self.matches(scan) == Some(true)
+            && scan.detail.as_ref().is_some_and(|detail| detail.device == self.device.name)
+    }
+}
+
+#[derive(Clone)]
 pub(crate) enum WifiRequest {
     Scan,
     Connect {
@@ -296,6 +352,10 @@ pub(crate) enum WifiRequest {
         psk: Option<String>,
         security: WifiSecurity,
         hidden: bool,
+    },
+    ConnectAp {
+        ap: WifiAp,
+        psk: Option<String>,
     },
     ReconnectSaved {
         uuid: String,
@@ -317,11 +377,11 @@ enum MixerRequest {
         muted: bool,
     },
     MicMute {
-        source_id: String,
+        target: Target,
         muted: bool,
     },
     MicGain {
-        source_id: String,
+        target: Target,
         volume_pct: u8,
     },
     DefaultSource {
@@ -435,10 +495,10 @@ trait Backend {
     fn set_stream_mute(&mut self, _stream_id: &str, _muted: bool) -> bool {
         false
     }
-    fn set_mic_mute(&mut self, _source_id: &str, _muted: bool) -> bool {
+    fn set_mic_mute(&mut self, _target: &Target, _muted: bool, _fresh: &dyn Fn() -> bool) -> bool {
         false
     }
-    fn set_mic_gain(&mut self, _source_id: &str, _volume_pct: u8) -> bool {
+    fn set_mic_gain(&mut self, _target: &Target, _volume_pct: u8, _fresh: &dyn Fn() -> bool) -> bool {
         false
     }
     fn set_default_source(&mut self, _source_id: &str) -> bool {
@@ -456,6 +516,11 @@ trait Backend {
         _psk: Option<&str>,
         _security: WifiSecurity,
         _hidden: bool,
+    ) -> Result<(), &'static str> {
+        Err("Wi-Fi backend unavailable")
+    }
+    fn wifi_connect_ap(
+        &mut self, _ap: &WifiAp, _psk: Option<&str>, _fresh: &dyn Fn() -> bool,
     ) -> Result<(), &'static str> {
         Err("Wi-Fi backend unavailable")
     }
@@ -825,6 +890,36 @@ fn execute_wifi(
                     let snap = backend.wifi_snapshot(false);
                     (Some(snap), Some(radios), RadioError::Unconfirmed, Some(msg.to_owned()))
                 }
+            }
+        }
+        WifiRequest::ConnectAp { ap, psk } => {
+            let radios = backend.radios();
+            let before = backend.wifi_snapshot(false);
+            let active = before.detail.is_some() || before.saved.iter().any(|p| p.active)
+                || before.networks.iter().any(|n| n.in_use);
+            if radios.ssh_active && active {
+                return (Some(before), Some(radios), RadioError::SshSessionActive,
+                    Some("Blocked while an SSH session is active".into()));
+            }
+            if !allowed() || radios.wifi != RadioState::On || ap.matches(&before).is_none()
+                || (psk.is_none() && ap.saved_uuid.is_some()
+                    && before.exact_ap(&ap.bssid).and_then(|n| n.saved_uuid.as_ref()) != ap.saved_uuid.as_ref())
+            {
+                return (Some(before), Some(radios), RadioError::Unconfirmed,
+                    Some("Wi-Fi access point changed. Scan and select it again.".into()));
+            }
+            let result = if ap.matches(&before) == Some(true) {
+                Ok(())
+            } else {
+                backend.wifi_connect_ap(ap, psk.as_deref(), allowed)
+            };
+            let after = if allowed() { backend.wifi_snapshot(false) } else { WifiSnapshot::default() };
+            match result {
+                Ok(()) if allowed() && ap.readback_confirmed(&after) =>
+                    (Some(after), Some(radios), RadioError::None, Some(format!("Connected to {}", ap.ssid))),
+                Ok(()) => (Some(after), Some(radios), RadioError::Unconfirmed,
+                    Some("Wi-Fi connection not confirmed for the selected access point.".into())),
+                Err(msg) => (Some(after), Some(radios), RadioError::Unconfirmed, Some(msg.into())),
             }
         }
         WifiRequest::ReconnectSaved { uuid } => {
@@ -1233,13 +1328,13 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
                 MixerRequest::StreamMute { stream_id, muted } => {
                     backend.set_stream_mute(stream_id, *muted)
                 }
-                MixerRequest::MicMute { source_id, muted } => {
+                MixerRequest::MicMute { target, muted } => {
                     backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
-                    backend.set_mic_mute(source_id, *muted)
+                    backend.set_mic_mute(target, *muted, &fresh)
                 }
-                MixerRequest::MicGain { source_id, volume_pct } => {
+                MixerRequest::MicGain { target, volume_pct } => {
                     backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
-                    backend.set_mic_gain(source_id, *volume_pct)
+                    backend.set_mic_gain(target, *volume_pct, &fresh)
                 }
                 MixerRequest::DefaultSource { source_id } => {
                     backend.set_default_source(source_id)
@@ -1307,6 +1402,8 @@ struct State {
     active_fast: Job,
     audio_gen: u64,
     light_gen: u64,
+    wifi_scan_epoch: u64,
+    wifi_receipt_epoch: u64,
     report: Report,
     audio_at: Option<Instant>,
     audio_retry: Option<Instant>,
@@ -1570,6 +1667,11 @@ impl State {
         }
         if job.wifi.is_some() || job.read_wifi {
             if let Some(wifi) = report.wifi {
+                if matches!(job.wifi, Some(WifiRequest::Scan))
+                    || !self.report.wifi.as_ref().is_some_and(|old| old.same_scan(&wifi))
+                {
+                    self.wifi_scan_epoch = self.wifi_scan_epoch.wrapping_add(1);
+                }
                 self.report.wifi = Some(wifi);
             }
             if let Some(radios) = report.radios {
@@ -1579,6 +1681,7 @@ impl State {
                 self.report.radio_error = report.radio_error;
             }
             if report.wifi_status.is_some() {
+                self.wifi_receipt_epoch = self.wifi_receipt_epoch.wrapping_add(1);
                 self.report.wifi_status = report.wifi_status;
             }
         }
@@ -1744,20 +1847,23 @@ impl State {
             state.app_streams = m.streams.clone();
             state.app_stream_backend = m.stream_backend;
             state.mic_source_id = m.mic_source_id.clone();
-            state.mic_volume_pct = m.mic_volume_pct.map(|v| v.min(100));
+            state.mic_volume_pct = m.mic_volume_pct;
             state.mic_muted = m.mic_muted;
             state.bt_audio_cards = m.bt_audio_cards.clone();
             status.mic_volume_percent = m.mic_volume_pct.map(|v| v.min(100));
             status.mic_muted = m.mic_muted.unwrap_or(false);
-            status.can_set_mic = m.mic_source_id.is_some() && !self.unavailable;
+            status.can_set_mic = m.mic_target.is_some() && !self.unavailable;
         }
         if let Some(w) = &self.report.wifi {
             state.wifi_networks = w.networks.clone();
+            state.wifi_scan_epoch = self.wifi_scan_epoch;
+            state.wifi_scan_device_ready = w.scan_device.is_some();
             state.saved_wifi = w.saved.clone();
             state.wifi_detail = w.detail.clone();
         }
         state.wifi_busy = self.active.wifi.is_some() || self.queued.wifi.is_some();
         state.wifi_status = self.report.wifi_status.clone();
+        state.wifi_receipt_epoch = self.wifi_receipt_epoch;
         state.pending_mixer = self.active_fast.mixer.is_some() || self.queued.mixer.is_some();
         if let Some(l) = &self.report.light {
             state.light = Some(l.id.clone());
@@ -1786,20 +1892,18 @@ impl State {
                 status.brightness_percent = Some(key.quantized_percent(*pct));
                 state.pending_light = true;
             }
-            if let Some(MixerRequest::MicGain { source_id, volume_pct }) = &job.mixer
-                && state.mic_source_id.as_deref() == Some(source_id.as_str())
+            if let Some(MixerRequest::MicGain { target, volume_pct }) = &job.mixer
+                && self.report.mixer.as_ref().and_then(|m| m.mic_target.as_ref()) == Some(target)
             {
-                let clamped = (*volume_pct).min(100);
-                state.mic_volume_pct = Some(clamped);
-                state.mic_muted = Some(clamped == 0);
-                status.mic_volume_percent = Some(clamped);
-                status.mic_muted = clamped == 0;
+                state.mic_volume_pct = Some(*volume_pct);
+                status.mic_volume_percent = Some((*volume_pct).min(100));
             }
-            if let Some(MixerRequest::MicMute { source_id, muted }) = &job.mixer
-                && state.mic_source_id.as_deref() == Some(source_id.as_str())
+            // Do not publish an unmute before its authenticated source readback.
+            if let Some(MixerRequest::MicMute { target, muted: true }) = &job.mixer
+                && self.report.mixer.as_ref().and_then(|m| m.mic_target.as_ref()) == Some(target)
             {
-                state.mic_muted = Some(*muted);
-                status.mic_muted = *muted;
+                state.mic_muted = Some(true);
+                status.mic_muted = true;
             }
         }
         status
@@ -2144,6 +2248,7 @@ impl SystemMonitor {
         state.queued = Job::default();
         state.audio_gen = state.audio_gen.wrapping_add(1);
         state.light_gen = state.light_gen.wrapping_add(1);
+        state.wifi_scan_epoch = state.wifi_scan_epoch.wrapping_add(1);
         state.audio_at = None;
         state.audio_retry = None;
         state.light_retry = None;
@@ -2157,6 +2262,16 @@ impl SystemMonitor {
         if let Some((input, stamp)) = &mut state.resume {
             *stamp = input.stamp();
         }
+    }
+
+    pub(crate) fn request_settings_mixer(&mut self, ctx: &egui::Context) {
+        self.update(Some(ctx), |s| {
+            if !s.active.read_mixer && s.active_fast.mixer.is_none() && s.queued.mixer.is_none()
+                && s.mixer_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+            {
+                s.queued.read_mixer = true;
+            }
+        });
     }
 
     pub fn refresh_now(&mut self, ctx: Option<&egui::Context>) {
@@ -2230,29 +2345,25 @@ impl SystemMonitor {
     pub fn set_mic_mute(&mut self, source_id: &str, muted: bool, ctx: &egui::Context) {
         let source_id = source_id.to_owned();
         self.update(Some(ctx), |s| {
-            if let Some(mixer) = s.report.mixer.as_mut()
+            if let Some(mixer) = s.report.mixer.as_ref()
                 && mixer.mic_source_id.as_deref() == Some(source_id.as_str())
+                && let Some(target) = mixer.mic_target.clone()
             {
-                mixer.mic_muted = Some(muted);
+                s.queued.mixer = Some(MixerRequest::MicMute { target, muted });
             }
-            s.queued.mixer = Some(MixerRequest::MicMute { source_id, muted });
         });
     }
 
     pub fn set_mic_gain(&mut self, source_id: &str, volume_pct: u8, ctx: &egui::Context) {
         let source_id = source_id.to_owned();
-        let clamped = volume_pct.min(100);
+        let clamped = volume_pct.min(super::audio_mixer::MAX_VOLUME_PCT);
         self.update(Some(ctx), |s| {
-            if let Some(mixer) = s.report.mixer.as_mut()
+            if let Some(mixer) = s.report.mixer.as_ref()
                 && mixer.mic_source_id.as_deref() == Some(source_id.as_str())
+                && let Some(target) = mixer.mic_target.clone()
             {
-                mixer.mic_volume_pct = Some(clamped);
-                mixer.mic_muted = Some(clamped == 0);
+                s.queued.mixer = Some(MixerRequest::MicGain { target, volume_pct: clamped });
             }
-            s.queued.mixer = Some(MixerRequest::MicGain {
-                source_id,
-                volume_pct: clamped,
-            });
         });
     }
 
@@ -2260,7 +2371,9 @@ impl SystemMonitor {
         let source_id = source_id.to_owned();
         self.update(Some(ctx), |s| {
             if let Some(mixer) = s.report.mixer.as_mut() {
-                mixer.mic_source_id = Some(source_id.clone());
+                // Keep the observed source until readback; invalidate queued writes
+                // at the route boundary instead of attaching an old generation to a new id.
+                mixer.mic_target = None;
             }
             s.queued.mixer = Some(MixerRequest::DefaultSource { source_id });
         });
@@ -2354,6 +2467,49 @@ impl SystemMonitor {
                 s.queued.read_sysfs = true;
             }
         });
+    }
+
+    pub(crate) fn connect_wifi_ap(
+        &mut self,
+        epoch: u64,
+        bssid: &str,
+        ssid: &str,
+        security: WifiSecurity,
+        psk: Option<String>,
+        ctx: &egui::Context,
+    ) -> bool {
+        let mut queued = false;
+        self.update(Some(ctx), |s| {
+            if s.active.wifi.is_some() || s.queued.wifi.is_some() || s.unavailable {
+                return;
+            }
+            let live = s.report.wifi.as_ref().and_then(|scan| {
+                let device = scan.scan_device.clone()?;
+                let row = scan.exact_ap(bssid)?;
+                (s.wifi_scan_epoch == epoch && row.ssid == ssid && row.security == security
+                    && validate_wifi_ssid(ssid).is_ok()).then(|| WifiAp {
+                        device, bssid: row.bssid.clone(), ssid: row.ssid.clone(),
+                        security, saved_uuid: row.saved_uuid.clone(),
+                    })
+            });
+            let Some(ap) = live else {
+                s.report.wifi_status = Some("Wi-Fi access point changed. Scan and select it again.".into());
+                return;
+            };
+            if s.report.radios.is_some_and(|radios| radios.ssh_active)
+                && s.report.wifi.as_ref().is_some_and(|w| w.detail.is_some()
+                    || w.saved.iter().any(|p| p.active) || w.networks.iter().any(|n| n.in_use))
+            {
+                s.report.radio_error = RadioError::SshSessionActive;
+                s.report.wifi_status = Some("Blocked while an SSH session is active".into());
+                return;
+            }
+            s.report.wifi_status = None;
+            s.queued.wifi = Some(WifiRequest::ConnectAp { ap, psk });
+            s.queued.read_sysfs = true;
+            queued = true;
+        });
+        queued
     }
 
     pub fn reconnect_saved_wifi(&mut self, uuid: String, ctx: &egui::Context) {
