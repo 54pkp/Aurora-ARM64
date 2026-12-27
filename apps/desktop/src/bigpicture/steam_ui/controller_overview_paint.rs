@@ -362,6 +362,16 @@ mod tests {
         close(community.height(), 24.0);
         close(layout.inspect.top(), 182.0);
         close(note.top(), 232.0);
+        // Gold has a centred 800 CSS px band, with View on the left.
+        assert!((layout.current.center().x - view.center().x).abs() < 0.1);
+        close(layout.inspect.center().x - layout.current.left(), 185.0);
+        close(layout.edit.center().x - layout.current.left(), 565.0);
+        close(layout.settings.center().x - layout.current.left(), 780.0);
+        for button in [layout.inspect, layout.edit, layout.settings] {
+            close(button.center().y, 202.0);
+        }
+        close(layout.edit.left() - layout.inspect.right(), 10.0);
+        close(layout.settings.left() - layout.edit.right(), 10.0);
         assert_eq!(layout.inspect.left(), layout.current.left());
         assert!(layout.inspect.right() < layout.edit.left());
         assert!(layout.edit.right() < layout.settings.left());
@@ -370,15 +380,24 @@ mod tests {
 
     #[test]
     fn w06_controller_overview_compact_order_keeps_view_before_edit_and_gear() {
-        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(150.0, 520.0));
-        let s = 0.55;
-        let layout = overview_layout(view, 0.0, s);
-        let (community, note) = overview_note_rects(&layout, s);
-        assert!(community.bottom() < layout.inspect.top());
-        assert!(layout.inspect.bottom() < layout.edit.top());
-        assert!(layout.edit.bottom() < layout.settings.top());
-        assert!(layout.settings.bottom() < note.top());
-        assert!(note.bottom() < layout.top_h);
+        for (width, s, pitch) in [(150.0, 0.55, 45.0), (240.0, 1.0, 48.0), (300.0, 1.0, 48.0)] {
+            let view = Rect::from_min_size(pos2(13.0, 17.0), vec2(width, 520.0));
+            let layout = overview_layout(view, view.top(), s);
+            let (community, note) = overview_note_rects(&layout, s);
+            assert!(community.bottom() < layout.inspect.top());
+            assert!(layout.inspect.bottom() < layout.edit.top());
+            assert!(layout.edit.bottom() < layout.settings.top());
+            assert!(layout.settings.bottom() < note.top());
+            assert!(note.bottom() < view.top() + layout.top_h);
+            assert!((layout.inspect.center().x - view.center().x).abs() < 0.01);
+            assert!((layout.edit.center().x - view.center().x).abs() < 0.01);
+            assert!((layout.edit.center().y - layout.inspect.center().y - pitch).abs() < 0.01);
+            assert!((layout.settings.center().y - layout.edit.center().y - pitch).abs() < 0.01);
+            for rect in [layout.current, layout.inspect, layout.edit, layout.settings] {
+                assert_eq!(rect.left(), layout.current.left());
+                assert!(view.contains_rect(rect), "width={width}, scale={s}: {rect:?}");
+            }
+        }
     }
 
     #[test]

@@ -1579,13 +1579,18 @@ mod controller_bridge_tests {
         let bounds = |w| Rect::from_min_size(pos2(0.0, 0.0), vec2(w, 720.0));
         let wide = controller_overview_paint::overview_layout(bounds(1280.0), 32.0, 1.0);
         assert_eq!(wide.current.width(), 800.0);
-        assert_eq!(wide.edit.center().y, wide.inspect.center().y);
-        assert!(wide.edit.right() < wide.inspect.left());
-        assert!(wide.inspect.right() < wide.settings.left());
-        let compact = controller_overview_paint::overview_layout(bounds(240.0), 32.0, 1.0);
-        assert!(compact.edit.bottom() < compact.inspect.top());
-        assert!(compact.inspect.bottom() < compact.settings.top());
-        assert!(bounds(240.0).contains_rect(compact.settings));
+        // The official overview places View Layout, Edit Layout, then the gear.
+        assert_eq!(wide.inspect.center().y, wide.edit.center().y);
+        assert_eq!(wide.edit.center().y, wide.settings.center().y);
+        assert_eq!(wide.edit.left() - wide.inspect.right(), 10.0);
+        assert_eq!(wide.settings.left() - wide.edit.right(), 10.0);
+        let compact_view = bounds(240.0);
+        let compact = controller_overview_paint::overview_layout(compact_view, 32.0, 1.0);
+        assert!(compact.inspect.bottom() < compact.edit.top());
+        assert!(compact.edit.bottom() < compact.settings.top());
+        for rect in [compact.current, compact.inspect, compact.edit, compact.settings] {
+            assert!(compact_view.contains_rect(rect));
+        }
     }
 }
 fn paint_gear_manage_diagnostic(p: &Painter, screen: Rect) {
