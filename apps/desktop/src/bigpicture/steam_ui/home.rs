@@ -281,6 +281,8 @@ pub(crate) struct HomeRecommendedCard {
     pub app_id: AppId,
     pub title: String,
     pub subtitle: String,
+    /// Size of a real last update, not a fragment parsed from the localized date.
+    pub update_size: Option<String>,
     pub owned_play_next: bool,
 }
 
@@ -323,6 +325,7 @@ impl HomeModel {
         HomeTab::ALL.iter().any(|tab| id == tab.id())
             || self.news_feed_focus(id)
             || self.friends_panel_focus(id)
+            || (self.active_tab == HomeTab::Recommended && id == discovery_queue_entry_id())
             || self.recommended.iter().any(|r| id == Id::unique(("bp-steam-home-rec", r.app_id, r.owned_play_next)))
     }
     /// Options are for a live library game, not a soundtrack or a store-only card.
@@ -381,6 +384,7 @@ pub(crate) enum HomeAction {
     OpenNews(AppId, usize),
     OpenFriend(SteamId),
     OpenStoreApp(AppId),
+    OpenDiscoveryQueue,
 }
 
 // ---------- Pure Carousel Layout Calculator (headlessly unit-testable) ----------
@@ -1966,29 +1970,24 @@ fn draw_lower_tabs(
             bp, ui, content_left, panel_top, content_w, feed_clip, model,
             cal_css, portrait_art, input.reduced_motion, s,
         ),
-        HomeTab::Recommended => if let Some(css) = cal_css {
-            draw_recommended_panel_calibrated(
-                bp,
-                ui,
-                content_left,
-                panel_top,
-                content_w,
-                feed_clip,
-                model,
-                css,
-            )
-        } else {
-            draw_recommended_panel(
-                bp,
-                ui,
-                content_left,
-                panel_top,
-                content_w,
-                clip,
-                model,
-                input.reduced_motion,
-                s,
-            )
+        HomeTab::Recommended => {
+            let entry = Rect::from_min_size(
+                pos2(content_left, panel_top),
+                vec2(content_w, 150.0 * panel_s),
+            );
+            let open = paint_recommended_discovery_entry(bp, ui, entry, feed_clip, model, panel_s);
+            let shelf_top = entry.bottom() + 20.0 * panel_s;
+            let (height, shelf_action) = if let Some(css) = cal_css {
+                draw_recommended_panel_calibrated(
+                    bp, ui, content_left, shelf_top, content_w, feed_clip, model, css,
+                )
+            } else {
+                draw_recommended_panel(
+                    bp, ui, content_left, shelf_top, content_w, feed_clip, model,
+                    input.reduced_motion, s,
+                )
+            };
+            (shelf_top - panel_top + height, open.then_some(HomeAction::OpenDiscoveryQueue).or(shelf_action))
         },
     };
     if action.is_none() {
@@ -2993,13 +2992,13 @@ fn news_continuation(
                 // `12px/400` at `card.top() + 68.0 CSS`, `#DCDEDF` size + `#8B929A` date.
                 let sub_pos = pos2(rect.left() + inset, rect.top() + 68.0 * s);
                 let sub_w = (cw - 2.0 * inset).max(1.0);
-                if let Some((size_part, date_part)) = card.subtitle.split_once(" · ") {
+                if let Some(size_part) = &card.update_size {
                     let size_w = paint::text_width(&p, size_part, w::font(12.0 * s));
                     paint::line(&p, sub_pos, Align2::LEFT_TOP, size_part,
                         w::font(12.0 * s), SpPalette::FIELD_LABEL, sub_w);
                     let date_x = sub_pos.x + size_w + 5.0 * s;
                     if date_x < rect.right() - inset {
-                        paint::line(&p, pos2(date_x, sub_pos.y), Align2::LEFT_TOP, date_part,
+                        paint::line(&p, pos2(date_x, sub_pos.y), Align2::LEFT_TOP, &card.subtitle,
                             w::font(12.0 * s), Color32::from_rgb(139, 146, 154), (rect.right() - date_x - inset).max(1.0));
                     }
                 } else {
@@ -3022,8 +3021,10 @@ fn news_continuation(
                 &card.title, w::font(20.0 * s), SpPalette::HIGH_EMPHASIS, cw - 2.0 * inset);
             p.rect_filled(Rect::from_min_max(pos2(rect.left(), split), rect.max),
                 CornerRadius::ZERO, SpPalette::GREYNEUTRAL_7);
+            let subtitle = card.update_size.as_ref().map(|size| format!("{size} / {}", card.subtitle));
             paint::line(&p, pos2(rect.left() + inset, (split + rect.bottom()) * 0.5), Align2::LEFT_CENTER,
-                &card.subtitle, w::font(15.0 * s), SpPalette::LABEL_SUBTEXT, cw - 2.0 * inset);
+                subtitle.as_deref().unwrap_or(&card.subtitle), w::font(15.0 * s),
+                SpPalette::LABEL_SUBTEXT, cw - 2.0 * inset);
         }
     }
     let content_w = (cards.len() as f32 * (cw + card_gap) - card_gap).max(0.0);
@@ -3802,6 +3803,93 @@ fn draw_friends_panel(
     (card_h, action)
 }
 
+pub(crate) fn discovery_queue_entry_id() -> Id {
+    Id::unique("bp-steam-home-discovery-queue")
+}
+
+/// Native Button at nodes 134–146 of the Recommended scene. The reward
+/// promotion and the reserved space above it depend on live Store content;
+/// neither is synthesized when that feed is unavailable.
+fn paint_recommended_discovery_entry(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    rect: Rect,
+    clip: Rect,
+    model: &HomeModel,
+    u: f32,
+) -> bool {
+    let clip = clip.intersect(ui.clip_rect());
+    let hit = bp.focus.item(ui, discovery_queue_entry_id(), rect, clip, Place::Page);
+    let title = t!("Your discovery queue");
+    if let Some(response) = &hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title));
+    }
+
+    let visible = clip.intersect(rect);
+    if visible.is_positive() {
+        let painter = ui.painter().with_clip_rect(visible);
+        // Match the native banner's measured geometry and violet-to-blue base.
+        let mid = pos2(rect.left() + 0.55 * rect.width(), rect.bottom());
+        let blue = Color32::from_rgb(56, 100, 131);
+        w::gradient(&painter, Rect::from_min_max(rect.min, mid),
+            Color32::from_rgb(87, 50, 109), blue, true);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(mid.x, rect.top()), rect.max),
+            CornerRadius::ZERO,
+            blue,
+        );
+
+        let has_art_space = rect.width() >= 540.0 * u;
+        if has_art_space {
+            let art_area = Rect::from_min_max(
+                pos2(rect.left() + 0.57 * rect.width(), rect.top()),
+                rect.max,
+            );
+            // The art is atmospheric decoration from real Store recommendations.
+            // It is not presented as a promise about the next queue's app IDs.
+            let old_clip = ui.clip_rect();
+            ui.set_clip_rect(visible.intersect(art_area));
+            let p = ui.painter();
+            let mut count = 0;
+            for (i, card) in model.recommended.iter().filter(|card| !card.owned_play_next).take(3).enumerate() {
+                let x = art_area.left() + art_area.width() * (0.06 + i as f32 * 0.32);
+                let artwork = Rect::from_min_size(
+                    pos2(x, rect.top() + (54.0 - 36.0 * i as f32) * u),
+                    vec2(art_area.width() * 0.34, 180.0 * u),
+                );
+                let uri = art::capsule_for_locale(card.app_id, i18n::language().steam_name(), false);
+                if w::paint_cover_first(ui, artwork, &[uri.as_str()], CornerRadius::ZERO) {
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                p.text(art_area.center(), Align2::CENTER_CENTER, icons::STACK, w::font(76.0 * u),
+                    Color32::from_white_alpha(180));
+            }
+            ui.set_clip_rect(old_clip);
+        }
+
+        let text_pad = (40.0 * u).min(rect.width() * 0.12);
+        let text_x = rect.left() + text_pad;
+        let text_w = if has_art_space { 0.56 * rect.width() - text_pad }
+            else { rect.width() - 2.0 * text_pad };
+        paint::line(
+            &painter, pos2(text_x, rect.top() + 46.0 * u), Align2::LEFT_TOP, title,
+            w::font_bold(22.0 * u), Color32::WHITE, text_w,
+        );
+        paint::line(
+            &painter, pos2(text_x, rect.top() + 79.0 * u), Align2::LEFT_TOP,
+            t!("Steam picks a new set of games for you each time."),
+            w::font(19.0 * u), Color32::WHITE, text_w,
+        );
+        let ring_painter = ui.painter().with_clip_rect(clip);
+        if paint_news_entry_border(&ring_painter, rect, clip, u, hit.focused) {
+            bp.focus.hide_ring();
+        }
+    }
+    ui.is_enabled() && hit.activated
+}
+
 /// Official calibrated 1.42x SteamOS Recommended tab (`home.tab.recommended.default.layout.json`):
 /// sharp `r = 0` `300×218 CSS` cards (`16:9` art + `49 CSS` translucent footer, `12 CSS` gap)
 /// under a `18px/500` `#FFFFFF` heading, aligned to the `38 CSS` content gutter.
@@ -4238,6 +4326,7 @@ mod tests {
                 app_id: 1245620,
                 title: "Elden Ring".into(),
                 subtitle: "Play next".into(),
+                update_size: None,
                 owned_play_next: true,
             }],
         }
@@ -7157,7 +7246,7 @@ mod tests {
             let mut bp = BigPicture::default();
             let mut model = sample_home_model(HomeTab::WhatsNew);
             let card = HomeRecommendedCard { app_id: 42, title: "Library title".into(),
-                subtitle: "Local metadata".into(), owned_play_next: owned };
+                subtitle: "Local metadata".into(), update_size: None, owned_play_next: owned };
             let id = Id::unique((key, card.app_id));
             assert!(!model.news_feed_focus(id));
             let items = if wide { &mut model.popular } else { &mut model.updates };
@@ -7173,6 +7262,48 @@ mod tests {
             });
             out.textures_delta.clear();
             assert_eq!(result, Some(if owned { HomeAction::OpenGame(42) } else { HomeAction::OpenStoreApp(42) }));
+        }
+    }
+
+    #[test]
+    fn recent_update_metadata_paints_date_and_optional_size_as_distinct_labels() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 640.0));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        let rail = NewsRail::calibrated(38.0, 1100.0, 1.0);
+        let date = "2026/12/27";
+        for size in [Some("103.6 MB"), None] {
+            let cards = [HomeRecommendedCard {
+                app_id: 42,
+                title: "Title / Subtitle".into(),
+                subtitle: date.into(),
+                update_size: size.map(str::to_owned),
+                owned_play_next: true,
+            }];
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(view), ..Default::default() },
+                |ui| {
+                    bp.focus.begin(ui, None, false);
+                    news_continuation(&mut bp, ui, rail, 100.0, view, NEWS_UPDATES,
+                        "Recently updated", &cards, false, 1.0);
+                },
+            );
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let find = |label: &str| shapes.iter().find_map(|shape| match shape {
+                Shape::Text(text) if text.galley.job.text == label => Some(text),
+                _ => None,
+            });
+            assert!(find("Title / Subtitle").is_some());
+            let date_text = find(date).expect("full localized date, including slashes");
+            assert_eq!(date_text.fallback_color, Color32::from_rgb(139, 146, 154));
+            let size_text = find("103.6 MB");
+            assert_eq!(size_text.is_some(), size.is_some());
+            if let Some(size_text) = size_text {
+                assert_eq!(size_text.fallback_color, SpPalette::FIELD_LABEL);
+                assert!(date_text.pos.x > size_text.pos.x);
+            }
         }
     }
 
@@ -7246,9 +7377,9 @@ mod tests {
         };
         let mut model = sample_home_model(HomeTab::WhatsNew);
         model.updates.push(HomeRecommendedCard { app_id: 42, title: "Updated".into(),
-            subtitle: "Local update".into(), owned_play_next: true });
+            subtitle: "Local update".into(), update_size: None, owned_play_next: true });
         model.popular.push(HomeRecommendedCard { app_id: 73, title: "Popular".into(),
-            subtitle: String::new(), owned_play_next: false });
+            subtitle: String::new(), update_size: None, owned_play_next: false });
         for (id, action) in [
             (Id::unique((NEWS_UPDATES, 42_u32)), HomeAction::OpenGame(42)),
             (Id::unique((NEWS_POPULAR, 73_u32)), HomeAction::OpenStoreApp(73)),
@@ -8109,6 +8240,80 @@ mod tests {
     }
 
     #[test]
+    fn recommended_discovery_banner_pad_survives_empty_feeds_at_all_home_scales() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut model = sample_home_model(HomeTab::Recommended);
+        model.carousel.clear();
+        model.recommended.clear();
+        let id = discovery_queue_entry_id();
+        assert!(model.lower_pane_focus(id));
+        let mut bp = BigPicture::default();
+
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for (lb, rb, expected) in [
+                (false, false, HomeAction::OpenDiscoveryQueue),
+                (true, false, HomeAction::SelectTab(HomeTab::Friends)),
+                (false, true, HomeAction::SelectTab(HomeTab::WhatsNew)),
+            ] {
+                let mut action = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        bp.focus.current = Some(id);
+                        bp.focus.begin(ui, None, true);
+                        (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                            view: screen, top: 40.0, scale, now: 0.0,
+                            lb, rb, start: false, glyph_family: GlyphFamily::SteamDeck,
+                            reduced_motion: true, odin_recents: false,
+                        }, &model);
+                    },
+                );
+                out.textures_delta.clear();
+                assert_eq!(action, Some(expected));
+                let response = ctx.read_response(id).expect("native recommended discovery button");
+                assert!((response.rect.height() - 150.0 * scale).abs() <= 1.0);
+            }
+        }
+
+        model.active_tab = HomeTab::Friends;
+        assert!(!model.lower_pane_focus(id));
+    }
+
+    #[test]
+    fn recommended_discovery_banner_pointer_path_clips_to_visible_area() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
+        let model = sample_home_model(HomeTab::Recommended);
+        let rect = Rect::from_min_size(pos2(70.0, 100.0), vec2(860.0, 150.0));
+        let clip = Rect::from_min_max(pos2(0.0, 175.0), screen.max);
+        let mut bp = BigPicture::default();
+        let mut draw_frame = |events| {
+            let mut open = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ui| {
+                    bp.focus.begin(ui, None, false);
+                    open = paint_recommended_discovery_entry(&mut bp, ui, rect, clip, &model, 1.0);
+                },
+            );
+            out.textures_delta.clear();
+            open
+        };
+        assert!(!draw_frame(vec![]));
+        // egui normalizes touchscreen taps onto this same primary-pointer path.
+        for (pos, expected) in [(pos2(150.0, 130.0), false), (pos2(150.0, 200.0), true)] {
+            let event = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            assert!(!draw_frame(vec![egui::Event::PointerMoved(pos), event(true)]));
+            assert_eq!(draw_frame(vec![event(false)]), expected);
+        }
+    }
+
+    #[test]
     fn lb_rb_cycles_lower_three_tabs_in_official_order() {
         assert_eq!(
             HomeTab::ALL,
@@ -8641,6 +8846,7 @@ mod tests {
                 );
             }
             if tab == HomeTab::Recommended {
+                assert!(bp.focus.exists(discovery_queue_entry_id()), "native calibrated queue entry");
                 assert!(
                     shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == "Elden Ring")),
                     "calibrated Recommended tab must render calibrated recommendation cards"
@@ -8662,13 +8868,15 @@ mod tests {
         model.updates.push(HomeRecommendedCard {
             app_id: 70300,
             title: "VVVVVV".into(),
-            subtitle: "103.6 MB".into(),
+            subtitle: "2026/12/27".into(),
+            update_size: Some("103.6 MB".into()),
             owned_play_next: true,
         });
         model.popular.push(HomeRecommendedCard {
             app_id: 553420,
             title: "TUNIC".into(),
             subtitle: "".into(),
+            update_size: None,
             owned_play_next: true,
         });
         let mut bp = BigPicture::default();

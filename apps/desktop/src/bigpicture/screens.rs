@@ -2263,6 +2263,7 @@ fn build_home_model(
             app_id: aid,
             title,
             subtitle,
+            update_size: None,
             owned_play_next: true,
         });
     }
@@ -2294,6 +2295,7 @@ fn build_home_model(
                 app_id: aid,
                 title,
                 subtitle: t!("Store page").to_string(),
+                update_size: None,
                 owned_play_next: false,
             });
         }
@@ -2322,13 +2324,12 @@ fn build_home_model(
         }
         latest.sort_unstable_by_key(sort_key);
         updates.extend(latest.into_iter().map(|(date, game)| {
-            let when = ui::date(date);
-            let subtitle = match game.last_update_bytes.filter(|bytes| *bytes > 0) {
-                Some(bytes) => format!("{} / {when}", ui::bytes(bytes)),
-                None => when,
-            };
             HomeRecommendedCard {
-                app_id: game.app_id, title: game.name.clone(), subtitle, owned_play_next: true,
+                app_id: game.app_id,
+                title: game.name.clone(),
+                subtitle: ui::date(date),
+                update_size: game.last_update_bytes.filter(|bytes| *bytes > 0).map(ui::bytes),
+                owned_play_next: true,
             }
         }));
         if f.app.prefs.bp_home_store_recommendations
@@ -2343,7 +2344,7 @@ fn build_home_model(
                 let title = f.app.state.app_name(id).map(String::from)
                     .unwrap_or_else(|| format!("App {id}"));
                 popular.push(HomeRecommendedCard {
-                    app_id: id, title, subtitle: String::new(), owned_play_next: owned,
+                    app_id: id, title, subtitle: String::new(), update_size: None, owned_play_next: owned,
                 });
                 if popular.len() == 12 { break; }
             }
@@ -2394,7 +2395,15 @@ fn apply_home_action(
         HomeAction::OpenNews(id, idx) => bp.open(Page::News(id, idx), f.now),
         HomeAction::OpenFriend(sid) => bp.open(Page::Friend(sid), f.now),
         HomeAction::OpenStoreApp(id) => bp.open(Page::StoreApp(id), f.now),
+        HomeAction::OpenDiscoveryQueue => open_home_discovery_queue(bp, f.now),
     }
+}
+
+fn open_home_discovery_queue(bp: &mut BigPicture, now: f64) {
+    // The normal route stack remembers the originating page's focus and
+    // scroll. The route itself performs the same request as Store's entry.
+    bp.focus.current = Some(super::steam_ui::home::discovery_queue_entry_id());
+    bp.open(Page::DiscoveryQueue(0), now);
 }
 
 fn maybe_request_home_store_recs(ctx: &egui::Context, app: &mut SteamApp) {
@@ -7487,6 +7496,31 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
 
 // ---------- Store ----------
 
+#[derive(Debug, PartialEq, Eq)]
+enum DiscoveryQueueView {
+    Unavailable,
+    Loading,
+    Error(String),
+    Empty,
+    Completed,
+    Item { id: AppId, total: usize },
+}
+
+fn discovery_queue_view(
+    state: Option<Option<Result<Vec<AppId>, String>>>,
+    pos: usize,
+) -> DiscoveryQueueView {
+    match state {
+        None => DiscoveryQueueView::Unavailable,
+        Some(None) => DiscoveryQueueView::Loading,
+        Some(Some(Err(error))) => DiscoveryQueueView::Error(error),
+        Some(Some(Ok(ids))) if ids.is_empty() => DiscoveryQueueView::Empty,
+        Some(Some(Ok(ids))) => ids.get(pos).map_or(DiscoveryQueueView::Completed, |&id| {
+            DiscoveryQueueView::Item { id, total: ids.len() }
+        }),
+    }
+}
+
 fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, pos: usize) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -7499,9 +7533,10 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         return y - top + 90.0 * s;
     }
 
-    let queue = match with_store(f.app, f.actions, |st, cx| st.bp_discovery_state(cx)).flatten() {
-        Some(Ok(q)) => q,
-        Some(Err(err)) => {
+    let state = with_store(f.app, f.actions, |st, cx| st.bp_discovery_state(cx));
+    let (id, total) = match discovery_queue_view(state, pos) {
+        DiscoveryQueueView::Item { id, total } => (id, total),
+        DiscoveryQueueView::Error(err) => {
             heading(ui, f, &mut y, t!("Your discovery queue"));
             y = paint::wrapped(ui.painter(), pos2(left, y), &i18n::tr_dyn(&err), w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
             let retry_id = Id::unique("bp-dq-retry");
@@ -7517,9 +7552,14 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             }
             return y - top + 120.0 * s;
         }
-        None => {
+        view @ (DiscoveryQueueView::Loading | DiscoveryQueueView::Unavailable) => {
             heading(ui, f, &mut y, t!("Your discovery queue"));
-            y = paint::wrapped(ui.painter(), pos2(left, y), t!("Loading your discovery queue…"), w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
+            let message = if view == DiscoveryQueueView::Loading {
+                t!("Loading your discovery queue…")
+            } else {
+                t!("Store extension unavailable")
+            };
+            y = paint::wrapped(ui.painter(), pos2(left, y), message, w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
             let back_id = Id::unique("bp-dq-loading-back");
             bp.preferred = Some(back_id);
             let (_, hit) = button(bp, ui, f, back_id, pos2(left, y), 0.0, Some(icons::ARROW_LEFT), t!("Back"), Kind::Secondary, None);
@@ -7529,48 +7569,47 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             }
             return y - top + 120.0 * s;
         }
-    };
-
-    let Some(&id) = queue.get(pos) else {
-        let title = if queue.is_empty() {
-            t!("Your discovery queue is empty")
-        } else {
-            t!("You've been through your queue")
-        };
-        heading(ui, f, &mut y, title);
-        y = paint::wrapped(
-            ui.painter(),
-            pos2(left, y),
-            t!("Steam picks a new set of games for you each time."),
-            w::font(20.0 * s),
-            f.t.text_dim,
-            width,
-            usize::MAX,
-        ).bottom() + 28.0 * s;
-        let restart_id = Id::unique("bp-dq-restart");
-        bp.preferred = Some(restart_id);
-        let (r, hit) = button(bp, ui, f, restart_id, pos2(left, y), 0.0, Some(icons::REFRESH), t!("Start another queue"), Kind::Primary, None);
-        if hit.activated {
-            with_store(f.app, f.actions, |st, cx| st.bp_discovery_ask(cx, true));
-            bp.replace_top(Page::DiscoveryQueue(0), f.now);
+        view @ (DiscoveryQueueView::Empty | DiscoveryQueueView::Completed) => {
+            let title = if view == DiscoveryQueueView::Empty {
+                t!("Your discovery queue is empty")
+            } else {
+                t!("You've been through your queue")
+            };
+            heading(ui, f, &mut y, title);
+            y = paint::wrapped(
+                ui.painter(),
+                pos2(left, y),
+                t!("Steam picks a new set of games for you each time."),
+                w::font(20.0 * s),
+                f.t.text_dim,
+                width,
+                usize::MAX,
+            ).bottom() + 28.0 * s;
+            let restart_id = Id::unique("bp-dq-restart");
+            bp.preferred = Some(restart_id);
+            let (r, hit) = button(bp, ui, f, restart_id, pos2(left, y), 0.0, Some(icons::REFRESH), t!("Start another queue"), Kind::Primary, None);
+            if hit.activated {
+                with_store(f.app, f.actions, |st, cx| st.bp_discovery_ask(cx, true));
+                bp.replace_top(Page::DiscoveryQueue(0), f.now);
+                return y - top + 120.0 * s;
+            }
+            let (_, back_hit) = button(bp, ui, f, Id::unique("bp-dq-done-back"), pos2(r.right() + 20.0 * s, y), 0.0, Some(icons::ARROW_LEFT), t!("Back"), Kind::Secondary, None);
+            if back_hit.activated {
+                with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+                bp.back(f.now);
+            }
             return y - top + 120.0 * s;
         }
-        let (_, back_hit) = button(bp, ui, f, Id::unique("bp-dq-done-back"), pos2(r.right() + 20.0 * s, y), 0.0, Some(icons::ARROW_LEFT), t!("Back to the store"), Kind::Secondary, None);
-        if back_hit.activated {
-            with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
-            bp.back(f.now);
-        }
-        return y - top + 120.0 * s;
     };
 
-    let progress = t!("{n} of {total}", n = pos + 1, total = queue.len());
+    let progress = t!("{n} of {total}", n = pos + 1, total = total);
     heading(ui, f, &mut y, &format!("{}  ·  {progress}", t!("Your discovery queue")));
 
     let advancing = with_store(f.app, f.actions, |st, _| st.bp_discovery_advancing()).unwrap_or(false);
     let next_label = if advancing {
         t!("Saving…")
     } else {
-        Store::discovery_next_label(pos, queue.len())
+        Store::discovery_next_label(pos, total)
     };
 
     let access = with_store(f.app, f.actions, |st, cx| st.big_picture_access(cx, id)).flatten();
@@ -7692,7 +7731,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         };
         let spec = ssse::DiscoveryQueueCardSpec {
             queue_index: pos + 1,
-            queue_total: queue.len(),
+            queue_total: total,
             title: &title,
             tags: &tag_refs,
             price_label: &price_label,
@@ -16893,6 +16932,52 @@ mod store_and_market_bp_tests {
         let (title, url) = store_handoff_meta(gift);
         assert_eq!(title, i18n::t!("Buy as a gift…"));
         assert_eq!(url, "https://store.steampowered.com/app/440/");
+    }
+
+    #[test]
+    fn recommended_discovery_route_restores_home_pill_scroll_and_invoking_item() {
+        use super::super::steam_ui::home::{HomeTab, discovery_queue_entry_id};
+
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.switch_tab(Tab::Home, 1.0, true);
+        bp.steam_home_tab = HomeTab::Recommended;
+        bp.scroller("page").pos = 550.0;
+        bp.scroller("page").target = 550.0;
+        // Even if the caller has not moved pad focus, a touch must
+        // return to the native entry, not to the old carousel item.
+        bp.focus.current = Some(HomeTab::Recommended.id());
+        super::open_home_discovery_queue(&mut bp, 2.0);
+        assert_eq!(bp.page(), Page::DiscoveryQueue(0));
+        bp.replace_top(Page::DiscoveryQueue(2), 3.0);
+        bp.open(Page::StoreApp(1145360), 4.0);
+        bp.back(5.0);
+        assert_eq!(bp.page(), Page::DiscoveryQueue(2));
+        bp.back(6.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Home));
+        assert_eq!(bp.steam_home_tab, HomeTab::Recommended);
+        assert_eq!(bp.focus.current, Some(discovery_queue_entry_id()));
+        assert_eq!(bp.scroller("page").pos, 550.0);
+    }
+
+    #[test]
+    fn discovery_queue_states_distinguish_loading_offline_expiry_and_endpoints() {
+        use super::{DiscoveryQueueView, discovery_queue_view};
+
+        assert_eq!(discovery_queue_view(None, 0), DiscoveryQueueView::Unavailable);
+        assert_eq!(discovery_queue_view(Some(None), 0), DiscoveryQueueView::Loading);
+        for error in [
+            i18n::t!("Offline. Connect to load your discovery queue."),
+            i18n::t!("Steam didn't send a queue. Try again in a moment."),
+        ] {
+            assert_eq!(
+                discovery_queue_view(Some(Some(Err(error.into()))), 0),
+                DiscoveryQueueView::Error(error.into()),
+            );
+        }
+        assert_eq!(discovery_queue_view(Some(Some(Ok(vec![]))), 0), DiscoveryQueueView::Empty);
+        assert_eq!(discovery_queue_view(Some(Some(Ok(vec![42]))), 0), DiscoveryQueueView::Item { id: 42, total: 1 });
+        assert_eq!(discovery_queue_view(Some(Some(Ok(vec![42]))), 1), DiscoveryQueueView::Completed);
     }
 
     #[test]
