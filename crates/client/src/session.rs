@@ -1173,6 +1173,7 @@ pub(super) struct Queued {
     pub(super) chat: Option<crate::chat_delivery::Attempt>,
     social_order: Option<u64>,
     community_order: Option<u64>,
+    voice_order: Option<u64>,
     pub(super) cloud_review: Option<std::sync::Arc<()>>,
     #[cfg(target_os = "linux")]
     issued: u64,
@@ -1205,6 +1206,184 @@ fn community_order() -> u64 {
 
 fn current_community_request(order: u64, floor: u64, live: bool, target: Option<CommunityTarget>) -> bool {
     live && order > floor && matches!(target, Some(CommunityTarget::Viewer) | Some(CommunityTarget::Profile(1..)))
+}
+
+// MIT SteamInRust contributors (2026), integration adapted from
+// SteamInRust-MIT-voice@0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8.
+// A command queued before auth or on an old CM must not be rebound to the
+// next login, including a reconnect of exactly the same Steam account.
+fn voice_order() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+fn voice_fresh(stamp: Option<u64>, floor: u64, owner: SteamId) -> bool {
+    owner != 0 && stamp.is_some_and(|order| order > floor)
+}
+
+use model::voice::{VoiceCallScope, VoiceOp, VoiceSessionScope};
+
+fn voice_rejected(sink: &Sink, reason: &str) {
+    sink(Event::VoiceRejected(reason.into()));
+}
+
+// Offline is an actual unavailable transport, never the upstream demo.
+// Only a device listing is a safe account-independent request.
+fn offline_voice(op: VoiceOp, sink: &Sink) {
+    if matches!(op, VoiceOp::ListDevices) {
+        crate::voice::offline(op, sink);
+    } else {
+        voice_rejected(sink, "Voice chat requires an active Steam connection.");
+    }
+}
+
+fn voice_bare_allowed(op: &VoiceOp) -> bool {
+    // Bare controls may stop transmission, never grant it, initiate a call,
+    // accept a ring or silently apply a call-specific action to a new call.
+    matches!(op, VoiceOp::ListDevices | VoiceOp::SetMuted(true) | VoiceOp::Leave)
+}
+fn voice_session_allowed(scope: VoiceSessionScope, owner: SteamId, op: &VoiceOp) -> bool {
+    owner != 0 && scope.account == owner && scope.epoch != 0
+        && matches!(op, VoiceOp::CallFriend(_) | VoiceOp::JoinRoom { .. } | VoiceOp::Accept(_) | VoiceOp::Decline(_) | VoiceOp::ListDevices | VoiceOp::SetSettings(_))
+}
+fn voice_call_allowed(scope: VoiceCallScope, owner: SteamId, op: &VoiceOp) -> bool {
+    owner != 0 && scope.session.account == owner && scope.session.epoch != 0
+        && scope.generation != 0 && matches!(op, VoiceOp::SetMuted(_) | VoiceOp::SetDeaf(_) | VoiceOp::SetPersonVolume(..) | VoiceOp::Leave)
+}
+
+// Every authenticated transport owns its actor and revocable sink. Never
+// reuse old audio/media callbacks or an incoming caller across reconnection.
+struct VoiceTransport {
+    floor: u64,
+    actor: Option<(login_events::LoginEvents, crate::voice::Voice)>,
+    offline_events: Option<login_events::LoginEvents>,
+    sink: Sink,
+}
+
+impl VoiceTransport {
+    fn new(sink: &Sink) -> Self {
+        Self { floor: voice_order(), actor: None, offline_events: Some(login_events::LoginEvents::new(sink)), sink: sink.clone() }
+    }
+
+    fn retire(&mut self) {
+        self.floor = voice_order();
+        // Offline enumeration can also complete asynchronously; revoke it
+        // before rebinding, just like the online actor's callbacks.
+        self.offline_events = None;
+        if let Some((events, actor)) = self.actor.take() {
+            // Cut old state before announcing the next login, or allowing any
+            // late async device/RPC response to enqueue.
+            drop(events);
+            // V3 is contractually synchronous at the transmission gate:
+            // invalidate the epoch, stop capture, purge pending encoded data,
+            // then arrange async protocol shutdown. Drop alone is insufficient.
+            actor.disconnected();
+            drop(actor);
+        }
+        self.offline_events = Some(login_events::LoginEvents::new(&self.sink));
+    }
+
+    fn bind(&mut self, conn: Connection, me: SteamId, sink: &Sink) {
+        self.retire();
+        if me == 0 { return; }
+        let events = login_events::LoginEvents::new(sink);
+        let actor = crate::voice::Voice::spawn(events.chat.clone());
+        actor.set_connection(conn, me);
+        self.actor = Some((events, actor));
+    }
+
+    fn route(&self, name: &str, packet: &Packet, may_ring: impl Fn(SteamId) -> bool) -> bool {
+        self.actor.as_ref().is_some_and(|(_, actor)| actor.route(name, packet, may_ring))
+    }
+
+    fn dispatch(&self, command: Command, stamp: Option<u64>, owner: SteamId, live: bool, sink: &Sink) {
+        if !voice_fresh(stamp, self.floor, owner) {
+            return; // Old commands cannot even report errors into the new account.
+        }
+        let Some((_, actor)) = self.actor.as_ref().filter(|_| live) else {
+            match command {
+                Command::Voice(op) => {
+                    if let Some(events) = &self.offline_events {
+                        offline_voice(op, &events.chat);
+                    }
+                }
+                _ => voice_rejected(sink, "The voice connection changed; try again."),
+            }
+            return;
+        };
+        match command {
+            Command::Voice(op) if voice_bare_allowed(&op) => actor.op(op),
+            // These two methods are the explicit V3 integration seam. The
+            // actor must compare the captured scope with Machine's currently
+            // bound session/call before dispatch, never attach a fresh scope.
+            // V1 handle_call handles only explicit unmute and call callbacks;
+            // other scoped controls must compare call_scope first, then use
+            // handle_session in the same serialized turn. Device listing
+            // needs the same session check before V3's enumeration.
+            Command::VoiceSessionScoped(scope, op) if voice_session_allowed(scope, owner, &op) =>
+                actor.op_session_scoped(scope, op),
+            Command::VoiceScoped(scope, op) if voice_call_allowed(scope, owner, &op) =>
+                actor.op_scoped(scope, op),
+            _ => voice_rejected(sink, "Voice action needs confirmation for the current session or call."),
+        }
+    }
+}
+
+impl Drop for VoiceTransport {
+    fn drop(&mut self) { self.retire(); }
+}
+
+#[cfg(test)]
+mod j1_voice_routing_tests {
+    use super::*;
+    use model::voice::CallTarget;
+
+    #[test]
+    fn ui_w08_j1_voice_queue_precedes_new_transport_and_cannot_replay() {
+        let old = Queued::new(Command::Voice(VoiceOp::Leave), &CloudInbox::default());
+        let floor = voice_order();
+        assert!(!voice_fresh(old.voice_order, floor, 7));
+        let new = Queued::new(Command::Voice(VoiceOp::ListDevices), &CloudInbox::default());
+        assert!(voice_fresh(new.voice_order, floor, 7));
+        assert!(!voice_fresh(new.voice_order, floor, 0));
+        assert!(!voice_fresh(new.voice_order, voice_order(), 7));
+        assert!(!voice_fresh(None, floor, 7));
+    }
+
+    #[test]
+    fn ui_w08_j1_voice_explicit_scopes_never_promote_bare_unmute_or_call() {
+        let session = VoiceSessionScope { account: 7, epoch: 1 };
+        let call = VoiceCallScope { session, generation: 2, target: CallTarget::Friend(9) };
+        assert!(!voice_bare_allowed(&VoiceOp::SetMuted(false)));
+        assert!(!voice_bare_allowed(&VoiceOp::CallFriend(9)));
+        assert!(!voice_bare_allowed(&VoiceOp::Accept(9)));
+        assert!(!voice_bare_allowed(&VoiceOp::SetSettings(Default::default())));
+        assert!(voice_bare_allowed(&VoiceOp::SetMuted(true)));
+        assert!(voice_session_allowed(session, 7, &VoiceOp::CallFriend(9)));
+        assert!(!voice_session_allowed(session, 8, &VoiceOp::CallFriend(9)));
+        assert!(!voice_session_allowed(session, 7, &VoiceOp::SetMuted(false)));
+        assert!(voice_session_allowed(session, 7, &VoiceOp::SetSettings(Default::default())));
+        assert!(voice_session_allowed(session, 7, &VoiceOp::ListDevices));
+        assert!(voice_call_allowed(call, 7, &VoiceOp::SetMuted(false)));
+        assert!(!voice_call_allowed(call, 8, &VoiceOp::SetMuted(false)));
+        assert!(!voice_call_allowed(call, 7, &VoiceOp::CallFriend(9)));
+        // Actor/Machine compares the actual current epoch, generation and target.
+    }
+
+    #[test]
+    fn ui_w08_j1_voice_old_sink_retired_before_replacement() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got = seen.clone();
+        let sink: Sink = std::sync::Arc::new(move |e| got.lock().unwrap().push(e));
+        let old = login_events::LoginEvents::new(&sink);
+        let worker = old.chat.clone();
+        drop(old);
+        let fresh = login_events::LoginEvents::new(&sink);
+        worker(Event::VoiceScope(None));
+        (fresh.chat)(Event::VoiceSessionScope(None));
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events.first(), Some(Event::VoiceSessionScope(None))));
+    }
 }
 
 fn social_transport(link: Link, me: SteamId, connection_owner: SteamId, authenticated: bool) -> bool {
@@ -1242,6 +1421,7 @@ impl Queued {
             transaction_review: None,
             social_order: crate::chat_delivery::stamp(&command),
             community_order: community_target(&command).is_some().then(community_order),
+            voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)).then(voice_order),
             command,
             sleep: None,
             auto_connect: false,
@@ -2013,6 +2193,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 forget_account_storage(&account);
                 continue;
             }
+            // Signed out: do not dispatch any carried-over account command,
+            // including device requests. A logged-in offline session handles
+            // explicit account-independent device enumeration below.
+            Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) => continue,
             _ => continue,
         };
         // A saved login that can't reach Steam isn't a failed login: offer
@@ -3519,6 +3703,7 @@ struct Online {
     steam_exit: SteamExitReview,
     conn: Connection,
     conn_tx: tokio::sync::watch::Sender<Connection>,
+    voice: VoiceTransport,
     me: SteamId,
     account: String,
     friends: HashMap<SteamId, Relationship>,
@@ -5771,6 +5956,7 @@ async fn online(
     let mut st = Online {
         conn: conn.clone(),
         conn_tx,
+        voice: VoiceTransport::new(sink),
         me,
         account: account.account_name.clone(),
         friends: HashMap::new(),
@@ -6259,6 +6445,7 @@ async fn online(
         let mut sleep_grant = None;
         let mut social_order = None;
         let mut community_stamp = None;
+        let mut voice_stamp = None;
         // drop_connection / reconnected retire these sinks. Late HTTP or chat
         // replies cannot repopulate the next transport's private caches.
         let transport_events = st.profile_events.chat.clone();
@@ -6289,6 +6476,7 @@ async fn online(
                 chat_attempt = item.chat;
                 social_order = item.social_order;
                 community_stamp = item.community_order;
+                voice_stamp = item.voice_order;
                 cloud_review = item.cloud_review;
                 #[cfg(target_os = "linux")]
                 { issued = item.issued; join_scope = item.friend_join; }
@@ -6323,8 +6511,9 @@ async fn online(
                     !current_community_request(order, community_floor, st.live_social(), community_target(cmd))) => continue,
                 // A success may already have crossed the login boundary
                 // when the picker sends Cancel or another explicit selection.
-                Some(c @ (Command::LogOut | Command::CancelLogin | Command::LoginSaved { .. }
+                Some(c @ (Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
                     | Command::LoginPassword { .. } | Command::StartOffline { .. })) => {
+                    st.voice.retire();
                     if !matches!(c, Command::LogOut | Command::CancelLogin) {
                         *next_login = Some(c);
                     }
@@ -6348,6 +6537,7 @@ async fn online(
                     }
                 }
                 Some(Command::GoOffline) => {
+                    st.voice.retire();
                     reconnecting = None;
                     st.from_offline = false;
                     retry_at = None;
@@ -6374,6 +6564,19 @@ async fn online(
                 Some(ref cmd) if join_scope.is_some_and(|scope|
                     !friend_join::allow_launch(&st, cmd, scope, join_login, issued, sink)) => continue,
                 Some(ref cmd) if st.inventory_writes.rejects(cmd, st.link, st.wallet_currency) => continue,
+                Some(cmd @ (Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..))) => {
+                    let live = st.live_social();
+                    // Current friendship is an additional preflight, never a
+                    // replacement for V3's current session/call/incoming check.
+                    if let Command::VoiceSessionScoped(_, VoiceOp::CallFriend(friend) | VoiceOp::Accept(friend) | VoiceOp::Decline(friend)) = &cmd {
+                        if live && voice_fresh(voice_stamp, st.voice.floor, st.me)
+                            && (*friend == 0 || *friend == st.me || st.friends.get(friend) != Some(&Relationship::Friend)) {
+                            voice_rejected(sink, "Voice is available only with current friends.");
+                            continue;
+                        }
+                    }
+                    st.voice.dispatch(cmd, voice_stamp, st.me, live, sink);
+                }
                 Some(Command::SetPersonaState(s)) => {
                     st.persona_state = s;
                     let _ = set_persona(&conn, s);
@@ -8730,6 +8933,12 @@ impl Online {
                     if friend != 0 {
                         sink(Event::FriendMessagesAcked { friend, timestamp: n.timestamp() });
                     }
+                } else if self.live_social() && self.voice.route(&name, &p, |from| {
+                    from != 0 && from != self.me && self.friends.get(&from) == Some(&Relationship::Friend)
+                        && !matches!(self.persona_state, PersonaState::Invisible | PersonaState::Busy | PersonaState::Offline)
+                }) {
+                    // V3 recognizes exact methods, including the room rejoin notification.
+                    // Unknown/non-voice ChatRoomClient.* still reach chat_groups below.
                 } else if name.starts_with("ChatRoomClient.") {
                     crate::chat_groups::handle_notification(&self.conn, self.me, &self.active_groups, &name, &p, sink)?;
                 } else if name.starts_with("FamilyGroupsClient.NotifyRunningApps") {
@@ -11706,6 +11915,7 @@ impl Online {
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
+        self.voice.retire();
         self.web = Default::default();
         self.sale_rules.clear();
         self.sale_assets.clear();
@@ -11813,6 +12023,10 @@ impl Online {
     /// What a fresh connection needs: our status, the game we're in, level
     /// and notifications. Steam sends licenses, friends and personas itself.
     fn connected(&mut self, sink: &Sink) {
+        // A new actual login/CM connection, never a resumption of the old call.
+        if self.live_social() {
+            self.voice.bind(self.conn.clone(), self.me, sink);
+        }
         self.cart.connected(sink);
         self.inventory_writes.ready(self.me, sink);
         self.wishlist.connected(sink);

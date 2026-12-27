@@ -4753,3 +4753,7 @@ pub fn contains_ignore_case(text: &str, lowercase_query: &str) -> bool {
 }
 
 pub mod detail_social;
+
+/// Voice calls and audio preferences. MIT SteamInRust contributors (2026),
+/// source: SteamInRust-MIT-voice@0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8.
+pub mod voice;

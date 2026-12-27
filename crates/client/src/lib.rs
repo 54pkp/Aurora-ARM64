@@ -58,6 +58,8 @@ pub mod account;
 pub mod family;
 pub mod chat_delivery;
 pub mod chat_groups;
+// MIT SteamInRust contributors (2026); source SteamInRust-MIT-voice@0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8.
+pub mod voice;
 mod chat_attachments;
 mod notify;
 pub mod pads;
@@ -561,6 +563,12 @@ pub enum Command {
         active: bool,
         user_initiated: bool,
     },
+    /// Voice operations use the authenticated connection that queued them.
+    Voice(model::voice::VoiceOp),
+    /// User-confirmed action for the exact displayed call, never retargeted.
+    VoiceScoped(model::voice::VoiceCallScope, model::voice::VoiceOp),
+    /// Initiating/ringing actions carry the actual displayed authenticated session.
+    VoiceSessionScoped(model::voice::VoiceSessionScope, model::voice::VoiceOp),
     LogOut,
 }
 
@@ -786,6 +794,10 @@ impl std::fmt::Debug for Command {
             Command::PostStatusToFriends { app_id,.. } => f.debug_struct("PostStatusToFriends").field("app_id",app_id).finish_non_exhaustive(),
             Command::Hub(hub::Request::PostStatus { app_id, .. }) => f.debug_struct("HubPostStatus").field("app_id", app_id).finish_non_exhaustive(),
             Command::Hub(req) => f.debug_tuple("Hub").field(req).finish(),
+            // Do not log the voice target, device names or per-person volume map.
+            Command::Voice(_) => f.write_str("Voice(..)"),
+            Command::VoiceScoped(_, _) => f.write_str("VoiceScoped(..)"),
+            Command::VoiceSessionScoped(_, _) => f.write_str("VoiceSessionScoped(..)"),
             Command::LogOut => f.write_str("LogOut"),
         }
     }
@@ -1082,6 +1094,14 @@ pub enum Event {
     StoreError(String),
     /// A message the client doesn't handle yet; useful for extension authors.
     Unhandled { emsg: u32, name: String },
+    /// Actual state, audio preferences, devices and call termination from the voice actor.
+    Voice(model::voice::VoiceEvent),
+    /// The actor's actual active-call grant scope, published after its State event.
+    VoiceScope(Option<model::voice::VoiceCallScope>),
+    /// Emitted by the bound actor; the UI must never synthesize the epoch.
+    VoiceSessionScope(Option<model::voice::VoiceSessionScope>),
+    /// A rejected voice command is not a call-ended event or generic launch failure.
+    VoiceRejected(String),
     LoggedOut { reason: String },
     Error(String),
     /// Answer to a [`Command::Hub`] request.

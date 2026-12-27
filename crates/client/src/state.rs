@@ -21,6 +21,15 @@ pub enum Phase {
 #[derive(Debug, Clone, Default)]
 pub struct State {
     pub phase: Phase,
+    /// Voice chat snapshot; never restored from an old authenticated transport.
+    pub voice: model::voice::VoiceState,
+    pub voice_settings: model::voice::VoiceSettings,
+    pub voice_devices: Option<(Vec<model::voice::AudioDevice>, Vec<model::voice::AudioDevice>)>,
+    /// The exact current call published by the actor, not an inferred target or epoch.
+    pub voice_call_scope: Option<model::voice::VoiceCallScope>,
+    pub voice_session_scope: Option<model::voice::VoiceSessionScope>,
+    pub voice_ended: Option<model::voice::CallEnd>,
+    pub voice_problem: Option<String>,
     pub steam_id: SteamId,
     pub account: String,
     pub persona_name: String,
@@ -221,6 +230,16 @@ fn now() -> u64 {
 }
 
 impl State {
+    fn retire_voice(&mut self) {
+        self.voice = Default::default();
+        self.voice_settings = Default::default();
+        self.voice_devices = None;
+        self.voice_call_scope = None;
+        self.voice_session_scope = None;
+        self.voice_ended = None;
+        self.voice_problem = None;
+    }
+
     pub fn download_held(&self, id: AppId) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.held.has(id) }
@@ -300,6 +319,7 @@ impl State {
     pub fn apply(&mut self, e: &Event) {
         match e {
             Event::Connecting => {
+                self.retire_voice();
                 self.phase = Phase::Connecting;
                 self.last_error = None;
             }
@@ -323,6 +343,8 @@ impl State {
                 };
             }
             Event::LoggedIn { steam_id, account } => {
+                // Even the same account can represent a new authenticated CM transport.
+                self.retire_voice();
                 self.retire_detail_social();
                 self.notification_access = None;
                 self.cloud_pending_owned.clear();
@@ -1187,6 +1209,63 @@ impl State {
                     self.cart_status = status.clone();
                 }
             }
+            Event::Voice(event) => {
+                use model::voice::VoiceEvent;
+                if self.phase != Phase::LoggedIn || self.steam_id == 0 || self.account == "demo" {
+                    return;
+                }
+                match event {
+                    VoiceEvent::State(state) if self.online() && self.voice_session_scope.is_some() => {
+                        if self.voice.call.as_ref().map(|c| c.target) != state.call.as_ref().map(|c| c.target) || state.call.is_none() {
+                            self.voice_call_scope = None;
+                        }
+                        if state.call.is_some() || !state.incoming.is_empty() {
+                            self.voice_ended = None;
+                        }
+                        self.voice = state.clone();
+                        self.voice_problem = None;
+                    }
+                    VoiceEvent::State(_) => {}
+                    VoiceEvent::Settings(settings) if self.online() && self.voice_session_scope.is_some() => {
+                        self.voice_settings = settings.clone();
+                        self.voice_problem = None;
+                    }
+                    VoiceEvent::Settings(_) => {}
+                    VoiceEvent::Devices { inputs, outputs } => self.voice_devices = Some((inputs.clone(), outputs.clone())),
+                    // Feedback is separate from generic download/launch errors.
+                    VoiceEvent::Ended(reason) if self.online() && self.voice_session_scope.is_some() => {
+                        self.voice_call_scope = None;
+                        self.voice_ended = Some(reason.clone());
+                    }
+                    VoiceEvent::Ended(_) => {}
+                }
+            }
+            Event::VoiceRejected(reason) => {
+                if self.phase == Phase::LoggedIn && self.steam_id != 0 && self.account != "demo" {
+                    self.voice_problem = Some(reason.clone());
+                }
+            }
+            Event::VoiceSessionScope(scope) => {
+                let next = (*scope).filter(|s| self.phase == Phase::LoggedIn && self.online()
+                    && self.account != "demo" && self.steam_id != 0 && s.account == self.steam_id && s.epoch != 0);
+                // Invalid foreign/stale scope cannot replace a valid scope.
+                if scope.is_some() && next.is_none() { return; }
+                if self.voice_session_scope != next {
+                    self.retire_voice();
+                }
+                self.voice_session_scope = next;
+            }
+            Event::VoiceScope(scope) => {
+                let next = (*scope).filter(|s| {
+                    self.phase == Phase::LoggedIn && self.online() && self.account != "demo"
+                        && self.steam_id != 0 && s.session.account == self.steam_id
+                        && self.voice_session_scope == Some(s.session) && s.generation != 0
+                        && self.voice.call.as_ref().is_some_and(|c| c.target == s.target)
+                });
+                if scope.is_none() || next.is_some() {
+                    self.voice_call_scope = next;
+                }
+            }
             Event::Unhandled { .. } => {}
             Event::LaunchMode { app_id, mode } => {
                 self.launch_modes.insert(*app_id, mode.clone());
@@ -1220,6 +1299,7 @@ impl State {
                     self.retire_private_social();
                 }
                 if !self.online() {
+                    self.retire_voice();
                     self.notification_access = None;
                     self.inventory_access = None;
                     self.family_running = None;
@@ -2789,5 +2869,83 @@ mod group_tests {
         assert!(s.family_running.is_some());
         s.apply(&Event::LoggedOut { reason: "user".into() });
         assert!(s.family_running.is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod ui_w08_j1_voice_state_tests {
+    use super::*;
+    use model::voice::{Call, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceEvent, VoiceSessionScope, VoiceState};
+
+    fn login(account: SteamId) -> Event {
+        Event::LoggedIn { steam_id: account, account: "fixture".into() }
+    }
+    fn fixture_call(target: CallTarget) -> VoiceState {
+        VoiceState { call: Some(Call { target, phase: CallPhase::InCall, people: vec![], muted: true,
+            deaf: false, mic_problem: None, speaker_problem: None }), incoming: vec![] }
+    }
+
+    #[test]
+    fn ui_w08_j1_voice_state_requires_real_scope_and_retires_every_login_boundary() {
+        let mut st = State::default();
+        let session = VoiceSessionScope { account: 7, epoch: 19 };
+        let call = VoiceCallScope { session, generation: 5, target: CallTarget::Friend(8) };
+        let vs = fixture_call(call.target);
+        st.apply(&login(7));
+        st.apply(&Event::Link(crate::Link::Online));
+        st.apply(&Event::Voice(VoiceEvent::State(vs.clone())));
+        assert!(st.voice.call.is_none()); // Unbound actor never creates a call.
+        st.apply(&Event::VoiceSessionScope(Some(session)));
+        st.apply(&Event::Voice(VoiceEvent::State(vs.clone())));
+        st.apply(&Event::VoiceScope(Some(call)));
+        assert_eq!(st.voice_call_scope, Some(call));
+        st.apply(&Event::VoiceRejected("test rejection".into()));
+        assert_eq!(st.voice_call_scope, Some(call));
+        assert_eq!(st.voice_problem.as_deref(), Some("test rejection"));
+        st.apply(&Event::Voice(VoiceEvent::Ended(CallEnd::Declined)));
+        assert!(st.voice_call_scope.is_none());
+        assert_eq!(st.voice_ended, Some(CallEnd::Declined));
+        st.apply(&Event::Voice(VoiceEvent::Settings(model::voice::VoiceSettings { input_volume: 0.5, ..Default::default() })));
+        assert_eq!(st.voice_settings.input_volume, 0.5);
+        st.apply(&Event::Voice(VoiceEvent::Devices { inputs: vec![], outputs: vec![] }));
+        assert!(st.voice_devices.is_some());
+        st.apply(&Event::Link(crate::Link::Reconnecting { attempt: 1, retry_in: 0 }));
+        assert!(st.voice.call.is_none() && st.voice_call_scope.is_none() && st.voice_session_scope.is_none() && st.voice_devices.is_none());
+        assert_eq!(st.voice_settings.input_volume, 1.0);
+        st.apply(&Event::Link(crate::Link::Online));
+        st.apply(&login(7)); // Same account newly authenticated.
+        let next = VoiceSessionScope { account: 7, epoch: 20 };
+        st.apply(&Event::VoiceSessionScope(Some(next)));
+        st.apply(&Event::Voice(VoiceEvent::State(vs)));
+        st.apply(&Event::VoiceScope(Some(call))); // Old epoch.
+        assert!(st.voice_call_scope.is_none());
+        st.apply(&login(9));
+        assert!(st.voice.call.is_none());
+        assert!(st.voice_session_scope.is_none());
+        st.apply(&Event::VoiceSessionScope(Some(session))); // Other account.
+        assert!(st.voice_session_scope.is_none());
+        st.apply(&Event::LoggedOut { reason: "fixture".into() });
+        assert!(st.voice.call.is_none() && st.voice_ended.is_none());
+    }
+
+    #[test]
+    fn ui_w08_j1_voice_call_target_is_not_rebound_and_end_is_separate_feedback() {
+        let mut st = State::default();
+        let session = VoiceSessionScope { account: 70, epoch: 1 };
+        let target = CallTarget::Room { group: 2, room: 3 };
+        let call = VoiceCallScope { session, generation: 1, target };
+        st.apply(&login(70));
+        st.apply(&Event::VoiceSessionScope(Some(session)));
+        st.last_error = Some("unrelated fixture".into());
+        st.apply(&Event::Voice(VoiceEvent::State(fixture_call(target))));
+        st.apply(&Event::VoiceScope(Some(call)));
+        assert_eq!(st.voice_call_scope, Some(call));
+        st.apply(&Event::Voice(VoiceEvent::State(fixture_call(CallTarget::Friend(80)))));
+        assert!(st.voice_call_scope.is_none());
+        st.apply(&Event::VoiceScope(Some(call)));
+        assert!(st.voice_call_scope.is_none());
+        st.apply(&Event::Voice(VoiceEvent::Ended(CallEnd::Finished)));
+        assert_eq!(st.last_error.as_deref(), Some("unrelated fixture"));
     }
 }
