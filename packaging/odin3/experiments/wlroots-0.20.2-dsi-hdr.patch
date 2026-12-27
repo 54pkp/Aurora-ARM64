@@ -1859,8 +1859,7 @@ diff --git a/include/types/wlr_output.h b/include/types/wlr_output.h
 diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
 --- a/include/wlr/types/wlr_scene.h
 +++ b/include/wlr/types/wlr_scene.h
-@@ -116,6 +116,9 @@
- 		enum wlr_scene_debug_damage_option debug_damage_option;
+@@ -117,6 +117,9 @@
  		bool direct_scanout;
  		bool calculate_visibility;
  		bool highlight_transparent_region;
@@ -1869,14 +1868,15 @@ diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
 +		bool odin_native_g22_uniform_committed;
  	} WLR_PRIVATE;
  };
-@@ -134,6 +137,7 @@
- 		struct wl_listener output_sample;
+ 
+@@ -135,6 +138,7 @@
  		struct wl_listener frame_done;
  		struct wl_listener surface_destroy;
  		struct wl_listener surface_commit;
 +		struct timespec odin_native_content_commit;
  	} WLR_PRIVATE;
  };
+ 
 @@ -270,6 +274,8 @@
  		uint64_t in_point;
  		struct wlr_drm_syncobj_timeline *out_timeline;
@@ -2130,7 +2130,8 @@ diff --git a/types/scene/surface.c b/types/scene/surface.c
  #include <wlr/types/wlr_alpha_modifier_v1.h>
  #include <wlr/types/wlr_color_management_v1.h>
  #include <wlr/types/wlr_color_representation_v1.h>
-@@ -160,6 +161,11 @@
+@@ -159,6 +160,11 @@
+ 		struct wl_listener *listener, void *data) {
  	struct wlr_scene_surface *surface =
  		wl_container_of(listener, surface, output_sample);
 +	// Even a composited sample consumes this content. Closing a menu
@@ -2141,10 +2142,7 @@ diff --git a/types/scene/surface.c b/types/scene/surface.c
  	const struct wlr_scene_output_sample_event *event = data;
  	struct wlr_output *output = event->output->output;
  	if (get_surface_frame_pacing_output(surface->surface) != output) {
- 		return;
-@@ -362,7 +368,24 @@
- 	struct wlr_scene_surface *surface =
- 		wl_container_of(listener, surface, surface_commit);
+@@ -364,6 +370,23 @@
  	struct wlr_scene_buffer *scene_buffer = surface->buffer;
  
  	surface_reconfigure(surface);
@@ -2167,6 +2165,7 @@ diff --git a/types/scene/surface.c b/types/scene/surface.c
 +	}
  
  	// If the surface has requested a frame done event, honour that. The
+ 	// frame_callback_list will be populated in this case. We should only
 diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 --- a/types/scene/wlr_scene.c
 +++ b/types/scene/wlr_scene.c
@@ -2353,8 +2352,7 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  			.primaries = scene_buffer->primaries != 0 ? &primaries : NULL,
  			.color_encoding = scene_buffer->color_encoding,
  			.color_range = scene_buffer->color_range,
-@@ -1706,7 +1846,14 @@
- 	// if the output has been committed with a certain damage, we know that region
+@@ -1707,6 +1847,13 @@
  	// will be acknowledged by the backend so we don't need to keep track of it
  	// anymore
  	if (state->committed & WLR_OUTPUT_STATE_BUFFER) {
