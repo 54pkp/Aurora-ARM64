@@ -495,6 +495,77 @@ impl InhibitorEntry {
     }
 }
 
+/// A measured input source, separate from the profile's stored timer values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdlePowerSource {
+    Ac,
+    Battery,
+}
+
+impl IdlePowerSource {
+    pub(crate) fn timers(self, policy: super::display_ergonomics::PowerSleepPolicy) -> (u16, u16) {
+        let policy = policy.sanitized();
+        let on_ac = self == Self::Ac;
+        (policy.dim_mins_for(on_ac), policy.sleep_mins_for(on_ac))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn parse_idle_power_source(raw: &str) -> Option<IdlePowerSource> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "online" | "on-line" | "on" | "ac" | "connected" | "1" => Some(IdlePowerSource::Ac),
+        "offline" | "off-line" | "off" | "battery" | "disconnected" | "0" => {
+            Some(IdlePowerSource::Battery)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdleLockScope {
+    pub(crate) idle: bool,
+    pub(crate) sleep: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn read_own_idle_lock_scope(
+    inhibitors: &[InhibitorEntry],
+    pid: u32,
+    uid: u32,
+) -> IdleLockScope {
+    let mut scope = IdleLockScope::default();
+    for entry in inhibitors {
+        // The periodic sleep-delay lease has the same owner/name, but is
+        // not a keep-awake lock. Unrelated users and processes never count.
+        if entry.is_aurora_self(pid) && entry.uid == uid && entry.mode == "block" {
+            for token in entry.what.split(':') {
+                scope.idle |= token == "idle";
+                scope.sleep |= token == "sleep";
+            }
+        }
+    }
+    scope
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IdlePolicyReadback {
+    pub(crate) source: Option<IdlePowerSource>,
+    pub(crate) lock: Result<IdleLockScope, Failure>,
+}
+
+/// Settings-only readback: a firmware AC sample and logind's observed locks,
+/// not the runtime policy decision or proof a sleep/brightness action ran.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) async fn read_idle_policy() -> IdlePolicyReadback {
+    let (source, lock) = tokio::join!(
+        tokio::task::spawn_blocking(live::read_settings_power_source),
+        live::read_settings_idle_lock(),
+    );
+    IdlePolicyReadback { source: source.ok().flatten(), lock }
+}
+
 /// Resolve `CanSuspend` availability while ensuring Aurora's own `"Aurora"`
 /// keep-alive inhibitor never self-disables the Power Menu `Sleep` button.
 /// Only foreign blocking sleep inhibitors report `Blocked::Inhibited`.
@@ -1877,6 +1948,38 @@ mod live {
             .collect())
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn read_settings_power_source() -> Option<IdlePowerSource> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // Fixed firmware field used by Odin telemetry. Do not infer AC from
+        // a full/stopped battery or a missing value. Never access DPMS here.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open("/run/vpower/ac_status")
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 64 {
+            return None;
+        }
+        let mut raw = String::new();
+        file.take(65).read_to_string(&mut raw).ok()?;
+        (raw.len() <= 64).then(|| parse_idle_power_source(&raw)).flatten()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) async fn read_settings_idle_lock() -> Result<IdleLockScope, Failure> {
+        within(Duration::from_secs(2), async {
+            let (connection, owner) = open().await?;
+            let inhibitors = list_inhibitors(&connection, owner.as_str()).await?;
+            Ok(read_own_idle_lock_scope(&inhibitors, std::process::id(), unsafe {
+                libc::geteuid()
+            }))
+        }).await
+    }
+
     async fn get_session(connection: &Connection, owner: &str, pid: u32) -> Result<OwnedObjectPath, Failure> {
         let reply = call_verified(connection, owner, LOGIN_PATH, MANAGER, "GetSessionByPID", &(pid,)).await?;
         reply.body().deserialize().map_err(|_| Failure::Failed)
@@ -2922,6 +3025,50 @@ mod tests {
         ] {
             assert!(!is_forbidden_npu_power_path(allowed), "unexpectedly forbidden: {allowed}");
         }
+    }
+
+    #[test]
+    fn a04_idle_profiles_switch_without_conflating_input_or_timers() {
+        use crate::bigpicture::system::display_ergonomics::PowerSleepPolicy;
+        let saved = PowerSleepPolicy {
+            ac_dim_mins: 0,
+            ac_sleep_mins: 60,
+            battery_dim_mins: 5,
+            battery_sleep_mins: 15,
+            ..PowerSleepPolicy::default()
+        };
+
+        assert_eq!(parse_idle_power_source(" online\n").map(|s| s.timers(saved)), Some((0, 60)));
+        assert_eq!(parse_idle_power_source("offline").map(|s| s.timers(saved)), Some((5, 15)));
+        assert_eq!(parse_idle_power_source("1").map(|s| s.timers(saved)), Some((0, 60)));
+        assert_eq!(parse_idle_power_source(""), None);
+        assert_eq!(parse_idle_power_source("online\noffline"), None);
+        assert_eq!(parse_idle_power_source("Full"), None);
+    }
+
+    #[test]
+    fn a04_idle_lock_readback_checks_owner_scope_and_block_mode() {
+        let sample = |what: &str, who: &str, mode: &str, uid, pid| InhibitorEntry {
+            what: what.into(),
+            who: who.into(),
+            why: String::new(),
+            mode: mode.into(),
+            uid,
+            pid,
+        };
+        let wrong = [
+            sample("idle:sleep", "Aurora", "block", 1000, 44),
+            sample("idle:sleep", "Aurora", "block", 1001, 42),
+            sample("idle:sleep", "other", "block", 1000, 42),
+            sample("sleep", "Aurora", "delay", 1000, 42),
+            sample("lid:sleep-extra", "Aurora", "block", 1000, 42),
+        ];
+        assert_eq!(read_own_idle_lock_scope(&wrong, 42, 1000), IdleLockScope::default());
+        let mut rows = Vec::from(wrong);
+        rows.push(sample("idle", "Aurora", "block", 1000, 42));
+        assert_eq!(read_own_idle_lock_scope(&rows, 42, 1000), IdleLockScope { idle: true, sleep: false });
+        rows.push(sample("sleep:idle", "Aurora", "block", 1000, 42));
+        assert_eq!(read_own_idle_lock_scope(&rows, 42, 1000), IdleLockScope { idle: true, sleep: true });
     }
 
     #[test]

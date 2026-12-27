@@ -1,6 +1,8 @@
 //! Sleep policy, activity keep-awake and charging settings.
 use super::*;
 
+use super::super::system::power::IdlePowerSource;
+
 const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
 const CHARGE_LIMIT_STEPS_PCT: [u8; 9] = [60, 65, 70, 75, 80, 85, 90, 95, 100];
 
@@ -74,129 +76,76 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             value: format!("{pct}%"),
         });
     }
-    // Wave 26 Contract 1 (A1): AC/Battery Auto-Sleep & Idle-Dim policy UI.
-    {
-        let sp = bp.settings.power_sleep_policy.sanitized();
+    // These rows are policy values, not completion receipts from the hardware.
+    let sp = bp.settings.power_sleep_policy.sanitized();
+    let settings = [
+        (IdlePowerSource::Ac, IdleTimer::Sleep, "power-ac-sleep",
+            t!("Auto-sleep on AC"), t!("Automatically sleep after inactivity while plugged in.")),
+        (IdlePowerSource::Battery, IdleTimer::Sleep, "power-battery-sleep",
+            t!("Auto-sleep on battery"), t!("Automatically sleep after inactivity while on battery.")),
+        (IdlePowerSource::Ac, IdleTimer::Dim, "power-ac-dim",
+            t!("Dim screen on AC"), t!("Dim display brightness after inactivity while plugged in.")),
+        (IdlePowerSource::Battery, IdleTimer::Dim, "power-battery-dim",
+            t!("Dim screen on battery"), t!("Dim display brightness after inactivity while on battery.")),
+    ];
+    for (source, timer, key, label, help) in settings {
+        let mins = timer.mins(source, sp);
+        let dim = matches!(timer, IdleTimer::Dim);
         out.push(choice(
-            "power-ac-sleep",
-            t!("Auto-sleep on AC"),
-            t!("Automatically sleep after inactivity while plugged in."),
-            format_power_sleep_mins(sp.ac_sleep_mins, false),
-            sp.ac_sleep_mins == 0,
-            sp.ac_sleep_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-            menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, false)),
-                POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.ac_sleep_mins), |bp, _, ctx, change| {
-                let next = match change {
-                    ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.ac_sleep_mins, delta),
-                    ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
-                };
-                bp.settings.power_sleep_policy.ac_sleep_mins = next;
-                bp.settings.power_sleep_policy =
-                    bp.settings.power_sleep_policy.sanitized();
-                save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-            }),
+            key,
+            label,
+            help,
+            format_power_sleep_mins(mins, dim),
+            mins == 0,
+            mins >= POWER_SLEEP_PRESETS_MINS[POWER_SLEEP_PRESETS_MINS.len() - 1],
+            menu_step(
+                POWER_SLEEP_PRESETS_MINS.map(|m| format_power_sleep_mins(m, dim)),
+                POWER_SLEEP_PRESETS_MINS.iter().position(|&m| m == mins),
+                move |bp, _, ctx, change| {
+                    let mut proposed = bp.settings.power_sleep_policy;
+                    let current = timer.mins(source, proposed);
+                    let next = match change {
+                        ChoiceChange::Step(delta) => step_power_sleep_preset(current, delta),
+                        ChoiceChange::Pick(i) => {
+                            let Some(&mins) = POWER_SLEEP_PRESETS_MINS.get(i) else { return };
+                            mins
+                        }
+                    };
+                    *timer.field(source, &mut proposed) = next;
+                    publish_sleep_preference(&mut bp.settings.power_sleep_policy, proposed, ctx);
+                },
+            ),
         ));
-        out.push(choice(
-            "power-battery-sleep",
-            t!("Auto-sleep on battery"),
-            t!("Automatically sleep after inactivity while on battery."),
-            format_power_sleep_mins(sp.battery_sleep_mins, false),
-            sp.battery_sleep_mins == 0,
-            sp.battery_sleep_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-            menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, false)),
-                POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.battery_sleep_mins), |bp, _, ctx, change| {
-                let next = match change {
-                    ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.battery_sleep_mins, delta),
-                    ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
-                };
-                bp.settings.power_sleep_policy.battery_sleep_mins = next;
-                bp.settings.power_sleep_policy =
-                    bp.settings.power_sleep_policy.sanitized();
-                save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-            }),
-        ));
-        out.push(choice(
-            "power-ac-dim",
-            t!("Dim screen on AC"),
-            t!("Dim display brightness after inactivity while plugged in."),
-            format_power_sleep_mins(sp.ac_dim_mins, true),
-            sp.ac_dim_mins == 0,
-            sp.ac_dim_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-            menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, true)),
-                POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.ac_dim_mins), |bp, _, ctx, change| {
-                let next = match change {
-                    ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.ac_dim_mins, delta),
-                    ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
-                };
-                bp.settings.power_sleep_policy.ac_dim_mins = next;
-                bp.settings.power_sleep_policy =
-                    bp.settings.power_sleep_policy.sanitized();
-                save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-            }),
-        ));
-        out.push(choice(
-            "power-battery-dim",
-            t!("Dim screen on battery"),
-            t!("Dim display brightness after inactivity while on battery."),
-            format_power_sleep_mins(sp.battery_dim_mins, true),
-            sp.battery_dim_mins == 0,
-            sp.battery_dim_mins >= *POWER_SLEEP_PRESETS_MINS.last().unwrap_or(&60),
-            menu_step(POWER_SLEEP_PRESETS_MINS.map(|mins| format_power_sleep_mins(mins, true)),
-                POWER_SLEEP_PRESETS_MINS.iter().position(|mins| *mins == sp.battery_dim_mins), |bp, _, ctx, change| {
-                let next = match change {
-                    ChoiceChange::Step(delta) => step_power_sleep_preset(bp.settings.power_sleep_policy.battery_dim_mins, delta),
-                    ChoiceChange::Pick(i) => POWER_SLEEP_PRESETS_MINS[i],
-                };
-                bp.settings.power_sleep_policy.battery_dim_mins = next;
-                bp.settings.power_sleep_policy =
-                    bp.settings.power_sleep_policy.sanitized();
-                save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-            }),
-        ));
-        out.push(toggle(
-            "power-inhibit-activity",
-            t!("Keep awake during downloads & games"),
-            t!("Prevent automatic sleep while downloads or games are active."),
-            sp.inhibit_during_activity,
-            act(|bp, _, ctx| {
-                bp.settings.power_sleep_policy.inhibit_during_activity =
-                    !bp.settings.power_sleep_policy.inhibit_during_activity;
-                bp.settings.power_sleep_policy =
-                    bp.settings.power_sleep_policy.sanitized();
-                save_power_sleep_policy_and_signal(&bp.settings.power_sleep_policy, ctx);
-            }),
-        ));
-        let live_inhibit = ctx
-            .data(|d| d.get_temp::<String>(Id::unique(display_ergonomics::SLEEP_INHIBIT_STATUS_CTX_KEY)))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                if sp.ac_sleep_mins == 0 && sp.inhibit_during_activity {
-                    t!("Policy active (AC never sleep + activity keep-awake)").to_string()
-                } else if sp.inhibit_during_activity {
-                    t!("Policy active (keep-awake during downloads & games)").to_string()
-                } else {
-                    t!("Idle timer policy active").to_string()
-                }
-            });
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let live_inhibit = {
-            use crate::odin_resume::KeepAliveReceipt;
-            let receipt = match f.app.resume.as_ref().map(|m| m.keepalive_receipt()) {
-                Some(KeepAliveReceipt::IdleOnlyFallback) => t!("Idle lock held; system sleep was not granted"),
-                Some(KeepAliveReceipt::RequestedScope) => t!("Requested logind lock held"),
-                Some(KeepAliveReceipt::Inactive) => t!("No logind lock held"),
-                Some(KeepAliveReceipt::Unavailable) | None => t!("Logind lock not confirmed"),
-            };
-            format!("{live_inhibit} · {receipt}")
-        };
-        let live_inhibit = if ctx.data(|d| d.get_temp::<bool>(Id::unique(SLEEP_SAVE_ERROR))).unwrap_or(false) {
-            format!("{live_inhibit} · {}", t!("Sleep preference was not saved"))
-        } else {
-            live_inhibit
-        };
+    }
+    for (saver, blank) in [
+        (t!("Screen saver on AC"), t!("Blank screen on AC")),
+        (t!("Screen saver on battery"), t!("Blank screen on battery")),
+    ] {
         out.push(Row::Info {
-            label: t!("Sleep inhibition").into(),
-            value: live_inhibit,
+            label: saver.into(),
+            value: t!("Unavailable: no verified Wayland screen saver").into(),
+        });
+        out.push(Row::Info {
+            label: blank.into(),
+            value: t!("Unavailable: no verified Wayland screen blanking").into(),
+        });
+    }
+    out.push(toggle(
+        "power-inhibit-activity",
+        t!("Keep awake during downloads & games"),
+        t!("Prevent automatic sleep while downloads or games are active."),
+        sp.inhibit_during_activity,
+        act(|bp, _, ctx| {
+            let mut proposed = bp.settings.power_sleep_policy;
+            proposed.inhibit_during_activity = !proposed.inhibit_during_activity;
+            publish_sleep_preference(&mut bp.settings.power_sleep_policy, proposed, ctx);
+        }),
+    ));
+    append_idle_policy_readback(&mut out, sp, f, ctx);
+    if let Some(reason) = ctx.data(|d| d.get_temp::<String>(Id::unique(SLEEP_SAVE_ERROR))) {
+        out.push(Row::Info {
+            label: t!("Sleep preference was not saved").into(),
+            value: reason,
         });
     }
     let charge_limit_supported = bp
@@ -297,16 +246,190 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     out
 }
 
-pub(super) fn save_power_sleep_policy_and_signal(policy: &PowerSleepPolicy, ctx: &egui::Context) {
-    let path = client::store::config_dir().join(POWER_SLEEP_POLICY_FILENAME);
-    let failed = policy.save_to_path(&path).is_err();
-    ctx.data_mut(|d| d.insert_temp(Id::unique(SLEEP_SAVE_ERROR), failed));
-    if failed { return; }
+#[derive(Clone, Copy)]
+enum IdleTimer {
+    Dim,
+    Sleep,
+}
+
+impl IdleTimer {
+    fn mins(self, source: IdlePowerSource, policy: PowerSleepPolicy) -> u16 {
+        let (dim, sleep) = source.timers(policy);
+        match self {
+            Self::Dim => dim,
+            Self::Sleep => sleep,
+        }
+    }
+
+    fn field(self, source: IdlePowerSource, policy: &mut PowerSleepPolicy) -> &mut u16 {
+        match (self, source) {
+            (Self::Dim, IdlePowerSource::Ac) => &mut policy.ac_dim_mins,
+            (Self::Dim, IdlePowerSource::Battery) => &mut policy.battery_dim_mins,
+            (Self::Sleep, IdlePowerSource::Ac) => &mut policy.ac_sleep_mins,
+            (Self::Sleep, IdlePowerSource::Battery) => &mut policy.battery_sleep_mins,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn idle_policy_readback(f: &Frame, ctx: &egui::Context) -> Option<super::super::system::power::IdlePolicyReadback> {
+    const PERIOD: Duration = Duration::from_secs(4);
+    const MAX_AGE: Duration = Duration::from_secs(7);
+    let requested = Id::unique("aurora_idle_policy_read_requested");
+    let result = Id::unique("aurora_idle_policy_read_result");
+    if f.app.demo
+        || !client::odin_sway_direct_resolution()
+        || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|s| s.is_empty())
+        || ["AURORA_ISOLATED_PROBE", "AURORA_MENU_PROBE", "AURORA_WAYLAND_PROBE"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+    {
+        return None;
+    }
+    let now = Instant::now();
+    let start = ctx.data_mut(|d| {
+        let due = d.get_temp::<Instant>(requested)
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= PERIOD);
+        if due {
+            d.insert_temp(requested, now);
+        }
+        due
+    });
+    if start {
+        let ctx = ctx.clone();
+        f.app._rt.spawn(async move {
+            let observed = super::super::system::power::read_idle_policy().await;
+            ctx.data_mut(|d| {
+                // A late worker cannot replace a newer read.
+                if d.get_temp::<Instant>(requested) == Some(now) {
+                    d.insert_temp(result, (now, observed));
+                }
+            });
+            ctx.request_repaint();
+        });
+    }
+    ctx.request_repaint_after(PERIOD);
+    ctx.data(|d| {
+        d.get_temp::<(Instant, super::super::system::power::IdlePolicyReadback)>(result)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < MAX_AGE)
+            .map(|(_, observed)| observed)
+    })
+}
+
+fn append_idle_policy_readback(out: &mut Vec<Row>, sp: PowerSleepPolicy, f: &Frame, ctx: &egui::Context) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (source, lock) = {
+        use super::super::system::power::{Blocked, Failure};
+        match idle_policy_readback(f, ctx) {
+            Some(observed) => {
+                let source = match observed.source {
+                    None => t!("Unknown: no confirmed AC sensor reading").into(),
+                    Some(source) => {
+                        let label = match source {
+                            IdlePowerSource::Ac => t!("AC"),
+                            IdlePowerSource::Battery => t!("Battery"),
+                        };
+                        let (dim, sleep) = source.timers(sp);
+                        let dim = format_power_sleep_mins(dim, true);
+                        let sleep = format_power_sleep_mins(sleep, false);
+                        t!("{label} (configured dim: {dim}; sleep: {sleep})", label = label, dim = dim, sleep = sleep)
+                    }
+                };
+                let lock = match observed.lock {
+                    Ok(scope) if scope.idle && scope.sleep => t!("Idle and sleep locks held"),
+                    Ok(scope) if scope.idle => t!("Idle lock held; no sleep lock"),
+                    Ok(scope) if scope.sleep => t!("Sleep lock held; no idle lock"),
+                    Ok(_) => t!("No Aurora keep-awake lock held"),
+                    Err(Failure::Blocked(Blocked::Timeout)) => t!("Unknown: logind read timed out"),
+                    Err(Failure::Blocked(Blocked::LoginUnavailable)) => t!("Unknown: logind unavailable"),
+                    Err(Failure::Blocked(Blocked::NotPermitted) | Failure::NotAuthorized) =>
+                        t!("Unknown: logind denied inhibitor readback"),
+                    Err(_) => t!("Unknown: logind inhibitor readback failed"),
+                };
+                (source, lock)
+            }
+            None => (
+                t!("No fresh AC sensor reading").into(),
+                t!("No fresh logind inhibitor reading"),
+            ),
+        }
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (source, lock) = {
+        let _ = (sp, f, ctx);
+        (
+            t!("Unavailable on this platform").to_string(),
+            t!("Unavailable on this platform"),
+        )
+    };
+    out.push(Row::Info { label: t!("Power source").into(), value: source });
+    out.push(Row::Info { label: t!("Sleep inhibition").into(), value: lock.into() });
+}
+
+fn publish_sleep_preference(current: &mut PowerSleepPolicy, proposed: PowerSleepPolicy, ctx: &egui::Context) {
+    let path = PowerSleepPolicy::default_path();
+    publish_sleep_preference_with(current, proposed, ctx, |policy| policy.save_to_path(&path));
+}
+
+fn publish_sleep_preference_with(
+    current: &mut PowerSleepPolicy,
+    proposed: PowerSleepPolicy,
+    ctx: &egui::Context,
+    save: impl FnOnce(&PowerSleepPolicy) -> std::io::Result<()>,
+) {
+    let proposed = proposed.sanitized();
+    if let Err(err) = save(&proposed) {
+        let reason = match err.kind() {
+            std::io::ErrorKind::PermissionDenied => t!("Permission denied; previous preference retained"),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput =>
+                t!("Invalid preference file; previous preference retained"),
+            _ => t!("Could not save the preference; previous preference retained"),
+        };
+        ctx.data_mut(|d| d.insert_temp(Id::unique(SLEEP_SAVE_ERROR), reason.to_string()));
+        return;
+    }
+    *current = proposed;
     ctx.data_mut(|d| {
+        d.remove::<String>(Id::unique(SLEEP_SAVE_ERROR));
         let key = Id::unique(display_ergonomics::POWER_SLEEP_POLICY_REV_CTX_KEY);
         let next = d.get_temp::<u64>(key).unwrap_or(0).wrapping_add(1);
         d.insert_temp(key, next);
     });
+}
+
+#[cfg(test)]
+mod a04_idle_preference_tests {
+    use super::*;
+
+    #[test]
+    fn a04_idle_preference_updates_one_field_only_after_successful_save() {
+        let ctx = egui::Context::default();
+        let revision = Id::unique(display_ergonomics::POWER_SLEEP_POLICY_REV_CTX_KEY);
+        let error = Id::unique(SLEEP_SAVE_ERROR);
+        let mut current = PowerSleepPolicy::default();
+        let before = current;
+        let mut proposed = current;
+        *IdleTimer::Dim.field(IdlePowerSource::Ac, &mut proposed) = 30;
+
+        publish_sleep_preference_with(&mut current, proposed, &ctx, |candidate| {
+            assert_eq!(candidate.ac_dim_mins, 30);
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(current, before);
+        assert!(ctx.data(|d| d.get_temp::<String>(error)).is_some());
+        assert_eq!(ctx.data(|d| d.get_temp::<u64>(revision)), None);
+
+        publish_sleep_preference_with(&mut current, proposed, &ctx, |candidate| {
+            assert_eq!(*candidate, proposed);
+            Ok(())
+        });
+        assert_eq!(current.ac_dim_mins, 30);
+        assert_eq!(current.battery_dim_mins, before.battery_dim_mins);
+        assert_eq!(current.ac_sleep_mins, before.ac_sleep_mins);
+        assert_eq!(current.battery_sleep_mins, before.battery_sleep_mins);
+        assert_eq!(ctx.data(|d| d.get_temp::<String>(error)), None);
+        assert_eq!(ctx.data(|d| d.get_temp::<u64>(revision)), Some(1));
+    }
 }
 
 pub(super) fn step_power_sleep_preset(current: u16, delta: i32) -> u16 {
