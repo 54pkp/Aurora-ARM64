@@ -1,0 +1,441 @@
+//! Client endpoint for the managed native Sway supervisor. No system action
+//! or process spawn: only the authenticated, inherited private datagram channel.
+use std::io;
+use std::time::{Duration, Instant};
+
+const FD_ENV: &str = "AURORA_CLIENT_LIFECYCLE_FD";
+const NEXT_ENV: &str = "AURORA_CLIENT_LIFECYCLE_NEXT_ID";
+const RESTART_ENV: &str = "AURORA_CLIENT_LIFECYCLE_RESTART_ID";
+const UNAVAILABLE_ENV: &str = "AURORA_CLIENT_LIFECYCLE_UNAVAILABLE";
+const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const REPLACEMENT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(40);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Scope {
+    pub account: u64,
+    pub session: u64,
+    pub playing_revision: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Request { id: u64, restart: bool, scope: Scope }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stage {
+    WaitingFrame,
+    ReadyAck(Instant),
+    Replacement(Instant),
+    Idle,
+    Queued(Request),
+    Acceptance(Request, Instant),
+    Closing,
+    Failed,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Outcome {
+    #[default]
+    None,
+    GracefulExit,
+    Restarted,
+    Failed,
+    ScopeLost,
+    Timeout,
+}
+#[derive(Debug, Eq, PartialEq)]
+enum Reply<'a> {
+    Ready,
+    Accepted(u64),
+    Rejected(u64, &'a str),
+    Result(u64, &'a str),
+    Failed(u64, &'a str),
+}
+fn numeric_id(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    s.parse::<u64>().ok().filter(|n| *n != 0)
+}
+fn decode(bytes: &[u8]) -> Option<Reply<'_>> {
+    if bytes.len() > 128 { return None; }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text == "READY 1" { return Some(Reply::Ready); }
+    let mut fields = text.split(' ');
+    let kind = fields.next()?;
+    if fields.next()? != "1" { return None; }
+    let id = numeric_id(fields.next()?)?;
+    if kind == "ACCEPTED" {
+        return fields.next().is_none().then_some(Reply::Accepted(id));
+    }
+    let reason = fields.next()?;
+    if reason.is_empty() || !reason.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+        || fields.next().is_some() { return None; }
+    match kind {
+        "REJECTED" => Some(Reply::Rejected(id, reason)),
+        "RESULT" => Some(Reply::Result(id, reason)),
+        "FAILED" => Some(Reply::Failed(id, reason)),
+        _ => None,
+    }
+}
+trait Wire {
+    fn alive(&self) -> bool;
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn receive(&mut self, bytes: &mut [u8]) -> io::Result<Option<usize>>;
+}
+struct Machine {
+    stage: Stage,
+    next_id: u64,
+    replacement: Option<u64>,
+}
+impl Machine {
+    fn new(next_id: u64, replacement: Option<u64>) -> Self {
+        Self { stage: Stage::WaitingFrame, next_id, replacement }
+    }
+    fn ready(&self, scope: Option<Scope>) -> bool {
+        self.stage == Stage::Idle && scope.is_some() && self.next_id != u64::MAX
+    }
+    fn queue(&mut self, restart: bool, scope: Option<Scope>) -> Result<u64, String> {
+        if !self.ready(scope) { return Err("Client lifecycle temporarily unavailable".into()); }
+        let scope = scope.ok_or("No authorized idle session")?;
+        let id = self.next_id;
+        self.stage = Stage::Queued(Request { id, restart, scope });
+        Ok(id)
+    }
+    fn busy_request(&self) -> bool {
+        matches!(self.stage, Stage::Queued(_) | Stage::Acceptance(..))
+    }
+    fn poll_needed(&self) -> bool {
+        matches!(self.stage, Stage::ReadyAck(_) | Stage::Replacement(_) | Stage::Queued(_) | Stage::Acceptance(..))
+    }
+    fn failure(&mut self, outcome: Outcome) -> Outcome {
+        self.stage = Stage::Failed;
+        outcome
+    }
+    fn tick(&mut self, wire: &mut impl Wire, scope: Option<Scope>, painted: bool, now: Instant) -> Outcome {
+        if matches!(self.stage, Stage::Failed | Stage::Closing) { return Outcome::None; }
+        if !wire.alive() { return self.failure(Outcome::Failed); }
+        match self.stage {
+            Stage::WaitingFrame if !painted => return Outcome::None,
+            Stage::WaitingFrame => {
+                if wire.send(b"READY 1").is_err() { return self.failure(Outcome::Failed); }
+                self.stage = Stage::ReadyAck(now + ACK_TIMEOUT);
+            }
+            Stage::Queued(req) => {
+                if scope != Some(req.scope) {
+                    self.stage = Stage::Idle; // Nothing sent, id is still unused.
+                    return Outcome::ScopeLost;
+                }
+                let command = if req.restart { "RESTART" } else { "QUIT" };
+                if wire.send(format!("{command} 1 {}", req.id).as_bytes()).is_err() {
+                    return self.failure(Outcome::Failed);
+                }
+                self.next_id += 1;
+                self.stage = Stage::Acceptance(req, now + ACK_TIMEOUT);
+            }
+            Stage::Acceptance(req, _) if scope != Some(req.scope) => {
+                // The server may have accepted; the protocol cannot retract a
+                // packet. Invalidate this channel and never close or retry.
+                return self.failure(Outcome::ScopeLost);
+            }
+            Stage::ReadyAck(at) | Stage::Replacement(at) | Stage::Acceptance(_, at) if now >= at => {
+                return self.failure(Outcome::Timeout);
+            }
+            _ => {}
+        }
+        let mut bytes = [0; 129]; // one extra byte detects overlength datagrams
+        let n = match wire.receive(&mut bytes) {
+            Ok(Some(n)) if n <= 128 => n,
+            Ok(None) => return Outcome::None,
+            _ => return self.failure(Outcome::Failed),
+        };
+        match (self.stage, decode(&bytes[..n])) {
+            (Stage::ReadyAck(_), Some(Reply::Ready)) => {
+                self.stage = if self.replacement.is_some() {
+                    Stage::Replacement(now + REPLACEMENT_TIMEOUT)
+                } else { Stage::Idle };
+                Outcome::None
+            }
+            (Stage::Replacement(_), Some(Reply::Result(id, "RESTARTED")))
+                if Some(id) == self.replacement => {
+                self.replacement = None;
+                self.stage = Stage::Idle;
+                Outcome::Restarted
+            }
+            (Stage::Replacement(_) | Stage::ReadyAck(_), Some(Reply::Failed(id, _)))
+                if Some(id) == self.replacement => self.failure(Outcome::Failed),
+            (Stage::Acceptance(req, _), Some(Reply::Accepted(id))) if req.id == id && scope == Some(req.scope) => {
+                self.stage = Stage::Closing;
+                Outcome::GracefulExit
+            }
+            (Stage::Acceptance(req, _), Some(Reply::Rejected(id, _) | Reply::Failed(id, _)))
+                if req.id == id => self.failure(Outcome::Failed),
+            // Unexpected, replayed, malformed or wrong-id packets cannot
+            // authorize any action, even when another request is pending.
+            _ => self.failure(Outcome::Failed),
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct Controller {
+    #[cfg(target_os = "linux")]
+    native: Option<(Machine, Native)>,
+    painted: bool,
+    // The supervisor may have armed an accepted request while its ACK was
+    // in transit. After closing a failed channel, suppress any ordinary
+    // viewport quit until the supervisor's 15-second exit deadline elapsed.
+    quarantine_until: Option<Instant>,
+}
+impl Controller {
+    pub(crate) fn from_startup() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            native_from_startup().unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        { Self::default() }
+    }
+    pub(crate) fn managed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        { self.native.is_some() }
+        #[cfg(not(target_os = "linux"))]
+        { false }
+    }
+    pub(super) fn closing(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        { self.native.as_ref().is_some_and(|(m, _)| m.stage == Stage::Closing) }
+        #[cfg(not(target_os = "linux"))]
+        { false }
+    }
+    pub(super) fn mark_first_paint(&mut self) -> bool {
+        !std::mem::replace(&mut self.painted, true)
+    }
+    pub(super) fn ready(&self, scope: Option<Scope>) -> bool {
+        #[cfg(target_os = "linux")]
+        { self.native.as_ref().is_some_and(|(state, wire)| wire.alive() && state.ready(scope)) }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = scope; false }
+    }
+    pub(super) fn queue(&mut self, restart: bool, scope: Option<Scope>) -> Result<u64, String> {
+        #[cfg(target_os = "linux")]
+        if let Some((state, wire)) = self.native.as_mut() {
+            if wire.alive() { return state.queue(restart, scope); }
+        }
+        let _ = (restart, scope);
+        Err("Client lifecycle supervisor unavailable".into())
+    }
+    pub(super) fn busy_request(&self) -> bool {
+        if self.quarantine_until.is_some_and(|until| Instant::now() < until) { return true; }
+        #[cfg(target_os = "linux")]
+        { self.native.as_ref().is_some_and(|(state, _)| state.busy_request()) }
+        #[cfg(not(target_os = "linux"))]
+        { false }
+    }
+    pub(super) fn poll_needed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        { self.native.as_ref().is_some_and(|(state, _)| state.poll_needed()) }
+        #[cfg(not(target_os = "linux"))]
+        { false }
+    }
+    pub(super) fn tick(&mut self, scope: Option<Scope>, now: Instant) -> Outcome {
+        #[cfg(target_os = "linux")]
+        if let Some((state, wire)) = self.native.as_mut() {
+            let awaiting = matches!(state.stage, Stage::Acceptance(..));
+            let next_before = state.next_id;
+            let result = state.tick(wire, scope, self.painted, now);
+            if state.stage == Stage::Failed {
+                if awaiting || state.next_id != next_before {
+                    self.quarantine_until = Some(now + Duration::from_secs(16));
+                }
+                self.native = None;
+            }
+            return result;
+        }
+        let _ = (scope, now);
+        Outcome::None
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct Native {
+    socket: std::os::unix::net::UnixDatagram,
+    parent: libc::pid_t,
+}
+#[cfg(target_os = "linux")]
+impl Wire for Native {
+    fn alive(&self) -> bool {
+        // SAFETY: getppid has no pointer arguments.
+        unsafe { libc::getppid() == self.parent }
+    }
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.socket.send(bytes)? == bytes.len() { Ok(()) }
+        else { Err(io::ErrorKind::WriteZero.into()) }
+    }
+    fn receive(&mut self, bytes: &mut [u8]) -> io::Result<Option<usize>> {
+        match self.socket.recv(bytes) {
+            Ok(n) => Ok(Some(n)),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+fn native_from_startup() -> Option<Controller> {
+    use std::os::fd::{FromRawFd, RawFd};
+    use std::os::unix::net::UnixDatagram;
+    // Read and consume the inherited contract before any helper, worker or
+    // argument entrypoint. Never propagate raw descriptor or request IDs.
+    let fd = std::env::var(FD_ENV).ok();
+    let next = std::env::var(NEXT_ENV).ok();
+    let restart = std::env::var(RESTART_ENV).ok();
+    let disabled = std::env::var_os(UNAVAILABLE_ENV).is_some();
+    // SAFETY: this runs as the first action in main, before other threads.
+    unsafe {
+        for key in [FD_ENV, NEXT_ENV, RESTART_ENV, UNAVAILABLE_ENV] {
+            std::env::remove_var(key);
+        }
+    }
+    let fd: RawFd = fd?.parse().ok().filter(|n: &RawFd| *n >= 3)?;
+    // SAFETY: fcntl/getsockopt operate only on the advertised descriptor.
+    // Only adopt a Unix datagram socket; do not close unrelated file handles.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags < 0 { return None; }
+        let mut domain = 0i32;
+        let mut typ = 0i32;
+        let mut len = std::mem::size_of_val(&domain) as libc::socklen_t;
+        if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_DOMAIN, (&mut domain as *mut i32).cast(), &mut len) != 0
+            || domain != libc::AF_UNIX { return None; }
+        len = std::mem::size_of_val(&typ) as libc::socklen_t;
+        if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&mut typ as *mut i32).cast(), &mut len) != 0
+            || typ != libc::SOCK_DGRAM { return None; }
+        // Own exactly once, including error paths, so a failed CLOEXEC or
+        // leaked wrapper-to-helper endpoint cannot retain this descriptor.
+        let socket = UnixDatagram::from_raw_fd(fd);
+        if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 { return None; }
+        let mut cred: libc::ucred = std::mem::zeroed();
+        len = std::mem::size_of_val(&cred) as libc::socklen_t;
+        if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) != 0
+            || len as usize != std::mem::size_of_val(&cred)
+            || cred.pid <= 1 || cred.pid != libc::getppid() || cred.uid != libc::geteuid() { return None; }
+        if disabled || !cfg!(target_arch = "aarch64")
+            || std::env::var("AURORA_ODIN_SESSION").ok().as_deref() != Some("1")
+            || std::env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("wayland")
+            || std::env::var_os("SWAYSOCK").is_none_or(|s| s.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|s| s.is_empty())
+            || std::env::var_os("AURORA_WAYLAND_PROBE").is_some()
+        { return None; }
+        let next = numeric_id(next.as_deref()?)?;
+        let replacement = match restart {
+            None => None,
+            Some(value) => {
+                let id = numeric_id(&value)?;
+                if id.checked_add(1) != Some(next) { return None; }
+                Some(id)
+            }
+        };
+        socket.peer_addr().ok()?;
+        socket.set_nonblocking(true).ok()?;
+        Some(Controller {
+            native: Some((Machine::new(next, replacement), Native { socket, parent: cred.pid })),
+            painted: false,
+            quarantine_until: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    struct Fake { alive: bool, tx: Vec<Vec<u8>>, rx: VecDeque<Vec<u8>> }
+    impl Default for Fake {
+        fn default() -> Self { Self { alive: true, tx: vec![], rx: VecDeque::new() } }
+    }
+    impl Wire for Fake {
+        fn alive(&self) -> bool { self.alive }
+        fn send(&mut self, bytes: &[u8]) -> io::Result<()> { self.tx.push(bytes.to_vec()); Ok(()) }
+        fn receive(&mut self, bytes: &mut [u8]) -> io::Result<Option<usize>> {
+            let Some(packet) = self.rx.pop_front() else { return Ok(None) };
+            let n = packet.len().min(bytes.len());
+            bytes[..n].copy_from_slice(&packet[..n]);
+            Ok(Some(n))
+        }
+    }
+    const S: Scope = Scope { account: 1, session: 2, playing_revision: 3 };
+    fn ready(machine: &mut Machine, fake: &mut Fake, now: Instant) {
+        fake.rx.push_back(b"READY 1".to_vec());
+        assert_eq!(machine.tick(fake, Some(S), true, now), Outcome::None);
+        assert!(machine.ready(Some(S)) || machine.replacement.is_some());
+    }
+    #[test]
+    fn lifecycle_waits_real_frame_and_exact_ack_once() {
+        let mut m = Machine::new(8, None);
+        let mut f = Fake::default();
+        let now = Instant::now();
+        assert!(m.queue(true, Some(S)).is_err());
+        assert_eq!(m.tick(&mut f, Some(S), false, now), Outcome::None);
+        assert!(f.tx.is_empty());
+        ready(&mut m, &mut f, now);
+        assert!(m.queue(false, None).is_err());
+        assert_eq!(m.queue(true, Some(S)), Ok(8));
+        assert!(m.queue(false, Some(S)).is_err());
+        assert_eq!(m.tick(&mut f, Some(S), true, now), Outcome::None);
+        assert_eq!(f.tx, vec![b"READY 1".to_vec(), b"RESTART 1 8".to_vec()]);
+        f.rx.push_back(b"ACCEPTED 1 8".to_vec());
+        assert_eq!(m.tick(&mut f, Some(S), true, now), Outcome::GracefulExit);
+        assert_eq!(m.tick(&mut f, Some(S), true, now), Outcome::None);
+        assert!(!m.ready(Some(S)));
+    }
+    #[test]
+    fn lifecycle_scope_change_before_and_after_dispatch_never_exits() {
+        let now = Instant::now();
+        let mut m = Machine::new(1, None);
+        let mut f = Fake::default();
+        ready(&mut m, &mut f, now);
+        assert_eq!(m.queue(false, Some(S)), Ok(1));
+        assert_eq!(m.tick(&mut f, None, true, now), Outcome::ScopeLost);
+        assert_eq!(f.tx.len(), 1);
+        assert_eq!(m.queue(false, Some(S)), Ok(1));
+        m.tick(&mut f, Some(S), true, now);
+        f.rx.push_back(b"ACCEPTED 1 1".to_vec());
+        assert_eq!(m.tick(&mut f, Some(Scope { session: 4, ..S }), true, now), Outcome::ScopeLost);
+        assert!(!m.ready(Some(S)));
+        assert_eq!(m.tick(&mut f, Some(S), true, now), Outcome::None);
+    }
+    #[test]
+    fn lifecycle_rejection_wrong_id_timeout_and_parent_loss_fail_closed() {
+        for packet in [Some("ACCEPTED 1 2"), Some("REJECTED 1 1 BUSY"), Some("ACCEPTED 1 1\n"), None] {
+            let now = Instant::now();
+            let mut m = Machine::new(1, None);
+            let mut f = Fake::default();
+            ready(&mut m, &mut f, now);
+            m.queue(false, Some(S)).unwrap();
+            m.tick(&mut f, Some(S), true, now);
+            let outcome = match packet {
+                Some(packet) => { f.rx.push_back(packet.as_bytes().to_vec()); m.tick(&mut f, Some(S), true, now) }
+                None => m.tick(&mut f, Some(S), true, now + ACK_TIMEOUT),
+            };
+            assert!(matches!(outcome, Outcome::Failed | Outcome::Timeout));
+            assert!(!m.ready(Some(S)));
+            assert_eq!(f.tx.len(), 2);
+        }
+        let mut m = Machine::new(1, None);
+        let mut f = Fake::default();
+        ready(&mut m, &mut f, Instant::now());
+        f.alive = false;
+        assert_eq!(m.tick(&mut f, Some(S), true, Instant::now()), Outcome::Failed);
+    }
+    #[test]
+    fn lifecycle_only_replacement_result_proves_restart() {
+        let now = Instant::now();
+        let mut m = Machine::new(2, Some(1));
+        let mut f = Fake::default();
+        ready(&mut m, &mut f, now);
+        assert!(!m.ready(Some(S)));
+        f.rx.push_back(b"RESULT 1 1 RESTARTED".to_vec());
+        assert_eq!(m.tick(&mut f, Some(S), true, now), Outcome::Restarted);
+        assert!(m.ready(Some(S)));
+        let mut m = Machine::new(2, Some(1));
+        let mut f = Fake::default();
+        ready(&mut m, &mut f, now);
+        f.rx.push_back(b"FAILED 1 1 READY_TIMEOUT".to_vec());
+        assert_eq!(m.tick(&mut f, Some(S), true, now), Outcome::Failed);
+        assert!(!m.ready(Some(S)));
+    }
+}

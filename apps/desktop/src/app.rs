@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use ui::Theme;
 use crate::bigpicture::handoff;
 
+pub(crate) mod client_lifecycle;
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_protocol;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1612,6 +1614,9 @@ mod voice_root_ptt {
 }
 
 pub struct SteamApp {
+    client_lifecycle: std::cell::RefCell<client_lifecycle::Controller>,
+    client_lifecycle_ctx: egui::Context,
+    client_lifecycle_session: u64,
     #[cfg(target_os = "linux")]
     voice_ptt: voice_root_ptt::RootPtt,
     power_backdrop: crate::bigpicture::steam_ui::modal_backdrop_gl::PowerBackdrop,
@@ -2105,6 +2110,9 @@ impl SteamApp {
         let (local_tx, local_rx) = mpsc::channel();
         let isolated_links = client::store::qa_transfers_active();
         let mut app = Self {
+            client_lifecycle: Default::default(),
+            client_lifecycle_ctx: cc.egui_ctx.clone(),
+            client_lifecycle_session: 1,
             #[cfg(target_os = "linux")]
             voice_ptt: voice_root_ptt::RootPtt::default(),
             power_backdrop: crate::bigpicture::steam_ui::modal_backdrop_gl::PowerBackdrop::new(
@@ -2659,6 +2667,16 @@ impl SteamApp {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let resumed_play = window_start == crate::launch_popup::StartReceipt::TransportResumed;
             self.state.apply(&e);
+            // Even an account/reconnect round-trip within one event-drain
+            // invalidates a queued or accepted request from an older epoch.
+            if prev_steam_id != self.state.steam_id || prior_play_revision != self.state.playing_revision
+                || was_online != self.state.online()
+                || matches!(&e, Event::LoggedOut { .. } | Event::LoggedIn { .. }
+                    | Event::ConnectionError { .. } | Event::LoginFailed(_) | Event::LoginCancelled
+                    | Event::GameLaunching { .. } | Event::GameStarted { .. } | Event::GameStopped { .. })
+            {
+                self.client_lifecycle_session = self.client_lifecycle_session.saturating_add(1);
+            }
             #[cfg(target_os = "linux")]
             if matches!(&e, Event::Voice(model::voice::VoiceEvent::State(_) | model::voice::VoiceEvent::Settings(_))
                 | Event::VoiceScope(_) | Event::VoiceSessionScope(_)) {
@@ -4344,8 +4362,93 @@ impl SteamApp {
         self.exit_confirm_state = ExitConfirmState::default();
     }
 
+    pub(crate) fn install_client_lifecycle(&mut self, lifecycle: client_lifecycle::Controller) {
+        self.client_lifecycle = std::cell::RefCell::new(lifecycle);
+    }
+
+    fn client_lifecycle_scope(&self) -> Option<client_lifecycle::Scope> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // No browsing identity, no synthetic demo, and no game/launch or
+            // download teardown through the lifecycle operation. Existing
+            // generic request_exit retains its own download confirmation.
+            if self.demo || self.hidden || self.exiting || self.confirm_exit
+                || self.login.cancelling || self.login.signing_in.is_some()
+                || self.state.phase != Phase::LoggedIn || !self.state.online()
+                || self.state.steam_id == 0 || self.state.playing.is_some()
+                || self.state.launching.is_some() || self.bigpicture.is_game_running()
+                || self.launch_popup.is_some() || self.download_queue_restore_pending
+                || self.downloading() || !self.tray.wayland()
+                || self.client_lifecycle_session == u64::MAX
+            { return None; }
+            Some(client_lifecycle::Scope {
+                account: self.state.steam_id,
+                session: self.client_lifecycle_session,
+                playing_revision: self.state.playing_revision,
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { None }
+    }
+
+    /// True only for an authenticated supervised client and current idle
+    /// authorized scope. The confirmed power menu action calls request once.
+    pub(crate) fn client_lifecycle_ready(&self, _restart: bool) -> bool {
+        self.client_lifecycle.borrow().ready(self.client_lifecycle_scope())
+    }
+
+    /// A confirmation may outlive a reconnect or a game round-trip. Its UI
+    /// captures this stamp when opened and compares it immediately before
+    /// calling request_client_lifecycle; it is never a queued request itself.
+    pub(crate) fn client_lifecycle_confirmation_stamp(&self) -> Option<(u64, u64, u64)> {
+        let scope = self.client_lifecycle_scope()?;
+        self.client_lifecycle.borrow().ready(Some(scope))
+            .then_some((scope.account, scope.session, scope.playing_revision))
+    }
+
+    /// Returns the queue's request ID, *not* an exit/restart success receipt.
+    /// Dispatch and ACK happen only from root logic after revalidating scope.
+    pub(crate) fn request_client_lifecycle(&self, restart: bool) -> Result<u64, String> {
+        let scope = self.client_lifecycle_scope();
+        let id = self.client_lifecycle.borrow_mut().queue(restart, scope)?;
+        self.client_lifecycle_ctx.request_repaint_of(egui::ViewportId::ROOT);
+        Ok(id)
+    }
+
+    fn poll_client_lifecycle(&mut self, ctx: &egui::Context, attached: bool) {
+        if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+        let scope = if attached { self.client_lifecycle_scope() } else { None };
+        let (outcome, poll_needed) = {
+            let mut lifecycle = self.client_lifecycle.borrow_mut();
+            let result = lifecycle.tick(scope, std::time::Instant::now());
+            (result, lifecycle.poll_needed())
+        };
+        if poll_needed {
+            ctx.request_repaint_after_for(client_lifecycle::POLL_INTERVAL, egui::ViewportId::ROOT);
+        }
+        use client_lifecycle::Outcome;
+        let notice = match outcome {
+            Outcome::None => None,
+            Outcome::GracefulExit => {
+                // Same authoritative scope was checked just before consuming
+                // the exact, fresh supervisor ACK. This is the existing
+                // graceful eframe exit route, never a host action.
+                self.request_exit(ctx);
+                None
+            }
+            Outcome::Restarted => Some("Client restarted"),
+            Outcome::Failed => Some("Client lifecycle unavailable"),
+            Outcome::ScopeLost => Some("Client lifecycle not executed: session changed"),
+            Outcome::Timeout => Some("Client lifecycle acknowledgement timed out"),
+        };
+        if let Some(notice) = notice {
+            self.toast(ctx.input(|i| i.time), i18n::t!("Steam"), i18n::tr(notice));
+        }
+    }
+
     /// Exit the app, asking first if a download is in progress (like Steam).
     pub fn request_exit(&mut self, ctx: &egui::Context) {
+        if self.client_lifecycle.borrow().busy_request() { return; }
         #[cfg(target_os = "linux")]
         self.reset_voice_ptt();
         if let Some(dialog) = begin_exit_request(&self.state, ctx, &mut self.exiting) {
@@ -5450,6 +5553,11 @@ impl eframe::App for SteamApp {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         }
+        // Single root poll, after drained events, input/actions and actual
+        // game ownership update. Future recording/notification receipts
+        // belong here, once concrete producer/consumer APIs land.
+        self.poll_client_lifecycle(ctx, frame.is_window_attached());
+        if self.exiting { return; }
         self.tick_power_and_battery_policies(ctx);
         self.publish_standalone_hud_launch(ctx);
         crate::overlay::logic(self, ctx);
@@ -5471,6 +5579,15 @@ impl eframe::App for SteamApp {
         }
         // Includes viewport close, shell/tray toggles, navigation and early UI returns.
         self.sync_client_wake_routes();
+        if ctx.viewport_id() == egui::ViewportId::ROOT && frame.is_window_attached()
+            && !self.demo && !self.exiting && self.client_lifecycle.borrow().managed()
+        {
+            // READY comes only after a real attached root post-frame.
+            let mut lifecycle = self.client_lifecycle.borrow_mut();
+            if lifecycle.mark_first_paint() {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        }
         let now_ms = self.startup_boot.elapsed().as_millis() as u64;
         if self.startup_scheduler.mark_first_frame_painted(now_ms) {
             // Wake once after the Phase 2 stagger offset so deferred theme sync runs
@@ -5580,7 +5697,7 @@ impl eframe::App for SteamApp {
         let _perf_frame = crate::perf_trace::begin_frame(ui.ctx(), || {
             if self.bigpicture.active { "bigpicture" } else if self.hidden { "hidden" } else { "desktop" }
         });
-        if self.exiting && self.hidden {
+        if self.exiting && (self.hidden || self.client_lifecycle.borrow().closing()) {
             return;
         }
         let ctx = ui.ctx().clone();
@@ -5663,7 +5780,11 @@ impl eframe::App for SteamApp {
         // Closing the window hides it in the tray (like Steam) unless "Exit" was chosen.
         // With no tray icon (e.g. GNOME without the AppIndicator extension), closing quits.
         let signed_in_now = self.state.phase == Phase::LoggedIn;
-        if self.tray.available() && ctx.input(|i| i.viewport().close_requested()) && self.prefs.close_to_tray && signed_in_now && !self.exiting {
+        if ctx.viewport_id() == egui::ViewportId::ROOT && ctx.input(|i| i.viewport().close_requested())
+            && self.client_lifecycle.borrow().busy_request() {
+            // A second close must not race a pending managed operation.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if self.tray.available() && ctx.input(|i| i.viewport().close_requested()) && self.prefs.close_to_tray && signed_in_now && !self.exiting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_to_tray(&ctx);
         } else if ctx.input(|i| i.viewport().close_requested()) && !self.exiting && self.downloading() {

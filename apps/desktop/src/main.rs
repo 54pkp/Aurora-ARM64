@@ -18,6 +18,7 @@ mod chrome;
 mod demo;
 mod friends_window;
 mod image_cache;
+mod local_art; // W10 H6 supplies the registered path-restricted loader.
 mod sized_images;
 mod ingame;
 mod launch_popup;
@@ -52,6 +53,9 @@ mod updater;
 mod wayland_activate;
 
 fn main() -> eframe::Result {
+    // First operation: consume inherited lifecycle metadata and restore
+    // CLOEXEC, even for non-GUI helper entrypoints.
+    let mut lifecycle = app::client_lifecycle::Controller::from_startup();
     // Read process arguments once so normal GUI launches avoid repeated OS argv
     // scans and UTF-8 panics on the critical path to first frame.
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -188,7 +192,13 @@ fn main() -> eframe::Result {
     }
     // A validated QA queue belongs only to this process. Never dispatch
     // this start to a resident, unisolated instance or apply its updates.
-    if let Some(request) = flags.primary_start_request(preview.is_some(), isolated) {
+    if preview.is_some() || isolated || raw_args.iter().any(|a| a == "--demo") {
+        lifecycle = Default::default();
+    }
+    // A supervisor's own authenticated direct child is a new GUI generation,
+    // never redirect its readiness or pending restart receipt to a resident.
+    if let Some(request) = flags.primary_start_request(preview.is_some(), isolated)
+        .filter(|_| !lifecycle.managed()) {
         // A `steam://` link (or a plain second launch) goes to the running copy.
         #[cfg(target_os = "linux")]
         let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
@@ -269,7 +279,9 @@ fn main() -> eframe::Result {
             if let Some(present) = present { present.install(cc); }
         }
         bigpicture::steam_ui::chrome::set_glow_backdrop_enabled(&cc.egui_ctx, cc.gl.as_deref());
-        Ok(Box::new(app::SteamApp::new(cc, link)))
+        let mut app = app::SteamApp::new(cc, link);
+        app.install_client_lifecycle(lifecycle);
+        Ok(Box::new(app))
     }))
 }
 
