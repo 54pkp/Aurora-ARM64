@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="aurora_game_capture_v1">
+  <copyright>
+    Copyright (c) 2026 Aurora contributors
+    SPDX-License-Identifier: MIT
+  </copyright>
+  <interface name="aurora_game_capture_v1" version="1">
+    <description summary="private, owner-scoped current game frame stream">
+      The compositor exposes this object only to its authenticated Aurora
+      menu client. Each object has at most one approved stream. Probe exposes
+      metadata only, never pixels. The epoch is nonzero, compositor-generated
+      and invalidated when the eligible game, owner, visibility or main surface
+      changes. The client must obtain explicit user permission for this epoch
+      before sending start. No output, desktop, other app or audio is captured.
+      Sequence numbers are nonzero and never reused within an object lifetime.
+      All split 64-bit values use the high word first.
+    </description>
+    <enum name="reason">
+      <entry name="unavailable" value="1"/>
+      <entry name="stale_epoch" value="2"/>
+      <entry name="occluded" value="3"/>
+      <entry name="locked" value="4"/>
+      <entry name="source_lost" value="5"/>
+      <entry name="owner_lost" value="6"/>
+      <entry name="unsupported_buffer" value="7"/>
+      <entry name="stopped" value="8"/>
+      <entry name="busy" value="9"/>
+    </enum>
+    <request name="destroy" type="destructor">
+      <description summary="revoke and destroy this resource"/>
+    </request>
+    <request name="probe">
+      <description summary="request current eligible target metadata"/>
+    </request>
+    <request name="start">
+      <description summary="approve capture of an exact previously probed epoch">
+        A different current epoch, lost owner or ineligible surface refuses
+        the request. No previous approval carries over to a replacement epoch.
+      </description>
+      <arg name="epoch_hi" type="uint"/>
+      <arg name="epoch_lo" type="uint"/>
+    </request>
+    <request name="release">
+      <description summary="release the outstanding frame by exact sequence"/>
+      <arg name="seq_hi" type="uint"/>
+      <arg name="seq_lo" type="uint"/>
+    </request>
+    <request name="stop">
+      <description summary="revoke the approved epoch immediately"/>
+      <arg name="epoch_hi" type="uint"/>
+      <arg name="epoch_lo" type="uint"/>
+    </request>
+    <event name="eligible">
+      <description summary="metadata of exact current game target; no pixels">
+        Width and height are buffer pixel dimensions.
+      </description>
+      <arg name="epoch_hi" type="uint"/>
+      <arg name="epoch_lo" type="uint"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+    </event>
+    <event name="unavailable">
+      <description summary="probe or start was refused"/>
+      <arg name="reason" type="uint" enum="reason"/>
+    </event>
+    <event name="frame">
+      <description summary="read-only snapshot of the approved game's current commit">
+        At most one unacknowledged frame. The descriptor is a bounded,
+        immutable, read-only snapshot with stride bytes per row, no offset;
+        format is DRM fourcc (little-endian XRGB8888 or ARGB8888). pts is a
+        compositor monotonic nanosecond timestamp. After revoke the consumer
+        must immediately stop and discard its frames, not release or replay
+        them as evidence of current eligibility. No sealed descriptor refers
+        to a mutable rendering buffer.
+      </description>
+      <arg name="epoch_hi" type="uint"/>
+      <arg name="epoch_lo" type="uint"/>
+      <arg name="seq_hi" type="uint"/>
+      <arg name="seq_lo" type="uint"/>
+      <arg name="commit_hi" type="uint"/>
+      <arg name="commit_lo" type="uint"/>
+      <arg name="pts_hi" type="uint"/>
+      <arg name="pts_lo" type="uint"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="stride" type="uint"/>
+      <arg name="format" type="uint"/>
+      <arg name="fd" type="fd"/>
+    </event>
+    <event name="revoked">
+      <description summary="synchronously invalidate this approved epoch">
+        No frame from that or another epoch follows without another eligible
+        probe and explicit start. Sent before delivery of any new commit when
+        the approved surface is no longer eligible.
+      </description>
+      <arg name="epoch_hi" type="uint"/>
+      <arg name="epoch_lo" type="uint"/>
+      <arg name="reason" type="uint" enum="reason"/>
+    </event>
+  </interface>
+</protocol>
