@@ -137,6 +137,9 @@ pub(super) fn keyed_menu_step(
 pub(super) enum WideSliderKind {
     Brightness,
     TextScale,
+    ColorVibrance,
+    ColorTemperature,
+    NightWarmth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +291,7 @@ pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f
     let logical = match kind {
         WideSliderKind::Brightness => 74.0,
         WideSliderKind::TextScale => 92.0,
+        WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth => 64.0,
     };
     logical * primitives::sanitize_scale(scale)
 }
@@ -325,9 +329,11 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
     let show_icon = kind == WideSliderKind::Brightness && interior >= 80.0 * s;
     // The shared slider geometry already insets the track by one thumb
     // radius (12px). Settings wants that inset once, not twice.
-    let x0 = rect.left() + if show_icon { 32.0 * s } else { 0.0 };
+    let compact = matches!(kind, WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth);
+    let x0 = if compact { rect.right() - (250.0 * s).min(rect.width() * 0.48) }
+        else { rect.left() + if show_icon { 32.0 * s } else { 0.0 } };
     let x1 = rect.right();
-    let offset = if kind == WideSliderKind::Brightness { 36.0 } else { 40.0 } * s;
+    let offset = if compact { 10.0 } else if kind == WideSliderKind::Brightness { 36.0 } else { 40.0 } * s;
     // Short cards must not produce an inverted track below the row. Keep the
     // reference offsets untouched on normal cards and slide the track up only if needed.
     let h = (28.0 * s).min(rect.height().max(0.0));
@@ -378,10 +384,12 @@ fn paint_settings_wide_slider_with_focus(
         steam_skin_settings::COLOR_TEXT_SECONDARY
     };
     let status = if !note.is_empty() { note } else if focused { value } else { "" };
-    let status_width = if status.is_empty() { 0.0 } else { inner * 0.40 };
+    let compact = matches!(slider.kind, WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth);
+    let status_width = if status.is_empty() || compact { 0.0 } else { inner * 0.40 };
     paint::line(
         &p, pos2(left, pos_y), Align2::LEFT_TOP, label, w::font(16.0 * s),
-        label_color, (inner - status_width - if status_width > 0.0 { 8.0 * s } else { 0.0 }).max(0.0),
+        label_color, if compact { (track.left() - left - 8.0*s).max(0.0) }
+            else { (inner - status_width - if status_width > 0.0 { 8.0 * s } else { 0.0 }).max(0.0) },
     );
     if status_width > 0.0 {
         paint::line(
@@ -400,6 +408,19 @@ fn paint_settings_wide_slider_with_focus(
         primitives::paint_sp_slider_control(
             &track_p, track, fraction, None, focused && slider.enabled, false, s, false, motion,
         );
+    }
+    if compact {
+        let (low, high) = match slider.kind {
+            WideSliderKind::NightWarmth => (t!("Cooler"), t!("Warmer")),
+            WideSliderKind::ColorVibrance => (t!("Min"), t!("Max")),
+            _ => ("", ""),
+        };
+        let y = rect.bottom() - 9.0*s;
+        paint::line(&p, pos2(track.left()+12.0*s, y), Align2::LEFT_BOTTOM, low, w::font(11.0*s), label_color, track.width()*0.42);
+        paint::line(&p, pos2(track.right()-12.0*s, y), Align2::RIGHT_BOTTOM, high, w::font(11.0*s), label_color, track.width()*0.42);
+        if slider.kind == WideSliderKind::ColorTemperature {
+            paint::line(&p, pos2(track.center().x, y), Align2::CENTER_BOTTOM, value, w::font(11.0*s), label_color, track.width());
+        }
     }
     if slider.kind == WideSliderKind::TextScale {
         if steam_launcher && slider.enabled
@@ -1331,6 +1352,8 @@ pub(super) fn draw_choice(
     let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
     let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
     let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
+    let disabled_night_time = steam_launcher && section == DISPLAY && at_start && at_end
+        && matches!(key.as_str(), "disp-night-from" | "disp-night-to");
     // Move the real local-storage note (not another copy of it) to
     // its full-width information panel after the recording choices.
     let mut note = note;
@@ -1424,7 +1447,13 @@ pub(super) fn draw_choice(
         } else {
             settings_dropdown_box(shown, layout.paint_scale, cols)
         };
-        paint_settings_dropdown_box(q, selector, &value, hit.focused, layout.paint_scale);
+        if disabled_night_time {
+            let mut faded = q.clone();
+            faded.multiply_opacity(0.45);
+            paint_settings_dropdown_box(&faded, selector, &value, false, layout.paint_scale);
+        } else {
+            paint_settings_dropdown_box(q, selector, &value, hit.focused, layout.paint_scale);
+        }
         if let Some(preview) = settings_keyboard_theme_swatch_rect(shown, layout) {
             let colors = crate::bigpicture::steam_skin_osk::OskSkinColors::for_preset(bp.settings.osk_prefs.theme);
             paint_settings_keyboard_theme_swatch(q, preview, colors, layout.paint_scale);
@@ -1472,7 +1501,7 @@ pub(super) fn draw_choice(
         }
         if let Some(index) = radio_pick {
             picked_step = Some((step, ChoiceChange::Pick(index)));
-        } else if listed_row {
+        } else if listed_row && !disabled_night_time {
             route_listed_setting_row(bp, child.ctx(), id, &label, &value, visible, hit.activated, step);
         } else if theme_row {
             try_open_osk_theme_row(bp, child.ctx(), &key, visible, hit.activated);

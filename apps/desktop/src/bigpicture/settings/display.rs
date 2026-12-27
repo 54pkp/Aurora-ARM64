@@ -417,7 +417,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             }),
         ),
     ];
-    if night_cfg.use_schedule {
+    if night_cfg.use_schedule || (steam_skin && !bp.in_game()) {
         let start_h = (night_cfg.schedule.start_minute() / 60) as u8;
         let end_h = (night_cfg.schedule.end_minute() / 60) as u8;
         out.push(choice(
@@ -425,9 +425,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             t!("From"),
             t!("Night Mode Schedule"),
             hour(start_h),
-            start_h == 0,
-            start_h == 23,
+            !night_cfg.use_schedule || start_h == 0,
+            !night_cfg.use_schedule || start_h == 23,
             menu_step((0u8..24).map(hour), Some(start_h as usize), |bp, f, ctx, change| {
+                if !bp.settings.night_mode.use_schedule { return; }
                 let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as usize;
                 let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as u8;
                 let next_start = change.index(24, cur_start) as u8;
@@ -442,9 +443,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             t!("To"),
             t!("Night Mode Schedule"),
             hour(end_h),
-            end_h == 0,
-            end_h == 23,
+            !night_cfg.use_schedule || end_h == 0,
+            !night_cfg.use_schedule || end_h == 23,
             menu_step((0u8..24).map(hour), Some(end_h as usize), |bp, f, ctx, change| {
+                if !bp.settings.night_mode.use_schedule { return; }
                 let cur_start = (bp.settings.night_mode.schedule.start_minute() / 60) as u8;
                 let cur_end = (bp.settings.night_mode.schedule.end_minute() / 60) as usize;
                 let next_end = change.index(24, cur_end) as u8;
@@ -455,7 +457,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             }),
         ));
     }
-    if night_cfg.enabled {
+    if night_cfg.enabled || (steam_skin && !bp.in_game()) {
         out.push(choice(
             "disp-night-temp",
             t!("Night Mode Warmth"),
@@ -563,7 +565,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             // In-game settings keep their pre-existing controls and order.
             overview
         } else {
-            steam_display_with_color_disclosure(overview, bp.settings.display_color_expanded)
+            let scale = accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, true).remove(0);
+            steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
+                !bp.settings.display_hdr_protected(), vib_idx, temp_idx, night_temp_idx)
         }
     } else {
         out
@@ -721,6 +725,109 @@ pub(super) fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row
     rows
 }
 
+/// Project the launcher-only Display inventory. Keep the existing effects and
+/// saved values; unsupported hardware or automatic scaling is explicitly disabled.
+fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_editable: bool,
+    vib_idx: usize, temp_idx: usize, night_temp_idx: usize) -> Vec<Row> {
+    let mut brightness = Vec::new();
+    let mut resolution = Vec::new();
+    let mut night = Vec::new();
+    let mut colors = Vec::new();
+    let mut advanced = Vec::new();
+    for mut row in rows {
+        if let Row::Choice { key, label, note, step, at_start, at_end, .. } = &mut row {
+            if matches!(key.as_str(), "disp-night-from" | "disp-night-to") {
+                note.clear();
+                if !sdr_editable { *at_start = true; *at_end = true; }
+            }
+            let range = match key.as_str() {
+                "disp-vibrancy" => Some((WideSliderKind::ColorVibrance, vib_idx, DISPLAY_VIBRANCY_STEPS.len())),
+                "disp-color-temp" => Some((WideSliderKind::ColorTemperature, temp_idx, color_pass::DISPLAY_TEMP_STEPS_K.len())),
+                "disp-night-temp" => Some((WideSliderKind::NightWarmth, night_temp_idx, NIGHT_MODE_TEMP_STEPS_K.len())),
+                _ => None,
+            };
+            if let Some((kind, source_index, steps)) = range {
+                // Night tint runs cooler-to-warmer, opposite ascending Kelvin.
+                let index = if kind == WideSliderKind::NightWarmth { steps - 1 - source_index } else { source_index };
+                *at_start = index == 0;
+                *at_end = index + 1 == steps;
+                // The real setters accept absolute selections, including large
+                // jumps from the track. Reuse edit_display_color and its guards.
+                step.run = Box::new(move |bp, f, ctx, change| {
+                    let idx = change.index(steps, index);
+                    if idx == index { return; }
+                    edit_display_color(&mut bp.settings, ctx, f.actions, |engine, night| {
+                        match kind {
+                            WideSliderKind::NightWarmth => night.color_temp_kelvin = display_ergonomics::clamp_color_temp_kelvin(NIGHT_MODE_TEMP_STEPS_K[steps - 1 - idx]),
+                            WideSliderKind::ColorVibrance => engine.settings.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx]),
+                            WideSliderKind::ColorTemperature => engine.settings.set_temperature_k(color_pass::DISPLAY_TEMP_STEPS_K[idx]),
+                            _ => {},
+                        }
+                    });
+                });
+                *note = String::new();
+                if kind == WideSliderKind::NightWarmth { *label = t!("Night Mode Tint").into(); }
+                let fraction = index as f32 / (steps - 1) as f32;
+                row = use_wide_slider(row, WideSlider { kind, steps, enabled: sdr_editable }, fraction);
+            }
+        }
+        match &mut row {
+            Row::Choice { key, .. } if key == "disp-brightness" => brightness.push(row),
+            Row::Info { label, .. } if label == t!("Brightness") => brightness.push(row),
+            Row::Toggle { key, note, .. } if key == "disp-auto-resolution" => {
+                note.clear();
+                resolution.push(row);
+            }
+            Row::Choice { key, .. } if matches!(key.as_str(), "disp-resolution" | "disp-max-game-resolution") => resolution.push(row),
+            // Automatic mode has no independently adjustable resolution value.
+            Row::Info { label, value } if label == t!("Resolution") && value == t!("Automatic") => {},
+            Row::Toggle { key, note, enabled, .. } if key.starts_with("disp-night-") => {
+                note.clear();
+                *enabled &= sdr_editable;
+                night.push(row);
+            }
+            Row::Choice { key, .. } if key.starts_with("disp-night-") => night.push(row),
+            Row::Info { label, .. } if label == t!("HDR Color Guard") || label == t!("Dock & External Display Profile") => {
+                // Keep these diagnostic readouts available, but only in the
+                // expanded detail area, not ordinary Display's main content.
+                if expanded { advanced.push(row); }
+            }
+            _ if display_color_group_member(&row) => colors.push(row),
+            _ => advanced.push(row),
+        }
+    }
+    // Use an inactive native toggle rather than inventing sensor capabilities.
+    brightness.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"), "",
+        false, false, act(|_, _, _| {})));
+    // The actual color editor remains reachable. Its additional read-only
+    // route is inserted by settings_pages.rs and should move to Advanced.
+    brightness.push(action_row(DISPLAY_COLOR_DISCLOSURE, "",
+        if expanded { t!("Hide Display Color Controls") } else { t!("Adjust Display Colors") },
+        act(toggle_display_color_disclosure)));
+    if expanded {
+        // Show the local preview first, then genuine value sliders and reset.
+        colors.sort_by_key(|r| match r { Row::ColorPreview { .. } => 0, Row::Choice { key, .. } if key == "disp-vibrancy" => 1,
+            Row::Choice { key, .. } if key == "disp-color-temp" => 2, _ => 3 });
+        brightness.extend(colors);
+    }
+    brightness.extend(resolution);
+    brightness.push(toggle_enabled("disp-auto-ui-scale", t!("Automatically Scale User Interface"),
+        "", false, false, act(|_, _, _| {})));
+    brightness.push(toggle_enabled("disp-auto-image-scale", t!("Automatically Scale Image"),
+        "", false, false, act(|_, _, _| {})));
+    brightness.push(scale);
+    night.sort_by_key(|row| match row {
+        Row::Toggle { key, .. } if key == "disp-night-use-schedule" => 0,
+        Row::Choice { key, .. } if key == "disp-night-from" => 1,
+        Row::Choice { key, .. } if key == "disp-night-to" => 2,
+        Row::Toggle { key, .. } if key == "disp-night-mode" => 3,
+        _ => 4,
+    });
+    brightness.extend(night);
+    brightness.extend(advanced);
+    brightness
+}
+
 pub(super) const DISPLAY_COLOR_DISCLOSURE: &str = "disp-open-color-controls";
 
 pub(super) fn display_color_group_member(row: &Row) -> bool {
@@ -765,6 +872,55 @@ pub(super) fn steam_display_with_color_disclosure(rows: Vec<Row>, expanded: bool
     };
     overview.splice(location..location, std::iter::once(entry).chain(colors.into_iter().filter(|_| expanded)));
     overview
+}
+
+#[cfg(test)]
+mod w06_display_controls_tests {
+    use super::*;
+
+    fn fixture_choice(key: &str) -> Row {
+        choice(key, key, "", "value".into(), false, false, step_act(|_,_,_,_| {}))
+    }
+
+    #[test]
+    fn w06_display_controls_order_and_disabled_capabilities() {
+        let rows = vec![
+            Row::Info { label: t!("Brightness").into(), value: t!("Backlight unavailable").into() },
+            fixture_choice("disp-refresh-rate"),
+            fixture_choice("disp-vibrancy"),
+            fixture_choice("disp-color-temp"),
+            toggle("disp-auto-resolution", "resolution", "help", true, act(|_,_,_| {})),
+            Row::Info { label: t!("Resolution").into(), value: t!("Automatic").into() },
+            fixture_choice("disp-max-game-resolution"),
+            toggle("disp-night-mode", "Night", "", false, act(|_,_,_| {})),
+            fixture_choice("disp-night-temp"),
+            hdr_readout(color_pass::HdrColorGuard::HDR_ACTIVE, Some(true)),
+        ];
+        let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, 5, 7, 2);
+        assert!(matches!(&rows[0], Row::Info { label, .. } if label == t!("Brightness")));
+        assert!(matches!(&rows[1], Row::Toggle { key, enabled: false, .. } if key == "disp-adaptive-brightness"));
+        assert!(matches!(&rows[2], Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE));
+        assert!(matches!(&rows[3], Row::Toggle { key, .. } if key == "disp-auto-resolution"));
+        assert!(matches!(&rows[4], Row::Choice { key, .. } if key == "disp-max-game-resolution"));
+        for r in &rows[5..7] {
+            assert!(matches!(r, Row::Toggle { enabled: false, .. }));
+        }
+        assert!(matches!(&rows[7], Row::Choice { key, .. } if key == "disp-acc-text-scale"));
+        assert!(matches!(&rows[9], Row::Choice { key, wide_slider: Some(WideSlider { kind: WideSliderKind::NightWarmth, enabled: false, .. }), .. } if key == "disp-night-temp"));
+        assert!(matches!(&rows[10], Row::Choice { key, .. } if key == "disp-refresh-rate"));
+        assert!(!rows.iter().any(display_color_group_member));
+    }
+
+    #[test]
+    fn w06_display_controls_color_and_temperature_are_real_ranges() {
+        let rows = steam_launcher_display_rows(vec![fixture_choice("disp-vibrancy"), fixture_choice("disp-color-temp")],
+            fixture_choice("disp-acc-text-scale"), true, true, 5, 7, 2);
+        for (key_expected, expected_steps) in [("disp-vibrancy", DISPLAY_VIBRANCY_STEPS.len()),
+                ("disp-color-temp", color_pass::DISPLAY_TEMP_STEPS_K.len())] {
+            assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, wide_slider: Some(WideSlider { steps, enabled: true, .. }), .. }
+                if key == key_expected && *steps == expected_steps)));
+        }
+    }
 }
 
 #[cfg(test)]
