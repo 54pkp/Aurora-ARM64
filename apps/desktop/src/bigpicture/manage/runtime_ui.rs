@@ -66,6 +66,16 @@ struct ProbeKey {
     global_proton: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+struct MetadataProbe {
+    owner: model::SteamId,
+    app: AppId,
+    override_tool: Option<String>,
+    at: Instant,
+    tools: Vec<DiscoveredTool>,
+    default_display: Option<String>,
+}
+
 /// Cached per-game runtime inspection state inside `ManageState` (no per-frame disk I/O).
 #[derive(Default)]
 pub(super) struct Panel {
@@ -75,6 +85,8 @@ pub(super) struct Panel {
     probed_at: Option<Instant>,
     #[cfg(target_os = "linux")]
     snapshot: Option<GameRuntimeSnapshot>,
+    #[cfg(target_os = "linux")]
+    metadata_probe: Option<MetadataProbe>,
     #[cfg(target_os = "linux")]
     tools_open: bool,
     #[cfg(target_os = "linux")]
@@ -98,6 +110,7 @@ impl Panel {
             self.key = None;
             self.probed_at = None;
             self.snapshot = None;
+            self.metadata_probe = None;
             self.tools_open = false;
             self.show_all_tools = false;
             self.tweaks = None;
@@ -111,7 +124,37 @@ impl Panel {
         {
             self.probed_at = None;
             self.snapshot = None;
+            self.metadata_probe = None;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn metadata_tool_choices(
+        &mut self, owner: model::SteamId, app: AppId, native: bool, windows: bool,
+    ) -> Vec<ToolOption> {
+        if !windows {
+            return tool_choices(native, false, None, &[]);
+        }
+        let override_tool = client::proton_override();
+        if self.metadata_probe.as_ref().is_none_or(|probe| {
+            probe.owner != owner || probe.app != app || probe.override_tool != override_tool || probe.at.elapsed() >= PROBE_TTL
+        }) {
+            let tools = runtime_config::discovered_tools();
+            // This provider reads local discovery and Steam mapping metadata
+            // only; no synthetic executable path or architecture-by-name.
+            let resolved = runtime_config::inspect_default_compat_tool(app);
+            let default_display = resolved.and_then(|tool| {
+                tools.iter().any(|candidate| {
+                    candidate.name == tool.name && candidate.display == tool.display
+                        && candidate.arm64 == tool.arm64 && candidate.origin == tool.origin
+                }).then_some(tool.display)
+            });
+            self.metadata_probe = Some(MetadataProbe {
+                owner, app, override_tool, at: Instant::now(), tools, default_display,
+            });
+        }
+        let Some(probe) = &self.metadata_probe else { return tool_choices(native, windows, None, &[]) };
+        tool_choices(native, windows, probe.default_display.as_deref(), &probe.tools)
     }
 
     #[cfg(target_os = "linux")]
@@ -233,6 +276,28 @@ pub(super) struct ToolOption {
     pub(super) badge: &'static str,
 }
 
+/// The runtime resolver, not the UI list order, supplies the default. For
+/// ARM installations require an unambiguous discovery record with ARM64
+/// capability. The localized label itself cannot establish compatibility.
+#[cfg(any(target_os = "linux", test))]
+fn compatible_default_display<'a>(
+    display: Option<&'a str>, tools: &[DiscoveredTool], needs_arm64: bool,
+) -> Option<&'a str> {
+    let display = display?;
+    if !needs_arm64 {
+        return Some(display);
+    }
+    let mut matching = tools.iter().filter(|tool| tool.display == display);
+    let unique = matching.next()?;
+    (unique.arm64 && matching.next().is_none()).then_some(display)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn available_default_display<'a>(display: Option<&'a str>, tools: &[DiscoveredTool]) -> Option<&'a str> {
+    compatible_default_display(display, tools, cfg!(all(target_os = "linux", target_arch = "aarch64")))
+        .filter(|display| steam_compat_clean_label(display).is_some())
+}
+
 /// Build the ordered list of per-game compatibility tool choices:
 /// Automatic, optional Native / Default Proton, then discovered Proton and Wine Cellar versions.
 #[cfg(any(target_os = "linux", test))]
@@ -253,18 +318,16 @@ pub(super) fn tool_choices(
             label: t!("Native (Linux)").to_owned(),
             badge: "",
         });
-        if !has_windows_build {
-            return out;
-        }
-        if let Some(tool) = default_tool_display.and_then(steam_compat_clean_label) {
-            out.push(ToolOption {
-                value: Some(client::DEFAULT_PROTON.to_owned()),
-                label: steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some(&tool), &[]),
-                badge: "",
-            });
-        }
-    } else if !has_windows_build {
+    }
+    if !has_windows_build {
         return out;
+    }
+    if let Some(tool) = available_default_display(default_tool_display, tools).and_then(steam_compat_clean_label) {
+        out.push(ToolOption {
+            value: Some(client::DEFAULT_PROTON.to_owned()),
+            label: steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some(&tool), &[]),
+            badge: "",
+        });
     }
     let reserved = |name: &str| {
         let name = name.trim();
@@ -293,19 +356,26 @@ pub(super) fn tool_choices(
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
-    if snap.config.compat_tool.is_some() && !snap.resolution.selected_tool_valid {
+    let default = available_default_display(snap.default_tool_display.as_deref(), &snap.tools)
+        .filter(|_| snap.has_windows_build);
+    let saved = snap.config.compat_tool.as_deref();
+    if (saved.is_some() && !snap.resolution.selected_tool_valid)
+        || (saved.is_some_and(|tool| tool_name_matches(tool, client::DEFAULT_PROTON)) && default.is_none())
+    {
         return t!("Unavailable").to_owned();
     }
-    steam_compat_tool_display_summary(
-        snap.config.compat_tool.as_deref(),
-        snap.default_tool_display.as_deref(),
-        &snap.tools,
-    )
+    steam_compat_tool_display_summary(saved, default, &snap.tools)
 }
 
 /// Show remediation even when the picker is collapsed or hosted by Steam Properties.
 #[cfg(any(target_os = "linux", test))]
 fn tool_remedy(snap: &GameRuntimeSnapshot) -> Option<String> {
+    let unavailable_default = snap.config.compat_tool.as_deref()
+        .is_some_and(|tool| tool_name_matches(tool, client::DEFAULT_PROTON))
+        && (!snap.has_windows_build || available_default_display(snap.default_tool_display.as_deref(), &snap.tools).is_none());
+    if unavailable_default {
+        return Some(t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned());
+    }
     if !snap.resolution.selected_tool_valid {
         if let Some(name) = snap.config.compat_tool.as_deref().and_then(saved_tool_label) {
             return Some(missing_tool_message(&name));
@@ -1306,17 +1376,35 @@ mod tests {
     fn tool_choices_include_auto_proton_and_wine_cellar_badge() {
         let tools = sample_tools();
         let win_only = tool_choices(false, true, Some("Proton 11.0 (ARM64)"), &tools);
-        assert_eq!(win_only.len(), 3);
+        assert_eq!(win_only.len(), 4);
         assert_eq!(win_only[0].value, None);
-        assert_eq!(win_only[1].value.as_deref(), Some("proton_11-arm64"));
-        assert_eq!(win_only[1].badge, "");
-        assert_eq!(win_only[2].value.as_deref(), Some("WC-Proton-10"));
-        assert_eq!(win_only[2].badge, t!("Wine Cellar"));
+        assert_eq!(win_only[1].value.as_deref(), Some(client::DEFAULT_PROTON));
+        assert_eq!(win_only[2].value.as_deref(), Some("proton_11-arm64"));
+        assert_eq!(win_only[2].badge, "");
+        assert_eq!(win_only[3].value.as_deref(), Some("WC-Proton-10"));
+        assert_eq!(win_only[3].badge, t!("Wine Cellar"));
 
         // Linux-only install hides Windows tools.
         let linux_only = tool_choices(true, false, Some("Proton 11.0 (ARM64)"), &tools);
         assert_eq!(linux_only.len(), 2);
         assert_eq!(linux_only[1].value.as_deref(), Some(client::NATIVE));
+    }
+
+    #[test]
+    fn w11_windows_only_default_proton_requires_attested_architecture() {
+        let arm = DiscoveredTool {
+            name: "fixture-arm".into(), display: "Fixture default".into(),
+            origin: CompatToolOrigin::ValveProton, arm64: true,
+        };
+        let x86 = DiscoveredTool {
+            name: "fixture-x86".into(), arm64: false, ..arm.clone()
+        };
+        assert_eq!(compatible_default_display(Some("Fixture default"), std::slice::from_ref(&arm), true),
+            Some("Fixture default"));
+        assert_eq!(compatible_default_display(Some("Fixture default"), std::slice::from_ref(&x86), true), None);
+        assert_eq!(compatible_default_display(Some("Fixture default"), &[arm, x86], true), None);
+        assert_eq!(compatible_default_display(Some("No matching record"), &[], true), None);
+        assert_eq!(compatible_default_display(Some("Non ARM host"), &[], false), Some("Non ARM host"));
     }
 
     #[test]
@@ -1447,17 +1535,21 @@ mod tests {
         ];
 
         let both = tool_choices(true, true, Some("Proton\x07 11"), &tools);
-        assert_eq!(both.len(), 6);
+        let default = !cfg!(all(target_os = "linux", target_arch = "aarch64"));
+        assert_eq!(both.len(), 5 + usize::from(default));
         assert_eq!(both[0].value, None);
         assert_eq!(both[1].value.as_deref(), Some(client::NATIVE));
-        assert_eq!(both[2].value.as_deref(), Some(client::DEFAULT_PROTON));
-        assert_eq!(both[2].label, steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some("Proton 11"), &[]));
-        assert_eq!(both[3].value.as_deref(), Some("custom-tool"));
-        assert_eq!(both[3].label, "My Tool");
-        assert_eq!(both[4].value.as_deref(), Some("empty-display"));
-        assert_eq!(both[4].label, t!("Unavailable"));
-        assert_eq!(both[4].badge, t!("Wine Cellar"));
-        assert_eq!(both[5].value.as_deref(), Some("wc"));
+        if default {
+            assert_eq!(both[2].value.as_deref(), Some(client::DEFAULT_PROTON));
+            assert_eq!(both[2].label, steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some("Proton 11"), &[]));
+        }
+        let first = 2 + usize::from(default);
+        assert_eq!(both[first].value.as_deref(), Some("custom-tool"));
+        assert_eq!(both[first].label, "My Tool");
+        assert_eq!(both[first + 1].value.as_deref(), Some("empty-display"));
+        assert_eq!(both[first + 1].label, t!("Unavailable"));
+        assert_eq!(both[first + 1].badge, t!("Wine Cellar"));
+        assert_eq!(both[first + 2].value.as_deref(), Some("wc"));
 
         let linux_only = tool_choices(true, false, Some("Proton 11"), &tools);
         assert_eq!(linux_only.len(), 2);
@@ -1561,17 +1653,11 @@ mod tests {
         );
         assert_eq!(current_tool_summary(&snap(Some("@NATIVE"), None)), t!("Native (Linux)"));
         assert_eq!(
-            current_tool_summary(&snap(Some("@proton"), Some("Proton\x07 11.0 (ARM64)"))),
+            current_tool_summary(&snap(Some("@proton"), Some("Proton 11.0 (ARM64)"))),
             steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some("Proton 11.0 (ARM64)"), &[])
         );
-        assert_eq!(
-            current_tool_summary(&snap(Some(client::DEFAULT_PROTON), None)),
-            steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), None, &[])
-        );
-        assert_eq!(
-            current_tool_summary(&snap(Some(client::DEFAULT_PROTON), Some("  "))),
-            steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), None, &[])
-        );
+        assert_eq!(current_tool_summary(&snap(Some(client::DEFAULT_PROTON), None)), t!("Unavailable"));
+        assert_eq!(current_tool_summary(&snap(Some(client::DEFAULT_PROTON), Some("  "))), t!("Unavailable"));
         assert_eq!(
             current_tool_summary(&snap(Some("PROTON11_ARM64"), None)),
             "Proton 11.0 (ARM64)"

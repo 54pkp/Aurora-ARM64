@@ -766,7 +766,7 @@ pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: 
         let win = os("windows") || app.launch.iter().any(|opt| opt.os_list.trim().is_empty()
             && opt.executable.to_ascii_lowercase().ends_with(".exe"));
         (client::runtime_config::get(id).compat_tool, true,
-            runtime_ui::tool_choices(os("linux"),win,None,&client::runtime_config::discovered_tools()))
+            bp.manage.runtime.metadata_tool_choices(owner, id, os("linux"), win))
     };
     let choices: Vec<_> = choices.into_iter().filter(|opt| show_all || opt.badge.is_empty()
         || opt.value.as_deref().zip(current.as_deref()).is_some_and(|(a,b)| client::runtime_config::tool_name_matches(a,b)))
