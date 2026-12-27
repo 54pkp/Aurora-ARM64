@@ -535,26 +535,38 @@ pub fn paint_soft_cover_texture_at(
     spread: f32,
     disabled_backdrop: bool,
 ) {
+    paint_soft_cover_layer(ui, rect, texture, radius, spread, disabled_backdrop, 1.0);
+}
+
+/// Paint one composed layer. Use the total opacity when weighting blur taps
+/// so nine samples do not multiply the intended foreground alpha.
+pub fn paint_soft_cover_layer(
+    ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, radius: CornerRadius,
+    spread: f32, disabled_backdrop: bool, opacity: f32,
+) {
+    if !(0.0..=1.0).contains(&opacity) || opacity == 0.0 { return; }
     let Some(uv) = cover_texture_uv(rect, texture.size) else { return };
     let taps = if disabled_backdrop {
         (!ui.is_enabled() && ui.is_visible())
-            .then(|| cover_frost_taps_at_opacity(uv, rect, spread, ui.opacity()))
+            .then(|| cover_frost_taps_at_opacity(uv, rect, spread, ui.opacity() * opacity))
             .flatten()
+    } else if ui.opacity() >= 0.99 && opacity == 1.0 {
+        cover_frost_taps(uv, rect, spread)
+    } else if ui.opacity() >= 0.99 {
+        cover_frost_taps_at_opacity(uv, rect, spread, ui.opacity() * opacity)
     } else {
-        (ui.opacity() >= 0.99)
-            .then(|| cover_frost_taps(uv, rect, spread))
-            .flatten()
+        None
     };
     if let Some(taps) = taps {
         for (sample, alpha) in taps {
             egui::Image::from_texture(texture.clone())
                 .uv(sample)
                 .corner_radius(radius)
-                .tint(Color32::from_white_alpha(alpha))
+                .tint(Color32::from_white_alpha((f32::from(alpha) * opacity).round() as u8))
                 .paint_at(ui, rect);
         }
     } else {
-        paint_cover_texture(ui, rect, texture, radius);
+        paint_tinted_cover_texture_at(ui, rect, texture, radius, Color32::from_white_alpha((255.0 * opacity).round() as u8));
     }
 }
 
