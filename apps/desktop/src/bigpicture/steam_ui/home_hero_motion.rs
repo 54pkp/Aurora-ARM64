@@ -685,6 +685,43 @@ mod tests {
     }
 
     #[test]
+    fn w10_qp03_saturated_load_keeps_resident_hero_until_new_art_is_ready() {
+        let art = |app| Art {
+            app,
+            uri: format!("fixture:{app}"),
+            texture: SizedTexture {
+                id: egui::TextureId::User(u64::from(app)),
+                size: vec2(320.0, 160.0),
+            },
+            _owner: None,
+        };
+        let mut scene = Scene::default();
+        scene.select(41, 0, 0.0);
+        scene.present(Some(art(41)), false, 0.0, true);
+        scene.sampled_motion = true;
+        scene.select(43, 1, PERIOD);
+        for t in [PERIOD, PERIOD + 0.005, PERIOD + 0.025] {
+            scene.present(None, true, t, true);
+            assert_eq!(scene.visible_active(43, true).unwrap().app, 41);
+            assert!(
+                scene.inactive.is_none(),
+                "no transition while both workers are busy"
+            );
+        }
+        let ready = PERIOD + 0.040;
+        scene.present(Some(art(43)), false, ready, true);
+        assert_eq!(scene.visible_active(43, true).unwrap().app, 43);
+        assert_eq!(scene.inactive.as_ref().unwrap().app, 41);
+        assert!((scene.outgoing_zoom - 1.1).abs() < 0.00001);
+        let (new, old) = switch_layers(ready - scene.transition_at, scene.transition_direction);
+        assert_eq!(
+            (new.alpha, old.alpha),
+            (0.0, 1.0),
+            "no blank starting sample"
+        );
+    }
+
+    #[test]
     fn w112_hero_stops_after_two_cycles_and_keeps_bottom_left_anchor() {
         assert_eq!(zoom(0.0), 1.0);
         assert!(zoom(8.0) > 1.03);

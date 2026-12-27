@@ -17,9 +17,8 @@ const CACHE_ENTRIES: usize = 3; // active, inactive, hidden next
 static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 type Key = (std::path::PathBuf, u32, model::AppId);
 
-#[derive(Clone)]
 struct Sample {
-    image: egui::ColorImage,
+    image: Arc<egui::ColorImage>,
     delay: u32,
 }
 struct Clip {
@@ -74,15 +73,37 @@ pub(super) fn frame(
     else {
         return Ok(None);
     };
+    frame_with_decoder(
+        ctx,
+        (root.to_owned(), uid, app),
+        elapsed,
+        animate,
+        &WORKERS,
+        |job| {
+            rt.spawn_blocking(job);
+        },
+        |key, animated, live| read(&key.0, key.1, key.2, animated, live),
+    )
+}
+
+fn frame_with_decoder(
+    ctx: &Context,
+    key: Key,
+    elapsed: f64,
+    animate: bool,
+    workers: &'static tokio::sync::Semaphore,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+    load: impl FnOnce(&Key, bool, &dyn Fn() -> bool) -> Option<Asset> + Send + 'static,
+) -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let id = Id::unique("steam-home-owner-hero-cache");
     let cache = ctx.data_mut(|d| {
         d.get_temp_mut_or_insert_with(id, || Arc::new(Mutex::new(Cache::default())))
             .clone()
     });
-    let key = (root.to_owned(), uid, app);
     let mut c = cache.lock().map_err(|_| ())?;
     let mut previous = None;
     let mut state = None;
+    let mut keep_poster_on_failed_upgrade = false;
     if let Some(pos) = c.0.iter().position(|e| e.key == key) {
         let entry = c.0.remove(pos).ok_or(())?;
         let valid = entry.stamp.elapsed() < Duration::from_secs(180);
@@ -99,21 +120,28 @@ pub(super) fn frame(
             state = Some(entry.state.clone());
             c.0.push_back(entry);
         } else {
+            keep_poster_on_failed_upgrade = valid && needs_upgrade;
             previous = Some(entry);
         }
     }
     let state = if let Some(state) = state {
         state
     } else {
-        let Ok(permit) = WORKERS.try_acquire() else {
+        let Ok(permit) = workers.try_acquire() else {
             if let Some(previous) = previous {
                 c.0.push_back(previous);
             }
             return Err(());
         };
-        let entry = previous
-            .map(|e| e.state)
-            .unwrap_or_else(|| Arc::new(Mutex::new(State::Loading)));
+        // Carry the last ready texture forward without sharing the old job's
+        // result cell. A timed-out job must not publish over its replacement.
+        let prior = previous
+            .and_then(|entry| {
+                let mut slot = entry.state.lock().ok()?;
+                Some(std::mem::replace(&mut *slot, State::Loading))
+            })
+            .unwrap_or(State::Loading);
+        let entry = Arc::new(Mutex::new(prior));
         if c.0.len() >= CACHE_ENTRIES {
             c.0.pop_front();
         }
@@ -125,20 +153,28 @@ pub(super) fn frame(
         });
         let weak = Arc::downgrade(&entry);
         let ctx = ctx.clone();
-        rt.spawn_blocking(move || {
-            if weak.strong_count() != 0 {
-                let found = read(&key.0, key.1, key.2, animate);
-                if let Some(cell) = weak.upgrade()
-                    && let Ok(mut slot) = cell.lock()
+        spawn(Box::new(move || {
+            // Do not keep the cache cell alive during I/O, decoding or resize.
+            // Leaving Home, a scope change or eviction invalidates the job.
+            let live = || weak.strong_count() != 0;
+            if live() {
+                let found = load(&key, animate, &live);
+                if (found.is_some() || !keep_poster_on_failed_upgrade)
+                    && let Some(cell) = weak.upgrade()
                 {
-                    *slot = State::Ready(found);
+                    // Drop a displaced clip/texture outside the shared lock.
+                    let replaced = cell
+                        .lock()
+                        .ok()
+                        .map(|mut slot| std::mem::replace(&mut *slot, State::Ready(found)));
+                    drop(replaced);
                 }
             }
             // A later focus may have been throttled while both workers were
             // busy. One completion wake after returning the permit is enough.
             drop(permit);
             ctx.request_repaint();
-        });
+        }));
         entry
     };
     drop(c);
@@ -149,7 +185,9 @@ pub(super) fn frame(
     let Some(asset) = result else { return Ok(None) };
     let idx = if animate { asset.clip.at(elapsed) } else { 0 };
     if !asset.gpu.as_ref().is_some_and(|(last, _)| *last == idx) {
-        let image = asset.clip.samples.get(idx).ok_or(())?.image.clone();
+        // egui's ImageData carries this same Arc into the upload queue.
+        // No ColorImage/Vec copy while the UI holds the shared result lock.
+        let image = egui::ImageData::Color(Arc::clone(&asset.clip.samples.get(idx).ok_or(())?.image));
         if let Some((last, handle)) = &mut asset.gpu {
             handle.set(image, egui::TextureOptions::LINEAR);
             *last = idx;
@@ -171,18 +209,27 @@ fn plain_dir(p: &Path) -> bool {
         .ok()
         .is_some_and(|m| m.is_dir() && !local::is_symlink_or_reparse(&m))
 }
-fn read(root: &Path, uid: u32, app: u32, animated: bool) -> Option<Asset> {
-    if app == 0 || uid == 0 || !root.is_absolute() || !plain_dir(root) {
+fn read(
+    root: &Path,
+    uid: u32,
+    app: u32,
+    animated: bool,
+    live: &dyn Fn() -> bool,
+) -> Option<Asset> {
+    if !live() || app == 0 || uid == 0 || !root.is_absolute() || !plain_dir(root) {
         return None;
     }
     let mut grid = root.to_owned();
     for c in ["userdata", &uid.to_string(), "config", "grid"] {
         grid.push(c);
-        if !plain_dir(&grid) {
+        if !live() || !plain_dir(&grid) {
             return None;
         }
     }
     for ext in ["png", "webp"] {
+        if !live() {
+            return None;
+        }
         let path = grid.join(format!("{app}_hero.{ext}"));
         let Ok(meta) = path.symlink_metadata() else {
             continue;
@@ -208,19 +255,34 @@ fn read(root: &Path, uid: u32, app: u32, animated: bool) -> Option<Asset> {
         }) {
             continue;
         }
-        let mut bytes = Vec::new();
-        if file.take(MAX_SOURCE + 1).read_to_end(&mut bytes).is_err()
-            || bytes.len() as u64 > MAX_SOURCE
-        {
-            continue;
+        if !live() {
+            return None;
         }
-        if let Some(clip) = decode(&bytes, animated) {
+        let Some(bytes) = read_source(file, live) else {
+            continue;
+        };
+        if let Some(clip) = decode(&bytes, animated, live) {
             let uri = reqwest::Url::from_file_path(&path).ok()?.to_string();
             return Some(Asset {
                 uri,
                 clip,
                 gpu: None,
             });
+        }
+    }
+    None
+}
+
+fn read_source(reader: impl Read, live: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+    let mut input = reader.take(MAX_SOURCE + 1);
+    let mut buf = [0u8; 32 * 1024];
+    let mut bytes = Vec::new();
+    while live() {
+        match input.read(&mut buf) {
+            Ok(0) => return live().then_some(bytes),
+            Ok(n) if (bytes.len() + n) as u64 <= MAX_SOURCE => bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return None,
         }
     }
     None
@@ -233,27 +295,30 @@ fn read(root: &Path, uid: u32, app: u32, animated: bool) -> Option<Asset> {
 const KEEP_BYTES: usize = 16 * 1024 * 1024;
 const FRAME_LIMIT: usize = 240;
 const PIXEL_WORK_LIMIT: u64 = 320_000_000;
-fn decode(bytes: &[u8], play: bool) -> Option<Clip> {
+fn decode(bytes: &[u8], play: bool, live: &dyn Fn() -> bool) -> Option<Clip> {
     use image::{AnimationDecoder, ImageDecoder};
     use std::io::Cursor;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(2160);
     limits.max_alloc = Some(64 << 20);
-    if bytes.len() as u64 > MAX_SOURCE {
+    if !live() || bytes.len() as u64 > MAX_SOURCE {
         return None;
     }
     let input = Cursor::new(bytes);
     let render_static = |image: image::DynamicImage| {
         let (w, h) = (image.width(), image.height());
-        if w <= h || h == 0 {
+        if !live() || w <= h || h == 0 {
             return None;
         }
         let image = image.thumbnail(1920, 1080).into_rgba8();
-        let rgba = egui::ColorImage::from_rgba_unmultiplied(
+        if !live() {
+            return None;
+        }
+        let rgba = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
             [image.width() as usize, image.height() as usize],
             image.as_raw(),
-        );
+        ));
         Some(Clip {
             samples: vec![Sample {
                 image: rgba,
@@ -265,35 +330,41 @@ fn decode(bytes: &[u8], play: bool) -> Option<Clip> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let decoder = image::codecs::png::PngDecoder::with_limits(input, limits).ok()?;
         let (w, h) = decoder.dimensions();
-        if w <= h || h == 0 {
+        if !live() || w <= h || h == 0 {
             return None;
         }
         if !decoder.is_apng().ok()? {
             return render_static(image::DynamicImage::from_decoder(decoder).ok()?);
         }
-        let n = png_count(bytes)?;
-        return collect(decoder.apng().ok()?.into_frames(), w, h, n, play);
+        let n = png_count(bytes, live)?;
+        if !live() {
+            return None;
+        }
+        return collect(decoder.apng().ok()?.into_frames(), w, h, n, play, live);
     }
     if bytes.get(..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
         return None;
     }
-    let (n, bound) = webp_layout(bytes)?;
+    let (n, bound) = webp_layout(bytes, live)?;
+    if !live() {
+        return None;
+    }
     let mut decoder = image::codecs::webp::WebPDecoder::new(input).ok()?;
     decoder.set_limits(limits.clone()).ok()?;
     let (w, h) = decoder.dimensions();
-    if w <= h || h == 0 || !bound.is_none_or(|(fw, fh)| fw <= w && fh <= h) {
+    if !live() || w <= h || h == 0 || !bound.is_none_or(|(fw, fh)| fw <= w && fh <= h) {
         return None;
     }
     limits.reserve(u64::from(w) * u64::from(h) * 16).ok()?;
     if n == 0 {
         render_static(image::DynamicImage::from_decoder(decoder).ok()?)
     } else {
-        collect(decoder.into_frames(), w, h, n, play)
+        collect(decoder.into_frames(), w, h, n, play, live)
     }
 }
-fn png_count(mut s: &[u8]) -> Option<usize> {
+fn png_count(mut s: &[u8], live: &dyn Fn() -> bool) -> Option<usize> {
     s = s.get(8..)?;
-    while s.len() >= 12 {
+    while live() && s.len() >= 12 {
         let n = u32::from_be_bytes(s.get(..4)?.try_into().ok()?) as usize;
         let tag = s.get(4..8)?;
         if tag == b"acTL" && n == 8 {
@@ -313,10 +384,13 @@ fn webp_chunk(s: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 }
 // The WebP backend allocates VP8 planes using the embedded VP8 extent;
 // validate each frame against its ANMF extent before entering that backend.
-fn webp_layout(bytes: &[u8]) -> Option<(usize, Option<(u32, u32)>)> {
+fn webp_layout(bytes: &[u8], live: &dyn Fn() -> bool) -> Option<(usize, Option<(u32, u32)>)> {
     let mut s = bytes.get(12..)?;
     let (mut count, mut largest) = (0usize, None);
     while !s.is_empty() {
+        if !live() {
+            return None;
+        }
         let (tag, payload, next) = webp_chunk(s)?;
         s = next;
         if tag != b"ANMF" {
@@ -356,7 +430,14 @@ fn webp_layout(bytes: &[u8]) -> Option<(usize, Option<(u32, u32)>)> {
     }
     Some((count, largest))
 }
-fn collect(frames: image::Frames<'_>, w: u32, h: u32, declared: usize, play: bool) -> Option<Clip> {
+fn collect(
+    mut frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
+    w: u32,
+    h: u32,
+    declared: usize,
+    play: bool,
+    live: &dyn Fn() -> bool,
+) -> Option<Clip> {
     let pixels = u64::from(w) * u64::from(h);
     let full = play
         && (2..=FRAME_LIMIT).contains(&declared)
@@ -372,8 +453,16 @@ fn collect(frames: image::Frames<'_>, w: u32, h: u32, declared: usize, play: boo
     );
     let mut samples = Vec::with_capacity(n);
     let mut total = 0u64;
-    for frame in frames.take(n) {
-        let frame = frame.ok()?;
+    for _ in 0..n {
+        // Advancing the codec can decode/composite a whole frame. Do not
+        // request one more frame (or resize one just decoded) after eviction.
+        if !live() {
+            return None;
+        }
+        let frame = frames.next()?.ok()?;
+        if !live() {
+            return None;
+        }
         let (num, den) = frame.delay().numer_denom_ms();
         let delay = (num / den.max(1)).clamp(1, 60_000);
         let img = frame.into_buffer();
@@ -383,18 +472,24 @@ fn collect(frames: image::Frames<'_>, w: u32, h: u32, declared: usize, play: boo
         let img = if img.dimensions() == dims {
             img
         } else {
+            if !live() {
+                return None;
+            }
             image::imageops::resize(&img, dims.0, dims.1, image::imageops::FilterType::Triangle)
         };
+        if !live() {
+            return None;
+        }
         samples.push(Sample {
             delay,
-            image: egui::ColorImage::from_rgba_unmultiplied(
+            image: Arc::new(egui::ColorImage::from_rgba_unmultiplied(
                 [dims.0 as usize, dims.1 as usize],
                 img.as_raw(),
-            ),
+            )),
         });
         total += u64::from(delay);
     }
-    (samples.len() == n && n != 0).then_some(Clip { samples, total })
+    live().then_some(Clip { samples, total })
 }
 
 #[cfg(test)]
@@ -423,29 +518,173 @@ mod tests {
     #[test]
     fn w112_hero_actual_apng_webp_frames_and_static_policy() {
         for b in [APNG, WEBP] {
-            let clip = decode(b, true).expect("bounded two-frame custom Hero");
+            let clip = decode(b, true, &|| true).expect("bounded two-frame custom Hero");
             assert_eq!((clip.samples.len(), clip.total), (2, 200));
             assert_eq!(clip.at(0.0), 0);
             assert_eq!(clip.at(0.15), 1);
             assert_eq!(clip.at(0.2), 0);
             assert!(clip.samples[0].image.pixels[0].r() > 225);
             assert!(clip.samples[1].image.pixels[0].b() > 225);
-            let poster = decode(b, false).expect("static poster");
+            let poster = decode(b, false, &|| true).expect("static poster");
             assert_eq!(poster.samples.len(), 1);
             assert_eq!(poster.at(8.0), 0);
         }
     }
+    #[test]
+    fn w10_qp03_home_exit_releases_both_workers_at_a_frame_boundary() {
+        use std::{sync::mpsc, thread};
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let ctx = Context::default();
+        let key = |app| (std::path::PathBuf::from("fixture"), 7, app);
+        let spawn = |job: Box<dyn FnOnce() + Send>| {
+            thread::spawn(job);
+        };
+        let wait = Duration::from_secs(5);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let mut resume = Vec::new();
+        for app in [41, 42] {
+            let (tx, rx) = mpsc::channel();
+            resume.push(tx);
+            let entered = entered_tx.clone();
+            let stopped = stopped_tx.clone();
+            assert!(frame_with_decoder(&ctx, key(app), 0.0, true, &POOL, spawn, move |k, play, live| {
+                let mut advanced = 0;
+                let frames = std::iter::from_fn(|| {
+                    advanced += 1;
+                    if advanced == 1 {
+                        entered.send(app).ok()?;
+                        rx.recv_timeout(wait).ok()?;
+                    }
+                    Some(Ok(image::Frame::new(image::RgbaImage::new(4, 2))))
+                });
+                let clip = collect(frames, 4, 2, 2, play, live);
+                stopped.send((app, advanced, clip.is_none())).ok()?;
+                clip.map(|clip| Asset {
+                    uri: format!("fixture:{}", k.2),
+                    clip,
+                    gpu: None,
+                })
+            }).is_err());
+        }
+        let mut entered = [
+            entered_rx.recv_timeout(wait).unwrap(),
+            entered_rx.recv_timeout(wait).unwrap(),
+        ];
+        entered.sort();
+        assert_eq!(entered, [41, 42]);
+        assert_eq!(POOL.available_permits(), 0);
+
+        // This is the production clear invoked when the Home pass is absent.
+        super::super::clear(&ctx);
+        let no_spawn = |_: Box<dyn FnOnce() + Send>| panic!("still throttled");
+        assert!(
+            frame_with_decoder(&ctx, key(43), 0.0, true, &POOL, no_spawn, |_, _, _| None).is_err()
+        );
+        for tx in resume {
+            tx.send(()).unwrap();
+        }
+        let mut stopped = [
+            stopped_rx.recv_timeout(wait).unwrap(),
+            stopped_rx.recv_timeout(wait).unwrap(),
+        ];
+        stopped.sort();
+        assert_eq!(stopped, [(41, 1, true), (42, 1, true)]);
+
+        let poll_until = |f: &mut dyn FnMut() -> bool| {
+            let start = Instant::now();
+            while !f() {
+                assert!(start.elapsed() < wait, "worker did not return its permit");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        poll_until(&mut || POOL.available_permits() == 2);
+
+        // A fresh visit can load immediately, and does not see either retired job.
+        let fresh = |k: &Key, play, live: &dyn Fn() -> bool| {
+            Some(Asset {
+                uri: format!("fixture:{}", k.2),
+                clip: decode(APNG, play, live)?,
+                gpu: None,
+            })
+        };
+        let _ = frame_with_decoder(&ctx, key(43), 0.0, true, &POOL, spawn, fresh);
+        poll_until(&mut || POOL.available_permits() == 2);
+        let (uri, first) = frame_with_decoder(&ctx, key(43), 0.0, true, &POOL, no_spawn, fresh)
+            .unwrap()
+            .unwrap();
+        let (_, switched) = frame_with_decoder(&ctx, key(43), 0.15, true, &POOL, no_spawn, fresh)
+            .unwrap()
+            .unwrap();
+        assert_eq!(uri, "fixture:43");
+        assert_eq!(first.id(), switched.id(), "switch frames on the resident texture");
+        super::super::clear(&ctx);
+    }
+
+    #[test]
+    fn w10_qp03_failed_animation_upgrade_keeps_the_resident_poster() {
+        use std::cell::RefCell;
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let ctx = Context::default();
+        let key = || (std::path::PathBuf::from("fixture"), 7, 41);
+        let work = RefCell::new(None::<Box<dyn FnOnce() + Send>>);
+        let spawn = |job| assert!(work.borrow_mut().replace(job).is_none());
+        let decode_poster = |_: &Key, play, live: &dyn Fn() -> bool| {
+            Some(Asset {
+                uri: "fixture:poster".into(),
+                clip: decode(APNG, play, live)?,
+                gpu: None,
+            })
+        };
+        assert!(
+            frame_with_decoder(&ctx, key(), 0.0, false, &POOL, spawn, decode_poster).is_err()
+        );
+        work.borrow_mut().take().unwrap()();
+        let (_, poster) = frame_with_decoder(&ctx, key(), 0.0, false, &POOL, spawn, decode_poster)
+            .unwrap()
+            .unwrap();
+
+        let fail = |_: &Key, _: bool, _: &dyn Fn() -> bool| None;
+        let (_, upgrading) = frame_with_decoder(&ctx, key(), 0.15, true, &POOL, spawn, fail)
+            .unwrap()
+            .unwrap();
+        assert_eq!(poster.id(), upgrading.id());
+        work.borrow_mut().take().unwrap()();
+        let (uri, after) = frame_with_decoder(&ctx, key(), 0.15, true, &POOL, spawn, fail)
+            .unwrap()
+            .unwrap();
+        assert_eq!(uri, "fixture:poster");
+        assert_eq!(poster.id(), after.id());
+        assert!(work.borrow().is_none(), "failed upgrade must not retry each frame");
+    }
+
+    #[test]
+    fn w10_qp03_cancelled_read_drops_partial_bytes() {
+        use std::cell::Cell;
+        struct StopAfterChunk<'a>(&'a Cell<u32>);
+        impl Read for StopAfterChunk<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.set(self.0.get() + 1);
+                buf[0] = 1;
+                Ok(1)
+            }
+        }
+        let calls = Cell::new(0);
+        assert!(read_source(StopAfterChunk(&calls), &|| calls.get() == 0).is_none());
+        assert_eq!(calls.get(), 1);
+    }
+
     #[test]
     fn w112_hero_custom_resolves_the_exact_owner_and_app_only() {
         let tmp = tempfile::tempdir().unwrap();
         let grid = tmp.path().join("userdata/7/config/grid");
         std::fs::create_dir_all(&grid).unwrap();
         std::fs::write(grid.join("42_hero.png"), APNG).unwrap();
-        let asset = read(tmp.path(), 7, 42, true).unwrap();
+        let asset = read(tmp.path(), 7, 42, true, &|| true).unwrap();
         assert!(asset.uri.ends_with("/7/config/grid/42_hero.png"));
         assert_eq!(asset.clip.samples.len(), 2);
-        assert!(read(tmp.path(), 8, 42, true).is_none());
-        assert!(read(tmp.path(), 7, 43, true).is_none());
-        assert!(read(tmp.path(), 0, 42, true).is_none());
+        assert!(read(tmp.path(), 8, 42, true, &|| true).is_none());
+        assert!(read(tmp.path(), 7, 43, true, &|| true).is_none());
+        assert!(read(tmp.path(), 0, 42, true, &|| true).is_none());
     }
 }
