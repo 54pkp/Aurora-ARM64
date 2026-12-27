@@ -444,6 +444,18 @@ fn clean_gain(gain: f32) -> f32 {
     }
 }
 
+/// None means deliberate open-mic mode to V7. Do not turn an unknown
+/// enabled key into None, even if the machine's compatibility helper would.
+fn configured_ptt(settings: &VoiceSettings) -> Option<String> {
+    settings
+        .push_to_talk
+        .then(|| settings.push_to_talk_key.clone())
+}
+
+fn ptt_config_valid(settings: &VoiceSettings) -> bool {
+    !settings.push_to_talk || ptt::known(&settings.push_to_talk_key)
+}
+
 fn sanitize_settings(mut settings: VoiceSettings) -> VoiceSettings {
     settings.input_volume = clean_gain(settings.input_volume);
     settings.output_volume = clean_gain(settings.output_volume);
@@ -792,7 +804,7 @@ impl Runner {
             // Starting a receiver is never microphone authorization.
             muted: true,
             deaf: machine.deaf(),
-            push_to_talk: machine.push_to_talk(),
+            push_to_talk: configured_ptt(&machine.settings),
         };
         let tx = self.tx.clone();
         let callback = tx.clone();
@@ -1082,7 +1094,11 @@ impl Runner {
                 }
                 Action::InputGain(gain) => self.engine(|engine| engine.set_input_gain(gain)),
                 Action::OutputGain(gain) => self.engine(|engine| engine.set_output_gain(gain)),
-                Action::PushToTalk(key) => self.engine(|engine| engine.set_push_to_talk(key)),
+                Action::PushToTalk(_) => {
+                    self.engine(|engine| {
+                        engine.set_push_to_talk(configured_ptt(&machine.settings))
+                    });
+                }
                 Action::InputDevice(id) => self.engine(|engine| engine.set_input_device(id)),
                 Action::OutputDevice(id) => self.engine(|engine| engine.set_output_device(id)),
                 Action::Ring(on) => {
@@ -1228,7 +1244,17 @@ impl Runner {
                 VoiceOp::Decline(friend)
             }
             VoiceOp::SetMuted(false) => return,
-            VoiceOp::SetSettings(settings) => VoiceOp::SetSettings(sanitize_settings(settings)),
+            VoiceOp::SetSettings(settings) => {
+                if !ptt_config_valid(&settings)
+                    && let Some(call) = machine.call_scope()
+                {
+                    self.capture.revoke(|scope| scope == call);
+                    self.capture_ticket = None;
+                    let mute = machine.handle_session(session, Input::Op(VoiceOp::SetMuted(true)));
+                    self.actions(mute, machine);
+                }
+                VoiceOp::SetSettings(sanitize_settings(settings))
+            }
             VoiceOp::SetPersonVolume(friend, gain) if friend != 0 => {
                 VoiceOp::SetPersonVolume(friend, clean_gain(gain))
             }
@@ -1498,6 +1524,12 @@ async fn run(
                     continue;
                 }
                 if op == VoiceOp::SetMuted(false) {
+                    if !ptt_config_valid(&machine.settings) {
+                        (runner.sink)(Event::VoiceRejected(
+                            "Choose a supported push-to-talk key before unmuting".into(),
+                        ));
+                        continue;
+                    }
                     if ticket == runner.capture.ticket()
                         && machine
                             .state()
@@ -1656,6 +1688,26 @@ mod tests {
         assert!(!eligible_invite(1, false, &pending, &retired, 3, 88));
         assert!(eligible_invite(1, false, &pending, &retired, 3, 55));
         assert!(assigned_chat(Ok(0)).is_err());
+    }
+
+    #[test]
+    fn voice_runner_unknown_ptt_is_not_an_open_mic_fallback() {
+        let mut settings = VoiceSettings {
+            push_to_talk: true,
+            push_to_talk_key: "unsupported test key".into(),
+            ..Default::default()
+        };
+        assert!(!ptt_config_valid(&settings));
+        assert_eq!(
+            configured_ptt(&settings).as_deref(),
+            Some("unsupported test key")
+        );
+        settings.push_to_talk_key = "Space".into();
+        assert!(ptt_config_valid(&settings));
+        assert_eq!(configured_ptt(&settings).as_deref(), Some("Space"));
+        settings.push_to_talk = false;
+        assert!(ptt_config_valid(&settings));
+        assert!(configured_ptt(&settings).is_none());
     }
 
     #[test]
