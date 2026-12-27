@@ -1067,6 +1067,10 @@ pub(super) struct Panel {
     steam_diagnostics_open: bool,
     last_limited_fps: BTreeMap<Option<AppId>, FpsLimit>,
     refresh_observation_floor: Option<Instant>,
+    panel_mode_last_draw: Option<Instant>,
+    panel_mode_pending: Option<oneshot::Receiver<(Instant, Option<u32>)>>,
+    panel_mode_sample: Option<(Instant, Instant, Option<u32>)>,
+    panel_mode_owner: Option<(u64, Option<AppId>, u64)>,
     live_context: Option<(u64, Option<AppId>, u64)>,
     live_context_since: Option<Instant>,
     loaded: bool,
@@ -1146,6 +1150,10 @@ impl Panel {
         self.steam_diagnostics_open = false;
         self.last_limited_fps.clear();
         self.refresh_observation_floor = Some(Instant::now());
+        self.panel_mode_last_draw = None;
+        self.panel_mode_pending = None;
+        self.panel_mode_sample = None;
+        self.panel_mode_owner = None;
         self.live_context = None;
         self.live_context_since = None;
         self.loaded = false;
@@ -1598,6 +1606,57 @@ impl Panel {
         }
     }
 
+    fn current_panel_mode(&mut self, isolated: bool, scope: ProfileScope, active: Option<AppId>,
+        frame: &Frame<'_>, ctx: egui::Context) -> Option<u32> {
+        let now = Instant::now();
+        if self.panel_mode_last_draw.is_none_or(|at| now.saturating_duration_since(at) > Duration::from_millis(1200)) {
+            // Reopening requires a new native read; stale UI samples and saved
+            // refresh target never identify the physical panel mode.
+            self.refresh_observation_floor = Some(now);
+            self.panel_mode_pending = None;
+            self.panel_mode_sample = None;
+        }
+        self.panel_mode_last_draw = Some(now);
+        if isolated || self.refresh_apply_pending.is_some() || !self.store.scope_applies_live(scope, active) {
+            self.panel_mode_sample = None;
+            self.panel_mode_pending = None;
+            return None;
+        }
+        ctx.request_repaint_after(Duration::from_millis(if self.panel_mode_pending.is_some() { 100 } else { 650 }));
+        if let Some(rx) = self.panel_mode_pending.as_mut() {
+            match rx.try_recv() {
+                Ok((began, rate)) => {
+                    self.panel_mode_sample = Some((began, now, rate));
+                    self.panel_mode_pending = None;
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.panel_mode_pending = None;
+                    self.panel_mode_sample = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        if self.panel_mode_pending.is_none() && self.panel_mode_sample.is_none_or(|(began, at, _)|
+            now.saturating_duration_since(at) > Duration::from_millis(700)
+                || self.refresh_observation_floor.is_some_and(|floor| began < floor)) {
+            let (tx, rx) = oneshot::channel();
+            self.panel_mode_pending = Some(rx);
+            frame.app._rt.spawn_blocking(move || {
+                let began = Instant::now();
+                #[cfg(target_os = "linux")]
+                let sample = panel_refresh::probe_native_panel_mhz();
+                #[cfg(not(target_os = "linux"))]
+                let sample = None;
+                let _ = tx.send((began, sample));
+                ctx.request_repaint();
+            });
+        }
+        self.panel_mode_sample.filter(|(began, at, _)|
+            now.saturating_duration_since(*at) <= Duration::from_secs(2)
+                && self.refresh_observation_floor.is_none_or(|floor| *began >= floor))
+            .and_then(|(_, _, mhz)| mhz)
+    }
+
     fn apply_panel_refresh(
         &mut self,
         plan: PanelRefreshSyncPlan,
@@ -1610,6 +1669,8 @@ impl Panel {
         }
         self.refresh_error = None;
         self.refresh_observation_floor = Some(Instant::now());
+        self.panel_mode_pending = None;
+        self.panel_mode_sample = None;
         let seq = Arc::clone(&self.refresh_write_seq);
         let ticket = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let (tx, rx) = oneshot::channel();
@@ -1622,10 +1683,9 @@ impl Panel {
                         "superseded by newer refresh selection",
                     ));
                 }
-                panel_refresh::apply_and_persist_refresh_global(
-                    plan.scope,
-                    plan.request,
-                    apply_hardware,
+                panel_refresh::apply_and_persist_refresh_global_checked(
+                    plan.scope, plan.request, apply_hardware,
+                    || seq.load(Ordering::SeqCst) == ticket,
                 )
             })
             .await
@@ -1776,6 +1836,16 @@ impl Panel {
         // Drop in-flight receipts before polling, including when exiting to Home.
         self.observe_app(active_app);
         self.observe_live_context(f.app.state.steam_id, f.app.state.playing, f.app.state.playing_revision);
+        let isolated = isolated || client::store::preview_root().is_some();
+        if self.panel_mode_owner != self.live_context {
+            // The receiver and sample belong to this exact account/app/launch.
+            // A same-AppID restart still retires both.
+            self.panel_mode_owner = self.live_context;
+            self.panel_mode_pending = None;
+            self.panel_mode_sample = None;
+        }
+        #[cfg(target_os = "linux")]
+        if !isolated { armada_power::observe_tuning_context(f.app.state.steam_id, f.app.state.playing, f.app.state.playing_revision); }
         self.poll_background();
         self.ensure_loaded(isolated, f, rows.ui.ctx().clone());
         if !self.store_ready() {
@@ -1814,18 +1884,23 @@ impl Panel {
         let profile = self.store.active_profile(active_app);
 
         #[cfg(target_os = "linux")]
-        if !isolated && (self.armada_unconfirmed.is_some() || (steam_skin && armada_power::tuning_failed(
-            f.app.state.playing.filter(|&id| id != 0 && self.store.scope_applies_live(
-                self.store.active_scope(active_app), Some(id)) && pre_launch_target(active_app, Some(id)).is_none()),
-            self.live_context_since))
-            || (self.scope_receipt.attempts >= 2 && matches!(self.scope_receipt.last, Some(
-                client::perf_profile::ArmadaScopeReceipt::OtherOverride(_) | client::perf_profile::ArmadaScopeReceipt::BaselineChanged)))) {
-            rows.note(t!("Hardware did not confirm the requested performance settings."));
+        if !isolated {
+            if self.armada_unconfirmed.is_some() || (self.scope_receipt.attempts >= 2 && matches!(self.scope_receipt.last, Some(
+                client::perf_profile::ArmadaScopeReceipt::OtherOverride(_) | client::perf_profile::ArmadaScopeReceipt::BaselineChanged))) {
+                rows.note(t!("Hardware did not confirm the requested performance settings."));
+            }
+            if steam_skin && let Some(app) = f.app.state.playing.filter(|&id| id != 0
+                && self.store.scope_applies_live(self.store.active_scope(active_app), Some(id))
+                && pre_launch_target(active_app, Some(id)).is_none())
+                && let Some((gpu, cpu)) = armada_power::tuning_results(f.app.state.steam_id, app, f.app.state.playing_revision) {
+                if !gpu { rows.note(t!("GPU clock setting not confirmed")); }
+                if !cpu { rows.note(t!("CPU scheduler setting not confirmed")); }
+            }
         }
 
         if steam_skin
-            && qa_button(rows, qa_id("perf-advanced-view"), icons::SLIDERS,
-                if self.steam_basic_view { t!("Advanced View") } else { t!("Basic View") }, "", false)
+            && view_mode_button(rows,
+                if self.steam_basic_view { t!("Advanced View") } else { t!("Basic View") })
             && rows.active
         {
             self.steam_basic_view = !self.steam_basic_view;
@@ -1837,24 +1912,31 @@ impl Panel {
             if steam_skin {
                 qa_caption(rows, t!("Performance settings"));
                 rows.note(match scope {
-                    ProfileScope::Global => t!("Global profile"),
-                    ProfileScope::PerGame(_) => t!("Per-game profile"),
+                    ProfileScope::Global => t!("Using the default profile"),
+                    ProfileScope::PerGame(_) => t!("Using the per-game profile"),
                 });
                 let running = f.app.state.playing.filter(|&id| id != 0);
                 rows.note(t!("Frame limit and tearing are launch preferences; renderer support is required."));
                 if running.is_some() && self.store.scope_applies_live(scope, running) {
                     rows.note(t!("Restart the game to apply launch preferences."));
                 }
-                let sample = if isolated || self.refresh_apply_pending.is_some() { None } else {
-                    rows.ui.ctx().data(|d| d.get_temp::<super::framegen_status::TimingSample>(
-                        egui::Id::unique(super::framegen_status::TIMING_SAMPLE_KEY)))
-                };
-                let refresh = observed_refresh_for_scope(&self.store, scope, running,
-                    f.app.state.playing_revision, sample, self.refresh_observation_floor, Instant::now());
+                let native = self.current_panel_mode(isolated || !rows.active, scope, running, f, rows.ui.ctx().clone());
+                let now = Instant::now();
+                let revision = f.app.state.playing_revision;
+                // Use only the native probe from the current exact owner.
+                // Retain W11's independent app/revision/freshness/floor validator.
+                let sample = native.and_then(|mhz| self.panel_mode_sample
+                    .filter(|(began, _, _)| self.panel_mode_owner == self.live_context
+                        && now.checked_duration_since(*began).is_some_and(|age| age <= Duration::from_secs(2)))
+                    .map(|(began, _, _)| super::framegen_status::TimingSample {
+                        app: running, revision, direct: false, refresh_mhz: Some(mhz), sampled_at: Some(began),
+                    }));
+                let refresh = observed_refresh_for_scope(&self.store, scope, running, revision, sample,
+                    self.refresh_observation_floor, now);
                 let limits = finite_fps_limits();
                 let current = profile.fps_limit.as_u32().map(|_| profile.fps_limit);
                 let scope_key = match scope { ProfileScope::Global => None, ProfileScope::PerGame(id) => Some(id) };
-                let remembered = self.last_limited_fps.get(&scope_key).copied();
+                let remembered = self.store.remembered_fps(active_app).or_else(|| self.last_limited_fps.get(&scope_key).copied());
                 let chosen = current.or(remembered).or_else(|| limits.last().copied());
                 if let Some(chosen) = chosen {
                     if let Some(next) = paired_fps_slider(rows, step, &limits, chosen, current.is_some(), refresh) {
@@ -1937,6 +2019,19 @@ impl Panel {
                     }
                     let effective_owner = f.app.state.playing.filter(|&id| id != 0)
                         .is_some_and(|id| self.store.active_scope(Some(id)) == self.store.active_scope(active_app));
+                    #[cfg(target_os = "linux")]
+                    if !isolated && effective_owner
+                        && let Some((true, current)) = observed_gpu
+                        && let Some(want) = configured.filter(|want| *want != current)
+                        && let Some(app) = f.app.state.playing
+                        && qa_button(rows, qa_id("perf-manual-gpu-takeover"), icons::SLIDERS,
+                            t!("Take over existing manual GPU clock"), "", false)
+                        && rows.active
+                        && armada_power::authorize_manual_takeover(f.app.state.steam_id, app, f.app.state.playing_revision, current, want)
+                    {
+                        self.armada_checked = None;
+                        self.armada_pending = None;
+                    }
                     if original != configured {
                         // Never let a poll initiated before this edit certify it.
                         self.armada_pending = None;
@@ -2992,6 +3087,19 @@ fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> (i
     } else {
         (qa_choice(rows, step, qa_id("perf-armada-profile"), icons::LIGHTNING, t!("Power"), value), false)
     }
+}
+
+// Native Steam mode switch is a centered full-width button rather than
+// the icon/value action row used for unrelated QAM controls.
+fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
+    let id = qa_id("perf-advanced-view");
+    let rect = rows.next_rect(48.0);
+    rows.y = rect.bottom();
+    let clip = if rows.active && rows.ui.is_enabled() { rows.clip } else { egui::Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+    super::super::steam_ui::qam::performance::draw_view_mode_button(
+        rows.ui, rect, rows.clip, rows.s, hit.focused, label);
+    rows.active && rows.ui.is_enabled() && hit.activated
 }
 
 fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool, state: &client::State) {

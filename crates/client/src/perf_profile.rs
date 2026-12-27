@@ -369,6 +369,11 @@ pub struct ProfileStore {
     pub version: u32,
     pub global: PerformanceProfile,
     pub per_game: BTreeMap<AppId, GameProfileEntry>,
+    /// Remember the last finite cap independently of Off, including reloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_global_fps: Option<FpsLimit>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_game_fps: BTreeMap<AppId, FpsLimit>,
 }
 
 impl Default for ProfileStore {
@@ -377,6 +382,8 @@ impl Default for ProfileStore {
             version: SCHEMA_VERSION,
             global: PerformanceProfile::default(),
             per_game: BTreeMap::new(),
+            last_global_fps: None,
+            last_game_fps: BTreeMap::new(),
         }
     }
 }
@@ -389,6 +396,8 @@ impl ProfileStore {
         }
         // AppID 0 is invalid and must never store a per-game override.
         self.per_game.remove(&0);
+        self.last_global_fps = self.last_global_fps.filter(|fps| fps.as_u32().is_some());
+        self.last_game_fps.retain(|id, fps| *id != 0 && self.per_game.contains_key(id) && fps.as_u32().is_some());
         self.global.sanitize();
         for entry in self.per_game.values_mut() {
             entry.profile.sanitize();
@@ -469,8 +478,16 @@ impl ProfileStore {
 
     /// Mutate whichever profile is currently active for `app_id` (per-game if enabled,
     /// otherwise global). Never mutates any other game's entry.
+    pub fn remembered_fps(&self, app_id: Option<AppId>) -> Option<FpsLimit> {
+        match self.active_scope(app_id) {
+            ProfileScope::Global => self.last_global_fps,
+            ProfileScope::PerGame(id) => self.last_game_fps.get(&id).copied(),
+        }.filter(|fps| fps.as_u32().is_some())
+    }
+
     pub fn update_active(&mut self, app_id: Option<AppId>, mutate: impl FnOnce(&mut PerformanceProfile)) -> bool {
-        let target = match self.active_scope(app_id) {
+        let scope = self.active_scope(app_id);
+        let target = match scope {
             ProfileScope::PerGame(id) => match self.per_game.get_mut(&id) {
                 Some(entry) => &mut entry.profile,
                 None => &mut self.global,
@@ -480,15 +497,29 @@ impl ProfileStore {
         let before = *target;
         mutate(target);
         target.sanitize();
-        *target != before
+        let after = *target;
+        if before.fps_limit != after.fps_limit {
+            if let Some(fps) = [after.fps_limit, before.fps_limit].into_iter().find(|fps| fps.as_u32().is_some()) {
+                match scope {
+                    ProfileScope::Global => self.last_global_fps = Some(fps),
+                    ProfileScope::PerGame(id) => { self.last_game_fps.insert(id, fps); }
+                }
+            }
+        }
+        after != before
     }
 
-    /// Reset the currently active profile (per-game if enabled, else global) to defaults.
+    /// Reset clears the remembered cap of this precise scope as well.
     pub fn reset_active(&mut self, app_id: Option<AppId>) -> bool {
-        self.update_active(app_id, |profile| {
-            *profile = PerformanceProfile::default();
-        })
+        let scope = self.active_scope(app_id);
+        let changed = self.update_active(app_id, |profile| *profile = PerformanceProfile::default());
+        let forgotten = match scope {
+            ProfileScope::Global => self.last_global_fps.take().is_some(),
+            ProfileScope::PerGame(id) => self.last_game_fps.remove(&id).is_some(),
+        };
+        changed || forgotten
     }
+
 }
 
 // ---- Atomic JSON persistence ----
@@ -2098,4 +2129,26 @@ mod tests {
         assert_eq!(env.get("AURORA_PERF_HALF_RATE_SHADING").map(String::as_str), Some("1"));
         assert!(!env.keys().any(|k| is_protected_env_key(k)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w12_off_cap_round_trip_is_scope_local() {
+    let mut s = ProfileStore::default();
+    s.update_active(None, |p| p.fps_limit = FpsLimit::Fps60);
+    s.update_active(None, |p| p.fps_limit = FpsLimit::Off);
+    s.set_per_game_enabled(11, true);
+    s.update_active(Some(11), |p| p.fps_limit = FpsLimit::Fps30);
+    s.update_active(Some(11), |p| p.fps_limit = FpsLimit::Off);
+    s.set_per_game_enabled(22, true);
+    s.update_active(Some(22), |p| p.fps_limit = FpsLimit::Fps90);
+    s.update_active(Some(22), |p| p.fps_limit = FpsLimit::Off);
+    let mut s: ProfileStore = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    s.sanitize();
+    assert_eq!(s.remembered_fps(None), Some(FpsLimit::Fps60));
+    assert_eq!(s.remembered_fps(Some(11)), Some(FpsLimit::Fps30));
+    assert_eq!(s.remembered_fps(Some(22)), Some(FpsLimit::Fps90));
+    assert!(s.reset_active(Some(11)));
+    assert_eq!(s.remembered_fps(Some(11)), None);
+    assert_eq!(s.remembered_fps(Some(22)), Some(FpsLimit::Fps90));
 }

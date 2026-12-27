@@ -1907,6 +1907,14 @@ impl<T: Copy + Eq> TuningLease<T> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TuningOwner { account: u64, app: u32, revision: u64 }
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TuningResult { gpu: bool, cpu: bool }
+
+#[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 struct AppliedTuning {
     gpu: Option<TuningLease<GpuTuningSnapshot>>,
@@ -1915,8 +1923,8 @@ struct AppliedTuning {
     scheduler_revoked: Option<bool>,
     // Separate owners: an unresolved GPU restore never suppresses a safe
     // scheduler restore or creates a scheduler lease for the wrong game.
-    gpu_owner: Option<u32>,
-    scheduler_owner: Option<u32>,
+    gpu_owner: Option<TuningOwner>,
+    scheduler_owner: Option<TuningOwner>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2016,14 +2024,14 @@ impl AppliedTuning {
         lease.held == original
     }
 
-    fn reconcile_gpu(&mut self, desired: Option<u16>,
+    fn reconcile_gpu(&mut self, desired: Option<u16>, takeover: Option<(u16, u16)>,
         execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
         let Some(want) = desired else {
             self.gpu_revoked = None;
             return self.release_gpu(execute);
         };
         if !(160..=1100).contains(&want) { return false; }
-        if self.gpu_revoked == Some(want) { return false; }
+        if self.gpu_revoked == Some(want) && takeover.is_none() { return false; }
         self.gpu_revoked = None;
         let Some(actual) = read_gpu_tuning(execute) else { return false };
         let acquired = self.gpu.is_none();
@@ -2038,6 +2046,10 @@ impl AppliedTuning {
             // of a *known* original pair. If already equal, there is no
             // write and no ownership to falsely claim on exit.
             if actual.manual && actual.target == want { return true; }
+            // A saved clock preference is not consent to replace someone
+            // else's manual mode. Only the current user's explicit takeover
+            // of this observed target for this exact desired target permits it.
+            if actual.manual && takeover != Some((actual.target, want)) { return false; }
             TuningLease::new(actual)
         };
         if !lease.held.manual {
@@ -2108,59 +2120,100 @@ impl AppliedTuning {
     #[cfg(test)]
     fn reconcile(&mut self, clock: Option<u16>, lavd: Option<bool>,
         mut execute: impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
-        let gpu = self.reconcile_gpu(clock, &mut execute);
+        let gpu = self.reconcile_gpu(clock, None, &mut execute);
         let scheduler = self.reconcile_scheduler(lavd, &mut execute);
         gpu && scheduler
     }
 
-    fn reconcile_for_game(&mut self, game: u32, clock: Option<u16>, lavd: Option<bool>,
-        mut execute: impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
-        let (clock, lavd) = if game == 0 { (None, None) } else { (clock, lavd) };
+    fn reconcile_for_context(&mut self, owner: TuningOwner, clock: Option<u16>, lavd: Option<bool>,
+        takeover: Option<(u16, u16)>,
+        mut execute: impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> TuningResult {
+        let (clock, lavd) = if owner.app == 0 || owner.account == 0 || owner.revision == 0 { (None, None) } else { (clock, lavd) };
         let mut gpu_ok = true;
-        if self.gpu_owner != Some(game) {
+        if self.gpu_owner != Some(owner) {
             self.gpu_revoked = None;
             gpu_ok = self.release_gpu(&mut execute);
             if self.gpu.is_none() {
-                self.gpu_owner = Some(game);
+                self.gpu_owner = Some(owner);
                 if !gpu_ok { self.gpu_revoked = clock; }
             }
         }
         let mut cpu_ok = true;
-        if self.scheduler_owner != Some(game) {
+        if self.scheduler_owner != Some(owner) {
             self.scheduler_revoked = None;
             cpu_ok = self.reconcile_scheduler(None, &mut execute);
             if self.scheduler.is_none() {
-                self.scheduler_owner = Some(game);
+                self.scheduler_owner = Some(owner);
                 if !cpu_ok { self.scheduler_revoked = lavd; }
             }
         }
-        // Retire both old owners before starting either new policy. A failed
-        // independent cleanup blocks that property only.
-        if gpu_ok && self.gpu_owner == Some(game) {
-            gpu_ok = self.reconcile_gpu(clock, &mut execute);
+        if gpu_ok && self.gpu_owner == Some(owner) {
+            gpu_ok = self.reconcile_gpu(clock, takeover, &mut execute);
         }
-        if cpu_ok && self.scheduler_owner == Some(game) {
+        if cpu_ok && self.scheduler_owner == Some(owner) {
             cpu_ok = self.reconcile_scheduler(lavd, &mut execute);
         }
-        gpu_ok && cpu_ok
+        TuningResult { gpu: gpu_ok, cpu: cpu_ok }
+    }
+
+    #[cfg(test)]
+    fn reconcile_for_game(&mut self, game: u32, clock: Option<u16>, lavd: Option<bool>,
+        takeover: Option<(u16, u16)>,
+        execute: impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
+        let r = self.reconcile_for_context(TuningOwner { account: 1, app: game, revision: 1 }, clock, lavd, takeover, execute);
+        r.gpu && r.cpu
     }
 }
 
 #[cfg(target_os = "linux")]
-static LAST_TUNING_RESULT: std::sync::Mutex<Option<(u32, std::time::Instant, bool)>> = std::sync::Mutex::new(None);
-
+#[derive(Default)]
+struct TuningContext {
+    owner: TuningOwner,
+    takeover: Option<(u64, u16, u16)>,
+    result: Option<TuningResult>,
+}
 #[cfg(target_os = "linux")]
-fn record_tuning_result(game: u32, ok: bool) {
-    if let Ok(mut result) = LAST_TUNING_RESULT.lock() {
-        *result = (game != 0 && client::pads::active_game_app_id() == game)
-            .then_some((game, std::time::Instant::now(), ok));
+static TUNING_CONTEXT: std::sync::LazyLock<std::sync::Mutex<TuningContext>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(TuningContext::default()));
+
+/// Root calls on actual State updates, independent of QAM visibility.
+/// Same AppID but changed launch revision or account retires both old leases.
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_tuning_context(account: u64, app: Option<u32>, revision: u64) {
+    let owner = TuningOwner { account, app: app.unwrap_or(0), revision };
+    if let Ok(mut context) = TUNING_CONTEXT.lock() && context.owner != owner {
+        context.owner = owner;
+        context.takeover = None;
+        context.result = None;
     }
+}
+#[cfg(target_os = "linux")]
+fn current_tuning_owner() -> TuningOwner {
+    TUNING_CONTEXT.lock().map_or(TuningOwner::default(), |c| c.owner)
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn authorize_manual_takeover(account: u64, app: u32, revision: u64, observed: u16, requested: u16) -> bool {
+    if account == 0 || app == 0 || revision == 0 || observed == requested
+        || !(160..=1100).contains(&observed) || !(160..=1100).contains(&requested) { return false; }
+    let Ok(mut context) = TUNING_CONTEXT.lock() else { return false; };
+    if context.owner != (TuningOwner { account, app, revision }) { return false; }
+    context.takeover = Some((TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire), observed, requested));
+    context.result = None;
+    true
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn tuning_failed(game: Option<u32>, since: Option<std::time::Instant>) -> bool {
-    LAST_TUNING_RESULT.lock().ok().and_then(|result| *result)
-        .is_some_and(|(owner, at, ok)| Some(owner) == game && !ok && since.is_none_or(|since| at >= since))
+fn record_tuning_result(owner: TuningOwner, policy: u64, result: TuningResult) {
+    if let Ok(mut context) = TUNING_CONTEXT.lock() && context.owner == owner
+        && TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire) == policy {
+        context.result = (owner.app != 0 && client::pads::active_game_app_id() == owner.app).then_some(result);
+    }
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn tuning_results(account: u64, app: u32, revision: u64) -> Option<(bool, bool)> {
+    let c = TUNING_CONTEXT.lock().ok()?;
+    if c.owner != (TuningOwner { account, app, revision }) { return None; }
+    c.result.map(|r| (r.gpu, r.cpu))
 }
 
 #[cfg(target_os = "linux")]
@@ -2171,64 +2224,81 @@ fn has_hardware_policy(store: &TuningStore) -> bool {
     opted_in(&store.global) || store.per_game.values().any(|e| e.enabled && opted_in(&e.profile))
 }
 #[cfg(target_os = "linux")]
-static TUNING_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<TuningStore>>> = std::sync::OnceLock::new();
+static TUNING_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<(u64, TuningStore)>>> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static TUNING_POLICY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One serialized writer, independent of QAM lifetime. The shared playing AppId is
 /// maintained by App even with the drawer closed. Legacy profiles start no worker.
 #[cfg(target_os = "linux")]
 pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
     if std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1") || client::store::preview_root().is_some() { return; }
+    let ticket = TUNING_POLICY_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
+    if let Ok(mut context) = TUNING_CONTEXT.lock() { context.result = None; }
     if let Some(existing) = TUNING_TX.get() {
-        if let Some(tx) = existing { let _ = tx.send(store.clone()); }
+        if let Some(tx) = existing { let _ = tx.send((ticket, store.clone())); }
         return;
     }
     if !has_hardware_policy(store) { return; }
     let tx = TUNING_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<TuningStore>();
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, TuningStore)>();
         std::thread::Builder::new().name("aurora-game-power".into()).spawn(move || {
-            let Ok(mut store) = rx.recv() else { return; };
+            let Ok((mut policy, mut store)) = rx.recv() else { return; };
             let mut applied = AppliedTuning::default();
             let mut last = None;
             let mut retry = std::time::Instant::now();
             loop {
-                while let Ok(new) = rx.try_recv() { store = new; }
-                let id = client::pads::active_game_app_id();
+                while let Ok((seq, new)) = rx.try_recv() { if seq >= policy { policy = seq; store = new; } }
+                let (owner, takeover) = TUNING_CONTEXT.lock().map_or(
+                    (TuningOwner::default(), None), |mut c| {
+                        let permit = c.takeover.take().and_then(|(seq, observed, requested)|
+                            (seq == policy && seq == TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire))
+                                .then_some((observed, requested)));
+                        (c.owner, permit)
+                    });
+                let id = owner.app;
                 let p = store.active_profile(Some(id));
-                let desired = if id != 0 { (p.manual_gpu_clock_mhz, p.cpu_lavd) } else { (None, None) };
-                let request = (id, desired);
-                if last != Some(request) || std::time::Instant::now() >= retry {
-                    let ok = applied.reconcile_for_game(id, desired.0, desired.1, |request| {
+                let actual = client::pads::active_game_app_id();
+                let desired = if owner.account != 0 && owner.revision != 0 && id != 0 && id == actual {
+                    (p.manual_gpu_clock_mhz, p.cpu_lavd)
+                } else { (None, None) };
+                let request = (owner, desired, policy);
+                if last != Some(request) || takeover.is_some() || std::time::Instant::now() >= retry {
+                    let result = applied.reconcile_for_context(owner, desired.0, desired.1, takeover, |request| {
                         let Ok(cmd) = request else { return TuningIo::NotSent };
-                        // A slow readback must not send a stale game's setter
-                        // after the host has already published another owner.
+                        // Retire stale work before every setter (including
+                        // same AppID restart), without guessing old properties.
                         if cmd.args.get(2).is_some_and(|op| op == "set-property")
-                            && client::pads::active_game_app_id() != id { return TuningIo::NotSent; }
+                            && (current_tuning_owner() != owner || client::pads::active_game_app_id() != id
+                                || TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire) != policy) {
+                            return TuningIo::NotSent;
+                        }
                         TuningIo::from_output(output(Ok(cmd)))
                     });
-                    record_tuning_result(id, ok);
+                    record_tuning_result(owner, policy, result);
                     last = Some(request);
-                    retry = std::time::Instant::now() + std::time::Duration::from_secs(if ok { 86400 } else { 15 });
+                    retry = std::time::Instant::now() + std::time::Duration::from_secs(if result.gpu && result.cpu { 86400 } else { 15 });
                 }
                 if applied.gpu.is_none() && applied.scheduler.is_none() && !has_hardware_policy(&store) {
-                    match rx.recv() { Ok(updated) => { store = updated; continue; }, Err(_) => break }
+                    match rx.recv() { Ok((seq, updated)) => { if seq >= policy { policy = seq; store = updated; } continue; }, Err(_) => break }
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(500)) {
-                    Ok(new) => store = new, Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
+                    Ok((seq, new)) => { if seq >= policy { policy = seq; store = new; } }, Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                         // Cleanup still requires exact held state. The worker
                         // is retiring, so no new game policy can be acquired.
-                        applied.reconcile_for_game(0, None, None, |request| TuningIo::from_output(output(request)));
+                        applied.reconcile_for_context(TuningOwner::default(), None, None, None, |request| TuningIo::from_output(output(request)));
                         break;
                     }
                 }
             }
         }).map_err(|err| {
-            record_tuning_result(client::pads::active_game_app_id(), false);
+            record_tuning_result(current_tuning_owner(), ticket, TuningResult { gpu: false, cpu: false });
             tracing::warn!("could not start game power worker: {err}");
         }).ok()?;
         Some(tx)
     });
-    if let Some(tx) = tx { let _ = tx.send(store.clone()); }
+    if let Some(tx) = tx { let _ = tx.send((ticket, store.clone())); }
 }
 
 // ============================================================================
@@ -2685,7 +2755,10 @@ mod tests {
         let mut bus = FakeTuningBus { manual: true, clock: 500, lavd: true, ..Default::default() };
         // Existing manual baseline and scheduler are distinct. An explicitly
         // enabled game policy may temporarily set them and must restore both.
-        assert!(applied.reconcile(Some(600), Some(false), |r| bus.execute(r)));
+        assert!(!applied.reconcile_gpu(Some(600), None, &mut |r| bus.execute(r)));
+        assert!(bus.writes.is_empty());
+        assert!(applied.reconcile_gpu(Some(600), Some((500, 600)), &mut |r| bus.execute(r)));
+        assert!(applied.reconcile_scheduler(Some(false), &mut |r| bus.execute(r)));
         assert!(applied.reconcile(Some(750), Some(false), |r| bus.execute(r)));
         assert!(applied.reconcile(None, None, |r| bus.execute(r)));
         assert!(bus.manual);
@@ -2722,33 +2795,50 @@ mod tests {
     fn uiw10_game_handoff_restores_both_properties_even_when_next_request_is_identical() {
         let mut applied = AppliedTuning::default();
         let mut bus = FakeTuningBus { manual: true, clock: 410, lavd: false, ..Default::default() };
-        assert!(applied.reconcile_for_game(11, Some(610), Some(true), |r| bus.execute(r)));
+        assert!(applied.reconcile_for_game(11, Some(610), Some(true), Some((410, 610)), |r| bus.execute(r)));
         let n = bus.writes.len();
-        assert!(applied.reconcile_for_game(22, Some(610), Some(true), |r| bus.execute(r)));
+        assert!(applied.reconcile_for_game(22, Some(610), Some(true), Some((410, 610)), |r| bus.execute(r)));
         assert_eq!(bus.writes[n..].iter().map(|(p,v)| (p.as_str(),v.as_str())).collect::<Vec<_>>(), [
             ("ManualGpuClock","410"),("CpuScheduler","none"),("ManualGpuClock","610"),("CpuScheduler","lavd")
         ]);
-        assert!(applied.reconcile_for_game(0, Some(900), Some(true), |r| bus.execute(r)));
+        assert!(applied.reconcile_for_game(0, Some(900), Some(true), None, |r| bus.execute(r)));
         assert!(bus.manual);
         assert_eq!(bus.clock, 410);
         assert!(!bus.lavd);
     }
 
     #[test]
+    fn w12_same_app_restart_retires_manual_lease_and_reports_independent_results() {
+        let mut applied = AppliedTuning::default();
+        let mut bus = FakeTuningBus { manual: true, clock: 410, ..Default::default() };
+        let a = TuningOwner { account: 7, app: 11, revision: 1 };
+        let b = TuningOwner { revision: 2, ..a };
+        let first = applied.reconcile_for_context(a, Some(610), Some(true), Some((410,610)), |r| bus.execute(r));
+        assert_eq!(first, TuningResult { gpu: true, cpu: true });
+        let second = applied.reconcile_for_context(b, Some(610), Some(true), None, |r| bus.execute(r));
+        assert_eq!(second, TuningResult { gpu: false, cpu: true });
+        assert_eq!(bus.clock, 410);
+        assert!(bus.lavd && bus.manual);
+        let third = applied.reconcile_for_context(b, Some(610), Some(true), Some((410,610)), |r| bus.execute(r));
+        assert_eq!(third, TuningResult { gpu: true, cpu: true });
+        assert_eq!(bus.clock, 610);
+    }
+
+    #[test]
     fn uiw10_pending_readback_blocks_repeat_write_but_not_independent_cpu_restore() {
         let mut applied = AppliedTuning::default();
         let mut bus = FakeTuningBus { manual: true, clock: 410, hide_after_clock_set: true, ..Default::default() };
-        assert!(!applied.reconcile_for_game(11, Some(610), Some(true), |r| bus.execute(r)));
+        assert!(!applied.reconcile_for_game(11, Some(610), Some(true), Some((410, 610)), |r| bus.execute(r)));
         let writes = bus.writes.len();
         let gets = bus.clock_gets;
-        assert!(!applied.reconcile_for_game(11, Some(610), Some(true), |r| bus.execute(r)));
+        assert!(!applied.reconcile_for_game(11, Some(610), Some(true), Some((410, 610)), |r| bus.execute(r)));
         assert_eq!(bus.writes.len(), writes);
         assert_eq!(bus.clock_gets - gets, 1); // one unavailable initial snapshot, no further write
-        assert!(!applied.reconcile_for_game(0, None, None, |r| bus.execute(r)));
+        assert!(!applied.reconcile_for_game(0, None, None, None, |r| bus.execute(r)));
         assert!(!bus.lavd); // independent scheduler restored
         bus.hide_after_clock_set = false;
         bus.obscure_clock = false;
-        assert!(applied.reconcile_for_game(0, None, None, |r| bus.execute(r)));
+        assert!(applied.reconcile_for_game(0, None, None, None, |r| bus.execute(r)));
         assert_eq!(bus.clock, 410);
         assert!(bus.manual);
     }
