@@ -1091,6 +1091,9 @@ impl State {
             }
             Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } => {}
             Event::WorkshopResults { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. } | Event::FreeLicense { .. } => {}
+            // The requesting catalog owns its pending/displayed state. Do not
+            // change unrelated launch state or a global error on a query failure.
+            Event::WorkshopQueryFailed { .. } => {}
             Event::Download(d) => {
                 self.downloads.insert(d.app_id, d.clone());
             }
@@ -2673,6 +2676,23 @@ mod group_tests {
             args: crate::LaunchArgs::default(),
             skip_cloud: false,
         });
+        assert_eq!(s.launching, None);
+    }
+
+    #[test]
+    fn workshop_query_failure_leaves_global_launch_and_error_untouched() {
+        let mut s = State::default();
+        s.last_error = Some("previous global error".into());
+        s.apply(&Event::GameLaunching { app_id: 730 });
+
+        // Empty results remain valid success, not a failure marker.
+        s.apply(&Event::WorkshopResults { request_id: 101, total: 0, items: Vec::new() });
+        s.apply(&Event::WorkshopQueryFailed { request_id: 102, error: "timeout".into() });
+        assert_eq!(s.launching, Some(730));
+        assert_eq!(s.last_error.as_deref(), Some("previous global error"));
+
+        // A traditional launch/store failure must still clear the launch.
+        s.apply(&Event::StoreError("launch failed".into()));
         assert_eq!(s.launching, None);
     }
 

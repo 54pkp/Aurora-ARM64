@@ -2778,7 +2778,11 @@ impl SteamApp {
                 client: &self.client,
                 actions: &mut *actions,
             };
-            self.registry.broadcast(&e, env);
+            // The native catalog handles its own success, failure and retry. Do not
+            // offer its request-local terminal (including error text) to unrelated panels.
+            if !native_workshop_terminal(&e) {
+                self.registry.broadcast(&e, env);
+            }
             self.bigpicture.on_event(&e, &self.client, self.state.steam_id, actions);
         }
         self.sync_active_game_app_id();
@@ -6574,5 +6578,115 @@ mod steam_handoff_fallback_tests {
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+}
+
+// Keep the native id space separate from the desktop Workshop's small monotonic
+// ids even though both clients intentionally share the WorkshopResults variant.
+pub(crate) const NATIVE_WORKSHOP_REQUEST_BASE: u64 = 1 << 63;
+
+fn native_workshop_terminal(event: &Event) -> bool {
+    match event {
+        Event::WorkshopQueryFailed { .. } => true, // This event belongs only to QueryNativeWorkshop.
+        Event::WorkshopResults { request_id, .. } => *request_id & NATIVE_WORKSHOP_REQUEST_BASE != 0,
+        _ => false,
+    }
+}
+
+// Independent of the renderer so the native catalog's terminal and page
+// ownership contract can be tested by the Windows batch tester as well.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) mod native_workshop_catalog {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct QueryKey {
+        pub(crate) owner: u64,
+        pub(crate) app: u32,
+        pub(crate) subscribed: bool,
+        pub(crate) page: u32,
+        pub(crate) query_type: u32,
+        pub(crate) days: u32,
+        pub(crate) search: String,
+        pub(crate) language: &'static str,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct CatalogReceipt {
+        pending: Option<(u64, QueryKey)>,
+        shown: Option<QueryKey>,
+        failed: Option<QueryKey>,
+    }
+
+    impl CatalogReceipt {
+        pub(crate) fn begin(&mut self, id: u64, key: QueryKey) -> bool {
+            if id == 0 || self.pending.as_ref().is_some_and(|(_, old)| old == &key) {
+                return false;
+            }
+            self.pending = Some((id, key));
+            self.failed = None;
+            true
+        }
+
+        pub(crate) fn finish(&mut self, id: u64, success: bool) -> bool {
+            if !self.pending.as_ref().is_some_and(|(live, _)| *live == id) { return false; }
+            let Some((_, key)) = self.pending.take() else { return false; };
+            if success { self.shown = Some(key); } else { self.failed = Some(key); }
+            true
+        }
+
+        pub(crate) fn needs_initial_load(&self) -> bool {
+            self.shown.is_none() && self.pending.is_none() && self.failed.is_none()
+        }
+        pub(crate) fn shown_page(&self) -> Option<u32> { self.shown.as_ref().map(|key| key.page) }
+        pub(crate) fn loading(&self) -> bool { self.pending.is_some() }
+        pub(crate) fn failed(&self) -> bool { self.failed.is_some() }
+        pub(crate) fn retire_pending(&mut self) { self.pending = None; }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn key(page: u32) -> QueryKey {
+            QueryKey { owner: 4, app: 620, subscribed: false, page, query_type: 3,
+                days: 7, search: "maps".into(), language: "english" }
+        }
+
+        #[test]
+        fn w05_workshop_native_terminal_not_broadcast_to_legacy_panel() {
+            use crate::app::{native_workshop_terminal, NATIVE_WORKSHOP_REQUEST_BASE};
+            use client::Event;
+            let results = |id| Event::WorkshopResults { request_id: id, total: 0, items: vec![] };
+            assert!(!native_workshop_terminal(&results(42)));
+            assert!(native_workshop_terminal(&results(NATIVE_WORKSHOP_REQUEST_BASE + 1)));
+            assert!(native_workshop_terminal(&Event::WorkshopQueryFailed { request_id: 7, error: "test".into() }));
+        }
+
+        #[test]
+        fn w05_workshop_displayed_page_survives_pending_failure_and_retry() {
+            let mut receipt = CatalogReceipt::default();
+            assert!(receipt.needs_initial_load() && receipt.begin(1, key(1)));
+            assert!(receipt.finish(1, true));
+            assert!(receipt.begin(2, key(2)));
+            assert!(!receipt.begin(3, key(2))); // Duplicate Refresh does not replace the producer.
+            assert_eq!(receipt.shown_page(), Some(1));
+            assert!(receipt.finish(2, false));
+            assert!(receipt.failed() && !receipt.loading() && !receipt.needs_initial_load());
+            assert_eq!(receipt.shown_page(), Some(1));
+            assert!(!receipt.finish(2, true)); // A second terminal cannot override failure.
+            assert!(receipt.begin(4, key(2)) && receipt.finish(4, true));
+            assert_eq!(receipt.shown_page(), Some(2));
+        }
+
+        #[test]
+        fn w05_workshop_superseded_failure_and_language_reset_stay_retired() {
+            let mut receipt = CatalogReceipt::default();
+            assert!(receipt.begin(11, key(1)));
+            assert!(receipt.begin(12, QueryKey { search: "new".into(), ..key(1) }));
+            assert!(!receipt.finish(11, false) && receipt.loading());
+            receipt.retire_pending();
+            assert!(!receipt.finish(12, true));
+            assert!(receipt.begin(13, QueryKey { language: "schinese", ..key(1) }));
+            assert!(receipt.finish(13, false));
+            assert!(!receipt.needs_initial_load() && receipt.shown_page().is_none());
+        }
     }
 }

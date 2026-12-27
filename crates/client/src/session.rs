@@ -7580,7 +7580,10 @@ async fn online(
                     }
                 }
                 Some(Command::WorkshopQuery { request_id, language, app_id, query_type, page, search, days, tags }) => {
-                    st.workshop_query(request_id, language, app_id, query_type, page, search, days, tags, sink)
+                    st.workshop_query(WorkshopQueryCaller::Legacy, request_id, language, app_id, query_type, page, search, days, tags, sink)
+                }
+                Some(Command::QueryNativeWorkshop { request_id, language, app_id, query_type, page, search, days, tags }) => {
+                    st.workshop_query(WorkshopQueryCaller::Native, request_id, language, app_id, query_type, page, search, days, tags, sink)
                 }
                 Some(Command::WorkshopSubscribe { app_id, file_id }) => st.workshop_subscribe(app_id, file_id, &st.workshop_events.events),
                 Some(Command::LoadWorkshopTags { app_id, language, request_id }) => {
@@ -9573,7 +9576,7 @@ impl Online {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn workshop_query(&self, request_id: u64, language: String, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String>, sink: &Sink) {
+    fn workshop_query(&self, caller: WorkshopQueryCaller, request_id: u64, language: String, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String>, sink: &Sink) {
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
             if crate::workshop::is_subscribed_query(query_type) {
@@ -9602,7 +9605,7 @@ impl Online {
                         let (items, total) = filter_subscribed_workshop_entries(raw_items, r.total() as u64, &search);
                         sink(Event::WorkshopResults { request_id, total, items });
                     }
-                    Err(e) => sink(Event::StoreError(e.to_string())),
+                    Err(e) => sink(caller.failure(request_id, e.to_string())),
                 }
                 return;
             }
@@ -9632,7 +9635,7 @@ impl Online {
                         .collect();
                     sink(Event::WorkshopResults { request_id, total: r.total() as u64, items });
                 }
-                Err(e) => sink(Event::StoreError(e.to_string())),
+                Err(e) => sink(caller.failure(request_id, e.to_string())),
             }
         });
     }
@@ -12415,6 +12418,21 @@ fn logon_id() -> u32 {
     })
 }
 
+#[derive(Clone, Copy)]
+enum WorkshopQueryCaller {
+    Legacy,
+    Native,
+}
+
+impl WorkshopQueryCaller {
+    fn failure(self, request_id: u64, error: String) -> Event {
+        match self {
+            Self::Legacy => Event::StoreError(error),
+            Self::Native => Event::WorkshopQueryFailed { request_id, error },
+        }
+    }
+}
+
 fn workshop_entry_from_detail(d: &PublishedFileDetails) -> model::WorkshopEntry {
     model::WorkshopEntry {
         id: d.publishedfileid(),
@@ -12525,6 +12543,24 @@ mod invite_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workshop_rpc_failure_routes_by_command_origin_not_request_id() {
+        use super::WorkshopQueryCaller;
+        use crate::Event;
+
+        for (request_id, failure) in [(1, "subscriptions unavailable"), (u64::MAX, "query unavailable")] {
+            assert!(matches!(
+                WorkshopQueryCaller::Native.failure(request_id, failure.into()),
+                Event::WorkshopQueryFailed { request_id: id, error }
+                    if id == request_id && error == failure
+            ));
+            assert!(matches!(
+                WorkshopQueryCaller::Legacy.failure(request_id, failure.into()),
+                Event::StoreError(error) if error == failure
+            ));
+        }
+    }
+
     #[test]
     fn social_delivery_requires_the_live_owner_and_an_unblocked_destination() {
         use super::{Link, Relationship, social_recipient, social_transport};

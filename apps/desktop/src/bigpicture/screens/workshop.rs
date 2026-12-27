@@ -3,6 +3,7 @@
 //! preview with required dependencies, and Subscribe / Unsubscribe / Sync actions.
 use super::super::{osk, steam_skin::SpPalette};
 use super::{BigPicture, Frame, Page, Place, button, compact_row, heading, paint};
+use crate::app::native_workshop_catalog::{CatalogReceipt, QueryKey};
 use client::{
     Command, Event,
     hub::{self, Response},
@@ -15,7 +16,7 @@ use ui::{icons, widgets as w};
 use std::{collections::BTreeSet, path::{Path, PathBuf}, sync::mpsc};
 
 const CATALOG_PAGE_SIZE: u64 = 30;
-const WORKSHOP_REQ_BASE: u64 = 1_000_000;
+use crate::app::NATIVE_WORKSHOP_REQUEST_BASE as WORKSHOP_REQ_BASE;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum WorkshopTab {
@@ -319,15 +320,11 @@ pub(crate) struct History {
     browse_page: u32,
     browse_total: u64,
     browse_items: Vec<WorkshopEntry>,
-    browse_req: u64,
-    browse_loading: bool,
-    browse_loaded: bool,
+    browse_receipt: CatalogReceipt,
     sub_page: u32,
     sub_total: u64,
     sub_items: Vec<WorkshopEntry>,
-    sub_req: u64,
-    sub_loading: bool,
-    sub_loaded: bool,
+    sub_receipt: CatalogReceipt,
     detail_requested: std::collections::HashSet<(AppId, u64)>,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
     sync_in_flight: Option<AppId>,
@@ -728,8 +725,7 @@ impl History {
                 name.clear();
             }
         }
-        self.browse_loaded = false;
-        self.sub_loaded = false;
+        self.clear_catalog_pages();
         self.detail_requested.clear();
     }
 
@@ -743,22 +739,23 @@ impl History {
         self.search_text.clear();
         self.submitted_search.clear();
         self.search_osk_open = false;
-        self.browse_page = 1;
-        self.browse_total = 0;
-        self.browse_items.clear();
-        self.browse_req = 0;
-        self.browse_loading = false;
-        self.browse_loaded = false;
-        self.sub_page = 1;
-        self.sub_total = 0;
-        self.sub_items.clear();
-        self.sub_req = 0;
-        self.sub_loading = false;
-        self.sub_loaded = false;
+        self.clear_catalog_pages();
         self.detail_requested.clear();
         self.confirm_unsubscribe = None;
         self.dependency = None;
         self.dependency_path.clear();
+    }
+
+    fn clear_catalog_pages(&mut self) {
+        self.catalog_return = None;
+        self.browse_page = 1;
+        self.browse_total = 0;
+        self.browse_items.clear();
+        self.browse_receipt = CatalogReceipt::default();
+        self.sub_page = 1;
+        self.sub_total = 0;
+        self.sub_items.clear();
+        self.sub_receipt = CatalogReceipt::default();
     }
 
     fn allocate_req(&mut self) -> u64 {
@@ -769,48 +766,30 @@ impl History {
         self.next_req
     }
 
-    fn build_query_command(&mut self, app: AppId, tab: WorkshopTab, language: &str) -> Option<Command> {
-        if app == 0 {
+    fn build_query_command(&mut self, app: AppId, tab: WorkshopTab, language: &'static str) -> Option<Command> {
+        if app == 0 || self.owner == 0 || self.catalog_app != app || self.disconnected {
             return None;
         }
-        match tab {
+        self.set_language(language);
+        let (subscribed, page, query_type, days) = match tab {
             WorkshopTab::Browse => {
-                let req = self.allocate_req();
-                self.browse_req = req;
-                self.browse_loading = true;
-                let (query_type, days) = self.sort.query();
-                let page = self.browse_page.max(1);
-                self.browse_page = page;
-                Some(Command::WorkshopQuery {
-                    request_id: req,
-                    language: language.to_owned(),
-                    app_id: app,
-                    query_type,
-                    page,
-                    search: self.submitted_search.clone(),
-                    days,
-                    tags: Vec::new(),
-                })
+                let (kind, days) = self.sort.query();
+                (false, self.browse_page.max(1), kind, days)
             }
-            WorkshopTab::Subscribed => {
-                let req = self.allocate_req();
-                self.sub_req = req;
-                self.sub_loading = true;
-                let page = self.sub_page.max(1);
-                self.sub_page = page;
-                Some(Command::WorkshopQuery {
-                    request_id: req,
-                    language: language.to_owned(),
-                    app_id: app,
-                    query_type: client::workshop::WORKSHOP_QUERY_SUBSCRIBED,
-                    page,
-                    search: self.submitted_search.clone(),
-                    days: 0,
-                    tags: Vec::new(),
-                })
-            }
-            WorkshopTab::History => None,
+            WorkshopTab::Subscribed => (true, self.sub_page.max(1), client::workshop::WORKSHOP_QUERY_SUBSCRIBED, 0),
+            WorkshopTab::History => return None,
+        };
+        let key = QueryKey { owner: self.owner, app, subscribed, page, query_type, days,
+            search: self.submitted_search.clone(), language };
+        let req = self.allocate_req();
+        let receipt = if subscribed { &mut self.sub_receipt } else { &mut self.browse_receipt };
+        if !receipt.begin(req, key) {
+            return None;
         }
+        Some(Command::QueryNativeWorkshop {
+            request_id: req, language: language.to_owned(), app_id: app,
+            query_type, page, search: self.submitted_search.clone(), days, tags: Vec::new(),
+        })
     }
 
     fn catalog_entry(&self, app: AppId, id: u64) -> Option<&WorkshopEntry> {
@@ -891,6 +870,8 @@ impl History {
                     }
                 } else {
                     self.disconnected = true;
+                    self.browse_receipt.retire_pending();
+                    self.sub_receipt.retire_pending();
                     self.confirm_unsubscribe = None;
                 }
                 return;
@@ -980,22 +961,27 @@ impl History {
                 }
                 row.change = Some(sub);
                 row.change_error = None;
-                self.sub_loaded = false;
+                self.sub_receipt = CatalogReceipt::default();
+                self.sub_total = 0;
+                self.sub_items.clear();
                 if self.confirm_unsubscribe.is_some_and(|target| target.item == *file_id) {
                     self.confirm_unsubscribe = None;
                 }
             }
             Event::WorkshopResults { request_id, total, items } if *request_id != 0 => {
-                if *request_id == self.browse_req && self.browse_loading {
+                if self.browse_receipt.finish(*request_id, true) {
                     self.browse_total = *total;
                     self.browse_items = items.clone();
-                    self.browse_loading = false;
-                    self.browse_loaded = true;
-                } else if *request_id == self.sub_req && self.sub_loading {
+                } else if self.sub_receipt.finish(*request_id, true) {
                     self.sub_total = *total;
                     self.sub_items = items.clone();
-                    self.sub_loading = false;
-                    self.sub_loaded = true;
+                }
+            }
+            Event::WorkshopQueryFailed { request_id, .. } => {
+                // A localized status and the existing Refresh action are sufficient;
+                // raw transport/identity details do not belong in a catalog row.
+                if !self.browse_receipt.finish(*request_id, false) {
+                    self.sub_receipt.finish(*request_id, false);
                 }
             }
             Event::WorkshopSubscribed { file_id, result: Err(_) }
@@ -2000,11 +1986,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let tab = bp.workshop.active_tab;
             let submitted = draw_search_bar(bp, ui, f, x, rw, &mut y, owner, app, active);
             if submitted {
-                bp.workshop.submitted_search = bp.workshop.search_text.trim().to_owned();
-                if tab == WorkshopTab::Browse {
-                    bp.workshop.browse_page = 1;
-                } else {
-                    bp.workshop.sub_page = 1;
+                let search = bp.workshop.search_text.trim().to_owned();
+                if bp.workshop.submitted_search != search {
+                    bp.workshop.submitted_search = search;
+                    // The search field is shared across both tabs.
+                    bp.workshop.clear_catalog_pages();
                 }
                 trigger_catalog_query(bp, f, app, tab);
             }
@@ -2026,6 +2012,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     let chosen = WorkshopSort::ALL[sort_idx];
                     if bp.workshop.sort != chosen {
                         bp.workshop.sort = chosen;
+                        bp.workshop.browse_receipt = CatalogReceipt::default();
+                        bp.workshop.browse_items.clear();
+                        bp.workshop.browse_total = 0;
                         bp.workshop.browse_page = 1;
                         trigger_catalog_query(bp, f, app, WorkshopTab::Browse);
                         ui.ctx().request_repaint();
@@ -2035,29 +2024,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 
             // Auto-fetch once when entering Browse or Subscribed online.
             let needs_load = if tab == WorkshopTab::Browse {
-                !bp.workshop.browse_loaded && !bp.workshop.browse_loading
+                bp.workshop.browse_receipt.needs_initial_load()
             } else {
-                !bp.workshop.sub_loaded && !bp.workshop.sub_loading
+                bp.workshop.sub_receipt.needs_initial_load()
             };
             if online && needs_load {
                 trigger_catalog_query(bp, f, app, tab);
             }
 
-            let (loading, total, page_num, entries) = if tab == WorkshopTab::Browse {
-                (
-                    bp.workshop.browse_loading,
-                    bp.workshop.browse_total,
-                    bp.workshop.browse_page.max(1),
-                    bp.workshop.browse_items.clone(),
-                )
+            let (receipt, total, entries) = if tab == WorkshopTab::Browse {
+                (&bp.workshop.browse_receipt, bp.workshop.browse_total, bp.workshop.browse_items.clone())
             } else {
-                (
-                    bp.workshop.sub_loading,
-                    bp.workshop.sub_total,
-                    bp.workshop.sub_page.max(1),
-                    bp.workshop.sub_items.clone(),
-                )
+                (&bp.workshop.sub_receipt, bp.workshop.sub_total, bp.workshop.sub_items.clone())
             };
+            let (loading, failed, shown_page) = (receipt.loading(), receipt.failed(), receipt.shown_page());
+            // Only a successful receipt owns visible rows, the pager and the return anchor.
+            let page_num = shown_page.unwrap_or(1);
 
             // On the Subscribed tab the service remains authoritative. Let a
             // user open every local installation even when the service is offline.
@@ -2074,7 +2056,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 }
             }
             let mut reveal = None;
-            if !(loading && entries.is_empty())
+            if !loading && shown_page.is_some()
                 && let Some((saved_tab, saved_page, anchor)) = bp.workshop.catalog_return.take()
                 && (saved_tab, saved_page, anchor.owner, anchor.app) == (tab, page_num, owner, app)
             {
@@ -2086,11 +2068,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 bp.preferred = Some(focus);
                 reveal = target;
             }
-            if loading && entries.is_empty() {
+            if failed {
+                caption(ui, f, &mut y, &format!("{} · {}", t!("Last Workshop check failed."), t!("Refresh")));
+            } else if loading {
                 caption(ui, f, &mut y, t!("Loading…"));
-            } else if entries.is_empty() {
-                let empty_msg = if tab == WorkshopTab::Subscribed && !bp.workshop.sub_loaded {
-                    t!("Subscription unknown")
+            }
+            if entries.is_empty() {
+                if loading || failed {
+                    return y - top + 24.0 * s;
+                }
+                let empty_msg = if shown_page.is_none() {
+                    if tab == WorkshopTab::Subscribed { t!("Subscription unknown") } else { t!("No cached Workshop records.") }
                 } else if tab == WorkshopTab::Subscribed {
                     t!("You're not subscribed to any Workshop items for this game.")
                 } else {
@@ -2122,7 +2110,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         bp.scroller("page").reveal(y - top, y - top + bounds.height(), f.view.height(), 12.0 * s);
                     }
                     let hit = ws_row(bp, ui, f, row_id, bounds, icons::CUBE, &label, &hint, QaAction::Item);
-                    if hit.activated && active && !bp.workshop.search_osk_open {
+                    if hit.activated && active && !loading && !bp.workshop.search_osk_open {
                         activated_id = Some(entry.id);
                     }
                     y += row_h + (10.0 * s).max(6.0);
@@ -2141,18 +2129,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                             prev_id,
                             Some(icons::CARET_LEFT),
                             t!("Previous"),
-                            if page_num > 1 && online { paint::Kind::Secondary } else { paint::Kind::Muted },
+                            if page_num > 1 && online && !loading { paint::Kind::Secondary } else { paint::Kind::Muted },
                             QaAction::PreviousPage,
                         ),
                         (
                             next_id,
                             Some(icons::CARET_RIGHT),
                             t!("Next"),
-                            if page_num < pages && online { paint::Kind::Secondary } else { paint::Kind::Muted },
+                            if page_num < pages && online && !loading { paint::Kind::Secondary } else { paint::Kind::Muted },
                             QaAction::NextPage,
                         ),
                     ];
-                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && online && activated_id.is_none() {
+                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && online && !loading && activated_id.is_none() {
                         let next_page = if dir == 0 && page_num > 1 {
                             Some(page_num - 1)
                         } else if dir == 1 && page_num < pages {
@@ -3594,7 +3582,7 @@ mod tests {
         // Browse tab emits standard query_type; Subscribed emits WORKSHOP_QUERY_SUBSCRIBED.
         let browse_cmd = h.build_query_command(620, WorkshopTab::Browse, "english").unwrap();
         let browse_req = match browse_cmd {
-            Command::WorkshopQuery { request_id, app_id, query_type, search, .. } => {
+            Command::QueryNativeWorkshop { request_id, app_id, query_type, search, .. } => {
                 assert_eq!(app_id, 620);
                 assert_eq!(query_type, 3);
                 assert_eq!(search, "portal");
@@ -3604,7 +3592,7 @@ mod tests {
         };
         let sub_cmd = h.build_query_command(620, WorkshopTab::Subscribed, "english").unwrap();
         let sub_req = match sub_cmd {
-            Command::WorkshopQuery { request_id, app_id, query_type, .. } => {
+            Command::QueryNativeWorkshop { request_id, app_id, query_type, .. } => {
                 assert_eq!(app_id, 620);
                 assert_eq!(query_type, client::workshop::WORKSHOP_QUERY_SUBSCRIBED);
                 request_id
@@ -3628,11 +3616,30 @@ mod tests {
         };
         h.event(&Event::WorkshopResults { request_id: browse_req, total: 1, items: vec![sample.clone()] });
         assert_eq!(h.browse_items.len(), 1);
-        assert!(!h.browse_loading && h.browse_loaded);
+        assert!(!h.browse_receipt.loading());
+        assert_eq!(h.browse_receipt.shown_page(), Some(1));
 
         h.event(&Event::WorkshopResults { request_id: sub_req, total: 1, items: vec![sample] });
         assert_eq!(h.sub_items.len(), 1);
         assert_eq!(h.is_subscribed_in_view(620, 777), Some(true));
+
+        // A failed page keeps the last successful page; a late result cannot
+        // overwrite either the retained rows or a later locale.
+        h.browse_page = 2;
+        let Some(Command::QueryNativeWorkshop { request_id: second, .. }) =
+            h.build_query_command(620, WorkshopTab::Browse, "english") else { panic!("missing page 2") };
+        assert_eq!(h.browse_receipt.shown_page(), Some(1));
+        h.event(&Event::WorkshopQueryFailed { request_id: second, error: "offline".into() });
+        h.event(&Event::WorkshopResults { request_id: second, total: 0, items: vec![] });
+        assert!(h.browse_receipt.failed() && !h.browse_receipt.needs_initial_load());
+        assert_eq!(h.browse_items[0].id, 777);
+        let Some(Command::QueryNativeWorkshop { request_id: retry, page: 2, .. }) =
+            h.build_query_command(620, WorkshopTab::Browse, "english") else { panic!("retry lost requested page") };
+        h.set_language("schinese");
+        h.event(&Event::WorkshopResults { request_id: retry, total: 2, items: vec![] });
+        assert_eq!(h.browse_total, 0);
+        assert!(h.browse_items.is_empty() && h.browse_receipt.needs_initial_load());
+        assert!(h.sub_items.is_empty() && h.sub_receipt.needs_initial_load());
 
         // Switching to another app resets catalog state cleanly.
         h.reset_catalog_for_app(440);
