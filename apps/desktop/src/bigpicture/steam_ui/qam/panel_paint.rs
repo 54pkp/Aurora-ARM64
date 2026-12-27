@@ -1599,10 +1599,88 @@ pub fn paint_qam_dropdown_overlay(
     list_rect
 }
 
-/// Paint the Performance tab battery hero (`电量充满` / `%` + optional wattage readout).
-///
-/// Wattage belongs ONLY inside the QAM Performance tab — never on the default top bar
-/// or Quick Settings main controls.
+/// The resolved battery ink shared by the live read-only row and the QAM painter.
+/// This does not own hardware sampling, focus, or tooltip input.
+pub(crate) struct BatterySummary<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) level: Option<f32>,
+    pub(crate) fill: Color32,
+    pub(crate) ink: Color32,
+    pub(crate) lightning: bool,
+}
+
+pub(crate) fn paint_battery_summary(
+    p: &Painter,
+    row_rect: Rect,
+    content_span_x: Rangef,
+    scale: f32,
+    state: &BatterySummary<'_>,
+) {
+    let clip = row_rect.intersect(p.clip_rect());
+    let span = content_span_x.span();
+    if !clip.is_positive() || !span.is_finite() || span <= 0.0 {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let u = s.min(row_rect.height() / 60.0);
+    let sp = p.with_clip_rect(clip);
+    // Align on the same divider even though the live and reference hosts
+    // give this summary different row heights. Official 1080p: icon
+    // is 24x40 CSS including tip, with a 36 CSS regular-weight status.
+    let bat_w = (23.8 * u).min(span * 0.23);
+    let bat_h = 37.0 * u;
+    let bat_x = content_span_x.min;
+    let bat_y = row_rect.bottom() - 47.0 * u;
+    let tip = Rect::from_min_size(
+        pos2(bat_x + bat_w * 0.32, bat_y - 3.0 * u),
+        vec2(bat_w * 0.36, 3.0 * u),
+    );
+    sp.rect_filled(tip, 0.0, QamPalette::WHITE);
+    let body = Rect::from_min_size(pos2(bat_x, bat_y), vec2(bat_w, bat_h));
+    let rim = (1.8 * u).min(bat_w * 0.22);
+    sp.rect_stroke(
+        body,
+        CornerRadius::same(1),
+        Stroke::new(rim, QamPalette::WHITE),
+        StrokeKind::Inside,
+    );
+
+    let well = body.shrink(rim + 1.9 * u);
+    if well.is_positive() {
+        let level = state.level.unwrap_or(0.0).clamp(0.0, 1.0);
+        if level > 0.0 {
+            let fill_top = well.bottom() - level * well.height();
+            sp.rect_filled(
+                Rect::from_min_max(pos2(well.left(), fill_top), well.max),
+                0.0,
+                state.fill,
+            );
+        }
+        if state.lightning && bat_h >= 17.0 && well.width() >= 10.4 * u {
+            let c = well.center() + vec2(0.0, -1.8 * u);
+            poly(&sp, vec![c + vec2(0.4, -7.0) * u, c + vec2(-5.2, 0.2) * u, c + vec2(1.0, 0.2) * u], QamPalette::WHITE);
+            poly(&sp, vec![c + vec2(-0.4, 7.0) * u, c + vec2(5.2, -0.2) * u, c + vec2(-1.0, -0.2) * u], QamPalette::WHITE);
+        }
+    }
+
+    let text_x = body.right() + (6.5 * u).min(span * 0.07);
+    let width = (content_span_x.max - text_x).max(0.0);
+    if width > 0.0 {
+        let measure = sp.layout_no_wrap(state.label.to_owned(), font_regular(36.0 * u), state.ink);
+        let fit = ((width - 0.5 * u).max(0.0) / measure.size().x.max(1.0)).min(1.0);
+        let galley = if fit < 1.0 {
+            sp.layout_no_wrap(state.label.to_owned(), font_regular(36.0 * u * fit), state.ink)
+        } else {
+            measure
+        };
+        let text_y = body.center().y + u;
+        sp.galley(pos2(text_x, text_y - galley.size().y * 0.5), galley, state.ink);
+    }
+    paint_row_separator(p, content_span_x, row_rect.bottom(), s);
+}
+
+/// Paint the single primary Performance battery status. The existing caller
+/// still supplies non-primary diagnostics for compatibility.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_qam_battery_hero(
     p: &Painter,
@@ -1612,7 +1690,7 @@ pub fn paint_qam_battery_hero(
     charging: bool,
     full: bool,
     status_text: &str,
-    wattage_detail: Option<&str>,
+    _wattage_detail: Option<&str>,
     focused: bool,
     scale: f32,
 ) {
@@ -1621,69 +1699,26 @@ pub fn paint_qam_battery_hero(
     if !clip.is_positive() {
         return;
     }
-    let sp = p.with_clip_rect(clip);
     if focused {
-        sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+        p.with_clip_rect(clip)
+            .rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
     }
 
-    // Battery outline calibrated to qam.performance.default.png (`white_shell 1519..1552 x 162..218`,
-    // `green 1525..1546 x 171..213`, tip `0.36 * bat_w`, rim `1.8 CSS`, `1.9 CSS` inner dark gap).
-    let bat_w = 23.8 * s;
-    let bat_h = 37.0 * s;
-    let bat_x = content_span_x.min;
-    let bat_y = row_rect.top() + 13.0 * s;
-    let tip = Rect::from_min_size(
-        pos2(bat_x + bat_w * 0.32, bat_y - 3.0 * s),
-        vec2(bat_w * 0.36, 3.0 * s),
-    );
-    sp.rect_filled(tip, 0.0, QamPalette::WHITE);
-    let body = Rect::from_min_size(pos2(bat_x, bat_y), vec2(bat_w, bat_h));
-    let rim = (1.8 * s).max(1.0);
-    sp.rect_stroke(body, CornerRadius::same(1), Stroke::new(rim, QamPalette::WHITE), StrokeKind::Inside);
-
-    let level = if full {
-        1.0
-    } else {
-        percent.map_or(0.0, |v| f32::from(v.min(100)) / 100.0)
-    };
-    let fill_color = if percent.is_some_and(|v| v <= 15) && !charging && !full {
+    let level = percent.map(|v| f32::from(v.min(100)) / 100.0).or(full.then_some(1.0));
+    let fill = if percent.is_some_and(|v| v <= 15) && !charging && !full {
         QamPalette::DANGER_RED
     } else if full || charging {
         QamPalette::BATTERY_GREEN
     } else {
         QamPalette::WHITE
     };
-    let well = body.shrink(rim + 1.9 * s);
-    if level > 0.0 && well.is_positive() {
-        let fill_top = well.bottom() - level * well.height();
-        sp.rect_filled(Rect::from_min_max(pos2(well.left(), fill_top), well.max), 0.0, fill_color);
-    }
-    if full || charging {
-        // Sharp lightning bolt positioned at golden y=179..199 inside the green battery well.
-        let c = well.center() + vec2(0.0, -1.8 * s);
-        poly(&sp, vec![c + vec2(0.4, -7.0) * s, c + vec2(-5.2, 0.2) * s, c + vec2(1.0, 0.2) * s], QamPalette::WHITE);
-        poly(&sp, vec![c + vec2(-0.4, 7.0) * s, c + vec2(5.2, -0.2) * s, c + vec2(-1.0, -0.2) * s], QamPalette::WHITE);
-    }
-
-    // DOM JSON: `div [94, 84, 144, 30]` -> `94 - 64 = 30.0 CSS` (`x=1568px`, `y=172..220` @ 1.42x).
-    let text_x = content_span_x.min + 30.3 * s;
-    sp.text(
-        pos2(text_x, body.center().y + 1.0 * s - if wattage_detail.is_some() { 6.0 * s } else { 0.0 }),
-        Align2::LEFT_CENTER,
-        status_text,
-        font_regular(36.0 * s),
-        QamPalette::WHITE,
+    paint_battery_summary(
+        p,
+        row_rect,
+        content_span_x,
+        s,
+        &BatterySummary { label: status_text, level, fill, ink: QamPalette::WHITE, lightning: full || charging },
     );
-    if let Some(detail) = wattage_detail.filter(|d| !d.is_empty()) {
-        sp.text(
-            pos2(text_x, body.bottom() + 2.0 * s),
-            Align2::LEFT_TOP,
-            detail,
-            font_regular(12.0 * s),
-            QamPalette::FIELD_SUBTEXT_INK,
-        );
-    }
-    paint_row_separator(p, content_span_x, row_rect.bottom(), s);
 }
 
 /// Paint an extra key/value or button row in the scrollable Odin 3 hardware section.
@@ -1789,7 +1824,7 @@ pub struct PerformanceView<'a> {
     pub battery_charging: bool,
     pub battery_full: bool,
     pub battery_status: &'a str,
-    /// Wattage/thermal detail (ONLY displayed inside QAM Performance tab).
+    /// Host diagnostic data; not painted as a primary battery row.
     pub wattage_detail: Option<&'a str>,
     pub battery_focused: bool,
     pub overlay_label: &'a str,
@@ -2652,9 +2687,8 @@ fn paint_performance_body(
     // Allow 1 CSS px bottom border to snap cleanly onto row_rect.bottom() without exceeding viewport.
     let row_clip = |c: Rect| row_border_paint_clip(c, viewport, p.clip_rect(), s);
 
-    // 1. Battery summary hero (`y=64..124 CSS`, separator at `124 CSS` -> `232..233px`,
-    //    with optional wattage/thermal readout — ONLY in Performance tab).
-    let bat_h = if v.wattage_detail.is_some() { 68.0 } else { 60.0 } * s;
+    // 1. Battery summary hero (`y=64..124 CSS`); diagnostics never move the level rail.
+    let bat_h = 60.0 * s;
     let bat_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + bat_h));
     match row_clip_decision(bat_row, viewport, allow_partial) {
         RowVisibility::Paint(c) => {
@@ -2980,6 +3014,34 @@ mod tests {
                 hardware_heading: (!extra.is_empty()).then_some("设备"),
                 extra_rows: extra,
             }),
+        }
+    }
+
+    #[test]
+    fn w06_battery_summary_fixture_diagnostics_do_not_move_or_paint_ink() {
+        let ctx = egui::Context::default();
+        let pane = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0));
+        let row = Rect::from_min_size(pos2(0.0, 15.0), vec2(300.0, 60.0));
+        let mut previous = None;
+        for detail in [None, Some("4.2 W · 31 C")] {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(pane), ..Default::default() },
+                |ui| paint_qam_battery_hero(
+                    ui.painter(), row, Rangef::new(16.0, 286.0), Some(100),
+                    false, true, "Full", detail, false, 1.0,
+                ),
+            );
+            out.textures_delta.clear();
+            let text: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
+                Shape::Text(t) => Some((t.galley.text(), t.pos)),
+                _ => None,
+            }).collect();
+            assert_eq!(text.len(), 1);
+            assert_eq!(text[0].0, "Full");
+            if let Some(pos) = previous {
+                assert_eq!(text[0].1, pos);
+            }
+            previous = Some(text[0].1);
         }
     }
 

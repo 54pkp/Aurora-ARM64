@@ -1,6 +1,6 @@
-//! First M4 Performance slice: show the existing read-only thermal snapshot.
+//! Native QAM Performance read-only summary and diagnostic painters.
 
-use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, Ui, pos2};
+use egui::{Align2, Color32, Painter, Pos2, Rangef, Rect, Ui, pos2};
 use i18n::t;
 use ui::{icons, widgets as w};
 
@@ -11,6 +11,7 @@ use super::super::super::{
     steam_skin::{SpMetrics, SpPalette, SpTypography},
     steam_skin_panels::{SteamSkinPalette, paint_qam_focused_surface},
 };
+use super::panel_paint::{BatterySummary, QamPalette, paint_battery_summary};
 use super::super::primitives;
 
 #[derive(Debug)]
@@ -85,8 +86,11 @@ pub(crate) struct BatteryHero<'a> {
     pub full: bool,
     pub charging: bool,
     pub fault: bool,
+    /// Kept for host compatibility; the host owns the existing detail tooltip.
+    #[allow(dead_code)]
     pub detail: &'a str,
-    /// Prioritize the complete power/temperature pair when the full battery status will not fit.
+    /// Compatibility with the host's previous compact telemetry readback.
+    #[allow(dead_code)]
     pub compact_detail: Option<&'a str>,
 }
 
@@ -109,11 +113,15 @@ impl BatteryHero<'_> {
         let color = if self.fault || low {
             SpPalette::DESTRUCTIVE_RED
         } else if full || self.charging {
-            SpPalette::FRIEND_IN_GAME
+            QamPalette::BATTERY_GREEN
         } else {
-            SpPalette::HIGH_EMPHASIS
+            QamPalette::WHITE
         };
-        let fraction = percent.map(|p| f32::from(p) * 0.01).or(full.then_some(1.0));
+        let fraction = if self.fault {
+            None
+        } else {
+            percent.map(|p| f32::from(p) * 0.01).or(full.then_some(1.0))
+        };
         (primary, fraction, color, (full || self.charging) && !self.fault)
     }
 }
@@ -138,86 +146,21 @@ pub(crate) fn draw_battery_hero(
         paint_qam_focused_surface(&p, rect, egui::CornerRadius::ZERO, s);
     }
     let (primary, fraction, fill, charging) = model.visual();
-    // o-70 measured a 43x76px battery outline (including its tip) in
-    // the 510px body; R10 painted 27x49px. Interpolate only the ink in
-    // this QAM row. A compact or zoomed pane keeps the original fit.
-    let native_mix = ((rect.width() / (300.0 * s) - 1.0) / 0.135).clamp(0.0, 1.0);
-    let outer_pad = ((7.0 - 5.5 * native_mix) * s).min(rect.width() * 0.10);
-    let width = ((18.0 + 10.5 * native_mix) * s).min(rect.width() * 0.18);
-    let height = ((30.0 + 18.0 * native_mix) * s).min(rect.height() * (0.58 + 0.18 * native_mix));
-    let tip_h = (2.5 * s).min(height * 0.24);
-    let lift = ((1.0 - 8.0 * native_mix) * s).max((height - rect.height()) * 0.5 + tip_h);
-    let icon = Rect::from_center_size(
-        pos2(rect.left() + outer_pad + width * 0.5, rect.center().y + lift),
-        egui::vec2(width, height),
-    );
-    let rim = ((1.25 + 0.85 * native_mix) * s).min(width.min(height) * 0.18);
-    p.rect_stroke(icon, 1.0, Stroke::new(rim, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
-    let tip = Rect::from_center_size(
-        pos2(icon.center().x, icon.top() - (1.25 * s).min(height * 0.12)),
-        egui::vec2(width * 0.45, tip_h),
-    );
-    p.rect_filled(tip, 0.0, SpPalette::HIGH_EMPHASIS);
-    let well = icon.shrink(2.0 * rim);
-    if let Some(level) = fraction.filter(|&level| level > 0.0) {
-        let top = well.bottom() - level * well.height();
-        p.rect_filled(
-            Rect::from_min_max(pos2(well.left(), top), well.max),
-            0.0,
-            fill,
-        );
-    }
-    if charging && height >= 17.0 {
-        let c = icon.center();
-        let line = Stroke::new(1.25 * s, SpPalette::FOCUS_INK);
-        p.line(
-            vec![
-                c + egui::vec2(2.5, -6.0) * s,
-                c + egui::vec2(-2.5, 0.0) * s,
-                c + egui::vec2(2.0, 0.0) * s,
-                c + egui::vec2(-2.5, 6.0) * s,
-            ],
-            line,
-        );
-    }
-    let x = icon.right() + ((11.0 + 2.5 * native_mix) * s).min(rect.width() * 0.1);
-    let w = (rect.right() - outer_pad - x).max(1.0);
-    let title_y = rect.top() + (5.0 - 3.0 * native_mix) * s;
-    let detail_y = rect.top() + (43.0 + 6.0 * native_mix) * s;
     let ink = if model.fault || model.percent.is_some_and(|p| p <= 15) {
         SpPalette::DESTRUCTIVE_RED
     } else {
-        SpPalette::HIGH_EMPHASIS
+        QamPalette::WHITE
     };
-    let mut title_size = (28.0 + 12.0 * native_mix) * s;
-    if native_mix > 0.0 {
-        // Fit localized status text without trading away the real readback
-        // below it (percent, charge state and reported temperature).
-        let title = p.layout_no_wrap(primary.clone(), w::font_medium(title_size), ink);
-        let fit = (w / title.size().x.max(1.0))
-            .min((detail_y - title_y - s).max(1.0) / title.size().y.max(1.0))
-            .min(1.0);
-        title_size = (title_size * fit).max(28.0 * s);
-    }
-    paint::line(
-        &p, pos2(x, title_y), Align2::LEFT_TOP, &primary,
-        w::font_medium(title_size), ink, w,
+    // DrawerRows already insets the content rect. Don't add a second left pad,
+    // move any host target, or paint a diagnostics line in the main view.
+    let ancestor = clip.intersect(ui.clip_rect());
+    paint_battery_summary(
+        &ui.painter().with_clip_rect(ancestor),
+        rect,
+        Rangef::new(rect.left(), rect.right()),
+        s,
+        &BatterySummary { label: &primary, level: fraction, fill, ink, lightning: charging },
     );
-    if model.detail != primary {
-        let font = w::font(13.0 * s);
-        let color = SpPalette::GREYNEUTRAL_12;
-        let full = p.layout_no_wrap(model.detail.to_owned(), font.clone(), color);
-        if full.size().x > w && let Some(metrics) = model.compact_detail {
-            // Both measurements and their no-break units stay in one galley.
-            let compact = p.layout_no_wrap(metrics.to_owned(), font, color);
-            let fit = (w / compact.size().x.max(1.0)).min(1.0);
-            let line = p.layout_no_wrap(metrics.to_owned(), w::font(13.0 * s * fit), color);
-            p.galley(pos2(x, detail_y), line, color);
-        } else {
-            paint::line(&p, pos2(x, detail_y), Align2::LEFT_TOP, model.detail, font, color, w);
-        }
-    }
-    p.hline(rect.x_range(), rect.bottom() - 0.5 * s, Stroke::new(s, SpPalette::FIELD_SEPARATOR));
 }
 
 /// Read-only row kinds, using existing resolved host values and stable host IDs.
@@ -557,69 +500,38 @@ mod tests {
     }
 
     #[test]
-    fn w13_battery_hero_paints_real_summary_and_secondary_readback_without_clipping() {
-        let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 680.0));
-        let pane = Rect::from_min_size(Pos2::new(290.0, 90.0), vec2(450.0, 99.0));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            draw_battery_hero(ui, pane, pane, 1.5, false, &BatteryHero {
-                percent: Some(100), full: true, charging: false, fault: false, detail: "100%  35 C", compact_detail: None,
-            });
-        });
-        out.textures_delta.clear();
-        let mut labels = Vec::new();
-        for s in &out.shapes {
-            if let Shape::Text(sh) = &s.shape {
-                labels.push(sh.galley.text());
-                assert!(s.clip_rect.expand(0.01).contains_rect(Rect::from_min_size(sh.pos, sh.galley.size())));
-            }
-        }
-        assert!(labels.contains(&t!("Fully charged")));
-        assert!(labels.contains(&"100%  35 C"));
-        assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(shape) if shape.fill == SpPalette::FRIEND_IN_GAME)));
-    }
-
-    #[test]
-    fn w22_qam_battery_hero_scales_ink_without_reflow_or_losing_readback() {
-        let s = 1.495;
+    fn w06_battery_summary_matches_scale_and_keeps_diagnostics_out_of_primary() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let status = "100%  35 C";
-        for (width, is_wide) in [(509.2, true), (300.0 * s, false), (155.0, false)] {
-            let rect = Rect::from_min_size(pos2(1380.4, 224.51), vec2(width, 66.0 * s));
+        for width in [382.0, 155.0] {
             let ctx = egui::Context::default();
+            let scale = 1.42;
+            let pane = Rect::from_min_size(pos2(1518.0, 141.0), vec2(width, 66.0 * scale));
+            let diagnostic = "100% · 4.2 W · 35 C";
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                draw_battery_hero(ui, rect, rect, s, false, &BatteryHero {
-                    percent: Some(100), full: true, charging: false, fault: false, detail: status, compact_detail: None,
+                draw_battery_hero(ui, pane, pane, scale, false, &BatteryHero {
+                    percent: Some(100), full: true, charging: false, fault: false,
+                    detail: diagnostic, compact_detail: Some("4.2 W · 35 C"),
                 });
             });
             out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|item| has_full_visible_text(
+                &item.shape, item.clip_rect.expand(0.01), t!("Fully charged"),
+            )));
             let shell = out.shapes.iter().find_map(|entry| match &entry.shape {
-                Shape::Rect(r) if r.stroke.color == SpPalette::HIGH_EMPHASIS => Some(r.rect),
+                Shape::Rect(r) if r.stroke.color == QamPalette::WHITE => Some(r.rect),
                 _ => None,
-            }).expect("read-only battery shell painted");
-            let tip = out.shapes.iter().find_map(|entry| match &entry.shape {
-                Shape::Rect(r) if r.fill == SpPalette::HIGH_EMPHASIS && r.rect.bottom() <= shell.top() + 0.01 => Some(r.rect),
-                _ => None,
-            }).expect("battery tip preserved");
-            let icon = shell.union(tip);
-            assert!(rect.expand(0.01).contains_rect(icon));
-            let text = |label| out.shapes.iter().find_map(|entry| match &entry.shape {
-                Shape::Text(t) if t.galley.text() == label => Some(Rect::from_min_size(t.pos, t.galley.size())),
-                _ => None,
-            }).expect("real charge status and secondary readback remain visible");
-            let primary = text(t!("Fully charged"));
-            let secondary = text(status);
-            assert!(rect.expand(0.01).contains_rect(primary));
-            assert!(rect.expand(0.01).contains_rect(secondary));
-            assert!(primary.bottom() <= secondary.top() + 0.01);
-            if is_wide {
-                assert!((41.0..=44.5).contains(&icon.width()));
-                assert!((73.0..=77.0).contains(&icon.height()));
-                assert!(primary.height() >= 51.0);
-            } else {
-                assert!((icon.width() - 18.0 * s).abs() < 0.01);
-                assert!((icon.height() - 32.5 * s).abs() < 0.01);
+            }).expect("real battery shell");
+            assert!((shell.left() - pane.left()).abs() < 0.01);
+            assert!((shell.width() - 23.8 * scale).abs() < 0.01);
+            assert!((shell.height() - 37.0 * scale).abs() < 0.01);
+            for entry in &out.shapes {
+                if let Shape::Text(text) = &entry.shape {
+                    assert!(!text.galley.text().contains("35 C"));
+                    assert!(!text.galley.text().contains("4.2 W"));
+                }
             }
+            assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+                Shape::Rect(r) if r.fill == QamPalette::BATTERY_GREEN)));
         }
     }
 
@@ -638,35 +550,26 @@ mod tests {
     }
 
     #[test]
-    fn narrow_qam_hero_keeps_live_watts_and_pack_temperature_together() {
-        let ctx = egui::Context::default();
+    fn w06_battery_summary_keeps_unknown_and_fault_visible_without_fake_fill() {
         let pane = Rect::from_min_size(Pos2::ZERO, vec2(155.0, 70.0));
-        let pair = "↑7.4\u{00a0}W · 32.1\u{00a0}°C";
-        let detail = format!("80% · {} · {pair} · 2h 05m", t!("Charging"));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(pane), ..Default::default() }, |ui| {
-            draw_battery_hero(ui, pane, pane, 1.0, false, &BatteryHero {
-                percent: Some(80), full: false, charging: true, fault: false,
-                detail: &detail, compact_detail: Some(pair),
+        for (percent, fault, expected) in [
+            (None, false, t!("Unavailable")),
+            (Some(100), true, t!("Battery fault")),
+        ] {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(pane), ..Default::default() }, |ui| {
+                draw_battery_hero(ui, pane, pane, 1.0, false, &BatteryHero {
+                    percent, full: fault, charging: false, fault, detail: "Details",
+                    compact_detail: None,
+                });
             });
-        });
-        out.textures_delta.clear();
-        assert!(out.shapes.iter().any(|item| has_full_visible_text(&item.shape, item.clip_rect, pair)));
-    }
-
-    #[test]
-    fn narrow_full_battery_hero_keeps_external_input_and_temperature_visible() {
-        let ctx = egui::Context::default();
-        let pane = Rect::from_min_size(Pos2::ZERO, vec2(155.0, 70.0));
-        let pair = "4.9\u{00a0}W · 32.0\u{00a0}°C";
-        let detail = format!("100% · {} · {pair}", t!("Fully charged"));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(pane), ..Default::default() }, |ui| {
-            draw_battery_hero(ui, pane, pane, 1.0, false, &BatteryHero {
-                percent: Some(100), full: true, charging: false, fault: false,
-                detail: &detail, compact_detail: Some(pair),
-            });
-        });
-        out.textures_delta.clear();
-        assert!(out.shapes.iter().any(|item| has_full_visible_text(&item.shape, item.clip_rect, pair)));
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|item| has_full_visible_text(
+                &item.shape, item.clip_rect.expand(0.01), expected,
+            )));
+            assert!(!out.shapes.iter().any(|entry| matches!(&entry.shape,
+                Shape::Rect(r) if r.fill == QamPalette::BATTERY_GREEN)));
+        }
     }
 
     #[test]
