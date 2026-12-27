@@ -527,6 +527,7 @@ pub struct BigPicture {
     /// Draft text belongs to one signed-in user and conversation.
     drafts: chat_drafts::Drafts,
     chat_navigation_notice: Option<String>,
+    root_view_scale_initialized: bool,
     chat_input_blocked: bool,
     pub(crate) chat_layout_cache: Option<ChatLayoutCache>,
     /// Background art: current & outgoing game with crossfade start time.
@@ -3017,6 +3018,31 @@ impl BigPicture {
             self.device = Device::Pad;
         }
         self.pads = count;
+    }
+
+    /// The first ROOT logic pass reads the existing persisted view preference
+    /// before any viewport/UI scale calculation, without modifying text scale T.
+    pub(crate) fn initialize_root_view_scale(&mut self, prefs: &mut crate::app::Prefs) {
+        #[cfg(not(test))]
+        self.apply_initial_root_view_scale(prefs, system::display_ergonomics::read_view_scale_preference);
+        #[cfg(test)]
+        self.apply_initial_root_view_scale(prefs, |manual| {
+            system::display_ergonomics::ViewScalePreference::from_manual(manual)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid fixture view scale"))
+        });
+    }
+
+    fn apply_initial_root_view_scale(
+        &mut self, prefs: &mut crate::app::Prefs,
+        read: impl FnOnce(f32) -> std::io::Result<system::display_ergonomics::ViewScalePreference>,
+    ) -> bool {
+        if std::mem::replace(&mut self.root_view_scale_initialized, true) {
+            return false;
+        }
+        // Invalid/corrupt read never overwrites the live/manual legacy preference.
+        let Ok(mode) = read(prefs.bigpicture_scale) else { return false; };
+        prefs.bigpicture_scale = mode.effective_multiplier();
+        true
     }
 
     pub(crate) fn compute_scale(&self, ctx: &egui::Context, screen: Rect, user: f32) -> f32 {
@@ -6755,6 +6781,35 @@ mod layout_tests {
             assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w11_initial_root_view_read_applies_persisted_v_once_without_changing_t() {
+        use system::display_ergonomics::ViewScalePreference as V;
+        let mut bp = BigPicture::default();
+        let mut prefs = crate::app::Prefs::default();
+        prefs.bigpicture_scale = 0.85;
+        let cfg = system::accessibility::AccessibilityConfig {
+            ui_view_scale: Some(V::Auto { restore: 1.25 }), ui_text_scale_pct: 150, ..Default::default()
+        };
+        bp.settings.set_accessibility_for_test(cfg.clone());
+        assert!(bp.apply_initial_root_view_scale(&mut prefs, |legacy| {
+            assert_eq!(legacy, 0.85);
+            Ok(V::Auto { restore: 1.25 })
+        }));
+        assert_eq!(prefs.bigpicture_scale, 1.0);
+        assert_eq!(bp.settings.ensure_accessibility_loaded().ui_text_scale_pct, 150);
+        assert_eq!(bp.settings.cached_view_scale_preference(prefs.bigpicture_scale), Some(V::Auto { restore: 1.25 }));
+        prefs.bigpicture_scale = 1.15; // a later user choice must not be overwritten
+        assert!(!bp.apply_initial_root_view_scale(&mut prefs, |_| panic!("must not reread after initialization")));
+        assert_eq!(prefs.bigpicture_scale, 1.15);
+
+        let mut bad = BigPicture::default();
+        assert!(!bad.apply_initial_root_view_scale(&mut prefs, |_| Err(std::io::ErrorKind::InvalidData.into())));
+        assert_eq!(prefs.bigpicture_scale, 1.15);
+        let mut saved = BigPicture::default();
+        assert!(saved.apply_initial_root_view_scale(&mut prefs, |_| Ok(V::Manual(1.5))));
+        assert_eq!(prefs.bigpicture_scale, 1.5);
     }
 
     #[test]

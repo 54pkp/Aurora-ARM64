@@ -742,6 +742,8 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         || SettingsPageLayout::close_display_color_readout(bp)
         || close_network_details(bp) || close_bluetooth_overview(bp)
         || navigate_controller_panel(bp, false) || back_hub(bp) || gap18_inventory::back(bp) || consume_themes_back(bp)
+        || (matches!(bp.page(), Page::Settings)
+            && super::quick_access::steam_offline_switch::cancel_settings_review(bp))
         || back_from_root_body(bp)
 }
 

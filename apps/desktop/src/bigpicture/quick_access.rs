@@ -289,7 +289,6 @@ pub(super) mod steam_offline_switch {
 
     /// To be called by Settings' existing Back coordinator before the root
     /// body/rail fallback, never when a higher-priority modal owns the input.
-    #[allow(dead_code)] // The root settings router is integration-owned.
     pub(crate) fn cancel_settings_review(bp: &mut BigPicture) -> bool {
         let source = SWITCH.with(|slot| {
             let r = slot.borrow().review?;
@@ -311,6 +310,32 @@ pub(super) mod steam_offline_switch {
 
     pub(crate) fn direction(offline: bool) -> &'static str {
         if offline { t!("Go offline") } else { t!("Go online") }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w11_settings_back_cancels_exact_offline_review_before_root_navigation() {
+        for (surface, page, origin, confirm) in [
+            (Surface::Account, settings::ACCOUNT, "acct-offline", "acct-offline-confirm"),
+            (Surface::Internet, settings::INTERNET, "net-offline-mode", "net-offline-confirm"),
+        ] {
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.open(Page::Settings, 1.0);
+            let scope = Scope { owner: 7, page: bp.page_focus_epoch, visit: bp.entered_at.to_bits(), surface };
+            SWITCH.with(|slot| {
+                *slot.borrow_mut() = Transition { review: Some(Review { scope, offline: true, opened: 1.0, last_seen: 1.0 }), ..Default::default() };
+            });
+            bp.focus.current = Some(Id::unique(("bp-set-row", page, confirm)));
+            assert!(settings::consume_active_settings_back(&mut bp));
+            assert_eq!(bp.page(), Page::Settings);
+            assert_eq!(bp.focus.current, Some(Id::unique(("bp-set-row", page, origin))));
+            SWITCH.with(|slot| {
+                let mut tx = slot.borrow_mut();
+                assert!(tx.review.is_none());
+                assert_eq!(tx.take(scope, Some(false), 2.0, true), None);
+                *tx = Transition::default();
+            });
+        }
     }
 
     #[cfg(test)]

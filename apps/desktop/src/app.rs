@@ -5532,6 +5532,9 @@ impl eframe::App for SteamApp {
     /// (minimized or behind a fullscreen game on Wayland). This drives the
     /// in-game overlay and handles the window overlay's shortcut.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if ctx.viewport_id() == egui::ViewportId::ROOT && !self.demo && !self.exiting {
+            self.bigpicture.initialize_root_view_scale(&mut self.prefs);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.consume_resume(ctx) && self.voice_ptt.scope().is_some() {
             self.reset_voice_ptt();
