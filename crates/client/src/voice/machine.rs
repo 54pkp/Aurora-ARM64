@@ -157,7 +157,7 @@ impl Machine {
     pub fn new(me: SteamId, settings: VoiceSettings) -> Self {
         Self {
             me, generation: 0, session: None, highest_epoch: 0, microphone_grant: None,
-            active: None, incoming: Vec::new(), muted: false, deaf: false, ringing: false, settings,
+            active: None, incoming: Vec::new(), muted: true, deaf: false, ringing: false, settings,
         }
     }
 
@@ -223,12 +223,14 @@ impl Machine {
 
     /// The runner captures this scope when scheduling an RPC, timer or engine.
     /// Correlate media notices to that transport before delivery, never stamp an
-    /// unidentified notice with whichever call happens to be current.
+    /// unidentified notice with whichever call happens to be current. A scoped
+    /// SetMuted(false) is reserved for a fresh, explicit microphone confirmation.
     pub fn handle_call(&mut self, scope: VoiceCallScope, input: Input) -> Vec<Action> {
         if self.call_scope() != Some(scope) {
             return Vec::new();
         }
         match input {
+            Input::Op(VoiceOp::SetMuted(false)) => self.grant_microphone(scope),
             Input::Reply(_) | Input::Engine(_) | Input::RingTimeout
             | Input::Notice(Notice::SessionConnected(_) | Notice::Remote { .. }) => self.dispatch(input),
             _ => Vec::new(),
@@ -239,15 +241,17 @@ impl Machine {
         self.microphone_grant.is_some() && self.microphone_grant == self.call_scope()
     }
 
-    /// Call only after fresh, explicit user consent for this exact call.
+    /// Explicitly unmute this exact call after fresh user consent.
     /// Starting the transport and choosing a device are not consent.
     pub fn grant_microphone(&mut self, scope: VoiceCallScope) -> Vec<Action> {
         if self.call_scope() != Some(scope) || self.microphone_grant == Some(scope) {
             return Vec::new();
         }
         self.microphone_grant = Some(scope);
+        self.muted = false;
         let mut out = Vec::new();
         if self.active.as_ref().is_some_and(|a| a.joined) {
+            out.push(Action::Mute(false));
             out.push(Action::Transmit(true));
             self.send_status(&mut out);
         }
@@ -272,7 +276,12 @@ impl Machine {
     }
 
     pub fn muted(&self) -> bool {
-        self.muted
+        self.muted || !self.microphone_authorized()
+    }
+
+    fn reset_microphone(&mut self) {
+        self.muted = true;
+        self.microphone_grant = None;
     }
 
     pub fn deaf(&self) -> bool {
@@ -281,11 +290,17 @@ impl Machine {
 
     /// What the app shows.
     pub fn state(&self) -> VoiceState {
+        let muted = self.muted();
         let call = self.active.as_ref().map(|a| Call {
             target: a.target,
             phase: a.phase,
-            people: a.people.values().cloned().collect(),
-            muted: self.muted,
+            people: a.people.values().cloned().map(|mut person| {
+                if person.steam_id == self.me {
+                    person.muted = muted;
+                }
+                person
+            }).collect(),
+            muted,
             deaf: self.deaf,
             mic_problem: a.no_mic.clone(),
             speaker_problem: a.no_speakers.clone(),
@@ -315,7 +330,7 @@ impl Machine {
                 }
             }
             Input::Disconnected => {
-                self.microphone_grant = None;
+                self.reset_microphone();
                 self.incoming.clear();
                 if self.active.is_some() {
                     self.finish(CallEnd::Failed("The connection to Steam was lost".into()), false, &mut out);
@@ -368,11 +383,17 @@ impl Machine {
                     self.finish(CallEnd::Finished, true, out);
                 }
             }
-            VoiceOp::SetMuted(muted) => {
-                self.muted = muted;
-                out.push(Action::Mute(muted));
+            VoiceOp::SetMuted(true) => {
+                let was_authorized = self.microphone_authorized();
+                self.reset_microphone();
+                if was_authorized {
+                    out.push(Action::Transmit(false));
+                }
+                out.push(Action::Mute(true));
                 self.send_status(out);
             }
+            // An account-scoped or legacy operation cannot reopen a microphone.
+            VoiceOp::SetMuted(false) => {}
             VoiceOp::SetDeaf(deaf) => {
                 self.deaf = deaf;
                 out.push(Action::Deaf(deaf));
@@ -423,6 +444,7 @@ impl Machine {
             self.finish(CallEnd::Finished, true, out);
         }
         self.generation += 1;
+        self.reset_microphone();
         self.active = Some(Active {
             target,
             phase: CallPhase::Connecting,
@@ -458,7 +480,7 @@ impl Machine {
     fn finish(&mut self, why: CallEnd, tell_steam: bool, out: &mut Vec<Action>) {
         let Some(a) = self.active.take() else { return };
         self.generation += 1;
-        self.microphone_grant = None;
+        self.reset_microphone();
         out.push(Action::Transmit(false));
         out.push(Action::StopEngine);
         if tell_steam {
@@ -576,7 +598,11 @@ impl Machine {
                 if !speakers.is_empty() {
                     out.push(Action::Speakers(speakers));
                 }
-                out.push(Action::Transmit(self.microphone_authorized()));
+                let transmit = !self.muted();
+                if transmit {
+                    out.push(Action::Mute(false));
+                }
+                out.push(Action::Transmit(transmit));
                 self.send_status(out);
             }
             Reply::Offer(Err(e)) | Reply::Answered(Err(e)) | Reply::Joined(Err(e)) | Reply::Requested(Err(e)) | Reply::Reported(Err(e)) => self.fail(e, out),
@@ -588,7 +614,7 @@ impl Machine {
             && a.joined
             && let Some(voice_chat) = a.voice_chat
         {
-            out.push(Action::SendStatus { voice_chat, muted: self.muted, deaf: self.deaf, no_mic: a.no_mic.is_some() || !self.microphone_authorized() });
+            out.push(Action::SendStatus { voice_chat, muted: self.muted(), deaf: self.deaf, no_mic: a.no_mic.is_some() || !self.microphone_authorized() });
         }
     }
 
@@ -701,7 +727,6 @@ impl Machine {
                     // Steam moved the channel to a new voice session. This is
                     // a new call generation; it must not inherit mic consent.
                     self.active = None;
-                    self.microphone_grant = None;
                     out.push(Action::Transmit(false));
                     out.push(Action::StopEngine);
                     self.start(target, out);
@@ -765,7 +790,7 @@ mod tests {
         assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 20 }]);
         assert_eq!(reply(&mut m, Reply::Joined(Ok(77))), [Action::Report { voice_chat: 77, session: SESSION }]);
         let a = reply(&mut m, Reply::Reported(Ok(())));
-        assert_eq!(a, [Action::Transmit(false), Action::SendStatus { voice_chat: 77, muted: false, deaf: false, no_mic: true }]);
+        assert_eq!(a, [Action::Transmit(false), Action::SendStatus { voice_chat: 77, muted: true, deaf: false, no_mic: true }]);
         let c = m.state().call.unwrap();
         assert_eq!((c.phase, c.target), (CallPhase::InCall, ROOM));
         assert_eq!(c.people.len(), 1, "you're in it");
@@ -984,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn mute_and_deafen_are_announced_and_carry_over() {
+    fn mute_and_deafen_are_announced_and_the_next_call_is_muted() {
         let mut m = machine();
         in_room(&mut m);
         let a = op(&mut m, VoiceOp::SetMuted(true));
@@ -1000,6 +1025,9 @@ mod tests {
     #[test]
     fn muting_outside_a_call_sends_nothing_to_steam() {
         let mut m = machine();
+        assert!(m.muted());
+        assert!(op(&mut m, VoiceOp::SetMuted(false)).is_empty());
+        assert!(m.muted());
         assert_eq!(op(&mut m, VoiceOp::SetMuted(true)), [Action::Mute(true)]);
     }
 
@@ -1072,7 +1100,7 @@ mod tests {
         link_up(&mut m);
         reply(&mut m, Reply::Joined(Ok(77)));
         let a = reply(&mut m, Reply::Reported(Ok(())));
-        assert!(a.contains(&Action::SendStatus { voice_chat: 77, muted: false, deaf: false, no_mic: true }));
+        assert!(a.contains(&Action::SendStatus { voice_chat: 77, muted: true, deaf: false, no_mic: true }));
         assert_eq!(m.state().call.unwrap().mic_problem.as_deref(), Some("none"));
     }
 
@@ -1099,6 +1127,7 @@ mod tests {
         let first = m.call_scope().unwrap();
         assert!(m.grant_microphone(first).is_empty());
         assert!(m.microphone_authorized());
+        assert!(!m.muted());
 
         let stop = m.bind_session(next);
         assert_eq!(&stop[..2], [Action::Transmit(false), Action::StopEngine]);
@@ -1108,6 +1137,7 @@ mod tests {
         assert_eq!(m.handle_session(next, Input::Op(VoiceOp::CallFriend(FRIEND))), [Action::Connect]);
         let current = m.call_scope().unwrap();
         assert_ne!(current, first);
+        assert!(m.state().call.unwrap().muted);
         assert!(!m.microphone_authorized());
         assert!(m.grant_microphone(first).is_empty());
         assert!(m.handle_session(old, Input::Notice(Notice::CallRequested { voice_chat: 42, from: OTHER })).is_empty());
@@ -1118,6 +1148,18 @@ mod tests {
         assert!(m.handle_call(current, Input::Reply(Reply::Offer(Ok("duplicate".into())))).is_empty());
         assert_eq!(m.call_scope(), Some(current));
         assert!(m.state().incoming.is_empty());
+
+        let switched = VoiceSessionScope { account: OTHER, epoch: 12 };
+        m.grant_microphone(current);
+        assert!(!m.muted());
+        let stop = m.bind_session(switched);
+        assert_eq!(&stop[..2], [Action::Transmit(false), Action::StopEngine]);
+        assert!(m.muted());
+        assert!(!m.microphone_authorized());
+        assert!(m.handle_call(current, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+        m.handle_session(switched, Input::Op(VoiceOp::CallFriend(FRIEND)));
+        assert!(m.state().call.unwrap().muted);
+        assert_eq!(m.call_scope().unwrap().session, switched);
     }
 
     #[test]
@@ -1127,6 +1169,8 @@ mod tests {
         m.bind_session(session);
         m.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 10, room: 20 }));
         let call = m.call_scope().unwrap();
+        assert!(m.state().call.unwrap().muted);
+        assert!(m.handle_session(session, Input::Op(VoiceOp::SetMuted(false))).is_empty());
         assert!(m.handle_call(call, Input::Reply(Reply::Reported(Ok(())))).is_empty(), "unsolicited reply");
         m.handle_call(call, Input::Reply(Reply::Offer(Ok("answer".into()))));
         assert!(m.handle_session(session, Input::Notice(Notice::SessionConnected(SESSION))).is_empty(), "untagged media notice");
@@ -1135,13 +1179,28 @@ mod tests {
         m.handle_call(call, Input::Reply(Reply::Joined(Ok(77))));
         assert_eq!(m.handle_call(call, Input::Reply(Reply::Reported(Ok(())))), [
             Action::Transmit(false),
-            Action::SendStatus { voice_chat: 77, muted: false, deaf: false, no_mic: true },
+            Action::SendStatus { voice_chat: 77, muted: true, deaf: false, no_mic: true },
         ]);
+        assert!(m.state().call.unwrap().people.iter().find(|p| p.steam_id == ME_ID).unwrap().muted);
+        assert!(m.handle_session(session, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+        assert!(m.muted());
         assert_eq!(m.grant_microphone(call), [
+            Action::Mute(false),
             Action::Transmit(true),
             Action::SendStatus { voice_chat: 77, muted: false, deaf: false, no_mic: false },
         ]);
         assert!(m.grant_microphone(call).is_empty());
+        assert!(!m.muted());
+        assert_eq!(m.handle_session(session, Input::Op(VoiceOp::SetMuted(true))), [
+            Action::Transmit(false),
+            Action::Mute(true),
+            Action::SendStatus { voice_chat: 77, muted: true, deaf: false, no_mic: true },
+        ]);
+        assert!(m.muted());
+        assert!(!m.microphone_authorized());
+        assert!(m.handle_session(session, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+        assert_eq!(phase(&m), Some(CallPhase::InCall)); // Muting leaves listening on.
+        assert!(m.grant_microphone(call).contains(&Action::Transmit(true)));
         let stop = m.revoke_microphone(call);
         assert_eq!(&stop[..2], [Action::Transmit(false), Action::StopEngine]);
         assert!(!m.microphone_authorized());
@@ -1155,7 +1214,8 @@ mod tests {
         m.bind_session(session);
         m.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 10, room: 20 }));
         let first = m.call_scope().unwrap();
-        m.grant_microphone(first);
+        assert!(m.handle_call(first, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+        assert!(m.microphone_authorized());
         m.handle_call(first, Input::Reply(Reply::Offer(Ok("answer".into()))));
         m.handle_call(first, Input::Engine(EngineEvent::Connected));
         m.handle_call(first, Input::Notice(Notice::SessionConnected(SESSION)));
@@ -1167,9 +1227,13 @@ mod tests {
         ]);
         let next = m.call_scope().unwrap();
         assert_ne!(next, first);
+        assert!(m.state().call.unwrap().muted);
         assert!(!m.microphone_authorized());
         assert!(m.handle_call(first, Input::Engine(EngineEvent::Failed("stale".into()))).is_empty());
         assert!(m.grant_microphone(first).is_empty());
+        assert!(m.handle_call(first, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+        assert!(m.handle_session(session, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+        assert!(m.muted());
         assert_eq!(m.call_scope(), Some(next));
         let stop = m.revoke_session(session);
         assert_eq!(&stop[..2], [Action::Transmit(false), Action::StopEngine]);
