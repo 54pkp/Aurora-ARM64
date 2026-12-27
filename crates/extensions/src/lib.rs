@@ -217,6 +217,14 @@ impl<'a> Ctx<'a> {
     pub fn send(&self, cmd: Command) {
         self.client.send(cmd);
     }
+    /// Queue admission only. The matching worker event confirms a readback.
+    pub fn try_download_settings(&self, request_id: u64, settings: client::DownloadSettings) -> bool {
+        self.state.online()
+            && self.client.try_download_settings(
+                self.state.steam_id, self.state.launch_epoch, request_id, settings,
+            )
+    }
+
     pub fn queue_chat_text(&self, cmd: Command) -> bool {
         self.state.online() && self.client.queue_chat_text(self.state.steam_id, cmd)
     }
