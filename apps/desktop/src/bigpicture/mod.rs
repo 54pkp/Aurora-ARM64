@@ -4404,6 +4404,14 @@ impl BigPicture {
                 self.quick_access.is_some(), self.is_steam_skin());
         }
 
+        quick_access::perf_profile::paint_root_launcher_hud(
+            &ctx, &f.app._rt, f.app.demo,
+            self.active && self.is_steam_skin() && !self.in_game() && handoff::focused(&ctx)
+                && !self.pin_modal_open() && !self.cloud_conflict.is_open()
+                && !self.activate_product.is_open() && !self.launch_dialog && !osk_active,
+            f.app.state.playing, self.sys_status.battery_percent,
+        );
+
         // Idle Home must not wake ROOT to poll audio/hardware telemetry. Observe real worker
         // results and user input normally; request the bounded telemetry clock only for a live consumer.
         if self.quick_access.is_some() || (!self.in_game() && self.level_hud.alive(now))

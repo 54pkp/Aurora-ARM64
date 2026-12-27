@@ -1630,14 +1630,37 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         }
         let ctrl = &bp.sys_status.controls;
         if steam_launcher {
-            // Wi-Fi radio mutation is not exposed by this production backend.
-            // A cached connection/SSID is not proof that the radio can be changed.
-            use crate::bigpicture::system::RadioState;
-            let state = match ctrl.radios.wifi {
-                RadioState::On => t!("On"), RadioState::Off => t!("Off"),
-                RadioState::Unknown | RadioState::Unavailable => t!("Unavailable"),
-            };
-            out.push(Row::Info { label: t!("Enable Wi-Fi").into(), value: state.into() });
+            use crate::bigpicture::system::{RadioError, RadioState};
+            // Use confirmed radio state, not an SSID or optimistic write.
+            match ctrl.radios.wifi {
+                RadioState::On | RadioState::Off => {
+                    let on = ctrl.radios.wifi == RadioState::On;
+                    let target = ctrl.wifi_toggle_target();
+                    let note = if on && ctrl.radios.ssh_active {
+                        t!("Wi-Fi changes blocked while SSH is active")
+                    } else if ctrl.pending_radio || ctrl.wifi_busy || ctrl.loading {
+                        t!("Wi-Fi operation pending")
+                    } else if f.app.demo || ctrl.unavailable || ctrl.radio_error == RadioError::Unavailable {
+                        t!("Unavailable")
+                    } else if ctrl.radio_error == RadioError::Unconfirmed {
+                        t!("Wireless change not confirmed.")
+                    } else { "" };
+                    out.push(toggle_enabled("net-wifi-enable", t!("Enable Wi-Fi"), note, on,
+                        target.is_some() && !f.app.demo,
+                        act(move |bp, f, ctx| {
+                            // Reject a stale rendered row. The monitor independently
+                            // rechecks pending/SSH and observes actual readback.
+                            if !f.app.demo && bp.sys_status.controls.wifi_toggle_target() == Some(!on) {
+                                bp.system.set_wifi(!on, ctx);
+                                ctx.request_repaint();
+                            }
+                        }),
+                    ));
+                }
+                RadioState::Unknown | RadioState::Unavailable => {
+                    out.push(Row::Info { label: t!("Enable Wi-Fi").into(), value: t!("Unavailable").into() });
+                }
+            }
             out.push(Row::Info { label: t!("Connection").into(), value: bp.sys_status.wifi_detail().into() });
         } else if bp.is_steam_skin() {
             out.push(Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });

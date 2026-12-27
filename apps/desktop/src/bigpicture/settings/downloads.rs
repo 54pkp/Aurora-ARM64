@@ -1,5 +1,6 @@
 //! Download and storage settings.
 use super::*;
+use super::super::Tab;
 use super::system::{report_settings_save, save_settings_json};
 
 mod queue_readout;

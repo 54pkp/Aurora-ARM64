@@ -2359,6 +2359,168 @@ pub(crate) fn paint_launcher_hud(
     super::super::perf_hud_layout::paint_perf_hud_current_locale(ctx, level, &native, corner).is_some()
 }
 
+
+// A passive reader of the existing *global* profile only. It never opens an
+// editor, creates a config directory or resolves a running game's override.
+// One worker at a time; an unreadable/stale store withdraws the overlay.
+struct LauncherHudLevel {
+    confirmed: Option<OverlayLevel>,
+    checked: Option<Instant>,
+    in_flight: bool,
+}
+static LAUNCHER_HUD_LEVEL: Mutex<LauncherHudLevel> = Mutex::new(LauncherHudLevel {
+    confirmed: None, checked: None, in_flight: false,
+});
+
+fn launcher_global_overlay_level(
+    ctx: &egui::Context, rt: &tokio::runtime::Runtime, isolated: bool,
+) -> OverlayLevel {
+    if isolated || client::store::preview_root().is_some()
+        || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1") {
+        return OverlayLevel::Off;
+    }
+    let now = Instant::now();
+    let mut state = LAUNCHER_HUD_LEVEL.lock().unwrap_or_else(|p| p.into_inner());
+    let fresh = state.checked.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3));
+    let level = if fresh { state.confirmed.unwrap_or(OverlayLevel::Off) } else { OverlayLevel::Off };
+    if !state.in_flight && state.checked.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
+        state.in_flight = true;
+        let ctx = ctx.clone();
+        rt.spawn(async move {
+            let level = tokio::task::spawn_blocking(|| {
+                let (store, status) = client::perf_profile::read_local_profiles();
+                (status != LoadStatus::CorruptFallback).then_some(store.global.overlay_level)
+            }).await.ok().flatten();
+            let mut state = LAUNCHER_HUD_LEVEL.lock().unwrap_or_else(|p| p.into_inner());
+            state.confirmed = level;
+            state.checked = Some(Instant::now());
+            state.in_flight = false;
+            drop(state);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+    level
+}
+
+#[derive(Clone, Default)]
+struct LauncherHudCadence {
+    last: Option<(u64, Instant)>,
+    history: super::super::perf_hud_layout::FrametimeRing,
+}
+impl LauncherHudCadence {
+    const MAX_GAP: Duration = Duration::from_millis(250);
+    fn retained(&mut self, frame: u64, now: Instant) {
+        if let Some((previous, before)) = self.last {
+            if frame == previous { return; }
+            if previous.checked_add(1) == Some(frame)
+                && let Some(dt) = now.checked_duration_since(before)
+                && !dt.is_zero() && dt <= Self::MAX_GAP {
+                self.history.push(dt.as_secs_f32() * 1000.0);
+            } else {
+                self.history.clear();
+            }
+        }
+        self.last = Some((frame, now));
+    }
+    fn snapshot(&self, frame: u64, now: Instant) -> super::super::perf_hud_layout::PerfHudSnapshot {
+        let admitted = self.last.is_some_and(|(last, time)| {
+            last.checked_add(1) == Some(frame)
+                && now.checked_duration_since(time).is_some_and(|gap| gap <= Self::MAX_GAP)
+        });
+        let mut snap = super::super::perf_hud_layout::PerfHudSnapshot::default();
+        if admitted {
+            snap.frametime_history = self.history.clone();
+            snap.frametime_ms = self.history.latest();
+            snap.native_fps = self.history.stats().map(|stats| 1000.0 / stats.avg_ms);
+        }
+        snap
+    }
+}
+
+/// Real ROOT launcher consumer. Cadence is consecutive retained launcher UI
+/// frames only (not physical presentation, panel Hz, or game/framegen data).
+/// The idle readback timer is slower than the admitted cadence gap, so it
+/// cannot manufacture a rendered FPS sample on an otherwise idle launcher.
+pub(crate) fn paint_root_launcher_hud(
+    ctx: &egui::Context, rt: &tokio::runtime::Runtime, isolated: bool,
+    visible: bool, running: Option<AppId>, battery: Option<u8>,
+) {
+    let cadence = egui::Id::unique("w07-launcher-hud-retained-cadence");
+    let pending = cadence.with("pending");
+    let installed = cadence.with("installed");
+    let retire = || ctx.data_mut(|d| {
+        d.remove::<LauncherHudCadence>(cadence);
+        d.remove::<(u64, u64, usize)>(pending);
+    });
+    if ctx.viewport_id() != egui::ViewportId::ROOT || !visible
+        || running.is_some_and(|id| id != 0) || client::pads::active_game_app_id() != 0 {
+        retire();
+        return;
+    }
+    let rb = launcher_hud_readback(ctx, rt, isolated);
+    if rb.enabled != Some(true) {
+        retire();
+        return;
+    }
+    let level = launcher_global_overlay_level(ctx, rt, isolated);
+    // Refresh only while the confirmed launcher preference is enabled.
+    ctx.request_repaint_after(Duration::from_millis(500));
+    let frame = ctx.cumulative_frame_nr();
+    let mut snap = ctx.data(|d| d.get_temp::<LauncherHudCadence>(cadence)).unwrap_or_default()
+        .snapshot(frame, Instant::now());
+    snap.battery_percent = battery.map(f32::from);
+    if !paint_launcher_hud(ctx, rt, isolated, visible, running, level, &snap,
+        super::super::perf_hud_layout::HudCorner::TopLeft) {
+        retire();
+        return;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let index = ctx.current_pass_index();
+    let install = ctx.data_mut(|d| {
+        d.insert_temp(pending, (pass, frame, index));
+        if d.get_temp::<bool>(installed).unwrap_or(false) { false }
+        else { d.insert_temp(installed, true); true }
+    });
+    if install {
+        ctx.on_end_pass("w07-launcher-hud-retained", Arc::new(move |ui| {
+            let ctx = ui.ctx();
+            let stamp = ctx.data_mut(|d| d.remove_temp::<(u64, u64, usize)>(pending));
+            if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.will_discard()
+                || client::pads::active_game_app_id() != 0
+                || stamp != Some((ctx.cumulative_pass_nr(), ctx.cumulative_frame_nr(), ctx.current_pass_index())) {
+                return;
+            }
+            let frame = ctx.cumulative_frame_nr();
+            let now = Instant::now();
+            ctx.data_mut(|d| {
+                let mut clock = d.get_temp::<LauncherHudCadence>(cadence).unwrap_or_default();
+                clock.retained(frame, now);
+                d.insert_temp(cadence, clock);
+            });
+        }));
+    }
+}
+
+#[test]
+fn uiw07_launcher_hud_cadence_rejects_duplicate_idle_and_nonconsecutive_frames() {
+    let t = Instant::now();
+    let mut clock = LauncherHudCadence::default();
+    clock.retained(1, t);
+    assert_eq!(clock.snapshot(2, t).native_fps, None);
+    clock.retained(2, t + Duration::from_millis(20));
+    let live = clock.snapshot(3, t + Duration::from_millis(30));
+    assert_eq!(live.frametime_ms, Some(20.0));
+    assert!((live.native_fps.unwrap() - 50.0).abs() < 0.01);
+    clock.retained(2, t + Duration::from_millis(30));
+    assert_eq!(clock.history.len(), 1);
+    assert_eq!(clock.snapshot(3, t + Duration::from_secs(1)).native_fps, None);
+    assert_eq!(clock.snapshot(4, t + Duration::from_millis(31)).native_fps, None);
+    clock.retained(4, t + Duration::from_millis(32));
+    assert!(clock.history.is_empty());
+    clock.retained(5, t + Duration::from_secs(1));
+    assert!(clock.history.is_empty());
+}
+
 fn launcher_hud_row(rows: &mut DrawerRows<'_>, step: Step, f: &Frame<'_>, isolated: bool) {
     let ctx = rows.ui.ctx().clone();
     let rb = launcher_hud_readback(&ctx, &f.app._rt, isolated);

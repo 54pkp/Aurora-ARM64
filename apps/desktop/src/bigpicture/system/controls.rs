@@ -230,6 +230,47 @@ pub struct Controls {
     pub wifi_status: Option<String>,
 }
 
+impl Controls {
+    /// Only a confirmed idle radio can be toggled; queue_radio and its
+    /// worker independently recheck SSH, pending state and readback.
+    pub(crate) fn wifi_toggle_target(&self) -> Option<bool> {
+        if self.unavailable || self.loading || self.pending_radio || self.wifi_busy {
+            return None;
+        }
+        match self.radios.wifi {
+            RadioState::On if !self.radios.ssh_active => Some(false),
+            RadioState::Off => Some(true),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn w07_wifi_toggle_requires_confirmed_idle_radio_and_preserves_ssh() {
+    let mut c = Controls::default();
+    assert_eq!(c.wifi_toggle_target(), None);
+    c.radios.wifi = RadioState::On;
+    assert_eq!(c.wifi_toggle_target(), Some(false));
+    c.radios.ssh_active = true;
+    assert_eq!(c.wifi_toggle_target(), None);
+    c.radios.wifi = RadioState::Off;
+    assert_eq!(c.wifi_toggle_target(), Some(true));
+    c.pending_radio = true;
+    assert_eq!(c.wifi_toggle_target(), None);
+    c.pending_radio = false;
+    c.wifi_busy = true;
+    assert_eq!(c.wifi_toggle_target(), None);
+    c.wifi_busy = false;
+    c.unavailable = true;
+    assert_eq!(c.wifi_toggle_target(), None);
+    c.unavailable = false;
+    c.loading = true;
+    assert_eq!(c.wifi_toggle_target(), None);
+    c.loading = false;
+    c.radios.wifi = RadioState::Unavailable;
+    assert_eq!(c.wifi_toggle_target(), None);
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct MixerSnapshot {
     pub streams: Vec<AppAudioStream>,
@@ -2467,7 +2508,6 @@ impl SystemMonitor {
         });
     }
 
-    #[cfg(test)]
     pub fn set_wifi(&mut self, enable: bool, ctx: &egui::Context) {
         self.queue_radio(RadioRequest::Wifi(enable), ctx);
     }
