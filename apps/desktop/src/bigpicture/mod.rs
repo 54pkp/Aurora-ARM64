@@ -10253,8 +10253,11 @@ fn w09_library_host_drains_only_completed_ordered_filter_batches() {
     assert_eq!(library_overlay_actions(None, true, actions.clone()), actions);
     assert!(library_overlay_actions(None, false, actions.clone()).is_empty());
     assert!(library_overlay_actions(Some(LibraryAction::OpenSort), true, actions).is_empty());
+    let shortcut = egui::Id::unique(("w11-filter-batch-shortcut", 7_u64));
     assert!(library_overlay_actions(None, true, vec![LibraryAction::ClearFilters,
-        LibraryAction::LaunchShortcut(0)]).is_empty());
+        LibraryAction::OpenShortcut { owner: 7, key: shortcut }]).is_empty());
+    assert!(library_overlay_actions(None, true, vec![LibraryAction::ClearFilters,
+        LibraryAction::StopShortcut { owner: 7, key: shortcut, launch_id: 42 }]).is_empty());
     assert_eq!(library_overlay_actions(Some(LibraryAction::OpenSort), false, Vec::new()),
         vec![LibraryAction::OpenSort]);
 }

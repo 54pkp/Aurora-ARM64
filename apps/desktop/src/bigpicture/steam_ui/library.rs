@@ -6877,6 +6877,7 @@ mod tests {
     #[test]
     fn w08_library_nonsteam_scope_and_sort_preserve_host_card_keys() {
         let item = |index, id, name: &str, needs_import| LibraryShortcutItem {
+            owner: 7,
             index,
             focus_id: Id::new(id),
             name: name.into(),
@@ -6890,6 +6891,7 @@ mod tests {
         let mut all = baseline.clone();
         w08_project_shortcuts(&mut all, ShortcutScope::All, true);
         assert_eq!(all.iter().map(|s| s.index).collect::<Vec<_>>(), [9, 7, 2]);
+        assert!(all.iter().all(|s| s.owner == 7));
         let mut added = baseline.clone();
         w08_project_shortcuts(&mut added, ShortcutScope::Added, true);
         assert_eq!(added.iter().map(|s| s.focus_id).collect::<Vec<_>>(), [Id::new(17), Id::new(12)]);
