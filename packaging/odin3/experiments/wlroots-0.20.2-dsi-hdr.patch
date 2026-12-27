@@ -332,7 +332,7 @@ diff --git a/backend/drm/odin_dsi_native.h b/backend/drm/odin_dsi_native.h
 new file mode 100644
 --- /dev/null
 +++ b/backend/drm/odin_dsi_native.h
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,199 @@
 +/* Native encoded internal-panel experiment, independent of standard PQ output.
 + * Included in atomic.c after odin_dsi_hdr.h. No connector signaling or modeset. */
 +#include "odin_native_policy.h"
@@ -385,6 +385,16 @@ new file mode 100644
 +	}
 +	return drm->odin_hdr_board;
 +}
++#if defined(WLR_ODIN_W135_LUTS) && WLR_ODIN_W135_LUTS == 1
++/* Only the isolated ARM experiment supplies this header on its include path. */
++#include <odin_native_embedded.h>
++_Static_assert(ODIN_NATIVE_UNIFORM == 1 && ODIN_NATIVE_PQ == 2 &&
++	ODIN_NATIVE_SRGB == 3 && ODIN_NATIVE_G22_709 == 4 && ODIN_NATIVE_COUNT == 5,
++	"embedded Odin LUT order");
++_Static_assert(sizeof(odin_native_luts) / sizeof(odin_native_luts[0]) == ODIN_NATIVE_COUNT - 1 &&
++	sizeof(odin_native_luts[0]) == ODIN_ENTRIES * sizeof(struct odin_rgb) &&
++	sizeof(odin_native_luts[0][0]) == 1, "embedded Odin LUT dimensions");
++#else
 +static bool odin_native_trusted_dir(int fd) {
 +	struct stat s;
 +	return fd>=0 && !fstat(fd,&s) && S_ISDIR(s.st_mode) && !s.st_uid && !(s.st_mode&022);
@@ -403,6 +413,7 @@ new file mode 100644
 +	int fd=openat(dir,name,O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
 +	close(dir);return fd;
 +}
++#endif
 +static bool odin_native_cache(struct wlr_drm_backend *drm,struct wlr_drm_plane *pl,enum odin_native_kind kind) {
 +	if(kind<=ODIN_NATIVE_NONE || kind>=ODIN_NATIVE_COUNT) return false;
 +	uint32_t *blobs=pl->odin_native_blob[kind-1];
@@ -415,6 +426,19 @@ new file mode 100644
 +		 pl->odin_native_bypass[0]!=ops[0].bypass || pl->odin_native_bypass[1]!=ops[1].bypass)) return false;
 +	const uint16_t endian=1;
 +	if(*(const uint8_t *)&endian!=1) return false;
++#if defined(WLR_ODIN_W135_LUTS) && WLR_ODIN_W135_LUTS == 1
++	const size_t row = (size_t)(kind - ODIN_NATIVE_UNIFORM);
++	if (!odin_native_file(kind) || row >= sizeof(odin_native_luts) / sizeof(odin_native_luts[0])) return false;
++	struct odin_rgb *lut = calloc(ODIN_ENTRIES, sizeof(*lut));
++	if (!lut) return false;
++	/* Byte arrays need not be aligned; populate typed entries without aliasing. */
++	for (size_t i = 0; i < ODIN_ENTRIES; i++) {
++		struct odin_rgb entry;
++		memcpy(&entry, &odin_native_luts[row][i * sizeof(entry)], sizeof(entry));
++		lut[i] = entry;
++	}
++	bool ok = odin_native_tables(lut, ODIN_ENTRIES, kind);
++#else
 +	int fd=odin_native_open(kind);
 +	if(fd<0) return false;
 +	struct stat before,after;
@@ -433,6 +457,7 @@ new file mode 100644
 +		before.st_ctim.tv_sec==after.st_ctim.tv_sec && before.st_ctim.tv_nsec==after.st_ctim.tv_nsec &&
 +		odin_native_tables(lut,ODIN_ENTRIES,kind);
 +	fclose(f);
++#endif
 +	uint32_t ids[2]={0};
 +	if(ok) ok=!drmModeCreatePropertyBlob(drm->fd,lut,ODIN_1D*sizeof(*lut),&ids[0]) &&
 +		!drmModeCreatePropertyBlob(drm->fd,lut+ODIN_1D,ODIN_3D*sizeof(*lut),&ids[1]);
