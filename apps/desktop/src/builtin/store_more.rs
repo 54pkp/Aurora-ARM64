@@ -9,7 +9,7 @@ use egui::{Align, Align2, Color32, Layout, Pos2, Rect, Sense, Stroke, Ui, pos2, 
 use extensions::Ctx;
 use i18n::t;
 use model::{AppId, SteamId};
-use store::query::{QueryItem, Sort};
+use store::query::{Filters, QueryItem, Sort};
 use ui::{Theme, icons, widgets as w};
 
 /// Popular tags offered as quick filters (Steam tag ids).
@@ -142,7 +142,7 @@ pub struct Gift {
     pub checks: std::collections::HashMap<SteamId, Shared<store::gift::GiftCheck>>,
 }
 
-fn snapshot<T: Clone>(slot: &Shared<T>) -> Option<Result<T, String>> {
+pub(super) fn snapshot<T: Clone>(slot: &Shared<T>) -> Option<Result<T, String>> {
     match &*slot.lock().unwrap() {
         Load::Loading => None,
         Load::Ready(v) => Some(Ok(v.clone())),
@@ -157,6 +157,81 @@ pub(crate) struct ExternalPurchaseNotice {
     pub region_currency: String,
     pub regional_restriction: &'static str,
     pub fee_and_browser_boundary: &'static str,
+}
+
+// MIT SteamInRust 80754ac6 + efe5e1d0 (2026 SteamInRust contributors).
+// A local price scan has an opaque advancing offset, not a filtered total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PageRest {
+    Total(u64),
+    Next(Option<u32>),
+}
+
+pub(super) fn section_query(id: &str) -> Option<(&'static str, Filters)> {
+    let (title, sort) = match id {
+        "top_sellers" => ("Top Sellers", Sort::TopSellers),
+        "specials" => ("Specials", Sort::TopSellers),
+        "new_releases" => ("New Releases", Sort::NewAndTrending),
+        "coming_soon" => ("Coming Soon", Sort::Popular),
+        _ => return None,
+    };
+    Some((title, Filters { sort, only_discounted: id == "specials", coming_soon: id == "coming_soon", ..Default::default() }))
+}
+
+#[test]
+fn w10_section_and_cursor_contract() {
+    assert_eq!(section_query("top_sellers").unwrap().1.sort, Sort::TopSellers);
+    assert!(section_query("specials").unwrap().1.only_discounted);
+    assert_eq!(section_query("new_releases").unwrap().1.sort, Sort::NewAndTrending);
+    assert!(section_query("coming_soon").unwrap().1.coming_soon);
+    assert!(section_query("you-friends").is_none());
+    assert!(next_page_allowed(0, PageRest::Total(49)));
+    assert!(!next_page_allowed(1, PageRest::Total(49)));
+    assert!(next_page_allowed(3, PageRest::Next(Some(711))));
+    assert!(!next_page_allowed(3, PageRest::Next(None)));
+    assert!(!next_page_allowed(u32::MAX, PageRest::Next(Some(711))));
+    assert!(!scoped_limit_label(500, None).contains('$'));
+}
+
+fn next_page_allowed(page: u32, rest: PageRest) -> bool {
+    if page == u32::MAX { return false; }
+    match rest {
+        PageRest::Total(total) => u64::from(page) + 1 < total.div_ceil(48).max(1)
+            && store::query::page_window(page + 1, 48).0 > store::query::page_window(page, 48).0,
+        PageRest::Next(next) => next.is_some(),
+    }
+}
+
+pub(super) fn pager(ui: &mut Ui, t: &Theme, page: u32, rest: PageRest) -> u32 {
+    let label = match rest {
+        PageRest::Total(total) => t!("Page {page} of {pages}", page = u64::from(page) + 1, pages = total.div_ceil(48).max(1)),
+        PageRest::Next(_) => t!("Page {page}", page = u64::from(page) + 1),
+    };
+    let mut next = page;
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(page > 0, |ui| {
+            if w::button(ui, t, Some(icons::BACK), t!("Previous"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                next = page.saturating_sub(1);
+            }
+        });
+        ui.label(w::text(label, 13.0, t.text_dim));
+        ui.add_enabled_ui(next_page_allowed(page, rest), |ui| {
+            if w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                next = page.saturating_add(1);
+            }
+        });
+    });
+    next
+}
+
+fn scoped_limit_label(max: u32, currency: Option<&str>) -> String {
+    if let Some(code) = currency.filter(|v| !v.is_empty()) {
+        t!("Under {price}", price = store::Price::format(u64::from(max), code))
+    } else {
+        // No authoritative currency code: don't present a fabricated dollar
+        // sign. The filter is explicitly in the public Store's minor units.
+        t!("Under {amount} minor units", amount = max)
+    }
 }
 
 impl Store {
@@ -186,72 +261,105 @@ impl Store {
     // ---------- browse ----------
 
     pub(super) fn browse_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let currency = ctx.state.wallet.map(|w| model::currency(w.1).0)
+            .filter(|code| !code.is_empty() && !ctx.state.country.trim().is_empty()
+                && self.api.country.eq_ignore_ascii_case(ctx.state.country.trim()));
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 24.0;
             ui.vertical(|ui| {
                 ui.set_width(250.0);
-                self.filter_panel(ui, t);
+                self.filter_panel(ui, t, currency);
             });
             ui.vertical(|ui| {
-                // Resolve the page after filters reset pagination, before exposing any rows.
                 let mut f = self.filters.clone();
                 f.hidden_descriptors = self.hidden.iter().copied().collect();
-                if self.query.as_ref().is_none_or(|(key, page, _)| *key != f || *page != self.browse_page) {
-                    let (api, ff, start) = (self.api.clone(), f.clone(), self.browse_page * 48);
-                    let slot = self.fetch(async move { api.query(&ff, start, 48).await.map(std::sync::Arc::new) });
+                f.hidden_descriptors.sort_unstable();
+                if self.page_filters.as_ref() != Some(&f) {
+                    self.browse_page = 0;
+                    self.page_starts = vec![0];
+                    self.page_filters = Some(f.clone());
+                }
+                if f.max_price.is_some() && self.page_starts.get(self.browse_page as usize).is_none() {
+                    self.browse_page = 0;
+                    self.page_starts = vec![0];
+                }
+                if self.query_view.as_ref() != Some(&View::Browse)
+                    || self.query.as_ref().is_none_or(|(key, page, _)| *key != f || *page != self.browse_page)
+                {
+                    let (api, ff, page) = (self.api.clone(), f.clone(), self.browse_page);
+                    let (ordinary, count) = store::query::page_window(page, 48);
+                    // Never synthesize a cursor from the displayed page number
+                    // when the source list has been locally filtered.
+                    let start = if ff.max_price.is_some() { self.page_starts[page as usize] } else { ordinary };
+                    let slot = self.fetch(async move {
+                        let (items, rest) = if ff.max_price.is_some() {
+                            let (items, next) = api.query_under(&ff, start, count).await?;
+                            (items, PageRest::Next(next.filter(|n| *n > start)))
+                        } else {
+                            let (items, total) = api.query(&ff, start, count).await?;
+                            (items, PageRest::Total(total))
+                        };
+                        Ok(std::sync::Arc::new((items, rest)))
+                    });
                     self.query = Some((f.clone(), self.browse_page, slot));
+                    self.query_view = Some(View::Browse);
                 }
                 let Some((_, _, slot)) = &self.query else { return };
                 match snapshot(slot) {
                     None => w::loading(ui, t, t!("Searching…")),
                     Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
                     Some(Ok(result)) => {
-                        let (items, total) = result.as_ref();
+                        let (items, rest) = result.as_ref();
+                        if let PageRest::Next(next) = rest {
+                            self.page_starts.truncate(self.browse_page as usize + 1);
+                            if let Some(next) = next { self.page_starts.push(*next); }
+                        }
                         let page_has_rows = !items.is_empty();
                         let owned = |id: &AppId| self.owned.contains(id);
                         let items: Vec<_> = items.iter().filter(|i| !self.hide_owned || !owned(&i.app_id)).collect();
-                        ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
-                        ui.add_space(8.0);
-                        if items.is_empty() {
-                            let message = if page_has_rows {
-                                t!("You own all games on this page. Turn off “Hide games I own” to see them.")
-                            } else if *total == 0 {
-                                t!("Try changing or clearing your filters.")
-                            } else {
-                                t!("No results on this page.")
-                            };
-                            ui.add(egui::Label::new(w::text(message, 14.0, t.text_dim)).wrap());
+                        if let PageRest::Total(total) = rest {
+                            ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
                             ui.add_space(8.0);
                         }
-                        for it in &items {
+                        let mut safe = Vec::new();
+                        let mut checking = false;
+                        for item in items {
+                            match self.safe(item.app_id) {
+                                Some(true) => safe.push(item),
+                                None => checking = true,
+                                Some(false) => {}
+                            }
+                        }
+                        if safe.is_empty() {
+                            if checking { w::loading(ui, t, t!("Searching…")); }
+                            else {
+                                let message = if self.hide_owned && page_has_rows {
+                                    t!("No results on this page.")
+                                } else if matches!(rest, PageRest::Total(0)) {
+                                    t!("Try changing or clearing your filters.")
+                                } else {
+                                    t!("No results on this page.")
+                                };
+                                ui.add(egui::Label::new(w::text(message, 14.0, t.text_dim)).wrap());
+                            }
+                            ui.add_space(8.0);
+                        }
+                        for it in &safe {
                             let key = ("browse-item", ctx.state.steam_id, it.app_id, it.package_id);
                             if ui.push_id(key, |ui| self.result_row(ui, t, ctx, it, None)).inner {
                                 self.open(View::App(it.app_id));
                             }
                             ui.add_space(6.0);
                         }
-                        let pages = total.div_ceil(48).max(1) as u32;
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(self.browse_page > 0, |ui| {
-                                if w::button(ui, t, Some(icons::BACK), t!("Previous"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                    self.browse_page -= 1;
-                                }
-                            });
-                            ui.label(w::text(t!("Page {page} of {pages}", page = self.browse_page + 1, pages = pages), 13.0, t.text_dim));
-                            ui.add_enabled_ui(self.browse_page + 1 < pages, |ui| {
-                                if w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                    self.browse_page += 1;
-                                }
-                            });
-                        });
+                        self.browse_page = pager(ui, t, self.browse_page, *rest);
                     }
                 }
             });
         });
     }
 
-    fn filter_panel(&mut self, ui: &mut Ui, t: &Theme) {
+    fn filter_panel(&mut self, ui: &mut Ui, t: &Theme, currency: Option<&str>) {
         let before = self.filters.clone();
         let active = browse_filter_count(&self.filters, self.hide_owned);
         let mut hide_owned = self.hide_owned;
@@ -265,17 +373,18 @@ impl Store {
             });
             ui.add_space(10.0);
             ui.label(w::caption_text(t, t!("PRICE")));
-            let options: [(Option<u32>, bool, &str); 6] = [
-                (None, false, "Any price"),
-                (None, true, "Free"),
-                (Some(500), false, "Under $5"),
-                (Some(1000), false, "Under $10"),
-                (Some(2000), false, "Under $20"),
-                (Some(4000), false, "Under $40"),
+            let options: [(Option<u32>, bool); 6] = [
+                (None, false), (None, true), (Some(500), false),
+                (Some(1000), false), (Some(2000), false), (Some(4000), false),
             ];
-            for (max, free, label) in options {
+            for (max, free) in options {
+                let label = match max {
+                    Some(max) => scoped_limit_label(max, currency),
+                    None if free => t!("Free").to_string(),
+                    None => t!("Any price").to_string(),
+                };
                 let on = f.max_price == max && f.only_free == free;
-                if w::radio(ui, t, on, i18n::tr_dyn(label)).clicked() {
+                if w::radio(ui, t, on, &label).clicked() {
                     f.max_price = max;
                     f.only_free = free;
                 }
@@ -375,6 +484,8 @@ impl Store {
         }
         if self.filters != before || reset {
             self.browse_page = 0;
+            self.page_starts = vec![0];
+            self.page_filters = None;
         }
     }
 
@@ -1513,11 +1624,11 @@ pub struct CartPopup {
 /// Price display for a Browse / Wishlist row: `(label, original, discount)`.
 /// Localizes free/0-cent items while keeping paid prices and discounts intact.
 /// Returns `None` for coming-soon or unpriced/unavailable items.
-fn result_row_price(it: &QueryItem) -> Option<(String, Option<&str>, u8)> {
+pub(super) fn result_row_price(it: &QueryItem) -> Option<(String, Option<&str>, u8)> {
     if it.coming_soon {
         return None;
     }
-    match &it.formatted_price {
+    match it.formatted_price.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
         Some(p) => {
             let label = if it.is_free || it.price.final_ == Some(0) {
                 t!("Free").to_string()

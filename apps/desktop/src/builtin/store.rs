@@ -189,6 +189,7 @@ pub struct Store {
     hero: usize,
     hero_changed: f64,
     shelf_page: HashMap<String, usize>,
+    section_page: HashMap<String, u32>,
     shot: usize,
     /// The strip item last scrolled into view, so a new pick gets centered once.
     shot_centered: Option<usize>,
@@ -206,7 +207,10 @@ pub struct Store {
     wishlist_drawn_frame: u64,
     filters: store::query::Filters,
     browse_page: u32,
-    query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, u64)>>)>,
+    page_starts: Vec<u32>,
+    page_filters: Option<store::query::Filters>,
+    query_view: Option<View>,
+    query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, more::PageRest)>>)>,
     hide_owned: bool,
     wish: more::WishView,
     wish_items: Option<(Vec<AppId>, Arc<Mutex<WishItemsProgress>>)>,
@@ -279,6 +283,9 @@ impl Store {
             demo_wish_added: Vec::new(),
             filters: Default::default(),
             browse_page: 0,
+            page_starts: vec![0],
+            page_filters: None,
+            query_view: None,
             query: None,
             hide_owned: false,
             wish: Default::default(),
@@ -302,6 +309,7 @@ impl Store {
             hero: 0,
             hero_changed: 0.0,
             shelf_page: HashMap::new(),
+            section_page: HashMap::new(),
             shot: 0,
             shot_centered: None,
             owned: Default::default(),
@@ -521,6 +529,11 @@ impl Store {
         self.shot = 0;
         self.shot_centered = None;
         self.query = None;
+        self.query_view = None;
+        self.section_page.clear();
+        self.browse_page = 0;
+        self.page_starts = vec![0];
+        self.page_filters = None;
         self.tv_search = None;
         self.search = None;
         let open = self.suggest.open;
@@ -675,6 +688,7 @@ impl Store {
         // so Back returns to the previous store page.
         if !self.in_nav && view != self.view {
             self.nav_out = Some(view_arg(&view));
+            if let View::Section(id) = &view { self.section_page.remove(id); }
         }
         self.view = view;
     }
@@ -779,6 +793,8 @@ impl Store {
     fn open_tag(&mut self, tag: u32) {
         self.filters = store::query::Filters { tags: vec![tag], ..Default::default() };
         self.browse_page = 0;
+        self.page_starts = vec![0];
+        self.page_filters = None;
         self.open(View::Browse);
     }
 
@@ -1815,14 +1831,92 @@ impl Store {
     }
 
     fn section(&mut self, ui: &mut Ui, t: &Theme, id: &str) {
-        let Some(Ok(front)) = self.front_data() else {
-            w::loading(ui, t, t!("Loading…"));
+        let Some((title, mut f)) = more::section_query(id) else {
+            // Personal shelves are already full and remain locally gated.
+            let section = self.personal_sections().and_then(|rows| rows.iter().find(|s| s.id == id).cloned())
+                .or_else(|| self.front_data().and_then(|result| result.ok()).and_then(|front| front.1.iter().find(|s| s.id == id).cloned()));
+            let Some(section) = section else {
+                w::loading(ui, t, t!("Loading…"));
+                return;
+            };
+            let items: Vec<_> = section.items.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
+            w::page_title(ui, t, &i18n::tr_dyn(&section.title), Some(&t!("{n} games", n = items.len())));
+            self.grid(ui, t, &items);
             return;
         };
-        let Some(s) = front.1.iter().find(|s| s.id == id) else { return };
-        let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-        w::page_title(ui, t, &i18n::tr_dyn(&s.title), Some(&t!("{n} games", n = items.len())));
-        self.grid(ui, t, &items);
+        f.hidden_descriptors = self.hidden.iter().copied().collect();
+        f.hidden_descriptors.sort_unstable();
+        let view = View::Section(id.to_owned());
+        let mut page = self.section_page.get(id).copied().unwrap_or(0);
+        if self.query_view.as_ref() == Some(&view) && self.query.as_ref().is_some_and(|(key, _, _)| *key != f) {
+            page = 0;
+            self.section_page.insert(id.to_owned(), page);
+        }
+        if self.query_view.as_ref() != Some(&view) || self.query.as_ref().is_none_or(|(key, p, _)| *key != f || *p != page) {
+            let (api, ff) = (self.api.clone(), f.clone());
+            let (start, count) = store::query::page_window(page, 48);
+            let slot = self.fetch(async move { api.query(&ff, start, count).await
+                .map(|(items, total)| Arc::new((items, more::PageRest::Total(total)))) });
+            self.query = Some((f, page, slot));
+            self.query_view = Some(view);
+        }
+        let result = self.query.as_ref().and_then(|(_, _, slot)| more::snapshot(slot));
+        let title = i18n::tr_dyn(title);
+        match result {
+            None => { w::page_title(ui, t, &title, None); w::loading(ui, t, t!("Loading…")); }
+            Some(Err(e)) => {
+                w::page_title(ui, t, &title, None);
+                w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
+            }
+            Some(Ok(result)) => {
+                let (items, rest) = result.as_ref();
+                let count = match rest {
+                    more::PageRest::Total(n) => Some(t!("{n} games", n = thousands(*n))),
+                    _ => None,
+                };
+                w::page_title(ui, t, &title, count.as_deref());
+                let mut safe = Vec::new();
+                let mut checking = false;
+                for item in items {
+                    match self.safe(item.app_id) {
+                        Some(true) => safe.push(item),
+                        None => checking = true,
+                        Some(false) => {}
+                    }
+                }
+                if safe.is_empty() {
+                    if checking { w::loading(ui, t, t!("Loading…")); }
+                    else { ui.label(w::text(t!("No results on this page."), 14.0, t.text_dim)); }
+                }
+                self.query_grid(ui, t, &safe);
+                self.section_page.insert(id.to_owned(), more::pager(ui, t, page, *rest));
+            }
+        }
+    }
+
+    // Keep the authoritative formatted text beside the query result until the
+    // last paint step; the legacy Price/Item structs have no text fields.
+    fn query_grid(&mut self, ui: &mut Ui, t: &Theme, items: &[&store::query::QueryItem]) {
+        let gap = 16.0;
+        let per = (((ui.available_width() + gap) / (272.0 + gap)).floor() as usize).max(1);
+        let cw = (ui.available_width() - gap * (per as f32 - 1.0)) / per as f32;
+        for row in items.chunks(per) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &query in row {
+                    let item = query_card(query.clone());
+                    let owned = self.owned.contains(&item.app_id);
+                    let price = more::result_row_price(query).map(|(label, original, discount)|
+                        (label, original.map(str::to_owned), discount));
+                    if ui.push_id(("section-query-card", item.app_id, query.package_id),
+                        |ui| self.store_card_price(ui, t, &item, cw, owned, price)).inner.clicked()
+                    {
+                        self.open(View::App(item.app_id));
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
     }
 
     fn grid(&mut self, ui: &mut Ui, t: &Theme, items: &[&Item]) {
@@ -2351,7 +2445,13 @@ impl Store {
     /// Store game card with hover microtrailer playback, keeping `"In library"`
     /// painted above any playing preview clip.
     pub(super) fn store_card(&mut self, ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool) -> egui::Response {
-        let (r, img) = card(ui, t, item, width, owned);
+        self.store_card_price(ui, t, item, width, owned, item_price_tag(&item.price))
+    }
+
+    fn store_card_price(&mut self, ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool,
+        price: Option<(String, Option<String>, u8)>) -> egui::Response
+    {
+        let (r, img) = card_with_price(ui, t, item, width, owned, price);
         if self.online {
             self.micro(ui, item.app_id, img, CornerRadius { nw: t.radius, ne: t.radius, sw: 0, se: 0 }, r.hovered());
         } else {
@@ -2365,7 +2465,9 @@ impl Store {
 }
 
 /// One store card: header art, name, price. Returns the card response and art rect.
-fn card(ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool) -> (egui::Response, Rect) {
+fn card_with_price(ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool,
+    price: Option<(String, Option<String>, u8)>) -> (egui::Response, Rect)
+{
     let h = width * 215.0 / 460.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, h + 64.0), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -2388,7 +2490,7 @@ fn card(ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool) -> (egui::
         // Like Steam: games you own say so instead of showing a price.
         if owned {
             ui.label(w::text_semibold(t!("In library"), 13.0, t.play));
-        } else if let Some((label, original, discount)) = item_price_tag(&item.price) {
+        } else if let Some((label, original, discount)) = price {
             w::price_tag(ui, t, &label, original.as_deref(), discount);
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -2707,7 +2809,7 @@ fn infer_currency(formatted: &str) -> Option<&'static str> {
     if s.contains("R$") { return Some("BRL"); }
     if s.contains("CHF") { return Some("CHF"); }
     if s.contains("Rp") { return Some("IDR"); }
-    if s.contains("kr") { return Some("NOK"); }
+    // "kr" is shared by multiple real currencies; do not guess NOK.
     if s.contains("zł") { return Some("PLN"); }
     if s.contains('€') { return Some("EUR"); }
     if s.contains('£') { return Some("GBP"); }
@@ -2719,24 +2821,17 @@ fn infer_currency(formatted: &str) -> Option<&'static str> {
     if s.contains('₹') { return Some("INR"); }
     if s.contains('₫') { return Some("VND"); }
     if s.contains('₪') { return Some("ILS"); }
-    if s.contains('¥') || s.contains('￥') {
-        return Some(if s.contains('.') { "CNY" } else { "JPY" });
-    }
+    // ¥ and $ are ambiguous without the actual currency code. Query rows paint the source text instead.
     if s.starts_with("R ") { return Some("ZAR"); }
-    if s.contains('$') { return Some("USD"); }
     None
 }
 
 /// Price display for a store card, carousel item, or search row: `(label, original, discount)`.
 /// Returns `None` when Steam omitted a price (e.g. coming soon or unavailable in this region).
 fn item_price_tag(price: &store::Price) -> Option<(String, Option<String>, u8)> {
-    price.final_.map(|_| {
-        (
-            crate::builtin::localized_price_label(&price.label()),
-            price.original_label(),
-            price.discount,
-        )
-    })
+    let label = price.label();
+    if price.final_.is_none() || label.trim().is_empty() { return None; }
+    Some((crate::builtin::localized_price_label(&label), price.original_label(), price.discount))
 }
 
 /// A store card from a store query result.
@@ -3145,24 +3240,27 @@ mod tests {
             free_item.is_free = true;
             assert_eq!(super::item_price_tag(&super::query_card(free_item).price), Some(("免费".into(), None, 0)));
 
-            // Paid query card infers regional currency from formatted_price instead of falling back to USD "$".
+            // Ambiguous raw currency is displayed directly in query rows; legacy cards must not invent an ISO code.
             let mut cny_item = base_query.clone();
             cny_item.coming_soon = false;
             cny_item.package_id = Some(10);
             cny_item.price = store::Price { initial: Some(6800), final_: Some(3400), discount: 50, currency: String::new() };
             cny_item.formatted_price = Some("¥ 34.00".into());
+            cny_item.formatted_original = Some("¥ 68.00".into());
+            assert_eq!(super::more::result_row_price(&cny_item), Some(("¥ 34.00".into(), Some("¥ 68.00"), 50)));
             let cny_card = super::query_card(cny_item);
-            assert_eq!(cny_card.price.currency, "CNY");
-            assert_eq!(super::item_price_tag(&cny_card.price), Some(("¥ 34.00".into(), Some("¥ 68.00".into()), 50)));
+            assert!(cny_card.price.currency.is_empty());
+            assert_eq!(super::item_price_tag(&cny_card.price), None);
 
             let mut jpy_item = base_query;
             jpy_item.coming_soon = false;
             jpy_item.package_id = Some(11);
             jpy_item.price = store::Price { initial: Some(198_000), final_: Some(198_000), discount: 0, currency: String::new() };
             jpy_item.formatted_price = Some("¥ 1,980".into());
+            assert_eq!(super::more::result_row_price(&jpy_item), Some(("¥ 1,980".into(), None, 0)));
             let jpy_card = super::query_card(jpy_item);
-            assert_eq!(jpy_card.price.currency, "JPY");
-            assert_eq!(super::item_price_tag(&jpy_card.price), Some(("¥ 1,980".into(), None, 0)));
+            assert!(jpy_card.price.currency.is_empty());
+            assert_eq!(super::item_price_tag(&jpy_card.price), None);
         });
 
         // Locale normalization rejects blank regions and trims/lowercases valid ones.

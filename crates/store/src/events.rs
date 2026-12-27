@@ -159,9 +159,8 @@ impl StoreClient {
         // Saved for an hour: news doesn't change that often.
         // The request's lang_list also separates the cache entries by locale.
         let (index, req) = self.events_request(app, count)?;
-        let resp: serde_json::Value = self.cached_json(req, std::time::Duration::from_secs(60 * 60)).await?;
-        // One post at a time, so a single odd one can't empty the feed.
-        Ok(parse_events(&resp, index))
+        self.cached_json_checked(req, std::time::Duration::from_secs(60 * 60),
+            "events-v2", |resp| parse_events(resp, index)).await
     }
 
     /// Titles, previews and sizes for workshop items.
@@ -208,16 +207,40 @@ impl StoreClient {
     }
 }
 
-fn parse_events(resp: &serde_json::Value, language: usize) -> Vec<GameEvent> {
-    let Some(events) = resp.get("events").and_then(|e| e.as_array()) else {
-        return Vec::new();
-    };
-    events
-        .iter()
-        .filter_map(|e| serde_json::from_value::<RawEvent>(e.clone()).ok())
-        .filter(|e| e.hidden == 0)
-        .map(|e| GameEvent::localized(e, language))
-        .collect()
+fn event_payload_error(reason: &'static str) -> crate::Error {
+    crate::Error::Json(<serde_json::Error as serde::de::Error>::custom(reason))
+}
+
+fn parse_events(resp: &serde_json::Value, language: usize) -> Result<Vec<GameEvent>> {
+    let events = resp.get("events").and_then(|e| e.as_array())
+        .ok_or_else(|| event_payload_error("invalid or missing events array"))?;
+    let mut visible = Vec::new();
+    let mut invalid = 0usize;
+    for raw in events {
+        // Missing optional fields are allowed, but a zero/default identity
+        // or a malformed hidden flag cannot name a real public event.
+        let valid_hidden = raw.get("hidden").is_none_or(|v|
+            v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).is_some());
+        let Ok(event) = serde_json::from_value::<RawEvent>(raw.clone()) else {
+            invalid += 1;
+            continue;
+        };
+        let gid = event.gid.trim();
+        let content = !event.event_name.trim().is_empty()
+            || !event.announcement_body.headline.trim().is_empty()
+            || !event.announcement_body.body.trim().is_empty();
+        if !valid_hidden || gid.is_empty() || gid == "0" || (event.hidden == 0 && !content) {
+            invalid += 1;
+            continue;
+        }
+        if event.hidden == 0 { visible.push(GameEvent::localized(event, language)); }
+    }
+    // Partial valid visible output is useful. But an entirely hidden/empty
+    // projection with malformed siblings cannot certify a genuine zero.
+    if visible.is_empty() && invalid > 0 {
+        return Err(event_payload_error("no valid visible events in malformed response"));
+    }
+    Ok(visible)
 }
 
 impl GameEvent {
@@ -544,7 +567,7 @@ mod tests {
                 { "gid": "103", "hidden": 1, "event_name": "Hidden" }
             ]
         });
-        let list = parse_events(&payload, event_locale("schinese").0);
+        let list = parse_events(&payload, event_locale("schinese").0).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].title, "春季更新");
         assert_eq!(list[0].capsule, None);
@@ -552,6 +575,22 @@ mod tests {
         assert_eq!(list[0].summary, "简体摘要");
         assert_eq!(list[1].title, "Live Event");
         assert_eq!(list[1].capsule, None);
+    }
+
+    #[test]
+    fn w10_events_payload_distinguishes_empty_hidden_malformed_and_partial() {
+        use serde_json::json;
+        for bad in [json!({}), json!({"events":null}), json!({"events":{}}),
+            json!({"events":[{}, "bad", {"gid":"0","event_name":"x"}]}),
+            json!({"events":[{"gid":"3","hidden":1}, {}]})] {
+            assert!(parse_events(&bad, 0).is_err());
+        }
+        assert!(parse_events(&json!({"events":[]}), 0).unwrap().is_empty());
+        assert!(parse_events(&json!({"events":[{"gid":"3","hidden":1}]}), 0).unwrap().is_empty());
+        let valid = parse_events(&json!({"events":[{}, {"gid":"4","hidden":"oops","event_name":"Hidden?"},
+            {"gid":"5","event_name":"Real update","rtime32_start_time":"1700000000"}]}), 0).unwrap();
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].gid, "5");
     }
 
     #[test]
@@ -576,7 +615,7 @@ mod tests {
                 "not-an-object"
             ]
         });
-        let list = parse_events(&payload, 0);
+        let list = parse_events(&payload, 0).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].kind, EventKind::MajorUpdate);
         assert_eq!(list[0].time, 1_700_000_000);

@@ -52,7 +52,7 @@ pub struct Filters {
     pub sort: Sort,
     pub tags: Vec<u32>,
     pub exclude_tags: Vec<u32>,
-    /// In cents, in the store's currency.
+    /// Minor units in the query's store currency; use query_under for local filtering.
     pub max_price: Option<u32>,
     pub only_discounted: bool,
     pub only_free: bool,
@@ -151,6 +151,20 @@ pub fn next_offset(start: u32, count: u32) -> u32 {
     start.saturating_add(clamp_limit(count))
 }
 
+// MIT port of SteamInRust 80754ac6 / efe5e1d0, copyright 2026 SteamInRust contributors.
+// Steam does not support max_price_cents in this query. Keep the real
+// discount field; local price filtering must use the bounded cursor API.
+fn price_filters(f: &Filters) -> serde_json::Map<String, serde_json::Value> {
+    let mut price = serde_json::Map::new();
+    if f.only_discounted { price.insert("min_discount_percent".into(), 1.into()); }
+    if f.only_free { price.insert("only_free_items".into(), true.into()); }
+    price
+}
+
+fn query_contract_error(reason: &'static str) -> crate::Error {
+    crate::Error::Json(<serde_json::Error as serde::de::Error>::custom(reason))
+}
+
 fn build_query_input(f: &Filters, start: u32, count: u32, language: &str, country: &str) -> serde_json::Value {
     let mut filters = serde_json::json!({
         "released_only": !f.coming_soon,
@@ -170,16 +184,7 @@ fn build_query_input(f: &Filters, start: u32, count: u32, language: &str, countr
     if !f.exclude_tags.is_empty() {
         filters["tagids_exclude"] = serde_json::json!(f.exclude_tags);
     }
-    let mut price = serde_json::Map::new();
-    if let Some(max) = f.max_price {
-        price.insert("max_price_cents".into(), max.into());
-    }
-    if f.only_discounted {
-        price.insert("only_discounted".into(), true.into());
-    }
-    if f.only_free {
-        price.insert("only_free_items".into(), true.into());
-    }
+    let price = price_filters(f);
     if !price.is_empty() {
         filters["price_filters"] = price.into();
     }
@@ -283,6 +288,11 @@ impl StoreClient {
         if count == 0 {
             return Ok((Vec::new(), 0));
         }
+        if f.max_price.is_some() { return Err(query_contract_error("use query_under for a price limit")); }
+        Ok(decode_query_response(self.query_raw(f, start, count).await?))
+    }
+
+    async fn query_raw(&self, f: &Filters, start: u32, count: u32) -> Result<Envelope> {
         let input = build_query_input(f, start, count, &self.language, &self.country);
         let resp: Envelope = self
             .http()?
@@ -293,8 +303,52 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(decode_query_response(resp))
+        Ok(resp)
     }
+
+    // Scan no more than eight source windows per user page, and ask for no
+    // more rows than the remaining capacity. A window may omit entries or
+    // contain duplicate/bad app IDs; advance by the requested count, never
+    // by the filtered list index. This avoids inventing a cursor within a
+    // sparse response. Totals after local filtering are intentionally unknown.
+    pub async fn query_under(&self, f: &Filters, start: u32, count: u32) -> Result<(Vec<QueryItem>, Option<u32>)> {
+        let max = f.max_price.ok_or_else(|| query_contract_error("price limit required"))?;
+        let count = clamp_limit(count);
+        if count == 0 { return Ok((Vec::new(), None)); }
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut at = start;
+        for _ in 0..8 {
+            let remaining = count.saturating_sub(out.len() as u32);
+            if remaining == 0 { return Ok((out, Some(at))); }
+            let resp = self.query_raw(f, at, remaining).await?;
+            let total = resp.response.metadata.as_ref().and_then(|m| m.total_matching_records);
+            let raw_count = resp.response.store_items.len();
+            if raw_count > remaining as usize {
+                return Err(query_contract_error("oversized store query window"));
+            }
+            for item in decode_query_response(resp).0 {
+                if price_within(&item, max) && seen.insert(item.app_id) { out.push(item); }
+            }
+            let next = next_offset(at, remaining);
+            if next <= at || total.is_some_and(|n| u64::from(next) >= n)
+                || raw_count == 0 && total.is_none()
+            {
+                return Ok((out, None));
+            }
+            at = next;
+            if out.len() == count as usize { break; }
+        }
+        Ok((out, Some(at)))
+    }
+}
+
+fn price_within(item: &QueryItem, max: u32) -> bool {
+    if item.coming_soon { return false; }
+    if item.is_free { return item.price.final_.is_none_or(|n| n == 0); }
+    let purchase_evidence = item.package_id.is_some()
+        || item.formatted_price.as_deref().is_some_and(|s| !s.trim().is_empty());
+    purchase_evidence && item.price.final_.is_some_and(|n| n <= u64::from(max))
 }
 
 const ITEMS_CHUNK_SIZE: usize = 50;
@@ -690,7 +744,7 @@ impl From<RawItem> for QueryItem {
         let bpo = i.best_purchase_option;
         let (final_, initial, discount) = match &bpo {
             Some(b) => (b.final_price_in_cents, b.original_price_in_cents, b.discount_pct.unwrap_or(0).min(100)),
-            None => (Some(0), None, 0),
+            None => (i.is_free.unwrap_or(false).then_some(0), None, 0),
         };
         let reviews = i.reviews.and_then(|r| r.summary_filtered);
         QueryItem {
@@ -1148,6 +1202,26 @@ mod package_tests {
         f.min_review_score = Some(0);
         let input_low = build_query_input(&f, 0, 10, "english", "us");
         assert_eq!(input_low["query"]["filters"]["review_score_filter"]["review_score_min"], 1);
+    }
+
+    #[test]
+    fn w10_real_discount_wire_and_unknown_price() {
+        let f = Filters { only_discounted: true, max_price: Some(500), ..Default::default() };
+        let payload = build_query_input(&f, 0, 48, "english", "pl");
+        assert_eq!(payload["query"]["filters"]["price_filters"], serde_json::json!({"min_discount_percent": 1}));
+        let read = |v| QueryItem::from(serde_json::from_value::<RawItem>(v).unwrap());
+        let unknown = read(serde_json::json!({"appid":101,"name":"Unknown"}));
+        let free = read(serde_json::json!({"appid":102,"name":"Free","is_free":true}));
+        let paid = read(serde_json::json!({"appid":103,"name":"Paid","best_purchase_option":{"packageid":3,"final_price_in_cents":"500","original_price_in_cents":"999","formatted_final_price":"5,00 zł","formatted_original_price":"9,99 zł","discount_pct":50}}));
+        assert_eq!(unknown.price.final_, None);
+        assert!(!price_within(&unknown, 500));
+        assert_eq!(free.price.final_, Some(0));
+        assert!(price_within(&free, 0));
+        assert_eq!(paid.formatted_price.as_deref(), Some("5,00 zł"));
+        assert_eq!(paid.formatted_original.as_deref(), Some("9,99 zł"));
+        assert!(price_within(&paid, 500));
+        assert!(!price_within(&paid, 499));
+        assert_eq!(next_offset(200, 48), 248);
     }
 
     #[test]

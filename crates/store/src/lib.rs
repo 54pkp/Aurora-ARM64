@@ -38,7 +38,7 @@ const DETAILS_FOR: std::time::Duration = std::time::Duration::from_secs(6 * 60 *
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Price {
-    /// Minor units (cents). `None` = free or unknown.
+    /// Minor units (cents). `Some(0)` means explicitly free; `None` means unknown/not for sale.
     pub initial: Option<u64>,
     pub final_: Option<u64>,
     pub discount: u8,
@@ -50,14 +50,17 @@ impl Price {
     pub fn format(cents: u64, currency: &str) -> String {
         model::format_price(i64::try_from(cents).unwrap_or(i64::MAX), currency)
     }
+    // MIT SteamInRust 1037b03a / 80754ac6: an absent price is not free.
     pub fn label(&self) -> String {
         match self.final_ {
-            Some(0) | None => "Free".into(),
-            Some(c) => Self::format(c, &self.currency),
+            None => String::new(),
+            Some(0) => "Free".into(),
+            Some(c) if !self.currency.trim().is_empty() => Self::format(c, &self.currency),
+            Some(_) => String::new(),
         }
     }
     pub fn original_label(&self) -> Option<String> {
-        (self.discount > 0).then(|| self.initial.map(|c| Self::format(c, &self.currency))).flatten()
+        (self.discount > 0 && !self.currency.trim().is_empty()).then(|| self.initial.map(|c| Self::format(c, &self.currency))).flatten()
     }
 }
 
@@ -241,11 +244,75 @@ impl StoreClient {
         }
     }
 
+    // Validate producer-specific payloads before writing the disk cache.
+    // Invalid old bytes are a miss, not a permanent successful empty result.
+    // A stale response on transport failure must pass the identical validation.
+    pub(crate) async fn cached_json_checked<R>(
+        &self, req: reqwest::RequestBuilder, max_age: std::time::Duration,
+        namespace: &str, decode: impl Fn(&serde_json::Value) -> Result<R>,
+    ) -> Result<R> {
+        let req = req.build()?;
+        let key = format!("{namespace}|{}|{}", self.country.to_ascii_uppercase(), req.url());
+        let parse = |bytes: &[u8]| -> Result<R> {
+            let value: serde_json::Value = serde_json::from_slice(bytes)?;
+            decode(&value)
+        };
+        if let Some(v) = disk::read(&key, max_age).and_then(|b| parse(&b).ok()) {
+            return Ok(v);
+        }
+        let fetched: Result<Vec<u8>> = async {
+            Ok(self.http()?.execute(req).await?.error_for_status()?.bytes().await?.to_vec())
+        }.await;
+        match fetched {
+            Ok(bytes) => {
+                let v = parse(&bytes)?;
+                disk::write(&key, &bytes);
+                Ok(v)
+            }
+            Err(e) => disk::read_any(&key).and_then(|b| parse(&b).ok()).ok_or(e),
+        }
+    }
+
     /// Store front page: spotlight items plus the standard rows.
     pub async fn front(&self) -> Result<(Vec<Item>, Vec<Section>)> {
         let featured: RawFeatured = self.get_locale("featured").await?;
         let cats: HashMap<String, serde_json::Value> = self.get_locale("featuredcategories").await?;
-        Ok(parse_front(featured, &cats))
+        let (mut spotlight, mut sections) = parse_front(featured, &cats);
+        self.check_free(spotlight.iter_mut().chain(sections.iter_mut().flat_map(|s| s.items.iter_mut())).collect()).await;
+        Ok((spotlight, sections))
+    }
+
+    // MIT upstream 80754ac6: Featured/Search omit a price for free games
+    // and for products not sold here. A bounded authoritative GetItems read
+    // distinguishes them; unknown responses never manufacture "Free".
+    async fn check_free(&self, items: Vec<&mut Item>) {
+        let mut uncertain: Vec<_> = items.into_iter()
+            .filter(|i| i.price.final_.is_none_or(|n| n == 0)).collect();
+        let mut ids: Vec<AppId> = uncertain.iter().map(|i| i.app_id).filter(|id| *id != 0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(100);
+        let known: HashMap<AppId, query::QueryItem> = if ids.is_empty() { HashMap::new() } else {
+            self.items(&ids).await.map(|rows| rows.into_iter().map(|r| (r.app_id, r)).collect())
+                .unwrap_or_default()
+        };
+        for item in &mut uncertain {
+            let old = item.price.clone();
+            item.price = Price::default();
+            let Some(row) = known.get(&item.app_id) else { continue; };
+            if row.coming_soon { continue; }
+            let confirmed_zero = row.price.final_ == Some(0)
+                && (row.is_free || row.package_id.is_some() || row.formatted_price.as_deref().is_some_and(|s| !s.trim().is_empty()));
+            if !(confirmed_zero || row.is_free && row.price.final_.is_none()) {
+                continue;
+            }
+            item.price.final_ = Some(0);
+            if row.price.discount > 0 && row.price.initial == old.initial && !old.currency.trim().is_empty() {
+                item.price.initial = old.initial;
+                item.price.currency = old.currency;
+                item.price.discount = row.price.discount;
+            }
+        }
     }
 
     /// Everything by one developer or publisher (`kind` is "developer" or
@@ -322,7 +389,9 @@ impl StoreClient {
             .json()
             .await?;
         let store_total = resp.total;
-        Ok(query::SearchPage { items: parse_search_items(resp), store_total, ..Default::default() })
+        let mut items = parse_search_items(resp);
+        self.check_free(items.iter_mut().collect()).await;
+        Ok(query::SearchPage { items, store_total, ..Default::default() })
     }
 
     pub async fn details(&self, id: AppId) -> Result<Details> {
@@ -1045,6 +1114,17 @@ mod tests {
             let search: super::RawSearch = serde_json::from_value(raw).unwrap();
             assert_eq!(search.total, expected);
         }
+    }
+
+    #[test]
+    fn w10_unknown_price_never_claims_free_or_guesses_currency() {
+        use super::Price;
+        assert_eq!(Price::default().label(), "");
+        assert_eq!(Price { final_: Some(400), ..Default::default() }.label(), "");
+        assert_eq!(Price { final_: Some(0), ..Default::default() }.label(), "Free");
+        let sale = Price { initial: Some(1000), final_: Some(500), discount: 50, currency: "EUR".into() };
+        assert!(!sale.label().is_empty());
+        assert!(sale.original_label().is_some());
     }
 
     #[test]
