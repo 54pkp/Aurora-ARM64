@@ -436,6 +436,32 @@ pub fn set_throttle_policy(policy: ThrottlePolicy) {
     set_active_throttle_policy(policy);
 }
 
+/// Syntax gate only: authorization still requires the live server catalog.
+pub fn valid_region_host(host: &str) -> bool { depot::cdn::valid_host(host) }
+
+fn authorized_preferred_host(servers: &mut [depot::Server], preferred: Option<String>) -> Option<String> {
+    let host = preferred.filter(|h| valid_region_host(h))?;
+    let pos = servers.iter().position(|s| !s.use_as_proxy && valid_region_host(&s.host)
+        && (s.vhost.is_empty() || valid_region_host(&s.vhost))
+        && (s.host == host || s.effective_vhost() == host.as_str()))?;
+    servers[..=pos].rotate_right(1);
+    Some(host)
+}
+
+#[cfg(test)]
+#[test]
+fn preference_host_requires_current_catalog() {
+    let mut servers = vec![
+        depot::Server::simple("one.example.com", true, 0.0),
+        depot::Server::simple("two.example.com", true, 0.0),
+    ];
+    assert_eq!(authorized_preferred_host(&mut servers, Some("outside.example.com".into())), None);
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0].host, "one.example.com");
+    assert_eq!(authorized_preferred_host(&mut servers, Some("two.example.com".into())).as_deref(), Some("two.example.com"));
+    assert_eq!(servers[0].host, "two.example.com");
+}
+
 /// One session worker owns this record. Manual, connectivity and storage
 /// pauses must never be released merely because another game stopped.
 #[derive(Default)]
@@ -1588,16 +1614,9 @@ pub(crate) async fn run_tracked(
         }
     })
     .await?;
-    // A host the player picked goes first (preserving its rich Server metadata if present).
-    let valid_preferred = preferred_host.filter(|h| depot::cdn::valid_host(h));
-    if let Some(host) = valid_preferred.as_ref() {
-        if let Some(pos) = servers.iter().position(|s| s.host == *host || s.effective_vhost() == host.as_str()) {
-            let entry = servers.remove(pos);
-            servers.insert(0, entry);
-        } else {
-            servers.insert(0, depot::Server::simple(host.clone(), true, 0.0));
-        }
-    }
+    // Prefer only a host in the current authenticated server catalog. A
+    // persisted string is not an authorization to add a new content server.
+    let valid_preferred = authorized_preferred_host(&mut servers, preferred_host);
     let mut cdn_builder = depot::Cdn::new(servers)
         .with_proxy(cdn_proxy_config())
         .with_progress(progress.clone())

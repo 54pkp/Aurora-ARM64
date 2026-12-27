@@ -167,17 +167,16 @@ pub struct Downloads {
     /// Regions measured from this PC, fastest first.
     regions: Option<Vec<model::DownloadRegion>>,
     probing: bool,
-    region_sent: bool,
+    probe_attempt: Option<std::time::Instant>,
+    preferences: PreferenceAttempts,
     settings: DownloadSettings,
-    /// Last limits sent to the engine.
-    sent: Option<(u64, u32)>,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
     history: std::collections::VecDeque<(u64, u64)>,
     last_sample: Option<std::time::Instant>,
     cancel_review: Option<DesktopCancelReview>,
     /// Queued game being dragged to a new place.
     dragging: Option<model::AppId>,
-    /// Order just sent to the engine, shown until the engine reports it.
+    /// Requested order, retained only until an engine snapshot supersedes it.
     pending_order: Option<Vec<model::AppId>>,
     /// Cached sorted indices for "Up next" and "Recently updated" on the Downloads page.
     page_cache: PageListCache,
@@ -266,8 +265,46 @@ pub(crate) fn http_access_code(text: &str) -> Option<u16> {
     None
 }
 
+/// Void Ctx::send cannot confirm queue admission, worker acceptance or application.
+/// These markers suppress repeat invocations only within one online owner scope.
+#[derive(Default)]
+struct PreferenceAttempts {
+    owner: Option<model::SteamId>,
+    region: Option<String>,
+    limits: Option<(u64, u32)>,
+    retry_at: Option<std::time::Instant>,
+}
+
+impl PreferenceAttempts {
+    fn observe(&mut self, owner: Option<model::SteamId>) -> bool {
+        if self.owner == owner { return false; }
+        *self = Self { owner, ..Self::default() };
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreferenceRequest {
+    LocalOnly,
+    WaitingForCatalog,
+    RegionUnavailable,
+    AttemptedUnconfirmed,
+}
+
+impl PreferenceRequest {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::LocalOnly => t!("Local choice; delivery unconfirmed"),
+            Self::WaitingForCatalog => t!("Waiting for current region measurement"),
+            Self::RegionUnavailable => t!("Region not in measured list; request withheld"),
+            Self::AttemptedUnconfirmed => t!("Requested; queue, acceptance and effect unconfirmed"),
+        }
+    }
+}
+
 fn region_online(state: &client::State) -> bool {
-    state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn && state.online()
+    state.steam_id != 0 && state.account != "demo"
+        && state.phase == client::state::Phase::LoggedIn && state.online()
 }
 
 /// A worker can publish the control state before its speed counters drain.
@@ -469,7 +506,7 @@ fn reconcile_pending_order(
             *pending = None;
             engine
         }
-        Some(p) if is_same_unique_set(p, &engine) => p.clone(),
+        Some(p) if is_same_unique_set(p, &engine) => engine,
         _ => {
             *pending = None;
             engine
@@ -716,7 +753,8 @@ impl Downloads {
         Self {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             reconnect: Default::default(),
-            flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None,
+            flags, regions: None, probing: false, probe_attempt: None,
+            preferences: Default::default(), settings: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             queue_owner: 0,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -837,12 +875,11 @@ impl Extension for Downloads {
                 | client::Event::LoginFailed(_) | client::Event::Link(_) => true,
             _ => false,
         }) { self.cancel_review = None; }
+        self.observe_preference_scope(ctx.state);
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
-            self.region_sent = false;
+            self.reset_preference_requests();
             self.history.clear();
             self.last_sample = None;
-            self.probing = false;
-            self.regions = None;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -860,10 +897,7 @@ impl Extension for Downloads {
             | client::Event::LoggedOut { .. }
             | client::Event::LoginFailed(_)
             | client::Event::ConnectionError { .. } => {
-                self.sent = None;
-                self.region_sent = false;
-                self.probing = false;
-                self.regions = None;
+                self.reset_preference_requests();
                 self.history.clear();
                 self.last_sample = None;
                 self.pending_order = None;
@@ -875,8 +909,14 @@ impl Extension for Downloads {
                 self.dragging = None;
             }
             client::Event::Regions(list) => {
-                self.regions = region_online(ctx.state).then(|| list.clone());
-                self.probing = false;
+                // Regions is not owner/generation tagged. Accept only during
+                // an outstanding local attempt; game transfers independently
+                // validate the chosen host against their authenticated list.
+                if self.probing && self.preferences.owner == Some(ctx.state.steam_id)
+                    && region_online(ctx.state) {
+                    self.regions = Some(list.clone());
+                    self.probing = false;
+                }
             }
             client::Event::Download(_) => {
                 self.sample(ctx);
@@ -963,6 +1003,19 @@ impl Extension for Downloads {
         let t = ctx.theme.clone();
         self.settings_card(ui, &t, ctx);
         self.sync_limits(ctx);
+        let (region, limits, local) = self.tv_preference_readout(ctx.state);
+        ui.label(w::text(t!("Download region request"), 12.5, t.text_dim));
+        ui.label(w::text(region.label(), 12.5, t.text_faint));
+        ui.label(w::text(t!("Limits request"), 12.5, t.text_dim));
+        ui.label(w::text(limits.label(), 12.5, t.text_faint));
+        ui.label(w::text(t!("Disk save and next-transfer settings are not confirmed here."), 12.5, t.text_faint));
+        ui.label(w::text(if local { t!("Local throttle policy matches current choice; worker unconfirmed") }
+            else { t!("Local throttle policy not yet published") }, 12.5, t.text_faint));
+        ui.add_enabled_ui(region_online(ctx.state), |ui| {
+            if w::button(ui, &t, Some(icons::REFRESH), t!("Retry current download settings request"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                self.tv_retry_preferences(ctx);
+            }
+        });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.flags.lock().unwrap().auto_window = self.settings.auto_window();
@@ -983,8 +1036,7 @@ impl Extension for Downloads {
         self.settings = serde_json::from_str(data).unwrap_or_default();
         self.settings.sanitize();
         self.sync_policy();
-        self.sent = None;
-        self.region_sent = false;
+        self.reset_preference_requests();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
     }
@@ -1013,11 +1065,9 @@ impl Downloads {
     /// Apply settings changed in Big Picture, like this page would.
     pub(crate) fn tv_apply(&mut self, ctx: &Ctx, mut s: DownloadSettings) {
         s.sanitize();
-        let moved = s.region != self.settings.region;
         self.settings = s;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
-        if moved { self.region_sent = false; }
         self.sync_limits(ctx);
     }
 
@@ -1029,10 +1079,8 @@ impl Downloads {
     /// The regions to pick from, fastest first: (id, name). Measures them
     /// the first time.
     pub(crate) fn tv_regions(&mut self, ctx: &Ctx) -> Vec<(String, String)> {
-        if region_online(ctx.state) && self.regions.is_none() && !self.probing {
-            self.probing = true;
-            ctx.send(client::Command::ProbeRegions);
-        }
+        self.observe_preference_scope(ctx.state);
+        if self.regions.is_none() { self.request_region_probe(ctx, false); }
         self.regions.iter().flatten().map(|r| (if r.cell_id == 0 { format!("host:{}", r.host) } else { r.cell_id.to_string() }, r.name.clone())).collect()
     }
 
@@ -1082,16 +1130,93 @@ impl Downloads {
         }
     }
 
+    fn reset_preference_requests(&mut self) {
+        self.preferences = PreferenceAttempts::default();
+        self.probing = false;
+        self.probe_attempt = None;
+        self.regions = None;
+    }
+
+    fn observe_preference_scope(&mut self, state: &client::State) {
+        let owner = region_online(state).then_some(state.steam_id);
+        if self.preferences.observe(owner) {
+            self.probing = false;
+            self.probe_attempt = None;
+            self.regions = None;
+        }
+    }
+
+    fn host_region_status(&self) -> Option<PreferenceRequest> {
+        let host = self.settings.region.strip_prefix("host:")?;
+        if !client::download::valid_region_host(host) {
+            return Some(PreferenceRequest::RegionUnavailable);
+        }
+        match self.regions.as_ref() {
+            None => Some(PreferenceRequest::WaitingForCatalog),
+            Some(regions) if !regions.iter().any(|r| r.cell_id == 0 && r.host == host) =>
+                Some(PreferenceRequest::RegionUnavailable),
+            Some(_) => None,
+        }
+    }
+
+    fn request_region_probe(&mut self, ctx: &Ctx, force: bool) {
+        if self.preferences.owner.is_none()
+            || (!force && self.probe_attempt.is_some())
+            || self.probe_attempt.is_some_and(|at| at.elapsed().as_secs() < 60)
+        { return; }
+        ctx.send(client::Command::ProbeRegions);
+        self.probing = true;
+        self.probe_attempt = Some(std::time::Instant::now());
+    }
+
+    /// No queue/worker acknowledgment is available in Ctx, and this is not a
+    /// disk persistence receipt. Publish only the real local throttle snapshot.
+    pub(crate) fn tv_preference_readout(&self, state: &client::State)
+        -> (PreferenceRequest, PreferenceRequest, bool)
+    {
+        let enabled = self.flags.lock().map(|f| f.auto_updates).unwrap_or(false);
+        let local = client::download::active_throttle_policy() == self.settings.throttle_policy(enabled);
+        if !region_online(state) || self.preferences.owner != Some(state.steam_id) {
+            return (PreferenceRequest::LocalOnly, PreferenceRequest::LocalOnly, local);
+        }
+        let region = self.host_region_status().unwrap_or_else(|| {
+            if self.preferences.region.as_deref() == Some(self.settings.region.as_str()) {
+                PreferenceRequest::AttemptedUnconfirmed
+            } else { PreferenceRequest::LocalOnly }
+        });
+        let limits = if self.preferences.limits == Some(self.settings.effective_limits()) {
+            PreferenceRequest::AttemptedUnconfirmed
+        } else { PreferenceRequest::LocalOnly };
+        (region, limits, local)
+    }
+
+    /// Explicit retry of the current choice, never a stale captured settings value.
+    pub(crate) fn tv_retry_preferences(&mut self, ctx: &Ctx) {
+        self.observe_preference_scope(ctx.state);
+        if self.preferences.owner.is_none()
+            || self.preferences.retry_at.is_some_and(|at| at.elapsed().as_secs() < 2)
+        { return; }
+        self.preferences.retry_at = Some(std::time::Instant::now());
+        self.preferences.region = None;
+        self.preferences.limits = None;
+        if self.host_region_status().is_some() { self.request_region_probe(ctx, true); }
+        self.sync_limits(ctx);
+    }
+
     fn sync_limits(&mut self, ctx: &Ctx) {
         self.sync_policy();
-        if !self.region_sent && region_online(ctx.state) {
-            self.region_sent = true;
+        self.observe_preference_scope(ctx.state);
+        if self.preferences.owner.is_none() { return; }
+        if self.preferences.region.as_deref() != Some(self.settings.region.as_str())
+            && self.host_region_status().is_none()
+        {
             ctx.send(region_command(&self.settings.region));
+            self.preferences.region = Some(self.settings.region.clone());
         }
         let want = self.settings.effective_limits();
-        if self.sent != Some(want) {
+        if self.preferences.limits != Some(want) {
             ctx.send(client::Command::DownloadLimits { limit_kbps: want.0, concurrency: want.1 });
-            self.sent = Some(want);
+            self.preferences.limits = Some(want);
         }
     }
 
@@ -1311,8 +1436,11 @@ impl Downloads {
         visit: &held_ui::Visit,
     ) {
         let engine = queued_apps(&ctx.state.download_queue, running);
-        // Until the engine reports the order we sent, show that one.
+        // Render the authoritative engine order even during an unconfirmed request.
         let queue = reconcile_pending_order(&mut self.pending_order, engine);
+        if self.pending_order.is_some() {
+            ui.label(w::text(t!("Reorder requested; waiting for engine"), 12.5, t.text_faint));
+        }
         if self.dragging.is_some_and(|d| !queue.contains(&d)) {
             self.dragging = None;
         }
@@ -1489,10 +1617,8 @@ impl Downloads {
 
     /// Settings → Downloads (below the automatic updates switch there).
     fn settings_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        if region_online(ctx.state) && self.regions.is_none() && !self.probing {
-            self.probing = true;
-            ctx.send(client::Command::ProbeRegions);
-        }
+        self.observe_preference_scope(ctx.state);
+        if self.regions.is_none() { self.request_region_probe(ctx, false); }
         ui.add_space(10.0);
         self.region_card(ui, t, ctx);
         ui.add_space(10.0);
@@ -1558,10 +1684,9 @@ impl Downloads {
                     ui.label(w::text(t!("Measured from this PC: each region downloads a piece of a real game, fastest first."), 12.5, t.text_dim));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(region_online(ctx.state) && !self.probing, |ui| {
-                        if w::button(ui, t, Some(icons::REFRESH), if self.probing { t!("Measuring…") } else { t!("Measure again") }, w::Kind::Ghost, w::Size::Sm).clicked() {
-                            self.probing = true;
-                            ctx.send(client::Command::ProbeRegions);
+                    ui.add_enabled_ui(region_online(ctx.state) && self.probe_attempt.is_none_or(|at| at.elapsed().as_secs() >= 60), |ui| {
+                        if w::button(ui, t, Some(icons::REFRESH), t!("Measure again"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                            self.request_region_probe(ctx, true);
                         }
                     });
                 });
@@ -1613,8 +1738,8 @@ impl Downloads {
                 None if !region_online(ctx.state) => { ui.label(w::text(t!("Offline"), 12.5, t.text_faint)); }
                 None => {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().color(t.accent));
-                        ui.label(w::text(t!("Measuring every region…"), 12.5, t.text_faint));
+                        ui.label(w::text(if self.probing { t!("Region measurement requested; waiting for result") }
+                            else { t!("Region measurement unavailable") }, 12.5, t.text_faint));
                     });
                 }
                 Some(list) => {
@@ -1627,7 +1752,6 @@ impl Downloads {
             }
             if let Some(id) = pick {
                 self.settings.region = id;
-                self.region_sent = false;
                 self.sync_limits(ctx);
             }
         });
@@ -2554,9 +2678,9 @@ mod download_policy_tests {
         assert_eq!(reconcile_pending_order(&mut pending, vec![20, 30, 40]), vec![20, 30, 40]);
         assert!(pending.is_none());
 
-        // Valid permutation is kept until engine catches up, then cleared.
+        // Valid request is retained, but only actual engine order is drawn.
         let mut pending = Some(vec![40, 20, 30]);
-        assert_eq!(reconcile_pending_order(&mut pending, vec![20, 30, 40]), vec![40, 20, 30]);
+        assert_eq!(reconcile_pending_order(&mut pending, vec![20, 30, 40]), vec![20, 30, 40]);
         assert!(pending.is_some());
         assert_eq!(reconcile_pending_order(&mut pending, vec![40, 20, 30]), vec![40, 20, 30]);
         assert!(pending.is_none());
@@ -2606,6 +2730,51 @@ mod download_policy_tests {
     }
 
     #[test]
+    fn preference_attempts_scope_reconnect_and_owner_replacement() {
+        let mut attempts = PreferenceAttempts::default();
+        assert!(attempts.observe(Some(1)));
+        attempts.region = Some("auto".into());
+        attempts.limits = Some((512, 8));
+        assert!(!attempts.observe(Some(1)));
+        assert_eq!(attempts.limits, Some((512, 8)));
+        assert!(attempts.observe(None));
+        assert!(attempts.region.is_none() && attempts.limits.is_none());
+        assert!(attempts.observe(Some(1)));
+        attempts.limits = Some((999, 16));
+        assert!(attempts.observe(Some(2)));
+        assert!(attempts.limits.is_none());
+    }
+
+    #[test]
+    fn preference_readout_never_claims_worker_acceptance_and_rejects_unlisted_host() {
+        let mut page = Downloads::new(Default::default());
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        page.observe_preference_scope(&state);
+        page.preferences.region = Some("auto".into());
+        page.preferences.limits = Some(page.settings.effective_limits());
+        assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::AttemptedUnconfirmed);
+        assert_eq!(page.tv_preference_readout(&state).1, PreferenceRequest::AttemptedUnconfirmed);
+        page.settings.connections = 24;
+        assert_eq!(page.tv_preference_readout(&state).1, PreferenceRequest::LocalOnly);
+        page.settings.region = "host:cdn.example.com".into();
+        assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::WaitingForCatalog);
+        page.regions = Some(vec![model::DownloadRegion { host: "other.example.com".into(), ..Default::default() }]);
+        assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::RegionUnavailable);
+        page.regions = Some(vec![model::DownloadRegion { host: "cdn.example.com".into(), ..Default::default() }]);
+        assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::LocalOnly);
+        state.steam_id = 8;
+        assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::LocalOnly);
+        page.observe_preference_scope(&state);
+        assert!(page.preferences.region.is_none() && page.regions.is_none());
+        state.account = "demo".into();
+        page.observe_preference_scope(&state);
+        assert_eq!(page.preferences.owner, None);
+    }
+
+    #[test]
     fn l08_14_stay_discards_only_unsubmitted_download_gestures() {
         let mut page = Downloads::new(Default::default());
         page.settings.schedule = true;
@@ -2613,9 +2782,9 @@ mod download_policy_tests {
         page.settings.schedule_to = 7;
         page.settings.limit_bandwidth = true;
         page.settings.limit_kbps = 512;
-        page.sent = Some(page.settings.effective_limits());
+        page.preferences.limits = Some(page.settings.effective_limits());
         let policy = page.settings.throttle_policy(true);
-        let limits = page.sent;
+        let limits = page.preferences.limits;
         page.pending_order = Some(vec![24, 12]);
         page.dragging = Some(12);
         page.cancel_review = Some(DesktopCancelReview {
@@ -2629,7 +2798,7 @@ mod download_policy_tests {
         assert!(page.cancel_review.is_none() && page.dragging.is_none());
         assert_eq!(page.pending_order.as_deref(), Some([24, 12].as_slice()));
         assert_eq!(page.settings.throttle_policy(true), policy);
-        assert_eq!(page.sent, limits);
+        assert_eq!(page.preferences.limits, limits);
     }
 
     #[test]

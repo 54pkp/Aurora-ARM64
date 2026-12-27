@@ -9,7 +9,9 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
     let read_queue = steam_launcher && client::STANDALONE_ARM;
     let demo = f.app.demo;
     let mut queue_rows = None;
+    let mut preference_rows = None;
     let snapshot = with_downloads(f, |d, cx| {
+        preference_rows = Some(queue_readout::preferences(d, cx.state));
         // One typed extension + State snapshot for the readout. It has no
         // access to the mutable Ctx, including the existing region probe.
         if read_queue {
@@ -18,7 +20,17 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
         (d.tv_settings(), d.tv_regions(cx))
     });
     let scope = steam_launcher.then(|| DownloadScope::observe(f));
+    let extension_available = snapshot.is_some();
     let mut rows = download_settings_rows(flags.auto_updates, snapshot, scope);
+    if let Some(readout) = preference_rows { rows.extend(readout); }
+    if let Some(scope) = scope.filter(|s| s.online && s.owner != 0 && extension_available && !demo) {
+        rows.push(action_row("dl-retry-preferences", icons::REFRESH, t!("Retry current download settings request"),
+            act(move |bp, f, ctx| {
+                if !scope.owns_row(bp, f) { return; }
+                with_downloads(f, |d, cx| d.tv_retry_preferences(cx));
+                ctx.request_repaint();
+            })));
+    }
     if read_queue {
         rows.extend(queue_rows.unwrap_or_else(queue_readout::unavailable));
     }
@@ -86,7 +98,7 @@ fn update_policy_row(auto_updates: bool, scope: DownloadScope) -> Row {
     let selected = usize::from(auto_updates);
     choice(
         "dl-auto-updates", t!("Game update timing"),
-        t!("Applies to games that use the default update policy."),
+        t!("Global automatic update gate. When enabled, each game's launch-only or priority policy applies."),
         labels[selected].to_string(), selected == 0, selected == 1,
         keyed_menu_step(
             [("manual", labels[0]), ("automatic", labels[1])].map(|(id, label)| (scope.key(id), label.to_string())),
