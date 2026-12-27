@@ -4266,7 +4266,7 @@ impl BigPicture {
             let gap16 = !f.app.demo && self.is_steam_skin() && !drawer.is_sort_menu()
                 && !self.settings.ensure_accessibility_loaded().high_contrast;
             let lib_model = screens::build_library_model_impl(self, ui, &mut f, gap16);
-            let (action, close) = steam_ui::library::draw_library_overlay(
+            let (action, close, batch) = steam_ui::library::draw_library_overlay_with_filter_batch(
                 &mut drawer,
                 ui,
                 drawer_screen,
@@ -4281,7 +4281,10 @@ impl BigPicture {
             } else {
                 self.library_filter_drawer = Some(drawer);
             }
-            if let Some(act) = action {
+            // Each filter action reads and writes the current owner-bound
+            // library view. Drain the accepted batch in this same frame,
+            // after close and before any subsequent model/paint.
+            for act in library_overlay_actions(action, close, batch) {
                 screens::apply_library_action(self, ui, &mut f, act);
             }
         }
@@ -10079,6 +10082,45 @@ mod qa_state {
     pub(super) fn safe_title(s:&str)->Option<String>{qa_text::label(s,120)}
 }
 
+
+/// Accept either an ordinary overlay action or a completed filter draft,
+/// never both. A malformed batch must not partially change the current view
+/// or trigger a shortcut/game action.
+fn library_overlay_actions(
+    action: Option<steam_ui::library::LibraryAction>,
+    close: bool,
+    batch: Vec<steam_ui::library::LibraryAction>,
+) -> Vec<steam_ui::library::LibraryAction> {
+    use steam_ui::library::LibraryAction;
+    if batch.is_empty() {
+        return action.into_iter().collect();
+    }
+    if action.is_some() || !close || !batch.iter().all(|act| matches!(act,
+        LibraryAction::ToggleDeckFilter(_) | LibraryAction::SetSteamOsFilter(_)
+        | LibraryAction::ToggleControllerFull | LibraryAction::ToggleCategory(_)
+        | LibraryAction::SetPlayed(_) | LibraryAction::SetFacetLanguage(_)
+        | LibraryAction::SetInstallScope(_) | LibraryAction::ToggleTag(_)
+        | LibraryAction::ClearFilters))
+    {
+        return Vec::new();
+    }
+    batch
+}
+
+#[cfg(test)]
+#[test]
+fn w09_library_host_drains_only_completed_ordered_filter_batches() {
+    use steam_ui::library::LibraryAction;
+    let actions = vec![LibraryAction::ClearFilters, LibraryAction::ToggleCategory(12),
+        LibraryAction::SetPlayed(Some(true))];
+    assert_eq!(library_overlay_actions(None, true, actions.clone()), actions);
+    assert!(library_overlay_actions(None, false, actions.clone()).is_empty());
+    assert!(library_overlay_actions(Some(LibraryAction::OpenSort), true, actions).is_empty());
+    assert!(library_overlay_actions(None, true, vec![LibraryAction::ClearFilters,
+        LibraryAction::LaunchShortcut(0)]).is_empty());
+    assert_eq!(library_overlay_actions(Some(LibraryAction::OpenSort), false, Vec::new()),
+        vec![LibraryAction::OpenSort]);
+}
 
 #[cfg(test)]
 mod w08_voice_navigation_tests {

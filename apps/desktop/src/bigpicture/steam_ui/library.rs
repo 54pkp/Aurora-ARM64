@@ -4509,7 +4509,6 @@ fn draw_w08_nonsteam(
 /// another Library model. It is ordered, drained once, and never a list of
 /// clicks emitted while editing. Do not apply both an ordinary action and a
 /// nonempty batch: those outcomes are mutually exclusive.
-#[allow(dead_code)] // Host consumer is composable by B3; the old entry stays intact.
 pub(crate) fn draw_library_overlay_with_filter_batch(
     state: &mut LibraryFilterDrawerState,
     ui: &mut Ui,
