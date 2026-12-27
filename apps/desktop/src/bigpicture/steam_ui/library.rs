@@ -4402,7 +4402,7 @@ enum W08ShortcutIntent {
 
 fn draw_w08_nonsteam(
     state: &mut LibraryFilterDrawerState,
-    ui: &Ui,
+    ui: &mut Ui,
     screen: Rect,
     scale: f32,
     model: &LibraryModel,

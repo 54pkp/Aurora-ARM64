@@ -2062,7 +2062,7 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
         else { format!("{}: {}", t!("Search"), editor.filter) };
     let mut requested = None;
     // All positive actions require the neutral opening frame and visible card.
-    let button = |focus: &mut super::focus::Focus, key, r, label: &str, on, primary| {
+    let button = |focus: &mut super::focus::Focus, key: Id, r: Rect, label: &str, on: bool, primary: bool| {
         if !on {
             // Same shape, but no focus target or pointer interaction for an
             // unavailable action (including empty selection and paging edge).
@@ -2126,7 +2126,7 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
             let text = editor.name_or_filter(field);
             bp.osk.sync_target(field_id, text);
             if ready {
-                super::osk::edit_physical(&mut bp.osk, text, ui.ctx(), true, false, true);
+                super::osk::edit_physical_segment(&mut bp.osk, text, ui.ctx(), true, false, true, false);
                 let actions = super::osk::draw_overlay(&mut bp.osk, ui, &f.t, f.s, screen, f.now, t!("Done"), nav);
                 let mut close = false;
                 for action in actions {

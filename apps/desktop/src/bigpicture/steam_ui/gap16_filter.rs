@@ -372,7 +372,7 @@ pub(super) fn ready_choice(
     let p = ui.painter().with_clip_rect(rect.intersect(clip).intersect(ui.clip_rect()));
     let box_size = (19.0 * scale).min(rect.height() * 0.66).min(rect.width() * 0.24);
     let box_rect = Rect::from_center_size(
-        pos2(rect.left() + 18.0 * scale + box_size / 2.0, rect.center().y), Vec2::splat(box_size),
+        pos2(rect.left() + 18.0 * scale + box_size / 2.0, rect.center().y), egui::Vec2::splat(box_size),
     );
     p.rect_filled(rect, CornerRadius::ZERO,
         if hit.focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 });
