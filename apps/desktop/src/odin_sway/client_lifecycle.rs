@@ -385,7 +385,11 @@ mod tests {
         -> (Option<Request>, u64, bool, Option<Request>) {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         let path = module_path!().split_once("::").map(|(_, path)| path).unwrap_or(module_path!());
+        // Keep the nested libtest runner out of the outer CI result stream.
+        // Let fixture panics still reach the inherited stderr without capture.
         cmd.arg("--exact").arg(format!("{path}::fake_client_helper"))
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::null())
             .env(FIXTURE, mode).kill_on_drop(true);
         let (control, end) = prepare(&mut cmd, true, next_id).unwrap().unwrap();
         let mut child = cmd.spawn().unwrap();
