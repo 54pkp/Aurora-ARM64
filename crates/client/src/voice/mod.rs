@@ -1,0 +1,1675 @@
+// SPDX-License-Identifier: MIT
+// Ported from madonchik123/SteamInRust at 0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8, crates/client/src/voice/mod.rs.
+// Original MIT notice follows.
+// MIT License
+//
+// Copyright (c) 2026 SteamInRust contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
+// Steam and the Steam logo are trademarks of Valve Corporation. SteamInRust is
+// not affiliated with, endorsed or sponsored by Valve Corporation.
+
+//! CM signalling for real Steam friend and room voice. No demo or probe.
+//! Every asynchronous result belongs to its originating session and call.
+
+mod machine;
+
+pub use ::voice::ptt;
+
+use crate::{Event, Sink, chat_groups::ActiveGroups};
+use machine::{Action, Input, Machine, Notice, Reply, Session};
+use model::SteamId;
+use model::voice::{
+    AudioDevice, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceEvent, VoiceOp,
+    VoiceSessionScope, VoiceSettings, VoiceState,
+};
+use net::{Connection, Packet};
+use proto::webui::*;
+use proto::{
+    CChatRoomJoinVoiceChatRequest, CChatRoomJoinVoiceChatResponse, CChatRoomLeaveVoiceChatRequest,
+    CChatRoomLeaveVoiceChatResponse, CChatRoomNotifyShouldRejoinChatRoomVoiceChatNotification,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::Ipv4Addr;
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use voice::ring::Ringer;
+use voice::{Description, Engine, EngineConfig, Link};
+
+const RING_TIMEOUT: Duration = Duration::from_secs(300);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+const MAX_INVITES: usize = 8;
+const MAX_SUPERSEDED: usize = 64;
+// Voice is re-created for each authenticated CM transport by J1.
+static NEXT_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+enum Msg {
+    Connection(Connection, VoiceSessionScope),
+    Disconnected(VoiceSessionScope),
+    Groups(VoiceSessionScope, ActiveGroups),
+    MembershipChanged(VoiceSessionScope),
+    Op(VoiceSessionScope, VoiceOp),
+    CallOp(VoiceCallScope, VoiceOp, u64),
+    RevokeFriend(VoiceSessionScope, SteamId),
+    RevokeRoom(VoiceSessionScope, u64, Option<u64>),
+    Notice(VoiceSessionScope, Wire),
+    ForCall(VoiceCallScope, Input),
+    ExpireInvite(VoiceSessionScope, SteamId, u64),
+    SetupTimeout(VoiceCallScope),
+    SaveSettings(VoiceSessionScope),
+    Shutdown,
+}
+
+enum Wire {
+    Call(Notice),
+    Remote {
+        description: String,
+        version: u64,
+        streams: Vec<(u32, u32)>,
+    },
+}
+
+#[derive(Default)]
+struct Ingress {
+    session: Option<VoiceSessionScope>,
+}
+
+/// Synchronous stop handle: revoke before waiting for queued CM work.
+#[derive(Default)]
+struct CaptureControl {
+    revision: AtomicU64,
+    current: Mutex<Option<(VoiceCallScope, Weak<Engine>)>>,
+}
+
+impl CaptureControl {
+    fn revoke(&self, applies: impl FnOnce(VoiceCallScope) -> bool) {
+        let slot = self.current.lock().unwrap();
+        if let Some((scope, engine)) = slot.as_ref()
+            && applies(*scope)
+        {
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            if let Some(engine) = engine.upgrade() {
+                stop_capture(&engine);
+            }
+        }
+    }
+
+    fn ticket(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+}
+
+fn stop_capture(engine: &Engine) {
+    // V7 synchronously clears consent, join, capture, PCM and egress permits.
+    engine.revoke_microphone();
+}
+
+/// The session owner keeps this handle and routes only its authenticated CM.
+pub struct Voice {
+    tx: mpsc::UnboundedSender<Msg>,
+    ingress: Mutex<Ingress>,
+    epoch: Arc<AtomicU64>,
+    capture: Arc<CaptureControl>,
+}
+
+impl Voice {
+    pub fn spawn(sink: Sink) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let capture = Arc::new(CaptureControl::default());
+        tokio::spawn(run(rx, tx.clone(), sink, epoch.clone(), capture.clone()));
+        Self {
+            tx,
+            ingress: Mutex::default(),
+            epoch,
+            capture,
+        }
+    }
+
+    /// Bind only a logged-on connection and keep the returned scope with that
+    /// connection's packet loop. A same-account reconnect gets another epoch.
+    pub fn set_connection(&self, conn: Connection, me: SteamId) -> Option<VoiceSessionScope> {
+        if me == 0 || !conn.is_logged_on() || conn.steam_id() != me {
+            return None;
+        }
+        let mut ingress = self.ingress.lock().unwrap();
+        let previous = NEXT_SESSION_EPOCH
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .ok()?;
+        let scope = VoiceSessionScope {
+            account: me,
+            epoch: previous + 1,
+        };
+        ingress.session = Some(scope);
+        self.epoch.store(scope.epoch, Ordering::Release);
+        self.capture.revoke(|_| true);
+        if self.tx.send(Msg::Connection(conn, scope)).is_err() {
+            ingress.session = None;
+            self.epoch.store(0, Ordering::Release);
+            return None;
+        }
+        Some(scope)
+    }
+
+    pub fn set_groups(&self, groups: ActiveGroups) {
+        self.current(|scope| Msg::Groups(scope, groups));
+    }
+
+    /// Use the scoped form in code which may see a retired connection exit.
+    pub fn disconnected(&self) {
+        self.disconnect(None);
+    }
+
+    pub fn disconnected_for(&self, scope: VoiceSessionScope) {
+        self.disconnect(Some(scope));
+    }
+
+    fn disconnect(&self, expected: Option<VoiceSessionScope>) {
+        let mut ingress = self.ingress.lock().unwrap();
+        if let Some(scope) = ingress.session
+            && expected.is_none_or(|old| old == scope)
+        {
+            ingress.session = None;
+            self.epoch.store(0, Ordering::Release);
+            self.capture.revoke(|call| call.session == scope);
+            let _ = self.tx.send(Msg::Disconnected(scope));
+        }
+    }
+
+    fn current(&self, make: impl FnOnce(VoiceSessionScope) -> Msg) {
+        if let Some(scope) = self.ingress.lock().unwrap().session {
+            let _ = self.tx.send(make(scope));
+        }
+    }
+
+    /// The unscoped front door allows only read or revoke, never placement,
+    /// account settings, or microphone authorization.
+    pub fn op(&self, op: VoiceOp) {
+        if matches!(
+            op,
+            VoiceOp::Leave | VoiceOp::SetMuted(true) | VoiceOp::ListDevices
+        ) {
+            self.current(|scope| {
+                if matches!(op, VoiceOp::Leave | VoiceOp::SetMuted(true)) {
+                    self.capture.revoke(|call| call.session == scope);
+                }
+                Msg::Op(scope, op)
+            });
+        }
+    }
+
+    /// J1 checks the current friend relationship before the selected action.
+    pub fn op_session_scoped(&self, origin: VoiceSessionScope, op: VoiceOp) {
+        let ingress = self.ingress.lock().unwrap();
+        if matches!(
+            op,
+            VoiceOp::CallFriend(_)
+                | VoiceOp::JoinRoom { .. }
+                | VoiceOp::Accept(_)
+                | VoiceOp::Decline(_)
+                | VoiceOp::ListDevices
+                | VoiceOp::SetSettings(_)
+        ) && ingress.session == Some(origin)
+        {
+            let _ = self.tx.send(Msg::Op(origin, op));
+        }
+    }
+
+    /// Capture the scope when presenting an explicit confirmation, never
+    /// when handling the eventual command. Neither joining nor settings
+    /// can grant microphone access.
+    pub fn op_scoped(&self, call: VoiceCallScope, op: VoiceOp) {
+        let ingress = self.ingress.lock().unwrap();
+        if matches!(
+            op,
+            VoiceOp::SetMuted(_)
+                | VoiceOp::SetDeaf(_)
+                | VoiceOp::SetPersonVolume(_, _)
+                | VoiceOp::Leave
+        ) && ingress.session == Some(call.session)
+        {
+            if matches!(op, VoiceOp::Leave | VoiceOp::SetMuted(true)) {
+                self.capture.revoke(|active| active == call);
+            }
+            let _ = self.tx.send(Msg::CallOp(call, op, self.capture.ticket()));
+        }
+    }
+
+    pub fn revoke_friend(&self, friend: SteamId) {
+        self.current(|scope| {
+            self.capture
+                .revoke(|c| c.session == scope && c.target == CallTarget::Friend(friend));
+            Msg::RevokeFriend(scope, friend)
+        });
+    }
+
+    pub fn revoke_room(&self, group: u64, room: Option<u64>) {
+        self.current(|scope| {
+            self.capture.revoke(|c| {
+                c.session == scope
+                    && matches!(c.target, CallTarget::Room { group: g, room: id }
+                    if g == group && room.is_none_or(|r| r == id))
+            });
+            Msg::RevokeRoom(scope, group, room)
+        });
+    }
+
+    pub fn route(&self, name: &str, p: &Packet, may_ring: impl Fn(SteamId) -> bool) -> bool {
+        self.route_on(None, name, p, may_ring)
+    }
+
+    /// Scope comes from the original receiving loop, never the current
+    /// account looked up after delivery.
+    pub fn route_for(
+        &self,
+        scope: VoiceSessionScope,
+        name: &str,
+        p: &Packet,
+        may_ring: impl Fn(SteamId) -> bool,
+    ) -> bool {
+        self.route_on(Some(scope), name, p, may_ring)
+    }
+
+    fn route_on(
+        &self,
+        expected: Option<VoiceSessionScope>,
+        name: &str,
+        p: &Packet,
+        may_ring: impl Fn(SteamId) -> bool,
+    ) -> bool {
+        let method = name.split('#').next().unwrap_or(name);
+        let Some(parsed) = parse(method, p) else {
+            return false;
+        };
+        let Ok(notices) = parsed else {
+            tracing::debug!("voice: malformed {method} notification");
+            return true;
+        };
+        for notice in notices {
+            if let Wire::Call(Notice::CallRequested { from, .. }) = &notice
+                && !may_ring(*from)
+            {
+                continue;
+            }
+            let ingress = self.ingress.lock().unwrap();
+            if let Some(scope) = ingress.session
+                && expected.is_none_or(|origin| origin == scope)
+            {
+                let _ = self.tx.send(Msg::Notice(scope, notice));
+            }
+        }
+        true
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.epoch.store(0, Ordering::Release);
+        self.capture.revoke(|_| true);
+        let _ = self.tx.send(Msg::Shutdown);
+    }
+}
+
+fn parse(method: &str, p: &Packet) -> Option<Result<Vec<Wire>, net::Error>> {
+    let only = |notice| vec![Wire::Call(notice)];
+    let status = |s: &CVoiceChatUserVoiceStatusNotification| Notice::Status {
+        voice_chat: s.voice_chatid(),
+        user: s.user_steamid(),
+        muted: s.user_muted_mic_locally(),
+        deaf: s.user_muted_output_locally(),
+        no_mic: s.user_has_no_mic_for_session(),
+    };
+    Some(match method {
+        "WebRTCClientNotifications.NotifyWebRTCSessionConnected" => p
+            .body::<CWebRtcWebRtcSessionConnectedNotification>()
+            .map(|n| {
+                only(Notice::SessionConnected(Session {
+                    ssrc: n.ssrc(),
+                    client_ip: n.client_ip(),
+                    client_port: n.client_port(),
+                    server_ip: n.server_ip(),
+                    server_port: n.server_port(),
+                }))
+            }),
+        "WebRTCClientNotifications.NotifyWebRTCUpdateRemoteDescription" => p
+            .body::<CWebRtcWebRtcUpdateRemoteDescriptionNotification>()
+            .map(|n| {
+                n.remote_description_version
+                    .map(|version| Wire::Remote {
+                        description: n.remote_description().to_owned(),
+                        version,
+                        streams: n
+                            .ssrcs_to_accountids
+                            .iter()
+                            .map(|m| (m.ssrc(), m.accountid()))
+                            .collect(),
+                    })
+                    .into_iter()
+                    .collect()
+            }),
+        "VoiceChatClient.NotifyOneOnOneChatRequested" => p
+            .body::<CVoiceChatOneOnOneChatRequestedNotification>()
+            .map(|n| {
+                only(Notice::CallRequested {
+                    voice_chat: n.voice_chatid(),
+                    from: n.steamid_partner(),
+                })
+            }),
+        "VoiceChatClient.NotifyOneOnOneChatResponse" => p
+            .body::<CVoiceChatOneOnOneChatRequestResponseNotification>()
+            .map(|n| {
+                only(Notice::CallResponse {
+                    voice_chat: n.voicechat_id(),
+                    from: n.steamid_partner(),
+                    accepted: n.accepted_request(),
+                })
+            }),
+        "VoiceChatClient.NotifyUserJoinedVoiceChat" => p
+            .body::<CVoiceChatUserJoinedVoiceChatNotification>()
+            .map(|n| {
+                only(Notice::UserJoined {
+                    voice_chat: n.voice_chatid(),
+                    user: n.user_steamid(),
+                })
+            }),
+        "VoiceChatClient.NotifyUserLeftVoiceChat" => p
+            .body::<CVoiceChatUserLeftVoiceChatNotification>()
+            .map(|n| {
+                only(Notice::UserLeft {
+                    voice_chat: n.voice_chatid(),
+                    user: n.user_steamid(),
+                })
+            }),
+        "VoiceChatClient.NotifyUserVoiceStatus" => p
+            .body::<CVoiceChatUserVoiceStatusNotification>()
+            .map(|n| only(status(&n))),
+        "VoiceChatClient.NotifyAllUsersVoiceStatus" => p
+            .body::<CVoiceChatAllMembersStatusNotification>()
+            .map(|n| n.users.iter().map(|s| Wire::Call(status(s))).collect()),
+        "VoiceChatClient.NotifyVoiceChatEnded" => {
+            p.body::<CVoiceChatVoiceChatEndedNotification>().map(|n| {
+                only(Notice::Ended {
+                    voice_chat: n.voice_chatid(),
+                })
+            })
+        }
+        "ChatRoomClient.NotifyShouldRejoinChatRoomVoiceChat" => p
+            .body::<CChatRoomNotifyShouldRejoinChatRoomVoiceChatNotification>()
+            .map(|n| {
+                only(Notice::Rejoin {
+                    group: n.chat_group_id(),
+                    room: n.chat_id(),
+                })
+            }),
+        _ => return None,
+    })
+}
+
+fn voice_event(sink: &Sink, event: VoiceEvent) {
+    sink(Event::Voice(event));
+}
+
+fn settings_path(dir: std::path::PathBuf, user: SteamId) -> std::path::PathBuf {
+    // Only device preferences; no consent, raw sessions or remote media.
+    dir.join(format!("voice-{user}.json"))
+}
+
+fn clean_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, 4.0)
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_settings(mut settings: VoiceSettings) -> VoiceSettings {
+    settings.input_volume = clean_gain(settings.input_volume);
+    settings.output_volume = clean_gain(settings.output_volume);
+    settings.people.retain(|id, gain| {
+        *gain = clean_gain(*gain);
+        *id != 0 && *gain != 1.0
+    });
+    settings
+}
+
+fn load_settings(user: SteamId) -> VoiceSettings {
+    let p = settings_path(crate::store::config_dir_for_read(), user);
+    std::fs::read(p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .map(sanitize_settings)
+        .unwrap_or_default()
+}
+
+fn save_settings(user: SteamId, settings: &VoiceSettings) {
+    let result = serde_json::to_vec_pretty(settings)
+        .map_err(std::io::Error::other)
+        .and_then(|b| std::fs::write(settings_path(crate::store::config_dir(), user), b));
+    if result.is_err() {
+        tracing::warn!("voice: couldn't save audio preferences");
+    }
+}
+
+fn list_devices(sink: &Sink) {
+    match voice::audio::try_devices() {
+        Ok(d) => {
+            let convert = |l: Vec<voice::Device>| {
+                l.into_iter()
+                    .map(|d| AudioDevice {
+                        id: d.id,
+                        name: d.name,
+                    })
+                    .collect()
+            };
+            voice_event(
+                sink,
+                VoiceEvent::Devices {
+                    inputs: convert(d.inputs),
+                    outputs: convert(d.outputs),
+                },
+            );
+        }
+        Err(_) => {
+            voice_event(
+                sink,
+                VoiceEvent::Devices {
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                },
+            );
+            sink(Event::VoiceRejected(
+                "Couldn't list voice audio devices".into(),
+            ));
+        }
+    }
+}
+
+/// Signed-out commands cannot acquire devices, connect, or synthesize a call.
+pub(crate) fn offline(op: VoiceOp, sink: &Sink) {
+    match op {
+        VoiceOp::ListDevices => voice_event(
+            sink,
+            VoiceEvent::Devices {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            },
+        ),
+        VoiceOp::CallFriend(_) | VoiceOp::Accept(_) | VoiceOp::JoinRoom { .. } => {
+            voice_event(
+                sink,
+                VoiceEvent::Ended(CallEnd::Failed("Sign in to use voice chat".into())),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// An authenticated SDP answer identifies the ICE generation. Store no
+/// password or raw description. Candidate addresses allow correlating CM
+/// notices to the offer's generated SSRC, not merely the current call.
+#[derive(PartialEq, Eq)]
+struct RemoteKey {
+    ufrag: String,
+    fingerprint: String,
+    endpoints: BTreeSet<(u32, u16)>,
+}
+
+impl RemoteKey {
+    fn from_description(d: &Description) -> Option<Self> {
+        let endpoints: BTreeSet<_> = d
+            .candidates
+            .iter()
+            .filter_map(|candidate| {
+                let mut f = candidate.split_ascii_whitespace();
+                f.next()?;
+                if f.next()? != "1" || !f.next()?.eq_ignore_ascii_case("udp") {
+                    return None;
+                }
+                f.next()?; // priority
+                let ip: Ipv4Addr = f.next()?.parse().ok()?;
+                let port: u16 = f.next()?.parse().ok()?;
+                (port != 0 && !ip.is_unspecified()).then_some((u32::from(ip), port))
+            })
+            .collect();
+        if d.ufrag.is_empty() || d.fingerprint.is_empty() || endpoints.is_empty() {
+            return None;
+        }
+        Some(Self {
+            ufrag: d.ufrag.clone(),
+            fingerprint: d.fingerprint.to_ascii_lowercase(),
+            endpoints,
+        })
+    }
+
+    fn contains_server(&self, session: Session) -> bool {
+        let Ok(port) = u16::try_from(session.server_port) else {
+            return false;
+        };
+        self.endpoints.contains(&(session.server_ip, port))
+            || self
+                .endpoints
+                .contains(&(session.server_ip.swap_bytes(), port))
+    }
+
+    fn same_transport(&self, peer: &Self, session: Session) -> bool {
+        self.ufrag == peer.ufrag
+            && self.fingerprint == peer.fingerprint
+            && self.contains_server(session)
+            && peer.contains_server(session)
+    }
+}
+
+struct Transport {
+    scope: VoiceCallScope,
+    ssrc: u32,
+    remote: Option<RemoteKey>,
+    early: Option<Session>,
+    confirmed: Option<Session>,
+    engine_connected: bool,
+}
+
+impl Transport {
+    fn session_notice(&mut self, n: Session) -> Option<Session> {
+        if self.confirmed.is_some()
+            || n.ssrc == 0
+            || n.ssrc != self.ssrc
+            || n.client_ip == 0
+            || n.client_port == 0
+            || u16::try_from(n.client_port).is_err()
+            || n.server_ip == 0
+            || n.server_port == 0
+            || u16::try_from(n.server_port).is_err()
+        {
+            return None;
+        }
+        match &self.remote {
+            None => self.early = Some(n),
+            Some(remote) if remote.contains_server(n) => {
+                self.confirmed = Some(n);
+                return Some(n);
+            }
+            Some(_) => {}
+        }
+        None
+    }
+}
+
+struct Runner {
+    conn: Option<Connection>,
+    epoch: Arc<AtomicU64>,
+    generation: Arc<AtomicU64>,
+    capture: Arc<CaptureControl>,
+    capture_ticket: Option<(VoiceCallScope, u64)>,
+    tx: mpsc::UnboundedSender<Msg>,
+    sink: Sink,
+    groups: Option<ActiveGroups>,
+    room_lease: Option<(u64, u64, u64)>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+    link: Option<Link>,
+    engine: Option<(VoiceCallScope, Arc<Engine>)>,
+    transport: Option<Transport>,
+    ring: Option<Ringer>,
+    pending: BTreeMap<SteamId, u64>,
+    retired: VecDeque<u64>,
+    voice_chat: Option<u64>,
+    save_pending: Option<VoiceSessionScope>,
+    shown: VoiceState,
+    shown_scope: Option<VoiceCallScope>,
+}
+
+impl Runner {
+    fn is_current(&self, machine: &Machine, session: VoiceSessionScope) -> bool {
+        machine.session_scope() == Some(session)
+            && self.epoch.load(Ordering::Acquire) == session.epoch
+    }
+
+    fn ask<Req, Resp>(
+        &self,
+        scope: VoiceCallScope,
+        method: &'static str,
+        req: Req,
+        done: impl FnOnce(Result<Resp, String>) -> Reply + Send + 'static,
+    ) where
+        Req: prost::Message + Send + 'static,
+        Resp: prost::Message + Default + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        let epoch = self.epoch.clone();
+        let generation = self.generation.clone();
+        let room_lease = self.room_lease;
+        let groups = self.groups.clone();
+        tokio::spawn(async move {
+            if epoch.load(Ordering::Acquire) != scope.session.epoch
+                || generation.load(Ordering::Acquire) != scope.generation
+                || !conn.is_logged_on()
+                || matches!(scope.target, CallTarget::Room { group, room }
+                    if !room_lease.is_some_and(|(g, r, lease)| g == group && r == room
+                        && groups.as_ref().and_then(|registry| registry.voice_room_lease(g, r)) == Some(lease)))
+            {
+                return;
+            }
+            let result = conn
+                .call::<_, Resp>(method, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::ForCall(scope, Input::Reply(done(result))));
+        });
+    }
+
+    fn tell<Req, Resp>(&self, scope: VoiceSessionScope, method: &'static str, req: Req)
+    where
+        Req: prost::Message + Send + 'static,
+        Resp: prost::Message + Default + Send + 'static,
+    {
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        let epoch = self.epoch.clone();
+        tokio::spawn(async move {
+            if epoch.load(Ordering::Acquire) == scope.epoch
+                && conn.is_logged_on()
+                && conn.call::<_, Resp>(method, &req).await.is_err()
+            {
+                tracing::debug!("voice: {method} did not complete");
+            }
+        });
+    }
+
+    fn allows_room(&self, group: u64, room: u64) -> bool {
+        self.room_lease.is_some_and(|(g, r, lease)| {
+            group == g
+                && room == r
+                && self
+                    .groups
+                    .as_ref()
+                    .and_then(|groups| groups.voice_room_lease(g, r))
+                    == Some(lease)
+        })
+    }
+
+    fn attach_groups(&mut self, scope: VoiceSessionScope, groups: ActiveGroups) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+        let mut watch = groups.watch_voice_rooms();
+        let tx = self.tx.clone();
+        self.watcher = Some(tokio::spawn(async move {
+            while watch.changed().await.is_ok() {
+                if tx.send(Msg::MembershipChanged(scope)).is_err() {
+                    break;
+                }
+            }
+        }));
+        self.room_lease = None; // Never migrate an existing room admission to another registry.
+        self.groups = Some(groups);
+    }
+
+    fn clear_groups(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+        self.groups = None;
+        self.room_lease = None;
+    }
+
+    fn engine(&self, f: impl FnOnce(&Engine)) {
+        if let Some((_, engine)) = &self.engine {
+            f(engine);
+        }
+    }
+
+    fn transmit(&self, on: bool, machine: &Machine) {
+        if let Some((scope, engine)) = self.engine.as_ref() {
+            let _sync = self.capture.current.lock().unwrap();
+            let allowed = on
+                && machine.call_scope() == Some(*scope)
+                && self.is_current(machine, scope.session)
+                && machine.microphone_authorized()
+                && self.capture_ticket == Some((*scope, self.capture.ticket()))
+                && machine
+                    .state()
+                    .call
+                    .is_some_and(|call| call.phase == CallPhase::InCall);
+            if allowed {
+                engine.grant_microphone();
+                engine.set_muted(false);
+                engine.set_transmit(true);
+            } else {
+                stop_capture(engine);
+            }
+        }
+    }
+
+    fn start_engine(
+        &mut self,
+        raw: &str,
+        call: VoiceCallScope,
+        machine: &Machine,
+    ) -> Result<(), String> {
+        let mut link = self.link.take().ok_or("Voice transport no longer exists")?;
+        let t = self
+            .transport
+            .as_mut()
+            .filter(|t| t.scope == call)
+            .ok_or("Stale voice answer")?;
+        let answer = Description::from_json(raw).map_err(|_| "Invalid Steam voice answer")?;
+        if answer.kind != "answer" {
+            return Err("Unexpected Steam voice description".into());
+        }
+        t.remote =
+            Some(RemoteKey::from_description(&answer).ok_or("Unidentified Steam voice endpoint")?);
+        link.apply_answer(&answer)?;
+        let config = EngineConfig {
+            input: machine.settings.input.clone(),
+            output: machine.settings.output.clone(),
+            input_gain: machine.settings.input_volume,
+            output_gain: machine.settings.output_volume,
+            // Starting a receiver is never microphone authorization.
+            muted: true,
+            deaf: machine.deaf(),
+            push_to_talk: machine.push_to_talk(),
+        };
+        let tx = self.tx.clone();
+        let callback = tx.clone();
+        let engine = Arc::new(Engine::start(
+            link,
+            config,
+            Box::new(move |event| {
+                let _ = callback.send(Msg::ForCall(call, Input::Engine(event)));
+            }),
+        ));
+        *self.capture.current.lock().unwrap() = Some((call, Arc::downgrade(&engine)));
+        self.engine = Some((call, engine));
+        if let Some(early) = t.early.take()
+            && let Some(session) = t.session_notice(early)
+        {
+            let _ = tx.send(Msg::ForCall(
+                call,
+                Input::Notice(Notice::SessionConnected(session)),
+            ));
+        }
+        Ok(())
+    }
+
+    fn remember_retired(&mut self, voice_chat: u64) {
+        if !self.retired.contains(&voice_chat) {
+            if self.retired.len() == MAX_SUPERSEDED {
+                self.retired.pop_front();
+            }
+            self.retired.push_back(voice_chat);
+        }
+    }
+
+    fn stop_engine(&mut self) {
+        if let Some(mut link) = self.link.take() {
+            link.close();
+        }
+        self.transport = None;
+        if let Some(voice_chat) = self.voice_chat.take() {
+            self.remember_retired(voice_chat);
+        }
+        self.capture_ticket = None;
+        if let Some((scope, engine)) = self.engine.take() {
+            let mut slot = self.capture.current.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|(registered, _)| *registered == scope)
+            {
+                *slot = None;
+            }
+            stop_capture(&engine);
+            // Worker join follows the synchronous capture and PCM fence.
+            tokio::task::spawn_blocking(move || drop(engine));
+        }
+        ptt::reset();
+    }
+
+    fn report(&self, call: VoiceCallScope, voice_chat: u64, s: Session) {
+        let req = CVoiceChatUpdateVoiceChatWebRtcDataRequest {
+            voice_chatid: Some(voice_chat),
+            ip_webrtc_server: Some(s.server_ip),
+            port_webrtc_server: Some(s.server_port),
+            ip_webrtc_client: Some(s.client_ip),
+            port_webrtc_client: Some(s.client_port),
+            ssrc_my_sending_stream: Some(s.ssrc),
+            user_agent: Some(concat!("Aurora/", env!("CARGO_PKG_VERSION")).to_owned()),
+            has_audio_worklets_support: Some(false),
+            has_webrtc_data_channel: Some(false),
+            accepts_webrtc_video: Some(false),
+            sends_webrtc_video: Some(false),
+        };
+        self.ask(
+            call,
+            "VoiceChat.UpdateVoiceChatWebRTCData#1",
+            req,
+            |r: Result<CVoiceChatUpdateVoiceChatWebRtcDataResponse, String>| {
+                Reply::Reported(r.map(|_| ()))
+            },
+        );
+    }
+
+    fn actions(&mut self, actions: Vec<Action>, machine: &Machine) {
+        let call = machine.call_scope();
+        let session = machine.session_scope();
+        self.generation
+            .store(machine.generation(), Ordering::Release);
+        if !call.is_some_and(|c| matches!(c.target, CallTarget::Room { .. })) {
+            self.room_lease = None;
+        }
+        for action in actions {
+            match action {
+                Action::Connect => {
+                    let Some(call) = call.filter(|c| self.is_current(machine, c.session)) else {
+                        continue;
+                    };
+                    let mut link = Link::new();
+                    let offer = link.offer();
+                    self.transport = Some(Transport {
+                        scope: call,
+                        ssrc: link.ssrc(),
+                        remote: None,
+                        early: None,
+                        confirmed: None,
+                        engine_connected: false,
+                    });
+                    self.link = Some(link);
+                    let req = CWebRtcClientInitiateWebRtcConnectionRequest {
+                        sdp: Some(offer),
+                        browser_name: Some("Aurora".to_owned()),
+                        browser_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    };
+                    self.ask(
+                        call,
+                        "WebRTCClient.InitiateWebRTCConnection#1",
+                        req,
+                        |r: Result<CWebRtcClientInitiateWebRtcConnectionResponse, String>| {
+                            Reply::Offer(r.map(|answer| answer.remote_description().to_owned()))
+                        },
+                    );
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(SETUP_TIMEOUT).await;
+                        let _ = tx.send(Msg::SetupTimeout(call));
+                    });
+                }
+                Action::StartEngine { answer } => {
+                    if let Some(call) = call.filter(|c| self.is_current(machine, c.session))
+                        && let Err(reason) = self.start_engine(&answer, call, machine)
+                    {
+                        let _ = self.tx.send(Msg::ForCall(
+                            call,
+                            Input::Engine(voice::EngineEvent::Failed(reason)),
+                        ));
+                    }
+                }
+                Action::StopEngine => self.stop_engine(),
+                Action::JoinRoom { group, room } => {
+                    let Some(call) = call else { continue };
+                    if !self.allows_room(group, room) {
+                        let _ = self.tx.send(Msg::ForCall(
+                            call,
+                            Input::Reply(Reply::Joined(Err(
+                                "You no longer have access to this voice room".into(),
+                            ))),
+                        ));
+                        continue;
+                    }
+                    let req = CChatRoomJoinVoiceChatRequest {
+                        chat_group_id: Some(group),
+                        chat_id: Some(room),
+                    };
+                    self.ask(
+                        call,
+                        "ChatRoom.JoinVoiceChat#1",
+                        req,
+                        |r: Result<CChatRoomJoinVoiceChatResponse, String>| {
+                            Reply::Joined(assigned_chat(r.map(|r| r.voice_chatid())))
+                        },
+                    );
+                }
+                Action::LeaveRoom { group, room } => {
+                    if let Some(session) = session {
+                        self.tell::<_, CChatRoomLeaveVoiceChatResponse>(
+                            session,
+                            "ChatRoom.LeaveVoiceChat#1",
+                            CChatRoomLeaveVoiceChatRequest {
+                                chat_group_id: Some(group),
+                                chat_id: Some(room),
+                            },
+                        );
+                    }
+                }
+                Action::RequestCall(friend) => {
+                    let Some(call) = call else { continue };
+                    let req = CVoiceChatRequestOneOnOneChatRequest {
+                        steamid_partner: Some(friend),
+                    };
+                    self.ask(
+                        call,
+                        "VoiceChat.RequestOneOnOneChat#1",
+                        req,
+                        |r: Result<CVoiceChatRequestOneOnOneChatResponse, String>| {
+                            Reply::Requested(assigned_chat(r.map(|r| r.voice_chatid())))
+                        },
+                    );
+                }
+                Action::AnswerCall {
+                    friend,
+                    voice_chat,
+                    accept,
+                } => {
+                    let req = CVoiceChatAnswerOneOnOneChatRequest {
+                        voice_chatid: Some(voice_chat),
+                        steamid_partner: Some(friend),
+                        accepted_request: Some(accept),
+                    };
+                    if accept {
+                        if let Some(call) = call {
+                            self.ask(
+                                call,
+                                "VoiceChat.AnswerOneOnOneChat#1",
+                                req,
+                                |r: Result<CVoiceChatAnswerOneOnOneChatResponse, String>| {
+                                    Reply::Answered(r.map(|_| ()))
+                                },
+                            );
+                        }
+                    } else if let Some(session) = session {
+                        self.tell::<_, CVoiceChatAnswerOneOnOneChatResponse>(
+                            session,
+                            "VoiceChat.AnswerOneOnOneChat#1",
+                            req,
+                        );
+                    }
+                }
+                Action::EndCall(friend) => {
+                    if let Some(session) = session {
+                        self.tell::<_, CVoiceChatEndOneOnOneChatResponse>(
+                            session,
+                            "VoiceChat.EndOneOnOneChat#1",
+                            CVoiceChatEndOneOnOneChatRequest {
+                                steamid_partner: Some(friend),
+                            },
+                        );
+                    }
+                }
+                Action::Report {
+                    voice_chat,
+                    session,
+                } => {
+                    if let Some(call) = call {
+                        self.report(call, voice_chat, session);
+                    }
+                }
+                Action::SendStatus {
+                    voice_chat,
+                    muted,
+                    deaf,
+                    no_mic,
+                } => {
+                    if let Some(conn) = &self.conn
+                        && session.is_some_and(|s| self.is_current(machine, s))
+                        && conn.is_logged_on()
+                    {
+                        let req = CVoiceChatUserVoiceStatusNotification {
+                            voice_chatid: Some(voice_chat),
+                            user_steamid: Some(machine.me()),
+                            user_muted_mic_locally: Some(muted),
+                            user_muted_output_locally: Some(deaf),
+                            user_has_no_mic_for_session: Some(no_mic),
+                            user_webaudio_sample_rate: Some(voice::codec::SAMPLE_RATE as i32),
+                            user_sends_video: Some(false),
+                        };
+                        if conn
+                            .notify_service("VoiceChat.NotifyUserVoiceStatus#1", &req)
+                            .is_err()
+                        {
+                            tracing::debug!("voice: status notification not sent");
+                        }
+                    }
+                }
+                Action::Acknowledge {
+                    version,
+                    session: s,
+                } => {
+                    if let Some(session) = session {
+                        let req = CWebRtcClientAcknowledgeUpdatedRemoteDescriptionRequest {
+                            ip_webrtc_server: Some(s.server_ip),
+                            port_webrtc_server: Some(s.server_port),
+                            ip_webrtc_session_client: Some(s.client_ip),
+                            port_webrtc_session_client: Some(s.client_port),
+                            remote_description_version: Some(version),
+                        };
+                        self.tell::<_, CWebRtcClientAcknowledgeUpdatedRemoteDescriptionResponse>(
+                            session,
+                            "WebRTCClient.AcknowledgeUpdatedRemoteDescription#1",
+                            req,
+                        );
+                    }
+                }
+                Action::Transmit(on) => self.transmit(on, machine),
+                Action::Mute(true) => self.transmit(false, machine),
+                Action::Mute(false) => {} // Only the scoped transmit gate may open input.
+                Action::Deaf(on) => self.engine(|engine| engine.set_deaf(on)),
+                Action::Speakers(list) => self.engine(|engine| engine.set_speakers(list)),
+                Action::PersonGain(ssrc, gain) => {
+                    self.engine(|engine| engine.set_person_gain(ssrc, gain))
+                }
+                Action::InputGain(gain) => self.engine(|engine| engine.set_input_gain(gain)),
+                Action::OutputGain(gain) => self.engine(|engine| engine.set_output_gain(gain)),
+                Action::PushToTalk(key) => self.engine(|engine| engine.set_push_to_talk(key)),
+                Action::InputDevice(id) => self.engine(|engine| engine.set_input_device(id)),
+                Action::OutputDevice(id) => self.engine(|engine| engine.set_output_device(id)),
+                Action::Ring(on) => {
+                    self.ring = (on && session.is_some_and(|s| self.is_current(machine, s)))
+                        .then(|| Ringer::start(machine.settings.output.clone()));
+                }
+                Action::RingTimer => {
+                    let Some(call) = call else { continue };
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(RING_TIMEOUT).await;
+                        let _ = tx.send(Msg::ForCall(call, Input::RingTimeout));
+                    });
+                }
+                Action::SaveSettings => {
+                    voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
+                    if let Some(session) = session
+                        && self.save_pending.replace(session) != Some(session)
+                    {
+                        let tx = self.tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(SAVE_DELAY).await;
+                            let _ = tx.send(Msg::SaveSettings(session));
+                        });
+                    }
+                }
+                Action::Ended(why) => voice_event(&self.sink, VoiceEvent::Ended(why)),
+            }
+        }
+    }
+
+    fn publish(&mut self, machine: &Machine) {
+        let scope = machine.call_scope();
+        let state = machine.state();
+        if state != self.shown || scope != self.shown_scope {
+            self.shown = state.clone();
+            voice_event(&self.sink, VoiceEvent::State(state));
+        }
+        if scope != self.shown_scope {
+            self.shown_scope = scope;
+            (self.sink)(Event::VoiceScope(scope));
+        }
+    }
+
+    fn flush_settings(&mut self, machine: &Machine) {
+        if let Some(scope) = self.save_pending.take()
+            && machine.session_scope() == Some(scope)
+        {
+            save_settings(scope.account, &machine.settings);
+        }
+    }
+}
+
+fn assigned_chat(value: Result<u64, String>) -> Result<u64, String> {
+    value.and_then(|id| {
+        if id != 0 {
+            Ok(id)
+        } else {
+            Err("Steam didn't assign a voice chat".into())
+        }
+    })
+}
+
+impl Runner {
+    fn drop_invite(&mut self, machine: &mut Machine, session: VoiceSessionScope, from: SteamId) {
+        if let Some(voice_chat) = self.pending.remove(&from) {
+            self.remember_retired(voice_chat);
+            let actions =
+                machine.handle_session(session, Input::Notice(Notice::Ended { voice_chat }));
+            self.actions(actions, machine);
+        }
+    }
+
+    fn drop_other_invites(
+        &mut self,
+        machine: &mut Machine,
+        session: VoiceSessionScope,
+        except: Option<SteamId>,
+    ) {
+        let others: Vec<_> = self
+            .pending
+            .keys()
+            .copied()
+            .filter(|id| Some(*id) != except)
+            .collect();
+        for friend in others {
+            self.drop_invite(machine, session, friend);
+        }
+    }
+
+    fn op(&mut self, machine: &mut Machine, session: VoiceSessionScope, op: VoiceOp) {
+        let busy = machine.call_scope().is_some();
+        let mut picked_up = None;
+        let op = match op {
+            VoiceOp::CallFriend(friend) => {
+                // Machine's upstream mutual-ring shortcut must not answer
+                // a request on behalf of the user. Only Accept picks it up.
+                if busy
+                    || friend == 0
+                    || friend == session.account
+                    || self.pending.contains_key(&friend)
+                {
+                    return;
+                }
+                self.drop_other_invites(machine, session, None);
+                VoiceOp::CallFriend(friend)
+            }
+            VoiceOp::JoinRoom { group, room } => {
+                if busy {
+                    return;
+                }
+                let Some(lease) = self
+                    .groups
+                    .as_ref()
+                    .and_then(|g| g.voice_room_lease(group, room))
+                else {
+                    (self.sink)(Event::VoiceRejected(
+                        "You must be a member of this voice room".into(),
+                    ));
+                    return;
+                };
+                self.drop_other_invites(machine, session, None);
+                self.room_lease = Some((group, room, lease));
+                VoiceOp::JoinRoom { group, room }
+            }
+            VoiceOp::Accept(friend) => {
+                if busy {
+                    return;
+                }
+                let Some(&id) = self.pending.get(&friend) else {
+                    return;
+                };
+                self.drop_other_invites(machine, session, Some(friend));
+                picked_up = Some(id);
+                self.pending.remove(&friend);
+                VoiceOp::Accept(friend)
+            }
+            VoiceOp::Decline(friend) => {
+                let Some(id) = self.pending.remove(&friend) else {
+                    return;
+                };
+                self.remember_retired(id);
+                VoiceOp::Decline(friend)
+            }
+            VoiceOp::SetMuted(false) => return,
+            VoiceOp::SetSettings(settings) => VoiceOp::SetSettings(sanitize_settings(settings)),
+            VoiceOp::SetPersonVolume(friend, gain) if friend != 0 => {
+                VoiceOp::SetPersonVolume(friend, clean_gain(gain))
+            }
+            VoiceOp::SetPersonVolume(_, _) => return,
+            VoiceOp::ListDevices => {
+                let epoch = self.epoch.clone();
+                let result_epoch = epoch.clone();
+                let sink = self.sink.clone();
+                let scoped_sink: Sink = Arc::new(move |event| {
+                    if result_epoch.load(Ordering::Acquire) == session.epoch {
+                        sink(event);
+                    }
+                });
+                tokio::task::spawn_blocking(move || {
+                    if epoch.load(Ordering::Acquire) == session.epoch {
+                        list_devices(&scoped_sink);
+                    }
+                });
+                return;
+            }
+            other => other,
+        };
+        let actions = machine.handle_session(session, Input::Op(op));
+        self.actions(actions, machine);
+        if picked_up.is_some() && machine.call_scope().is_some() {
+            self.voice_chat = picked_up;
+        }
+    }
+
+    fn notice(&mut self, machine: &mut Machine, session: VoiceSessionScope, notice: Wire) {
+        let call = machine.call_scope();
+        let notice = match notice {
+            Wire::Remote {
+                description,
+                version,
+                streams,
+            } => {
+                let Some(t) = self.transport.as_ref().filter(|t| Some(t.scope) == call) else {
+                    return;
+                };
+                let (Some(remote), Some(connected)) = (&t.remote, t.confirmed) else {
+                    return;
+                };
+                let Ok(description) = Description::from_json(&description) else {
+                    return;
+                };
+                let Some(update) = RemoteKey::from_description(&description) else {
+                    return;
+                };
+                if !matches!(description.kind.as_str(), "offer" | "answer")
+                    || !remote.same_transport(&update, connected)
+                {
+                    return;
+                }
+                let actions = machine.handle_call(
+                    t.scope,
+                    Input::Notice(Notice::Remote {
+                        kind: description.kind,
+                        version,
+                        streams: streams
+                            .into_iter()
+                            .filter(|(ssrc, account)| {
+                                *ssrc != 0 && *account != 0 && *ssrc != t.ssrc
+                            })
+                            .collect(),
+                    }),
+                );
+                self.actions(actions, machine);
+                return;
+            }
+            Wire::Call(Notice::SessionConnected(candidate)) => {
+                let Some(t) = self.transport.as_mut().filter(|t| Some(t.scope) == call) else {
+                    return;
+                };
+                if let Some(confirmed) = t.session_notice(candidate) {
+                    let actions = machine
+                        .handle_call(t.scope, Input::Notice(Notice::SessionConnected(confirmed)));
+                    self.actions(actions, machine);
+                }
+                return;
+            }
+            Wire::Call(Notice::CallRequested { from, voice_chat }) => {
+                if !eligible_invite(
+                    session.account,
+                    call.is_some(),
+                    &self.pending,
+                    &self.retired,
+                    from,
+                    voice_chat,
+                ) {
+                    return;
+                }
+                self.pending.insert(from, voice_chat);
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(RING_TIMEOUT).await;
+                    let _ = tx.send(Msg::ExpireInvite(session, from, voice_chat));
+                });
+                Notice::CallRequested { from, voice_chat }
+            }
+            Wire::Call(Notice::CallResponse { voice_chat, .. })
+                if self.retired.contains(&voice_chat) =>
+            {
+                return;
+            }
+            Wire::Call(Notice::Rejoin { group, room }) if !self.allows_room(group, room) => return,
+            Wire::Call(Notice::Ended { voice_chat }) => {
+                self.pending.retain(|_, id| *id != voice_chat);
+                if voice_chat != 0 {
+                    self.remember_retired(voice_chat);
+                }
+                Notice::Ended { voice_chat }
+            }
+            Wire::Call(Notice::UserLeft { voice_chat, user })
+                if user == session.account && Some(voice_chat) == self.voice_chat =>
+            {
+                Notice::Ended { voice_chat }
+            }
+            Wire::Call(notice) => notice,
+        };
+        let actions = machine.handle_session(session, Input::Notice(notice));
+        self.actions(actions, machine);
+    }
+
+    fn end_unauthorized_room(&mut self, machine: &mut Machine) {
+        if let Some(call) = machine.call_scope()
+            && let CallTarget::Room { group, room } = call.target
+            && !self.allows_room(group, room)
+        {
+            let actions = machine.handle_call(
+                call,
+                Input::Engine(voice::EngineEvent::Failed(
+                    "You no longer have access to this voice room".into(),
+                )),
+            );
+            self.actions(actions, machine);
+        }
+    }
+
+    fn deliver(&mut self, machine: &mut Machine, call: VoiceCallScope, input: Input) {
+        if machine.call_scope() != Some(call) {
+            return;
+        }
+        match &input {
+            Input::Reply(Reply::Joined(Ok(id)) | Reply::Requested(Ok(id))) => {
+                self.voice_chat = Some(*id);
+            }
+            Input::Engine(voice::EngineEvent::Connected) => {
+                if let Some(t) = self.transport.as_mut().filter(|t| t.scope == call) {
+                    t.engine_connected = true;
+                }
+            }
+            Input::Engine(voice::EngineEvent::NoMic(_)) if machine.microphone_authorized() => {
+                // V7 emits NoMic for both a device failure and loss of a
+                // granted media connection. Reset V1 on the same scope too.
+                self.capture.revoke(|scope| scope == call);
+                self.capture_ticket = None;
+                let mute = machine.handle_session(call.session, Input::Op(VoiceOp::SetMuted(true)));
+                self.actions(mute, machine);
+            }
+            _ => {}
+        }
+        let actions = machine.handle_call(call, input);
+        self.actions(actions, machine);
+    }
+
+    fn detach(&mut self, machine: &mut Machine, scope: VoiceSessionScope) {
+        self.flush_settings(machine);
+        self.conn = None;
+        let actions = machine.revoke_session(scope);
+        self.actions(actions, machine);
+        self.stop_engine();
+        self.ring = None;
+        self.pending.clear();
+        self.retired.clear();
+        self.clear_groups();
+        machine.settings = VoiceSettings::default();
+        self.publish(machine);
+        (self.sink)(Event::VoiceSessionScope(None));
+    }
+}
+
+fn eligible_invite(
+    me: SteamId,
+    busy: bool,
+    pending: &BTreeMap<SteamId, u64>,
+    retired: &VecDeque<u64>,
+    from: SteamId,
+    voice_chat: u64,
+) -> bool {
+    !busy
+        && from != 0
+        && from != me
+        && voice_chat != 0
+        && pending.len() < MAX_INVITES
+        && !pending.contains_key(&from)
+        && !pending.values().any(|id| *id == voice_chat)
+        && !retired.contains(&voice_chat)
+}
+
+async fn run(
+    mut rx: mpsc::UnboundedReceiver<Msg>,
+    tx: mpsc::UnboundedSender<Msg>,
+    sink: Sink,
+    epoch: Arc<AtomicU64>,
+    capture: Arc<CaptureControl>,
+) {
+    let mut machine = Machine::new(0, VoiceSettings::default());
+    let mut runner = Runner {
+        conn: None,
+        epoch,
+        generation: Arc::new(AtomicU64::new(0)),
+        tx,
+        sink,
+        capture,
+        capture_ticket: None,
+        groups: None,
+        room_lease: None,
+        watcher: None,
+        link: None,
+        engine: None,
+        transport: None,
+        ring: None,
+        pending: BTreeMap::new(),
+        retired: VecDeque::new(),
+        voice_chat: None,
+        save_pending: None,
+        shown: VoiceState::default(),
+        shown_scope: None,
+    };
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            Msg::Connection(conn, scope) => {
+                if runner.epoch.load(Ordering::Acquire) != scope.epoch
+                    || !conn.is_logged_on()
+                    || conn.steam_id() != scope.account
+                {
+                    continue;
+                }
+                if let Some(old) = machine.session_scope() {
+                    runner.detach(&mut machine, old);
+                }
+                let actions = machine.bind_session(scope);
+                runner.actions(actions, &machine);
+                runner.conn = Some(conn);
+                (runner.sink)(Event::VoiceSessionScope(Some(scope)));
+                machine.settings = load_settings(scope.account);
+                voice_event(&runner.sink, VoiceEvent::Settings(machine.settings.clone()));
+            }
+            Msg::Disconnected(scope) if machine.session_scope() == Some(scope) => {
+                runner.detach(&mut machine, scope);
+            }
+            Msg::Groups(scope, groups) if runner.is_current(&machine, scope) => {
+                runner.attach_groups(scope, groups);
+                runner.end_unauthorized_room(&mut machine);
+            }
+            Msg::MembershipChanged(scope) if runner.is_current(&machine, scope) => {
+                runner.end_unauthorized_room(&mut machine);
+            }
+            Msg::Op(scope, op) if runner.is_current(&machine, scope) => {
+                runner.end_unauthorized_room(&mut machine);
+                runner.op(&mut machine, scope, op);
+            }
+            Msg::CallOp(call, op, ticket) if runner.is_current(&machine, call.session) => {
+                runner.end_unauthorized_room(&mut machine);
+                if machine.call_scope() != Some(call) {
+                    continue;
+                }
+                if op == VoiceOp::SetMuted(false) {
+                    if ticket == runner.capture.ticket()
+                        && machine
+                            .state()
+                            .call
+                            .is_some_and(|c| c.phase == CallPhase::InCall)
+                    {
+                        runner.capture_ticket = Some((call, ticket));
+                        let actions = machine.grant_microphone(call);
+                        runner.actions(actions, &machine);
+                    }
+                } else {
+                    runner.op(&mut machine, call.session, op);
+                }
+            }
+            Msg::Notice(scope, notice) if runner.is_current(&machine, scope) => {
+                runner.end_unauthorized_room(&mut machine);
+                runner.notice(&mut machine, scope, notice);
+            }
+            Msg::ForCall(call, input) if runner.is_current(&machine, call.session) => {
+                runner.end_unauthorized_room(&mut machine);
+                runner.deliver(&mut machine, call, input);
+            }
+            Msg::RevokeFriend(scope, friend) if runner.is_current(&machine, scope) => {
+                runner.drop_invite(&mut machine, scope, friend);
+                if machine
+                    .call_scope()
+                    .is_some_and(|call| call.target == CallTarget::Friend(friend))
+                {
+                    runner.op(&mut machine, scope, VoiceOp::Leave);
+                }
+            }
+            Msg::RevokeRoom(scope, group, room) if runner.is_current(&machine, scope) => {
+                if machine.call_scope().is_some_and(|call| {
+                    matches!(call.target, CallTarget::Room { group: current, room: id }
+                        if current == group && room.is_none_or(|which| which == id))
+                }) {
+                    runner.op(&mut machine, scope, VoiceOp::Leave);
+                }
+            }
+            Msg::ExpireInvite(scope, friend, voice_chat) if runner.is_current(&machine, scope) => {
+                if runner.pending.get(&friend) == Some(&voice_chat) {
+                    runner.drop_invite(&mut machine, scope, friend);
+                }
+            }
+            Msg::SetupTimeout(call) if runner.is_current(&machine, call.session) => {
+                if runner.transport.as_ref().is_some_and(|t| {
+                    t.scope == call && (t.confirmed.is_none() || !t.engine_connected)
+                }) {
+                    runner.deliver(
+                        &mut machine,
+                        call,
+                        Input::Engine(voice::EngineEvent::Failed(
+                            "Steam did not confirm the voice transport".into(),
+                        )),
+                    );
+                }
+            }
+            Msg::SaveSettings(scope) if runner.save_pending == Some(scope) => {
+                runner.flush_settings(&machine);
+            }
+            Msg::Shutdown => {
+                if let Some(scope) = machine.session_scope() {
+                    runner.detach(&mut machine, scope);
+                    runner.publish(&machine);
+                }
+                return;
+            }
+            _ => {}
+        }
+        runner.publish(&machine);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room_generation() -> Transport {
+        let scope = VoiceCallScope {
+            session: VoiceSessionScope {
+                account: 123,
+                epoch: 9,
+            },
+            generation: 5,
+            target: CallTarget::Room { group: 10, room: 3 },
+        };
+        Transport {
+            scope,
+            ssrc: 99,
+            remote: None,
+            early: None,
+            confirmed: None,
+            engine_connected: false,
+        }
+    }
+
+    #[test]
+    fn voice_runner_ignores_unrelated_ssrc_and_bound_endpoint() {
+        let mut t = room_generation();
+        let ip = u32::from(Ipv4Addr::new(192, 0, 2, 12));
+        let n = Session {
+            ssrc: 99,
+            client_ip: ip,
+            client_port: 32000,
+            server_ip: ip,
+            server_port: 2000,
+        };
+        assert!(t.session_notice(Session { ssrc: 98, ..n }).is_none());
+        assert!(t.early.is_none());
+        assert!(t.session_notice(n).is_none());
+        assert_eq!(t.early, Some(n));
+        t.remote = Some(RemoteKey {
+            ufrag: "current".into(),
+            fingerprint: "test fingerprint".into(),
+            endpoints: [(ip, 2000)].into(),
+        });
+        assert!(
+            t.session_notice(Session {
+                server_port: 2100,
+                ..n
+            })
+            .is_none()
+        );
+        assert_eq!(t.session_notice(n), Some(n));
+        assert!(t.session_notice(n).is_none());
+    }
+
+    #[test]
+    fn voice_runner_remote_roster_is_checked_against_its_transport() {
+        let ip = u32::from(Ipv4Addr::new(192, 0, 2, 12));
+        let s = Session {
+            server_ip: ip,
+            server_port: 2000,
+            ..Default::default()
+        };
+        let key = |ufrag: &str, port| RemoteKey {
+            ufrag: ufrag.into(),
+            fingerprint: "test fingerprint".into(),
+            endpoints: [(ip, port)].into(),
+        };
+        let current = key("current", 2000);
+        assert!(current.same_transport(&key("current", 2000), s));
+        assert!(!current.same_transport(&key("old", 2000), s));
+        assert!(!current.same_transport(&key("current", 2200), s));
+    }
+
+    #[test]
+    fn voice_runner_does_not_replace_or_accept_different_pending_caller() {
+        let mut pending = BTreeMap::new();
+        let retired = VecDeque::from([88]);
+        assert!(eligible_invite(1, false, &pending, &retired, 2, 44));
+        pending.insert(2, 44);
+        assert!(!eligible_invite(1, false, &pending, &retired, 2, 45));
+        assert!(!eligible_invite(1, false, &pending, &retired, 3, 44));
+        assert!(!eligible_invite(1, true, &pending, &retired, 3, 55));
+        assert!(!eligible_invite(1, false, &pending, &retired, 3, 88));
+        assert!(eligible_invite(1, false, &pending, &retired, 3, 55));
+        assert!(assigned_chat(Ok(0)).is_err());
+    }
+
+    #[test]
+    fn voice_runner_offline_emits_unavailable_not_fake_calls_or_audio() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let test_sink = events.clone();
+        let sink: Sink = Arc::new(move |e| test_sink.lock().unwrap().push(e));
+        offline(VoiceOp::ListDevices, &sink);
+        offline(VoiceOp::Accept(2), &sink);
+        offline(VoiceOp::SetMuted(false), &sink);
+        let events = events.lock().unwrap();
+        assert!(matches!(events.as_slice(), [
+            Event::Voice(VoiceEvent::Devices { inputs, outputs }),
+            Event::Voice(VoiceEvent::Ended(CallEnd::Failed(_))),
+        ] if inputs.is_empty() && outputs.is_empty()));
+    }
+}

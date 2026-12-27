@@ -9,27 +9,117 @@ use model::{
 };
 use net::{Connection, emsg};
 use proto::*;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
-pub type ActiveGroups = Arc<Mutex<BTreeSet<GroupChatId>>>;
-
-fn active_snapshot(active: &ActiveGroups, extra: Option<GroupChatId>) -> Vec<GroupChatId> {
-    let mut guard = active.lock().unwrap();
-    if let Some(id) = extra.filter(|id| *id != 0) {
-        guard.insert(id);
-    }
-    guard.iter().copied().collect()
+/// One authenticated session's ChatRoom subscription and voice membership.
+#[derive(Clone)]
+pub struct ActiveGroups {
+    state: Arc<Mutex<GroupSubscriptions>>,
+    changed: tokio::sync::watch::Sender<()>,
 }
 
-fn replace_active(active: &ActiveGroups, ids: &[GroupChatId]) {
-    let mut guard = active.lock().unwrap();
-    guard.clear();
-    guard.extend(ids.iter().copied().filter(|id| *id != 0));
+#[derive(Default)]
+struct GroupSubscriptions {
+    interested: BTreeSet<GroupChatId>,
+    voice_rooms: BTreeMap<GroupChatId, BTreeMap<ChatRoomId, u64>>,
+    revision: u64,
+}
+
+impl Default for ActiveGroups {
+    fn default() -> Self {
+        let (changed, _) = tokio::sync::watch::channel(());
+        Self { state: Default::default(), changed }
+    }
+}
+
+impl ActiveGroups {
+    /// Opening or previewing any group is not proof of membership.
+    pub(crate) fn allows_voice(&self, group: GroupChatId, room: ChatRoomId) -> bool {
+        self.voice_room_lease(group, room).is_some()
+    }
+
+    pub(crate) fn voice_room_lease(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
+        self.state.lock().unwrap().voice_rooms.get(&group)?.get(&room).copied()
+    }
+
+    pub(crate) fn watch_voice_rooms(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    fn snapshot_revision(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.revision += 1;
+        state.revision
+    }
+
+    fn update_voice_rooms(&self, group: GroupChatId, rooms: &[ChatRoomChannel]) {
+        let mut state = self.state.lock().unwrap();
+        // Invalidate in-flight membership reads even if the group is new.
+        state.revision += 1;
+        let revision = state.revision;
+        if let Some(existing) = state.voice_rooms.get_mut(&group) {
+            *existing = voice_room_leases(rooms, Some(existing), revision);
+            self.changed.send_modify(|_| {});
+        }
+    }
+
+    fn remove_voice_room(&self, group: GroupChatId, room: ChatRoomId) {
+        let mut state = self.state.lock().unwrap();
+        state.revision += 1;
+        if let Some(existing) = state.voice_rooms.get_mut(&group)
+            && existing.remove(&room).is_some()
+        {
+            self.changed.send_modify(|_| {});
+        }
+    }
+
+    fn clear_voice_rooms(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.revision += 1;
+        state.voice_rooms.clear();
+        self.changed.send_modify(|_| {});
+    }
+}
+
+fn voice_room_leases(
+    rooms: &[ChatRoomChannel],
+    previous: Option<&BTreeMap<ChatRoomId, u64>>,
+    revision: u64,
+) -> BTreeMap<ChatRoomId, u64> {
+    rooms.iter().filter(|room| room.id != 0 && room.voice_allowed).map(|room| {
+        let lease = previous.and_then(|old| old.get(&room.id)).copied().unwrap_or(revision);
+        (room.id, lease)
+    }).collect()
+}
+
+fn active_snapshot(active: &ActiveGroups, extra: Option<GroupChatId>) -> Vec<GroupChatId> {
+    let mut guard = active.state.lock().unwrap();
+    if let Some(id) = extra.filter(|id| *id != 0) {
+        guard.interested.insert(id);
+    }
+    guard.interested.iter().copied().collect()
+}
+
+fn replace_active(active: &ActiveGroups, revision: u64, groups: &[ChatGroup]) -> bool {
+    let mut guard = active.state.lock().unwrap();
+    if revision != guard.revision {
+        return false;
+    }
+    guard.interested = groups.iter().map(|g| g.id).filter(|id| *id != 0).collect();
+    let old = std::mem::take(&mut guard.voice_rooms);
+    guard.voice_rooms = groups.iter().filter(|g| g.id != 0)
+        .map(|g| (g.id, voice_room_leases(&g.rooms, old.get(&g.id), revision))).collect();
+    active.changed.send_modify(|_| {});
+    true
 }
 
 fn remove_active(active: &ActiveGroups, id: GroupChatId) {
-    active.lock().unwrap().remove(&id);
+    let mut guard = active.state.lock().unwrap();
+    guard.revision += 1;
+    guard.interested.remove(&id);
+    guard.voice_rooms.remove(&id);
+    active.changed.send_modify(|_| {});
 }
 
 const PERSONA_FLAGS: u32 = 1 | 2 | 4 | 8 | 16 | 64 | 128 | 256 | 512 | 4096;
@@ -386,6 +476,7 @@ pub fn request_personas(conn: &Connection, me: SteamId, ids: impl IntoIterator<I
 }
 
 pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink: Sink) {
+    let revision = active.snapshot_revision();
     tokio::spawn(async move {
         let r: Result<CChatRoomGetMyChatRoomGroupsResponse, _> = conn
             .call("ChatRoom.GetMyChatRoomGroups#1", &CChatRoomGetMyChatRoomGroupsRequest::default())
@@ -406,7 +497,9 @@ pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink:
                     groups.push(g);
                 }
                 let ids: Vec<u64> = groups.iter().map(|g| g.id).collect();
-                replace_active(&active, &ids);
+                if !replace_active(&active, revision, &groups) {
+                    return; // A newer membership read or a live revocation superseded this.
+                }
                 sink(Event::ChatGroups(groups));
                 request_personas(&conn, me, need_personas);
                 // Subscribe to live notifications across all joined groups.
@@ -788,7 +881,10 @@ pub fn delete_channel(conn: Connection, me: SteamId, active: ActiveGroups, group
     tokio::spawn(async move {
         let req = CChatRoomDeleteChatRoomRequest { chat_group_id: Some(group_id), chat_id: Some(chat_id) };
         match conn.call::<_, CChatRoomDeleteChatRoomResponse>("ChatRoom.DeleteChatRoom#1", &req).await {
-            Ok(_) => load_group_state(conn, me, group_id, active, sink),
+            Ok(_) => {
+                active.remove_voice_room(group_id, chat_id);
+                load_group_state(conn, me, group_id, active, sink);
+            }
             Err(e) => sink(Event::Error(format!("Couldn't delete channel: {e}"))),
         }
     });
@@ -1032,6 +1128,10 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
         if let Some(m) = &n.member {
             let member = member_from_proto(m);
             let id = member.steam_id;
+            // EChatRoomMemberStateChange: 2 Parted, 3 Kicked, 10 Banned.
+            if id == me && matches!(n.change() as i32, 2 | 3 | 10) {
+                remove_active(active, n.chat_group_id());
+            }
             sink(Event::GroupMemberChanged {
                 group_id: n.chat_group_id(),
                 member,
@@ -1050,6 +1150,7 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
         let n: CChatRoomChatRoomGroupRoomsChangeNotification = p.body()?;
         let mut g = ChatGroup::default();
         apply_rooms(&mut g, n.default_chat_id(), &n.chat_rooms);
+        active.update_voice_rooms(n.chat_group_id(), &g.rooms);
         sink(Event::GroupRoomsChanged {
             group_id: n.chat_group_id(),
             default_chat_id: n.default_chat_id(),
@@ -1073,6 +1174,7 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             load_my_groups(conn.clone(), me, active.clone(), sink.clone());
         }
     } else if name.starts_with("ChatRoomClient.NotifyChatRoomDisconnect") {
+        active.clear_voice_rooms();
         load_my_groups(conn.clone(), me, active.clone(), sink.clone());
     } else if name.starts_with("ChatRoomClient.NotifyMemberListViewUpdated") {
         let n: CChatRoomClientMemberListViewUpdatedNotification = p.body()?;
@@ -1128,6 +1230,36 @@ mod tests {
             assert_eq!(persona.game_app_id, Some(440));
             assert_eq!(persona.rich_status.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn voice_membership_is_not_granted_by_preview_or_stale_snapshot() {
+        let active = ActiveGroups::default();
+        let mut changed = active.watch_voice_rooms();
+        let room = ChatRoomChannel { id: 8, voice_allowed: true, ..Default::default() };
+        let group = ChatGroup { id: 7, rooms: vec![room.clone()], ..Default::default() };
+
+        assert_eq!(active_snapshot(&active, Some(7)), [7]);
+        active.update_voice_rooms(7, &[room.clone()]);
+        assert!(!active.allows_voice(7, 8));
+        let revision = active.snapshot_revision();
+        assert!(replace_active(&active, revision, &[group.clone()]));
+        assert!(changed.has_changed().unwrap());
+        changed.borrow_and_update();
+        assert!(active.allows_voice(7, 8));
+        assert!(!active.allows_voice(8, 8));
+
+        let original_lease = active.voice_room_lease(7, 8).unwrap();
+        let old = active.snapshot_revision();
+        remove_active(&active, 7);
+        assert!(changed.has_changed().unwrap());
+        assert!(!replace_active(&active, old, &[group.clone()]));
+        active.update_voice_rooms(7, &[room]);
+        assert!(!active.allows_voice(7, 8));
+
+        let new = active.snapshot_revision();
+        assert!(replace_active(&active, new, &[group]));
+        assert_ne!(active.voice_room_lease(7, 8), Some(original_lease));
     }
 
     #[test]
