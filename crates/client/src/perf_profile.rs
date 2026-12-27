@@ -313,6 +313,8 @@ impl ScalingMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerformanceProfile {
+    /// Per-launch cap preference. Off removes owned cap hints, not an
+    /// explicit user/renderer limit; no mutable live compositor contract.
     pub fps_limit: FpsLimit,
     pub refresh_target: RefreshTarget,
     pub allow_tearing: bool,
@@ -321,9 +323,12 @@ pub struct PerformanceProfile {
     pub sharpness: u8,
     #[serde(default)]
     pub armada_power_profile: Option<PowerProfilePreset>,
-    /// Opt in only: legacy/untouched profiles do not modify system hardware.
+    /// Opt in only: None releases this game's managed lease to its observed
+    /// original GPU mode/target, not necessarily Auto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_gpu_clock_mhz: Option<u16>,
+    /// None releases this game's CPU scheduler lease; Some(false) is an
+    /// explicit scheduler policy rather than a request to restore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_lavd: Option<bool>,
     #[serde(default)]

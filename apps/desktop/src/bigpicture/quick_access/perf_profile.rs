@@ -1068,6 +1068,7 @@ pub(super) struct Panel {
     last_limited_fps: BTreeMap<Option<AppId>, FpsLimit>,
     refresh_observation_floor: Option<Instant>,
     live_context: Option<(u64, Option<AppId>, u64)>,
+    live_context_since: Option<Instant>,
     loaded: bool,
     pending_load: Option<oneshot::Receiver<Result<(ProfileStore, LoadStatus), std::io::ErrorKind>>>,
     load_retry: Option<Instant>,
@@ -1146,6 +1147,7 @@ impl Panel {
         self.last_limited_fps.clear();
         self.refresh_observation_floor = Some(Instant::now());
         self.live_context = None;
+        self.live_context_since = None;
         self.loaded = false;
         self.pending_load = None;
         self.load_retry = None;
@@ -1228,6 +1230,7 @@ impl Panel {
         let context = (owner, running.filter(|&id| id != 0), revision);
         if self.live_context != Some(context) {
             if self.live_context.is_some() {
+                self.live_context_since = Some(Instant::now());
                 self.preset_preview.dismiss();
                 self.armada_pending = None;
                 self.armada_apply_pending = None;
@@ -1811,7 +1814,10 @@ impl Panel {
         let profile = self.store.active_profile(active_app);
 
         #[cfg(target_os = "linux")]
-        if !isolated && (self.armada_unconfirmed.is_some() || (steam_skin && armada_power::tuning_failed())
+        if !isolated && (self.armada_unconfirmed.is_some() || (steam_skin && armada_power::tuning_failed(
+            f.app.state.playing.filter(|&id| id != 0 && self.store.scope_applies_live(
+                self.store.active_scope(active_app), Some(id)) && pre_launch_target(active_app, Some(id)).is_none()),
+            self.live_context_since))
             || (self.scope_receipt.attempts >= 2 && matches!(self.scope_receipt.last, Some(
                 client::perf_profile::ArmadaScopeReceipt::OtherOverride(_) | client::perf_profile::ArmadaScopeReceipt::BaselineChanged)))) {
             rows.note(t!("Hardware did not confirm the requested performance settings."));
@@ -1834,8 +1840,11 @@ impl Panel {
                     ProfileScope::Global => t!("Global profile"),
                     ProfileScope::PerGame(_) => t!("Per-game profile"),
                 });
-                rows.note(t!("Frame limit and tearing apply on next game launch."));
                 let running = f.app.state.playing.filter(|&id| id != 0);
+                rows.note(t!("Frame limit and tearing are launch preferences; renderer support is required."));
+                if running.is_some() && self.store.scope_applies_live(scope, running) {
+                    rows.note(t!("Restart the game to apply launch preferences."));
+                }
                 let sample = if isolated || self.refresh_apply_pending.is_some() { None } else {
                     rows.ui.ctx().data(|d| d.get_temp::<super::framegen_status::TimingSample>(
                         egui::Id::unique(super::framegen_status::TIMING_SAMPLE_KEY)))
@@ -1937,11 +1946,31 @@ impl Panel {
                     }
                     if !effective_owner {
                         rows.note(t!("Applies the next time this game starts."));
-                    } else if original != configured || !gpu_observed_matches(configured, observed_gpu) {
-                        // Request state is not an applied hardware receipt.
-                        // The worker can reconcile only the live game profile.
-                        rows.note(t!("Hardware did not confirm the requested performance settings."));
+                    } else if original != configured {
+                        rows.note(t!("Waiting for hardware confirmation"));
+                    } else if let Some(want) = configured {
+                        // A matching provider property is not an instantaneous
+                        // physical clock reading or proof of ownership.
+                        if !gpu_observed_matches(want, observed_gpu) {
+                            rows.note(t!("Hardware did not confirm the requested performance settings."));
+                        }
+                    } else {
+                        // None requests release of our lease, not Auto. A
+                        // previously manual baseline may be correctly restored.
+                        rows.note(t!("No game GPU clock override; system mode is independent."));
                     }
+                } else if profile.manual_gpu_clock_mhz.is_some() {
+                    // Missing telemetry must not imprison an old opt-in.
+                    // Permit only removal: the independent writer restores
+                    // its original verified lease when it can safely do so.
+                    if qa_toggle(rows, step, qa_id("perf-manual-gpu"), icons::SLIDERS,
+                        t!("Manual GPU clock"), true) == Some(false) {
+                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = None);
+                        self.armada_pending = None;
+                        self.armada_checked = None;
+                    }
+                    rows.note(t!("GPU readback unavailable. You can remove the game override."));
+                    super::qa_disabled_perf_slider(rows, t!("GPU clock"), &["160 MHz", "1100 MHz"]);
                 } else {
                     let id = qa_id("perf-manual-gpu");
                     let rect = super::steam_qam_field_rect(rows, 48.0);
@@ -2113,11 +2142,47 @@ impl Panel {
         if !steam_skin || self.diagnostics_open() {
             if steam_skin {
                 profile_heading(rows, self.store.active_scope(active_app), active_app.is_none(), &f.app.state);
-                if let Some(observed) = self.armada_telemetry.as_ref().and_then(|tel| tel.cpu_lavd)
-                    && let Some(on) = qa_toggle(rows, step, qa_id("perf-cpu-lavd"), icons::SLIDERS,
-                        t!("LAVD CPU scheduler"), profile.cpu_lavd.unwrap_or(observed))
-                {
-                    changed |= self.store.update_active(active_app, |p| p.cpu_lavd = Some(on));
+                let observed = self.armada_telemetry.as_ref().and_then(|tel| tel.cpu_lavd);
+                let mut requested = self.store.active_profile(active_app).cpu_lavd;
+                let before = requested;
+                if observed.is_some() || requested.is_some() {
+                    if let Some(on) = qa_toggle(rows, step, qa_id("perf-cpu-scheduler-override"), icons::SLIDERS,
+                        t!("Game CPU scheduler override"), requested.is_some()) {
+                        // Removing an old opt-in is safe even if the getter
+                        // temporarily fails. Enabling needs a real original.
+                        let next = if on { observed } else { None };
+                        requested = next;
+                        changed |= self.store.update_active(active_app, |p| p.cpu_lavd = next);
+                    }
+                } else {
+                    super::qa_disabled_perf_toggle(rows, qa_id("perf-cpu-scheduler-override"),
+                        icons::SLIDERS, t!("Game CPU scheduler override"));
+                }
+                if let Some(want) = requested {
+                    if observed.is_some() {
+                        if let Some(on) = qa_toggle(rows, step, qa_id("perf-cpu-lavd"), icons::SLIDERS,
+                            t!("LAVD CPU scheduler"), want) {
+                            requested = Some(on);
+                            changed |= self.store.update_active(active_app, |p| p.cpu_lavd = requested);
+                        }
+                    } else {
+                        rows.note(t!("CPU scheduler readback unavailable. You can remove the game override."));
+                    }
+                }
+                if before != requested {
+                    self.armada_pending = None;
+                    self.armada_checked = None;
+                    self.armada_telemetry = None;
+                }
+                let running = f.app.state.playing.filter(|&id| id != 0);
+                if running.is_none() || !self.store.scope_applies_live(self.store.active_scope(active_app), running) {
+                    rows.note(t!("Applies the next time this game starts."));
+                } else if before != requested {
+                    rows.note(t!("Waiting for hardware confirmation"));
+                } else if requested.is_some() && observed != requested {
+                    rows.note(t!("Hardware did not confirm the requested performance settings."));
+                } else if requested.is_none() {
+                    rows.note(t!("No game CPU scheduler override; system setting is independent."));
                 }
             }
             #[cfg(target_os = "linux")]
@@ -2738,12 +2803,10 @@ fn gpu_sample(tel: Option<&ArmadaPowerTelemetry>) -> Option<(bool, u16)> {
     tel.and_then(|t| t.gpu_manual.zip(t.gpu_clock_mhz))
         .filter(|(_, mhz)| (160..=1100).contains(mhz))
 }
-fn gpu_observed_matches(desired: Option<u16>, observed: Option<(bool, u16)>) -> bool {
-    match (desired, observed) {
-        (Some(want), Some((true, actual))) => want == actual,
-        (None, Some((false, _))) => true,
-        _ => false,
-    }
+fn gpu_observed_matches(desired: u16, observed: Option<(bool, u16)>) -> bool {
+    // Only an explicit target has a comparable provider readback. Absence of
+    // the game override has no assumed system mode or target.
+    observed == Some((true, desired))
 }
 
 
@@ -2834,12 +2897,10 @@ mod uiw07_native_performance_tests {
             assert_eq!(native_perf_route(control,true),NativePerfRoute::NextLaunch);
         }
         assert_eq!(native_perf_route(NativePerfControl::Gpu,false),NativePerfRoute::Unwired);
-        assert!(!gpu_observed_matches(Some(600),Some((false,600))));
-        assert!(!gpu_observed_matches(Some(600),Some((true,590))));
-        assert!(!gpu_observed_matches(Some(600),None));
-        assert!(!gpu_observed_matches(None,Some((true,600))));
-        assert!(gpu_observed_matches(Some(600),Some((true,600))));
-        assert!(gpu_observed_matches(None,Some((false,600))));
+        assert!(!gpu_observed_matches(600, Some((false, 600))));
+        assert!(!gpu_observed_matches(600, Some((true, 590))));
+        assert!(!gpu_observed_matches(600, None));
+        assert!(gpu_observed_matches(600, Some((true, 600))));
     }
 
     #[test]
