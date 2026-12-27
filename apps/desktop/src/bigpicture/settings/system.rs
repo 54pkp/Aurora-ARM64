@@ -387,29 +387,182 @@ pub(super) fn gap2_clock_at(zone: usize, seconds: u64) -> Option<String> {
     Some(format!("{:02}:{:02}", minute / 60, minute % 60))
 }
 
-// Display preference for the running launcher only; never changes the OS clock.
-static STEAM_CLOCK_24H: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+// App-owned presentation preferences, never host clock/time-zone settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct SteamClockPreference {
+    version: u8,
+    use_24h: bool,
+    zone: usize,
+}
+
+impl Default for SteamClockPreference {
+    fn default() -> Self { Self { version: 1, use_24h: true, zone: 0 } }
+}
+
+fn steam_system_text(en: &'static str, fr: &'static str, es: &'static str, ru: &'static str, zh: &'static str) -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => en,
+        i18n::Lang::French => fr,
+        i18n::Lang::Spanish => es,
+        i18n::Lang::Russian => ru,
+        i18n::Lang::SimplifiedChinese => zh,
+    }
+}
+
+// Match the client config directory and the established isolated preview root.
+// If project directories are unavailable, do not guess a write target.
+fn steam_system_config_path(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(root) = client::store::preview_root() { return Some(root.join(name)); }
+    directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.config_dir().join(name))
+}
+
+fn steam_read_small_regular(path: &std::path::Path, limit: u64) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    if let Some(parent) = path.parent() {
+        if !std::fs::symlink_metadata(parent)?.is_dir() {
+            return Err(Error::new(ErrorKind::InvalidInput, "non-directory config root"));
+        }
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(Error::new(ErrorKind::InvalidData, "not a bounded regular file"));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit { return Err(Error::new(ErrorKind::InvalidData, "file too large")); }
+    Ok(text)
+}
+
+fn decode_steam_clock(text: &str) -> Option<SteamClockPreference> {
+    let pref: SteamClockPreference = serde_json::from_str(text).ok()?;
+    (pref.version == 1 && pref.zone < GAP2_CLOCK_ZONES.len()).then_some(pref)
+}
+
+fn load_steam_clock(path: &std::path::Path) -> std::io::Result<SteamClockPreference> {
+    match steam_read_small_regular(path, 4096) {
+        Ok(text) => decode_steam_clock(&text).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid launcher clock preference")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SteamClockPreference::default()),
+        Err(e) => Err(e),
+    }
+}
+
+fn steam_clock_path() -> Option<std::path::PathBuf> { steam_system_config_path("launcher_clock.json") }
+
+fn steam_clock_storage_writable(path: &std::path::Path) -> bool {
+    use std::io::ErrorKind;
+    let file_ok = match std::fs::symlink_metadata(path) {
+        Ok(m) => m.is_file() && !m.permissions().readonly(),
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    };
+    let parent_ok = path.parent().is_some_and(|p| match std::fs::symlink_metadata(p) {
+        Ok(m) => m.is_dir() && !m.permissions().readonly(),
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    });
+    file_ok && parent_ok
+}
+
+fn steam_clock_cache() -> &'static std::sync::Mutex<(SteamClockPreference, bool)> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(SteamClockPreference, bool)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        // Unit/headless fixtures must not load a real user's clock data.
+        #[cfg(test)]
+        let loaded = (SteamClockPreference::default(), true);
+        #[cfg(not(test))]
+        let loaded = steam_clock_path().and_then(|p| load_steam_clock(&p).ok().map(|pref| (pref, steam_clock_storage_writable(&p)))).unwrap_or_default();
+        std::sync::Mutex::new(loaded)
+    })
+}
+
+fn steam_clock_preference() -> (SteamClockPreference, bool) {
+    *steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn save_steam_clock_at(path: &std::path::Path, previous: SteamClockPreference, next: SteamClockPreference) -> bool {
+    // Do not overwrite an unreadable/invalid file or a changed external value.
+    if !steam_clock_storage_writable(path) || load_steam_clock(path).ok() != Some(previous) { return false; }
+    let Ok(json) = serde_json::to_string(&next) else { return false; };
+    if decode_steam_clock(&json) != Some(next) { return false; }
+    if crate::bigpicture::system::display_ergonomics::save_json_atomic_private(path, &json).is_err() {
+        return false;
+    }
+    load_steam_clock(path).ok() == Some(next)
+}
+
+#[cfg(not(test))]
+fn persist_steam_clock(next: SteamClockPreference) -> bool {
+    let mut state = steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = steam_clock_path() else { return false; };
+    if !state.1 || !steam_clock_storage_writable(&path) { state.1 = false; return false; }
+    // Ensure the app's own private config directory only on explicit mutation.
+    if path.parent() != Some(client::store::config_dir().as_path()) { return false; }
+    if !save_steam_clock_at(&path, state.0, next) {
+        state.1 = false;
+        return false;
+    }
+    *state = (next, true);
+    true
+}
+
+// Generic UI unit tests must not write a production profile; persistence itself
+// is exercised through save_steam_clock_at with an isolated temporary path.
+#[cfg(test)]
+fn persist_steam_clock(_: SteamClockPreference) -> bool { false }
+
+fn steam_clock_for_settings() -> (SteamClockPreference, bool) {
+    #[cfg(not(test))]
+    {
+        static LAST_RETRY: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let mut state = steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if !state.1 {
+            let mut retry = LAST_RETRY.lock().unwrap_or_else(|e| e.into_inner());
+            if retry.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                *retry = Some(Instant::now());
+                if let Some(loaded) = steam_clock_path().and_then(|p| load_steam_clock(&p).ok().map(|pref| (pref, steam_clock_storage_writable(&p)))) { *state = loaded; }
+            }
+        }
+        *state
+    }
+    #[cfg(test)]
+    { steam_clock_preference() }
+}
+
+fn steam_clock_note(available: bool) -> &'static str {
+    if !available {
+        return steam_system_text("Launcher preference unavailable; system time is unchanged.", "Préférence Aurora indisponible ; l’heure système ne change pas.", "Preferencia Aurora no disponible; la hora del sistema no cambia.", "Настройка Aurora недоступна; системное время не меняется.", "启动器偏好不可用；系统时间不变。");
+    }
+    steam_system_text("Saved in Aurora only; system time is unchanged.", "Enregistré dans Aurora uniquement ; l’heure système ne change pas.", "Guardado solo en Aurora; la hora del sistema no cambia.", "Сохраняется только в Aurora; системное время не меняется.", "仅保存在 Aurora，不更改系统时间。")
+}
+
+fn apply_steam_clock(f: &mut Frame, ctx: &egui::Context, next: SteamClockPreference) {
+    if f.app.demo || !persist_steam_clock(next) {
+        f.actions.push(Action::Toast(t!("Action failed").into()));
+    }
+    ctx.request_repaint();
+}
 
 fn steam_clock_text(hm: &str, use_24h: bool) -> Option<String> {
-    if use_24h { return Some(hm.to_owned()); }
     let (h, m) = hm.split_once(':')?;
     let hour: u8 = h.parse().ok()?;
     let minute: u8 = m.parse().ok()?;
     if hour > 23 || minute > 59 { return None; }
+    if use_24h { return Some(format!("{hour:02}:{minute:02}")); }
     let suffix = if hour < 12 { t!("AM") } else { t!("PM") };
     Some(format!("{}:{minute:02} {suffix}", (hour + 11) % 12 + 1))
 }
 
 impl SettingsState {
     pub(in crate::bigpicture) fn gap2_session_clock(&self) -> Option<String> {
-        let use_24h = STEAM_CLOCK_24H.load(std::sync::atomic::Ordering::Relaxed);
-        if self.gap2_clock_zone == 0 {
+        let (pref, _) = steam_clock_preference();
+        let use_24h = pref.use_24h;
+        if pref.zone == 0 {
             // In 24-hour/follow-system mode the chrome already has the live clock.
             if use_24h { return None; }
             return steam_clock_text(&crate::bigpicture::system::local_clock_hm().0, false);
         }
         let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-        steam_clock_text(&gap2_clock_at(self.gap2_clock_zone, seconds)?, use_24h)
+        steam_clock_text(&gap2_clock_at(pref.zone, seconds)?, use_24h)
     }
 }
 
@@ -490,9 +643,152 @@ async fn read_rfkill() -> Vec<bluez_manager::RfkillEntry> {
 }
 
 
+fn steam_persisted_timezone_row(pref: SteamClockPreference, available: bool) -> Row {
+    let i = pref.zone.min(GAP2_CLOCK_ZONES.len() - 1);
+    let labels = GAP2_CLOCK_ZONES.map(|(en, _, _)| i18n::tr(en));
+    choice("sys-launcher-clock-zone", t!("Launcher clock time zone"), steam_clock_note(available),
+        labels[i].into(), i == 0, i + 1 == labels.len(), menu_step(labels, Some(i),
+            |bp, f, ctx, change| {
+                if bp.in_game() || bp.page() != Page::Settings || bp.settings.section != SYSTEM { return; }
+                let (mut next, _) = steam_clock_preference();
+                next.zone = change.index(GAP2_CLOCK_ZONES.len(), next.zone);
+                apply_steam_clock(f, ctx, next);
+            }))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SteamClientUpdateResult {
+    Unchecked,
+    Checking,
+    Candidate(String),
+    NoNewerCachedCandidate,
+    Invalid,
+    Unavailable,
+    Cancelled,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct SteamClientUpdateProbe {
+    result: SteamClientUpdateResult,
+    pending: Option<(Instant, std::sync::mpsc::Receiver<SteamClientUpdateResult>)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl Default for SteamClientUpdateProbe {
+    fn default() -> Self { Self { result: SteamClientUpdateResult::Unchecked, pending: None } }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl SteamClientUpdateProbe {
+    fn begin(&mut self, now: Instant, rx: std::sync::mpsc::Receiver<SteamClientUpdateResult>) {
+        self.result = SteamClientUpdateResult::Checking;
+        self.pending = Some((now, rx));
+    }
+
+    fn cancel(&mut self) {
+        self.pending = None;
+        self.result = SteamClientUpdateResult::Cancelled;
+    }
+
+    fn poll(&mut self, now: Instant) {
+        let Some((started, rx)) = &self.pending else { return; };
+        let settled = if now.saturating_duration_since(*started) >= Duration::from_secs(5) {
+            Some(SteamClientUpdateResult::Unavailable)
+        } else {
+            match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(SteamClientUpdateResult::Unavailable),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            }
+        };
+        if let Some(result) = settled {
+            self.pending = None;
+            self.result = result;
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn check_steam_client_cache() -> SteamClientUpdateResult {
+    use crate::updater::UpdateCheckStatus;
+    let Some(path) = steam_system_config_path("release_manifest.json") else { return SteamClientUpdateResult::Unavailable; };
+    let Ok(raw) = steam_read_small_regular(&path, 65536) else { return SteamClientUpdateResult::Unavailable; };
+    match crate::updater::parse_and_compare_release_manifest(env!("CARGO_PKG_VERSION"), option_env!("GITHUB_SHA"), &raw) {
+        UpdateCheckStatus::InvalidManifest => SteamClientUpdateResult::Invalid,
+        // This is solely a cached comparison, never a claim that an online
+        // check succeeded, a release is signed, or the running build is latest.
+        UpdateCheckStatus::UpToDate => SteamClientUpdateResult::NoNewerCachedCandidate,
+        UpdateCheckStatus::UpdateAvailable { latest_version, commit_short } => {
+            if latest_version.len() > 64 || !latest_version.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)) {
+                return SteamClientUpdateResult::Invalid;
+            }
+            let label = match commit_short {
+                Some(sha) => format!("{latest_version} ({sha})"),
+                None => latest_version,
+            };
+            SteamClientUpdateResult::Candidate(label)
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn steam_client_update_rows(ctx: &egui::Context) -> Vec<Row> {
+    type Probe = std::sync::Arc<std::sync::Mutex<SteamClientUpdateProbe>>;
+    let id = egui::Id::new("sys-w07-client-update-cache");
+    let probe = ctx.data_mut(|d| {
+        d.get_temp::<Probe>(id).unwrap_or_else(|| {
+            let p = Probe::default();
+            d.insert_temp(id, p.clone());
+            p
+        })
+    });
+    let (result, running) = {
+        let mut state = probe.lock().unwrap_or_else(|e| e.into_inner());
+        state.poll(Instant::now());
+        (state.result.clone(), state.pending.is_some())
+    };
+    if running { ctx.request_repaint_after(Duration::from_millis(200)); }
+    let label = steam_system_text("Check cached Aurora client release", "Vérifier la version Aurora en cache", "Comprobar versión de Aurora en caché", "Проверить кэш выпуска Aurora", "检查 Aurora 客户端缓存版本");
+    let value = match result {
+        SteamClientUpdateResult::Unchecked => steam_system_text("Not checked", "Non vérifié", "Sin comprobar", "Не проверено", "尚未检查").into(),
+        SteamClientUpdateResult::Checking => steam_system_text("Checking local cache…", "Vérification du cache local…", "Comprobando caché local…", "Проверка локального кэша…", "正在检查本地缓存…").into(),
+        SteamClientUpdateResult::Candidate(v) => v,
+        SteamClientUpdateResult::NoNewerCachedCandidate => steam_system_text("No newer cached candidate detected; online status unknown", "Aucun candidat plus récent détecté en cache ; état en ligne inconnu", "Sin candidato más reciente en caché; estado en línea desconocido", "Новый кандидат в кэше не найден; сетевой статус неизвестен", "缓存未发现较新候选；在线状态未知").into(),
+        SteamClientUpdateResult::Invalid => steam_system_text("Invalid cached manifest", "Manifeste en cache invalide", "Manifiesto en caché no válido", "Недопустимый манифест в кэше", "缓存清单无效").into(),
+        SteamClientUpdateResult::Unavailable => steam_system_text("Local cache unavailable", "Cache local indisponible", "Caché local no disponible", "Локальный кэш недоступен", "本地缓存不可用").into(),
+        SteamClientUpdateResult::Cancelled => t!("Cancel").into(),
+    };
+    // Single stable action: pending becomes Cancel, and cancellation drops the
+    // receiver so a late completion cannot publish to a subsequent request.
+    vec![
+        Row::Button { key: "sys-client-update-cache".into(), icon: icons::REFRESH,
+            label: if running { t!("Cancel").into() } else { label.into() },
+            danger: false, checked: false,
+            act: act(move |bp, f, ctx| {
+                if f.app.demo || bp.in_game() || bp.page() != Page::Settings || bp.settings.section != SYSTEM { return; }
+                let mut state = probe.lock().unwrap_or_else(|e| e.into_inner());
+                if running {
+                    if state.pending.is_some() { state.cancel(); }
+                } else if state.pending.is_none() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let repaint = ctx.clone();
+                    if std::thread::Builder::new().name("steam-client-cache-check".into()).spawn(move || {
+                        let _ = tx.send(check_steam_client_cache());
+                        repaint.request_repaint();
+                    }).is_ok() { state.begin(Instant::now(), rx); }
+                    else { state.result = SteamClientUpdateResult::Unavailable; }
+                }
+                ctx.request_repaint();
+            }),
+        },
+        Row::Info { label: label.into(), value },
+    ]
+}
+
 // Steam launcher projection: real language action, read-only update owner, then clock
 // and observed device facts. Package/build diagnostics remain available in the other skin.
-fn steam_system_controls(zone: usize, hw: Option<&HardwareProbeSnapshot>) -> Vec<Row> {
+fn steam_system_controls(pref: SteamClockPreference, clock_available: bool, hw: Option<&HardwareProbeSnapshot>) -> Vec<Row> {
     let info = |label: &str, value: &str| Row::Info { label: label.into(), value: value.into() };
     let mut rows = vec![interface_language_row(true)];
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -504,12 +800,14 @@ fn steam_system_controls(zone: usize, hw: Option<&HardwareProbeSnapshot>) -> Vec
         channel.map(|c| c.label(hardware_info::DisplayLocale::current())).unwrap_or(t!("Unavailable"))));
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Clock });
-    rows.push(toggle("sys-clock-24h", t!("24-hour clock"), t!("This session only. Does not change system time."),
-        STEAM_CLOCK_24H.load(std::sync::atomic::Ordering::Relaxed), act(|_, _, ctx| {
-            STEAM_CLOCK_24H.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
-            ctx.request_repaint();
+    rows.push(toggle_enabled("sys-clock-24h", t!("24-hour clock"), steam_clock_note(clock_available),
+        pref.use_24h, clock_available, act(|bp, f, ctx| {
+            if bp.in_game() || bp.page() != Page::Settings || bp.settings.section != SYSTEM { return; }
+            let (mut next, _) = steam_clock_preference();
+            next.use_24h = !next.use_24h;
+            apply_steam_clock(f, ctx, next);
         })));
-    rows.push(gap2_timezone_row(zone));
+    rows.push(steam_persisted_timezone_row(pref, clock_available));
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Device });
     rows.push(info(t!("Aurora version"), env!("CARGO_PKG_VERSION")));
@@ -542,7 +840,22 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
     }
     if steam_skin && !bp.in_game() {
-        return steam_system_controls(bp.settings.gap2_clock_zone, bp.settings.hw_probe.as_ref().map(|(_, h)| h));
+        let (pref, available) = steam_clock_for_settings();
+        let rows = steam_system_controls(pref, available && !f.app.demo, bp.settings.hw_probe.as_ref().map(|(_, h)| h));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let rows = {
+            let mut rows = rows;
+            if !f.app.demo {
+                // Official order: Software Updates, available release, then
+                // independent OS/client channels, then clock settings.
+                if let Some(updates) = rows.iter().position(|r| matches!(r, Row::SystemGroupHeading { group: SystemGroup::Updates })) {
+                    let after_owner = (updates + 2).min(rows.len());
+                    rows.splice(after_owner..after_owner, steam_client_update_rows(ctx));
+                }
+            }
+            rows
+        };
+        return rows;
     }
     poll_clock_diag(bp, f, ctx);
 
@@ -3623,7 +3936,7 @@ mod uiw06_system_controls {
 
     #[test]
     fn system_language_clock_zone_and_device_order_survives_gap_layout() {
-        let mut rows = steam_system_controls(4, None);
+        let mut rows = steam_system_controls(SteamClockPreference { zone: 4, ..SteamClockPreference::default() }, true, None);
         assert!(matches!(&rows[0], Row::Choice { key, step, .. } if key == "gen-lang" && step.menu.is_some()));
         let pos = |key: &str| rows.iter().position(|r| match r {
             Row::Choice { key: k, .. } | Row::Toggle { key: k, .. } => k == key, _ => false,
@@ -3636,12 +3949,79 @@ mod uiw06_system_controls {
     }
 
     #[test]
+    fn launcher_clock_preference_roundtrip_and_invalid_values() {
+        let pref = SteamClockPreference { version: 1, use_24h: false, zone: 4 };
+        assert_eq!(decode_steam_clock(&serde_json::to_string(&pref).unwrap()), Some(pref));
+        for raw in [
+            r#"{"version":2,"use_24h":true,"zone":0}"#,
+            r#"{"version":1,"use_24h":true,"zone":6}"#,
+            r#"{"version":1,"zone":0}"#,
+            r#"{"version":1,"use_24h":false,"zone":0,"unknown":true}"#,
+        ] { assert_eq!(decode_steam_clock(raw), None); }
+        assert_eq!(gap2_clock_at(4, 16 * 3600).as_deref(), Some("00:00"));
+    }
+
+    #[test]
+    fn launcher_clock_persistence_readback_and_invalid_file_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher_clock.json");
+        let previous = SteamClockPreference::default();
+        let next = SteamClockPreference { use_24h: false, zone: 4, ..previous };
+        assert_eq!(load_steam_clock(&path).unwrap(), previous);
+        assert!(save_steam_clock_at(&path, previous, next));
+        assert_eq!(load_steam_clock(&path).unwrap(), next);
+        assert!(!save_steam_clock_at(&path, previous, previous));
+        assert_eq!(load_steam_clock(&path).unwrap(), next);
+        assert!(save_steam_clock_at(&path, next, previous));
+        assert_eq!(load_steam_clock(&path).unwrap(), previous);
+        let original_permissions = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = original_permissions.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        assert_eq!(load_steam_clock(&path).unwrap(), previous);
+        assert!(!save_steam_clock_at(&path, previous, next));
+        std::fs::set_permissions(&path, original_permissions).unwrap();
+        assert_eq!(load_steam_clock(&path).unwrap(), previous);
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(!save_steam_clock_at(&path, previous, next));
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+    }
+
+    #[test]
+    fn client_cache_check_drops_cancelled_receiver_and_rejects_timeout() {
+        let now = Instant::now();
+        let mut probe = SteamClientUpdateProbe::default();
+        let (old_tx, old_rx) = std::sync::mpsc::channel();
+        probe.begin(now, old_rx);
+        probe.cancel();
+        assert!(old_tx.send(SteamClientUpdateResult::Candidate("old".into())).is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        probe.begin(now, rx);
+        probe.poll(now);
+        assert_eq!(probe.result, SteamClientUpdateResult::Checking);
+        tx.send(SteamClientUpdateResult::Candidate("new".into())).unwrap();
+        probe.poll(now);
+        assert_eq!(probe.result, SteamClientUpdateResult::Candidate("new".into()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        probe.begin(now, rx);
+        probe.poll(now + Duration::from_secs(5));
+        assert_eq!(probe.result, SteamClientUpdateResult::Unavailable);
+        assert!(tx.send(SteamClientUpdateResult::Invalid).is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        probe.begin(now, rx);
+        drop(tx);
+        probe.poll(now);
+        assert_eq!(probe.result, SteamClientUpdateResult::Unavailable);
+    }
+
+    #[test]
     fn local_or_zoned_clock_preserves_midnight_noon_and_invalid_readback() {
         assert_eq!(steam_clock_text("00:07", false), Some(format!("12:07 {}", t!("AM"))));
         assert_eq!(steam_clock_text("12:00", false), Some(format!("12:00 {}", t!("PM"))));
         assert_eq!(steam_clock_text("23:59", true).as_deref(), Some("23:59"));
         assert!(steam_clock_text("--:--", false).is_none());
         assert!(steam_clock_text("24:00", false).is_none());
+        assert!(steam_clock_text("24:00", true).is_none());
     }
 
     #[test]
