@@ -433,9 +433,12 @@ impl Machine {
         }
     }
 
-    /// The push-to-talk key, when it's on and is a real key.
+    /// The configured push-to-talk key, even when it is not usable.
+    /// Only an explicit disable is None; the backend rejects invalid keys.
     pub fn push_to_talk(&self) -> Option<String> {
-        (self.settings.push_to_talk && voice::ptt::known(&self.settings.push_to_talk_key)).then(|| self.settings.push_to_talk_key.clone())
+        self.settings
+            .push_to_talk
+            .then(|| self.settings.push_to_talk_key.clone())
     }
 
     /// Replace any call with a new one.
@@ -1257,10 +1260,110 @@ mod tests {
     }
 
     #[test]
-    fn a_made_up_push_to_talk_key_is_off() {
-        let mut m = machine();
-        m.settings.push_to_talk = true;
-        m.settings.push_to_talk_key = "Nope".into();
-        assert_eq!(m.push_to_talk(), None);
+    fn voice_machine_ptt_start_preserves_the_configured_key() {
+        let session = VoiceSessionScope { account: ME_ID, epoch: 1 };
+        for (enabled, key, expected) in [
+            (false, "Space", None),
+            (false, "", None),
+            (false, "Nope", None),
+            (true, "Space", Some("Space")),
+            (true, "", Some("")),
+            (true, "Nope", Some("Nope")),
+        ] {
+            let settings = VoiceSettings {
+                push_to_talk: enabled,
+                push_to_talk_key: key.into(),
+                ..VoiceSettings::default()
+            };
+            let mut m = Machine::new(ME_ID, settings);
+            m.bind_session(session);
+            assert_eq!(m.handle_session(session, Input::Op(VoiceOp::CallFriend(FRIEND))), [Action::Connect]);
+            let call = m.call_scope().unwrap();
+            assert_eq!(
+                m.handle_call(call, Input::Reply(Reply::Offer(Ok("answer".into())))),
+                [Action::StartEngine { answer: "answer".into() }],
+            );
+            assert_eq!(m.push_to_talk().as_deref(), expected, "enabled={enabled}, key={key:?}");
+            assert!(m.muted());
+            assert!(!m.microphone_authorized());
+        }
+    }
+
+    #[test]
+    fn voice_machine_ptt_settings_switch_without_unmuting() {
+        let session = VoiceSessionScope { account: ME_ID, epoch: 1 };
+        let mut m = Machine::new(ME_ID, VoiceSettings {
+            push_to_talk: false,
+            push_to_talk_key: "Space".into(),
+            ..VoiceSettings::default()
+        });
+        m.bind_session(session);
+        assert_eq!(m.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 10, room: 20 })), [Action::Connect]);
+        let call = m.call_scope().unwrap();
+        m.handle_call(call, Input::Reply(Reply::Offer(Ok("answer".into()))));
+        m.handle_call(call, Input::Engine(EngineEvent::Connected));
+        m.handle_call(call, Input::Notice(Notice::SessionConnected(SESSION)));
+        m.handle_call(call, Input::Reply(Reply::Joined(Ok(77))));
+        assert_eq!(m.handle_call(call, Input::Reply(Reply::Reported(Ok(())))), [
+            Action::Transmit(false),
+            Action::SendStatus { voice_chat: 77, muted: true, deaf: false, no_mic: true },
+        ]);
+        for (enabled, key, expected) in [
+            (true, "Space", Some("Space")),
+            (true, "Nope", Some("Nope")),
+            (true, "", Some("")),
+            (true, "Tab", Some("Tab")),
+            (false, "Tab", None),
+        ] {
+            let mut settings = m.settings.clone();
+            settings.push_to_talk = enabled;
+            settings.push_to_talk_key = key.into();
+            assert_eq!(
+                m.handle_session(session, Input::Op(VoiceOp::SetSettings(settings))),
+                [Action::PushToTalk(expected.map(str::to_owned)), Action::SaveSettings],
+            );
+            assert_eq!(m.push_to_talk().as_deref(), expected);
+            assert_eq!(m.call_scope(), Some(call));
+            assert!(m.muted());
+            assert!(!m.microphone_authorized());
+        }
+    }
+
+    #[test]
+    fn voice_machine_ptt_replacement_rejects_stale_generation() {
+        let session = VoiceSessionScope { account: ME_ID, epoch: 1 };
+        let mut m = Machine::new(ME_ID, VoiceSettings {
+            push_to_talk: true,
+            push_to_talk_key: "Space".into(),
+            ..VoiceSettings::default()
+        });
+        m.bind_session(session);
+        m.handle_session(session, Input::Op(VoiceOp::CallFriend(FRIEND)));
+        let old = m.call_scope().unwrap();
+        m.grant_microphone(old);
+        assert!(m.microphone_authorized());
+        let left = m.handle_session(session, Input::Op(VoiceOp::Leave));
+        assert_eq!(left, [Action::Transmit(false), Action::StopEngine, Action::Ended(CallEnd::Finished)]);
+
+        let mut settings = m.settings.clone();
+        settings.push_to_talk_key = "Nope".into();
+        assert_eq!(
+            m.handle_session(session, Input::Op(VoiceOp::SetSettings(settings))),
+            [Action::SaveSettings],
+        );
+        assert_eq!(m.handle_session(session, Input::Op(VoiceOp::CallFriend(FRIEND))), [Action::Connect]);
+        let next = m.call_scope().unwrap();
+        assert_eq!((next.session, next.target), (old.session, old.target));
+        assert!(next.generation > old.generation);
+        assert!(m.handle_call(old, Input::Reply(Reply::Offer(Ok("stale".into())))).is_empty());
+        assert!(m.handle_call(old, Input::Engine(EngineEvent::Connected)).is_empty());
+        assert!(m.handle_call(old, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+        assert_eq!(
+            m.handle_call(next, Input::Reply(Reply::Offer(Ok("fresh".into())))),
+            [Action::StartEngine { answer: "fresh".into() }],
+        );
+        assert_eq!(m.push_to_talk().as_deref(), Some("Nope"));
+        assert!(m.muted());
+        assert!(!m.microphone_authorized());
     }
 }
