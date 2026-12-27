@@ -1200,6 +1200,16 @@ pub mod local {
     const MAX_NAME_CHARS: usize = 128;
     const MAX_SHELVES: usize = 256;
     const LEGACY_ID_BASE: u64 = 64;
+    pub const MAX_CREATE_MEMBERS: usize = 4096;
+
+    /// Local receipt after the exact atomic snapshot has been read back while
+    /// holding the existing sibling lock. Not a Steam/cloud receipt.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CreatedCollection {
+        pub id: u64,
+        pub members: usize,
+        pub generation: u64,
+    }
 
     pub enum Edit<'a> {
         Create(&'a str, AppId),
@@ -1261,7 +1271,8 @@ pub mod local {
         }
 
         fn path(owner: u64) -> std::path::PathBuf {
-            crate::store::config_dir().join(format!("local-collections-{owner}.json"))
+            // Opening/canceling an editor must not create a directory or lock.
+            crate::store::config_dir_for_read().join(format!("local-collections-{owner}.json"))
         }
 
         fn decode(owner: u64, input: io::Result<Vec<u8>>) -> Result<Self, Error> {
@@ -1321,6 +1332,30 @@ pub mod local {
         }
 
         pub fn id(&self, index: usize) -> u64 { self.ids[index] }
+
+        pub fn generation(&self) -> u64 { self.generation }
+
+        /// Pure preview validation of a multi-member creation. The selected
+        /// apps additionally need current-account catalog verification by the UI.
+        pub fn validate_create(&self, owner: u64, expected_generation: u64, name: &str,
+            members: &std::collections::BTreeSet<AppId>) -> Result<(), Error> {
+            if owner == 0 || owner != self.owner { return Err(Error::Account); }
+            if expected_generation != self.generation { return Err(Error::Stale); }
+            if members.is_empty() || members.contains(&0) { return Err(Error::Stale); }
+            if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
+            self.edited(owner, Edit::CreateMany(name, members.iter().copied().collect())).map(|_| ())
+        }
+
+        /// One approved local batch, no cloud calls, no inferred AppID. The
+        /// receipt is made only from the verified snapshot returned by apply.
+        pub fn create_many(&mut self, owner: u64, expected_generation: u64, name: &str,
+            members: &std::collections::BTreeSet<AppId>) -> Result<CreatedCollection, Error> {
+            self.validate_create(owner, expected_generation, name, members)?;
+            self.apply(owner, Edit::CreateMany(name, members.iter().copied().collect()))?;
+            let index = self.groups.len().checked_sub(1).ok_or(Error::Storage)?;
+            if self.groups[index].games != *members { return Err(Error::Storage); }
+            Ok(CreatedCollection { id: self.id(index), members: self.groups[index].games.len(), generation: self.generation })
+        }
 
         fn index(&self, id: u64) -> Result<usize, Error> {
             self.ids.iter().position(|&key| key == id).ok_or(Error::Stale)
@@ -1452,8 +1487,17 @@ pub mod local {
                 tracing::warn!(kind = ?e.kind(), "collections::local: atomic snapshot write failed");
                 Error::Storage
             })?;
-            *self = next;
+            // A successful writer return is not sufficient. Verify the full
+            // account, generation, IDs, names and members under this lock.
+            // On a mismatched/unreadable receipt, invalidate other projections,
+            // but never publish an unverified in-memory success.
             REVISION.fetch_add(1, Ordering::Release);
+            let verified = Self::decode(owner, std::fs::read(path)).map_err(|_| Error::Storage)?;
+            if verified != next {
+                tracing::warn!(reason = "readback_mismatch", "collections::local: snapshot not confirmed");
+                return Err(Error::Storage);
+            }
+            *self = verified;
             tracing::debug!(
                 groups = self.groups.len(),
                 generation = self.generation,
@@ -1468,6 +1512,44 @@ pub mod local {
         use super::*;
         fn empty(owner: u64) -> Shelf {
             Shelf::decode(owner, Err(io::Error::from(io::ErrorKind::NotFound))).unwrap()
+        }
+
+        #[test]
+        fn w09_create_preview_validates_account_generation_name_and_members() {
+            let initial = empty(41);
+            let ids = [7, 9].into_iter().collect();
+            assert_eq!(initial.validate_create(42, 0, "New", &ids), Err(Error::Account));
+            assert_eq!(initial.validate_create(41, 1, "New", &ids), Err(Error::Stale));
+            assert_eq!(initial.validate_create(41, 0, "New", &Default::default()), Err(Error::Stale));
+            assert_eq!(initial.validate_create(41, 0, "New", &[0, 7].into_iter().collect()), Err(Error::Stale));
+            assert_eq!(initial.validate_create(41, 0, " ", &ids), Err(Error::Name));
+            assert!(initial.validate_create(41, 0, " New ", &ids).is_ok());
+            let next = initial.edited(41, Edit::CreateMany("New", vec![7, 9])).unwrap();
+            assert_eq!(next.validate_create(41, next.generation(), " new ", &ids), Err(Error::Duplicate));
+            assert_eq!(next.validate_create(41, 0, "Other", &ids), Err(Error::Stale));
+            assert_eq!(next.groups()[0].games, ids);
+        }
+
+        #[test]
+        fn w09_write_return_without_exact_readback_is_not_success() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("shelf.json");
+            let mut shelf = empty(41);
+            let initial = shelf.clone();
+            assert_eq!(shelf.apply_at(41, Edit::CreateMany("New", vec![7, 9]), &path, |_, _| Ok(())), Err(Error::Storage));
+            assert_eq!(shelf, initial);
+            assert!(!path.exists());
+            let wrong = empty(41).edited(41, Edit::CreateMany("Other", vec![9])).unwrap();
+            assert_eq!(shelf.apply_at(41, Edit::CreateMany("New", vec![7, 9]), &path, |p, _| {
+                crate::store::write_private(p, &serde_json::to_vec(&wrong).unwrap())
+            }), Err(Error::Storage));
+            assert_eq!(shelf, initial);
+            assert_eq!(Shelf::decode(41, std::fs::read(&path)).unwrap(), wrong);
+            // Retry after explicit reload and validation is one new write.
+            let mut reloaded = Shelf::decode(41, std::fs::read(&path)).unwrap();
+            reloaded.apply_at(41, Edit::CreateMany("New", vec![7, 9]), &path, crate::store::write_private).unwrap();
+            assert_eq!(reloaded.groups()[1].games, [7, 9].into_iter().collect());
+            assert_eq!(Shelf::decode(41, std::fs::read(&path)).unwrap(), reloaded);
         }
 
         #[test]
