@@ -361,12 +361,12 @@ pub(super) fn paint_settings_wide_slider(
     p: &Painter, rect: Rect, slider: WideSlider, fraction: f32,
     label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
 ) -> Rect {
-    paint_settings_wide_slider_with_focus(p, rect, slider, fraction, label, value, note, focused, scale, steam_launcher, None)
+    paint_settings_wide_slider_with_focus(p, rect, slider, Some(fraction), label, value, note, focused, scale, steam_launcher, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_settings_wide_slider_with_focus(
-    p: &Painter, rect: Rect, slider: WideSlider, fraction: f32,
+    p: &Painter, rect: Rect, slider: WideSlider, fraction: Option<f32>,
     label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
     motion: Option<primitives::SpSliderFocus>,
 ) -> Rect {
@@ -402,12 +402,26 @@ fn paint_settings_wide_slider_with_focus(
     }
     if track.is_positive() {
         let mut track_p = p.with_clip_rect(rect);
-        if !slider.enabled {
-            track_p.set_opacity(0.45);
+        if !slider.enabled && slider.kind == WideSliderKind::Brightness {
+            let geometry = primitives::compute_sp_slider_geometry(track, fraction.unwrap_or(0.0), s);
+            if geometry.track.is_positive() {
+                track_p.rect_filled(geometry.track, paint::radius(geometry.track_radius),
+                    steam_skin_settings::COLOR_DIVIDER);
+            }
+            // The locked thumb can show a measured position, but never a
+            // made-up percentage while the platform has no reading.
+            if fraction.is_some() && geometry.handle_radius > 0.0 {
+                track_p.circle_filled(geometry.handle_center, geometry.handle_radius,
+                    steam_skin_settings::COLOR_TEXT_SECONDARY);
+            }
+        } else {
+            if !slider.enabled {
+                track_p.set_opacity(0.45);
+            }
+            primitives::paint_sp_slider_control(
+                &track_p, track, fraction.unwrap_or(0.0), None, focused && slider.enabled, false, s, false, motion,
+            );
         }
-        primitives::paint_sp_slider_control(
-            &track_p, track, fraction, None, focused && slider.enabled, false, s, false, motion,
-        );
     }
     if compact {
         let (low, high) = match slider.kind {
@@ -1184,9 +1198,9 @@ fn w120_mt39_settings_wide_focus_preserves_the_real_track_and_disabled_state() {
         let mut out = ctx.run_ui(egui::RawInput { time: Some(t), ..Default::default() }, |ui| {
             // A transition can draw a passive copy as well as the owning Settings row in one frame.
             let _ = paint_settings_wide_slider_with_focus(ui.painter(), card.translate(vec2(0.0, 120.0)), slider,
-                0.5, "Brightness", "50%", "", focused, 1.0, true, None);
+                Some(0.5), "Brightness", "50%", "", focused, 1.0, true, None);
             track = paint_settings_wide_slider_with_focus(ui.painter(), card, WideSlider { enabled, ..slider },
-                0.5, "Brightness", "50%", "", focused, 1.0, true,
+                Some(0.5), "Brightness", "50%", "", focused, 1.0, true,
                 scope.map(|id| primitives::SpSliderFocus { id, animate: enabled }));
         });
         out.textures_delta.clear();
@@ -1204,6 +1218,28 @@ fn w120_mt39_settings_wide_focus_preserves_the_real_track_and_disabled_state() {
     let resumed = frame(1.05, true, true, Some(id));
     assert!(base.1 < resumed.1 && resumed.1 < active.1, "covered duplicate must not clear live focus");
     assert_eq!(frame(1.06, true, false, Some(id)), base);
+}
+
+#[cfg(test)]
+#[test]
+fn w06_cap_display_unknown_backlight_paints_locked_rail_and_visible_reason() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let card = Rect::from_min_size(pos2(30.0, 35.0), vec2(450.0, 86.0));
+    let slider = WideSlider { kind: WideSliderKind::Brightness, steps: 21, enabled: false };
+    let mut track = Rect::NOTHING;
+    let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        track = paint_settings_wide_slider_with_focus(ui.painter(), card, slider, None,
+            "Brightness", "", "Backlight unavailable", false, 1.0, true, None);
+    });
+    let geometry = primitives::compute_sp_slider_geometry(track, 0.0, 1.0);
+    assert!(geometry.track.is_positive());
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.rect == geometry.track && r.fill == steam_skin_settings::COLOR_DIVIDER)));
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.job.text == "Backlight unavailable")));
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Circle(c) if c.center == geometry.handle_center)));
 }
 
 /// Returns the next layout cursor and only an explicitly selected preference effect.
@@ -1285,7 +1321,7 @@ pub(super) fn draw_choice(
         let motion = (!skin_overlay && child.is_enabled()).then_some(
             primitives::SpSliderFocus { id, animate: slider.enabled && shown.intersects(row_clip) });
         let track = paint_settings_wide_slider_with_focus(
-            q, shown, slider, fraction, &label, &value, &note, hit.focused, control_scale,
+            q, shown, slider, slider_fraction, &label, &value, &note, hit.focused, control_scale,
             steam_launcher, motion,
         );
         if slider.enabled && !skin_overlay {

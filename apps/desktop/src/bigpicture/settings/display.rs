@@ -574,14 +574,32 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     }
 }
 
+fn unavailable_brightness_row(reason: &str) -> Row {
+    // Keep the native track and row ID, but never invent a position or percentage.
+    Row::Choice {
+        key: "disp-brightness".into(),
+        label: t!("Brightness").into(),
+        note: reason.into(),
+        value: String::new(),
+        at_start: true,
+        at_end: true,
+        slider_fraction: None,
+        wide_slider: Some(WideSlider {
+            kind: WideSliderKind::Brightness, steps: SETTINGS_LIGHT_POINTS, enabled: false,
+        }),
+        step: step_act(|_, _, _, _| {}),
+    }
+}
+
 /// Same reported backlight and platform receiver as QAM; no implicit writes.
 pub(super) fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
     let snapshot = &bp.sys_status;
     let Some(shown) = snapshot.brightness_percent else {
-        return Row::Info {
-            label: t!("Brightness").into(),
-            value: t!("Backlight unavailable").into(),
-        };
+        return unavailable_brightness_row(if demo || snapshot.can_set_brightness {
+            t!("Not adjustable now")
+        } else {
+            t!("Backlight unavailable")
+        });
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let target = snapshot.controls.light.clone();
@@ -774,7 +792,6 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
         let color_group_member = display_color_group_member(&row);
         match &mut row {
             Row::Choice { key, .. } if key == "disp-brightness" => brightness.push(row),
-            Row::Info { label, .. } if label == t!("Brightness") => brightness.push(row),
             Row::Toggle { key, note, .. } if key == "disp-auto-resolution" => {
                 note.clear();
                 resolution.push(row);
@@ -797,9 +814,10 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
             _ => advanced.push(row),
         }
     }
-    // Use an inactive native toggle rather than inventing sensor capabilities.
-    brightness.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"), "",
-        false, false, act(|_, _, _| {})));
+    // Keep native locked controls in place, with an explanation visible without hover.
+    let unsupported = t!("Not supported on this device");
+    brightness.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"),
+        unsupported, false, false, act(|_, _, _| {})));
     // The actual color editor remains reachable. Its additional read-only
     // route is inserted by settings_pages.rs and should move to Advanced.
     brightness.push(action_row(DISPLAY_COLOR_DISCLOSURE, "",
@@ -813,9 +831,9 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
     }
     brightness.extend(resolution);
     brightness.push(toggle_enabled("disp-auto-ui-scale", t!("Automatically Scale User Interface"),
-        "", false, false, act(|_, _, _| {})));
+        unsupported, false, false, act(|_, _, _| {})));
     brightness.push(toggle_enabled("disp-auto-image-scale", t!("Automatically Scale Image"),
-        "", false, false, act(|_, _, _| {})));
+        unsupported, false, false, act(|_, _, _| {})));
     brightness.push(scale);
     night.sort_by_key(|row| match row {
         Row::Toggle { key, .. } if key == "disp-night-use-schedule" => 0,
@@ -886,7 +904,7 @@ mod w06_display_controls_tests {
     #[test]
     fn w06_display_controls_order_and_disabled_capabilities() {
         let rows = vec![
-            Row::Info { label: t!("Brightness").into(), value: t!("Backlight unavailable").into() },
+            unavailable_brightness_row(t!("Backlight unavailable")),
             fixture_choice("disp-refresh-rate"),
             fixture_choice("disp-vibrancy"),
             fixture_choice("disp-color-temp"),
@@ -898,13 +916,19 @@ mod w06_display_controls_tests {
             hdr_readout(color_pass::HdrColorGuard::HDR_ACTIVE, Some(true)),
         ];
         let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, 5, 7, 2);
-        assert!(matches!(&rows[0], Row::Info { label, .. } if label == t!("Brightness")));
-        assert!(matches!(&rows[1], Row::Toggle { key, enabled: false, .. } if key == "disp-adaptive-brightness"));
+        assert!(matches!(&rows[0], Row::Choice {
+            key, label, value, note, at_start: true, at_end: true, slider_fraction: None,
+            wide_slider: Some(WideSlider { kind: WideSliderKind::Brightness, enabled: false, .. }), ..
+        } if key == "disp-brightness" && label == t!("Brightness")
+            && value.is_empty() && note == t!("Backlight unavailable")));
+        assert!(matches!(&rows[1], Row::Toggle { key, on: false, enabled: false, note, .. }
+            if key == "disp-adaptive-brightness" && note == t!("Not supported on this device")));
         assert!(matches!(&rows[2], Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE));
         assert!(matches!(&rows[3], Row::Toggle { key, .. } if key == "disp-auto-resolution"));
         assert!(matches!(&rows[4], Row::Choice { key, .. } if key == "disp-max-game-resolution"));
-        for r in &rows[5..7] {
-            assert!(matches!(r, Row::Toggle { enabled: false, .. }));
+        for (row, expected) in rows[5..7].iter().zip(["disp-auto-ui-scale", "disp-auto-image-scale"]) {
+            assert!(matches!(row, Row::Toggle { key, on: false, enabled: false, note, .. }
+                if key == expected && note == t!("Not supported on this device")));
         }
         assert!(matches!(&rows[7], Row::Choice { key, .. } if key == "disp-acc-text-scale"));
         assert!(matches!(&rows[9], Row::Choice { key, wide_slider: Some(WideSlider { kind: WideSliderKind::NightWarmth, enabled: false, .. }), .. } if key == "disp-night-temp"));
