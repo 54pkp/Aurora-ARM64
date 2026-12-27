@@ -396,6 +396,94 @@ pub(crate) fn cloud_restore_choice(report: &CloudReport) -> client::cloud::Confl
     }
 }
 
+/// The report capability and its exact origin must come from the current actor.
+pub(crate) fn verified_origin(state: &client::State, report: &CloudReport) -> Option<Option<client::LaunchScope>> {
+    if state.steam_id == 0 || state.launch_epoch == 0 || !crate::offline_ui::cloud_live(state) { return None; }
+    let token = report.review.as_ref()?;
+    let (issued, origin) = state.cloud_review_origins.get(&report.app_id)?;
+    if !Arc::ptr_eq(token, issued) || !state.cloud.get(&report.app_id).is_some_and(|r| same_live_report(report, r)) {
+        return None;
+    }
+    if let Some(scope) = origin {
+        if scope.owner != state.steam_id || scope.login_epoch != state.launch_epoch
+            || scope.app_id != report.app_id || scope.phase != client::LaunchPhase::Cloud { return None; }
+    }
+    Some(*origin)
+}
+
+/// Ticket admission, cancellation admission and completion are separate.
+#[derive(Clone)]
+pub(crate) struct ChoiceWatch {
+    pub(crate) ticket: client::CloudChoiceTicket,
+    status: Option<client::CloudChoiceStatus>,
+    since: std::time::Instant,
+    cancelling: Option<std::time::Instant>,
+    cancel_not_sent: bool,
+    irrevocable: bool,
+}
+impl ChoiceWatch {
+    pub(crate) fn new(ticket: client::CloudChoiceTicket) -> Self {
+        Self { ticket, status: None, since: std::time::Instant::now(), cancelling: None,
+            cancel_not_sent: false, irrevocable: false }
+    }
+    pub(crate) fn current(&self, state: &client::State) -> bool {
+        self.ticket.owner() == state.steam_id && self.ticket.epoch() == state.launch_epoch
+            && crate::offline_ui::cloud_live(state)
+    }
+    pub(crate) fn observe(&mut self, state: &client::State) {
+        if let Some((ticket, status)) = state.cloud_choice_receipts.get(&self.ticket.request_id()) {
+            if ticket != &self.ticket || self.status.as_ref() == Some(status) { return; }
+            use client::CloudChoiceStatus::*;
+            if matches!(status, Irrevocable) { self.irrevocable = true; }
+            if matches!(status, CancelRejected(_) | Irrevocable | Rejected(_) | Failed(_) | Completed { .. } | Cancelled) {
+                self.cancelling = None;
+            }
+            self.cancel_not_sent = false;
+            self.status = Some(status.clone());
+        }
+    }
+    pub(crate) fn finished(&self) -> bool {
+        matches!(self.status, Some(client::CloudChoiceStatus::Cancelled | client::CloudChoiceStatus::Completed { .. }))
+    }
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.status, Some(client::CloudChoiceStatus::Rejected(_) | client::CloudChoiceStatus::Failed(_)))
+    }
+    pub(crate) fn close_only(&self) -> bool { self.irrevocable || self.failed() }
+    pub(crate) fn can_cancel(&self) -> bool { !self.close_only() && self.cancelling.is_none() && !self.finished() }
+    pub(crate) fn requested_cancel(&mut self, sent: bool) {
+        self.cancel_not_sent = !sent;
+        if sent { self.cancelling = Some(std::time::Instant::now()); }
+    }
+    pub(crate) fn cancel_label(&self) -> &'static str {
+        if self.failed() { t!("Close") }
+        else if self.irrevocable { t!("Close, continue in background") }
+        else if self.cancelling.is_some() { t!("Cancelling…") }
+        else { t!("Cancel") }
+    }
+    pub(crate) fn note(&self) -> &'static str {
+        use client::CloudChoiceStatus::*;
+        if self.cancel_not_sent { t!("Cancellation could not be sent. The previous operation has not been confirmed cancelled.") }
+        else if let Some(at) = self.cancelling {
+            if at.elapsed() >= std::time::Duration::from_secs(15) {
+                t!("Cancellation has not been confirmed. The operation may still be running.")
+            } else { t!("Waiting for cancellation confirmation…") }
+        } else {
+            match &self.status {
+                Some(Rejected(_)) => t!("The request was rejected. Review the latest saves before choosing again."),
+                Some(Failed(_)) => t!("Steam Cloud did not finish. Check the connection and review both saves again."),
+                Some(CancelRejected(_)) => t!("Cancellation was rejected. Waiting for the operation result."),
+                Some(Irrevocable) => t!("This operation can no longer be cancelled. It can continue in the background."),
+                Some(Accepted { .. }) => t!("Steam Cloud is processing your choice…"),
+                Some(Cancelled) => t!("Cancelled"),
+                Some(Completed { .. }) => t!("Completed"),
+                None if self.since.elapsed() >= std::time::Duration::from_secs(15) =>
+                    t!("Still waiting for confirmation. Do not submit the same choice again."),
+                None => t!("Waiting for Steam Cloud to accept your choice…"),
+            }
+        }
+    }
+}
+
 /// In-flight resolution state kept open inside the modal until the sync RPC
 /// completes, fails (offering inline retry), or refreshes on concurrent change.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,6 +503,12 @@ pub(crate) struct ReviewSession {
     pub drive: DriveLocation,
     pub focused: ConflictAction,
     pub resolving: Option<ResolvingState>,
+    login_epoch: u64,
+    origin: Option<client::LaunchScope>,
+    watch: Option<ChoiceWatch>,
+    hold_cancel: Option<std::time::Instant>,
+    hold_cancel_failed: bool,
+    hold_cancel_rejected: bool,
     opened_frame: u64,
     confirm_latched: bool,
     last_confirm_frame: Option<u64>,
@@ -442,6 +536,8 @@ impl ReviewSession {
             // Safe non-destructive default focus.
             focused: ConflictAction::Cancel,
             resolving: None,
+            login_epoch: 0, origin: None, watch: None,
+            hold_cancel: None, hold_cancel_failed: false, hold_cancel_rejected: false,
             opened_frame: frame,
             confirm_latched: false,
             last_confirm_frame: None,
@@ -459,7 +555,17 @@ impl ReviewSession {
         ConflictSummary::from_report(&self.report, self.drive)
     }
 
+    fn cancel_label(&self) -> &'static str {
+        if let Some(watch) = &self.watch { watch.cancel_label() }
+        else if self.hold_cancel.is_some() { t!("Cancelling…") }
+        else { t!("Cancel") }
+    }
     pub(crate) fn actions(&self) -> Vec<ConflictAction> {
+        if let Some(watch) = &self.watch {
+            return if watch.failed() { vec![ConflictAction::Cancel, ConflictAction::CheckAgain] }
+                else { vec![ConflictAction::Cancel] };
+        }
+        if self.hold_cancel.is_some() { return vec![ConflictAction::Cancel]; }
         if let Some(res) = &self.resolving {
             let mut out = vec![ConflictAction::Cancel];
             // An error is not a fresh overwrite receipt. The only retry we
@@ -496,8 +602,8 @@ impl ReviewSession {
     /// Whether an explicit action may be applied without silently dropping or
     /// auto-resolving any conflict.
     pub(crate) fn can_apply(&self, action: ConflictAction) -> bool {
-        self.actions().contains(&action)
-            && action_allowed(action, &self.report, self.held_launch.is_some())
+        self.actions().contains(&action) && (action == ConflictAction::CheckAgain && self.watch.as_ref().is_some_and(ChoiceWatch::failed)
+            || action_allowed(action, &self.report, self.held_launch.is_some()))
     }
 
     fn admits_dispatch(&self, action: ConflictAction, owner: SteamId, live: bool, latest: Option<&CloudReport>) -> bool {
@@ -548,7 +654,7 @@ impl ReviewSession {
         // actions. They are not alternate ways to consume a source choice.
         let available = self.actions();
         let mut controls = Vec::with_capacity(3);
-        if self.resolving.is_none() {
+        if self.resolving.is_none() && self.watch.is_none() && self.hold_cancel.is_none() {
             controls.push(Continue);
         }
         controls.push(Action(Cancel));
@@ -562,6 +668,9 @@ impl ReviewSession {
 
     fn control_enabled(&self, control: ReviewControl) -> bool {
         match control {
+            ReviewControl::Action(ConflictAction::Cancel) if self.watch.is_some() =>
+                self.watch.as_ref().is_some_and(|w| w.close_only() || w.can_cancel()),
+            ReviewControl::Action(ConflictAction::Cancel) if self.hold_cancel.is_some() => false,
             ReviewControl::Action(action) => self.can_apply(action),
             ReviewControl::Continue => self.selected_source().is_some(),
         }
@@ -792,6 +901,7 @@ impl ReviewModal {
             self.session = None;
             return;
         }
+        if session.watch.is_some() || session.hold_cancel.is_some() { return; }
         if session.resolving.is_some() {
             if syncing(session.app_id) {
                 return;
@@ -855,7 +965,10 @@ impl ReviewModal {
         if presses.iter().any(|&(press, _)| press == Press::B) {
             return self.handle_press(Press::B, frame);
         }
+        let moved = presses.iter().any(|(press, _)| matches!(press, Press::Move(_)));
         for &(press, _) in presses {
+            // A move onto Continue cannot immediately submit in the same frame.
+            if moved && press == Press::A && self.session.as_ref().is_some_and(|s| s.continue_focused) { continue; }
             let before = self.session.as_ref().map(ReviewSession::focused_control);
             if let Some(action) = self.handle_press(press, frame) {
                 return Some(action);
@@ -905,52 +1018,140 @@ pub(crate) fn sync_state(
     frame: u64,
 ) {
     let owner = app.state.steam_id;
+    let epoch = app.state.launch_epoch;
     let live = (!app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&app.state);
-    let switched = bp.cloud_conflict.session.as_ref().is_some_and(|s| s.owner != owner);
-    if !live && owner != 0 && !switched && bp.cloud_conflict.is_open() {
-        // Once only: the stale session is retired below. No backend path or
-        // previously chosen side is replayed on the next connection.
-        actions.push(extensions::Action::Toast(
-            t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.").into()
-        ));
+    if bp.cloud_conflict.session.as_ref().is_some_and(|s| !live || owner == 0 || s.owner != owner
+        || (s.login_epoch != 0 && s.login_epoch != epoch)) { bp.cloud_conflict.close(); }
+
+    let shared = if live {
+        screens::with_library(app, actions, |lib, ctx| lib.pending_scoped_cloud_hold(ctx.state)).flatten()
+    } else { None };
+    if let Some((scope, report, _, shared_watch, shared_cancel, rejected)) = shared.as_ref() {
+        if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|session|
+            session.origin == Some(*scope) && same_live_report(&session.report, report))
+        {
+            // The same token may have been submitted/cancelled in desktop mode.
+            if let Some(watch) = shared_watch {
+                if session.watch.is_none() || session.watch.as_ref().is_some_and(|local|
+                    local.ticket == watch.ticket && local.cancelling.is_none() && watch.cancelling.is_some())
+                { session.watch = Some(watch.clone()); session.pending_source = None; }
+            }
+            if session.hold_cancel.is_none() && shared_cancel.is_some() { session.hold_cancel = *shared_cancel; }
+            if *rejected { session.hold_cancel_rejected = true; }
+        }
     }
-    let hold_snapshot = screens::with_library(app, actions, |lib, _| lib.cloud_hold_snapshot()).flatten();
-    if let Some((app_id, report, args)) = hold_snapshot {
-        if !live || owner == 0 || switched || !app.state.cloud.get(&app_id)
-            .is_some_and(|latest| same_live_report(&report, latest)) {
-            screens::with_library(app, actions, |lib, _| lib.clear_cloud_hold(app_id));
-            bp.cloud_conflict.sync_launch_hold(owner, None, frame);
-        } else {
-            match resolve_hold_install_dir(app, app_id, &args) {
-                Ok(Some(dir)) => {
-                    let drive = DriveLocation::for_install(app, &dir);
-                    bp.cloud_conflict
-                        .sync_launch_hold(owner, Some((app_id, dir, report, args, drive)), frame);
-                }
-                Ok(None) => {
-                    bp.cloud_conflict.sync_launch_hold(owner, None, frame);
-                }
-                Err(error) => {
-                    // Selected drive disappeared: clear hold, notify user, never fall back to another copy.
-                    screens::with_library(app, actions, |lib, _| lib.clear_cloud_hold(app_id));
-                    bp.cloud_conflict.sync_launch_hold(owner, None, frame);
-                    actions.push(extensions::Action::Toast(i18n::tr_dyn(&error).into()));
-                }
+    let mut retire = None;
+    let mut finished = false;
+    if let Some(session) = bp.cloud_conflict.session.as_mut() {
+        if session.login_epoch == 0 { session.login_epoch = epoch; }
+        if let Some(watch) = session.watch.as_mut() {
+            watch.observe(&app.state);
+            finished = !watch.current(&app.state) || watch.finished();
+            if matches!(watch.status, Some(client::CloudChoiceStatus::Cancelled)) && watch.current(&app.state) {
+                actions.push(extensions::Action::Toast(t!("Cancellation confirmed. Completed save changes are not undone.").into()));
+            }
+        } else if session.hold_cancel.is_some() {
+            finished = session.origin.is_some_and(|scope| app.state.matches_applied_launch_outcome(
+                &scope, &client::LaunchOutcome::Cancelled));
+            if !finished && session.origin.is_some_and(|scope| app.state.cloud_hold_cancel_rejected == Some(scope)) {
+                session.hold_cancel = None;
+                session.hold_cancel_rejected = true;
+                session.reset_controls(frame);
+            }
+            // A new turn supersedes the unsent launch, not the save operation.
+            // Retire the old presentation without claiming cancellation.
+            if session.origin.is_some_and(|scope| app.state.launch_scope.is_some_and(|current| !scope.same_turn(&current))) {
+                finished = true;
             }
         }
-    } else {
-        bp.cloud_conflict.sync_launch_hold(owner, None, frame);
+        if finished { retire = session.origin.map(|scope| (scope, session.report.clone())); }
+    }
+    if finished {
+        bp.cloud_conflict.close();
+        if let Some((scope, report)) = retire {
+            screens::with_library(app, actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &report));
+        }
+    }
+    // Mode switches must not create a second submission from the same held
+    // review. The Library retains the same exact pending ticket for desktop.
+    if bp.cloud_conflict.session.is_none() && live {
+        let pending = screens::with_library(app, actions, |lib, ctx| lib.pending_scoped_cloud_hold(ctx.state)).flatten();
+        if let Some((scope, report, args, watch, cancel_wait, cancel_rejected)) = pending {
+            if let Ok(Some(dir)) = resolve_hold_install_dir(app, scope.app_id, &args) {
+                let drive = DriveLocation::for_install(app, &dir);
+                let mut session = ReviewSession::open(owner, scope.app_id, dir, report, Some(args), drive, frame);
+                session.login_epoch = epoch;
+                session.origin = Some(scope);
+                session.watch = watch;
+                session.hold_cancel = cancel_wait;
+                session.hold_cancel_rejected = cancel_rejected;
+                bp.cloud_conflict.session = Some(session);
+            }
+        }
+    }
+    // An in-flight or failed ticket owns this presentation. AppID-only
+    // CloudSyncing, CloudReport and launch events cannot finish it.
+    let watching = bp.cloud_conflict.session.as_ref().is_some_and(|s| s.watch.is_some()
+        || s.hold_cancel.is_some() || s.hold_cancel_rejected || s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain));
+    if watching && live {
+        if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s|
+            s.watch.is_none() && s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain))
+        {
+            if let Some(rep) = app.state.cloud.get(&session.app_id).filter(|r|
+                !same_live_report(&session.report, r) && verified_origin(&app.state, r) == Some(None))
+            {
+                session.report = rep.clone();
+                session.origin = None;
+                session.held_launch = None;
+                session.resolving = None;
+                session.reset_controls(frame);
+            }
+        }
+    }
+    if !watching && live {
+        let hold = screens::with_library(app, actions, |lib, ctx| lib.scoped_cloud_hold_snapshot(ctx.state)).flatten();
+        if let Some((scope, report, args)) = hold {
+            let app_id = scope.app_id;
+            if app.state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::HeldCloudReview)
+                && verified_origin(&app.state, &report) == Some(Some(scope)) {
+                match resolve_hold_install_dir(app, app_id, &args) {
+                    Ok(Some(dir)) => {
+                        let drive = DriveLocation::for_install(app, &dir);
+                        if bp.cloud_conflict.session.as_ref().is_some_and(|s| s.origin != Some(scope)) {
+                            bp.cloud_conflict.close();
+                        }
+                        bp.cloud_conflict.sync_launch_hold(owner, Some((app_id, dir, report, args, drive)), frame);
+                        if let Some(session) = bp.cloud_conflict.session.as_mut() {
+                            session.origin = Some(scope);
+                            session.login_epoch = epoch;
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        bp.cloud_conflict.close();
+                        actions.push(extensions::Action::Toast(t!("The selected game installation is unavailable.").into()));
+                        screens::with_library(app, actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &report));
+                    }
+                }
+            } else { bp.cloud_conflict.sync_launch_hold(owner, None, frame); }
+        } else { bp.cloud_conflict.sync_launch_hold(owner, None, frame); }
+
+        let session_valid = bp.cloud_conflict.session.as_ref().is_none_or(|s|
+            s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain)
+            || verified_origin(&app.state, &s.report) == Some(s.origin));
+        if !session_valid { bp.cloud_conflict.close(); }
+        bp.cloud_conflict.revalidate(frame, owner, live, |id| app.state.cloud_syncing.contains(&id),
+            app.state.playing, app.state.launching, |id| app.state.cloud.get(&id));
     }
 
-    bp.cloud_conflict.revalidate(
-        frame,
-        owner,
-        live,
-        |id| app.state.cloud_syncing.contains(&id),
-        app.state.playing,
-        app.state.launching,
-        |id| app.state.cloud.get(&id),
-    );
+    if let Some(session) = bp.cloud_conflict.session.as_ref() {
+        if let Some(scope) = session.origin {
+            let watch = session.watch.clone();
+            let cancel_wait = session.hold_cancel;
+            let rejected = session.hold_cancel_rejected;
+            screens::with_library(app, actions, |lib, _|
+                lib.remember_scoped_cloud_work(scope, &session.report, watch, cancel_wait, rejected));
+        }
+    }
     if bp.cloud_conflict.is_open() {
         bp.menu = None;
         bp.quick_access = None;
@@ -1066,7 +1267,10 @@ pub(crate) fn show(
     let btn_gap = if steam_skin { zoo::MODAL_BUTTON_ROW_GAP_CSS * s } else { 12.0 * s };
     let widths: Vec<f32> = footer
         .iter()
-        .map(|control| paint::pill_width(ui, true, control.label(), s * 0.88).min(inner_w))
+        .map(|control| {
+            let label = if *control == ReviewControl::Action(ConflictAction::Cancel) { session.cancel_label() } else { control.label() };
+            paint::pill_width(ui, true, label, s * 0.88).min(inner_w)
+        })
         .collect();
     let mut btn_rows = 1usize;
     let mut row_x = 0.0f32;
@@ -1112,7 +1316,20 @@ pub(crate) fn show(
         0.0
     };
     let (note_icon, note_text, note_color): (&str, std::borrow::Cow<'_, str>, Color32) =
-        if let Some(res) = &session.resolving {
+        if let Some(watch) = &session.watch {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            (icons::REFRESH, std::borrow::Cow::Borrowed(watch.note()), if watch.failed() { t.away } else { t.accent })
+        } else if session.hold_cancel_failed || session.hold_cancel_rejected || session.hold_cancel.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            let msg = if session.hold_cancel_failed {
+                t!("Cancellation could not be sent. The launch has not been confirmed cancelled.")
+            } else if session.hold_cancel_rejected {
+                t!("Cancellation was rejected. The launch has not been confirmed cancelled.")
+            } else if session.hold_cancel.is_some_and(|when| when.elapsed() >= std::time::Duration::from_secs(15)) {
+                t!("Cancellation has not been confirmed. The launch may still be pending.")
+            } else { t!("Waiting for cancellation confirmation…") };
+            (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.away)
+        } else if let Some(res) = &session.resolving {
             if let Some(err) = &res.error {
                 (icons::WARNING, std::borrow::Cow::Borrowed(err.as_str()), t.away)
             } else {
@@ -1316,7 +1533,7 @@ pub(crate) fn show(
     let mut bx = inner.left();
     let mut by = buttons_top;
     for (control, bw) in footer.into_iter().zip(widths) {
-        let label = control.label();
+        let label = if control == ReviewControl::Action(ConflictAction::Cancel) { session.cancel_label() } else { control.label() };
         let enabled = session.control_enabled(control);
         if bx > inner.left() && bx + bw > inner.right() + 1.0 {
             bx = inner.left();
@@ -1385,7 +1602,16 @@ pub(crate) fn show(
         if !bp.cloud_conflict.session.as_ref().is_some_and(|s| {
             let idle = !f.app.state.cloud_syncing.contains(&s.app_id)
                 && f.app.state.playing != Some(s.app_id) && f.app.state.launching != Some(s.app_id);
-            s.admits_dispatch(action, f.app.state.steam_id, live && idle, f.app.state.cloud.get(&s.app_id))
+            let scoped = verified_origin(&f.app.state, &s.report) == Some(s.origin)
+                && s.login_epoch == f.app.state.launch_epoch;
+            let current = live && s.owner == f.app.state.steam_id && s.login_epoch == f.app.state.launch_epoch;
+            if action == ConflictAction::Cancel { return current; }
+            if action == ConflictAction::CheckAgain {
+                return current && idle && s.can_apply(action);
+            }
+            scoped && idle && s.admits_dispatch(action, f.app.state.steam_id, live, f.app.state.cloud.get(&s.app_id))
+                && s.origin.is_none_or(|origin| f.app.state.matches_applied_launch_outcome(
+                    &origin, &client::LaunchOutcome::HeldCloudReview))
         }) {
             nav_sound::play_with_policy(Cue::Back, nav_sounds);
             if let Some(session) = bp.cloud_conflict.session.as_mut() {
@@ -1402,14 +1628,39 @@ pub(crate) fn show(
         nav_sound::play_with_policy(cue, nav_sounds);
         match action {
             ConflictAction::Cancel => {
-                if let Some(session) = bp.cloud_conflict.take()
-                    && session.held_launch.is_some()
-                {
-                    screens::with_library(f.app, f.actions, |lib, _| lib.clear_cloud_hold(session.app_id));
+                let mut close = false;
+                if let Some(session) = bp.cloud_conflict.session.as_mut() {
+                    if let Some(watch) = session.watch.as_mut() {
+                        if watch.close_only() { close = true; }
+                        else if watch.can_cancel() {
+                            let sent = f.app.client.try_cancel_cloud_choice(&watch.ticket);
+                            watch.requested_cancel(sent);
+                        }
+                    } else if let Some(scope) = session.origin {
+                        if session.hold_cancel.is_none() {
+                            f.app.state.clear_cloud_hold_cancel_rejected(&scope);
+                            session.hold_cancel_rejected = false;
+                            let sent = f.app.client.try_cancel_held_cloud_launch(scope);
+                            session.hold_cancel_failed = !sent;
+                            if sent { session.hold_cancel = Some(std::time::Instant::now()); }
+                        }
+                    } else { close = true; }
+                }
+                if close {
+                    if let Some(session) = bp.cloud_conflict.take() {
+                        if let Some(scope) = session.origin {
+                            screens::with_library(f.app, f.actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &session.report));
+                        }
+                    }
                 }
             }
             ConflictAction::CheckAgain => {
                 if let Some(session) = bp.cloud_conflict.session.as_mut() {
+                    if let Some(scope) = session.origin.take() {
+                        screens::with_library(f.app, f.actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &session.report));
+                    }
+                    session.watch = None;
+                    session.held_launch = None;
                     session.begin_resolving(ConflictAction::CheckAgain);
                     f.app.client.send(client::Command::CloudSync {
                         app_id: session.app_id, install_dir: session.install_dir.clone(),
@@ -1417,53 +1668,28 @@ pub(crate) fn show(
                     });
                 }
             }
-            ConflictAction::KeepLocalUpload => {
+            action @ (ConflictAction::KeepLocalUpload | ConflictAction::UseCloudWithBackup) => {
                 if let Some(session) = bp.cloud_conflict.session.as_mut() {
-                    let app_id = session.app_id;
-                    let report = session.report.clone();
-                    let install_dir = session.install_dir.clone();
-                    let held = session.held_launch.take();
-                    let names = conflict_names(&report);
-                    session.begin_resolving(ConflictAction::KeepLocalUpload);
-                    if held.is_some() {
-                        screens::with_library(f.app, f.actions, |lib, _| lib.clear_cloud_hold(app_id));
+                    let choice = if action == ConflictAction::KeepLocalUpload {
+                        client::cloud::ConflictChoice::PerFile { keep_local: conflict_names(&session.report), keep_cloud: vec![] }
+                    } else { cloud_restore_choice(&session.report) };
+                    if let Some(ticket) = f.app.client.try_resolve_cloud_choice_scoped(
+                        session.owner, session.login_epoch, session.origin, &session.report,
+                        session.install_dir.clone(), choice, session.held_launch.clone(),
+                    ) {
+                        session.begin_resolving(action);
+                        session.watch = Some(ChoiceWatch::new(ticket));
+                    } else {
+                        session.begin_resolving(action);
+                        session.resolving.as_mut().unwrap().error = Some(t!("The request could not be sent. Recheck the saves before submitting again.").into());
+                        session.reset_controls(frame);
                     }
-                    f.app.client.resolve_cloud_choice(
-                        &report,
-                        install_dir,
-                        client::cloud::ConflictChoice::PerFile {
-                            keep_local: names,
-                            keep_cloud: vec![],
-                        },
-                        held,
-                    );
-                }
-            }
-            ConflictAction::UseCloudWithBackup => {
-                if let Some(session) = bp.cloud_conflict.session.as_mut()
-                    && crate::offline_ui::can_restore_cloud(&session.report)
-                {
-                    let app_id = session.app_id;
-                    let report = session.report.clone();
-                    let install_dir = session.install_dir.clone();
-                    let held = session.held_launch.take();
-                    let choice = cloud_restore_choice(&report);
-                    session.begin_resolving(ConflictAction::UseCloudWithBackup);
-                    if held.is_some() {
-                        screens::with_library(f.app, f.actions, |lib, _| lib.clear_cloud_hold(app_id));
-                    }
-                    f.app.client.resolve_cloud_choice(
-                        &report,
-                        install_dir,
-                        choice,
-                        held,
-                    );
                 }
             }
             ConflictAction::PlayWithoutSyncing => {
                 if let Some(session) = bp.cloud_conflict.take() {
-                    if session.held_launch.is_some() {
-                        screens::with_library(f.app, f.actions, |lib, _| lib.clear_cloud_hold(session.app_id));
+                    if let Some(scope) = session.origin {
+                        screens::with_library(f.app, f.actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &session.report));
                     }
                     if let Some(args) = session.held_launch {
                         f.app.client.send(client::Command::LaunchWithoutCloud {
@@ -1473,6 +1699,15 @@ pub(crate) fn show(
                         });
                     }
                 }
+            }
+        }
+        if let Some(session) = bp.cloud_conflict.session.as_ref() {
+            if let Some(scope) = session.origin {
+                let watch = session.watch.clone();
+                let cancel_wait = session.hold_cancel;
+                let rejected = session.hold_cancel_rejected;
+                screens::with_library(f.app, f.actions, |lib, _|
+                    lib.remember_scoped_cloud_work(scope, &session.report, watch, cancel_wait, rejected));
             }
         }
         ui.ctx().request_repaint();
@@ -2775,4 +3010,87 @@ mod tests {
         assert!(wcag_contrast_ratio(pal.button_focused_text, pal.button_focused_fill) >= 15.0);
         assert!(wcag_contrast_ratio(pal.button_focused_text, pal.accent_blue) >= 4.5);
     }
+    #[test]
+    fn w12_cloud_ticket_late_same_app_completion_does_not_finish_new_choice() {
+        use client::{CloudChoiceStatus as S, CloudChoiceTicket, LaunchScope, LaunchPhase};
+        let report = sample_report(true);
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: LaunchPhase::Cloud };
+        let ticket = CloudChoiceTicket::prepare(7, 9, Some(scope), &report).unwrap();
+        let reopened = CloudChoiceTicket::prepare(7, 9, Some(LaunchScope { turn: 12, ..scope }), &sample_report(true)).unwrap();
+        let mut watch = ChoiceWatch::new(reopened.clone());
+        let mut state = client::State::default();
+        // Deliberately reuse the new request key with the wrong capability.
+        state.cloud_choice_receipts.insert(reopened.request_id(), (ticket, S::Completed { continued_launch: true }));
+        watch.observe(&state);
+        assert!(!watch.finished());
+        assert!(watch.can_cancel());
+        state.cloud_choice_receipts.insert(reopened.request_id(), (reopened.clone(), S::Accepted { scope: Some(LaunchScope { turn: 13, ..scope }) }));
+        watch.observe(&state);
+        assert!(!watch.finished());
+        watch.requested_cancel(true);
+        assert!(!watch.can_cancel());
+        assert!(!watch.finished());
+        state.cloud_choice_receipts.insert(reopened.request_id(), (reopened.clone(), S::CancelRejected("fixture".into())));
+        watch.observe(&state);
+        assert!(watch.can_cancel());
+        assert!(!watch.failed());
+        state.cloud_choice_receipts.insert(reopened.request_id(), (reopened.clone(), S::Irrevocable));
+        watch.observe(&state);
+        assert!(watch.close_only() && !watch.can_cancel() && !watch.finished());
+        state.cloud_choice_receipts.insert(reopened.request_id(), (reopened, S::Completed { continued_launch: false }));
+        watch.observe(&state);
+        assert!(watch.finished());
+    }
+
+    #[test]
+    fn w12_cloud_backup_failure_is_not_request_rejection_or_cancel_success() {
+        use client::{CloudChoiceStatus as S, CloudChoiceTicket};
+        let report = sample_report(true);
+        let mut state = client::State::default();
+        let ticket = CloudChoiceTicket::prepare(7, 9, None, &report).unwrap();
+        let mut watch = ChoiceWatch::new(ticket.clone());
+        watch.requested_cancel(false);
+        assert!(watch.can_cancel() && !watch.finished());
+        assert!(!watch.failed());
+        state.cloud_choice_receipts.insert(ticket.request_id(), (ticket.clone(), S::Failed("synthetic backup failure".into())));
+        watch.observe(&state);
+        assert!(watch.failed() && watch.close_only() && !watch.finished());
+        let failure = watch.note();
+        let rejected = CloudChoiceTicket::prepare(7, 9, None, &sample_report(true)).unwrap();
+        let mut second = ChoiceWatch::new(rejected.clone());
+        state.cloud_choice_receipts.insert(rejected.request_id(), (rejected, S::Rejected("synthetic stale review".into())));
+        second.observe(&state);
+        assert!(second.failed() && !second.finished());
+        assert_ne!(failure, second.note());
+        assert!(!second.note().contains("synthetic"));
+    }
+
+    #[test]
+    fn w12_move_and_continue_same_frame_never_submits() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
+        assert_eq!(modal.choose_frame_press(&[(Press::Move(Dir::Down), false), (Press::A, false)], 12, || {}), None);
+        assert_eq!(modal.session.as_ref().unwrap().focused_control(), Continue);
+        assert_eq!(modal.choose_frame_press(&[(Press::A, false)], 13, || {}), Some(KeepLocalUpload));
+    }
+
+    #[test]
+    fn w12_report_origin_requires_same_token_and_login() {
+        let report = sample_report(true);
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let origin = client::LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: client::LaunchPhase::Cloud };
+        state.cloud.insert(440, report.clone());
+        state.cloud_review_origins.insert(440, (report.review.clone().unwrap(), Some(origin)));
+        assert_eq!(verified_origin(&state, &report), Some(Some(origin)));
+        assert_eq!(verified_origin(&state, &sample_report(true)), None);
+        state.launch_epoch = 10;
+        assert_eq!(verified_origin(&state, &report), None);
+    }
+
 }
