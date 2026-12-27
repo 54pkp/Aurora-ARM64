@@ -387,11 +387,29 @@ pub(super) fn gap2_clock_at(zone: usize, seconds: u64) -> Option<String> {
     Some(format!("{:02}:{:02}", minute / 60, minute % 60))
 }
 
+// Display preference for the running launcher only; never changes the OS clock.
+static STEAM_CLOCK_24H: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn steam_clock_text(hm: &str, use_24h: bool) -> Option<String> {
+    if use_24h { return Some(hm.to_owned()); }
+    let (h, m) = hm.split_once(':')?;
+    let hour: u8 = h.parse().ok()?;
+    let minute: u8 = m.parse().ok()?;
+    if hour > 23 || minute > 59 { return None; }
+    let suffix = if hour < 12 { t!("AM") } else { t!("PM") };
+    Some(format!("{}:{minute:02} {suffix}", (hour + 11) % 12 + 1))
+}
+
 impl SettingsState {
     pub(in crate::bigpicture) fn gap2_session_clock(&self) -> Option<String> {
-        if self.gap2_clock_zone == 0 { return None; }
+        let use_24h = STEAM_CLOCK_24H.load(std::sync::atomic::Ordering::Relaxed);
+        if self.gap2_clock_zone == 0 {
+            // In 24-hour/follow-system mode the chrome already has the live clock.
+            if use_24h { return None; }
+            return steam_clock_text(&crate::bigpicture::system::local_clock_hm().0, false);
+        }
         let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-        gap2_clock_at(self.gap2_clock_zone, seconds)
+        steam_clock_text(&gap2_clock_at(self.gap2_clock_zone, seconds)?, use_24h)
     }
 }
 
@@ -406,6 +424,7 @@ pub(super) fn gap2_system_clock_slot(rows: &[Row]) -> usize {
 }
 
 pub(super) fn insert_gap2_clock(rows: &mut Vec<Row>, zone: usize) {
+    if rows.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "sys-launcher-clock-zone")) { return; }
     let i = gap2_system_clock_slot(rows);
     rows.insert(i, gap2_timezone_row(zone));
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -471,6 +490,38 @@ async fn read_rfkill() -> Vec<bluez_manager::RfkillEntry> {
 }
 
 
+// Steam launcher projection: real language action, read-only update owner, then clock
+// and observed device facts. Package/build diagnostics remain available in the other skin.
+fn steam_system_controls(zone: usize, hw: Option<&HardwareProbeSnapshot>) -> Vec<Row> {
+    let info = |label: &str, value: &str| Row::Info { label: label.into(), value: value.into() };
+    let mut rows = vec![interface_language_row(true)];
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    rows.push(Row::SystemGroupHeading { group: SystemGroup::Updates });
+    rows.push(info(t!("Software Updates"), t!("Managed separately by the OS; Aurora never installs or reboots")));
+    rows.push(info(t!("System update channel"), t!("Unavailable")));
+    let channel = option_env!("AURORA_UPDATE_CHANNEL").and_then(hardware_info::UpdateChannel::parse);
+    rows.push(info(t!("Aurora client update channel"),
+        channel.map(|c| c.label(hardware_info::DisplayLocale::current())).unwrap_or(t!("Unavailable"))));
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    rows.push(Row::SystemGroupHeading { group: SystemGroup::Clock });
+    rows.push(toggle("sys-clock-24h", t!("24-hour clock"), t!("This session only. Does not change system time."),
+        STEAM_CLOCK_24H.load(std::sync::atomic::Ordering::Relaxed), act(|_, _, ctx| {
+            STEAM_CLOCK_24H.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+            ctx.request_repaint();
+        })));
+    rows.push(gap2_timezone_row(zone));
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    rows.push(Row::SystemGroupHeading { group: SystemGroup::Device });
+    rows.push(info(t!("Aurora version"), env!("CARGO_PKG_VERSION")));
+    if let Some(hw) = hw {
+        let os = format!("{} {}", hw.system.os_name.trim(), hw.system.os_version.trim());
+        if !os.trim().is_empty() { rows.push(info(t!("OS Version"), os.trim())); }
+        if !hw.system.kernel_release.is_empty() { rows.push(info(t!("Kernel"), &hw.system.kernel_release)); }
+        if !hw.system.mesa_driver.is_empty() { rows.push(info(t!("Mesa Driver"), &hw.system.mesa_driver)); }
+    }
+    rows
+}
+
 pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
     let screen = ctx.content_rect().size();
     if let Some(rx) = &bp.settings.hw_rx {
@@ -489,6 +540,9 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
     {
         bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
+    }
+    if steam_skin && !bp.in_game() {
+        return steam_system_controls(bp.settings.gap2_clock_zone, bp.settings.hw_probe.as_ref().map(|(_, h)| h));
     }
     poll_clock_diag(bp, f, ctx);
 
@@ -640,6 +694,40 @@ fn audio_profile_label(key: &'static str) -> &'static str {
         "Default" => t!("Default"),
         other => i18n::tr(other),
     }
+}
+
+fn steam_audio_priority(row: &Row) -> u8 {
+    match row {
+        Row::Choice { key, .. } if key == "audio-master-volume" => 0,
+        Row::Choice { key, .. } if key == "audio-output-device" => 1,
+        Row::Info { label, .. } if label == t!("Audio output") => 1,
+        Row::Choice { key, .. } if key == "audio-mic-gain" => 2,
+        Row::Choice { key, .. } if key == "audio-input-source" => 3,
+        Row::Info { label, .. } if label == t!("Microphone input") => 3,
+        Row::Toggle { key, .. } if key == "audio-ui-sounds" => 4,
+        _ => 5,
+    }
+}
+
+fn steam_master_volume(bp: &BigPicture, ceiling: u8) -> Option<Row> {
+    let pct = bp.sys_status.volume_percent?;
+    if !bp.sys_status.can_set_volume { return None; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let output = bp.sys_status.controls.current.clone()?;
+    let max = ceiling.min(100);
+    Some(slider_choice("audio-master-volume", t!("Volume"), "", format!("{pct}%"), pct == 0, pct >= max,
+        f32::from(pct.min(100)) / 100., step_act(move |bp, _, ctx, delta| {
+            if !bp.sys_status.can_set_volume { return; }
+            let Some(now) = bp.sys_status.volume_percent else { return; };
+            let max = bp.settings.audio_prefs.sanitized().max_safe_volume_pct.min(100);
+            let next = (i32::from(now) + delta.signum() * 5).clamp(0, i32::from(max)) as u8;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if bp.sys_status.controls.current.as_ref().is_some_and(|live| live.target == output.target) {
+                bp.system.set_levels(&output, Some(next), false, ctx);
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            bp.system.set_volume(next, Some(ctx.clone()));
+        })))
 }
 
 pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
@@ -1000,6 +1088,18 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             }),
         ),
     ]);
+    if bp.is_steam_skin() && !bp.in_game() {
+        if let Some(master) = steam_master_volume(bp, safe_ceil) { out.push(master); }
+        for row in &mut out {
+            if let Row::Choice { key, note, slider_fraction, .. } = row {
+                if key == "audio-output-device" || key == "audio-input-source" { note.clear(); }
+                if key == "audio-mic-gain" {
+                    *slider_fraction = bp.settings.audio_input_gain_pct.map(|v| f32::from(v.min(150)) / 150.);
+                }
+            }
+        }
+        out.sort_by_key(steam_audio_priority);
+    }
     out
 }
 
@@ -1059,8 +1159,14 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         Some(rem) => format!("{} ({rem}s)", t!("Stop scanning")),
         None => t!("Scan for devices").to_string(),
     };
+    let steam_launcher = bp.is_steam_skin() && !bp.in_game();
+    let show_devices = egui::Id::new("bp-show-all-bluetooth-devices");
+    let show_all = ctx.data(|d| d.get_temp::<bool>(show_devices)).unwrap_or(false);
+    let observed_radio = bluez_manager::find_bluetooth_rfkill(&snap.rfkill);
+    let can_power = observed_radio.is_some_and(|r| !r.hard_blocked)
+        && (snap.available || observed_radio.is_some_and(|r| r.soft_blocked));
     let mut out = vec![
-        toggle(
+        toggle_enabled(
             "bt-power",
             t!("Bluetooth"),
             if adapter.hard_blocked {
@@ -1072,7 +1178,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             } else {
                 t!("SSH-safe Bluetooth radio control (hci* only; Wi-Fi is never touched).")
             },
-            adapter.powered,
+            adapter.powered, !steam_launcher || can_power,
             act(move |bp, f, ctx| {
                 if adapter.powered {
                     bp.settings.bt_scan = None;
@@ -1114,6 +1220,16 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             }),
         },
     ];
+    if steam_launcher {
+        out.insert(1, toggle_enabled("bt-show-all", t!("Show all devices"), "", show_all,
+            snap.available && adapter.powered && !adapter.hard_blocked, act(move |_, _, ctx| {
+                ctx.data_mut(|d| d.insert_temp(show_devices, !show_all));
+            })));
+        if !snap.available || !adapter.powered || adapter.hard_blocked {
+            out.truncate(2);
+            return out;
+        }
+    }
     if snap.devices.is_empty() {
         out.push(Row::Info {
             label: bluetooth_status_label().into(),
@@ -1121,6 +1237,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         });
     } else {
         for dev in snap.devices {
+            if steam_launcher && !show_all && !dev.paired && !dev.connected { continue; }
             let mac = dev.mac.clone();
             let rfkill_copy = snap.rfkill.clone();
             let pair_name = dev.name.clone();
@@ -1189,8 +1306,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
 }
 
 pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
-    poll_clock_diag(bp, f, ctx);
-    let clock_status_val = format_clock_diag_status(bp);
+    let steam_launcher = bp.is_steam_skin() && !bp.in_game();
     let online = f.app.state.online();
     let mut out = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1200,11 +1316,18 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             bp.system.scan_wifi(ctx);
         }
         let ctrl = &bp.sys_status.controls;
-        if bp.is_steam_skin() {
-            out.push(Row::Info {
-                label: t!("Wi-Fi").into(),
-                value: bp.sys_status.wifi_detail().into(),
-            });
+        if steam_launcher {
+            // Wi-Fi radio mutation is not exposed by this production backend.
+            // A cached connection/SSID is not proof that the radio can be changed.
+            use crate::bigpicture::system::RadioState;
+            let state = match ctrl.radios.wifi {
+                RadioState::On => t!("On"), RadioState::Off => t!("Off"),
+                RadioState::Unknown | RadioState::Unavailable => t!("Unavailable"),
+            };
+            out.push(Row::Info { label: t!("Enable Wi-Fi").into(), value: state.into() });
+            out.push(Row::Info { label: t!("Connection").into(), value: bp.sys_status.wifi_detail().into() });
+        } else if bp.is_steam_skin() {
+            out.push(Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
         } else {
             let health = &bp.sys_status.health;
             let unsettled = ctrl.wifi_busy || ctrl.pending_radio
@@ -1271,7 +1394,10 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 }),
             });
         }
-        for (idx, net) in ctrl.wifi_networks.iter().take(WIFI_SCAN_ROWS).enumerate() {
+        let inventory_start = out.len();
+        let mut access_points: Vec<_> = ctrl.wifi_networks.iter().take(WIFI_SCAN_ROWS).enumerate().collect();
+        if steam_launcher { access_points.sort_by_key(|(_, ap)| !ap.in_use); }
+        for (idx, net) in access_points {
             let band = net.band.label();
             let band_part = if band.is_empty() {
                 String::new()
@@ -1329,6 +1455,12 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 }),
             });
         }
+        if steam_launcher && let Some(actions) = out[..inventory_start].iter().position(|r| {
+            matches!(r, Row::Button { key, .. } if key == "net-wifi-scan")
+        }) {
+            let inventory_count = out.len() - inventory_start;
+            out[actions..].rotate_right(inventory_count);
+        }
         for (idx, saved) in ctrl.saved_wifi.iter().take(WIFI_SAVED_ROWS).enumerate() {
             let uuid_conn = saved.uuid.clone();
             let uuid_forget = saved.uuid.clone();
@@ -1363,11 +1495,13 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             });
         }
     }
-    out.extend([
-        internet_account_row(online),
+    out.push(internet_account_row(online));
+    if !steam_launcher {
+        poll_clock_diag(bp, f, ctx);
+        out.extend([
         Row::Info {
             label: t!("Cold-Boot Clock Sync").into(),
-            value: clock_status_val,
+            value: format_clock_diag_status(bp),
         },
         Row::Button {
             key: "net-clock-diag".into(),
@@ -1390,7 +1524,8 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 bp.trigger_clock_sync(ctx);
             }),
         },
-    ]);
+        ]);
+    }
     if !f.app.demo {
         out.push(toggle(
             "net-offline-mode",
@@ -3479,5 +3614,44 @@ mod wave8_settings_tests {
         let (left, right) = display_color_labels(DISPLAY_COLOR_DISCLOSURE, "action").unwrap();
         assert!(!left.trim().is_empty()); assert_eq!(right, "action");
         assert_ne!(bluetooth_refresh_label(), bluetooth_status_label());
+    }
+}
+
+#[cfg(test)]
+mod uiw06_system_controls {
+    use super::*;
+
+    #[test]
+    fn system_language_clock_zone_and_device_order_survives_gap_layout() {
+        let mut rows = steam_system_controls(4, None);
+        assert!(matches!(&rows[0], Row::Choice { key, step, .. } if key == "gen-lang" && step.menu.is_some()));
+        let pos = |key: &str| rows.iter().position(|r| match r {
+            Row::Choice { key: k, .. } | Row::Toggle { key: k, .. } => k == key, _ => false,
+        }).unwrap();
+        assert_eq!(pos("sys-clock-24h") + 1, pos("sys-launcher-clock-zone"));
+        let len = rows.len();
+        insert_gap2_clock(&mut rows, 4);
+        assert_eq!(rows.len(), len);
+        assert!(!rows.iter().any(|r| matches!(r, Row::Button {key, ..} if key == "sys-clock-sync-check")));
+    }
+
+    #[test]
+    fn local_or_zoned_clock_preserves_midnight_noon_and_invalid_readback() {
+        assert_eq!(steam_clock_text("00:07", false), Some(format!("12:07 {}", t!("AM"))));
+        assert_eq!(steam_clock_text("12:00", false), Some(format!("12:00 {}", t!("PM"))));
+        assert_eq!(steam_clock_text("23:59", true).as_deref(), Some("23:59"));
+        assert!(steam_clock_text("--:--", false).is_none());
+        assert!(steam_clock_text("24:00", false).is_none());
+    }
+
+    #[test]
+    fn audio_master_has_no_action_without_attested_volume_capability() {
+        let mut bp = BigPicture::default();
+        bp.sys_status.can_set_volume = true;
+        bp.sys_status.volume_percent = None;
+        assert!(steam_master_volume(&bp, 100).is_none());
+        bp.sys_status.volume_percent = Some(45);
+        bp.sys_status.can_set_volume = false;
+        assert!(steam_master_volume(&bp, 100).is_none());
     }
 }
