@@ -988,6 +988,44 @@ mod tests {
     }
 
     #[test]
+    fn w09_k6_scope_bias_and_aim_controls_enter_the_real_processor() {
+        let sample = [0., 0., 12.];
+        let cfg = GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            orientation: GyroOrientation::ControllerFlat,
+            activation: GyroActivation::LeftTriggerPull,
+            deadzone_deg_s: 10.,
+            sensitivity: 1.,
+            stick_full_scale_deg_s: 90.,
+            ..Default::default()
+        };
+        let held = GyroTriggerState { left_trigger: 1., ..Default::default() };
+        let mut aim = AimStream::default();
+        aim.configure(42, Some(cfg), GyroBias::default());
+        assert_eq!(aim.gamepad(Some(sample), GyroTriggerState::default()), Some(GyroOutput::Inactive));
+        let x = |output| match output {
+            Some(GyroOutput::RightStick { x, .. }) => x.abs(),
+            value => panic!("expected a right stick sample, got {value:?}"),
+        };
+        let base = x(aim.gamepad(Some(sample), held));
+        assert!(base > 0.);
+        aim.configure(42, Some(GyroConfig { sensitivity: 2., ..cfg }), GyroBias::default());
+        assert!((x(aim.gamepad(Some(sample), held)) - 2. * base).abs() < 1e-6);
+        let bias = GyroBias { calibrated: true, offset_deg_s: [0., 0., 3.] };
+        aim.configure(42, Some(cfg), bias);
+        assert_eq!(x(aim.gamepad(Some(sample), held)), 0.);
+
+        // Updating calibration on the actual relative pipeline fences all
+        // accumulated counts, rather than replaying the previous bias's tail.
+        aim.configure(42, Some(GyroConfig { behavior: GyroBehavior::AsMouse, ..cfg }), GyroBias::default());
+        aim.stamp = Some((MotionClock::Sdl, 123));
+        aim.remainder = [0.4, -0.4];
+        assert!(aim.configure(42, Some(GyroConfig { behavior: GyroBehavior::AsMouse, ..cfg }), bias));
+        assert_eq!(aim.stamp, None);
+        assert_eq!(aim.remainder, [0.; 2]);
+    }
+
+    #[test]
     fn w08_k6_same_velocity_has_same_integral_60_120_hz() {
         let exercise = |hz: u64| {
             let mut stream = AimStream::default();

@@ -23,6 +23,7 @@ pub use shm::{
 
 pub mod gyro;
 mod inspection;
+pub use inspection::{apply_gyro_calibration, gyro_calibration_snapshot, GyroCalibrationScope};
 pub mod action_layers;
 pub mod emulation;
 pub mod virtual_controller_face;
@@ -719,7 +720,6 @@ fn build_live_input(
 // ------------------------------------------------------------ Runtime Ergonomics, Gyro Bias & Slot Order
 
 const ERGONOMICS_FILENAME: &str = "controller_ergonomics.json";
-const GYRO_BIAS_FILENAME: &str = "gyro_bias.json";
 const CONTROLLER_SLOTS_FILENAME: &str = "controller_slots.json";
 const CONTROLLER_SLOTS_SCHEMA_VERSION: u32 = 1;
 
@@ -788,20 +788,6 @@ fn scale_haptic_pulse(
     }
     let scale = |v: u16| (f32::from(v) * gain).round().clamp(0.0, f32::from(u16::MAX)) as u16;
     Some((scale(pulse.0), scale(pulse.1), pulse.2))
-}
-
-fn load_gyro_bias_from_path(path: &std::path::Path) -> gyro::GyroBias {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return gyro::GyroBias::default();
-    };
-    if !meta.file_type().is_file() || meta.len() > 16 * 1024 {
-        return gyro::GyroBias::default();
-    }
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<gyro::GyroBias>(&raw).ok())
-        .map(gyro::GyroBias::sanitized)
-        .unwrap_or_default()
 }
 
 /// All reads on the default (unbound) polling path avoid locking, disk I/O,
@@ -895,27 +881,6 @@ pub fn reload_gyro_config(cfg: gyro::GyroConfig) -> std::io::Result<()> {
     gyro::save_config(&crate::store::config_dir().join("gyro_config.json"), cfg)?;
     *active.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
     Ok(())
-}
-
-fn gyro_bias_lock() -> &'static Mutex<gyro::GyroBias> {
-    static STORE: OnceLock<Mutex<gyro::GyroBias>> = OnceLock::new();
-    STORE.get_or_init(|| {
-        let path = crate::store::config_dir().join(GYRO_BIAS_FILENAME);
-        Mutex::new(load_gyro_bias_from_path(&path))
-    })
-}
-
-/// Snapshot the active calibrated gyroscope zero-rate bias.
-pub fn gyro_bias() -> gyro::GyroBias {
-    gyro_bias_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .sanitized()
-}
-
-/// Push a newly calibrated [`gyro::GyroBias`] into the live controller runtime immediately.
-pub fn reload_gyro_bias(bias: gyro::GyroBias) {
-    *gyro_bias_lock().lock().unwrap_or_else(|e| e.into_inner()) = bias.sanitized();
 }
 
 /// Subtract calibrated [`gyro::GyroBias`] from raw SDL3 `SENSOR_GYRO` readings.
@@ -2467,6 +2432,7 @@ mod platform {
         mapping: Option<String>,
         has_gyro: bool,
         aim: super::gyro::AimStream,
+        gyro_endpoint: super::inspection::GyroEndpoint,
         rumble: (u16, u16),
         rumbled: Instant,
         vpad: Option<crate::vpad::VirtualXboxPad>,
@@ -2681,6 +2647,7 @@ mod platform {
                         mapping,
                         has_gyro,
                         aim: Default::default(),
+                        gyro_endpoint: Default::default(),
                         rumble: (0, 0),
                         rumbled: Instant::now(),
                         vpad: None,
@@ -2691,7 +2658,6 @@ mod platform {
 
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
-            let gyro_bias = super::gyro_bias();
             let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
@@ -2729,6 +2695,8 @@ mod platform {
                 }
                 let pad_cal = cfg.calibration_for(&o.cal_key);
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
+                let gyro_bias = o.gyro_endpoint.observe(Some(&o.conn_id), (o.has_gyro && motion.is_some())
+                    .then_some(super::inspection::GyroSource::Sdl3));
                 let paddles = super::PaddleSample::gated(&mut o.extended_gate, game_cfg.as_ref(), paddles);
                 let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles.effective, buttons);
                 let lx_f = sticks[0] as f32 / 32767.0;
@@ -3004,7 +2972,6 @@ mod platform {
             }
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
-            let gyro_bias = super::gyro_bias();
             let game_cfg = crate::input_config::active_game_controller_config();
             let mut rumble_targets = take_test_rumble();
             let ui_on = ui_active();
@@ -3058,7 +3025,7 @@ mod platform {
                                 false,
                                 &pad_cal,
                                 &ergo,
-                                gyro_bias,
+                                super::gyro::GyroBias::default(),
                                 game_cfg.as_ref(),
                                 None,
                             );
@@ -3295,6 +3262,7 @@ mod platform {
         accel: [f32; 3],
         rate_deg_s: [f32; 3],
         fresh: Option<super::gyro::TimedRate>,
+        generation: u32,
     }
 
     struct OdinMotion {
@@ -3303,6 +3271,7 @@ mod platform {
         last_report: Option<Instant>,
         clock: Option<super::gyro::MotionClock>,
         lost_report: bool,
+        generation: u32,
     }
     impl OdinMotion {
         // Only the IMU of this specific virtual HID input parent is eligible. A
@@ -3349,7 +3318,8 @@ mod platform {
                             .and_then(|(s, us)| s.checked_mul(1_000_000_000)?.checked_add(us * 1000));
                         if self.lost_report {
                             // The clock generation is different after a desync; no integration crosses it.
-                            self.clock = self.clock.map(|_| super::gyro::MotionClock::Evdev(u64::from(next_sdl_connection())));
+                            self.generation = next_sdl_connection();
+                            self.clock = self.clock.map(|_| super::gyro::MotionClock::Evdev(u64::from(self.generation)));
                             self.lost_report = false;
                         }
                     }
@@ -3367,7 +3337,7 @@ mod platform {
                 (Some(x), Some(y), Some(z)) => [x, y, z].map(|v| v * 9.80665),
                 _ => [0.; 3],
             };
-            Some(OdinMotionSample { accel, rate_deg_s: rate, fresh: self.clock.zip(fresh_ns)
+            Some(OdinMotionSample { accel, rate_deg_s: rate, generation: self.generation, fresh: self.clock.zip(fresh_ns)
                 .map(|(clock, ns)| super::gyro::TimedRate { clock, ns, degrees_per_second: rate }) })
         }
     }
@@ -3399,9 +3369,10 @@ mod platform {
                     let clock_id = libc::CLOCK_MONOTONIC;
                     // EVIOCSCLOCKID changes only this already-owned read fd.
                     let request = libc::_IOW::<libc::c_int>(u32::from(b'E'), 0xa0);
+                    let generation = next_sdl_connection();
                     let clock = (unsafe { libc::ioctl(file.as_raw_fd(), request, &clock_id) } >= 0)
-                        .then(|| super::gyro::MotionClock::Evdev(u64::from(next_sdl_connection())));
-                    Some(OdinMotion { kernel, file, last_report: None, clock, lost_report: false })
+                        .then(|| super::gyro::MotionClock::Evdev(u64::from(generation)));
+                    Some(OdinMotion { kernel, file, last_report: None, clock, lost_report: false, generation })
                 });
             }
             self.motor = endpoint("qcom-hv-haptics").filter(|(_, kernel)| advertises_ff_rumble(Some(kernel)));
@@ -3536,6 +3507,7 @@ mod platform {
         kernel_input: Option<PathBuf>,
         vpad: Option<crate::vpad::VirtualXboxPad>,
         aim: super::gyro::AimStream,
+        gyro_endpoint: super::inspection::GyroEndpoint,
         pointer: Option<crate::vpad::RelativePointer>,
         pointer_retry: Option<Instant>,
         last_aim_game: Option<model::AppId>,
@@ -4111,6 +4083,7 @@ mod platform {
                         kernel_input,
                         vpad: None,
                         aim: Default::default(),
+                        gyro_endpoint: Default::default(),
                         pointer: None,
                         pointer_retry: None,
                         last_aim_game: None,
@@ -4125,7 +4098,6 @@ mod platform {
             }
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
-            let gyro_bias = super::gyro_bias();
             let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
@@ -4188,6 +4160,7 @@ mod platform {
                     if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
                     o.r5 = Default::default();
                     o.aim.reset_motion();
+                    o.gyro_endpoint.revoke();
                     o.pointer = None;
                     return true; // Keep the verified output handle for rumble, not input.
                 }
@@ -4238,8 +4211,24 @@ mod platform {
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
                 let bound_imu = imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()));
                 let sdl_gyro_selected = o.has_gyro && motion.is_some();
-                let degree_rate = motion.map(|(_, rate)| rate.map(f32::to_degrees))
+                let sdl_motion = motion.filter(|_| sdl_gyro_selected);
+                let degree_rate = sdl_motion.map(|(_, rate)| rate.map(f32::to_degrees))
                     .or_else(|| bound_imu.map(|m| m.rate_deg_s));
+                let source = if sdl_gyro_selected {
+                    Some(super::inspection::GyroSource::Sdl3)
+                } else {
+                    let generation = if ui_on || virtual_on {
+                        bound_imu.map(|m| m.generation)
+                    } else {
+                        // When the verified same source is intentionally idle,
+                        // keep a live session without claiming a fresh sample.
+                        pair.aux.imu.as_ref().filter(|_| pair.bound_primary(o.kernel_input.as_deref()))
+                            .map(|imu| imu.generation)
+                    };
+                    generation.map(super::inspection::GyroSource::OdinImu)
+                };
+                let gyro_endpoint_id = pair.bound_id(o.kernel_input.as_deref(), &o.conn_id);
+                let gyro_bias = o.gyro_endpoint.observe(Some(gyro_endpoint_id.as_ref()), source);
                 let gyro_config = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
                 let trigger = super::gyro_trigger(triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
                     touchpads.iter().any(|t| t.down));
@@ -4365,7 +4354,7 @@ mod platform {
 
                 if ui_on {
                     let (conn, batt) = sdl_dyn::connection_and_battery(sdl, o.gp);
-                    let (accel, gyro, has_m) = match motion {
+                    let (accel, gyro, has_m) = match sdl_motion {
                         Some((a, g)) => (a, g.map(f32::to_degrees), true),
                         None => bound_imu.map_or(([0.; 3], [0.; 3], false), |m| (m.accel, m.rate_deg_s, true)),
                     };
@@ -4398,7 +4387,7 @@ mod platform {
                         s
                     });
                     ui_list.push(DetectedController {
-                        id: pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned(),
+                        id: gyro_endpoint_id.into_owned(),
                         name: o.name.clone(),
                         family: o.family,
                         vendor_id: o.vendor,
@@ -5147,7 +5136,8 @@ mod platform {
         let mut last_summary: Option<ConnectedPadSummary> = None;
         let mut last_families: Option<FamilyToggles> = None;
         let mut summary_dirty = true;
-        let mut native_aim = std::collections::BTreeMap::<u32, super::gyro::AimStream>::new();
+        let mut native_aim = std::collections::BTreeMap::<u32,
+            (super::gyro::AimStream, super::inspection::GyroEndpoint)>::new();
         loop {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             super::begin_launcher_sample(&mut last_launcher);
@@ -5212,7 +5202,6 @@ mod platform {
                 summary_dirty = true;
             }
             let ergo = super::ergonomics();
-            let gyro_bias = super::gyro_bias();
             let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
@@ -5272,8 +5261,20 @@ mod platform {
                         &pad_cal,
                     ).with_glyph_family(super::LauncherGlyphFamily::from_device(pad.family, pad.vendor_id, &pad.name)));
                 }
+                let motion = imu_frame.filter(|_| pair.bound_primary(pad.kernel_path.as_deref())
+                    && !matches!(node, OpenNode::MetadataOnly));
+                let (aim, gyro_endpoint) = native_aim.entry(pad.launcher_id).or_default();
+                // Do not declare sensor loss solely because this read-only
+                // projection is intentionally unopened while UI is idle.
+                let source = if ui_on {
+                    motion.map(|m| super::inspection::GyroSource::OdinImu(m.generation))
+                } else {
+                    pair.aux.imu.as_ref().filter(|_| pair.bound_primary(pad.kernel_path.as_deref())
+                        && !matches!(node, OpenNode::MetadataOnly))
+                        .map(|imu| super::inspection::GyroSource::OdinImu(imu.generation))
+                };
+                let gyro_bias = gyro_endpoint.observe(bound.as_deref(), source);
                 if ui_on {
-                    let motion = imu_frame.filter(|_| pair.bound_primary(pad.kernel_path.as_deref()));
                     let (accel, degrees) = motion.map_or(([0.; 3], [0.; 3]), |m| (m.accel, m.rate_deg_s));
                     let mut live = match node {
                         OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } => build_live_input_runtime(
@@ -5299,10 +5300,14 @@ mod platform {
                         OpenNode::MetadataOnly => LiveInput::default(),
                     };
                     // No native virtual-output owner here; keep this as an inspection projection.
-                    let aim = native_aim.entry(pad.launcher_id).or_default();
-                    aim.configure(game_id, super::effective_gyro_config(live.has_motion,
+                    aim.configure(game_id, super::effective_gyro_config(pad_cal.gyro_enabled && live.has_motion,
                         gyro_config, game_cfg.as_ref()), gyro_bias);
-                    let trigger = super::gyro::GyroTriggerState::from_live_input(&live, false, 0);
+                    let touch = match node {
+                        OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } => raw.touchpads.iter().any(|pad| pad.down),
+                        OpenNode::MetadataOnly => false,
+                    };
+                    let mut trigger = super::gyro::GyroTriggerState::from_live_input(&live, touch, 0);
+                    trigger.back_paddle = paddles.physical.iter().any(|down| *down);
                     let output = aim.gamepad(motion.map(|m| m.rate_deg_s), trigger);
                     super::apply_gyro_to_pad(output, &mut live);
                     live.gyro = live.gyro.map(f32::to_radians);

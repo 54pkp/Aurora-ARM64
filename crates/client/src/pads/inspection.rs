@@ -7,6 +7,155 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// Opaque grant for one observed controller and one live IMU source generation.
+/// A recycled UI slot, a same-model pad and a reopened IMU cannot reuse it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GyroCalibrationScope {
+    endpoint: Arc<str>,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GyroSource {
+    Sdl3,
+    #[cfg(target_os = "linux")]
+    OdinImu(u32),
+}
+
+use super::gyro::GyroBias;
+use std::{collections::BTreeMap, sync::OnceLock};
+
+#[derive(Default)]
+struct GyroBiasBank {
+    generation: u64,
+    live: BTreeMap<Arc<str>, (u64, GyroBias)>,
+}
+
+impl GyroBiasBank {
+    fn open(&mut self, endpoint: &str) -> Option<GyroCalibrationScope> {
+        if endpoint.is_empty() {
+            return None;
+        }
+        self.generation = self.generation.checked_add(1)?;
+        let scope = GyroCalibrationScope {
+            endpoint: Arc::from(endpoint),
+            generation: self.generation,
+        };
+        self.live.insert(scope.endpoint.clone(), (scope.generation, GyroBias::default()));
+        Some(scope)
+    }
+
+    fn snapshot(&self, endpoint: &str) -> Option<(GyroCalibrationScope, GyroBias)> {
+        let (endpoint, &(generation, bias)) = self.live.get_key_value(endpoint)?;
+        Some((GyroCalibrationScope { endpoint: endpoint.clone(), generation }, bias))
+    }
+
+    fn read(&self, scope: &GyroCalibrationScope) -> Option<GyroBias> {
+        let &(generation, bias) = self.live.get(&scope.endpoint)?;
+        (generation == scope.generation).then_some(bias)
+    }
+
+    fn apply(&mut self, scope: &GyroCalibrationScope, bias: GyroBias) -> bool {
+        let Some((generation, stored)) = self.live.get_mut(&scope.endpoint) else {
+            return false;
+        };
+        if *generation != scope.generation || !bias.calibrated
+            || !bias.offset_deg_s.iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        *stored = bias.sanitized();
+        true
+    }
+
+    fn close(&mut self, scope: &GyroCalibrationScope) {
+        if self.read(scope).is_some() {
+            self.live.remove(&scope.endpoint);
+        }
+    }
+}
+
+fn biases() -> std::sync::MutexGuard<'static, GyroBiasBank> {
+    static BANK: OnceLock<Mutex<GyroBiasBank>> = OnceLock::new();
+    BANK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Only the existing runtime input handle can open/revoke a scope.
+#[derive(Default)]
+pub(super) struct GyroEndpoint(Option<(GyroCalibrationScope, GyroSource)>);
+
+impl GyroEndpoint {
+    pub(super) fn observe(&mut self, endpoint: Option<&str>, source: Option<GyroSource>) -> GyroBias {
+        let Some((endpoint, source)) = endpoint.zip(source) else {
+            self.revoke();
+            return GyroBias::default();
+        };
+        let mut bank = biases();
+        if let Some((scope, previous)) = &self.0
+            && scope.endpoint.as_ref() == endpoint && *previous == source {
+            return bank.read(scope).unwrap_or_default();
+        }
+        if let Some((old, _)) = self.0.take() {
+            bank.close(&old);
+        }
+        self.0 = bank.open(endpoint).map(|scope| (scope, source));
+        GyroBias::default()
+    }
+
+    pub(super) fn revoke(&mut self) {
+        if let Some((old, _)) = self.0.take() {
+            biases().close(&old);
+        }
+    }
+}
+
+impl Drop for GyroEndpoint {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+/// Current scoped calibration; no fallback to an unbound/global legacy value.
+pub fn gyro_calibration_snapshot(endpoint: &str) -> Option<(GyroCalibrationScope, GyroBias)> {
+    biases().snapshot(endpoint)
+}
+
+/// Apply a completed sample to the same currently live device and source.
+/// This is a session write only; it never mutates the legacy bias file.
+pub fn apply_gyro_calibration(scope: &GyroCalibrationScope, bias: GyroBias) -> bool {
+    biases().apply(scope, bias)
+}
+
+#[cfg(test)]
+mod scoped_gyro_tests {
+    use super::*;
+
+    #[test]
+    fn w09_k6_gyro_calibration_never_crosses_pad_or_source_generation() {
+        let mut bank = GyroBiasBank::default();
+        let a = bank.open("pad-a").unwrap();
+        let b = bank.open("pad-b").unwrap();
+        let bias = GyroBias { calibrated: true, offset_deg_s: [0.1, -0.2, 0.3] };
+        assert!(bank.apply(&a, bias));
+        assert_eq!(bank.read(&a), Some(bias));
+        assert_eq!(bank.read(&b), Some(GyroBias::default()));
+        assert_eq!(bank.snapshot("pad-a"), Some((a.clone(), bias)));
+
+        let after_source_change = bank.open("pad-a").unwrap();
+        assert_ne!(a, after_source_change);
+        bank.close(&a); // A late destructor cannot revoke the new owner.
+        assert!(!bank.apply(&a, bias));
+        assert_eq!(bank.read(&after_source_change), Some(GyroBias::default()));
+        bank.close(&after_source_change);
+        assert!(bank.snapshot("pad-a").is_none());
+        assert!(!bank.apply(&after_source_change, bias));
+
+        let after_reconnect = bank.open("pad-a-new-connection").unwrap();
+        assert_eq!(bank.read(&after_reconnect), Some(GyroBias::default()));
+        assert!(!bank.apply(&b, GyroBias { calibrated: true, offset_deg_s: [f32::NAN, 0., 0.] }));
+        assert_eq!(bank.read(&b), Some(GyroBias::default()));
+    }
+}
+
 type Listener = dyn Fn(&DetectionSnapshot) + Send + Sync;
 struct Tap {
     enabled: AtomicBool,

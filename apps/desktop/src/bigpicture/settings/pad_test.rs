@@ -1,6 +1,6 @@
 //! The controller tester consumes only launcher navigation. It never grabs a
-//! controller, restarts SDL or modifies input settings. Device identity lives
-//! for this single inspection, not in saved preferences.
+//! controller or restarts SDL. Stationary calibration only updates the
+//! live selected device's IMU generation; it never writes a global bias.
 mod details;
 mod display;
 #[cfg(test)]
@@ -9,62 +9,18 @@ mod tests;
 use super::{Act, BigPicture, CONTROLLER, Page, Row, current_controller_panel, choice, menu_step, step_act};
 use crate::bigpicture::{Playback, input::Press};
 use super::pad_details::{addressable, controller_label, is_sysfs};
+use client::pads::{apply_gyro_calibration, gyro_calibration_snapshot, GyroCalibrationScope};
 use client::pads::emulation::EmulatedDevice;
 use client::pads::gyro::{
-    CalibrationSampleOutcome, CalibrationState, GyroBias, GyroBehavior, GyroCalibrator,
+    CalibrationSampleOutcome, CalibrationState, GyroActivation, GyroBias, GyroBehavior, GyroCalibrator, GyroConfig,
     check_controller_imu,
 };
 use client::{DetectedController, DetectionSnapshot, LiveInput, PadCalibration};
 use egui::{Context, Id, Ui};
 use i18n::t;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ui::{Theme, icons};
-
-const GYRO_BIAS_FILENAME: &str = "gyro_bias.json";
-
-fn gyro_bias_path() -> PathBuf {
-    client::store::config_dir().join(GYRO_BIAS_FILENAME)
-}
-
-fn load_gyro_bias_from_path(path: &Path) -> GyroBias {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return GyroBias::default();
-    };
-    if !meta.file_type().is_file() || meta.len() > 16 * 1024 {
-        return GyroBias::default();
-    }
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<GyroBias>(&raw).ok())
-        .map(GyroBias::sanitized)
-        .unwrap_or_default()
-}
-
-fn save_gyro_bias_to_path(path: &Path, bias: GyroBias) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(&bias.sanitized())
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-    tmp.write_all(json.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map(|_| ()).map_err(|err| err.error)
-}
-
-fn load_gyro_bias() -> GyroBias {
-    load_gyro_bias_from_path(&gyro_bias_path())
-}
-
-fn save_gyro_bias(bias: GyroBias) -> std::io::Result<()> {
-    let sanitized = bias.sanitized();
-    save_gyro_bias_to_path(&gyro_bias_path(), sanitized)?;
-    client::pads::reload_gyro_bias(sanitized);
-    Ok(())
-}
 
 fn configured_global_target() -> Option<EmulatedDevice> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -230,32 +186,25 @@ pub(super) fn gyro_gate_warning(gate: GyroCalibrationGate) -> Option<String> {
     }
 }
 
-struct GyroUiState {
-    save_failed: bool,
-    calibrator: GyroCalibrator,
+fn gyro_mapping_save_failed() -> &'static std::sync::atomic::AtomicBool {
+    static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    &FAILED
 }
 
-impl Default for GyroUiState {
-    fn default() -> Self {
-        Self {
-            save_failed: false,
-            calibrator: GyroCalibrator::with_prior_bias(false, load_gyro_bias()),
-        }
+fn update_gyro_mapping(update: impl FnOnce(&mut GyroConfig)) {
+    let mut config = client::pads::gyro_config();
+    update(&mut config);
+    let saved = client::pads::reload_gyro_config(config);
+    gyro_mapping_save_failed().store(saved.is_err(), std::sync::atomic::Ordering::Relaxed);
+    if let Err(err) = saved {
+        tracing::warn!(kind = ?err.kind(), "gyro mapping was not saved");
     }
-}
-
-fn gyro_ui_state() -> &'static Mutex<GyroUiState> {
-    static STATE: OnceLock<Mutex<GyroUiState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(GyroUiState::default()))
 }
 
 fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[String]>) -> Row {
     let gate = gyro_calibration_gate(pad, active_targets);
     let label = t!("Gyro calibration");
     if let Some(warning) = gyro_gate_warning(gate) {
-        if let Ok(mut st) = gyro_ui_state().lock() {
-            st.calibrator.set_has_imu(false);
-        }
         return choice(
             "ctrl-gyro-calibration",
             label,
@@ -268,29 +217,20 @@ fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[Strin
     }
 
     let (idx, value, note) = {
-        let mut st = gyro_ui_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.calibrator.set_has_imu(true);
         let behavior = client::pads::gyro_config().behavior;
-        let idx = GYRO_BEHAVIORS
-            .iter()
-            .position(|b| *b == behavior)
-            .unwrap_or(0);
-        let bias = st.calibrator.bias();
-        let cal_status = if st.save_failed {
+        let idx = GYRO_BEHAVIORS.iter().position(|b| *b == behavior).unwrap_or(0);
+        let bias = gyro_calibration_snapshot(&pad.id).map(|(_, bias)| bias).unwrap_or_default();
+        let cal_status = if gyro_mapping_save_failed().load(std::sync::atomic::Ordering::Relaxed) {
             t!("Gyro mapping could not be saved.").to_owned()
+        } else if bias.calibrated {
+            t!("Zero-drift calibrated ({x}, {y}, {z} deg/s)",
+                x = format!("{:+.2}", bias.offset_deg_s[0]),
+                y = format!("{:+.2}", bias.offset_deg_s[1]),
+                z = format!("{:+.2}", bias.offset_deg_s[2]))
+        } else if behavior == GyroBehavior::AsMouse {
+            t!("Mouse output is not available through the virtual gamepad.").to_owned()
         } else {
-            match st.calibrator.state() {
-                CalibrationState::Sampling { collected, target, .. } =>
-                    t!("Calibrating {collected}/{target}", collected = collected, target = target),
-                CalibrationState::Completed if bias.calibrated =>
-                    t!("Zero-drift calibrated ({x}, {y}, {z} deg/s)",
-                        x = format!("{:+.2}", bias.offset_deg_s[0]),
-                        y = format!("{:+.2}", bias.offset_deg_s[1]),
-                        z = format!("{:+.2}", bias.offset_deg_s[2])),
-                _ if behavior == GyroBehavior::AsMouse =>
-                    t!("Mouse output is not available through the virtual gamepad.").to_owned(),
-                _ => t!("Left/Right switches gyro mode; open input test to sample stationary zero-drift bias.").to_owned(),
-            }
+            t!("Left/Right switches gyro mode; open input test to sample stationary zero-drift bias.").to_owned()
         };
         (idx, gyro_behavior_label(behavior).to_owned(), cal_status)
     };
@@ -303,18 +243,83 @@ fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[Strin
         idx == 0,
         idx + 1 >= GYRO_BEHAVIORS.len(),
         menu_step(GYRO_BEHAVIORS.iter().copied().map(gyro_behavior_label), Some(idx), |_, _, _, change| {
-            let mut config = client::pads::gyro_config();
-            let cur = GYRO_BEHAVIORS.iter().position(|b| *b == config.behavior).unwrap_or(0);
-            config.behavior = GYRO_BEHAVIORS[change.index(GYRO_BEHAVIORS.len(), cur)];
-            let saved = client::pads::reload_gyro_config(config);
-            let mut st = gyro_ui_state().lock().unwrap_or_else(|e| e.into_inner());
-            st.save_failed = saved.is_err();
-            if let Err(err) = saved {
-                tracing::warn!(kind = ?err.kind(), "gyro mapping was not saved");
-            }
+            update_gyro_mapping(|config| {
+                let cur = GYRO_BEHAVIORS.iter().position(|b| *b == config.behavior).unwrap_or(0);
+                config.behavior = GYRO_BEHAVIORS[change.index(GYRO_BEHAVIORS.len(), cur)];
+            });
             // Mapping choice does not override the independent motion-enable setting.
         }),
     )
+}
+
+const GYRO_ACTIVATIONS: [GyroActivation; 5] = [
+    GyroActivation::AlwaysOn,
+    GyroActivation::LeftTriggerPull,
+    GyroActivation::RightTriggerPull,
+    GyroActivation::StickTouch,
+    GyroActivation::BackPaddle,
+];
+
+fn gyro_activation_name(mode: GyroActivation) -> &'static str {
+    match mode {
+        GyroActivation::AlwaysOn => t!("Always On"),
+        GyroActivation::LeftTriggerPull => t!("Left Trigger Full/Soft Pull"),
+        GyroActivation::RightTriggerPull => t!("Right Trigger Full/Soft Pull"),
+        // The currently observable capacitive source is the actual trackpad.
+        GyroActivation::StickTouch => t!("Trackpad Touch"),
+        GyroActivation::BackPaddle => t!("Back Grip Paddle"),
+        GyroActivation::ButtonHold => t!("Button Hold"),
+    }
+}
+
+fn nearest_gyro_setting<const N: usize>(value: f32, choices: &[(f32, &'static str); N]) -> usize {
+    choices.iter().enumerate().min_by(|(_, a), (_, b)| {
+        (a.0 - value).abs().total_cmp(&(b.0 - value).abs())
+    }).map_or(0, |(i, _)| i)
+}
+
+fn gyro_mapping_rows() -> [Row; 3] {
+    const SENSITIVITY: [(f32, &str); 11] = [
+        (0.1, "0.1×"), (0.25, "0.25×"), (0.5, "0.5×"), (0.75, "0.75×"),
+        (1.0, "1.0×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2.0×"),
+        (3.0, "3.0×"), (4.0, "4.0×"), (5.0, "5.0×"),
+    ];
+    const DEADZONE: [(f32, &str); 11] = [
+        (0.0, "0 °/s"), (0.5, "0.5 °/s"), (1.0, "1 °/s"), (2.0, "2 °/s"),
+        (3.0, "3 °/s"), (5.0, "5 °/s"), (8.0, "8 °/s"), (12.0, "12 °/s"),
+        (20.0, "20 °/s"), (30.0, "30 °/s"), (45.0, "45 °/s"),
+    ];
+    let cfg = client::pads::gyro_config().clamped();
+    let mode = GYRO_ACTIVATIONS.iter().position(|item| *item == cfg.activation);
+    let mode_note = if mode.is_none() { t!("No activation button is assigned.") } else { "" };
+    let sensitivity = SENSITIVITY.iter().position(|(value, _)| *value == cfg.sensitivity);
+    let deadzone = DEADZONE.iter().position(|(value, _)| *value == cfg.deadzone_deg_s);
+    [
+        choice("ctrl-gyro-activation", t!("Gyro activation"), mode_note,
+            gyro_activation_name(cfg.activation).to_owned(), mode == Some(0), mode == Some(GYRO_ACTIVATIONS.len() - 1),
+            menu_step(GYRO_ACTIVATIONS.into_iter().map(gyro_activation_name), mode, |_, _, _, change| {
+                update_gyro_mapping(|config| {
+                    let from = GYRO_ACTIVATIONS.iter().position(|item| *item == config.activation).unwrap_or(0);
+                    config.activation = GYRO_ACTIVATIONS[change.index(GYRO_ACTIVATIONS.len(), from)];
+                });
+            })),
+        choice("ctrl-gyro-sensitivity", t!("Gyro sensitivity"), "", format!("{}×", cfg.sensitivity),
+            sensitivity == Some(0), sensitivity == Some(SENSITIVITY.len() - 1),
+            menu_step(SENSITIVITY.into_iter().map(|(_, label)| label), sensitivity, |_, _, _, change| {
+                update_gyro_mapping(|config| {
+                    let from = nearest_gyro_setting(config.sensitivity, &SENSITIVITY);
+                    config.sensitivity = SENSITIVITY[change.index(SENSITIVITY.len(), from)].0;
+                });
+            })),
+        choice("ctrl-gyro-deadzone", t!("Gyro deadzone"), "", format!("{} °/s", cfg.deadzone_deg_s),
+            deadzone == Some(0), deadzone == Some(DEADZONE.len() - 1),
+            menu_step(DEADZONE.into_iter().map(|(_, label)| label), deadzone, |_, _, _, change| {
+                update_gyro_mapping(|config| {
+                    let from = nearest_gyro_setting(config.deadzone_deg_s, &DEADZONE);
+                    config.deadzone_deg_s = DEADZONE[change.index(DEADZONE.len(), from)].0;
+                });
+            })),
+    ]
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -723,6 +728,8 @@ struct View {
     last_probe: Option<Instant>,
     probe_key_edge: bool,
     motion_capture: super::controller_wizard::MotionCapture,
+    gyro_scope: Option<GyroCalibrationScope>,
+    motion_back: bool,
     seen: Buttons,
     disconnected: bool,
     armed: Vec<Arc<Device>>,
@@ -811,9 +818,8 @@ impl View {
     }
 
     fn retire_calibration(&mut self) {
-        if self.details.is_none() { return; }
         // The subscription is dropped only after releasing this lock. A late
-        // passive callback may still hold an Arc, but cannot republish.
+        // callback may still hold an Arc, but cannot republish or stage samples.
         self.retired = true;
         self.details = None;
         self.bound = None;
@@ -822,6 +828,8 @@ impl View {
         self.armed.clear();
         self.held = None;
         self.motion_capture.stop();
+        self.gyro_scope = None;
+        self.motion_back = false;
     }
 
     fn select_detail_section(&mut self, bound: &Arc<Device>, revision: u64,
@@ -890,7 +898,19 @@ impl View {
             let pending = self.opening.get_or_insert(pressed);
             pending.0 &= pressed.0;
             self.seen.0 |= pressed.0 & !pending.0;
-            self.motion_capture.publish(pad.live.has_motion.then_some(pad.live.raw_gyro));
+            let scope = (!self.selected_back_only && pad.has_gyro && pad.live.has_motion)
+                .then(|| gyro_calibration_snapshot(&pad.id).map(|(scope, _)| scope)).flatten();
+            if self.gyro_scope != scope {
+                self.motion_capture.stop();
+                self.gyro_scope = scope;
+            }
+            // A B press wins even if it was released before the next UI frame.
+            self.motion_back |= pad.live.raw_buttons & back != 0;
+            if self.motion_back {
+                self.motion_capture.stop();
+            } else if self.gyro_scope.is_some() {
+                self.motion_capture.publish(Some(pad.live.raw_gyro));
+            }
             if let Some(details) = &mut self.details {
                 let motion_capable = pad.has_gyro && self.bound.as_deref()
                     .and_then(owned_target).is_none_or(EmulatedDevice::is_motion_capable);
@@ -924,6 +944,7 @@ impl View {
             self.live = None;
             if let Some(details) = &mut self.details { *details = details::Tracking::default(); }
             self.motion_capture.stop();
+            self.gyro_scope = None;
             self.seen = Buttons::default();
             self.opening = None;
             self.stale = false;
@@ -986,6 +1007,7 @@ pub(super) struct Test {
     quiet_detail_revision: Option<u64>,
     calibration: PadCalibration,
     gyro_calibrator: GyroCalibrator,
+    gyro_scope: Option<GyroCalibrationScope>,
     read_only: bool,
 }
 
@@ -1066,9 +1088,8 @@ impl Test {
             quiet_detail_epoch: None,
             quiet_detail_revision: None,
             calibration: client::controller_settings().calibration.clamped(),
-            gyro_calibrator: GyroCalibrator::with_prior_bias(
-                has_gyro, if read_only { GyroBias::default() } else { load_gyro_bias() },
-            ),
+            gyro_calibrator: GyroCalibrator::new(has_gyro && !read_only),
+            gyro_scope: None,
             read_only,
         }
     }
@@ -1123,9 +1144,7 @@ impl Drop for Test {
         // Covers visibility/owner changes and other direct Settings teardown,
         // not only the normal Back path. Never hold the lock across dropping
         // the subscription guard itself.
-        if self.read_only {
-            self.shared.lock().unwrap_or_else(|e| e.into_inner()).retire_calibration();
-        }
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).retire_calibration();
     }
 }
 
@@ -1284,7 +1303,7 @@ fn wizard_gyro_device(devices: &DetectionSnapshot, global: Option<EmulatedDevice
     Ok(primary)
 }
 
-/// Offer the same live IMU tester and stationary-bias writer as the controller root,
+/// Offer the same live IMU tester and session calibration as the controller root,
 /// but only for the selected, addressable motion-capable input path.
 pub(super) fn wizard_gyro_rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
     let primary = match wizard_gyro_device(devices, configured_global_target()) {
@@ -1313,6 +1332,9 @@ fn rows_with_global_target(
     if let Some(primary) = select_gyro_pad(&addressable_pads, configured_global) {
         let active_targets = active_target_metadata(&addressable_pads, configured_global);
         out.push(gyro_calibration_row(primary, active_targets.as_deref()));
+        if gyro_calibration_gate(primary, active_targets.as_deref()) == GyroCalibrationGate::Ready {
+            out.extend(gyro_mapping_rows());
+        }
     }
     out
 }
@@ -1335,6 +1357,20 @@ fn input_test_at(
     presses: &[(Press, bool)], swap: bool, now: Instant,
 ) -> bool {
     input_test_at_with_clock(bp, ui, theme, s, presses, swap, now, || now)
+}
+
+fn finish_gyro_sample(calibrator: &mut GyroCalibrator, sample: Option<[f32; 3]>, cancel: bool) -> Option<GyroBias> {
+    if !matches!(calibrator.state(), CalibrationState::Sampling { .. }) {
+        return None;
+    }
+    if cancel {
+        calibrator.cancel();
+        return None;
+    }
+    match calibrator.push_sample(sample?).ok()? {
+        CalibrationSampleOutcome::Completed(bias) => Some(bias),
+        _ => None,
+    }
 }
 
 fn finish_input_test(bp: &mut BigPicture, ui: &Ui) {
@@ -1377,55 +1413,36 @@ fn input_test_at_with_clock(
     let calibration_panel = current_controller_panel(bp) == Some(super::controller_wizard::Panel::Tests)
         && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings);
     let test = bp.settings.input_test.as_mut().unwrap();
-    let (view, sample, pad_probe, observation_now) = {
+    let (view, sample, pad_probe, pad_back, observation_now) = {
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
         let sample = reader.motion_capture.take();
         let edge = std::mem::take(&mut reader.probe_key_edge);
+        let back = std::mem::take(&mut reader.motion_back);
         // A publication may arrive after the frame's action clock but
         // before we clone the locked reader. Test the snapshot against an
         // observation clock taken *inside* this same acquisition.
-        (reader.clone(), sample, edge, observation_clock())
+        (reader.clone(), sample, edge, back, observation_clock())
     };
     if view.details.is_some() && !calibration_panel {
         finish_input_test(bp, ui);
         return true;
     }
     if let Some(bound) = &view.bound && test.pad.id != bound.id {
-        // A sample from the old stream can never finish or persist a calibration.
         test.pad.id.clone_from(&bound.id);
         test.pad.has_gyro = bound.has_gyro;
-        test.gyro_calibrator = GyroCalibrator::with_prior_bias(bound.has_gyro, test.gyro_calibrator.bias());
     }
-    if !test.read_only && let Some(live) = &view.live {
-        if live.has_motion && test.pad.has_gyro {
-            test.gyro_calibrator.set_has_imu(true);
-            if let Some(sample) = sample
-                && matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { .. }) {
-                if let Ok(CalibrationSampleOutcome::Completed(bias)) = test.gyro_calibrator.push_sample(sample) {
-                    test.shared.lock().unwrap_or_else(|e| e.into_inner()).motion_capture.stop();
-                    match save_gyro_bias(bias) {
-                        Ok(()) => {
-                            if let Ok(mut st) = gyro_ui_state().lock() {
-                                st.calibrator = GyroCalibrator::with_prior_bias(true, bias);
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(kind = ?err.kind(), "gyro calibration was not saved");
-                            test.gyro_calibrator = GyroCalibrator::with_prior_bias(true, load_gyro_bias());
-                        }
-                    }
-                }
-                ui.ctx().request_repaint();
-            }
-        } else {
-            test.gyro_calibrator.set_has_imu(false);
-            test.shared.lock().unwrap_or_else(|e| e.into_inner()).motion_capture.stop();
-        }
+    if test.gyro_scope != view.gyro_scope {
+        // Rebind never seeds the successor with the old controller's bias.
+        let active = view.bound.as_ref().and_then(|pad| gyro_calibration_snapshot(&pad.id));
+        let same = active.filter(|(scope, _)| view.gyro_scope.as_ref() == Some(scope));
+        let (scope, bias) = same.map_or((None, GyroBias::default()), |(scope, bias)| (Some(scope), bias));
+        test.gyro_scope = scope;
+        test.gyro_calibrator = GyroCalibrator::with_prior_bias(test.gyro_scope.is_some(), bias);
     }
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
     test.leaving |= view.exit || back_key || (test.read_only && view.disconnected);
-    let can_calibrate = !test.read_only && test.pad.has_gyro && !test.leaving && !view.disconnected
-        && view.live.as_ref().is_some_and(|live| live.has_motion);
+    let can_calibrate = !test.read_only && !test.leaving && !pad_back && !view.disconnected
+        && view.held.is_none() && test.gyro_scope.is_some() && view.live.as_ref().is_some_and(|live| live.has_motion);
     let gyro_ui = (!test.read_only).then(|| display::GyroCalUi {
         state: test.gyro_calibrator.state(),
         progress: test.gyro_calibrator.progress(),
@@ -1480,7 +1497,7 @@ fn input_test_at_with_clock(
     };
     let keyboard_probe = presses.iter().any(|(p, keyboard)| *keyboard && *p == Press::Y)
         && ui.input(|input| input.modifiers.is_none());
-    if can_probe && !clicked && !calibrate_clicked && (probe_clicked || pad_probe || keyboard_probe)
+    if can_probe && !pad_back && !clicked && !calibrate_clicked && (probe_clicked || pad_probe || keyboard_probe)
         && let (Some(bound), Some(transport)) = (&view.bound, view.transport) {
         // Never hold the reader mutex across a backend call. request() repolls
         // the actual endpoint, transport, target capability and rumble switch.
@@ -1496,14 +1513,34 @@ fn input_test_at_with_clock(
         }
         ui.ctx().request_repaint();
     }
-    if calibrate_clicked && can_calibrate {
-        test.gyro_calibrator.set_has_imu(true);
-        if test.gyro_calibrator.start().is_ok() {
-            test.shared.lock().unwrap_or_else(|e| e.into_inner()).motion_capture.start();
+    test.leaving |= clicked;
+    if !test.read_only {
+        let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let current = test.gyro_scope.is_some() && reader.gyro_scope == test.gyro_scope
+            && !reader.disconnected && reader.held.is_none() && !reader.exit
+            && reader.live.as_ref().is_some_and(|live| live.has_motion);
+        let cancel = test.leaving || pad_back || reader.motion_back || !current;
+        if cancel {
+            _ = finish_gyro_sample(&mut test.gyro_calibrator, None, true);
+            reader.motion_capture.stop();
+        } else if calibrate_clicked && can_calibrate {
+            test.gyro_calibrator.set_has_imu(true);
+            if test.gyro_calibrator.start().is_ok() {
+                reader.motion_capture.start();
+                ui.ctx().request_repaint();
+            }
+        } else if can_calibrate && sample.is_some() {
+            if let Some(bias) = finish_gyro_sample(&mut test.gyro_calibrator, sample, false) {
+                reader.motion_capture.stop();
+                if let Some(scope) = &test.gyro_scope && !apply_gyro_calibration(scope, bias) {
+                    // Host revoked the source between the last UI sample and commit.
+                    test.gyro_scope = None;
+                    test.gyro_calibrator = GyroCalibrator::new(false);
+                }
+            }
             ui.ctx().request_repaint();
         }
     }
-    test.leaving |= clicked;
     // Drain the launcher queue and key/pointer releases. The host reader
     // suppresses held controls individually until neutral, so a drifting
     // stick or a broken trigger cannot trap the user in the tester.
@@ -1620,6 +1657,7 @@ fn example() -> Test {
             ..Default::default()
         },
         gyro_calibrator: GyroCalibrator::new(true),
+        gyro_scope: None,
         read_only: false,
     }
 }
@@ -2210,7 +2248,7 @@ mod selection_tests {
     }
 
     #[test]
-    fn gyro_calibration_transitions_idle_sampling_completed_and_persists_bias() {
+    fn w09_k6_gyro_calibration_transitions_to_a_scoped_candidate() {
         let mut cal = GyroCalibrator::with_params(true, 4, 15.0);
         assert_eq!(cal.state(), CalibrationState::Idle);
         cal.start().expect("start calibration");
@@ -2229,7 +2267,7 @@ mod selection_tests {
             [0.3_f32, -0.3, 0.2],
             [0.3_f32, -0.3, 0.2],
         ] {
-            if let Ok(CalibrationSampleOutcome::Completed(bias)) = cal.push_sample(sample) {
+            if let Some(bias) = finish_gyro_sample(&mut cal, Some(sample), false) {
                 final_bias = Some(bias);
             }
         }
@@ -2240,19 +2278,21 @@ mod selection_tests {
         assert!((bias.offset_deg_s[1] + 0.3).abs() < 0.01);
         assert!((bias.offset_deg_s[2] - 0.2).abs() < 0.01);
 
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("aurora-gyro-bias-test-{unique}"));
-        let path = dir.join(GYRO_BIAS_FILENAME);
-        std::fs::create_dir_all(&dir).unwrap();
-        let untouched = path.with_extension("json.tmp");
-        std::fs::write(&untouched, b"another writer").unwrap();
-        save_gyro_bias_to_path(&path, bias).expect("save gyro bias");
-        assert_eq!(std::fs::read(&untouched).unwrap().as_slice(), b"another writer");
-        let loaded = load_gyro_bias_from_path(&path);
-        assert_eq!(loaded, bias);
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w09_k6_gyro_back_wins_over_final_sample_and_preserves_prior() {
+        let prior = GyroBias { offset_deg_s: [0.1, 0.2, 0.3], calibrated: true };
+        let mut cal = GyroCalibrator::with_params(true, 2, 15.0);
+        cal.start().unwrap();
+        assert!(finish_gyro_sample(&mut cal, Some([0.4, 0.5, 0.6]), false).is_none());
+        assert!(finish_gyro_sample(&mut cal, Some([0.4, 0.5, 0.6]), true).is_none());
+        assert_eq!(cal.state(), CalibrationState::Cancelled);
+        assert_eq!(cal.bias(), GyroBias::default());
+
+        let mut prior_cal = GyroCalibrator::with_prior_bias(true, prior);
+        prior_cal.start().unwrap();
+        assert!(finish_gyro_sample(&mut prior_cal, Some([0.4, 0.5, 0.6]), true).is_none());
+        assert_eq!(prior_cal.bias(), prior);
     }
 }
