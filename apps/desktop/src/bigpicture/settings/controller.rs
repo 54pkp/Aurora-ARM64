@@ -134,11 +134,144 @@ fn odin_diagnostic_rows(bp: &BigPicture, devices: &client::DetectionSnapshot, ct
     rows
 }
 
+// The controller child/back lifecycle already owns the Steam settings pane.
+// A temporary visit binds that lifecycle to one endpoint, not the first
+// controller in the current list or the desktop Controller settings page.
+#[derive(Clone, PartialEq, Eq)]
+struct DeviceDetailVisit {
+    endpoint: pad_details::DetailEndpoint,
+    name: String,
+    lost: bool,
+}
+
+fn device_detail_visit_id() -> Id {
+    Id::unique("bp-controller-device-detail-visit")
+}
+
+fn device_detail_visit(ctx: &egui::Context) -> Option<DeviceDetailVisit> {
+    ctx.data(|data| data.get_temp(device_detail_visit_id()))
+}
+
+fn focus_device_detail(bp: &mut BigPicture, key: &str, index: Option<usize>) {
+    let row = controller_calibration_row_id(key);
+    bp.settings.controller_calibration_transition = Some((row, index));
+    bp.settings.rows_paused = Some(row);
+    apply_controller_calibration_transition(bp);
+}
+
+fn detail_return_key(visit: &DeviceDetailVisit, pads: &[client::DetectedController]) -> String {
+    if !visit.lost && visit.endpoint.resolve(pads).is_some() {
+        visit.endpoint.card_key()
+    } else {
+        "ctrl-refresh".into()
+    }
+}
+
+fn open_device_detail(bp: &mut BigPicture, ctx: &egui::Context, endpoint: &pad_details::DetailEndpoint) {
+    if !controller_calibration_scope(bp) || bp.settings.gap18_advanced_parent.is_some()
+        || bp.settings.controller_calibration_parent.is_some() || bp.settings.controller_hub.is_some()
+        || bp.settings.input_test.is_some()
+    {
+        return;
+    }
+    let snapshot = client::poll_controllers();
+    let Some(pad) = endpoint.resolve(&snapshot.controllers) else {
+        bp.settings.controller_cache = None;
+        focus_device_detail(bp, "ctrl-refresh", None);
+        ctx.request_repaint();
+        return;
+    };
+    if open_controller_panel(bp, ControllerPanel::Tests) {
+        let visit = DeviceDetailVisit {
+            endpoint: endpoint.clone(),
+            name: pad_details::controller_label(pad),
+            lost: false,
+        };
+        ctx.data_mut(|data| data.insert_temp(device_detail_visit_id(), visit));
+        ctx.request_repaint();
+    }
+}
+
+fn device_detail_is_live(bp: &BigPicture, ctx: &egui::Context, owner: &DeviceDetailVisit) -> bool {
+    current_controller_panel(bp) == Some(ControllerPanel::Tests)
+        && bp.settings.input_test.is_none()
+        && device_detail_visit(ctx).as_ref() == Some(owner)
+        && owner.endpoint.resolve(&client::poll_controllers().controllers).is_some()
+}
+
+fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit: DeviceDetailVisit) -> Vec<Row> {
+    // The client returns its live reader's snapshot. Do not use the settings
+    // inventory's settled cache: an unplug plus add can keep the same count.
+    let snapshot = client::poll_controllers();
+    let mut rows = vec![panel_button(CONTROLLER_CALIBRATION_BACK, icons::CARET_LEFT,
+        t!("Back to Controller"), Act::BackControllerCalibration)];
+    if let Some(pad) = (!visit.lost).then(|| visit.endpoint.resolve(&snapshot.controllers)).flatten() {
+        rows.splice(..0, pad_details::detail_readout(pad));
+        pad_test::ProbeAddress::reconcile(ctx, &snapshot.controllers);
+        if pad.has_rumble && client::controller_settings().calibration.rumble_enabled {
+            let address = pad_test::ProbeAddress::from(pad);
+            let label = address.annotate(ctx, t!("Vibration test").into());
+            let owner = visit.clone();
+            rows.push(panel_button("ctrl-detail-identify", icons::CONTROLLER, &label, act(move |bp, _, ctx| {
+                if device_detail_is_live(bp, ctx, &owner) {
+                    // ProbeAddress repeats the exact live lookup and applies
+                    // the backend's existing pulse/capability/rate guards.
+                    address.request(ctx);
+                }
+            })));
+        }
+        let input = visit.endpoint.input_key();
+        // Build from the full snapshot so duplicate input IDs never become
+        // writable/testable just because this is a single-device page.
+        if let Some(Row::Button { act: Act::TestController(request), .. }) =
+            pad_test::device_rows(bp, &snapshot, pad_test::TestOrigin::CalibrationReadOnly)
+                .into_iter().find(|row| matches!(row, Row::Button { key, .. } if key == &input))
+        {
+            let owner = visit;
+            rows.push(panel_button(&input, icons::CONTROLLER, t!("Test Device Inputs"), act(move |bp, f, ctx| {
+                if device_detail_is_live(bp, ctx, &owner) {
+                    pad_test::activate(bp, request, ctx, f.app.prefs.bigpicture_swap_ab, f.app._rt.handle());
+                }
+            })));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    } else {
+        rows.insert(0, Row::Info { label: visit.name.clone(), value: t!("Input unavailable").into() });
+        if !visit.lost {
+            // Do not attach an open page to a replacement, even if its old ID
+            // shows up after the loss. The user must open a new device card.
+            visit.lost = true;
+            ctx.data_mut(|data| data.insert_temp(device_detail_visit_id(), visit));
+            bp.settings.controller_cache = None;
+            focus_device_detail(bp, CONTROLLER_CALIBRATION_BACK, Some(0));
+        }
+    }
+    rows
+}
+
 pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     if steam_skin && let Some(h) = &bp.settings.controller_hub {
         return hub_rows(h.profile, h.pane, h.template, &client::controller_settings());
     }
-    if let Some(panel) = current_controller_panel(bp) {
+    let panel = current_controller_panel(bp);
+    if steam_skin && let Some(visit) = device_detail_visit(ctx) {
+        if panel == Some(ControllerPanel::Tests) {
+            return device_detail_rows(bp, ctx, visit);
+        }
+        if bp.settings.controller_calibration_parent.is_none() {
+            // Only the child Back path sets this owner marker. A skin/category
+            // reset discards the old visit instead of overriding its focus.
+            ctx.data_mut(|data| data.remove::<DeviceDetailVisit>(device_detail_visit_id()));
+            if controller_calibration_scope(bp)
+                && bp.settings.rows_paused == Some(controller_calibration_row_id(CONTROLLER_CALIBRATION_ENTRY))
+            {
+                let snapshot = client::poll_controllers();
+                bp.settings.controller_cache = None;
+                focus_device_detail(bp, &detail_return_key(&visit, &snapshot.controllers), None);
+            }
+        }
+    }
+    if let Some(panel) = panel {
         return controller_panel_rows(bp, ctx, panel);
     }
     let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
@@ -358,6 +491,22 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
     // global reset/desktop rows. Preserve the original capability-bound action.
     let mut device_cards = Vec::new();
     for (index, pad) in devices.controllers.iter().enumerate() {
+        if steam_skin && controller_calibration_scope(bp) {
+            let label = format!("#{} · {}", index + 1, pad_details::controller_label(pad));
+            device_cards.push(match pad_details::DetailEndpoint::select(&devices.controllers, pad) {
+                Some(endpoint) => panel_button(&endpoint.card_key(), icons::CONTROLLER, &label,
+                    act(move |bp, _, ctx| open_device_detail(bp, ctx, &endpoint))),
+                None => Row::Info {
+                    label,
+                    value: if pad_details::indexed_detail_backend(pad) {
+                        t!("Read only")
+                    } else {
+                        t!("Input unavailable")
+                    }.into(),
+                },
+            });
+            continue;
+        }
         device_cards.push(pad_details::device(ctx, index, &devices.controllers, &cfg.families));
         if pad.has_rumble && cal.rumble_enabled && pad_details::addressable(&devices.controllers, pad) {
             let address = pad_test::ProbeAddress::from(pad);
@@ -884,6 +1033,43 @@ mod ui_w06_settings_controller {
         assert!(pos("fixture-connected-device") < refresh);
         assert!(pos("ctrl-order-pad-a") < refresh);
         assert!(pos("ctrl-hints") > refresh);
+    }
+
+    #[test]
+    fn device_detail_back_uses_the_opening_id_not_the_old_row_number() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(CONTROLLER, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        let pad = client::DetectedController {
+            id: "sdl-41".into(), name: "Pad".into(), family: client::ControllerFamily::Xbox,
+            vendor_id: 0x45e, product_id: 0x28e, connection: client::ConnectionKind::Wireless,
+            slot: Some(0), battery_percent: None, backend: "SDL3", has_rumble: true,
+            has_gyro: false, live: Default::default(),
+        };
+        let mut visit = DeviceDetailVisit {
+            endpoint: pad_details::DetailEndpoint::select(std::slice::from_ref(&pad), &pad).unwrap(),
+            name: pad.name.clone(),
+            lost: false,
+        };
+        let mut twin = pad.clone();
+        twin.id = "sdl-42".into();
+        let mut reordered = pad.clone();
+        reordered.slot = Some(1);
+        bp.settings.last_row_index = Some(4);
+        bp.scroller("rows").pos = 79.0;
+        assert!(open_controller_panel(&mut bp, ControllerPanel::Tests));
+        assert!(consume_active_settings_back(&mut bp));
+        let key = detail_return_key(&visit, &[twin.clone(), reordered]);
+        assert_eq!(key, visit.endpoint.card_key());
+        focus_device_detail(&mut bp, &key, None);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(&key)));
+        assert_eq!(bp.settings.last_row_index, None);
+        assert_eq!(bp.scroller("rows").pos, 79.0);
+        assert_eq!(detail_return_key(&visit, &[twin]), "ctrl-refresh");
+        visit.lost = true;
+        assert_eq!(detail_return_key(&visit, &[pad]), "ctrl-refresh");
     }
 
     #[test]

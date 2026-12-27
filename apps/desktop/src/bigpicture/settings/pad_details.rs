@@ -466,6 +466,74 @@ fn capabilities_page(pad: &DetectedController, unique: bool) -> (String, String)
     (value, note)
 }
 
+// The native Windows fallback exposes a reusable player index, not a
+// connection generation. Never use it as a physical-device action target.
+pub(super) fn indexed_detail_backend(pad: &DetectedController) -> bool {
+    pad.backend.trim().eq_ignore_ascii_case("xinput") || pad.id.trim().starts_with("xinput-")
+}
+
+/// One live connection, not a model-level calibration key or the reassigned
+/// player slot. Keep this only in the controller view; never persist it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DetailEndpoint {
+    id: String,
+    backend: &'static str,
+    name: String,
+    family: ControllerFamily,
+    vendor: u16,
+    product: u16,
+    connection: ConnectionKind,
+    rumble: bool,
+    gyro: bool,
+}
+
+impl DetailEndpoint {
+    pub(super) fn select(pads: &[DetectedController], pad: &DetectedController) -> Option<Self> {
+        (addressable(pads, pad) && !indexed_detail_backend(pad)).then(|| Self {
+            id: pad.id.clone(),
+            backend: pad.backend,
+            name: pad.name.clone(),
+            family: pad.family,
+            vendor: pad.vendor_id,
+            product: pad.product_id,
+            connection: pad.connection,
+            rumble: pad.has_rumble,
+            gyro: pad.has_gyro,
+        })
+    }
+
+    pub(super) fn resolve<'a>(&self, pads: &'a [DetectedController]) -> Option<&'a DetectedController> {
+        let pad = pads.iter().find(|pad| pad.id == self.id)?;
+        (addressable(pads, pad)
+            && !indexed_detail_backend(pad)
+            && pad.backend == self.backend
+            && pad.name == self.name
+            && pad.family == self.family
+            && pad.vendor_id == self.vendor
+            && pad.product_id == self.product
+            && pad.connection == self.connection
+            && pad.has_rumble == self.rumble
+            && pad.has_gyro == self.gyro)
+            .then_some(pad)
+    }
+
+    pub(super) fn card_key(&self) -> String {
+        format!("ctrl-device-detail-{}", self.id.trim())
+    }
+
+    pub(super) fn input_key(&self) -> String {
+        format!("ctrl-test-{}", self.id.trim())
+    }
+}
+
+pub(super) fn detail_readout(pad: &DetectedController) -> Vec<Row> {
+    let (capabilities, note) = capabilities_page(pad, true);
+    vec![
+        Row::Info { label: controller_label(pad), value: safe_transport(pad) },
+        Row::Info { label: capabilities, value: note },
+    ]
+}
+
 fn current_page(ctx: &Context, id: Id, count: usize) -> usize {
     ctx.data(|data| data.get_temp::<usize>(id))
         .unwrap_or(0)
@@ -873,6 +941,42 @@ mod tests {
         upper_sysfs.backend = " SYSFS ";
         assert!(!addressable(&[upper_sysfs.clone()], &upper_sysfs));
         assert_eq!(safe_transport(&upper_sysfs), t!("Input unavailable"));
+    }
+
+    #[test]
+    fn detail_connection_revalidates_after_reorder_and_fails_closed_on_replacement() {
+        let mut selected = pad("sdl-11");
+        selected.name = "Same model".into();
+        selected.vendor_id = 0x054c;
+        selected.product_id = 0x0ce6;
+        selected.has_rumble = true;
+        selected.slot = Some(0);
+        let mut second = selected.clone();
+        second.id = "sdl-12".into();
+        second.slot = Some(1);
+        let endpoint = DetailEndpoint::select(&[selected.clone(), second.clone()], &selected).unwrap();
+        assert_ne!(endpoint.card_key(), DetailEndpoint::select(&[second.clone()], &second).unwrap().card_key());
+        selected.slot = Some(1);
+        second.slot = Some(0);
+        let reordered = [second.clone(), selected.clone()];
+        assert_eq!(endpoint.resolve(&reordered).unwrap().slot, Some(1));
+        assert!(endpoint.resolve(&[second]).is_none());
+        let mut duplicate = selected.clone();
+        duplicate.id.push(' ');
+        assert!(DetailEndpoint::select(&[selected.clone(), duplicate.clone()], &selected).is_none());
+        assert!(endpoint.resolve(&[selected.clone(), duplicate]).is_none());
+        let mut changed = selected.clone();
+        changed.has_rumble = false;
+        assert!(endpoint.resolve(&[changed]).is_none());
+        let mut reconnected = selected.clone();
+        reconnected.id = "sdl-13".into();
+        assert!(endpoint.resolve(&[reconnected]).is_none());
+        selected.backend = "sysfs";
+        assert!(endpoint.resolve(&[selected]).is_none());
+        let mut index = pad("xinput-0");
+        index.backend = "XInput";
+        assert!(addressable(std::slice::from_ref(&index), &index));
+        assert!(DetailEndpoint::select(std::slice::from_ref(&index), &index).is_none());
     }
 
     #[test]
