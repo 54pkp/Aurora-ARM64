@@ -470,10 +470,15 @@ mod tests {
         assert!(p.current(&state, advance(now, Duration::from_secs(119))).is_some());
         assert!(p.current(&state, advance(now, MAX_AGE)).is_none());
         apply(&mut p, &mut state, e(), Some(now), now);
+        assert!(p.current(&state, now).is_some());
         apply(&mut p, &mut state, login(7), None, now);
-        assert!(state.family.is_some(), "same-account State cache intentionally remains");
+        assert!(state.family.is_none(), "same-account relogin retires the previous State cache");
+        assert!(p.current(&state, now).is_none());
+        state.apply(&e());
+        assert!(state.family.is_some(), "a new cache entry alone is not a stamped receipt");
         assert!(p.current(&state, now).is_none());
         apply(&mut p, &mut state, e(), Some(now), now);
+        assert!(p.current(&state, now).is_some(), "only a fresh stamped current receipt restores authority");
         apply(&mut p, &mut state, Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }), None, now);
         apply(&mut p, &mut state, e(), Some(now), now);
         apply(&mut p, &mut state, Event::Link(Link::Online), None, now);
