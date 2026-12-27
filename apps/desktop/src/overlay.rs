@@ -581,7 +581,8 @@ pub struct Overlay {
     screenshots: Vec<client::ingame::LocalScreenshot>,
     screenshots_dirty: bool,
     /// In-flight background screenshot encode/save tasks (off the UI thread).
-    screenshot_saves: Vec<screenshot_receipts::CaptureWorker>,
+    screenshot_saves: Vec<(screenshot_receipts::CaptureWorker, ShotOrigin)>,
+    last_shot_origin: Option<(screenshot_receipts::CaptureKey, ShotOrigin)>,
     capture_gate: screenshot_receipts::CaptureGate,
     post_game_shots: screenshot_receipts::PostGameShots,
     /// Strictly local screenshot capture receipts for the active session.
@@ -626,6 +627,7 @@ pub struct Overlay {
     /// Last rendered in-game toast signature, used to wake `ingame::Session` when toasts change.
     last_toast_sig: Vec<(String, String, u64)>,
     last_achievement_visible: bool,
+    achievement_cues: AchievementCueGate,
     hud_quiet: HudQuiet,
 }
 
@@ -738,6 +740,7 @@ impl Overlay {
             screenshots: Vec::new(),
             screenshots_dirty: true,
             screenshot_saves: Vec::new(),
+            last_shot_origin: None,
             capture_gate: Default::default(),
             post_game_shots: Default::default(),
             screenshot_receipts: Default::default(),
@@ -764,6 +767,7 @@ impl Overlay {
             recording_status: None,
             last_toast_sig: Vec::new(),
             last_achievement_visible: false,
+            achievement_cues: Default::default(),
             hud_quiet: Default::default(),
         }
     }
@@ -786,6 +790,7 @@ impl Overlay {
         self.screenshot_saves.clear();
         self.capture_gate=Default::default();
         self.post_game_shots=Default::default();
+        self.last_shot_origin = None;
         self.screenshot_receipts.clear();
         self.screenshots.clear();
         self.screenshots_dirty=true;
@@ -882,6 +887,7 @@ impl Overlay {
             self.achievements = Default::default();
             self.chat_with = None;
             self.group_ui = Default::default();
+            self.last_shot_origin = None;
             self.screenshot_receipts.clear();
             self.show_chord_sheet = false;
             self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
@@ -897,6 +903,7 @@ impl Overlay {
         // A new game (including a same-AppId relaunch) cannot inherit an old receipt.
         self.post_game_shots = Default::default();
         self.game = (app_id != 0).then(|| (app_id, Instant::now()));
+        self.achievement_cues = AchievementCueGate { since: unix_now_secs(), ..Default::default() };
         self.screenshot_saves.clear();
         self.retire_presentation(app_id);
         self.asked = false;
@@ -1008,7 +1015,7 @@ impl Overlay {
             return false;
         }
         let launch = self.game.filter(|(running, _)| *running == app).map(|(_, since)| since);
-        let pending = launch.is_some() && self.screenshot_saves.iter().any(|job| {
+        let pending = launch.is_some() && self.screenshot_saves.iter().any(|(job, _)| {
             job.key.game == app && job.key.owner == account && job.key.launch == launch && Instant::now() < job.deadline
         });
         self.post_game_shots.stopped(app, account, launch, pending, permitted, Instant::now())
@@ -1025,6 +1032,7 @@ impl Overlay {
         self.achievement_window_visible = false;
         self.achievements = Default::default();
         self.game = None;
+        self.achievement_cues = Default::default();
         self.enabled = false;
         self.pressed.store(false, Ordering::Relaxed);
         self.foreground_check = None;
@@ -1046,6 +1054,7 @@ impl Overlay {
         self.frametime_history.clear();
         self.screenshots.clear();
         self.screenshots_dirty = true;
+        self.last_shot_origin = None;
         self.screenshot_receipts.clear();
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
@@ -1091,6 +1100,11 @@ impl Overlay {
     }
 
     pub fn game_achievements_unlocked(&mut self, app_id: AppId, achievements: &[model::Achievement]) {
+        use crate::bigpicture::system::notif_rules::{self, NotificationCategory};
+        if let Some(launch) = self.game.filter(|(id, _)| *id == app_id) {
+            let audible = notif_rules::live_policy().allows_sound(NotificationCategory::AchievementUnlocked, true);
+            self.achievement_cues.observe(launch, achievements, unix_now_secs(), Instant::now(), audible);
+        }
         self.achievement_notifications.enqueue_stored(app_id, achievements);
     }
 
@@ -1383,53 +1397,8 @@ impl Overlay {
             .elapsed_secs(unix_now_secs())
     }
 
-    pub(crate) fn toggle_recording(&mut self) -> Result<bool, &'static str> {
-        let app_id = self.game.map(|(id, _)| id);
-        let mut rec = crate::bigpicture::system::recording::RecordingManager::global()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if rec.is_recording() {
-            match rec.stop_and_save() {
-                Ok(_) => {
-                    self.recording_status = None;
-                    Ok(false)
-                }
-                Err(err) => {
-                    self.recording_status = Some((err.into(), true));
-                    Err(err)
-                }
-            }
-        } else {
-            match rec.start_manual(app_id, unix_now_secs()) {
-                Ok(()) => {
-                    self.recording_toolbar_open = true;
-                    self.recording_status = Some((t!("Recording active").into(), false));
-                    Ok(true)
-                }
-                Err(err) => {
-                    self.recording_status = Some((err.into(), true));
-                    Err(err)
-                }
-            }
-        }
-    }
-
-    pub(crate) fn save_recent_clip_30s(&mut self) -> Result<std::path::PathBuf, &'static str> {
-        let app_id = self.game.map(|(id, _)| id);
-        let mut rec = crate::bigpicture::system::recording::RecordingManager::global()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match rec.save_recent_clip(30, app_id) {
-            Ok(path) => {
-                self.recording_status = Some((t!("Save 30s clip").into(), false));
-                Ok(path)
-            }
-            Err(err) => {
-                self.recording_status = Some((err.into(), true));
-                Err(err)
-            }
-        }
-    }
+    // Overlay is a navigation surface only. Capture and all save receipts
+    // are owned by the root recording service and its consent page.
 
     pub(crate) fn toggle_active_panel_pin(&mut self) -> bool {
         self.panels.toggle_active_pin(self.enabled)
@@ -1461,7 +1430,7 @@ impl Overlay {
     }
 
     fn claim_capture(&mut self, key: screenshot_receipts::CaptureKey, now: Instant) -> bool {
-        let busy = self.screenshot_saves.iter().any(|job| job.key == key);
+        let busy = self.screenshot_saves.iter().any(|(job, _)| job.key == key);
         self.capture_gate.claim(key, busy, now)
     }
 
@@ -1515,6 +1484,7 @@ impl Overlay {
         self.pressed.store(false, Ordering::Relaxed);
         self.screenshot_saves.clear();
         self.post_game_shots = Default::default();
+        self.last_shot_origin = None;
         self.screenshot_receipts.clear();
         self.screenshots.clear();
         self.screenshots_dirty = true;
@@ -1928,6 +1898,12 @@ fn post_game_error_is_logged_but_not_announced() {
 
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
+    if app.overlay.achievement_cues.take(app.overlay.game, Instant::now())
+        && app.state.phase == client::state::Phase::LoggedIn && !app.demo
+        && app.refresh_popups().steam
+    {
+        play_local_event_sound(app, crate::bigpicture::system::notif_rules::NotificationCategory::AchievementUnlocked);
+    }
     if !client::ingame::parent_screenshot_allowed() {
         app.overlay.discard_private_screenshots();
     }
@@ -1940,9 +1916,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     let mut completed_saves = Vec::new();
     let poll_now = Instant::now();
-    app.overlay.screenshot_saves.retain_mut(|job| {
+    app.overlay.screenshot_saves.retain_mut(|(job, source)| {
         if let Some(result) = job.poll(poll_now) {
-            completed_saves.push((job.key, result));
+            completed_saves.push((job.key, *source, result));
             false
         } else {
             ctx.request_repaint_after_for(job.deadline.saturating_duration_since(poll_now), egui::ViewportId::ROOT);
@@ -1950,7 +1926,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         }
     });
     let current_account = model::account_id(app.state.steam_id);
-    for (key, saved) in completed_saves {
+    for (key, source, saved) in completed_saves {
         if !client::ingame::parent_screenshot_allowed() {continue;}
         let screenshot_receipts::CaptureKey { game: origin_app, owner: origin_account, launch } = key;
         let same_account = origin_account != 0 && origin_account == current_account;
@@ -1974,6 +1950,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
                 // Post-game management has its own opt-in lease; it must not
                 // repopulate the retired in-game receipt log.
                 if current || launcher_shot {
+                    app.overlay.last_shot_origin = Some((key, source));
                     app.overlay.screenshot_receipts.record_saved(origin_app, origin_account, Some(path));
                 }
                 if late && app.prefs.bp_manage_screenshots_after_game && !app.demo
@@ -1988,18 +1965,17 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
                 } else {
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
-                if (current || late || launcher_shot) && app.refresh_popups().screenshots {
-                    app.toast(now, t!("Screenshot saved"), source);
-                }
+                if current || late || launcher_shot { present_saved_screenshot(app, now, &source); }
             }
             Err(e) => {
-                tracing::warn!("saving streamed screenshot failed: {e}");
+                tracing::warn!("streamed screenshot save failed");
                 let (record, notify) = failed_shot_disposition(current, ended, launcher_shot);
                 if record && !ended {
                     app.overlay.screenshot_receipts.record_failed(origin_app, origin_account, e.clone());
                 }
                 if notify {
-                    app.toast(now, t!("Couldn't save screenshot"), e);
+                    let detail = if app.refresh_popups().hide_chat_previews { String::new() } else { e };
+                    app.toast(now, t!("Couldn't save screenshot"), detail);
                 }
             }
         }
@@ -2172,6 +2148,55 @@ pub(crate) fn retire_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     }
 }
 
+/// Sound is triggered by a new stored-unlock event, never by opening a cached
+/// list or by rendering a toast. No private title/icon is retained. Coalesce
+/// simultaneous unlocks into one cue; do not replay it after relaunch or DND.
+#[derive(Default)]
+struct AchievementCueGate {
+    since: u64,
+    last: u64,
+    pending: Option<(AppId, Instant, Instant)>,
+}
+
+impl AchievementCueGate {
+    fn observe(&mut self, launch: (AppId, Instant), rows: &[model::Achievement], unix: u64, now: Instant, audible: bool) {
+        let newest = rows.iter().filter(|a| a.unlocked && a.unlock_time > self.since
+            && a.unlock_time <= unix && unix - a.unlock_time <= 2)
+            .map(|a| a.unlock_time).max();
+        if let Some(stamp) = newest.filter(|v| *v > self.last) {
+            self.last = stamp;
+            self.pending = audible.then_some((launch.0, launch.1, now));
+        }
+    }
+
+    fn take(&mut self, game: Option<(AppId, Instant)>, now: Instant) -> bool {
+        self.pending.take().is_some_and(|(id, start, stamp)| game == Some((id, start))
+            && now.saturating_duration_since(stamp) <= std::time::Duration::from_secs(2))
+    }
+}
+
+fn play_local_event_sound(app: &SteamApp, event: crate::bigpicture::system::notif_rules::NotificationCategory) {
+    use crate::bigpicture::{nav_sound::{self, Cue, PlaybackPolicy}, system::notif_rules};
+    let in_game = app.state.playing.is_some() || app.overlay.game.is_some();
+    if notif_rules::live_policy().allows_sound(event, in_game) {
+        nav_sound::play_with_policy(Cue::Confirm, PlaybackPolicy {
+            ui_nav_sounds: app.prefs.ui_nav_sounds, do_not_disturb: app.prefs.do_not_disturb,
+            system_muted: app.bigpicture.sys_status.volume_muted,
+            volume_percent: app.bigpicture.sys_status.volume_percent,
+        });
+    }
+}
+
+// Only a completed, scoped screenshot receipt reaches this function.
+fn present_saved_screenshot(app: &mut SteamApp, now: f64, source: &str) {
+    if !client::ingame::parent_screenshot_allowed() { return; }
+    let popup = app.refresh_popups();
+    play_local_event_sound(app, crate::bigpicture::system::notif_rules::NotificationCategory::ScreenshotSaved);
+    if popup.screenshots {
+        app.toast(now, t!("Screenshot saved"), if popup.hide_chat_previews { "" } else { source });
+    }
+}
+
 fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, res: crate::ingame::PollResult) {
     // Also reached by drain_renderer after disconnect. A guest success,
     // failure or RGB frame is not permission to publish or write in QA.
@@ -2187,10 +2212,9 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
             if let Some((_, since)) = app.overlay.game {
                 app.overlay.post_game_shots.record(origin_app, account_id, since);
             }
+            app.overlay.last_shot_origin = Some((key, ShotOrigin::RendererReceipt));
             app.overlay.screenshot_receipts.record_saved(origin_app, account_id, None);
-            if app.refresh_popups().screenshots {
-                app.toast(now, t!("Screenshot saved"), "");
-            }
+            present_saved_screenshot(app, now, "");
         } else {
             #[cfg(target_os = "linux")]
             let fell_back = spawn_wayland_screenshot_capture(app, ctx, origin_app);
@@ -2219,7 +2243,7 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
         let ctx_clone = ctx.clone();
         let (job, tx) = screenshot_receipts::CaptureWorker::new(key, Instant::now());
         let deadline = job.deadline;
-        app.overlay.screenshot_saves.push(job);
+        app.overlay.screenshot_saves.push((job, ShotOrigin::RendererFrame));
         ctx.request_repaint_after_for(screenshot_receipts::WORKER_TIMEOUT, egui::ViewportId::ROOT);
         app._rt.spawn_blocking(move || {
             if !client::ingame::parent_screenshot_allowed() || tx.is_closed() || Instant::now() >= deadline { return; }
@@ -2259,7 +2283,7 @@ fn spawn_wayland_screenshot_capture(app: &mut SteamApp, ctx: &egui::Context, app
     if !app.overlay.claim_capture(key, Instant::now()) { return true; }
     let (job, tx) = screenshot_receipts::CaptureWorker::new(key, Instant::now());
     let deadline = job.deadline;
-    app.overlay.screenshot_saves.push(job);
+    app.overlay.screenshot_saves.push((job, ShotOrigin::ComposedOutput));
     ctx.request_repaint_after_for(screenshot_receipts::WORKER_TIMEOUT, egui::ViewportId::ROOT);
     app._rt.spawn_blocking(move || {
         if !client::ingame::parent_screenshot_allowed() || tx.is_closed() || Instant::now() >= deadline { return; }
@@ -2543,7 +2567,7 @@ fn suppress_passive_in_drm() -> bool {
 
 /// DND is a presentation decision: never delete unrelated desktop feedback,
 /// but never replay an in-game card that was suppressed during its lifetime.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct HudQuiet {
     muted: bool,
     hidden_through: Option<f64>,
@@ -2557,11 +2581,8 @@ impl HudQuiet {
         self.muted = muted;
     }
 
-    fn allowed<'a>(&self, queue: &'a [crate::app::Toast]) -> &'a [crate::app::Toast] {
-        if self.muted { return &[]; }
-        // SteamApp appends in main clock order; every toast has the same TTL.
-        let first = self.hidden_through.map_or(0, |until| queue.partition_point(|t| t.until <= until));
-        &queue[first..]
+    fn allowed<'a>(&self, queue: &'a [crate::app::Toast]) -> HudView<'a> {
+        HudView { quiet: *self, queue }
     }
 }
 
@@ -2571,8 +2592,38 @@ fn sync_hud_quiet(app: &mut SteamApp, now: f64) {
     app.overlay.hud_quiet.observe(quiet, now);
 }
 
-fn hud_candidates(toasts: &[crate::app::Toast], feedback_only: bool) -> impl Iterator<Item = &crate::app::Toast> {
-    toasts.iter().rev().filter(move |t| !feedback_only || t.is_feedback()).take(3)
+use crate::bigpicture::system::notif_rules::FeedbackPriority;
+
+// W07 has two typed routes, feedback and routine. The app owner supplies
+// the inherent, more specific priority for typed critical failures in W11.
+trait LegacyToastPriority {
+    fn feedback_priority(&self) -> FeedbackPriority;
+}
+impl LegacyToastPriority for crate::app::Toast {
+    fn feedback_priority(&self) -> FeedbackPriority {
+        if self.is_feedback() { FeedbackPriority::OperationResult } else { FeedbackPriority::Routine }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HudView<'a> {
+    quiet: HudQuiet,
+    queue: &'a [crate::app::Toast],
+}
+
+impl HudView<'_> {
+    fn is_empty(self) -> bool { hud_candidates(self, false).next().is_none() }
+}
+
+fn hud_candidates<'a>(view: HudView<'a>, feedback_only: bool) -> impl Iterator<Item = &'a crate::app::Toast> {
+    // Choose the budget by typed priority before trimming to three, newest
+    // within a tier. Never inspect the private title/body to classify it.
+    [FeedbackPriority::CriticalFailure, FeedbackPriority::OperationResult, FeedbackPriority::Routine]
+        .into_iter().flat_map(move |tier| view.queue.iter().rev().filter(move |t| {
+            t.feedback_priority() == tier && (tier.survives_quiet() ||
+                (!feedback_only && !view.quiet.muted &&
+                 view.quiet.hidden_through.is_none_or(|cut| t.until > cut)))
+        })).take(3)
 }
 
 fn hud_copy(toast: &crate::app::Toast, hide_chat_previews: bool) -> (String, String) {
@@ -2582,7 +2633,7 @@ fn hud_copy(toast: &crate::app::Toast, hide_chat_previews: bool) -> (String, Str
     achievement_notifications::format_hud_toast(&title, &body, hide_chat_previews)
 }
 
-fn overlay_toast_signature(toasts: &[crate::app::Toast], hide_chat_previews: bool, feedback_only: bool) -> Vec<(String, String, u64)> {
+fn overlay_toast_signature(toasts: HudView<'_>, hide_chat_previews: bool, feedback_only: bool) -> Vec<(String, String, u64)> {
     hud_candidates(toasts, feedback_only)
         .map(|toast| {
             let (title, body) = hud_copy(toast, hide_chat_previews);
@@ -3374,7 +3425,7 @@ fn content(
         } else {
             None
         };
-        render_toasts_hud(
+        render_toasts_hud_view(
             app.overlay.hud_quiet.allowed(&app.toasts), app.prefs.hide_chat_previews, steam_skin, &ctx, chrome_t,
             main_now, in_game_renderer, placement.after(occupied), reduced_motion,
             app.overlay.game.is_some() && suppress_passive_in_drm(),
@@ -3505,19 +3556,30 @@ fn handle_chord_sheet_keys(
     if !steam_skin || !active {
         return false;
     }
-    let before = *show_chord_sheet;
-    if !nested
-        && !ctx.text_edit_focused()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F1))
-    {
-        *show_chord_sheet = !*show_chord_sheet;
-    }
-    if *show_chord_sheet
-        && !nested
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-    {
-        *show_chord_sheet = false;
-    }
+    if nested || ctx.text_edit_focused() { return false; }
+    ctx.input_mut(|i| apply_chord_sheet_events(&mut i.events, show_chord_sheet))
+}
+
+fn apply_chord_sheet_events(events: &mut Vec<egui::Event>, show_chord_sheet: &mut bool) -> bool {
+        let before = *show_chord_sheet;
+        let plain = |event: &egui::Event, want: Key| matches!(event,
+            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+            if *key == want && *modifiers == egui::Modifiers::NONE);
+        let escape = events.iter().any(|event| plain(event, Key::Escape));
+        let toggle = events.iter().any(|event| plain(event, Key::F1));
+        // A same-frame Back wins. A repeat never toggles, and a modified key
+        // must remain available to the editor, another shortcut or game.
+        if before && escape {
+            *show_chord_sheet = false;
+        } else if !escape && toggle {
+            *show_chord_sheet = !before;
+        }
+        if before || toggle {
+            events.retain(|event| !matches!(event, egui::Event::Key {
+                key, pressed: true, modifiers, ..
+            } if *modifiers == egui::Modifiers::NONE &&
+                (*key == Key::F1 || (before && *key == Key::Escape))));
+        }
     *show_chord_sheet != before
 }
 
@@ -4462,23 +4524,7 @@ fn timer_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 }
 
 fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, active: bool, steam_skin: bool) {
-    use crate::bigpicture::system::recording::{RecordingManager, RecordingState};
-    let state = {
-        let mut rec = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = rec.reconcile_early_exit() {
-            app.overlay.recording_status = Some((reason.to_owned(), true));
-            app.overlay.recording_toolbar_open = true;
-        }
-        rec.state()
-    };
-    let is_recording = matches!(state, RecordingState::Recording { .. });
-    let unavailable_reason = match state {
-        RecordingState::Unavailable { reason } => Some(reason),
-        _ => None,
-    };
-    if !active || (!app.overlay.recording_toolbar_open && !is_recording) {
-        return;
-    }
+    if !active || !app.overlay.recording_toolbar_open { return; }
     let bg = if steam_skin {
         crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_6
     } else {
@@ -4501,52 +4547,15 @@ fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, ac
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let rec_color = if is_recording { t.danger } else { t.text_dim };
-                        ui.label(w::text(icons::CIRCLE, 16.0, rec_color));
+                        // Never acquire a capture scope, prompt for permissions, or initiate
+                        // start/stop/save here. This action only navigates to the root owner.
                         ui.label(w::text_semibold(t!("Game Recording"), 14.0, t.text));
-
-                        if is_recording {
-                            let elapsed = format_duration_hms(app.overlay.recording_elapsed_secs());
-                            let badge = format!("{}  {elapsed}", t!("Recording active"));
-                            w::pill(ui, &badge, t.danger, t.danger.gamma_multiply(0.18));
-                        }
-
-                        if let Some(reason) = unavailable_reason {
-                            ui.label(w::text(reason, 12.5, t.text_dim));
-                        } else {
-                            let rec_label = if is_recording {
-                                t!("Stop recording")
-                            } else {
-                                t!("Start recording")
-                            };
-                            let rec_icon = if is_recording { icons::STOP } else { icons::CIRCLE };
-                            if overlay_action_button(ui, t, Some(rec_icon), rec_label, is_recording).clicked() {
-                                let _ = app.overlay.toggle_recording();
-                            }
-                            if overlay_action_button(ui, t, Some(icons::CAMERA), t!("Save 30s clip"), false).clicked() {
-                                let _ = app.overlay.save_recent_clip_30s();
-                            }
-                        }
-
-                        if let Some((ref msg, is_err)) = app.overlay.recording_status {
-                            let color = if is_err { t.danger } else { t.accent };
-                            ui.label(w::text(msg, 12.5, color));
-                        }
-
-                        if !is_recording
-                            && w::icon_button_sized(
-                                ui,
-                                t,
-                                icons::X,
-                                t!("Close"),
-                                false,
-                                0,
-                                OVERLAY_CONTROL_MIN_SIZE,
-                            )
-                            .clicked()
-                        {
+                        if overlay_action_button(ui, t, None, t!("Game Recording settings"), false).clicked() {
+                            app.bigpicture.open_recording_authorization(ctx.input(|i| i.time));
                             app.overlay.recording_toolbar_open = false;
-                            app.overlay.recording_status = None;
+                            app.overlay.close();
+                        } else if w::icon_button_sized(ui, t, icons::X, t!("Close"), false, 0, OVERLAY_CONTROL_MIN_SIZE).clicked() {
+                            app.overlay.recording_toolbar_open = false;
                         }
                     });
                 });
@@ -4856,6 +4865,21 @@ fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
     });
 }
 
+/// Describes the backend of a *completed* save, not a preference or a claim
+/// that the renderer excluded every UI layer. Never show source from a prior launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShotOrigin { RendererReceipt, RendererFrame, ComposedOutput }
+
+impl ShotOrigin {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ComposedOutput => t!("Display capture: visible interface elements may be included."),
+            Self::RendererFrame => t!("Game renderer frame: overlay inclusion was not reported."),
+            Self::RendererReceipt => t!("Game renderer confirmed a save; included layers were not reported."),
+        }
+    }
+}
+
 fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>) {
     let Some((id, _)) = app.overlay.game else { return };
     if !app.overlay.win(Win::Screenshots).open { return; }
@@ -4883,7 +4907,7 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
     let pos = pos2(160.0, STRIP + 60.0);
     ov_window(app, ctx, t, Win::Screenshots, &t!("Screenshots"), pos, vec2(520.0, (screen.height() - STRIP - 140.0).clamp(320.0, 620.0)), |app, ui| {
         ui.horizontal_wrapped(|ui| {
-            if capture == Some(id) {
+            if selected && capture == Some(id) {
                 if w::button(ui, t, Some(icons::CAMERA), t!("Take screenshot (F12)"), w::Kind::Primary, w::Size::Sm).clicked() {
                     app.overlay.request_screenshot();
                     app.overlay.close();
@@ -4905,7 +4929,18 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
         if let Some(receipt) = app.overlay.screenshot_receipts.latest_for(id, account)
             && let Some((text, is_error)) = screenshot_receipts::format_receipt_summary(receipt)
         {
+            if !is_error && receipt.upload == screenshot_receipts::UploadDisposition::LocalOnly {
+                if let Some((key, source)) = app.overlay.last_shot_origin
+                    && key.is_current(account, app.overlay.game)
+                {
+                    ui.label(w::text(source.label(), 12.0, t.text_dim));
+                }
+                ui.label(w::text(t!("Local save only. Online sharing permissions are not read or changed here."), 12.0, t.text_dim));
+            }
             let color = if is_error { t.danger } else { t.text_dim };
+            let text = if app.prefs.hide_chat_previews {
+                if is_error { t!("Couldn't save screenshot").to_owned() } else { t!("Screenshot saved").to_owned() }
+            } else { text };
             let label = egui::Label::new(w::text(text, 12.0, color));
             ui.add(if is_error { label.wrap() } else { label.truncate() });
             ui.add_space(4.0);
@@ -5360,9 +5395,21 @@ fn steam_hud_toast_spec(
     })
 }
 
+// Existing sibling renderer fixtures deliberately take a plain queue.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_toasts_hud(
-    toasts: &[crate::app::Toast],
+    toasts: &[crate::app::Toast], hide_chat_previews: bool, steam_skin: bool,
+    ctx: &egui::Context, t: &Theme, main_now: f64, in_game_renderer: bool,
+    placement: ToastPlacement, reduced_motion: bool, feedback_only: bool,
+) {
+    render_toasts_hud_view(HudQuiet::default().allowed(toasts), hide_chat_previews, steam_skin,
+        ctx, t, main_now, in_game_renderer, placement, reduced_motion, feedback_only);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_toasts_hud_view(
+    toasts: HudView<'_>,
     hide_chat_previews: bool,
     steam_skin: bool,
     ctx: &egui::Context,
@@ -6209,7 +6256,7 @@ mod overlay_page_tests {
     fn g12_achievement_and_system_toasts_share_corner_anchor_and_dnd_suppression() {
         use crate::bigpicture::system::notif_rules::ToastCorner;
         let screen = Rect::from_min_size(pos2(19.0, 31.0), vec2(800.0, 480.0));
-        let stale = crate::app::Toast::feedback_for_test("system", "", 5.1);
+        let stale = crate::app::Toast::chat_for_test("private sender", "", 5.1);
         let new = crate::app::Toast::feedback_for_test("new", "", 6.0);
         let queue = [stale, new];
         for (corner, anchor) in [(ToastCorner::TopLeft, Align2::LEFT_TOP), (ToastCorner::TopRight, Align2::RIGHT_TOP),
@@ -6230,10 +6277,11 @@ mod overlay_page_tests {
         let mut hud = HudQuiet::default();
         hud.observe(true, 0.2);
         ach.set_quiet(true);
-        assert!(!ach.visible() && hud.allowed(&queue).is_empty());
+        assert!(!ach.visible());
+        assert_eq!(hud_candidates(hud.allowed(&queue), false).map(|t| t.title.as_str()).collect::<Vec<_>>(), ["new"]);
         hud.observe(false, 0.3);
         ach.set_quiet(false);
-        assert!(!ach.visible() && hud.allowed(&queue).len() == 1);
+        assert!(!ach.visible() && hud_candidates(hud.allowed(&queue), false).count() == 1);
         assert_eq!(hud_elapsed_ms(5.1, 0.1), Some(0));
         assert_eq!(hud_elapsed_ms(6.0, 6.0), None);
     }
@@ -6286,7 +6334,7 @@ mod overlay_page_tests {
                 }, |ui| {
                     occupied = achievements.show(ui.ctx(), &theme, corner, true, true);
                     let hud = ToastPlacement::from_policy(ui.ctx().content_rect(), corner, true).after(occupied);
-                    render_toasts_hud(&toasts, false, steam_skin, ui.ctx(), &theme, 500.0, true, hud, true, false);
+                    render_toasts_hud_view(HudQuiet::default().allowed(&toasts), false, steam_skin, ui.ctx(), &theme, 500.0, true, hud, true, false);
                 });
                 out.textures_delta.clear(); // No GPU in this render/geometry fixture.
                 (occupied.expect("achievement footprint"), out)
@@ -6340,18 +6388,18 @@ mod overlay_page_tests {
     #[test]
     fn overlay_toast_signature_tracks_second_toast_and_expiry_clearing() {
         let mut toasts = vec![crate::app::Toast::feedback_for_test("Screenshot saved", "", 105.0)];
-        let sig1 = overlay_toast_signature(&toasts, false, false);
+        let sig1 = overlay_toast_signature(HudQuiet::default().allowed(&toasts), false, false);
         assert_eq!(sig1.len(), 1);
 
         // Second toast arriving while already drawing changes the signature so ingame_frame wakes Session.
         toasts.push(crate::app::Toast::feedback_for_test("Screenshot saved", "TUNIC", 107.0));
-        let sig2 = overlay_toast_signature(&toasts, false, false);
+        let sig2 = overlay_toast_signature(HudQuiet::default().allowed(&toasts), false, false);
         assert_ne!(sig1, sig2);
         assert_eq!(sig2.len(), 2);
 
         // Expiring all toasts yields an empty signature so ingame_frame sends a clearing frame.
         toasts.retain(|t| t.until > 108.0);
-        let sig3 = overlay_toast_signature(&toasts, false, false);
+        let sig3 = overlay_toast_signature(HudQuiet::default().allowed(&toasts), false, false);
         assert!(sig3.is_empty());
         assert_ne!(sig2, sig3);
     }
@@ -6361,12 +6409,13 @@ mod overlay_page_tests {
         use crate::app::Toast;
         let mut cards = vec![Toast::feedback_for_test("Receipt", "ok", 105.0)];
         for _ in 0..4 { cards.push(Toast::chat_for_test("private name", "secret body", 105.0)); }
-        assert_eq!(overlay_toast_signature(&cards, true, true),
+        assert_eq!(overlay_toast_signature(HudQuiet::default().allowed(&cards), true, true),
             vec![("Receipt".to_string(), "ok".to_string(), 105.0_f64.to_bits())]);
-        let previews = overlay_toast_signature(&cards, true, false);
+        let previews = overlay_toast_signature(HudQuiet::default().allowed(&cards), true, false);
         assert_eq!(previews.len(), 3);
-        assert!(previews.iter().all(|(title, body, _)| !title.contains("private name") && body.is_empty()));
-        assert!(overlay_toast_signature(&cards[1..], false, true).is_empty());
+        assert_eq!((&previews[0].0, &previews[0].1), (&"Receipt".to_string(), &"ok".to_string()));
+        assert!(previews[1..].iter().all(|(title, body, _)| !title.contains("private name") && body.is_empty()));
+        assert!(overlay_toast_signature(HudQuiet::default().allowed(&cards[1..]), false, true).is_empty());
         let legacy = Toast::feedback_for_test("New message", "secret body", 105.0);
         assert!(hud_copy(&legacy, true).1.is_empty());
         assert!(steam_hud_toast_spec(&legacy, true, 101.0).unwrap().resolved_copy().2.is_empty());
@@ -6452,6 +6501,38 @@ mod overlay_page_tests {
     }
 
     #[test]
+    fn w11_achievement_cue_requires_new_current_launch_evidence_and_never_replays() {
+        let t = Instant::now(); let g = (11, t);
+        let row = |unlocked, unlock_time| model::Achievement { unlocked, unlock_time, ..Default::default() };
+        let mut gate = AchievementCueGate { since: 100, ..Default::default() };
+        gate.observe(g, &[row(true, 100), row(false, 101), row(true, 0), row(true, 150)], 102, t, true);
+        assert!(!gate.take(Some(g), t));
+        let event = [row(true, 101), row(true, 102)];
+        gate.observe(g, &event, 102, t, true);
+        assert!(gate.take(Some(g), t)); assert!(!gate.take(Some(g), t));
+        gate.observe(g, &event, 102, t, true); assert!(!gate.take(Some(g), t));
+        gate.observe(g, &[row(true, 103)], 103, t, false);
+        gate.observe(g, &[row(true, 103)], 103, t, true); assert!(!gate.take(Some(g), t));
+        gate.observe(g, &[row(true, 104)], 104, t, true);
+        assert!(!gate.take(Some((g.0, t + std::time::Duration::from_secs(1))), t));
+    }
+
+    #[test]
+    fn w11_chord_sheet_ignores_repeats_modifiers_and_simultaneous_back() {
+        let mut open = false;
+        let with_frame = |mut events: Vec<egui::Event>, open: &mut bool| {
+            apply_chord_sheet_events(&mut events, open);
+        };
+        let key = |key, repeat, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers };
+        with_frame(vec![key(Key::F1, true, egui::Modifiers::NONE)], &mut open);
+        assert!(!open);
+        with_frame(vec![key(Key::F1, false, egui::Modifiers::CTRL)], &mut open);
+        assert!(!open);
+        with_frame(vec![key(Key::F1, false, egui::Modifiers::NONE), key(Key::Escape, false, egui::Modifiers::NONE)], &mut open);
+        assert!(!open);
+    }
+
+    #[test]
     fn chord_sheet_f1_toggle_esc_dismiss_first_and_reset_on_close() {
         let ctx = egui::Context::default();
         let mut overlay = Overlay::new(&ctx);
@@ -6466,22 +6547,29 @@ mod overlay_page_tests {
             modifiers: egui::Modifiers::NONE,
         };
 
+        let tap = |k| {
+            let down = key(k);
+            let mut up = key(k);
+            if let egui::Event::Key { pressed, .. } = &mut up { *pressed = false; }
+            vec![down, up]
+        };
+
         // AuroraDefault (steam_skin = false): F1 does not open chord sheet.
-        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::F1)], ..Default::default() }, |ui| {
+        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(!handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, false, true, false));
         });
         assert!(!overlay.show_chord_sheet);
 
         // SteamGameMode: F1 opens chord sheet.
-        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::F1)], ..Default::default() }, |ui| {
+        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
         });
         assert!(overlay.show_chord_sheet);
 
         // Pressing Esc while chord sheet is open dismisses ONLY the sheet (overlay stays open).
-        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::Escape)], ..Default::default() }, |ui| {
+        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
             assert!(!overlay.show_chord_sheet);
@@ -6489,14 +6577,14 @@ mod overlay_page_tests {
         });
 
         // Subsequent Esc with chord sheet closed passes through to take_overlay_back.
-        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::Escape)], ..Default::default() }, |ui| {
+        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(!handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
             assert!(take_overlay_back(ui.ctx(), false));
         });
 
         // F1 toggles open and close; Overlay::close() and game_stopped() reset show_chord_sheet.
-        let _ = ctx.run_ui(egui::RawInput { events: vec![key(Key::F1)], ..Default::default() }, |ui| {
+        let _ = ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
         });

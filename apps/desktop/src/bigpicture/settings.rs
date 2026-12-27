@@ -296,6 +296,14 @@ fn steam_settings_control_scale(scale: f32, launcher: bool) -> f32 {
         primitives::sanitize_scale(scale)
     }
 }
+impl BigPicture {
+    /// Route the overlay to the root-owned consent/settings surface. Navigation
+    /// on its own neither requests a capture nor supplies any recording grant.
+    pub(crate) fn open_recording_authorization(&mut self, now: f64) {
+        self.open_settings_at(GAME_RECORDING, now);
+    }
+}
+
 pub(crate) fn resolve_row_focus(current: Option<Id>, rendered: &[Id], fallback_index: Option<usize>) -> Option<Id> {
     SettingsPageLayout::resolve_row_focus(current, rendered, fallback_index)
 }
@@ -786,8 +794,57 @@ pub(super) fn gap8_shell_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f
 use downloads::gap8_download_key;
 
 /// The settings page: scrollable sections on the left, scrollable rows on the right.
+// Stable event x channel coordinates. Never focus a cell not registered in
+// the actual previous draw, and never interpret a direction as activation.
+const NOTIFICATION_MATRIX: [[Option<&str>; 3]; 4] = [
+    [Some("notif-achievements"), Some("notif-achievements-sound"), Some("notif-achievements-ingame")],
+    [Some("notif-downloads"), Some("notif-downloads-sound"), Some("notif-downloads-ingame")],
+    [Some("notif-screenshot"), Some("notif-screenshot-sound"), Some("notif-screenshot-ingame")],
+    [Some("notif-chat-message-toast"), Some("notif-chat-message-sound"), Some("notif-chat-message-ingame")],
+];
+
+fn notification_matrix_neighbour(source: Id, dir: Dir, rendered: &[Id]) -> Option<Id> {
+    let id = |key: &str| Id::unique(("bp-set-row", NOTIFICATIONS, key));
+    if !rendered.contains(&source) { return None; }
+    let (r, c) = NOTIFICATION_MATRIX.iter().enumerate().find_map(|(r, row)|
+        row.iter().position(|k| k.is_some_and(|k| id(k) == source)).map(|c| (r, c)))?;
+    let (dr, dc) = match dir { Dir::Left => (0,-1), Dir::Right => (0,1), Dir::Up => (-1,0), Dir::Down => (1,0) };
+    let (mut y, mut x) = (r as isize, c as isize);
+    loop {
+        y += dr; x += dc;
+        let key = NOTIFICATION_MATRIX.get(usize::try_from(y).ok()?)?.get(usize::try_from(x).ok()?)?;
+        if let Some(target) = key.map(id).filter(|k| rendered.contains(k)) { return Some(target); }
+    }
+}
+
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
+    if bp.is_steam_skin() && bp.settings.section == NOTIFICATIONS
+        && !bp.focus.by_pointer && !settings_dropdown_open(bp) && !settings_dropdown_closed_this_frame(bp, ui.ctx())
+        && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
+        && bp.settings.gap18_advanced_parent.is_none()
+        && let (Some((from, _)), Some(dir)) = (bp.focus.direction_source(), bp.focus.last_dir)
+        && let Some(target) = notification_matrix_neighbour(from, dir, &bp.settings.root_row_ids)
+    {
+        bp.focus.redirect_direction(target);
+        bp.settings.last_focus = Some(target);
+        bp.settings.rows_paused = None;
+        bp.focus.last_dir = None; // Arrived: do not pass the same left/right edge to rail navigation.
+    }
     SettingsPageLayout::draw_page(bp, ui, f)
+}
+
+#[cfg(test)]
+#[test]
+fn w11_matrix_skips_missing_cells_and_leaves_real_edges_to_standard_navigation() {
+    let id = |s: &str| Id::unique(("bp-set-row", NOTIFICATIONS, s));
+    let all: Vec<_> = NOTIFICATION_MATRIX.iter().flatten().filter_map(|v| v.map(id)).collect();
+    let origin = id("notif-achievements");
+    assert_eq!(notification_matrix_neighbour(origin, Dir::Right, &all), Some(id("notif-achievements-sound")));
+    assert_eq!(notification_matrix_neighbour(origin, Dir::Left, &all), None);
+    assert_eq!(notification_matrix_neighbour(id("notif-screenshot-sound"), Dir::Down, &all), Some(id("notif-chat-message-sound")));
+    let subset: Vec<_> = all.into_iter().filter(|&k| k != id("notif-screenshot-sound")).collect();
+    assert_eq!(notification_matrix_neighbour(id("notif-downloads-sound"), Dir::Down, &subset), Some(id("notif-chat-message-sound")));
+    assert!(notification_matrix_neighbour(id("notif-screenshot-sound"), Dir::Down, &subset).is_none());
 }
 
 #[cfg(test)]

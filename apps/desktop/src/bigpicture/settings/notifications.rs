@@ -344,9 +344,6 @@ fn channel_disabled_note(
         if !policy.play_popup_sounds {
             return Some(t!("Enable the notification sound setting above first."));
         }
-        if !policy.rule_for(category).show_toast {
-            return Some(t!("Enable the pop-up for this event first."));
-        }
     }
     None
 }
@@ -393,6 +390,9 @@ fn local_notification_event_rows(policy: &notif_rules::NotificationPolicy) -> Ve
         local_notification_cell(policy, "notif-achievements",
             t!("Achievement unlocked pop-ups"), EventCategory::AchievementUnlocked, Channel::Popup,
             t!("Show a toast when you earn an achievement.")),
+        local_notification_cell(policy, "notif-achievements-sound",
+            t!("Achievement unlocked sound"), EventCategory::AchievementUnlocked, Channel::Sound,
+            t!("Play a sound for a new confirmed unlock in the current game.")),
         local_notification_cell(policy, "notif-achievements-ingame",
             t!("Achievement pop-ups while playing"), EventCategory::AchievementUnlocked, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
@@ -401,13 +401,16 @@ fn local_notification_event_rows(policy: &notif_rules::NotificationPolicy) -> Ve
             t!("Show a toast when a game download finishes.")),
         local_notification_cell(policy, "notif-downloads-sound",
             t!("Download complete sound"), EventCategory::DownloadComplete, Channel::Sound,
-            t!("Play a sound for this pop-up unless notifications are muted.")),
+            t!("Play a sound for a completed download, even when its pop-up is off.")),
         local_notification_cell(policy, "notif-downloads-ingame",
             t!("Download complete pop-ups while playing"), EventCategory::DownloadComplete, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
         local_notification_cell(policy, "notif-screenshot",
             t!("Screenshot saved pop-ups"), EventCategory::ScreenshotSaved, Channel::Popup,
             t!("Show confirmation when a screenshot is saved.")),
+        local_notification_cell(policy, "notif-screenshot-sound",
+            t!("Screenshot saved sound"), EventCategory::ScreenshotSaved, Channel::Sound,
+            t!("Play a sound for a confirmed save, even when its pop-up is off.")),
         local_notification_cell(policy, "notif-screenshot-ingame",
             t!("Screenshot pop-ups while playing"), EventCategory::ScreenshotSaved, Channel::WhilePlaying,
             t!("Screenshot confirmation can remain visible during Do Not Disturb.")),
@@ -420,6 +423,9 @@ fn local_notification_event_rows(policy: &notif_rules::NotificationPolicy) -> Ve
         local_notification_cell(policy, "notif-chat-message-toast",
             t!("Direct chat message pop-ups"), EventCategory::ChatMessage, Channel::Popup,
             t!("The shared chat, Steam inbox and quiet-mode settings still apply.")),
+        local_notification_cell(policy, "notif-chat-message-sound",
+            t!("Direct chat message sound"), EventCategory::ChatMessage, Channel::Sound,
+            t!("Play a sound for incoming messages without showing their contents.")),
         local_notification_cell(policy, "notif-chat-message-ingame",
             t!("Chat pop-ups while playing"), EventCategory::ChatMessage, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
@@ -917,7 +923,7 @@ mod notif_persist_tests {
     use super::*;
 
     #[test]
-    fn local_matrix_rows_keep_stable_ids_and_distinct_sound_dependency_reasons() {
+    fn local_matrix_rows_keep_stable_ids_and_sound_is_independent_of_popup() {
         let mut policy = notif_rules::NotificationPolicy::default();
         let cells = |rows: &[Row]| rows.iter().filter_map(|row| {
             if let Row::Toggle { key, on, enabled, .. } = row {
@@ -925,7 +931,7 @@ mod notif_persist_tests {
             } else { None }
         }).collect::<Vec<_>>();
         let normal = cells(&local_notification_event_rows(&policy));
-        assert_eq!(normal.len(), 9);
+        assert_eq!(normal.len(), 12);
         assert!(normal.iter().all(|(_, _, enabled)| *enabled));
         let keys = normal.iter().map(|(key, _, _)| key.clone()).collect::<Vec<_>>();
         let mut unique = keys.clone();
@@ -947,7 +953,7 @@ mod notif_persist_tests {
         policy.play_popup_sounds = true;
         assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::Popup));
         let (popup_reason, stored_sound, enabled) = read_sound(&local_notification_event_rows(&policy));
-        assert!(!enabled && stored_sound);
+        assert!(enabled && stored_sound);
         assert_ne!(master_reason, popup_reason);
         // A DND transition does not remap any saved cell or its navigation ID.
         policy.set_popup_schedule(PopupSchedule::Never);

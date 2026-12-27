@@ -71,6 +71,19 @@ impl NotificationCategory {
     }
 }
 
+/// Shared priority for every presentation budget. Classify by trusted event kind,
+/// never by translated text, sender, or the arrival order of a toast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FeedbackPriority { Routine, OperationResult, CriticalFailure }
+
+impl FeedbackPriority {
+    /// Privacy still applies to the displayed text. This only bypasses quiet-mode
+    /// suppression and keeps an explicit operation result eligible for the budget.
+    pub(crate) const fn survives_quiet(self) -> bool {
+        !matches!(self, Self::Routine)
+    }
+}
+
 /// Screen corner where Game Mode notification toasts are anchored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToastCorner {
@@ -126,9 +139,9 @@ impl PresentationChannel {
             Self::Popup | Self::WhilePlaying => matches!(
                 category, ChatMessage | AchievementUnlocked | DownloadComplete | ScreenshotSaved
             ),
-            // PopupPolicy::download_sound is independent. Chat/Steam sound
-            // currently shares an OR gate; do not claim a per-event sound control.
-            Self::Sound => matches!(category, DownloadComplete),
+            // Only local event sources which have an identified dispatch path.
+            // Other Steam inbox kinds are not aliases for a message or an unlock.
+            Self::Sound => matches!(category, ChatMessage | AchievementUnlocked | DownloadComplete | ScreenshotSaved),
         }
     }
 
@@ -272,9 +285,8 @@ impl NotificationPolicy {
     /// True when a notification sound for `category` is permitted under this policy.
     #[must_use]
     pub fn allows_sound(&self, category: NotificationCategory, in_game: bool) -> bool {
-        self.play_popup_sounds
-            && self.allows_category(category, in_game)
-            && self.rule_for(category).play_sound
+        let rule = self.rule_for(category);
+        self.play_popup_sounds && rule.play_sound && (!in_game || rule.show_in_game)
             && !self.effective_dnd(in_game)
     }
 }
@@ -449,6 +461,28 @@ mod tests {
         assert!(policy.allows_category(DownloadComplete, false));
         assert!(!policy.allows_sound(DownloadComplete, false));
         assert_eq!(policy.cell_value(DownloadComplete, Popup), Some(true));
+    }
+
+    #[test]
+    fn w11_event_sound_is_independent_of_popup_and_other_event_rows() {
+        use NotificationCategory::*;
+        for event in [ChatMessage, AchievementUnlocked, ScreenshotSaved, DownloadComplete] {
+            let mut p = NotificationPolicy::default();
+            assert!(p.toggle_cell(event, PresentationChannel::Popup));
+            assert!(!p.allows_category(event, false) && p.allows_sound(event, false));
+            assert!(p.toggle_cell(event, PresentationChannel::WhilePlaying));
+            assert!(!p.allows_sound(event, true) && p.allows_sound(event, false));
+            assert!(p.toggle_cell(event, PresentationChannel::Sound));
+            assert!(!p.allows_sound(event, false));
+            for other in [ChatMessage, AchievementUnlocked, ScreenshotSaved, DownloadComplete] {
+                if other != event { assert!(p.allows_sound(other, false)); }
+            }
+            p.do_not_disturb = true;
+            for c in NotificationCategory::ALL { assert!(!p.allows_sound(c, false)); }
+        }
+        assert!(FeedbackPriority::CriticalFailure > FeedbackPriority::OperationResult);
+        assert!(FeedbackPriority::OperationResult.survives_quiet());
+        assert!(!FeedbackPriority::Routine.survives_quiet());
     }
 
     #[test]
