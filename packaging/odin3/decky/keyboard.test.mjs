@@ -4,6 +4,8 @@ import {getEventListeners} from "node:events";
 import {afterEach, beforeEach, test} from "node:test";
 import {cancelWebKeyboard, finishWebKeyboard, requestWebKeyboard} from "./keyboard.js";
 import {configure} from "./ui/runtime.js";
+import {commitControlledValue} from "./ui/keyboard_input.js";
+import {change as focusChange} from "./ui/focus.js";
 
 const packets = [];
 const observers = new Set();
@@ -95,7 +97,7 @@ test("posts a UTF-16 selection and applies the matching Rust reply once", () => 
   const field = new Field();
   const id = open(field);
   assert.deepEqual(packets, [{type: "keyboard", id, value: "A😀中", secret: false,
-    selectionStart: 1, selectionEnd: 3, maxLength: -1, inputType: "text"}]);
+    selectionStart: 1, selectionEnd: 3, maxLength: -1, inputType: "text", domAckVersion: 1}]);
   const reply = {id, value: "A游戏中", caret: 3};
   const changes = [];
   const apply = value => { changes.push(value); field.value = value; field.dispatchEvent(new Event("input")); };
@@ -114,7 +116,7 @@ test("password and protected fields use masked entry without reading existing va
     Object.defineProperty(field, "value", {get: () => assert.fail("read protected value")});
     const id = open(field);
     assert.deepEqual(packets.at(-1), {type: "keyboard", id, value: "", secret: true,
-      selectionStart: 0, selectionEnd: 0, maxLength: -1, inputType: "password"});
+      selectionStart: 0, selectionEnd: 0, maxLength: -1, inputType: "password", domAckVersion: 1});
     const changes = [];
     finishWebKeyboard({id, value: "s3cr3t", caret: 6}, v => changes.push(v));
     assert.deepEqual(changes, ["s3cr3t"]);
@@ -223,7 +225,7 @@ test("unchanged Store-style renders leave the same OSK request open", () => {
       observer.deliver();
       assert.deepEqual(packets.at(-1), {
         type: "keyboard", id, value: field.value, secret: false,
-        selectionStart: 1, selectionEnd: 3, maxLength: -1, inputType: type === "search" ? "search" : "text",
+        selectionStart: 1, selectionEnd: 3, maxLength: -1, inputType: type === "search" ? "search" : "text", domAckVersion: 1,
       });
     }
     finishWebKeyboard({id, value: "result", caret: 6}, text => { field.value = text; });
@@ -376,7 +378,7 @@ test("HTML5 url, email, number and tel inputs are admitted with null-selection a
     const id = open(field);
     assert.deepEqual(packets.at(-1), {
       type: "keyboard", id, secret: false, value: initial,
-      selectionStart: 0, selectionEnd: initial.length, maxLength: -1, inputType: "text",
+      selectionStart: 0, selectionEnd: initial.length, maxLength: -1, inputType: "text", domAckVersion: 1,
     });
     const applied = [];
     finishWebKeyboard({id, value: updated, caret: updated.length}, v => { applied.push(v); field.value = v; });
@@ -568,5 +570,144 @@ test("reopening the keyboard or detaching the input during keydown aborts follow
     finishWebKeyboard({id, value: "go", caret: 2}, value => { field.value = value; });
     assert.deepEqual(log, ["keydown"], action);
     cancelWebKeyboard();
+  }
+});
+
+// W13 isolated mock: same production controlled setter and UTF-16 readback.
+const compoundReply = (id, attempt, value = "A😀中!", caret = value.length) =>
+  ({id, domAckAttempt: attempt, value, caret, submit: false});
+const ackPacket = (id, attempt, accepted) =>
+  ({type: "keyboard", id, domAckAttempt: attempt, domAccepted: accepted});
+function applied(value, field, opts) {
+  assert.equal(opts.domAck, true);
+  assert.ok(opts.stillOwned());
+  if (opts.verifyOnly) return {committed: true, domMatched: field.value === value, ownerMatched: true};
+  const result = commitControlledValue(field, value, {caret: opts.caret, secret: false});
+  return {...result, ownerMatched: opts.stillOwned()};
+}
+test("compound transaction reads exact UTF-16 value and caret, emits one ACK, never Enter or duplicate writes", () => {
+  const field = new Field(), id = open(field);
+  const log = [];
+  field.form = {requestSubmit: () => assert.fail("implicit submit")};
+  for (const event of ["input","change","keydown","keypress","keyup","search"]) {
+    field.addEventListener(event, e => log.push(e.type));
+  }
+  finishWebKeyboard(compoundReply(id, 1), applied);
+  assert.deepEqual(packets.at(-1), ackPacket(id, 1, true));
+  assert.deepEqual([field.value, field.selectionStart, field.selectionEnd], ["A😀中!", 5, 5]);
+  assert.deepEqual(log, ["input","change"]);
+  finishWebKeyboard(compoundReply(id, 1), () => assert.fail("replayed ticket"));
+  finishWebKeyboard({id, value:"x", caret:1}, () => assert.fail("scalar bypass"));
+  finishWebKeyboard(compoundReply(id, 2), applied); // ACK loss: explicit higher ticket, verifyOnly
+  assert.deepEqual(packets.at(-1), ackPacket(id, 2, true));
+  assert.deepEqual(log, ["input","change"]);
+  assert.equal(packets.filter(p => p.domAckAttempt === 1).length, 1);
+});
+test("controlled rejection, wrong caret, throw and explicit retry keep the same nonsecret owner", () => {
+  const field = new Field(), id = open(field);
+  finishWebKeyboard(compoundReply(id, 1), (value, node, opts) => {
+    const original = node.value;
+    node.addEventListener("input", () => { node.value = original; }, {once:true});
+    return applied(value,node,opts);
+  });
+  assert.deepEqual(packets.at(-1), ackPacket(id, 1, false));
+  finishWebKeyboard(compoundReply(id, 2), (value,node,opts) => {
+    const result=applied(value,node,opts); node.selectionEnd=1; return result;
+  });
+  assert.deepEqual(packets.at(-1), ackPacket(id, 2, false));
+  finishWebKeyboard(compoundReply(id, 3), () => {throw new Error("rejected")});
+  assert.deepEqual(packets.at(-1), ackPacket(id, 3, false));
+  finishWebKeyboard(compoundReply(id, 4), applied);
+  assert.deepEqual(packets.at(-1), ackPacket(id, 4, true));
+  assert.equal(packets.filter(p => p.cancel).length,0);
+});
+test("unsafe tickets and split surrogates fail closed; protected compound is never read or written", () => {
+  const field=new Field(), id=open(field);
+  const no=()=>assert.fail("invalid ticket wrote");
+  finishWebKeyboard({...compoundReply(id,1),domAckAttempt:1.5},no);
+  finishWebKeyboard(compoundReply(id,1,"A😀",2),no);
+  assert.deepEqual(packets.at(-1),ackPacket(id,1,false));
+  finishWebKeyboard({...compoundReply(id,2),submit:true},no);
+  assert.deepEqual(packets.at(-1),ackPacket(id,2,false));
+  finishWebKeyboard({...compoundReply(id,3),domAccepted:true},no);
+  assert.deepEqual(packets.at(-1),ackPacket(id,3,false));
+  const secret=Object.assign(new Field(),{type:"password"});
+  Object.defineProperty(secret,"value",{get:()=>assert.fail("secret read")});
+  const sid=open(secret);
+  finishWebKeyboard(compoundReply(sid,4),no);
+  assert.deepEqual(packets.at(-1),ackPacket(sid,4,false));
+});
+test("blur, reentrant editor and unexpected nested input cannot ACK or touch successor", () => {
+  for (const kind of ["blur","reopen","nested","replace","owner"]) {
+    const field=new Field(), id=open(field), next=new Field();
+    finishWebKeyboard(compoundReply(id,1),(value,node,opts)=>{
+      if (kind==="blur") field.dispatchEvent(new Event("blur"));
+      if (kind==="reopen") open(next);
+      if (kind==="nested") {
+        field.dispatchEvent(new Event("input"));
+        field.dispatchEvent(new Event("input"));
+      }
+      if (kind==="replace") { field.isConnected=false; }
+      return {committed:true,domMatched:true,ownerMatched:kind!=="owner"};
+    });
+    assert.ok(packets.some(p=>p.id===id && p.domAckAttempt===1 && p.domAccepted===false));
+    assert.ok(!packets.some(p=>p.id===id && p.domAccepted===true));
+    if (kind==="reopen") {
+      const nid=packets.findLast(p=>p.type==="keyboard" && p.domAckVersion===1).id;
+      finishWebKeyboard(compoundReply(nid,2),applied);
+      assert.deepEqual(packets.at(-1),ackPacket(nid,2,true));
+    }
+  }
+});
+test("lost bridge ACK retains exact observed baseline for explicit higher ticket without duplicate input", () => {
+  const field=new Field(), id=open(field), bridge=window.webkit.messageHandlers.aurora;
+  let inputs=0;
+  field.addEventListener("input",()=>inputs++);
+  const sender=bridge.postMessage;
+  bridge.postMessage=()=>{throw new Error("ACK transport lost")};
+  finishWebKeyboard(compoundReply(id,1),applied);
+  bridge.postMessage=sender;
+  finishWebKeyboard(compoundReply(id,1),()=>assert.fail("replay after transport loss"));
+  finishWebKeyboard(compoundReply(id,2),applied);
+  assert.equal(inputs,1);
+  assert.deepEqual(packets.at(-1),ackPacket(id,2,true));
+});
+
+test("actual focus.change uses current scope, guarded flushSync, exact UTF16 readback and no Enter", () => {
+  const field = new Field(), root={contains:n=>n===field}, log=[];
+  document.querySelector=()=>root;
+  document.activeElement=field;
+  for (const kind of ["input","change","keydown","keypress","keyup","search"]) {
+    field.addEventListener(kind,()=>log.push(kind));
+  }
+  const id=open(field);
+  finishWebKeyboard(compoundReply(id,1),focusChange);
+  assert.deepEqual(packets.at(-1),ackPacket(id,1,true));
+  assert.deepEqual([field.value,field.selectionStart,field.selectionEnd],["A😀中!",5,5]);
+  assert.deepEqual(log,["input","change"]);
+  finishWebKeyboard(compoundReply(id,2),focusChange);
+  assert.deepEqual(packets.at(-1),ackPacket(id,2,true));
+  assert.deepEqual(log,["input","change"]);
+});
+test("actual focus.change aborts second event and post-read after scope replacement or secret reclassification", () => {
+  for(const kind of ["scope","secret"]) {
+    const field = new Field(), root={contains:n=>n===field};
+    document.querySelector=()=>root;
+    document.activeElement=field;
+    let lateReads=0, changes=0;
+    field.addEventListener("change",()=>changes++);
+    field.addEventListener("input",()=>{
+      if(kind==="scope") document.querySelector=()=>({contains:()=>false});
+      else {
+        field.type="password";
+        Object.defineProperty(field,"value",{configurable:true,get(){lateReads++;throw Error("private")}});
+      }
+    });
+    const id=open(field);
+    finishWebKeyboard(compoundReply(id,1),focusChange);
+    assert.ok(packets.some(p=>p.id===id&&p.domAckAttempt===1&&p.domAccepted===false));
+    assert.ok(!packets.some(p=>p.id===id&&p.domAccepted===true));
+    assert.equal(changes,0);
+    assert.equal(lateReads,0);
   }
 });

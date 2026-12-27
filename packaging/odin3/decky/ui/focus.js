@@ -444,23 +444,59 @@ export function clearInput(node) {
 }
 export function change(text, pendingNode = null, opts = {}) {
   const editingNode = editing;
-  editing = null;
-  if (!visible || readOnly || typeof text !== "string") return;
-  const focused = currentFocus();
-  if (!focused) return;
+  const compound = opts?.domAck === true;
+  if (!compound) editing = null;
+  const reject = {committed: false, domMatched: false, ownerMatched: false};
+  if (!visible || readOnly || typeof text !== "string") return reject;
+  const root = scope();
+  const focused = currentFocus(root);
+  if (!focused) return reject;
   const node = resolveCommitTarget(
     pendingNode ?? editingNode,
     editingNode,
     focused,
-    candidate => Boolean(scope()?.contains(candidate) && usable(candidate) && !candidate.readOnly),
+    candidate => Boolean(root?.contains(candidate) && usable(candidate) && !candidate.readOnly),
   );
-  if (!node) return;
-  commitControlledValue(node, text, {
+  if (!node) return reject;
+  if (!compound) return commitControlledValue(node, text, {
     caret: opts?.caret ?? null,
     secret: Boolean(opts?.secret),
     flushSync,
     onDirty: dirty,
   });
+
+  // The pending keyboard owns the observer, original value and exact node.
+  // Keep the editing reference on rejection; never clear a reentrant editor.
+  const owned = () => visible && !readOnly && root === scope() && root?.contains(node) &&
+    currentFocus(root) === node && usable(node) && !node.readOnly &&
+    (editing == null || editing === editingNode || editing === node) &&
+    typeof opts.stillOwned === "function" && opts.stillOwned();
+  if (!owned() || opts.secret) return reject;
+  if (opts.verifyOnly === true) return {committed: true, domMatched: node.value === text,
+    ownerMatched: owned()};
+  const verify = () => { if (!owned()) throw new Error("keyboard owner changed"); };
+  const guardedFlush = operation => {
+    verify();
+    const result = flushSync(operation);
+    verify();
+    return result;
+  };
+  let result;
+  try {
+    // Commit the input first. If that callback revoked the field or changed
+    // scope/security, do not deliver a second change event or read its value.
+    result = commitControlledValue(node, text, {
+      caret: opts.caret, secret: false, dispatchChange: false,
+      flushSync: guardedFlush, onDirty: () => { verify(); dirty(); verify(); },
+    });
+    if (!owned()) return reject;
+    if (result.committed && result.domMatched) {
+      guardedFlush(() => node.dispatchEvent(new Event("change", {bubbles: true})));
+    }
+  } catch {
+    return {...reject, ownerMatched: Boolean(owned())};
+  }
+  return {...result, ownerMatched: Boolean(owned())};
 }
 
 function dispatch(node, key) {

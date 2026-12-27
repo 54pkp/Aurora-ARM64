@@ -890,6 +890,11 @@ impl Host {
         self.editor.is_open()
     }
 
+    // ACK-shaped packets are never a new keyboard request, even when malformed.
+    fn keyboard_dom_ack(v: &Value) -> bool {
+        v.get("domAckAttempt").is_some() || v.get("domAccepted").is_some()
+    }
+
     pub(super) fn has_pending_keyboard_notice(&mut self) -> bool {
         if self.failure.is_some() {
             return false;
@@ -899,7 +904,7 @@ impl Host {
         }
         self.pending_notices
             .iter()
-            .any(|n| matches!(n, Notice::Keyboard(v) if v["cancel"] != true))
+            .any(|n| matches!(n, Notice::Keyboard(v) if v["cancel"] != true && !Self::keyboard_dom_ack(v)))
     }
 
     pub(super) fn take_web_close_reason(&mut self) -> Option<CloseReason> {
@@ -1051,6 +1056,24 @@ impl Host {
         }
     }
     fn keyboard_request(&mut self, v: Value) {
+        // The runtime has already authenticated this Host/document. Never take
+        // a new gesture, open an editor, or send a scalar fallback for an ACK.
+        if Self::keyboard_dom_ack(&v) {
+            if !self.read_only && !self.paused && self.failure.is_none()
+                && self.reviews.is_empty() && self.focused_review.is_none()
+                && self.loopback_view.is_none()
+            {
+                let was_open = self.editing();
+                // WebInput owns the exact current id/attempt/deadline. A false,
+                // stale, malformed or unsolicited receipt cannot close it.
+                let _ = self.editor.message(&v);
+                if was_open && !self.editing() {
+                    self.last_web_close = Some(CloseReason::Commit);
+                    self.keys.clear();
+                }
+            }
+            return;
+        }
         if v["cancel"] == true
             || (!self.read_only
                 && self.reviews.is_empty()
@@ -3398,6 +3421,79 @@ mod tests {
             assert!(h.input(Press::B));
             assert!(matches!(input.try_recv(), Ok(Action::Decide(got, false)) if got == id));
         }
+    }
+
+    #[test]
+    fn w13_dom_ack_shapes_never_open_consume_gesture_or_revoke_a_new_field() {
+        let (mut h, events, mut input) = harness();
+        let fake = json!({"type":"keyboard","id":105,"domAckAttempt":1,"domAccepted":true});
+        let malformed = json!({"type":"keyboard","id":106,"domAckAttempt":null,"cancel":true});
+        h.gesture = Some(Instant::now());
+        let gesture = h.gesture;
+        assert!(events.try_send(Notice::Keyboard(fake.clone())).is_ok());
+        assert!(events.try_send(Notice::Keyboard(malformed.clone())).is_ok());
+        assert!(!h.has_pending_keyboard_notice());
+        for _ in 0..2 {
+            let Some(Notice::Keyboard(v)) = h.pending_notices.pop_front() else { panic!() };
+            h.keyboard_request(v);
+        }
+        assert_eq!(h.gesture, gesture);
+        assert!(!h.editing() && h.take_web_close_reason().is_none() && input.try_recv().is_err());
+        h.keyboard_request(json!({"type":"keyboard","id":107,"secret":false,
+            "value":"","domAckVersion":1,"inputType":"text"}));
+        assert!(h.editing());
+        h.keys.push(Press::X);
+        h.gesture = Some(Instant::now());
+        let gesture = h.gesture;
+        h.keyboard_request(fake);
+        h.keyboard_request(json!({"type":"keyboard","id":107,"domAckAttempt":1,"domAccepted":true}));
+        h.keyboard_request(malformed);
+        assert!(h.editing() && h.take_web_close_reason().is_none());
+        assert_eq!(h.gesture, gesture);
+        assert_eq!(h.keys, vec![Press::X]);
+        assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn w13_dom_ack_commit_only_after_current_ticket_acceptance() {
+        let (mut h, _events, mut input) = harness();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut now = 0.0;
+        let mut frame = |h: &mut Host, keys: &[Press], events: Vec<egui::Event>| {
+            now += 0.32;
+            h.keys.extend_from_slice(keys);
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+            }, |ui| h.keyboard(ui, screen, 0.72, &Theme::default(), now, true)).textures_delta.clear();
+        };
+        h.gesture = Some(Instant::now());
+        h.keyboard_request(json!({"type":"keyboard","id":7,"secret":false,
+            "value":"","domAckVersion":1,"inputType":"text"}));
+        frame(&mut h, &[], vec![]);
+        frame(&mut h, &[], vec![egui::Event::Ime(egui::ImeEvent::Commit("😀中".into()))]);
+        frame(&mut h, &[Press::Rt], vec![]);
+        let Ok(Action::Page(first)) = input.try_recv() else { panic!("missing compound write") };
+        assert_eq!(first["action"], "input");
+        assert_eq!(first["data"]["id"], 7);
+        assert_eq!(first["data"]["value"], "😀中");
+        assert_eq!(first["data"]["caret"], 3);
+        assert_eq!(first["data"]["submit"], false);
+        let attempt = first["data"]["domAckAttempt"].as_u64().unwrap();
+        assert!(h.editing() && h.take_web_close_reason().is_none());
+        h.keyboard_request(json!({"type":"keyboard","id":7,"domAckAttempt":attempt,"domAccepted":false}));
+        assert!(h.editing() && h.take_web_close_reason().is_none());
+        frame(&mut h, &[], vec![]);
+        frame(&mut h, &[Press::Rt], vec![]);
+        let Ok(Action::Page(second)) = input.try_recv() else { panic!("missing retry") };
+        let next = second["data"]["domAckAttempt"].as_u64().unwrap();
+        assert!(next > attempt && second["data"]["value"] == "😀中");
+        h.keyboard_request(json!({"type":"keyboard","id":7,"domAckAttempt":attempt,"domAccepted":true}));
+        assert!(h.editing() && h.take_web_close_reason().is_none());
+        h.keyboard_request(json!({"type":"keyboard","id":7,"domAckAttempt":next,"domAccepted":true}));
+        assert!(!h.editing());
+        assert!(matches!(h.take_web_close_reason(), Some(CloseReason::Commit)));
+        assert!(input.try_recv().is_err());
     }
 
     #[test]

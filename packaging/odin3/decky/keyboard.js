@@ -69,16 +69,30 @@ export function requestWebKeyboard(node) {
   const id = ++serial;
   const identity = captureInputIdentity(node, secret);
   const events = new AbortController();
-  const revoke = () => { if (pending?.id === id) cancelWebKeyboard(); };
+  const revoke = () => { if (pending === edit) cancelWebKeyboard(); };
   const observer = new MutationObserver(records => {
-    if (pending?.id !== id) return;
-    if (isInvalidatedMutationBatch(records, pending.identity) || !eligible(node) || isSecret(node) !== secret ||
-        (!secret && node.value !== value)) revoke();
+    if (pending !== edit) return;
+    if (isInvalidatedMutationBatch(records, edit.identity) || !eligible(node) || isSecret(node) !== secret ||
+        (!secret && !edit.applying && node.value !== edit.value)) revoke();
   });
-  pending = {id, node, secret, identity, value: secret ? null : value, events, observer};
+  const edit = {id, node, secret, identity, value: secret ? null : value, events, observer,
+    lastAttempt: 0, applying: null, invalidated: false, appliedCaret: null};
+  // Native/user input, extra synthetic events, blur and owner changes still
+  // revoke. Only the one input/change emitted by this synchronous write is
+  // exempt; a nested input of the same type consumes no extra allowance.
+  const observeEdit = event => {
+    if (pending !== edit) return;
+    if (edit.applying && event.isTrusted === false && event.target === node &&
+        edit.applying.delete(event.type)) return;
+    revoke();
+  };
+  pending = edit;
   try {
-    for (const name of ["blur", "aurora-blur", "input", "change"]) {
+    for (const name of ["blur", "aurora-blur"]) {
       node.addEventListener(name, revoke, {signal: events.signal});
+    }
+    for (const name of ["input", "change"]) {
+      node.addEventListener(name, observeEdit, {capture: true, signal: events.signal});
     }
     window.addEventListener("pagehide", revoke, {signal: events.signal});
     observer.observe(document.body, {subtree: true, childList: true, attributes: true,
@@ -90,7 +104,7 @@ export function requestWebKeyboard(node) {
       observer.observe(node, {attributeOldValue: true, attributeFilter: ["type", "name"]});
     }
     send({type: "keyboard", id, secret, value, selectionStart, selectionEnd, maxLength,
-      inputType: secret ? "password" : node.type === "search" ? "search" : "text"});
+      inputType: secret ? "password" : node.type === "search" ? "search" : "text", domAckVersion: 1});
     return true;
   } catch {
     if (pending?.id === id) detach();
@@ -183,8 +197,102 @@ function dispatchEnterSubmit(node) {
   }
 }
 
+// Only real, non-secret, still-owned DOM can accept a compound write.
+// Snapshot/mutation checks are repeated without reading a newly secret value.
+function ownsCompound(edit) {
+  if (pending !== edit || edit.invalidated || edit.secret) return false;
+  try {
+    if (isInvalidatedMutationBatch(edit.observer.takeRecords(), edit.identity) ||
+        !eligible(edit.node) || isSecret(edit.node)) {
+      edit.invalidated = true;
+      return false;
+    }
+    return true;
+  } catch {
+    edit.invalidated = true;
+    return false;
+  }
+}
+
+function finishCompound(reply, change, edit) {
+  const {id, node} = edit;
+  const attempt = reply.domAckAttempt;
+  // A single monotonic valid ticket is consumed BEFORE any DOM callback.
+  // No malformed/stale/duplicate/recursive packet ever falls into legacy Enter.
+  if (!Number.isSafeInteger(attempt) || attempt <= edit.lastAttempt || attempt < 1 || edit.applying) return;
+  edit.lastAttempt = attempt;
+  const ack = accepted => {
+    try { send({type: "keyboard", id, domAckAttempt: attempt, domAccepted: accepted}); } catch {}
+  };
+  const revoke = () => { if (pending === edit) cancelWebKeyboard(); };
+  if (edit.secret) { ack(false); return; }
+  try {
+    if (!ownsCompound(edit) || node.value !== edit.value) { ack(false); revoke(); return; }
+  } catch { ack(false); revoke(); return; }
+  const {value, caret} = reply;
+  if (Object.hasOwn(reply, "cancel") || Object.hasOwn(reply, "domAccepted") || reply.submit !== false ||
+      !isSafeSingleLineText(value) || (node.maxLength >= 0 && value.length > node.maxLength) ||
+      !isUtf16Boundary(value, caret)) {
+    ack(false);
+    return;
+  }
+
+  let result, applied = false;
+  // If an earlier positive reply was lost/timed out, a new explicit ticket
+  // can verify the already-applied exact text/caret without another input event.
+  let verifyOnly = false;
+  try {
+    verifyOnly = edit.appliedCaret === caret && edit.value === value &&
+      node.selectionStart === caret && node.selectionEnd === caret;
+  } catch { ack(false); return; }
+  edit.applying = new Set(verifyOnly ? [] : ["input", "change"]);
+  try {
+    result = change(value, node, {caret, secret: false, domAck: true, verifyOnly,
+      stillOwned: () => ownsCompound(edit)});
+    if (ownsCompound(edit) && result?.ownerMatched === true &&
+        result?.committed === true && result?.domMatched === true &&
+        node.value === value && node.selectionStart === caret && node.selectionEnd === caret) {
+      applied = true;
+    }
+  } catch {
+    // A throwing or rejected setter is never an acknowledgement.
+  } finally {
+    edit.applying = null;
+  }
+  const owned = ownsCompound(edit);
+  if (owned && result?.ownerMatched !== false) {
+    // Read only the exact nonsensitive owner after our synchronous callback.
+    // If React rejects or normalizes the value, keep the actually observed
+    // baseline for a later explicit retry; never send that text back.
+    try {
+      const observed = node.value;
+      if (!isSafeSingleLineText(observed) || (node.maxLength >= 0 && observed.length > node.maxLength)) {
+        applied = false;
+        edit.invalidated = true;
+      } else {
+        edit.value = observed;
+        edit.appliedCaret = applied ? caret : null;
+      }
+    } catch { applied = false; edit.invalidated = true; }
+  } else {
+    applied = false;
+  }
+  ack(applied);
+  if ((!owned || edit.invalidated || result?.ownerMatched === false) && pending === edit) revoke();
+  // Keep this exact owner until normal revoke/cancel/reopen. There is no
+  // host-to-JS receipt-of-receipt: even a posted ACK can time out at the host.
+  // A higher explicit attempt verifies an already applied value, not a replay.
+}
+
 export function finishWebKeyboard(reply, change) {
   if (!pending || reply?.id !== pending.id) return;
+  if (Object.hasOwn(reply, "domAckAttempt") || Object.hasOwn(reply, "domAccepted")) {
+    finishCompound(reply, change, pending);
+    return;
+  }
+  // Once a compound transaction was attempted, only another same-owner
+  // acknowledged transaction or explicit cancel may touch it.
+  if (pending.lastAttempt > 0 && reply.cancel !== true) return;
   // Consume before firing any event. A React callback can open a new editor.
   const stale = isInvalidatedMutationBatch(pending.observer.takeRecords(), pending.identity);
   const {node, secret, value: original} = detach();
