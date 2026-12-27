@@ -1254,22 +1254,24 @@ fn voice_call_allowed(scope: VoiceCallScope, owner: SteamId, op: &VoiceOp) -> bo
 // reuse old audio/media callbacks or an incoming caller across reconnection.
 struct VoiceTransport {
     floor: u64,
-    actor: Option<(login_events::LoginEvents, crate::voice::Voice)>,
+    actor: Option<(login_events::LoginEvents, crate::voice::Voice, crate::chat_groups::ActiveGroups)>,
+    friends_ready: bool,
     offline_events: Option<login_events::LoginEvents>,
     sink: Sink,
 }
 
 impl VoiceTransport {
     fn new(sink: &Sink) -> Self {
-        Self { floor: voice_order(), actor: None, offline_events: Some(login_events::LoginEvents::new(sink)), sink: sink.clone() }
+        Self { floor: voice_order(), actor: None, friends_ready: false, offline_events: Some(login_events::LoginEvents::new(sink)), sink: sink.clone() }
     }
 
     fn retire(&mut self) {
         self.floor = voice_order();
+        self.friends_ready = false;
         // Offline enumeration can also complete asynchronously; revoke it
         // before rebinding, just like the online actor's callbacks.
         self.offline_events = None;
-        if let Some((events, actor)) = self.actor.take() {
+        if let Some((events, actor, groups)) = self.actor.take() {
             // Cut old state before announcing the next login, or allowing any
             // late async device/RPC response to enqueue.
             drop(events);
@@ -1277,29 +1279,38 @@ impl VoiceTransport {
             // invalidate the epoch, stop capture, purge pending encoded data,
             // then arrange async protocol shutdown. Drop alone is insufficient.
             actor.disconnected();
+            groups.retire();
             drop(actor);
         }
         self.offline_events = Some(login_events::LoginEvents::new(&self.sink));
     }
 
-    fn bind(&mut self, conn: Connection, me: SteamId, sink: &Sink) {
+    fn bind(&mut self, conn: Connection, me: SteamId, groups: crate::chat_groups::ActiveGroups, sink: &Sink) {
         self.retire();
-        if me == 0 { return; }
+        if me == 0 { groups.retire(); return; }
         let events = login_events::LoginEvents::new(sink);
         let actor = crate::voice::Voice::spawn(events.chat.clone());
-        actor.set_connection(conn, me);
-        self.actor = Some((events, actor));
+        if actor.set_connection(conn, me).is_none() { groups.retire(); return; }
+        // The actor receives membership from this exact authenticated transport.
+        actor.set_groups(groups.clone());
+        self.actor = Some((events, actor, groups));
+    }
+
+    fn revoke_friend(&self, friend: SteamId) {
+        if let Some((_, actor, _)) = &self.actor {
+            actor.revoke_friend(friend);
+        }
     }
 
     fn route(&self, name: &str, packet: &Packet, may_ring: impl Fn(SteamId) -> bool) -> bool {
-        self.actor.as_ref().is_some_and(|(_, actor)| actor.route(name, packet, may_ring))
+        self.actor.as_ref().is_some_and(|(_, actor, _)| actor.route(name, packet, may_ring))
     }
 
     fn dispatch(&self, command: Command, stamp: Option<u64>, owner: SteamId, live: bool, sink: &Sink) {
         if !voice_fresh(stamp, self.floor, owner) {
             return; // Old commands cannot even report errors into the new account.
         }
-        let Some((_, actor)) = self.actor.as_ref().filter(|_| live) else {
+        let Some((_, actor, _)) = self.actor.as_ref().filter(|_| live) else {
             match command {
                 Command::Voice(op) => {
                     if let Some(events) = &self.offline_events {
@@ -6514,6 +6525,7 @@ async fn online(
                 Some(c @ (Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
                     | Command::LoginPassword { .. } | Command::StartOffline { .. })) => {
                     st.voice.retire();
+                    st.active_groups.retire();
                     if !matches!(c, Command::LogOut | Command::CancelLogin) {
                         *next_login = Some(c);
                     }
@@ -6538,6 +6550,7 @@ async fn online(
                 }
                 Some(Command::GoOffline) => {
                     st.voice.retire();
+                    st.active_groups.retire();
                     reconnecting = None;
                     st.from_offline = false;
                     retry_at = None;
@@ -6570,7 +6583,7 @@ async fn online(
                     // replacement for V3's current session/call/incoming check.
                     if let Command::VoiceSessionScoped(_, VoiceOp::CallFriend(friend) | VoiceOp::Accept(friend) | VoiceOp::Decline(friend)) = &cmd {
                         if live && voice_fresh(voice_stamp, st.voice.floor, st.me)
-                            && (*friend == 0 || *friend == st.me || st.friends.get(friend) != Some(&Relationship::Friend)) {
+                            && (!st.voice.friends_ready || *friend == 0 || *friend == st.me || st.friends.get(friend) != Some(&Relationship::Friend)) {
                             voice_rejected(sink, "Voice is available only with current friends.");
                             continue;
                         }
@@ -8669,6 +8682,8 @@ impl Online {
             }
             emsg::CLIENT_FRIENDS_LIST => {
                 let list: CMsgClientFriendsList = p.body()?;
+                let prior_voice_friends: Vec<_> = self.friends.iter()
+                    .filter_map(|(id, rel)| (*rel == Relationship::Friend).then_some(*id)).collect();
                 if !list.bincremental() {
                     self.friends.clear();
                 }
@@ -8688,6 +8703,16 @@ impl Online {
                             new_ids.push(id);
                         }
                         self.friends.insert(id, rel);
+                    }
+                }
+                // Only an authenticated complete list authorizes voice; cached
+                // friends from a previous transport never authorize a new call.
+                if self.live_social() && !list.bincremental() {
+                    self.voice.friends_ready = true;
+                }
+                for id in prior_voice_friends {
+                    if self.friends.get(&id) != Some(&Relationship::Friend) {
+                        self.voice.revoke_friend(id);
                     }
                 }
                 sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
@@ -8934,7 +8959,7 @@ impl Online {
                         sink(Event::FriendMessagesAcked { friend, timestamp: n.timestamp() });
                     }
                 } else if self.live_social() && self.voice.route(&name, &p, |from| {
-                    from != 0 && from != self.me && self.friends.get(&from) == Some(&Relationship::Friend)
+                    self.voice.friends_ready && from != 0 && from != self.me && self.friends.get(&from) == Some(&Relationship::Friend)
                         && !matches!(self.persona_state, PersonaState::Invisible | PersonaState::Busy | PersonaState::Offline)
                 }) {
                     // V3 recognizes exact methods, including the room rejoin notification.
@@ -11916,6 +11941,7 @@ impl Online {
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
         self.voice.retire();
+        self.active_groups.retire();
         self.web = Default::default();
         self.sale_rules.clear();
         self.sale_assets.clear();
@@ -12024,8 +12050,13 @@ impl Online {
     /// and notifications. Steam sends licenses, friends and personas itself.
     fn connected(&mut self, sink: &Sink) {
         // A new actual login/CM connection, never a resumption of the old call.
+        self.active_groups.retire();
+        self.active_groups = Default::default();
         if self.live_social() {
-            self.voice.bind(self.conn.clone(), self.me, sink);
+            self.voice.bind(self.conn.clone(), self.me, self.active_groups.clone(), sink);
+        } else {
+            self.voice.retire();
+            self.active_groups.retire();
         }
         self.cart.connected(sink);
         self.inventory_writes.ready(self.me, sink);

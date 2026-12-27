@@ -24,6 +24,7 @@ struct GroupSubscriptions {
     interested: BTreeSet<GroupChatId>,
     voice_rooms: BTreeMap<GroupChatId, BTreeMap<ChatRoomId, u64>>,
     revision: u64,
+    retired: bool,
 }
 
 impl Default for ActiveGroups {
@@ -40,11 +41,24 @@ impl ActiveGroups {
     }
 
     pub(crate) fn voice_room_lease(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
-        self.state.lock().unwrap().voice_rooms.get(&group)?.get(&room).copied()
+        let state = self.state.lock().unwrap();
+        if state.retired { return None; }
+        state.voice_rooms.get(&group)?.get(&room).copied()
     }
 
     pub(crate) fn watch_voice_rooms(&self) -> tokio::sync::watch::Receiver<()> {
         self.changed.subscribe()
+    }
+
+    /// Closing an authenticated registry is permanent. An old in-flight
+    /// roster reply or clone must never grant membership to a new transport.
+    pub(crate) fn retire(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.retired { return; }
+        state.retired = true;
+        state.interested.clear();
+        state.voice_rooms.clear();
+        self.changed.send_modify(|_| {});
     }
 
     fn snapshot_revision(&self) -> u64 {
@@ -95,6 +109,7 @@ fn voice_room_leases(
 
 fn active_snapshot(active: &ActiveGroups, extra: Option<GroupChatId>) -> Vec<GroupChatId> {
     let mut guard = active.state.lock().unwrap();
+    if guard.retired { return Vec::new(); }
     if let Some(id) = extra.filter(|id| *id != 0) {
         guard.interested.insert(id);
     }
@@ -103,7 +118,7 @@ fn active_snapshot(active: &ActiveGroups, extra: Option<GroupChatId>) -> Vec<Gro
 
 fn replace_active(active: &ActiveGroups, revision: u64, groups: &[ChatGroup]) -> bool {
     let mut guard = active.state.lock().unwrap();
-    if revision != guard.revision {
+    if guard.retired || revision != guard.revision {
         return false;
     }
     guard.interested = groups.iter().map(|g| g.id).filter(|id| *id != 0).collect();
@@ -1260,6 +1275,31 @@ mod tests {
         let new = active.snapshot_revision();
         assert!(replace_active(&active, new, &[group]));
         assert_ne!(active.voice_room_lease(7, 8), Some(original_lease));
+    }
+
+    #[test]
+    fn ui_w08_retired_voice_registry_cannot_restore_membership() {
+        let old = ActiveGroups::default();
+        let late = old.clone();
+        let room = ChatRoomChannel { id: 8, voice_allowed: true, ..Default::default() };
+        let group = ChatGroup { id: 7, rooms: vec![room.clone()], ..Default::default() };
+        assert!(replace_active(&old, old.snapshot_revision(), &[group.clone()]));
+        assert!(late.allows_voice(7, 8));
+        let pending = late.snapshot_revision();
+        let mut changed = old.watch_voice_rooms();
+        old.retire();
+        assert!(changed.has_changed().unwrap());
+        assert!(!late.allows_voice(7, 8));
+        assert!(!replace_active(&late, pending, &[group.clone()]));
+        assert!(!replace_active(&late, late.snapshot_revision(), &[group.clone()]));
+        assert!(active_snapshot(&late, Some(7)).is_empty());
+        late.update_voice_rooms(7, &[room]);
+        assert!(!late.allows_voice(7, 8));
+        let current = ActiveGroups::default();
+        assert!(!current.allows_voice(7, 8));
+        assert!(replace_active(&current, current.snapshot_revision(), &[group]));
+        assert!(current.allows_voice(7, 8));
+        assert!(!late.allows_voice(7, 8));
     }
 
     #[test]
