@@ -1686,6 +1686,7 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
     for case in [Case::Position, Case::Theme] {
         let ctx = egui::Context::default();
         let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
+        super::super::paint::set_reduced_motion_ctx(&ctx, false);
         set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockBottom, |_| {});
         let (root, title, choices, from, to, direction) = match case {
             Case::Position => (
@@ -1699,13 +1700,18 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
         };
 
         let mut osk_writes = Vec::new();
+        let mut now = 0.0;
         let mut frame = |bp: &mut BigPicture, key: Option<egui::Key>, open: bool, visible: bool| {
+            // Run real UI frames with a deterministic clock. Exact full-strength
+            // shape assertions below describe the settled picker pose, not
+            // the entrance/moving focus animation's inset and opacity.
+            now += 0.2;
             let mut footer = false;
             let events = key.into_iter().flat_map(|key| [true, false].map(|pressed| egui::Event::Key {
                 key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
             })).collect();
             let mut out = ctx.run_ui(
-                egui::RawInput { focused: true, screen_rect: Some(viewport), events, ..Default::default() },
+                egui::RawInput { focused: true, screen_rect: Some(viewport), time: Some(now), events, ..Default::default() },
                 |ui| {
                     let mut presses = bp.drain_pad_and_keys(&ctx, false);
                     let input = capture_settings_dropdown(bp, &ctx, &mut presses, true, super::super::handoff::focused(&ctx));
@@ -1739,7 +1745,7 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
             out
         };
 
-        let selected_rect = |out: &egui::FullOutput, focused| {
+        let selected_rect = |out: &egui::FullOutput, focused, pose: f32, focus_t: f32| {
             let mut focus_rect = None;
             for (i, label) in choices.iter().enumerate() {
                 let id = Id::unique(("sp-dropdown-opt", title, i));
@@ -1752,18 +1758,25 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
                 }
             }
             let r = focus_rect.unwrap();
-            assert!(out.shapes.iter().any(|s| s.clip_rect.contains_rect(r)
+            // Exact real animated pill: at pose=focus_t=1 this is the
+            // previous strict full hit rectangle + untinted focus color.
+            let r = r.translate(vec2(0.0, (pose - 1.0) * 8.0 * 0.85));
+            let pill = r.shrink2(vec2((4.0 * 0.85 * (1.0 - focus_t)).min(r.width() * 0.25), 0.0));
+            let fill = SpPalette::FOCUS_BG.gamma_multiply(pose);
+            assert!(out.shapes.iter().any(|s| s.clip_rect.contains_rect(pill)
                 && matches!(&s.shape, egui::Shape::Rect(rs)
-                    if rs.rect == r && rs.fill == SpPalette::FOCUS_BG)),
+                    if rs.rect == pill && rs.fill == fill)),
                 "{case:?}: focused option must have a visible highlight");
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(rs)
-                if rs.rect == modal_screen && rs.fill == scrim)),
+                if rs.rect == modal_screen && rs.fill == scrim.gamma_multiply(pose))),
                 "{case:?}: the modal paints a scrim and real text, not only a dim background");
         };
 
         frame(&mut bp, Some(egui::Key::Enter), true, true);
-        selected_rect(&frame(&mut bp, None, false, true), from);
-        selected_rect(&frame(&mut bp, Some(direction), false, true), to);
+        selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0); // actual entrance
+        selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
+        selected_rect(&frame(&mut bp, Some(direction), false, true), to, 1.0, 0.0); // new focus settles inward
+        selected_rect(&frame(&mut bp, None, false, true), to, 1.0, 1.0);
         let dismissed = frame(&mut bp, Some(egui::Key::Escape), false, false);
         assert!(dismissed.shapes.iter().all(|s| !matches!(&s.shape, egui::Shape::Rect(rs)
             if rs.rect == modal_screen && rs.fill == scrim)));
@@ -1775,8 +1788,9 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
         assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::SteamGameMode);
 
         frame(&mut bp, Some(egui::Key::Enter), true, true);
-        selected_rect(&frame(&mut bp, None, false, true), from);
-        frame(&mut bp, Some(direction), false, true);
+        selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0);
+        selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
+        selected_rect(&frame(&mut bp, Some(direction), false, true), to, 1.0, 0.0);
         frame(&mut bp, Some(egui::Key::Enter), false, true);
         assert!(!settings_dropdown_visible(&bp));
         assert_eq!(bp.focus.current, Some(root));
@@ -3932,33 +3946,46 @@ mod w195_gap4_settings {
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920.0,1080.0));
         let mut sheet=ListedDropdown::default();
         let row=Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"));
-        let mut drive=|open:bool, target:Option<usize>, revision:u8| {
-            let mut result=None;
-            let mut frame_output=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui| {
+        let mut drive = |open: bool, dir: Option<Dir>, confirm: bool, revision: u8, focus_index: Option<usize>| {
+            let mut result = None;
+            let mut frame_output = ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()}, |ui| {
                 let step=keyed_menu_step(["a","b","c"].into_iter().map(|s|(format!("{revision}:{s}"),s.into())),
                     Some(0),|_,_,_,_|panic!("fixture must not change settings"));
                 let origin=ListedChoiceOrigin{section:DISPLAY,row,title:"Fixture".into(),value:"a".into(),
                     options:step.menu.clone().unwrap()};
                 sheet.route_row(&ctx,origin,step,open);
-                if let Some(i)=target && let Some((_,at))=&sheet.opened {
-                    sheet.focus.current=Some(row.with(("gap4-options",*at)).with(i));
-                }
-                let input=SettingsDropdownFrame{confirm:target.is_some(),..Default::default()};
+                let input = SettingsDropdownFrame { dir, confirm, ..Default::default() };
                 result=sheet.draw(ui,screen,1.8,&input,Some(1.0)).map(|(s,id,pick)|{
                     assert_eq!((s,id),(DISPLAY,row)); pick.map(|(_,index)|index)
                 });
             });
             frame_output.textures_delta.clear();
+            if let Some(index) = focus_index {
+                let (_, at) = sheet.opened.as_ref().expect("live sheet");
+                let id = row.with(("listed-options", DISPLAY, *at)).with(index);
+                assert_eq!(sheet.focus.current, Some(id));
+                let visible = ctx.read_response(id).expect("registered live option").interact_rect;
+                assert!(visible.is_positive() && screen.contains_rect(visible));
+            }
             result
         };
-        assert_eq!(drive(true,None,0),None);
-        assert_eq!(drive(false,None,0),None);
-        assert_eq!(drive(false,Some(2),0),Some(Some(2)));
-        assert_eq!(drive(true,None,0),None);
-        assert_eq!(drive(false,None,0),None);
-        assert_eq!(drive(false,Some(3),0),Some(None)); // explicit Cancel
-        assert_eq!(drive(true,None,0),None);
-        assert_eq!(drive(false,Some(1),1),Some(None)); // changed option identities
+        // Opening A can't apply; navigate the registered production options
+        // rather than assigning the superseded Gap4 widget ID by hand.
+        assert_eq!(drive(true, None, true, 0, None), None);
+        assert_eq!(drive(false, None, false, 0, Some(0)), None);
+        assert_eq!(drive(false, Some(Dir::Down), false, 0, Some(1)), None);
+        assert_eq!(drive(false, Some(Dir::Down), false, 0, Some(2)), None);
+        assert_eq!(drive(false, None, true, 0, None), Some(Some(2)));
+        assert_eq!(drive(true, None, true, 0, None), None);
+        assert_eq!(drive(false, None, false, 0, Some(0)), None);
+        for index in 1..=3 {
+            assert_eq!(drive(false, Some(Dir::Down), false, 0, Some(index)), None);
+        }
+        assert_eq!(drive(false, None, true, 0, None), Some(None)); // explicit Cancel
+        assert_eq!(drive(true, None, true, 0, None), None);
+        assert_eq!(drive(false, None, false, 0, Some(0)), None);
+        assert_eq!(drive(false, Some(Dir::Down), false, 0, Some(1)), None);
+        assert_eq!(drive(false, None, true, 1, None), Some(None)); // changed option identities
     }
 }
 
