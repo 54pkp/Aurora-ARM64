@@ -945,10 +945,12 @@ mod tests {
         assert!(select(Some(42), publish(&valid)).is_some());
         let missing = one.replace("100%", "unknown");
         assert_eq!(parse_pactl_list_sink_inputs(&missing)[0].volume_pct, 100);
-        assert!(!parse_observed_pulse_streams(&missing).is_empty());
-        assert!(select(Some(42), publish(&parse_observed_pulse_streams(&missing))).is_none());
+        let missing_rows = parse_observed_pulse_streams(&missing);
+        assert!(!missing_rows.is_empty());
+        assert!(select(Some(42), publish(&missing_rows)).is_none());
         let duplicate = one.replace("\tProperties:", "\tVolume: front-left: 2000 / 3%\n\tProperties:");
-        assert!(select(Some(42), publish(&parse_observed_pulse_streams(&duplicate))).is_none());
+        let duplicate_rows = parse_observed_pulse_streams(&duplicate);
+        assert!(select(Some(42), publish(&duplicate_rows)).is_none());
         let both = one + raw("42", 7, 342, Some(42), "Unknown App").as_str();
         let both = parse_observed_pulse_streams(&both);
         assert_eq!(both.len(), 2);
