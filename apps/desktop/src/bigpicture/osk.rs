@@ -678,12 +678,21 @@ impl OskState {
     }
 
     pub(super) fn allow_pinyin(&mut self, allowed: bool) {
+        self.set_pinyin_policy(allowed, true);
+    }
+
+    /// The UI language chooses the initial layout, not the languages enabled for Search.
+    pub(super) fn configure_launcher_pinyin(&mut self, search: bool, protected: bool, chinese_ui: bool) {
+        self.set_pinyin_policy(!protected && (search || chinese_ui), chinese_ui);
+    }
+
+    fn set_pinyin_policy(&mut self, allowed: bool, prefer_pinyin: bool) {
         if allowed != self.chinese_layout {
             self.reset_edit_state();
             self.chinese_layout = allowed;
             let pinyin_in_prefs = !self.prefs_initialized
                 || self.prefs.enabled_languages.contains(&OskInputLanguage::ZhCnPinyin);
-            if allowed && pinyin_in_prefs {
+            if allowed && prefer_pinyin && pinyin_in_prefs {
                 self.pinyin_enabled = true;
                 self.cyrillic = false;
             } else {
@@ -5699,6 +5708,39 @@ mod tests {
         assert!(insert_text_at_caret(&mut state, &mut text, "早安，", None, false));
         assert_eq!(text, "早安，你好世界");
         assert_eq!(state.caret, 3);
+    }
+
+    #[test]
+    fn ui_w01_search_cycles_enabled_pinyin_without_changing_english_default() {
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+        let mut state = OskState::default();
+        let prefs = |langs| OskPreferences { enabled_languages: langs, ..Default::default() };
+        state.apply_preferences(prefs(vec![En, Zh]));
+        state.configure_launcher_pinyin(true, false, false);
+        assert_eq!(state.current_language(), En);
+        state.switch_layout();
+        state.configure_launcher_pinyin(true, false, false); // next frame
+        assert_eq!(state.current_language(), Zh);
+        state.switch_layout();
+        assert_eq!(state.current_language(), En);
+        state.apply_preferences(prefs(vec![Zh]));
+        assert_eq!(state.current_language(), Zh);
+        let mut pending = Vec::new();
+        compose(&mut state, OverlayAction::Char('n'), &mut pending);
+        assert!(state.composing() && pending.is_empty());
+        state.configure_launcher_pinyin(true, true, false);
+        assert!(!state.composing() && state.qa_preedit_len() == 0);
+        state.switch_layout();
+        assert_eq!(state.current_language(), En);
+        state.configure_launcher_pinyin(true, false, false);
+        assert_eq!(state.current_language(), Zh);
+        state.apply_preferences(prefs(vec![En]));
+        state.switch_layout();
+        assert_eq!(state.current_language(), En);
+        state.configure_launcher_pinyin(true, true, true);
+        state.apply_preferences(prefs(vec![En, Zh]));
+        state.configure_launcher_pinyin(true, false, true);
+        assert_eq!(state.current_language(), Zh);
     }
 
     #[test]

@@ -3196,7 +3196,10 @@ impl BigPicture {
                 || matches!(page, Page::Game(id) if self.detail_status.as_ref().is_some_and(|d| d.app_id == id)))
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
-        self.osk.allow_pinyin(!activate_open && i18n::language() == i18n::Lang::SimplifiedChinese);
+        self.osk.configure_launcher_pinyin(
+            page == Page::Search && typing, activate_open || pin_open,
+            i18n::language() == i18n::Lang::SimplifiedChinese,
+        );
         let osk_active = self.osk_open() && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog;
         // MT01 transforms paint, not its live hit rectangles. Fence input
         // against the last DISPLAYED pose, even if its deadline expired or
@@ -3260,7 +3263,7 @@ impl BigPicture {
         {
             osk.sync_target(id, field);
             let (edited, tab) = osk::edit_physical_segment(
-                osk, field, &ctx, osk_active || !field_focused, false, true, !activate_open && page == Page::ProfileEdit,
+                osk, field, &ctx, osk_active || !field_focused, false, !activate_open, !activate_open && page == Page::ProfileEdit,
             );
             if edited {
                 if activate_open {
@@ -4313,6 +4316,13 @@ impl BigPicture {
                         {
                             screens::with_library(f.app, f.actions, |lib, _| lib.set_game_launch_options(id, text));
                         }
+                    }
+                    if outcome.submitted && let Page::Game(id) = page
+                        && let Some(draft) = self.detail_status.as_ref().filter(|d| d.app_id == id)
+                        && draft.submission_len() > steam_ui::detail::DetailStatusDraft::MAX_CHARS
+                    {
+                        f.actions.push(Action::Toast(format!("{}: {} / {}",
+                            t!("Character limit"), draft.submission_len(), steam_ui::detail::DetailStatusDraft::MAX_CHARS)));
                     }
                     if outcome.changed && page == Page::Search {
                         self.query_changed = now;
@@ -5664,6 +5674,30 @@ fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut o
     Some((osk, field))
 }
 
+// Activation owns the field even when the underlying page is ordinary Search.
+// Filter both direct Copy/Cut buttons and Ctrl+C/X results before any side effect.
+fn apply_launcher_field_edit(
+    bp: &mut BigPicture,
+    page: &Page,
+    action: osk::OverlayAction,
+    ctx: &egui::Context,
+) -> Option<osk::EditOutcome> {
+    let copy_allowed = !bp.activate_product.is_open();
+    let (osk, field) = split_osk_field(bp, page)?;
+    let mut outcome = osk::apply_overlay_action(osk, field, action, None, false);
+    if !copy_allowed {
+        outcome.copy = false;
+        outcome.cut = false;
+    }
+    if outcome.copy {
+        ctx.copy_text(field.clone());
+    }
+    if outcome.cut {
+        outcome.changed = osk::delete_before_caret(osk, field, false);
+    }
+    Some(outcome)
+}
+
 fn apply_field_overlay_action(
     bp: &mut BigPicture,
     page: &Page,
@@ -5673,17 +5707,7 @@ fn apply_field_overlay_action(
     client: &client::Client,
     view_h: f32,
 ) -> Option<osk::EditOutcome> {
-    let outcome = {
-        let (osk, field) = split_osk_field(bp, page)?;
-        let mut outcome = osk::apply_overlay_action(osk, field, action, None, false);
-        if outcome.copy {
-            ctx.copy_text(field.clone());
-        }
-        if outcome.cut {
-            outcome.changed = osk::delete_before_caret(osk, field, false);
-        }
-        outcome
-    };
+    let outcome = apply_launcher_field_edit(bp, page, action, ctx)?;
     if outcome.request_paste {
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
     }
@@ -5725,10 +5749,9 @@ fn apply_field_overlay_action(
             p if p.library_field() => bp.library_search_open = false,
             Page::Chat(target) => bp.drafts.request(*target),
             Page::Game(id) => {
-                if let Some(draft) = bp.detail_status.take()
-                    && draft.app_id == *id
-                    && let Some(cmd) = draft.into_command(my_id)
-                {
+                if let Some(cmd) = steam_ui::detail::DetailStatusDraft::take_submission(
+                    &mut bp.detail_status, my_id, *id,
+                ) {
                     client.send(cmd);
                 }
             }
@@ -7034,6 +7057,53 @@ mod layout_tests {
         bp.chat_emoticon_picker = true;
         bp.bind_chat_account(2);
         assert!(!bp.chat_emoticon_picker);
+    }
+
+    #[test]
+    fn ui_w05_activation_blocks_clipboard_output_without_cutting_the_draft() {
+        use osk::OverlayAction::{Char, Copy, Cut, Paste, SelectAll};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.bind_chat_account(10);
+        bp.open_activate_product(10, 5);
+        let page = Page::Search;
+        split_osk_field(&mut bp, &page).unwrap().1.push_str("synthetic");
+        let mut frame = ctx.run_ui(Default::default(), |ui| {
+            for action in [Copy, Cut, Char('c'), Char('x')] {
+                apply_launcher_field_edit(&mut bp, &page, SelectAll, ui.ctx()).unwrap();
+                bp.osk.ctrl = matches!(action, Char(_));
+                let effect = apply_launcher_field_edit(&mut bp, &page, action, ui.ctx()).unwrap();
+                assert!(!effect.copy && !effect.cut && !effect.changed && !effect.submitted);
+            }
+            assert!(apply_launcher_field_edit(&mut bp, &page, Paste, ui.ctx()).unwrap().request_paste);
+        });
+        // Headless fixture: no renderer consumes the font/texture changes.
+        frame.textures_delta.clear();
+        assert_eq!(split_osk_field(&mut bp, &page).unwrap().1.as_str(), "synthetic");
+        assert!(!frame.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+    }
+
+    #[test]
+    fn ui_w05_activation_clipboard_guard_leaves_ordinary_search_editing_enabled() {
+        use osk::OverlayAction::{Copy, Cut, SelectAll};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let page = Page::Search;
+        split_osk_field(&mut bp, &page).unwrap().1.push_str("synthetic search");
+        assert!(!bp.activate_product.is_open());
+
+        let mut frame = ctx.run_ui(Default::default(), |ui| {
+            apply_launcher_field_edit(&mut bp, &page, SelectAll, ui.ctx()).unwrap();
+            let copy = apply_launcher_field_edit(&mut bp, &page, Copy, ui.ctx()).unwrap();
+            assert!(copy.copy && !copy.cut && !copy.changed && !copy.submitted);
+            assert_eq!(split_osk_field(&mut bp, &page).unwrap().1.as_str(), "synthetic search");
+            let cut = apply_launcher_field_edit(&mut bp, &page, Cut, ui.ctx()).unwrap();
+            assert!(cut.copy && cut.cut && cut.changed && !cut.submitted);
+        });
+        // Inspect egui output commands without applying them to the host clipboard.
+        frame.textures_delta.clear();
+        assert!(split_osk_field(&mut bp, &page).unwrap().1.is_empty());
+        assert!(frame.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == "synthetic search")));
     }
 
     #[test]

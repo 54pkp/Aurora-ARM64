@@ -220,10 +220,23 @@ pub(crate) struct DetailStatusDraft {
     pub(crate) language: String,
 }
 impl DetailStatusDraft {
-    pub(crate) fn into_command(self,current_owner:model::SteamId) -> Option<client::Command> {
-        let text=self.text.trim();
-        (current_owner!=0 && current_owner==self.owner && self.app_id!=0 && !text.is_empty() && text.chars().count()<=1000)
-            .then(||client::Command::PostStatusToFriends{app_id:self.app_id,status_text:text.to_owned(),language:self.language})
+    pub(crate) const MAX_CHARS: usize = 1000;
+
+    pub(crate) fn submission_len(&self) -> usize { self.text.trim().chars().count() }
+
+    pub(crate) fn take_submission(slot: &mut Option<Self>, owner: model::SteamId, app_id: AppId) -> Option<client::Command> {
+        let draft = slot.as_ref()?;
+        if owner == 0 || owner != draft.owner || app_id == 0 || app_id != draft.app_id {
+            *slot = None; // Never retain another account's or game's editor.
+            return None;
+        }
+        if !(1..=Self::MAX_CHARS).contains(&draft.submission_len()) {
+            return None; // Keep the entire editable draft, including an oversized paste.
+        }
+        let draft = slot.take()?;
+        Some(client::Command::PostStatusToFriends {
+            app_id, status_text: draft.text.trim().to_owned(), language: draft.language,
+        })
     }
 }
 pub(crate) fn status_editor_id(app_id:AppId)->Id {Id::unique(("re5-detail-share",app_id))}
@@ -2858,9 +2871,17 @@ fn draw_activity_tab(
         if rect.intersects(clip) {
             let p=ui.painter().with_clip_rect(clip.intersect(rect));
             p.rect_filled(rect,0,Color32::from_rgba_unmultiplied(61,68,80,89));
+            let editing = bp.detail_status.as_ref().filter(|d| d.app_id == model.app_id);
+            let reserve = if let Some(draft) = editing {
+                let count = draft.submission_len();
+                let color = if count > DetailStatusDraft::MAX_CHARS { Color32::LIGHT_RED } else { SpPalette::HIGH_EMPHASIS };
+                paint::line(&p,pos2(rect.right()-12.0*s,rect.center().y),Align2::RIGHT_CENTER,
+                    &format!("{count} / {}", DetailStatusDraft::MAX_CHARS),w::font(14.0*s),color,116.0*s);
+                128.0*s
+            } else { 0.0 };
             paint::line(&p,pos2(left+12.0*s,rect.center().y),Align2::LEFT_CENTER,
                 &i18n::steam_loc_or(if social.is_some_and(|s|s.software){"#AppActivity_StatusUpdate_Software_Post"}else{"#AppActivity_StatusUpdate_Post"},"Say something about this game to your friends..."),
-                w::font(14.0*s),Color32::from_rgb(139,146,154),(width-24.0*s).max(0.0));
+                w::font(14.0*s),Color32::from_rgb(139,146,154),(width-24.0*s-reserve).max(0.0));
         }
         if hit.activated && action.is_none() { *share=true; }
         y+=56.0*s;
@@ -3813,11 +3834,38 @@ mod tests {
     }
 
     #[test]
+    fn ui_w01_status_oversized_physical_paste_survives_submit_and_recovers() {
+        use crate::bigpicture::osk::{edit_physical, OskState};
+        let mut slot = Some(DetailStatusDraft { owner: 100, app_id: 12, ..Default::default() });
+        let mut keyboard = OskState::default();
+        let ctx = egui::Context::default();
+        let paste = "界".repeat(1001);
+        let field = &mut slot.as_mut().unwrap().text;
+        keyboard.sync_target(status_editor_id(12), field);
+        ctx.input_mut(|i| i.events = vec![egui::Event::Paste(paste.clone())]);
+        assert!(edit_physical(&mut keyboard, field, &ctx, false, false, true));
+        assert!(DetailStatusDraft::take_submission(&mut slot, 100, 12).is_none());
+        let retained = slot.as_mut().expect("invalid Submit must leave the editor open");
+        assert_eq!(retained.text, paste);
+        ctx.input_mut(|i| i.events = vec![egui::Event::Key {
+            key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(edit_physical(&mut keyboard, &mut retained.text, &ctx, false, false, true));
+        let cmd = DetailStatusDraft::take_submission(&mut slot, 100, 12);
+        assert!(matches!(cmd, Some(client::Command::PostStatusToFriends { status_text, .. }) if status_text.chars().count() == 1000));
+        assert!(DetailStatusDraft::take_submission(&mut slot, 100, 12).is_none());
+    }
+
+    #[test]
     fn w103_status_draft_only_submits_nonempty_to_same_owner_and_app() {
-        let new=|owner,text:&str|DetailStatusDraft{owner,app_id:12,text:text.into(),language:"schinese".into()};
-        assert!(new(100,"   ").into_command(100).is_none());
-        assert!(new(100,"synthetic text").into_command(101).is_none());
-        assert!(matches!(new(100,"  synthetic text  ").into_command(100),Some(client::Command::PostStatusToFriends{app_id:12,status_text,language}) if status_text=="synthetic text" && language=="schinese"));
+        let new=|owner,text:&str|Some(DetailStatusDraft{owner,app_id:12,text:text.into(),language:"schinese".into()});
+        let mut blank = new(100,"   ");
+        assert!(DetailStatusDraft::take_submission(&mut blank,100,12).is_none() && blank.is_some());
+        let mut wrong_owner = new(100,"synthetic text");
+        assert!(DetailStatusDraft::take_submission(&mut wrong_owner,101,12).is_none() && wrong_owner.is_none());
+        let mut wrong_app = new(100,"synthetic text");
+        assert!(DetailStatusDraft::take_submission(&mut wrong_app,100,13).is_none() && wrong_app.is_none());
+        assert!(matches!(DetailStatusDraft::take_submission(&mut new(100,"  synthetic text  "),100,12),Some(client::Command::PostStatusToFriends{app_id:12,status_text,language}) if status_text=="synthetic text" && language=="schinese"));
     }
 
     #[test]
