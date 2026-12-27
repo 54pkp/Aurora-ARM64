@@ -148,6 +148,11 @@ fn game_action(view: &CloudRuntimeView, id: model::AppId, action: GameAction) ->
                     mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
             }
             GameAction::Review => {
+                // An ordinary failed launch Cloud operation is not a held save
+                // decision. Do not turn it into a manual conflict transaction.
+                let failed_launch = f.app.state.launch_scope.is_some_and(|scope| scope.app_id == id)
+                    && matches!(f.app.state.launch_outcome, Some(client::LaunchOutcome::CloudFailed(_)));
+                if failed_launch { unavailable(f); return; }
                 let Some(r) = f.app.state.cloud.get(&id).filter(|r| r.app_id == id && r.errors.is_empty()
                     && r.review.is_some() && !r.conflicts.is_empty()).cloned() else { unavailable(f); return };
                 let drive = super::super::cloud_conflict::DriveLocation::for_install(f.app, &dir);

@@ -600,6 +600,19 @@ pub fn parse_workshop_tags(body: &str) -> Result<Vec<model::WorkshopTagCategory>
         .collect())
 }
 
+/// Preserve the original JSON for rule-aware reconciliation. Unknown fields,
+/// array order and explicit null are intentionally not normalized or rewritten.
+pub fn collection_rules<'a>(namespace_version: Option<u64>,
+    entries: impl Iterator<Item = (&'a str, bool, &'a str, Option<u64>)>) -> model::CollectionRules {
+    let rules = entries.filter(|(key, deleted, _, _)| key.starts_with("user-collections.") && !deleted)
+        .filter_map(|(_, _, raw, version)| {
+            let value: Value = serde_json::from_str(raw).ok()?;
+            value.get("filterSpec")?;
+            Some(model::CollectionRuleReceipt { id: value.get("id")?.as_str()?.to_string(), version, raw_value: raw.to_owned() })
+        }).collect();
+    model::CollectionRules { namespace_version, rules }
+}
+
 /// Library collections from Steam's synced settings ("user-collections.*").
 pub fn collections<'a>(entries: impl Iterator<Item = (&'a str, bool, &'a str)>) -> Vec<model::SteamCollection> {
     let mut out: Vec<model::SteamCollection> = entries
@@ -623,6 +636,18 @@ pub fn collections<'a>(entries: impl Iterator<Item = (&'a str, bool, &'a str)>) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w11_collection_rule_receipt_preserves_raw_json_version_and_unknown_fields() {
+        let raw = r#"{ "id":"uc-2","filterSpec":{"future":[true, null], "kind":17},"added":[] }"#;
+        let result = super::collection_rules(Some(99),
+            [("user-collections.uc-2", false, raw, Some(42)),
+             ("user-collections.deleted", true, raw, Some(43)),
+             ("unrelated", false, raw, Some(44))].into_iter());
+        assert_eq!(result.namespace_version, Some(99));
+        assert_eq!(result.rules.len(), 1);
+        assert_eq!(result.rules[0].version, Some(42));
+        assert_eq!(result.rules[0].raw_value, raw);
+    }
     #[test]
     fn community_reads_propagate_ui_language_on_every_route() {
         use super::CommunityRead::*;

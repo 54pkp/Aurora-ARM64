@@ -3708,7 +3708,14 @@ fn notification_read_cannot_follow_an_old_inbox() {
 type SaleAssetSnapshot = std::sync::Arc<std::sync::OnceLock<HashMap<u64, (String, Option<f64>, u64)>>>;
 
 /// Data the online loop keeps between messages.
+fn next_launch_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Online {
+    launch_epoch: u64,
+    other_device_playing: Option<(bool, std::time::Instant)>,
     handoffs: Handoffs,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     steam_exit: SteamExitReview,
@@ -4848,11 +4855,13 @@ struct CatalogRetryState {
     last_key: Option<CatalogKey>,
     attempts: usize,
     pending_timer: Option<tokio::task::JoinHandle<()>>,
+    last_attempt: Option<std::time::Instant>,
 }
 
 impl CatalogRetryState {
     fn reset_for_licenses(&mut self, key: Option<CatalogKey>) {
         self.cancel_timer();
+        self.last_attempt = key.as_ref().map(|_| std::time::Instant::now());
         self.last_key = key;
         self.attempts = 0;
     }
@@ -4863,12 +4872,19 @@ impl CatalogRetryState {
         }
     }
 
+    fn normal_refresh_due(&self, now: std::time::Instant, online: bool, worker_busy: bool) -> bool {
+        online && !worker_busy && self.pending_timer.is_none()
+            && self.last_key.as_ref().is_some_and(|key| !key.is_empty())
+            && self.last_attempt.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(3600))
+    }
     fn clear_on_complete(&mut self) {
+        self.last_attempt = Some(std::time::Instant::now());
         self.cancel_timer();
         self.attempts = 0;
     }
 
     fn clear_on_disconnect(&mut self) {
+        self.last_attempt = None;
         self.cancel_timer();
         self.last_key = None;
         self.attempts = 0;
@@ -4968,6 +4984,21 @@ impl CatalogReceipt {
 
 #[cfg(test)]
 mod pics_refresh_tests {
+    #[test]
+    fn w11_hourly_refresh_requires_current_licenses_idle_worker_and_online() {
+        let mut state = super::CatalogRetryState::default();
+        let start = std::time::Instant::now();
+        state.last_attempt = Some(start);
+        state.last_key = Some(vec![(1, 0, 1)]);
+        let before = start + std::time::Duration::from_secs(3599);
+        let due = start + std::time::Duration::from_secs(3600);
+        assert!(!state.normal_refresh_due(before, true, false));
+        assert!(!state.normal_refresh_due(due, false, false));
+        assert!(!state.normal_refresh_due(due, true, true));
+        assert!(state.normal_refresh_due(due, true, false));
+        state.clear_on_disconnect();
+        assert!(!state.normal_refresh_due(due, true, false));
+    }
     use super::*;
 
     #[test]
@@ -5994,6 +6025,8 @@ async fn online(
         cloud_active: HashMap::new(),
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
+        launch_epoch: next_launch_epoch(),
+        other_device_playing: None,
         cloud_turn: 0,
         launched_dirs: HashMap::new(),
         queue: Default::default(),
@@ -6115,11 +6148,14 @@ async fn online(
     let mut throttle_tick = tokio::time::interval(Duration::from_millis(500));
     throttle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Polled only while an approved batch has pending capabilities (never a new sweep).
+    let mut catalog_tick = tokio::time::interval(Duration::from_secs(60));
+    catalog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reconnect_tick = tokio::time::interval(Duration::from_secs(5));
     reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     if !offline_start {
         sink(Event::LoggedIn { steam_id: me, account: account.account_name.clone() });
+        sink(Event::LaunchEpoch { owner: me, epoch: st.launch_epoch });
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -6182,11 +6218,11 @@ async fn online(
             let local_only_guard = if args.skip_cloud_upload && !st.running.contains_key(&app_id) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Err(e) = args.check_selected_copy(app_id, &install_dir) {
-                    sink(Event::Error(e));
+                    st.launch_failed(app_id, crate::LaunchPhase::Spawn, e, sink);
                     continue;
                 }
                 let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
-                    sink(Event::Error("Steam Cloud is already syncing this game.".into()));
+                    st.launch_failed(app_id, crate::LaunchPhase::Spawn, "Steam Cloud is already syncing this game.".into(), sink);
                     continue;
                 };
                 Some(guard)
@@ -6197,12 +6233,12 @@ async fn online(
                 Err(e) => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if store::qa_play_active() { preparations.finish(app_id); }
-                    sink(Event::Error(e));
+                    st.launch_failed(app_id, crate::LaunchPhase::Spawn, e, sink);
                     continue;
                 }
             };
             if let Err(e) = launch::safe_connect_args(&args.connect) {
-                sink(Event::Error(e));
+                st.launch_failed(app_id, crate::LaunchPhase::Spawn, e, sink);
                 continue;
             }
             // The isolated QA route must not infer that missing metadata or
@@ -6216,7 +6252,7 @@ async fn online(
             if let Err(reason) = checked {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.finish(app_id);
-                sink(Event::Error(reason));
+                st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason, sink);
                 continue;
             }
             if !st.running.contains_key(&app_id)
@@ -6228,7 +6264,7 @@ async fn online(
             // earlier pending work until this request passes validation.
             if let Some(_guard) = local_only_guard {
                 if st.apps.get(&app_id).is_some_and(|a| a.cloud.is_some()) && offline::hold_cloud_pending(st.me, app_id).is_err() {
-                    sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
+                    st.launch_failed(app_id, crate::LaunchPhase::Spawn, "Could not pause an earlier Steam Cloud upload.".into(), sink);
                     continue;
                 }
                 st.cloud_reviews.remove(&app_id);
@@ -6260,7 +6296,7 @@ async fn online(
             if let Some(mut cmd) = setup {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Err(error) = crate::odin_uri::attach(app_id, &mut cmd, &[]) {
-                    sink(Event::Error(error));
+                    st.launch_failed(app_id, crate::LaunchPhase::Spawn, error, sink);
                     continue;
                 }
                 let Some(ticket) = st.prefix_setups.begin(app_id) else { continue };
@@ -6302,7 +6338,7 @@ async fn online(
                     match crate::installscript::odin_install::reserve(app_id) {
                         Ok(ticket) => Some(ticket),
                         Err(reason) => {
-                            sink(Event::Error(reason.into()));
+                            st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason.into(), sink);
                             continue;
                         }
                     }
@@ -6408,7 +6444,7 @@ async fn online(
                 continue;
             }
             if let Err(e) = launch::safe_connect_args(&args.connect) {
-                sink(Event::Error(e));
+                st.launch_failed(app_id, crate::LaunchPhase::Cloud, e, sink);
             } else {
                 // Like Steam: bring down newer cloud saves first.
                 let sync = match st.apps.get(&app_id).map(|app| st.game_launch_mode(app, &install_dir, &args)).transpose() {
@@ -6416,7 +6452,7 @@ async fn online(
                     Err(e) => {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         if store::qa_play_active() { preparations.finish(app_id); }
-                        sink(Event::Error(e));
+                        st.launch_failed(app_id, crate::LaunchPhase::Cloud, e, sink);
                         continue;
                     }
                 };
@@ -6428,11 +6464,11 @@ async fn online(
                     }
                     Some(target) if !st.running.contains_key(&app_id) => {
                         let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
-                            sink(Event::Error("Steam Cloud is already syncing this game.".into()));
+                            st.launch_failed(app_id, crate::LaunchPhase::Cloud, "Steam Cloud is already syncing this game.".into(), sink);
                             continue;
                         };
                         let Some(permit) = st.auto_cloud.preflight(app_id) else {
-                            sink(Event::Error("Steam Cloud settings changed. Please press Play again.".into()));
+                            st.launch_failed(app_id, crate::LaunchPhase::Cloud, "Steam Cloud settings changed. Please press Play again.".into(), sink);
                             continue;
                         };
                         let work = CloudWork::Sync(crate::cloud::Mode::Download, vec![], vec![], None);
@@ -6729,9 +6765,14 @@ async fn online(
                 }
                 Some(Command::Launch { app_id, install_dir, args }) => {
                     st.cloud_turn += 1;
+                    st.launch_receipt(app_id, crate::LaunchPhase::Prepare, crate::LaunchOutcome::Begun, sink);
+                    if st.other_device_blocks_play() {
+                        st.launch_failed(app_id, crate::LaunchPhase::Prepare, "This Steam account is playing on another device.".into(), sink);
+                        continue;
+                    }
                     let args = if st.auto_cloud.enabled(app_id) { args } else { args.without_automatic_cloud() };
                     if let Err(e) = launch::safe_connect_args(&args.connect) {
-                        sink(Event::Error(e));
+                        st.launch_failed(app_id, crate::LaunchPhase::Prepare, e, sink);
                     } else {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         crate::installscript::odin_install::new_play(app_id);
@@ -6741,7 +6782,7 @@ async fn online(
                             let mode = match st.game_launch_mode(app, &install_dir, &args) {
                                 Ok(mode) => mode,
                                 Err(e) => {
-                                    sink(Event::Error(e));
+                                    st.launch_failed(app_id, crate::LaunchPhase::Prepare, e, sink);
                                     continue;
                                 }
                             };
@@ -6885,8 +6926,9 @@ async fn online(
                 }
                 Some(Command::LaunchWithoutCloud { app_id, install_dir, args }) => {
                     st.cloud_turn += 1;
+                    st.launch_receipt(app_id, crate::LaunchPhase::Prepare, crate::LaunchOutcome::Begun, sink);
                     if args.skip_cloud_upload && !st.auto_cloud.same_revision(cloud_revision) {
-                        sink(Event::Error("Steam Cloud settings changed. Please press Play again.".into()));
+                        st.launch_failed(app_id, crate::LaunchPhase::Prepare, "Steam Cloud settings changed. Please press Play again.".into(), sink);
                         continue;
                     }
                     if !st.running.contains_key(&app_id) {
@@ -6895,6 +6937,17 @@ async fn online(
                         sink(Event::GameLaunching { app_id });
                     }
                     launch_now!(app_id, install_dir, args);
+                }
+                Some(Command::CancelHeldCloudLaunch { scope }) => {
+                    if scope.owner == st.me && scope.login_epoch == st.launch_epoch
+                        && scope.turn == st.cloud_turn && scope.phase == crate::LaunchPhase::Cloud
+                        && st.cloud_active.get(&scope.app_id) == Some(&Some(scope.turn))
+                        && !st.running.contains_key(&scope.app_id) {
+                        sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Cancelled });
+                        // Cloud work may finish; the previously confirmed save choices
+                        // are not reversible here, but finish_cloud cannot continue this launch.
+                        st.cloud_turn = st.cloud_turn.wrapping_add(1);
+                    }
                 }
                 Some(Command::SkipShaderCompile { app_id }) => {
                     if let Some(cancel) = st.shader_jobs.get(&app_id) {
@@ -6937,6 +6990,7 @@ async fn online(
                     }
                     let permit = if then_launch.is_some() {
                         st.cloud_turn += 1;
+                        st.launch_receipt(app_id, crate::LaunchPhase::Cloud, crate::LaunchOutcome::Begun, sink);
                         let Some(permit) = st.auto_cloud.preflight(app_id).filter(|_| st.auto_cloud.current(cloud_revision, app_id)) else {
                             sink(Event::Error("Steam Cloud settings changed. Please press Play again.".into()));
                             continue;
@@ -7028,6 +7082,9 @@ async fn online(
                     if pending && let Some(flag) = st.stop_flags.get(&app_id) {
                         // Observation only: never signal an unconfirmed child.
                         flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    if st.cloud_turn == turn {
+                        st.launch_receipt(app_id, crate::LaunchPhase::Spawn, crate::LaunchOutcome::Cancelled, sink);
                     }
                     sink(Event::LaunchCancelled { app_id });
                     if st.cloud_turn == turn {
@@ -7233,6 +7290,8 @@ async fn online(
                     sink(Event::Locations { country, state, result });
                 }),
                 Some(Command::LoadSteamCollections) => {
+                    let owner = st.me;
+                    let launch_epoch = st.launch_epoch;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let Some((epoch, events)) = &st.collection_epoch else { continue };
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7245,9 +7304,17 @@ async fn online(
                         let result = conn
                             .call::<_, proto::webui::CCloudConfigStoreDownloadResponse>("CloudConfigStore.Download#1", &req)
                             .await
-                            .map_err(|e| e.to_string())
-                            .map(|r| crate::social::collections(r.data.iter().flat_map(|d| d.entries.iter()).map(|e| (e.key(), e.is_deleted(), e.value()))));
-                        sink(Event::SteamCollections(result));
+                            .map_err(|e| e.to_string());
+                        let rules = result.as_ref().map_err(|e| e.clone()).and_then(|r| {
+                            let mut rows = r.data.iter().filter(|d| d.enamespace == Some(1));
+                            let d = rows.next().ok_or_else(|| "Missing collection namespace".to_owned())?;
+                            if rows.next().is_some() { return Err("Ambiguous collection namespace".into()); }
+                            Ok(crate::social::collection_rules(d.version, d.entries.iter()
+                                .map(|e| (e.key(), e.is_deleted(), e.value(), e.version))))
+                        });
+                        sink(Event::SteamCollectionRules { owner, epoch: launch_epoch, result: rules });
+                        sink(Event::SteamCollections(result.map(|r| crate::social::collections(r.data.iter()
+                            .flat_map(|d| d.entries.iter()).map(|e| (e.key(), e.is_deleted(), e.value()))))));
                     });
                 }
                 Some(Command::SaveSteamCollections {
@@ -7776,6 +7843,29 @@ async fn online(
                     st.save_downloads(sink);
                     sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
                 }
+                Some(Command::ApplyDownloadSettings { owner, epoch, request_id, settings }) => {
+                    let result = if owner == 0 || owner != st.me || epoch != st.launch_epoch
+                        || st.link != Link::Online || request_id == 0 {
+                        Err("Download account or connection changed".to_owned())
+                    } else {
+                        match settings {
+                            crate::DownloadSettings::Limits { limit_kbps, concurrency } => {
+                                st.limit_kbps = limit_kbps;
+                                st.concurrency = concurrency.clamp(1, 64);
+                                if let Some((_, p)) = &st.active {
+                                    p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+                                }
+                                Ok(crate::DownloadSettings::Limits { limit_kbps, concurrency: st.concurrency })
+                            }
+                            crate::DownloadSettings::Region { cell_id, host } => {
+                                st.download_cell = cell_id;
+                                st.download_host = host.clone();
+                                Ok(crate::DownloadSettings::Region { cell_id, host })
+                            }
+                        }
+                    };
+                    sink(Event::DownloadSettingsApplied { owner, epoch, request_id, result });
+                }
                 Some(Command::DownloadLimits { limit_kbps, concurrency }) => {
                     st.limit_kbps = limit_kbps;
                     // This queued message carries concurrency as well. Do not replay a
@@ -7978,6 +8068,7 @@ async fn online(
                     Ok(catalog) => catalog,
                     Err(e) => {
                         sink(Event::Error(format!("Could not load library: {e}")));
+                        st.schedule_catalog_retry(&catalog_retry_tx);
                         continue;
                     }
                 };
@@ -8016,6 +8107,16 @@ async fn online(
                     let _ = tx.send(());
                 });
             }
+            _ = catalog_tick.tick() => {
+                let now = std::time::Instant::now();
+                if st.catalog_retry.normal_refresh_due(now, st.link == Link::Online,
+                        st.catalog_worker.current.as_ref().is_some_and(|(_, task)| !task.is_finished()))
+                    && let Some(key) = st.catalog_retry.last_key.clone().filter(|k| !k.is_empty()) {
+                    st.catalog_retry.last_attempt = Some(now);
+                    st.catalog_retry.attempts = 0;
+                    let _ = catalog_retry_tx.send((st.me, st.generation, key));
+                }
+            }
             Some((owner, generation, key)) = catalog_retry_rx.recv() => {
                 if owner != st.me || generation != st.generation || st.link != Link::Online {
                     continue;
@@ -8024,6 +8125,7 @@ async fn online(
                     continue;
                 }
                 st.catalog_retry.pending_timer = None;
+                st.catalog_retry.last_attempt = Some(std::time::Instant::now());
                 let turn = st.cache_refresh.begin(true);
                 st.manual_catalog.begin(ManualCatalogScope{owner,generation,turn});
                 st.pump(sink,&dl_tx);
@@ -8084,7 +8186,9 @@ async fn online(
                 if let Some(reason) = error {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     preparations.finish(app_id);
-                    sink(Event::Error(reason));
+                    if _turn == st.cloud_turn {
+                        st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason, sink);
+                    }
                 } else {
                     launch_now!(app_id, dir, args);
                 }
@@ -8106,7 +8210,9 @@ async fn online(
                 if let Some(reason) = error {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     preparations.finish(app_id);
-                    sink(Event::Error(reason));
+                    if _turn == st.cloud_turn {
+                        st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason, sink);
+                    }
                     continue;
                 }
                 let _ = st.launch(app_id, &dir, &args, sink, &exit_tx, None).await;
@@ -8122,11 +8228,11 @@ async fn online(
                     if let Some(reason) = error {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         preparations.finish(app_id);
-                        sink(Event::Error(reason));
+                        st.launch_failed(app_id, crate::LaunchPhase::Prepare, reason, sink);
                     } else if std::sync::Arc::ptr_eq(&source, &st.workshop_events.events) {
                         launch_cloud!(app_id, dir, args);
                     } else if st.pending_play.is_empty() && !st.running.contains_key(&app_id) {
-                        sink(Event::Error("Offline".into()));
+                        st.launch_failed(app_id, crate::LaunchPhase::Prepare, "Offline".into(), sink);
                     }
                 }
             }
@@ -8634,6 +8740,16 @@ impl Online {
         apps_tx: &mpsc::UnboundedSender<CatalogReceipt>,
     ) -> Result<Option<Ended>, Error> {
         match p.emsg {
+            // EMsgClientPlayingSessionState (9600), authenticated same-account
+            // CM notification. This is not Steam Family lender occupancy.
+            9600 => {
+                let n: proto::CMsgClientPlayingSessionState = p.body()?;
+                if self.link == Link::Online {
+                    self.other_device_playing = n.playing_blocked.map(|blocked| (blocked, std::time::Instant::now()));
+                    sink(Event::OtherDevicePlaying { owner: self.me, epoch: self.launch_epoch,
+                        blocked: n.playing_blocked, app_id: n.playing_app.filter(|id| *id != 0) });
+                }
+            }
             emsg::CLIENT_LICENSE_LIST => {
                 let list: CMsgClientLicenseList = p.body()?;
                 // A malformed successful list cannot certify missing licenses.
@@ -10589,6 +10705,22 @@ impl Online {
         self.auto_cloud.ready().then_some(value)
     }
 
+    fn other_device_blocks_play(&self) -> bool {
+        self.link == Link::Online && self.other_device_playing.is_some_and(|(blocked, at)|
+            blocked && at.elapsed() <= Duration::from_secs(60))
+    }
+
+    fn launch_scope(&self, app_id: AppId, phase: crate::LaunchPhase) -> crate::LaunchScope {
+        crate::LaunchScope { owner: self.me, login_epoch: self.launch_epoch, app_id,
+            turn: self.cloud_turn, phase }
+    }
+    fn launch_receipt(&self, app_id: AppId, phase: crate::LaunchPhase, outcome: crate::LaunchOutcome, sink: &Sink) {
+        sink(Event::LaunchScoped { scope: self.launch_scope(app_id, phase), outcome });
+    }
+    fn launch_failed(&self, app_id: AppId, phase: crate::LaunchPhase, reason: String, sink: &Sink) {
+        self.launch_receipt(app_id, phase, crate::LaunchOutcome::Failed(reason), sink);
+    }
+
     async fn launch(
         &mut self,
         app_id: AppId,
@@ -10598,6 +10730,24 @@ impl Online {
         exit_tx: &LaunchTx,
         accepted_route: Option<(&str, bool)>,
     ) -> Result<(), Error> {
+        let scope = self.launch_scope(app_id, crate::LaunchPhase::Spawn);
+        let downstream = sink.clone();
+        downstream(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Advanced });
+        let scoped: Sink = std::sync::Arc::new(move |event| {
+            match event {
+                Event::Error(reason) => downstream(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Failed(reason) }),
+                Event::GameStarted { app_id: started } if started == scope.app_id => {
+                    downstream(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Started });
+                    downstream(Event::GameStarted { app_id: started });
+                }
+                other => downstream(other),
+            }
+        });
+        let sink = &scoped;
+        if self.other_device_blocks_play() {
+            sink(Event::Error("This Steam account is playing on another device.".into()));
+            return Ok(());
+        }
         if let Err(e) = launch::safe_connect_args(&args.connect) {
             sink(Event::Error(e));
             return Ok(());
@@ -11924,6 +12074,7 @@ impl Online {
     fn set_link(&mut self, link: Link, sink: &Sink) {
         if self.link != link {
             if link!=Link::Online {
+                self.other_device_playing = None;
                 self.retire_manual_intent();
                 self.manual_catalog.retire();
                 self.apps_fresh=false;
@@ -12040,6 +12191,9 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
+        self.launch_epoch = next_launch_epoch();
+        self.other_device_playing = None;
+        sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
         self.connected(sink);
         self.refresh_active_throttle(sink);
         self.flush_offline(sink);
@@ -12130,6 +12284,8 @@ impl Online {
         self.personas.insert(self.me, Persona { steam_id: self.me, name: name.clone(), state: PersonaState::Offline, avatar_hash: avatar, ..Default::default() });
         sink(Event::Link(Link::Offline));
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
+        self.launch_epoch = next_launch_epoch();
+        sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
         sink(Event::AccountInfo { persona_name: name, country: cache.country });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.publish_held(sink);
@@ -12208,6 +12364,9 @@ impl Online {
         };
         let mut review = crate::cloud::Review::new(&target, self.cloud_reviews.remove(&app_id), receipt);
         self.cloud_active.insert(app_id, then_launch.as_ref().map(|_| self.cloud_turn));
+        if then_launch.is_some() {
+            self.launch_receipt(app_id, crate::LaunchPhase::Cloud, crate::LaunchOutcome::Advanced, sink);
+        }
         sink(Event::CloudSyncing { app_id });
         let (conn, tx, generation) = (self.conn.clone(), self.cloud_tx.clone(), self.generation);
         tokio::spawn(async move {
@@ -12262,7 +12421,8 @@ impl Online {
     fn cloud_launch_failed(&self, app_id: AppId, turn: Option<u64>, sink: &Sink) {
         // Event::Error targets the current launch popup, regardless of AppId.
         if turn == Some(self.cloud_turn) && self.pending_play.is_empty() && !self.running.contains_key(&app_id) {
-            sink(Event::Error("Steam Cloud did not finish. Please press Play again.".into()));
+            self.launch_receipt(app_id, crate::LaunchPhase::Cloud,
+                crate::LaunchOutcome::CloudFailed("Steam Cloud did not finish. Review the choice before playing.".into()), sink);
         }
     }
 
@@ -12310,6 +12470,9 @@ impl Online {
         let failed = !report.errors.is_empty();
         let conflict = !report.conflicts.is_empty();
         sink(Event::CloudReport { report, held_launch: launch.clone().filter(|_| conflict && !failed) });
+        if conflict && !failed && launch.is_some() {
+            self.launch_receipt(app_id, crate::LaunchPhase::Cloud, crate::LaunchOutcome::HeldCloudReview, sink);
+        }
         drop(guard);
         if failed || !permit.valid() {
             self.cloud_launch_failed(app_id, turn, sink);

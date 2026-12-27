@@ -1453,6 +1453,20 @@ pub struct SteamCollection {
     pub dynamic: bool,
 }
 
+/// Lossless raw setting and ordering from CloudConfigStore; dynamic rules are
+/// not reconstructed from the visible static member list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionRuleReceipt {
+    pub id: String,
+    pub version: Option<u64>,
+    pub raw_value: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionRules {
+    pub namespace_version: Option<u64>,
+    pub rules: Vec<CollectionRuleReceipt>,
+}
+
 /// A Steam download region with the download speed (and connection time)
 /// measured from this PC.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

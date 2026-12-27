@@ -246,6 +246,7 @@ pub enum Command {
     /// Cancel this preparation only. Never turn a late click into a game stop.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CancelLaunch { app_id: AppId },
+    CancelHeldCloudLaunch { scope: LaunchScope },
     /// Explicit Abort Game on the currently displayed local launch stage.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     AbortPendingLaunch(LaunchAbortTicket),
@@ -476,6 +477,7 @@ pub enum Command {
     DownloadRegion { cell_id: Option<u32>, host: Option<String> },
     /// Speed limit (KB/s, 0 = none) and parallel chunk downloads.
     DownloadLimits { limit_kbps: u64, concurrency: u32 },
+    ApplyDownloadSettings { owner: SteamId, epoch: u64, request_id: u64, settings: DownloadSettings },
     /// Unsubscribe from a workshop item (Steam removes it from the game).
     UnsubscribeWorkshop { app_id: AppId, file_id: u64 },
     /// Only the specific confirmation that offers to remove downloaded files.
@@ -607,6 +609,7 @@ impl std::fmt::Debug for Command {
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::CancelHeldCloudLaunch { .. } => f.write_str("CancelHeldCloudLaunch"),
             Command::CancelLaunch { app_id } => f.debug_struct("CancelLaunch").field("app_id", app_id).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::AbortPendingLaunch(_) => f.write_str("AbortPendingLaunch"),
@@ -761,6 +764,7 @@ impl std::fmt::Debug for Command {
             Command::SetAutoDownloads(on) => f.debug_tuple("SetAutoDownloads").field(on).finish(),
             Command::ProbeRegions => f.write_str("ProbeRegions"),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
+            Command::ApplyDownloadSettings { request_id, .. } => f.debug_struct("ApplyDownloadSettings").field("request_id", request_id).finish(),
             Command::DownloadLimits { limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("concurrency", concurrency).finish(),
             Command::UnsubscribeWorkshop { app_id, file_id } => f.debug_struct("UnsubscribeWorkshop").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::UnsubscribeWorkshopAndDeleteLocal { app_id, file_id, .. } => f.debug_struct("UnsubscribeWorkshopAndDeleteLocal").field("app_id", app_id).field("file_id", file_id).finish(),
@@ -818,8 +822,47 @@ impl From<&str> for DownloadFinishError {
     fn from(message: &str) -> Self { Self::Failed(message.to_owned()) }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadSettings {
+    Limits { limit_kbps: u64, concurrency: u32 },
+    Region { cell_id: Option<u32>, host: Option<String> },
+}
+
+/// Worker-issued identity of a single Play turn, never inferred from a popup or generic Error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LaunchPhase { Prepare, Cloud, Spawn }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LaunchScope {
+    pub owner: SteamId,
+    pub login_epoch: u64,
+    pub app_id: AppId,
+    pub turn: u64,
+    pub phase: LaunchPhase,
+}
+impl LaunchScope {
+    pub fn same_turn(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.login_epoch == other.login_epoch
+            && self.app_id == other.app_id && self.turn == other.turn
+    }
+}
+
+/// Scoped feedback from the worker. No outcome authorizes an automatic retry, kick or save choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchOutcome {
+    Begun, Advanced, Failed(String), CloudFailed(String), HeldCloudReview, Cancelled, Started,
+}
+impl LaunchOutcome {
+    pub fn terminal(&self) -> bool {
+        !matches!(self, Self::Begun | Self::Advanced)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
+    LaunchEpoch { owner: SteamId, epoch: u64 },
+    OtherDevicePlaying { owner: SteamId, epoch: u64, blocked: Option<bool>, app_id: Option<AppId> },
+    LaunchScoped { scope: LaunchScope, outcome: LaunchOutcome },
     ChatAttachmentFailed(String),
     ChatTextUnconfirmed,
     Connecting,
@@ -969,6 +1012,9 @@ pub enum Event {
     /// (code, name) for [`Command::LoadLocations`].
     Locations { country: Option<String>, state: Option<String>, result: Result<Vec<(String, String)>, String> },
     SteamCollections(Result<Vec<model::SteamCollection>, String>),
+    SteamCollectionRules { owner: SteamId, epoch: u64, result: Result<model::CollectionRules, String> },
+    /// Actual worker acceptance, not completion of any transfer or a measured speed.
+    DownloadSettingsApplied { owner: SteamId, epoch: u64, request_id: u64, result: Result<DownloadSettings, String> },
     /// A `SaveSteamCollections` finished (the same lists, so the library
     /// knows what Steam now has).
     SteamCollectionsSaved { save: Vec<(String, collections::Entry)>, delete: Vec<String>, result: Result<(), String> },
@@ -1374,6 +1420,27 @@ impl Client {
         let sent = tx.send(session::Queued::for_sleep(grant, inbox)).is_ok();
         if !sent { guard.revoke(); }
         sent
+    }
+
+    /// True means the explicit abort ticket was enqueued to the real engine,
+    /// not that the worker accepted it or that a game stopped.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_cancel_pending_launch(&self, ticket: LaunchAbortTicket) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::AbortPendingLaunch(ticket), None)
+    }
+
+    /// True only for admission into the real worker channel, not effect.
+    /// Admission to the real actor; actor independently checks exact in-flight Cloud turn.
+    /// This revokes launch continuation only, not already-performed save operations.
+    pub fn try_cancel_held_cloud_launch(&self, scope: LaunchScope) -> bool {
+        scope.phase == LaunchPhase::Cloud && matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::CancelHeldCloudLaunch { scope }, None)
+    }
+
+    pub fn try_download_settings(&self, owner: SteamId, epoch: u64, request_id: u64, settings: DownloadSettings) -> bool {
+        owner != 0 && epoch != 0 && request_id != 0 && matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::ApplyDownloadSettings { owner, epoch, request_id, settings }, None)
     }
 
     pub fn send(&self, cmd: Command) {

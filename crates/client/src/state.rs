@@ -160,6 +160,11 @@ pub struct State {
     /// Member search results for large/virtualized groups.
     pub group_member_search: HashMap<GroupChatId, Vec<Persona>>,
     pub launching: Option<AppId>,
+    pub launch_epoch: u64,
+    pub other_device_playing: Option<(bool, Option<AppId>, std::time::Instant)>,
+    pub steam_collection_rules: Option<Result<model::CollectionRules, String>>,
+    pub launch_scope: Option<crate::LaunchScope>,
+    pub launch_outcome: Option<crate::LaunchOutcome>,
     pub playing: Option<AppId>,
     /// In-memory game/session generation, even when start/stop events arrive between frames.
     pub playing_revision: u64,
@@ -316,6 +321,37 @@ impl State {
         self.group_member_search.clear();
     }
 
+    pub fn fresh_other_device_playing(&self) -> Option<(bool, Option<AppId>)> {
+        self.online().then_some(())?;
+        self.other_device_playing.filter(|(_, _, at)| at.elapsed() <= std::time::Duration::from_secs(60))
+            .map(|(blocked, app_id, _)| (blocked, app_id))
+    }
+    pub fn matches_launch_receipt(&self, scope: &crate::LaunchScope) -> bool {
+        self.steam_id != 0 && self.steam_id == scope.owner && self.launch_epoch == scope.login_epoch
+            && self.launch_scope.is_some_and(|current| current.same_turn(scope) && scope.phase >= current.phase)
+    }
+
+    pub fn matches_applied_launch_outcome(&self, scope: &crate::LaunchScope, outcome: &crate::LaunchOutcome) -> bool {
+        self.matches_launch_receipt(scope) && self.launch_scope == Some(*scope)
+            && self.launch_outcome.as_ref() == Some(outcome)
+    }
+
+    fn apply_launch_receipt(&mut self, scope: crate::LaunchScope, outcome: &crate::LaunchOutcome) {
+        use crate::LaunchOutcome::*;
+        if self.phase != Phase::LoggedIn || self.steam_id == 0 || self.steam_id != scope.owner
+            || self.launch_epoch != scope.login_epoch || scope.app_id == 0 || scope.turn == 0 { return; }
+        if matches!(outcome, Begun) {
+            if self.launch_scope.is_some_and(|old| old.turn >= scope.turn) { return; }
+            self.launch_scope = Some(scope);
+            self.launch_outcome = Some(Begun);
+            self.launching = Some(scope.app_id);
+        } else if self.matches_launch_receipt(&scope) && !self.launch_outcome.as_ref().is_some_and(crate::LaunchOutcome::terminal) {
+            self.launch_scope = Some(scope);
+            self.launch_outcome = Some(outcome.clone());
+            if outcome.terminal() && self.launching == Some(scope.app_id) { self.launching = None; }
+        }
+    }
+
     pub fn apply(&mut self, e: &Event) {
         match e {
             Event::Connecting => {
@@ -343,7 +379,15 @@ impl State {
                 };
             }
             Event::LoggedIn { steam_id, account } => {
+                self.other_device_playing = None;
+                self.steam_collection_rules = None;
+                self.launch_scope = None;
+                self.launch_outcome = None;
+                self.launching = None;
                 // Even the same account can represent a new authenticated CM transport.
+                self.family = None;
+                self.family_running = None;
+                self.family_action = None;
                 self.retire_voice();
                 self.retire_detail_social();
                 self.notification_access = None;
@@ -526,6 +570,12 @@ impl State {
             Event::Email { address, validated } => self.email = Some((address.clone(), *validated)),
             Event::Regions(_) => {}
             Event::SteamCollections(_) | Event::SteamCollectionsSaved { .. } => {}
+            Event::SteamCollectionRules { owner, epoch, result } => {
+                if self.online() && self.steam_id != 0 && self.steam_id == *owner && self.launch_epoch == *epoch {
+                    self.steam_collection_rules = Some(result.clone());
+                }
+            }
+            Event::DownloadSettingsApplied { .. } => {} // View tracks its own request and worker receipt.
             Event::ShaderCompile { app_id, done, total } => {
                 self.shader_compiling.insert(*app_id, (*done, *total));
             }
@@ -1036,6 +1086,22 @@ impl State {
             | Event::GameOverlay { .. }
             | Event::GameTextInputOpen { .. }
             | Event::GameTextInputDismiss { .. } => {}
+            Event::LaunchEpoch { owner, epoch } => {
+                if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
+                    self.launch_epoch = *epoch;
+                    self.other_device_playing = None;
+                    self.steam_collection_rules = None;
+                    self.launch_scope = None;
+                    self.launch_outcome = None;
+                    self.launching = None;
+                }
+            }
+            Event::LaunchScoped { scope, outcome } => self.apply_launch_receipt(*scope, outcome),
+            Event::OtherDevicePlaying { owner, epoch, blocked, app_id } => {
+                if self.online() && self.steam_id != 0 && self.steam_id == *owner && self.launch_epoch == *epoch {
+                    self.other_device_playing = blocked.map(|value| (value, *app_id, std::time::Instant::now()));
+                }
+            }
             Event::GameLaunching { app_id } => {
                 self.launching = Some(*app_id);
             }
@@ -1098,19 +1164,8 @@ impl State {
                 };
             }
             Event::ChatAttachmentFailed(_) | Event::ChatTextUnconfirmed => {}
-            Event::Error(msg) => {
-                if self.playing.is_none() {
-                    self.launching = None;
-                }
-                self.last_error = Some(msg.clone());
-            }
-            Event::StoreError(_) => {
-                if self.playing.is_none()
-                    && !self.launching.is_some_and(|app_id| self.preparing_launch(app_id))
-                {
-                    self.launching = None;
-                }
-            }
+            Event::Error(msg) => { self.last_error = Some(msg.clone()); }
+            Event::StoreError(_) => {} // A store operation does not own a launch turn.
             Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } => {}
             Event::WorkshopResults { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. } | Event::FreeLicense { .. } => {}
             // The requesting catalog owns its pending/displayed state. Do not
@@ -1299,6 +1354,14 @@ impl State {
                     self.retire_private_social();
                 }
                 if !self.online() {
+                    self.family = None;
+                    self.family_running = None;
+                    self.family_action = None;
+                    self.other_device_playing = None;
+                    self.steam_collection_rules = None;
+                    self.launch_scope = None;
+                    self.launch_outcome = None;
+                    self.launching = None;
                     self.retire_voice();
                     self.notification_access = None;
                     self.inventory_access = None;
@@ -2743,10 +2806,10 @@ mod group_tests {
         s.apply(&Event::GameStopped { app_id: 730 });
         assert_eq!(s.playing, None);
 
-        // Launch failure clears launching state.
+        // Generic Error does not own a launch.
         s.apply(&Event::GameLaunching { app_id: 570 });
         s.apply(&Event::Error("failed".into()));
-        assert_eq!(s.launching, None);
+        assert_eq!(s.launching, Some(570));
 
         // Anti-cheat warning pauses launch and clears launching state.
         s.apply(&Event::GameLaunching { app_id: 570 });
@@ -2771,55 +2834,57 @@ mod group_tests {
         assert_eq!(s.launching, Some(730));
         assert_eq!(s.last_error.as_deref(), Some("previous global error"));
 
-        // A traditional launch/store failure must still clear the launch.
-        s.apply(&Event::StoreError("launch failed".into()));
-        assert_eq!(s.launching, None);
+        s.apply(&Event::StoreError("unrelated operation failed".into()));
+        assert_eq!(s.launching, Some(730));
     }
 
     #[test]
-    fn store_error_preserves_active_local_preparation_but_clears_idle_launch_failure() {
+    fn w11_other_device_notification_is_not_family_or_local_playing() {
         let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::OtherDevicePlaying { owner: 8, epoch: 3, blocked: Some(true), app_id: Some(33) });
+        assert_eq!(s.fresh_other_device_playing(), None);
+        s.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 3, blocked: Some(true), app_id: Some(33) });
+        assert_eq!(s.fresh_other_device_playing(), Some((true, Some(33))));
+        assert!(s.playing.is_none() && s.family.is_none());
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert_eq!(s.fresh_other_device_playing(), None);
+    }
 
-        // Active cloud sync for the launching app shields launching from unrelated StoreError.
-        s.apply(&Event::GameLaunching { app_id: 730 });
-        s.apply(&Event::CloudSyncing { app_id: 730 });
-        s.apply(&Event::StoreError("unrelated store error".into()));
-        assert_eq!(s.launching, Some(730));
-        s.apply(&Event::CloudReport {
-            report: model::CloudReport { app_id: 730, ..Default::default() },
-            held_launch: None,
-        });
-        s.apply(&Event::StoreError("launch failed".into()));
+    #[test]
+    fn w11_launch_receipts_isolate_turn_account_phase_and_cloud_review() {
+        use crate::{LaunchPhase::*, LaunchOutcome::*, LaunchScope};
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        let a = LaunchScope { owner: 7, login_epoch: 11, app_id: 42, turn: 1, phase: Prepare };
+        let b = LaunchScope { turn: 2, ..a };
+        let report = |scope, outcome| Event::LaunchScoped { scope, outcome };
+        s.apply(&report(a, Begun));
+        s.apply(&report(b, Begun));
+        s.apply(&report(a, Failed("late".into())));
+        s.apply(&Event::Error("unrelated".into()));
+        s.apply(&Event::StoreError("unrelated store".into()));
+        assert_eq!(s.launching, Some(42));
+        let cloud = LaunchScope { phase: Cloud, ..b };
+        s.apply(&report(cloud, Advanced));
+        s.apply(&report(b, Failed("old phase".into())));
+        assert_eq!(s.launching, Some(42));
+        s.apply(&report(cloud, HeldCloudReview));
+        assert_eq!(s.launch_outcome, Some(HeldCloudReview));
+        s.apply(&report(cloud, CloudFailed("duplicate".into())));
+        assert_eq!(s.launch_outcome, Some(HeldCloudReview));
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 12 });
+        s.apply(&report(cloud, Begun));
+        assert!(s.launch_scope.is_none());
+        let fresh = LaunchScope { login_epoch: 12, turn: 3, phase: Cloud, ..a };
+        s.apply(&report(fresh, Begun));
+        s.apply(&report(fresh, CloudFailed("ordinary cloud failure".into())));
         assert_eq!(s.launching, None);
-
-        // Active shader compilation shields launching; after ShaderCompileDone, StoreError clears it.
-        s.apply(&Event::GameLaunching { app_id: 730 });
-        s.apply(&Event::ShaderCompile { app_id: 730, done: 1, total: 10 });
-        s.apply(&Event::StoreError("unrelated store error".into()));
-        assert_eq!(s.launching, Some(730));
-        s.apply(&Event::ShaderCompileDone { app_id: 730 });
-        s.apply(&Event::StoreError("launch failed".into()));
-        assert_eq!(s.launching, None);
-
-        // Active install script shields launching; once step clears, StoreError clears it.
-        s.apply(&Event::GameLaunching { app_id: 730 });
-        s.apply(&Event::InstallScript { app_id: 730, step: Some("setup".into()) });
-        s.apply(&Event::StoreError("unrelated store error".into()));
-        assert_eq!(s.launching, Some(730));
-        s.apply(&Event::InstallScript { app_id: 730, step: None });
-        s.apply(&Event::StoreError("launch failed".into()));
-        assert_eq!(s.launching, None);
-
-        // Preparation on a different app does not leave a stale launching spinner on failure.
-        s.apply(&Event::CloudSyncing { app_id: 440 });
-        s.apply(&Event::GameLaunching { app_id: 730 });
-        s.apply(&Event::StoreError("launch failed".into()));
-        assert_eq!(s.launching, None);
-
-        // Launch failure before any preparation starts clears launching immediately.
-        s.apply(&Event::GameLaunching { app_id: 570 });
-        s.apply(&Event::StoreError("missing binary".into()));
-        assert_eq!(s.launching, None);
+        assert_eq!(s.launch_outcome, Some(CloudFailed("ordinary cloud failure".into())));
     }
 
     #[test]
