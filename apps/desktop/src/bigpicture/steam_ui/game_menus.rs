@@ -1475,7 +1475,9 @@ pub(crate) fn draw_gear_menu(
             nav.row(tool_ink, &body_ui, id, rect, body_clip, action, hit.focused && !hit.activated);
         }
 
-        if hit.activated {
+        // Focus consumes A and requests reveal even for a fully clipped row.
+        // Keep the row registered for scrolling, but do not dispatch an unseen action.
+        if hit.activated && rect.intersect(body_clip).is_positive() {
             match row.key {
                 "play_ready" if model.gap6_keyboard_play == Some(true) && model.installed && !model.is_soundtrack => {
                     emitted_action = Some(GameGearAction::PlayReadyCopy(model.app_id));
@@ -8669,6 +8671,41 @@ mod tests {
             else { assert_eq!(action,(Some(GameGearAction::PlayReadyCopy(model.app_id)),true)); }
         }
         assert!(state.handle_press(Press::B,2.0));
+    }
+
+    #[test]
+    fn gear_fully_clipped_properties_press_reveals_without_activating() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let model = sample_game_gear_model(false, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 230.0));
+        let row = gear_row_id(model.app_id, GearMenuView::Root, "properties", 0);
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        state.focus.current = Some(row);
+
+        let frame = |state: &mut GameGearMenuState, now| {
+            let mut result = (None, false);
+            let mut visible = false;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                result = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
+                visible = ui.ctx().read_response(row).is_some();
+            }).textures_delta.clear();
+            (result, visible)
+        };
+
+        assert!(!state.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut state, 2.0), ((None, false), false));
+        assert_eq!(state.focus.current, Some(row));
+        assert!(state.scroll.target > 0.0);
+
+        state.scroll.pos = state.scroll.target;
+        assert!(!state.handle_press(Press::A, 2.1));
+        assert_eq!(frame(&mut state, 2.1), (
+            (Some(GameGearAction::OpenProperties(model.app_id, GamePropertiesTab::General)), true),
+            true,
+        ));
     }
 
     #[test]
