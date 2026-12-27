@@ -1732,18 +1732,6 @@ fn calibrated_launcher_qam_screen(
     }
 }
 
-/// Canonical SteamOS QAM horizontal inner content span (`16.5 CSS` left / `15.0 CSS` right),
-/// matching `panel_paint::compute_steam_qam_layout`.
-fn steam_qam_calibrated_span(content_pane: Rect, s: f32) -> Rangef {
-    let s = qam::panel_paint::sanitize_scale(s);
-    let pad_l = ((qam::panel_paint::CONTENT_PAD_X_CSS + 0.5) * s).min(content_pane.width() * 0.12);
-    let pad_r = ((qam::panel_paint::CONTENT_PAD_X_CSS - 1.0) * s).min(content_pane.width() * 0.12);
-    Rangef::new(
-        content_pane.left() + pad_l,
-        (content_pane.right() - pad_r).max(content_pane.left() + pad_l),
-    )
-}
-
 /// Single outer `<BackgroundGlass>` backdrop for Steam QAM across ALL 7 tabs
 /// (`Notifications`, `Friends`, `Settings`, `Performance`, `Media`, `Help`, `Decky`)
 /// and all Decky subpages (`sp.js` Mod 13434 / Mod 70240):
@@ -1773,40 +1761,60 @@ fn paint_steam_qam_outer_backdrop(
     );
 }
 
-/// Paint the Steam QAM panel/rail/shadow and report only clicks outside the panel.
+/// Paint only the visible drawer, and use its same moving edge for pointer
+/// ownership. The launcher may have a shadow; the in-game exterior is clear.
 fn draw_steam_qam_panel(
     ui: &Ui,
     layout: rail::QamLayout,
     palette: &SteamSkinPalette,
     s: f32,
     extent: f32,
+    is_ingame: bool,
 ) -> bool {
-    let p = ui.painter().with_clip_rect(layout.bounds);
-    // A narrow linear edge fades into the outer backdrop without painting a second veil.
+    let visible = layout.visible_panel().intersect(ui.clip_rect());
+    let outside = qam::panel_paint::qam_exposed_backdrop(layout.bounds, layout.panel_rect)
+        .intersect(ui.clip_rect());
+    let outside_clicked = if outside.is_positive() {
+        let response = ui.interact(outside, qa_id("outside"), Sense::click());
+        response.clicked()
+            && response.interact_pointer_pos().is_some_and(|pos| pos.x < layout.panel_rect.left())
+    } else {
+        false
+    };
+    if !visible.is_positive() {
+        return outside_clicked;
+    }
     let edge = layout.panel_rect;
-    let mut shadow = egui::Mesh::default();
-    let dark = Color32::from_black_alpha((150.0 * extent.clamp(0.0, 1.0)) as u8);
-    let x0 = edge.left() - 16.0 * s;
-    shadow.colored_vertex(pos2(x0, edge.top()), Color32::TRANSPARENT);
-    shadow.colored_vertex(edge.left_top(), dark);
-    shadow.colored_vertex(edge.left_bottom(), dark);
-    shadow.colored_vertex(pos2(x0, edge.bottom()), Color32::TRANSPARENT);
-    shadow.add_triangle(0, 1, 2);
-    shadow.add_triangle(0, 2, 3);
-    p.add(shadow);
+    if !is_ingame {
+        // Existing narrow launcher edge fade; never add alpha outside in-game QAM.
+        let mut shadow = egui::Mesh::default();
+        let dark = Color32::from_black_alpha((150.0 * extent.clamp(0.0, 1.0)) as u8);
+        let x0 = edge.left() - 16.0 * s;
+        shadow.colored_vertex(pos2(x0, edge.top()), Color32::TRANSPARENT);
+        shadow.colored_vertex(edge.left_top(), dark);
+        shadow.colored_vertex(edge.left_bottom(), dark);
+        shadow.colored_vertex(pos2(x0, edge.bottom()), Color32::TRANSPARENT);
+        shadow.add_triangle(0, 1, 2);
+        shadow.add_triangle(0, 2, 3);
+        ui.painter().with_clip_rect(layout.bounds).add(shadow);
+    }
+    let p = ui.painter().with_clip_rect(visible);
     p.rect_filled(layout.content_pane, 0.0, palette.qam_panel_bg);
     p.rect_filled(layout.rail_rect, 0.0, palette.qam_rail_bg);
     p.line_segment(
-        [pos2(layout.divider_x, layout.panel_rect.top()), pos2(layout.divider_x, layout.panel_rect.bottom())],
+        [pos2(layout.divider_x, edge.top()), pos2(layout.divider_x, edge.bottom())],
         Stroke::new(1.0 * s, palette.qam_rail_divider),
     );
-    let visible = layout.panel_rect.intersect(layout.bounds);
-    if visible.is_positive() {
-        ui.interact(visible, qa_id("panel"), Sense::click());
-    }
-    let outside = Rect::from_min_max(layout.bounds.min, pos2(layout.panel_rect.left(), layout.bounds.bottom()))
-        .intersect(layout.bounds);
-    outside.is_positive() && ui.interact(outside, qa_id("outside"), Sense::click()).clicked()
+    ui.interact(visible, qa_id("panel"), Sense::click());
+    outside_clicked
+}
+
+/// A closing in-game shell has no exterior paint. Retire the surface only
+/// once its actual visible strip no longer covers a physical pixel centre.
+fn steam_qam_retracted(closing: bool, layout: rail::QamLayout, ppp: f32) -> bool {
+    let visible = layout.visible_panel();
+    closing && ppp.is_finite() && ppp > 0.0
+        && (!visible.is_positive() || visible.width() * ppp < 0.5)
 }
 
 // Pending backend reads also send completion events. This slow, bounded fallback
@@ -2279,6 +2287,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
         return;
     };
+    // Pages may also be "in game" for backdrop policy, but only this host
+    // has the measured native game drawer geometry.
     let drawer_surface = bp.surface == super::PictureSurface::Drawer;
     let (acc_high_contrast, ui_text_scale_pct, qam_reduced_motion, _decky_accessibility) = {
         let acc = bp.settings.ensure_accessibility_loaded();
@@ -2321,23 +2331,29 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if gap12.is_some() { palette.active_rail_bg = Color32::from_rgb(39, 44, 50); }
     let theme = if steam_skin { steam_drawer_theme(&f.t, &palette) } else { f.t.clone() };
     let width = steam_layout.map_or_else(|| (660.0 * s).min(screen.width() * 0.90), |l| l.panel_rect.width());
-    if drawer_surface
-        && super::menu::retracted(drawer.closing.is_some(), e, width, ui.ctx().pixels_per_point())
-    {
-        return;
+    if drawer_surface {
+        let closing = drawer.closing.is_some();
+        let retracted = steam_layout.map_or_else(
+            || super::menu::retracted(closing, e, width, ppp),
+            |layout| steam_qam_retracted(closing, layout, ppp),
+        );
+        if retracted {
+            return;
+        }
     }
     if let Some(wait) = qam_wake_delay(animating, false) { ui.ctx().request_repaint_after(wait); }
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
+        let is_ingame = bp.in_game() || drawer_surface;
         paint_steam_qam_outer_backdrop(
             ui.painter(),
             layout.bounds,
             layout.panel_rect.left(),
             s,
             e,
-            bp.in_game() || drawer_surface,
+            is_ingame,
             acc_high_contrast,
         );
-        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e);
+        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e, is_ingame);
         (layout.panel_rect, clicked, layout.content_pane)
     } else {
         let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
@@ -2379,7 +2395,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         active && !drawer.pending.cancelled_output && drawer.controls.ready(ui.ctx())
     } else { active };
     let span = if steam_skin {
-        steam_qam_calibrated_span(content_pane, s)
+        qam::panel_paint::qam_content_span(content_pane, s)
     } else {
         let pad = (32.0 * s).min(width * 0.1);
         Rangef::new(content_pane.left() + pad, content_pane.right() - pad)
@@ -2447,7 +2463,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         },
     );
     let outer_clip = steam_layout.map_or(screen, |l| l.bounds);
-    let mut header_ui = clipped_child(ui, panel, panel.intersect(outer_clip));
+    let header_clip = steam_layout.map_or_else(|| panel.intersect(outer_clip), |l| l.visible_panel());
+    let mut header_ui = clipped_child(ui, panel, header_clip);
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let qam_motion_foreground = steam_skin && active && bp.active && !bp.in_game() && !animating
         && !decky_subpage && !f.app.exiting && !qam_reduced_motion && !acc_high_contrast
@@ -3202,7 +3219,7 @@ fn draw_steam_header_and_rail_calibrated(
         .painter()
         .with_clip_rect(layout.content_pane.union(layout.rail_rect).intersect(ui.clip_rect()));
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
-    let content_span_x = steam_qam_calibrated_span(layout.content_pane, s);
+    let content_span_x = qam::panel_paint::qam_content_span(layout.content_pane, s);
     let shell_geom = qam::panel_paint::QamShellGeometry {
         bounds: layout.bounds,
         exposed_backdrop: Rect::from_min_max(
@@ -7593,7 +7610,7 @@ fn steam_qam_old_close_area_is_inert_and_scrim_still_dismisses() {
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), focused: true, time: Some(time), events, ..Default::default() },
                 |ui| {
-                    let clicked = draw_steam_qam_panel(ui, layout, &palette, 1.0, 1.0);
+                    let clicked = draw_steam_qam_panel(ui, layout, &palette, 1.0, 1.0, in_game);
                     outside_clicked |= clicked;
                     if clicked {
                         drawer.dismiss_outside(time, super::handoff::focused(ui.ctx()), false);
@@ -7666,7 +7683,7 @@ fn w15_qam_real_rail_click_uses_widened_panel_not_the_scrim() {
             screen_rect: Some(screen), focused: true, time: Some(time), events,
             ..Default::default()
         }, |ui| {
-            let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0);
+            let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0, true);
             let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&clip, &mut focus, rail::RailInput {
                 preferred_entry: &[],
@@ -7747,7 +7764,7 @@ fn w16_qam_outer_backdrop_is_unified_darkblur_in_launcher_and_transparent_in_gam
             let _gl = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_steam_qam_outer_backdrop(ui.painter(), qam.bounds, qam.panel_rect.left(), s, extent, ingame, false);
-                assert!(!draw_steam_qam_panel(ui, qam, &palette, s, extent));
+                assert!(!draw_steam_qam_panel(ui, qam, &palette, s, extent, ingame));
             });
             out.textures_delta.clear();
             let rects: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -7779,8 +7796,9 @@ fn w16_qam_outer_backdrop_is_unified_darkblur_in_launcher_and_transparent_in_gam
                 assert!(rects.contains(&(exposed, Color32::from_black_alpha(alpha), exposed)),
                     "launcher QAM must paint single pure-black 0.70 dim on exposed rect");
             }
-            assert!(rects.contains(&(qam.rail_rect, palette.qam_rail_bg, qam.bounds)));
-            assert!(rects.contains(&(qam.content_pane, palette.qam_panel_bg, qam.bounds)));
+            let visible_panel = qam.visible_panel();
+            assert!(rects.contains(&(qam.rail_rect, palette.qam_rail_bg, visible_panel)));
+            assert!(rects.contains(&(qam.content_pane, palette.qam_panel_bg, visible_panel)));
         }
     }
 }
@@ -7806,7 +7824,7 @@ fn w181_qam_media_fills_native_band_and_dpad_down_reaches_media() {
             screen_rect: Some(screen), focused: true, time: Some(time), events,
             ..Default::default()
         }, |ui| {
-            let _ = draw_steam_qam_panel(ui, qam, &palette, s, 1.0);
+            let _ = draw_steam_qam_panel(ui, qam, &palette, s, 1.0, true);
             let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&clip, &mut focus, rail::RailInput {
                 preferred_entry: &[],
@@ -8237,7 +8255,54 @@ fn steam_drawer_theme_overrides_light_theme_tokens_without_mutating_base() {
 
 #[cfg(test)]
 #[test]
-fn w92_calibrated_steam_qam_layout_is_492px_wide_with_calibrated_rail_slots_and_header() {
+fn w05_steam_qam_ingame_edge_owns_input_and_leaves_the_exterior_clear() {
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let (layout, s) = rail::compute_calibrated_qam_layout(full, 1.90, 1.0, 100, false, 1.0, true);
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let ctx = egui::Context::default();
+    let draw = |events| {
+        let mut outside = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(full), focused: true, events, ..Default::default() },
+            |ui| {
+                paint_steam_qam_outer_backdrop(ui.painter(), layout.bounds, layout.panel_rect.left(), s, 1.0, true, false);
+                outside |= draw_steam_qam_panel(ui, layout, &palette, s, 1.0, true);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|sh| matches!(sh.shape, egui::Shape::Rect(_))));
+        assert!(out.shapes.iter().all(|sh| matches!(sh.shape, egui::Shape::Noop)
+            || layout.visible_panel().contains_rect(sh.clip_rect)));
+        outside
+    };
+    assert!(!draw(Vec::new()));
+    for (x, expect_outside) in [(1300.0, false), (1260.0, false), (1250.0, true)] {
+        let pos = pos2(x, 220.0);
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(!draw(vec![egui::Event::PointerMoved(pos), event(true)]));
+        assert_eq!(draw(vec![event(false)]), expect_outside, "x={x}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w05_steam_qam_retracts_at_half_physical_pixel_of_the_wide_shell() {
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let at = |extent| rail::compute_calibrated_qam_layout(full, 1.90, 1.0, 100, false, extent, true).0;
+    assert!(!steam_qam_retracted(true, at(0.0009), 1.0)); // 0.594px; old width returned true.
+    assert!(steam_qam_retracted(true, at(0.0007), 1.0)); // 0.462px.
+    assert!(!steam_qam_retracted(true, at(0.0007), 2.0));
+    assert!(!steam_qam_retracted(false, at(0.0), 1.0)); // Do not retire opening.
+}
+
+#[cfg(test)]
+#[test]
+fn w05_steam_qam_live_host_selects_native_drawer_but_keeps_standard_launcher() {
     let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
     let inflated_drawer_screen = Rect::from_min_max(full.min, pos2(1920.0, 1004.0));
     let aligned_launcher = calibrated_launcher_qam_screen(full, inflated_drawer_screen, 1.90, 1.0, 100, false, false);
@@ -8252,21 +8317,15 @@ fn w92_calibrated_steam_qam_layout_is_492px_wide_with_calibrated_rail_slots_and_
             let (layout, cal_s) =
                 rail::compute_calibrated_qam_layout(screen, raw_scale, 1.0, 100, false, 1.0, ingame);
             assert!((cal_s - 1.42).abs() < 0.001, "expected 1.42x, got {cal_s}");
-            assert!(
-                (layout.panel_rect.width() - 492.03).abs() < 0.6,
-                "panel must be 492px (not 566..660px inflated), got {}",
-                layout.panel_rect.width()
-            );
-            assert!(
-                (layout.rail_rect.width() - 67.45).abs() < 0.8,
-                "rail must be ~67.5px, got {}",
-                layout.rail_rect.width()
-            );
-            assert!(
-                (layout.content_pane.width() - 424.58).abs() < 0.8,
-                "content pane must be ~424.5px, got {}",
-                layout.content_pane.width()
-            );
+            let (left, width) = if ingame { (1260.0, 660.0) } else { (1428.0, 492.0) };
+            assert!((layout.panel_rect.left() - left).abs() < 0.6);
+            assert!((layout.panel_rect.width() - width).abs() < 0.6);
+            assert_eq!(layout.rail_rect.right(), layout.content_pane.left());
+            assert_eq!(layout.content_pane.right(), layout.panel_rect.right());
+            if !ingame {
+                assert!((layout.divider_x - 1495.4).abs() < 0.6);
+                assert!((layout.rail_rect.width() - 67.45).abs() < 0.8);
+            }
             assert!(layout.viewport.bottom() < layout.panel_rect.bottom());
 
             let slots = rail::compute_calibrated_rail_slots(layout.rail_rect, STEAM_RAIL_TABS, cal_s);
@@ -8592,7 +8651,7 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
                     false,
                     false,
                 );
-                let _ = draw_steam_qam_panel(ui, layout, &palette, s, 1.0);
+                let _ = draw_steam_qam_panel(ui, layout, &palette, s, 1.0, false);
                 let mut clip = clipped_child(ui, layout.panel_rect, layout.panel_rect.intersect(layout.bounds));
                 focus.begin(&clip, None, false);
                 let _ = draw_steam_header_and_rail_calibrated(

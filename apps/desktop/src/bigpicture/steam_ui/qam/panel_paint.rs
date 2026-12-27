@@ -4,9 +4,9 @@
 //! `tools/steam-ui-headless` (`#[path = ".../qam/panel_paint.rs"]`, `HL_DRIFT = 0`).
 //!
 //! Geometry, typography, spacing, and palette tokens follow `sp.css` and the
-//! official 1080p SteamOS QAM captures (`348 CSS px = 48 rail + 300 content`,
-//! `64 CSS px` rail tabs, `16 CSS px` content padding, whole-row bottom-clip
-//! protection above the global footer bar).
+//! official SteamOS QAM captures. The standard launcher and measured native
+//! 1080p game drawer have different horizontal shells; row/typography tokens
+//! stay independent of that choice.
 //!
 //! Zero platform/OS/network/input side effects live here; callers retain all
 //! live state, focus arbitration, controller glyphs, and hardware controls.
@@ -22,17 +22,21 @@ use egui::{
 
 /// Official SteamOS 1080p logical DPR (`1353×761` CSS viewport inside `1920×1080`).
 pub const REFERENCE_DPR: f32 = 1.42;
-/// Total QAM right drawer CSS width token (`48` rail + `300` content = `348 CSS px`, `SpMetrics::QAM_TOTAL_WIDTH`).
+/// Nominal SteamOS CSS panel width: 48 px rail + 300 px content.
+/// Reference-token parity only; not a calibrated launcher or in-game size.
+#[cfg(test)]
 pub const PANEL_WIDTH_CSS: f32 = 348.0;
-/// Empirical visible right-docked drawer width at 1080p DPR `1.42` (`492px = 346.5 × 1.42`,
-/// placing panel left at `x = 1428` and the 1px rail divider at `x = 1495`).
-pub const PANEL_DRAWER_WIDTH_CSS: f32 = 346.5;
-/// Inner-left vertical icon rail width token (`48 CSS px`, `SpMetrics::QAM_RAIL_WIDTH`).
+/// Nominal SteamOS CSS rail width, distinct from either host's geometry.
+#[cfg(test)]
 pub const RAIL_WIDTH_CSS: f32 = 48.0;
-/// Empirical rail width at 1080p DPR `1.42` (`67.5px` + 1px divider = `68px` at `x = 1495`).
+/// Standard launcher shell width at the calibrated scale (492px at 1.42x).
+pub const PANEL_DRAWER_WIDTH_CSS: f32 = 346.5;
+/// Standard launcher inner rail (about 67.5px at 1.42x).
 pub const RAIL_DRAWER_WIDTH_CSS: f32 = 47.5;
-/// Right content pane width (`300 CSS px`).
-pub const CONTENT_WIDTH_CSS: f32 = 300.0;
+// The matched native game overlay has x=1260..1920 opaque. 90px is the
+// historical rail reference, not measured by the overlay alpha boundary.
+const NATIVE_DRAWER_WIDTH_RATIO: f32 = 660.0 / 1920.0;
+const NATIVE_RAIL_WIDTH_RATIO: f32 = 90.0 / 1920.0;
 /// Horizontal inner gutter inside the content pane (`16 CSS px` -> `268 CSS px` inner span).
 pub const CONTENT_PAD_X_CSS: f32 = 16.0;
 /// Vertical pitch of each rail tab (`64 CSS px`).
@@ -139,11 +143,11 @@ pub struct QamShellGeometry {
     pub exposed_backdrop: Rect,
     /// Full QAM right drawer (`rail_rect` + `content_pane`).
     pub panel_rect: Rect,
-    /// Inner-left vertical icon rail (`48 CSS px`).
+    /// Inner-left vertical icon rail, on the drawer side of the native divider.
     pub rail_rect: Rect,
     /// X coordinate of the 1px vertical rail/content divider.
     pub divider_x: f32,
-    /// Right content pane (`300 CSS px`).
+    /// Right content pane, from the rail divider to the drawer's right edge.
     pub content_pane: Rect,
     /// Non-scrolling title bar at top of `content_pane`.
     pub header_rect: Rect,
@@ -185,14 +189,9 @@ pub fn sanitize_scale(scale: f32) -> f32 {
     }
 }
 
-/// Calibrate the SteamOS QAM layout scale to a single `1.42×` reference DPR
-/// when `ui_text_scale_pct == 100` and `!high_contrast`.
-///
-/// Eliminates the `user_scale = 1.3` double inflation (`1.34×`) observed on
-/// Odin 3 1080p (`660 -> 492px` panel, `91 -> 68px` rail, `120 -> 91px` slot,
-/// `71 -> 61px` row pitch, `44 -> 34px` knob, `71×42 -> 54×31px` toggle) while
-/// producing identical physical pixels in headless CSS-point viewports (`dpr = 1.42`,
-/// `scale = 1.0`) and preserving accessibility text scaling when `ui_text_scale_pct != 100`.
+/// Keep vertical pitch, typography and controls at the 1.42 reference scale
+/// without double-applying the 1.3 theme scale. The measured horizontal shell
+/// floor is separate; widening the drawer must not enlarge the controls.
 pub fn qam_calibrated_scale(
     screen: Rect,
     raw_scale: f32,
@@ -244,7 +243,58 @@ fn font_bold(size: f32) -> FontId {
     FontId::new(size.max(1.0), FontFamily::Name("bold".into()))
 }
 
-/// Compute exact 1:1 SteamOS QAM layout geometry anchored to the right edge of `screen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QamWidthProfile {
+    Standard,
+    NativeGameDrawer1080,
+}
+
+/// Bind the native reference to a real game drawer and the measured physical
+/// framebuffer size. Logical egui points and UI/HTML scale alone cannot select
+/// it. Unknown sizes and standard launcher keep the existing CSS geometry.
+fn qam_width_profile(screen: Rect, ppp: f32, game_drawer: bool) -> QamWidthProfile {
+    if game_drawer && rect_is_finite(screen) && ppp.is_finite() && ppp > 0.0
+        && (screen.width() * ppp - 1920.0).abs() < 0.5
+        && (screen.height() * ppp - 1080.0).abs() < 0.5
+    {
+        QamWidthProfile::NativeGameDrawer1080
+    } else {
+        QamWidthProfile::Standard
+    }
+}
+
+fn qam_horizontal_widths(available: f32, scale: f32, profile: QamWidthProfile) -> (f32, f32) {
+    let mut desired = PANEL_DRAWER_WIDTH_CSS * scale;
+    let mut desired_rail = RAIL_DRAWER_WIDTH_CSS * scale;
+    if profile == QamWidthProfile::NativeGameDrawer1080 {
+        desired = desired.max(available * NATIVE_DRAWER_WIDTH_RATIO);
+        desired_rail = desired_rail.max(available * NATIVE_RAIL_WIDTH_RATIO);
+    }
+    let width = desired.min(available * 0.90);
+    (width, (desired_rail * (width / desired)).min(width))
+}
+
+/// Shared body inset for paint and hit testing, including compact drawers.
+pub(crate) fn qam_content_span(content_pane: Rect, scale: f32) -> Rangef {
+    let s = sanitize_scale(scale);
+    let pad_cap = content_pane.width().max(0.0) * 0.12;
+    let pad_l = ((CONTENT_PAD_X_CSS + 0.5) * s).min(pad_cap);
+    let pad_r = ((CONTENT_PAD_X_CSS - 1.0) * s).min(pad_cap);
+    Rangef::new(
+        content_pane.left() + pad_l,
+        (content_pane.right() - pad_r).max(content_pane.left() + pad_l),
+    )
+}
+
+/// The exposed left side ends at the same moving edge as the visible shell.
+pub(crate) fn qam_exposed_backdrop(bounds: Rect, panel: Rect) -> Rect {
+    Rect::from_min_max(
+        bounds.min,
+        pos2(panel.left().clamp(bounds.left(), bounds.right()), bounds.bottom()),
+    )
+}
+
+/// Compute standard SteamOS QAM geometry for callers without an output binding.
 ///
 /// - Launcher (`is_ingame == false`): `bounds` spans `screen.top() + header_h .. screen.bottom() - footer_h`.
 /// - In-game (`is_ingame == true`): `bounds` spans `screen.top() .. screen.bottom() - footer_h`.
@@ -258,39 +308,60 @@ pub fn compute_steam_qam_layout(
     extent: f32,
     is_ingame: bool,
 ) -> QamShellGeometry {
+    compute_steam_qam_layout_profiled(
+        screen, header_h, footer_h, scale, extent, is_ingame, QamWidthProfile::Standard,
+    )
+}
+
+/// Output-aware layout used by the live shell, without changing the CSS
+/// standard fixture API or coupling chrome scale to the wider game drawer.
+pub(super) fn compute_steam_qam_layout_for_output(
+    screen: Rect,
+    header_h: f32,
+    footer_h: f32,
+    scale: f32,
+    extent: f32,
+    is_game_drawer: bool,
+    pixels_per_point: f32,
+) -> QamShellGeometry {
+    let profile = qam_width_profile(screen, pixels_per_point, is_game_drawer);
+    compute_steam_qam_layout_profiled(screen, header_h, footer_h, scale, extent, is_game_drawer, profile)
+}
+
+fn compute_steam_qam_layout_profiled(
+    screen: Rect,
+    header_h: f32,
+    footer_h: f32,
+    scale: f32,
+    extent: f32,
+    is_ingame: bool,
+    profile: QamWidthProfile,
+) -> QamShellGeometry {
     let s = sanitize_scale(scale);
     let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 0.0 };
     let hh = if header_h.is_finite() && header_h >= 0.0 { header_h } else { 0.0 };
     let fh = if footer_h.is_finite() && footer_h >= 0.0 { footer_h } else { 0.0 };
-    let screen = if rect_is_finite(screen) {
+    let screen = if rect_is_finite(screen) && screen.width().is_finite() {
         screen
     } else {
-        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))
+        // An invalid transient viewport cannot safely paint or accept input.
+        Rect::from_min_max(Pos2::ZERO, Pos2::ZERO)
     };
     let screen_bottom = screen.bottom().max(screen.top());
+    let right = screen.right().max(screen.left());
     let top = if is_ingame { screen.top() } else { (screen.top() + hh).clamp(screen.top(), screen_bottom) };
     let bottom = (screen_bottom - fh).clamp(top, screen_bottom);
-    let bounds = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
+    let bounds = Rect::from_min_max(pos2(screen.left(), top), pos2(right, bottom));
 
-    let screen_w = screen.width().max(0.0);
-    let desired_w = PANEL_DRAWER_WIDTH_CSS * s;
-    let width = desired_w.min(screen_w * 0.90);
-    let shrink = if desired_w > 0.0 { width / desired_w } else { 0.0 };
-    let rail_w = RAIL_DRAWER_WIDTH_CSS * s * shrink;
-
+    let (width, rail_w) = qam_horizontal_widths(bounds.width(), s, profile);
     let panel_rect = Rect::from_min_max(
-        pos2(screen.right() - width * e, top),
-        pos2(screen.right() + width * (1.0 - e), bottom),
+        pos2(right - width * e, top),
+        pos2(right + width * (1.0 - e), bottom),
     );
-    let exposed_backdrop = Rect::from_min_max(
-        bounds.min,
-        pos2(panel_rect.left().clamp(bounds.left(), bounds.right()), bounds.bottom()),
-    );
-    let rail_rect = Rect::from_min_max(
-        panel_rect.min,
-        pos2(panel_rect.left() + rail_w, panel_rect.bottom()),
-    );
-    let content_pane = Rect::from_min_max(pos2(rail_rect.right(), panel_rect.top()), panel_rect.max);
+    let exposed_backdrop = qam_exposed_backdrop(bounds, panel_rect);
+    let rail_right = (panel_rect.left() + rail_w).min(panel_rect.right());
+    let rail_rect = Rect::from_min_max(panel_rect.min, pos2(rail_right, panel_rect.bottom()));
+    let content_pane = Rect::from_min_max(pos2(rail_right, panel_rect.top()), panel_rect.max);
 
     let header_top = (content_pane.top() + HEADER_TOP_CSS * s).min(content_pane.bottom());
     let header_bottom = (header_top + HEADER_HEIGHT_CSS * s).min(content_pane.bottom());
@@ -304,12 +375,7 @@ pub fn compute_steam_qam_layout(
         pos2(content_pane.left(), header_rect.bottom()),
         pos2(content_pane.right(), safe_bottom),
     );
-    let pad_l = ((CONTENT_PAD_X_CSS + 0.5) * s).min(content_pane.width() * 0.12);
-    let pad_r = ((CONTENT_PAD_X_CSS - 1.0) * s).min(content_pane.width() * 0.12);
-    let content_span_x = Rangef::new(
-        content_pane.left() + pad_l,
-        (content_pane.right() - pad_r).max(content_pane.left() + pad_l),
-    );
+    let content_span_x = qam_content_span(content_pane, s);
 
     QamShellGeometry {
         bounds,
@@ -1870,7 +1936,7 @@ pub struct QamOverlayState<'a> {
 /// Used by BOTH production `aurora` and `tools/steam-ui-headless` (`scene.rs`).
 /// Paints:
 /// 1. Optional left exposed `rgba(0,0,0,0.70)` dim veil (after caller's same-frame blur),
-/// 2. Right-hand `348 CSS px` `#0e141b` QAM drawer + 1px rail divider,
+/// 2. Right-hand native-width `#0e141b` QAM drawer + 1px rail divider,
 /// 3. Centered 6/7-icon vertical `48 CSS px` rail with active/focused states,
 /// 4. Non-scrolling `22 CSS px` Bold page heading,
 /// 5. Bottom-clipping-safe tab content inside `viewport` (never half-line slicing rows above footer).
@@ -2932,7 +2998,7 @@ mod tests {
     }
 
     #[test]
-    fn calibrated_1_42_scale_eliminates_1_34x_double_inflation_at_1080p_and_headless() {
+    fn w05_qam_standard_width_is_independent_of_raw_control_scale_at_1080p() {
         // Odin 3 runtime: 1920x1080 logical points (ppp=1.0) with user_scale=1.3 inflated raw_scale (1.495 / 1.74 / 1.90).
         let odin_screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         for raw in [1.495_f32, 1.7407, 1.90] {
@@ -2959,19 +3025,21 @@ mod tests {
     }
 
     #[test]
-    fn steam_qam_1080p_golden_geometry_matches_348_48_300_css_spec() {
+    fn w05_qam_standard_1080p_edges_match_in_css_point_viewport() {
         let dpr = 1.42_f32;
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / dpr, 1080.0 / dpr));
         let g = compute_steam_qam_layout(screen, 40.0, 39.0, 1.0, 1.0, false);
         assert!((g.panel_rect.width() - PANEL_DRAWER_WIDTH_CSS).abs() < 0.01);
         assert!((g.rail_rect.width() - RAIL_DRAWER_WIDTH_CSS).abs() < 0.01);
+        assert!(g.panel_rect.width() < PANEL_WIDTH_CSS);
+        assert!(g.rail_rect.width() < RAIL_WIDTH_CSS);
         assert!((g.content_pane.width() - (PANEL_DRAWER_WIDTH_CSS - RAIL_DRAWER_WIDTH_CSS)).abs() < 0.01);
+        assert_eq!(g.content_pane.left(), g.divider_x);
+        assert_eq!(g.content_pane.right(), g.panel_rect.right());
+        assert_eq!(g.exposed_backdrop.right(), g.panel_rect.left());
         assert!((g.content_span_x.span() - 267.5).abs() < 0.5);
-        // Physical x in 1920px: exact 1428 panel left (`492px` drawer), 1495 divider.
-        let panel_left_px = g.panel_rect.left() * dpr;
-        let divider_px = g.divider_x * dpr;
-        assert!((panel_left_px - 1428.0).abs() < 0.5, "panel_left_px={panel_left_px}");
-        assert!((divider_px - 1495.4).abs() < 0.6, "divider_px={divider_px}");
+        assert!((g.panel_rect.left() * dpr - 1428.0).abs() < 0.5);
+        assert!((g.divider_x * dpr - 1495.4).abs() < 0.6);
         // 7 centered 64px rail slots: top ~117 CSS px relative to rail top.
         let slots = compute_rail_slots(g.rail_rect, 7, 1.0);
         assert_eq!(slots.len(), 7);
@@ -2981,6 +3049,38 @@ mod tests {
         assert!(slots.iter().all(|r| g.rail_rect.expand(0.01).contains_rect(*r)));
         // Safe bottom clearance above footer bar.
         assert!((g.panel_rect.bottom() - g.viewport.bottom() - BOTTOM_SAFE_PAD_CSS).abs() < 0.01);
+    }
+
+    #[test]
+    fn w05_qam_compact_zoom_and_partial_retraction_stay_in_viewport() {
+        let origin = pos2(23.0, 17.0);
+        for (available, s, expected_width, expected_rail) in [
+            (1920.0, 1.42, 492.03, 67.45),
+            (1920.0, 2.25, 779.625, 106.875),
+            (220.0, 2.0, 198.0, 198.0 * 47.5 / 346.5),
+            (0.0, 1.0, 0.0, 0.0),
+        ] {
+            let screen = Rect::from_min_size(origin, vec2(available, 360.0));
+            for (extent, expected) in [(1.0, 1.0), (0.5, 0.5), (0.0, 0.0), (f32::NAN, 0.0)] {
+                // This is not the measured 1080p output; the game host alone
+                // must not force the native width, including at high zoom.
+                let g = compute_steam_qam_layout_for_output(screen, 0.0, 42.0, s, extent, true, 1.0);
+                let covered = g.panel_rect.intersect(g.bounds).width().max(0.0);
+                assert!((covered - expected_width * expected).abs() < 0.01);
+                assert!((g.rail_rect.width() - expected_rail).abs() < 0.01);
+                assert!(g.panel_rect.left() >= screen.left() + available * 0.10 - 0.01);
+                assert_eq!(g.exposed_backdrop.right(), g.panel_rect.left());
+                assert_eq!(g.rail_rect.right(), g.content_pane.left());
+                assert!(g.content_span_x.min >= g.content_pane.left());
+                assert!(g.content_span_x.max <= g.content_pane.right());
+                assert!(g.viewport.bottom() <= g.bounds.bottom());
+            }
+        }
+        let bad = Rect::from_min_max(pos2(f32::NAN, 0.0), pos2(1920.0, 1080.0));
+        let g = compute_steam_qam_layout(bad, 0.0, 42.0, 1.42, 1.0, true);
+        assert!(!g.bounds.is_positive());
+        assert!(!g.panel_rect.is_positive());
+        assert!(!g.exposed_backdrop.is_positive());
     }
 
     #[test]

@@ -11,9 +11,8 @@ use super::super::super::focus::{Dir, Focus, Place};
 use super::super::super::steam_skin::SpMetrics;
 use super::super::{chrome, primitives};
 
-// Same-device native Steam o-67..o-72: 660px total and 90px inner rail
-// in a 1920px viewport. Retained under `#[cfg(test)]` for legacy regression tests;
-// live production Steam QAM uses `compute_calibrated_qam_layout` (492px @ 1.42x).
+// Historical full-width test model. These are no longer mistaken for the
+// real width selector: the production output profile is in panel_paint.
 #[cfg(test)]
 const NATIVE_QAM_WIDTH_RATIO: f32 = 660.0 / 1920.0;
 #[cfg(test)]
@@ -40,13 +39,8 @@ pub(crate) fn visible_whole_row(
     }
 }
 
-/// Compute the 1:1 SteamOS `1.42×`-calibrated QAM layout (`348 CSS px = 48 rail + 300 content`,
-/// `64 CSS px` rail slots, `16 CSS px` bottom safe padding above the footer bar).
-///
-/// Eliminates the `1.34×` double inflation (`user_scale = 1.3` × `1.42` and the legacy
-/// `660/1920` horizontal floor) when `ui_text_scale_pct == 100` and `!high_contrast`,
-/// while delegating all geometry to the single shared [`super::panel_paint`] module
-/// (`HL_DRIFT = 0`).
+/// Use the standard launcher shell or the output-bound native game drawer
+/// profile. Both use the same calibrated vertical/control scale.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_calibrated_qam_layout(
     screen: Rect,
@@ -84,13 +78,14 @@ pub(crate) fn compute_calibrated_qam_layout(
     } else {
         0.0
     };
-    let g = super::panel_paint::compute_steam_qam_layout(
+    let g = super::panel_paint::compute_steam_qam_layout_for_output(
         screen,
         header_h,
         footer_h,
         cal_scale,
         extent,
         is_ingame_drawer,
+        pixels_per_point,
     );
     (
         QamLayout {
@@ -134,6 +129,12 @@ pub(crate) struct QamLayout {
     /// Scrolling body viewport below the QAM-local heading; extends to
     /// the panel bottom (no embedded footer reserved).
     pub viewport: Rect,
+}
+
+impl QamLayout {
+    pub(crate) fn visible_panel(self) -> Rect {
+        self.panel_rect.intersect(self.bounds)
+    }
 }
 
 /// Hitbox for one vertical `64px` (min `48px`) rail icon slot on the inner-left edge.
@@ -632,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn calibrated_1_42_qam_layout_converges_660_to_494_and_91_rail_slots_without_bottom_clip() {
+    fn w05_qam_launcher_retains_492_with_91px_slot_pitch_and_clean_footer() {
         let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 40.0 * 1.42));
         let (layout, s) = compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
@@ -652,6 +653,44 @@ mod tests {
         );
         assert_eq!(visible_whole_row(half_cut, layout.viewport, full, false), None);
         assert!(visible_whole_row(half_cut, layout.viewport, full, true).is_some());
+    }
+
+    #[test]
+    fn w05_qam_separate_host_profiles_agree_at_open_half_closed_across_dpr() {
+        for ppp in [1.0_f32, 1.42, 2.0] {
+            for (game_drawer, width, bottom) in [
+                (false, 492.03, 1080.0 - 41.5 * 1.42),
+                (true, 660.0, 1080.0),
+            ] {
+                let screen = Rect::from_min_size(pos2(23.0, 17.0), vec2(1920.0 / ppp, bottom / ppp));
+                for extent in [0.0_f32, 0.5, 1.0] {
+                    let (g, s) = compute_calibrated_qam_layout(screen, 1.90 / ppp, ppp, 100, false, extent, game_drawer);
+                    let near = |actual: f32, expected: f32| assert!((actual - expected).abs() < 0.2);
+                    near(g.panel_rect.width() * ppp, width);
+                    near((g.panel_rect.left() - screen.left()) * ppp, 1920.0 - width * extent);
+                    near((g.panel_rect.right() - screen.left()) * ppp, 1920.0 + width * (1.0 - extent));
+                    near(g.visible_panel().width().max(0.0) * ppp, width * extent);
+                    assert_eq!(g.rail_rect.right(), g.content_pane.left());
+                    assert_eq!(g.content_pane.right(), g.panel_rect.right());
+                    near(s * ppp, 1.42);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w05_qam_high_contrast_compact_view_uses_standard_proportional_cap() {
+        let screen = Rect::from_min_size(pos2(9.0, 13.0), vec2(180.0, 500.0));
+        for game_drawer in [false, true] {
+            let (g, s) = compute_calibrated_qam_layout(screen, 2.0, 1.0, 125, true, 1.0, game_drawer);
+            close_px(s, 2.0);
+            close_px(g.panel_rect.width(), 162.0);
+            close_px(g.panel_rect.right(), screen.right());
+            close_px(g.rail_rect.width(), 162.0 * 47.5 / 346.5);
+            assert!(g.rail_rect.is_positive() && g.content_pane.is_positive());
+            assert_eq!(g.rail_rect.right(), g.content_pane.left());
+            assert!(g.viewport.bottom() <= g.bounds.bottom());
+        }
     }
 
     #[test]
