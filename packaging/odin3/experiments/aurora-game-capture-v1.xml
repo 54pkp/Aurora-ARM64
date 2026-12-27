@@ -30,7 +30,13 @@
       <description summary="revoke and destroy this resource"/>
     </request>
     <request name="probe">
-      <description summary="request current eligible target metadata"/>
+      <description summary="request exact current eligible managed game metadata">
+        The requested AppID and verified game peer PID must match the actual
+        focused main surface and the authenticated owner's current game scope.
+        Unknown PID or AppID is refused; no fallback by window title.
+      </description>
+      <arg name="app_id" type="uint"/>
+      <arg name="game_pid" type="uint"/>
     </request>
     <request name="start">
       <description summary="approve capture of an exact previously probed epoch">
@@ -56,6 +62,8 @@
       </description>
       <arg name="epoch_hi" type="uint"/>
       <arg name="epoch_lo" type="uint"/>
+      <arg name="app_id" type="uint"/>
+      <arg name="game_pid" type="uint"/>
       <arg name="width" type="uint"/>
       <arg name="height" type="uint"/>
     </event>
