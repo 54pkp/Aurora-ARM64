@@ -115,6 +115,131 @@ impl ReceiveWindow {
     }
 }
 
+
+// Revocable one-shot authorization at the actual UDP egress. str0m owns an
+// opaque RTP/pacing/retransmission queue; no imaginary lib API clears it.
+// A discarded token can NEVER send, including after PTT re-press or regrant.
+// STUN, DTLS and SRTCP reports continue so receive audio remains available.
+const OUTBOUND_WINDOW: usize = 16;
+const OUTBOUND_MAX_AGE: Duration = Duration::from_millis(150);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MediaId { seq: u16, timestamp: u32 }
+
+#[derive(Default)]
+struct SendGate {
+    pending: std::collections::VecDeque<(MediaId, Instant)>,
+    last_seq: Option<u64>,
+    last_timestamp: Option<u32>,
+    timestamp_span: u64,
+    invalid: bool,
+}
+impl SendGate {
+    fn discard(&mut self) { self.pending.clear(); }
+    fn queue(&mut self, seq: u64, timestamp: u32, now: Instant) -> bool {
+        if self.invalid { return false; }
+        // Prevent old wire identity reuse, even around 16-bit seq wrap.
+        // Timestamp wrap itself is normal. Refuse a full 32-bit timestamp span
+        // in one transport (roughly 24.85h) rather than alias an old token.
+        if self.last_seq.is_some_and(|old| seq <= old) {
+            self.invalid = true; self.discard(); return false;
+        }
+        if let Some(old) = self.last_timestamp {
+            let delta = timestamp.wrapping_sub(old);
+            if delta == 0 || delta >= 0x8000_0000 {
+                self.invalid = true; self.discard(); return false;
+            }
+            self.timestamp_span = self.timestamp_span.saturating_add(u64::from(delta));
+            if self.timestamp_span >= (1u64 << 32) {
+                self.invalid = true; self.discard(); return false;
+            }
+        }
+        self.last_seq = Some(seq);
+        self.last_timestamp = Some(timestamp);
+        self.pending.retain(|(_, at)| now.saturating_duration_since(*at) < OUTBOUND_MAX_AGE);
+        if self.pending.len() >= OUTBOUND_WINDOW { self.pending.pop_front(); }
+        self.pending.push_back((MediaId{seq:seq as u16,timestamp},now));
+        true
+    }
+    fn allow(&mut self, data: &[u8], ssrc: u32, pt: u8, media_allowed: bool, now: Instant) -> bool {
+        // Never let an RTP packet with the negotiated PT take a control shortcut.
+        let matches_rtp = data.len() >= 2 && data[0] >> 6 == 2 && (data[1] & 0x7f) == pt;
+        if !matches_rtp && is_control_datagram(data) { return true; }
+        if !media_allowed || self.invalid || data.len() < 12 || data[0] >> 6 != 2
+            || (data[1] & 0x7f) != pt || u32::from_be_bytes(data[8..12].try_into().unwrap()) != ssrc {
+            return false;
+        }
+        let id = MediaId{seq:u16::from_be_bytes(data[2..4].try_into().unwrap()),
+            timestamp:u32::from_be_bytes(data[4..8].try_into().unwrap())};
+        self.pending.retain(|(_, at)| now.saturating_duration_since(*at) < OUTBOUND_MAX_AGE);
+        let Some(index) = self.pending.iter().position(|(allowed,_)| *allowed == id) else { return false; };
+        // One admission per packet; an RTP/NACK retransmission is never allowed
+        // to resurrect speech from an old authorization (even within this call).
+        self.pending.remove(index);
+        true
+    }
+}
+// Direct IPv4 UDP + DTLS-SRTP RTP mode uses RFC 7983 demux. Only recognized
+// control can bypass a media token. No TURN channel, data channel, or RTP
+// payload is treated as control; the negotiated Opus PT must not overlap RTCP.
+fn is_control_datagram(b: &[u8]) -> bool {
+    if b.len() >= 20 && b[0] <= 3 && b[4..8] == [0x21,0x12,0xa4,0x42] {
+        let body = usize::from(u16::from_be_bytes([b[2],b[3]]));
+        return body % 4 == 0 && body + 20 == b.len();
+    }
+    if b.len() >= 13 && (20..=23).contains(&b[0]) && b[1] == 0xfe
+        && matches!(b[2], 0xfd | 0xff) {
+        let record = usize::from(u16::from_be_bytes([b[11],b[12]]));
+        return 13 + record <= b.len(); // first DTLS record, may be concatenated
+    }
+    // In SRTCP the version/packet type and first length remain visible. Permit
+    // SR/RR/SDES/BYE, feedback and XR only; no application-specific APP payload.
+    b.len() >= 8 && b[0] >> 6 == 2 && matches!(b[1],200..=203 | 205..=207)
+        && (usize::from(u16::from_be_bytes([b[2],b[3]])) + 1) * 4 <= b.len()
+}
+
+#[cfg(test)]
+mod voice_egress_tests {
+    use super::*;
+    fn rtp(seq:u16,timestamp:u32,ssrc:u32,pt:u8)->Vec<u8>{
+        let mut b=vec![0x80,pt,0,0,0,0,0,0,0,0,0,0,0xaa];
+        b[2..4].copy_from_slice(&seq.to_be_bytes());b[4..8].copy_from_slice(&timestamp.to_be_bytes());
+        b[8..12].copy_from_slice(&ssrc.to_be_bytes());b
+    }
+    #[test]
+    fn voice_egress_revoke_before_wire_and_after_regrant() {
+        let now=Instant::now();
+        let mut g=SendGate::default();
+        assert!(g.queue(65535,u32::MAX-100,now));
+        let old=rtp(65535,u32::MAX-100,7,111);
+        g.discard(); // actual mute/PTT/ICE loss
+        assert!(!g.allow(&old,7,111,true,now));
+        assert!(g.queue(65536,859,now)); // both seq and timestamp wrap
+        let fresh=rtp(0,859,7,111);
+        assert!(!g.allow(&old,7,111,true,now));
+        assert!(!g.allow(&fresh,7,111,false,now));
+        assert!(!g.allow(&rtp(0,859,9,111),7,111,true,now));
+        assert!(!g.allow(&rtp(0,859,7,112),7,111,true,now));
+        assert!(g.allow(&fresh,7,111,true,now));
+        assert!(!g.allow(&fresh,7,111,true,now)); // RTX/NACK/duplicate
+        g.discard();
+        assert!(!g.queue(65536,859,now)); // identity cannot re-enter
+        assert!(g.invalid);
+    }
+    #[test]
+    fn voice_egress_controls_survive_and_unknown_packets_deny() {
+        let now=Instant::now();let mut g=SendGate::default();
+        let mut stun=[0u8;20];stun[4..8].copy_from_slice(&[0x21,0x12,0xa4,0x42]);
+        let mut dtls=[0u8;13];dtls[0]=22;dtls[1]=0xfe;dtls[2]=0xfd;
+        let rtcp=[0x80,201,0,1,0,0,0,0];
+        for b in [&stun[..],&dtls[..],&rtcp[..]] {assert!(g.allow(b,7,111,false,now));}
+        for b in [&[][..],&[0x40,0,0,0],&[0x80,204,0,1,0,0,0,0],&[0x80,111,0,1]] {assert!(!g.allow(b,7,111,true,now));}
+        for seq in 1..30 {assert!(g.queue(seq,seq as u32*960,now));}
+        assert!(g.pending.len()<=OUTBOUND_WINDOW);
+        assert!(!g.allow(&rtp(1,960,7,111),7,111,true,now));
+        assert!(!g.allow(&rtp(29,29*960,7,111),7,111,true,now+OUTBOUND_MAX_AGE));
+    }
+}
+
 /// One connection to a voice server.
 pub struct Link {
     rtc: Rtc,
@@ -130,6 +255,7 @@ pub struct Link {
     speakers: Vec<u32>,
     receive_window: HashMap<u32, ReceiveWindow>,
     loss_stats: LossStats,
+    egress: SendGate,
 }
 
 impl Link {
@@ -152,7 +278,7 @@ impl Link {
         Self {
             rtc, mid, ssrc, opus_pt, socket: None, reached: Reached::Checking,
             connected: false, lost: false, closed: false, offer_issued: false,
-            speakers: Vec::new(), receive_window: HashMap::new(), loss_stats: LossStats::default(),
+            speakers: Vec::new(), receive_window: HashMap::new(), loss_stats: LossStats::default(), egress: SendGate::default(),
         }
     }
 
@@ -261,6 +387,7 @@ impl Link {
         self.lost = false;
         self.speakers.clear();
         self.receive_window.clear();
+        self.egress.discard();
     }
 
     /// Rebuild after terminal loss; drops the previous RTC and socket. The caller must
@@ -309,13 +436,30 @@ impl Link {
             return;
         }
         let (ssrc, pt) = (self.ssrc, self.opus_pt.into());
-        if let Some(stream) = self.rtc.direct_api().stream_tx(&ssrc) {
+        if payload.is_empty() || payload.len()>500 { return; }
+        if let Some(stream) = self.rtc.direct_api().stream_tx(&ssrc)
+            && self.egress.queue(seq,time,Instant::now())
+        {
             stream.write_rtp(RtpWrite::new(pt, seq.into(), time, Instant::now(), payload.to_vec()));
         }
     }
 
+    /// Revoke all pending/scheduled/retransmitted audio at the actual wire gate.
+    /// Retain the RTC receive and authenticated control channel. No claim is
+    /// made that str0m physically erases its opaque buffers; they can drain only
+    /// to the deny path, never the UDP socket, even on a later regrant.
+    pub fn discard_audio(&mut self) -> Result<(), String> {
+        self.egress.discard();
+        if self.egress.invalid { return Err("voice media epoch invalid; new transport required".into()); }
+        Ok(())
+    }
+
     /// Do one round of network work, waiting at most `max_wait` for a packet.
     pub fn step(&mut self, max_wait: Duration, events: &mut Vec<LinkEvent>) -> Result<(), String> {
+        if self.egress.invalid {
+            self.close();
+            return Err("voice RTP identity exhausted; new transport required".into());
+        }
         let (socket, local) = self.socket.take().ok_or("no answer applied yet")?;
         let result = self.step_on(&socket, local, max_wait, events);
         if result.is_ok() {
@@ -359,11 +503,15 @@ impl Link {
     /// Send what's waiting and note what happened. The library holds one
     /// received packet until polled, so this runs after every input.
     fn drain(&mut self, socket: &UdpSocket, events: &mut Vec<LinkEvent>) -> Result<Instant, String> {
-        loop {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        for _ in 0..128 {
+            if Instant::now() >= deadline { return Err("voice transport drain deadline".into()); }
             match self.rtc.poll_output().map_err(|e| e.to_string())? {
                 Output::Timeout(at) => return Ok(at),
                 Output::Transmit(t) => {
-                    if let Err(e) = socket.send_to(&t.contents, t.destination) {
+                    let allowed = self.egress.allow(&t.contents,*self.ssrc,self.opus_pt,
+                        self.connected && !self.lost && !self.closed,Instant::now());
+                    if allowed && let Err(e) = socket.send_to(&t.contents, t.destination) {
                         tracing::debug!("voice: send failed: {e}");
                     }
                 }
@@ -382,6 +530,7 @@ impl Link {
                     }
                     IceConnectionState::Disconnected if self.connected && !self.lost => {
                         self.lost = true;
+                        self.egress.discard();
                         events.push(LinkEvent::Lost);
                     }
                     _ => {}
@@ -396,6 +545,7 @@ impl Link {
                 Output::Event(_) => {}
             }
         }
+        Err("voice transport drain budget exceeded".into())
     }
 }
 
