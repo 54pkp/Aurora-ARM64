@@ -603,7 +603,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | S03.02 | 内屏旋转读数 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S03.03 | 内屏缩放读数 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S03.04 | 内屏色彩能力 | 通过 | [S03](odin3-game-mode.zh-CN.md#系统与性能) |
-| S03.05 | 内屏HDR实际输出 | 受阻 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `DSI-1` 硬件 `HDR: incapable`，Aurora 显示页如实呈报 SDR 未伪造开关 |
+| S03.05 | 内屏HDR实际输出 | 通过 | [W135hr2 内屏自动 HDR 实机输出](odin3-game-mode.zh-CN.md#w135hr2-内屏自动-hdr-实机输出) · 受管 Sway 实机，自动映射与背光 3123 → 1041 → 3123 → 1041，原表恢复。原生 PQ 与 650 cd/m² 仍待独立物理核验 |
 | S03.06 | 自动HDR还原 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | S03.07 | 可变刷新生效 | 受阻 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `DSI-1` 硬件 `Vrr: incapable`，Aurora 未暴露伪 VRR 开关且零 DPU 报错 |
 | S03.08 | 外屏分辨率 | 受阻 | [S03](odin3-game-mode.zh-CN.md#系统与性能) · 未连接 |

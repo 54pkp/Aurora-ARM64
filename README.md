@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**: sign in, pick a game, launch it, use the in-game menu and resume. The interface is Rust + egui; games use native Wayland, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 27 Dec 2026, 09:37 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
+**Development preview · 27 Dec 2026, 11:18 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
 
 ## Latest progress
 
@@ -32,7 +32,7 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 
 ### Feature acceptance
 
-**Feature checks passed: 792/845 (93.7%).** 2 failed, 50 blocked, 1 untested. 0 unsupported checks are excluded.
+**Feature checks passed: 793/845 (93.8%).** 2 failed, 49 blocked, 1 untested. 0 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -42,11 +42,11 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | Home, library and installation | 97 | 96 | 0 | 1 | 0 | 0 |
 | Game launch, overlay and cloud saves | 115 | 100 | 0 | 15 | 0 | 0 |
 | Controllers and in-game keyboard | 40 | 34 | 2 | 4 | 0 | 0 |
-| System controls, performance and suspend | 82 | 73 | 0 | 9 | 0 | 0 |
+| System controls, performance and suspend | 82 | 74 | 0 | 8 | 0 | 0 |
 | Store, social features and community | 79 | 72 | 0 | 7 | 0 | 0 |
 | Decky Loader and plugin UI host | 40 | 40 | 0 | 0 | 0 | 0 |
 | Plugin features and interoperability | 159 | 156 | 0 | 2 | 1 | 0 |
-| **Total** | 845 | 792 | 2 | 50 | 1 | 0 |
+| **Total** | 845 | 793 | 2 | 49 | 1 | 0 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 
