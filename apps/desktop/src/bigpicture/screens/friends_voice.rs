@@ -495,11 +495,21 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
         let mut next = s.clone(); next.push_to_talk = !next.push_to_talk;
         controls.choose(Intent::Settings(next));
     }
+    // Bounded choices only; no device enumeration, global monitor or side
+    // effect on entry. Changing the preference is not microphone consent.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    for &key in client::voice::ptt::PAD_KEYS {
+        let selected = s.push_to_talk_key == key;
+        if panel.row(bp, ui, voice_id((session,"pad-ptt",key)), t!("Push-to-talk key"),
+            Some(key), selected.then_some(t!("Selected")), false, enabled && !selected) {
+            let mut next=s.clone(); next.push_to_talk_key=key.into();
+            controls.choose(Intent::Settings(next));
+        }
+    }
     {
-        let keys: Vec<&str> = client::voice::ptt::KEYS.iter().copied()
-            .filter(|key| client::voice::ptt::known(key)).collect();
+        let keys: Vec<&str> = client::voice::ptt::root_keys().collect();
         let position = keys.iter().position(|key| *key == s.push_to_talk_key);
-        let selected = position.map_or(t!("Unavailable"), |i| keys[i]);
+        let selected = if client::voice::ptt::known(&s.push_to_talk_key) { s.push_to_talk_key.as_str() } else { t!("Unavailable") };
         let change = panel.row(bp, ui, voice_id((session, "ptt-key")), t!("Push-to-talk key"),
             Some(t!("Select next key")), Some(selected), false, enabled && !keys.is_empty());
         if change && !keys.is_empty() {

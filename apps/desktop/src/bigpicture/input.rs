@@ -26,8 +26,105 @@ pub(super) fn reset_voice_ptt() {
 }
 
 pub(super) fn voice_focus_guard(raw: &egui::RawInput) {
+    if raw.viewport_id != egui::ViewportId::ROOT { return; }
     if !raw.focused || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) {
         reset_voice_ptt();
+    }
+}
+
+/// One physical owner at a time; keyboard/mouse are never inferred here. A
+/// membership change (including equal-count reorder) is not a release+press.
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+#[derive(Default)]
+struct PadVoiceEdges {
+    ids: Vec<u32>, owner: Option<u32>, neutral: bool, initialized: bool,
+}
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+impl PadVoiceEdges {
+    fn update(&mut self, pads:&[client::LauncherPadSample], connected:usize, bit:u16)->bool {
+        // A synthetic zero release after disconnect cannot authorize a new press.
+        let valid=connected!=0 && connected==pads.len() && pads.iter().enumerate()
+            .all(|(i,p)| !pads[..i].iter().any(|other| other.id==p.id));
+        if !valid { *self=Self::default(); return false; }
+        let changed=!self.initialized || !self.ids.iter().copied().eq(pads.iter().map(|p|p.id));
+        if changed { self.ids.clear(); self.ids.extend(pads.iter().map(|p|p.id)); self.owner=None; self.neutral=false; self.initialized=true; }
+        let mut down=pads.iter().filter(|p|p.buttons & bit !=0);
+        let first=down.next();
+        if first.is_none() { self.neutral=true; self.owner=None; return false; }
+        if down.next().is_some() || pads.iter().any(|p|p.misc || p.buttons & (BTN_GUIDE|BTN_START|BTN_BACK|BTN_A|BTN_B)!=0) {
+            self.neutral=false; self.owner=None; return false;
+        }
+        let id=first.unwrap().id;
+        if self.owner==Some(id) { return true; }
+        self.owner=if self.neutral{Some(id)}else{None}; self.neutral=false; self.owner==Some(id)
+    }
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+mod pad_voice {
+    use super::*;
+    use model::voice::{CallPhase,CallTarget};
+    use client::voice::ptt;
+    #[derive(Clone,Copy,PartialEq,Eq)]
+    pub(super) struct Scope(ptt::PadCall,&'static str,u16);
+    pub(super) fn scope(state:&client::State)->Option<Scope> {
+        if !state.online() || !state.voice_settings.push_to_talk || state.steam_id==0 { return None; }
+        let s=state.voice_session_scope.filter(|s|s.account==state.steam_id && s.epoch!=0)?;
+        let call=state.voice.call.as_ref()?;
+        let c=state.voice_call_scope.filter(|c|c.session==s && c.generation!=0 && c.target==call.target)?;
+        if call.phase!=CallPhase::InCall || call.muted || call.mic_problem.is_some(){return None;}
+        // The voice actor/Engine still require their own positive per-call mic
+        // grant. Neither a button nor this projection calls SetMuted/grant.
+        let (key,bit)=match state.voice_settings.push_to_talk_key.as_str() {
+            "PadL3"=>("PadL3",BTN_LSTICK),"PadR3"=>("PadR3",BTN_RSTICK),_=>return None,
+        }; let target=match c.target{CallTarget::Friend(id)=>ptt::PadTarget::Friend(id),
+            CallTarget::Room{group,room}=>ptt::PadTarget::Room{group,room}};
+        Some(Scope(ptt::PadCall{owner:s.account,epoch:s.epoch,generation:c.generation,target},key,bit))
+    }
+    #[derive(Default)]
+    struct Route { scope:Option<Scope>, drained:Option<u64>, edges:PadVoiceEdges, consumed:Vec<(u32,u16)> }
+    static ROUTE:std::sync::LazyLock<std::sync::Mutex<Route>>=std::sync::LazyLock::new(Default::default);
+    static NEEDS_LEVELS:AtomicBool=AtomicBool::new(false);
+    pub(super) fn observing()->bool {NEEDS_LEVELS.load(Ordering::Acquire)}
+    pub(super) struct ReaderGuard;
+    impl Drop for ReaderGuard {
+        fn drop(&mut self){arm(None);}
+    }
+    pub(super) fn arm(s:Option<Scope>){
+        if s.is_none() && !observing(){return;}
+        let mut r=ROUTE.lock().unwrap_or_else(|p|p.into_inner());
+        if s!=r.scope { ptt::retire_pad(); r.scope=s; r.drained=None; r.edges=PadVoiceEdges::default(); }
+        NEEDS_LEVELS.store(r.scope.is_some() || !r.consumed.is_empty(),Ordering::Release);
+    }
+    // Called only when the single SDL reader actually observes an empty input
+    // queue, with the epoch captured BEFORE try_recv. A producer already
+    // sampling during that boundary may still deliver one old sample; the
+    // first sample only establishes baseline. A later real neutral->down is
+    // required. Sleep stamps and focus generations remain separate.
+    pub(super) fn drained(before:u64){
+        let mut r=ROUTE.lock().unwrap_or_else(|p|p.into_inner());
+        if r.scope.is_some() && ptt::pad_generation()==before && r.drained!=Some(before){
+            r.edges=PadVoiceEdges::default();r.drained=Some(before);
+        }
+    }
+    pub(super) fn sample(frame:&mut LauncherPadFrame,active:bool){
+        if !observing() {return;}
+        if !active {arm(None);}
+        let mut r=ROUTE.lock().unwrap_or_else(|p|p.into_inner());
+        if let Some(Scope(call,key,bit))=r.scope
+            && let Some(epoch)=r.drained.filter(|e|*e==ptt::pad_generation()) {
+            let down=r.edges.update(&frame.pads,frame.connected,bit);
+            if ptt::publish_pad(epoch,call,key,down) && down && let Some(owner)=r.edges.owner {
+                if !r.consumed.contains(&(owner,bit)){ r.consumed.push((owner,bit)); }
+            }
+        }
+        // Do not synthesize an L3/R3 navigation press while a captured hold
+        // spans a rebind, owner change or modal transition.
+        r.consumed.retain(|&(id,bit)|frame.pads.iter().any(|p|p.id==id && p.buttons&bit!=0));
+        for &(id,bit) in &r.consumed {
+            if let Some(pad)=frame.pads.iter_mut().find(|p|p.id==id){pad.buttons &= !bit;}
+        }
+        NEEDS_LEVELS.store(r.scope.is_some() || !r.consumed.is_empty(),Ordering::Release);
     }
 }
 
@@ -72,6 +169,7 @@ impl PadFocus {
         if (previous & 1 == 0) == focused {
             return false;
         }
+        if !focused { pad_voice::arm(None); }
         self.0.stamp.store(previous.wrapping_add(1), Ordering::Release);
         true
     }
@@ -105,6 +203,7 @@ impl PadRoute {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl super::BigPicture {
     pub(crate) fn invalidate_input(&mut self, ctx: &egui::Context, preparing: bool) {
+        pad_voice::arm(None);
         if let Some(route) = ctx.data(|d| d.get_temp::<SharedRoute>(egui::Id::NULL)) {
             let mut route = route.lock().unwrap_or_else(|e| e.into_inner());
             let stamp = route.input.stamp();
@@ -123,6 +222,7 @@ impl super::BigPicture {
     // A tray hide must revoke the launcher panel even if it never draws
     // another frame. The independent in-game layer keeps its own focus.
     pub(crate) fn discard_hidden_input(&mut self) {
+        pad_voice::arm(None);
         self.discard_root_input();
         if let Some(rx) = &self.pad {
             for event in rx.try_iter() {
@@ -136,6 +236,14 @@ impl super::BigPicture {
     // The launcher and the in-game layer have independent focus owners.
     // Never drain the SDL queue here: Guide must still wake a hidden launcher.
     pub(super) fn guard_launcher(&mut self, ctx: &egui::Context, visible: bool, state: &client::State) {
+        let voice_open = visible && self.active && !self.in_game() && !self.osk_open() && self.menu.is_none()
+            && self.quick_access.is_none() && !self.pin_modal_open() && !self.cloud_conflict.is_open()
+            && !self.launch_dialog && !self.activate_product.is_open() && self.shortcut_picker.is_none()
+            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
+            && ctx.viewport_id()==egui::ViewportId::ROOT && ctx.input(|i|i.raw.focused
+                && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
+                && !i.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))));
+        pad_voice::arm(voice_open.then(||pad_voice::scope(state)).flatten());
         if visible && self.active && self.page() == super::Page::Settings
             && ctx.data(|d| d.get_temp::<PadFocus>(egui::Id::NULL)).is_some_and(|focus| focus.take_inventory_change())
         {
@@ -1187,6 +1295,8 @@ fn launcher_chrome_glyph_is_bound_to_the_acting_connected_pad() {
 
 fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ctx: egui::Context) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let _voice_lifetime=pad_voice::ReaderGuard;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let route = ctx.data(|d| d.get_temp::<SharedRoute>(egui::Id::NULL));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let input = ctx.data(|d| d.get_temp::<Input>(egui::Id::NULL));
@@ -1205,14 +1315,25 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut presses = Vec::new();
     'reader: loop {
         // Block until a sample arrives or an actual repeat is due.
-        let frame = match next_repeat(&held, Instant::now()) {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let queued = {
+            let before=pad_voice::observing().then(client::voice::ptt::pad_generation);
+            match frames.try_recv() {
+                Ok(f)=>Some(Ok(f)), Err(mpsc::TryRecvError::Empty)=>{if let Some(epoch)=before {pad_voice::drained(epoch);} None},
+                Err(mpsc::TryRecvError::Disconnected)=>Some(Err(mpsc::RecvTimeoutError::Disconnected)),
+            }
+        };
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let queued=None;
+        let frame = queued.unwrap_or_else(||match next_repeat(&held, Instant::now()) {
             Some(wait) => frames.recv_timeout(wait),
             None => frames.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-        };
+        });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let frame = if let Some(input) = &input {
             let current = input.stamp();
             if current != stamp {
+                pad_voice::arm(None);
                 stamp = current;
                 for pad in held.values_mut() {
                     *pad = HeldDirections::baseline(pad.last_raw);
@@ -1308,6 +1429,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             return;
                         }
                     }
+                    // Observe untouched physical levels before navigation masks/remaps.
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                    pad_voice::sample(&mut frame,active && focus.stamp()==seen_focus);
                     // Drop disconnected pads.
                     held.retain(|id, _| frame.pads.iter().any(|p| p.id == *id));
                     presses.clear();
@@ -1418,6 +1542,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                pad_voice::arm(None);
                 // End of the producer is a cancellation, never a release.
                 if !cfg!(test) { ACTIVE_PAD_GLYPH.store(0, Ordering::Relaxed); }
                 if sheet_sent {
@@ -2943,5 +3069,36 @@ fn button_hint_preference_round_trips_and_auto_is_default() {
     for mode in ButtonHintMode::ALL {
         let encoded = serde_json::to_string(&mode).unwrap();
         assert_eq!(serde_json::from_str::<ButtonHintMode>(&encoded).unwrap(), mode);
+    }
+}
+
+#[cfg(test)]
+mod w12_pad_voice_tests {
+    use super::*;
+    fn p(id:u32,buttons:u16)->client::LauncherPadSample{client::LauncherPadSample{id,buttons,..Default::default()}}
+    #[test] fn w12_ptt_requires_neutral_before_each_owner_epoch(){
+        let mut g=PadVoiceEdges::default();
+        assert!(!g.update(&[p(7,BTN_LSTICK)],1,BTN_LSTICK)); // entry held
+        assert!(!g.update(&[p(7,0)],1,BTN_LSTICK));
+        assert!(g.update(&[p(7,BTN_LSTICK)],1,BTN_LSTICK));
+        assert!(!g.update(&[p(8,BTN_LSTICK)],1,BTN_LSTICK)); // replacement same count
+        assert!(!g.update(&[p(8,0)],1,BTN_LSTICK));
+        assert!(g.update(&[p(8,BTN_LSTICK)],1,BTN_LSTICK));
+        assert!(!g.update(&[],0,BTN_LSTICK));
+        assert!(!g.update(&[p(8,BTN_LSTICK)],1,BTN_LSTICK));
+    }
+    #[test] fn w12_ptt_reorder_collision_and_modal_chord_block_rollover(){
+        let mut g=PadVoiceEdges::default(); let b=BTN_RSTICK;
+        assert!(!g.update(&[p(1,0),p(2,0)],2,b));
+        assert!(g.update(&[p(1,b),p(2,0)],2,b));
+        assert!(!g.update(&[p(2,0),p(1,b)],2,b));
+        assert!(!g.update(&[p(2,0),p(1,0)],2,b));
+        assert!(!g.update(&[p(2,b),p(1,b)],2,b));
+        assert!(!g.update(&[p(2,b),p(1,0)],2,b));
+        assert!(!g.update(&[p(2,0),p(1,0)],2,b));
+        assert!(!g.update(&[p(2,b|BTN_GUIDE),p(1,0)],2,b));
+        assert!(!g.update(&[p(2,b),p(1,0)],2,b));
+        assert!(!g.update(&[p(2,0),p(1,0)],2,b));
+        assert!(g.update(&[p(2,b),p(1,0)],2,b));
     }
 }

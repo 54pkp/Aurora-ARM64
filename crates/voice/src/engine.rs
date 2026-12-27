@@ -85,6 +85,7 @@ struct Permit {
 struct Gate {
     stop: bool,
     consent: bool,
+    pad_scope:Option<ptt::PadCall>,
     joined: bool,
     connected: bool,
     muted: bool,
@@ -94,12 +95,14 @@ struct Gate {
 }
 impl Gate {
     fn new(config: &EngineConfig) -> Self {
-        Self { stop: false, consent: false, joined: false, connected: false,
+        Self { stop: false, consent: false, pad_scope:None, joined: false, connected: false,
             muted: config.muted, generation: 1, key: config.push_to_talk.clone(), input: config.input.clone() }
     }
     fn cut(&mut self) { self.generation = self.generation.wrapping_add(1); }
     fn permit(&self, key: ptt::KeyState) -> Option<Permit> {
-        (!self.stop && self.consent && self.joined && self.connected && !self.muted && key.down)
+        let binding_ok = !self.key.as_deref().is_some_and(|k|ptt::PAD_KEYS.contains(&k))
+            || (self.pad_scope.is_some() && key.pad_call==self.pad_scope);
+        (binding_ok && !self.stop && self.consent && self.joined && self.connected && !self.muted && key.down)
             .then_some(Permit { generation: self.generation, key_epoch: key.epoch })
     }
     fn current(&self) -> Option<Permit> {
@@ -107,6 +110,7 @@ impl Gate {
     }
     fn revoke(&mut self) {
         self.consent = false;
+        self.pad_scope=None;
         self.joined = false;
         self.muted = true;
         self.cut();
@@ -191,10 +195,18 @@ impl Engine {
     /// Only after V1/V3 validated a fresh explicit user grant for THIS engine's
     /// current account, call target and generation. Never call from prefs,
     /// device enumeration, an unscoped unmute, or a transport callback.
-    pub fn grant_microphone(&self) {
+    pub fn grant_microphone(&self) {self.grant_for(None);}
+    /// Called by the same actor ONLY after checking its real capture ticket,
+    /// exact call and consent. Generic grants do not admit physical-pad input.
+    pub fn grant_microphone_scoped(&self,call:ptt::PadCall) {
+        if !call.valid(){self.revoke_microphone();return;}
+        self.grant_for(Some(call));
+    }
+    fn grant_for(&self,scope:Option<ptt::PadCall>) {
         let _serial = self.transitions.lock().unwrap_or_else(|p| p.into_inner());
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
-        if !gate.stop && !gate.consent {
+        if !gate.stop && (!gate.consent || gate.pad_scope!=scope) {
+            gate.pad_scope=scope;
             gate.consent = true;
             gate.cut();
             ptt::reset();
@@ -697,6 +709,31 @@ mod tests {
         e.set_muted(false);e.set_transmit(true);settle();
         assert_eq!(f.opens.load(Ordering::SeqCst),2);
         drop(e);
+    }
+
+    #[test]
+    fn w12_physical_pad_never_grants_capture_and_cuts_buffered_permits(){
+        let _serial=SERIAL.lock().unwrap_or_else(|p|p.into_inner());
+        let key="PadR3";
+        let call=ptt::PadCall{owner:17,epoch:8,generation:2,target:ptt::PadTarget::Friend(42)};
+        let other=ptt::PadCall{generation:3,..call};
+        let (e,f,_)=engine(EngineConfig { push_to_talk:Some(key.into()), ..Default::default() });
+        assert!(ptt::publish_pad(ptt::pad_generation(),call,key,true));
+        settle(); assert_eq!(f.opens.load(Ordering::SeqCst),0);
+        authorize(&e);
+        assert!(ptt::publish_pad(ptt::pad_generation(),call,key,true));
+        settle(); assert_eq!(f.opens.load(Ordering::SeqCst),0); // generic grant not a pad scope
+        e.grant_microphone_scoped(call);
+        let epoch=ptt::pad_generation();
+        assert!(ptt::publish_pad(epoch,other,key,true));
+        settle(); assert_eq!(f.opens.load(Ordering::SeqCst),0); // stale generation/target
+        ptt::set_key(key,true); // keyboard adapter cannot author a pad press
+        settle(); assert_eq!(f.opens.load(Ordering::SeqCst),0);
+        assert!(ptt::publish_pad(epoch,call,key,true)); wait_for(||f.opens.load(Ordering::SeqCst)==1);
+        pending_frame(&f,0); ptt::retire_pad(); assert!(!ptt::publish_pad(epoch,call,key,true));
+        wait_for(||f.closes.load(Ordering::SeqCst)>=1 && f.queue.load(Ordering::SeqCst)==0);
+        f.hold.store(false,Ordering::SeqCst); inject(&f,0); settle();
+        assert_eq!(f.wire.load(Ordering::SeqCst),0);
     }
 
     #[test]
