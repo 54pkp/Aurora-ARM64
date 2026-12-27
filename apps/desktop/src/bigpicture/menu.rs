@@ -447,6 +447,11 @@ impl Menu {
         matches!(self.view, View::Main | View::RunningGame(_)) && self.closing.is_none()
     }
 
+    /// Only the Power list owns its exact footer hints; reviews stay separate.
+    pub(super) fn power_footer_guide_active(&self) -> bool {
+        self.view == View::Power && self.closing.is_none()
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn on_home(&self) -> bool {
         self.view == View::Main && self.closing.is_none() && self.focus.current == Some(menu_id("home"))
@@ -2049,6 +2054,15 @@ fn desktop_switch_intent(managed_session: bool, trusted_target: bool) -> Option<
     }
 }
 
+/// Native managed launcher only. A desktop handoff is not lifecycle authority.
+fn native_managed_client_rows() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty())
+        && std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+}
+
 fn steam_power_model(
     in_game: bool,
     power: &PowerStatus,
@@ -2086,8 +2100,21 @@ fn steam_power_model(
         shutdown_available: host_available(PowerAction::ShutDown),
         restart_available: host_available(PowerAction::Restart),
         show_exit_big_picture,
+        show_unavailable_client_lifecycle: false,
         desktop_switch_available,
         status_notes: notes,
+    }
+}
+
+/// Do not grant launcher authority to the in-game drawer, even if a
+/// stale interaction survives a surface change. Client rows also need a
+/// trusted supervisor capability that the current launcher does not have.
+fn steam_power_row_permitted(item: steam_ui::modals::PowerModalItemAction, in_game: bool) -> bool {
+    use steam_ui::modals::PowerModalItemAction::*;
+    match item {
+        ReturnToGame => in_game,
+        QuitClient | RestartClient | Back => false,
+        ConfirmSystem(_) | SwitchToDesktop | ChangeAccount | ExitBigPicture => !in_game,
     }
 }
 
@@ -2135,7 +2162,9 @@ fn show_steam_modal(
                 && !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("gamescope"))
                 && std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1");
             let desktop_intent = desktop_switch_intent(managed_desktop_session(), managed);
-            let model = steam_power_model(bp.in_game(), power, show_exit_big_picture, desktop_intent.is_some());
+            let mut model = steam_power_model(bp.in_game(), power, show_exit_big_picture, desktop_intent.is_some());
+            model.show_unavailable_client_lifecycle = bp.surface == super::PictureSurface::Launcher
+                && !model.in_game && native_managed_client_rows();
             menu.prepare_steam_power_focus(&model, dir, press);
             let prior_focus = menu.focus.current;
             let (item, dismissed) = steam_ui::modals::draw_power_modal(
@@ -2156,7 +2185,7 @@ fn show_steam_modal(
             if prior_focus != menu.focus.current {
                 ui.ctx().request_repaint();
             }
-            let action = item.and_then(|item| match item {
+            let action = item.filter(|&item| steam_power_row_permitted(item, model.in_game)).and_then(|item| match item {
                 // Direct host rows still pass through the ConfirmSystem
                 // review page; nothing executes from the Power modal.
                 PowerModalItemAction::ConfirmSystem(action) => Some(MenuAction::View(View::ConfirmSystem(action))),
@@ -2171,6 +2200,9 @@ fn show_steam_modal(
                 }
                 PowerModalItemAction::ChangeAccount => Some(MenuAction::View(View::ConfirmSignOut)),
                 PowerModalItemAction::ReturnToGame => Some(MenuAction::Leave),
+                // No supervisor endpoint or correlated acknowledgement for
+                // either action. Do not fall through to Quit, Restart, or Desktop.
+                PowerModalItemAction::QuitClient | PowerModalItemAction::RestartClient => None,
                 PowerModalItemAction::Back => None,
             });
             (action, dismissed)
@@ -3430,7 +3462,7 @@ mod power_tests {
         let loading = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: false,
             shutdown_available: false, restart_available: false,
-            show_exit_big_picture: false, desktop_switch_available: true, status_notes: Vec::new(),
+            show_exit_big_picture: false, show_unavailable_client_lifecycle: false, desktop_switch_available: true, status_notes: Vec::new(),
         };
         let ready = PowerModalModel { sleep_available: true, ..loading.clone() };
         let mut m = Menu::new(0.0);
@@ -4308,6 +4340,42 @@ mod power_tests {
     }
 
     #[test]
+    fn ui_w07_power_footer_guide_is_list_only_and_not_closing() {
+        let mut menu = Menu::new(0.0);
+        assert!(!menu.power_footer_guide_active());
+        menu.set_view(View::Power);
+        assert!(menu.power_footer_guide_active());
+        menu.closing = Some(1.0);
+        assert!(!menu.power_footer_guide_active());
+        menu.closing = None;
+        for view in [View::SystemPower, View::ConfirmQuit, View::ConfirmDesktop,
+            View::ConfirmSystem(PowerAction::Restart), View::RunningGame(42)]
+        {
+            menu.set_view(view);
+            assert!(!menu.power_footer_guide_active());
+        }
+    }
+
+    #[test]
+    fn ui_w07_client_intents_never_reinterpret_missing_managed_authority() {
+        use steam_ui::modals::PowerModalItemAction::*;
+        for in_game in [false, true] {
+            for intent in [QuitClient, RestartClient, Back] {
+                assert!(!steam_power_row_permitted(intent, in_game));
+                assert!(!steam_power_row_permitted(intent, in_game));
+            }
+        }
+        let other = [ConfirmSystem(PowerAction::Restart), SwitchToDesktop,
+            ChangeAccount, ExitBigPicture];
+        for intent in other {
+            assert!(steam_power_row_permitted(intent, false));
+            assert!(!steam_power_row_permitted(intent, true));
+        }
+        assert!(!steam_power_row_permitted(ReturnToGame, false));
+        assert!(steam_power_row_permitted(ReturnToGame, true));
+    }
+
+    #[test]
     fn w91_b8_power_overlay_uses_142x_launcher_metrics_and_preserves_accessibility_fallbacks() {
         let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let legacy_drawer = Rect::from_min_max(full.min, pos2(1920.0, 1003.0));
@@ -4332,7 +4400,7 @@ mod power_tests {
             sleep_available: true,
             shutdown_available: true,
             restart_available: true,
-            show_exit_big_picture: false,
+            show_exit_big_picture: false, show_unavailable_client_lifecycle: false,
             desktop_switch_available: true, status_notes: Vec::new(),
         };
         let mut out = ctx.run_ui(
