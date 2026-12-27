@@ -19,6 +19,7 @@ const SAME_MOUNT_MARGIN: u64 = 16 * 1024 * 1024;
 struct Visit {
     account: model::SteamId,
     page: f64,
+    epoch: u64,
     frame: u64,
     wake: Option<InputStamp>,
 }
@@ -27,6 +28,7 @@ impl Visit {
     fn follows(self, old: Self) -> bool {
         self.account == old.account
             && self.page == old.page
+            && self.epoch == old.epoch
             && self.wake == old.wake
             && (old.frame..=old.frame.saturating_add(1)).contains(&self.frame)
     }
@@ -422,7 +424,8 @@ impl BigPicture {
     pub(in crate::bigpicture) fn cancel_move_review(&mut self) -> bool {
         let Page::GameManage(id) = self.page() else { return false };
         let Some(review) = self.manage.review.take() else { return false };
-        if self.manage.app_id != Some(id) || self.page_since != review.visit.page {
+        if self.manage.app_id != Some(id) || self.page_since != review.visit.page
+            || self.page_focus_epoch != review.visit.epoch {
             return false;
         }
         self.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &review.destination)));
@@ -490,8 +493,12 @@ fn missing_origin<'a>(
 ) -> Option<&'a Path> {
     let previous = previous.filter(|p| (p.owner, p.game, p.page) == (owner, game, page));
     // Do not silently substitute another copy on the internal drive.
-    previous.map(|p| p.root.as_ref()).filter(|root| !present(root))
-        .or_else(|| current.filter(|root| !present(root)))
+    previous.and_then(|previous| {
+        let root = previous.root.as_ref();
+        // Once a source vanished, its remount alone does not prove this copy
+        // was rediscovered. Do not silently substitute another installation.
+        (!present(root) || (previous.missing && current != Some(root))).then_some(root)
+    }).or_else(|| current.filter(|root| !present(root)))
 }
 
 fn source_available(libraries: &[PathBuf], root: &Path) -> bool {
@@ -504,13 +511,155 @@ fn rescan_requested(activated: bool, fresh: bool, allowed: bool) -> Option<exten
     (activated && fresh && allowed).then_some(extensions::Action::ReloadLocal)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TargetScope {
+    owner: model::SteamId,
+    game: AppId,
+    page: u64,
+    source: PathBuf,
+}
+
+impl TargetScope {
+    fn new(bp: &BigPicture, f: &Frame, game: AppId, source: &Path) -> Self {
+        Self { owner: f.app.state.steam_id, game, page: bp.page_focus_epoch, source: source.to_owned() }
+    }
+}
+
+// These are display hints only. No retained path or configured-but-missing
+// root is authorization; the current scanner and Selection still decide.
+#[derive(Clone)]
+struct TargetVisit {
+    scope: TargetScope,
+    paths: Vec<PathBuf>,
+    scanned: Vec<PathBuf>,
+    refresh_config: bool,
+}
+
+fn target_key(ctx: &egui::Context) -> Id {
+    Id::unique(("manage-move-targets", ctx.viewport_id()))
+}
+
+fn merge_targets(previous: &[PathBuf], configured: &[PathBuf], scanned: &[PathBuf], source: &Path,
+                 picked: Option<&Path>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    previous.iter().chain(configured).chain(scanned)
+        .map(PathBuf::as_path).chain(picked)
+        .filter(|path| *path != source && !path.as_os_str().is_empty() && seen.insert(path.to_path_buf()))
+        .map(Path::to_owned).collect()
+}
+
+fn move_targets(ctx: &egui::Context, scope: &TargetScope, f: &Frame, picked: Option<&Path>) -> Vec<PathBuf> {
+    if !authenticated_move(f) { return Vec::new(); }
+    let key = target_key(ctx);
+    let previous = ctx.data(|d| d.get_temp::<TargetVisit>(key)).filter(|p| p.scope == *scope);
+    let scanned = &f.app.local.libraries;
+    // The existing install-location provider exposes configured offline roots.
+    // Read it on a new visit, a scanner change or explicit rescan, not per frame.
+    let refresh = previous.as_ref().is_none_or(|p| p.refresh_config || p.scanned != *scanned);
+    let configured = if refresh {
+        local::install_locations(&f.app.local.steam_root, picked)
+    } else { Vec::new() };
+    let prior = previous.as_ref().map_or(&[][..], |p| p.paths.as_slice());
+    let paths = merge_targets(prior, &configured, scanned, &scope.source, picked);
+    ctx.data_mut(|d| d.insert_temp(key, TargetVisit {
+        scope: scope.clone(), paths: paths.clone(), scanned: scanned.clone(), refresh_config: false,
+    }));
+    paths
+}
+
+#[derive(Clone)]
+struct TargetReadiness {
+    scope: TargetScope,
+    frame: u64,
+    ready: Vec<PathBuf>,
+}
+
+fn ready_key(ctx: &egui::Context) -> Id {
+    Id::unique(("manage-move-ready", ctx.viewport_id()))
+}
+
+fn ready_previously(old: Option<&TargetReadiness>, scope: &TargetScope, frame: u64, destination: &Path) -> bool {
+    old.is_some_and(|old| old.scope == *scope && old.frame.saturating_add(1) == frame
+        && old.ready.iter().any(|path| path == destination))
+}
+
+fn target_interaction(activated: bool, visible: bool, moved: bool, pass: usize, allowed: bool) -> bool {
+    activated && visible && !moved && pass == 0 && allowed
+}
+
+#[derive(Clone)]
+struct RescanVisit {
+    scope: TargetScope,
+    frame: u64,
+    first: u64,
+    requested_at: Option<f64>,
+}
+
+fn rescan_fresh(old: Option<&RescanVisit>, scope: &TargetScope, frame: u64, now: f64) -> bool {
+    old.is_some_and(|old| old.scope == *scope && frame > old.first
+        && (old.frame..=old.frame.saturating_add(1)).contains(&frame)
+        && old.requested_at.is_none_or(|at| now >= at + 1.0))
+}
+
+fn authenticated_move(f: &Frame) -> bool {
+    !f.app.demo && !f.app.exiting && f.app.state.steam_id != 0
+        && f.app.state.phase == client::state::Phase::LoggedIn
+}
+
+fn draw_move_rescan(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scope: &TargetScope,
+    busy: bool, inhibit: bool, y: &mut f32, left: f32, width: f32,
+) {
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let key = Id::unique(("manage-move-rescan-visit", ctx.viewport_id()));
+    let old = ctx.data(|d| d.get_temp::<RescanVisit>(key)).filter(|p| p.scope == *scope);
+    let mut visit = old.clone().filter(|v| (v.frame..=v.frame.saturating_add(1)).contains(&frame))
+        .unwrap_or(RescanVisit { scope: scope.clone(), frame, first: frame, requested_at: None });
+    let cooldown = visit.requested_at.is_some_and(|at| f.now < at + 1.0);
+    let visible = ui.is_enabled() && !bp.launch_dialog && bp.menu.is_none()
+        && bp.quick_access.is_none() && super::super::handoff::focused(ctx);
+    let id = Id::unique(("manage-move-rescan", scope.owner, scope.game));
+    let (h, gap) = move_row_metrics(f.is_steam_skin(), f.s);
+    let rect = Rect::from_min_size(pos2(left, *y), vec2(width, h));
+    let status = if busy { t!("Busy") } else if cooldown { t!("Scan requested") } else { "" };
+    let hit = super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
+        t!("Rescan libraries"), status, false, false);
+    *y = rect.bottom() + gap;
+    let allowed = visible && !busy && !inhibit && authenticated_move(f);
+    let activated = target_interaction(hit.activated, hit.response.is_some(), bp.focus.moved,
+        ctx.current_pass_index(), allowed);
+    let fresh = rescan_fresh(old.as_ref(), scope, frame, f.now);
+    if let Some(action) = rescan_requested(activated, fresh, allowed) {
+        if !f.actions.iter().any(|a| matches!(a, extensions::Action::ReloadLocal)) {
+            super::super::screens::forget_folder_check(ctx);
+            f.actions.push(action);
+            visit.requested_at = Some(f.now);
+            let key = target_key(ctx);
+            ctx.data_mut(|d| {
+                if let Some(mut targets) = d.get_temp::<TargetVisit>(key).filter(|p| p.scope == *scope) {
+                    targets.refresh_config = true;
+                    d.insert_temp(key, targets);
+                }
+            });
+            bp.manage.review = None;
+            bp.focus.current = Some(id);
+            bp.focus.pause_frame();
+            ctx.request_repaint();
+        }
+    }
+    if cooldown { ctx.request_repaint_after(std::time::Duration::from_secs(1)); }
+    visit.frame = frame;
+    ctx.data_mut(|d| d.insert_temp(key, visit));
+}
+
 fn missing_source_row(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, game: AppId,
     root: &Path, busy: bool, y: &mut f32, left: f32, width: f32,
 ) {
     let ctx = ui.ctx();
     let owner = f.app.state.steam_id;
-    let first = remember_source(ctx, owner, game, bp.page_since.to_bits(), root, true);
+    let first = remember_source(ctx, owner, game, bp.page_focus_epoch, root, true);
 
     // Dropping the probe and consent cannot dispatch a move. A press meant for
     // Confirm or Uninstall must never activate the recovery control this visit.
@@ -528,25 +677,31 @@ fn missing_source_row(
     }
     let s = f.s;
     let color = if f.is_steam_skin() { crate::bigpicture::steam_skin::SpPalette::AMBER } else { f.t.away };
+    let explanation = if source_available(&f.app.local.libraries, root) {
+        t!("The original game copy has not been verified. Rescan libraries before moving it.")
+    } else {
+        t!("The original game library is unavailable. Reconnect its drive or mount the microSD card, then rescan libraries.")
+    };
     *y = paint::wrapped(ui.painter(), pos2(left, *y),
-        t!("The original game library is unavailable. Reconnect its drive or mount the microSD card, then rescan libraries."),
+        explanation,
         w::font(18.0 * s), color, width, usize::MAX).bottom() + 10.0 * s;
-    let rect = Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0)));
-    let hit = super::steam_or_aurora_row(bp, ui, f, safe, rect, icons::DRIVES, t!("Rescan libraries"),
-        if busy { t!("Busy") } else { "" }, false, false);
-    *y = rect.bottom() + (8.0 * s).max(6.0);
-    let allowed = visible && !busy && !bp.focus.moved && !f.app.demo && !f.app.exiting
-        && owner != 0 && f.app.state.phase == client::state::Phase::LoggedIn
-        && ctx.current_pass_index() == 0;
-    if let Some(action) = rescan_requested(hit.activated, !first, allowed) {
-        if !f.actions.iter().any(|a| matches!(a, extensions::Action::ReloadLocal)) {
-            super::super::screens::forget_folder_check(ctx);
-            f.actions.push(action);
-        }
-        bp.focus.current = Some(safe);
-        bp.focus.pause_frame();
-        ctx.request_repaint();
+    let scope = TargetScope::new(bp, f, game, root);
+    // Keep every previously seen or configured target row visible with a
+    // truthful source-unavailable reason. No target row can open a review.
+    let paths = move_targets(ctx, &scope, f, None);
+    let labels = move_drive_labels(paths.iter().map(PathBuf::as_path));
+    let (h, gap) = move_row_metrics(f.is_steam_skin(), s);
+    for (path, caption) in paths.iter().zip(labels) {
+        let rect = Rect::from_min_size(pos2(left, *y), vec2(width, h));
+        let _ = super::steam_or_aurora_row(bp, ui, f, Id::unique(("bp-manage-move", game, path)),
+            rect, icons::DRIVES, &t!("Move to {path}", path = caption),
+            t!("Original game library unavailable"), false, false);
+        *y = rect.bottom() + gap;
     }
+    // Readiness from before removal cannot authorize a row after remount.
+    let key = ready_key(ctx);
+    ctx.data_mut(|d| d.remove::<TargetReadiness>(key));
+    draw_move_rescan(bp, ui, f, &scope, busy, first, y, left, width);
 }
 
 #[derive(Clone)]
@@ -629,7 +784,7 @@ pub(super) fn missing_source_before_actions(
     let old = ui.ctx().data(|d| d.get_temp::<MoveSourceVisit>(key));
     let live = bp.installation(f.app, id);
     if live.is_some_and(|g| is_soundtrack_target(&f.app.state, &f.app.local, g)) { return false; }
-    let root = missing_origin(old.as_ref(), f.app.state.steam_id, id, bp.page_since.to_bits(),
+    let root = missing_origin(old.as_ref(), f.app.state.steam_id, id, bp.page_focus_epoch,
         live.map(|g| g.library.as_path()), |p| source_available(&f.app.local.libraries, p))
         .map(Path::to_owned);
     if let Some(root) = root {
@@ -639,7 +794,7 @@ pub(super) fn missing_source_before_actions(
     }
     // A confirmed uninstall while the volume is still present is not a lost card.
     if let Some(g) = live {
-        remember_source(ui.ctx(), f.app.state.steam_id, id, bp.page_since.to_bits(), &g.library, false);
+        remember_source(ui.ctx(), f.app.state.steam_id, id, bp.page_focus_epoch, &g.library, false);
     } else if old.is_some() {
         ui.ctx().data_mut(|d| d.remove::<MoveSourceVisit>(key));
     }
@@ -863,6 +1018,11 @@ fn render_d01_move_modal(
             bp.manage.next_focus = Some(back);
             f.actions.push(extensions::Action::Toast(preflight_msg));
             ui.ctx().request_repaint();
+        } else if !authenticated_move(f)
+            || Selection::capture(&g.library, &r.destination).as_ref() != Ok(&r.selection) {
+            bp.manage.next_focus = Some(back);
+            f.actions.push(extensions::Action::Toast(t!("Storage or session changed. Review the move again.").into()));
+            ui.ctx().request_repaint();
         } else {
             let send = || {
                 f.app.client.send(Command::MoveGame {
@@ -895,6 +1055,7 @@ fn render_d01_move_modal(
         }
         if !fresh
             && !escaped
+            && confirm_hit.response.is_some() && ui.ctx().current_pass_index() == 0
             && fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
             && let Some(result) = probe
         {
@@ -925,6 +1086,10 @@ pub(super) fn show_modal(
 ) -> Option<f32> {
     let Some(g) = bp.installation(f.app, id).cloned() else {
         bp.manage.review = None;
+        // A closed modal must not replay Confirm onto an install or retry row.
+        bp.focus.current = None;
+        bp.focus.pause_frame();
+        ui.ctx().request_repaint();
         return None;
     };
     let title_active = is_title_active(&f.app.state, id);
@@ -951,15 +1116,19 @@ pub(super) fn show_modal(
         && bp.quick_access.is_none()
         && !bp.launch_dialog
         && super::super::handoff::focused(ui.ctx());
-    let enabled = !busy && interactable;
+    let enabled = !busy && interactable && authenticated_move(f);
     if !source_available(&f.app.local.libraries, &g.library) {
         bp.manage.review = None;
+        bp.focus.current = None;
+        bp.focus.pause_frame();
+        ui.ctx().request_repaint();
         return None;
     }
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let visit = Visit {
         account: f.app.state.steam_id,
         page: bp.page_since,
+        epoch: bp.page_focus_epoch,
         frame: ui.ctx().cumulative_frame_nr(),
         wake: input.as_ref().map(Input::stamp),
     };
@@ -974,6 +1143,7 @@ pub(super) fn show_modal(
         .as_ref()
         .is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let next = bp.manage.next_focus.take();
+    let previous_target = bp.manage.review.as_ref().map(|r| r.destination.clone());
     let review = bp.manage.review.take().filter(|r| {
         enabled
             && !scan_failed
@@ -996,6 +1166,11 @@ pub(super) fn show_modal(
     if let Some(r) = review {
         render_d01_move_modal(bp, ui, f, &g, r, next, visit, input);
         return Some(f.view.height());
+    }
+    if let Some(dest) = previous_target {
+        bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &dest)));
+        bp.focus.current = None;
+        bp.focus.pause_frame();
     }
     if title_active {
         f.actions.push(extensions::Action::Toast(t!("Close the game first.").into()));
@@ -1036,6 +1211,7 @@ pub(super) fn show(
     let visit = Visit {
         account: f.app.state.steam_id,
         page: bp.page_since,
+        epoch: bp.page_focus_epoch,
         frame: ui.ctx().cumulative_frame_nr(),
         wake: input.as_ref().map(Input::stamp),
     };
@@ -1048,12 +1224,16 @@ pub(super) fn show(
         && bp.quick_access.is_none()
         && !bp.launch_dialog
         && super::super::handoff::focused(ui.ctx());
-    let enabled = !busy && interactable;
-    let source_present = source_available(&f.app.local.libraries, &g.library);
-    if !source_present {
-        missing_source_row(bp, ui, f, id, &g.library, busy, y, left, width);
+    let enabled = !busy && interactable && authenticated_move(f);
+    let source_marker = source_key(ui.ctx());
+    let old_source = ui.ctx().data(|d| d.get_temp::<MoveSourceVisit>(source_marker));
+    let missing = missing_origin(old_source.as_ref(), f.app.state.steam_id, id, bp.page_focus_epoch,
+        Some(&g.library), |p| source_available(&f.app.local.libraries, p)).map(Path::to_owned);
+    if let Some(root) = missing {
+        missing_source_row(bp, ui, f, id, &root, busy, y, left, width);
         return;
     }
+    remember_source(ui.ctx(), f.app.state.steam_id, id, bp.page_focus_epoch, &g.library, false);
     // The picker shows the configured path. The scanner may report the
     // same destination by its canonical root instead. No I/O in this loop.
     let complete = |dest: &Path, root: &Path| {
@@ -1064,10 +1244,11 @@ pub(super) fn show(
     let scan_failed = bp.manage.review.as_ref().is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     // Preserve only a path hint, not a review or permission to move.
     // Scope it to this owner, game and page visit.
-    let remembered = Id::unique(("move-picked-destination", visit.account, id, bp.page_since.to_bits()));
+    let remembered = Id::unique(("move-picked-destination", visit.account, id, bp.page_focus_epoch));
     let picked = ui.ctx().data(|d| d.get_temp::<PathBuf>(remembered));
     let had_review = bp.manage.review.is_some();
-    let next = bp.manage.next_focus.take();
+    let mut next = bp.manage.next_focus.take();
+    let previous_target = bp.manage.review.as_ref().map(|r| r.destination.clone());
     let mut review = bp.manage.review.take().filter(|r| {
         enabled
             && !scan_failed
@@ -1229,6 +1410,11 @@ pub(super) fn show(
                 bp.manage.next_focus = Some(back);
                 f.actions.push(extensions::Action::Toast(preflight_msg));
                 ui.ctx().request_repaint();
+            } else if !authenticated_move(f)
+                || Selection::capture(&g.library, &r.destination).as_ref() != Ok(&r.selection) {
+                bp.manage.next_focus = Some(back);
+                f.actions.push(extensions::Action::Toast(t!("Storage or session changed. Review the move again.").into()));
+                ui.ctx().request_repaint();
             } else {
                 let send = || {
                     f.app.client.send(Command::MoveGame {
@@ -1262,7 +1448,8 @@ pub(super) fn show(
             }
             // Recheck the live mounts and the exact space the user reviewed.
             // Only a later, still-current UI visit can dispatch the command.
-            if fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
+            if confirm_hit.response.is_some() && ui.ctx().current_pass_index() == 0
+                && fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
                 && let Some(result) = probe
             {
                 // A failed initial probe only offers a new check. Even if that
@@ -1285,6 +1472,10 @@ pub(super) fn show(
     }
 
     if had_review {
+        if let Some(dest) = previous_target {
+            next = Some(Id::unique(("bp-manage-move", id, &dest)));
+            bp.focus.pause_frame();
+        }
         if title_active {
             f.actions.push(extensions::Action::Toast(t!("Close the game first.").into()));
         } else if enabled {
@@ -1296,15 +1487,22 @@ pub(super) fn show(
             f.actions.push(extensions::Action::Toast(message.into()));
         }
     }
-    let mut seen = std::collections::HashSet::new();
     let mut focused_note: Option<String> = None;
-    let mut targets = bp.manage.move_targets.clone();
-    if let Some(path) = &picked && !targets.iter().any(|(dest, _)| dest == path) {
-        targets.push((path.clone(), None));
+    let scope = TargetScope::new(bp, f, id, &g.library);
+    let targets = move_targets(ui.ctx(), &scope, f, picked.as_deref());
+    let ready_id = ready_key(ui.ctx());
+    let old_ready = ui.ctx().data(|d| d.get_temp::<TargetReadiness>(ready_id));
+    let mut ready = Vec::new();
+    let mut missing_destination = false;
+    if targets.is_empty() {
+        let color = if f.is_steam_skin() { crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim };
+        *y = paint::wrapped(ui.painter(), pos2(left, *y),
+            t!("No other library drives available. Connect a drive and rescan libraries."),
+            w::font(17.0 * s), color, width, usize::MAX).bottom() + 8.0 * s;
     }
-    let labels = move_drive_labels(targets.iter().map(|(path, _)| path.as_path()));
+    let labels = move_drive_labels(targets.iter().map(PathBuf::as_path));
     let (move_h, move_gap) = move_row_metrics(f.is_steam_skin(), s);
-    for ((dest, _), caption) in targets.into_iter().zip(labels) {
+    for (dest, caption) in targets.into_iter().zip(labels) {
         let dest_present = f.app.local.libraries.contains(&dest);
         let dest_lib = dest_present
             .then(|| local::odin_storage::scanned_library(&dest).ok())
@@ -1323,9 +1521,8 @@ pub(super) fn show(
             Err(StorageError::Unavailable)
         };
         let root = choice.as_ref().map_or(dest.as_path(), Selection::destination);
-        if !seen.insert(root.to_owned()) {
-            continue;
-        }
+        // Keep exact configured path rows stable even if an alias changes
+        // or disappears. Same-source aliases are explicitly refused.
         let occupied = contains_copy(&f.app.local.installations, id, &dest, root)
             || folder_claimed(&f.app.local.installations, g, &dest, root);
         let scanned = complete(&dest, root);
@@ -1337,11 +1534,18 @@ pub(super) fn show(
             busy,
             choice.as_ref().map(|_| ()).map_err(|e| *e),
         );
-        let status = if picked.as_ref() == Some(&dest)
-            && matches!(state, MoveTargetState::Storage(StorageError::Unavailable | StorageError::LibraryChanged))
-        {
-            t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.").to_string()
-        } else { move_target_status(state) };
+        let status = match (dest_present, state) {
+            (false, _) | (_, MoveTargetState::Storage(StorageError::Unavailable)) => {
+                missing_destination = true;
+                t!("Drive unavailable").to_string()
+            }
+            (_, MoveTargetState::Storage(StorageError::LibraryChanged)) => {
+                missing_destination = true;
+                t!("Storage changed").to_string()
+            }
+            (_, state) => move_target_status(state),
+        };
+        if state == MoveTargetState::Ready { ready.push(dest.clone()); }
         if next == Some(Id::unique(("bp-manage-move", id, &dest))) {
             bp.preferred = next;
             bp.focus.current = None;
@@ -1362,11 +1566,18 @@ pub(super) fn show(
         if hit.focused {
             focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
         }
-        if hit.activated && !had_review && interactable {
+        if target_interaction(hit.activated, hit.response.is_some(), bp.focus.moved,
+            ui.ctx().current_pass_index(), !had_review && interactable && authenticated_move(f)) {
             if state != MoveTargetState::Ready {
                 if let Some(message) = move_refusal_toast(state) {
                     f.actions.push(extensions::Action::Toast(message));
                 }
+                continue;
+            }
+            // A drive becoming available on this exact frame cannot inherit
+            // an earlier A/press on the disconnected row.
+            if !ready_previously(old_ready.as_ref(), &scope, visit.frame, &dest) {
+                ui.ctx().request_repaint();
                 continue;
             }
             if let Ok(selection) = choice {
@@ -1403,6 +1614,21 @@ pub(super) fn show(
             }
         }
     }
+    // Store only the previous rendered readiness, never a Selection.
+    // Preserve the previous-frame record across egui's extra layout pass.
+    if ui.ctx().current_pass_index() == 0 {
+        ui.ctx().data_mut(|d| d.insert_temp(ready_id, TargetReadiness {
+            scope: scope.clone(), frame: visit.frame, ready,
+        }));
+    }
+    if missing_destination {
+        let color = if f.is_steam_skin() { crate::bigpicture::steam_skin::SpPalette::AMBER } else { f.t.away };
+        *y = paint::wrapped(ui.painter(), pos2(left, *y),
+            t!("Reconnect missing or changed drives, then rescan libraries."),
+            w::font(17.0 * s), color, width, usize::MAX).bottom() + 8.0 * s;
+    }
+    let inhibit_rescan = had_review || bp.manage.review.is_some();
+    draw_move_rescan(bp, ui, f, &scope, busy, inhibit_rescan, y, left, width);
     if let Some(note) = focused_note {
         let c_dim = if f.is_steam_skin() {
             crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12
@@ -1434,6 +1660,10 @@ fn missing_move_source_is_visible_without_a_game_row_and_cannot_replay_confirm()
     assert_eq!(missing_origin(Some(&old), 3, 17, 9, None, mounted), Some(card));
     assert_eq!(missing_origin(Some(&old), 3, 17, 9, Some(internal), mounted), Some(card));
     assert_eq!(missing_origin(Some(&old), 3, 17, 9, Some(card), |_| true), None);
+    let missing = MoveSourceVisit { missing: true, ..old.clone() };
+    assert_eq!(missing_origin(Some(&missing), 3, 17, 9, None, |_| true), Some(card));
+    assert_eq!(missing_origin(Some(&missing), 3, 17, 9, Some(internal), |_| true), Some(card));
+    assert_eq!(missing_origin(Some(&missing), 3, 17, 9, Some(card), |_| true), None);
     for (owner, game, page) in [(4, 17, 9), (3, 12, 9), (3, 17, 10)] {
         assert_eq!(missing_origin(Some(&old), owner, game, page, None, mounted), None);
     }
@@ -1441,6 +1671,57 @@ fn missing_move_source_is_visible_without_a_game_row_and_cannot_replay_confirm()
     assert!(rescan_requested(true, true, false).is_none());
     assert!(rescan_requested(false, true, true).is_none());
     assert!(matches!(rescan_requested(true, true, true), Some(extensions::Action::ReloadLocal)));
+}
+
+#[cfg(test)]
+fn fixture_target_scope() -> TargetScope {
+    TargetScope { owner: 17, game: 91, page: 11, source: PathBuf::from("internal") }
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w09_move_missing_unselected_and_configured_paths_remain_stable() {
+    let p = |name: &str| PathBuf::from(name);
+    let first = merge_targets(&[], &[p("internal"), p("offline"), p("card")],
+        &[p("internal"), p("card")], Path::new("internal"), None);
+    assert_eq!(first, [p("offline"), p("card")]);
+    let after = merge_targets(&first, &[p("internal"), p("new"), p("card")], &[p("internal"), p("new")],
+        Path::new("internal"), Some(Path::new("selected")));
+    assert_eq!(after, [p("offline"), p("card"), p("new"), p("selected")]);
+    assert!(merge_targets(&[], &[], &[p("internal")], Path::new("internal"), None).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
+    let scope = fixture_target_scope();
+    let card = Path::new("card");
+    let old = TargetReadiness { scope: scope.clone(), frame: 9, ready: vec![card.to_owned()] };
+    assert!(ready_previously(Some(&old), &scope, 10, card));
+    assert!(!ready_previously(Some(&old), &scope, 9, card));
+    assert!(!ready_previously(Some(&old), &scope, 11, card));
+    assert!(!ready_previously(None, &scope, 10, card));
+    assert!(!ready_previously(Some(&old), &TargetScope { owner: 18, ..scope.clone() }, 10, card));
+    assert!(!ready_previously(Some(&old), &TargetScope { page: 12, ..scope.clone() }, 10, card));
+    assert!(target_interaction(true, true, false, 0, true));
+    for bad in [(false, true, false, 0, true), (true, false, false, 0, true),
+        (true, true, true, 0, true), (true, true, false, 1, true), (true, true, false, 0, false)] {
+        assert!(!target_interaction(bad.0, bad.1, bad.2, bad.3, bad.4));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w09_move_rescan_not_first_frame_duplicate_or_wrong_visit() {
+    let scope = fixture_target_scope();
+    let v = RescanVisit { scope: scope.clone(), frame: 20, first: 20, requested_at: None };
+    assert!(!rescan_fresh(Some(&v), &scope, 20, 60.0));
+    assert!(rescan_fresh(Some(&v), &scope, 21, 60.0));
+    assert!(!rescan_fresh(Some(&v), &scope, 22, 60.0));
+    assert!(!rescan_fresh(Some(&v), &TargetScope { page: 12, ..scope.clone() }, 21, 60.0));
+    let requested = RescanVisit { requested_at: Some(60.0), frame: 21, ..v };
+    assert!(!rescan_fresh(Some(&requested), &scope, 22, 60.2));
+    assert!(rescan_fresh(Some(&requested), &scope, 22, 61.0));
 }
 
 #[cfg(test)]
@@ -1465,6 +1746,7 @@ fn review_expires_across_gaps_navigation_and_wake() {
     let old = Visit {
         account: 17,
         page: 1.0,
+        epoch: 7,
         frame: 5,
         wake: Some(input.stamp()),
     };
@@ -1472,6 +1754,7 @@ fn review_expires_across_gaps_navigation_and_wake() {
     assert!(!Visit { frame: 7, ..old }.follows(old));
     assert!(!Visit { account: 19, ..old }.follows(old));
     assert!(!Visit { page: 2.0, ..old }.follows(old));
+    assert!(!Visit { epoch: 8, ..old }.follows(old));
     change(crate::odin_resume::Action::PrepareForSleep);
     assert!(
         !Visit {
