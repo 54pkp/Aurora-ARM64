@@ -5455,7 +5455,7 @@ mod overlay_return_tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 220.0))),
                 ..Default::default()
             };
-            let frame = ctx.run_ui(raw, |ui| {
+            let mut frame = ctx.run_ui(raw, |ui| {
                 let (route, receipt) = status.for_game(game);
                 paint_controller_bridge_status(ui, theme, route, receipt);
                 // The current choice is B. The real selection badge must
@@ -5469,6 +5469,8 @@ mod overlay_return_tests {
             for shape in frame.shapes {
                 texts(&shape.shape, &mut labels);
             }
+            // This test inspects shapes without a renderer to apply texture deltas.
+            frame.textures_delta.clear();
             labels
         }
 
