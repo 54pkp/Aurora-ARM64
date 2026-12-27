@@ -1,5 +1,6 @@
 //! Sleep policy, activity keep-awake and charging settings.
 use super::*;
+use super::super::system::power as native_power;
 
 use super::super::system::power::IdlePowerSource;
 
@@ -14,6 +15,7 @@ pub(crate) fn step_charge_limit_pct(current: u8, delta: i32) -> u8 {
     )
 }
 
+const BATTERY_TEXT_SAVE_ERROR: &str = "aurora_battery_percentage_display_save_error";
 const SLEEP_SAVE_ERROR: &str = "aurora_power_sleep_save_error";
 #[cfg(target_os = "linux")]
 const POWER_SENSOR_KEY: &str = "aurora_power_sensor_readback";
@@ -74,6 +76,26 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         out.push(Row::Info {
             label: t!("Battery").into(),
             value: format!("{pct}%"),
+        });
+    }
+    out.push(toggle(
+        "power-show-battery-percentage",
+        t!("Show battery percentage"),
+        t!("Show the measured battery level in the top bar."),
+        native_power::show_battery_percentage(),
+        act(|_, _, ctx| {
+            let path = client::store::config_dir().join(native_power::BATTERY_TEXT_PREFERENCE);
+            let saved = native_power::edit_battery_percentage(|next| {
+                serde_json::to_string(&next).ok().is_some_and(|json| save_json_atomic(&path, &json).is_ok())
+            });
+            ctx.data_mut(|d| d.insert_temp(Id::unique(BATTERY_TEXT_SAVE_ERROR), !saved));
+            ctx.request_repaint();
+        }),
+    ));
+    if ctx.data(|d| d.get_temp::<bool>(Id::unique(BATTERY_TEXT_SAVE_ERROR))).unwrap_or(false) {
+        out.push(Row::Info {
+            label: t!("Show battery percentage").into(),
+            value: t!("Preference was not saved").into(),
         });
     }
     // These rows are policy values, not completion receipts from the hardware.

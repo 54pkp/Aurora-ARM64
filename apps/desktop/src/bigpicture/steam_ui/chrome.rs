@@ -961,6 +961,12 @@ impl HomeStatusLink {
     }
 }
 
+fn visible_header_target(rect: Rect, bar: Rect, clip: Rect) -> Option<Rect> {
+    (primitives::rect_is_finite(rect) && rect.is_positive()
+        && bar.expand(0.01).contains_rect(rect) && clip.expand(0.01).contains_rect(rect))
+        .then_some(rect)
+}
+
 /// Use the painted cells for direction navigation and taps. SteamUI routes
 /// Wi-Fi to Internet and host battery to Power. Clock gets the generic header
 /// link role but has no activation callback in the reference.
@@ -997,10 +1003,7 @@ fn draw_home_status_links(
     let clip = layout.bar_rect.intersect(ui.clip_rect());
     let mut focused = None;
     for (link, cell) in home_status_links(layout, enabled) {
-        let visible = cell.intersect(clip);
-        if !visible.is_positive() {
-            continue;
-        }
+        let Some(visible) = visible_header_target(cell, layout.bar_rect, clip) else { continue; };
         let hit = bp.focus.item(ui, link.id(), visible, clip, Place::Bar);
         if let Some(resp) = &hit.response {
             let label = link.label();
@@ -1050,6 +1053,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bluetooth = HeaderBluetooth::Hidden;
     let battery_percent = bp.sys_status.battery_percent;
+    let battery_text = super::super::system::power::show_battery_percentage();
     let high_contrast = chrome_high_contrast(bp);
     let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
     let chrome_s = standard_chrome_s.unwrap_or(s);
@@ -1081,8 +1085,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let frame_ctx = ui.ctx().clone();
     let frame_time = f.now;
     let frame_layout = |page: &Page, group| {
-        let mut l = re5_header_layout(screen, chrome_s, re5_left(page, group, signed_in, false, None),
-            Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags});
+        let mut l = re5_header_layout_with_battery_text(
+            screen, chrome_s, re5_left(page, group, signed_in, false, None),
+            Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags}, battery_text);
         re5_enter_rail(&frame_ctx,&mut l,page,frame_time);
         l
     };
@@ -1093,9 +1098,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut bell_focused = false;
     let mut avatar_focused = false;
     let mut voice_focused = None;
-    if interactive {
-        if layout.live.is_some_and(|cells| matches!(cells.left, Re5Left::Icon | Re5Left::Expanded)) {
-        let search_hit = top_search_hit(&mut bp.focus, ui, layout.search_rect, screen);
+    let clip = layout.bar_rect.intersect(ui.clip_rect()).intersect(screen);
+    let visible = |rect| visible_header_target(rect, layout.bar_rect, clip);
+    if interactive && ui.is_enabled() {
+        if layout.live.is_some_and(|cells| matches!(cells.left, Re5Left::Icon | Re5Left::Expanded))
+            && let Some(rect) = visible(layout.search_rect) {
+        let search_hit = top_search_hit(&mut bp.focus, ui, rect, clip);
         search_focused = search_hit.focused;
         if search_hit.focused {
             bp.focus.hide_ring();
@@ -1110,8 +1118,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
 
         }
-        if let Some(rect) = layout.live.and_then(|cells|cells.settings) {
-            let hit = bp.focus.item(ui, top_settings_id(), rect, screen, Place::Bar);
+        if let Some(rect) = layout.live.and_then(|cells|cells.settings).and_then(visible) {
+            let hit = bp.focus.item(ui, top_settings_id(), rect, clip, Place::Bar);
             if let Some(resp) = &hit.response {
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), t!("Settings"))
@@ -1126,8 +1134,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             gear_focused = hit.focused;
         }
 
-        if let Some(dl_rect) = layout.download_rect {
-            let dl_hit = bp.focus.item(ui, top_download_id(), dl_rect, screen, Place::Bar);
+        if let Some(dl_rect) = layout.download_rect.and_then(visible) {
+            let dl_hit = bp.focus.item(ui, top_download_id(), dl_rect, clip, Place::Bar);
             dl_focused = dl_hit.focused;
             if dl_hit.focused {
                 bp.focus.hide_ring();
@@ -1138,8 +1146,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             }
         }
 
-        if layout.bell_rect.is_positive() {
-        let bell_hit = bp.focus.item(ui, top_bell_id(), layout.bell_rect, screen, Place::Bar);
+        if let Some(rect) = visible(layout.bell_rect) {
+        let bell_hit = bp.focus.item(ui, top_bell_id(), rect, clip, Place::Bar);
         bell_focused = bell_hit.focused;
         if bell_hit.focused {
             bp.focus.hide_ring();
@@ -1151,24 +1159,23 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
         if let Some(link) = voice_link
             && bp.page() == route_page && voice_bar_interactive(bp, ui, &route_page)
-            && let Some(rect) = layout.live.and_then(|cells| cells.party)
+            && let Some(rect) = layout.live.and_then(|cells| cells.party).and_then(visible)
         {
-            let visible = rect.intersect(layout.bar_rect).intersect(ui.clip_rect());
-            if visible.is_positive() && primitives::rect_is_finite(visible) {
-                let id = top_voice_id();
-                let hit = bp.focus.item(ui, id, visible, screen, Place::Bar);
-                if let Some(response) = &hit.response {
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, link.label()));
-                    super::super::qa_state::record_focus_label(id, visible, link.label());
-                }
-                if hit.focused { bp.focus.hide_ring(); voice_focused = Some(visible); }
-                if hit.activated { bp.open_voice(&f.app.state, link.route, f.now, true); }
+            let id = top_voice_id();
+            let hit = bp.focus.item(ui, id, rect, clip, Place::Bar);
+            if let Some(response) = &hit.response {
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, link.label()));
+                super::super::qa_state::record_focus_label(id, rect, link.label());
             }
+            if hit.focused { bp.focus.hide_ring(); voice_focused = Some(rect); }
+            if hit.activated { bp.open_voice(&f.app.state, link.route, f.now, true); }
         }
 
         // An anonymous avatar is a status icon, not a dead-end profile button.
-        if f.app.state.steam_id != 0 {
-            let hit = bp.focus.item(ui, top_avatar_id(), layout.avatar_rect, screen, Place::Bar);
+        if f.app.state.steam_id != 0
+            && let Some(rect) = visible(layout.live.and_then(|c| c.avatar_hit).unwrap_or(layout.avatar_rect))
+        {
+            let hit = bp.focus.item(ui, top_avatar_id(), rect, clip, Place::Bar);
             if hit.focused {
                 bp.focus.hide_ring();
             }
@@ -4118,4 +4125,15 @@ mod tests {
         assert!(has_wash, "Home footer without news underlay must paint SteamOS translucent wash instead of flat #070A0D");
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn w11_top_bar_hidden_and_partial_targets_never_register() {
+    let bar = Rect::from_min_size(pos2(4.0, 16.0), vec2(340.0, 44.0));
+    let cell = Rect::from_min_size(pos2(22.0, 16.0), vec2(32.0, 44.0));
+    let clip = Rect::from_min_max(pos2(25.0, 16.0), bar.max);
+    assert_eq!(visible_header_target(cell, bar, bar), Some(cell));
+    assert_eq!(visible_header_target(cell, bar, clip), None);
+    assert_eq!(visible_header_target(Rect::NOTHING, bar, bar), None);
 }

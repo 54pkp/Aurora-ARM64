@@ -27,7 +27,12 @@ impl Kind {
     }
 
     pub(super) fn brightness(s: &SystemStatus) -> Self {
-        Self::Brightness { percent: s.brightness_percent, available: s.can_set_brightness }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let pending = s.controls.pending_light && s.controls.light.is_some();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let pending = false;
+        Self::Brightness { percent: s.brightness_percent,
+            available: s.can_set_brightness || (pending && s.brightness_percent.is_some()) }
     }
 
     fn display(self) -> (&'static str, String, Option<u8>) {
@@ -72,6 +77,7 @@ pub(super) struct LevelHud {
     entry: Option<Entry>,
     volume: Option<(u8, bool)>,
     light: Option<u8>,
+    shown_light: Option<u8>,
     next_audio: f64,
 }
 
@@ -127,6 +133,15 @@ impl LevelHud {
     pub(super) fn clear(&mut self) { self.entry = None; }
 
     pub(super) fn show(&mut self, kind: Kind, now: f64) {
+        // Hardware-key handlers can present the queued value before the
+        // worker confirms it. Keep what was shown separate from the baseline.
+        if let Kind::Brightness { percent, available: true } = kind {
+            self.shown_light = percent;
+        }
+        self.publish(kind, now);
+    }
+
+    fn publish(&mut self, kind: Kind, now: f64) {
         if !now.is_finite() { self.clear(); return; }
         let previous = self.entry.filter(|e| self.alive(now)
             && now >= e.last && std::mem::discriminant(&e.kind) == std::mem::discriminant(&kind));
@@ -146,21 +161,30 @@ impl LevelHud {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let (audio_pending, light_pending) = (false, false);
         let mut change = None;
+        let mut correction = false;
         if !light_pending {
-            if self.light.zip(s.brightness_percent).is_some_and(|(a, b)| a != b) {
-                change = Some(Kind::brightness(s));
+            let observed = s.brightness_percent;
+            let announced = self.shown_light.take();
+            correction = announced.zip(observed).is_some_and(|(shown, actual)| shown != actual);
+            if correction || (announced.is_none()
+                && self.light.zip(observed).is_some_and(|(a, b)| a != b))
+            {
+                change = Some(Kind::Brightness {
+                    percent: observed,
+                    available: observed.is_some() || s.can_set_brightness,
+                });
             }
-            self.light = s.brightness_percent;
+            self.light = observed;
         }
         if !audio_pending {
             let value = s.volume_percent.map(|p| (p, s.volume_muted));
-            if self.volume.zip(value).is_some_and(|(a, b)| a != b) {
+            if !correction && self.volume.zip(value).is_some_and(|(a, b)| a != b) {
                 change = Some(Kind::volume(s));
             }
             self.volume = value;
         }
         self.retire_expired(now);
-        if qam { self.clear(); } else if let Some(kind) = change { self.show(kind, now); }
+        if qam { self.clear(); } else if let Some(kind) = change { self.publish(kind, now); }
     }
 
     fn alpha(&self, now: f64, reduced: bool, qam: bool) -> Option<f32> {
@@ -184,14 +208,19 @@ impl LevelHud {
 
     /// Layer-Shell owns its monotonic wake; don't also start an egui repaint loop.
     pub(super) fn paint_frame(&self, ctx: &Context, theme: &ui::Theme, now: f64, reduced: bool, qam: bool, steam: bool) {
-        let Some(e) = self.entry.filter(|_| !qam && self.alive(now)) else { return };
+        let Some(e) = self.entry.filter(|_| !qam && self.alive(now)) else {
+            crate::shell::set_level_hud_exclusion(ctx, None);
+            return;
+        };
         let slide = e.slides(steam);
         let alpha = if slide { 1.0 } else { self.alpha(now, reduced, qam).unwrap() };
         let (label, value, percent) = e.kind.display();
         let corner = super::system::notif_rules::live_policy().corner;
         let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
         let screen = ctx.content_rect();
-        let Some(bounds) = self.occupied_rect(screen, anchor, now) else { return };
+        let bounds = self.occupied_rect(screen, anchor, now);
+        crate::shell::set_level_hud_exclusion(ctx, bounds);
+        let Some(bounds) = bounds else { return };
         // The portrait fallback parks at the opposite edge of a top toast stack.
         let toward_edge = if bounds.center().y <= screen.center().y { -1.0 } else { 1.0 };
         let dy = if slide && !reduced { toward_edge * VOLUME_TRAVEL * e.volume_hidden(now) } else { 0.0 };
@@ -208,8 +237,18 @@ impl LevelHud {
                 let r = slot.translate(vec2(0.0, dy));
                 let p = ui.painter().with_clip_rect(slot);
                 p.rect_filled(r, 22, bg.gamma_multiply(alpha));
-                p.text(r.min + vec2(16.0, 14.0), Align2::LEFT_CENTER, label, FontId::proportional(14.0), fg.gamma_multiply(alpha));
-                p.text(pos2(r.right() - 16.0, r.top() + 14.0), Align2::RIGHT_CENTER, value, FontId::proportional(14.0), fg.gamma_multiply(alpha));
+                let fg = fg.gamma_multiply(alpha);
+                let font = FontId::proportional(14.0);
+                let text_rect = Rect::from_min_max(r.min + vec2(16.0, 0.0),
+                    pos2(r.right() - 16.0, r.top() + 26.0));
+                let value_w = p.layout_no_wrap(value.clone(), font.clone(), fg).size().x.min(text_rect.width() * 0.56);
+                let split = text_rect.right() - value_w;
+                let left = Rect::from_min_max(text_rect.min, pos2((split - 5.0).max(text_rect.left()), text_rect.bottom()));
+                let right = Rect::from_min_max(pos2(split, text_rect.top()), text_rect.max);
+                p.with_clip_rect(slot.intersect(left)).text(r.min + vec2(16.0, 14.0),
+                    Align2::LEFT_CENTER, label, font.clone(), fg);
+                p.with_clip_rect(slot.intersect(right)).text(pos2(r.right() - 16.0, r.top() + 14.0),
+                    Align2::RIGHT_CENTER, value, font, fg);
                 let bar = Rect::from_min_max(r.min + vec2(16.0, 29.0), pos2(r.right() - 16.0, r.top() + 33.0));
                 p.rect_filled(bar, 2, rail.gamma_multiply(alpha));
                 if let Some(pct) = percent.filter(|&p| p > 0) {
@@ -449,4 +488,27 @@ mod tests {
             assert_eq!(focus.current, Some(row));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w11_brightness_failure_corrects_announced_value_even_if_baseline_did_not_change() {
+    let mut hud = LevelHud::default();
+    let mut status = SystemStatus { brightness_percent: Some(37), can_set_brightness: true,
+        ..Default::default() };
+    hud.observe(&status, 1.0, false);
+    assert!(hud.entry.is_none());
+    hud.show(Kind::Brightness { percent: Some(42), available: true }, 2.0);
+    assert_eq!(hud.light, Some(37));
+    status.can_set_brightness = false;
+    hud.observe(&status, 2.2, false);
+    let reply = hud.entry.unwrap();
+    assert_eq!(reply.kind, Kind::Brightness { percent: Some(37), available: true });
+    assert_eq!(reply.last, 2.2);
+    hud.observe(&status, 2.3, false);
+    assert_eq!(hud.entry.unwrap().last, 2.2);
+    hud.show(Kind::Brightness { percent: Some(42), available: true }, 3.0);
+    status.brightness_percent = Some(42);
+    hud.observe(&status, 3.1, false);
+    assert_eq!(hud.entry.unwrap().last, 3.0);
 }

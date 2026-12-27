@@ -494,34 +494,68 @@ struct Re5Indicators {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Re5Cells {
     left: Re5Left, controller: Option<Rect>, settings: Option<Rect>,
-    support: Option<Rect>, chat: Option<Rect>, party: Option<Rect>,
+    support: Option<Rect>, chat: Option<Rect>, party: Option<Rect>, avatar_hit: Option<Rect>, battery_text: bool,
 }
 
 /// Allocate from the trailing edge in reverse presentation order. Do not leave a stub
 /// or gap for a missing indicator, including the notification bell. Both hit-testing
 /// and painting use these exact cells. The left field yields to a crowded cluster.
+#[cfg(test)]
 fn re5_header_layout(screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators) -> TopBarLayout {
+    re5_header_layout_with_battery_text(screen, scale, left, flags, false)
+}
+
+fn re5_header_layout_with_battery_text(
+    screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators, battery_text: bool,
+) -> TopBarLayout {
     let s = primitives::sanitize_scale(scale);
     let mut out = TopBarLayout { live:None,status_unit:s,bar_rect:Rect::NOTHING,search_rect:Rect::NOTHING,
         download_rect:None,bell_rect:Rect::NOTHING,recording_rect:None,bt_rect:None,
         wifi_rect:Rect::NOTHING,battery_rect:None,clock_rect:Rect::NOTHING,avatar_rect:Rect::NOTHING };
-    if !primitives::rect_is_finite(screen) { return out; }
+    if !primitives::rect_is_finite(screen) || !screen.is_positive() { return out; }
     let bar = Rect::from_min_size(screen.min, vec2(screen.width(),header_height(screen,s)));
-    out.bar_rect=bar;
-    let widths = [38.0, 38.0, 72.0, 38.0, 38.0, 38.0, 38.0, 28.0, 38.0, 28.0, 38.0, 48.0, 86.0, 42.0];
+    if !bar.is_positive() { return out; }
+    out.bar_rect = bar;
+
+    let battery_text = flags.battery && battery_text;
+    let widths = [38.0, 38.0, 72.0, 38.0, 38.0, 38.0, 38.0, 28.0, 38.0, 28.0,
+        38.0, if battery_text { 82.0 } else { 48.0 }, 86.0, 42.0];
     let shown = [left == Re5Left::Icon, flags.controller, flags.download, flags.settings,
         flags.support, flags.bell, flags.chat, flags.recording, flags.party, flags.bluetooth,
         true, flags.battery, true, flags.avatar];
-    let width: f32 = 20.0 + widths.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum::<f32>();
-    let css = primitives::sanitize_scale(scale).min(bar.width()/width).min(bar.height()/32.0);
-    let mut x = bar.right() - 20.0 * css;
+    let actionable = [true, false, true, true, false, true, false, false, true, false,
+        true, true, false, true];
+    let nominal = s.min(bar.height()/32.0);
+    let margin = (20.0 * nominal).min(bar.width() * 0.08);
+    let space = (bar.width() - margin).max(0.0);
+    let desired = widths.map(|w| w * nominal);
+    // Under pressure, decorative cells/i.e. text surrender width before
+    // gamepad/touch targets. The same disjoint cells drive paint and hit testing.
+    let floors: [f32; 14] = std::array::from_fn(|i| {
+        if !shown[i] { return 0.0; }
+        desired[i].min(if actionable[i] { 32.0 } else { 12.0 })
+    });
+    let ideal: f32 = desired.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum();
+    let minimum: f32 = floors.iter().sum();
+    let compression = ((space - minimum) / (ideal - minimum).max(0.001)).clamp(0.0, 1.0);
+    let reduced = (space / minimum.max(0.001)).min(1.0);
+    let cells: [f32; 14] = std::array::from_fn(|i| {
+        if !shown[i] { return 0.0; }
+        (floors[i] + (desired[i] - floors[i]) * compression) * reduced
+    });
+    let css = nominal.min(cells[10] / widths[10]);
+    let mut x = bar.right() - margin;
     let mut cell = |i: usize| {
         if !shown[i] { return None; }
         let right = x;
-        x -= widths[i] * css;
+        x = (x - cells[i]).max(bar.left());
         Some(Rect::from_min_max(pos2(x, bar.top()), pos2(right, bar.bottom())))
     };
-    out.avatar_rect = cell(13).map(|r| Rect::from_center_size(pos2(r.right()-16.0*css, bar.center().y), vec2(32.0,32.0)*css)).unwrap_or(Rect::NOTHING);
+    let avatar_hit = cell(13);
+    out.avatar_rect = avatar_hit.map(|r| {
+        let side = (32.0 * css).min(r.width()).min(r.height());
+        Rect::from_center_size(pos2(r.right() - side * 0.5, bar.center().y), vec2(side, side))
+    }).unwrap_or(Rect::NOTHING);
     out.clock_rect = cell(12).unwrap();
     out.battery_rect = cell(11);
     out.wifi_rect = cell(10).unwrap();
@@ -541,7 +575,7 @@ fn re5_header_layout(screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicato
         _ => Rect::from_min_max(bar.min, pos2(x.min(bar.left()+1069.5*css).max(bar.left()),bar.bottom())),
     };
     out.status_unit = css;
-    out.live = Some(Re5Cells { left, controller, settings, support, chat, party });
+    out.live = Some(Re5Cells { left, controller, settings, support, chat, party, avatar_hit, battery_text });
     out
 }
 
@@ -829,7 +863,7 @@ fn paint_top_bar_with_home_marks(
         }
         for (cell, glyph) in [(live.controller, icons::CONTROLLER), (live.support, "!")] {
             if let Some(r) = cell {
-                p.text(r.center(), Align2::CENTER_CENTER, glyph, w::font(18.0*s), SpPalette::HIGH_EMPHASIS);
+                p.with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, glyph, w::font(18.0*s), SpPalette::HIGH_EMPHASIS);
             }
         }
         if let Some(r) = live.party {
@@ -928,7 +962,17 @@ fn paint_top_bar_with_home_marks(
     if let (Some(bat_rect), Some(pct)) = (layout.battery_rect, state.battery_percent)
         && bat_rect.is_positive()
     {
-        paint_battery_indicator(p, bat_rect, pct, state.battery_charging, s);
+        let p = p.with_clip_rect(bat_rect);
+        if layout.live.is_some_and(|c| c.battery_text) && bat_rect.width() >= 42.0 * s {
+            let icon = Rect::from_min_size(bat_rect.min, vec2(30.0 * s, bat_rect.height()));
+            paint_battery_indicator(&p, icon, pct, state.battery_charging, s);
+            let inner = Rect::from_min_max(pos2(icon.right(), bat_rect.top()), bat_rect.max);
+            let text = format!("{}%", pct.min(100));
+            paint::line(&p, inner.center(), Align2::CENTER_CENTER, &text, w::font_medium(14.0 * s),
+                SpPalette::HIGH_EMPHASIS, inner.width());
+        } else {
+            paint_battery_indicator(&p, bat_rect, pct, state.battery_charging, s);
+        }
     }
 
     // 9. Clock (unconditionally 16 CSS px Medium inside 86 CSS px cell).
@@ -2322,4 +2366,24 @@ fn steam_search_placeholder_uses_css_style_at_every_scale() {
             assert!((ink.pos.x - 42.0 * css).abs() < 0.001);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w11_dense_header_keeps_geometry_and_battery_text_separate() {
+    let screen = Rect::from_min_size(pos2(13.0, 4.0), vec2(366.0, 280.0));
+    let flags = Re5Indicators { controller: true, download: true, settings: true, support: true,
+        bell: true, chat: true, recording: true, party: true, bluetooth: true, battery: true, avatar: true };
+    let l = re5_header_layout_with_battery_text(screen, 1.42, Re5Left::Icon, flags, true);
+    let c = l.live.unwrap();
+    let targets = [l.search_rect, l.download_rect.unwrap(), c.settings.unwrap(), l.bell_rect,
+        c.party.unwrap(), l.wifi_rect, l.battery_rect.unwrap(), l.avatar_rect];
+    assert!(c.battery_text);
+    assert!(targets.iter().all(|r| r.is_positive() && l.bar_rect.contains_rect(*r)));
+    assert!(targets.windows(2).all(|rs| rs[0].right() <= rs[1].left()));
+    assert!(targets[..7].iter().all(|r| r.width() >= 30.0));
+    assert!(c.avatar_hit.unwrap().width() >= 30.0);
+    let absent = re5_header_layout_with_battery_text(screen, 1.42, Re5Left::Icon,
+        Re5Indicators { battery: false, ..flags }, true);
+    assert!(absent.battery_rect.is_none() && !absent.live.unwrap().battery_text);
 }

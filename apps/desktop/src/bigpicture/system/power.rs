@@ -1591,6 +1591,30 @@ fn apply(state: &mut State, job: Job, result: JobResult) {
     }
 }
 
+/// Launcher display preference, not part of the measured battery state.
+pub(crate) const BATTERY_TEXT_PREFERENCE: &str = "battery_percentage_display.json";
+static BATTERY_TEXT: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
+
+fn battery_text_cache() -> &'static std::sync::Mutex<bool> {
+    BATTERY_TEXT.get_or_init(|| {
+        let saved = std::fs::read(client::store::config_dir().join(BATTERY_TEXT_PREFERENCE))
+            .ok().and_then(|raw| serde_json::from_slice::<bool>(&raw).ok());
+        std::sync::Mutex::new(saved.unwrap_or(false))
+    })
+}
+
+pub(crate) fn show_battery_percentage() -> bool {
+    *battery_text_cache().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn edit_battery_percentage(save: impl FnOnce(bool) -> bool) -> bool {
+    let mut current = battery_text_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let next = !*current;
+    if !save(next) { return false; }
+    *current = next;
+    true
+}
+
 #[cfg(target_os = "linux")]
 mod live {
     use super::*;
@@ -3168,4 +3192,21 @@ mod tests {
         let _ = wait_for(&monitor, "sleep accepted", |s| s.outcome.is_some());
         assert!(hook_ran.load(Ordering::Acquire));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w11_idle_source_and_lock_readback_are_independent_and_fail_closed() {
+    assert_eq!(parse_idle_power_source("online\n"), Some(IdlePowerSource::Ac));
+    assert_eq!(parse_idle_power_source("offline"), Some(IdlePowerSource::Battery));
+    assert_eq!(parse_idle_power_source("Full"), None);
+    assert_eq!(parse_idle_power_source("online\noffline"), None);
+    let row = |what: &str, who: &str, mode: &str, uid, pid| InhibitorEntry {
+        what: what.to_owned(), who: who.to_owned(), why: String::new(), mode: mode.to_owned(), uid, pid,
+    };
+    let rows = [row("idle", "Aurora", "block", 11, 7),
+        row("sleep", "Aurora", "delay", 11, 7), row("sleep", "other", "block", 11, 7),
+        row("sleep", "Aurora", "block", 11, 8), row("sleep", "Aurora", "block", 12, 7)];
+    assert_eq!(read_own_idle_lock_scope(&rows, 7, 11), IdleLockScope { idle: true, sleep: false });
+    assert_eq!(read_own_idle_lock_scope(&[row("sleep", "Aurora", "block-weak", 11, 7)], 7, 11), IdleLockScope::default());
 }

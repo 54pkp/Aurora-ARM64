@@ -1687,6 +1687,56 @@ pub(crate) fn toast_top_inset(ctx: &egui::Context) -> Option<f32> {
     ctx.data(|d| d.get_temp::<f32>(key))
 }
 
+/// ROOT and shell publish/use a same-viewport, same-frame rectangle only.
+fn level_hud_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("toast-level-hud", ctx.viewport_id()))
+}
+
+pub(crate) fn set_level_hud_exclusion(ctx: &egui::Context, rect: Option<egui::Rect>) {
+    let now = ctx.input(|i| i.time);
+    let key = level_hud_key(ctx);
+    ctx.data_mut(|d| match rect {
+        Some(r) => { d.insert_temp(key, (now, r)); }
+        None => d.remove::<(f64, egui::Rect)>(key),
+    });
+}
+
+fn level_hud_exclusion(ctx: &egui::Context, now: f64) -> Option<egui::Rect> {
+    let key = level_hud_key(ctx);
+    ctx.data(|d| d.get_temp::<(f64, egui::Rect)>(key))
+        .filter(|(at, rect)| *at == now && rect.is_finite() && rect.is_positive())
+        .map(|(_, rect)| rect)
+}
+
+fn avoid_level_hud(
+    viewport: egui::Rect, preferred: egui::Rect, hud: egui::Rect, gap: f32,
+) -> Option<egui::Rect> {
+    use egui::{Rect, pos2};
+    let blocked = hud.expand(gap);
+    if !preferred.intersects(blocked) { return None; }
+    let limit = viewport.shrink(4.0);
+    if !limit.is_positive() { return None; }
+    let scale_safe = vec2(preferred.width().min(limit.width()), preferred.height().min(limit.height()));
+    let pin = |x: f32, y: f32| pos2(x.clamp(limit.left(), (limit.right() - scale_safe.x).max(limit.left())),
+        y.clamp(limit.top(), (limit.bottom() - scale_safe.y).max(limit.top())));
+    let fitted = [
+        pin(blocked.left() - scale_safe.x, preferred.top()),
+        pin(blocked.right(), preferred.top()),
+        pin(preferred.left(), blocked.top() - scale_safe.y),
+        pin(preferred.left(), blocked.bottom()),
+    ].into_iter().map(|at| Rect::from_min_size(at, scale_safe))
+        .filter(|r| !r.shrink(0.01).intersects(blocked))
+        .min_by(|a,b| a.min.distance_sq(preferred.min).total_cmp(&b.min.distance_sq(preferred.min)));
+    if fitted.is_some() { return fitted; }
+    // No complete slot: clip oldest/long rows at the edge of the largest
+    // clear band, not on top of the live hardware readback.
+    let above = (blocked.top() - limit.top()).max(0.0);
+    let below = (limit.bottom() - blocked.bottom()).max(0.0);
+    let (y, available) = if above >= below { (limit.top(), above) } else { (blocked.bottom(), below) };
+    let x = pin(preferred.left(), y).x;
+    Some(Rect::from_min_size(pos2(x, y), vec2(scale_safe.x, available.min(scale_safe.y))))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ToastVisuals {
     scale: f32,
@@ -1721,7 +1771,10 @@ impl ToastVisuals {
     ) -> Self {
         use crate::bigpicture::system::notif_rules::ToastCorner;
         let ts = toast_scale.clamp(1.0, 2.2);
-        let max_w = (viewport_width - 40.0 * ts).max(200.0);
+        // Frame margins and stroke are outside set_width(); include both in
+        // the actual viewport budget rather than allowing a narrow overflow.
+        let outer_padding = (22.0 * ts).round() + (16.0 * ts).round() + 4.0;
+        let max_w = (viewport_width - 40.0 * ts - outer_padding).max(1.0);
         let width = (320.0 * ts).min(max_w);
         let (anchor, x_off, y_off) = match (corner, top_inset.filter(|_| steam_skin)) {
             (ToastCorner::BottomRight, Some(inset)) => (Align2::RIGHT_TOP, -20.0 * ts, inset),
@@ -1814,15 +1867,37 @@ fn render_toasts(
         corner,
         toast_top_inset(ctx),
     );
-    // Non-interactable foreground overlay so showing or dismissing a toast
-    // never steals or traps keyboard or gamepad focus.
-    egui::Area::new(egui::Id::unique("toasts"))
+    let viewport = ctx.content_rect();
+    let moved = if steam_skin {
+        level_hud_exclusion(ctx, now).and_then(|hud| {
+            let height = ctx.fonts_mut(|fonts| {
+                toasts.iter().rev().take(4).map(|toast| {
+                    let (title, body) = toast.display_parts(hide_chat_previews);
+                    let title_h = fonts.layout(title.to_string(), w::font_semibold(v.title_size), v.text, v.width).size().y;
+                    let body_h = if body.is_empty() { 0.0 } else {
+                        fonts.layout(body.to_string(), w::font(v.body_size), v.text_dim, v.width).size().y + 4.0
+                    };
+                    title_h + body_h + f32::from(v.margin.top) + f32::from(v.margin.bottom) + v.card_gap + 6.0
+                }).sum::<f32>()
+            });
+            let outer_w = v.width + f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
+            let corner = v.anchor.pos_in_rect(&viewport) + v.anchor_offset;
+            let preferred = v.anchor.anchor_size(corner, vec2(outer_w, height));
+            avoid_level_hud(viewport, preferred, hud, v.card_gap)
+        })
+    } else { None };
+    // Keep foreground rendering passive: put a collided stack in the
+    // nearest real clear region, without adding a focus or mouse target.
+    let area = egui::Area::new(egui::Id::unique("toasts"))
         .fade_in(!steam_skin)
-        .anchor(v.anchor, v.anchor_offset)
         .interactable(false)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
+        .order(egui::Order::Foreground);
+    let area = if let Some(clear) = moved { area.fixed_pos(clear.min) }
+        else { area.anchor(v.anchor, v.anchor_offset) };
+    area.show(ctx, |ui| {
+            if let Some(clear) = moved { ui.set_clip_rect(ui.clip_rect().intersect(clear)); }
             for toast in toasts.iter().rev().take(4) {
+                if moved.is_some_and(|clear| ui.cursor().top() >= clear.bottom()) { break; }
                 let (title, body) = toast.display_parts(hide_chat_previews);
                 let paint_card = |ui: &mut egui::Ui| {
                     let card = egui::Frame::new()
@@ -2565,4 +2640,18 @@ mod tests {
         assert!(bottom_left.anchor_offset.x > 0.0);
         assert!(bottom_left.anchor_offset.y < 0.0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w11_toast_excludes_hud_at_expanded_text_size() {
+    use egui::{Rect, pos2};
+    let view = Rect::from_min_size(pos2(3.0, 5.0), vec2(380.0, 420.0));
+    let hud = Rect::from_min_size(pos2(53.0, 45.0), vec2(278.0, 44.0));
+    let preferred = Rect::from_min_size(pos2(8.0, 61.0), vec2(358.0, 310.0));
+    let clear = avoid_level_hud(view, preferred, hud, 8.0).unwrap();
+    assert!(view.contains_rect(clear));
+    assert!(!clear.shrink(0.1).intersects(hud.expand(8.0)));
+    let normal = preferred.translate(vec2(0.0, 76.0));
+    assert!(avoid_level_hud(view, normal, hud, 8.0).is_none());
 }
