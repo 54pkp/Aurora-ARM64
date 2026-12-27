@@ -1590,7 +1590,7 @@ new file mode 100644
 +}
 +// Only a shape classifier: it never grants permission without the independent
 +// keeper, ABI checks, pinned byte digests and unchanged per-fd baseline.
-+static bool odin_native_dormant_shape(uint64_t head, const uint64_t data[2], const uint64_t bypass[2]) {
++static inline bool odin_native_dormant_shape(uint64_t head, const uint64_t data[2], const uint64_t bypass[2]) {
 +	return !head && data[0] && data[0] <= UINT32_MAX && data[1] && data[1] <= UINT32_MAX &&
 +		data[0] != data[1] && !bypass[0] && !bypass[1];
 +}
