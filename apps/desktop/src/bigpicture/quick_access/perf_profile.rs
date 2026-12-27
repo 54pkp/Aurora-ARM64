@@ -1749,6 +1749,10 @@ impl Panel {
             }
 
             if steam_skin {
+                // The Odin power preset is not a writable thermal-watt cap.
+                // Keep the standard TDP switch visible without inventing one.
+                super::qa_disabled_perf_toggle(rows, qa_id("perf-tdp-limit"),
+                    icons::LIGHTNING, "TDP");
                 let observed_gpu = self.armada_telemetry.as_ref()
                     .and_then(|tel| tel.gpu_manual.zip(tel.gpu_clock_mhz));
                 if let Some((_, observed)) = observed_gpu {
@@ -1797,7 +1801,9 @@ impl Panel {
                     changed |= self.update_active_extra(active_app, |e| e.scaling_mode = next);
                 }
             } else if steam_skin {
-                super::qa_disabled_perf_action(rows, icons::MONITOR, t!("Scaling mode"));
+                let ticks = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
+                    ScalingMode::Stretch, ScalingMode::Fill].map(scaling_mode_label);
+                super::qa_disabled_perf_slider(rows, t!("Scaling mode"), &ticks);
             }
 
             if !steam_skin {

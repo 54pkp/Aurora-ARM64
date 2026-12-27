@@ -3828,25 +3828,49 @@ fn qa_steam_perf_notches(
     }
 }
 
-fn qa_disabled_perf_action(rows: &mut DrawerRows<'_>, icon: &str, label: &str) {
-    let rect = steam_qam_field_rect(rows, 48.0);
-    let mut p = rows.ui.painter().clone();
-    p.set_opacity(rows.ui.opacity() * 0.55);
-    steam_skin_panels::paint_qam_action_row(
-        &p, rect, icon, label, t!("Unavailable"), false, false, rows.s, &SteamSkinPalette::steam_deck_dark(),
+fn qa_disabled_perf_slider(rows: &mut DrawerRows<'_>, label: &str, ticks: &[&str]) {
+    let rect = steam_qam_field_rect(rows, 76.0);
+    let s = rows.s;
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let painter = rows.ui.painter();
+    let mut disabled = painter.clone();
+    disabled.set_opacity(rows.ui.opacity() * 0.55);
+    // Retain the native rail and notches, never a stale saved/effective value.
+    // No FOCUS, step, hit registration or motion for this unsupported control.
+    let _ = paint_steam_sp_slider_row_with_focus(
+        &disabled, rect, None, Some(ticks), "", "", 0.0, false, s, &palette,
+        QamSliderRail::Standard, None,
     );
+    let pad = (16.0 * s).min(rect.width() * 0.16);
+    let width = (rect.width() - 2.0 * pad).max(1.0);
+    let reason = steam_perf_unavailable_reason();
+    let font = w::font_medium(11.0 * s);
+    let reason_width = paint::text_width(painter, reason, font.clone()).min(width * 0.60);
+    let gap = 6.0 * s;
+    let label_width = (width - reason_width - gap).max(1.0);
+    let header = rect.top() + 20.0 * s;
+    let inner = rect.intersect(painter.clip_rect()).intersect(rows.clip);
+    paint::line(
+        &disabled.with_clip_rect(inner), pos2(rect.left() + pad, header), Align2::LEFT_CENTER,
+        label, w::font_semibold(16.0 * s), palette.text_primary, label_width,
+    );
+    paint::line(
+        &painter.with_clip_rect(inner), pos2(rect.right() - pad, header), Align2::RIGHT_CENTER,
+        reason, font, palette.text_secondary, reason_width,
+    );
+}
+
+fn steam_perf_unavailable_reason() -> &'static str {
+    t!("Not supported on this device")
 }
 
 fn qa_disabled_perf_toggle(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str) {
     let rect = steam_qam_field_rect(rows, 48.0);
-    let mut p = rows.ui.painter().clone();
-    p.set_opacity(rows.ui.opacity() * 0.55);
-    paint_steam_sp_toggle_row(&p, rect, item, icon, label, false, false, rows.s, &SteamSkinPalette::steam_deck_dark());
-    let hit_area = rect.intersect(rows.clip);
-    if rows.active && hit_area.is_positive() {
-        rows.ui.interact(hit_area, item.with("unavailable"), egui::Sense::hover())
-            .on_hover_text(t!("Unavailable"));
-    }
+    paint_steam_sp_toggle_row_with_reason(
+        &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
+        rect, item, icon, label, false, false, rows.s, &SteamSkinPalette::steam_deck_dark(),
+        Some(steam_perf_unavailable_reason()), rows.ui.opacity(),
+    );
 }
 
 fn qa_steam_fps_slider(
@@ -3879,7 +3903,7 @@ fn qa_steam_fps_slider(
         interactive.then_some(primitives::SpSliderFocus { id: item, animate: visible.is_positive() }),
     );
     if !interactive || !visible.is_positive() { return None; }
-    if let Some(pointer) = steam_perf_track_pointer(rows, visible, bar) {
+    if let Some(pointer) = steam_perf_track_pointer(rows, visible, bar, false) {
         let x = ((pointer.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
         rows.focus.current = Some(item);
         rows.focus.by_pointer = true;
@@ -3892,9 +3916,20 @@ fn qa_steam_fps_slider(
 }
 
 /// A held pointer arriving from a sibling row is not a new drag gesture.
-fn steam_perf_track_pointer(rows: &DrawerRows<'_>, visible: Rect, bar: Rect) -> Option<egui::Pos2> {
-    let grab = bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(visible);
-    if !grab.is_positive() || !rows.ui.rect_contains_pointer(grab) {
+fn steam_perf_track_pointer(
+    rows: &DrawerRows<'_>,
+    visible: Rect,
+    bar: Rect,
+    row_press: bool,
+) -> Option<egui::Pos2> {
+    // The wide overlay control's full row is its input target. Thumb travel
+    // still comes from the painted bar; compact rails only grab near the rail.
+    let grab = if row_press {
+        visible
+    } else {
+        bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(visible)
+    };
+    if !rows.ui.is_enabled() || !grab.is_positive() || !rows.ui.rect_contains_pointer(grab) {
         return None;
     }
     rows.ui.input(|i| {
@@ -4059,7 +4094,7 @@ fn qa_notch_slider(
     }
     let guarded_perf_track = steam_skin && matches!(key, "perf-profile-scaling" | "perf-gpu-mhz" | "perf-profile-overlay");
     let pointer = if guarded_perf_track {
-        steam_perf_track_pointer(rows, visible, bar)
+        steam_perf_track_pointer(rows, visible, bar, key == "perf-profile-overlay")
     } else {
         let pointer_dragging = rows.ui.rect_contains_pointer(visible) && rows.ui.input(|i| i.pointer.primary_down());
         hit.response.as_ref()
@@ -4135,6 +4170,28 @@ fn paint_steam_sp_toggle_row(
     s: f32,
     palette: &SteamSkinPalette,
 ) {
+    paint_steam_sp_toggle_row_with_reason(p, rect, item, icon, label, on, focused, s, palette, None, 1.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_steam_sp_toggle_row_with_reason(
+    painter: &egui::Painter,
+    rect: Rect,
+    item: Id,
+    icon: &str,
+    label: &str,
+    on: bool,
+    focused: bool,
+    s: f32,
+    palette: &SteamSkinPalette,
+    reason: Option<&str>,
+    opacity: f32,
+) {
+    let mut disabled = painter.clone();
+    if reason.is_some() {
+        disabled.set_opacity(opacity * 0.55);
+    }
+    let p = if reason.is_some() { &disabled } else { painter };
     steam_skin_panels::paint_qam_field_surface(p, rect, focused, s);
     let pad = (16.0 * s).min(rect.width() * 0.16);
     let pill_s = steam_quick_toggle_pill_scale(item, rect.width(), s);
@@ -4176,11 +4233,61 @@ fn paint_steam_sp_toggle_row(
         };
         paint::line(
             &p.with_clip_rect(ink_clip.intersect(p.clip_rect())),
-            pos2(label_left, rect.center().y), Align2::LEFT_CENTER, label,
-            font, ink, ink_clip.width(),
+            pos2(label_left, rect.center().y - if reason.is_some() { 8.0 * s } else { 0.0 }),
+            Align2::LEFT_CENTER, label, font, ink, ink_clip.width(),
         );
+        if let Some(reason) = reason {
+            // The explanation is a passive single line within the same row,
+            // separate from its disabled label and the right-hand switch.
+            let clip = Rect::from_min_max(
+                pos2(inner.left(), rect.center().y), pos2(label_end, rect.bottom())
+            );
+            paint::line(
+                &painter.with_clip_rect(clip.intersect(painter.clip_rect())),
+                pos2(inner.left(), rect.center().y + 10.0 * s), Align2::LEFT_CENTER,
+                reason, w::font_medium(12.0 * s), palette.text_secondary, clip.width(),
+            );
+        }
     }
     primitives::sp_toggle(p, pill, on, focused, if on { 1.0 } else { 0.0 }, pill_s);
+}
+
+#[test]
+fn w06_cap_unsupported_perf_widgets_are_painted_without_hover_or_focus_targets() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme = Theme::daylight();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 340.0));
+    let panel = Rect::from_min_size(pos2(50.0, 30.0), vec2(330.0, 280.0));
+    let toggle_id = qa_id("perf-tdp-limit");
+    let slider_id = qa_id("perf-profile-scaling-mode");
+    let out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        |ui| {
+            let body = clipped_child(ui, panel, panel);
+            let mut state = SectionState::default();
+            state.focus.begin(&body, None, false);
+            let top = panel.top();
+            let mut rows = DrawerRows {
+                ui: &body, theme: &theme, focus: &mut state.focus, clip: panel,
+                span: Rangef::new(panel.left() + 18.0, panel.right() - 18.0),
+                y: top, s: 1.0, active: true, place: Place::Page, open_style: true,
+            };
+            qa_disabled_perf_toggle(&mut rows, toggle_id, "", "TDP");
+            assert!((rows.y - top - 48.0).abs() < 0.01);
+            qa_disabled_perf_slider(&mut rows, "Scaling mode", &["Auto", "Fit"]);
+            assert!((rows.y - top - 124.0).abs() < 0.01);
+            assert!(!rows.focus.exists(toggle_id));
+            assert!(!rows.focus.exists(slider_id));
+        },
+    );
+    let captions: Vec<_> = out.shapes.iter().filter_map(|shape| {
+        let egui::Shape::Text(text) = &shape.shape else { return None; };
+        Some(text.galley.text())
+    }).collect();
+    assert!(captions.contains(&"TDP"));
+    assert!(captions.contains(&"Scaling mode"));
+    assert_eq!(captions.iter().filter(|&&s| s == steam_perf_unavailable_reason()).count(), 2);
 }
 
 #[test]
@@ -4974,6 +5081,40 @@ fn w30_qam_tap_drag_and_controller_follow_center_travel_not_ink_bounds() {
     let (changed, y) = w30_qam_slider_input_frame(&overlay, &mut focus, key, tap, true, true, 0, no_step);
     assert_eq!(changed, Some(0), "left half interval still selects the real Off notch");
     assert!((y - (232.0 + 76.0 * 1.495)).abs() < 0.01, "following controls must not move");
+
+    let (dragged, _) = w30_qam_slider_input_frame(
+        &overlay, &mut focus, key, vec![Event::PointerMoved(pos2(1870.0, 269.0))],
+        true, true, 0, no_step,
+    );
+    assert_eq!(dragged, Some(4), "a press owned by the overlay can drag right");
+    let _ = w30_qam_slider_input_frame(
+        &overlay, &mut focus, key, vec![btn(1870.0, false)], true, true, 0, no_step,
+    );
+
+    let outside = Event::PointerButton {
+        pos: pos2(1462.5, 220.0), button: PointerButton::Primary,
+        pressed: true, modifiers: Modifiers::NONE,
+    };
+    let (pressed_outside, _) = w30_qam_slider_input_frame(
+        &overlay, &mut focus, key, vec![Event::PointerMoved(pos2(1462.5, 220.0)), outside],
+        true, true, 0, no_step,
+    );
+    assert_eq!(pressed_outside, None);
+    let (entered_held, _) = w30_qam_slider_input_frame(
+        &overlay, &mut focus, key, vec![Event::PointerMoved(pos2(1462.5, 269.0))],
+        true, true, 0, no_step,
+    );
+    assert_eq!(entered_held, None, "the overlay cannot acquire an outside press");
+    let (released_inside, _) = w30_qam_slider_input_frame(
+        &overlay, &mut focus, key, vec![btn(1462.5, false)], true, true, 0, no_step,
+    );
+    assert_eq!(released_inside, None, "releasing inside does not retarget the gesture");
+
+    let (controller, _) = w30_qam_slider_input_frame(
+        &overlay, &mut focus, key, vec![], true, true, 0,
+        Step { item: Some(qa_id(key)), delta: -1 },
+    );
+    assert_eq!(controller, Some(2), "controller stepping is independent of the pointer");
 
     let old_skin = set(ActiveSkin::AuroraDefault);
     let mut focus = Focus::default();
