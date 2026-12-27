@@ -7574,6 +7574,7 @@ mod tests {
         app.state.account = "properties-fixture".into();
         app.state.link = client::Link::Online;
         app.local.steam_root = profile.path().to_owned();
+        let move_dest = profile.path().join("fixture-move-library");
 
         for (id, name, installed) in [(70300, "VVVVVV", true), (29, "BC-29", false)] {
             if cloud_only && !installed { continue; }
@@ -7588,8 +7589,27 @@ mod tests {
                 let library = profile.path().join("fixture-library");
                 let install_dir = library.join("steamapps").join("common").join(name);
                 std::fs::create_dir_all(&install_dir).unwrap();
+                std::fs::create_dir_all(move_dest.join("steamapps/common")).unwrap();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let _ = local::load(Some(library.clone()));
+                {
+                    // The native Move rows use actual discovery identities
+                    // and scanned libraries, not the legacy cached targets.
+                    // Both real directories belong to the isolated demo root.
+                    let path = move_dest.to_str().expect("UTF-8 fixture path")
+                        .replace('\\', "\\\\").replace('"', "\\\"");
+                    std::fs::write(library.join("steamapps/libraryfolders.vdf"),
+                        format!(r#""libraryfolders" {{ "1" {{ "path" "{path}" }} }}"#)).unwrap();
+                    let scanned = local::load(Some(library.clone())).expect("scan isolated source and destination");
+                    assert!(scanned.libraries.contains(&library));
+                    assert!(scanned.libraries.contains(&move_dest));
+                    assert!(local::odin_storage::scanned_library(&library).is_ok(),
+                        "native source identity must be scanned");
+                    assert!(local::odin_storage::scanned_library(&move_dest).is_ok(),
+                        "native destination identity must be scanned");
+                    app.local.libraries = scanned.libraries;
+                    app.local.incomplete_scans = scanned.incomplete_scans;
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 app.local.libraries.push(library.clone());
                 app.local.games.push(model::InstalledGame {
                     app_id: id, name: name.into(), install_dir, library,
@@ -7599,7 +7619,7 @@ mod tests {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { app.local.installations = app.local.games.clone(); }
-            if installed && !cloud_only { wave21b_review_and_shortcut_cancel(&mut app, id); }
+            if installed && !cloud_only { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
             let mut bp = BigPicture::default();
             let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
@@ -7688,7 +7708,7 @@ mod tests {
 
     // Exercise the same manage::page entry as the launcher in the existing isolated demo process.
     // Only Cancel / Back is ever sent to a review, never Accept on the destructive row.
-    fn wave21b_review_and_shortcut_cancel(app: &mut crate::app::SteamApp, id: AppId) {
+    fn wave21b_review_and_shortcut_cancel(app: &mut crate::app::SteamApp, id: AppId, move_dest: &std::path::Path) {
         use crate::bigpicture::{shortcuts, steam_skin_switch::ActiveSkin, Tab};
         // Exercise the InstalledFiles receipt row on the isolated demo client. ARM64
         // only accepts copy-bound receipts, so never synthesize one on that target.
@@ -7746,9 +7766,25 @@ mod tests {
                     result
                 };
                 tick(&mut bp, false);
-                let move_dest = std::path::PathBuf::from("/run/media/armada/EG8Y7/SteamLibrary");
-                bp.manage.move_targets = vec![(move_dest.clone(), Some(1 << 30))];
+                let move_dest = move_dest.to_owned();
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                { bp.manage.move_targets = vec![(move_dest.clone(), Some(1 << 30))]; }
                 bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+                let move_id = Id::unique(("bp-manage-move", id, &move_dest));
+                bp.focus.current = Some(move_id);
+                let (height, rect) = tick(&mut bp, false);
+                let move_offset = (rect.expect("real scanned Move row").center().y - view.center().y)
+                    .clamp(0.0, (height - view.height()).max(0.0));
+                bp.scroller("page").pos = move_offset;
+                bp.scroller("page").target = move_offset;
+                let (_, revealed_move) = tick(&mut bp, false);
+                assert!(bp.focus.exists(move_id));
+                assert_eq!(bp.focus.current, Some(move_id));
+                assert!(view.contains_rect(revealed_move.expect("entire real Move row after reveal")));
+                // Never confirm Move. Restore the starting viewport, then
+                // preserve the existing uninstall/review cancellation test.
+                bp.scroller("page").pos = 0.0;
+                bp.scroller("page").target = 0.0;
                 let opener = Id::unique(("bp-manage-uninst", id));
                 let cancel = Id::unique(("bp-manage-uninst-cancel", id));
                 bp.focus.current = Some(opener);

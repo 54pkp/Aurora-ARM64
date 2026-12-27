@@ -365,7 +365,7 @@ impl Capture {
 #[cfg(any(target_os="linux",test))]
 const LIVE_SEGMENT_SECS:u32=2;
 #[cfg(target_os="linux")]
-fn live_segment_limit(cfg:&RecordingConfig)->usize{(u32::from(cfg.buffer_minutes)*60).div_ceil(LIVE_SEGMENT_SECS) as usize + 1;}
+fn live_segment_limit(cfg:&RecordingConfig)->usize{(u32::from(cfg.buffer_minutes)*60).div_ceil(LIVE_SEGMENT_SECS) as usize + 1}
 #[cfg(any(target_os="linux",test))]
 const TIMELINE_TOL_MS:u64=150;
 #[cfg(any(target_os="linux",test))]
