@@ -150,6 +150,75 @@ fn visible_property_tabs(has_dlc: bool, has_workshop: bool) -> &'static [GamePro
     }))[has_dlc as usize | ((has_workshop as usize) << 1)]
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FamilyPanelScope {
+    owner: model::SteamId,
+    family: Option<client::family::ScopedValue<()>>,
+    app: AppId,
+    visit: u64,
+}
+
+fn family_panel_scope(bp: &BigPicture, state: &client::State, app: AppId) -> Option<FamilyPanelScope> {
+    (bp.page() == Page::GameManage(app) && app != 0).then_some(())?;
+    Some(FamilyPanelScope {
+        owner: identity::viewer(state)?,
+        family: client::family::ScopedValue::new(state, ()),
+        app,
+        visit: bp.page_since.to_bits(),
+    })
+}
+
+#[derive(Clone)]
+struct FamilyReviewIntent {
+    scope: FamilyPanelScope,
+    frame: u64,
+}
+
+fn family_review_key() -> Id { Id::unique("detail-view-copies-intent") }
+fn family_panel_key() -> Id { Id::unique("properties-family-panel-visit") }
+
+/// The focused Detail remedy is the only caller that can auto-open the
+/// read-only Family panel. Plain Properties takes its normal General route.
+pub(super) fn open_family_copy_review(
+    bp: &mut BigPicture, ui: &Ui, state: &client::State, app: AppId, now: f64,
+) {
+    if bp.page() != Page::Game(app) || !ui.is_enabled()
+        || !super::super::handoff::focused(ui.ctx())
+        || client::family::AccountScope::current(state).and_then(|s| s.family_id).is_none()
+    {
+        return;
+    }
+    bp.open(Page::GameManage(app), now);
+    let Some(scope) = family_panel_scope(bp, state, app) else { return };
+    let intent = FamilyReviewIntent { scope, frame: ui.ctx().cumulative_frame_nr() };
+    ui.ctx().data_mut(|d| d.insert_temp(family_review_key(), intent));
+    ui.ctx().request_repaint();
+}
+
+fn take_family_review(
+    ctx: &egui::Context, bp: &BigPicture, scope: Option<&FamilyPanelScope>,
+) -> bool {
+    let intent = ctx.data_mut(|d| {
+        let intent = d.get_temp::<FamilyReviewIntent>(family_review_key());
+        d.remove::<FamilyReviewIntent>(family_review_key());
+        intent
+    });
+    let accepted = intent.is_some_and(|intent| {
+        scope.is_some_and(|now| *now == intent.scope
+            && now.family.as_ref().and_then(|bound| bound.scope().family_id).is_some()
+            && bp.stack.iter().rev().nth(1) == Some(&Page::Game(now.app)))
+            && ctx.cumulative_frame_nr().checked_sub(intent.frame).is_some_and(|age| age <= 2)
+    });
+    ctx.data_mut(|d| {
+        if let Some(scope) = scope.filter(|_| accepted) {
+            d.insert_temp(family_panel_key(), scope.clone());
+        } else if d.get_temp::<FamilyPanelScope>(family_panel_key()).as_ref() != scope {
+            d.remove::<FamilyPanelScope>(family_panel_key());
+        }
+    });
+    accepted
+}
+
 type GearPropertyDestination = (model::SteamId, GamePropertiesTab, u64);
 
 fn gear_destination_key(id: AppId) -> Id {
@@ -536,6 +605,8 @@ pub(crate) struct GameGearMenuState {
     pub opened_at: f64,
     pending_dir: Option<Dir>,
     pending_press: bool,
+    submenu_back_pending: bool,
+    submenu_back_frame: Option<u64>,
     root_return_focus: Option<Id>,
     root_return_scroll: Scroller,
     pub(super) gap6_legend: bool,
@@ -552,6 +623,8 @@ impl GameGearMenuState {
             opened_at: if now.is_finite() { now } else { 0.0 },
             pending_dir: None,
             pending_press: false,
+            submenu_back_pending: false,
+            submenu_back_frame: None,
             root_return_focus: None,
             root_return_scroll: Scroller::default(),
             gap6_legend: false,
@@ -576,7 +649,9 @@ impl GameGearMenuState {
                 false
             }
             Press::A => {
-                self.pending_press = true;
+                if !self.submenu_back_pending {
+                    self.pending_press = true;
+                }
                 false
             }
             Press::Scroll(delta) => {
@@ -599,6 +674,7 @@ impl GameGearMenuState {
     }
 
     fn pop_submenu(&mut self) {
+        self.submenu_back_pending = true;
         self.view = GearMenuView::Root;
         self.focus = Focus::default();
         self.focus.current = self.root_return_focus.take();
@@ -1218,6 +1294,13 @@ pub(crate) fn draw_gear_menu(
         return (None, false);
     }
 
+    // B owns the return edge. Keep it through every egui pass of this frame
+    // so a batched A or pointer event cannot reopen the child from its parent.
+    let frame = ui.ctx().cumulative_frame_nr();
+    if std::mem::take(&mut state.submenu_back_pending) {
+        state.submenu_back_frame = Some(frame);
+    }
+    let input_retired = state.submenu_back_frame == Some(frame);
     let view = state.view;
     let current = cached_gear_rows(ui, model, view);
     let rows = current.rows.as_slice();
@@ -1311,7 +1394,7 @@ pub(crate) fn draw_gear_menu(
     } else {
         primitives::sp_modal_shell(ui, bounds, card_rect, extent, Some(header_title), s)
     };
-    if modal_chrome.dismissed_outside {
+    if !input_retired && modal_chrome.dismissed_outside {
         if side.is_some_and(|(parent, _)| ui.input(|input| {
             input.pointer.interact_pos().is_some_and(|pos| parent.contains(pos))
         })) {
@@ -1370,8 +1453,8 @@ pub(crate) fn draw_gear_menu(
     // Discard this frame's pad edge if the displayed selection has gone away,
     // before begin_drawer can step from its old geometry to another live row.
     let collection_selection_retired = gear_collection_selection_retired(model, view, state.focus.current, rows);
-    let dir = state.pending_dir.take().filter(|_| !collection_selection_retired);
-    let press = std::mem::take(&mut state.pending_press) && !collection_selection_retired;
+    let dir = state.pending_dir.take().filter(|_| !input_retired && !collection_selection_retired);
+    let press = std::mem::take(&mut state.pending_press) && !input_retired && !collection_selection_retired;
     state.focus.begin_drawer(ui, dir, press, |_| false, true);
     if !rows.iter().enumerate().any(|(i, row)| Some(row_id(row, i)) == state.focus.current) {
         state.focus.take_press();
@@ -1524,7 +1607,7 @@ pub(crate) fn draw_gear_menu(
 
         // Focus consumes A and requests reveal even for a fully clipped row.
         // Keep the row registered for scrolling, but do not dispatch an unseen action.
-        if hit.activated && rect.intersect(body_clip).is_positive() {
+        if !input_retired && hit.activated && rect.intersect(body_clip).is_positive() {
             match row.key {
                 "play_ready" if model.gap6_keyboard_play == Some(true) && model.installed && !model.is_soundtrack => {
                     emitted_action = Some(GameGearAction::PlayReadyCopy(model.app_id));
@@ -3241,6 +3324,21 @@ fn paint_properties_card_action(
 
 /// SteamOS `tb1d2.properties.*` read-only `#23262e` card (`2px` radius, `12px` padding,
 /// zero bottom hairline) so passive info cards stay visually seamless with toggle/action cards.
+fn paint_locked_property(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, title: &str, reason: &str, card: bool, s: f32,
+) {
+    if focus.current == Some(id) {
+        focus.take_press();
+        focus.current = None;
+    }
+    if card {
+        paint_properties_card_info(ui, rect, clip, title, reason, s);
+    } else if rect.intersects(clip) {
+        let p = ui.painter().with_clip_rect(clip.intersect(rect));
+        primitives::sp_row_info(&p, rect, title, reason, s);
+    }
+}
+
 fn paint_properties_card_info(ui: &Ui, rect: Rect, clip: Rect, label: &str, value: &str, s: f32) {
     let visible = rect.intersect(clip);
     if !visible.is_positive() {
@@ -4324,6 +4422,17 @@ fn draw_properties_inner(
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
     let controller_handoff =
         restore_properties_destination(ui.ctx(), bp, f.app.state.steam_id, id, fresh_visit);
+    let family_scope = family_panel_scope(bp, &f.app.state, id);
+    let family_handoff = take_family_review(ui.ctx(), bp, family_scope.as_ref());
+    if family_handoff {
+        bp.focus.take_press();
+        bp.focus.set_first_page_entry(false);
+        bp.manage.property_tab = GamePropertiesTab::General;
+        bp.focus.current = Some(GamePropertiesTab::General.id());
+    }
+    let scoped_family_panel_open = family_scope.as_ref().is_some_and(|scope| {
+        ui.ctx().data(|d| d.get_temp::<FamilyPanelScope>(family_panel_key()).as_ref() == Some(scope))
+    });
 
     // 3. Adjoining Properties panes with the pinned left rail.
     let orig_view = f.view;
@@ -4618,7 +4727,10 @@ fn draw_properties_inner(
 
     // A Properties chooser survives only its exact visible owner/app/visit/tab.
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
-    if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)) {
+    if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)
+        || (matches!(sheet.kind, PropertiesDropdownKind::Resolution | PropertiesDropdownKind::SteamInput)
+            && !language_write_ready))
+    {
         retire_properties_dropdown(ui.ctx());
         dropdown_session = None;
         retired_dropdown = true;
@@ -5055,6 +5167,7 @@ fn draw_properties_inner(
             if installed.is_none()
                 && !op_busy
                 && !launch_pending
+                && !scoped_family_panel_open
                 && manage::install_entry(bp, ui, f, id, &mut y, width)
             {
                 f.view = orig_view;
@@ -5120,30 +5233,39 @@ fn draw_properties_inner(
                 let cfg = client::runtime_config::get(id);
                 let mode = cfg.resolution_override.as_deref().unwrap_or("Default");
                 let value = resolution_label(mode);
-                let hint = resolution_hint(mode, client::odin_sway_direct_resolution());
+                let direct = client::odin_sway_direct_resolution();
+                let hint = resolution_hint(mode, direct)
+                    .or_else(|| direct.then(|| t!("Adjust resolution in-game.")));
                 let resolution_id = Id::unique(("bp-manage-resolution", id));
                 if !compact && odin_body {
                     y += 14.0 * s;
                     y = paint_properties_subheading(ui, clip, left, y, width, t!("Maximum game resolution"), card_sub_h, s);
                 }
                 let res_h = if !compact && odin_body { card_detail_h } else { row_h };
-                let resolution_hit = if compact {
-                    form.text(ui, clip, Band::ResolutionTitle, t!("Maximum game resolution"), false, false);
-                    general_fold::resolution(ui, &mut bp.focus, resolution_id, form.rect(Band::Resolution), clip, (value, hint), unit)
-                } else if odin_body {
-                    paint_properties_card_dropdown(
-                        ui, &mut bp.focus, resolution_id,
-                        Rect::from_min_size(pos2(left, y), vec2(width, res_h)), clip,
-                        t!("Maximum game resolution"), hint, value, s,
-                    )
-                } else { primitives::sp_row_action(ui, &mut bp.focus, resolution_id,
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Maximum game resolution"),
-                    hint, Some(value), false, s).activated };
                 let resolution_rect = if compact { form.rect(Band::Resolution) } else {
                     Rect::from_min_size(pos2(left, y), vec2(width, res_h))
                 };
-                record_qa_focus_label(resolution_id, resolution_rect, clip, bp.focus.current == Some(resolution_id),
-                    t!("Maximum game resolution"));
+                let resolution_block = if dropdown_owner.is_none() { Some(t!("Unavailable")) }
+                    else if !language_write_ready { Some(t!("Busy")) } else { None };
+                if compact {
+                    form.text(ui, clip, Band::ResolutionTitle, t!("Maximum game resolution"), false, false);
+                }
+                let resolution_hit = if let Some(reason) = resolution_block {
+                    let readback = format!("{value} · {reason}");
+                    paint_locked_property(ui, &mut bp.focus, resolution_id, resolution_rect, clip,
+                        t!("Maximum game resolution"), &readback, odin_body && !compact, s);
+                    false
+                } else if compact {
+                    general_fold::resolution(ui, &mut bp.focus, resolution_id, resolution_rect, clip, (value, hint), unit)
+                } else if odin_body {
+                    paint_properties_card_dropdown(ui, &mut bp.focus, resolution_id,
+                        resolution_rect, clip, t!("Maximum game resolution"), hint, value, s)
+                } else { primitives::sp_row_action(ui, &mut bp.focus, resolution_id,
+                    resolution_rect, clip, t!("Maximum game resolution"), hint, Some(value), false, s).activated };
+                if resolution_block.is_none() {
+                    record_qa_focus_label(resolution_id, resolution_rect, clip, bp.focus.current == Some(resolution_id),
+                        t!("Maximum game resolution"));
+                }
                 if resolution_hit {
                     active_dropdown = Some(PropertiesDropdownKind::Resolution);
                     ui.ctx().request_repaint();
@@ -5154,9 +5276,15 @@ fn draw_properties_inner(
                 let internal_rect = if compact { form.rect(Band::Internal) } else {
                     Rect::from_min_size(pos2(left, y), vec2(width, int_h))
                 };
-                if paint_internal_display_toggle(ui, &mut bp.focus, internal_id,
-                    internal_rect, clip, cfg.apply_resolution_to_internal, s, compact, odin_body)
-                {
+                let internal_act = if let Some(reason) = resolution_block {
+                    paint_locked_property(ui, &mut bp.focus, internal_id, internal_rect, clip,
+                        t!("Apply to internal display"), reason, odin_body && !compact, s);
+                    false
+                } else {
+                    paint_internal_display_toggle(ui, &mut bp.focus, internal_id,
+                        internal_rect, clip, cfg.apply_resolution_to_internal, s, compact, odin_body)
+                };
+                if internal_act {
                     // The setter updates only the saved panel preference. Never materialize
                     // a resolution override (or claim hardware changed) for global/default.
                     match client::runtime_config::set_apply_resolution_to_internal(id, !cfg.apply_resolution_to_internal) {
@@ -5360,7 +5488,14 @@ fn draw_properties_inner(
                         // geometry even if it needs scrolling; never transfer A.
                         bp.focus.redirect_direction(refresh_id);
                     }
-                    let refresh_act = if odin_body {
+                    let refresh_act = if cloud_locked {
+                        let h = if odin_body { card_detail_h } else { row_h };
+                        let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                        y += h + if odin_body { card_gap } else { 0.0 };
+                        paint_locked_property(ui, &mut bp.focus, refresh_id, r, clip,
+                            t!("Refresh cloud files"), cloud_locked_msg(), odin_body, s);
+                        false
+                    } else if odin_body {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                         y += card_detail_h + card_gap;
                         paint_properties_card_action(
@@ -5394,7 +5529,7 @@ fn draw_properties_inner(
                         }
                     }
 
-                    let cloud_locked = cloud_locked || (refresh_act && !cloud_locked);
+                    let cloud_locked = cloud_locked || refresh_act;
                     let sync_label = if syncing {
                         t!("Syncing…")
                     } else if running {
@@ -5402,7 +5537,14 @@ fn draw_properties_inner(
                     } else {
                         t!("Sync now")
                     };
-                    let sync_act = if odin_body {
+                    let sync_act = if cloud_locked {
+                        let h = if odin_body { card_detail_h } else { row_h };
+                        let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                        y += h + if odin_body { card_gap } else { 0.0 };
+                        paint_locked_property(ui, &mut bp.focus, Id::unique(("bp-manage-cloud-sync", id)),
+                            r, clip, t!("Sync now"), cloud_locked_msg(), odin_body, s);
+                        false
+                    } else if odin_body {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                         y += card_detail_h + card_gap;
                         paint_properties_card_action(
@@ -5459,7 +5601,14 @@ fn draw_properties_inner(
                                 drive.label()
                             )
                         };
-                        let conflict_act = if odin_body {
+                        let conflict_act = if cloud_locked || sync_act {
+                            let h = if odin_body { card_detail_h } else { row_h + 12.0 * s };
+                            let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                            y += h + if odin_body { card_gap } else { 0.0 };
+                            paint_locked_property(ui, &mut bp.focus, Id::unique(("bp-manage-cloud-review", id)),
+                                r, clip, t!("Review conflict"), cloud_locked_msg(), odin_body, s);
+                            false
+                        } else if odin_body {
                             let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                             y += card_detail_h + card_gap;
                             paint_properties_card_action(
@@ -5494,7 +5643,14 @@ fn draw_properties_inner(
                     if let Some(receipt) =
                         client::cloud::latest_backup(id, f.app.state.steam_id)
                     {
-                        let rollback_act = if odin_body {
+                        let rollback_act = if cloud_locked || sync_act || conflict_act {
+                            let h = if odin_body { card_detail_h } else { row_h };
+                            let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                            y += h + if odin_body { card_gap } else { 0.0 };
+                            paint_locked_property(ui, &mut bp.focus, Id::unique(("bp-manage-cloud-rollback", id)),
+                                r, clip, t!("Restore last rollback backup"), cloud_locked_msg(), odin_body, s);
+                            false
+                        } else if odin_body {
                             let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                             y += card_detail_h + card_gap;
                             paint_properties_card_action(
@@ -5556,15 +5712,16 @@ fn draw_properties_inner(
             }
 
             // Steam Family & ARM64 Local Collections.
-            if !compact && !f.app.demo
-                && id != 0
-                && let Some(owner) = identity::viewer(&f.app.state)
+            if (!compact || scoped_family_panel_open) && !f.app.demo
+                && let Some(scope) = &family_scope
             {
-                let fam_key = (owner, id);
-                let fam_open_key = Id::unique(("sp-props-family-open", owner, id));
-                let mut fam_open = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<bool>(fam_open_key).unwrap_or(false));
+                let fam_key = (scope.owner, id);
+                let fam_row = Id::unique(("family-source", fam_key));
+                if family_handoff {
+                    bp.focus.take_press();
+                    bp.focus.redirect_direction(fam_row);
+                }
+                let mut fam_open = scoped_family_panel_open;
                 let can_select = client::STANDALONE_ARM && f.app.state.online();
                 let row_status = if fam_open {
                     t!("Close").to_string()
@@ -5582,20 +5739,23 @@ fn draw_properties_inner(
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                     y += card_detail_h + card_gap;
                     paint_properties_card_action(
-                        ui, &mut bp.focus, Id::unique(("family-source", fam_key)), r, clip,
+                        ui, &mut bp.focus, fam_row, r, clip,
                         t!("Steam Family"), None, Some(&row_status), false, s,
                     )
                 } else {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                     y += row_h;
                     primitives::sp_row_action(
-                        ui, &mut bp.focus, Id::unique(("family-source", fam_key)), r, clip,
+                        ui, &mut bp.focus, fam_row, r, clip,
                         t!("Steam Family"), None, Some(&row_status), false, s,
                     ).activated
                 };
                 if fam_act {
                     fam_open = !fam_open;
-                    ui.ctx().data_mut(|d| d.insert_temp(fam_open_key, fam_open));
+                    ui.ctx().data_mut(|d| {
+                        if fam_open { d.insert_temp(family_panel_key(), scope.clone()); }
+                        else { d.remove::<FamilyPanelScope>(family_panel_key()); }
+                    });
                 }
                 if fam_open {
                     let note = identity::family_note(&f.app.state, id);
@@ -6117,7 +6277,16 @@ fn draw_properties_inner(
                 let verify_id = Id::unique(("bp-manage-verify", id));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(verify_id));
-                let verify_act = if odin_body {
+                let verify_locked = !has_manage_snapshot || !language_write_ready;
+                let verify_act = if verify_locked {
+                    let h = if odin_body { card_detail_h } else { row_h };
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                    y += h + if odin_body { card_gap } else { 0.0 };
+                    let reason = if !has_manage_snapshot { t!("Unavailable") } else { t!("Busy") };
+                    paint_locked_property(ui, &mut bp.focus, verify_id, r, clip,
+                        t!("Verify integrity of game files"), reason, odin_body, s);
+                    false
+                } else if odin_body {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                     y += card_detail_h + card_gap;
                     paint_properties_card_action(
@@ -6141,7 +6310,7 @@ fn draw_properties_inner(
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if has_manage_snapshot && g.app_id == id {
-                    drawn.verify = Some((clip, op_busy, verify_act));
+                    drawn.verify = Some((clip, verify_locked, verify_act));
                 }
                 if verify_act {
                     if op_busy {
@@ -6806,7 +6975,15 @@ fn draw_properties_inner(
             };
             let steam_input_id = Id::unique(("bp-props-steam-input", id));
             bp.preferred = Some(steam_input_id);
-            let steam_input_act = if odin_body {
+            let controller_locked = !language_write_ready;
+            let steam_input_act = if controller_locked || dropdown_owner.is_none() {
+                let h = if odin_body { card_detail_h } else { row_h };
+                let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                y += h + if odin_body { card_gap } else { 0.0 };
+                let reason = if dropdown_owner.is_none() { t!("Unavailable") } else { t!("Busy") };
+                paint_locked_property(ui, &mut bp.focus, steam_input_id, r, clip, t!("Steam Input"), reason, odin_body, s);
+                false
+            } else if odin_body {
                 let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                 y += card_detail_h + card_gap;
                 paint_properties_card_dropdown(
@@ -6834,7 +7011,14 @@ fn draw_properties_inner(
                 let target = game_input::virtual_target(id);
                 let target_value = game_input::virtual_target_row_value(id);
                 let gyro = game_input::target_capability_hint(target);
-                let target_act = if odin_body {
+                let target_act = if busy {
+                    let h = if odin_body { card_detail_h } else { row_h };
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                    y += h + if odin_body { card_gap } else { 0.0 };
+                    paint_locked_property(ui, &mut bp.focus, Id::unique(("properties-controller-target", id)),
+                        r, clip, t!("Virtual controller target"), t!("Busy"), odin_body, s);
+                    false
+                } else if odin_body {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                     y += card_detail_h + card_gap;
                     paint_properties_card_dropdown(
@@ -6857,7 +7041,14 @@ fn draw_properties_inner(
                 }
                 let face = game_input::virtual_face_layout(id);
                 let override_face = client::device_emulation::effective_policy(id).face_layout.is_some();
-                let face_act = if odin_body {
+                let face_act = if busy {
+                    let h = if odin_body { card_detail_h } else { row_h };
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                    y += h + if odin_body { card_gap } else { 0.0 };
+                    paint_locked_property(ui, &mut bp.focus, Id::unique(("properties-controller-face", id)),
+                        r, clip, t!("Controller button labels"), t!("Busy"), odin_body, s);
+                    false
+                } else if odin_body {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                     y += card_detail_h + card_gap;
                     paint_properties_card_dropdown(
@@ -9379,6 +9570,24 @@ mod tests {
         assert_eq!(empty.iter().map(|r| r.key).collect::<Vec<_>>(), ["back"]);
         model.detail_gear = false;
         assert!(!can_open_remove_collections(&model)); // not repurposed on Home, Library or keyboard F9
+    }
+
+    #[test]
+    fn w12_gear_child_back_drops_a_in_either_order_and_next_frame_accepts_fresh_a() {
+        let mut gear = GameGearMenuState::new(42, 0.0);
+        let manage = gear_row_id(42, GearMenuView::Root, "manage", 0);
+        for a_first in [true, false] {
+            gear.push_submenu(GearMenuView::Manage, manage);
+            if a_first { assert!(!gear.handle_press(Press::A, 1.0)); }
+            assert!(!gear.handle_press(Press::B, 1.0));
+            if !a_first { assert!(!gear.handle_press(Press::A, 1.0)); }
+            assert_eq!(gear.view, GearMenuView::Root);
+            assert!(std::mem::take(&mut gear.submenu_back_pending));
+            assert!(!gear.pending_press);
+            assert_eq!(gear.focus.current, Some(manage));
+            assert!(!gear.handle_press(Press::A, 2.0));
+            assert!(std::mem::take(&mut gear.pending_press));
+        }
     }
 
     #[test]
