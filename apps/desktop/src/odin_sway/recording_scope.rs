@@ -1,16 +1,13 @@
-//! Read-only, identity-bound observations for native recording authorization.
+//! Metadata-only authorization from the authenticated native game producer.
 //!
-//! The current bundled compositor only exposes GET_TREE/GET_OUTPUTS/GET_SEATS
-//! and the historical aurora_before_menu counters. They do NOT attest the
-//! actual current scene graph or its presentation ownership. Never synthesize
-//! a RecordingScope from these candidates. This worker communicates directly
-//! with the authenticated Sway process rather than assuming state is shared
-//! with the separate supervisor process.
-use super::{focus, ipc};
+//! GET_TREE/GET_OUTPUTS/GET_SEATS only reject mismatched candidates. They never
+//! produce eligibility: the exact app/client PID and current compositor epoch
+//! must also be attested by the private game capture protocol.
+use super::{focus, game_capture, ipc};
 use crate::bigpicture::system::recording::RecordingScope;
-use std::{env, fs, os::unix::fs::MetadataExt, path::Path,
+use std::{env, fs, io, os::unix::{fs::MetadataExt, net::UnixStream}, path::{Path, PathBuf},
     sync::{Mutex, OnceLock}, time::{Duration, Instant}};
-use tokio::{runtime::Runtime, task::JoinHandle, time::timeout};
+use tokio::{runtime::Runtime, time::timeout};
 
 const OBSERVE_MS: u64 = 180;
 const SAMPLE_MS: u64 = 250;
@@ -21,10 +18,11 @@ pub(crate) enum Availability {
     Checking,
     MissingLiveCandidate,
     MissingExclusiveSceneEvidence,
+    Eligible,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Key { owner: u64, app: u32, launch: u64 }
+pub(super) struct Key { pub(super) owner: u64, pub(super) app: u32, pub(super) launch: u64 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessStamp { pid: u32, parent: u32, born: u64 }
@@ -44,15 +42,16 @@ fn process_stamp(pid: u32) -> Option<ProcessStamp> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ManagedPeer {
+pub(super) struct ManagedPeer {
     launcher: ProcessStamp,
     supervisor: ProcessStamp,
     compositor: ProcessStamp,
     socket: String,
+    display: PathBuf,
 }
 
 impl ManagedPeer {
-    fn current() -> Option<Self> {
+    pub(super) fn current() -> Option<Self> {
         // No probe/isolated/desktop/foreign compositor is a recording owner.
         if env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1")
             || env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland")
@@ -72,13 +71,31 @@ impl ManagedPeer {
             || compositor.parent != supervisor.pid || supervisor.born > compositor.born
             || supervisor.born > launcher.born
         { return None; }
-        Some(Self { launcher, supervisor, compositor, socket })
+        let name = env::var("WAYLAND_DISPLAY").ok()?;
+        if !name.starts_with("wayland-") || name.contains('/') { return None; }
+        let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR")?);
+        if !runtime.is_absolute() || fs::metadata(&runtime).ok()?.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+        let display = runtime.join(name);
+        Some(Self { launcher, supervisor, compositor, socket, display })
+    }
+    pub(super) async fn connect_display(&self) -> Option<UnixStream> {
+        let stream = timeout(Duration::from_millis(OBSERVE_MS),
+            tokio::net::UnixStream::connect(&self.display)).await.ok()?.ok()?;
+        let cred = stream.peer_cred().ok()?;
+        if cred.pid() != Some(self.compositor.pid as i32)
+            || cred.uid() != unsafe { libc::geteuid() }
+            || Self::current().as_ref() != Some(self) { return None; }
+        let socket = stream.into_std().ok()?;
+        socket.set_nonblocking(false).ok()?;
+        Some(socket)
     }
 }
 
-async fn inspect(key: Key) -> Availability {
-    let Some(peer) = ManagedPeer::current() else { return Availability::NoOwnedSession };
-    let result = timeout(Duration::from_millis(OBSERVE_MS), async {
+pub(super) async fn inspect(key: Key, peer: &ManagedPeer) -> Option<focus::RecordingCandidate> {
+    if ManagedPeer::current().as_ref() != Some(peer) { return None; }
+    timeout(Duration::from_millis(OBSERVE_MS), async {
         let mut socket = ipc::recording_candidate_connection(&peer.socket, peer.compositor.pid).await.ok()?;
         let candidate = |(tree, outputs, seats): (serde_json::Value, serde_json::Value, serde_json::Value)| {
             focus::recording_candidate(&tree, &outputs, &seats, peer.launcher.pid, key.app,
@@ -86,30 +103,24 @@ async fn inspect(key: Key) -> Availability {
         };
         let first = candidate(ipc::recording_candidate_snapshot(&mut socket).await.ok()?)?;
         let second = candidate(ipc::recording_candidate_snapshot(&mut socket).await.ok()?)?;
-        (first == second && ManagedPeer::current().as_ref()==Some(&peer)).then_some(first)
-    }).await.ok().flatten();
-    if result.is_none() { Availability::MissingLiveCandidate }
-    else {
-        // Deliberately distinguish a real, same-birth candidate from proof.
-        // A layer can be mapped while GET_TREE still claims fullscreen. The
-        // existing compositor has no current, scene-bound exclusive-owner
-        // receipt or synchronous pre-scene-commit revocation signal.
-        Availability::MissingExclusiveSceneEvidence
-    }
+        (first == second && ManagedPeer::current().as_ref()==Some(peer)).then_some(first)
+    }).await.ok().flatten()
 }
 
 struct Observer {
     key: Option<Key>,
-    pending: Option<(JoinHandle<()>, tokio::sync::oneshot::Receiver<Availability>)>,
+    worker: Option<game_capture::Worker>,
     next: Instant,
     status: Availability,
 }
 impl Observer {
     fn new() -> Self {
-        Self { key: None, pending: None, next: Instant::now(), status: Availability::NoOwnedSession }
+        Self { key: None, worker: None, next: Instant::now(), status: Availability::NoOwnedSession }
     }
     fn revoke(&mut self) {
-        if let Some((task, _)) = self.pending.take() { task.abort(); }
+        // Drop immediately cancels the worker's shared one-way lease, including
+        // any consumer on another thread. Never hold a UI lock across I/O.
+        self.worker = None;
         self.key = None;
         self.next = Instant::now();
         self.status = Availability::NoOwnedSession;
@@ -120,45 +131,46 @@ fn observer() -> &'static Mutex<Observer> {
     STATE.get_or_init(|| Mutex::new(Observer::new()))
 }
 
-/// Called by the authenticated root before any draw/input that can change
-/// capture ownership. Invalid or covered state synchronously invalidates the
-/// lease in the caller (which must immediately apply observe_running_scope).
-/// Pending work is never carried across a key change or an intervening cover.
-/// No scene-attested producer exists yet: the returned option MUST be None
-/// even with a stable native candidate. Do not silently turn the candidate,
-/// an inherited environment flag, or an old presentation sample into consent.
+/// Called before any root draw/input which can change ownership. The returned
+/// scope is metadata, not permission to request pixels. A retired worker
+/// forces at least one None sample before any new observation can be returned,
+/// even when the UI account/app/launch tuple has not changed.
 pub(crate) fn poll(owner: u64, app_id: u32, playing_revision: u64,
-    uncovered: bool, rt: &Runtime) -> Option<RecordingScope> {
+    uncovered: bool, _: &Runtime) -> Option<RecordingScope> {
     let Ok(mut state) = observer().lock() else { return None };
     if !uncovered || owner == 0 || app_id == 0 || playing_revision == 0 {
         state.revoke(); return None;
     }
     let key = Key { owner, app: app_id, launch: playing_revision };
-    if state.key != Some(key) { state.revoke(); state.key = Some(key); }
-    // Never wait for IPC on the UI thread. A short-lived bounded worker
-    // reports through a private channel owned by precisely this key.
-    let mut completed = None;
-    if let Some((_, rx)) = state.pending.as_mut() {
-        match rx.try_recv() {
-            Ok(status) => completed = Some(status),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => completed = Some(Availability::MissingLiveCandidate),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+    if state.key != Some(key) {
+        state.revoke();
+        state.key = Some(key);
+    }
+    if let Some(worker) = &state.worker {
+        if !worker.live() {
+            state.worker = None;
+            state.next = Instant::now() + Duration::from_millis(SAMPLE_MS);
+            state.status = Availability::MissingExclusiveSceneEvidence;
+            return None;
+        }
+        worker.touch();
+        let observed = worker.scope();
+        state.status = if observed.is_some() { Availability::Eligible } else { Availability::Checking };
+        return observed;
+    }
+    if Instant::now() >= state.next {
+        state.next = Instant::now() + Duration::from_millis(SAMPLE_MS);
+        match game_capture::Worker::spawn(key) {
+            Ok(worker) => { state.worker = Some(worker); state.status = Availability::Checking; }
+            Err(_) => state.status = Availability::MissingLiveCandidate,
         }
     }
-    if let Some(status) = completed {
-        state.pending = None;
-        state.status = status;
-    }
-    if state.pending.is_none() && Instant::now() >= state.next {
-        state.next = Instant::now() + Duration::from_millis(SAMPLE_MS);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        state.pending = Some((rt.spawn(async move {
-            let observed = inspect(key).await;
-            let _ = tx.send(observed);
-        }), rx));
-        if state.status == Availability::NoOwnedSession { state.status = Availability::Checking; }
-    }
     None
+}
+
+pub(super) fn open(scope: &RecordingScope) -> io::Result<game_capture::GameFrames> {
+    let state = observer().lock().map_err(|_| io::Error::other("recording unavailable"))?;
+    state.worker.as_ref().ok_or_else(|| io::Error::other("recording unavailable"))?.open(scope)
 }
 
 pub(crate) fn unavailable_reason() -> &'static str {
@@ -167,6 +179,7 @@ pub(crate) fn unavailable_reason() -> &'static str {
         Availability::Checking => i18n::t!("Checking recording availability…"),
         Availability::MissingLiveCandidate => i18n::t!("Game output unavailable"),
         Availability::MissingExclusiveSceneEvidence => i18n::t!("Game-only output could not be verified"),
+        Availability::Eligible => i18n::t!("Recording requires confirmation of the currently running game and exclusive output"),
     }
 }
 
@@ -220,7 +233,7 @@ mod tests {
         state.key=Some(Key{owner:17,app:7,launch:9});
         state.status=Availability::MissingExclusiveSceneEvidence;
         state.revoke();
-        assert!(state.key.is_none()); assert!(state.pending.is_none());
+        assert!(state.key.is_none()); assert!(state.worker.is_none());
         assert_eq!(state.status,Availability::NoOwnedSession);
     }
 }
