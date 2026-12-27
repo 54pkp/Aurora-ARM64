@@ -2729,7 +2729,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 let perf_app = perf_profile_app(playing, &bp.page());
                 let early_profile = steam_skin && !f.app.demo;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let defer_color_note = early_profile && playing.is_some();
+                let defer_color_note = early_profile;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if color_visible {
                     drawer.color.enter(f.app.demo);
@@ -2764,14 +2764,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         if early_profile {
                             profile.show(rows, f, perf_app, step);
                         }
+                        !early_profile || profile.diagnostics_open()
                     });
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if color_visible && defer_color_note && drawer.color.summary().is_some() {
+                if color_visible && defer_color_note && !drawer.perf_profile.steam_basic_view() && drawer.color.summary().is_some() {
                     drawer.color.before(&mut rows, f);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if color_visible && !f.app.demo {
+                if color_visible && !f.app.demo && (!steam_skin || !drawer.perf_profile.steam_basic_view()) {
                     panel_rate_row(
                         &mut rows,
                         step,
@@ -2784,7 +2785,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 if !early_profile {
                     drawer.perf_profile.show(&mut rows, f, perf_app, step);
                 }
-                performance_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.display_color)
+                if steam_skin && drawer.perf_profile.steam_basic_view() {
+                    false
+                } else {
+                    performance_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.display_color)
+                }
             }
             Section::Notifications => notification_rows(
                 &mut rows, bp, f, steam_skin, &palette, &mut drawer.notification_preferences_open,
@@ -2838,7 +2843,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if !close && color_visible {
+    if !close && color_visible && (!steam_skin || !drawer.perf_profile.steam_basic_view()) {
         drawer.color.show(&mut rows, f);
     }
     if !close && !help_active && active_section == Section::Performance && f.app.demo {
@@ -2851,7 +2856,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             color_report: if color_visible { drawer.color.report() } else { None },
             _marker: std::marker::PhantomData,
         };
-        drawer.perf_status.show(&mut rows, bp, f, live, |_| {});
+        drawer.perf_status.show(&mut rows, bp, f, live, |_| true);
     }
     if close || drawer.closing.is_some() || help_active || active_section != Section::Performance {
         drawer.perf_status.leave();
@@ -3062,8 +3067,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             .map(|preset| preset.label(i18n::language()));
         if drawer.perf_profile.preset_preview.draw(ui, screen, s, labels) {
             drawer.block_navigation_activation();
+            ui.ctx().request_repaint();
         }
-    } else {
+    } else if !allow_preset_preview || drawer.closing.is_some() {
         drawer.perf_profile.preset_preview.dismiss();
     }
     bp.quick_access = Some(drawer);
@@ -3822,6 +3828,84 @@ fn qa_steam_perf_notches(
     }
 }
 
+fn qa_disabled_perf_action(rows: &mut DrawerRows<'_>, icon: &str, label: &str) {
+    let rect = steam_qam_field_rect(rows, 48.0);
+    let mut p = rows.ui.painter().clone();
+    p.set_opacity(rows.ui.opacity() * 0.55);
+    steam_skin_panels::paint_qam_action_row(
+        &p, rect, icon, label, t!("Unavailable"), false, false, rows.s, &SteamSkinPalette::steam_deck_dark(),
+    );
+}
+
+fn qa_disabled_perf_toggle(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str) {
+    let rect = steam_qam_field_rect(rows, 48.0);
+    let mut p = rows.ui.painter().clone();
+    p.set_opacity(rows.ui.opacity() * 0.55);
+    paint_steam_sp_toggle_row(&p, rect, item, icon, label, false, false, rows.s, &SteamSkinPalette::steam_deck_dark());
+    let hit_area = rect.intersect(rows.clip);
+    if rows.active && hit_area.is_positive() {
+        rows.ui.interact(hit_area, item.with("unavailable"), egui::Sense::hover())
+            .on_hover_text(t!("Unavailable"));
+    }
+}
+
+fn qa_steam_fps_slider(
+    rows: &mut DrawerRows<'_>, step: Step, limits: &[client::perf_profile::FpsLimit],
+    selected: client::perf_profile::FpsLimit, enabled: bool,
+) -> Option<client::perf_profile::FpsLimit> {
+    let min = limits.first()?.as_u32()?;
+    let max = limits.last()?.as_u32()?;
+    let current = selected.as_u32()?;
+    if min >= max { return None; }
+    let item = qa_id("perf-profile-fps-limit");
+    let rect = steam_qam_field_rect(rows, 76.0);
+    let visible = rect.intersect(rows.clip);
+    let interactive = enabled && rows.active && rows.ui.is_enabled();
+    let focused = if enabled {
+        rows.focus.mark_steppable(item);
+        rows.focus.item(rows.ui, item, rect, if interactive { rows.clip } else { Rect::NOTHING }, rows.place).focused
+    } else {
+        false
+    };
+    let mut p = rows.ui.painter().clone();
+    if !enabled { p.set_opacity(rows.ui.opacity() * 0.55); }
+    let fraction = (current.saturating_sub(min) as f32 / (max - min) as f32).clamp(0.0, 1.0);
+    let min_text = min.to_string();
+    let max_text = max.to_string();
+    let ticks = [min_text.as_str(), max_text.as_str()];
+    let bar = paint_steam_sp_slider_row_with_focus(
+        &p, rect, None, Some(&ticks), t!("FPS limit"), &format!("{current} FPS"),
+        fraction, focused, rows.s, &SteamSkinPalette::steam_deck_dark(), QamSliderRail::Standard,
+        interactive.then_some(primitives::SpSliderFocus { id: item, animate: visible.is_positive() }),
+    );
+    if !interactive || !visible.is_positive() { return None; }
+    if let Some(pointer) = steam_perf_track_pointer(rows, visible, bar) {
+        let x = ((pointer.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+        rows.focus.current = Some(item);
+        rows.focus.by_pointer = true;
+        return perf_profile::nearest_fps_limit(limits, min as f32 + x * (max - min) as f32)
+            .filter(|next| *next != selected);
+    }
+    let delta = step.for_item(item, false);
+    (delta != 0).then(|| stepped(limits, selected, delta.signum()))
+        .filter(|next| *next != selected)
+}
+
+/// A held pointer arriving from a sibling row is not a new drag gesture.
+fn steam_perf_track_pointer(rows: &DrawerRows<'_>, visible: Rect, bar: Rect) -> Option<egui::Pos2> {
+    let grab = bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(visible);
+    if !grab.is_positive() || !rows.ui.rect_contains_pointer(grab) {
+        return None;
+    }
+    rows.ui.input(|i| {
+        let origin = i.pointer.press_origin()?;
+        if !grab.contains(origin) || !(i.pointer.primary_down() || i.pointer.primary_released()) {
+            return None;
+        }
+        i.pointer.interact_pos().filter(|pointer| grab.contains(*pointer))
+    })
+}
+
 fn qa_perf_reset(rows: &mut DrawerRows<'_>, has_override: bool) -> bool {
     let label = t!("Reset profile");
     if has_override {
@@ -3973,13 +4057,16 @@ fn qa_notch_slider(
     if !(rows.active && visible.is_positive()) {
         return None;
     }
-    let pointer_dragging = rows.ui.rect_contains_pointer(visible) && rows.ui.input(|i| i.pointer.primary_down());
-    let pointer = hit
-        .response
-        .as_ref()
-        .filter(|r| r.clicked() || pointer_dragging)
-        .and_then(|r| r.interact_pointer_pos())
-        .or_else(|| pointer_dragging.then(|| rows.ui.input(|i| i.pointer.interact_pos())).flatten());
+    let guarded_perf_track = steam_skin && matches!(key, "perf-profile-scaling" | "perf-gpu-mhz" | "perf-profile-overlay");
+    let pointer = if guarded_perf_track {
+        steam_perf_track_pointer(rows, visible, bar)
+    } else {
+        let pointer_dragging = rows.ui.rect_contains_pointer(visible) && rows.ui.input(|i| i.pointer.primary_down());
+        hit.response.as_ref()
+            .filter(|r| r.clicked() || pointer_dragging)
+            .and_then(|r| r.interact_pointer_pos())
+            .or_else(|| pointer_dragging.then(|| rows.ui.input(|i| i.pointer.interact_pos())).flatten())
+    };
     if let Some(pointer) = pointer
         && rect.contains(pointer)
     {
@@ -3989,7 +4076,8 @@ fn qa_notch_slider(
         rows.focus.by_pointer = true;
         return (next != selected).then_some(next.min(count - 1));
     }
-    let delta = step.for_item(item, hit.activated);
+    let pointer_activation = hit.response.as_ref().is_some_and(|response| response.clicked());
+    let delta = step.for_item(item, hit.activated && !(guarded_perf_track && pointer_activation));
     if delta == 0 {
         return None;
     }

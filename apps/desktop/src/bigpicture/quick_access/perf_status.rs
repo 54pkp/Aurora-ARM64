@@ -2099,7 +2099,7 @@ impl Panel {
         bp: &BigPicture,
         f: &Frame<'_>,
         live: LiveContext<'_>,
-        after_battery: impl FnOnce(&mut DrawerRows<'rows>),
+        after_battery: impl FnOnce(&mut DrawerRows<'rows>) -> bool,
     ) {
         let now = Instant::now();
         let demo = f.app.demo;
@@ -2224,7 +2224,15 @@ impl Panel {
             publish_hud_observation(rows.ui.ctx(), sample);
         }
         let decky_text = format_decky_summary(view.decky);
-        render_performance_heading(rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery);
+        let show_diagnostics = render_performance_heading(
+            rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery,
+        );
+        if !show_diagnostics {
+            if let Some(delay) = self.next_repaint_delay(now, demo, isolated, rows.active) {
+                rows.ui.ctx().request_repaint_after(delay);
+            }
+            return;
+        }
         let hud_level = rows
             .ui
             .ctx()
@@ -2333,8 +2341,8 @@ fn render_performance_heading<'rows>(
     battery: &BatteryTelemetry,
     battery_text: &str,
     eta_note: Option<&str>,
-    after_battery: impl FnOnce(&mut DrawerRows<'rows>),
-) {
+    after_battery: impl FnOnce(&mut DrawerRows<'rows>) -> bool,
+) -> bool {
     let steam_hero = super::is_steam_skin(rows.ui.ctx());
     let battery_warn = battery.fault || battery.percent.is_some_and(|p| p <= 15);
     if steam_hero {
@@ -2349,9 +2357,11 @@ fn render_performance_heading<'rows>(
     if steam_hero {
         // Keep the launcher/game profile controls in the first screen,
         // without deleting any read-only diagnostics or polling twice.
-        after_battery(rows);
-        qa_caption(rows, t!("Performance & Display"));
+        let show = after_battery(rows);
+        if show { qa_caption(rows, t!("Performance & Display")); }
+        return show;
     }
+    true
 }
 
 
@@ -2391,6 +2401,7 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
                         rows, super::Step { item: None, delta: 0 }, "perf-profile-overlay", icons::EYE,
                         title, "2", 5, 2, Some(&labels),
                     );
+                    true
                 });
                 render_thermals(&mut rows, &thermal);
             },

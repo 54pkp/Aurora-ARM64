@@ -27,7 +27,9 @@ use super::{
     DrawerRows, Frame, Step, game_name, paint, qa_button, qa_caption, qa_choice, qa_id, qa_tile,
     qa_notch_slider, qa_perf_reset, qa_steam_perf_notches, qa_steam_perf_preset, qa_toggle, stepped,
 };
-use super::super::steam_ui::qam::performance::PresetPreview;
+use super::super::focus::{Dir, Focus};
+use super::super::input::Press;
+use super::super::steam_ui::primitives::{SpDropdownOutcome, sp_dropdown_overlay};
 use client::perf_profile::{
     FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, PowerProfilePreset,
     ProfileScope, ProfileStore, RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
@@ -276,16 +278,24 @@ pub(super) fn perf_control_height(base: f32, scale: f32) -> f32 {
     (b * s).max(MIN_PERF_CONTROL_HEIGHT_PX)
 }
 
-fn fps_limit_label(limit: FpsLimit) -> &'static str {
-    match limit {
-        FpsLimit::Off => t!("Off"),
-        FpsLimit::Fps30 => "30 FPS",
-        FpsLimit::Fps40 => "40 FPS",
-        FpsLimit::Fps45 => "45 FPS",
-        FpsLimit::Fps60 => "60 FPS",
-        FpsLimit::Fps90 => "90 FPS",
-        FpsLimit::Fps120 => "120 FPS",
-    }
+fn fps_limit_label(limit: FpsLimit) -> String {
+    limit.as_u32().map_or_else(|| t!("Off").to_owned(), |fps| format!("{fps} FPS"))
+}
+
+/// Use only values the backend can serialize and apply. In particular, adding a
+/// new preset does not require another exhaustive match or a hardcoded UI list.
+fn finite_fps_limits() -> Vec<FpsLimit> {
+    let mut limits: Vec<_> = FpsLimit::ALL.into_iter()
+        .filter(|limit| limit.as_u32().is_some()).collect();
+    limits.sort_by_key(|limit| limit.as_u32());
+    limits.dedup_by_key(|limit| limit.as_u32());
+    limits
+}
+
+pub(super) fn nearest_fps_limit(limits: &[FpsLimit], fps: f32) -> Option<FpsLimit> {
+    limits.iter().copied().filter_map(|limit| {
+        Some((limit, (limit.as_u32()? as f32 - fps).abs()))
+    }).min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(value, _)| value)
 }
 
 fn refresh_target_label(target: RefreshTarget) -> &'static str {
@@ -888,10 +898,91 @@ impl ScopeReceiptProbe {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PresetOwner {
+    user: u64,
+    active_app: Option<AppId>,
+    running: Option<AppId>,
+    revision: u64,
+    scope: ProfileScope,
+}
+
+#[derive(Default)]
+pub(super) struct PresetDropdown {
+    checked: Option<usize>,
+    owner: Option<PresetOwner>,
+    selection: Option<(PresetOwner, usize)>,
+    focus: Focus,
+    dir: Option<Dir>,
+    confirm: bool,
+}
+
+impl PresetDropdown {
+    pub(super) fn open(&mut self, checked: usize) {
+        *self = Self { checked: Some(checked), ..Default::default() };
+    }
+
+    fn open_for(&mut self, owner: PresetOwner, checked: usize) {
+        self.open(checked);
+        self.owner = Some(owner);
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.checked.is_some()
+    }
+
+    pub(super) fn dismiss(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn input(&mut self, press: Press) {
+        match press {
+            Press::Move(dir @ (Dir::Up | Dir::Down)) => {
+                self.dir = Some(dir);
+                self.confirm = false;
+            }
+            Press::A => self.confirm = self.dir.is_none(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn draw(&mut self, ui: &egui::Ui, screen: egui::Rect, scale: f32, presets: [&str; 3]) -> bool {
+        let Some(checked) = self.checked else { return false; };
+        // A too-small screen must not clip away the cancel action.
+        let scale = scale.min(screen.height() * 0.85 / 224.0);
+        if !scale.is_finite() || scale < 0.35 {
+            self.dismiss();
+            return true;
+        }
+        let [eco, balanced, performance] = presets;
+        let options = [eco, balanced, performance, t!("Cancel")];
+        self.focus.begin(ui, self.dir.take(), std::mem::take(&mut self.confirm));
+        match sp_dropdown_overlay(ui, &mut self.focus, screen, "", &options, checked, scale) {
+            SpDropdownOutcome::Open => false,
+            outcome => {
+                let selection = match outcome {
+                    SpDropdownOutcome::Selected(i) if i < presets.len() => self.owner.map(|owner| (owner, i)),
+                    _ => None,
+                };
+                self.dismiss();
+                self.selection = selection;
+                true
+            }
+        }
+    }
+
+    fn take_selection(&mut self, owner: PresetOwner) -> Option<ArmadaPowerProfile> {
+        let (origin, index) = self.selection.take()?;
+        (origin == owner).then(|| ArmadaPowerProfile::ALL.get(index).copied()).flatten()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
-    pub(super) preset_preview: PresetPreview,
+    pub(super) preset_preview: PresetDropdown,
     steam_basic_view: bool,
+    steam_diagnostics_open: bool,
+    last_limited_fps: Option<(ProfileScope, FpsLimit)>,
     loaded: bool,
     pending_load: Option<oneshot::Receiver<Result<(ProfileStore, LoadStatus), std::io::ErrorKind>>>,
     load_retry: Option<Instant>,
@@ -966,6 +1057,8 @@ impl Panel {
     pub(super) fn invalidate(&mut self) {
         self.preset_preview.dismiss();
         self.saver.flush();
+        self.steam_diagnostics_open = false;
+        self.last_limited_fps = None;
         self.loaded = false;
         self.pending_load = None;
         self.load_retry = None;
@@ -1432,21 +1525,20 @@ impl Panel {
         &mut self, rows: &mut DrawerRows<'_>, step: Step, active_app: Option<AppId>,
         state: &client::State, steam_skin: bool, demo: bool,
     ) -> ProfileHeaderEdit {
-        let overlay_first = steam_home_overlay_first(steam_skin, demo, active_app);
         let scope = self.store.active_scope(active_app);
-        let game_first = steam_running_power_first(steam_skin, demo, active_app, state.playing);
-        if !overlay_first && !game_first {
+        let mut changed = if steam_skin {
+            steam_overlay_choice(rows, step, &mut self.store, active_app)
+        } else {
             profile_heading(rows, scope, active_app.is_none(), state);
-        }
-
-        let mut changed = false;
+            false
+        };
         let mut scope_changed = false;
         let mut live_edit = false;
         let mut apply = None;
         let mut refresh_sync = None;
 
-        if let Some(app_id) = active_app {
-            if pre_launch_target(active_app, state.playing).is_some() {
+        if let Some(app_id) = active_app.filter(|_| !steam_skin || !self.steam_basic_view) {
+            if !steam_skin && pre_launch_target(active_app, state.playing).is_some() {
                 let game = game_name(state, app_id);
                 rows.note(&t!("Editing pre-launch profile for {game}", game = game));
             }
@@ -1488,44 +1580,53 @@ impl Panel {
             }
         }
 
-        if steam_skin && !game_first {
-            changed |= steam_overlay_choice(rows, step, &mut self.store, active_app);
-        }
         let profile = self.store.active_profile(active_app);
         // Re-resolve after the per-game checkbox; a scope switch takes effect this frame.
         let scope = self.store.active_scope(active_app);
         let displayed_armada = self.displayed_armada(profile.armada_power_profile, scope, state.playing);
-
-        let armada_label = displayed_armada.label(i18n::language());
-        let (armada_delta, open_preview) = if overlay_first {
-            steam_global_armada_choice(rows, step, armada_label, |rows, shifted| {
-                profile_scope_context(rows, scope, true, state, shifted);
-            })
+        let owner = PresetOwner { user: state.steam_id, active_app, running: state.playing,
+            revision: state.playing_revision, scope };
+        let pending = self.preset_preview.take_selection(owner);
+        let armada_capable = self.armada_telemetry.as_ref().and_then(|sample| sample.profile).is_some()
+            && !demo && self.armada_apply_pending.is_none();
+        let (armada_delta, open_dropdown) = if steam_skin && !armada_capable {
+            super::qa_disabled_perf_action(rows, icons::LIGHTNING, t!("Performance profile"));
+            (0, false)
         } else {
-            armada_power_choice(rows, step, armada_label)
+            armada_power_choice(rows, step, displayed_armada.label(i18n::language()))
         };
-        if open_preview && let Some(index) = ArmadaPowerProfile::ALL.iter().position(|p| *p == displayed_armada) {
-            self.preset_preview.open(index);
+        if open_dropdown && let Some(index) = ArmadaPowerProfile::ALL.iter().position(|p| *p == displayed_armada) {
+            self.preset_preview.open_for(owner, index);
             rows.ui.ctx().request_repaint();
         }
-        if armada_delta != 0 {
-            let next = stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta);
-            if next != displayed_armada {
-                changed |= store_armada_choice(&mut self.store, active_app, next);
-                scope_changed = true;
-                live_edit |= active_app.is_some() && active_app == state.playing && self.store.is_per_game_enabled(active_app);
-                if !live_edit && (active_app.is_none() || state.playing == active_app) {
-                    apply = Some(next);
-                }
-                rows.ui.ctx().request_repaint();
+        let next = if steam_skin && armada_capable && rows.active && !scope_changed {
+            pending.or_else(|| (armada_delta != 0).then(|| {
+                stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta)
+            }))
+        } else if !steam_skin && armada_delta != 0 {
+            Some(stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta))
+        } else {
+            None
+        };
+        if let Some(next) = next.filter(|next| *next != displayed_armada) {
+            changed |= store_armada_choice(&mut self.store, active_app, next);
+            scope_changed = true;
+            live_edit |= active_app.is_some() && active_app == state.playing && self.store.is_per_game_enabled(active_app);
+            if !live_edit && (active_app.is_none() || state.playing == active_app) {
+                apply = Some(next);
             }
-        }
-        if game_first {
-            changed |= steam_overlay_choice(rows, step, &mut self.store, active_app);
-            profile_heading(rows, self.store.active_scope(active_app), false, state);
+            rows.ui.ctx().request_repaint();
         }
 
         ProfileHeaderEdit { changed, scope_changed, live_edit, apply, refresh_sync, displayed_armada }
+    }
+
+    pub(super) fn diagnostics_open(&self) -> bool {
+        self.steam_diagnostics_open && !self.steam_basic_view
+    }
+
+    pub(super) fn steam_basic_view(&self) -> bool {
+        self.steam_basic_view
     }
 
     pub(super) fn show(
@@ -1575,52 +1676,6 @@ impl Panel {
             self.apply_armada_profile(next, isolated, f, rows.ui.ctx().clone());
         }
         let profile = self.store.active_profile(active_app);
-        #[cfg(target_os = "linux")]
-        if !isolated && active_app == f.app.state.playing.filter(|id| *id != 0)
-            && let Some(r) = armada_power::game_power_readout(active_app)
-        {
-            let label = |p: Option<ArmadaPowerProfile>| p.map_or_else(|| t!("Unknown"), |v| v.label(i18n::language()));
-            let readings = [
-                t!("Transition reason: {reason}", reason = r.reason),
-                t!("Active power profile: {profile}", profile = label(r.active_profile)),
-                t!("Baseline power profile: {profile}", profile = label(r.baseline_profile)),
-            ];
-            telemetry_note(rows, &readings);
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
-        if !isolated && let Some(draw) = super::super::system::SystemStatus::latest_pack_readout().and_then(system_draw_readout) {
-            telemetry_note(rows, &[draw]);
-        }
-        if let Some(tel) = &self.armada_telemetry {
-            let mut parts = Vec::new();
-            if let Some(temp) = tel.temperature_c {
-                parts.push(format!("{temp:.1}°C"));
-            }
-            if let Some(pct) = tel.charge_threshold_pct {
-                parts.push(t!("Observed charge limit: {pct}%", pct = pct));
-            }
-            if let Some(rpm) = tel.fan_rpm {
-                parts.push(telemetry_quantity(rpm, "RPM"));
-            }
-            if let Some(gov) = tel.governor {
-                let value = gov.label(i18n::language()).replace(' ', "\u{00A0}");
-                parts.push(t!("Governor: {gov}", gov = value));
-            }
-            if let Some(mode) = tel.gpu_manual {
-                parts.push(if mode { t!("GPU: manual") } else { t!("GPU: auto") }.to_owned());
-            }
-            if let Some(mhz) = tel.gpu_clock_mhz { parts.push(telemetry_quantity(mhz, "MHz")); }
-            if let Some(lavd) = tel.cpu_lavd {
-                parts.push(scheduler_readout(lavd));
-            }
-            if let Some(actual) = tel.profile
-                && actual != displayed_armada
-            {
-                parts.push(t!("Active power profile: {profile}", profile = actual.label(i18n::language())));
-            }
-            if let Some(n) = tel.download_leases { parts.push(t!("Download mode leases: {n}", n = n)); }
-            telemetry_note(rows, &parts);
-        }
 
         #[cfg(target_os = "linux")]
         if !isolated && (self.armada_unconfirmed.is_some() || (steam_skin && armada_power::tuning_failed())
@@ -1631,7 +1686,7 @@ impl Panel {
 
         if steam_skin
             && qa_button(rows, qa_id("perf-advanced-view"), icons::SLIDERS,
-                t!("Advanced settings"), if self.steam_basic_view { t!("Off") } else { t!("On") }, false)
+                if self.steam_basic_view { t!("Advanced View") } else { t!("Basic View") }, "", false)
             && rows.active
         {
             self.steam_basic_view = !self.steam_basic_view;
@@ -1639,110 +1694,110 @@ impl Panel {
         }
         let show_advanced = !steam_skin || !self.steam_basic_view;
         if show_advanced {
+            let scope = self.store.active_scope(active_app);
             if steam_skin {
-                qa_caption(rows, t!("Performance settings"));
-            }
-            // Only expose controls backed by a successful, typed device read.
-            // Pre-launch edits persist to the profile but are not an active-game signal.
-            if steam_skin && self.pending_load.is_none() {
-                if let Some(tel) = self.armada_telemetry.as_ref() {
-                    if tel.gpu_manual.is_some() && let Some(observed) = tel.gpu_clock_mhz {
-                        let mut configured = profile.manual_gpu_clock_mhz;
-                        if let Some(on) = qa_toggle(rows, step, qa_id("perf-manual-gpu"),
-                            icons::SLIDERS, t!("Manual GPU clock"), configured.is_some()) {
-                            configured = on.then_some(observed.clamp(160, 1100));
-                            changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
-                        }
-                        if let Some(mhz) = configured
-                            && let Some(i) = qa_notch_slider(rows, step, "perf-gpu-mhz", icons::SLIDERS,
-                                t!("GPU clock"), &telemetry_quantity(mhz, "MHz"), 95,
-                                usize::from((mhz.clamp(160, 1100) - 160 + 5) / 10), None)
-                        {
-                            changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = Some(160 + i as u16 * 10));
-                        }
+                let limits = finite_fps_limits();
+                let current = profile.fps_limit.as_u32().map(|_| profile.fps_limit);
+                let remembered = self.last_limited_fps.filter(|(owner, _)| *owner == scope)
+                    .map(|(_, limit)| limit);
+                let chosen = current.or(remembered).or_else(|| limits.last().copied());
+                if let Some(chosen) = chosen {
+                    if let Some(next) = super::qa_steam_fps_slider(rows, step, &limits, chosen, current.is_some()) {
+                        self.last_limited_fps = Some((scope, next));
+                        changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
                     }
-                    if let Some(observed) = tel.cpu_lavd
-                        && let Some(on) = qa_toggle(rows, step, qa_id("perf-cpu-lavd"), icons::SLIDERS,
-                            t!("LAVD CPU scheduler"), profile.cpu_lavd.unwrap_or(observed)) {
-                        changed |= self.store.update_active(active_app, |p| p.cpu_lavd = Some(on));
+                    if let Some(disabled) = qa_toggle(rows, step, qa_id("perf-profile-fps-disabled"),
+                        icons::CHART_BAR, t!("Disable Frame Limit"), current.is_none())
+                    {
+                        if disabled {
+                            self.last_limited_fps = Some((scope, chosen));
+                        }
+                        let next = if disabled { FpsLimit::Off } else { chosen };
+                        changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
                     }
                 }
-            }
-            let fps_delta = profile_notches(
-                rows, step, "perf-profile-fps-limit", icons::CHART_BAR, t!("FPS limit"),
-                FpsLimit::ALL, profile.fps_limit, fps_limit_label, false,
-            );
-            if fps_delta != 0 {
-                let next = stepped(&FpsLimit::ALL, profile.fps_limit, fps_delta);
-                changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
-            }
-
-            let refresh_delta = qa_choice(
-                rows,
-                step,
-                qa_id("perf-profile-refresh"),
-                icons::MONITOR,
-                t!("Refresh rate"),
-                refresh_target_label(profile.refresh_target),
-            );
-            if refresh_delta != 0 {
-                let next = stepped(&RefreshTarget::ALL, profile.refresh_target, refresh_delta);
-                if self.store.update_active(active_app, |p| p.refresh_target = next) {
-                    changed = true;
-                    let scope = self.store.active_scope(active_app);
-                    let running_has_override =
-                        running_game_has_refresh_override(&self.store, f.app.state.playing);
-                    pending_refresh_sync = Some(plan_refresh_target_sync_for_running(
-                        scope,
-                        next,
-                        f.app.state.playing,
-                        running_has_override,
-                    ));
+            } else {
+                let fps_delta = qa_choice(rows, step, qa_id("perf-profile-fps-limit"), icons::CHART_BAR,
+                    t!("FPS limit"), &fps_limit_label(profile.fps_limit));
+                if fps_delta != 0 {
+                    let next = stepped(&FpsLimit::ALL, profile.fps_limit, fps_delta);
+                    changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
                 }
             }
 
             if let Some(next) = qa_toggle(
-                rows,
-                step,
-                qa_id("perf-profile-tearing"),
-                icons::LIGHTNING,
-                t!("Allow tearing"),
-                profile.allow_tearing,
+                rows, step, qa_id("perf-profile-tearing"), icons::LIGHTNING,
+                t!("Allow tearing"), profile.allow_tearing,
             ) {
                 changed |= self.store.update_active(active_app, |p| p.allow_tearing = next);
             }
 
             let extra = self.active_extra(active_app);
-            if client::odin_sway_direct_resolution() {
-                rows.note(t!("Half-rate shading and scaling mode are unavailable in this session."));
-            } else if is_gamescope_session() {
-                if let Some(next_hrs) = qa_toggle(
-                    rows,
-                    step,
-                    qa_id("perf-profile-half-rate-shading"),
-                    icons::SLIDERS,
-                    t!("Half-rate shading"),
-                    extra.half_rate_shading,
-                ) {
-                    changed |= self.update_active_extra(active_app, |e| e.half_rate_shading = next_hrs);
-                    rows.ui.ctx().request_repaint();
+            let half_rate_capable = !client::odin_sway_direct_resolution() && is_gamescope_session();
+            if half_rate_capable {
+                if let Some(next) = qa_toggle(rows, step, qa_id("perf-profile-half-rate-shading"),
+                    icons::SLIDERS, t!("Half-rate shading"), extra.half_rate_shading) {
+                    changed |= self.update_active_extra(active_app, |e| e.half_rate_shading = next);
                 }
+            } else if steam_skin {
+                super::qa_disabled_perf_toggle(rows, qa_id("perf-profile-half-rate-shading"),
+                    icons::SLIDERS, t!("Half-rate shading"));
+            } else if client::odin_sway_direct_resolution() {
+                rows.note(t!("Half-rate shading and scaling mode are unavailable in this session."));
+            } else {
+                rows.note(t!("Half-rate shading and scaling mode require Gamescope (read-only on this session)."));
+            }
 
-                let scaling_mode_delta = profile_notches(
+            if steam_skin {
+                let observed_gpu = self.armada_telemetry.as_ref()
+                    .and_then(|tel| tel.gpu_manual.zip(tel.gpu_clock_mhz));
+                if let Some((_, observed)) = observed_gpu {
+                    let mut configured = profile.manual_gpu_clock_mhz;
+                    if let Some(on) = qa_toggle(rows, step, qa_id("perf-manual-gpu"),
+                        icons::SLIDERS, t!("Manual GPU clock"), configured.is_some()) {
+                        configured = on.then_some(observed.clamp(160, 1100));
+                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
+                    }
+                    if let Some(mhz) = configured
+                        && let Some(i) = qa_notch_slider(rows, step, "perf-gpu-mhz", icons::SLIDERS,
+                            t!("GPU clock"), &telemetry_quantity(mhz, "MHz"), 95,
+                            usize::from((mhz.clamp(160, 1100) - 160 + 5) / 10), None)
+                    {
+                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = Some(160 + i as u16 * 10));
+                    }
+                } else {
+                    super::qa_disabled_perf_toggle(rows, qa_id("perf-manual-gpu"),
+                        icons::SLIDERS, t!("Manual GPU clock"));
+                }
+            }
+
+            let refresh_delta = qa_choice(
+                rows, step, qa_id("perf-profile-refresh"), icons::MONITOR,
+                t!("Refresh rate"), refresh_target_label(profile.refresh_target),
+            );
+            if refresh_delta != 0 {
+                let next = stepped(&RefreshTarget::ALL, profile.refresh_target, refresh_delta);
+                if self.store.update_active(active_app, |p| p.refresh_target = next) {
+                    changed = true;
+                    let running_has_override =
+                        running_game_has_refresh_override(&self.store, f.app.state.playing);
+                    pending_refresh_sync = Some(plan_refresh_target_sync_for_running(
+                        scope, next, f.app.state.playing, running_has_override,
+                    ));
+                }
+            }
+
+            if half_rate_capable {
+                let delta = profile_notches(
                     rows, step, "perf-profile-scaling-mode", icons::MONITOR, t!("Scaling mode"),
                     ScalingMode::ALL, extra.scaling_mode, scaling_mode_label, true,
                 );
-                if scaling_mode_delta != 0 {
-                    let next_mode = scaling_mode_step(extra.scaling_mode, scaling_mode_delta);
-                    if next_mode != extra.scaling_mode {
-                        changed |= self.update_active_extra(active_app, |e| e.scaling_mode = next_mode);
-                        rows.ui.ctx().request_repaint();
-                    }
+                if delta != 0 {
+                    let next = scaling_mode_step(extra.scaling_mode, delta);
+                    changed |= self.update_active_extra(active_app, |e| e.scaling_mode = next);
                 }
-            } else {
-                rows.note(t!(
-                    "Half-rate shading and scaling mode require Gamescope (read-only on this session)."
-                ));
+            } else if steam_skin {
+                super::qa_disabled_perf_action(rows, icons::MONITOR, t!("Scaling mode"));
             }
 
             if !steam_skin {
@@ -1761,13 +1816,19 @@ impl Panel {
             }
             publish_hud(rows, self.store.active_profile(active_app).overlay_level);
 
-            let scaling_delta = profile_notches(
-                rows, step, "perf-profile-scaling", icons::SPARKLE, t!("Scaling filter"),
-                ScalingFilter::ALL, profile.scaling_filter, scaling_filter_label, true,
-            );
-            if scaling_delta != 0 {
-                let next = stepped(&ScalingFilter::ALL, profile.scaling_filter, scaling_delta);
-                changed |= self.store.update_active(active_app, |p| p.scaling_filter = next);
+            let filters = ScalingFilter::ALL;
+            let next_filter = if steam_skin {
+                let selected = filters.iter().position(|f| *f == profile.scaling_filter).unwrap_or(0);
+                qa_notch_slider(rows, step, "perf-profile-scaling", icons::SPARKLE, t!("Scaling filter"),
+                    scaling_filter_label(profile.scaling_filter), filters.len(), selected,
+                    Some(&filters.map(scaling_filter_label))).and_then(|i| filters.get(i).copied())
+            } else {
+                let delta = qa_choice(rows, step, qa_id("perf-profile-scaling"), icons::SPARKLE,
+                    t!("Scaling filter"), scaling_filter_label(profile.scaling_filter));
+                (delta != 0).then(|| stepped(&filters, profile.scaling_filter, delta))
+            };
+            if let Some(filter) = next_filter {
+                changed |= self.store.update_active(active_app, |p| p.scaling_filter = filter);
             }
 
             let sharpness = clamp_sharpness(profile.sharpness);
@@ -1777,6 +1838,12 @@ impl Panel {
                 changed |= self.store.update_active(active_app, |p| p.sharpness = next);
             }
 
+            if steam_skin {
+                // No independent Launcher-only setting is wired to the live HUD.
+                // Do not misrepresent the selected game's HUD or global overlay flag.
+                super::qa_disabled_perf_toggle(rows, qa_id("perf-launcher-hud"),
+                    icons::EYE, t!("Show Perf Overlay in Steam"));
+            }
             let current_profile = self.store.active_profile(active_app);
             if qa_perf_reset(rows, current_profile != PerformanceProfile::default()) && rows.active
             {
@@ -1810,6 +1877,72 @@ impl Panel {
             }
         } else {
             publish_hud(rows, self.store.active_profile(active_app).overlay_level);
+        }
+
+        if steam_skin && show_advanced && qa_button(rows, qa_id("perf-diagnostics"), icons::SLIDERS,
+            t!("Diagnostics"), if self.steam_diagnostics_open { t!("On") } else { t!("Off") }, false)
+            && rows.active
+        {
+            self.steam_diagnostics_open = !self.steam_diagnostics_open;
+            rows.ui.ctx().request_repaint();
+        }
+        if !steam_skin || self.diagnostics_open() {
+            if steam_skin {
+                profile_heading(rows, self.store.active_scope(active_app), active_app.is_none(), &f.app.state);
+                if let Some(observed) = self.armada_telemetry.as_ref().and_then(|tel| tel.cpu_lavd)
+                    && let Some(on) = qa_toggle(rows, step, qa_id("perf-cpu-lavd"), icons::SLIDERS,
+                        t!("LAVD CPU scheduler"), profile.cpu_lavd.unwrap_or(observed))
+                {
+                    changed |= self.store.update_active(active_app, |p| p.cpu_lavd = Some(on));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if !isolated && active_app == f.app.state.playing.filter(|id| *id != 0)
+                && let Some(r) = armada_power::game_power_readout(active_app)
+            {
+                let label = |p: Option<ArmadaPowerProfile>| p.map_or_else(|| t!("Unknown"), |v| v.label(i18n::language()));
+                let readings = [
+                    t!("Transition reason: {reason}", reason = r.reason),
+                    t!("Active power profile: {profile}", profile = label(r.active_profile)),
+                    t!("Baseline power profile: {profile}", profile = label(r.baseline_profile)),
+                ];
+                telemetry_note(rows, &readings);
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+            if !isolated && let Some(draw) = super::super::system::SystemStatus::latest_pack_readout().and_then(system_draw_readout) {
+                telemetry_note(rows, &[draw]);
+            }
+            if let Some(tel) = &self.armada_telemetry {
+                let mut parts = Vec::new();
+                if let Some(temp) = tel.temperature_c {
+                    parts.push(format!("{temp:.1}°C"));
+                }
+                if let Some(pct) = tel.charge_threshold_pct {
+                    parts.push(t!("Observed charge limit: {pct}%", pct = pct));
+                }
+                if let Some(rpm) = tel.fan_rpm {
+                    parts.push(telemetry_quantity(rpm, "RPM"));
+                }
+                if let Some(gov) = tel.governor {
+                    let value = gov.label(i18n::language()).replace(' ', "\u{00A0}");
+                    parts.push(t!("Governor: {gov}", gov = value));
+                }
+                if let Some(mode) = tel.gpu_manual {
+                    parts.push(if mode { t!("GPU: manual") } else { t!("GPU: auto") }.to_owned());
+                }
+                if let Some(mhz) = tel.gpu_clock_mhz { parts.push(telemetry_quantity(mhz, "MHz")); }
+                if let Some(lavd) = tel.cpu_lavd {
+                    parts.push(scheduler_readout(lavd));
+                }
+                if let Some(actual) = tel.profile
+                    && actual != displayed_armada
+                {
+                    parts.push(t!("Active power profile: {profile}", profile = actual.label(i18n::language())));
+                }
+                if let Some(n) = tel.download_leases { parts.push(t!("Download mode leases: {n}", n = n)); }
+                telemetry_note(rows, &parts);
+            }
+
         }
 
         #[cfg(test)]
@@ -1890,15 +2023,17 @@ impl Panel {
         if let Some(err) = &self.refresh_error {
             rows.note(&format_refresh_error_note(err));
         }
-        if !env_overrides.is_empty() {
-            rows.note(&t!(
-                "Applies on next game launch ({n} runtime overrides). Auto-HDR and NPU power settings stay untouched.",
-                n = env_overrides.len()
-            ));
-        } else {
-            rows.note(t!(
-                "Default profile active. Auto-HDR, frame generation, and NPU power settings stay untouched."
-            ));
+        if !steam_skin || self.diagnostics_open() {
+            if !env_overrides.is_empty() {
+                rows.note(&t!(
+                    "Applies on next game launch ({n} runtime overrides). Auto-HDR and NPU power settings stay untouched.",
+                    n = env_overrides.len()
+                ));
+            } else {
+                rows.note(t!(
+                    "Default profile active. Auto-HDR, frame generation, and NPU power settings stay untouched."
+                ));
+            }
         }
         rows.separator();
         if show_advanced {
@@ -1924,7 +2059,14 @@ fn mark_steam_advanced_tail(rows: &mut DrawerRows<'_>) {
     // Scroll the final read-only notes with the last real advanced control;
     // never register the disabled reset or a status note as a new target.
     let reset = qa_id("perf-profile-reset");
-    let anchor = if rows.focus.exists(reset) { reset } else { qa_id("perf-profile-sharpness") };
+    let diagnostics = qa_id("perf-diagnostics");
+    let anchor = if rows.focus.exists(diagnostics) {
+        diagnostics
+    } else if rows.focus.exists(reset) {
+        reset
+    } else {
+        qa_id("perf-profile-sharpness")
+    };
     if rows.focus.exists(anchor) {
         super::steam_footer_extent(rows, anchor);
     }
@@ -1935,7 +2077,7 @@ fn publish_hud(rows: &mut DrawerRows<'_>, overlay: OverlayLevel) {
     rows.ui.ctx().data_mut(|d| {
         d.insert_temp(egui::Id::unique("aurora_perf_overlay_level"), hud_level);
     });
-    if hud_level.is_visible() {
+    if hud_level.is_visible() && !super::is_steam_skin(rows.ui.ctx()) {
         rows.note(t!("Native FPS & frame-time HUD"));
     }
 }
@@ -1968,10 +2110,6 @@ struct ProfileHeaderEdit {
     displayed_armada: ArmadaPowerProfile,
 }
 
-fn steam_running_power_first(steam_skin: bool, demo: bool, active_app: Option<AppId>, running: Option<AppId>) -> bool {
-    steam_skin && !demo && active_app.is_some() && active_app == running
-}
-
 fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut ProfileStore, active_app: Option<AppId>) -> bool {
     let overlay = store.active_profile(active_app).overlay_level;
     let labels = [t!("Off"), "1", "2", "3", "4"];
@@ -1984,10 +2122,6 @@ fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut Profi
     false
 }
 
-fn steam_home_overlay_first(steam_skin: bool, demo: bool, active_app: Option<AppId>) -> bool {
-    steam_skin && !demo && active_app.is_none()
-}
-
 // Resolve the destination at edit time: enabling per-game above already switched this frame.
 fn store_armada_choice(store: &mut ProfileStore, active_app: Option<AppId>, next: ArmadaPowerProfile) -> bool {
     store.update_active(active_app, |p| p.armada_power_profile = Some(preset_from_armada(next)))
@@ -1995,53 +2129,17 @@ fn store_armada_choice(store: &mut ProfileStore, active_app: Option<AppId>, next
 
 fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> (i32, bool) {
     if super::is_steam_skin(rows.ui.ctx()) {
-        qa_steam_perf_preset(rows, step, t!("Power"), value)
+        qa_steam_perf_preset(rows, step, t!("Performance profile"), value)
     } else {
         (qa_choice(rows, step, qa_id("perf-armada-profile"), icons::LIGHTNING, t!("Power"), value), false)
     }
 }
 
-fn steam_global_armada_choice(
-    rows: &mut DrawerRows<'_>,
-    step: Step,
-    value: &str,
-    context: impl FnOnce(&mut DrawerRows<'_>, bool),
-) -> (i32, bool) {
-    if rows.span.span() < (320.0 * rows.s).max(356.0) {
-        // Keep the established reading order and density on small panes.
-        qa_caption(rows, t!("Performance profile"));
-        context(rows, false);
-        return armada_power_choice(rows, step, value);
-    }
-
-    // On wide SteamSkin Home, put the real cycling preset directly below
-    // the overlay control, behind a heading that explicitly says Global.
-    // Transfer space from the trailing explanatory gaps instead of shifting
-    // the unchanged FPS/refresh controls further down the screen.
-    rows.gap(16.0);
-    qa_caption(rows, &format!("{} · {}", t!("Performance profile"), t!("Global profile")));
-    let delta = armada_power_choice(rows, step, value);
-    context(rows, true);
-    delta
-}
-
 fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool, state: &client::State) {
     qa_caption(rows, t!("Performance profile"));
-    profile_scope_context(rows, scope, no_game, state, false);
-}
-
-fn profile_scope_context(
-    rows: &mut DrawerRows<'_>,
-    scope: ProfileScope,
-    no_game: bool,
-    state: &client::State,
-    shifted: bool,
-) {
     scope_row(rows, scope, state);
     if no_game {
-        if shifted { rows.gap(-6.0); } // Keep 4pt after the scope field.
         rows.note(t!("Launch a game to enable a per-game profile. Changes here apply to the global profile."));
-        if shifted { rows.gap(-10.0); } // Keep 6pt after the explanation.
     }
 }
 
@@ -2103,105 +2201,6 @@ fn steam_advanced_sharpness_reveals_passive_tail_without_a_new_focus_target() {
             out.textures_delta.clear(); // No renderer consumes this test frame.
         }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn w19_global_steam_performance_overlay_moves_above_profile_intro_only_without_an_active_app() {
-    assert!(steam_home_overlay_first(true, false, None));
-    assert!(!steam_home_overlay_first(true, false, Some(70)));
-    assert!(!steam_home_overlay_first(true, true, None));
-    assert!(!steam_home_overlay_first(false, false, None));
-    assert!(!steam_home_overlay_first(false, false, Some(70)));
-}
-
-#[cfg(test)]
-struct W28ProfileProbe {
-    result: (i32, bool),
-    chosen: egui::Rect,
-    readout: egui::Rect,
-    shapes: egui::FullOutput,
-    end: f32,
-}
-
-#[cfg(test)]
-fn w28_render_home_power(width: f32, key: &str, confirm: bool, active: bool, legacy: bool) -> W28ProfileProbe {
-    use super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
-
-    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
-    let ctx = egui::Context::default();
-    ui::install_fonts(&ctx);
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
-    let theme = ui::Theme::daylight();
-    let mut focus = Focus::default();
-    let mut result = (0, false);
-    let mut chosen = egui::Rect::NOTHING;
-    let mut readout = egui::Rect::NOTHING;
-    let mut end = 0.0;
-    let item = qa_id("perf-armada-profile");
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        focus.current = Some(qa_id(key));
-        focus.begin(ui, None, confirm && active);
-        let mut rows = DrawerRows {
-            ui, theme: &theme, focus: &mut focus, clip: screen,
-            span: egui::Rangef::new(1380.4, 1380.4 + width), y: 451.5, s: 1.495,
-            active, place: Place::Page, open_style: true,
-        };
-        let step = Step { item: None, delta: 0 };
-        let state = client::State::default();
-        let mut context = |rows: &mut DrawerRows<'_>, shifted| {
-            readout = egui::Rect::from_min_max(
-                pos2(rows.span.min, rows.y), pos2(rows.span.max, rows.y + 64.0 * rows.s),
-            );
-            profile_scope_context(rows, ProfileScope::Global, true, &state, shifted);
-        };
-        result = if legacy {
-            qa_caption(&mut rows, t!("Performance profile"));
-            context(&mut rows, false);
-            armada_power_choice(&mut rows, step, "Actual preset fixture")
-        } else {
-            steam_global_armada_choice(&mut rows, step, "Actual preset fixture", context)
-        };
-        end = rows.y;
-        assert!(rows.focus.exists(item));
-    });
-    out.textures_delta.clear();
-    if key == "perf-armada-profile" {
-        chosen = focus.focused().map_or(egui::Rect::NOTHING, |(r, _)| r);
-    }
-    W28ProfileProbe { result, chosen, readout, shapes: out, end }
-}
-
-#[cfg(test)]
-#[test]
-fn w28_wide_global_power_is_in_the_real_preset_slot_and_retains_the_actual_value() {
-    let p = w28_render_home_power(509.2, "perf-armada-profile", true, true, false);
-    let old = w28_render_home_power(509.2, "perf-armada-profile", true, true, true);
-    assert!((p.end - old.end).abs() < 0.03, "FPS/refresh start at the same y after both paths");
-    assert_eq!(p.result, (0, true), "confirm opens the read-only preset preview without a cycle");
-    assert!((527.0..=532.0).contains(&p.chosen.top()));
-    assert!((564.0..=568.0).contains(&p.chosen.center().y));
-    assert!((p.chosen.bottom() - p.readout.top()).abs() < 0.03);
-    let scope = format!("{} · {}", t!("Performance profile"), t!("Global profile")).to_uppercase();
-    assert!(p.shapes.shapes.iter().any(|d| matches!(&d.shape,
-        egui::Shape::Text(t) if t.galley.text() == scope)));
-    assert!(p.shapes.shapes.iter().any(|d| matches!(&d.shape,
-        egui::Shape::Text(t) if t.galley.text().contains("Actual preset fixture") || t.galley.text().contains("Actual preset"))));
-    assert!(!p.shapes.shapes.iter().any(|d| matches!(&d.shape,
-        egui::Shape::Text(t) if t.galley.text() == "Basic View")));
-}
-
-#[cfg(test)]
-#[test]
-fn w28_global_power_keeps_compact_focus_order_and_never_confirms_the_wrong_row() {
-    let compact = w28_render_home_power(318.0, "perf-armada-profile", true, true, false);
-    assert_eq!(compact.result, (0, true));
-    assert!(compact.readout.bottom() < compact.chosen.top());
-    let idle = w28_render_home_power(509.2, "perf-profile-scope", true, true, false);
-    assert_eq!(idle.result, (0, false), "confirming scope cannot open or cycle a preset");
-    assert!(idle.readout.top() > 595.0, "the read-only scope trails the real selector on wide Home");
-    let inactive = w28_render_home_power(509.2, "perf-armada-profile", true, false, false);
-    assert_eq!(inactive.result, (0, false), "inactive/clipped input does not reach the receiver");
 }
 
 fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::State) {
@@ -2279,6 +2278,9 @@ mod tests {
         state.playing = game;
         let mut drawer = qa::QuickAccess::new(0.0, qa::Section::Performance);
         let mut panel = Panel::default();
+        panel.armada_telemetry = Some(ArmadaPowerTelemetry {
+            profile: Some(ArmadaPowerProfile::Balanced), ..Default::default()
+        });
         let global = panel.store.global.clone();
         let mut focus = Focus::default();
         let tab = qa::SteamRailTab::Performance.tab_id();
@@ -2330,12 +2332,12 @@ mod tests {
                 assert_eq!(focus.current, Some(expected));
                 let saved = focus.current;
                 let mut previous_bottom = battery.bottom();
-                for id in [toggle, power, qa_id("perf-profile-overlay")] {
+                for id in [qa_id("perf-profile-overlay"), toggle, power] {
                     focus.current = Some(id);
                     let (r, place) = focus.focused().expect("real registered row, not its clipped response");
                     assert_eq!(place, Place::Page);
                     assert!(r.top() >= previous_bottom - 0.01);
-                    if id != qa_id("perf-profile-overlay") { assert!(viewport.contains_rect(r), "{r:?} outside {viewport:?}"); }
+                    assert!(r.intersects(viewport) || id == power, "{r:?} outside {viewport:?}");
                     previous_bottom = r.bottom();
                 }
                 focus.current = saved;
@@ -2346,10 +2348,56 @@ mod tests {
         assert!(panel.store.per_game[&553420].enabled);
         assert!(panel.store.per_game[&553420].profile.armada_power_profile.is_some());
         assert_ne!(panel.store.per_game[&553420].profile.armada_power_profile, global.armada_power_profile);
-        for (steam, demo, edit, running) in [(true,false,None,None), (true,true,game,game),
-            (true,false,game,None), (false,false,game,game), (true,false,game,Some(42))] {
-            assert!(!steam_running_power_first(steam, demo, edit, running));
+    }
+
+    #[test]
+    fn w06_performance_fps_track_never_invents_backend_values() {
+        let limits = finite_fps_limits();
+        assert!(!limits.contains(&FpsLimit::Off));
+        assert_eq!(limits.last(), Some(&FpsLimit::Fps120));
+        assert!(limits.windows(2).all(|pair| pair[0].as_u32() < pair[1].as_u32()));
+        for value in 24..=120 {
+            assert!(limits.contains(&nearest_fps_limit(&limits, value as f32).unwrap()));
         }
+        assert_eq!(nearest_fps_limit(&limits, 24.0), limits.first().copied());
+    }
+
+    #[test]
+    fn w06_performance_dropdown_confirms_actual_controller_option() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 640.0));
+        let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
+            revision: 4, scope: ProfileScope::PerGame(70) };
+        let mut menu = PresetDropdown::default();
+        menu.open_for(owner, 1);
+        for (index, press) in [None, Some(Press::Move(Dir::Down)), Some(Press::A)].into_iter().enumerate() {
+            if let Some(press) = press { menu.input(press); }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                menu.draw(ui, screen, 1.0, ["Eco", "Balanced", "Performance"]);
+            });
+            out.textures_delta.clear();
+            if index < 2 { assert!(menu.is_open()); }
+        }
+        assert!(!menu.is_open());
+        assert_eq!(menu.take_selection(owner), Some(ArmadaPowerProfile::Performance));
+        assert_eq!(menu.take_selection(owner), None);
+    }
+
+    #[test]
+    fn w06_performance_dropdown_cancels_and_rejects_wrong_session() {
+        let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
+            revision: 4, scope: ProfileScope::PerGame(70) };
+        let mut menu = PresetDropdown::default();
+        menu.open_for(owner, 1);
+        menu.selection = Some((owner, 2));
+        assert_eq!(menu.take_selection(PresetOwner { revision: 5, ..owner }), None);
+        assert_eq!(menu.take_selection(owner), None);
+        menu.selection = Some((owner, 2));
+        assert_eq!(menu.take_selection(owner), Some(ArmadaPowerProfile::Performance));
+        menu.selection = Some((owner, 2));
+        menu.dismiss();
+        assert_eq!(menu.take_selection(owner), None);
     }
 
     #[test]
