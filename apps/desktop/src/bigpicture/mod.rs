@@ -195,6 +195,8 @@ pub(crate) enum Page {
     /// A conversation with a friend.
     Group(GroupChatId),
     Chat(ChatTarget),
+    /// Private, authenticated voice-control page. Navigation does not initiate a call.
+    Voice(model::voice::VoiceSessionScope, steam_ui::VoiceRoute),
     Support(SteamId, Option<AppId>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Broadcasts(SteamId, Option<u64>),
@@ -1121,6 +1123,7 @@ impl BigPicture {
             || matches!(event, client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)
                 | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::LoginCancelled)
         {
+            input::reset_voice_ptt();
             self.support_pending = None;
             self.store_handoff = None;
             self.market_requested = None;
@@ -1197,6 +1200,7 @@ impl BigPicture {
         collections::reset(self);
         // The model is applied before on_event. Logout and failed login reset its id to zero.
         self.asked.clear();
+        input::reset_voice_ptt();
         // Profile drafts, picker state and deferred saves belong to the old login.
         self.profile = Default::default();
         self.query.clear();
@@ -1341,6 +1345,9 @@ impl BigPicture {
     }
 
     pub fn feed_input(&mut self, raw: &mut egui::RawInput) {
+        // Only observe focus loss on an already delivered root input event;
+        // J5 owns real PTT key edges. No global key monitoring here.
+        input::voice_focus_guard(raw);
         for (key, modifiers) in self.modal_keys.drain(..) {
             for pressed in [true, false] {
                 raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
@@ -1356,6 +1363,7 @@ impl BigPicture {
     }
 
     pub fn leave(&mut self, ctx: &egui::Context) {
+        input::reset_voice_ptt();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::odin_sway::nested::invalidate(true);
         self.qam_return_section = None;
@@ -1710,6 +1718,42 @@ impl BigPicture {
             && !self.launch_dialog && self.menu.is_none() && self.quick_access.is_none()
         {
             self.open(Page::Embedded("screenshots".into(), Some(app_id.to_string())), now);
+        }
+    }
+
+    /// Enter voice UI only from a current authenticated session.
+    /// Back from a header visit returns to the exact previous focus cell.
+    fn open_voice(&mut self, state: &client::State, route: steam_ui::VoiceRoute, now: f64, header: bool) -> bool {
+        let Some(scope) = steam_ui::voice_session(state) else { return false; };
+        if !steam_ui::voice_route_available(state, route) { return false; }
+        let page = Page::Voice(scope, route);
+        if self.page() == page { return true; }
+        if self.stack.len() >= 2 && self.stack[self.stack.len()-2] == page
+            && matches!(self.page(), Page::Voice(..))
+        {
+            self.back(now);
+            return true;
+        }
+        let origin = self.page().key();
+        self.open(page, now);
+        if header {
+            self.memory.insert(origin, steam_ui::chrome::top_voice_id());
+        }
+        true
+    }
+
+    /// A lost or replaced connection invalidates voice routes even when the
+    /// Steam account is unchanged. Return to the existing origin, never to a
+    /// cached peer/call confirmation from a previous login.
+    fn sync_voice_routes(&mut self, state: &client::State, now: f64) {
+        let current = steam_ui::voice_session(state);
+        let invalid = self.stack.iter().position(|page| {
+            matches!(page, Page::Voice(scope, _) if Some(*scope) != current)
+        });
+        if let Some(index) = invalid {
+            input::reset_voice_ptt();
+            self.stack.truncate(index);
+            self.arrive(now, -1.0);
         }
     }
 
@@ -3124,8 +3168,10 @@ impl BigPicture {
 
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         self.bind_chat_account_with_notice(app.state.steam_id, actions);
-        self.drafts.select(self.stack.last().and_then(Page::chat_target));
         let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        self.sync_voice_routes(&app.state, now);
+        self.drafts.select(self.stack.last().and_then(Page::chat_target));
         self.poll_clock_sync(&ctx);
         let (reduced_motion, _, _) = {
             let acc = self.settings.ensure_accessibility_loaded();
@@ -3147,7 +3193,6 @@ impl BigPicture {
         let screen = ui.max_rect();
         let picture_scale = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
         let s = self.launcher_page_scale(picture_scale);
-        let now = ctx.input(|i| i.time);
         self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
         self.level_hud.observe(&self.sys_status, now, self.quick_access.is_some());
         if !self.launch_dialog && !conflict_open && !activate_open && !pin_open && exit_shortcut(&ctx) {
@@ -4665,6 +4710,23 @@ impl BigPicture {
         }
         rx = av.left() - cluster_gap;
 
+        // The non-Steam skin shares the same scoped, navigation-only badge.
+        if !f.app.demo && let Some(link) = steam_ui::voice_header_link(&f.app.state) {
+            let rect = Rect::from_center_size(pos2(rx - 22.0 * s, bar.center().y), vec2(44.0 * s, 44.0 * s));
+            let id = steam_ui::chrome::top_voice_id();
+            p.text(rect.center(), Align2::CENTER_CENTER, icons::USERS, w::font(24.0*s), t.text);
+            if link.incoming { p.circle_filled(rect.right_top() + vec2(-7.0, 7.0)*s, 3.0*s, t.accent); }
+            if ui.is_enabled() && steam_ui::chrome::voice_bar_interactive(self, ui, &self.page()) {
+                let hit = self.focus.item(ui, id, rect, screen, Place::Bar);
+                if let Some(response) = &hit.response {
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, link.label()));
+                }
+                if hit.focused { self.focus.ring_around(rect, 4.0*s); }
+                if hit.activated { self.open_voice(&f.app.state, link.route, f.now, true); }
+            }
+            rx = rect.left() - cluster_gap;
+        }
+
         // Quick Access button (`⋯`, controller-focusable).
         let qa_r = Rect::from_center_size(pos2(rx - 22.0 * s, bar.center().y), vec2(44.0 * s, 44.0 * s));
         let qa_hit = self.focus.item(ui, top_qa_id(), qa_r, screen, Place::Bar);
@@ -5953,6 +6015,7 @@ fn is_bar_id(id: Id) -> bool {
         || id == top_search_id()
         || id == top_download_id()
         || id == top_settings_id()
+        || id == steam_ui::chrome::top_voice_id()
         || id == clock_sync_now_id()
 }
 
@@ -8966,6 +9029,9 @@ mod qa_state {
     }
     pub(super) fn may_capture(bp:&BigPicture)->bool {
         let fallback=Page::Tab(bp.tab);let page=bp.stack.last().unwrap_or(&fallback);
+        // Voice pages contain private participant names and consent state.
+        // Even a partially visible overlay must not sample their paint labels.
+        if matches!(page, Page::Voice(..)) { return false; }
         let m=modal(bp,page);
         !matches!(m,Some("pin_modal"|"activate_product"|"osk"|"shortcut_picker"|"cloud_conflict")) &&
             (public_screen(page) || matches!(m,Some("quick_access"|"left_menu")))
@@ -9999,6 +10065,7 @@ mod qa_state {
             Page::ProfileEdit => "ProfileEdit",
             Page::Group(..) => "Group",
             Page::Chat(..) => "Chat",
+            Page::Voice(..) => "Voice",
             Page::Support(..) => "Support",
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Page::Broadcasts(..) => "Broadcasts",
@@ -10010,4 +10077,45 @@ mod qa_state {
         }
     }
     pub(super) fn safe_title(s:&str)->Option<String>{qa_text::label(s,120)}
+}
+
+
+#[cfg(test)]
+mod w08_voice_navigation_tests {
+    use super::*;
+    use model::voice::VoiceSessionScope;
+    use steam_ui::VoiceRoute;
+
+    fn online() -> client::State {
+        let mut state = client::State::default();
+        state.steam_id = model::account_to_steam_id(6);
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedIn;
+        state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id, epoch: 1 });
+        state
+    }
+
+    #[test]
+    fn w08_voice_navigation_header_returns_to_origin_and_stale_scope_closes() {
+        let mut bp = BigPicture::default();
+        let mut state = online();
+        bp.tab = Tab::Library;
+        let header = steam_ui::chrome::top_voice_id();
+        bp.focus.current = Some(header);
+        assert!(bp.open_voice(&state, VoiceRoute::Friends(None), 1.0, true));
+        assert_eq!(bp.page(), Page::Voice(state.voice_session_scope.unwrap(), VoiceRoute::Friends(None)));
+        assert_eq!(bp.stack.len(), 1);
+        assert!(bp.open_voice(&state, VoiceRoute::Friends(None), 1.1, true));
+        assert_eq!(bp.stack.len(), 1);
+        bp.back(2.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        assert_eq!(bp.focus.current, Some(header));
+        assert!(bp.open_voice(&state, VoiceRoute::Friends(None), 3.0, true));
+        state.voice_session_scope.as_mut().unwrap().epoch += 1;
+        bp.sync_voice_routes(&state, 4.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        assert_eq!(bp.focus.current, Some(header));
+        state.voice_session_scope = None;
+        assert!(!bp.open_voice(&state, VoiceRoute::Friends(None), 5.0, true));
+    }
 }

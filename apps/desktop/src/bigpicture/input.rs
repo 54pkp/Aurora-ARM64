@@ -18,6 +18,19 @@ use std::time::{Duration, Instant};
 
 use super::focus::Dir;
 
+/// Stop held PTT on a lost root focus or retired session. The key edge
+/// acquisition itself belongs to J5, using only real Aurora root events.
+pub(super) fn reset_voice_ptt() {
+    #[cfg(target_os = "linux")]
+    client::voice::ptt::reset();
+}
+
+pub(super) fn voice_focus_guard(raw: &egui::RawInput) {
+    if !raw.focused || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) {
+        reset_voice_ptt();
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use crate::odin_resume::{Input, InputStamp};
 
@@ -156,6 +169,7 @@ impl super::BigPicture {
     }
 
     fn discard_root_input(&mut self) {
+        reset_voice_ptt();
         drop(self.quick_access.take());
         self.menu = None;
         self.guide_chord_sheet = false;

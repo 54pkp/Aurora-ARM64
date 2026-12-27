@@ -63,6 +63,10 @@ pub(crate) fn top_bell_id() -> Id {
     Id::unique("bp-top-bell")
 }
 
+pub(crate) fn top_voice_id() -> Id {
+    Id::unique("bp-top-voice")
+}
+
 pub(crate) fn top_avatar_id() -> Id {
     Id::unique("bp-top-avatar")
 }
@@ -283,6 +287,7 @@ impl SteamHeaderGroup {
             | Page::Friend(_)
             | Page::Group(_)
             | Page::Chat(_)
+            | Page::Voice(..)
             | Page::Install(_) => Self::ScrollFade { left: Native },
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Page::CancelDownload(..) => Self::ScrollFade { left: Native },
@@ -373,6 +378,11 @@ fn properties_subsheet_open(bp: &BigPicture, ui: &Ui, page: &Page) -> bool {
     } else {
         false
     }
+}
+
+pub(in crate::bigpicture) fn voice_bar_interactive(bp: &BigPicture, ui: &Ui, page: &Page) -> bool {
+    ui.is_enabled() && active_overlay_kind(bp, ui, page) == SteamOverlayKind::None
+        && !bp.is_lock_screen_active()
 }
 
 fn active_overlay_kind(bp: &BigPicture, ui: &Ui, page: &Page) -> SteamOverlayKind {
@@ -1054,8 +1064,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let support = signed_in && (f.app.state.notifications.as_ref().is_some_and(|ns|
         ns.items.iter().any(|n| !n.read && n.kind == 11 && n.ticket.is_some()))
         || f.app.state.profiles.get(&owner).is_some_and(|p| p.steam_id == owner && p.vac_banned));
-    let party = signed_in && f.app.state.chat_groups.values().any(|g| g.rooms.iter().any(|r|
-        r.voice_allowed && r.members_in_voice.contains(&(owner as u32))));
+    let voice_link = (!f.app.demo).then(|| super::voice_header_link(&f.app.state)).flatten();
+    // Do not use a stale group membership as an actual local call. The
+    // authenticated voice session and call generation determine the badge.
+    let party = voice_link.is_some();
     // Odin only has a manual updater; do not translate "not checked" or ordinary
     // game/plugin downloads into a client update. A measured critical alert is real.
     #[cfg(all(target_os="linux", target_arch="aarch64"))]
@@ -1080,6 +1092,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut dl_focused = false;
     let mut bell_focused = false;
     let mut avatar_focused = false;
+    let mut voice_focused = None;
     if interactive {
         if layout.live.is_some_and(|cells| matches!(cells.left, Re5Left::Icon | Re5Left::Expanded)) {
         let search_hit = top_search_hit(&mut bp.focus, ui, layout.search_rect, screen);
@@ -1136,6 +1149,23 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
 
         }
+        if let Some(link) = voice_link
+            && bp.page() == route_page && voice_bar_interactive(bp, ui, &route_page)
+            && let Some(rect) = layout.live.and_then(|cells| cells.party)
+        {
+            let visible = rect.intersect(layout.bar_rect).intersect(ui.clip_rect());
+            if visible.is_positive() && primitives::rect_is_finite(visible) {
+                let id = top_voice_id();
+                let hit = bp.focus.item(ui, id, visible, screen, Place::Bar);
+                if let Some(response) = &hit.response {
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, link.label()));
+                    super::super::qa_state::record_focus_label(id, visible, link.label());
+                }
+                if hit.focused { bp.focus.hide_ring(); voice_focused = Some(visible); }
+                if hit.activated { bp.open_voice(&f.app.state, link.route, f.now, true); }
+            }
+        }
+
         // An anonymous avatar is a status icon, not a dead-end profile button.
         if f.app.state.steam_id != 0 {
             let hit = bp.focus.item(ui, top_avatar_id(), layout.avatar_rect, screen, Place::Bar);
@@ -1190,7 +1220,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
 
     let focus_in_bar =
         !suppressed && (search_active || gear_focused || dl_focused || bell_focused
-            || avatar_focused || status_focus.is_some());
+            || avatar_focused || status_focus.is_some() || voice_focused.is_some());
     let raw_bg_opacity = if focus_in_bar {
         1.0
     } else {
@@ -1322,7 +1352,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, None);
-    if let Some(rect) = status_focus.filter(|_| !suppressed && page == route_page) {
+    if let Some(rect) = status_focus.or(voice_focused).filter(|_| !suppressed && page == route_page) {
         let inset = (paint_layout.status_unit * 2.0).min(rect.width().min(rect.height()) * 0.15);
         p.with_clip_rect(rect).rect_stroke(
             rect.shrink(inset),
@@ -1330,6 +1360,13 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             Stroke::new(paint_layout.status_unit.max(1.0), SpPalette::HIGH_EMPHASIS),
             StrokeKind::Inside,
         );
+    }
+    if voice_link.is_some_and(|l| l.incoming)
+        && let Some(r) = paint_layout.live.and_then(|c| c.party)
+    {
+        // Static, non-identifying incoming marker. No caller name or avatar.
+        p.circle_filled(r.right_top() + vec2(-5.0, 5.0)*paint_layout.status_unit,
+            2.5*paint_layout.status_unit, SpPalette::BATTERY_LOW_YELLOW);
     }
     if let Some(r) = paint_layout.live.and_then(|c| c.chat) {
         let side = (24.0 * paint_layout.status_unit).min(r.height()).min(r.width());
@@ -3734,6 +3771,7 @@ mod tests {
             (Page::Friend(2), ScrollFade { left: Native }),
             (Page::Group(3), ScrollFade { left: Native }),
             (Page::Chat(ChatTarget::Friend(2)), ScrollFade { left: Native }),
+            (Page::Voice(model::voice::VoiceSessionScope { account: 1, epoch: 1 }, crate::bigpicture::steam_ui::VoiceRoute::Friends(None)), ScrollFade { left: Native }),
             (Page::Install(570), ScrollFade { left: Native }),
             // Group B: OpaqueBlack (`rn`)
             (Page::Tab(Tab::Store), OpaqueBlack { left: Native }),
