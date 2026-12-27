@@ -1320,6 +1320,9 @@ struct Preview {
     document: LayoutDocument,
     native: usize,
     rows: Vec<(&'static str, Vec<Option<String>>)>,
+    legacy: BTreeMap<client::Control, Vec<client::Output>>,
+    controller_type: String,
+    action_sets: Vec<client::ActionSetSummary>,
 }
 
 fn scoped_items(root: &Path, scope: Visit) -> Reply {
@@ -1332,7 +1335,9 @@ impl Preview {
     fn new(document: LayoutDocument) -> Self {
         let native = document.native_actions().len();
         let mut rows = Vec::new();
-        for (control, outputs) in document.legacy_map().0 {
+        let legacy = document.legacy_map().0;
+        let (controller_type,action_sets) = client::parse_vdf_summary(&document.write());
+        for (&control, outputs) in &legacy {
             for part in outputs.chunks(4) {
                 let values = part.iter().map(|output| match output {
                     client::Output::Native(..) => None,
@@ -1341,7 +1346,7 @@ impl Preview {
                 rows.push((control.name(), values));
             }
         }
-        Self { document, native, rows }
+        Self { document, native, rows, legacy, controller_type, action_sets }
     }
 }
 
@@ -1396,6 +1401,10 @@ pub(in crate::bigpicture) struct Picker {
     gap4_touch_source: Option<GameControllerLayout>,
     gap4_touch_return: Option<Gap4Touch>,
     gap4_touch_failed: bool,
+    calibration_visit: Option<CalibrationVisit>,
+    calibration_opener: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
+    calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
+    summary_set: usize,
 }
 
 const FACE_KEYS: [client::Control; 4] = [client::Control::A, client::Control::B, client::Control::X, client::Control::Y];
@@ -1498,6 +1507,7 @@ impl Picker {
     }
 
     fn switch(&mut self, view: View) {
+        if view != View::Calibration { self.calibration_visit = None; }
         if view == View::R5(R5Page::Menu) && !matches!(self.view, View::R5(_)) {
             self.gap9_menu_row = 0;
         }
@@ -1519,6 +1529,7 @@ impl Picker {
         }
         self.displayed = None;
         self.displayed_request = None;
+        if let Some(c) = self.calibration_visit.as_mut() { c.invalidate(); }
         if matches!(self.view, View::Confirm | View::Keep(_) | View::Verified)
             || (self.view == View::Loading && self.verifying)
         {
@@ -1623,7 +1634,12 @@ impl Picker {
             self.return_template = Some(template);
             return true;
         }
-        if self.view == View::Templates || self.view == View::Calibration {
+        if self.view == View::Calibration {
+            self.calibration_restore = self.calibration_opener.take();
+            self.switch(View::Browse);
+            return true;
+        }
+        if self.view == View::Templates {
             self.switch(View::Browse);
             return true;
         }
@@ -1716,6 +1732,7 @@ impl Picker {
         if !verifying {
             self.document = None;
             self.notice = None;
+            self.summary_set = 0;
         }
         let Some(entry) = self.selection.preview.as_ref() else { return };
         let choice = entry.choice.clone();
@@ -2005,132 +2022,348 @@ fn calibrated_controller_scale(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: 
     )
 }
 
-/// Directly callable 1:1 SteamOS Controller Calibration page (`LInputs` / `RInputs`)
-/// backed by `controller_calibration_paint::paint_calibration_page` and dynamic
-/// `GlyphFamily` footer prompts. Exported `pub(crate)` for `screens.rs` (`SH-5`)
-/// and live-called from `controller_layout.rs` (`View::Calibration`).
-pub(crate) fn draw_steam_calibration_page(
-    bp: &mut BigPicture,
-    ui: &Ui,
-    f: &Frame,
-    top: f32,
-    id: AppId,
-    values: Option<client::PadCalibration>,
+// Passive controller samples are visit-local. A model calibration key is not
+// an instance ID; never apply across an unplug, duplicate key or owner change.
+const CAL_BACKEND_MAX: u16 = 16_384;
+const CAL_SAMPLE_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CalDevice {
+    id: String, name: String, backend: &'static str, vendor: u16, product: u16,
+    slot: Option<usize>, transport: client::ConnectionKind, key: String,
+}
+
+impl CalDevice {
+    fn from_pad(p: &client::DetectedController) -> Option<Self> {
+        if !matches!(p.backend, "SDL3" | "XInput" | "evdev" | "js") || p.id.is_empty() {
+            return None;
+        }
+        let key = client::pads::device_calibration_key(p.vendor_id, p.product_id, &p.name);
+        if key.is_empty() { return None; }
+        Some(Self { id: p.id.clone(), name: p.name.clone(), backend: p.backend, vendor: p.vendor_id,
+            product: p.product_id, slot: p.slot, transport: p.connection, key })
+    }
+}
+
+#[derive(Clone)]
+struct CalPad {
+    device: CalDevice,
+    axes: [f32; 4],
+}
+
+impl CalPad {
+    fn stick(&self, side: cal_paint::StickCalibrationSide) -> Option<(f32, f32)> {
+        let i = (side == cal_paint::StickCalibrationSide::Right) as usize * 2;
+        let (x,y) = (self.axes[i], self.axes[i+1]);
+        // Client axes use Y-up; the painter uses screen coordinates (Y-down).
+        (x.is_finite() && y.is_finite() && x.abs() <= 1.0 && y.abs() <= 1.0).then_some((x,-y))
+    }
+}
+
+#[derive(Default)]
+struct CalFeed {
+    at: Option<std::time::Instant>,
+    pads: Vec<CalPad>,
+    all_keys: Vec<String>,
+    bound: Option<CalDevice>,
+    lost: bool,
+}
+
+impl CalFeed {
+    fn ingest(&mut self, next: &client::DetectionSnapshot, now: std::time::Instant) {
+        self.at = Some(now);
+        self.all_keys = next.controllers.iter().map(|p|
+            client::pads::device_calibration_key(p.vendor_id,p.product_id,&p.name)).collect();
+        self.pads = next.controllers.iter().filter_map(|p| Some(CalPad {
+            device: CalDevice::from_pad(p)?,
+            axes: [p.live.raw_lx,p.live.raw_ly,p.live.raw_rx,p.live.raw_ry],
+        })).collect();
+        self.pads.sort_by(|a,b| a.device.id.cmp(&b.device.id));
+        if let Some(bound) = &self.bound
+            && self.pads.iter().filter(|p| &p.device == bound).count() != 1
+        { self.lost = true; }
+    }
+    fn fresh(&self, now: std::time::Instant) -> bool {
+        self.at.is_some_and(|at| now.checked_duration_since(at).is_some_and(|age| age <= CAL_SAMPLE_MAX_AGE))
+    }
+    fn resolve(&self, d: &CalDevice, now: std::time::Instant) -> Option<&CalPad> {
+        if !self.fresh(now) || self.lost || self.bound.as_ref() != Some(d) { return None; }
+        let mut matches = self.pads.iter().filter(|p| &p.device == d);
+        let pad = matches.next()?;
+        matches.next().is_none().then_some(pad)
+    }
+    fn unique_key(&self, d: &CalDevice) -> bool {
+        self.all_keys.iter().filter(|k| *k == &d.key).count() == 1
+    }
+    fn retire(&mut self) { self.bound = None; self.lost = true; }
+}
+
+#[derive(Clone)]
+struct CalDraft {
+    device: CalDevice,
+    base: client::PadCalibration,
+    raw: [u16; 2],
+}
+
+impl CalDraft {
+    fn new(device: CalDevice, base: client::PadCalibration) -> Self {
+        Self { device, base, raw: [cal_paint::calibration_deadzone_raw_from_fraction(base.left_deadzone),
+            cal_paint::calibration_deadzone_raw_from_fraction(base.right_deadzone)] }
+    }
+    fn baseline(&self) -> [u16;2] {
+        [cal_paint::calibration_deadzone_raw_from_fraction(self.base.left_deadzone),
+         cal_paint::calibration_deadzone_raw_from_fraction(self.base.right_deadzone)]
+    }
+    fn dirty(&self) -> bool { self.raw != self.baseline() }
+    fn next_settings(&self, current: &client::ControllerSettings) -> Option<client::ControllerSettings> {
+        if current.calibration_for(&self.device.key) != self.base || !self.dirty()
+            || self.raw.iter().any(|&x| x > CAL_BACKEND_MAX)
+        { return None; }
+        let mut next = current.clone();
+        let mut cal = self.base;
+        let old = self.baseline();
+        if self.raw[0] != old[0] { cal.left_deadzone = f32::from(self.raw[0]) / 32768.0; }
+        if self.raw[1] != old[1] { cal.right_deadzone = f32::from(self.raw[1]) / 32768.0; }
+        next.set_device_calibration(self.device.key.clone(), cal);
+        Some(next)
+    }
+}
+
+struct CalibrationVisit {
+    scope: Visit,
+    epoch: u64,
+    side: cal_paint::StickCalibrationSide,
+    feed: std::sync::Arc<Mutex<CalFeed>>,
+    _subscription: Box<dyn Send + Sync>,
+    auto_bind: bool,
+    draft: Option<CalDraft>,
+    failed: bool,
+}
+
+impl CalibrationVisit {
+    fn new(scope: Visit, epoch: u64, ctx: &egui::Context) -> Self {
+        let feed = std::sync::Arc::new(Mutex::new(CalFeed::default()));
+        let data = feed.clone();
+        let ctx = ctx.clone();
+        let guard = Box::new(client::DetectionSnapshot::observe_inputs(move |next| {
+            data.lock().unwrap_or_else(|e| e.into_inner()).ingest(next, std::time::Instant::now());
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }));
+        Self { scope, epoch, side: cal_paint::StickCalibrationSide::Left, feed,
+            _subscription: guard, auto_bind: true, draft: None, failed: false }
+    }
+    fn invalidate(&mut self) {
+        self.feed.lock().unwrap_or_else(|e| e.into_inner()).retire();
+        self.draft = None;
+        self.auto_bind = false;
+        self.failed = false;
+    }
+    fn select(&mut self, d: &CalDevice) {
+        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        if !feed.fresh(std::time::Instant::now()) || feed.pads.iter().filter(|p| &p.device == d).count() != 1 {
+            return;
+        }
+        feed.bound = Some(d.clone());
+        feed.lost = false;
+        if self.draft.as_ref().is_some_and(|old| old.device == *d) { return; }
+        self.draft = Some(CalDraft::new(d.clone(), client::controller_settings().calibration_for(&d.key)));
+        self.auto_bind = false;
+        self.failed = false;
+    }
+    fn sync(&mut self) -> (Vec<CalPad>, Option<(f32,f32)>, bool) {
+        let (pads, live, writeable, invalidate) = {
+            let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            let pads = if feed.fresh(now) { feed.pads.clone() } else { Vec::new() };
+            let d = self.draft.as_ref();
+            let pad = d.and_then(|d| feed.resolve(&d.device, now));
+            let live = pad.and_then(|p| p.stick(self.side));
+            let writeable = d.is_some_and(|d| live.is_some() && feed.unique_key(&d.device)
+                && client::controller_settings().calibration_for(&d.device.key) == d.base);
+            (pads, live, writeable, d.is_some() && pad.is_none())
+        };
+        if invalidate { self.invalidate(); }
+        if self.auto_bind && self.draft.is_none() && pads.len() == 1 {
+            self.select(&pads[0].device);
+            if self.draft.is_some() { return self.sync(); }
+        }
+        (pads,live,writeable)
+    }
+    fn commit(&mut self, scope: Visit, epoch: u64) -> bool {
+        if self.scope != scope || self.epoch != epoch { return false; }
+        let Some(d) = self.draft.as_mut() else { return false; };
+        // Hold the observer's snapshot lock through the short settings transaction,
+        // so a disconnected/ambiguous instance cannot apply a staged value.
+        let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        if !feed.unique_key(&d.device)
+            || feed.resolve(&d.device, std::time::Instant::now()).and_then(|p| p.stick(self.side)).is_none()
+        { return false; }
+        let Some(next) = d.next_settings(&client::controller_settings()) else { return false; };
+        let expected = next.calibration_for(&d.device.key);
+        client::set_controller_settings(next);
+        if client::controller_settings().calibration_for(&d.device.key) != expected { return false; }
+        *d = CalDraft::new(d.device.clone(), expected);
+        true
+    }
+}
+
+fn cal_status(ui: &Ui, rect: Rect, text: &str, scale: f32) {
+    paint::line(ui.painter(), rect.center(), egui::Align2::CENTER_CENTER, text,
+        w::font_medium(14.0 * scale), egui::Color32::from_rgb(184,188,191), (rect.width()-12.0*scale).max(1.0));
+}
+
+// Keep the official left/right rail and deadzone card; only a fresh bound
+// hardware instance gets a live marker and a staged editable slider.
+#[allow(clippy::too_many_arguments)]
+fn draw_steam_calibration_page(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Visit, epoch: u64,
+    session: Option<&mut CalibrationVisit>, ready: bool, navigation_ready: bool, input: Option<&Input>, wake: Option<InputStamp>,
 ) -> (f32, bool) {
+    use cal_paint::StickCalibrationSide as Side;
+    use crate::bigpicture::focus::Dir;
     let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
     let family = bp.active_glyph_family(bp.pads > 0);
-
-    let state_id = Id::unique(("bp-steam-cal-page-state", id));
-    let seed_left = values.map_or(
-        cal_paint::CALIBRATION_DEFAULT_DEADZONE_RAW,
-        |c| cal_paint::calibration_deadzone_raw_from_fraction(c.left_deadzone),
-    );
-    let seed_right = values.map_or(
-        cal_paint::CALIBRATION_DEFAULT_DEADZONE_RAW,
-        |c| cal_paint::calibration_deadzone_raw_from_fraction(c.right_deadzone),
-    );
-    let (mut side, mut left_raw, mut right_raw) = ui.ctx().data(|d| {
-        d.get_temp::<(cal_paint::StickCalibrationSide, u16, u16)>(state_id)
-            .unwrap_or((cal_paint::StickCalibrationSide::Left, seed_left, seed_right))
-    });
-
-    let layout_probe = cal_paint::CalibrationPageLayout::compute_for_side(view, side, cs);
-    let tab_left_id = Id::unique(("bp-steam-cal-tab", id, 0usize));
-    let tab_right_id = Id::unique(("bp-steam-cal-tab", id, 1usize));
-    let slider_id = Id::unique(("bp-steam-cal-slider", id, side));
-    bp.preferred = bp.preferred.or(Some(tab_left_id));
-
-    let left_hit = bp.focus.item(ui, tab_left_id, layout_probe.tab_rect(0), ui.clip_rect(), Place::Page);
-    let right_hit = bp.focus.item(ui, tab_right_id, layout_probe.tab_rect(1), ui.clip_rect(), Place::Page);
-    let slider_hit = bp.focus.item(ui, slider_id, layout_probe.slider_card, ui.clip_rect(), Place::Page);
-
-    if left_hit.focused || right_hit.focused || slider_hit.focused {
-        bp.focus.hide_ring();
+    let mut session = session;
+    let mut side = session.as_ref().map_or(Side::Left, |s| s.side);
+    let (pads, mut live, mut can_write) = session.as_mut().map_or((Vec::new(),None,false), |s| s.sync());
+    let tab_id = |i| Id::unique(("bp-cal-tab",scope.owner,scope.game,scope.opened,epoch,i));
+    let slider_id = |s| Id::unique(("bp-cal-slider",scope.owner,scope.game,scope.opened,epoch,s));
+    let source_slider = slider_id(side);
+    let dir = bp.focus.last_dir;
+    let horizontal_step = if navigation_ready && can_write && bp.focus.direction_source_id() == Some(source_slider) {
+        match dir { Some(Dir::Left) => -500i32, Some(Dir::Right) => 500, _ => 0 }
+    } else { 0 };
+    if horizontal_step != 0 { bp.focus.redirect_direction(source_slider); }
+    let probe = cal_paint::CalibrationPageLayout::compute_for_side(view,side,cs);
+    bp.preferred = bp.preferred.or(Some(tab_id(0)));
+    let left = bp.focus.item(ui,tab_id(0),probe.tab_rect(0),ui.clip_rect(),Place::Page);
+    let right = bp.focus.item(ui,tab_id(1),probe.tab_rect(1),ui.clip_rect(),Place::Page);
+    if left.focused || left.activated { side = Side::Left; }
+    else if right.focused || right.activated { side = Side::Right; }
+    if let Some(s) = session.as_mut() && s.side != side {
+        s.side = side;
+        let (_,xy,enabled) = s.sync();
+        live = xy;
+        can_write = enabled;
     }
-    if left_hit.activated || left_hit.focused {
-        side = cal_paint::StickCalibrationSide::Left;
-    } else if right_hit.activated || right_hit.focused {
-        side = cal_paint::StickCalibrationSide::Right;
-    }
-
-    let (step_left, step_right, esc_back) = ui.input(|i| {
-        (
-            i.key_pressed(egui::Key::ArrowLeft),
-            i.key_pressed(egui::Key::ArrowRight),
-            i.key_pressed(egui::Key::Escape),
-        )
-    });
-    let active_raw = match side {
-        cal_paint::StickCalibrationSide::Left => &mut left_raw,
-        cal_paint::StickCalibrationSide::Right => &mut right_raw,
-    };
-    if slider_hit.focused {
-        if step_left {
-            *active_raw = active_raw.saturating_sub(500);
-            ui.ctx().request_repaint();
-        } else if step_right {
-            *active_raw = (*active_raw + 500).min(cal_paint::CALIBRATION_SLIDER_MAX_RAW);
-            ui.ctx().request_repaint();
+    let probe = cal_paint::CalibrationPageLayout::compute_for_side(view,side,cs);
+    let slider = slider_id(side);
+    let index = (side == Side::Right) as usize;
+    let mut slider_focused = false;
+    if can_write {
+        // Keep a single actual drag target; D-pad registration gives keyboard
+        // focus/scroll, while the separate drag response edits only the draft.
+        bp.focus.mark_steppable(slider);
+        let hit = bp.focus.item(ui,slider,probe.slider_card,Rect::NOTHING,Place::Page);
+        slider_focused = hit.focused;
+        if let Some(d) = session.as_mut().and_then(|s| s.draft.as_mut()) {
+            if horizontal_step != 0 && source_slider == slider {
+                d.raw[index] = (i32::from(d.raw[index])+horizontal_step).clamp(0,i32::from(CAL_BACKEND_MAX)) as u16;
+            }
+            let drag = ui.interact(probe.slider_card.intersect(ui.clip_rect()),slider.with("drag"),egui::Sense::click_and_drag());
+            if ready && (drag.clicked() || drag.dragged()) && let Some(pos) = drag.interact_pointer_pos() {
+                let inset = 12.0 * cs;
+                let start = probe.slider_card.left()+inset;
+                let track = (probe.slider_card.width()-2.0*inset).max(1.0);
+                let raw = (((pos.x-start)/track).clamp(0.0,1.0)*f32::from(cal_paint::CALIBRATION_SLIDER_MAX_RAW)).round() as u16;
+                d.raw[index] = raw.min(CAL_BACKEND_MAX);
+                bp.focus.current = Some(slider);
+                slider_focused = true;
+                ui.ctx().request_repaint();
+            }
         }
     }
-    let slider_resp = ui.interact(
-        layout_probe.slider_card,
-        slider_id.with("drag"),
-        egui::Sense::click_and_drag(),
-    );
-    if (slider_resp.clicked() || slider_resp.dragged())
-        && let Some(pos) = slider_resp.interact_pointer_pos()
-    {
-        let pad = 12.0 * cs;
-        let track_l = layout_probe.slider_card.left() + pad;
-        let track_w = (layout_probe.slider_card.width() - 2.0 * pad).max(1.0);
-        let frac = ((pos.x - track_l) / track_w).clamp(0.0, 1.0);
-        *active_raw = (frac * f32::from(cal_paint::CALIBRATION_SLIDER_MAX_RAW)).round() as u16;
+    if left.focused || right.focused || slider_focused { bp.focus.hide_ring(); }
+    let raw = session.as_ref().and_then(|s| s.draft.as_ref()).map_or(0,|d| d.raw[index]);
+    let title = if side==Side::Left { t!("Left Joystick Deadzone") } else { t!("Right Joystick Deadzone") };
+    let instruction = if can_write { t!("Adjust the deadzone, then save. Back discards unsaved changes.") }
+        else { t!("Select an available controller with a unique calibration profile.") };
+    let (layout,gauge) = cal_paint::paint_calibration_page(ui.painter(),view,cs,t!("Calibration & Advanced Settings"),
+        side,left.focused||right.focused,slider_focused,&[t!("Left Stick"),t!("Right Stick")],
+        raw,live.unwrap_or((0.0,0.0)),title,instruction);
+    if live.is_none() {
+        // Shared painter has no Option<axis> input; erase its neutral placeholder
+        // and restore measured rings. A disconnected sample is never centered.
+        let p = ui.painter().with_clip_rect(gauge.stage.intersect(ui.clip_rect()));
+        let r = gauge.dot_radius + 1.5*gauge.scale;
+        p.circle_filled(gauge.center,r,cal_paint::CALIBRATION_OUTER_FILL);
+        let inner = gauge.inner_radius(raw);
+        if inner > 0.5 {
+            if inner > r {
+                p.circle_filled(gauge.center,r,cal_paint::CALIBRATION_INNER_FILL);
+            } else {
+                p.circle_filled(gauge.center,inner,cal_paint::CALIBRATION_INNER_FILL);
+                p.circle_stroke(gauge.center,(inner-1.5*gauge.scale).max(0.5),
+                    egui::Stroke::new((2.0*gauge.scale).clamp(1.5,3.0),cal_paint::CALIBRATION_INNER_STROKE));
+            }
+        }
+        let msg = Rect::from_center_size(gauge.center + vec2(0.0,gauge.outer_radius+19.0*cs),
+            vec2((gauge.stage.width()-10.0*cs).max(1.0),30.0*cs));
+        cal_status(ui,msg,t!("No live stick sample"),cs);
+    }
+    if !can_write {
+        ui.painter().rect_filled(layout.slider_card,CornerRadius::same(4),
+            egui::Color32::from_rgba_unmultiplied(14,20,27,118));
+        let unavailable = session.as_ref().and_then(|s| s.draft.as_ref()).is_none();
+        if unavailable {
+            let r = Rect::from_min_max(pos2(layout.slider_card.right()-132.0*cs,layout.slider_card.top()+8.0*cs),
+                pos2(layout.slider_card.right()-10.0*cs,layout.slider_card.top()+36.0*cs));
+            ui.painter().rect_filled(r,CornerRadius::ZERO,egui::Color32::from_rgb(28,31,37));
+            cal_status(ui,r,t!("Unavailable"),cs);
+        }
+    }
+    // One explicit selector and one save control outside the original slider.
+    // The selector changes only the inspected instance, never its configuration.
+    let action = |y:f32| Rect::from_min_size(pos2(layout.slider_card.left(),y),
+        vec2(layout.slider_card.width(),48.0*cs));
+    let select_rect = action(layout.slider_card.bottom()+12.0*cs);
+    let select_id = Id::unique(("bp-cal-device",scope.owner,scope.game,scope.opened,epoch));
+    let current = session.as_ref().and_then(|s| s.draft.as_ref()).and_then(|d|
+        pads.iter().position(|p| p.device == d.device));
+    let current_label = current.map_or_else(||t!("Select controller").to_owned(),|i|
+        format!("{} ({}/{})",pads[i].device.name,i+1,pads.len()));
+    let can_select = session.is_some() && !pads.is_empty();
+    let pick = can_select.then(|| bp.focus.item(ui,select_id,select_rect,ui.clip_rect(),Place::Page));
+    let state = if !can_select { cfg_paint::ControlVisualState::Disabled }
+        else if pick.as_ref().is_some_and(|h| h.focused) { bp.focus.hide_ring();cfg_paint::ControlVisualState::Focused }
+        else { cfg_paint::ControlVisualState::Normal };
+    let ink = cfg_paint::paint_control_plate(ui.painter(),select_rect,state,cs);
+    paint::line(ui.painter(),select_rect.center(),egui::Align2::CENTER_CENTER,&current_label,
+        w::font_semibold(16.0*cs),ink,(select_rect.width()-20.0*cs).max(1.0));
+    if ready && pick.is_some_and(|h| h.activated) && let Some(s) = session.as_mut() {
+        let next = current.map_or(0,|i|(i+1)%pads.len());
+        s.select(&pads[next].device);
+        ui.ctx().request_repaint();
+        return (view.height().max(f.view.height()),false);
+    }
+    let save_rect = action(select_rect.bottom()+6.0*cs);
+    let dirty = can_write && session.as_ref().and_then(|s| s.draft.as_ref()).is_some_and(CalDraft::dirty);
+    let save_id = Id::unique(("bp-cal-save",scope.owner,scope.game,scope.opened,epoch));
+    let save_hit = dirty.then(||bp.focus.item(ui,save_id,save_rect,ui.clip_rect(),Place::Page));
+    let save_state = if !dirty { cfg_paint::ControlVisualState::Disabled }
+        else if save_hit.as_ref().is_some_and(|h| h.focused) { bp.focus.hide_ring();cfg_paint::ControlVisualState::Focused }
+        else {cfg_paint::ControlVisualState::Normal};
+    let ink = cfg_paint::paint_control_plate(ui.painter(),save_rect,save_state,cs);
+    paint::line(ui.painter(),save_rect.center(),egui::Align2::CENTER_CENTER,t!("Save"),
+        w::font_semibold(16.0*cs),ink,(save_rect.width()-20.0*cs).max(1.0));
+    let esc_back = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if ready && !esc_back && save_hit.is_some_and(|h|h.activated) && let Some(s) = session.as_mut() {
+        let mut apply = || s.commit(scope,epoch);
+        let ok = match (input,wake) {
+            (Some(source),Some(stamp)) => source.if_current(stamp,apply).unwrap_or(false),
+            (None,None) => apply(), _ => false,
+        };
+        s.failed = !ok;
         ui.ctx().request_repaint();
     }
-
-    let deadzone_raw = *active_raw;
-    let rail_focused = left_hit.focused || right_hit.focused;
-    let slider_focused = slider_hit.focused;
-    let tab_labels = [t!("Left Stick"), t!("Right Stick")];
-    let (slider_title, slider_desc) = match side {
-        cal_paint::StickCalibrationSide::Left => (
-            t!("Left Joystick Deadzone"),
-            t!("Adjust the deadzone radius for the left thumbstick."),
-        ),
-        cal_paint::StickCalibrationSide::Right => (
-            t!("Right Joystick Deadzone"),
-            t!("Adjust the deadzone radius for the right thumbstick."),
-        ),
-    };
-    let header_title = t!("Calibration & Advanced Settings");
-    let (cal_layout, _gauge) = cal_paint::paint_calibration_page(
-        ui.painter(),
-        view,
-        cs,
-        header_title,
-        side,
-        rail_focused,
-        slider_focused,
-        &tab_labels,
-        deadzone_raw,
-        (0.0, 0.0),
-        slider_title,
-        slider_desc,
-    );
-    cal_paint::paint_calibration_footer_prompts(
-        ui.painter(),
-        cal_layout.view,
-        cs,
-        family,
-        t!("Menu"),
-        t!("Select"),
-        t!("Back"),
-    );
-
-    ui.ctx().data_mut(|d| d.insert_temp(state_id, (side, left_raw, right_raw)));
-    (view.height().max(f.view.height()), esc_back)
+    if session.as_ref().is_some_and(|s|s.failed) {
+        cal_status(ui,action(save_rect.bottom()+4.0*cs),t!("Settings or controller changed. Reopen the calibration."),cs);
+    } else {
+        cal_status(ui,action(save_rect.bottom()+4.0*cs),t!("Supported deadzone: 0–16384. Back discards unsaved changes."),cs);
+    }
+    cal_paint::paint_calibration_footer_prompts(ui.painter(),layout.view,cs,family,t!("Menu"),t!("Select"),t!("Back"));
+    (view.height().max(f.view.height()),esc_back)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2237,6 +2470,9 @@ fn draw_steam_configurator_editor(
                 restore_template_focus(bp, row_key(tag, idx));
             }
         }
+    }
+    if let Some((tab,idx)) = picker.calibration_restore.take() && tab == active_tab {
+        restore_template_focus(bp,row_key("act",idx));
     }
     let paint_binding_glyph = |bp: &mut BigPicture,
                                    y: &mut f32,
@@ -2463,6 +2699,7 @@ fn draw_steam_configurator_editor(
                 let _ = paint_binding_icon(bp, &mut y, idx, ic, lbl, val, false);
             }
             if paint_inline_btn(bp, &mut y, 10, t!("Calibration & Advanced Settings"), t!("Calibrate")) {
+                picker.calibration_opener = Some((Tab::Joysticks,10));
                 picker.switch(View::Calibration);
                 ui.ctx().request_repaint();
             }
@@ -2529,6 +2766,7 @@ fn draw_steam_configurator_editor(
                 ui.ctx().request_repaint();
             }
             if paint_inline_btn(bp, &mut y, 1, t!("Calibration & Advanced Settings"), t!("Calibrate")) {
+                picker.calibration_opener = Some((Tab::Gyro,1));
                 picker.switch(View::Calibration);
                 ui.ctx().request_repaint();
             }
@@ -2829,6 +3067,57 @@ fn draw_steam_choose_config(
     (y - top + cfg_paint::FOOTER_HEIGHT_CSS * cs + 16.0 * cs).max(view.height())
 }
 
+// Summary captions come from the already verified local document.
+// Explicit unassignment and absent/unparsed bindings remain distinct.
+fn summary_caption(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .take(100).collect()
+}
+fn summary_commands(labels: Vec<String>) -> String {
+    if labels.is_empty() { return t!("Unknown").to_owned(); }
+    // Preserve command count even if a narrow column ellipsizes the names.
+    if labels.len()>1 { format!("{} · {}",labels.len(),labels.join(" / ")) } else { labels[0].clone() }
+}
+fn summary_group_command(set: Option<&client::ActionSetSummary>, source: &str) -> String {
+    summary_commands(set.into_iter().flat_map(|s|s.bindings.iter())
+        .filter(|(group,_,_)|group.eq_ignore_ascii_case(source))
+        .flat_map(|(_,_,actions)|actions.iter().map(|a|summary_caption(a))).collect())
+}
+fn summary_control(doc: Option<&Preview>, set: Option<&client::ActionSetSummary>, c: client::Control) -> String {
+    if let Some(set) = set {
+        let (source,input) = c.steam();
+        let actions: Vec<_> = set.bindings.iter().filter(|(group,field,_)|
+            group.eq_ignore_ascii_case(source) && (field.eq_ignore_ascii_case(input)
+                || (input.is_empty() && c.vector() && matches!(field.as_str(),"joystick_move"|"mouse_joystick"|"absolute_mouse"|"relative_mouse"))))
+            .flat_map(|(_,_,actions)|actions.iter().map(|a|summary_caption(a))).collect();
+        return summary_commands(actions);
+    }
+    let Some(outputs) = doc.and_then(|d|d.legacy.get(&c)) else {return t!("Unknown").to_owned();};
+    summary_commands(outputs.iter().map(|out| match out {
+        client::Output::Unassigned => t!("Unbound").to_owned(),
+        client::Output::Pad(c) => c.name().to_owned(),
+        client::Output::Native(_,a) => summary_caption(a),
+        other => summary_caption(&other.display_label()),
+    }).collect())
+}
+fn summary_device(kind: Option<&str>, observed: paint::GlyphFamily) -> (cfg_paint::SummaryDeviceKind,paint::GlyphFamily,bool) {
+    use cfg_paint::SummaryDeviceKind as D;
+    use paint::GlyphFamily as F;
+    match kind {
+        Some("controller_steamdeck"|"controller_neptune") => (D::SteamDeck,F::SteamDeck,false),
+        Some("controller_xbox360"|"controller_xboxone") => (D::Xbox,F::Xbox,false),
+        Some("controller_ps4"|"controller_ps5") => (D::Xbox,F::PlayStation,true),
+        Some("controller_switch_pro") => (D::Xbox,F::Nintendo,true),
+        _ => (if observed == F::SteamDeck {D::SteamDeck} else {D::Xbox},observed,true),
+    }
+}
+fn summary_rows(data: &[(String,cfg_paint::ConfiguratorIcon,Option<cfg_paint::ConfiguratorIcon>,bool)])
+    -> Vec<cfg_paint::SummaryCalloutRow<'_>> {
+    data.iter().map(|(label,glyph,secondary,tall)|cfg_paint::SummaryCalloutRow {
+        label,glyph:*glyph,secondary_glyph:*secondary,focused:false,tall:*tall
+    }).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_steam_summary_preview(
     bp: &mut BigPicture,
@@ -2847,75 +3136,80 @@ fn draw_steam_summary_preview(
     };
     let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
-    let family = bp.active_glyph_family(bp.pads > 0);
-    let device = if matches!(family, paint::GlyphFamily::Xbox) {
-        Device::Xbox
-    } else {
-        Device::SteamDeck
-    };
+    let observed_family = bp.active_glyph_family(bp.pads > 0);
+    let (device,family,approximate) = summary_device(picker.document.as_ref().map(|d|d.controller_type.as_str()),observed_family);
     let confirm = picker.view == View::Confirm;
-    let title_str = picker
-        .selection
-        .preview
-        .as_ref()
-        .map(|item| describe_entry(&picker.selection, &item.choice))
+    let count = 1 + picker.document.as_ref().map_or(0,|d| d.action_sets.len());
+    picker.summary_set = picker.summary_set.min(count.saturating_sub(1));
+    if ready && count > 1 {
+        if f.lb { picker.summary_set = (picker.summary_set + count - 1)%count; }
+        else if f.rb { picker.summary_set = (picker.summary_set+1)%count; }
+    }
+    let set = picker.document.as_ref().and_then(|d|picker.summary_set.checked_sub(1).and_then(|i|d.action_sets.get(i)));
+    let title_str = picker.selection.preview.as_ref().map(|item|describe_entry(&picker.selection,&item.choice))
         .unwrap_or_else(|| t!("Controller Layout").to_owned());
-
-    let left_rows = [
-        Row { label: "LT", glyph: Icon::Glyph(SteamGlyph::Lt), secondary_glyph: Some(Icon::TriggerSoftLeft), focused: false, tall: true },
-        Row { label: "LB", glyph: Icon::Glyph(SteamGlyph::Lb), secondary_glyph: None, focused: false, tall: false },
-        Row { label: "View", glyph: Icon::Glyph(SteamGlyph::View), secondary_glyph: None, focused: false, tall: false },
-    ];
-    let right_rows = [
-        Row { label: "RT", glyph: Icon::Glyph(SteamGlyph::Rt), secondary_glyph: Some(Icon::TriggerSoftRight), focused: false, tall: true },
-        Row { label: "RB", glyph: Icon::Glyph(SteamGlyph::Rb), secondary_glyph: None, focused: false, tall: false },
-        Row { label: "Menu", glyph: Icon::Glyph(SteamGlyph::Menu), secondary_glyph: None, focused: false, tall: false },
-    ];
-    let dpad_rows = [
-        Row { label: "Up", glyph: Icon::DpadUp, secondary_glyph: None, focused: false, tall: false },
-        Row { label: "Down", glyph: Icon::DpadDown, secondary_glyph: None, focused: false, tall: false },
-    ];
-    let face_rows = [
-        Row { label: "A", glyph: Icon::Glyph(SteamGlyph::FaceConfirm), secondary_glyph: None, focused: false, tall: false },
-        Row { label: "B", glyph: Icon::Glyph(SteamGlyph::FaceBack), secondary_glyph: None, focused: false, tall: false },
-    ];
-    let bottom_cols = [
-        Group { heading: t!("D-Pad"), mode_label: Some("Directional Pad"), rows: &dpad_rows },
-        Group { heading: t!("Buttons"), mode_label: Some("Face Buttons"), rows: &face_rows },
-    ];
-
-    let layout = cfg_paint::paint_summary_page(
-        ui.painter(),
-        view,
-        cs,
-        device,
-        Some(&title_str),
-        family,
-        &left_rows,
-        &right_rows,
-        &bottom_cols,
-    );
-    if device == Device::SteamDeck {
-        let lpad_rows = [Row { label: "Click", glyph: Icon::TrackpadClickLeft, secondary_glyph: None, focused: false, tall: false }];
-        let rpad_rows = [Row { label: "Mouse", glyph: Icon::TrackpadTouchRight, secondary_glyph: None, focused: false, tall: false }];
-        cfg_paint::paint_summary_side_group(
-            ui.painter(),
-            &layout,
-            true,
-            195.0,
-            Group { heading: t!("Left Trackpad"), mode_label: None, rows: &lpad_rows },
-            false,
-            family,
-        );
-        cfg_paint::paint_summary_side_group(
-            ui.painter(),
-            &layout,
-            false,
-            195.0,
-            Group { heading: t!("Right Trackpad"), mode_label: None, rows: &rpad_rows },
-            false,
-            family,
-        );
+    let mode = if let Some(set) = set {
+        let title = summary_caption(if set.title.is_empty() { &set.name } else { &set.title });
+        format!("{}: {}",if set.is_layer {t!("Action layer")} else {t!("Action set")},title)
+    } else if picker.document.is_some() { t!("Default preset").to_owned() }
+    else { t!("Automatic mapping not resolved").to_owned() };
+    let title_str = format!("{title_str} · {mode}{}",if approximate {format!(" · {}",t!("Generic controller outline"))} else {String::new()});
+    let map = picker.document.as_ref();
+    let label = |control| summary_control(map,set,control);
+    use client::Control as C;
+    let mk = |spec: &[(C,Icon,Option<Icon>,bool)]| -> Vec<(String,Icon,Option<Icon>,bool)> {
+        spec.iter().map(|&(c,icon,secondary,tall)| (label(c),icon,secondary,tall)).collect()
+    };
+    let deck = device == Device::SteamDeck;
+    let glyph = |g| Icon::Glyph(g);
+    let mut ls = vec![(C::LB,glyph(SteamGlyph::Lb),None,false),
+        (C::LT,glyph(SteamGlyph::Lt),Some(Icon::TriggerSoftLeft),true)];
+    let mut rs = vec![(C::RB,glyph(SteamGlyph::Rb),None,false),
+        (C::RT,glyph(SteamGlyph::Rt),Some(Icon::TriggerSoftRight),true)];
+    if deck {
+        ls.extend([(C::L4,Icon::BackPaddle("L4"),None,false),(C::L5,Icon::BackPaddle("L5"),None,false)]);
+        rs.extend([(C::R4,Icon::BackPaddle("R4"),None,false),(C::R5,Icon::BackPaddle("R5"),None,false)]);
+    }
+    ls.push((C::Back,glyph(SteamGlyph::View),None,false));
+    rs.push((C::Start,glyph(SteamGlyph::Menu),None,false));
+    let left = mk(&ls); let right = mk(&rs);
+    let dpad = mk(&[(C::Up,Icon::DpadUp,None,false),(C::Down,Icon::DpadDown,None,false),
+        (C::Left,Icon::DpadLeft,None,false),(C::Right,Icon::DpadRight,None,false)]);
+    let face = mk(&[(C::A,glyph(SteamGlyph::FaceConfirm),None,false),(C::B,glyph(SteamGlyph::FaceBack),None,false),
+        (C::X,glyph(SteamGlyph::FaceX),None,false),(C::Y,glyph(SteamGlyph::FaceY),None,false)]);
+    let lclick = mk(&[(C::L3,glyph(SteamGlyph::L3),None,false)]);
+    let rclick = mk(&[(C::R3,glyph(SteamGlyph::R3),None,false)]);
+    let lmode = label(C::LeftStick); let rmode = label(C::RightStick); let gmode = label(C::Gyro);
+    let left_rows = summary_rows(&left); let right_rows = summary_rows(&right);
+    let dpad_rows = summary_rows(&dpad); let face_rows = summary_rows(&face);
+    let lclick_rows = summary_rows(&lclick); let rclick_rows = summary_rows(&rclick);
+    let left_group = Group {heading:t!("Left Stick"),mode_label:Some(&lmode),rows:&lclick_rows};
+    let right_group = Group {heading:t!("Right Stick"),mode_label:Some(&rmode),rows:&rclick_rows};
+    let dpad_group = Group {heading:t!("D-Pad"),mode_label:None,rows:&dpad_rows};
+    let face_group = Group {heading:t!("Buttons"),mode_label:None,rows:&face_rows};
+    let bottom_cols = if deck {
+        vec![dpad_group,left_group,Group {heading:t!("Gyro"),mode_label:Some(&gmode),rows:&[]},right_group,face_group]
+    } else { vec![left_group,dpad_group,right_group,face_group] };
+    let layout = cfg_paint::paint_summary_page(ui.painter(),view,cs,device,Some(&title_str),family,&left_rows,&right_rows,&bottom_cols);
+    if deck {
+        let lp = summary_group_command(set,"left_trackpad");
+        let rp = summary_group_command(set,"right_trackpad");
+        let lpad_rows = [Row {label:lp.as_str(),glyph:Icon::TrackpadClickLeft,secondary_glyph:None,focused:false,tall:false}];
+        let rpad_rows = [Row {label:rp.as_str(),glyph:Icon::TrackpadClickRight,secondary_glyph:None,focused:false,tall:false}];
+        cfg_paint::paint_summary_side_group(ui.painter(),&layout,true,195.0,
+            Group {heading:t!("Left Trackpad"),mode_label:None,rows:&lpad_rows},false,family);
+        cfg_paint::paint_summary_side_group(ui.painter(),&layout,false,195.0,
+            Group {heading:t!("Right Trackpad"),mode_label:None,rows:&rpad_rows},false,family);
+    }
+    if count > 1 {
+        let area = Rect::from_min_size(pos2(view.right()-260.0*cs,view.top()+42.0*cs),vec2(238.0*cs,34.0*cs));
+        let hit = bp.focus.item(ui,Id::unique(("bp-summary-set",scope.owner,id,picker.epoch)),area,ui.clip_rect(),Place::Page);
+        let state = if hit.focused {bp.focus.hide_ring();cfg_paint::ControlVisualState::Focused}
+            else {cfg_paint::ControlVisualState::Normal};
+        let ink = cfg_paint::paint_control_plate(ui.painter(),area,state,cs);
+        paint::line(ui.painter(),area.center(),egui::Align2::CENTER_CENTER,
+            &format!("{} {}/{}",t!("Action Sets"),picker.summary_set+1,count),w::font_semibold(14.0*cs),ink,(area.width()-12.0*cs).max(1.0));
+        if ready && hit.activated {picker.summary_set=(picker.summary_set+1)%count;ui.ctx().request_repaint();}
     }
 
     let can_apply = picker
@@ -3627,9 +3921,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         }
     }
     if picker.view == View::Calibration {
-        let cal_values = Some(client::controller_settings().calibration);
-        let (height, back_req) = draw_steam_calibration_page(bp, ui, f, top, id, cal_values);
-        if ready && back_req {
+        use crate::bigpicture::system::family_pin::RestrictedSurface;
+        // This per-game entry edits the observed device preference, never a
+        // running game's configuration or a PIN-restricted settings surface.
+        let admitted = !bp.in_game() && bp.playback == crate::bigpicture::Playback::Idle
+            && f.app.state.playing.is_none() && f.app.state.launching.is_none()
+            && !bp.is_surface_pin_restricted(RestrictedSurface::Settings);
+        if !admitted { picker.calibration_visit = None; }
+        else if picker.calibration_visit.as_ref().is_none_or(|s| s.scope != scope || s.epoch != epoch) {
+            picker.calibration_visit = Some(CalibrationVisit::new(scope,epoch,ui.ctx()));
+        }
+        let (height, back_req) = draw_steam_calibration_page(bp,ui,f,top,scope,epoch,
+            picker.calibration_visit.as_mut(),ready,!first_view_frame,input.as_ref(),wake);
+        if back_req {
             picker.back();
             ui.ctx().request_repaint();
         }
@@ -5788,6 +6092,77 @@ mod tests {
             ),
             (VirtualMenuPreviewKind::Radial, Some(3))
         );
+    }
+
+    fn ui_w07_cal_fixture(id:&str, vendor:u16, backend:&'static str) -> client::DetectedController {
+        client::DetectedController { id:id.into(), name:"Synthetic fixture".into(), family:client::pads::ControllerFamily::Xbox,
+            vendor_id:vendor,product_id:1,connection:client::ConnectionKind::Wired,slot:Some(1),battery_percent:None,
+            backend,has_rumble:false,has_gyro:false,live:client::LiveInput {raw_lx:0.3,raw_ly:0.4,raw_rx:-0.6,raw_ry:-0.7,..Default::default()} }
+    }
+
+    #[test]
+    fn ui_w07_c05_live_axis_identity_freshness_and_unplug() {
+        use cal_paint::StickCalibrationSide as Side;
+        let mut feed=CalFeed::default();
+        let now=std::time::Instant::now();
+        let a=ui_w07_cal_fixture("a",50,"SDL3");
+        let d=CalDevice::from_pad(&a).unwrap();
+        let snapshot=client::DetectionSnapshot {backend:"SDL3",controllers:vec![a.clone()],note:None};
+        feed.ingest(&snapshot,now);
+        feed.bound=Some(d.clone());
+        let p=feed.resolve(&d,now).unwrap();
+        assert_eq!(p.stick(Side::Left),Some((0.3,-0.4)));
+        assert_eq!(p.stick(Side::Right),Some((-0.6,0.7)));
+        assert!(feed.resolve(&d,now+CAL_SAMPLE_MAX_AGE+std::time::Duration::from_millis(1)).is_none());
+        feed.ingest(&client::DetectionSnapshot {backend:"SDL3",controllers:vec![ui_w07_cal_fixture("b",50,"SDL3")],note:None},now);
+        assert!(feed.lost && feed.resolve(&d,now).is_none());
+        feed.ingest(&snapshot,now);
+        assert!(feed.resolve(&d,now).is_none()); // no silent rebind
+        assert!(CalDevice::from_pad(&ui_w07_cal_fixture("metadata",51,"sysfs")).is_none());
+        feed.bound=Some(d.clone());
+        feed.lost=false;
+        feed.ingest(&client::DetectionSnapshot {backend:"SDL3",controllers:vec![a,ui_w07_cal_fixture("other",50,"SDL3")],note:None},now);
+        assert!(!feed.unique_key(&d));
+    }
+
+    #[test]
+    fn ui_w07_c05_draft_updates_only_selected_device_and_axis() {
+        let d=CalDevice::from_pad(&ui_w07_cal_fixture("a",50,"SDL3")).unwrap();
+        let other=CalDevice::from_pad(&ui_w07_cal_fixture("b",51,"SDL3")).unwrap();
+        let mut cfg=client::ControllerSettings::default();
+        let base=cfg.calibration_for(&d.key);
+        cfg.set_device_calibration(other.key.clone(),client::PadCalibration{left_deadzone:0.25,..base});
+        let mut draft=CalDraft::new(d.clone(),base);
+        assert!(draft.next_settings(&cfg).is_none()); // no edit, no persistence
+        draft.raw[0]=9000;
+        let next=draft.next_settings(&cfg).unwrap();
+        assert_eq!(next.calibration,cfg.calibration);
+        assert_eq!(next.calibration_for(&other.key),cfg.calibration_for(&other.key));
+        assert_eq!(next.calibration_for(&d.key).left_deadzone,9000.0/32768.0);
+        assert_eq!(next.calibration_for(&d.key).right_deadzone,base.right_deadzone);
+        assert!(draft.next_settings(&next).is_none()); // stale edit cannot overwrite
+        draft.raw[1]=CAL_BACKEND_MAX+1;
+        assert!(draft.next_settings(&cfg).is_none());
+        assert_eq!(cfg.calibration_for(&d.key),base); // cancel discards local draft
+    }
+
+    #[test]
+    fn ui_w07_c05_summary_distinguishes_unknown_unbound_and_multi_action_sets() {
+        use client::{Control as C,Output};
+        let mut doc=LayoutDocument::automatic();
+        doc.set_binding(C::A,&Output::Unassigned);
+        doc.set_binding(C::B,&Output::Pad(C::Y));
+        let p=Preview::new(doc);
+        assert_eq!(summary_control(Some(&p),None,C::A),t!("Unbound"));
+        assert_eq!(summary_control(Some(&p),None,C::B),"Y");
+        assert_eq!(summary_control(Some(&p),None,C::X),t!("Unknown"));
+        assert_eq!(summary_control(None,None,C::A),t!("Unknown"));
+        let set=client::ActionSetSummary {name:"fixture".into(),title:"Fixture".into(),is_layer:true,
+            bindings:vec![("button_diamond".into(),"button_a".into(),vec!["First".into(),"Second".into()])]};
+        assert_eq!(summary_control(Some(&p),Some(&set),C::A),"2 · First / Second");
+        assert_eq!(summary_control(Some(&p),Some(&set),C::B),t!("Unknown"));
+        let (device,family,approx)=summary_device(Some("controller_neptune"),paint::GlyphFamily::Xbox);
+        assert!(device==cfg_paint::SummaryDeviceKind::SteamDeck && family==paint::GlyphFamily::SteamDeck && !approx);
     }
 
     #[test]
