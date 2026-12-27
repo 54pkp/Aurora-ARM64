@@ -217,6 +217,9 @@ pub struct AccessibilityConfig {
     pub high_contrast: bool,
     pub reduced_motion: bool,
     pub ui_text_scale_pct: u8,
+    /// The single persisted Interface/QAM view mode; old files have no mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ui_view_scale: Option<super::display_ergonomics::ViewScalePreference>,
     pub colorblind_mode: ColorblindFilterMode,
     pub colorblind_strength: f32,
     pub magnifier_zoom: MagnifierZoom,
@@ -229,6 +232,7 @@ impl Default for AccessibilityConfig {
             high_contrast: false,
             reduced_motion: false,
             ui_text_scale_pct: DEFAULT_UI_TEXT_SCALE_PCT,
+            ui_view_scale: None,
             colorblind_mode: ColorblindFilterMode::None,
             colorblind_strength: DEFAULT_COLORBLIND_STRENGTH,
             magnifier_zoom: MagnifierZoom::X2_0,

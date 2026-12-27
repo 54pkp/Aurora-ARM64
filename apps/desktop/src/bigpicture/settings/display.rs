@@ -578,7 +578,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             // actual sensor source is integrated and verified.
             out.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"),
                 t!("Ambient light sensor not verified"), false, false, act(|_, _, _| {})));
-            out.push(responsive_ui_row(f, ctx));
+            out.push(responsive_ui_row(bp, f));
             if let Some(row) = automatic_image_row(&plan, f, ctx) {
                 out.push(row);
             }
@@ -774,48 +774,41 @@ pub(super) fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row
 }
 
 #[cfg(target_os = "linux")]
-const UI_SCALE_RESTORE: &str = "w08-display-ui-scale-restore";
-
-#[cfg(target_os = "linux")]
-fn responsive_ui_active(f: &Frame, ctx: &egui::Context) -> bool {
-    display_ergonomics::responsive_scale_restore(
-        f.app.prefs.bigpicture_scale,
-        ctx.data(|d| d.get_temp::<f32>(Id::unique(UI_SCALE_RESTORE))),
-    ).is_some()
-}
-
-#[cfg(target_os = "linux")]
-fn responsive_ui_row(f: &Frame, ctx: &egui::Context) -> Row {
-    let active = responsive_ui_active(f, ctx);
-    let note = if active {
+fn responsive_ui_row(bp: &BigPicture, f: &Frame) -> Row {
+    use display_ergonomics::commit_view_scale_preference;
+    let pref = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    let active = pref.is_some_and(|value| value.is_auto());
+    let note = if active && f.app.prefs.bigpicture_scale == 1.0 {
         t!("Responsive launcher scale: {scale}×. Turn off to restore the previous manual scale.",
             scale = format!("{:.2}", f.s))
+    } else if active {
+        t!("Saved settings").to_owned()
     } else {
         t!("Use the launcher's responsive scale for the current display.").to_owned()
     };
-    toggle("disp-auto-ui-scale", t!("Automatically Scale User Interface"), &note, active,
-        act(move |bp, f, ctx| {
+    toggle_enabled("disp-auto-ui-scale", t!("Automatically Scale User Interface"), &note,
+        active, pref.is_some(), act(move |bp, f, ctx| {
             if f.app.demo || bp.in_game() || !dock_profile::live_dock_session()
-                || !crate::bigpicture::handoff::focused(ctx) || responsive_ui_active(f, ctx) != active
+                || !crate::bigpicture::handoff::focused(ctx)
             {
                 return;
             }
-            let key = Id::unique(UI_SCALE_RESTORE);
-            let restore = ctx.data(|d| d.get_temp::<f32>(key));
-            let Some((effective, restore)) = display_ergonomics::toggle_responsive_scale(
-                f.app.prefs.bigpicture_scale, restore,
-            ) else { return; };
-            f.app.prefs.bigpicture_scale = effective;
-            ctx.data_mut(|d| {
-                if let Some(value) = restore { d.insert_temp(key, value); }
-                else { d.remove::<f32>(key); }
-            });
-            // The launcher consumes this multiplier in its next draw. Do not
-            // change DPI, magnifier, saved accessibility or compositor scale.
-            let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
-                ctx, &f.app.prefs, &bp.settings.accessibility_cfg,
-            );
-            ctx.request_repaint();
+            let Some(expected) = pref else { return; };
+            let Some(next) = expected.request_auto(!active) else { return; };
+            let legacy = f.app.prefs.bigpicture_scale;
+            match commit_view_scale_preference(legacy, expected, next) {
+                Ok(observed) => {
+                    bp.settings.publish_view_scale_config(observed);
+                    f.app.prefs.bigpicture_scale = next.effective_multiplier();
+                    let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
+                        ctx, &f.app.prefs, &bp.settings.accessibility_cfg,
+                    );
+                    ctx.request_repaint();
+                }
+                Err(error) => display_save_error(
+                    f.actions, t!("Could not save accessibility settings."), error,
+                ),
+            }
         }))
 }
 
@@ -1724,6 +1717,18 @@ fn update_text_scale(
     Ok(true)
 }
 
+fn edit_accessibility_appearance(
+    live: &mut accessibility::AccessibilityConfig,
+    edit: impl FnOnce(&mut accessibility::AccessibilityConfig),
+) -> std::io::Result<()> {
+    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
+    let expected = live.clone().sanitized();
+    let mut desired = expected.clone();
+    edit(&mut desired);
+    *live = display_ergonomics::commit_accessibility_appearance(&path, &expected, &desired)?;
+    Ok(())
+}
+
 pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
     let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
@@ -1746,9 +1751,9 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct),
             |bp, f, ctx, change| {
                 let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
+                let expected = bp.settings.accessibility_cfg.clone().sanitized();
                 match update_text_scale(&mut bp.settings.accessibility_cfg, change, |desired| {
-                    save_accessibility_to_path(&path, desired)?;
-                    read_accessibility_from_path(&path)
+                    display_ergonomics::commit_accessibility_appearance(&path, &expected, desired)
                 }) {
                     Ok(true) => {
                         // The separately persisted Interface size and the
@@ -1787,9 +1792,8 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             else { t!("Accessibility") },
             bp.settings.accessibility_cfg.high_contrast,
             act(|bp, f, ctx| {
-                if let Err(error) = saved_display::commit(&mut bp.settings.accessibility_cfg, |candidate| {
+                if let Err(error) = edit_accessibility_appearance(&mut bp.settings.accessibility_cfg, |candidate| {
                     candidate.high_contrast = !candidate.high_contrast;
-                    save_accessibility_to_disk(candidate)
                 }) {
                     display_save_error(f.actions, t!("Could not save accessibility settings."), error);
                     return;
@@ -1808,9 +1812,8 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             else { t!("Accessibility") },
             reduced_motion,
             act(|bp, f, ctx| {
-                if let Err(error) = saved_display::commit(&mut bp.settings.accessibility_cfg, |candidate| {
+                if let Err(error) = edit_accessibility_appearance(&mut bp.settings.accessibility_cfg, |candidate| {
                     candidate.reduced_motion = !f.app.prefs.bigpicture_instant_menus;
-                    save_accessibility_to_disk(candidate)
                 }) {
                     display_save_error(f.actions, t!("Could not save accessibility settings."), error);
                     return;
@@ -1839,9 +1842,8 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                     .unwrap_or(0);
                 let next = accessibility::ColorblindFilterMode::ALL
                     [change.index(accessibility::ColorblindFilterMode::ALL.len(), idx)];
-                if let Err(error) = saved_display::commit(&mut bp.settings.accessibility_cfg, |candidate| {
+                if let Err(error) = edit_accessibility_appearance(&mut bp.settings.accessibility_cfg, |candidate| {
                     candidate.colorblind_mode = next;
-                    save_accessibility_to_disk(candidate)
                 }) {
                     display_save_error(f.actions, t!("Could not save accessibility settings."), error);
                     return;
@@ -2081,6 +2083,21 @@ impl SettingsState {
             self.accessibility_cfg = load_accessibility_from_disk();
         }
         &self.accessibility_cfg
+    }
+
+    /// Interface and QAM use the same cached read and confirmed preference snapshot.
+    /// The write helper revalidates the cache before any storage mutation.
+    pub(in crate::bigpicture) fn cached_view_scale_preference(
+        &self, legacy_manual: f32,
+    ) -> Option<display_ergonomics::ViewScalePreference> {
+        display_ergonomics::view_scale_preference(&self.accessibility_cfg, legacy_manual)
+    }
+
+    pub(in crate::bigpicture) fn publish_view_scale_config(
+        &mut self, observed: accessibility::AccessibilityConfig,
+    ) {
+        self.accessibility_loaded = true;
+        self.accessibility_cfg = observed;
     }
 
     #[cfg(test)]
