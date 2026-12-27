@@ -660,6 +660,7 @@ fn inert_calibration_reader(request: TestRequest) -> Test {
         quiet_detail_revision: None,
         calibration: PadCalibration::default(),
         gyro_calibrator: GyroCalibrator::new(false),
+        gyro_scope: None,
         read_only: true,
     }
 }

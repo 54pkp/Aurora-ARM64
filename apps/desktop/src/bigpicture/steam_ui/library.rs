@@ -6780,14 +6780,30 @@ mod tests {
             shortcut_alphabetical: false,
             shortcut_opener: None,
         };
+        let model = sample_model(LibraryTab::AllGames);
+        let fresh = FilterDraft::fresh(&model, Some(view));
         let mut drawer = LibraryFilterDrawerState::new(0.0);
-        drawer.gap16.stage_ready(view, true);
-        assert_eq!(drawer.gap16.ready_draft(view), Some(true));
-        assert_eq!(drawer.gap16.ready_draft(W08View { owner: 43, ..view }), None);
-        assert_eq!(drawer.gap16.ready_draft(W08View { tab: LibraryTab::Installed, ..view }), None);
+        drawer.stage_filter(fresh.clone(), None, Some(true), false);
+        assert_eq!(drawer.filter_selection(&fresh).ready, Some(true));
+
+        // A different owner discards the transaction, not just its displayed
+        // draft value. Restage before checking an independent tab change.
+        let other_owner = FilterDraft::fresh(&model, Some(W08View { owner: 43, ..view }));
+        assert_eq!(drawer.filter_selection(&other_owner).ready, Some(false));
+        assert!(drawer.filter_draft.is_none());
+        drawer.stage_filter(fresh.clone(), None, Some(true), false);
+        let installed = sample_model(LibraryTab::Installed);
+        let other_tab = FilterDraft::fresh(&installed, Some(W08View {
+            tab: LibraryTab::Installed, ..view
+        }));
+        assert_eq!(drawer.filter_selection(&other_tab).ready, Some(false));
+        assert!(drawer.filter_draft.is_none());
+        drawer.stage_filter(fresh.clone(), None, Some(true), false);
+        assert_eq!(drawer.filter_selection(&fresh).ready, Some(true));
         assert!(!view.ready);
         assert!(drawer.handle_press(Press::B, 1.0));
-        assert_eq!(drawer.gap16.ready_draft(view), None);
+        assert!(drawer.filter_draft.is_none());
+        assert_eq!(drawer.filter_selection(&fresh).ready, Some(false));
     }
 
     #[test]

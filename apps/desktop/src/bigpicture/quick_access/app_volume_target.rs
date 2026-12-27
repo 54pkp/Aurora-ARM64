@@ -876,7 +876,7 @@ mod tests {
         assert!(parse_observed_pulse_streams(&missing).is_empty());
         let duplicate = one.replace("\tProperties:", "\tVolume: front-left: 2000 / 3%\n\tProperties:");
         assert!(parse_observed_pulse_streams(&duplicate).is_empty());
-        let both = one + &raw("42", 7, 342, Some(42), "Unknown App");
+        let both = one + raw("42", 7, 342, Some(42), "Unknown App").as_str();
         let both = parse_observed_pulse_streams(&both);
         assert_eq!(both.len(), 2);
         assert!(select(Some(42), publish(&both)).is_none());
