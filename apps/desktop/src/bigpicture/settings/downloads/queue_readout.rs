@@ -6,8 +6,8 @@ use model::{AppId, DownloadPhase as Phase, DownloadStatus};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Preference choices and real local policy readback are separate from
-/// transfer state. Ctx's void command API has no acceptance receipt.
+/// Confirmed worker settings and real local policy readback are separate
+/// from transfer state and from successful disk persistence.
 pub(super) fn preferences(downloads: &Downloads, state: &client::State) -> Vec<Row> {
     let (region, limits, local) = downloads.tv_preference_readout(state);
     vec![
@@ -15,7 +15,7 @@ pub(super) fn preferences(downloads: &Downloads, state: &client::State) -> Vec<R
         info(t!("Limits request"), limits.label()),
         info(t!("Settings confirmation"), t!("Disk save and next transfer not confirmed here")),
         info(t!("Local throttle policy"), if local {
-            t!("Matches current choice; worker unconfirmed")
+            t!("Matches current choice")
         } else {
             t!("Current choice not yet published")
         }),

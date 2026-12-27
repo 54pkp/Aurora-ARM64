@@ -45,6 +45,8 @@ type DownloadSnapshot = (DownloadSettings, Vec<(String, String)>);
 struct DownloadScope {
     owner: model::SteamId,
     online: bool,
+    // Actor login/reconnect generation; distinct from the UI focus key.
+    login_epoch: u64,
     epoch: u64,
     expanded: bool,
 }
@@ -54,18 +56,23 @@ thread_local! {
 }
 
 impl DownloadScope {
-    fn next(previous: Option<Self>, owner: model::SteamId, online: bool) -> Self {
+    fn next(previous: Option<Self>, owner: model::SteamId, online: bool, login_epoch: u64) -> Self {
         if let Some(old) = previous
-            && (old.owner, old.online) == (owner, online)
+            && (old.owner, old.online, old.login_epoch) == (owner, online, login_epoch)
         {
             return old;
         }
-        Self { owner, online, epoch: previous.map_or(0, |old| old.epoch.wrapping_add(1)), expanded: false }
+        Self {
+            owner, online, login_epoch,
+            epoch: previous.map_or(0, |old| old.epoch.wrapping_add(1)), expanded: false,
+        }
     }
 
     fn observe(f: &Frame<'_>) -> Self {
         VIEW_SCOPE.with(|view| {
-            let scope = Self::next(view.get(), f.app.state.steam_id, f.app.state.online());
+            let state = &f.app.state;
+            let generation = if client::STANDALONE_ARM { state.launch_epoch } else { 0 };
+            let scope = Self::next(view.get(), state.steam_id, state.online(), generation);
             view.set(Some(scope));
             scope
         })
@@ -75,7 +82,8 @@ impl DownloadScope {
         let current = Self::observe(f);
         bp.is_steam_skin() && !bp.in_game() && bp.page() == Page::Settings
             && bp.settings.section == DOWNLOADS
-            && (self.owner, self.online, self.epoch) == (current.owner, current.online, current.epoch)
+            && (self.owner, self.online, self.login_epoch, self.epoch)
+                == (current.owner, current.online, current.login_epoch, current.epoch)
     }
 
     fn key(self, id: &str) -> String {
@@ -480,7 +488,7 @@ mod extension_availability_tests {
 
     #[test]
     fn ui_w07_downloads_policy_uses_two_choices_and_keeps_exception_navigation() {
-        let scope = DownloadScope::next(None, 17, true);
+        let scope = DownloadScope::next(None, 17, true, 1);
         for auto in [false, true] {
             let rows = assemble_download_rows(auto, None, Some(scope), |_, show_advanced| assert!(!show_advanced));
             assert!(matches!(&rows[0], Row::Choice { key, step, .. } if key == "dl-auto-updates"
@@ -501,7 +509,7 @@ mod extension_availability_tests {
         for action in [ChoiceChange::Pick(1), ChoiceChange::Pick(3), ChoiceChange::Step(1)] {
             assert_eq!(new_pick(action, catalog.len(), Some(1)), None);
         }
-        let scope = DownloadScope::next(None, 17, true);
+        let scope = DownloadScope::next(None, 17, true, 1);
         let row = native_region_row("old".into(), catalog, scope);
         assert!(matches!(row, Row::Choice { step, .. } if step.menu.as_ref().is_some_and(|menu|
             menu.selected.is_none() && menu.entries.len() == 3)));
@@ -509,13 +517,15 @@ mod extension_availability_tests {
 
     #[test]
     fn ui_w07_downloads_scope_changes_invalidate_options_and_foldout() {
-        let mut first = DownloadScope::next(None, 17, true);
+        let mut first = DownloadScope::next(None, 17, true, 1);
         first.expanded = true;
-        assert!(DownloadScope::next(Some(first), 17, true).expanded);
-        let other = DownloadScope::next(Some(first), 18, true);
+        assert!(DownloadScope::next(Some(first), 17, true, 1).expanded);
+        let replaced = DownloadScope::next(Some(first), 17, true, 2);
+        assert!(!replaced.expanded && replaced.epoch != first.epoch);
+        let other = DownloadScope::next(Some(first), 18, true, 3);
         assert!(!other.expanded);
         assert_ne!(first.key("41"), other.key("41"));
-        let offline = DownloadScope::next(Some(other), 18, false);
+        let offline = DownloadScope::next(Some(other), 18, false, 0);
         assert_ne!(other.key("41"), offline.key("41"));
     }
 
@@ -1583,6 +1593,108 @@ pub(super) fn storage_details_view(
 fn observed_storage_summary(entry: &StorageEntry) -> String {
     format_storage_detail(entry.summary, entry.breakdown.free_space_bytes
         .filter(|_| entry.breakdown.library == entry.path))
+}
+
+/// Observe only the receipt the user opened; a newer pass must be opened anew.
+fn storage_volume_snapshot<'a>(
+    settings: &'a SettingsState, current_roots: &[PathBuf], now: Instant,
+    selected: &storage_details::ReadOnlyLibrarySelection,
+) -> storage_details::VolumeSnapshot<'a> {
+    use storage_details::{Unavailable, VolumeSnapshot};
+    let root = selected.root();
+    if root.as_os_str().is_empty()
+        || root.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || !current_roots.iter().any(|candidate| candidate.as_path() == root)
+    {
+        return VolumeSnapshot::RootMissing;
+    }
+    if current_roots.iter().enumerate().any(|(i, root)| current_roots[..i].contains(root)) {
+        return VolumeSnapshot::Duplicate;
+    }
+    if settings.storage_rx.is_some() {
+        return VolumeSnapshot::Scanning;
+    }
+    if settings.cache_clearing {
+        return VolumeSnapshot::Unavailable;
+    }
+    let Some((receipt, entries, _)) = settings.storage_cache.as_ref() else {
+        return VolumeSnapshot::Unavailable;
+    };
+    if now.checked_duration_since(*receipt).is_none_or(|age| age > STORAGE_DETAILS_MAX_AGE) {
+        return VolumeSnapshot::Expired;
+    }
+    if entries.iter().enumerate().any(|(i, entry)| {
+        entries[..i].iter().any(|other| other.path == entry.path)
+    }) {
+        return VolumeSnapshot::Duplicate;
+    }
+    let entry = match selected.resolve(Some(*receipt), entries, storage_entry_root) {
+        Ok(entry) => entry,
+        Err(Unavailable::NoUsableSnapshot) => return VolumeSnapshot::Unavailable,
+        Err(Unavailable::SnapshotChanged) => return VolumeSnapshot::Expired,
+        Err(Unavailable::RootMissing) => return VolumeSnapshot::RootMissing,
+        Err(Unavailable::DuplicateRoot) => return VolumeSnapshot::Duplicate,
+    };
+    if entries.len() != current_roots.len()
+        || entries.iter().any(|entry| !current_roots.contains(&entry.path))
+    {
+        return VolumeSnapshot::Unavailable;
+    }
+    VolumeSnapshot::Ready { receipt: *receipt, entries: std::slice::from_ref(entry) }
+}
+
+#[cfg(test)]
+mod volume_snapshot_tests {
+    use super::*;
+    use storage_details::VolumeSnapshot;
+
+    fn entry(path: &std::path::Path) -> StorageEntry {
+        StorageEntry {
+            path: path.to_owned(), free_bytes: None, summary: Default::default(),
+            breakdown: Default::default(), per_game: Default::default(), cached_copies: vec![],
+            orphaned: Default::default(), mount_summary: Default::default(),
+            verified_removable_mount: None,
+        }
+    }
+
+    #[test]
+    fn w12_root_details_expose_only_its_received_slice_and_never_retarget() {
+        let mut bp = BigPicture::default();
+        let now = Instant::now();
+        let roots = [PathBuf::from("/fixture/internal"), PathBuf::from("/fixture/removable")];
+        let selected = storage_details::ReadOnlyLibrarySelection::from_visible_row(now, &roots[1]);
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Unavailable));
+        bp.settings.storage_cache = Some((now, roots.iter().map(|r| entry(r)).collect(), 0));
+        let VolumeSnapshot::Ready { receipt, entries } = storage_volume_snapshot(&bp.settings, &roots, now, &selected)
+        else { panic!("current same-root receipt"); };
+        assert_eq!(receipt, now);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, roots[1]);
+
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots[..1], now, &selected), VolumeSnapshot::RootMissing));
+        let duplicate = [roots[1].clone(), roots[1].clone()];
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &duplicate, now, &selected), VolumeSnapshot::Duplicate));
+        bp.settings.storage_cache.as_mut().unwrap().1.push(entry(&roots[1]));
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Duplicate));
+        bp.settings.storage_cache.as_mut().unwrap().1.pop();
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        bp.settings.storage_rx = Some(rx);
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Scanning));
+        bp.settings.storage_rx = None;
+        bp.settings.cache_clearing = true;
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Unavailable));
+        bp.settings.cache_clearing = false;
+        let expired = now + STORAGE_DETAILS_MAX_AGE + Duration::from_millis(1);
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, expired, &selected), VolumeSnapshot::Expired));
+
+        let replacement = now + Duration::from_secs(1);
+        bp.settings.storage_cache.as_mut().unwrap().0 = replacement;
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, now, &selected), VolumeSnapshot::Expired));
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, replacement, &selected), VolumeSnapshot::Expired));
+        let new_selection = storage_details::ReadOnlyLibrarySelection::from_visible_row(replacement, &roots[1]);
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, replacement, &new_selection), VolumeSnapshot::Ready { .. }));
+    }
 }
 
 /// Observe only the receipt the user opened; a newer pass must be opened anew.
