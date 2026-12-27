@@ -92,7 +92,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	}
 +}
 +
-+static void odin_clear(void) {
++static void odin_native_color_clear_binding(void) {
 +	if (odin_color.binding) {
 +		odin_color.binding = NULL;
 +		odin_color.auto_sdr = false;
@@ -107,9 +107,9 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +		odin_color.control = NULL;
 +		odin_color.allowed_app = 0;
 +		odin_unwatch(&odin_color.app_watch);
-+		odin_clear();
++		odin_native_color_clear_binding();
 +	} else if (client == odin_color.binding) {
-+		odin_clear();
++		odin_native_color_clear_binding();
 +	}
 +}
 +
@@ -217,7 +217,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +}
 +
 +static void odin_unmapped(struct wl_listener *listener, void *data) {
-+	odin_clear();
++	odin_native_color_clear_binding();
 +}
 +
 +static bool odin_matches_view(struct sway_container *con, void *data) {
@@ -296,7 +296,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +		return false;
 +	}
 +	if (!strcmp(buf, "CLEAR") && client == odin_color.binding) {
-+		odin_clear();
++		odin_native_color_clear_binding();
 +		return true;
 +	}
 +	static const char suffix[] = " AUTO_SDR";
