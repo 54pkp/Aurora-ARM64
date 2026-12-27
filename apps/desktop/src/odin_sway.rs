@@ -204,6 +204,7 @@ struct Settings {
     vulkan: bool,
     stock: bool,
     lab: Option<bool>,
+    single_attempt: bool,
     transform: u16,
     hz: u16,
 }
@@ -221,6 +222,7 @@ impl Settings {
             vulkan: false,
             stock: false,
             lab: None,
+            single_attempt: false,
             transform: 90,
             hz: 120,
         };
@@ -230,10 +232,14 @@ impl Settings {
                 "--stock" if s.lab.is_none() => s.stock = true,
                 "--lab-on" if !s.stock && s.lab.is_none() => s.lab = Some(true),
                 "--lab-off" if !s.stock && s.lab.is_none() => s.lab = Some(false),
+                "--single-attempt" if !s.single_attempt => s.single_attempt = true,
                 "--reverse" => s.transform = 270,
                 "--60hz" => s.hz = 60,
                 _ => return Err("unknown or conflicting Sway option".into()),
             }
+        }
+        if s.single_attempt && (s.headless || s.lab.is_none()) {
+            return Err("--single-attempt requires dedicated DRM and explicit --lab-on or --lab-off".into());
         }
         Ok(s)
     }
@@ -265,6 +271,11 @@ impl Settings {
             }
         } else if env::var_os(PROBE).is_some() || env::var_os("XDG_SESSION_ID").is_none() {
             return Err("a dedicated login session is required for --drm".into());
+        }
+        if settings.single_attempt && (env::var_os("AURORA_SESSION_HANDOFF").is_some()
+            || drm_probe::virtual_session())
+        {
+            return Err("single attempt requires an independent physical session".into());
         }
         Ok(settings)
     }
@@ -331,6 +342,79 @@ impl Settings {
         debug_assert!(!command_toggles_dpms(&cfg));
         cfg
     }
+}
+
+fn local_seat(properties: &str, uid: u32, seat: Option<&str>) -> bool {
+    let field = |key: &str| properties.lines().find_map(|line| line.strip_prefix(key));
+    field("Active=") == Some("yes") && field("Remote=") == Some("no")
+        && field("LockedHint=") == Some("no")
+        && field("User=").and_then(|s| s.parse::<u32>().ok()) == Some(uid)
+        && field("Seat=").is_some_and(|s| !s.is_empty() && seat.is_none_or(|expected| s == expected))
+}
+
+// No signalling, socket probes or DRM opens. Check only the process name
+// and same-user device numbers. The seat backend still owns final exclusion.
+fn check_display_owners(procfs: &Path, uid: u32, card: u64) -> io::Result<()> {
+    let busy = || io::Error::other("existing display owner; refusing single Sway attempt");
+    for entry in fs::read_dir(procfs)? {
+        let entry = entry?;
+        if !entry.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let path = entry.path();
+        let inspect = || -> io::Result<()> {
+            let comm = fs::read(path.join("comm"))?;
+            if matches!(comm.trim_ascii(), b"sway" | b"gamescope" | b"gamescope-wl" | b"kwin_wayland"
+                | b"gnome-shell" | b"weston" | b"Hyprland" | b"Xorg" | b"Xwayland") {
+                return Err(busy());
+            }
+            if entry.metadata()?.uid() == uid {
+                for fd in fs::read_dir(path.join("fd"))? {
+                    match fs::metadata(fd?.path()) {
+                        Ok(info) if info.rdev() == card => return Err(busy()),
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = inspect() {
+            if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) && !path.try_exists()? {
+                continue;
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+async fn require_free_seat() -> Result<()> {
+    let session = env::var("XDG_SESSION_ID")?;
+    if session.is_empty() || !session.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("invalid dedicated session".into());
+    }
+    let reply = timeout(Duration::from_secs(3), Command::new("/usr/bin/loginctl")
+        .env_clear().args(["show-session", &session, "--all", "--no-pager", "-p", "Active", "-p", "Remote",
+                          "-p", "LockedHint", "-p", "User", "-p", "Seat"])
+        .output()).await??;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !reply.status.success() || !local_seat(std::str::from_utf8(&reply.stdout)?, uid, env::var("XDG_SEAT").ok().as_deref()) {
+        return Err("no active, unlocked local login on this seat".into());
+    }
+    let mut primary = None;
+    for entry in fs::read_dir("/sys/class/drm")? {
+        let name = entry?.file_name();
+        if let Some(card) = name.to_str().and_then(drm_probe::dsi1_card) {
+            let rdev = fs::metadata(Path::new("/dev/dri").join(card))?.rdev();
+            if rdev == 0 || primary.replace(rdev).is_some() {
+                return Err("ambiguous DSI primary device".into());
+            }
+        }
+    }
+    check_display_owners(Path::new("/proc"), uid, primary.ok_or("missing DSI primary device")?)?;
+    Ok(())
 }
 
 // Sway decides both display names. Pass only these names, never the compositor
@@ -408,7 +492,7 @@ impl Displays {
     }
 }
 
-fn spawn(cmd: &mut Command) -> io::Result<Child> {
+fn spawn(cmd: &mut Command, single_attempt: bool) -> io::Result<Child> {
     let parent = std::process::id();
     // SAFETY: this single-threaded supervisor only makes async-signal-safe
     // system calls in the child and creates no shared state there.
@@ -423,13 +507,19 @@ fn spawn(cmd: &mut Command) -> io::Result<Child> {
             Ok(())
         });
     }
-    cmd.kill_on_drop(true).spawn()
+    cmd.kill_on_drop(!single_attempt).spawn()
 }
 
-async fn stop(child: &mut Child) -> io::Result<()> {
+async fn stop(child: &mut Child, single_attempt: bool) -> io::Result<()> {
     if let Some(pid) = child.id() {
         // SAFETY: an unreaped direct child's PID cannot be recycled.
         unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        if single_attempt {
+            // Retain supervision until the owner releases its resources.
+            // Never escalate a slow display shutdown to SIGKILL.
+            child.wait().await?;
+            return Ok(());
+        }
         match timeout(Duration::from_secs(6), child.wait()).await {
             Ok(result) => {
                 result?;
@@ -520,6 +610,13 @@ where
     SleepFn: FnMut(Duration) -> SleepFut,
     SleepFut: std::future::Future<Output = bool>,
 {
+    if request.single_attempt {
+        if request != plan {
+            return (Err("refusing alternate Sway plan for single attempt".into()), None);
+        }
+        let (result, _, started) = run_attempt(request).await;
+        return (result, started);
+    }
     let (mut outcome, mut retryable, mut started_at) = run_attempt(plan).await;
     if outcome.is_err() && !request.headless && retryable {
         for (idx, &delay) in backoffs.iter().enumerate() {
@@ -568,6 +665,7 @@ async fn supervise(request: Settings) -> Result<SessionExit> {
     if !request.headless {
         match boot_guard::evaluate(&guard_state, boot_guard::now_epoch(), plan != request) {
             boot_guard::BootDecision::Proceed => {}
+            _ if request.single_attempt => return Err("boot guard refused single Sway attempt".into()),
             boot_guard::BootDecision::FallbackToStock { failures } => {
                 eprintln!(
                     "aurora-sway: {failures} recent startup failure(s); auto-falling back to stock Sway"
@@ -583,6 +681,10 @@ async fn supervise(request: Settings) -> Result<SessionExit> {
             }
         }
     }
+    if request.single_attempt {
+        // An occupied seat is not an attempted boot. Refuse it before the KMS probe.
+        require_free_seat().await?;
+    }
     let (outcome, started_at) = supervise_plan_retry_sequence(
         request,
         plan,
@@ -596,7 +698,9 @@ async fn supervise(request: Settings) -> Result<SessionExit> {
         sleep_abortable_on_signal,
     )
     .await;
-    if !request.headless && finish_boot_guard(&mut guard_state, guard_path.as_deref(), &outcome, started_at) {
+    if !request.headless && finish_boot_guard(&mut guard_state, guard_path.as_deref(), &outcome, started_at)
+        && !request.single_attempt
+    {
         return Ok(SessionExit::DesktopFallback);
     }
     outcome.map(|()| SessionExit::Finished)
@@ -649,8 +753,8 @@ async fn run_once(
     started_at: &mut Option<Instant>,
 ) -> Result<()> {
     let mut reload = false;
-    let first = run_drm_attempt(settings, retryable, started_at, true, &mut reload).await;
-    if first.is_err() || !reload { return first; }
+    let first = run_drm_attempt(settings, retryable, started_at, !settings.single_attempt, &mut reload).await;
+    if settings.single_attempt || first.is_err() || !reload { return first; }
     // The guard reservation was persisted before the old Sway was stopped.
     // Never turn a failed recovery into another generic startup retry/fallback.
     let result = run_drm_attempt(settings, retryable, started_at, false, &mut reload).await;
@@ -690,7 +794,7 @@ async fn run_drm_attempt(
     } else {
         "libexec/sway"
     });
-    let stopped_gamescope = if !settings.headless {
+    let stopped_gamescope = if !settings.headless && !settings.single_attempt {
         // Settings::read already rejected occupied seats. This can only target
         // the validated login's own Gamescope, never a compositor in another seat.
         tokio::select! {
@@ -759,7 +863,17 @@ async fn run_drm_attempt(
             cmd.env("WLR_ODIN_SCANOUT_ROTATION", "1");
         }
     }
-    let (mut sway, launch_since, launch_at) = spawn_with_launch_stamp(|| spawn(&mut cmd))
+    if settings.single_attempt {
+        // KMS readiness can take seconds. Do not start after a seat change.
+        tokio::select! {
+            biased;
+            _ = term.recv() => return Ok(()),
+            _ = intr.recv() => return Ok(()),
+            _ = hup.recv() => return Ok(()),
+            ready = require_free_seat() => ready?,
+        }
+    }
+    let (mut sway, launch_since, launch_at) = spawn_with_launch_stamp(|| spawn(&mut cmd, settings.single_attempt))
         .inspect_err(|_| *retryable = true)?;
     let mut started = false;
     let mut suppress_retries = false;
@@ -794,6 +908,9 @@ async fn run_drm_attempt(
             };
             if let Some((fault, elapsed)) = observation {
                 suppress_retries = true;
+                if settings.single_attempt {
+                    return Err(format!("DPU {fault:?}; stopping single Sway attempt without reload").into());
+                }
                 if !allow_self_heal {
                     return Err(format!("DPU {fault:?} after self-heal; no second reload, deferring to boot guard").into());
                 }
@@ -870,7 +987,7 @@ async fn run_drm_attempt(
         if let Some(x11) = displays.x11 {
             client.env("DISPLAY", x11);
         }
-        let mut app = spawn(&mut client).inspect_err(|err| {
+        let mut app = spawn(&mut client, settings.single_attempt).inspect_err(|err| {
             // Retry temporary resource pressure only while no GUI/controller
             // worker has been created. Permission and missing bundle fail once.
             started = !matches!(err.kind(), io::ErrorKind::WouldBlock
@@ -910,11 +1027,11 @@ async fn run_drm_attempt(
             _ = intr.recv() => Ok(()),
             _ = hup.recv() => Ok(()),
         };
-        stop(&mut app).await?;
+        stop(&mut app, settings.single_attempt).await?;
         outcome
     }
     .await;
-    stop(&mut sway).await?;
+    stop(&mut sway, settings.single_attempt).await?;
     *retryable = !started && !suppress_retries;
     result
 }
@@ -1115,6 +1232,69 @@ async fn scanout_diag_cli(args: &[impl AsRef<OsStr>]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_attempt_requires_explicit_private_drm() {
+        for args in [
+            vec!["--drm", "--single-attempt"],
+            vec!["--drm", "--stock", "--single-attempt"],
+            vec!["--virtual", "--lab-on", "--single-attempt"],
+            vec!["--drm", "--lab-off", "--single-attempt", "--single-attempt"],
+        ] {
+            assert!(Settings::parse(&args).is_err(), "{args:?}");
+        }
+        for lab in ["--lab-off", "--lab-on"] {
+            let ordinary = Settings::parse(&["--drm", "--vulkan", lab]).unwrap();
+            let once = Settings::parse(&["--drm", "--vulkan", lab, "--single-attempt"]).unwrap();
+            assert!(!ordinary.single_attempt);
+            assert!(once.single_attempt);
+            assert_eq!(once.config(), ordinary.config());
+        }
+    }
+
+    #[test]
+    fn single_attempt_refuses_busy_or_foreign_seat() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let uid = dir.path().metadata().unwrap().uid();
+        let properties = format!("Active=yes\nRemote=no\nLockedHint=no\nUser={uid}\nSeat=local\n");
+        assert!(local_seat(&properties, uid, Some("local")));
+        assert!(!local_seat(&properties, uid, Some("other")));
+        assert!(!local_seat(&properties, uid ^ 1, None));
+        for key in ["Active=yes", "Remote=no", "LockedHint=no", "Seat=local"] {
+            assert!(!local_seat(&properties.replace(key, ""), uid, None));
+        }
+        let process = dir.path().join("42");
+        fs::create_dir_all(process.join("fd")).unwrap();
+        let card = fs::metadata("/dev/null").unwrap().rdev();
+        for name in ["sway", "gamescope", "kwin_wayland", "Xwayland"] {
+            fs::write(process.join("comm"), name).unwrap();
+            assert!(check_display_owners(dir.path(), uid, card).is_err());
+        }
+        fs::write(process.join("comm"), "other\n").unwrap();
+        check_display_owners(dir.path(), uid, card).unwrap();
+        symlink("/dev/null", process.join("fd/9")).unwrap();
+        assert!(check_display_owners(dir.path(), uid, card).is_err());
+    }
+
+    #[tokio::test]
+    async fn single_attempt_never_retries_or_falls_back() {
+        let request = Settings::parse(&["--drm", "--lab-off", "--single-attempt"]).unwrap();
+        for plan in [request, Settings::parse(&["--drm"]).unwrap()] {
+            let mut calls = 0;
+            let (outcome, _) = supervise_plan_retry_sequence(
+                request, plan, &STARTUP_RETRY_BACKOFFS,
+                |s| {
+                    calls += 1;
+                    assert_eq!(s, request);
+                    async { (Err("retryable".into()), true, None) }
+                },
+                |_| async { panic!("single attempt must not sleep") },
+            ).await;
+            assert!(outcome.is_err());
+            assert_eq!(calls, if plan == request { 1 } else { 0 });
+        }
+    }
 
     #[test]
     fn launch_stamp_predates_child_entry() {
