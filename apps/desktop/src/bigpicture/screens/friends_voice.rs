@@ -171,7 +171,7 @@ fn settings_allowed(state: &State, next: &VoiceSettings) -> bool {
         && volume(next.input_volume) && volume(next.output_volume)
 }
 
-fn voice_id(key: impl std::hash::Hash) -> Id { Id::unique(("bp-voice", key)) }
+fn voice_id(key: impl std::hash::Hash + std::fmt::Debug) -> Id { Id::unique(("bp-voice", key)) }
 
 struct Panel {
     left: f32,
@@ -318,8 +318,8 @@ impl Controls {
     fn finish(self, ui: &Ui, f: &mut Frame) {
         // No automatic action from rendering, returning focus, or settings readback.
         ui.ctx().data_mut(|d| match self.pending {
-            Some(p) => d.insert_temp(self.key, p),
-            None => d.remove::<Pending>(self.key),
+            Some(p) => { d.insert_temp(self.key, p); }
+            None => { d.remove::<Pending>(self.key); }
         });
         if let (true, Some(session), Some(intent)) = (self.enabled, self.session, self.intent) {
             let dispatch_key = voice_id("last-dispatched-frame");
