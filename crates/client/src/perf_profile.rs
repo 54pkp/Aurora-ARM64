@@ -116,6 +116,8 @@ const MANGOHUD_FULL_EXTRA_TOKENS: &[&str] = &[
 pub enum FpsLimit {
     #[default]
     Off,
+    #[serde(rename = "24")]
+    Fps24,
     #[serde(rename = "30")]
     Fps30,
     #[serde(rename = "40")]
@@ -131,8 +133,9 @@ pub enum FpsLimit {
 }
 
 impl FpsLimit {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Off,
+        Self::Fps24,
         Self::Fps30,
         Self::Fps40,
         Self::Fps45,
@@ -144,6 +147,7 @@ impl FpsLimit {
     pub const fn as_u32(self) -> Option<u32> {
         match self {
             Self::Off => None,
+            Self::Fps24 => Some(24),
             Self::Fps30 => Some(30),
             Self::Fps40 => Some(40),
             Self::Fps45 => Some(45),
@@ -1475,6 +1479,82 @@ mod tests {
         cmd.get_envs()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
             .collect()
+    }
+
+    #[test]
+    fn ui_w06_fps_limit_preserves_v1_json_and_120_hz_divisors() {
+        let expected = [
+            ("off", None),
+            ("24", Some(24)),
+            ("30", Some(30)),
+            ("40", Some(40)),
+            ("45", Some(45)), // Legacy cap, not a 120 Hz divisor.
+            ("60", Some(60)),
+            ("90", Some(90)), // Legacy cap, not a 120 Hz divisor.
+            ("120", Some(120)),
+        ];
+        assert_eq!(FpsLimit::ALL.len(), expected.len());
+        for (limit, (json, fps)) in FpsLimit::ALL.into_iter().zip(expected) {
+            let encoded = format!(r#""{json}""#);
+            assert_eq!(serde_json::to_string(&limit).unwrap(), encoded);
+            assert_eq!(serde_json::from_str::<FpsLimit>(&encoded).unwrap(), limit);
+            assert_eq!(limit.as_u32(), fps);
+        }
+        let divisors: Vec<_> = FpsLimit::ALL
+            .into_iter()
+            .filter_map(FpsLimit::as_u32)
+            .filter(|&fps| 120 % fps == 0)
+            .collect();
+        assert_eq!(divisors, vec![24, 30, 40, 60, 120]);
+        let mut store = ProfileStore::default();
+        store.global.fps_limit = FpsLimit::Fps24;
+        let json = serde_json::to_value(&store).unwrap();
+        assert_eq!(json["version"], serde_json::json!(1));
+        assert_eq!(json["global"]["fps_limit"], serde_json::json!("24"));
+        assert_eq!(
+            serde_json::from_value::<ProfileStore>(json).unwrap().global.fps_limit,
+            FpsLimit::Fps24,
+        );
+        assert!(serde_json::from_str::<FpsLimit>(r#""25""#).is_err());
+    }
+
+    #[test]
+    fn ui_w06_fps_limit_24_routes_through_existing_launch_limiters() {
+        let profile = PerformanceProfile {
+            fps_limit: FpsLimit::Fps24,
+            refresh_target: RefreshTarget::Hz120,
+            ..Default::default()
+        };
+        let base = BTreeMap::from([("MANGOHUD_CONFIG".into(), "position=top-right,fps_limit=90".into())]);
+        let mut cmd = Command::new("game");
+        apply_profile_to_command_with(&mut cmd, &profile, &base, &[], None);
+        let env = cmd_env_map(&cmd);
+        let value = |key| env[key].as_deref();
+        assert_eq!(value("AURORA_PERF_FPS_LIMIT"), Some("24"));
+        assert_eq!(value("AURORA_PERF_REFRESH_HZ"), Some("120"));
+        assert_eq!(value("DXVK_FRAME_RATE"), Some("24"));
+        assert_eq!(value("MANGOHUD"), Some("1"));
+        assert_eq!(value("MANGOHUD_CONFIG"), Some("position=top-right,no_display,fps_limit=24"));
+
+        // Explicit user choices still take precedence over the corresponding
+        // backend. An Aurora marker describes the selection, not proof of an
+        // effective runtime limit.
+        let mut custom = Command::new("game");
+        custom.env("DXVK_FRAME_RATE", "57").env("MANGOHUD", "0");
+        apply_profile_to_command_with(&mut custom, &profile, &base, &[], None);
+        let env = cmd_env_map(&custom);
+        assert_eq!(env["AURORA_PERF_FPS_LIMIT"].as_deref(), Some("24"));
+        assert_eq!(env["DXVK_FRAME_RATE"].as_deref(), Some("57"));
+        assert_eq!(env["MANGOHUD"].as_deref(), Some("0"));
+        assert!(!env.contains_key("MANGOHUD_CONFIG"));
+
+        let mut uncapped = Command::new("game");
+        uncapped.env("AURORA_PERF_FPS_LIMIT", "24");
+        apply_profile_to_command_with(&mut uncapped, &PerformanceProfile::default(), &BTreeMap::new(), &[], None);
+        let env = cmd_env_map(&uncapped);
+        assert_eq!(env.get("AURORA_PERF_FPS_LIMIT"), Some(&None));
+        assert!(!env.contains_key("DXVK_FRAME_RATE"));
+        assert!(!env.contains_key("MANGOHUD_CONFIG"));
     }
 
     #[test]
