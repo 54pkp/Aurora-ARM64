@@ -119,6 +119,33 @@ pub struct ActionSetSummary {
     pub bindings: Vec<(String, String, Vec<String>)>,
 }
 
+impl ActionSetSummary {
+    pub fn selection_revision(app_id: AppId) -> u64 { selection(app_id).0 }
+
+    /// Exact on-disk readback, not a notification that native or legacy
+    /// bindings were applied. The consumer must provide the independently
+    /// established account/device/layout identity.
+    pub fn runtime_selection_readback(path: &Path, app_id: AppId, identity: &serde_json::Value, index: usize) -> bool {
+        if app_id == 0 || identity.get("game").and_then(serde_json::Value::as_u64) != Some(app_id as u64)
+            || identity.get("device").is_none() || identity.get("index").and_then(serde_json::Value::as_u64) != Some(index as u64) {
+            return false;
+        }
+        let Ok(raw) = storage::read_file(path) else { return false; };
+        let Ok(document) = serde_json::from_str::<serde_json::Value>(&raw) else { return false; };
+        let key = app_id.to_string();
+        let Some(entry) = document.get("games").and_then(|games| games.get(key.as_str())) else { return false; };
+        if entry.get("action_set_scope") != Some(identity) { return false; }
+        serde_json::from_str::<GameControllerRuntimeStore>(&raw).ok()
+            .filter(|store| store.schema_version == GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)
+            .and_then(|store| store.games.get(&app_id).cloned())
+            .is_some_and(|config| config.active_action_set == index)
+    }
+
+    pub fn runtime_selection_confirmed(app_id: AppId, identity: &serde_json::Value, index: usize) -> bool {
+        Self::runtime_selection_readback(&game_controller_config_path(), app_id, identity, index)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindingOption {
     pub choice: BindingChoice,
@@ -210,8 +237,12 @@ pub fn read_layout(path: &Path) -> Result<LayoutDocument, String> {
 }
 
 pub fn save_custom_layout(account: u32, app_id: AppId, doc: &LayoutDocument) -> Result<BindingChoice, String> {
+    if account == 0 || app_id == 0 { return Err("invalid layout owner or game".into()); }
     let id = LayoutId(crate::ipc::os_random_hex(16));
-    store_layout(account, app_id, "custom", &format!("{}.vdf", id.0), doc)?;
+    let file = format!("{}.vdf", id.0);
+    store_layout(account, app_id, "custom", &file, doc)?;
+    let text = managed(account, app_id, "custom", false).and_then(|dir| dir.read(&file)).map_err(|err| err.to_string())?;
+    if LayoutDocument::parse(&text).ok().as_ref() != Some(doc) { return Err("saved layout readback differs".into()); }
     Ok(BindingChoice::Custom(id))
 }
 
@@ -502,13 +533,20 @@ fn game_actions_in(input: &vdf::Obj) -> Vec<String> {
                 return out;
             }
             let Some(b) = v.as_str().filter(|_| k == "binding") else { continue };
-            let mut words = b.split(',').next().unwrap_or_default().split_whitespace();
-            if words.next() == Some("game_action")
-                && let (Some(_set), Some(action)) = (words.next(), words.next())
-                && !out.iter().any(|existing| existing == action)
-            {
-                out.push(action.to_string());
-            }
+            let command = b.split(',').next().unwrap_or_default().trim();
+            let mut words = command.split_whitespace();
+            let name = match words.next() {
+                Some("game_action") => {
+                    let (Some(_set), Some(action)) = (words.next(), words.next()) else { continue };
+                    action.to_owned()
+                },
+                Some("unassigned") if words.next().is_none() => "Unassigned".to_owned(),
+                // Keep a distinct opaque command in the projection; the raw
+                // document remains untouched, and this is not an executable.
+                Some(_) => format!("Unknown ({command})"),
+                None => continue,
+            };
+            if !out.contains(&name) { out.push(name); }
         }
     }
     out
@@ -1008,6 +1046,7 @@ struct CachedGameControllerConfigs {
     len: u64,
     last_checked: Option<std::time::Instant>,
     store: GameControllerRuntimeStore,
+    scoped_games: std::collections::BTreeSet<AppId>,
 }
 
 impl CachedGameControllerConfigs {
@@ -1028,7 +1067,19 @@ impl CachedGameControllerConfigs {
         if self.path.as_deref() == Some(path) && self.mtime == next_mtime && self.len == next_len {
             return;
         }
-        self.store = load_game_controller_configs_from_path(path);
+        // Parse runtime records and scoped markers from the same bounded
+        // read; a failed second read cannot accidentally un-gate a selection.
+        let raw = storage::read_file(path).ok();
+        let parsed = raw.as_ref().and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+        self.scoped_games = parsed.as_ref()
+            .and_then(|json| json.get("games").and_then(|value| value.as_object()))
+            .map(|games| games.iter().filter_map(|(app, value)| {
+                value.get("action_set_scope").filter(|scope| !scope.is_null())
+                    .and_then(|_| app.parse::<AppId>().ok())
+            }).collect()).unwrap_or_default();
+        self.store = parsed.and_then(|doc| serde_json::from_value::<GameControllerRuntimeStore>(doc).ok())
+            .filter(|s| s.schema_version == GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)
+            .map(|mut s| { s.games.remove(&0); s }).unwrap_or_default();
         self.path = Some(path.to_path_buf());
         self.mtime = next_mtime;
         self.len = next_len;
@@ -1064,7 +1115,34 @@ pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConf
     let path = game_controller_config_path();
     let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.refresh_if_stale(&path, false);
-    guard.store.games.get(&app_id).cloned()
+    let mut config = guard.store.games.get(&app_id).cloned()?;
+    // Legacy callers do not carry current account/device/document proof. Keep
+    // their unrelated settings but do not consume the scoped action-set index.
+    if guard.scoped_games.contains(&app_id) { config.active_action_set = 0; }
+    Some(config)
+}
+
+/// Exact scoped consumer entry for the native/legacy receiver. The caller must
+/// provide the independently established identity, not the value read from disk.
+pub(crate) fn active_game_controller_config_scoped(identity: &serde_json::Value, index: usize) -> Option<GameControllerRuntimeConfig> {
+    let app_id = active_game_app_id();
+    let key = app_id.to_string();
+    if app_id == 0 || identity.get("game").and_then(serde_json::Value::as_u64) != Some(app_id as u64)
+        || identity.get("device").is_none() || identity.get("index").and_then(serde_json::Value::as_u64) != Some(index as u64) {
+        return None;
+    }
+    let raw = storage::read_file(&game_controller_config_path()).ok()?;
+    let document = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let entry = document.get("games")?.get(key.as_str())?;
+    let exact = entry.get("action_set_scope") == Some(identity)
+        || entry.get("action_set_history").and_then(serde_json::Value::as_array)
+            .is_some_and(|history| history.contains(identity));
+    if !exact || active_game_app_id() != app_id { return None; }
+    let store = serde_json::from_value::<GameControllerRuntimeStore>(document).ok()?;
+    if store.schema_version != GAME_CONTROLLER_CONFIG_SCHEMA_VERSION { return None; }
+    let mut config = store.games.get(&app_id)?.clone();
+    config.active_action_set = index;
+    Some(config)
 }
 
 /// Look up per-game controller runtime overrides for the currently active game, if any.

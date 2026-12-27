@@ -43,7 +43,6 @@ pub(super) fn locale_code() -> &'static str {
 const CONTROLLER_CONFIG_FILENAME: &str = "game_controller_config.json";
 const CONTROLLER_CONFIG_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROLLER_CONFIG_BYTES: usize = 256 * 1024;
-const ACTION_SET_NAMES: [&str; 3] = ["Default", "Combat", "Menu"];
 const STICK_DEADZONES: [u8; 5] = [5, 10, 15, 20, 25];
 const PADDLE_ACTIONS: [&str; 9] = [
     "Unbound",
@@ -241,6 +240,8 @@ impl VirtualMenuConfig {
 #[serde(default)]
 struct GameControllerConfig {
     active_action_set: usize,
+    action_set_scope: Option<serde_json::Value>,
+    action_set_history: Vec<serde_json::Value>,
     extended_buttons_enabled: bool,
     gyro_behavior: GyroBehaviorMode,
     stick_deadzone_pct: u8,
@@ -255,6 +256,8 @@ impl Default for GameControllerConfig {
     fn default() -> Self {
         Self {
             active_action_set: 0,
+            action_set_scope: None,
+            action_set_history: Vec::new(),
             extended_buttons_enabled: true,
             gyro_behavior: GyroBehaviorMode::Off,
             stick_deadzone_pct: 10,
@@ -268,12 +271,6 @@ impl Default for GameControllerConfig {
 }
 
 impl GameControllerConfig {
-    fn cycle_action_set(&mut self, delta: isize) {
-        let len = ACTION_SET_NAMES.len() as isize;
-        let cur = (self.active_action_set % ACTION_SET_NAMES.len()) as isize;
-        self.active_action_set = (cur + delta).rem_euclid(len) as usize;
-    }
-
     fn cycle_deadzone(&mut self) {
         let idx = STICK_DEADZONES
             .iter()
@@ -283,9 +280,7 @@ impl GameControllerConfig {
         self.stick_deadzone_pct = STICK_DEADZONES[idx];
     }
 
-    fn action_set_name(&self) -> &'static str {
-        preset_action_label(ACTION_SET_NAMES[self.active_action_set % ACTION_SET_NAMES.len()])
-    }
+
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -319,12 +314,144 @@ impl GameControllerConfigStore {
         if app_id == 0 {
             return false;
         }
-        cfg.active_action_set %= ACTION_SET_NAMES.len();
         cfg.radial_menu.normalized();
         cfg.touch_menu.normalized();
         self.games.insert(app_id, cfg);
         true
     }
+}
+
+
+/// A persisted choice is a projection of one exact real document and one
+/// currently detected device, never a guessed "Default/Combat/Menu" index.
+#[derive(Clone)]
+struct ActionSetContext {
+    document: LayoutDocument,
+    sets: Vec<client::ActionSetSummary>,
+    choice: BindingChoice,
+    revision: u64,
+    scope: serde_json::Value,
+}
+impl ActionSetContext {
+    fn read(f: &Frame, scope: Visit, saved: &BindingChoice) -> Option<Self> {
+        let account = model::account_id(scope.owner);
+        if account == 0 || scope.game == 0 || client::app_binding(scope.game) != *saved { return None; }
+        let revision = client::ActionSetSummary::selection_revision(scope.game);
+        // An unresolved automatic/workshop selection is not a locally verified
+        // document; browsing it must not invent an action set.
+        let document = client::binding_document(saved, &f.app.local.steam_root, account, scope.game)?;
+        let (_, sets) = client::parse_vdf_summary(&document.write());
+        let snapshot = client::poll_controllers();
+        let mut devices = snapshot.controllers.iter().filter_map(CalDevice::from_pad);
+        let dev = devices.next();
+        let device = dev.filter(|_| devices.next().is_none() && snapshot.controllers.len() == 1);
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(document.write().as_bytes()));
+        let mut binding_scope = serde_json::json!({
+            "account": account, "game": scope.game, "choice": saved, "layout_sha256": digest,
+        });
+        if let Some(d) = device {
+            binding_scope["device"] = serde_json::json!({
+                "id": d.id, "backend": d.backend, "vendor": d.vendor,
+                "product": d.product, "slot": d.slot, "transport": format!("{:?}", d.transport),
+            });
+        }
+        if client::app_binding(scope.game) != *saved
+            || client::ActionSetSummary::selection_revision(scope.game) != revision { return None; }
+        Some(Self { document, sets, choice: saved.clone(), revision, scope: binding_scope })
+    }
+    fn selectable(&self, index: usize) -> bool {
+        self.scope.get("device").is_some()
+            && self.sets.get(index).is_some_and(|set| !set.is_layer && !set.name.is_empty()
+                && self.sets.iter().filter(|s| s.name == set.name).count() == 1)
+    }
+    fn identity(&self, index: usize) -> Option<serde_json::Value> {
+        if !self.selectable(index) { return None; }
+        let mut id = self.scope.clone();
+        id["set"] = serde_json::Value::String(self.sets[index].name.clone());
+        id["index"] = serde_json::json!(index);
+        Some(id)
+    }
+    fn selected(&self, cfg: &GameControllerConfig) -> Option<usize> {
+        cfg.action_set_history.iter().rev().chain(cfg.action_set_scope.iter()).find_map(|saved| {
+            let index = usize::try_from(saved.get("index")?.as_u64()?).ok()?;
+            (self.identity(index).as_ref() == Some(saved)).then_some(index)
+        })
+    }
+    fn label(&self, cfg: &GameControllerConfig) -> String {
+        self.selected(cfg).and_then(|i| self.sets.get(i)).map(|s| summary_caption(&s.title))
+            .unwrap_or_else(|| t!("Unknown").into())
+    }
+    fn cycle(&self, cfg: &GameControllerConfig, delta: isize) -> Option<usize> {
+        let eligible: Vec<_> = (0..self.sets.len()).filter(|&i| self.selectable(i)).collect();
+        if eligible.is_empty() { return None; }
+        let Some(current) = self.selected(cfg).and_then(|i| eligible.iter().position(|&x| x == i)) else {
+            return if delta < 0 { eligible.last().copied() } else { eligible.first().copied() };
+        };
+        Some(eligible[(current as isize + delta).rem_euclid(eligible.len() as isize) as usize])
+    }
+}
+
+fn save_real_action_set(
+    f: &Frame, scope: Visit, saved: &BindingChoice, observed: &ActionSetContext, index: usize,
+) -> bool {
+    if f.app.state.steam_id != scope.owner || f.app.state.phase != client::state::Phase::LoggedIn
+        || overview_busy(f, scope.game) { return false; }
+    let Some(identity) = observed.identity(index) else { return false; };
+    let Some(current) = ActionSetContext::read(f, scope, saved) else { return false; };
+    if current.document != observed.document || current.choice != observed.choice
+        || current.revision != observed.revision || current.identity(index).as_ref() != Some(&identity) {
+        return false;
+    }
+    let path = controller_config_path();
+    let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = store.clone();
+    let mut cfg = next.get(scope.game);
+    cfg.active_action_set = index;
+    // Keep other accounts/devices/layout revisions distinct. Only this exact
+    // identity is replaced; do not discard another scope's saved selection.
+    cfg.action_set_history.retain(|old| {
+        let mut base = old.clone();
+        if let Some(fields) = base.as_object_mut() {
+            fields.remove("set");
+            fields.remove("index");
+        }
+        base != observed.scope
+    });
+    if cfg.action_set_history.len() >= 128 { return false; }
+    cfg.action_set_history.push(identity.clone());
+    cfg.action_set_scope = Some(identity.clone());
+    if !next.set(scope.game, cfg) { return false; }
+    // Refuse to overwrite a changed or unreadable on-disk store. Only a truly
+    // missing initial file may begin a new record.
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            let Ok(raw) = std::fs::read_to_string(&path) else { return false; };
+            let Ok(disk) = serde_json::from_str::<GameControllerConfigStore>(&raw) else { return false; };
+            if disk != *store { return false; }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && store.games.is_empty() => {},
+        _ => return false,
+    }
+    if save_controller_config_to_path(&path, &next).is_err() {
+        return false;
+    }
+    // Confirm both editor and the actual client runtime representation from
+    // disk. The desired index is *not* a physical/native consumer ACK.
+    if load_controller_config_from_path(&path) != next
+        || !client::ActionSetSummary::runtime_selection_readback(&path, scope.game, &identity, index) {
+        return false;
+    }
+    *store = next;
+    true
+}
+
+fn step_real_action_set(
+    f: &Frame, scope: Visit, saved: &BindingChoice, observed: Option<&ActionSetContext>, delta: isize,
+) -> bool {
+    let cfg = controller_config(scope.game);
+    observed.and_then(|ctx| ctx.cycle(&cfg, delta).map(|index| (ctx, index)))
+        .is_some_and(|(ctx,index)| save_real_action_set(f, scope, saved, ctx, index))
 }
 
 fn controller_config_path() -> PathBuf {
@@ -345,8 +472,7 @@ fn load_controller_config_from_path(path: &Path) -> GameControllerConfigStore {
         .map(|mut s| {
             s.games.remove(&0);
             for cfg in s.games.values_mut() {
-                cfg.active_action_set %= ACTION_SET_NAMES.len();
-                cfg.radial_menu.normalized();
+                        cfg.radial_menu.normalized();
                 cfg.touch_menu.normalized();
             }
             s
@@ -373,7 +499,10 @@ fn save_controller_config_to_path(
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     tmp.write_all(&json)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map(|_| ()).map_err(|err| err.error)
+    tmp.persist(path).map_err(|err| err.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(())
 }
 
 fn controller_config_store() -> &'static Mutex<GameControllerConfigStore> {
@@ -530,6 +659,7 @@ enum SteamRowAction {
     CycleStickDeadzone,
     CycleBackPaddle(usize),
     CycleGyroBehavior,
+    InspectDpad,
     CycleActionSet,
     CycleRadialMenuCount,
     CycleRadialMenuSlot(usize),
@@ -545,6 +675,7 @@ fn build_steam_controller_spec(
     face_layout: FaceButtonLayout,
     steam_input_enabled: bool,
     cfg: &GameControllerConfig,
+    action_sets: Option<&ActionSetContext>,
 ) -> (ControllerLayoutSummarySpec, Vec<(ControllerBindingSection, SteamRowAction)>) {
     let mut rows = Vec::new();
     let mut actions = Vec::new();
@@ -576,7 +707,7 @@ fn build_steam_controller_spec(
         t!("8-Way Standard"),
         None,
     ));
-    actions.push((ControllerBindingSection::Dpad, SteamRowAction::CycleActionSet));
+    actions.push((ControllerBindingSection::Dpad, SteamRowAction::InspectDpad));
 
     // Triggers
     rows.push(BindingRowSpec::new(
@@ -640,7 +771,7 @@ fn build_steam_controller_spec(
         ControllerBindingSection::ActionSets,
         "SET",
         t!("Active Action Set"),
-        cfg.action_set_name(),
+        action_sets.map(|ctx| ctx.label(cfg)).unwrap_or_else(|| t!("Unknown").into()),
         Some("LB / RB".to_owned()),
     ));
     actions.push((ControllerBindingSection::ActionSets, SteamRowAction::CycleActionSet));
@@ -711,8 +842,8 @@ fn build_steam_controller_spec(
         target_device_label: active_target.label().to_owned(),
         steam_input_enabled,
         gyro_supported: active_target.is_motion_capable(),
-        action_set_names: ACTION_SET_NAMES.iter().map(|s| preset_action_label(s).to_owned()).collect(),
-        active_action_set: cfg.active_action_set % ACTION_SET_NAMES.len(),
+        action_set_names: action_sets.filter(|ctx|ctx.selected(cfg).is_some()).map(|ctx| ctx.sets.iter().map(|set| summary_caption(&set.title)).collect()).unwrap_or_default(),
+        active_action_set: action_sets.and_then(|ctx|ctx.selected(cfg)).unwrap_or(0),
         binding_rows: rows,
     };
     (spec, actions)
@@ -1300,7 +1431,7 @@ enum View {
 }
 
 enum Notice {
-    Saved,
+    SelectionPendingPersistence,
     Kept,
     ControllerSaveFailed,
     TemplateApplied,
@@ -2819,7 +2950,14 @@ fn draw_steam_configurator_editor(
         }
         Tab::ActionSets => {
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Action Sets"));
-            for (idx, name) in ACTION_SET_NAMES.into_iter().enumerate() {
+            let action_sets = ActionSetContext::read(f, scope, saved);
+            if action_sets.as_ref().is_none_or(|ctx|ctx.sets.is_empty()) {
+                y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, if cfg.action_set_scope.is_some() { t!("Saved selection unavailable") } else { t!("Source layout unavailable") });
+            }
+            for (idx, set) in action_sets.as_ref().into_iter().flat_map(|ctx|ctx.sets.iter().enumerate()) {
+                let ctx = action_sets.as_ref().expect("iterating real action sets");
+                let name = if ctx.selected(cfg) == Some(idx) {format!("{}: {}", t!("Saved"), summary_caption(&set.title))} else {summary_caption(&set.title)};
+                let selectable = ctx.selectable(idx);
                 let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
                 let hit = bp.focus.item(ui, row_key("aset", idx), controls.gear_btn, ui.clip_rect(), Place::Page);
@@ -2828,16 +2966,24 @@ fn draw_steam_configurator_editor(
                 }
                 let state = if hit.focused {
                     State::Focused
-                } else if idx == cfg.active_action_set {
+                } else if selectable {
                     State::Normal
                 } else {
                     State::Unbound
                 };
-                cfg_paint::paint_actionset_row_card(ui.painter(), card, cs, hit.focused, name, state);
+                cfg_paint::paint_actionset_row_card(ui.painter(), card, cs, hit.focused, &name, state);
                 y += card_h + card_gap;
-                if ready && hit.activated {
-                    update_controller_config(id, |c| c.active_action_set = idx);
+                if ready && hit.activated && selectable {
+                    picker.record_controller_save(save_real_action_set(f, scope, saved, ctx, idx));
                     ui.ctx().request_repaint();
+                }
+            }
+            if let Some(ctx) = action_sets.as_ref()
+                && let Some(set) = ctx.selected(cfg).and_then(|i|ctx.sets.get(i)) {
+                for (source, input, names) in &set.bindings {
+                    let caption = format!("{} / {}: {}", summary_caption(source), summary_caption(input),
+                        summary_commands(names.iter().map(|name| summary_caption(name)).collect()));
+                    y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, &caption);
                 }
             }
             let (left_btn, right_btn) = layout.actionset_dual_button_rects(y + card_gap);
@@ -2857,7 +3003,7 @@ fn draw_steam_configurator_editor(
             );
             y += cfg_paint::CONTROL_H_CSS * cs + card_gap * 2.0;
             if ready && l_hit.activated {
-                update_controller_config(id, |c| c.cycle_action_set(1));
+                picker.record_controller_save(step_real_action_set(f, scope, saved, action_sets.as_ref(), 1));
                 ui.ctx().request_repaint();
             } else if ready && r_hit.activated {
                 picker.switch(View::Templates);
@@ -3396,7 +3542,7 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
         cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str()),
     ].map(|binding| preset_action_label(binding).to_owned());
     ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: cfg.gyro_behavior.label(),
-        action_sets: ACTION_SET_NAMES.map(preset_action_label), active_action_set: cfg.active_action_set,
+        action_sets: [t!("Action Sets"), t!("Browse Layouts"), t!("Unknown")], active_action_set: usize::MAX,
     }
 }
 
@@ -3405,7 +3551,7 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
 const OVERVIEW_PADDLE_ACTIONS: [&str; 7] = ["Unbound", "A", "B", "X", "Y", "L3", "R3"];
 
 #[derive(Clone, Copy)]
-enum OverviewEdit { ActionSet(usize), Paddle(usize, usize), ToggleExtendedButtons(bool) }
+enum OverviewEdit { Paddle(usize, usize), ToggleExtendedButtons(bool) }
 
 fn save_overview_choice(
     store: &mut GameControllerConfigStore, id: AppId, edit: OverviewEdit,
@@ -3415,7 +3561,6 @@ fn save_overview_choice(
     let old = store.get(id);
     let mut cfg = old.clone();
     match edit {
-        OverviewEdit::ActionSet(index) if index < ACTION_SET_NAMES.len() => cfg.active_action_set = index,
         OverviewEdit::ToggleExtendedButtons(expected) if cfg.extended_buttons_enabled == expected =>
             cfg.extended_buttons_enabled = !expected,
         OverviewEdit::Paddle(slot, index) if cfg.extended_buttons_enabled && slot < 3 && index < OVERVIEW_PADDLE_ACTIONS.len() => {
@@ -3459,7 +3604,10 @@ pub(super) fn overview_control(
         return;
     }
     let edit = match action {
-        Action::SelectActionSet(i) => Some(OverviewEdit::ActionSet(i)),
+        Action::SelectActionSet(_) => {
+            open_from_overview(bp, ui, f, id, controller::choose_layout_id(id), Some(ControllerBindingSection::ActionSets), false);
+            return;
+        },
         Action::ToggleExtendedButtons(expected) => Some(OverviewEdit::ToggleExtendedButtons(expected)),
         _ => None,
     };
@@ -3985,14 +4133,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::ActionSetHelp => {
                 heading(ui, f, &mut y, t!("Action Sets"));
                 note(ui, f, &mut y, t!("An action set groups bindings for a game context. Layers override a subset of those bindings."));
-                let cfg = controller_config(id);
-                if let Some(name) = ACTION_SET_NAMES.get(cfg.active_action_set) {
-                    note(ui, f, &mut y, &format!("{}: {}", t!("Current"), i18n::tr(name)));
-                }
-                let (store, status) = templates::load_store();
-                if matches!(status, templates::LayoutLoadStatus::Loaded | templates::LayoutLoadStatus::Missing) {
-                    note(ui, f, &mut y, &action_layers_summary(&store.layout_for(id)));
-                }
+                if let Some(ctx) = ActionSetContext::read(f, scope, &saved) {
+                    for set in ctx.sets {
+                        note(ui, f, &mut y, &format!("{} ({})", summary_caption(&set.title), if set.is_layer { t!("Layer") } else { t!("Action Set") }));
+                    }
+                } else { note(ui, f, &mut y, t!("Source layout unavailable")); }
             }
             View::CachedCommunity => {
                 heading(ui, f, &mut y, t!("Cached community layout (read-only)"));
@@ -4185,7 +4330,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::Browse => {
                 if let Some(notice) = &picker.notice {
                     note(ui, f, &mut y, match notice {
-                        Notice::Saved => t!("Local layout preference updated."),
+                        Notice::SelectionPendingPersistence => t!("Layout selected. Preference persistence has not been confirmed."),
                         Notice::Kept => t!("Current layout kept."),
                         Notice::ControllerSaveFailed => t!("Could not save controller settings."),
                         Notice::TemplateApplied => t!("Layout snapshot saved. The game's current controller bindings were not changed."),
@@ -4260,12 +4405,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                 }
 
+                let action_sets = ActionSetContext::read(f, scope, &saved);
                 if f.is_steam_skin() {
                     if ready && f.lt {
-                        update_controller_config(id, |c| c.cycle_action_set(-1));
+                        picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), -1));
                         ui.ctx().request_repaint();
                     } else if ready && f.rt {
-                        update_controller_config(id, |c| c.cycle_action_set(1));
+                        picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), 1));
                         ui.ctx().request_repaint();
                     }
                     let game_title = f
@@ -4285,7 +4431,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         target_row_value,
                         active_face,
                         steam_input_enabled,
-                        &cfg,
+                        &cfg, action_sets.as_ref(),
                     );
                     let access = bp.settings.ensure_accessibility_loaded();
                     let live_hc = ui.ctx().data(|d| {
@@ -4389,7 +4535,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         s,
                     );
                     if ready && action_tab_hit.activated {
-                        update_controller_config(id, |c| c.cycle_action_set(1));
+                        picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), 1));
                         ui.ctx().request_repaint();
                     }
 
@@ -4570,8 +4716,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         update_controller_config(id, |c| c.gyro_behavior = c.gyro_behavior.next());
                                     }
                                 }
+                                SteamRowAction::InspectDpad => {},
                                 SteamRowAction::CycleActionSet => {
-                                    update_controller_config(id, |c| c.cycle_action_set(1));
+                                    picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), 1));
                                 }
                                 SteamRowAction::CycleRadialMenuCount => {
                                     picker.preview_kind = VirtualMenuPreviewKind::Radial;
@@ -4754,11 +4901,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         rect(y),
                         icons::SLIDERS,
                         t!("Active Action Set"),
-                        cfg.action_set_name(),
+                        &action_sets.as_ref().map(|ctx| ctx.label(&cfg)).unwrap_or_else(|| t!("Unknown").into()),
                     );
                     y += step;
                     if ready && action_set_hit.activated {
-                        update_controller_config(id, |c| c.cycle_action_set(1));
+                        picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), 1));
                         ui.ctx().request_repaint();
                     }
 
@@ -5139,7 +5286,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             (None, None) => commit(),
             _ => false,
         };
-        picker.notice = ok.then_some(Notice::Saved);
+        picker.notice = if ok { Some(Notice::SelectionPendingPersistence) } else { Some(Notice::ControllerSaveFailed) };
         if ok {
             picker.return_from_undo = false;
             picker.return_choice = Some(client::app_binding(id));
@@ -5188,23 +5335,59 @@ mod tests {
         assert_eq!(again.get(43),other);
     }
 
+
+    #[test]
+    fn w10_action_sets_use_document_identity_not_three_demo_slots() {
+        let doc = LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "fixture"
+            "actions" { "Walk" { "title" "Walk" } "Pilot" { "title" "Pilot" } }
+            "action_layers" { "Layer" { "title" "Layer" } }
+            "group" { "id" "1" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "Full_Press" { "bindings" {
+                    "binding" "game_action Walk jump" "binding" "game_action Walk roll"
+                } } } }
+            } }
+            "preset" { "name" "Walk" "group_source_bindings" { "1" "button_diamond active" } }
+            "preset" { "name" "Pilot" }
+            "preset" { "name" "Layer" }
+            "unknown_fixture" { "opaque" "keep" }
+        }"#).unwrap();
+        let (_,sets) = client::parse_vdf_summary(&doc.write());
+        let ctx = ActionSetContext { document: doc.clone(), sets, choice: BindingChoice::Auto, revision: 1,
+            scope: serde_json::json!({"account":1,"game":2,"device":{"id":"one"},"layout_sha256":"fixture"}) };
+        assert_eq!(ctx.sets[0].bindings[0].2, vec!["jump","roll"]);
+        assert!(!ctx.selectable(2)); // a layer cannot masquerade as a base set
+        let mut cfg = GameControllerConfig::default();
+        assert_eq!(ctx.selected(&cfg), None);
+        assert_eq!(ctx.cycle(&cfg,1), Some(0));
+        let id = ctx.identity(1).unwrap();
+        cfg.active_action_set = 1;
+        cfg.action_set_scope = Some(id.clone());
+        cfg.action_set_history.push(id);
+        assert_eq!(ctx.selected(&cfg), Some(1));
+        assert_eq!(ctx.cycle(&cfg,1), Some(0));
+        let mut foreign = ctx.clone();
+        foreign.scope["account"] = serde_json::json!(7);
+        assert_eq!(foreign.selected(&cfg), None);
+        foreign.scope = ctx.scope.clone();
+        foreign.scope["device"]["id"] = serde_json::json!("other");
+        assert_eq!(foreign.selected(&cfg), None);
+        assert_eq!(ctx.document, doc); // preview/selection never rewrites unknown VDF
+    }
+
     #[test]
     fn ui_w06_quick_binding_and_action_set_persist_only_the_exact_app_and_slot() {
         let mut store = GameControllerConfigStore::default();
         let old = store.get(42);
         let control = store.get(11);
-        assert!(!save_overview_choice(&mut store, 0, OverviewEdit::ActionSet(1), |_| panic!("invalid game")));
+        assert!(!save_overview_choice(&mut store, 0, OverviewEdit::Paddle(1, 0), |_| panic!("invalid game")));
         assert!(!save_overview_choice(&mut store, 42, OverviewEdit::Paddle(3, 1), |_| panic!("R5 owns a separate editor")));
-        assert!(!save_overview_choice(&mut store, 42, OverviewEdit::ActionSet(1),
+        assert!(!save_overview_choice(&mut store, 42, OverviewEdit::Paddle(1, 0),
             |_| Err(std::io::Error::other("write failed"))));
         assert_eq!(store.get(42), old);
-        assert!(save_overview_choice(&mut store, 42, OverviewEdit::ActionSet(2), |s| {
-            assert_eq!(s.get(42).active_action_set, 2);
-            Ok(())
-        }));
         assert!(save_overview_choice(&mut store, 42, OverviewEdit::Paddle(1, 0), |_| Ok(())));
         let now = store.get(42);
-        assert_eq!(now.active_action_set, 2);
+        assert_eq!(now.active_action_set, old.active_action_set);
         assert_eq!(now.back_paddles.r4, "Unbound");
         assert_eq!(now.back_paddles.l4, old.back_paddles.l4);
         assert_eq!(now.back_paddles.l5, old.back_paddles.l5);
@@ -5227,7 +5410,7 @@ mod tests {
 
     #[test]
     fn w36b_translates_controller_display_without_changing_saved_ids() {
-        let ids = [super::ACTION_SET_NAMES[0], super::PADDLE_ACTIONS[0],
+        let ids = ["Default", super::PADDLE_ACTIONS[0],
             super::PADDLE_ACTIONS[7], super::PADDLE_ACTIONS[8]];
         for (lang, expected) in [
             (i18n::Lang::French, ["Par défaut", "Non attribué", "Capture d'écran", "Accès rapide"]),
@@ -6044,7 +6227,7 @@ mod tests {
                 .to_owned(),
             FaceButtonLayout::NintendoABXY,
             true,
-            &cfg,
+            &cfg, None,
         );
         assert!(!spec.gyro_supported);
         assert_eq!(spec.binding_rows.len(), actions.len());
