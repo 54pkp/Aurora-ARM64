@@ -373,6 +373,7 @@ struct OwnedWindow {
 pub(crate) struct GameWindowSwitch {
     app_id: u32,
     compositor: i32,
+    compositor_started: Option<u64>,
     from: OwnedWindow,
     to: OwnedWindow,
     release: Option<focus::View>,
@@ -469,7 +470,7 @@ fn owned_window_switch(
         (windows[i].0, (i + 1) % windows.len())
     };
     let (to, role) = windows[index];
-    Some(GameWindowSwitch { app_id, compositor, from, to,
+    Some(GameWindowSwitch { app_id, compositor, compositor_started: None, from, to,
         release: release.filter(|v| v.id != to.view.con), promote: role == focus::SurfaceRole::Main })
 
 }
@@ -493,12 +494,16 @@ fn owned_window_start(pid: u32, app_id: u32) -> Option<u64> {
 /// Run only on the menu's worker; caller shows the row only for a proven pair.
 pub(crate) fn probe_game_window_switch(app_id: u32) -> Option<GameWindowSwitch> {
     let session = Session::current(Owner::Game(app_id)).ok()?;
+    let birth = process_start(u32::try_from(session.compositor).ok()?)?;
     let rt = Builder::new_current_thread().enable_io().enable_time().build().ok()?;
     rt.block_on(async {
         timeout(Duration::from_millis(500), async {
             let mut socket = session.connect(&session.path).await.ok()?;
             let tree = ipc::window_tree(&mut socket).await.ok()?;
-            owned_window_switch(&tree, app_id, session.compositor, |pid| owned_window_start(pid, app_id))
+            let mut plan = owned_window_switch(&tree, app_id, session.compositor, |pid| owned_window_start(pid, app_id))?;
+            if process_start(session.compositor as u32) != Some(birth) { return None; }
+            plan.compositor_started = Some(birth);
+            Some(plan)
         }).await.ok().flatten()
     })
 }
@@ -506,7 +511,8 @@ pub(crate) fn probe_game_window_switch(app_id: u32) -> Option<GameWindowSwitch> 
 pub(crate) fn switch_game_window(plan: GameWindowSwitch, cancelled: &std::sync::atomic::AtomicBool) -> bool {
     use std::sync::atomic::Ordering;
     let Ok(session) = Session::current(Owner::Game(plan.app_id)) else { return false };
-    if session.compositor != plan.compositor || cancelled.load(Ordering::Acquire) {
+    let Some(birth) = plan.compositor_started else { return false };
+    if session.compositor != plan.compositor || process_start(session.compositor as u32) != Some(birth) || cancelled.load(Ordering::Acquire) {
         return false;
     }
     let Ok(rt) = Builder::new_current_thread().enable_io().enable_time().build() else { return false };
@@ -517,6 +523,7 @@ pub(crate) fn switch_game_window(plan: GameWindowSwitch, cancelled: &std::sync::
             let fresh = owned_window_switch(&tree, plan.app_id, session.compositor, |pid| {
                 owned_window_start(pid, plan.app_id)
             });
+            let fresh = fresh.map(|mut p| { p.compositor_started = process_start(session.compositor as u32); p });
             if fresh != Some(plan) || cancelled.load(Ordering::Acquire) { return Ok(false); }
             // The exact plan still includes the covering view. Leave it
             // untouched until Sway applies the verified target itself.
@@ -528,7 +535,8 @@ pub(crate) fn switch_game_window(plan: GameWindowSwitch, cancelled: &std::sync::
             let verified = owned_window_switch(&tree, plan.app_id, session.compositor, |pid| {
                 owned_window_start(pid, plan.app_id)
             });
-            Ok(verified.is_some_and(|switch| switch.from == plan.to))
+            Ok(!cancelled.load(Ordering::Acquire) && process_start(session.compositor as u32) == Some(birth)
+                && verified.is_some_and(|switch| switch.from == plan.to))
         }).await.is_ok_and(|result| result.is_ok_and(|focused| focused))
     })
 }

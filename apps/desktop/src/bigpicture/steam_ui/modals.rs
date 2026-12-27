@@ -260,6 +260,10 @@ impl PowerModalModel {
 /// Keep the host, client session, and desktop actions in presentation order.
 /// Cancel follows the same safe dismiss route as clicking outside the card.
 pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalRowSpec> {
+    power_rows_for_client(model, [false; 2])
+}
+
+fn power_rows_for_client(model: &PowerModalModel, client_ready: [bool; 2]) -> Vec<PowerModalRowSpec> {
     let mut rows = Vec::new();
     if model.in_game {
         // An in-game drawer has no authority over the launcher or OS session.
@@ -306,10 +310,10 @@ pub(crate) fn build_power_modal_rows(model: &PowerModalModel) -> Vec<PowerModalR
     if model.show_exit_big_picture {
         nav("exit-big-picture", icons::SIGN_OUT, t!("Exit Big Picture Mode"), PowerModalItemAction::ExitBigPicture, true, false);
     }
-    if model.show_unavailable_client_lifecycle {
+    if model.show_unavailable_client_lifecycle || client_ready.iter().any(|&ready| ready) {
         // Keep a stable client/account group without manufacturing support.
-        nav("quit-client", icons::SIGN_OUT, t!("Quit Aurora"), PowerModalItemAction::QuitClient, false, false);
-        nav("restart-steam", icons::REFRESH, t!("Restart Steam"), PowerModalItemAction::RestartClient, false, true);
+        nav("quit-client", icons::SIGN_OUT, t!("Quit Aurora"), PowerModalItemAction::QuitClient, client_ready[0], false);
+        nav("restart-steam", icons::REFRESH, t!("Restart Steam"), PowerModalItemAction::RestartClient, client_ready[1], true);
     }
     nav("leave", icons::DESKTOP, t!("Switch to Desktop"), PowerModalItemAction::SwitchToDesktop, model.desktop_switch_available, true);
     nav("power-cancel", icons::BACK, t!("Cancel"), PowerModalItemAction::Back, true, false);
@@ -594,7 +598,24 @@ pub(crate) fn draw_power_modal(
     active: bool,
     model: &PowerModalModel,
 ) -> (Option<PowerModalItemAction>, bool) {
-    let rows = build_power_modal_rows(model);
+    draw_power_modal_for_client(ui, focus, scroll, screen, page_scale, picture_scale, extent, stick_delta, active, model, [false; 2])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_power_modal_for_client(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    page_scale: f32,
+    picture_scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    model: &PowerModalModel,
+    client_ready: [bool; 2],
+) -> (Option<PowerModalItemAction>, bool) {
+    let rows = power_rows_for_client(model, client_ready);
     let default = if focus.current.is_none() { model.entry_focus() }
         else if model.in_game { menu_id("leave") }
         else { menu_id("power-cancel") };

@@ -98,6 +98,8 @@ fn steam_modal_card_rect(screen: Rect, s: f32, content_height: f32) -> Rect {
 enum View {
     Main,
     RunningGame(AppId),
+    RunningNotes(AppId),
+    RunningRecording(AppId),
     Power,
     /// Lock/sleep/restart/shut down live on their own page so the existing
     /// Power page keeps its rows and Back visible. No host action lives in
@@ -105,6 +107,7 @@ enum View {
     SystemPower,
     ConfirmLeave { from_power: bool },
     ConfirmQuit,
+    ConfirmClient { restart: bool },
     ConfirmDesktop,
     ConfirmStop(AppId),
     ConfirmSignOut,
@@ -115,9 +118,10 @@ impl View {
     fn parent(self) -> Option<Self> {
         match self {
             Self::Main => None,
+            Self::RunningNotes(id) | Self::RunningRecording(id) => Some(Self::RunningGame(id)),
             Self::RunningGame(_) | Self::Power | Self::ConfirmStop(_) | Self::ConfirmLeave { from_power: false } => Some(Self::Main),
             Self::ConfirmLeave { from_power: true } => Some(Self::Power),
-            Self::ConfirmQuit | Self::ConfirmDesktop | Self::ConfirmSignOut | Self::SystemPower => Some(Self::Power),
+            Self::ConfirmClient { .. } | Self::ConfirmQuit | Self::ConfirmDesktop | Self::ConfirmSignOut | Self::SystemPower => Some(Self::Power),
             Self::ConfirmSystem(_) => Some(Self::SystemPower),
         }
     }
@@ -130,6 +134,7 @@ impl View {
         Some(match self {
             Self::ConfirmLeave { from_power } => Id::unique(("bp-leave", from_power)),
             Self::ConfirmQuit => menu_id("confirm-quit"),
+            Self::ConfirmClient { restart } => Id::unique(("bp-confirm-client", restart)),
             Self::ConfirmDesktop => menu_id("confirm-desktop"),
             Self::ConfirmSignOut => menu_id("confirm-signout"),
             Self::ConfirmStop(id) => Id::unique(("bp-stop", id)),
@@ -193,7 +198,7 @@ fn affected_downloads_note(view: View, state: &client::State) -> Option<String> 
 
 fn binds_downloads(view: View) -> bool {
     match view {
-        View::ConfirmLeave { .. } | View::ConfirmQuit | View::ConfirmDesktop | View::ConfirmSignOut => true,
+        View::ConfirmLeave { .. } | View::ConfirmClient { .. } | View::ConfirmQuit | View::ConfirmDesktop | View::ConfirmSignOut => true,
         // Lock does not interrupt downloads.
         View::ConfirmSystem(action) => action != PowerAction::Lock,
         _ => false,
@@ -222,7 +227,8 @@ fn review_snapshot(view: View, state: &client::State, power: &PowerStatus) -> (R
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Default)]
 struct RunningWindowMenu {
-    revision: Option<u64>,
+    identity: Option<(SteamId, AppId, u64)>,
+    next_probe: Option<std::time::Instant>,
     probe: Option<std::sync::mpsc::Receiver<Option<crate::odin_sway::text_target::GameWindowSwitch>>>,
     plan: Option<crate::odin_sway::text_target::GameWindowSwitch>,
     switching: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Receiver<bool>)>,
@@ -239,11 +245,19 @@ impl Drop for RunningWindowMenu {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl RunningWindowMenu {
-    fn poll(&mut self, id: AppId, revision: u64, ctx: &egui::Context) -> Option<bool> {
+    fn poll(&mut self, owner: SteamId, id: AppId, revision: u64, ctx: &egui::Context) -> Option<bool> {
         use std::sync::mpsc::{self, TryRecvError};
-        if self.revision != Some(revision) {
+        let key = (owner, id, revision);
+        if self.identity != Some(key) {
             *self = Self::default();
-            self.revision = Some(revision);
+            self.identity = Some(key);
+        }
+        if owner == 0 || id == 0 { return None; }
+        // A second native window may appear (or disappear) without a new game event.
+        let now = std::time::Instant::now();
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        if self.probe.is_none() && self.switching.is_none() && self.next_probe.is_none_or(|due| due <= now) {
+            self.next_probe = Some(now + std::time::Duration::from_secs(1));
             let (tx, rx) = mpsc::channel();
             let repaint = ctx.clone();
             let thread = std::thread::Builder::new().name("running-window-probe".into()).spawn(move || {
@@ -273,14 +287,14 @@ impl RunningWindowMenu {
         };
         self.switching = None;
         if !result {
-            self.revision = None; // Refresh after a stale or rejected switch.
+            self.next_probe = None; // Refresh after a stale or rejected switch.
         }
         Some(result)
     }
 
-    fn request_switch(&mut self, revision: u64, ctx: &egui::Context) {
+    fn request_switch(&mut self, owner: SteamId, id: AppId, revision: u64, ctx: &egui::Context) {
         use std::sync::{Arc, atomic::AtomicBool, mpsc};
-        if self.revision != Some(revision) || self.switching.is_some() {
+        if self.identity != Some((owner, id, revision)) || owner == 0 || self.switching.is_some() {
             return;
         }
         let Some(plan) = self.plan.take() else { return };
@@ -297,7 +311,7 @@ impl RunningWindowMenu {
         if thread.is_ok() {
             self.switching = Some((cancelled, rx));
         } else {
-            self.revision = None;
+            self.next_probe = None;
         }
     }
 }
@@ -349,7 +363,258 @@ impl DesktopSwitchReview {
     }
 }
 
+/// A local drawer editor, not an injected game overlay. Never save on blur,
+/// session change or close. Reload and compare before any explicit user write.
+struct RunningNotesEditor {
+    owner: SteamId,
+    app_id: AppId,
+    generation: u64,
+    doc: Option<local::notes::GameNotes>,
+    note_id: Option<u64>,
+    title: String,
+    body: String,
+    message: Option<&'static str>,
+    button: usize,
+    discard_review: bool,
+}
+
+impl RunningNotesEditor {
+    fn new(owner: SteamId, app_id: AppId, generation: u64) -> Self {
+        let doc = local::notes::NotesStore::default_store().and_then(|s| s.load(owner, app_id)).ok();
+        let mut result = Self { owner, app_id, generation, doc, note_id: None,
+            title: String::new(), body: String::new(), message: None, button: 0, discard_review: false };
+        let first = result.doc.as_ref().and_then(|d| d.sorted_notes().first().map(|n| n.id));
+        result.select(first);
+        result
+    }
+
+    fn matches(&self, state: &client::State) -> bool {
+        self.owner != 0 && self.app_id != 0 && state.steam_id == self.owner
+            && state.playing == Some(self.app_id) && state.playing_revision == self.generation
+    }
+
+    fn select(&mut self, note_id: Option<u64>) {
+        let entry = note_id.and_then(|id| self.doc.as_ref()?.get(id));
+        self.note_id = entry.map(|n| n.id);
+        self.title = entry.map_or_else(String::new, |n| n.title.clone());
+        self.body = entry.map_or_else(String::new, |n| n.body.clone());
+    }
+
+    fn dirty(&self) -> bool {
+        match self.note_id.and_then(|id| self.doc.as_ref()?.get(id)) {
+            Some(n) => self.title != n.title || self.body != n.body,
+            None => !self.title.is_empty() || !self.body.is_empty(),
+        }
+    }
+
+    fn save(&mut self, state: &client::State) -> bool {
+        if !self.matches(state) || !self.dirty() { return false; }
+        let Some(original) = &self.doc else { return false };
+        let Ok(store) = local::notes::NotesStore::default_store() else { return false };
+        if store.load(self.owner, self.app_id).ok().as_ref() != Some(original) { return false; }
+        let result = match self.note_id {
+            Some(id) => store.update_note(self.owner, self.app_id, id, Some(self.title.clone()), Some(self.body.clone())),
+            None => store.create_note(self.owner, self.app_id, self.title.clone(), self.body.clone()),
+        };
+        let Ok(written) = result else { return false };
+        // Read back the intended entry before reporting a save. If a read fails,
+        // never allow a second blind create against the pre-write snapshot.
+        self.doc = store.load(self.owner, self.app_id).ok();
+        if self.doc.as_ref().and_then(|d| d.get(written.id)) != Some(&written) { return false; }
+        self.select(Some(written.id));
+        true
+    }
+
+    fn draw(&mut self, ui: &Ui, screen: Rect, s: f32, state: &client::State,
+        dir: Option<Dir>, press: bool, active: bool) -> bool {
+        if !self.matches(state) { return true; }
+        let count = if self.discard_review { 2 } else { 7 };
+        match dir {
+            Some(Dir::Up | Dir::Left) => self.button = (self.button + count - 1) % count,
+            Some(Dir::Down | Dir::Right) => self.button = (self.button + 1) % count,
+            None => {}
+        }
+        let mut close = false;
+        let width = (460.0 * s).min(screen.width() * 0.85);
+        egui::Window::new(t!("Notes")).id(Id::unique(("running-local-notes", self.owner, self.app_id, self.generation)))
+            .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).resizable(false)
+            .max_width(width).enabled(active).show(ui.ctx(), |ui| {
+            if self.discard_review {
+                ui.label(t!("Discard unsaved changes?"));
+                for (i, label) in [t!("Cancel"), t!("Discard")].into_iter().enumerate() {
+                    if ui.selectable_label(self.button == i, label).clicked() || (press && self.button == i) {
+                        if i == 1 { close = true; }
+                        self.discard_review = false; self.button = 0;
+                    }
+                }
+                return;
+            }
+            let Some(doc) = &self.doc else {
+                ui.label(t!("Unavailable"));
+                close = ui.button(t!("Back")).clicked() || press;
+                return;
+            };
+            let ids: Vec<_> = doc.sorted_notes().iter().map(|n| n.id).collect();
+            let selected = self.note_id.and_then(|id| ids.iter().position(|x| *x == id));
+            if let Some(i) = selected { ui.label(format!("{} / {}", i + 1, ids.len())); }
+            let title = ui.add_sized([width * 0.9, 28.0 * s],
+                egui::TextEdit::singleline(&mut self.title).hint_text(t!("Title")).char_limit(local::notes::MAX_TITLE_BYTES));
+            let body = ui.add_sized([width * 0.9, (150.0 * s).min(screen.height() * 0.28)],
+                egui::TextEdit::multiline(&mut self.body).hint_text(t!("No notes for this game yet")).char_limit(local::notes::MAX_BODY_BYTES));
+            let dirty = self.dirty();
+            ui.horizontal_wrapped(|ui| {
+                for (i, (label, enabled)) in [(t!("Previous"), !dirty && !ids.is_empty()),
+                    (t!("Next"), !dirty && !ids.is_empty()), (t!("New"), !dirty),
+                    (t!("Title"), true), (t!("Edit"), true), (t!("Save"), dirty),
+                    (t!("Back"), true)].into_iter().enumerate() {
+                    let click = ui.add_enabled_ui(enabled, |ui| ui.selectable_label(self.button == i, label).clicked()).inner;
+                    if !enabled || !(click || (press && self.button == i)) { continue; }
+                    match i {
+                        0 | 1 => {
+                            let index = selected.map_or(0, |cur| if i == 0 { (cur + ids.len() - 1) % ids.len() } else { (cur + 1) % ids.len() });
+                            self.select(Some(ids[index])); self.message = None;
+                        }
+                        2 => { self.select(None); self.message = None; }
+                        3 => title.request_focus(),
+                        4 => body.request_focus(),
+                        5 => { let saved = self.save(state); self.message = Some(if saved { t!("Saved") } else { t!("Unable to save changes") }); }
+                        _ if dirty => { self.discard_review = true; self.button = 0; }
+                        _ => close = true,
+                    }
+                }
+            });
+            if let Some(message) = self.message { ui.label(message); }
+        });
+        close
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureChoice { Manual, Background, Stop, Replay }
+
+impl CaptureChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Manual => t!("Start recording"),
+            Self::Background => t!("Start background recording"),
+            Self::Stop => t!("Stop recording"),
+            Self::Replay => t!("Save last 30 seconds"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RunningRecorder {
+    identity: Option<(SteamId, AppId, u64)>,
+    review: Option<(super::system::recording::RecordingScope, CaptureChoice, u64, f64)>,
+    pending: Option<(super::system::recording::RecordingScope, u64)>,
+    notice: Option<(super::system::recording::RecordingScope, &'static str)>,
+    button: usize,
+}
+
+impl RunningRecorder {
+    fn draw(&mut self, ui: &Ui, app: &super::SteamApp, id: AppId, dir: Option<Dir>, press: bool,
+        active: bool, now: f64) -> bool {
+        use super::system::recording::{self, RecordingManager, RecordingMode, RecordingState};
+        let identity = (app.state.steam_id, id, app.state.playing_revision);
+        if app.demo || app.exiting || id == 0 || identity.0 == 0 || app.state.playing != Some(id)
+            || app.state.phase != client::state::Phase::LoggedIn || self.identity != Some(identity) {
+            self.review = None; return true;
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        let mut close = false;
+        egui::Window::new(t!("Game Recording")).id(Id::unique(("running-native-recording", identity)))
+            .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).resizable(false)
+            .enabled(active).show(ui.ctx(), |ui| {
+            let Ok(mut manager) = RecordingManager::global().try_lock() else {
+                self.review = None;
+                ui.label(t!("Unavailable")); close = ui.button(t!("Back")).clicked() || press;
+                return;
+            };
+            let scope = manager.running_scope().filter(|s| s.account == identity.0 && s.app_id == id);
+            if !active || self.review.as_ref().is_some_and(|(shown, _, _, deadline)| {
+                scope.as_ref() != Some(shown) || !now.is_finite() || now >= *deadline
+            }) { self.review = None; self.button = 0; }
+            if self.pending.as_ref().is_some_and(|(s, _)| Some(s) != scope.as_ref()) { self.pending = None; }
+            if self.notice.as_ref().is_some_and(|(s, _)| Some(s) != scope.as_ref()) { self.notice = None; }
+            let Some(scope) = scope else {
+                ui.label(t!("Unavailable")); close = ui.button(t!("Back")).clicked() || press;
+                return;
+            };
+            if let Some((key, job)) = self.pending.as_ref()
+                && let Some(receipt) = manager.save_receipt(key, *job)
+            {
+                self.notice = Some((scope.clone(), if receipt.result.is_ok() { t!("Saved") } else { t!("Unable to save changes") }));
+                self.pending = None;
+            }
+            let state = manager.state_for_scope(&scope);
+            let recording = manager.active_scope().as_ref() == Some(&scope) && matches!(state, RecordingState::Recording { .. });
+            let saving = self.pending.is_some() || matches!(state, RecordingState::Saving);
+            let idle = !saving && matches!(state, RecordingState::Idle);
+            let mode = manager.config().mode;
+            let ready = manager.recording_backend_ready().is_ok();
+            let allowed = |op: CaptureChoice| match op {
+                CaptureChoice::Manual => idle && ready && mode == RecordingMode::Manual,
+                CaptureChoice::Background => idle && ready && mode == RecordingMode::Background,
+                CaptureChoice::Stop => recording && !saving,
+                CaptureChoice::Replay => recording && !saving && mode == RecordingMode::Background,
+            };
+            if self.review.as_ref().is_some_and(|(_, op, _, _)| !allowed(*op)) { self.review = None; self.button = 0; }
+            if saving { ui.label(t!("Saving")); }
+            else if recording { ui.label(t!("Recording active")); }
+            if let Some((_, msg)) = &self.notice { ui.label(*msg); }
+            if let Some((shown, op, opened, deadline)) = self.review.clone() {
+                ui.label(op.label());
+                if dir.is_some() { self.button = 1 - self.button.min(1); }
+                let cancel = ui.selectable_label(self.button == 0, t!("Cancel")).clicked() || (press && self.button == 0);
+                let confirm = ui.selectable_label(self.button == 1, t!("Confirm")).clicked() || (press && self.button == 1);
+                if cancel { self.review = None; self.button = 0; }
+                else if confirm && active && frame > opened && now < deadline && allowed(op)
+                    && manager.running_scope().as_ref() == Some(&shown)
+                {
+                    // Consume before the one call. No global FIFO consumption, no inferred output,
+                    // no retry and no success claim before an exact job receipt.
+                    self.review = None; self.button = 0;
+                    let response = match op {
+                        CaptureChoice::Manual => manager.start_manual_scoped(&shown, recording::now_unix_secs()).map(|_| None),
+                        CaptureChoice::Background => manager.start_background_capture_scoped(&shown).map(|_| None),
+                        CaptureChoice::Stop => manager.stop_and_save_scoped(&shown),
+                        CaptureChoice::Replay => manager.save_recent_clip_scoped(&shown, 30).map(Some),
+                    };
+                    match response {
+                        Ok(admission) => {
+                            self.pending = admission.map(|a| (a.scope, a.job_id));
+                            self.notice = Some((scope, t!("Requested")));
+                        }
+                        Err(reason) => self.notice = Some((scope, reason)),
+                    }
+                }
+            } else {
+                let ops = [if mode == RecordingMode::Background { CaptureChoice::Background } else { CaptureChoice::Manual },
+                    CaptureChoice::Stop, CaptureChoice::Replay];
+                let n = ops.len() + 1;
+                if let Some(d) = dir { self.button = if matches!(d, Dir::Left | Dir::Up) { (self.button + n - 1) % n } else { (self.button + 1) % n }; }
+                for (i, op) in ops.into_iter().enumerate() {
+                    let click = ui.add_enabled_ui(allowed(op), |ui| ui.selectable_label(self.button == i, op.label()).clicked()).inner;
+                    if active && allowed(op) && (click || (press && self.button == i)) {
+                        self.review = Some((scope.clone(), op, frame, now + 15.0));
+                        self.button = 0; break;
+                    }
+                }
+                close = ui.selectable_label(self.button == n-1, t!("Back")).clicked() || (press && self.button == n-1);
+                if !recording && !saving && !allowed(ops[0]) { ui.label(t!("Unavailable")); }
+            }
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        close
+    }
+}
+
 pub struct Menu {
+    lifecycle_stamp: Option<(u64, u64, u64)>,
+    running_origin: Option<(SteamId, AppId, u64)>,
+    running_recorder: RunningRecorder,
+    running_notes: Option<RunningNotesEditor>,
     desktop_switch: Option<DesktopSwitchReview>,
     pad_target: Option<Id>,
     key_down: Option<(egui::Key, f64)>,
@@ -393,6 +658,10 @@ impl Menu {
         Self {
             view: View::Main,
             stop_from_running_menu: false,
+            running_notes: None,
+            running_recorder: RunningRecorder::default(),
+            lifecycle_stamp: None,
+            running_origin: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             game_windows: RunningWindowMenu::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -458,6 +727,10 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        self.lifecycle_stamp = None;
+        if !matches!(view, View::RunningGame(_) | View::RunningNotes(_) | View::RunningRecording(_) | View::ConfirmStop(_)) { self.running_origin = None; }
+        self.running_recorder.review = None;
+        if view != self.view { self.running_notes = None; self.running_recorder = RunningRecorder::default(); }
         self.wait_pointer_up = false;
         self.pad_target = None;
         self.key_down = None;
@@ -505,6 +778,7 @@ impl Menu {
                 View::ConfirmDesktop => Some(menu_id(if steam_skin { "leave" } else { "managed-desktop" })),
                 View::ConfirmSignOut => Some(menu_id("signout")),
                 View::ConfirmQuit => Some(menu_id("quit")),
+                View::ConfirmClient { restart } => Some(menu_id(if restart { "restart-steam" } else { "quit-client" })),
                 View::ConfirmLeave { from_power: true } => Some(menu_id(
                     if steam_skin && self.focus.current == Some(menu_id("exit-big-picture")) {
                         "exit-big-picture"
@@ -546,8 +820,21 @@ impl Menu {
     /// Reduce the current view to its parent and the row that opened it.
     /// Running-game Exit and host Power use independent confirmation origins.
     fn leave_to_parent(&mut self) -> bool {
+        if matches!(self.view, View::RunningRecording(_)) && self.running_recorder.review.take().is_some() {
+            self.running_recorder.button = 0; return true;
+        }
+        if matches!(self.view, View::RunningNotes(_))
+            && let Some(notes) = self.running_notes.as_mut()
+            && notes.dirty()
+        {
+            notes.discard_review = !notes.discard_review;
+            notes.button = 0;
+            return true;
+        }
         let Some(default_parent) = self.view.parent() else { return false };
         let (parent, restore) = match self.view {
+            View::RunningRecording(_) => (default_parent, Some(menu_id("running-recording"))),
+            View::RunningNotes(_) => (default_parent, Some(menu_id("running-notes"))),
             View::RunningGame(_) => (default_parent, Some(steam_ui::main_menu::running_game_item_id())),
             View::ConfirmStop(id) if self.stop_from_running_menu => {
                 (View::RunningGame(id), Some(menu_id("stop")))
@@ -570,7 +857,7 @@ impl Menu {
             }
             // Only a Power page opened by the Main action has an opener.
             View::Power => (default_parent, self.main_power_opener),
-            View::ConfirmDesktop | View::ConfirmSignOut | View::ConfirmQuit | View::ConfirmLeave { from_power: true } => {
+            View::ConfirmClient { .. } | View::ConfirmDesktop | View::ConfirmSignOut | View::ConfirmQuit | View::ConfirmLeave { from_power: true } => {
                 (default_parent, self.power_opener)
             }
             _ => (default_parent, None),
@@ -670,6 +957,7 @@ impl Menu {
         }
         let invalid = match self.view {
             View::ConfirmStop(id) => state.playing != Some(id),
+            View::ConfirmClient { .. } => in_game || state.account == 0 || state.playing.is_some(),
             View::ConfirmSystem(action) => {
                 in_game
                     || state.power.is_none_or(|power| {
@@ -681,7 +969,7 @@ impl Menu {
         };
         if invalid || self.reviewed.as_ref().is_some_and(|old|
             old.account != state.account || old.playing != state.playing || old.power != state.power
-                || (matches!(self.view, View::ConfirmStop(_)) && old.playing_revision != state.playing_revision))
+                || (matches!(self.view, View::ConfirmStop(_) | View::ConfirmClient { .. }) && old.playing_revision != state.playing_revision))
         {
             self.blur();
             return false;
@@ -773,7 +1061,7 @@ impl Menu {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn on_running_game_stack(&self) -> bool {
-        matches!(self.view, View::RunningGame(_)) || self.stop_from_running_menu
+        matches!(self.view, View::RunningGame(_) | View::RunningNotes(_) | View::RunningRecording(_)) || self.stop_from_running_menu
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -914,10 +1202,20 @@ pub(super) fn show_with_picture_scale(
     let steam_skin = is_steam_skin(ui.ctx());
     // Don't leave a Steam-only view (or its parent pointer) on AuroraDefault.
     if !steam_skin {
+        if matches!(menu.view, View::RunningRecording(_)) { menu.set_view(View::Main); }
         menu.stop_from_running_menu = false;
         menu.steam_power_origin = SteamPowerOrigin::None;
     }
-    if matches!(menu.view, View::RunningGame(id) if !steam_skin || f.app.state.playing != Some(id)) {
+    if let View::RunningGame(id) = menu.view
+        && (!steam_skin || f.app.state.playing != Some(id)
+            || menu.running_origin != Some((f.app.state.steam_id, id, f.app.state.playing_revision)))
+    {
+        menu.set_view(View::Main);
+    }
+    if let View::RunningNotes(_) = menu.view
+        && (!steam_skin || f.app.demo || !menu.running_notes.as_ref().is_some_and(|n| n.matches(&f.app.state)))
+    {
+        // Drop all draft text and UI state, without writing, on change of account or launch.
         menu.set_view(View::Main);
     }
     let (t, s, now) = (f.t.clone(), f.s, f.now);
@@ -927,7 +1225,7 @@ pub(super) fn show_with_picture_scale(
         && bp.surface == super::PictureSurface::Drawer
         && f.app.state.playing == Some(id)
     {
-        let switched = menu.game_windows.poll(id, f.app.state.playing_revision, ui.ctx()) == Some(true);
+        let switched = menu.game_windows.poll(f.app.state.steam_id, id, f.app.state.playing_revision, ui.ctx()) == Some(true);
         (switched || menu.game_windows.plan.is_some() || menu.game_windows.switching.is_some(), switched)
     } else {
         (false, false)
@@ -972,6 +1270,15 @@ pub(super) fn show_with_picture_scale(
         bp.power.probe();
         power = bp.power.snapshot();
     }
+    // A client confirmation cannot survive losing the supervisor, launcher or reviewed game epoch.
+    if let View::ConfirmClient { restart } = menu.view
+        && (!steam_skin || !client_row_ready(bp, f.app, restart) || menu.lifecycle_stamp.is_none()
+            || menu.lifecycle_stamp != f.app.client_lifecycle_confirmation_stamp())
+    {
+        menu.leave_to_parent();
+        menu.wait_pointer_up = true;
+        ui.ctx().request_repaint();
+    }
     let (review_state, download) = review_snapshot(menu.view, &f.app.state, &power);
     // Probe only while the switch could be visible/reviewed. Never execute from discovery.
     let desktop_target = (matches!(menu.view, View::Power | View::ConfirmDesktop)
@@ -1013,7 +1320,24 @@ pub(super) fn show_with_picture_scale(
             ui.ctx().pixels_per_point(),
             standard_launcher,
         );
-        if matches!(menu.view, View::Main | View::RunningGame(_)) {
+        if let View::RunningRecording(id) = menu.view {
+            let (dir, press) = menu.take_navigation(active);
+            if menu.running_recorder.draw(ui, f.app, id, dir, press, active, f.now) {
+                menu.set_view(if f.app.state.playing == Some(id) { View::RunningGame(id) } else { View::Main });
+                if menu.view == View::RunningGame(id) { menu.focus.current = Some(menu_id("running-recording")); }
+                ui.ctx().request_repaint();
+            }
+            None
+        } else if let View::RunningNotes(id) = menu.view {
+            let (dir, press) = menu.take_navigation(active);
+            if menu.running_notes.as_mut().is_some_and(|n| n.draw(ui, overlay_screen, overlay_scale, &f.app.state, dir, press, active)) {
+                // Explicit discard/save or no draft. Restore the exact child opener.
+                menu.set_view(View::RunningGame(id));
+                menu.focus.current = Some(menu_id("running-notes"));
+                ui.ctx().request_repaint();
+            }
+            None
+        } else if matches!(menu.view, View::Main | View::RunningGame(_)) {
             let model = build_main_menu_model(bp, f.app, can_switch_windows);
             let idle_grid = if menu.view == View::Main && bp.surface == super::PictureSurface::Launcher
                 && model.running_game.is_none()
@@ -1155,6 +1479,7 @@ pub(super) fn show_with_picture_scale(
             MenuAction::ManagedDesktop => View::ConfirmDesktop,
             MenuAction::SignOut => View::ConfirmSignOut,
             MenuAction::Quit => View::ConfirmQuit,
+            MenuAction::ClientLifecycle(restart) => View::ConfirmClient { restart: *restart },
             // An in-game Return closes only the overlay. Leaving the launcher
             // (including unmanaged desktop) must recheck the displayed queue.
             MenuAction::Leave if !bp.in_game() => match menu.view {
@@ -1186,6 +1511,19 @@ pub(super) fn show_with_picture_scale(
             // Cancel/blur/stale paths derive the restored row from the view.
             if view == View::ConfirmDesktop && desktop_target.is_none() { return; }
             menu.open_action_view(view, steam_skin);
+            if let View::RunningGame(id) = view {
+                menu.running_origin = Some((f.app.state.steam_id, id, f.app.state.playing_revision));
+            }
+            if let View::ConfirmClient { restart } = view {
+                // Capture the opening frame too. A same-account relog or a start/stop
+                // between opening and first paint must invalidate the old prompt.
+                menu.lifecycle_stamp = f.app.client_lifecycle_confirmation_stamp();
+                if menu.lifecycle_stamp.is_some() && client_row_ready(bp, f.app, restart) {
+                    menu.reviewed = Some(review_snapshot(view, &f.app.state, &power).0);
+                } else {
+                    menu.leave_to_parent();
+                }
+            }
             if view == View::ConfirmDesktop {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 crate::odin_session::sample_controller_handoff(&f.app._rt, "review-desktop-switch");
@@ -1237,32 +1575,26 @@ pub(super) fn show_with_picture_scale(
                 f.app.overlay.open_for_game_request(ui.ctx());
                 f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::Notes, id);
                 menu.closing = Some(now);
+            } else if !f.app.demo && id != 0 && f.app.state.steam_id != 0 && f.app.state.playing == Some(id) {
+                menu.set_view(View::RunningNotes(id));
+                menu.running_notes = Some(RunningNotesEditor::new(f.app.state.steam_id, id, f.app.state.playing_revision));
             } else {
                 f.actions.push(Action::Toast(t!("Unavailable").into()));
             }
             ui.ctx().request_repaint();
         }
         Some(MenuAction::RunningRecording(id)) => {
-            if has_running_overlay(f.app, id) {
-                f.app.overlay.open_for_game_request(ui.ctx());
-                f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::GameRecording, id);
-                menu.closing = Some(now);
-            } else if f.app.state.playing == Some(id) {
-                if bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings) {
-                    bp.open(Page::Settings, now);
-                    ui.ctx().request_repaint();
-                    return;
-                }
-                menu.navigated = true;
-                bp.open_settings_at(super::settings::GAME_RECORDING, now);
-                menu.closing = Some(now);
+            // Opening this control never starts audio/video or grants capture.
+            if !f.app.demo && f.app.state.steam_id != 0 && f.app.state.playing == Some(id) {
+                menu.set_view(View::RunningRecording(id));
+                menu.running_recorder.identity = Some((f.app.state.steam_id, id, f.app.state.playing_revision));
             }
             ui.ctx().request_repaint();
         }
         Some(MenuAction::SwitchRunningWindow(id)) => {
             if f.app.state.playing == Some(id) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                menu.game_windows.request_switch(f.app.state.playing_revision, ui.ctx());
+                menu.game_windows.request_switch(f.app.state.steam_id, id, f.app.state.playing_revision, ui.ctx());
             }
         }
         Some(MenuAction::QuickAccess) => {
@@ -1325,7 +1657,28 @@ pub(super) fn show_with_picture_scale(
             menu.leave_to_parent();
             ui.ctx().request_repaint();
         }
+        Some(MenuAction::ClientLifecycle(restart)) => {
+            let permitted = steam_skin && client_row_ready(bp, f.app, restart) && menu.lifecycle_stamp.is_some()
+                && menu.lifecycle_stamp == f.app.client_lifecycle_confirmation_stamp();
+            // Consume the original focus/confirmation before calling the host. Refusal,
+            // timeout and success all need a new explicit review before another request.
+            menu.leave_to_parent();
+            menu.wait_pointer_up = true;
+            if permitted {
+                let queued = f.app.request_client_lifecycle(restart).is_ok();
+                let label = if restart { t!("Restart Steam") } else { t!("Quit Aurora") };
+                f.actions.push(Action::Toast(format!("{label}: {}", if queued { t!("Queued") } else { t!("Unavailable") })));
+            }
+            ui.ctx().request_repaint();
+        }
         Some(MenuAction::Quit) => {
+            // The legacy desktop Quit route never substitutes for a managed client request.
+            if native_managed_client_rows() {
+                menu.leave_to_parent();
+                ui.ctx().request_repaint();
+                bp.menu = Some(menu);
+                return;
+            }
             // If an active or queued download is running, delegate to SteamApp's
             // unified exit-confirmation guard (Contract D / L08.14) instead of
             // quitting immediately.
@@ -1372,6 +1725,7 @@ enum MenuAction {
     Leave,
     ManagedDesktop,
     Stop(AppId),
+    ClientLifecycle(bool),
     SignOut,
     Quit,
 }
@@ -1660,6 +2014,7 @@ fn confirm_rows(
     let (title, label, icon, action) = match view {
         View::ConfirmDesktop => (t!("Switch to Desktop"), t!("Switch to Desktop"), icons::DESKTOP, MenuAction::ManagedDesktop),
         View::ConfirmLeave { .. } => (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave),
+        View::ConfirmClient { restart } => client_confirmation(restart),
         View::ConfirmQuit if download.is_none() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
         View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
         View::ConfirmStop(id) => (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id)),
@@ -1990,7 +2345,7 @@ fn build_main_menu_model(
             .filter(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(|hash| model::art::icon(app_id, hash)),
         in_game: bp.in_game(),
-        notes_available: has_running_overlay(app, app_id),
+        notes_available: !app.demo && state.steam_id != 0 && app_id != 0,
         can_switch_windows,
     });
 
@@ -2061,6 +2416,20 @@ fn native_managed_client_rows() -> bool {
         && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
         && std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty())
         && std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+}
+
+fn client_row_ready(bp: &BigPicture, app: &super::SteamApp, restart: bool) -> bool {
+    bp.surface == super::PictureSurface::Launcher && !bp.in_game() && !app.demo
+        && app.state.steam_id != 0 && app.state.playing.is_none()
+        && !BigPicture::has_active_downloads(&app.state) && app.client_lifecycle_ready(restart)
+}
+
+fn client_confirmation(restart: bool) -> (&'static str, &'static str, &'static str, MenuAction) {
+    if restart {
+        (t!("Restart Steam"), t!("Restart Steam"), icons::REFRESH, MenuAction::ClientLifecycle(true))
+    } else {
+        (t!("Quit Aurora?"), t!("Quit Aurora"), icons::SIGN_OUT, MenuAction::ClientLifecycle(false))
+    }
 }
 
 fn steam_power_model(
@@ -2167,7 +2536,8 @@ fn show_steam_modal(
                 && !model.in_game && native_managed_client_rows();
             menu.prepare_steam_power_focus(&model, dir, press);
             let prior_focus = menu.focus.current;
-            let (item, dismissed) = steam_ui::modals::draw_power_modal(
+            let client_ready = [client_row_ready(bp, f.app, false), client_row_ready(bp, f.app, true)];
+            let (item, dismissed) = steam_ui::modals::draw_power_modal_for_client(
                 ui,
                 &mut menu.focus,
                 &mut menu.scroll,
@@ -2178,6 +2548,7 @@ fn show_steam_modal(
                 stick_delta,
                 active,
                 &model,
+                client_ready,
             );
             // Focus::end falls back to Cancel (Return in game) when the
             // opener is no longer selectable. Do not steer the same A press
@@ -2185,7 +2556,11 @@ fn show_steam_modal(
             if prior_focus != menu.focus.current {
                 ui.ctx().request_repaint();
             }
-            let action = item.filter(|&item| steam_power_row_permitted(item, model.in_game)).and_then(|item| match item {
+            let action = item.filter(|&item| match item {
+                PowerModalItemAction::QuitClient => !model.in_game && client_ready[0],
+                PowerModalItemAction::RestartClient => !model.in_game && client_ready[1],
+                other => steam_power_row_permitted(other, model.in_game),
+            }).and_then(|item| match item {
                 // Direct host rows still pass through the ConfirmSystem
                 // review page; nothing executes from the Power modal.
                 PowerModalItemAction::ConfirmSystem(action) => Some(MenuAction::View(View::ConfirmSystem(action))),
@@ -2200,9 +2575,8 @@ fn show_steam_modal(
                 }
                 PowerModalItemAction::ChangeAccount => Some(MenuAction::View(View::ConfirmSignOut)),
                 PowerModalItemAction::ReturnToGame => Some(MenuAction::Leave),
-                // No supervisor endpoint or correlated acknowledgement for
-                // either action. Do not fall through to Quit, Restart, or Desktop.
-                PowerModalItemAction::QuitClient | PowerModalItemAction::RestartClient => None,
+                PowerModalItemAction::QuitClient => Some(MenuAction::View(View::ConfirmClient { restart: false })),
+                PowerModalItemAction::RestartClient => Some(MenuAction::View(View::ConfirmClient { restart: true })),
                 PowerModalItemAction::Back => None,
             });
             (action, dismissed)
@@ -2309,6 +2683,7 @@ fn show_steam_modal(
                 View::ConfirmLeave { .. } => {
                     (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave)
                 }
+                View::ConfirmClient { restart } => client_confirmation(restart),
                 View::ConfirmQuit if download.is_none() => {
                     (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit)
                 }
@@ -4354,6 +4729,50 @@ mod power_tests {
             menu.set_view(view);
             assert!(!menu.power_footer_guide_active());
         }
+    }
+
+    #[test]
+    fn w10_lifecycle_modal_rejects_same_app_relaunch_and_restores_its_own_opener() {
+        for restart in [false, true] {
+            let view = View::ConfirmClient { restart };
+            let mut state = client::State::default();
+            state.steam_id = 17; state.playing_revision = 9;
+            let (initial, _) = review_snapshot(view, &state, &PowerStatus::default());
+            let mut menu = Menu::new(0.0);
+            menu.set_view(View::Power);
+            menu.open_action_view(view, true);
+            assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+            assert!(!menu.review(&initial, false));
+            assert!(menu.review(&initial, false));
+            let mut changed = initial.clone();
+            changed.playing_revision += 1;
+            assert!(!menu.review(&changed, false));
+            assert_eq!(menu.view, View::Power);
+            assert_eq!(menu.focus.current, Some(menu_id(if restart { "restart-steam" } else { "quit-client" })));
+            assert!(matches!(client_confirmation(restart).3, MenuAction::ClientLifecycle(kind) if kind == restart));
+        }
+    }
+
+    #[test]
+    fn w10_local_notes_discard_and_identity_do_not_require_capture_or_real_notes() {
+        let mut menu = Menu::new(0.0);
+        menu.set_view(View::RunningNotes(42));
+        let editor = RunningNotesEditor { owner: 11, app_id: 42, generation: 5,
+            doc: Some(local::notes::GameNotes::empty(11, 42)), note_id: None,
+            title: "draft".into(), body: String::new(), message: None, button: 0, discard_review: false };
+        let mut state = client::State::default();
+        state.steam_id = 11; state.playing = Some(42); state.playing_revision = 5;
+        assert!(editor.matches(&state));
+        state.playing_revision += 1; assert!(!editor.matches(&state));
+        state.playing_revision = 5; state.steam_id = 9; assert!(!editor.matches(&state));
+        menu.running_notes = Some(editor);
+        assert!(menu.leave_to_parent());
+        assert!(menu.running_notes.as_ref().unwrap().discard_review);
+        assert_eq!(menu.view, View::RunningNotes(42));
+        assert!(menu.leave_to_parent());
+        assert!(!menu.running_notes.as_ref().unwrap().discard_review);
+        menu.set_view(View::Main);
+        assert!(menu.running_notes.is_none());
     }
 
     #[test]
