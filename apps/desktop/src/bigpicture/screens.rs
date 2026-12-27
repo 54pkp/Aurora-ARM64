@@ -16808,7 +16808,9 @@ mod store_price_tests {
             // Unowned free / 0-cent items localize to "免费".
             assert_eq!(store_tile_price(false, &zero_cent), "免费");
             assert_eq!(store_tile_discount(false, &zero_cent), None);
-            assert_eq!(store_tile_price(false, &missing_price), "免费");
+            // Absence of a wire quote is unknown, not a confirmed zero-price offer.
+            assert_eq!(store_tile_price(false, &missing_price), "");
+            assert_ne!(store_tile_price(false, &missing_price), t!("Free"));
             assert_eq!(store_tile_discount(false, &missing_price), None);
 
             // 100%-off 0-cent giveaway localizes to "免费" while keeping "-100%" badge.

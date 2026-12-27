@@ -2458,23 +2458,23 @@ mod tests {
         let opener = egui::Id::unique("activation-invoker");
         let field = egui::Id::unique("activate-product-key-input");
         for button in [egui::PointerButton::Extra1, egui::PointerButton::Extra2] {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.memory_mut(|m| m.request_focus(opener));
                 dlg.busy = true;
                 dlg.result = Some(Err("stale".into()));
                 assert!(!show_activate_dialog(ui.ctx(), &theme, &mut dlg, |_| panic!("unexpected dispatch")));
                 assert!(ui.memory(|m| m.has_focus(field)));
                 assert!(!dlg.busy && dlg.result.is_none());
-            });
+            }).textures_delta.clear();
             let input = egui::RawInput { events: vec![
                 egui::Event::Text("SHOULD-NOT-APPEAR".into()),
                 egui::Event::PointerButton { pos: egui::pos2(12.0, 12.0), button, pressed: true, modifiers: egui::Modifiers::NONE },
             ], ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 assert!(show_activate_dialog(ui.ctx(), &theme, &mut dlg, |_| panic!("unexpected dispatch")));
                 assert!(ui.memory(|m| m.has_focus(opener)));
                 assert!(dlg.key.is_empty());
-            });
+            }).textures_delta.clear();
         }
     }
 
