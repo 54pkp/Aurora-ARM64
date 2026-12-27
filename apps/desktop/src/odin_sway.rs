@@ -19,6 +19,7 @@ use tokio::time::timeout;
 
 pub(crate) mod ab_report;
 mod boot_guard;
+mod client_lifecycle;
 pub(crate) mod color;
 pub(crate) mod drm_probe;
 pub(crate) mod feedback;
@@ -1102,134 +1103,253 @@ async fn run_drm_attempt(
             }
         }
         drop(probe_ipc);
-        let events = tokio::select! {
-            biased;
-            _ = term.recv() => return Ok(()),
-            _ = intr.recv() => return Ok(()),
-            _ = hup.recv() => return Ok(()),
-            v = sway.wait() => return Err(format!("Sway exited connecting event socket: {}", v?).into()),
-            v = timeout(Duration::from_secs(3), ipc::Events::connect_for_launch(&displays.ipc, pid)) => v??,
-        };
-        let mut client = Command::new(root.join("launch-aurora"));
-        client
-            .current_dir(root)
-            .env("XDG_SESSION_TYPE", "wayland")
-            .env("XDG_CURRENT_DESKTOP", "sway")
-            .env(COMPOSITOR_ENV, if settings.vulkan { "sway-vk" } else { "sway" })
-            .env("AURORA_WAYLAND_SESSION", if settings.headless { "probe" } else { "drm" })
-            .env("AURORA_SWAY_PID", pid.to_string())
-            .env("AURORA_SWAY_RENDERER", if settings.vulkan { "vulkan" } else { "gles2" })
-            .env("SWAYSOCK", &displays.ipc)
-            .env("WAYLAND_DISPLAY", displays.wayland)
-            .env_remove("WLR_ODIN_SCANOUT_ROTATION")
-            .env_remove("WLR_ODIN_TRACE_FLIPS")
-            .env_remove(TITLELESS_STACKS)
-            .env_remove("WLR_ODIN_MENU_NAV")
-            .env_remove(EXE)
-            .env_remove(DEFER_PLACEHOLDER)
-            .env_remove(PARK_SPLIT)
-            .env_remove("DISPLAY")
-            .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
-            .env_remove("GAMESCOPE_LIMITER_FILE")
-            .env_remove("GAMESCOPE_MODE_SAVE_FILE")
-            .env_remove("GAMESCOPE_PATCHED_EDID_FILE")
-            .env_remove("GAMESCOPE_DISABLE_ASYNC_FLIPS")
-            .env_remove("GAMESCOPE_FORCE_VULKAN_REALTIME")
-            .env_remove("GAMESCOPE_FALLBACK_APPID")
-            .env_remove("GAMESCOPE_NV12_COLORSPACE")
-            .env_remove("STEAM_MULTIPLE_XWAYLANDS")
-            .env_remove("STEAM_USE_MANGOAPP")
-            .env_remove("STEAM_MANGOAPP_PRESETS_SUPPORTED")
-            .env_remove("STEAM_MANGOAPP_HORIZONTAL_SUPPORTED")
-            .env_remove("STEAM_GAMESCOPE_COLOR_MANAGED")
-            .env_remove("STEAM_GAMESCOPE_HDR_SUPPORTED")
-            .env_remove("STEAM_GAMESCOPE_VRR_SUPPORTED")
-            .env_remove("STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER")
-            .env_remove("STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT")
-            .env_remove("STEAM_GAMESCOPE_NIS_SUPPORTED")
-            .env_remove("STEAM_GAMESCOPE_HAS_TEARING_SUPPORT")
-            .env_remove("STEAM_GAMESCOPE_TEARING_SUPPORTED")
-            .env_remove("STEAM_GAMESCOPE_VIRTUAL_WHITE")
-            .env_remove("MANGOHUD_CONFIGFILE")
-            .env_remove("RADV_FORCE_VRS_CONFIG_FILE")
-            .env_remove("QT_IM_MODULE")
-            .env_remove("GTK_IM_MODULE");
-        apply_native_hdr_env(&mut client, settings.native_hdr, true);
-        apply_headroom_env(&mut client, None);
-        apply_menu_controller(&mut client, settings.headless, env::var_os(MENU_CONTROLLER_ENV).as_deref());
-        apply_display_scale_handoff(&mut client, settings.headless, env::var_os(DISPLAY_PPI_ENV).as_deref());
-        if let Some(x11) = displays.x11 {
-            client.env("DISPLAY", x11);
-        }
-        let mut app = spawn(&mut client, settings.single_attempt).inspect_err(|err| {
-            // Retry temporary resource pressure only while no GUI/controller
-            // worker has been created. Permission and missing bundle fail once.
-            started = !matches!(err.kind(), io::ErrorKind::WouldBlock
-                | io::ErrorKind::Interrupted | io::ErrorKind::OutOfMemory);
-        })?;
-        started = true;
-        let app_pid = app.id().ok_or("no Aurora pid")?;
-        let launched = Instant::now();
-        *started_at = Some(launched);
-        eprintln!("aurora-sway: display ownership verified");
-        // This stream belongs to exactly this pair of unreaped children.
-        // A missing lab extension must not tear down a healthy SDR session.
-        let mut hdr_owner = if let Some(lab) = settings.native_hdr {
-            match ipc::register_hdr_owner(&displays.ipc, pid, app_pid, lab.selected_sdr_app).await {
-                Ok(socket) => Some(socket),
+        let mut restart_request = None;
+        let mut next_request_id = 1;
+        let mut managed_generation = false;
+        loop {
+            let events_result = tokio::select! {
+                biased;
+                _ = term.recv() => {
+                    if let Some(req) = restart_request.take() { client_lifecycle::receipt(None, req, false, "SESSION_ENDED").await; }
+                    return Ok(());
+                },
+                _ = intr.recv() => {
+                    if let Some(req) = restart_request.take() { client_lifecycle::receipt(None, req, false, "SESSION_ENDED").await; }
+                    return Ok(());
+                },
+                _ = hup.recv() => {
+                    if let Some(req) = restart_request.take() { client_lifecycle::receipt(None, req, false, "SESSION_ENDED").await; }
+                    return Ok(());
+                },
+                v = sway.wait() => match v {
+                    Ok(status) => Err(format!("Sway exited connecting event socket: {status}").into()),
+                    Err(err) => Err(err.into()),
+                },
+                v = timeout(Duration::from_secs(3), ipc::Events::connect_for_launch(&displays.ipc, pid)) => match v {
+                    Ok(events) => events,
+                    Err(err) => Err(err.into()),
+                },
+            };
+            let events = match events_result {
+                Ok(events) => events,
                 Err(err) => {
-                    eprintln!("aurora-sway: native HDR ownership unavailable: {err}");
+                    if let Some(req) = restart_request.take() {
+                        client_lifecycle::receipt(None, req, false, "SAME_SWAY_UNAVAILABLE").await;
+                        eprintln!("aurora-sway: managed restart unavailable: {err}");
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+            };
+            let mut client = Command::new(root.join("launch-aurora"));
+            client
+                .current_dir(root)
+                .env("XDG_SESSION_TYPE", "wayland")
+                .env("XDG_CURRENT_DESKTOP", "sway")
+                .env(COMPOSITOR_ENV, if settings.vulkan { "sway-vk" } else { "sway" })
+                .env("AURORA_WAYLAND_SESSION", if settings.headless { "probe" } else { "drm" })
+                .env("AURORA_SWAY_PID", pid.to_string())
+                .env("AURORA_SWAY_RENDERER", if settings.vulkan { "vulkan" } else { "gles2" })
+                .env("SWAYSOCK", &displays.ipc)
+                .env("WAYLAND_DISPLAY", &displays.wayland)
+                .env_remove("WLR_ODIN_SCANOUT_ROTATION")
+                .env_remove("WLR_ODIN_TRACE_FLIPS")
+                .env_remove(TITLELESS_STACKS)
+                .env_remove("WLR_ODIN_MENU_NAV")
+                .env_remove(EXE)
+                .env_remove(DEFER_PLACEHOLDER)
+                .env_remove(PARK_SPLIT)
+                .env_remove("DISPLAY")
+                .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
+                .env_remove("GAMESCOPE_LIMITER_FILE")
+                .env_remove("GAMESCOPE_MODE_SAVE_FILE")
+                .env_remove("GAMESCOPE_PATCHED_EDID_FILE")
+                .env_remove("GAMESCOPE_DISABLE_ASYNC_FLIPS")
+                .env_remove("GAMESCOPE_FORCE_VULKAN_REALTIME")
+                .env_remove("GAMESCOPE_FALLBACK_APPID")
+                .env_remove("GAMESCOPE_NV12_COLORSPACE")
+                .env_remove("STEAM_MULTIPLE_XWAYLANDS")
+                .env_remove("STEAM_USE_MANGOAPP")
+                .env_remove("STEAM_MANGOAPP_PRESETS_SUPPORTED")
+                .env_remove("STEAM_MANGOAPP_HORIZONTAL_SUPPORTED")
+                .env_remove("STEAM_GAMESCOPE_COLOR_MANAGED")
+                .env_remove("STEAM_GAMESCOPE_HDR_SUPPORTED")
+                .env_remove("STEAM_GAMESCOPE_VRR_SUPPORTED")
+                .env_remove("STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER")
+                .env_remove("STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT")
+                .env_remove("STEAM_GAMESCOPE_NIS_SUPPORTED")
+                .env_remove("STEAM_GAMESCOPE_HAS_TEARING_SUPPORT")
+                .env_remove("STEAM_GAMESCOPE_TEARING_SUPPORTED")
+                .env_remove("STEAM_GAMESCOPE_VIRTUAL_WHITE")
+                .env_remove("MANGOHUD_CONFIGFILE")
+                .env_remove("RADV_FORCE_VRS_CONFIG_FILE")
+                .env_remove("QT_IM_MODULE")
+                .env_remove("GTK_IM_MODULE");
+            apply_native_hdr_env(&mut client, settings.native_hdr, true);
+            apply_headroom_env(&mut client, None);
+            apply_menu_controller(&mut client, settings.headless, env::var_os(MENU_CONTROLLER_ENV).as_deref());
+            apply_display_scale_handoff(&mut client, settings.headless, env::var_os(DISPLAY_PPI_ENV).as_deref());
+            if let Some(x11) = displays.x11.as_deref() {
+                client.env("DISPLAY", x11);
+            }
+            // Only ordinary managed native sessions advertise the protocol. Probe
+            // and single-attempt startup gates must keep their existing behavior.
+            let channel = match client_lifecycle::prepare(
+                &mut client, !settings.headless && !settings.single_attempt, next_request_id,
+            ) {
+                Ok(channel) => channel,
+                Err(err) => {
+                    eprintln!("aurora-sway: lifecycle channel unavailable: {err}");
+                    client.env_remove(client_lifecycle::FD_ENV).env_remove(client_lifecycle::NEXT_ENV)
+                        .env(client_lifecycle::UNAVAILABLE_ENV, "CHANNEL_SETUP_FAILED");
                     None
                 }
-            }
-        } else { None };
-        // Reset consecutive failures while this verified session is still healthy,
-        // not just when it eventually exits. Never touch persistent state in a probe.
-        let clear_after_uptime = async {
-            if !settings.headless {
-                tokio::time::sleep(Duration::from_secs(boot_guard::MIN_HEALTHY_UPTIME_SECS)).await;
-                if let Some(path) = boot_guard::state_path() {
-                    boot_guard::clear(&path);
+            };
+            let (mut control, child_end) = match channel {
+                Some((control, end)) => (Some(control), Some(end)),
+                None => (None, None),
+            };
+            if managed_generation && control.is_none() {
+                if let Some(req) = restart_request.take() {
+                    client_lifecycle::receipt(None, req, false, "CHANNEL_SETUP_FAILED").await;
                 }
+                return Ok(());
             }
-            std::future::pending::<()>().await
-        };
-        let mut actuator = settings.headroom_target.filter(|_| hdr_owner.is_some())
-            .and_then(HeadroomActuator::new);
-        // A single reader per verified OWNER. Neither redraws nor unrelated IPC
-        // events restart it or cancel a partial frame. No reconnect on failure.
-        let monitor_headroom = actuator.is_some();
-        let outcome = tokio::select! {
-            _ = follow_headroom(hdr_owner.as_mut().zip(actuator.as_mut())), if monitor_headroom => unreachable!(),
-            _ = clear_after_uptime => unreachable!(),
-            // Keep wait failures inside the result: cleanup must run on errors, too.
-            v = app.wait() => match v {
-              Ok(status) => {
-                if retry_early_viewport(settings.headless, status.code(), launched.elapsed()) {
-                    // The child explicitly exited before acquiring any input or
-                    // game resource. Both children are reaped before a retry.
-                    started = false;
-                    *started_at = None;
+            if let Some(req) = restart_request {
+                client.env(client_lifecycle::RESTART_ENV, req.id.to_string());
+            }
+            let child = spawn(&mut client, settings.single_attempt);
+            drop(child_end); // no supervisor copy of the client's inherited descriptor
+            let mut app = match child {
+                Ok(app) => app,
+                Err(err) => {
+                    if managed_generation {
+                        if let Some(req) = restart_request.take() {
+                            client_lifecycle::receipt(None, req, false, "SPAWN_FAILED").await;
+                        }
+                        eprintln!("aurora-sway: managed replacement spawn failed: {err}");
+                        return Ok(());
+                    }
+                    // Preserve the existing early startup retry guard.
+                    started = !matches!(err.kind(), io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted | io::ErrorKind::OutOfMemory);
+                    return Err(err.into());
                 }
-                finished("Aurora", status)
-              },
-              Err(err) => Err(err.into()),
-            },
-            v = sway.wait() => match v {
-                Ok(status) => Err(format!("Sway ended before Aurora: {status}").into()),
-                Err(err) => Err(err.into()),
-            },
-            _ = events.follow(app_pid, settings.headless) => unreachable!(),
-            _ = term.recv() => Ok(()),
-            _ = intr.recv() => Ok(()),
-            _ = hup.recv() => Ok(()),
-        };
-        if let Some(actuator) = actuator {
-            actuator.finish().await;
+            };
+            started = true;
+            let app_pid = app.id().ok_or("no Aurora pid")?;
+            let launched = Instant::now();
+            if !managed_generation { *started_at = Some(launched); }
+            let ready_deadline = restart_request.as_ref()
+                .map(|_| tokio::time::Instant::now() + client_lifecycle::READY_TIMEOUT);
+            let mut lifecycle = client_lifecycle::State::new(next_request_id);
+            eprintln!("aurora-sway: display ownership verified");
+            // This stream belongs to exactly this pair of unreaped children.
+            // A missing lab extension must not tear down a healthy SDR session.
+            let mut hdr_owner = if let Some(lab) = settings.native_hdr {
+                match ipc::register_hdr_owner(&displays.ipc, pid, app_pid, lab.selected_sdr_app).await {
+                    Ok(socket) => Some(socket),
+                    Err(err) => {
+                        eprintln!("aurora-sway: native HDR ownership unavailable: {err}");
+                        None
+                    }
+                }
+            } else { None };
+            // Reset consecutive failures while this verified session is still healthy,
+            // not just when it eventually exits. Never touch persistent state in a probe.
+            let clear_after_uptime = async {
+                if !settings.headless {
+                    tokio::time::sleep(Duration::from_secs(boot_guard::MIN_HEALTHY_UPTIME_SECS)).await;
+                    if let Some(path) = boot_guard::state_path() {
+                        boot_guard::clear(&path);
+                    }
+                }
+                std::future::pending::<()>().await
+            };
+            let mut actuator = settings.headroom_target.filter(|_| hdr_owner.is_some())
+                .and_then(HeadroomActuator::new);
+            // A single reader per verified OWNER. Neither redraws nor unrelated IPC
+            // events restart it or cancel a partial frame. No reconnect on failure.
+            let monitor_headroom = actuator.is_some();
+            enum End {
+                App(io::Result<ExitStatus>, Option<client_lifecycle::Request>),
+                Session(Result<()>),
+            }
+            let end = tokio::select! {
+                _ = follow_headroom(hdr_owner.as_mut().zip(actuator.as_mut())), if monitor_headroom => unreachable!(),
+                _ = clear_after_uptime => unreachable!(),
+                // A managed request is acted upon only after this exact Child is
+                // reaped; it never changes the surrounding compositor ownership.
+                (result, req) = client_lifecycle::monitor(
+                    &mut app, app_pid, &mut control, &mut lifecycle, &mut restart_request, ready_deadline,
+                ) => End::App(result, req),
+                v = sway.wait() => End::Session(match v {
+                    Ok(status) => Err(format!("Sway ended before Aurora: {status}").into()),
+                    Err(err) => Err(err.into()),
+                }),
+                _ = events.follow(app_pid, settings.headless) => unreachable!(),
+                _ = term.recv() => End::Session(Ok(())),
+                _ = intr.recv() => End::Session(Ok(())),
+                _ = hup.recv() => End::Session(Ok(())),
+            };
+            let mut restart_next = None;
+            let outcome = match end {
+                End::App(Ok(status), Some(req)) if status.success() => {
+                    match req.action {
+                        client_lifecycle::Action::Quit => {
+                            client_lifecycle::receipt(None, req, true, "QUIT").await;
+                        },
+                        client_lifecycle::Action::Restart => {
+                            restart_next = Some(req);
+                        },
+                    }
+                    Ok(())
+                },
+                End::App(_, Some(req)) => {
+                    client_lifecycle::receipt(None, req, false, "CLIENT_EXIT_FAILED").await;
+                    // An explicit (failed) operation is not a boot failure, and must
+                    // neither retry Sway nor bounce to another desktop.
+                    Ok(())
+                },
+                End::App(status, None) if managed_generation && !lifecycle.ready => {
+                    eprintln!("aurora-sway: replacement never completed ready: {status:?}");
+                    // The monitor has already emitted the failure receipt. Never
+                    // count a failed user-requested replacement as a new boot.
+                    Ok(())
+                },
+                End::App(Ok(status), None) => {
+                    if !managed_generation && retry_early_viewport(settings.headless, status.code(), launched.elapsed()) {
+                        started = false;
+                        *started_at = None;
+                    }
+                    finished("Aurora", status)
+                },
+                End::App(Err(err), None) => Err(err.into()),
+                End::Session(outcome) => {
+                    if let Some(req) = lifecycle.take_pending() {
+                        client_lifecycle::receipt(control.as_ref(), req, false, "SESSION_ENDED").await;
+                    }
+                    if let Some(req) = restart_request.take() {
+                        client_lifecycle::receipt(control.as_ref(), req, false, "SESSION_ENDED").await;
+                    }
+                    outcome
+                },
+            };
+            if let Some(actuator) = actuator {
+                actuator.finish().await;
+            }
+            drop(hdr_owner); // Revoke before asking either verified child to exit.
+            stop(&mut app, settings.single_attempt).await?;
+            if let Some(req) = restart_next {
+                // This is an explicit transition, never generic viewport recovery.
+                // The original Sway and its verified display addresses stay fixed.
+                managed_generation = true;
+                next_request_id = lifecycle.next_id;
+                restart_request = Some(req);
+                continue;
+            }
+            return outcome;
         }
-        drop(hdr_owner); // Revoke before asking either verified child to exit.
-        stop(&mut app, settings.single_attempt).await?;
-        outcome
     }
     .await;
     stop(&mut sway, settings.single_attempt).await?;
