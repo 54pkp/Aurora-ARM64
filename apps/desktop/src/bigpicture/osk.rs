@@ -1246,7 +1246,9 @@ pub(super) fn edit_physical_segment(
 
     // Keyboard navigation runs after editing. An Enter aimed at the
     // old preedit must not submit the draft after Backspace or paste.
-    if !edits.is_empty() || tab != 0 {
+    // Secret/guard owners deliberately do not enter the composition path.
+    // Keep their physical Enter for the owning form's existing navigation.
+    if copy_allowed && !guard_code && (!edits.is_empty() || tab != 0) {
         state.preedit_edit_frame = Some(ctx.cumulative_frame_nr());
         ctx.input_mut(|input| input.events.retain(|e|
             !matches!(e, Event::Key { key: Key::Enter, .. })));
@@ -2604,9 +2606,9 @@ pub fn draw_overlay(
             offset
         }))
     });
-    let armed = steam_progress.is_none_or(|progress| {
-        progress >= 1.0 && ui.is_enabled()
-            && steam_panel.is_some_and(|panel| panel.intersect(surface_clip).is_positive())
+    let owner_visible = ui.is_enabled() && ui.is_visible() && surface_clip.is_positive();
+    let armed = owner_visible && steam_progress.is_none_or(|progress| {
+        progress >= 1.0 && steam_panel.is_some_and(|panel| panel.intersect(surface_clip).is_positive())
     });
     // Consume any lingering physical arrow key events while the OSK is open
     // so they navigate the OSK and never leak to background widgets.
@@ -2759,6 +2761,10 @@ pub fn draw_overlay(
             ui.ctx().request_repaint();
         }
     }
+    // The passive tail remains a paint/layout sample only. A fresh eligible
+    // interaction above already settled the dock before registering live hits.
+    let passive_offset = steam_appearance.filter(|(slide, _)| *slide < 1.0)
+        .map(|_| resting.min - panel.min);
     // A separate interaction layer keeps background widgets from taking keyboard clicks.
     egui::Area::new(Id::unique("bp-osk-overlay"))
         .order(egui::Order::Foreground)
@@ -2779,7 +2785,7 @@ pub fn draw_overlay(
             }
             draw_panel(
                 state, panel_ui, t, effective_s, screen, panel, dock_top, key_h, master_h, gap, pad_y, steam_metrics,
-                now, go_label, input, shortcut, armed,
+                now, go_label, input, shortcut, armed, passive_offset,
             )
         })
         .inner
@@ -2836,6 +2842,7 @@ fn draw_panel(
     input: OskInput,
     mut shortcut: Option<OverlayAction>,
     armed: bool,
+    passive_offset: Option<egui::Vec2>,
 ) -> Vec<OverlayAction> {
     let (grid_left, grid_w, bottom_pad, gap_x) = if let Some(g) = steam_metrics {
         (panel.left() + g.scale, (panel.width() - 4.0 * g.scale).max(0.0), g.bottom, 2.0 * g.scale)
@@ -2951,8 +2958,19 @@ fn draw_panel(
         shortcut = None;
     }
 
+    let surface_clip = screen.intersect(ui.clip_rect());
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
-    panel_ui.set_clip_rect(panel.intersect(screen).intersect(ui.clip_rect()));
+    panel_ui.set_clip_rect(panel.intersect(surface_clip));
+    let cap_scope = CapScope {
+        // The Area's cold sizing pass is invisible/non-interactive to egui.
+        // Its measured logical targets still serve an already armed owner
+        // (instant/reduced motion); never arm on a hidden/disabled parent.
+        eligible: armed && !popup_at_start
+            && (ui.is_sizing_pass() || (panel_ui.is_enabled() && panel_ui.is_visible())),
+        clip: panel_ui.clip_rect(),
+        surface_clip,
+        passive_offset,
+    };
     if popup_at_start {
         // Underlying hit responses must not arm while they are covered, even
         // on the frame that closes the popup.
@@ -2964,9 +2982,17 @@ fn draw_panel(
     state.focus.begin(&panel_ui, input.dir, input.confirm);
     // Compact Steam keys can also match Focus's chip-strip fallback, which
     // advances to a different row. At a keyboard edge the same row wins.
+    let prior_live_caps;
+    let navigation_caps = if input.dir.is_some() {
+        prior_live_caps = state.last_caps.iter().copied()
+            .filter(|&(_, rect)| complete_cap(rect, cap_scope.clip)).collect::<Vec<_>>();
+        prior_live_caps.as_slice()
+    } else {
+        &[]
+    };
     if let Some(dir) = input.dir
         && let Some(wrapped) = keyboard_neighbor(
-            &state.last_caps, before_step, dir, state.focus.current.filter(|_| state.focus.moved),
+            navigation_caps, before_step, dir, state.focus.current.filter(|_| state.focus.moved),
         )
         && state.focus.current != Some(wrapped)
     {
@@ -3013,16 +3039,11 @@ fn draw_panel(
             if state.pinyin.page() > 1 && bar_layout.prev_btn.is_positive() {
                 let id = Id::unique(("bp-osk-pinyin", 1usize));
                 let hit_rect = expand_hit(bar_layout.prev_btn);
-                let visible_and_armed = panel_ui.is_enabled() && panel_ui.is_visible() && complete_cap(hit_rect, key_clip);
-                let hit = if visible_and_armed {
-                    state.focus.item(&panel_ui, id, hit_rect, key_clip, Place::Page)
-                } else {
-                    super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
-                };
-                if visible_and_armed && hit.activated {
+                let hit = cap_scope.focus(&mut state.focus, &panel_ui, id, hit_rect);
+                if hit.activated {
                     op_triggered = Some((id, KeyOp::Action(OverlayAction::PageUp)));
                 }
-                if visible_and_armed && panel_ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on()) {
+                if cap_scope.pointer_down(&panel_ui, id, hit_rect) {
                     pointer_down_cap = Some(id);
                 }
                 caps.push(RenderedCap {
@@ -3034,19 +3055,14 @@ fn draw_panel(
                 if !slot_rect.is_positive() { continue; }
                 let id = Id::unique(("bp-osk-pinyin", slot + 2));
                 let hit_rect = expand_hit(slot_rect);
-                let visible_and_armed = panel_ui.is_enabled() && panel_ui.is_visible() && complete_cap(hit_rect, key_clip);
-                let hit = if visible_and_armed {
-                    state.focus.item(&panel_ui, id, hit_rect, key_clip, Place::Page)
-                } else {
-                    super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
-                };
+                let hit = cap_scope.focus(&mut state.focus, &panel_ui, id, hit_rect);
                 if hit.focused {
                     focused_slot = Some(slot);
                 }
-                if visible_and_armed && hit.activated {
+                if hit.activated {
                     op_triggered = Some((id, KeyOp::Candidate(slot)));
                 }
-                if visible_and_armed && panel_ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on()) {
+                if cap_scope.pointer_down(&panel_ui, id, hit_rect) {
                     pointer_down_cap = Some(id);
                 }
                 caps.push(RenderedCap {
@@ -3057,16 +3073,11 @@ fn draw_panel(
             if state.pinyin.page() < state.pinyin.page_count() && bar_layout.next_btn.is_positive() {
                 let id = Id::unique(("bp-osk-pinyin", 7usize));
                 let hit_rect = expand_hit(bar_layout.next_btn);
-                let visible_and_armed = panel_ui.is_enabled() && panel_ui.is_visible() && complete_cap(hit_rect, key_clip);
-                let hit = if visible_and_armed {
-                    state.focus.item(&panel_ui, id, hit_rect, key_clip, Place::Page)
-                } else {
-                    super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
-                };
-                if visible_and_armed && hit.activated {
+                let hit = cap_scope.focus(&mut state.focus, &panel_ui, id, hit_rect);
+                if hit.activated {
                     op_triggered = Some((id, KeyOp::Action(OverlayAction::PageDown)));
                 }
-                if visible_and_armed && panel_ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on()) {
+                if cap_scope.pointer_down(&panel_ui, id, hit_rect) {
                     pointer_down_cap = Some(id);
                 }
                 caps.push(RenderedCap {
@@ -3142,7 +3153,7 @@ fn draw_panel(
                 };
                 let id = Id::unique(("bp-osk-pinyin", i));
                 let rect = hit_cells[i];
-                let (hit, down) = paint_key_cap_with_face(state, &panel_ui, t, &osk_colors, custom_palette, s, panel, id, rect, cells[i], label, sec, None, style, now);
+                let (hit, down) = paint_key_cap_with_face(state, &panel_ui, t, &osk_colors, custom_palette, s, cap_scope, id, rect, cells[i], label, sec, None, style, now);
                 if hit { op_triggered = Some((id, op)); }
                 if down { pointer_down_cap = Some(id); }
                 caps.push(RenderedCap { id, rect, op, secondary_op: None, secondary_label: None, extended_base: None });
@@ -3161,7 +3172,7 @@ fn draw_panel(
             &osk_colors,
             custom_palette,
             s,
-            panel,
+            cap_scope,
             grid_left,
             y,
             grid_w,
@@ -3223,16 +3234,14 @@ fn draw_panel(
             if !tab_rect.is_positive() { continue; }
             let id = emoji_category_id(idx);
             let op = KeyOp::EmojiCategory(idx);
-            let visible_and_armed = panel_ui.is_enabled() && panel_ui.is_visible() && complete_cap(tab_rect, key_clip);
-            if !visible_and_armed { continue; }
-            let hit = state.focus.item(&panel_ui, id, tab_rect, key_clip, Place::Page);
+            let hit = cap_scope.focus(&mut state.focus, &panel_ui, id, tab_rect);
             if hit.focused {
                 focused_category = Some(idx);
             }
-            if visible_and_armed && hit.activated {
+            if hit.activated {
                 op_triggered = Some((id, op));
             }
-            if visible_and_armed && panel_ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on()) {
+            if cap_scope.pointer_down(&panel_ui, id, tab_rect) {
                 pointer_down_cap = Some(id);
             }
             caps.push(RenderedCap {
@@ -3259,7 +3268,7 @@ fn draw_panel(
 
     // Helper closure-style state via method for crisp 5-row layout.
     let mut push_cap = |id: Id, rect: Rect, primary: &str, secondary: Option<&str>, badge: Option<&str>, style: CapStyle, op: KeyOp, secondary_op: Option<KeyOp>, secondary_label: Option<&str>| {
-        let (activated, ptr_down) = paint_key_cap(state, &panel_ui, t, &osk_colors, custom_palette, s, panel, id, rect, primary, secondary, badge, style, now);
+        let (activated, ptr_down) = paint_key_cap(state, &panel_ui, t, &osk_colors, custom_palette, s, cap_scope, id, rect, primary, secondary, badge, style, now);
         if activated {
             op_triggered = Some((id, op));
         }
@@ -3684,7 +3693,17 @@ fn draw_panel(
     // Do not retain or dispatch a pointer/controller/trackpad event from an
     // unarmed frame. Rendering above stays live for the opening animation.
     if !armed {
+        state.last_caps.clear();
         state.focus.pause_frame();
+        return Vec::new();
+    }
+    if passive_offset.is_some() {
+        // Retain actual moving layout for visual/position checks, but do not
+        // project inputs or carry a clipped target into a live release.
+        state.last_caps.clear();
+        state.last_caps.extend(caps.iter().filter(|c| cap_scope.preview_layout(c.rect))
+            .map(|c| (c.id, c.rect)));
+        state.focus.end(&[home_id], home_id);
         return Vec::new();
     }
 
@@ -3697,15 +3716,30 @@ fn draw_panel(
     caps.retain(|cap| complete_cap(cap.rect, live_clip)
         && (popup_at_start || modifier_transition || state.focus.exists(cap.id)));
     let live = |id| caps.iter().any(|cap| cap.id == id);
-    if state.pointer_hold.is_some_and(|h| !live(h.id))
-        || state.confirm_hold.is_some_and(|h| !live(h.id))
-        || state.pad_holds.iter().flatten().any(|h| !live(h.id))
-    {
-        state.discard_presses();
-        state.cancel_confirm();
-        shortcut = None;
-        op_triggered = None;
+    let mut retired_hold = false;
+    if state.pointer_hold.is_some_and(|h| !live(h.id)) {
+        state.pointer_hold = None;
+        state.ignore_pointer_release = true;
         pointer_down_cap = None;
+        retired_hold = true;
+    }
+    if state.confirm_hold.is_some_and(|h| !live(h.id)) {
+        state.confirm_hold = None;
+        // Do not erase an unrelated current A edge when its prior hold is
+        // clipped. A release with no new edge has no current authority.
+        if !input.confirm { state.confirm_down = false; }
+        retired_hold = true;
+    }
+    for hold in &mut state.pad_holds {
+        if hold.is_some_and(|h| !live(h.id)) {
+            *hold = None;
+            retired_hold = true;
+        }
+    }
+    // A stale release cannot authorize Send. A distinct fresh edit, page
+    // switch or Cancel remains owned by the current visible cap.
+    if retired_hold && shortcut == Some(OverlayAction::Submit) {
+        shortcut = None;
     }
     if op_triggered.is_some_and(|(id, _)| !live(id)) { op_triggered = None; }
     if pointer_down_cap.is_some_and(|id| !live(id)) { pointer_down_cap = None; }
@@ -4359,7 +4393,7 @@ fn draw_panel(
     }
     // Never accept a competing explicit Done release while an editing hold
     // is still outstanding. A fresh, unambiguous confirmation stays usable.
-    if held_edit {
+    if held_edit || retired_hold {
         operations.retain(|(_, op)| !matches!(op, KeyOp::Action(OverlayAction::Submit)));
     }
     if !composing {
@@ -4448,7 +4482,7 @@ fn paint_master_row(
     osk_colors: &OskSkinColors,
     custom_palette: bool,
     s: f32,
-    panel: Rect,
+    cap_scope: CapScope,
     left: f32,
     y: f32,
     width: f32,
@@ -4476,7 +4510,7 @@ fn paint_master_row(
         let rects = row_rects(left, y, width, h, gap, &weights);
         for (i, (label, style, op)) in items.into_iter().enumerate() {
             let id = Id::unique(("bp-osk-m", 0usize, i));
-            if paint_key_cap(state, ui, t, osk_colors, custom_palette, s, panel, id, rects[i], label, None, None, style, now).0 {
+            if paint_key_cap(state, ui, t, osk_colors, custom_palette, s, cap_scope, id, rects[i], label, None, None, style, now).0 {
                 *op_triggered = Some((id, op));
             }
             caps.push(RenderedCap { id, rect: rects[i], op, secondary_op: None, secondary_label: None, extended_base: None });
@@ -4490,7 +4524,7 @@ fn paint_master_row(
             .collect();
         for (i, (label, style, op)) in items.into_iter().enumerate() {
             let id = Id::unique(("bp-osk-m", 1usize, i));
-            if paint_key_cap(state, ui, t, osk_colors, custom_palette, s, panel, id, rects[i], &label, None, None, style, now).0 {
+            if paint_key_cap(state, ui, t, osk_colors, custom_palette, s, cap_scope, id, rects[i], &label, None, None, style, now).0 {
                 *op_triggered = Some((id, op));
             }
             caps.push(RenderedCap { id, rect: rects[i], op, secondary_op: None, secondary_label: None, extended_base: None });
@@ -4510,6 +4544,41 @@ fn row_rects(left: f32, y: f32, total_w: f32, h: f32, gap: f32, weights: &[f32])
         x = right + gap;
     }
     out
+}
+
+#[derive(Clone, Copy)]
+struct CapScope {
+    eligible: bool,
+    clip: Rect,
+    surface_clip: Rect,
+    passive_offset: Option<egui::Vec2>,
+}
+
+impl CapScope {
+    fn live(self, rect: Rect) -> bool {
+        self.eligible && self.passive_offset.is_none() && complete_cap(rect, self.clip)
+    }
+
+    fn preview_layout(self, rect: Rect) -> bool {
+        self.eligible && self.passive_offset.is_some_and(|delta| {
+            complete_cap(rect.translate(delta), self.surface_clip)
+        })
+    }
+
+    fn focus(self, focus: &mut Focus, ui: &Ui, id: Id, rect: Rect) -> super::focus::Hit {
+        if self.live(rect) || (self.preview_layout(rect) && rect.intersect(self.clip).is_positive()) {
+            let mut hit = focus.item(ui, id, rect, self.clip, Place::Page);
+            hit.activated &= self.live(rect);
+            hit
+        } else {
+            super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
+        }
+    }
+
+    fn pointer_down(self, ui: &Ui, id: Id, rect: Rect) -> bool {
+        self.live(rect) && ui.is_visible() && ui.is_enabled()
+            && ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on())
+    }
 }
 
 fn complete_cap(rect: Rect, clip: Rect) -> bool {
@@ -4570,7 +4639,7 @@ fn paint_key_cap(
     osk_colors: &OskSkinColors,
     custom_palette: bool,
     s: f32,
-    clip: Rect,
+    cap_scope: CapScope,
     id: Id,
     rect: Rect,
     primary: &str,
@@ -4579,7 +4648,7 @@ fn paint_key_cap(
     style: CapStyle,
     now: f64,
 ) -> (bool, bool) {
-    paint_key_cap_with_face(state, ui, t, osk_colors, custom_palette, s, clip, id, rect, rect,
+    paint_key_cap_with_face(state, ui, t, osk_colors, custom_palette, s, cap_scope, id, rect, rect,
                             primary, secondary, badge, style, now)
 }
 
@@ -4591,7 +4660,7 @@ fn paint_key_cap_with_face(
     osk_colors: &OskSkinColors,
     custom_palette: bool,
     s: f32,
-    clip: Rect,
+    cap_scope: CapScope,
     id: Id,
     hit_rect: Rect,
     rect: Rect,
@@ -4602,15 +4671,11 @@ fn paint_key_cap_with_face(
     now: f64,
 ) -> (bool, bool) {
     let steam_skin = is_steam_skin(ui.ctx());
-    let key_clip = clip.intersect(ui.clip_rect());
-    let visible_and_armed = ui.is_enabled() && ui.is_visible() && complete_cap(hit_rect, key_clip);
-    let hit = if visible_and_armed {
-        state.focus.item(ui, id, hit_rect, key_clip, Place::Page)
-    } else {
-        super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
-    };
-    let activated = visible_and_armed && hit.activated;
-    let ptr_down = visible_and_armed && ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on());
+    let key_clip = cap_scope.clip;
+    let visible_and_armed = cap_scope.live(hit_rect);
+    let hit = cap_scope.focus(&mut state.focus, ui, id, hit_rect);
+    let activated = hit.activated;
+    let ptr_down = cap_scope.pointer_down(ui, id, hit_rect);
     let reduced_motion = is_reduced_motion(ui.ctx(), state);
     if activated {
         super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
@@ -5389,10 +5454,13 @@ mod tests {
         let mut state = OskState::default();
         preedit(&mut state, "nih");
         w112_settle_overlay(&ctx, &mut state, &Theme::default(), screen, 0.72, 0.7, "Send");
-        let release = |state: &mut OskState, keys: [KeyOp; 2], now| {
-            state.pad_holds = keys.map(|primary| Some(HoldState {
-                id: Id::unique("released"), primary, secondary: primary, started_at: now, long_fired: false, extended_base: None,
-            }));
+        let release = |state: &mut OskState, keys: [(Id, KeyOp); 2], now| {
+            state.pad_holds = keys.map(|(id, primary)| {
+                assert!(state.last_caps.iter().any(|(key, _)| *key == id), "release must originate on a real cap");
+                Some(HoldState {
+                    id, primary, secondary: primary, started_at: now, long_fired: false, extended_base: None,
+                })
+            });
             let mut output = None;
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 output.get_or_insert_with(|| draw_overlay(
@@ -5401,9 +5469,12 @@ mod tests {
             }).textures_delta.clear();
             output.unwrap()
         };
-        assert!(release(&mut state, [KeyOp::Action(Char('a')), KeyOp::Action(Char('o'))], 1.0).is_empty());
+        let a = Id::unique(("bp-osk-k", 2usize, 1usize));
+        let o = Id::unique(("bp-osk-k", 1usize, 9usize));
+        assert!(release(&mut state, [(a, KeyOp::Action(Char('a'))), (o, KeyOp::Action(Char('o')))], 1.0).is_empty());
         assert_eq!(state.pinyin.preedit(), "nihao");
-        assert_eq!(release(&mut state, [KeyOp::Candidate(0), KeyOp::Action(Submit)], 1.3), [Char('你'), Char('好')]);
+        let candidate = Id::unique(("bp-osk-pinyin", 2usize));
+        assert_eq!(release(&mut state, [(candidate, KeyOp::Candidate(0)), (submit_key_id(), KeyOp::Action(Submit))], 1.3), [Char('你'), Char('好')]);
     }
 
 

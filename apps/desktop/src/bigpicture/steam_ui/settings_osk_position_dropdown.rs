@@ -642,12 +642,14 @@ pub(super) mod tests {
         );
         let mut osk = OskState::default();
         let mut first = real_keyboard_frame(ctx, &mut osk);
+        // This headless harness does not upload textures. Consume the delta
+        // before checking responses so a failed assertion keeps its traceback.
+        first.textures_delta.clear();
         assert_eq!(osk.theme_preset, preset, "preferences already sync in sizing");
         let (response, q) = q_response(ctx);
         let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("egui saved the measured Area");
         let fills = painted_q_fills(&first, q);
         let shape_count = first.shapes.len();
-        first.textures_delta.clear();
         assert!(area.size.is_some_and(|size| size.x > 0.0 && size.y > 0.0));
         assert!(!area.interactable, "the cold sizing Area must be non-interactive: {area:?}");
         assert!(
@@ -664,6 +666,7 @@ pub(super) mod tests {
             "a visible sample (including after commit) must not run another sizing frame"
         );
         let mut out = real_keyboard_frame(ctx, &mut osk);
+        out.textures_delta.clear();
         let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("visible keyboard Area");
         let bounds = osk.rendered_key_bounds().expect("real overlay registered keys");
         assert_eq!(osk.theme_preset, preset);
@@ -672,7 +675,6 @@ pub(super) mod tests {
         let fills = painted_q_fills(&out, q);
         let shape_count = out.shapes.len();
         let q_clips = out.shapes.iter().filter(|s| s.clip_rect.contains_rect(q)).count();
-        out.textures_delta.clear();
         assert!(area.interactable, "sample must be the first visible, not a sizing pass: {area:?}");
         assert_eq!(
             fills.len(), 1,
