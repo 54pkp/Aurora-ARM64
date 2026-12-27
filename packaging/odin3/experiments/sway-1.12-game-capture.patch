@@ -347,7 +347,7 @@ new file mode 100644
 +	if (!safe_format(cap, &format)) return R(UNSUPPORTED_BUFFER);
 +	return 0;
 +}
-+static void revoke(struct capture *cap, uint32_t reason, bool notify) {
++static void capture_revoke(struct capture *cap, uint32_t reason, bool notify) {
 +	if (!cap || !cap->epoch) return;
 +	uint64_t epoch = cap->epoch;
 +	cap->epoch = 0;
@@ -366,29 +366,29 @@ new file mode 100644
 +	cap->seat = NULL;
 +	if (notify) aurora_game_capture_v1_send_revoked(cap->resource, HI(epoch), LO(epoch), reason);
 +}
-+void odin_capture_revoke_occluded(void) { revoke(active, R(OCCLUDED), true); }
-+void odin_capture_revoke_locked(void) { revoke(active, R(LOCKED), true); }
++void odin_capture_revoke_occluded(void) { capture_revoke(active, R(OCCLUDED), true); }
++void odin_capture_revoke_locked(void) { capture_revoke(active, R(LOCKED), true); }
 +void odin_capture_revalidate(void) {
 +	if (active) {
 +		uint32_t why = eligibility(active);
-+		if (why) revoke(active, why, true);
++		if (why) capture_revoke(active, why, true);
 +	}
 +}
 +static void lost_surface(struct wl_listener *l, void *data) {
 +	struct capture *cap = wl_container_of(l, cap, destroy);
-+	revoke(cap, R(SOURCE_LOST), true); (void)data;
++	capture_revoke(cap, R(SOURCE_LOST), true); (void)data;
 +}
 +static void lost_map(struct wl_listener *l, void *data) {
 +	struct capture *cap = wl_container_of(l, cap, unmap);
-+	revoke(cap, R(SOURCE_LOST), true); (void)data;
++	capture_revoke(cap, R(SOURCE_LOST), true); (void)data;
 +}
 +static void lost_focus(struct wl_listener *l, void *data) {
 +	struct capture *cap = wl_container_of(l, cap, focus);
-+	revoke(cap, R(OCCLUDED), true); (void)data;
++	capture_revoke(cap, R(OCCLUDED), true); (void)data;
 +}
 +static void lost_seat(struct wl_listener *l, void *data) {
 +	struct capture *cap = wl_container_of(l, cap, seat_destroy);
-+	revoke(cap, R(SOURCE_LOST), true); (void)data;
++	capture_revoke(cap, R(SOURCE_LOST), true); (void)data;
 +}
 +static bool safe_format(struct capture *cap, uint32_t *format) {
 +	struct wlr_client_buffer *buffer = cap->surface->buffer;
@@ -433,30 +433,30 @@ new file mode 100644
 +static void game_commit(struct wl_listener *l, void *data) {
 +	struct capture *cap = wl_container_of(l, cap, commit);
 +	uint32_t why = eligibility(cap);
-+	if (why) { revoke(cap, why, true); return; }
++	if (why) { capture_revoke(cap, why, true); return; }
 +	uint32_t current = cap->surface->current.seq;
 +	uint32_t delta = current - cap->last_seq;
 +	if (!delta) return;
-+	if (UINT64_MAX - cap->commit_no < delta) { revoke(cap, R(SOURCE_LOST), true); return; }
++	if (UINT64_MAX - cap->commit_no < delta) { capture_revoke(cap, R(SOURCE_LOST), true); return; }
 +	cap->last_seq = current;
 +	cap->commit_no += delta;
 +	if (!cap->approved || cap->outstanding ||
 +			!(cap->surface->current.committed & WLR_SURFACE_STATE_BUFFER)) return;
 +	struct timespec time;
 +	if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) {
-+		revoke(cap, R(UNAVAILABLE), true); return;
++		capture_revoke(cap, R(UNAVAILABLE), true); return;
 +	}
 +	uint64_t pts = (uint64_t)time.tv_sec * 1000000000 + time.tv_nsec;
 +	if (cap->last_pts && pts - cap->last_pts < 33333333) return;
 +	uint32_t format;
-+	if (!safe_format(cap, &format)) { revoke(cap, R(UNSUPPORTED_BUFFER), true); return; }
++	if (!safe_format(cap, &format)) { capture_revoke(cap, R(UNSUPPORTED_BUFFER), true); return; }
 +	uint32_t stride = cap->width * 4;
 +	int fd = seal_frame(cap, format, stride);
-+	if (fd < 0) { revoke(cap, R(UNSUPPORTED_BUFFER), true); return; }
++	if (fd < 0) { capture_revoke(cap, R(UNSUPPORTED_BUFFER), true); return; }
 +	why = eligibility(cap);
 +	if (why || cap->surface->current.seq != current || cap->sequence == UINT64_MAX) {
 +		close(fd);
-+		revoke(cap, why ? why : R(SOURCE_LOST), true); return;
++		capture_revoke(cap, why ? why : R(SOURCE_LOST), true); return;
 +	}
 +	uint64_t seq = ++cap->sequence;
 +	cap->outstanding = seq;
@@ -471,7 +471,7 @@ new file mode 100644
 +		uint32_t app_id, uint32_t game_pid) {
 +	struct capture *cap = wl_resource_get_user_data(resource);
 +	if (active && active != cap) { aurora_game_capture_v1_send_unavailable(resource, R(BUSY)); return; }
-+	revoke(cap, R(STOPPED), true);
++	capture_revoke(cap, R(STOPPED), true);
 +	uint32_t why = R(UNAVAILABLE);
 +	if (!odin_menu_trusted(client) || !app_id || game_pid <= 1 || game_pid > INT_MAX ||
 +			!server.input || wl_list_length(&server.input->seats) != 1 ||
@@ -525,7 +525,7 @@ new file mode 100644
 +	}
 +	uint32_t why = eligibility(cap), format;
 +	if (why || !safe_format(cap, &format)) {
-+		revoke(cap, why ? why : R(UNSUPPORTED_BUFFER), true); return;
++		capture_revoke(cap, why ? why : R(UNSUPPORTED_BUFFER), true); return;
 +	}
 +	cap->approved = true;
 +}
@@ -537,7 +537,7 @@ new file mode 100644
 +static void stop_request(struct wl_client *client, struct wl_resource *resource, uint32_t hi, uint32_t lo) {
 +	struct capture *cap = wl_resource_get_user_data(resource);
 +	if (active == cap && cap->epoch == join(hi, lo) && peer(client) == cap->owner)
-+		revoke(cap, R(STOPPED), true);
++		capture_revoke(cap, R(STOPPED), true);
 +}
 +static void destroy_request(struct wl_client *client, struct wl_resource *resource) {
 +	wl_resource_destroy(resource); (void)client;
@@ -548,7 +548,7 @@ new file mode 100644
 +};
 +static void unbind(struct wl_resource *resource) {
 +	struct capture *cap = wl_resource_get_user_data(resource);
-+	revoke(cap, R(OWNER_LOST), false);
++	capture_revoke(cap, R(OWNER_LOST), false);
 +	free(cap);
 +}
 +static void bind_capture(struct wl_client *client, void *data, uint32_t version, uint32_t id) {

@@ -84,11 +84,19 @@ class Contract(unittest.TestCase):
         self.assertLess(commit.index("eligibility(cap)"), commit.index("!cap->approved"))
         self.assertLess(commit.index("!cap->approved"), commit.index("seal_frame(cap"))
         self.assertLess(commit.index("cap->surface->current.seq != current"), commit.index("send_frame"))
-        revoke = c.split("static void revoke(", 1)[1].split("void odin_capture_revoke_occluded", 1)[0]
+        revoke = c.split("static void capture_revoke(", 1)[1].split("void odin_capture_revoke_occluded", 1)[0]
         self.assertLess(revoke.index("cap->epoch = 0"), revoke.index("send_revoked"))
         patch = PATCH.read_text(encoding="utf-8")
         for hook in ("sway/lock.c", "sway/desktop/layer_shell.c", "sway/tree/view.c", "sway/desktop/xdg_shell.c"):
             self.assertIn(hook, patch)
+
+    def test_private_revoke_symbol_does_not_shadow_unistd(self):
+        c = new_c()
+        self.assertEqual(c.count("static void capture_revoke("), 1)
+        self.assertNotRegex(c, r"\brevoke\s*\(")
+        self.assertGreater(c.count("capture_revoke("), 1)
+        self.assertIn("odin_capture_revoke_occluded(void) { capture_revoke(", c)
+        self.assertIn("odin_capture_revoke_locked(void) { capture_revoke(", c)
 
     def test_epoch_revoked_before_approval_and_source_change(self):
         m = Model()
