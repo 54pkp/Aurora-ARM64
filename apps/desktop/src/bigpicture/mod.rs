@@ -526,6 +526,7 @@ pub struct BigPicture {
     pub(crate) osk: osk::OskState,
     /// Draft text belongs to one signed-in user and conversation.
     drafts: chat_drafts::Drafts,
+    chat_navigation_notice: Option<String>,
     chat_input_blocked: bool,
     pub(crate) chat_layout_cache: Option<ChatLayoutCache>,
     /// Background art: current & outgoing game with crossfade start time.
@@ -707,6 +708,9 @@ impl BigPicture {
         if self.active {
             return;
         }
+        // Returning from a hidden in-game surface must not discard a full
+        // parked edit cache. If it cannot be parked, reopen its existing page.
+        let keep_draft_page = !self.try_chat_navigation(None);
         self.active = true;
         self.handoff_tap = None;
         self.osk.cancel_confirm();
@@ -715,9 +719,11 @@ impl BigPicture {
         self.fullscreen_retries = 0;
         self.entered_at = ctx.input(|i| i.time);
         self.home_manage = None;
-        self.tab = Tab::Home;
+        if !keep_draft_page {
+            self.tab = Tab::Home;
+            self.stack.clear();
+        }
         self.qam_return_section = None;
-        self.stack.clear();
         self.menu = None;
         self.quick_access = None;
         self.game_gear_menu = None;
@@ -728,8 +734,10 @@ impl BigPicture {
         let _ = self.focus_arbitrator.close_all_overlays();
         self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
         self.enforce_pin_on_login(pin_modal::current_unix_secs());
-        self.focus.current = None;
-        self.chat_keys = false;
+        if !keep_draft_page {
+            self.focus.current = None;
+            self.chat_keys = false;
+        }
         self.chat_emoticon_picker = false;
         self.library_search_open = false;
         self.search_osk_open = false;
@@ -1051,6 +1059,7 @@ impl BigPicture {
     pub fn enter_requested(&mut self, ctx: &egui::Context, deck_preview: bool, windowed: bool) {
         if self.windowed != windowed || self.deck_preview != deck_preview {
             self.leave(ctx);
+            if self.active { return; }
             self.windowed = windowed;
             self.deck_preview = deck_preview;
         }
@@ -1237,6 +1246,7 @@ impl BigPicture {
         self.close_pin_modal();
         let _ = self.focus_arbitrator.close_all_overlays();
         self.pin_pending_toast = None;
+        self.chat_navigation_notice = None;
         self.focus = Default::default();
         self.memory.clear();
         self.scroll.clear();
@@ -1303,8 +1313,14 @@ impl BigPicture {
             _ => {
                 // This handoff runs after show(). The desktop will navigate
                 // the registry itself, invalidating the last embedded route.
-                self.embedded = None;
                 self.leave(ctx);
+                if self.active {
+                    // A rejected draft transition owns this route; do not
+                    // publish it to the desktop registry as a fallback.
+                    ctx.request_repaint();
+                    return true;
+                }
+                self.embedded = None;
                 return false;
             }
         }
@@ -1363,7 +1379,37 @@ impl BigPicture {
         }
     }
 
+    fn try_chat_navigation(&mut self, target: Option<ChatTarget>) -> bool {
+        if self.drafts.try_select(target) {
+            true
+        } else {
+            self.chat_navigation_notice = Some(t!("Draft limit reached").to_owned());
+            false
+        }
+    }
+
+    /// Closing the app can discard in-memory edits or unresolved RPC receipts;
+    /// hiding to the tray or returning to a game does not discard them.
+    pub(crate) fn chat_exit_blocked(&mut self) -> bool {
+        self.drafts.exit_blocked()
+    }
+
     pub fn leave(&mut self, ctx: &egui::Context) {
+        // Leaving the launcher parks the current room before UI teardown.
+        // Returning to the game is a hide, not an exit: keep its draft and page.
+        if self.active && !self.in_game() && !self.try_chat_navigation(None) {
+            ctx.request_repaint();
+            return;
+        }
+        self.leave_unchecked(ctx);
+    }
+
+    /// An authoritative account departure must never be blocked by old text.
+    pub(crate) fn leave_for_account_change(&mut self, ctx: &egui::Context) {
+        self.leave_unchecked(ctx);
+    }
+
+    fn leave_unchecked(&mut self, ctx: &egui::Context) {
         input::reset_voice_ptt();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::odin_sway::nested::invalidate(true);
@@ -1733,10 +1779,11 @@ impl BigPicture {
             && matches!(self.page(), Page::Voice(..))
         {
             self.back(now);
-            return true;
+            return self.page() == page;
         }
         let origin = self.page().key();
-        self.open(page, now);
+        self.open(page.clone(), now);
+        if self.page() != page { return false; }
         if header {
             self.memory.insert(origin, steam_ui::chrome::top_voice_id());
         }
@@ -1777,6 +1824,9 @@ impl BigPicture {
         {
             return;
         }
+        if !self.try_chat_navigation(page.chat_target()) {
+            return;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(page, Page::Game(_))
             || (matches!(page, Page::GameManage(_)) && self.page() == Page::Tab(Tab::Home))
@@ -1813,12 +1863,18 @@ impl BigPicture {
     /// Opening a fresh Properties visit clears old confirmations. Queue the
     /// exact Gear request after that transition, not before it.
     pub(crate) fn open_gear_uninstall_review(&mut self, request: manage::GearUninstallRequest, now: f64) {
+        let depth = self.stack.len();
         self.open(Page::GameManage(request.app_id), now);
-        self.manage.queue_gear_uninstall_review(request);
+        if self.stack.len() > depth {
+            self.manage.queue_gear_uninstall_review(request);
+        }
     }
 
     /// Replace the top stacked page in place (e.g. Normal ↔ Foil card view).
     pub(crate) fn replace_top(&mut self, page: Page, now: f64) {
+        if !self.try_chat_navigation(page.chat_target()) {
+            return;
+        }
         self.profile.on_open_page(&page);
         if matches!(page, Page::Settings) {
             self.settings.reset_for_reopen();
@@ -1909,6 +1965,10 @@ impl BigPicture {
             return;
         }
         if !self.stack.is_empty() {
+            let next = self.stack.len().checked_sub(2).and_then(|i| self.stack.get(i)).and_then(Page::chat_target);
+            if !self.try_chat_navigation(next) {
+                return;
+            }
             self.remember();
             let popped = self.stack.pop();
             self.arrive(now, -1.0);
@@ -1935,10 +1995,14 @@ impl BigPicture {
         if tab == Tab::Store && self.gate_pin_surface(system::family_pin::RestrictedSurface::Store) {
             return;
         }
-        self.select_page();
         if tab == self.tab && self.stack.is_empty() {
+            self.select_page();
             return;
         }
+        if !self.try_chat_navigation(None) {
+            return;
+        }
+        self.select_page();
         let keep = self.focus.current;
         self.remember();
         let slide = if tab.index() >= self.tab.index() { 1.0 } else { -1.0 };
@@ -3307,6 +3371,9 @@ impl BigPicture {
             self.apply_focus_event(focus_arbitrator::FocusEvent::ToastArrived);
             actions.push(Action::Toast(msg));
         }
+        if let Some(msg) = self.chat_navigation_notice.take() {
+            actions.push(Action::Toast(msg));
+        }
         let conflict_open = self.cloud_conflict.is_open();
         let activate_open = self.activate_product.is_open();
         let pin_open = self.pin_modal.is_some();
@@ -4467,6 +4534,9 @@ impl BigPicture {
         }
         self.sync_modal_focus_arbitration();
         if let Some(msg) = self.pin_pending_toast.take() {
+            f.actions.push(Action::Toast(msg));
+        }
+        if let Some(msg) = self.chat_navigation_notice.take() {
             f.actions.push(Action::Toast(msg));
         }
         if !drawer_open && !self.cloud_conflict.is_open() && !self.pin_modal_open() && !self.launch_dialog && self.osk_open() {
@@ -6685,6 +6755,57 @@ mod layout_tests {
             assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w11_host_draft_navigation_refusal_preserves_visible_page_focus_and_owner() {
+        // DraftDisk::for_owner is disabled in cfg(test): no user files are read.
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.bind_chat_account(7);
+        for i in 0..17_u64 {
+            let target = ChatTarget::Friend(100 + i);
+            bp.open(Page::Chat(target), i as f64);
+            bp.drafts.text = format!("synthetic-{i}");
+        }
+        let current = ChatTarget::Friend(116);
+        let focus = egui::Id::unique("w11-draft-focus-fixture");
+        bp.focus.current = Some(focus);
+        let page = Page::Chat(current);
+        let depth = bp.stack.len();
+        bp.open(Page::Chat(ChatTarget::Friend(999)), 20.0);
+        assert_eq!(bp.stack.len(), depth);
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(focus));
+        bp.replace_top(Page::Settings, 21.0);
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(focus));
+        bp.switch_tab(Tab::Home, 22.0, true);
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(focus));
+
+        // Test an actual pop whose destination is not a parked chat.
+        bp.stack = vec![page.clone()];
+        bp.back(23.0);
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(focus));
+        bp.leave(&egui::Context::default());
+        assert!(bp.active);
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(focus));
+        assert_eq!(bp.drafts.text, "synthetic-16");
+        assert!(bp.chat_exit_blocked());
+        assert!(bp.chat_navigation_notice.is_some());
+
+        // A parked room may be swapped in without evicting any draft.
+        bp.open(Page::Chat(ChatTarget::Friend(100)), 24.0);
+        assert_eq!(bp.drafts.text, "synthetic-0");
+        assert!(bp.drafts.has(current));
+        // Account revocation is stronger than the draft gate.
+        bp.bind_chat_account(8);
+        assert!(bp.stack.is_empty() && bp.drafts.text.is_empty());
+        assert!(!bp.drafts.has(current));
+        assert!(!bp.chat_exit_blocked());
+        assert!(bp.chat_navigation_notice.is_none());
     }
 
     #[test]

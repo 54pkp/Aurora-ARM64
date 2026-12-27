@@ -512,8 +512,8 @@ impl Drafts {
     /// Call before committing navigation. False leaves the text and page
     /// scope in place; the caller must not publish the destination.
     pub(super) fn try_select(&mut self, next: Option<ChatTarget>) -> bool {
-        self.cancel_confirmation();
         if self.owner == 0 {
+            self.cancel_confirmation();
             self.target = None;
             self.text.clear();
             self.rejected = false;
@@ -523,9 +523,15 @@ impl Drafts {
             return true;
         }
         if next == self.target {
+            if self.navigation_blocked {
+                self.cancel_confirmation();
+            }
             self.navigation_blocked = false;
             return true;
         }
+        // Repeated render/select of the current target is not navigation.
+        // Any actual transition (even a refused one) retires old confirmation.
+        self.cancel_confirmation();
         let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
         let will_unpark = next.is_some_and(|dest| self.saved.iter().any(|(key, ..)| *key == self.key(dest)));
         if self.target.is_some() && has_visible_content(current)
@@ -744,6 +750,22 @@ mod tests {
         d.rendered(Friend(2));
         d.request(Friend(2));
         d
+    }
+
+    #[test]
+    fn w11_same_target_render_preserves_exact_confirmation_without_authorizing_a_new_target() {
+        let mut d = ready();
+        assert!(d.try_select(Some(Friend(2))));
+        d.select(Some(Friend(2)));
+        let (command, _) = d.take_send(1, Friend(2), true, false).expect("same-target render is not navigation");
+        assert!(matches!(command, client::Command::SendMessage { to: 2, .. }));
+
+        let mut switched = ready();
+        assert!(switched.try_select(Some(Friend(3))));
+        assert!(switched.try_select(Some(Friend(2))));
+        switched.rendered(Friend(2));
+        assert!(switched.take_send(1, Friend(2), true, false).is_none());
+        assert!(switched.has(Friend(2)));
     }
 
     #[test]

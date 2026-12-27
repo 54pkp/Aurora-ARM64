@@ -2727,7 +2727,8 @@ impl SteamApp {
                     self.anti_cheat_notices.clear();
                     self.cancel_steam_handoffs();
                     if !self.bigpicture.system.is_steam_deck() {
-                        self.bigpicture.leave(ctx);
+                        // Identity revocation is not a voluntary draft close.
+                        self.bigpicture.leave_for_account_change(ctx);
                     }
                     self.window_mode = None;
                     self.monitor_clamped = false;
@@ -4482,6 +4483,11 @@ impl SteamApp {
     /// Exit the app, asking first if a download is in progress (like Steam).
     pub fn request_exit(&mut self, ctx: &egui::Context) {
         if self.client_lifecycle.borrow().busy_request() { return; }
+        if self.bigpicture.chat_exit_blocked() {
+            self.toast(ctx.input(|i| i.time), i18n::t!("Chat"),
+                i18n::t!("Resolve unsaved drafts or unconfirmed sends before leaving.").to_owned());
+            return;
+        }
         #[cfg(target_os = "linux")]
         self.reset_voice_ptt();
         if let Some(dialog) = begin_exit_request(&self.state, ctx, &mut self.exiting) {
@@ -4655,9 +4661,14 @@ impl SteamApp {
                 self.hide_to_tray(&ctx);
             }
             ExitDialogAction::Exit => {
-                self.close_exit_confirm();
-                self.exiting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if self.bigpicture.chat_exit_blocked() {
+                    self.toast(ctx.input(|i| i.time), i18n::t!("Chat"),
+                        i18n::t!("Resolve unsaved drafts or unconfirmed sends before leaving.").to_owned());
+                } else {
+                    self.close_exit_confirm();
+                    self.exiting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
             ExitDialogAction::KeepOpen => {}
         }
@@ -5861,6 +5872,11 @@ impl eframe::App for SteamApp {
         } else if self.tray.available() && ctx.input(|i| i.viewport().close_requested()) && self.prefs.close_to_tray && signed_in_now && !self.exiting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_to_tray(&ctx);
+        } else if ctx.viewport_id() == egui::ViewportId::ROOT && ctx.input(|i| i.viewport().close_requested())
+            && !self.exiting && self.bigpicture.chat_exit_blocked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.toast(ctx.input(|i| i.time), i18n::t!("Chat"),
+                i18n::t!("Resolve unsaved drafts or unconfirmed sends before leaving.").to_owned());
         } else if ctx.input(|i| i.viewport().close_requested()) && !self.exiting && self.downloading() {
             // Closing for real while something downloads: ask first.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
