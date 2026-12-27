@@ -1,17 +1,17 @@
-name: Odin DSI HDR experimental compile and reverse audit
+name: Odin DSI HDR isolated ARM64 Lab validation
 
 on:
   push:
     branches:
-      - exp/odin3-dsi-hdr-w52cm-9ecd9b0b-slot03
+      - exp/odin3-dsi-hdr-w135-5adb9759
 
 permissions:
   contents: read
 
 jobs:
   isolated-hdr-compile:
-    # This is NOT a product, release or managed-device workflow.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/exp/odin3-dsi-hdr-w52cm-9ecd9b0b-slot03'
+    # No managed display, publishing or installation.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/exp/odin3-dsi-hdr-w135-5adb9759'
     runs-on: ubuntu-24.04-arm
     container: registry.fedoraproject.org/fedora:44
     timeout-minutes: 25
@@ -28,12 +28,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = push
-          test "$GITHUB_REF" = refs/heads/exp/odin3-dsi-hdr-w52cm-9ecd9b0b-slot03
+          test "$GITHUB_REF" = refs/heads/exp/odin3-dsi-hdr-w135-5adb9759
           test "$(uname -m)" = aarch64
-          unset WLR_ODIN_DSI_HDR ARMADA_HDR_NITS WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DISPLAY
+          unset WLR_ODIN_DSI_HDR ARMADA_HDR_NITS WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DISPLAY AURORA_ODIN_SWAY_TITLELESS_STACKS WLR_ODIN_DSI_NATIVE_HDR
           dnf -y --setopt=install_weak_deps=False install \
             gcc diffutils meson ninja-build pkgconf-pkg-config binutils tar gzip patch \
-            curl coreutils findutils grep python3 \
+            findutils python3 rust \
             wayland-devel wayland-protocols-devel libxkbcommon-devel \
             json-c-devel pcre2-devel cairo-devel pango-devel pixman-devel libevdev-devel \
             libinput-devel libxcb-devel libdrm-devel systemd-devel xcb-util-wm-devel \
@@ -41,6 +41,8 @@ jobs:
             'pkgconfig(libdisplay-info)' 'pkgconfig(libseat)' 'pkgconfig(hwdata)' \
             'pkgconfig(libliftoff)' 'pkgconfig(lcms2)' 'pkgconfig(xwayland)' \
             'pkgconfig(xcb-renderutil)'
+          command -v curl
+          command -v sha256sum
           repo="$GITHUB_WORKSPACE"
           scratch="$(mktemp -d "$RUNNER_TEMP/odin-dsi-hdr.XXXXXX")"
           prefix="$scratch/private"
@@ -68,8 +70,9 @@ jobs:
             find . -type d -printf 'D %p\n' | sort
           )
 
-          curl -fsSL --retry 3 \
+          curl -fsSL --retry 3 --proto "=https" --proto-redir "=https" -w "HTTP %{response_code} type=%{content_type} bytes=%{size_download} redirects=%{num_redirects}\n" \
             'https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.20.2/wlroots-0.20.2.tar.gz' -o wlr.tar.gz
+          sha256sum wlr.tar.gz
           echo "$WLR_SHA  wlr.tar.gz" | sha256sum -c -
           tar -xzf wlr.tar.gz
           wlr="$scratch/wlroots-0.20.2"
@@ -91,17 +94,70 @@ jobs:
             "$repo/tools/test-odin3-dsi-hdr-policy.c" -o hdr-policy-reverse
           ./hdr-policy-reverse
 
-          meson setup wlr-build "$wlr" --buildtype=release --wrap-mode=nofallback \
+          # Build-time, offline tables for this private wlroots only. Never install
+          # a host LUT or rely on the running machine's filesystem for calibration.
+          embed="$scratch/native-luts"
+          mkdir "$embed"
+          model="$repo/apps/desktop/src/odin_sway/color"
+          for src in lut.rs native.rs; do
+            cp "$model/$src" "$embed/$src"
+            cmp "$model/$src" "$embed/$src"
+          done
+          cat > "$embed/main.rs" <<'RS'
+          mod lut;
+          use std::path::PathBuf;
+          fn main() {
+              let out = PathBuf::from(std::env::args_os().nth(1).expect("output directory"));
+              let uniform = lut::Tables::build(100., 650., lut::Method::Uniform).unwrap().bytes();
+              std::fs::write(out.join("uniform.lut"), uniform).unwrap();
+              for stem in ["pq2020-to-native", "srgb-to-native", "g22-709-to-native"] {
+                  let table = lut::native::payload(lut::native::Source::parse(stem).unwrap());
+                  std::fs::write(out.join(format!("{stem}.lut")), table).unwrap();
+              }
+          }
+          RS
+          rustc --edition=2024 -O "$embed/main.rs" -o "$embed/generate-tables"
+          "$embed/generate-tables" "$embed"
+          python3 -I -B - "$embed" <<'PY'
+          from pathlib import Path
+          import hashlib, json, sys
+          out = Path(sys.argv[1])
+          refs = (
+              ("uniform", "43cbac736fbf0758ce8a1c9692dc3ea9db4b7369e789ef2304ba728dd5981db1"),
+              ("pq2020-to-native", "775d1f2f49780f729fe8bd24985c120ae065d907b0f9bd0afe5b5cb885de9d4a"),
+              ("srgb-to-native", "448ac8086ca9110fb4d32b288d98a83e15a9ae86daf671920ac6c8e1ec74e727"),
+              ("g22-709-to-native", "be36f3559dec61e75ddef20e49060f85ae586124544f9d1aec6ec9bfc1563f4f"),
+          )
+          rows, pins = [], {}
+          for stem, expected in refs:
+              data = (out / (stem + ".lut")).read_bytes()
+              observed = hashlib.sha256(data).hexdigest()
+              if len(data) != 82720 or observed != expected:
+                  sys.exit(f"{stem}: invalid embedded LUT ({len(data)} bytes, {observed})")
+              rows.append(data)
+              pins[stem + ".lut"] = observed
+          with (out / "odin_native_embedded.h").open("w", encoding="ascii") as header:
+              header.write("#pragma once\nstatic const unsigned char odin_native_luts[4][82720] = {\n")
+              for data in rows:
+                  header.write("{\n")
+                  for pos in range(0, len(data), 32):
+                      header.write("".join(f"0x{n:02x}," for n in data[pos:pos+32]) + "\n")
+                  header.write("},\n")
+              header.write("};\n")
+          (out / "embedded-sha256.json").write_text(json.dumps(pins), encoding="ascii")
+          PY
+          CFLAGS="${CFLAGS:+$CFLAGS }-DWLR_ODIN_W135_LUTS=1 -I$embed" meson setup wlr-build "$wlr" --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dexamples=false -Dxwayland=enabled \
             -Drenderers=gles2,vulkan -Dbackends=drm,libinput,x11 -Dcolor-management=enabled
           meson compile -C wlr-build
-          # Private prefix only; no service, system install or artifact upload.
+          # Private prefix only; no service or system install. Stage isolated Lab bundle after reverse audit.
           meson install -C wlr-build --no-rebuild
           export PKG_CONFIG_PATH="$prefix/lib64/pkgconfig"
           export LD_LIBRARY_PATH="$prefix/lib64"
           test "$(pkg-config --variable=prefix wlroots-0.20)" = "$prefix"
           test "$(pkg-config --modversion wlroots-0.20)" = 0.20.2
-          curl -fsSL --retry 3 "https://codeload.github.com/swaywm/sway/tar.gz/$SWAY_REV" -o sway.tar.gz
+          curl -fsSL --retry 3 --proto "=https" --proto-redir "=https" -w "HTTP %{response_code} type=%{content_type} bytes=%{size_download} redirects=%{num_redirects}\n" "https://codeload.github.com/swaywm/sway/tar.gz/$SWAY_REV" -o sway.tar.gz
+          sha256sum sway.tar.gz
           echo "$SWAY_SHA  sway.tar.gz" | sha256sum -c -
           tar -xzf sway.tar.gz
           sway="$scratch/sway-$SWAY_REV"
@@ -113,6 +169,49 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -I"$patches" \
             "$repo/tools/test-odin3-present-history.c" -o presentation-history-test
           ./presentation-history-test
+          stack_patch="$patches/sway-1.12-titleless-stack.patch"
+          echo "5004e66cf6ece64ea6e85e4d43084d7ed613862f5811d7029a74280b57520e1f  $stack_patch" | sha256sum -c -
+          strict_patch "$sway" "$stack_patch" --forward --dry-run
+          strict_patch "$sway" "$stack_patch" --forward
+          menu_patch="$patches/sway-1.12-odin-menu.patch"
+          menu_xml="$patches/aurora-odin-menu-v1.xml"
+          menu_dest="$sway/protocols/aurora-odin-menu-v1.xml"
+          echo "0d1bc20c5f50eedb858305d1b7f93a1c2ee8e54c033d97df07428f8a8834de33  $menu_patch" | sha256sum -c -
+          echo "840b1c9abb207f75db23b08c390cd239179abb1d315b7ffce162bdb7a840778f  $menu_xml" | sha256sum -c -
+          tree_manifest "$sway" > sway-w134-base.manifest
+          apply_menu() {
+            strict_patch "$sway" "$menu_patch" --forward --dry-run
+            strict_patch "$sway" "$menu_patch" --forward
+            test ! -e "$menu_dest"
+            test ! -L "$menu_dest"
+            cp -- "$menu_xml" "$menu_dest"
+            cmp "$menu_xml" "$menu_dest"
+          }
+          apply_menu
+          tree_manifest "$sway" > sway-menu.manifest
+          native_patch="$patches/sway-1.12-odin-native-color.patch"
+          strict_patch "$sway" "$native_patch" --forward --dry-run
+          strict_patch "$sway" "$native_patch" --forward
+          tree_manifest "$sway" > sway-native.manifest
+          # Audit the Sway stack before Meson can touch the unpacked source.
+          # Reversing native alone must leave the complete W134 menu intact.
+          strict_patch "$sway" "$native_patch" --reverse --dry-run
+          strict_patch "$sway" "$native_patch" --reverse
+          tree_manifest "$sway" > sway-reversed-native.manifest
+          cmp sway-menu.manifest sway-reversed-native.manifest
+          cmp "$menu_xml" "$menu_dest"
+          rm -- "$menu_dest"
+          strict_patch "$sway" "$menu_patch" --reverse --dry-run
+          strict_patch "$sway" "$menu_patch" --reverse
+          tree_manifest "$sway" > sway-reversed-menu.manifest
+          cmp sway-w134-base.manifest sway-reversed-menu.manifest
+          apply_menu
+          tree_manifest "$sway" > sway-reapplied-menu.manifest
+          cmp sway-menu.manifest sway-reapplied-menu.manifest
+          strict_patch "$sway" "$native_patch" --forward --dry-run
+          strict_patch "$sway" "$native_patch" --forward
+          tree_manifest "$sway" > sway-reapplied-native.manifest
+          cmp sway-native.manifest sway-reapplied-native.manifest
           meson setup sway-build "$sway" --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C sway-build
@@ -133,5 +232,534 @@ jobs:
           strict_patch "$wlr" "$hdr" --forward
           tree_manifest "$wlr" > reapplied.manifest
           cmp candidate.manifest reapplied.manifest
+
+          # Stage isolated Sway + wlroots Lab tarball only after reverse/reapply audit passes.
+          meson install -C sway-build --no-rebuild
+          readelf -h "$prefix/bin/swaymsg" | grep -E 'Machine: +AArch64$'
+          pkg="Odin3-Sway-DSI-HDR-Lab"
+          stage="$scratch/$pkg"
+          mkdir -p "$stage"
+          cp "$sway/LICENSE" "$stage/SWAY-LICENSE"
+          cp "$wlr/LICENSE" "$stage/WLROOTS-LICENSE"
+          cp -L "$prefix/lib64/libwlroots-0.20.so" "$prefix/bin/sway" "$prefix/bin/swaymsg" "$stage/"
+          LD_LIBRARY_PATH="$stage" ldd "$stage/sway" > stage-dependencies
+          grep -F "libwlroots-0.20.so => $stage/" stage-dependencies
+          if grep 'not found' stage-dependencies; then exit 1; fi
+          grep -aFq 'AURORA_ODIN_SWAY_TITLELESS_STACKS' "$stage/sway"
+          grep -aFq 'aurora_odin_menu_v1' "$stage/sway"
+          grep -aFq 'WLR_ODIN_MENU_NAV' "$stage/sway"
+          grep -aFq 'AURORA_SWAY_EXECUTABLE' "$stage/sway"
+          grep -aFq 'WLR_ODIN_DSI_NATIVE_HDR' "$stage/sway"
+          grep -aFq 'WLR_ODIN_DSI_NATIVE_HDR' "$stage/libwlroots-0.20.so"
+          python3 -I -B - "$stage/libwlroots-0.20.so" "$embed" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          elf = Path(sys.argv[1]).read_bytes()
+          out = Path(sys.argv[2])
+          pins = json.loads((out / "embedded-sha256.json").read_text(encoding="ascii"))
+          if list(pins) != ["uniform.lut", "pq2020-to-native.lut", "srgb-to-native.lut", "g22-709-to-native.lut"]:
+              sys.exit("Unexpected LUT inventory")
+          for name, sha in pins.items():
+              raw = (out / name).read_bytes()
+              if len(raw) != 82720 or hashlib.sha256(raw).hexdigest() != sha or raw not in elf:
+                  sys.exit(f"{name} not present byte-for-byte in the packaged private wlroots")
+          print("Verified four complete LUT exports in the packaged ARM64 ELF (not a hardware test)")
+          PY
+          grep -aFq 'WLR_ODIN_DSI_HDR' "$stage/libwlroots-0.20.so"
+          {
+            echo "sway_rev=$SWAY_REV"
+            echo "option=AURORA_ODIN_SWAY_TITLELESS_STACKS=1"
+            echo "default=off"
+            (cd "$repo" && sha256sum packaging/odin3/experiments/sway-1.12-titleless-stack.patch)
+            sha256sum "$pkg/sway" "$pkg/libwlroots-0.20.so"
+          } > "$stage/$pkg.titleless-stack.txt"
+          python3 -B - "$stage/BUILD-PROVENANCE.json" "$pkg" "$embed/embedded-sha256.json" <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          prov = {
+              "schema": "odin3-dsi-hdr-lab-provenance-v1",
+              "package": sys.argv[2],
+              "embedded_lut_sha256": json.loads(Path(sys.argv[3]).read_text(encoding="ascii")),
+              "git_sha": os.environ["GITHUB_SHA"],
+              "git_ref": os.environ["GITHUB_REF"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "source_sha256": {
+                  name: hashlib.sha256((Path(os.environ["GITHUB_WORKSPACE"]) /
+                                        "packaging/odin3/experiments" / name).read_bytes()).hexdigest()
+                  for name in ("wlroots-0.20.2-rotation.patch", "wlroots-0.20.2-dsi-hdr.patch",
+                               "sway-1.12-text-input.patch", "sway-1.12-presentation.patch",
+                               "sway-1.12-titleless-stack.patch", "odin-present.h",
+                               "sway-1.12-odin-menu.patch", "aurora-odin-menu-v1.xml",
+                               "sway-1.12-odin-native-color.patch")
+              },
+              "sway_rev": os.environ["SWAY_REV"],
+              "sway_sha256": os.environ["SWAY_SHA"],
+              "wlroots_sha256": os.environ["WLR_SHA"],
+              "opt_in_default_off": True,
+              "native_opt_in_env": {"WLR_ODIN_DSI_NATIVE_HDR": "1", "ARMADA_HDR_NITS": "650"},
+              "required_opt_in_env": {"WLR_ODIN_DSI_HDR": "1", "ARMADA_HDR_NITS": "650"},
+              "hardware_and_lab_status": "NOT_RUN",
+          }
+          Path(sys.argv[1]).write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
+          PY
+          (cd "$stage" && sha256sum sway "swaymsg" libwlroots-0.20.so SWAY-LICENSE WLROOTS-LICENSE \
+            "$pkg.titleless-stack.txt" BUILD-PROVENANCE.json > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          mkdir "$repo/dist-hdr"
+          tar -C "$scratch" -czf "$repo/dist-hdr/$pkg.tar.gz" "$pkg"
+          (cd "$repo/dist-hdr" && sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256")
           test -z "${WLR_ODIN_DSI_HDR+x}${ARMADA_HDR_NITS+x}"
+          test -z "${WLR_ODIN_DSI_NATIVE_HDR+x}"
           echo 'Compile, policy and source reversal audit only; hardware, panel, real scanout and Lab are NOT_RUN.'
+      - name: Upload isolated Sway + wlroots DSI-HDR Lab bundle (opt-in default-off)
+        uses: actions/upload-artifact@v7
+        with:
+          name: Odin3-Sway-DSI-HDR-Lab
+          path: |
+            dist-hdr/Odin3-Sway-DSI-HDR-Lab.tar.gz
+            dist-hdr/Odin3-Sway-DSI-HDR-Lab.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  isolated-hdr-aurora:
+    needs: [isolated-hdr-compile]
+    # Matched ARM64 Aurora binary for isolated Lab only; default-off / opt-in gate enforced.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/exp/odin3-dsi-hdr-w135-5adb9759'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      SWAY_REV: 88869399f421d9180dd8b6ed0b5a1f4a3585d252
+      SWAY_SHA: ce99acaba09282e565313699636f767a62c4d6aa772c036b3dd26762be8e0676
+      WLR_SHA: 972c7ac44b17828f4702bfae7cd8347346a3fb5b2c1076cfa2c3fcedac5ec343
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build the isolated Decky host
+        working-directory: packaging/odin3/decky
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node build.mjs
+          node --test armada-panel-trace.test.mjs emulation-shortcut-fence.test.mjs services/services.test.mjs services/preview.test.mjs ui/locale.test.mjs ui/ui.test.mjs keyboard.test.mjs \
+            transport.test.mjs requests.test.mjs transport-lifecycle.test.mjs requests-lifecycle.test.mjs \
+            transport-bridge.test.mjs contexts.test.mjs host.test.mjs
+          # Public fixtures only. The pinned stock file is checked separately offline.
+          node --test --test-reporter=tap store-shortcut-fence.test.mjs > "$RUNNER_TEMP/w121-store.tap" || { cat "$RUNNER_TEMP/w121-store.tap"; exit 1; }
+          cat "$RUNNER_TEMP/w121-store.tap"
+          python3 -I -B - "$RUNNER_TEMP/w121-store.tap" <<'PY'
+          from pathlib import Path
+          import re, sys
+          tap = Path(sys.argv[1]).read_text(encoding='utf-8')
+          skips = [line for line in tap.splitlines() if line.startswith('ok ') and '# SKIP' in line]
+          if len(skips) != 1 or 'actual pinned Stock 0.2.0 call sites' not in skips[0]:
+              sys.exit('Only the separate local Stock test may skip in public CI')
+          for k, n in [('tests', 21), ('pass', 20), ('fail', 0), ('cancelled', 0), ('skipped', 1), ('todo', 0)]:
+              if re.findall(r'(?m)^# ' + k + r' ([0-9]+)$', tap) != [str(n)]:
+                  sys.exit('Unexpected Store TAP result: ' + k)
+          PY
+          python3 -I -B test_bridge_lifecycle.py
+          sh -n stage-host
+          sh -n start-host
+          python3 -I -B -c 'from pathlib import Path; compile(Path("bridge.py").read_bytes(), "bridge.py", "exec")'
+          node --check dist/host.js
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
+            libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libdrm-dev \
+            libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
+            dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: odin3-dsi-hdr-aurora
+          cache-on-failure: false
+      - name: Compile experimental Aurora ARM64 binary and verify opt-in default-off gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/exp/odin3-dsi-hdr-w135-5adb9759
+          test "$(uname -m)" = aarch64
+          unset WLR_ODIN_DSI_HDR ARMADA_HDR_NITS WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DISPLAY AURORA_ODIN_SWAY_TITLELESS_STACKS WLR_ODIN_DSI_NATIVE_HDR
+          cargo build --release --locked -p aurora --bin aurora
+          bin="target/release/aurora"
+          readelf -h "$bin" | grep -E 'Machine: +AArch64$'
+          ldd "$bin" > "$RUNNER_TEMP/aurora-deps.txt"
+          if grep -E 'not found|steamclient\.so|steamwebhelper' "$RUNNER_TEMP/aurora-deps.txt"; then exit 1; fi
+          python3 -I -B tools/odin3-color-test.py "$bin"
+
+          pkg="Odin3-Aurora-DSI-HDR-Lab"
+          stage="$RUNNER_TEMP/$pkg"
+          mkdir "$stage" dist-hdr
+          mkdir "$stage/libexec"
+          install -m 755 "$bin" "$stage/aurora"
+          install -m 644 packaging/odin3/decky/dist/host.js packaging/odin3/decky/bridge.py "$stage/libexec"
+          cc -std=c11 -Wall -Wextra -Werror -O2 tools/odin3-planes.c \
+            -o "$stage/libexec/odin3-planes" $(pkg-config --cflags --libs libdrm)
+          readelf -h "$stage/libexec/odin3-planes" | grep -E 'Machine: +AArch64$'
+          # Only offline table exports. No compositor process or display device.
+          python3 -I -B - "$stage" <<'PY'
+          from pathlib import Path
+          import subprocess, sys, tempfile
+
+          stage = Path(sys.argv[1])
+          with tempfile.TemporaryDirectory() as tmp:
+              def export(name, *, enable=None, peak=None, native=False, dual=False, allow=False):
+                  env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "LC_ALL": "C.UTF-8"}
+                  if enable is not None:
+                      env["WLR_ODIN_DSI_NATIVE_HDR" if native else "WLR_ODIN_DSI_HDR"] = enable
+                  if dual:
+                      env["WLR_ODIN_DSI_HDR"] = env["WLR_ODIN_DSI_NATIVE_HDR"] = "1"
+                  if peak is not None:
+                      env["ARMADA_HDR_NITS"] = peak
+                  res = subprocess.run([stage/"aurora", "--odin-color-tables", name],
+                                       cwd=tmp, env=env, capture_output=True, timeout=10)
+                  if allow:
+                      if res.returncode or len(res.stdout) != 82720:
+                          sys.exit(f"{name} export failed or returned the wrong number of bytes")
+                  elif res.returncode <= 0 or res.stdout:
+                      sys.exit(f"{name} did not refuse an invalid request cleanly")
+                  return res.stdout
+
+              uniform = export("uniform", allow=True)
+              for mode in ("uniform", "neutral"):
+                  original = uniform if mode == "uniform" else export(mode, allow=True)
+                  for opt_in in ({"native": True}, {"dual": True}, {}):
+                      if original != export(mode, enable="1", peak="650", allow=True, **opt_in):
+                          sys.exit(f"{mode} changed when HDR opt-in variables were present")
+              (stage/"uniform.lut").write_bytes(uniform)
+              for name, outfile in (("dsi650-pq", "candidate-650nit-pq.lut"),
+                                    ("pq2020-to-native", "pq2020-to-native.lut"),
+                                    ("srgb-to-native", "srgb-to-native.lut"),
+                                    ("g22-709-to-native", "g22-709-to-native.lut")):
+                  native = name != "dsi650-pq"
+                  export(name, enable="1", peak="650", native=not native)
+                  export(name, peak="650", dual=True)
+                  for gate, nits in [(None, None), ("1", None), (None, "650"), ("0", "650"),
+                                     ("true", "650"), ("1", "1000"), ("1", "650.0")]:
+                      export(name, enable=gate, peak=nits, native=native)
+                  raw = export(name, enable="1", peak="650", allow=True, native=native)
+                  if raw != export(name, enable="1", peak="650", allow=True, native=native):
+                      sys.exit(f"{name} output changed between invocations")
+                  (stage/outfile).write_bytes(raw)
+              if list(Path(tmp).iterdir()):
+                  sys.exit("The exporter modified its temporary home")
+          PY
+          python3 -I -B - "$stage/candidate-650nit-pq.lut" "$stage/BUILD-PROVENANCE.json" "$pkg" <<'PY'
+          import hashlib, json, os, runpy, sys
+          from pathlib import Path
+          lut_path = Path(sys.argv[1])
+          raw = lut_path.read_bytes()
+          pin = hashlib.sha256(raw).hexdigest()
+          report = runpy.run_path("tools/odin3-hdr-report.py")
+          h1d, h3d = report["dsi650_reference"](raw, pin)
+          prov = {
+              "schema": "odin3-dsi-hdr-lab-provenance-v1",
+              "package": sys.argv[3],
+              "git_sha": os.environ["GITHUB_SHA"],
+              "git_ref": os.environ["GITHUB_REF"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "source_sha256": {
+                  name: hashlib.sha256((Path(os.environ["GITHUB_WORKSPACE"]) /
+                                        "packaging/odin3/experiments" / name).read_bytes()).hexdigest()
+                  for name in ("wlroots-0.20.2-rotation.patch", "wlroots-0.20.2-dsi-hdr.patch",
+                               "sway-1.12-text-input.patch", "sway-1.12-presentation.patch",
+                               "sway-1.12-titleless-stack.patch", "odin-present.h",
+                               "sway-1.12-odin-menu.patch", "aurora-odin-menu-v1.xml",
+                               "sway-1.12-odin-native-color.patch")
+              },
+              "opt_in_default_off": True,
+              "native_opt_in_env": {"WLR_ODIN_DSI_NATIVE_HDR": "1", "ARMADA_HDR_NITS": "650"},
+              "required_opt_in_env": {"WLR_ODIN_DSI_HDR": "1", "ARMADA_HDR_NITS": "650"},
+              "sway_rev": os.environ["SWAY_REV"],
+              "sway_sha256": os.environ["SWAY_SHA"],
+              "wlroots_sha256": os.environ["WLR_SHA"],
+              "candidate_lut_bytes": len(raw),
+              "candidate_lut_sha256": pin,
+              "candidate_lut_1d_sha256": h1d,
+              "candidate_lut_3d_sha256": h3d,
+              "hardware_and_lab_status": "NOT_RUN",
+          }
+          tables = {}
+          # Trusted full-table reference pins. The PQ reference is the separate
+          # BT.709 -> BT.2020 / ST2084 transform of the known uniform table.
+          expected_tables = {
+              "uniform.lut": "43cbac736fbf0758ce8a1c9692dc3ea9db4b7369e789ef2304ba728dd5981db1",
+              "candidate-650nit-pq.lut": "5d162d821a16ce5967765cf2c953ee3a9d00ef9a0c369149dea9db02a18ac42a",
+              "pq2020-to-native.lut": "775d1f2f49780f729fe8bd24985c120ae065d907b0f9bd0afe5b5cb885de9d4a",
+              "srgb-to-native.lut": "448ac8086ca9110fb4d32b288d98a83e15a9ae86daf671920ac6c8e1ec74e727",
+              "g22-709-to-native.lut": "be36f3559dec61e75ddef20e49060f85ae586124544f9d1aec6ec9bfc1563f4f",
+          }
+          for name in expected_tables:
+              data = (lut_path.parent / name).read_bytes()
+              if len(data) != 82720:
+                  sys.exit(f"Invalid LUT length: {name}")
+              tables[name] = {
+                  "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                  "1d_sha256": hashlib.sha256(data[:4112]).hexdigest(),
+                  "3d_sha256": hashlib.sha256(data[4112:]).hexdigest(),
+              }
+          if len({t["sha256"] for t in tables.values()}) != len(tables):
+              sys.exit("Table identities overlap")
+          for name, expected in expected_tables.items():
+              actual = tables[name]["sha256"]
+              print(f"{name} observed SHA256={actual}")
+              if actual != expected:
+                  sys.exit(f"Independent reference mismatch for {name}")
+          prov["tables"] = tables
+          Path(sys.argv[2]).write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
+          print(f"VERIFIED_CANDIDATE_PQ_LUT bytes={len(raw)} sha256={pin}")
+          PY
+          (cd "$stage" && sha256sum aurora libexec/odin3-planes libexec/host.js libexec/bridge.py \
+            candidate-650nit-pq.lut uniform.lut pq2020-to-native.lut \
+            srgb-to-native.lut g22-709-to-native.lut BUILD-PROVENANCE.json > SHA256SUMS.txt \
+            && sha256sum -c SHA256SUMS.txt)
+          tar -C "$RUNNER_TEMP" -czf "dist-hdr/$pkg.tar.gz" "$pkg"
+          (cd dist-hdr && sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256")
+          test -z "${WLR_ODIN_DSI_HDR+x}${ARMADA_HDR_NITS+x}"
+          test -z "${WLR_ODIN_DSI_NATIVE_HDR+x}"
+          echo 'Experimental Aurora ARM64 compile and opt-in gate audit only; hardware, panel, real scanout and Lab are NOT_RUN.'
+      - name: Upload isolated Aurora ARM64 DSI-HDR Lab binary + LUT provenance
+        uses: actions/upload-artifact@v7
+        with:
+          name: Odin3-Aurora-DSI-HDR-Lab
+          path: |
+            dist-hdr/Odin3-Aurora-DSI-HDR-Lab.tar.gz
+            dist-hdr/Odin3-Aurora-DSI-HDR-Lab.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  # Same complete W134 ARM64 regression suite. No package or guest upload.
+  linux-arm64-tests:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/exp/odin3-dsi-hdr-w135-5adb9759'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "false"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/exp/odin3-dsi-hdr-w135-5adb9759
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build lld pkg-config libssl-dev libgtk-3-dev libxdo-dev \
+            libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libdrm-dev \
+            libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
+            dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64-hdr-experiment-tests-v1
+          cache-on-failure: false
+      - name: Check isolated presentation accounting and packaging guards
+        run: |
+          python3 -B tools/test_odin3_progress.py
+          python3 -I -B -m unittest discover -s tools -p test_odin3_compat.py -v
+          python3 tools/odin3-progress.py --check
+          python3 -I -B tools/odin3-core-coverage.py --check
+          python3 -I -B tools/test_odin3_core_results.py
+          python3 -I -B tools/test_odin3_test_target.py
+          python3 -I -B tools/test_odin3_guest_pair.py
+          python3 -I -B tools/test_odin3_guest_source.py
+          python3 -I -B tools/test_odin3_guest_preflight.py
+          python3 -I -B tools/test_odin3_package_guide.py
+          python3 -B tools/test_odin3_hdr_report.py
+          python3 tools/test_odin3_scanout.py
+          python3 tools/test_odin3_panel_report.py
+          python3 -B tools/test_odin3_decky_audit.py
+          python3 -I -B tools/test_odin3_decky_capabilities.py
+          python3 -B tools/test_odin3_decky_preview.py
+          python3 -B tools/test_odin3_compositor_compare.py
+          python3 -B tools/test_odin3_compositor_bench.py
+          python3 -B tools/test_odin3_power_window.py
+          python3 -B tools/test_odin3_virtual_timing.py
+          python3 -B tools/test_odin3_plan.py
+          python3 -B tools/test_odin3_session.py
+          python3 -B tools/test_odin3_clarion.py
+          python3 -B tools/test_odin3_ranking.py
+          python3 -B tools/test_odin3_pilot.py
+          python3 -B tools/test_odin3_bundle_publish.py
+          python3 -I -B tools/test_odin3_client.py
+          python3 -B tools/test_odin3_kwin_cleanup.py
+          python3 -B tools/test_odin3_kwin_seed.py
+          python3 -I -B -X utf8 -m unittest discover -s tools/odin3-virtual-candidates
+          python3 -I -B tools/odin3-decky-keyboard/check.py --check-source
+          python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
+          python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
+          python3 -B tools/test_odin3_layer.py
+      - name: Run platform-neutral tests
+        run: cargo test --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
+      - name: Check shortcut launch, controller UI and local metadata on ARM64
+        env:
+          ODIN3_TEST_PROFILE: debug
+        run: |
+          set -eo pipefail
+          artifacts=$(mktemp "$RUNNER_TEMP/odin3-artifacts.XXXXXX")
+          cargo test --locked -p local -p client -p depot -p net -p steamclient \
+            -p aurora -p store -p plugins -p video -p ui --lib --bin aurora --no-run \
+            --message-format=json-render-diagnostics > "$artifacts"
+          rustlib=$(rustc --print target-libdir)
+          checked() {
+            local suite="$1" result
+            shift
+            result=$(mktemp "$RUNNER_TEMP/odin3-tests.XXXXXX")
+            if [[ "$suite" == steamclient-standalone ]]; then
+              cargo test --locked "$@" --format pretty --color never | tee "$result"
+            else
+              LD_LIBRARY_PATH="$PWD/target/debug/deps:$PWD/target/debug:$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                python3 -I -B tools/odin3-test-target.py "$artifacts" "$suite" "$@" | tee "$result"
+            fi
+            python3 -I -B tools/odin3-core-results.py "$suite" < "$result"
+          }
+          core_filters=(launch::game_resolution:: w132_ session::odin_observer::hdr:: session::odin_stop::tests::w130_ session::qa_verify::tests:: w121_private_parent_ w124_ w127_ launch::wine_version::tests:: launch::tests::w126_lepton_alias_ launch::tests::p04b_lepton_armada_commandline_and_non_windows_compat_pin cm_stagger_tests:: cdn::tests::http_errors_never_retain_manifest_or_chunk_urls cdn::tests::access_denial_stops_failover_but_transport_failures_do_not login_events:: cart_scope:: wishlist_sync:: wishlist_retries_ offline::account_cache_tests:: reconnect_preserves_chat reconnect_preserves_catalog cloud_policy:: cloud::tests::equal_sha_aliases download::tests::manifest_code_ cloud_operations_share_a_lock cloud_pending_marker cloud::tests::cloud_batch_ cloud::tests::pre_overwrite_rollback cloud::tests::stopped_sync_ odin_install:: odin_install_finish:: odin_verify:: manage::tests::move_game_ odin_uri:: odin_storage:: download::odin:: download::failure:: download::held:: download::auto_guard:: collections::local:: odin_preflight_ odin_stop:: non_steam_ steam_handoff_ game_language_ launch_host_policy_ proton_architecture_ odin_scope_ odin_tracking:: odin_observer::integration:: odin_display:: odin_turnip:: pads::inspection:: pads::tests::build_live_input pads::platform::fallback_identity_survives_reorder pads::platform::fallback_read_distinguishes_idle_from_lost_input tests::scans_soundtracks_from_music_and_games_from_common tests::common_directory_stays_authoritative_when_music_directory_exists_too \
+            login_wait_tests:: login_owner_must_match reconnect_survives_other_commands offline_totals_survive_reconnection \
+            community_state_survives_reconnect cloud_ownership cloud_platform_tests:: cloud::tests::cloud_scan \
+            storage_loss_is_not_a_first_run incomplete_folders_are_not_empty_results gaps_retry_without_turning \
+            a_missing_package_is_retried migrate_only_old_negative_cache odin_binding:: \
+            rescanned_sdl_instance_cannot_receive rumble_requires_the_original_input_device \
+            arm_shortcut_prefixes_are_local malformed_ids_do_not_alias family_commands_are_stamped \
+            exit_supersedes_only_its_game achievement_snapshots_survive_read_errors \
+            install::owned_parts::tests:: finishing_keeps_files_that_move_between_depots rate_clock_shares_slots \
+            retained_depots_protect_shared_files dropped_and_added_cleanup_rejects_traversal \
+            selection_uses_available_branch manifest_reference_matches_both only_confirmed_key_denials \
+            invalid_depot_references_never_become_base_content download_commands_are_bound \
+            verification_requires_the_installed_depot stage_names_must_be_exclusively_created incomplete_stream_never_counts \
+            manage::tests::backup_ restore_supports_standard_steam_backup_layouts rejects_dotdot_and_symlinks_in_move \
+            restore_rollback_leaves restore_confirmation_follows restore_other_owner_and_unreadable_rows \
+            shortcut_prefix_choice odin_native:: market_quote inventory_write cached_balance_cannot_authorize \
+            a_listing_receipt_never_decrements unknown_currency_switch_and_late_quote rates_require_exact_item \
+            workshop_commands_and_replies workshop_details_must_belong pending_saves_retire \
+            chat_delivery:: friend_join:: review_scope:: direct_arrival_tests:: preview_requires_all_three_exact_flags \
+            recent_echo_compares history_matches_each invitations_and_partial_updates group_replays_and_late_receipts \
+            review_listing_must_cover_reported history_keeps_the_partial sorted_history_preserves recent_echo_still \
+            zero_ordinal_repeats own_zero_ordinal_echo notification_read_cannot notification_tests:: \
+            shaders::tests:: ambiguous_inherited_identity crc_alias_keeps profile_batch_ wishlist::tests:: \
+            automatic_screenshot_sources_need retiring_game_preserves_other \
+            launch::odin_launch::tests:: launch::steam_watch::tests:: steam_request_ setup_start_errors_do_not_report_a_failed_run_or_leak_paths \
+            upload_cannot_outgrow colliding_destinations_stop later_invalid_slot_blocks ordinary_upload_updates \
+            interrupted_upload_requires partial_local_scan_cannot equal_cloud_and_replacement_card \
+            changed_uncontested_slot same_path_on_replaced_volume feed:: server_updates_preserve \
+            shortcuts::tests:: steam_settings::tests:: \
+            deleted_documents_slot known_documents_slot canonical_root_does_not_fold windows_cloud_keys_match \
+            deleted_slot_without_snapshot empty_queue_proof launch::odin_binding::tests:: launch::odin_wrapper::tests:: \
+            regions::tests:: localized_tool_labels_do_not_override manifest::audit::tests:: steampipe_ w112_ \
+            selected_copy_tests:: launch_cancellation_never_stops_another_game tracks_game_launching_and_playing_transitions store_error_preserves_active_local_preparation \
+            launch_step_cancel_and_drop_return_one_failed_receipt skipped_file_replaced_during_download \
+            same_size_is_not rejects_gaps_overlap incomplete_or_wrong_second cancelled_or_interrupted_run \
+            community_preview_ launch_mount_accepts_read_only session::odin_observer::receipts:: \
+            session::odin_observer::scope_edges:: session::odin_observer::waiter_receipts:: session::w44_held_entry_tests:: \
+            recheck_only_forgets check_path_distinguishes disappeared_native_game proton_architecture_runtime_command \
+            cleared_shortcut_ids_do_not_duplicate zero_chunks_require late_cancel_cannot_change \
+            definition_framing_preserves_utf8_properties compatibility_build_requires_the_windows_entry_on_disk \
+            verification_targets_require_unambiguous_overlaps session::odin_verify::tests:: \
+            move_source_must_survive move_staging_replacement cloud::ownership::cloud_ownership move_cleanup_ move_cancel_after_publication move_rollback_keeps move_game_ \
+            vela_launch_imports_only_fixed_qadsh29_scalars_in_either_prefix_form vela_launch_rejects_ambiguous_and_out_of_domain_imports \
+            vela_child_only_merge_respects_explicit_options_and_does_not_rewrite_argv \
+            vela_exact_account_and_app_reload_reaches_only_the_intended_child exact_app_launch_options_rejects_duplicate_hierarchy_and_rows \
+            n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable \
+            n0708_one_preview_keeps_first_rejection_and_next_explicit_quote_is_fresh \
+            n0708_session_is_retried_before_quote_and_stale_result_cannot_clear_newer_web \
+            n0708_listing_fallback_requires_complete_benign_absence \
+            n0708_inventory_endpoint_binding_ n0708_quote_hardening_ store::tests:: \
+            s4_3_g01c_06_ s4_3_l11_08_ s4_3_l08_11_ \
+            pics::tests::artwork_language_changes pics::tests::artwork_image2x_stays pics::tests::artwork_raster_variants pics::tests::legacy_art_without_language \
+            pics::tests:: pics::cache_tests:: session::pics_refresh_tests:: workshop:: \
+            w113_ store::qa_transfers::tests:: w114_ w115_ w116_ w118_ launch::linux::private_shim_tests:: launch::linux::private_child_tests::)
+          checked net -p net --lib -- connection::tests::cm_stages_
+          for pkg in local client depot; do
+            checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
+          done
+          checked steamclient-default -p steamclient --lib -- input::tests::action_set_ input::tests::stick_directions_ input::tests::edge_uses_vector_ input::tests::maps_pad_to_actions input::identity_tests:: game_language_ ifaces::html_tests::
+          checked aurora -p aurora --bin aurora -- builtin::library::lepton_stop:: bigpicture:: w132_ w127_ lepton_repair:: decky::loader:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::cloud_browser:: builtin::library::download_builds:: builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
+            odin_qa_persistence:: login::tests::saved_picker_keeps_offline login::tests::stale_failure_cannot_reopen login::tests::returning_to_saved \
+            cloud_ownership layout_requests_and_editor_do_not_cross_login local_reset_only_invalidates \
+            builtin::library::archive::tests:: builtin::library::themed_library_tests::sidebar_collection_dropdown \
+            exact_raw_name_once_after_a_separate_click any_new_report_or_change_of_context_retires_the_dialog \
+            check_requires_start_and_valid_list delete_all_must_still_match_the_list automatic_update_priority_ \
+            failed_start_and_retired_permissions family_reconnect_requires family_roles_and_guard family_switch_clears \
+            login_errors_keep_runtime_values account_history_and_pending_time local_history_needs_the_selected \
+            browser_handoff_rejects_invalid play_policy_tracks_late_workers rejected_preferred_copy_keeps_selection \
+            receipts_are_exact cancellation_needs_the_same_kind unknown_cannot_look_like_dollars exact_review_only_once \
+            revisions_disarm reject_ambiguous_manual_prices show_actual_attainable_unit_price \
+            local_failures_keep_their_reason only_a_known_plan official_request_never_inherits \
+            pending_cloud_notices pending_cloud_exit pending_saves_survive \
+            builtin::settings_controller::explicit_controller_never_follows_a_reused_slot \
+            content_language_filters profile_draft discussion_entry_survives discussion_parent_never discussion_counts \
+            news_locale_switch cancel_only_restores privacy_render_and_unrelated unrelated_reply_cannot \
+            review_needs_both review_cancel_reconnect recommendation_tags_follow_current_locale \
+            old_slot_does_not_revive ime_holds_across changing_ids_disarms press_release_requires workshop_language_ignores \
+            save_before_next_update broadcast_load_ends_on_first stalled_reader_does_not slow_refresh_expires \
+            advisory_release_requires offline_saved_library_play profile_batch_ only_the_selected_account_is \
+            shared_legacy_is old_decodes_cannot account_web:: catalog_empty_page catalog_game_filter \
+            no_game_keeps_preview matching_connection_and another_games_session late_stop_keeps \
+            drain_stops_at_empty another_renderer_cannot stale_notifications_cannot notification_browser_ \
+            newer_cloud_notice_requires_complete review_counts_assets_not_inventory_rows \
+            linux_preview_distinguishes move_does_not_substitute_remaining_copy small_window_keeps_the_suggestion_list \
+            group_chat::tests:: chat_render::tests:: image_preview_stays_in_its_viewport \
+            reading_older_messages invite_lookup_never_polls group_invite_expiration member_search_cannot group_history_distinguishes \
+            active_payout_needs_complete news_reader_tracks_page_changes discovery_indices_agree \
+            failed_delete_check_retires rename_is_not_blocked restore_waits_for_the_matching_game_only \
+            hub::achievements::tests:: overlay::achievement_notifications::tests:: returning_to_editor_needs_new_sale_review \
+            partial_fill_or_replacement_invalidates_cancel_review history_weights_do_not_invent_sales \
+            store_chart_handles_clock_rollback exact_partner_number_cannot_match_another_display_name \
+            family_preference_disconnect game_page_requests_family rejected_preferred_copy offline_once_ overlay_return_tests \
+            overlay_primary_button_does_not_stop_or_replace_the_current_game family_copy_ a_mismatched_layout_receipt \
+            keeping_the_current_layout_only_retires_the_displayed_request \
+            saved_login_ returning_to_saved_accounts saved_account_grid reachable_rows_keep_first \
+            support_topic_ builtin::servers::tests:: builtin::library::download_builds::tests:: builtin::settings_controller:: \
+            app::memory_trim_tests::queued_download_exit_consumes_escape_or_b_over_armed_a_without_replay \
+            app::odin_boot_media::tests:: app::odin_boot_net::tests:: builtin::store::suggest:: library_sorts_uninstalled_account_history_and_isolates_other_accounts cloud_quota_tests:: hub_files_retry_keeps_the_first_failed_query_intact same_named_subforums_navigate_by_path overlapping_file_pages_ launch_popup::tests:: install_target_ move_review_requires_complete move_confirmation_requires_fresh \
+            app::odin_protocol::tests:: protocol_detail_cannot_retarget launch_args_for_carries_controller_override \
+            qr_pitch_ qr_retry_ qr_unreadable_ qr_after_guard_cancel saved_offline_splash_ connection_choice_is_local \
+            broadcast_focus_loss broadcast_retry_has_one renderer_reopen_ renderer_close_cancels renderer_back_only \
+            queue_is_not_clear publish_is_neither queue_snapshot_ transfer_click_ queue_input_ storage_route_requires \
+            same_timestamp_different_listing closed_list_or_lost_focus capsule_header_layout_stacks row_text_bounds_prevent \
+            review_pagination_keeps_previous common_groups_preserve_profile saved_actions_require_one saved_picker_rejects \
+            guard_cancel_beats_a_simultaneous desktop_back_ignores_repeat failed_scan_does_not_offer_a_fresh_install \
+            move_probe_keeps builtin::chat_render::tests:: builtin::hub::demo::tests:: builtin::profile::themes::tests:: \
+            builtin::profile::showcases::tests:: community_home::tests::broadcast_ builtin::price_label_tests:: default_library_counts_games_but_not_soundtracks \
+            image_cache::tests::localized_art_ perf_trace::tests:: \
+            startup_flag_tests::w113_ w114_ w115_ w116_ w118_ w119_ w120_ builtin::library::w124_verify_lifetime:: builtin::library::w121_verify_ui_receipt_tests:: qa_present::tests:: qa_root_observer::tests::
+          checked ui -p ui --lib -- w114_ w119_
+          checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
+            reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
+          checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
+          checked video -p video --lib -- live::tests::broadcast_ checks_probe_exit empty_decode_cannot_loop requires_media_segments
+          checked steamclient-standalone -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
+      - name: Test the four pure Odin Play scope policies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            tests::w121_rust_scope_wire_rejects_malformed_replay_extra_and_wrong_ack
+            tests::w121_rust_scope_process_policy_rejects_wrong_parent_caps_and_network
+            tests::w121_rust_scope_mounts_reject_host_alias_shared_nested_and_missing_policy
+            tests::w121_rust_scope_seed_tree_and_lock_policy_rejects_non_fixture
+          )
+          log="$RUNNER_TEMP/odin3-play-scope-tests.log"
+          cargo test --locked -p client --example odin3_play_scope -- --test-threads=1 --exact "${cases[@]}" | tee "$log"
+          for case_name in "${cases[@]}"; do
+            grep -Fxq "test $case_name ... ok" "$log"
+          done
+          grep -Fq 'test result: ok. 4 passed; 0 failed; 0 ignored;' "$log"
+      # The resume fixture runs offline, after the workspace tests populate Cargo's registry.
+      - name: Exercise suspend and resume with a private D-Bus peer
+        run: python3 -B tools/test_odin3_resume.py
