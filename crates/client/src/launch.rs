@@ -2377,12 +2377,12 @@ mod game_resolution {
             // size. There is no general per-title virtual render-size cap in
             // this launch path. Preserve the selected policy and start the
             // original game rather than implying the cap was applied.
-            if mode == "Native" || mode == "1920x1080" {
+            if mode == "Native" {
                 tracing::info!(resolution = mode, apply_to_internal = internal,
-                    "Odin Sway direct launch: no nested compositor or forced resolution");
+                    "Odin Sway direct launch: use existing application presentation");
             } else {
                 tracing::warn!(resolution = mode, apply_to_internal = internal,
-                    "per-game resolution not applied: Odin Sway has no per-title resolution override; using existing game/compositor resolution");
+                    "per-game limit requested but not applied: no scoped Sway buffer-size provider; physical mode unchanged");
             }
             return cmd;
         }
@@ -5585,9 +5585,11 @@ pub fn default_proton(app: AppId) -> Option<String> {
 }
 
 fn default_proton_uncached(app: AppId) -> Option<String> {
+    if STANDALONE_ARM && odin_sway_direct_resolution() {
+        return runtime_config::inspect_default_compat_tool(app).map(|tool| tool.display);
+    }
     let root = local::find_steam_root()?;
-    // Keep the menu's default consistent with launch even if the selected
-    // tool was removed. A valid per-game pin can still override this choice.
+    // Keep the legacy session's existing runtime selection.
     if STANDALONE_ARM && let Some(name) = proton_override() {
         return local::compat::named_tool(&root, &name).map(|t| t.display);
     }
@@ -6187,7 +6189,12 @@ mod linux {
         }
         let windows = windows.ok_or_else(|| format!("{} has no launch option for this system", app.name))?;
         let root = root.ok_or(if super::STANDALONE_ARM { odin_launch::ROOT } else { "Steam Play needs a Steam install for Proton" })?;
-        let tool = if super::STANDALONE_ARM {
+        let tool = if super::STANDALONE_ARM && super::odin_sway_direct_resolution() && explicit.is_none() {
+            let selected = super::runtime_config::default_compat_tool_at(&root, app.app_id, global.as_deref(), true)?;
+            odin_launch::tool(Some(&selected.name), None, |name| {
+                compat::named_tool(&root, name).filter(|tool| tool.is_arm64())
+            }, || None)?
+        } else if super::STANDALONE_ARM {
             odin_launch::tool(explicit, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, app.app_id))?
         } else {
             match own {

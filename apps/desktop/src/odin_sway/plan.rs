@@ -56,18 +56,27 @@ pub(super) fn report(args: &[impl AsRef<OsStr>]) -> Result<()> {
     let request = Settings::parse(args)?;
     let exe = std::env::current_exe()?;
     let selected = select(request, exe.parent().ok_or("missing package directory")?);
-    println!(
-        "{}",
-        serde_json::json!({
-            "scope":"plan",
-            "renderer":if selected.vulkan {"vulkan"} else {"gles2"},
-            "auto":selected!=request,
-            "private":selected.lab.is_some(),
-            "rotation_candidate":selected.lab==Some(true),
-            "hz":selected.hz, "transform":selected.transform, "physical":null
-        })
-    );
+    println!("{}", planned_display_receipt(request, selected));
     Ok(())
+}
+
+// This flag is handled before creating a compositor. An accepted command-line
+// plan can describe what its next session would request, not a live refresh,
+// game buffer, applied mode, or restoration of a per-title surface.
+fn planned_display_receipt(request: Settings, selected: Settings) -> serde_json::Value {
+    serde_json::json!({
+        "scope":"plan",
+        "renderer":if selected.vulkan {"vulkan"} else {"gles2"},
+        "auto":selected!=request,
+        "private":selected.lab.is_some(),
+        "rotation_candidate":selected.lab==Some(true),
+        "hz":selected.hz, "transform":selected.transform, "physical":null,
+        "planned_for":"compositor_start",
+        "requested_hz":request.hz,
+        "requested_transform":request.transform,
+        "game_buffer":null,
+        "exit_restore":null
+    })
 }
 
 /// Remaining top-level window descriptor inspected when a foreground child
@@ -131,6 +140,20 @@ pub(crate) fn resolve_multi_window_exit_focus(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w11_planned_display_does_not_claim_live_physical_or_game_receipt() {
+        let requested = Settings::parse(&["--drm", "--60hz"]).unwrap();
+        let selected = select_if(requested, || true);
+        let receipt = planned_display_receipt(requested, selected);
+        assert_eq!(receipt["scope"], "plan");
+        assert_eq!(receipt["planned_for"], "compositor_start");
+        assert_eq!(receipt["requested_hz"], 60);
+        assert_eq!(receipt["hz"], 60);
+        for key in ["physical", "game_buffer", "exit_restore"] {
+            assert!(receipt[key].is_null(), "{key}: should never claim a live observation");
+        }
+    }
+
     #[test]
     fn no_implicit_rotation_in_other_modes_or_explicit_controls() {
         for args in [

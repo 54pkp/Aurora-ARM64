@@ -2343,8 +2343,12 @@ pub fn discovered_tools() -> Vec<DiscoveredTool> {
     let Some(root) = local::find_steam_root() else {
         return Vec::new();
     };
+    discovered_tools_at(&root)
+}
+
+fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
     let mut raw = Vec::new();
-    for tool in local::compat::compat_tools(&root) {
+    for tool in local::compat::compat_tools(root) {
         if is_reserved_tool_name(&tool.name) {
             continue;
         }
@@ -2395,7 +2399,7 @@ fn pick_auto_tool<'a>(
     prefer_arm64: bool,
 ) -> Result<&'a DiscoveredTool, String> {
     if let Some(global) = global_proton.map(str::trim).filter(|s| !s.is_empty()) {
-        return find_discovered(tools, global).ok_or_else(|| {
+        return find_discovered(tools, global).filter(|t| !prefer_arm64 || t.arm64).ok_or_else(|| {
             if let Some(clean) = sanitize_tool_name(Some(global)).filter(|n| !is_reserved_tool_name(n)) {
                 format!(
                     "The Proton version '{clean}' selected in Settings is unavailable. Check Settings or choose a version for this game."
@@ -2407,14 +2411,14 @@ fn pick_auto_tool<'a>(
         });
     }
     if let Some(mapped) = steam_default.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(found) = find_discovered(tools, mapped)
+        && let Some(found) = find_discovered(tools, mapped).filter(|t| !prefer_arm64 || t.arm64)
     {
         return Ok(found);
     }
     let tie_key = |t: &DiscoveredTool| (t.name.to_ascii_lowercase(), t.display.to_ascii_lowercase());
     let mut best: Option<&DiscoveredTool> = None;
     for tool in tools {
-        if is_reserved_tool_name(&tool.name) {
+        if is_reserved_tool_name(&tool.name) || (prefer_arm64 && !tool.arm64) {
             continue;
         }
         let better = match best {
@@ -2969,31 +2973,49 @@ pub struct GameRuntimeSnapshot {
     pub resolution: RuntimeResolution,
 }
 
-/// Perform a single bounded, read-only inspection of a game's runtime properties.
-/// Callers in UI code should cache this result (never call per frame).
-pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -> GameRuntimeSnapshot {
-    let config = get(app_id);
-    let tools = discovered_tools();
-    let root = local::find_steam_root();
-    let steam_forced = root
-        .as_deref()
-        .is_some_and(|r| local::compat::forced_tool(r, app_id));
-    let steam_default = root
-        .as_deref()
-        .and_then(|r| local::compat::mapped_tool(r, app_id))
+fn discovered_steam_mapping(root: &Path, app_id: AppId, tools: &[DiscoveredTool]) -> Option<String> {
+    local::compat::mapped_tool(root, app_id)
         .map(|(name, _)| {
             // Keep local resolution for numeric IDs and legacy aliases; a stale
             // mapping resolves to None so pick_auto_tool falls back deterministically.
-            if find_discovered(&tools, &name).is_some() {
+            if find_discovered(tools, &name).is_some() {
                 name
             } else {
-                root.as_deref()
-                    .and_then(|r| local::compat::named_tool(r, &name))
+                local::compat::named_tool(root, &name)
                     .map(|tool| tool.name)
                     .unwrap_or(name)
             }
         })
-        .filter(|name| find_discovered(&tools, name).is_some());
+        .filter(|name| find_discovered(tools, name).is_some())
+}
+
+/// The effective default tool for a metadata-only title. No executable,
+/// installation directory or game launch is needed. UI callers should cache.
+pub fn inspect_default_compat_tool(app_id: AppId) -> Option<DiscoveredTool> {
+    let root = local::find_steam_root()?;
+    let global = super::proton_override();
+    default_compat_tool_at(&root, app_id, global.as_deref(), cfg!(target_arch = "aarch64")).ok()
+}
+
+// Reuse the same metadata-only decision when the native ARM64 session actually launches.
+pub(super) fn default_compat_tool_at(
+    root: &Path, app_id: AppId, global: Option<&str>, arm64: bool,
+) -> Result<DiscoveredTool, String> {
+    let tools = discovered_tools_at(root);
+    let mapped = discovered_steam_mapping(root, app_id, &tools);
+    pick_auto_tool(&tools, global, mapped.as_deref(), arm64).cloned()
+}
+
+/// Perform a single bounded, read-only inspection of a game's runtime properties.
+/// Callers in UI code should cache this result (never call per frame).
+pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -> GameRuntimeSnapshot {
+    let config = get(app_id);
+    let root = local::find_steam_root();
+    let tools = root.as_deref().map(discovered_tools_at).unwrap_or_default();
+    let steam_forced = root
+        .as_deref()
+        .is_some_and(|r| local::compat::forced_tool(r, app_id));
+    let steam_default = root.as_deref().and_then(|r| discovered_steam_mapping(r, app_id, &tools));
     let global_proton = super::proton_override();
     let (binary, has_native_build, has_windows_build, chosen_exe) =
         detect_game_binary(app, install_dir, config.compat_tool.as_deref(), steam_forced);
@@ -5084,6 +5106,20 @@ mod tests {
         assert_eq!(find_discovered(&tools, "proton_11").map(|t| t.name.as_str()), Some("proton_11"));
         assert_eq!(find_discovered(&tools, "@native"), None);
         assert_eq!(find_discovered(&tools, "  "), None);
+    }
+
+    #[test]
+    fn w11_native_default_proton_does_not_select_x86_or_guess_an_uninstalled_tool() {
+        let x86 = tool("proton_11", "Proton 11", CompatToolOrigin::ValveProton, false);
+        let arm = tool("proton_11-arm64", "Proton 11 ARM64", CompatToolOrigin::ValveProton, true);
+        let only_x86 = [x86.clone()];
+        assert!(pick_auto_tool(&only_x86, None, Some("4628710"), true).is_err());
+        assert_eq!(pick_auto_tool(&only_x86, None, None, false).unwrap(), &x86);
+        let both = [x86, arm.clone()];
+        assert_eq!(pick_auto_tool(&both, None, Some("4628710"), true).unwrap(), &arm);
+        assert_eq!(pick_auto_tool(&both, Some("4628740"), None, true).unwrap(), &arm);
+        assert!(pick_auto_tool(&both, Some("4628710"), None, true).is_err());
+        assert!(pick_auto_tool(&both, Some("removed"), None, true).is_err());
     }
 
     #[test]

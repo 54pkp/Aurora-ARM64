@@ -277,6 +277,39 @@ fn property_language_label(saved: &str) -> String {
     game_language::label(canonical.as_deref().unwrap_or(saved)).to_owned()
 }
 
+/// A preference alone never witnesses the language installed in the selected copy.
+fn property_language_readout(access: PropertyLanguageAccess, saved: &str, installed: Option<&str>) -> String {
+    let installed = installed.and_then(client::game_language::canonical_token);
+    if access != PropertyLanguageAccess::Select {
+        return installed.as_deref().map(game_language::label)
+            .unwrap_or_else(|| t!("Unavailable")).to_owned();
+    }
+    if saved.trim().is_empty() {
+        return match installed.as_deref() {
+            Some(code) => format!("{} / {}", t!("Keep game language"), game_language::label(code)),
+            None => t!("Keep game language").to_owned(),
+        };
+    }
+    let selected = client::game_language::canonical_token(saved);
+    let state = if selected.is_some() && installed == selected { t!("Installed") } else { t!("Pending") };
+    format!("{} / {state}", property_language_label(saved))
+}
+
+#[cfg(test)]
+#[test]
+fn w11_property_language_separates_follow_pending_and_install_receipt() {
+    let access = PropertyLanguageAccess::Select;
+    let pending = property_language_readout(access, "schinese", Some("english"));
+    assert!(pending.contains(t!("Pending")));
+    assert!(!pending.contains(t!("Installed")));
+    assert!(property_language_readout(access, "zh-CN", Some("schinese")).contains(t!("Installed")));
+    assert!(property_language_readout(access, "english", None).contains(t!("Pending")));
+    let follow = property_language_readout(access, "", Some("english"));
+    assert!(follow.contains(t!("Keep game language")) && follow.contains(game_language::label("english")));
+    assert_eq!(property_language_readout(PropertyLanguageAccess::ReadOnly, "schinese", Some("english")),
+        game_language::label("english"));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PropertyPerformance {
     Loading,
@@ -2297,25 +2330,32 @@ struct PropertiesParentInk {
     ppp: f32,
     layer: egui::LayerId,
     viewport: egui::ViewportId,
+    screen: Rect,
+    extent: f32,
+    scroll: f32,
     ink: std::sync::Arc<[egui::epaint::ClippedShape]>,
 }
 
 fn parent_ink_key() -> Id { Id::unique("properties-sheet-passive-parent") }
 
-fn capture_parent_ink(ui: &Ui, scope: Option<PropertiesDropdownScope>, first: usize, view: Rect, scale: f32) {
+fn capture_parent_ink(
+    ui: &Ui, scope: Option<PropertiesDropdownScope>, first: usize, view: Rect, scale: f32,
+    extent: f32, scroll: f32,
+) {
     let ctx = ui.ctx();
     if scope.is_none() {
         ctx.data_mut(|d| d.remove::<PropertiesParentInk>(parent_ink_key()));
         return;
     }
-    let (frame, clip, ppp, layer, viewport) =
-        (ctx.cumulative_frame_nr(), ui.clip_rect(), ctx.pixels_per_point(), ui.layer_id(), ctx.viewport_id());
+    let (frame, clip, ppp, layer, viewport, screen) =
+        (ctx.cumulative_frame_nr(), ui.clip_rect(), ctx.pixels_per_point(), ui.layer_id(), ctx.viewport_id(), ctx.content_rect());
     let ink = scope.and_then(|scope| ctx.graphics(|graphics| {
         let list = graphics.get(layer)?;
         let count = list.next_idx().0.checked_sub(first)?;
         if count == 0 || count > 4096 { return None; }
         Some(PropertiesParentInk {
-            scope, frame, view, clip, scale, ppp, layer, viewport,
+            scope, frame, view, clip, scale, ppp, layer, viewport, screen,
+            extent, scroll: scroll.clamp(0.0, (extent - view.height()).max(0.0)),
             ink: list.all_entries().skip(first).take(count).cloned().collect::<Vec<_>>().into(),
         })
     }));
@@ -2332,6 +2372,7 @@ fn replay_parent_ink(ui: &Ui, live: Option<PropertiesDropdownScope>, view: Rect,
     if Some(ink.scope) != live || !performance_contiguous(ink.frame, frame)
         || ink.view != view || ink.clip != ui.clip_rect() || ink.scale != scale
         || ink.ppp != ctx.pixels_per_point() || ink.layer != ui.layer_id() || ink.viewport != ctx.viewport_id()
+        || ink.screen != ctx.content_rect()
     { return false; }
     fn safe(shape: &egui::Shape, live: &impl Fn(egui::TextureId) -> bool) -> bool {
         match shape {
@@ -2356,6 +2397,21 @@ fn replay_parent_ink(ui: &Ui, live: Option<PropertiesDropdownScope>, view: Rect,
     true
 }
 
+fn property_parent_scroll(
+    ctx: &egui::Context, scope: PropertiesDropdownScope,
+) -> Option<(f32, f32)> {
+    let ink = ctx.data(|d| d.get_temp::<PropertiesParentInk>(parent_ink_key()))?;
+    (ink.scope == scope && performance_contiguous(ink.frame, ctx.cumulative_frame_nr())
+        && ink.screen == ctx.content_rect() && ink.ppp == ctx.pixels_per_point()
+        && ink.viewport == ctx.viewport_id()).then_some((ink.extent, ink.scroll))
+}
+
+fn restore_properties_scroll(bp: &mut BigPicture, offset: f32) {
+    let scroller = bp.scroller("page");
+    scroller.pos = offset;
+    scroller.target = offset;
+}
+
 fn properties_dropdown_key() -> Id {
     Id::unique("properties-dropdown-current-visit")
 }
@@ -2373,6 +2429,9 @@ pub(crate) fn dismiss_properties_dropdown_on_back(
     let frame = ctx.cumulative_frame_nr();
     let sheet = ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(properties_dropdown_key()));
     let Some(sheet) = sheet.filter(|sheet| sheet.current(Some(scope), frame)) else { return false };
+    if let Some((_, offset)) = property_parent_scroll(ctx, scope) {
+        restore_properties_scroll(bp, offset);
+    }
     retire_properties_dropdown(ctx);
     bp.focus.take_press();
     bp.focus.set_first_page_entry(false);
@@ -2435,47 +2494,25 @@ fn public_version_order_is_stable_across_input_orders() {
     }
 }
 
-// The root viewport is in post-transform points. In fullscreen use its
-// actual dimensions even when the monitor reports the unrotated panel.
 #[cfg(any(test, target_os = "linux"))]
-fn resolution_output_pixels(root: &egui::ViewportInfo, ppp: f32) -> Option<(u32, u32)> {
-    let full = root.inner_rect.filter(|_| root.fullscreen == Some(true));
-    let size = full.map(|r| r.size()).or(root.monitor_size)? * ppp;
-    (size.is_finite() && size.min_elem() >= 1.0).then(|| (size.x.round() as u32, size.y.round() as u32))
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn resolution_hint(mode: &str, direct: bool, monitor: impl FnOnce() -> Option<(u32, u32)>) -> Option<&'static str> {
+fn resolution_hint(mode: &str, direct: bool) -> Option<&'static str> {
     if !direct {
         return Some(t!("Requires Gamescope at launch"));
     }
-    if matches!(mode, "Default" | "Native")
-        || monitor().is_some_and(|(w, h)| w > 0 && h > 0 && mode == format!("{w}x{h}"))
-    {
-        return None;
-    }
-    Some(t!("Saved, not applied. Adjust in-game."))
+    // A matching launcher viewport or physical mode cannot observe the
+    // game's actual buffer and does not mean Aurora applied a title cap.
+    (!matches!(mode, "Default" | "Native")).then(|| t!("Saved, not applied. Adjust in-game."))
 }
 
 #[test]
-fn odin_direct_resolution_only_warns_for_unapplied_overrides() {
+fn w11_odin_resolution_never_uses_launcher_mode_as_game_readback() {
     for mode in ["Default", "Native"] {
-        assert_eq!(resolution_hint(mode, true, || panic!("no size needed")), None);
+        assert_eq!(resolution_hint(mode, true), None);
     }
-    let root = egui::ViewportInfo {
-        monitor_size: Some(vec2(720.0, 1280.0)),
-        inner_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
-        fullscreen: Some(true),
-        ..Default::default()
-    };
-    let screen = || resolution_output_pixels(&root, 1.5);
-    assert_eq!(screen(), Some((1920, 1080)));
-    assert_eq!(resolution_hint("1920x1080", true, screen), None);
-    for mode in ["1280x720", "1280x800", "2560x1440", "1080x1920", "1680x1050"] {
-        assert_eq!(resolution_hint(mode, true, screen), Some(t!("Saved, not applied. Adjust in-game.")));
+    for mode in ["1920x1080", "1280x720", "1280x800", "2560x1440", "1080x1920", "1680x1050"] {
+        assert_eq!(resolution_hint(mode, true), Some(t!("Saved, not applied. Adjust in-game.")));
     }
-    assert_eq!(resolution_hint("1920x1080", true, || None), Some(t!("Saved, not applied. Adjust in-game.")));
-    assert_eq!(resolution_hint("1280x720", false, screen), Some(t!("Requires Gamescope at launch")));
+    assert_eq!(resolution_hint("1280x720", false), Some(t!("Requires Gamescope at launch")));
 }
 
 fn resolution_label(mode: &str) -> &str {
@@ -4276,6 +4313,7 @@ fn draw_properties_inner(
         || f.app.state.download_held(id)
         || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
     let running = f.app.state.playing == Some(id);
+    let language_write_ready = !op_busy && !running && !launch_pending && f.app.state.launching != Some(id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let defer_copy = bp.slot.active(id) && (op_busy || launch_pending || f.app.state.launching == Some(id));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -4485,7 +4523,10 @@ fn draw_properties_inner(
             && sheet.path.as_deref() == installed.as_ref().map(|g| g.install_dir.as_path())
             && bp.manage.property_tab == GamePropertiesTab::Compatibility
             && replay_parent_ink(ui, live_scope, orig_view, orig_s);
-        if valid && let Some(app) = owned.as_ref() {
+        if valid && let Some(app) = owned.as_ref()
+            && let Some((parent_extent, offset)) = live_scope.and_then(|scope| property_parent_scroll(ui.ctx(), scope))
+        {
+            restore_properties_scroll(bp, offset);
             let mut labels: Vec<_> = sheet.options.iter().map(|(_,label)| label.as_str()).collect();
             let is_selected = |tool: &Option<String>| match (tool.as_deref(),sheet.current.as_deref()) {
                 (None,None) => true, (Some(a),Some(b)) => client::runtime_config::tool_name_matches(a,b), _ => false,
@@ -4526,10 +4567,10 @@ fn draw_properties_inner(
             };
             match outcome {
                 SpDropdownOutcome::Open => {
-                    sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return orig_view.height();
+                    sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return parent_extent;
                 }
                 SpDropdownOutcome::Selected(_) if !sheet.armed => {
-                    sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return orig_view.height();
+                    sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return parent_extent;
                 }
                 SpDropdownOutcome::Selected(i) if i < sheet.options.len() && Some(i) != selected => {
                     // Re-check the displayed key, not just the row index, before any explicit save.
@@ -4551,7 +4592,7 @@ fn draw_properties_inner(
             bp.focus.current = Some(compat_opener);
             bp.focus.moved = true;
             ui.ctx().request_repaint();
-            return orig_view.height();
+            return parent_extent;
         }
         ui.ctx().data_mut(|d| d.remove::<(u64, PropertiesDropdownInput)>(compat_input_key));
         // The former sheet no longer belongs to this active route. Draw the
@@ -4599,7 +4640,10 @@ fn draw_properties_inner(
         bp.focus.current = Some(bp.manage.property_tab.id());
         ui.ctx().request_repaint();
     }
-    if let Some(mut sheet) = dropdown_session {
+    if let Some(mut sheet) = dropdown_session
+        && let Some((parent_extent, offset)) = property_parent_scroll(ui.ctx(), sheet.scope)
+    {
+        restore_properties_scroll(bp, offset);
         let dd_kind = sheet.kind;
         let resolution_cfg = (dd_kind == PropertiesDropdownKind::Resolution).then(|| client::runtime_config::get(id));
         let resolution_value = resolution_cfg.as_ref().and_then(|cfg| cfg.resolution_override.as_deref());
@@ -4607,7 +4651,7 @@ fn draw_properties_inner(
         // A picker may lose its options, owner or installation between frames.
         // Fail closed rather than applying an index from the previous catalog.
         let (language_codes, language_selected) = if dd_kind == PropertiesDropdownKind::Language {
-            if let Some(app) = owned.as_ref().filter(|_| dropdown_owner.is_some())
+            if language_write_ready && let Some(app) = owned.as_ref().filter(|_| dropdown_owner.is_some())
                 && property_language_access(Some(app), has_manage_snapshot, &snap.language,
                     bp.manage.installed_language.is_some()) == PropertyLanguageAccess::Select
             {
@@ -4617,7 +4661,7 @@ fn draw_properties_inner(
                 bp.focus.current = Some(GamePropertiesTab::General.id());
                 bp.focus.take_press();
                 ui.ctx().request_repaint();
-                return orig_view.height();
+                return parent_extent;
             }
         } else { (Vec::new(), usize::MAX) };
         let (dd_title, options, selected): (&str, Vec<&str>, usize) = match dd_kind {
@@ -4667,6 +4711,7 @@ fn draw_properties_inner(
             dd_title, &options, selected, &choices, &language_codes,
             (dd_kind == PropertiesDropdownKind::Language).then(|| (
                 snap.language.as_str(), bp.manage.installed_language.as_deref(),
+                snap.branch.as_str(), &bp.manage.installed_build,
                 installed.as_ref().map(|g| (&g.library, &g.install_dir))))));
         let adaptive_menu = if steam_launcher {
             match dd_kind {
@@ -4771,7 +4816,7 @@ fn draw_properties_inner(
             SpDropdownOutcome::Selected(_) => {}
             SpDropdownOutcome::Cancelled => {
                 if dismiss_properties_dropdown_on_back(bp, ui.ctx(), dropdown_owner) {
-                    return orig_view.height();
+                    return parent_extent;
                 }
                 dismiss = true;
             }
@@ -4790,7 +4835,7 @@ fn draw_properties_inner(
             ui.ctx().data_mut(|d| d.insert_temp(dropdown_key, sheet));
             drawn.dropdown = true;
         }
-        return orig_view.height();
+        return parent_extent;
     }
 
     // A DLC tab must lead to real owned content, stored per-game DLC choices,
@@ -4811,12 +4856,18 @@ fn draw_properties_inner(
     let language_app = owned.as_ref().filter(|_| properties_owner.is_some());
     let installed_language = bp.manage.installed_language.as_deref()
         .and_then(client::game_language::canonical_token);
-    let language_access = property_language_access(language_app, has_manage_snapshot,
+    let mut language_access = property_language_access(language_app, has_manage_snapshot,
         &snap.language, installed_language.is_some());
+    if !language_write_ready && language_access == PropertyLanguageAccess::Select {
+        language_access = PropertyLanguageAccess::ReadOnly;
+    }
     let show_language = language_access != PropertyLanguageAccess::Hidden;
     let language_row = Id::unique(("bp-manage-language", id));
     let perf_scope = properties_owner.filter(|_| {
-        cfg!(target_os = "linux") && std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() != Some(std::ffi::OsStr::new("1"))
+        // The old local-profile diagnostic is not part of native Odin
+        // SteamGameMode Properties. Leave older session routes untouched.
+        cfg!(target_os = "linux") && !client::odin_sway_direct_resolution()
+            && std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() != Some(std::ffi::OsStr::new("1"))
     }).map(|owner| (owner, id, bp.page_since.to_bits()));
     let tabs = visible_property_tabs(show_dlc, show_workshop);
     let focus_rebased = reconcile_property_focus(
@@ -4881,6 +4932,7 @@ fn draw_properties_inner(
         // a fresh frame. Do not store the actual labels or preference in egui.
         Some(Id::new(("properties-language-entrance", owner, id, bp.page_since.to_bits(),
             active_tab, snap.language.as_str(), installed_language.as_deref(),
+            snap.branch.as_str(), &bp.manage.installed_build,
             client::game_language::choices(app))))
     } else {
         None
@@ -5048,12 +5100,7 @@ fn draw_properties_inner(
                 show_language.then(|| Rect::from_min_size(pos2(left, y), vec2(width, lang_h)))
             };
             if let Some(rect) = lang_rect {
-                let status = if language_access == PropertyLanguageAccess::Select && !snap.language.is_empty() {
-                    property_language_label(&snap.language)
-                } else {
-                    installed_language.as_deref().map(game_language::label)
-                        .unwrap_or_else(|| t!("Keep game language")).to_owned()
-                };
+                let status = property_language_readout(language_access, &snap.language, installed_language.as_deref());
                 let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
                 if paint_property_language_entry(
                     ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access, ready,
@@ -5073,12 +5120,7 @@ fn draw_properties_inner(
                 let cfg = client::runtime_config::get(id);
                 let mode = cfg.resolution_override.as_deref().unwrap_or("Default");
                 let value = resolution_label(mode);
-                let hint = resolution_hint(mode, client::odin_sway_direct_resolution(), || {
-                    ui.ctx().input_for(egui::ViewportId::ROOT, |input| {
-                        let root = input.raw.viewports.get(&egui::ViewportId::ROOT)?;
-                        resolution_output_pixels(root, input.pixels_per_point())
-                    })
-                });
+                let hint = resolution_hint(mode, client::odin_sway_direct_resolution());
                 let resolution_id = Id::unique(("bp-manage-resolution", id));
                 if !compact && odin_body {
                     y += 14.0 * s;
@@ -7468,8 +7510,7 @@ fn draw_properties_inner(
     let compat_open = bp.manage.gap5_tools.is_some();
     #[cfg(not(target_os = "linux"))]
     let compat_open = false;
-    capture_parent_ink(ui, live_scope.filter(|_| new_sheet.is_some() || compat_open),
-        parent_first, orig_view, orig_s);
+    let retain_parent = new_sheet.is_some() || compat_open;
     drawn.dropdown = new_sheet.is_some();
     ui.ctx().data_mut(|d| {
         if let Some(sheet) = new_sheet {
@@ -7499,7 +7540,7 @@ fn draw_properties_inner(
             && with_library(f.app, f.actions, |lib,cx| lib.qa_checked_seq(cx, id, Some(g))).flatten() == Some(*seq));
         qa_tool_properties::stage(ui, &bp.focus, (bp.page_focus_epoch, bp.page_since.to_bits()), phase, Some(copy), live_seq);
     }
-    if compact {
+    let content_height = if compact {
         let frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| d.insert_temp(reveal_key, (frame, 62.0 * unit)));
         (form.height() + form_below_language.top - form.top).max(orig_view.height())
@@ -7511,7 +7552,11 @@ fn draw_properties_inner(
             manage::record_action_margin(ui.ctx(), id, tail);
         }
         (y - top + tail).max(orig_view.height())
-    } else { (y - top + 36.0 * s).max(orig_view.height()) }
+    } else { (y - top + 36.0 * s).max(orig_view.height()) };
+    let scroll = bp.scroller("page").pos;
+    capture_parent_ink(ui, live_scope.filter(|_| retain_parent),
+        parent_first, orig_view, orig_s, content_height, scroll);
+    content_height
 }
 
 #[cfg(test)]
@@ -8970,7 +9015,7 @@ mod tests {
             for (y, label) in [(25.0, "rail-42"), (60.0, "body-42")] {
                 ui.painter().text(pos2(40.0, y), Align2::LEFT_TOP, label, egui::FontId::proportional(16.0), egui::Color32::WHITE);
             }
-            capture_parent_ink(ui, Some(scope), first, view, 1.0);
+            capture_parent_ink(ui, Some(scope), first, view, 1.0, 1120.0, 377.0);
         }).textures_delta.clear();
         let mut out = ctx.run_ui(raw(), |ui| {
             for stale in [PropertiesDropdownScope { app: 43, ..scope }, PropertiesDropdownScope { owner: 8, ..scope },
@@ -8979,6 +9024,8 @@ mod tests {
             }
             assert!(!replay_parent_ink(ui, Some(scope), view, 1.25));
             assert!(replay_parent_ink(ui, Some(scope), view, 1.0));
+            assert_eq!(property_parent_scroll(&ctx, scope), Some((1120.0, 377.0)));
+            assert_eq!(property_parent_scroll(&ctx, PropertiesDropdownScope { app: 43, ..scope }), None);
         });
         out.textures_delta.clear();
         let labels = collect_text_strings(&out.shapes);
