@@ -1218,8 +1218,6 @@ fn build_live_input_runtime(
     }
 }
 
-/// A real angular velocity frame, not a synthesized zero from an absent IMU.
-#[derive(Clone, Copy)]
 /// Resolve the game's explicit value before checking Off; the physical
 /// per-device enable gate still wins over all profiles.
 fn effective_gyro_config(
