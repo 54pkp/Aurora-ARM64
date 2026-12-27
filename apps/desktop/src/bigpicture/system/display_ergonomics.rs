@@ -1372,6 +1372,15 @@ mod tests {
 }
 
 
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn responsive_scale_restore(actual: f32, restore: Option<f32>) -> Option<f32> {
+    if actual == 1.0 {
+        restore.filter(|value| (0.85..=1.5).contains(value))
+    } else {
+        None
+    }
+}
+
 /// Unity leaves the native launcher viewport/DPI scaling in charge. Remember
 /// the previous multiplier separately; don't let a stale lease replace a
 /// manual change made through a different settings surface.
@@ -1384,7 +1393,7 @@ pub(crate) fn toggle_responsive_scale(
     if !valid(actual) {
         return None;
     }
-    if actual == 1.0 && let Some(manual) = restore.filter(|value| valid(*value)) {
+    if let Some(manual) = responsive_scale_restore(actual, restore) {
         return Some((manual, None));
     }
     Some((1.0, Some(actual)))
@@ -1400,6 +1409,19 @@ mod w08_responsive_scale_tests {
         assert_eq!(toggle_responsive_scale(1.0, Some(1.3)), Some((1.3, None)));
         assert_eq!(toggle_responsive_scale(1.1, Some(1.3)), Some((1.0, Some(1.1))));
         assert_eq!(toggle_responsive_scale(f32::NAN, None), None);
+    }
+
+    #[test]
+    fn w09_st04_responsive_restore_is_exact_and_yields_to_host_drift() {
+        for manual in [0.85, 1.0, 1.15, 1.3, 1.5] {
+            let (effective, lease) = toggle_responsive_scale(manual, None).unwrap();
+            assert_eq!((effective, lease), (1.0, Some(manual)));
+            assert_eq!(responsive_scale_restore(effective, lease), Some(manual));
+            assert_eq!(toggle_responsive_scale(effective, lease), Some((manual, None)));
+        }
+        assert_eq!(responsive_scale_restore(1.5, Some(0.85)), None);
+        assert_eq!(responsive_scale_restore(1.0, Some(f32::NAN)), None);
+        assert_eq!(responsive_scale_restore(1.0, Some(1.42)), Some(1.42));
     }
 
     #[test]

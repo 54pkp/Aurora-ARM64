@@ -589,13 +589,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             // In-game settings keep their pre-existing controls and order.
             overview
         } else {
+            // This slider owns text/accessibility, not the host's Interface
+            // size or automatic layout scale. It also works while auto is on.
             let scale = accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, true).remove(0);
-            #[cfg(target_os = "linux")]
-            let scale = if !f.app.demo && dock_profile::live_dock_session() && responsive_ui_active(f, ctx) {
-                interlock_manual_scale(scale)
-            } else {
-                scale
-            };
             steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
                 !bp.settings.display_hdr_protected(), vib_idx, temp_idx, night_temp_idx)
         }
@@ -778,8 +774,10 @@ const UI_SCALE_RESTORE: &str = "w08-display-ui-scale-restore";
 
 #[cfg(target_os = "linux")]
 fn responsive_ui_active(f: &Frame, ctx: &egui::Context) -> bool {
-    f.app.prefs.bigpicture_scale == 1.0
-        && ctx.data(|d| d.get_temp::<f32>(Id::unique(UI_SCALE_RESTORE))).is_some()
+    display_ergonomics::responsive_scale_restore(
+        f.app.prefs.bigpicture_scale,
+        ctx.data(|d| d.get_temp::<f32>(Id::unique(UI_SCALE_RESTORE))),
+    ).is_some()
 }
 
 #[cfg(target_os = "linux")]
@@ -815,21 +813,6 @@ fn responsive_ui_row(f: &Frame, ctx: &egui::Context) -> Row {
             );
             ctx.request_repaint();
         }))
-}
-
-#[cfg(target_os = "linux")]
-fn interlock_manual_scale(mut row: Row) -> Row {
-    if let Row::Choice { note, step, at_start, at_end, wide_slider, .. } = &mut row {
-        *note = t!("Turn off automatic UI scaling to select a manual scale.").into();
-        *at_start = true;
-        *at_end = true;
-        step.menu = None;
-        step.run = Box::new(|_, _, _, _| {});
-        if let Some(slider) = wide_slider {
-            slider.enabled = false;
-        }
-    }
-    row
 }
 
 /// Project the launcher-only Display inventory. Keep the existing effects and
@@ -1114,11 +1097,13 @@ pub(super) fn save_display_color_to_path(
     display_ergonomics::save_json_atomic_private(path, &json)
 }
 
+fn read_accessibility_from_path(path: &std::path::Path) -> std::io::Result<accessibility::AccessibilityConfig> {
+    accessibility::AccessibilityConfig::from_json(&std::fs::read_to_string(path)?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 pub(super) fn load_accessibility_from_disk() -> accessibility::AccessibilityConfig {
-    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| accessibility::AccessibilityConfig::from_json(&raw).ok())
+    read_accessibility_from_path(&client::store::config_dir().join(ACCESSIBILITY_FILENAME))
         .unwrap_or_default()
 }
 
@@ -1130,6 +1115,55 @@ fn save_accessibility_to_path(
 
 pub(super) fn save_accessibility_to_disk(cfg: &accessibility::AccessibilityConfig) -> std::io::Result<()> {
     save_accessibility_to_path(&client::store::config_dir().join(ACCESSIBILITY_FILENAME), cfg)
+}
+
+#[cfg(test)]
+mod w09_st04_scale_tests {
+    use super::*;
+
+    #[test]
+    fn text_save_reopen_does_not_rewrite_the_exact_host_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ACCESSIBILITY_FILENAME);
+        let mut prefs = crate::app::Prefs::default();
+        prefs.bigpicture_scale = 0.85;
+        let mut cfg = accessibility::AccessibilityConfig::default();
+        assert!(update_text_scale(&mut cfg, ChoiceChange::Pick(2), |desired| {
+            save_accessibility_to_path(&path, desired)?;
+            read_accessibility_from_path(&path)
+        }).unwrap());
+        let reopened = read_accessibility_from_path(&path).unwrap();
+        assert_eq!(reopened.ui_text_scale_pct, 120);
+        let saved_host = serde_json::to_vec(&prefs).unwrap();
+        let mut host: crate::app::Prefs = serde_json::from_slice(&saved_host).unwrap();
+        assert_eq!(SIZES.iter().position(|v| *v == host.bigpicture_scale), Some(0));
+        host.bigpicture_scale = SIZES[4];
+        assert_eq!(host.bigpicture_scale, 1.5);
+        assert_eq!(read_accessibility_from_path(&path).unwrap(), reopened);
+    }
+
+    #[test]
+    fn failed_or_mismatched_readback_is_not_published() {
+        let mut cfg = accessibility::AccessibilityConfig::default();
+        let before = cfg.clone();
+        assert!(update_text_scale(&mut cfg, ChoiceChange::Pick(2), |_| {
+            Err(std::io::Error::other("fixture write failed"))
+        }).is_err());
+        assert_eq!(cfg, before);
+        assert!(update_text_scale(&mut cfg, ChoiceChange::Pick(2), |_| Ok(before.clone())).is_err());
+        assert_eq!(cfg, before);
+        assert!(!update_text_scale(&mut cfg, ChoiceChange::Pick(0), |_| panic!("unchanged value wrote")).unwrap());
+    }
+
+    #[test]
+    fn custom_text_readback_does_not_snap_or_skip_the_adjacent_step() {
+        assert_eq!(next_text_scale_pct(125, ChoiceChange::Step(-1)), Some(120));
+        assert_eq!(next_text_scale_pct(125, ChoiceChange::Step(1)), Some(130));
+        assert_eq!(next_text_scale_pct(125, ChoiceChange::Pick(4)), Some(140));
+        assert_eq!(next_text_scale_pct(125, ChoiceChange::Pick(6)), None);
+        assert_eq!(next_text_scale_pct(100, ChoiceChange::Step(-1)), None);
+        assert_eq!(next_text_scale_pct(150, ChoiceChange::Step(1)), None);
+    }
 }
 
 #[test]
@@ -1598,6 +1632,41 @@ pub(super) fn start_dock_probe(
     rx
 }
 
+// Keep an exact readback for previously stored off-grid values. Relative
+// movement first enters the next legal step in the requested direction,
+// while touch and dropdown picks address exact rungs.
+fn next_text_scale_pct(current: u8, change: ChoiceChange) -> Option<u8> {
+    let steps = &TEXT_SCALE_STEPS;
+    let index = match change {
+        ChoiceChange::Pick(i) => i,
+        ChoiceChange::Step(0) => return None,
+        ChoiceChange::Step(delta) if delta > 0 => steps.partition_point(|&s| s <= current)
+            .saturating_add(delta as usize - 1)
+            .min(steps.len() - 1),
+        ChoiceChange::Step(delta) => steps.partition_point(|&s| s < current)
+            .saturating_sub(delta.unsigned_abs() as usize),
+    };
+    steps.get(index).copied().filter(|&next| next != current)
+}
+
+fn update_text_scale(
+    live: &mut accessibility::AccessibilityConfig,
+    change: ChoiceChange,
+    write_and_read: impl FnOnce(&accessibility::AccessibilityConfig) -> std::io::Result<accessibility::AccessibilityConfig>,
+) -> std::io::Result<bool> {
+    let Some(next) = next_text_scale_pct(live.ui_text_scale_pct, change) else {
+        return Ok(false);
+    };
+    let mut desired = live.clone().sanitized();
+    desired.set_ui_text_scale_pct(next);
+    let observed = write_and_read(&desired)?;
+    if observed != desired {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "accessibility readback differed"));
+    }
+    *live = observed;
+    Ok(true)
+}
+
 pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
     let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
@@ -1606,52 +1675,45 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
         .position(|m| *m == cb_mode)
         .unwrap_or(0);
     let txt_pct = accessibility::clamp_ui_text_scale_pct(bp.settings.accessibility_cfg.ui_text_scale_pct);
-    let txt_idx = TEXT_SCALE_STEPS
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &v)| v.abs_diff(txt_pct))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+    let min = TEXT_SCALE_STEPS[0];
+    let max = TEXT_SCALE_STEPS[TEXT_SCALE_STEPS.len() - 1];
     let scale_choice = choice(
-            "disp-acc-text-scale",
-            if steam_ui { t!("UI Scale") } else { t!("UI Text Scale") },
-            if steam_ui { "" } else { t!("Accessibility") },
-            format!("{txt_pct}%"),
-            txt_idx == 0,
-            txt_idx + 1 >= TEXT_SCALE_STEPS.len(),
-            menu_step(TEXT_SCALE_STEPS.map(|pct| format!("{pct}%")), TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct), |bp, f, ctx, change| {
-                let cur = bp.settings.accessibility_cfg.ui_text_scale_pct;
-                let idx = TEXT_SCALE_STEPS
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|&(_, &v)| v.abs_diff(cur))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                let next = TEXT_SCALE_STEPS[change.index(TEXT_SCALE_STEPS.len(), idx)];
-                if let Err(error) = saved_display::commit(&mut bp.settings.accessibility_cfg, |candidate| {
-                    candidate.set_ui_text_scale_pct(next);
-                    save_accessibility_to_disk(candidate)
+        "disp-acc-text-scale",
+        if steam_ui { t!("UI Scale") } else { t!("UI Text Scale") },
+        if steam_ui { "" } else { t!("Accessibility") },
+        format!("{txt_pct}%"),
+        txt_pct <= min,
+        txt_pct >= max,
+        menu_step(
+            TEXT_SCALE_STEPS.map(|pct| format!("{pct}%")),
+            TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct),
+            |bp, f, ctx, change| {
+                let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
+                match update_text_scale(&mut bp.settings.accessibility_cfg, change, |desired| {
+                    save_accessibility_to_path(&path, desired)?;
+                    read_accessibility_from_path(&path)
                 }) {
-                    display_save_error(f.actions, t!("Could not save accessibility settings."), error);
-                    return;
+                    Ok(true) => {
+                        // The separately persisted Interface size and the
+                        // current responsive-mode lease are both untouched.
+                        let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
+                            ctx, &f.app.prefs, &bp.settings.accessibility_cfg,
+                        );
+                        ctx.request_repaint();
+                    }
+                    Ok(false) => {}
+                    Err(error) => display_save_error(
+                        f.actions, t!("Could not save accessibility settings."), error,
+                    ),
                 }
-                f.app.prefs.bigpicture_scale = clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
-                // A successful explicit accessibility edit takes ownership
-                // from the launcher-only automatic multiplier.
-                #[cfg(target_os = "linux")]
-                ctx.data_mut(|d| d.remove::<f32>(Id::unique(UI_SCALE_RESTORE)));
-                let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
-                    ctx,
-                    &f.app.prefs,
-                    &bp.settings.accessibility_cfg,
-                );
-            }),
-        );
+            },
+        ),
+    );
     let scale_choice = if steam_ui {
         use_wide_slider(
             scale_choice,
             WideSlider { kind: WideSliderKind::TextScale, steps: TEXT_SCALE_STEPS.len(), enabled: true },
-            txt_idx as f32 / (TEXT_SCALE_STEPS.len() - 1) as f32,
+            f32::from(txt_pct - min) / f32::from(max - min),
         )
     } else {
         scale_choice
