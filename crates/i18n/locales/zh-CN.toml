@@ -5707,3 +5707,8 @@
 "Use the gear to open controller settings." = "通过齿轮按钮打开控制器设置。"
 "View the current layout without changing it. Edit Layout changes this game's bindings. Use the gear to open controller settings." = "查看当前布局不会更改设置。“编辑布局”可更改此游戏的按键绑定。通过齿轮按钮打开控制器设置。"
 "Warmer" = "偏暖"
+
+# UI-W06: native hardware availability and per-game controller settings.
+"Applies the next time this game starts." = "下次启动此游戏时生效。"
+"Not supported on this device" = "本设备不支持"
+"Saved. Applies the next time this game starts." = "已保存。下次启动此游戏时生效。"
