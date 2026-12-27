@@ -1,0 +1,198 @@
+name: Odin 3 HDR WSI lab (ARM64, build only)
+
+on:
+  push:
+    branches:
+      - exp/odin3-hdr-wsi-w135-slot18-bf75816e
+
+permissions:
+  contents: read
+
+jobs:
+  layer:
+    if: github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/exp/odin3-hdr-wsi-w135-slot18-bf75816e'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      LC_ALL: C
+      HDR_REV: 8ec9b54d21f7474a9c406cf7366598a298d145f7
+      HDR_TGZ_SHA256: 8b4cb379bed41da06702f9063306274b491419860e3667094107216468d7dfe2
+      VKROOTS_REV: e554d4c184805523d6db3642afcde85e9d83c50c
+      VKROOTS_TGZ_SHA256: 91f21745af4527b7ac6607ae3da377f3b46171719a30459d3ead20aa8e7b5ef2
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # No checkout of Aurora, secrets, private Git credentials, emulation or device.
+      - name: Prepare native distro build tools on the disposable hosted runner
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(dpkg --print-architecture)" = arm64
+          test "$(id -u)" -ne 0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            ninja-build meson libvulkan-dev libwayland-dev libwayland-bin
+          pkg-config --modversion vulkan wayland-client wayland-scanner
+          test -x "$(pkg-config --variable=wayland_scanner wayland-scanner)"
+
+      - name: Verify both upstream commits, the real gitlink and both source archives
+        run: |
+          set -euo pipefail
+          umask 077
+          lab="$RUNNER_TEMP/hdr-wsi-w135"
+          mkdir "$lab"
+          cd "$lab"
+          get() {
+            curl --proto '=https' --fail --silent --show-error --retry 2 \
+              --connect-timeout 15 --max-time 90 "$1" --output "$2"
+          }
+          api=https://api.github.com/repos
+          get "$api/Zamundaaa/VK_hdr_layer/git/commits/$HDR_REV" layer-commit.json
+          get "$api/Joshua-Ashton/vkroots/git/commits/$VKROOTS_REV" roots-commit.json
+          tree=$(python3 -I - <<'PY'
+          import json, os, re
+          for file, key in [('roots-commit.json', 'VKROOTS_REV'), ('layer-commit.json', 'HDR_REV')]:
+              with open(file) as f:
+                  commit = json.load(f)
+              if commit['sha'] != os.environ[key] or not re.fullmatch('[0-9a-f]{40}', commit['tree']['sha']):
+                  raise SystemExit('Unexpected upstream commit/tree: ' + key)
+          print(commit['tree']['sha'])
+          PY
+          )
+          get "$api/Zamundaaa/VK_hdr_layer/git/trees/$tree?recursive=1" layer-tree.json
+          python3 -I - "$tree" <<'PY'
+          import json, os, sys
+          with open('layer-tree.json') as f:
+              tree = json.load(f)
+          links = [(x['mode'], x['type'], x['sha']) for x in tree['tree'] if x['path'] == 'subprojects/vkroots']
+          if (tree['sha'] != sys.argv[1] or tree['truncated'] is not False
+                  or links != [('160000', 'commit', os.environ['VKROOTS_REV'])]):
+              raise SystemExit('Unexpected or incomplete subprojects/vkroots gitlink')
+          PY
+
+          get "https://codeload.github.com/Zamundaaa/VK_hdr_layer/tar.gz/$HDR_REV" layer.tar.gz
+          get "https://codeload.github.com/Joshua-Ashton/vkroots/tar.gz/$VKROOTS_REV" vkroots.tar.gz
+          printf '%s  layer.tar.gz\n%s  vkroots.tar.gz\n' "$HDR_TGZ_SHA256" "$VKROOTS_TGZ_SHA256" | sha256sum --check --strict
+          mkdir src
+          tar --extract --gzip --file=layer.tar.gz --strip-components=1 --no-same-owner --no-same-permissions -C src
+          link=submodule.subprojects/vkroots
+          test "$(git config -f src/.gitmodules --get "$link.path")" = subprojects/vkroots
+          test "$(git config -f src/.gitmodules --get "$link.url")" = https://github.com/Joshua-Ashton/vkroots.git
+          mkdir -p src/subprojects/vkroots
+          test -z "$(ls -A src/subprojects/vkroots)"
+          tar --extract --gzip --file=vkroots.tar.gz --strip-components=1 --no-same-owner --no-same-permissions -C src/subprojects/vkroots
+
+      - name: Compile the pinned upstream and stage a relocatable private lab bundle
+        id: stage
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/hdr-wsi-w135"
+          test "$(id -u)" -ne 0
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET ENABLE_HDR_WSI VK_INSTANCE_LAYERS
+          meson setup build src --buildtype=release --wrap-mode=nodownload \
+            --force-fallback-for=vkroots -Dcpp_std=c++20 --prefix="$PWD/unused-prefix" --libdir=lib
+          meson compile -C build
+          # No meson install. Use only the shared library and the manifest actually produced by Meson.
+          out="$PWD/bundle"
+          mkdir -p "$out/licenses" "$out/evidence"
+          so=libVkLayer_hdr_wsi.so
+          manifest=VkLayer_hdr_wsi.aarch64.json
+          test ! -L "build/src/$so"
+          install -m 0644 "build/src/$so" "$out/$so"
+          python3 -I - "$manifest" <<'PY'
+          import json, sys
+          from pathlib import Path
+          name = sys.argv[1]
+          built = json.loads((Path('build/src') / name).read_text())
+          prefix_lib = str(Path('unused-prefix/lib').resolve())
+          template = Path('src/src/VkLayer_hdr_wsi.json.in').read_text()
+          expected = json.loads(template.replace('@family@', 'aarch64').replace('@lib_dir@', prefix_lib))
+          lib = 'libVkLayer_hdr_wsi.so'
+          layer = built['layer']
+          symbol = 'vkNegotiateLoaderLayerInterfaceVersion'
+          if (built != expected or layer['name'] != 'VK_LAYER_hdr_wsi' or layer['type'] != 'GLOBAL'
+                  or layer['enable_environment'] != {'ENABLE_HDR_WSI': '1'}
+                  or layer['disable_environment'] != {'DISABLE_HDR_WSI': '1'}
+                  or layer['functions'][symbol] != symbol or layer['library_path'] != prefix_lib + '/' + lib):
+              raise SystemExit('Generated manifest differs from pinned upstream or its expected identity/gates')
+          layer['library_path'] = './' + lib
+          file = Path('bundle') / name
+          file.write_text(json.dumps(built, indent=2) + '\n')
+          staged = json.loads(file.read_text())
+          relative = staged['layer']['library_path']
+          expected['layer']['library_path'] = './' + lib
+          if staged != expected or (file.parent / relative).resolve(strict=True) != file.parent.resolve() / lib:
+              raise SystemExit('Only a same-directory library_path may change')
+          PY
+          cp src/LICENSE "$out/licenses/VK_hdr_layer-MIT.txt"
+          cp src/subprojects/vkroots/LICENSE "$out/licenses/vkroots-LICENSE.txt"
+          head -n 3 src/subprojects/vkroots/vkroots.h > "$out/licenses/vkroots-header-notice.txt"
+          mkdir "$out/licenses/vkroots"
+          for license in MIT.txt Apache-2.0.txt LGPL-2.1-or-later.txt; do
+            cp "src/subprojects/vkroots/LICENSES/$license" "$out/licenses/vkroots/$license"
+          done
+          # Generator provenance only: we compile the shipped header, not these LGPL scripts.
+          for script in make_vkroots vulkan_helpers.py; do
+            sed -n '/^[^#[:space:]]/q; p' "src/subprojects/vkroots/gen/$script" > "$out/licenses/$script-notice.txt"
+          done
+          cp /usr/share/doc/libvulkan-dev/copyright "$out/licenses/Vulkan-headers-copyright.txt"
+          cp /usr/share/doc/libwayland-dev/copyright "$out/licenses/Wayland-headers-copyright.txt"
+          python3 -I - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          xml = ElementTree.parse('src/protocols/color-management-v1.xml')
+          notice = xml.findtext('copyright')
+          if not notice or 'Copyright' not in notice or 'Permission is hereby granted' not in notice:
+              raise SystemExit('Missing color-management protocol notice')
+          Path('bundle/licenses/color-management-v1.txt').write_text(notice + '\n')
+          PY
+          echo "dir=$out" >> "$GITHUB_OUTPUT"
+
+      - name: Check ELF, dynamic entry point, dependencies and bundle hashes
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/hdr-wsi-w135/bundle"
+          so=libVkLayer_hdr_wsi.so
+          readelf -hW "$so" > evidence/elf-header.txt
+          readelf -lW "$so" > evidence/elf-segments.txt
+          readelf -dW "$so" > evidence/elf-dynamic.txt
+          grep -Eq 'Class: +ELF64$' evidence/elf-header.txt
+          grep -Eq 'Machine: +AArch64$' evidence/elf-header.txt
+          grep -Eq 'Type: +DYN ' evidence/elf-header.txt
+          if grep -Eq '^ *INTERP ' evidence/elf-segments.txt; then exit 1; fi
+          grep -E '\(NEEDED\).*libwayland-client\.so' evidence/elf-dynamic.txt
+          readelf --dyn-syms --wide "$so" | awk \
+            '$4=="FUNC" && $5=="GLOBAL" && $6=="DEFAULT" && $7!="UND" && $8=="vkNegotiateLoaderLayerInterfaceVersion" {print; n++} END {exit n!=1}' \
+            > evidence/loader-entry-point.txt
+          ldd "./$so" > evidence/ldd.txt
+          if grep -F 'not found' evidence/ldd.txt; then exit 1; fi
+          grep -E 'libwayland-client\.so[^ ]* => /' evidence/ldd.txt
+          {
+            printf 'layer=https://github.com/Zamundaaa/VK_hdr_layer\ncommit=%s\narchive_sha256=%s\n' "$HDR_REV" "$HDR_TGZ_SHA256"
+            printf 'subprojects/vkroots=https://github.com/Joshua-Ashton/vkroots\ngitlink_mode=160000\ngitlink_commit=%s\narchive_sha256=%s\n' "$VKROOTS_REV" "$VKROOTS_TGZ_SHA256"
+            printf 'workflow_commit=%s\nrun=%s/%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'native=%s\nmeson=%s\n' "$(uname -m)" "$(meson --version)"
+            c++ --version
+            dpkg-query -W build-essential pkg-config ninja-build meson libvulkan-dev libwayland-dev libwayland-bin
+          } > evidence/sources-and-toolchain.txt
+          cat > LAB-ONLY.txt <<'EOF'
+          Short-lived CI artifact; access follows repository permissions. No release, service, device or global install.
+          Keep the manifest and shared object together; the sole manifest change is the relative library_path.
+          Nothing enables this layer by default. Do not replace VK_IMPLICIT_LAYER_PATH or VK_LAYER_PATH globally.
+          Build, symbol and dependency checks or static layer enumeration do not establish same-swapchain presentation.
+          Native Wayland wp_color_manager_v1 with parametric support is required for the upstream HDR path. Without it,
+          ordinary WSI can still succeed. Avoid competing color-management owners for the same wl_surface (surface_exists).
+          Device, compositor, DXVK/Wine, real HDR output/brightness and coexistence: NOT TESTED.
+          EOF
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      # Actions artifact only (repository ACL); never a public release or deployment.
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: odin3-hdr-wsi-lab-aarch64
+          path: ${{ steps.stage.outputs.dir }}
+          if-no-files-found: error
+          retention-days: 1
