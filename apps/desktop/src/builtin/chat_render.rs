@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn multiline_link_hit_uses_glyphs_not_the_nearest_caret() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let prefix = "中文🙂\n]";
             let text = format!("{prefix}https://example.invalid/x");
             let galley = ui.painter().layout_job(egui::text::LayoutJob::simple(
@@ -648,6 +648,7 @@ mod tests {
             assert_eq!(message_byte_at(&galley, right_half(row.glyphs.len() - 1)), Some(text.len() - 1));
             assert_eq!(message_byte_at(&galley, vec2(row.rect().right() + 20.0, y)), None);
         });
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -670,13 +671,14 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 if ui.ctx().current_pass_index() != 0 { return; }
                 if open { open_lightbox(ui.ctx(), "fixture".into(), None); }
                 show_lightbox(ui.ctx(), &theme);
                 assert!(!lightbox_open(ui.ctx()));
                 assert_eq!(ui.input(|i| i.key_pressed(Key::Escape)), !open);
             });
+            out.textures_delta.clear();
         }
     }
 
