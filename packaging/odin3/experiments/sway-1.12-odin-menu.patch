@@ -126,7 +126,7 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/odin_menu.c
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,436 @@
 +// One in-process, surface-bound navigation channel. No text, keycodes or
 +// modifiers on the wire. No grab, new seat, activation or focus transition.
 +#include <limits.h>
@@ -140,6 +140,7 @@ new file mode 100644
 +#include <wlr/types/wlr_keyboard.h>
 +#include <wlr/types/wlr_xdg_shell.h>
 +#include "aurora-odin-menu-v1-protocol.h"
++#include "log.h"
 +#include "sway/odin_menu.h"
 +#include "sway/input/cursor.h"
 +#include "sway/input/input-manager.h"
@@ -261,44 +262,67 @@ new file mode 100644
 +	return true;
 +}
 +
-+static bool eligible(struct navigation *nav) {
++// A NULL result admits this menu. Mapping and routing check the same
++// predicates silently; only the first authenticated acquire logs a refusal.
++static const char *ineligible(struct navigation *nav) {
 +	struct sway_seat *seat = nav->seat;
-+	if (server.session_lock.lock || wl_list_length(&server.input->seats) != 1 ||
-+			seat->focused_layer || seat->has_exclusive_layer ||
-+			seat->cursor->active_constraint || wlr_seat_keyboard_has_grab(seat->wlr_seat) ||
-+			(seat->im_relay.input_method && seat->im_relay.input_method->keyboard_grab) ||
-+			!nav->game || seat->wlr_seat->keyboard_state.focused_surface != nav->game) {
-+		return false;
++	if (server.session_lock.lock || wl_list_length(&server.input->seats) != 1) {
++		return "seat";
++	}
++	if (seat->focused_layer || seat->has_exclusive_layer) {
++		return "focused_layer";
++	}
++	if (seat->cursor->active_constraint) {
++		return "pointer_constraint";
++	}
++	if (wlr_seat_keyboard_has_grab(seat->wlr_seat)) {
++		return "grab";
++	}
++	if (seat->im_relay.input_method && seat->im_relay.input_method->keyboard_grab) {
++		return "ime_grab";
++	}
++	if (!nav->game || seat->wlr_seat->keyboard_state.focused_surface != nav->game) {
++		return "focused_surface";
 +	}
 +	struct sway_container *con = seat_get_focused_container(seat);
-+	if (!con || !con->view || con->view->type != SWAY_VIEW_XDG_SHELL ||
-+			con->view->surface != nav->game || !nav->game->mapped ||
-+			!con->view->wlr_xdg_toplevel->current.activated ||
-+			con->view->pid != nav->pid || peer(wl_resource_get_client(
-+			nav->game->resource)) != nav->pid ||
-+			con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++	if (!con || !con->view || con->view->type != SWAY_VIEW_XDG_SHELL) {
++		return "game_role";
++	}
++	if (con->view->surface != nav->game || !nav->game->mapped) {
++		return "game_surface";
++	}
++	if (!con->view->wlr_xdg_toplevel->current.activated) {
++		return "activated";
++	}
++	if (con->view->pid != nav->pid || peer(wl_resource_get_client(
++			nav->game->resource)) != nav->pid) {
++		return "game_peer";
++	}
++	if (con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE ||
 +			con->current.fullscreen_mode != FULLSCREEN_WORKSPACE) {
-+		return false;
++		return "fullscreen";
 +	}
 +	struct sway_workspace *ws = con->pending.workspace;
 +	struct wlr_layer_surface_v1 *ls = nav->layer->layer_surface;
 +	if (!ws || ws->fullscreen != con || ws->layout != L_STACKED ||
-+			strcmp(ws->name, "1") || !ws->output || ws->output != nav->layer->output ||
-+			ls->current.layer != ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ||
++			strcmp(ws->name, "1") || !ws->output || ws->output != nav->layer->output) {
++		return "layout";
++	}
++	if (ls->current.layer != ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ||
 +			ls->current.anchor != 15 || ls->current.exclusive_zone != -1 ||
 +			!ls->namespace || strcmp(ls->namespace, "aurora-game-menu")) {
-+		return false;
++		return "menu_layer";
 +	}
 +	struct sway_layer_surface *other;
 +	wl_list_for_each(other, &ws->output->layer_surfaces, link) {
 +		if (other != nav->layer && other->layer_surface->surface->mapped &&
 +				other->layer_surface->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) {
-+			return false;
++			return "overlay";
 +		}
 +	}
 +	struct views views = { .nav = nav };
 +	workspace_for_each_container(ws, check_view, &views);
-+	return views.launcher == 1 && views.game == 1 && !views.other;
++	return views.launcher == 1 && views.game == 1 && !views.other ? NULL : "views";
 +}
 +
 +static void finish(struct navigation *nav, bool revoke) {
@@ -342,7 +366,7 @@ new file mode 100644
 +	if (!active) {
 +		return;
 +	}
-+	if (!eligible(active) || (active->layer == layer &&
++	if (ineligible(active) || (active->layer == layer &&
 +			(layer->layer_surface->current.keyboard_interactive !=
 +			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE ||
 +			!odin_menu_trusted(wl_resource_get_client(active->resource)) ||
@@ -381,7 +405,7 @@ new file mode 100644
 +		finish(active, true);
 +		return false;
 +	}
-+	if (!active->revoked && (!eligible(active) || (active->mapped &&
++	if (!active->revoked && (ineligible(active) || (active->mapped &&
 +			active->layer->layer_surface->current.keyboard_interactive !=
 +			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE))) {
 +		revoke_menu();
@@ -439,13 +463,29 @@ new file mode 100644
 +	struct navigation *nav = wl_resource_get_user_data(resource);
 +	struct wlr_layer_surface_v1 *ls = wlr_layer_surface_v1_try_from_wlr_surface(
 +		wlr_surface_from_resource(surface));
-+	if (nav->used || active || !odin_menu_trusted(client) ||
-+			wl_resource_get_client(surface) != client || !ls || !ls->data ||
-+			!ls->initialized || ls->surface->mapped ||
-+			ls->current.keyboard_interactive !=
-+			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE ||
-+			!app || pid <= 1 || pid > INT_MAX || !server.input ||
-+			wl_list_length(&server.input->seats) != 1) {
++	const char *reason = NULL;
++	if (nav->used || active || !odin_menu_trusted(client)) {
++		goto deny;
++	}
++	if (wl_resource_get_client(surface) != client || !ls || !ls->data) {
++		reason = "layer_role";
++		goto deny;
++	}
++	if (!ls->initialized || ls->surface->mapped) {
++		reason = "layer_state";
++		goto deny;
++	}
++	if (ls->current.keyboard_interactive !=
++			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
++		reason = "interactivity";
++		goto deny;
++	}
++	if (!app || pid <= 1 || pid > INT_MAX) {
++		reason = "request";
++		goto deny;
++	}
++	if (!server.input || wl_list_length(&server.input->seats) != 1) {
++		reason = "seat";
 +		goto deny;
 +	}
 +	nav->layer = ls->data;
@@ -454,8 +494,20 @@ new file mode 100644
 +	nav->app = app;
 +	nav->seat = wl_container_of(server.input->seats.next, nav->seat, link);
 +	nav->game = nav->seat->wlr_seat->keyboard_state.focused_surface;
-+	if (nav->pid == nav->owner || !eligible(nav) || !all_up(nav->seat) ||
-+			!in_scope(nav)) {
++	if (nav->pid == nav->owner) {
++		reason = "owner";
++		goto deny;
++	}
++	reason = ineligible(nav);
++	if (reason) {
++		goto deny;
++	}
++	if (!all_up(nav->seat)) {
++		reason = "held";
++		goto deny;
++	}
++	if (!in_scope(nav)) {
++		reason = "scope";
 +		goto deny;
 +	}
 +	nav->focus.notify = lose_focus;
@@ -468,6 +520,9 @@ new file mode 100644
 +	return;
 +deny:
 +	nav->used = true;
++	if (reason) {
++		sway_log(SWAY_ERROR, "odin-menu: acquire denied (%s)", reason);
++	}
 +	aurora_odin_menu_v1_send_denied(resource);
 +}
 +
