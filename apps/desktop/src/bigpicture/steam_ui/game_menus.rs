@@ -1318,6 +1318,28 @@ pub(crate) fn draw_gear_menu(
 
     let exact_core_aperture = side.is_some();
     let row_id = |row: &GearMenuRowSpec, idx| gear_rendered_row_id(model, view, row, idx);
+    let viewport = modal_chrome.content_rect;
+    let body_clip = viewport.intersect(bounds);
+    // A preselected row on first layout (e.g. restoring Manage) may be past
+    // the native three-row aperture. Set its initial scroll before hit-testing
+    // and painting. On subsequent frames a clipped A still only reveals the row.
+    if exact_core_aperture && body_clip.height() >= row_h && state.pending_dir.is_none()
+        && let Some(focused) = state.focus.current.filter(|id| !state.focus.exists(*id))
+        && let Some(idx) = rows.iter().enumerate().position(|(i, row)| row_id(row, i) == focused)
+    {
+        let top = current.gaps[..idx].iter().fold(0.0, |y, &gap| {
+            y + row_h + if gap { list.gap } else { 0.0 }
+        });
+        let min_scroll = (top + row_h - body_clip.height()).max(0.0).min(top);
+        let old_scroll = if state.scroll.pos.is_finite() { state.scroll.pos } else { 0.0 };
+        let scroll = old_scroll.clamp(min_scroll, top);
+        if scroll != state.scroll.pos {
+            state.scroll.pos = scroll;
+            state.scroll.target = scroll;
+        }
+    }
+
+
     // Discard this frame's pad edge if the displayed selection has gone away,
     // before begin_drawer can step from its old geometry to another live row.
     let collection_selection_retired = gear_collection_selection_retired(model, view, state.focus.current, rows);
@@ -1328,8 +1350,6 @@ pub(crate) fn draw_gear_menu(
         state.focus.take_press();
         state.focus.current = rows.first().map(|row| row_id(row, 0));
     }
-    let viewport = modal_chrome.content_rect;
-    let body_clip = viewport.intersect(bounds);
     let body_ui = menu::clipped_child(ui, viewport, body_clip);
     let scroll_pos = if state.scroll.pos.is_finite() {
         state.scroll.pos
@@ -1475,7 +1495,9 @@ pub(crate) fn draw_gear_menu(
             nav.row(tool_ink, &body_ui, id, rect, body_clip, action, hit.focused && !hit.activated);
         }
 
-        if hit.activated {
+        // Focus consumes A and requests reveal even for a fully clipped row.
+        // Keep the row registered for scrolling, but do not dispatch an unseen action.
+        if hit.activated && rect.intersect(body_clip).is_positive() {
             match row.key {
                 "play_ready" if model.gap6_keyboard_play == Some(true) && model.installed && !model.is_soundtrack => {
                     emitted_action = Some(GameGearAction::PlayReadyCopy(model.app_id));
@@ -2168,6 +2190,77 @@ fn properties_dropdown_choice_deliberate(
     ready && !moved && (controller == Some(idx) || pointer == Some(idx))
 }
 
+// Own exactly the parent paint range, never its widgets, input handlers or live callbacks.
+// Only an actual opener records a scene; a scope/viewport break retires it.
+#[derive(Clone)]
+struct PropertiesParentInk {
+    scope: PropertiesDropdownScope,
+    frame: u64,
+    view: Rect,
+    clip: Rect,
+    scale: f32,
+    ppp: f32,
+    layer: egui::LayerId,
+    viewport: egui::ViewportId,
+    ink: std::sync::Arc<[egui::epaint::ClippedShape]>,
+}
+
+fn parent_ink_key() -> Id { Id::unique("properties-sheet-passive-parent") }
+
+fn capture_parent_ink(ui: &Ui, scope: Option<PropertiesDropdownScope>, first: usize, view: Rect, scale: f32) {
+    let ctx = ui.ctx();
+    if scope.is_none() {
+        ctx.data_mut(|d| d.remove::<PropertiesParentInk>(parent_ink_key()));
+        return;
+    }
+    let (frame, clip, ppp, layer, viewport) =
+        (ctx.cumulative_frame_nr(), ui.clip_rect(), ctx.pixels_per_point(), ui.layer_id(), ctx.viewport_id());
+    let ink = scope.and_then(|scope| ctx.graphics(|graphics| {
+        let list = graphics.get(layer)?;
+        let count = list.next_idx().0.checked_sub(first)?;
+        if count == 0 || count > 4096 { return None; }
+        Some(PropertiesParentInk {
+            scope, frame, view, clip, scale, ppp, layer, viewport,
+            ink: list.all_entries().skip(first).take(count).cloned().collect::<Vec<_>>().into(),
+        })
+    }));
+    ctx.data_mut(|d| {
+        if let Some(ink) = ink { d.insert_temp(parent_ink_key(), ink); }
+        else { d.remove::<PropertiesParentInk>(parent_ink_key()); }
+    });
+}
+
+fn replay_parent_ink(ui: &Ui, live: Option<PropertiesDropdownScope>, view: Rect, scale: f32) -> bool {
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let Some(mut ink) = ctx.data(|d| d.get_temp::<PropertiesParentInk>(parent_ink_key())) else { return false };
+    if Some(ink.scope) != live || !performance_contiguous(ink.frame, frame)
+        || ink.view != view || ink.clip != ui.clip_rect() || ink.scale != scale
+        || ink.ppp != ctx.pixels_per_point() || ink.layer != ui.layer_id() || ink.viewport != ctx.viewport_id()
+    { return false; }
+    fn safe(shape: &egui::Shape, live: &impl Fn(egui::TextureId) -> bool) -> bool {
+        match shape {
+            egui::Shape::Callback(_) => false,
+            egui::Shape::Vec(v) => v.iter().all(|s| safe(s, live)),
+            egui::Shape::Mesh(m) => live(m.texture_id),
+            egui::Shape::Rect(r) if r.brush.is_some() => false,
+            _ => true,
+        }
+    }
+    let manager = ctx.tex_manager();
+    let textures = manager.read();
+    let live_texture = |id| matches!(id, egui::TextureId::Managed(_)) && textures.meta(id).is_some();
+    let visible: Vec<_> = ink.ink.iter().filter(|e| safe(&e.shape, &live_texture)).collect();
+    drop(textures);
+    for entry in visible {
+        let clip = entry.clip_rect.intersect(view).intersect(ui.clip_rect());
+        if clip.is_positive() { ui.painter().with_clip_rect(clip).add(entry.shape.clone()); }
+    }
+    ink.frame = frame;
+    ctx.data_mut(|d| d.insert_temp(parent_ink_key(), ink));
+    true
+}
+
 fn properties_dropdown_key() -> Id {
     Id::unique("properties-dropdown-current-visit")
 }
@@ -2185,8 +2278,13 @@ fn live_properties_dropdown_scope(
             tab: bp.manage.property_tab })
 }
 
+fn compat_picker_block(eligible: bool, busy: bool) -> Option<&'static str> {
+    if !eligible { Some(t!("Unavailable")) }
+    else if busy { Some(t!("Busy")) } else { None }
+}
+
 fn resolution_choices(current: Option<&str>) -> Vec<&str> {
-    let mut choices = vec!["Default", "Native", "800x600", "960x540", "1280x720", "1280x800", "1600x900", "1920x1080", "2560x1440", "3840x2160"];
+    let mut choices = vec!["Default", "Native", "640x360", "800x450", "800x600", "960x540", "1024x576", "1280x720", "1280x800", "1600x900", "1920x1080", "2560x1440", "3840x2160"];
     if let Some(mode) = current && !choices.contains(&mode) { choices.push(mode); }
     choices
 }
@@ -3431,6 +3529,8 @@ fn paint_steam_play_compatibility_rows(
     opener: Id,
     all_key: Id,
     tool_summary: &str,
+    blocked: Option<&str>,
+    read_only_navigation: bool,
     show_all: bool,
     odin_body: bool,
     row_h: f32,
@@ -3442,6 +3542,41 @@ fn paint_steam_play_compatibility_rows(
     let select_label = i18n::steam_loc_or("#AppProperties_Compat_SelectTool", "Select compatibility tool");
     let show_all_label = i18n::steam_loc_or("#Settings_SteamPlay_ShowAll", t!("Show all compatibility tools"));
     let mut out = SteamPlayCompatOutcome::default();
+
+    // A busy or unauthorized route has no input targets. An otherwise eligible
+    // platform without a compatibility writer still offers navigable status
+    // rows, with no pointer hit target or action. A is consumed, never forwarded.
+    if let Some(reason) = blocked {
+        if odin_body {
+            y = paint_properties_subheading(ui, clip, left, y, width, &heading_label, card_sub_h, s);
+            for (id, label, h, gap) in [(opener, &select_label, card_detail_h, card_gap), (all_key, &show_all_label, card_single_h, 0.0)] {
+                let rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                if read_only_navigation {
+                    let hit = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+                    record_qa_focus_label(id, rect, clip, hit.focused, label);
+                }
+                paint_properties_card_info(ui, rect, clip, label, reason, s);
+                y += h + gap;
+            }
+            y += 14.0 * s;
+        } else {
+            let p = ui.painter().with_clip_rect(clip);
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(&p, hdr, &heading_label, s);
+            y = hdr.bottom() + 4.0 * s;
+            for (id, label) in [(opener, &select_label), (all_key, &show_all_label)] {
+                let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                if read_only_navigation {
+                    let hit = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+                    record_qa_focus_label(id, rect, clip, hit.focused, label);
+                }
+                primitives::sp_row_info(&p, rect, label, reason, s);
+                y += row_h;
+            }
+            y += 12.0 * s;
+        }
+        return (y, out);
+    }
 
     if odin_body {
         y = paint_properties_subheading(ui, clip, left, y, width, &heading_label, card_sub_h, s);
@@ -4178,19 +4313,33 @@ fn draw_properties_inner(
         bp.manage.property_tab = GamePropertiesTab::Dlc;
     }
 
-    #[cfg(target_os = "linux")]
-    let gap5_enabled = bp.is_steam_skin() && !bp.in_game() && primitives::rect_is_finite(orig_view)
-        && !f.app.demo && id != 0 && f.app.state.steam_id != 0
-        && owned.as_ref().is_some_and(|app| !app.is_dlc());
-    #[cfg(target_os = "linux")]
+    let compat_block = compat_picker_block(
+        dropdown_owner.is_some_and(|owner| owner == f.app.state.steam_id)
+            && primitives::rect_is_finite(orig_view) && property_view_clear(bp, ui, id, has_inline_confirm),
+        op_busy || running || launch_pending || f.app.state.launching == Some(id),
+    );
     let all_key = Id::unique(("w194-compat-all", f.app.state.steam_id, id));
+    let compat_opener = Id::unique(("bp-manage-compat-tool", id));
+    // If eligibility changes while a body row was focused, quarantine its input
+    // and return to the current rail before another row can consume the edge.
+    let stale_compat_row = |key| key == compat_opener || key == all_key
+        || (!super::super::is_bar_id(key)
+            && !GamePropertiesTab::ROUTES.iter().any(|tab| tab.id() == key));
+    let compat_focus_retired = compat_block.is_some()
+        && bp.manage.property_tab == GamePropertiesTab::Compatibility
+        && (bp.focus.current.is_some_and(stale_compat_row)
+            || bp.focus.direction_source_id().is_some_and(stale_compat_row));
+    if compat_focus_retired {
+        bp.focus.current = Some(GamePropertiesTab::Compatibility.id());
+        bp.focus.take_press();
+        bp.focus.set_first_page_entry(false);
+    }
     #[cfg(target_os = "linux")]
     if let Some(mut sheet) = bp.manage.gap5_tools.take() {
-        let valid = gap5_enabled && sheet.id == id && sheet.owner == f.app.state.steam_id
+        let valid = compat_block.is_none() && sheet.id == id && sheet.owner == f.app.state.steam_id
             && sheet.path.as_deref() == installed.as_ref().map(|g| g.install_dir.as_path())
             && bp.manage.property_tab == GamePropertiesTab::Compatibility
-            && !has_inline_confirm && bp.manage.launch.is_none() && !op_busy && !running
-            && f.app.state.launching != Some(id);
+            && replay_parent_ink(ui, live_scope, orig_view, orig_s);
         if valid && let Some(app) = owned.as_ref() {
             let mut labels: Vec<_> = sheet.options.iter().map(|(_,label)| label.as_str()).collect();
             labels.push(t!("Cancel"));
@@ -4237,12 +4386,19 @@ fn draw_properties_inner(
                 }
                 _ => {}
             }
+            refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
+            bp.focus.current = Some(compat_opener);
+            bp.focus.moved = true;
+            ui.ctx().request_repaint();
+            return orig_view.height();
         }
-        refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
-        bp.focus.current = Some(Id::unique(("bp-manage-compat-tool",id)));
-        bp.focus.moved = true;
+        // The former sheet no longer belongs to this active route. Draw the
+        // current parent, instead of targeting a blocked or foreign opener.
+        bp.focus.current = Some(bp.manage.property_tab.id());
+        bp.focus.take_press();
+        bp.focus.set_first_page_entry(false);
+        retired_dropdown = true;
         ui.ctx().request_repaint();
-        return orig_view.height();
     }
 
     // A Properties chooser survives only its exact visible owner/app/visit/tab.
@@ -4260,10 +4416,17 @@ fn draw_properties_inner(
 
     // If a verified dropdown is open, paint passive background chrome and
     // route exclusive gamepad focus into the existing shared overlay renderer.
+    if dropdown_session.is_some() && !replay_parent_ink(ui, live_scope, orig_view, orig_s) {
+        // A resized/replaced parent can't authorize replay: close without applying.
+        retire_properties_dropdown(ui.ctx());
+        dropdown_session = None;
+        retired_dropdown = true;
+        bp.focus.take_press();
+        bp.focus.current = Some(bp.manage.property_tab.id());
+        ui.ctx().request_repaint();
+    }
     if let Some(mut sheet) = dropdown_session {
         let dd_kind = sheet.kind;
-        ui.painter()
-            .rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
         let resolution_cfg = (dd_kind == PropertiesDropdownKind::Resolution).then(|| client::runtime_config::get(id));
         let resolution_value = resolution_cfg.as_ref().and_then(|cfg| cfg.resolution_override.as_deref());
         let choices = if resolution_cfg.is_some() { resolution_choices(resolution_value) } else { Vec::new() };
@@ -4461,9 +4624,10 @@ fn draw_properties_inner(
         chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
     );
     let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, tabs,
-        controller_handoff || focus_rebased || retired_dropdown || has_inline_confirm
+        controller_handoff || focus_rebased || retired_dropdown || compat_focus_retired || has_inline_confirm
             || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
     bp.focus.set_first_page_entry(enter_body);
+    let parent_first = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |l| l.next_idx().0));
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
         ui,
@@ -5359,8 +5523,7 @@ fn draw_properties_inner(
             #[cfg(target_os = "linux")]
             {
                 let show_all = ui.ctx().data(|d| d.get_temp::<bool>(all_key)).unwrap_or(false);
-                let busy = op_busy || running || f.app.state.launching == Some(id);
-                let summary = if gap5_enabled && let Some(app) = owned.as_ref() {
+                let summary = if compat_block.is_none() && let Some(app) = owned.as_ref() {
                     cached_steam_compat_tool_summary(
                         ui, bp, f.app.state.steam_id, id, installed.as_ref(), app,
                     )
@@ -5377,6 +5540,8 @@ fn draw_properties_inner(
                     opener,
                     all_key,
                     &summary,
+                    compat_block,
+                    false,
                     show_all,
                     odin_body,
                     row_h,
@@ -5385,8 +5550,7 @@ fn draw_properties_inner(
                 );
                 y = next_y;
                 if outcome.open_tool_picker
-                    && gap5_enabled
-                    && !busy
+                    && compat_block.is_none()
                     && let Some(app) = owned.as_ref()
                 {
                     refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
@@ -5407,7 +5571,6 @@ fn draw_properties_inner(
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let all_key = Id::unique(("w194-compat-all", f.app.state.steam_id, id));
                 let show_all = ui.ctx().data(|d| d.get_temp::<bool>(all_key)).unwrap_or(false);
                 let (next_y, outcome) = paint_steam_play_compatibility_rows(
                     ui,
@@ -5419,6 +5582,8 @@ fn draw_properties_inner(
                     opener,
                     all_key,
                     t!("Automatic"),
+                    compat_block.or(Some(t!("Unavailable"))),
+                    compat_block.is_none(),
                     show_all,
                     odin_body,
                     row_h,
@@ -5426,10 +5591,9 @@ fn draw_properties_inner(
                     s,
                 );
                 y = next_y;
-                if outcome.toggled_show_all {
-                    ui.ctx().data_mut(|d| d.insert_temp(all_key, !show_all));
-                    ui.ctx().request_repaint();
-                }
+                // This platform provides read-only navigation; there is no tool
+                // picker or preference writer behind either status row.
+                debug_assert_eq!(outcome, SteamPlayCompatOutcome::default());
             }
         }
         GamePropertiesTab::Updates => {
@@ -7124,6 +7288,12 @@ fn draw_properties_inner(
     let new_sheet = active_dropdown.and_then(|kind| {
         PropertiesDropdownSession::new(live_scope?, kind, frame)
     });
+    #[cfg(target_os = "linux")]
+    let compat_open = bp.manage.gap5_tools.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let compat_open = false;
+    capture_parent_ink(ui, live_scope.filter(|_| new_sheet.is_some() || compat_open),
+        parent_first, orig_view, orig_s);
     drawn.dropdown = new_sheet.is_some();
     ui.ctx().data_mut(|d| {
         if let Some(sheet) = new_sheet {
@@ -7303,6 +7473,21 @@ mod tests {
             scene.enter(compat, false, installed);
             scene.down_and_back(compat, tool);
             scene.enter(compat, true, installed);
+            scene.back_to(compat);
+
+            // A real title becoming busy removes both rows without replaying A.
+            // Simulate the existing queue predicate in the isolated demo client;
+            // no download is started. Clearing busy permits a fresh rail entry.
+            scene.enter(compat, false, installed);
+            scene.app.state.download_queue.push(id);
+            scene.frame(None, true, 0);
+            scene.at(compat, Place::Bar);
+            assert!(!scene.bp.focus.exists(tool) && !scene.bp.focus.exists(all));
+            #[cfg(target_os = "linux")]
+            assert!(scene.bp.manage.gap5_tools.is_none());
+            scene.app.state.download_queue.retain(|&queued| queued != id);
+            scene.frame(None, false, 0);
+            assert_eq!(scene.enter(compat, false, installed), tool);
             scene.back_to(compat);
 
             // First input after LB/RB: these are real tab switches, not direct assignments.
@@ -8470,6 +8655,104 @@ mod tests {
         assert_eq!(dispatch, vec![(7, game.app_id, game.install_dir)]);
     }
 
+    #[test]
+    fn w05_properties_resolution_supported_low_modes_roundtrip_without_fabricating_current() {
+        let choices = resolution_choices(None);
+        assert_eq!(&choices[..2], &["Default", "Native"]);
+        for mode in ["640x360", "800x450", "1024x576"] {
+            assert_eq!(resolution_choices(Some(mode)), choices);
+            assert_eq!(choices.iter().filter(|&&v| v == mode).count(), 1);
+        }
+        assert_eq!(resolution_choices(Some("1680x1050")).last(), Some(&"1680x1050"));
+    }
+
+    #[test]
+    fn w05_properties_compatibility_blocked_rows_have_no_input_target() {
+        assert_eq!(compat_picker_block(true, false), None);
+        for (eligible, busy, reason) in [(true, true, t!("Busy")),
+            (false, true, t!("Unavailable")), (false, false, t!("Unavailable"))] {
+            assert_eq!(compat_picker_block(eligible, busy), Some(reason));
+            for wide in [false, true] {
+                let ctx = egui::Context::default();
+                let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 550.0));
+                let a = Id::unique("w05-compat-select");
+                let b = Id::unique("w05-compat-show-all");
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                    let mut f = Focus::default();
+                    f.begin(ui, None, false);
+                    let (_, action) = paint_steam_play_compatibility_rows(ui, &mut f, viewport,
+                        10.0, 12.0, 700.0, a, b, "NEVER-ACTIVE", Some(reason), false, false, wide,
+                        48.0, (45.0, 62.0, 35.0, 5.0), 1.0);
+                    assert!(!action.open_tool_picker && !action.toggled_show_all);
+                    assert!(!f.exists(a) && !f.exists(b));
+                });
+                out.textures_delta.clear();
+                let labels = collect_text_strings(&out.shapes);
+                assert!(labels.iter().any(|label| label == reason));
+                assert!(!labels.iter().any(|label| label == "NEVER-ACTIVE"));
+            }
+        }
+    }
+
+    #[test]
+    fn w05_properties_compatibility_readonly_navigation_never_dispatches() {
+        for wide in [false, true] {
+            let ctx = egui::Context::default();
+            let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 550.0));
+            let a = Id::unique("w05-compat-readonly-select");
+            let b = Id::unique("w05-compat-readonly-show-all");
+            let mut focus = Focus::default();
+            for (selected, press) in [(a, false), (a, true), (b, true)] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                    focus.current = Some(selected);
+                    focus.begin(ui, None, press);
+                    let (_, action) = paint_steam_play_compatibility_rows(ui, &mut focus, viewport,
+                        10.0, 12.0, 700.0, a, b, "NEVER-ACTIVE", Some(t!("Unavailable")),
+                        true, false, wide, 48.0, (45.0, 62.0, 35.0, 5.0), 1.0);
+                    assert_eq!(action, SteamPlayCompatOutcome::default());
+                    assert!(focus.exists(a) && focus.exists(b));
+                    assert_eq!(focus.current, Some(selected));
+                    assert_eq!(focus.current_place(), Some(Place::Page));
+                    assert!(ui.ctx().read_response(a).is_none() && ui.ctx().read_response(b).is_none());
+                    assert!(!focus.take_press(), "read-only A must not reach another action");
+                });
+                out.textures_delta.clear();
+                let labels = collect_text_strings(&out.shapes);
+                assert!(labels.iter().any(|label| label == t!("Unavailable")));
+                assert!(!labels.iter().any(|label| label == "NEVER-ACTIVE"));
+            }
+        }
+    }
+
+    #[test]
+    fn w05_properties_parent_replay_matches_real_ink_and_refuses_stale_scope() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let raw = || egui::RawInput { screen_rect: Some(view), ..Default::default() };
+        let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: 9, tab: GamePropertiesTab::General };
+        ctx.run_ui(raw(), |ui| {
+            let layer = ui.layer_id();
+            let first = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+            for (y, label) in [(25.0, "rail-42"), (60.0, "body-42")] {
+                ui.painter().text(pos2(40.0, y), Align2::LEFT_TOP, label, egui::FontId::proportional(16.0), egui::Color32::WHITE);
+            }
+            capture_parent_ink(ui, Some(scope), first, view, 1.0);
+        }).textures_delta.clear();
+        let mut out = ctx.run_ui(raw(), |ui| {
+            for stale in [PropertiesDropdownScope { app: 43, ..scope }, PropertiesDropdownScope { owner: 8, ..scope },
+                PropertiesDropdownScope { visit: 10, ..scope }, PropertiesDropdownScope { tab: GamePropertiesTab::Compatibility, ..scope }] {
+                assert!(!replay_parent_ink(ui, Some(stale), view, 1.0));
+            }
+            assert!(!replay_parent_ink(ui, Some(scope), view, 1.25));
+            assert!(replay_parent_ink(ui, Some(scope), view, 1.0));
+        });
+        out.textures_delta.clear();
+        let labels = collect_text_strings(&out.shapes);
+        for label in ["rail-42", "body-42"] { assert_eq!(labels.iter().filter(|v| v.as_str()==label).count(), 1); }
+        ctx.run_ui(raw(), |_| {}).textures_delta.clear();
+        ctx.run_ui(raw(), |ui| assert!(!replay_parent_ink(ui, Some(scope), view, 1.0))).textures_delta.clear();
+    }
+
     fn collect_text_strings(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
         fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
@@ -8669,6 +8952,87 @@ mod tests {
             else { assert_eq!(action,(Some(GameGearAction::PlayReadyCopy(model.app_id)),true)); }
         }
         assert!(state.handle_press(Press::B,2.0));
+    }
+
+    #[test]
+    fn gear_fully_clipped_properties_press_reveals_without_activating() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let model = sample_game_gear_model(false, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 230.0));
+        let row = gear_row_id(model.app_id, GearMenuView::Root, "properties", 0);
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        state.focus.current = Some(row);
+
+        let frame = |state: &mut GameGearMenuState, now| {
+            let mut result = (None, false);
+            let mut visible = false;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                result = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
+                visible = ui.ctx().read_response(row).is_some();
+            }).textures_delta.clear();
+            (result, visible)
+        };
+
+        assert!(!state.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut state, 2.0), ((None, false), false));
+        assert_eq!(state.focus.current, Some(row));
+        assert!(state.scroll.target > 0.0);
+
+        state.scroll.pos = state.scroll.target;
+        assert!(!state.handle_press(Press::A, 2.1));
+        assert_eq!(frame(&mut state, 2.1), (
+            (Some(GameGearAction::OpenProperties(model.app_id, GamePropertiesTab::General)), true),
+            true,
+        ));
+    }
+
+    #[test]
+    fn gear_manage_lays_out_restored_controller_before_hit_testing_and_keeps_scroll_safety() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let model = sample_game_gear_model(false, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
+        let origin = gear_row_id(model.app_id, GearMenuView::Root, "manage", 0);
+        let controller = gear_row_id(model.app_id, GearMenuView::Manage, "controller", 0);
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        state.push_submenu(GearMenuView::Manage, origin);
+        state.focus.current = Some(controller);
+
+        let render = |state: &mut GameGearMenuState, now| {
+            let mut result = (None, false);
+            let mut hit_height = 0.0;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                result = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
+                // read_response can fall back to the previous pass after clipping.
+                hit_height = ui.ctx().viewport(|v| v.this_pass.widgets.get(controller)
+                    .map_or(0.0, |r| r.interact_rect.height()));
+            }).textures_delta.clear();
+            (result, hit_height)
+        };
+
+        let (action, hit_height) = render(&mut state, 2.0);
+        assert_eq!(action, (None, false));
+        assert!(hit_height >= SpMetrics::FIELD_ROW_HEIGHT - 0.01);
+        assert!(state.scroll.pos > 0.0);
+        assert_eq!(state.focus.current, Some(controller));
+
+        // Once laid out, scrolling away from a selected row does not grant A
+        // permission to invoke it while clipped. The first edge only reveals it.
+        state.scroll.pos = 0.0;
+        state.scroll.target = 0.0;
+        assert!(!state.handle_press(Press::A, 2.1));
+        assert_eq!(render(&mut state, 2.1), ((None, false), 0.0));
+        assert!(state.scroll.target > 0.0);
+        state.scroll.pos = state.scroll.target;
+        assert!(!state.handle_press(Press::A, 2.2));
+        let (action, hit_height) = render(&mut state, 2.2);
+        assert_eq!(action, (Some(GameGearAction::OpenControllerLayout(model.app_id)), true));
+        assert!(hit_height > 0.0);
     }
 
     #[test]
@@ -11234,6 +11598,8 @@ mod tests {
                                 Id::unique("re8-compat-tool"),
                                 Id::unique("re8-compat-show-all"),
                                 &summary,
+                                None,
+                                false,
                                 true,
                                 true,
                                 58.0,
