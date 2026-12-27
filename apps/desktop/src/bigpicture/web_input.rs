@@ -460,7 +460,7 @@ impl WebInput {
         let mut active = !keys.is_empty();
         for press in keys.drain(..) {
             if matches!(press, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
-                drain_web_physical_events(ui.ctx());
+                osk::drain_closed_draft_edges(ui.ctx());
                 self.cancel();
                 ui.ctx().request_repaint();
                 return None;
@@ -468,7 +468,7 @@ impl WebInput {
             input.handle_press(press, false);
         }
         if !screen.is_finite() || !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
-            drain_web_physical_events(ui.ctx());
+            osk::drain_closed_draft_edges(ui.ctx());
             self.cancel();
             ui.ctx().request_repaint();
             return None;
@@ -489,39 +489,15 @@ impl WebInput {
         );
         draft.physical_preedit = plan.preedit_active;
         if plan.cancel {
-            drain_web_physical_events(ui.ctx());
+            osk::drain_closed_draft_edges(ui.ctx());
             self.cancel();
             ui.ctx().request_repaint();
             return None;
         }
         let physical_changed = !plan.edits.is_empty();
-        for edit in plan.edits {
-            match edit {
-                DirectEdit::InsertText(text) => {
-                    draft.osk.retire_for_physical_text();
-                    draft.replace(&text);
-                }
-                DirectEdit::Backspace => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::Backspace);
-                }
-                DirectEdit::ForwardDelete => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::ForwardDelete);
-                }
-                DirectEdit::Home => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::Home);
-                }
-                DirectEdit::End => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::End);
-                }
-                DirectEdit::SelectAll => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::SelectAll);
-                }
-            }
+        let physical_owner = physical_changed || plan.preedit_active;
+        if physical_owner {
+            draft.osk.reserve_physical_draft_frame(ui.ctx());
         }
         let composing_before_draw = draft.osk.composing();
         // Keep physical Key::Enter ONLY when Pinyin composition is active and an
@@ -542,6 +518,38 @@ impl WebInput {
         let input = web_shortcuts(input, composing_before_draw);
         let navigating = input.dir.is_some() || input.lt || input.l3;
         let mut actions = draft.draw(ui, screen, s, t, now, input);
+        // Draw first, so an actual Cancel release can outrank the proposed
+        // physical edit. No other overlay operation may share its frame.
+        if physical_owner && draft.osk.physical_draft_frame(ui.ctx()) && actions.is_empty() {
+            for edit in plan.edits {
+                match edit {
+                    DirectEdit::InsertText(text) => {
+                        draft.osk.retire_for_physical_text();
+                        draft.replace(&text);
+                    }
+                    DirectEdit::Backspace => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::Backspace);
+                    }
+                    DirectEdit::ForwardDelete => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::ForwardDelete);
+                    }
+                    DirectEdit::Home => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::Home);
+                    }
+                    DirectEdit::End => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::End);
+                    }
+                    DirectEdit::SelectAll => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::SelectAll);
+                    }
+                }
+            }
+        }
         // A shoulder shortcut and a tap on Done can both emit actions.
         // Deliver only an isolated confirmation, never a mixed edit.
         if plan.inhibit_submit || navigating || actions.len() > 1 {
@@ -555,6 +563,9 @@ impl WebInput {
             draft.expires = at + IDLE_TIMEOUT;
         }
         let result = self.apply(focus, &actions, Instant::now());
+        if !self.is_open() {
+            osk::drain_closed_draft_edges(ui.ctx());
+        }
         if let Some(draft) = &mut self.draft
             && draft.too_long
         {
@@ -567,30 +578,6 @@ impl WebInput {
         }
         result
     }
-}
-
-fn drain_web_physical_events(ctx: &egui::Context) {
-    ctx.input_mut(|i| {
-        i.events.retain(|e| {
-            !matches!(
-                e,
-                egui::Event::Text(_)
-                    | egui::Event::Ime(_)
-                    | egui::Event::Paste(_)
-                    | egui::Event::Copy
-                    | egui::Event::Cut
-                    | egui::Event::Key {
-                        key: egui::Key::Enter
-                            | egui::Key::Escape
-                            | egui::Key::Backspace
-                            | egui::Key::Delete
-                            | egui::Key::Home
-                            | egui::Key::End,
-                        ..
-                    }
-            )
-        });
-    });
 }
 
 fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
@@ -892,6 +879,21 @@ mod tests {
             assert!(!editor.open(id, &request()));
             assert!(editor.apply(Some(id), &[Submit], at).is_none());
         }
+    }
+
+    #[test]
+    fn w12_physical_edit_does_not_share_frame_with_overlay_pad_or_done() {
+        let mut pad = Pad::default();
+        assert!(pad.editor.open(1, &json!({"type":"keyboard","secret":false,"value":""})));
+        assert!(pad.frame(&[], true).is_none());
+        assert!(pad.frame_with_events(
+            &[Press::Y, Press::Rt],
+            true,
+            vec![egui::Event::Text("a".into())],
+        ).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().value, "a");
+        let done = pad.frame(&[Press::Rt], true).expect("separate submit");
+        assert_eq!(done.value, "a");
     }
 
     // Drive real OSK hit testing with synthetic D-pad presses, no hardware.
