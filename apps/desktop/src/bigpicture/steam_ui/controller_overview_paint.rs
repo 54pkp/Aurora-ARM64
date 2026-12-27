@@ -391,15 +391,18 @@ mod tests {
         let output = ctx.run_ui(raw(), |ui| {
             paint_overview_notes(ui.painter(), &layout, s, Some(" "), None);
         });
-        let count_strip = |output: &egui::FullOutput| {
-            output.shapes.iter().filter(|shape| {
+        let count_strip = |mut output: egui::FullOutput| {
+            let count = output.shapes.iter().filter(|shape| {
                 matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == COMMUNITY_STRIP)
-            }).count()
+            }).count();
+            // This shape-only fixture has no renderer to apply the texture updates.
+            output.textures_delta.clear();
+            count
         };
-        assert_eq!(count_strip(&output), 0);
+        assert_eq!(count_strip(output), 0);
         let output = ctx.run_ui(raw(), |ui| {
             paint_overview_notes(ui.painter(), &layout, s, Some("Community fixture"), None);
         });
-        assert_eq!(count_strip(&output), 1);
+        assert_eq!(count_strip(output), 1);
     }
 }
