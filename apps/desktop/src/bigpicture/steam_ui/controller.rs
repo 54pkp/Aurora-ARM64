@@ -51,8 +51,8 @@ pub(crate) struct ControllerQuickSummary {
     pub extended_buttons_enabled: bool,
     pub rear_bindings: [String; 4],
     pub gyro_mode: &'static str,
-    pub action_sets: [&'static str; 3],
-    pub active_action_set: usize,
+    pub action_sets: Vec<String>,
+    pub active_action_set: Option<usize>,
 }
 
 pub(crate) const OVERVIEW_PADDLES: [&str; 4] = ["L4", "R4", "L5", "R5"];
@@ -473,18 +473,18 @@ fn draw_overview_quick(
     let bg = egui::Color32::from_rgb(35, 38, 46);
     let field = egui::Color32::from_rgb(66, 69, 76);
     let right = left + width;
-    let pill_w = ((width - 2.0 * gap) / 3.0).min(124.0 * s);
-    let pills_left = left + (width - (3.0 * pill_w + 2.0 * gap)) / 2.0;
-    for (i, &name) in quick.action_sets.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(pills_left + i as f32 * (pill_w + gap), y), vec2(pill_w, pill_h));
-        if quick_control(ui, focus, clip, quick_id(model.app_id, "action-set-pill").with(i),
-            r, name, Some(t!("Active Action Set")), if i == quick.active_action_set {
-                egui::Color32::from_rgb(50, 55, 61)
-            } else { egui::Color32::TRANSPARENT }, true,
-            model.can_edit && pill_w >= paint::MIN_HIT_TARGET_PX, s)
-        {
-            intent.get_or_insert(Action::SelectActionSet(i));
-        }
+    // A single actual selection caption/Browse affordance works at narrow
+    // widths and never assumes exactly three action sets or a current index.
+    let chosen=quick.active_action_set.and_then(|i|quick.action_sets.get(i));
+    let caption=if let Some(chosen)=chosen {
+        format!("{}: {}",t!("Saved"),chosen)
+    }else if quick.action_sets.is_empty(){t!("Browse Action Sets").into()}
+    else {t!("Select Action Set").into()};
+    let r=Rect::from_min_size(pos2(left,y),vec2(width,pill_h));
+    if quick_control(ui,focus,clip,quick_id(model.app_id,"action-set-pill").with(0),r,&caption,
+        Some(t!("Active Action Set")),egui::Color32::from_rgb(50,55,61),true,
+        model.can_edit && width>=paint::MIN_HIT_TARGET_PX,s) {
+        intent.get_or_insert(Action::SelectActionSet(quick.active_action_set.unwrap_or(usize::MAX)));
     }
     y += pill_h + 12.0 * s;
 
@@ -931,7 +931,7 @@ mod tests {
             quick: Some(ControllerQuickSummary {
                 extended_buttons_enabled: true,
                 rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
-                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"], active_action_set: 2,
+                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(2),
             }),
         };
         for (point, expected) in [
@@ -988,7 +988,7 @@ mod tests {
             device_preset_label: None, observed: None, layout_name: "Fixture layout",
             can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
             quick: Some(ControllerQuickSummary { extended_buttons_enabled: true, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
-                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"], active_action_set: 0 }),
+                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0) }),
         };
         for (target, expected) in [
             (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, false))),
@@ -1023,7 +1023,7 @@ mod tests {
                 can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: enabled, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
-                    gyro_mode: "Off", action_sets: ["Default","Combat","Menu"], active_action_set: 0,
+                    gyro_mode: "Off", action_sets: ["Default","Combat","Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0),
                 }),
             };
             let ctx = egui::Context::default();

@@ -422,20 +422,7 @@ fn save_real_action_set(
     cfg.action_set_history.push(identity.clone());
     cfg.action_set_scope = Some(identity.clone());
     if !next.set(scope.game, cfg) { return false; }
-    // Refuse to overwrite a changed or unreadable on-disk store. Only a truly
-    // missing initial file may begin a new record.
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-            let Ok(raw) = std::fs::read_to_string(&path) else { return false; };
-            let Ok(disk) = serde_json::from_str::<GameControllerConfigStore>(&raw) else { return false; };
-            if disk != *store { return false; }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && store.games.is_empty() => {},
-        _ => return false,
-    }
-    if save_controller_config_to_path(&path, &next).is_err() {
-        return false;
-    }
+    if commit_controller_config_at(&path,&store,&next).is_err() {return false;}
     // Confirm both editor and the actual client runtime representation from
     // disk. The desired index is *not* a physical/native consumer ACK.
     if load_controller_config_from_path(&path) != next
@@ -458,28 +445,23 @@ fn controller_config_path() -> PathBuf {
     client::store::config_dir().join(CONTROLLER_CONFIG_FILENAME)
 }
 
-fn load_controller_config_from_path(path: &Path) -> GameControllerConfigStore {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return GameControllerConfigStore::default();
+fn read_controller_config_strict(path:&Path)->std::io::Result<GameControllerConfigStore> {
+    let bad=||std::io::Error::new(std::io::ErrorKind::InvalidData,"controller config unavailable or changed");
+    let meta=match std::fs::symlink_metadata(path) {
+        Ok(meta)=>meta,
+        Err(err) if err.kind()==std::io::ErrorKind::NotFound=>return Ok(GameControllerConfigStore::default()),
+        Err(err)=>return Err(err),
     };
-    if !meta.file_type().is_file() || meta.len() > MAX_CONTROLLER_CONFIG_BYTES as u64 {
-        return GameControllerConfigStore::default();
-    }
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<GameControllerConfigStore>(&raw).ok())
-        .filter(|s| s.schema_version == CONTROLLER_CONFIG_SCHEMA_VERSION)
-        .map(|mut s| {
-            s.games.remove(&0);
-            for cfg in s.games.values_mut() {
-                        cfg.radial_menu.normalized();
-                cfg.touch_menu.normalized();
-            }
-            s
-        })
-        .unwrap_or_default()
+    if !meta.file_type().is_file() || meta.len()>MAX_CONTROLLER_CONFIG_BYTES as u64 {return Err(bad());}
+    let raw=std::fs::read_to_string(path)?;
+    let mut store:GameControllerConfigStore=serde_json::from_str(&raw).map_err(|_|bad())?;
+    if store.schema_version!=CONTROLLER_CONFIG_SCHEMA_VERSION || store.games.contains_key(&0) {return Err(bad());}
+    for cfg in store.games.values_mut() { cfg.radial_menu.normalized(); cfg.touch_menu.normalized(); }
+    Ok(store)
 }
-
+fn load_controller_config_from_path(path:&Path)->GameControllerConfigStore {
+    read_controller_config_strict(path).unwrap_or_default()
+}
 fn save_controller_config_to_path(
     path: &Path,
     store: &GameControllerConfigStore,
@@ -505,6 +487,17 @@ fn save_controller_config_to_path(
     Ok(())
 }
 
+fn commit_controller_config_at(path:&Path,expected:&GameControllerConfigStore,next:&GameControllerConfigStore)->std::io::Result<()> {
+    if read_controller_config_strict(path)?!=*expected {
+        return Err(std::io::Error::other("Controller settings changed"));
+    }
+    save_controller_config_to_path(path,next)?;
+    if read_controller_config_strict(path)?!=*next {
+        return Err(std::io::Error::other("Controller settings readback differs"));
+    }
+    Ok(())
+}
+
 fn controller_config_store() -> &'static Mutex<GameControllerConfigStore> {
     static STORE: OnceLock<Mutex<GameControllerConfigStore>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(load_controller_config_from_path(&controller_config_path())))
@@ -517,19 +510,17 @@ fn controller_config(app_id: AppId) -> GameControllerConfig {
         .get(app_id)
 }
 
-fn update_controller_config(app_id: AppId, update: impl FnOnce(&mut GameControllerConfig)) {
-    let mut guard = controller_config_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut next = guard.clone();
-    let mut cfg = next.get(app_id);
-    update(&mut cfg);
-    if next.set(app_id, cfg) {
-        match save_controller_config_to_path(&controller_config_path(), &next) {
-            Ok(()) => *guard = next,
-            Err(err) => tracing::warn!(kind = ?err.kind(), "controller settings were not saved"),
-        }
+fn update_controller_config(app_id:AppId,expected:&GameControllerConfig,
+    update:impl FnOnce(&mut GameControllerConfig))->bool {
+    let mut guard=controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
+    if app_id==0 || &guard.get(app_id)!=expected {return false;}
+    let mut next=guard.clone();
+    let mut cfg=expected.clone(); update(&mut cfg);
+    if !next.set(app_id,cfg) || commit_controller_config_at(&controller_config_path(),&guard,&next).is_err() {
+        return false;
     }
+    *guard=next;
+    true
 }
 
 // Each operation always advances for a valid game. The settings API returns
@@ -1315,9 +1306,8 @@ fn save_r5(app_id: AppId, program: Option<R5Program>) -> bool {
     let mut guard = controller_config_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    save_r5_to(&mut guard, app_id, program, |s| {
-        save_controller_config_to_path(&controller_config_path(), s)
-    })
+    let expected=guard.clone();
+    save_r5_to(&mut guard,app_id,program,|next|commit_controller_config_at(&controller_config_path(),&expected,next))
 }
 
 /// Schematic only: an open-ended streak follows the physical hold, a dot is an edge,
@@ -1404,6 +1394,118 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
     Ok(true)
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ReviewKind { Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),ActionSet }
+#[derive(Clone,Copy)]
+enum ReviewOrigin { Card(usize,&'static str,usize), Row(usize,usize,bool), Stage(&'static str) }
+impl ReviewOrigin {
+    fn id(self,scope:Visit,epoch:u64)->Id {
+        match self {
+            Self::Card(tab,tag,idx)=>Id::unique(("bp-steam-cfg-card",scope.owner,scope.game,scope.opened,epoch,tab,tag,idx)),
+            Self::Stage(tag)=>Id::unique(("bp-stage2-ctrl",scope.owner,scope.game,scope.opened,epoch,tag)),
+            Self::Row(sec,idx,gear)=>{
+                let id=Id::unique(("bp-steam-ctrl-row",scope.owner,scope.game,scope.opened,epoch,sec,idx));
+                if gear {id.with("gap4-gear")}else{id}
+            }
+        }
+    }
+}
+struct ConfigReview {
+    kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:BindingChoice,
+    revision:u64, expected:GameControllerConfig, devices:Vec<CalDevice>,
+    document:Option<LayoutDocument>, sets:Option<ActionSetContext>,
+    target:Option<client::pads::emulation::EmulatedDevice>, face:FaceButtonLayout,
+}
+fn device_roster()->Option<Vec<CalDevice>> {
+    let snap=client::poll_controllers();
+    snap.controllers.iter().map(CalDevice::from_pad).collect()
+}
+impl ConfigReview {
+    fn capture(kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:&BindingChoice,f:&Frame)->Option<Self> {
+        if overview_busy(f,scope.game){return None;}
+        let revision=client::ActionSetSummary::selection_revision(scope.game);
+        let devices=device_roster()?;
+        let document=client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game);
+        let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read(f,scope,saved)).flatten();
+        if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
+        Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected:controller_config(scope.game),devices,document,sets,
+            target:game_input::per_game_virtual_target_override(scope.game),face:game_input::virtual_face_layout(scope.game)})
+    }
+    fn options(&self)->(&'static str,Vec<String>,usize) {
+        let c=&self.expected;
+        let pick=|values:&[String],old:&str|values.iter().position(|v|v==old).unwrap_or(usize::MAX);
+        let labels_owned=|labels:&[&str]|labels.iter().map(|v|(*v).to_owned()).collect::<Vec<_>>();
+        match self.kind {
+            ReviewKind::Trigger=>{
+                let vals=[TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger];
+                (t!("Trigger response curve"),vals.iter().map(|v|v.label().into()).collect(),vals.iter().position(|v|*v==c.trigger_curve).unwrap_or(usize::MAX))
+            }
+            ReviewKind::Deadzone=>(t!("Stick deadzone"),STICK_DEADZONES.iter().map(|v|format!("{v}%")).collect(),STICK_DEADZONES.iter().position(|v|*v==c.stick_deadzone_pct).unwrap_or(usize::MAX)),
+            ReviewKind::Gyro=>(t!("Gyro behavior"),GyroBehaviorMode::CHOICES.iter().map(|v|v.label().into()).collect(),GyroBehaviorMode::CHOICES.iter().position(|v|*v==c.gyro_behavior).unwrap_or(usize::MAX)),
+            ReviewKind::Paddle(slot)=>{
+                let saved=match slot{0=>c.back_paddles.l4.as_str(),1=>c.back_paddles.r4.as_str(),2=>c.back_paddles.l5.as_str(),3=>c.back_paddles.r5.as_str(),_=>""};
+                (t!("Select binding"),PADDLE_ACTIONS.iter().map(|a|preset_action_label(a).into()).collect(),PADDLE_ACTIONS.iter().position(|a|*a==saved).unwrap_or(usize::MAX))
+            }
+            ReviewKind::RadialCount|ReviewKind::TouchCount=>{
+                let m=if self.kind==ReviewKind::RadialCount{&c.radial_menu}else{&c.touch_menu};
+                let vals=std::iter::once(t!("Off").to_owned()).chain((4..=8).map(|v|format!("{v}"))).collect();
+                (if self.kind==ReviewKind::RadialCount{t!("Radial menu")}else{t!("Touch menu")},vals,if m.enabled{m.slots.len().clamp(4,8)-3}else{0})
+            }
+            ReviewKind::RadialSlot(i)|ReviewKind::TouchSlot(i)=>{
+                let m=if matches!(self.kind,ReviewKind::RadialSlot(_)){&c.radial_menu}else{&c.touch_menu};
+                let vals=labels_owned(&VIRTUAL_MENU_ACTIONS);
+                let selected=m.slots.get(i).map(|v|pick(&vals,v)).unwrap_or(usize::MAX);
+                (t!("Select binding"),VIRTUAL_MENU_ACTIONS.iter().map(|a|preset_action_label(a).into()).collect(),selected)
+            }
+            ReviewKind::ActionSet=>{
+                let eligible=self.action_indices();
+                let values=eligible.iter().filter_map(|&i| self.sets.as_ref()?.sets.get(i)).map(|set|summary_caption(&set.title)).collect();
+                let selected=self.sets.as_ref().and_then(|ctx|ctx.selected(c)).and_then(|j|eligible.iter().position(|&i|i==j)).unwrap_or(usize::MAX);
+                (t!("Active Action Set"),values,selected)
+            }
+            ReviewKind::Target=>{
+                let mut vals=vec![t!("Follow global").into()];vals.extend(client::pads::emulation::EmulatedDevice::ALL.iter().map(|v|v.label().into()));
+                let selected=self.target.and_then(|v|client::pads::emulation::EmulatedDevice::ALL.iter().position(|d|*d==v)).map_or(0,|i|i+1);
+                (t!("Virtual controller target"),vals,selected)
+            }
+            ReviewKind::Face=>(t!("Face button labels"),labels_owned(&["Xbox (ABXY)","Nintendo (BAYX)"]),if self.face==FaceButtonLayout::NintendoABXY{1}else{0}),
+        }
+    }
+    fn action_indices(&self)->Vec<usize> {
+        self.sets.as_ref().map(|s|(0..s.sets.len()).filter(|&i|s.selectable(i)).collect()).unwrap_or_default()
+    }
+    fn apply(&self,f:&Frame,scope:Visit,saved:&BindingChoice,index:usize)->bool {
+        if self.scope!=scope || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
+            || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
+            || device_roster().as_ref()!=Some(&self.devices)
+            || client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)!=self.document
+            || controller_config(scope.game)!=self.expected { return false; }
+        let (_,options,_)=self.options(); if index>=options.len(){return false;}
+        if self.kind==ReviewKind::ActionSet {
+            return self.action_indices().get(index).is_some_and(|&i|self.sets.as_ref().is_some_and(|ctx|save_real_action_set(f,scope,saved,ctx,i)));
+        }
+        // The virtual target/face provider outside this whitelist publishes
+        // memory before reread. Do not dispatch a non-verifiable write.
+        if matches!(self.kind,ReviewKind::Target|ReviewKind::Face){return false;}
+        update_controller_config(scope.game,&self.expected,|cfg|match self.kind {
+            ReviewKind::Trigger=>cfg.trigger_curve=[TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger][index],
+            ReviewKind::Deadzone=>cfg.stick_deadzone_pct=STICK_DEADZONES[index],
+            ReviewKind::Gyro=>cfg.gyro_behavior=GyroBehaviorMode::CHOICES[index],
+            ReviewKind::Paddle(slot)=>{if let Some(v)=[&mut cfg.back_paddles.l4,&mut cfg.back_paddles.r4,&mut cfg.back_paddles.l5,&mut cfg.back_paddles.r5].get_mut(slot){**v=PADDLE_ACTIONS[index].into();}},
+            ReviewKind::RadialCount|ReviewKind::TouchCount=>{
+                let m=if self.kind==ReviewKind::RadialCount{&mut cfg.radial_menu}else{&mut cfg.touch_menu};
+                m.enabled=index!=0;
+                if index!=0 {let count=index+3;m.slots.truncate(count);while m.slots.len()<count{m.slots.push(VIRTUAL_MENU_ACTIONS[m.slots.len()%VIRTUAL_MENU_ACTIONS.len()].into());}}
+            }
+            ReviewKind::RadialSlot(i)|ReviewKind::TouchSlot(i)=>{
+                let m=if matches!(self.kind,ReviewKind::RadialSlot(_)){&mut cfg.radial_menu}else{&mut cfg.touch_menu};
+                if let Some(v)=m.slots.get_mut(i){*v=VIRTUAL_MENU_ACTIONS[index].into();}
+            }
+            _=>{},
+        })
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum View {
     #[default]
@@ -1423,6 +1525,7 @@ enum View {
     OverviewHelp,
     OverviewPaddle(usize, bool),
     OverviewGyro,
+    ConfigChoice,
     Preview,
     Confirm,
     Verified,
@@ -1536,6 +1639,8 @@ pub(in crate::bigpicture) struct Picker {
     calibration_opener: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     summary_set: usize,
+    config_review:Option<ConfigReview>,
+    config_return:Option<ReviewOrigin>,
 }
 
 const FACE_KEYS: [client::Control; 4] = [client::Control::A, client::Control::B, client::Control::X, client::Control::Y];
@@ -1557,6 +1662,12 @@ fn key_source(root: &Path, scope: Visit, saved: &BindingChoice) -> Option<Layout
 }
 
 impl Picker {
+    fn open_config_review(&mut self,kind:ReviewKind,origin:ReviewOrigin,f:&Frame,scope:Visit,saved:&BindingChoice) {
+        if self.view!=View::Browse{return;}
+        let Some(review)=ConfigReview::capture(kind,origin,scope,saved,f) else {self.record_controller_save(false);return;};
+        self.switch(View::ConfigChoice);
+        self.config_review=Some(review);
+    }
     fn open_key(&mut self, key: client::Control, gear: bool, saved: &BindingChoice, root: &Path, scope: Visit) {
         self.key_base = key_source(root, scope, saved);
         self.key_draft = self.key_base.clone();
@@ -1661,7 +1772,7 @@ impl Picker {
         self.displayed = None;
         self.displayed_request = None;
         if let Some(c) = self.calibration_visit.as_mut() { c.invalidate(); }
-        if matches!(self.view, View::Confirm | View::Keep(_) | View::Verified)
+        if matches!(self.view, View::Confirm | View::Keep(_) | View::Verified | View::ConfigChoice)
             || (self.view == View::Loading && self.verifying)
         {
             self.back();
@@ -1678,6 +1789,7 @@ impl Picker {
     // Preserve the visit's undo only. A drawer or loss of focus cancels
     // the prompt and its worker before any result can be collected.
     fn interrupt(&mut self) {
+        self.config_review=None;self.config_return=None;
         self.switch(View::Closed);
         self.displayed = None;
         self.selection.items.clear();
@@ -1701,6 +1813,11 @@ impl Picker {
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
         if self.view == View::Closed {
             return false;
+        }
+        if self.view==View::ConfigChoice {
+            self.config_return=self.config_review.take().map(|r|r.origin);
+            self.switch(View::Browse);
+            return true;
         }
         if let View::KeyBinding(key, gear) = self.view {
             self.key_base = None;
@@ -2630,8 +2747,6 @@ fn draw_steam_configurator_editor(
         };
         let g_state = if g_hit.focused {
             State::Focused
-        } else if val == "Unbound" || val.is_empty() {
-            State::Disabled
         } else {
             State::Normal
         };
@@ -2667,8 +2782,6 @@ fn draw_steam_configurator_editor(
         };
         let g_state = if g_hit.focused {
             State::Focused
-        } else if val == "Unbound" || val.is_empty() {
-            State::Disabled
         } else {
             State::Normal
         };
@@ -2709,7 +2822,7 @@ fn draw_steam_configurator_editor(
         Tab::Buttons => {
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Face Buttons"));
             if paint_dropdown(bp, &mut y, 0, t!("Virtual controller target"), &spec.target_device_label) {
-                picker.record_controller_save(cycle_target_saved(id));
+                picker.open_config_review(ReviewKind::Target,ReviewOrigin::Card(tab_idx,"drop",0),f,scope,saved);
                 ui.ctx().request_repaint();
             }
             if paint_dropdown(
@@ -2719,7 +2832,7 @@ fn draw_steam_configurator_editor(
                 t!("Face button labels"),
                 face_layout_label(game_input::virtual_face_layout(id)),
             ) {
-                picker.record_controller_save(toggle_face_saved(id));
+                picker.open_config_review(ReviewKind::Face,ReviewOrigin::Card(tab_idx,"drop",1),f,scope,saved);
                 ui.ctx().request_repaint();
             }
             for (idx, (glyph, label)) in [
@@ -2766,7 +2879,7 @@ fn draw_steam_configurator_editor(
                         picker.r5_save_failed = false;
                         picker.switch(View::R5(if gear_act { R5Page::Menu } else { R5Page::Main }));
                     } else {
-                        update_controller_config(id, |c| c.back_paddles.cycle(slot));
+                        picker.open_config_review(ReviewKind::Paddle(slot),ReviewOrigin::Card(tab_idx,if gear_act{"igear"}else{"iprim"},slot+10),f,scope,saved);
                     }
                     ui.ctx().request_repaint();
                 }
@@ -2796,7 +2909,7 @@ fn draw_steam_configurator_editor(
         Tab::Triggers => {
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Trigger Behavior"));
             if paint_dropdown(bp, &mut y, 0, t!("Trigger response curve"), cfg.trigger_curve.label()) {
-                update_controller_config(id, |c| c.trigger_curve = c.trigger_curve.next());
+                picker.open_config_review(ReviewKind::Trigger,ReviewOrigin::Card(tab_idx,"drop",0),f,scope,saved);
                 ui.ctx().request_repaint();
             }
             for (idx, (ic, lbl, val)) in [
@@ -2815,7 +2928,7 @@ fn draw_steam_configurator_editor(
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Thumbsticks"));
             let dz_label = format!("{}%", cfg.stick_deadzone_pct);
             if paint_dropdown(bp, &mut y, 0, t!("Stick deadzone"), &dz_label) {
-                update_controller_config(id, |c| c.cycle_deadzone());
+                picker.open_config_review(ReviewKind::Deadzone,ReviewOrigin::Card(tab_idx,"drop",0),f,scope,saved);
                 ui.ctx().request_repaint();
             }
             for (idx, (ic, lbl, val)) in [
@@ -2888,12 +3001,7 @@ fn draw_steam_configurator_editor(
         Tab::Gyro => {
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Gyro Behavior"));
             if paint_dropdown(bp, &mut y, 0, t!("Gyro behavior"), cfg.gyro_behavior.label()) {
-                if controller_sheet_unit(bp, ui, f.view, f.s).is_some() {
-                    picker.gyro_from_overview = false;
-                    picker.switch(View::GyroIntro);
-                } else {
-                    update_controller_config(id, |c| c.gyro_behavior = c.gyro_behavior.next());
-                }
+                picker.open_config_review(ReviewKind::Gyro,ReviewOrigin::Card(tab_idx,"drop",0),f,scope,saved);
                 ui.ctx().request_repaint();
             }
             if paint_inline_btn(bp, &mut y, 1, t!("Calibration & Advanced Settings"), t!("Calibrate")) {
@@ -2907,13 +3015,13 @@ fn draw_steam_configurator_editor(
             let radial_summary = cfg.radial_menu.summary();
             if paint_inline_btn(bp, &mut y, 0, t!("Radial menu"), &radial_summary) {
                 picker.preview_kind = VirtualMenuPreviewKind::Radial;
-                update_controller_config(id, |c| c.radial_menu.cycle_slot_count());
+                picker.open_config_review(ReviewKind::RadialCount,ReviewOrigin::Card(tab_idx,"act",0),f,scope,saved);
                 ui.ctx().request_repaint();
             }
             let touch_summary = cfg.touch_menu.summary();
             if paint_inline_btn(bp, &mut y, 1, t!("Touch menu"), &touch_summary) {
                 picker.preview_kind = VirtualMenuPreviewKind::Touch;
-                update_controller_config(id, |c| c.touch_menu.cycle_slot_count());
+                picker.open_config_review(ReviewKind::TouchCount,ReviewOrigin::Card(tab_idx,"act",1),f,scope,saved);
                 ui.ctx().request_repaint();
             }
             for (idx, (_, act)) in row_actions
@@ -2925,22 +3033,22 @@ fn draw_steam_configurator_editor(
                     SteamRowAction::CycleRadialMenuSlot(slot_idx) => {
                         let lbl = format!("R{}", slot_idx + 1);
                         let val = cfg.radial_menu.slots.get(slot_idx).map_or("Unbound", |v| preset_action_label(v));
-                        let (prim, _) = paint_binding_glyph(bp, &mut y, idx + 4, None, &lbl, val, false);
-                        if prim {
+                        let (prim, gear) = paint_binding_glyph(bp, &mut y, idx + 4, None, &lbl, val, false);
+                        if prim || gear {
                             picker.preview_kind = VirtualMenuPreviewKind::Radial;
                             picker.preview_slot = slot_idx;
-                            update_controller_config(id, |c| c.radial_menu.cycle_slot_action(slot_idx));
+                            picker.open_config_review(ReviewKind::RadialSlot(slot_idx),ReviewOrigin::Card(tab_idx,if gear{"gear"}else{"prim"},idx+4),f,scope,saved);
                             ui.ctx().request_repaint();
                         }
                     }
                     SteamRowAction::CycleTouchMenuSlot(slot_idx) => {
                         let lbl = format!("T{}", slot_idx + 1);
                         let val = cfg.touch_menu.slots.get(slot_idx).map_or("Unbound", |v| preset_action_label(v));
-                        let (prim, _) = paint_binding_glyph(bp, &mut y, idx + 20, None, &lbl, val, false);
-                        if prim {
+                        let (prim, gear) = paint_binding_glyph(bp, &mut y, idx + 20, None, &lbl, val, false);
+                        if prim || gear {
                             picker.preview_kind = VirtualMenuPreviewKind::Touch;
                             picker.preview_slot = slot_idx;
-                            update_controller_config(id, |c| c.touch_menu.cycle_slot_action(slot_idx));
+                            picker.open_config_review(ReviewKind::TouchSlot(slot_idx),ReviewOrigin::Card(tab_idx,if gear{"gear"}else{"prim"},idx+20),f,scope,saved);
                             ui.ctx().request_repaint();
                         }
                     }
@@ -2974,7 +3082,7 @@ fn draw_steam_configurator_editor(
                 cfg_paint::paint_actionset_row_card(ui.painter(), card, cs, hit.focused, &name, state);
                 y += card_h + card_gap;
                 if ready && hit.activated && selectable {
-                    picker.record_controller_save(save_real_action_set(f, scope, saved, ctx, idx));
+                    picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Card(tab_idx,"aset",idx),f,scope,saved);
                     ui.ctx().request_repaint();
                 }
             }
@@ -2996,14 +3104,14 @@ fn draw_steam_configurator_editor(
                 ui.painter(),
                 &layout,
                 y + card_gap,
-                t!("Cycle Action Set"),
+                t!("Select Action Set"),
                 if l_hit.focused { State::Focused } else { State::Normal },
                 t!("Browse Layouts"),
                 if r_hit.focused { State::Focused } else { State::Normal },
             );
             y += cfg_paint::CONTROL_H_CSS * cs + card_gap * 2.0;
             if ready && l_hit.activated {
-                picker.record_controller_save(step_real_action_set(f, scope, saved, action_sets.as_ref(), 1));
+                picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Card(tab_idx,"dual",0),f,scope,saved);
                 ui.ctx().request_repaint();
             } else if ready && r_hit.activated {
                 picker.switch(View::Templates);
@@ -3542,8 +3650,24 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
         cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str()),
     ].map(|binding| preset_action_label(binding).to_owned());
     ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: cfg.gyro_behavior.label(),
-        action_sets: [t!("Action Sets"), t!("Browse Layouts"), t!("Unknown")], active_action_set: usize::MAX,
+        action_sets: Vec::new(), active_action_set: None,
     }
+}
+
+/// Explicit owner/document/device-bound overview. The old unscoped caller
+/// truthfully renders Browse Action Sets without fabricated names. The page
+/// owner should call this overload where its authenticated Frame is available.
+pub(super) fn overview_summary_scoped(bp:&BigPicture,f:&Frame,id:AppId)->super::super::steam_ui::controller::ControllerQuickSummary {
+    let mut out=overview_summary(id);
+    if let Some(scope)=visit(bp,f,id) {
+        let saved=client::app_binding(id);
+        if let Some(ctx)=ActionSetContext::read(f,scope,&saved) {
+            let eligible:Vec<_>=(0..ctx.sets.len()).filter(|&i|ctx.selectable(i)).collect();
+            out.action_sets=eligible.iter().map(|&i|summary_caption(&ctx.sets[i].title)).collect();
+            out.active_action_set=ctx.selected(&controller_config(id)).and_then(|i|eligible.iter().position(|&v|v==i));
+        }
+    }
+    out
 }
 
 /// Target only the values this runtime accepts. Legacy stored values remain untouched
@@ -3582,7 +3706,8 @@ fn save_overview_choice(
 
 fn update_overview_choice(id: AppId, edit: OverviewEdit) -> bool {
     let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
-    save_overview_choice(&mut store, id, edit, |next| save_controller_config_to_path(&controller_config_path(), next))
+    let expected=store.clone();
+    save_overview_choice(&mut store,id,edit,|next|commit_controller_config_at(&controller_config_path(),&expected,next))
 }
 
 fn overview_busy(f: &Frame, id: AppId) -> bool {
@@ -3807,6 +3932,39 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let first_view_frame = picker.displayed.replace(epoch) != Some(epoch);
     let ready = !first_view_frame && !bp.focus.moved;
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
+    if let Some(origin)=picker.config_return.take(){restore_template_focus(bp,origin.id(scope,epoch));}
+    if picker.view==View::ConfigChoice {
+        use crate::bigpicture::steam_ui::primitives::{self,SpDropdownOutcome};
+        if let Some(review)=picker.config_review.as_ref() {
+            let (title,mut labels,selected)=review.options();
+            if matches!(review.kind,ReviewKind::Target|ReviewKind::Face) {
+                // Missing checked preference writer is a real OPEN. Keep the
+                // chooser available, expose current value and clear reason.
+                paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),
+                    t!("Could not save the controller setting. The previous mapping is still active."),
+                    w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
+            }
+            let cancel=labels.len();labels.push(t!("Cancel").into());
+            let refs:Vec<_>=labels.iter().map(String::as_str).collect();
+            let owner=Id::unique(("bp-scoped-controller-choice",scope.owner,id,scope.opened,epoch));
+            match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,selected,s,owner,review.origin.id(scope,epoch),false) {
+                SpDropdownOutcome::Cancelled=>{picker.back();}
+                SpDropdownOutcome::Selected(i) if ready=>{
+                    if i!=cancel {
+                        let apply=||review.apply(f,scope,&saved,i);
+                        let ok=match (input.as_ref(),wake){(Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(false),(None,None)=>apply(),_=>false};
+                        if !ok {f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));}
+                        picker.record_controller_save(ok);
+                    }
+                    picker.back();
+                }
+                _=>{},
+            }
+        } else {picker.back();}
+        ui.ctx().request_repaint();
+        bp.settings.layout=picker;
+        return Some(f.view.height());
+    }
     if picker.view == View::OverviewHelp {
         use crate::bigpicture::steam_ui::primitives::{self, SpButtonKind};
         let screen = f.view.intersect(ui.clip_rect());
@@ -3854,7 +4012,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             View::OverviewGyro => {
                                 let Some(&mode) = GyroBehaviorMode::CHOICES.get(index) else { return false; };
                                 let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
-                                save_gyro_to(&mut store,id,mode,|cfg| save_controller_config_to_path(&controller_config_path(),cfg))
+                                { let expected=store.clone(); save_gyro_to(&mut store,id,mode,|cfg| commit_controller_config_at(&controller_config_path(),&expected,cfg)) }
                             }
                             _ => false,
                         };
@@ -3894,8 +4052,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 Some(gap10_press::Intent::Pick(press)) => {
                     let save = || {
                         let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+                        let expected_store=store.clone();
                         gap10_press::confirm(&mut store, id, &shown, press, |next|
-                            save_controller_config_to_path(&controller_config_path(), next))
+                            commit_controller_config_at(&controller_config_path(), &expected_store, next))
                     };
                     let ok = match (input.as_ref(), wake) {
                         (Some(input), Some(stamp)) => input.if_current(stamp, save).unwrap_or(false),
@@ -4007,7 +4166,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         if let Some(&mode) = modes.get(i) {
                             let apply = || {
                                 let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
-                                save_gyro_to(&mut store,id,mode,|cfg| save_controller_config_to_path(&controller_config_path(),cfg))
+                                { let expected=store.clone(); save_gyro_to(&mut store,id,mode,|cfg| commit_controller_config_at(&controller_config_path(),&expected,cfg)) }
                             };
                             let ok = match (input.as_ref(), wake) {
                                 (Some(source),Some(stamp)) => source.if_current(stamp,apply).unwrap_or(false),
@@ -4056,7 +4215,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     gap11::Action::Edit(edit) => {
                         let write = || {
                             let mut store = controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
-                            gap11_edit_to(&mut store,id,program,edit,|s|save_controller_config_to_path(&controller_config_path(),s))
+                            { let expected=store.clone(); gap11_edit_to(&mut store,id,program,edit,|s|commit_controller_config_at(&controller_config_path(),&expected,s)) }
                         };
                         picker.r5_save_failed = !match (input.as_ref(),wake) {
                             (Some(source),Some(stamp)) => source.if_current(stamp,write).unwrap_or(false),
@@ -4408,10 +4567,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let action_sets = ActionSetContext::read(f, scope, &saved);
                 if f.is_steam_skin() {
                     if ready && f.lt {
-                        picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), -1));
+                        picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("steam-action-set-bar"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     } else if ready && f.rt {
-                        picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), 1));
+                        picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("steam-action-set-bar"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
                     let game_title = f
@@ -4535,7 +4694,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         s,
                     );
                     if ready && action_tab_hit.activated {
-                        picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), 1));
+                        picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("steam-action-set-bar"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
 
@@ -4632,7 +4791,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         } else { None };
                         if matches!(action,SteamRowAction::CycleBackPaddle(3))
                             && let Some(gear) = picker.gap4_restore_r5_gear.take() {
-                            bp.focus.current = Some(if gear && pair.is_some() { gear_id } else { row_id });
+                            bp.focus.current = Some(if gear && (pair.is_some() || row_rect.width()>2.0*paint::MIN_HIT_TARGET_PX) { gear_id } else { row_id });
                         }
                         if let Some((slot,band,u,x,w,gear)) = pair {
                             let cell = Rect::from_min_size(pos2(band.left()+x,band.top()),vec2(w,band.height()));
@@ -4663,7 +4822,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     picker.r5_save_failed=false;
                                     picker.gap4_restore_r5_gear=Some(gear_hit.1);
                                     picker.switch(View::R5(if gear_hit.1 { R5Page::Menu } else { R5Page::Main }));
-                                } else { update_controller_config(id, |c| c.back_paddles.cycle(slot)); }
+                                } else { picker.open_config_review(ReviewKind::Paddle(slot),ReviewOrigin::Row(picker.steam_section.index(),idx,gear_hit.1),f,scope,&saved); }
                                 ui.ctx().request_repaint();
                             }
                             continue;
@@ -4672,79 +4831,72 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             bp.focus.current = Some(row_id);
                             picker.restore_gyro_focus = false;
                         }
-                        let hit = bp.focus.item(ui,row_id,
-                            row_rect,
-                            ui.clip_rect(),
-                            Place::Page,
-                        );
+                        let narrow_r5=matches!(action,SteamRowAction::CycleBackPaddle(3));
+                        let (field,gear_rect)=if narrow_r5 && row_rect.width()>2.0*paint::MIN_HIT_TARGET_PX {
+                            let w=paint::MIN_HIT_TARGET_PX.max(40.0*s);
+                            let g=Rect::from_min_max(pos2(row_rect.right()-w,row_rect.top()),row_rect.max);
+                            (Rect::from_min_max(row_rect.min,pos2(g.left()-3.0*s,row_rect.bottom())),Some(g))
+                        }else{(row_rect,None)};
+                        let hit = bp.focus.item(ui,row_id,field,ui.clip_rect(),Place::Page);
+                        if let Some(g)=gear_rect {
+                            let gear=bp.focus.item(ui,gear_id,g,ui.clip_rect(),Place::Page);
+                            paint::line(ui.painter(),g.center(),egui::Align2::CENTER_CENTER,icons::GEAR,w::font(20.0*s),ui.visuals().text_color(),g.width());
+                            if ready && gear.activated {picker.gap4_restore_r5_gear=Some(true);picker.r5_save_failed=false;picker.switch(View::R5(R5Page::Menu));ui.ctx().request_repaint();}
+                        }
                         if hit.focused {
                             focused_row_action = Some(action);
                             bp.focus.hide_ring();
                         }
                         steam_skin_controller::paint_binding_row(
                             ui.painter(),
-                            row_rect,
+                            field,
                             row_spec,
                             hit.focused,
                             s,
                         );
-                        if ready && hit.activated {
+                        if ready && hit.activated && picker.view==View::Browse {
+                            let origin=ReviewOrigin::Row(picker.steam_section.index(),idx,false);
                             match action {
                                 SteamRowAction::CycleVirtualTarget => {
-                                    picker.record_controller_save(cycle_target_saved(id));
+                                    picker.open_config_review(ReviewKind::Target,origin,f,scope,&saved);
                                 }
                                 SteamRowAction::ToggleFaceLayout => {
-                                    picker.record_controller_save(toggle_face_saved(id));
+                                    picker.open_config_review(ReviewKind::Face,origin,f,scope,&saved);
                                 }
                                 SteamRowAction::CycleTriggerCurve => {
-                                    update_controller_config(id, |c| {
-                                        c.trigger_curve = c.trigger_curve.next();
-                                    });
+                                    picker.open_config_review(ReviewKind::Trigger,origin,f,scope,&saved);
                                 }
                                 SteamRowAction::CycleStickDeadzone => {
-                                    update_controller_config(id, |c| c.cycle_deadzone());
+                                    picker.open_config_review(ReviewKind::Deadzone,origin,f,scope,&saved);
                                 }
                                 SteamRowAction::CycleBackPaddle(p) => {
-                                    if p == 3 { picker.r5_save_failed = false; picker.switch(View::R5(R5Page::Menu)); }
-                                    else { update_controller_config(id, |c| c.back_paddles.cycle(p)); }
+                                    if p == 3 { picker.r5_save_failed = false; picker.gap4_restore_r5_gear=Some(false); picker.switch(View::R5(R5Page::Main)); }
+                                    else { picker.open_config_review(ReviewKind::Paddle(p),origin,f,scope,&saved); }
                                 }
                                 SteamRowAction::CycleGyroBehavior => {
-                                    if controller_sheet_unit(bp,ui,f.view,s).is_some() {
-                                        picker.gyro_from_overview = false;
-                                        picker.switch(View::GyroIntro);
-                                    } else {
-                                        update_controller_config(id, |c| c.gyro_behavior = c.gyro_behavior.next());
-                                    }
+                                    picker.open_config_review(ReviewKind::Gyro,origin,f,scope,&saved);
                                 }
                                 SteamRowAction::InspectDpad => {},
                                 SteamRowAction::CycleActionSet => {
-                                    picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), 1));
+                                    picker.open_config_review(ReviewKind::ActionSet,origin,f,scope,&saved);
                                 }
                                 SteamRowAction::CycleRadialMenuCount => {
                                     picker.preview_kind = VirtualMenuPreviewKind::Radial;
-                                    update_controller_config(id, |c| {
-                                        c.radial_menu.cycle_slot_count();
-                                    });
+                                    picker.open_config_review(ReviewKind::RadialCount,origin,f,scope,&saved);
                                 }
                                 SteamRowAction::CycleRadialMenuSlot(slot_idx) => {
                                     picker.preview_kind = VirtualMenuPreviewKind::Radial;
                                     picker.preview_slot = slot_idx;
-                                    update_controller_config(id, |c| {
-                                        c.radial_menu.cycle_slot_action(slot_idx);
-                                    });
+                                    picker.open_config_review(ReviewKind::RadialSlot(slot_idx),origin,f,scope,&saved);
                                 }
                                 SteamRowAction::CycleTouchMenuCount => {
                                     picker.preview_kind = VirtualMenuPreviewKind::Touch;
-                                    update_controller_config(id, |c| {
-                                        c.touch_menu.cycle_slot_count();
-                                    });
+                                    picker.open_config_review(ReviewKind::TouchCount,origin,f,scope,&saved);
                                 }
                                 SteamRowAction::CycleTouchMenuSlot(slot_idx) => {
                                     picker.preview_kind = VirtualMenuPreviewKind::Touch;
                                     picker.preview_slot = slot_idx;
-                                    update_controller_config(id, |c| {
-                                        c.touch_menu.cycle_slot_action(slot_idx);
-                                    });
+                                    picker.open_config_review(ReviewKind::TouchSlot(slot_idx),origin,f,scope,&saved);
                                 }
                             }
                             ui.ctx().request_repaint();
@@ -4871,7 +5023,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && target_hit.activated {
-                        picker.record_controller_save(cycle_target_saved(id));
+                        picker.open_config_review(ReviewKind::Target,ReviewOrigin::Stage("virtual-target"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
 
@@ -4888,7 +5040,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && face_hit.activated {
-                        picker.record_controller_save(toggle_face_saved(id));
+                        picker.open_config_review(ReviewKind::Face,ReviewOrigin::Stage("face-layout"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
 
@@ -4905,7 +5057,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && action_set_hit.activated {
-                        picker.record_controller_save(step_real_action_set(f, scope, &saved, action_sets.as_ref(), 1));
+                        picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("action-set"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
 
@@ -4921,7 +5073,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && gyro_hit.activated {
-                        update_controller_config(id, |c| c.gyro_behavior = c.gyro_behavior.next());
+                        picker.open_config_review(ReviewKind::Gyro,ReviewOrigin::Stage("gyro-behavior"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
 
@@ -4938,7 +5090,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && deadzone_hit.activated {
-                        update_controller_config(id, |c| c.cycle_deadzone());
+                        picker.open_config_review(ReviewKind::Deadzone,ReviewOrigin::Stage("stick-deadzone"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
 
@@ -4954,7 +5106,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && trigger_hit.activated {
-                        update_controller_config(id, |c| c.trigger_curve = c.trigger_curve.next());
+                        picker.open_config_review(ReviewKind::Trigger,ReviewOrigin::Stage("trigger-curve"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
 
@@ -4980,10 +5132,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         );
                         y += step;
                         if ready && p_hit.activated {
-                            if idx == 3 { picker.r5_save_failed = false; picker.switch(View::R5(R5Page::Menu)); }
-                            else { update_controller_config(id, |c| c.back_paddles.cycle(idx)); }
+                            if idx == 3 { picker.r5_save_failed = false; picker.switch(View::R5(R5Page::Main)); }
+                            else { picker.open_config_review(ReviewKind::Paddle(idx),ReviewOrigin::Stage(tag),f,scope,&saved); }
                             ui.ctx().request_repaint();
                         }
+                    }
+
+                    let r5_gear=layout_action_row(bp,ui,f,stage2_key("paddle-r5-gear"),rect(y),icons::GEAR,t!("Edit R5 commands"),"");
+                    y+=step;
+                    if ready && r5_gear.activated && picker.view==View::Browse {
+                        picker.r5_save_failed=false;picker.switch(View::R5(R5Page::Menu));
                     }
 
                     // Radial menu & Touch menu (4-8 configurable slots)
@@ -5000,7 +5158,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && radial_hit.activated {
-                        update_controller_config(id, |c| c.radial_menu.cycle_slot_count());
+                        picker.open_config_review(ReviewKind::RadialCount,ReviewOrigin::Stage("radial-menu"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
 
@@ -5017,7 +5175,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                     y += step;
                     if ready && touch_hit.activated {
-                        update_controller_config(id, |c| c.touch_menu.cycle_slot_count());
+                        picker.open_config_review(ReviewKind::TouchCount,ReviewOrigin::Stage("touch-menu"),f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
 
@@ -5263,7 +5421,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
             }
             View::Closed | View::Calibration | View::Verified | View::GyroIntro | View::GyroChoices
-            | View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::Gap4RightPad(_) => {}
+            | View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::Gap4RightPad(_) | View::ConfigChoice => {}
         }
     }
     // The visible Back row, like B, must retire a queued verification before
@@ -6387,5 +6545,30 @@ mod tests {
             client::pads::emulation::EmulatedDevice::from_target_id(&forbidden),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod w11_checked_controller_tests {
+    use super::*;
+    #[test]
+    fn config_checked_commit_rejects_stale_and_corrupt_disk() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("fixture.json");
+        let old=GameControllerConfigStore::default();let mut next=old.clone();
+        let mut cfg=next.get(42);cfg.stick_deadzone_pct=20;assert!(next.set(42,cfg));
+        assert!(commit_controller_config_at(&path,&old,&next).is_ok());
+        assert_eq!(read_controller_config_strict(&path).unwrap(),next);
+        assert!(commit_controller_config_at(&path,&old,&old).is_err());
+        assert_eq!(read_controller_config_strict(&path).unwrap(),next);
+        std::fs::write(&path,b"not-json").unwrap();
+        assert!(commit_controller_config_at(&path,&next,&old).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"not-json");
+    }
+    #[test]
+    fn compact_review_origins_restore_distinct_new_epochs(){
+        let scope=Visit{owner:7,game:42,opened:1};
+        let origin=ReviewOrigin::Card(2,"drop",0);
+        assert_ne!(origin.id(scope,1),origin.id(scope,2));
+        assert_ne!(ReviewOrigin::Row(1,3,false).id(scope,2),ReviewOrigin::Row(1,3,true).id(scope,2));
     }
 }

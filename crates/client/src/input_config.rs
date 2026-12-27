@@ -246,6 +246,22 @@ pub fn save_custom_layout(account: u32, app_id: AppId, doc: &LayoutDocument) -> 
     Ok(BindingChoice::Custom(id))
 }
 
+/// Deposit only a previously written, exactly reparsed private Custom VDF
+/// into the current selection. This does not acknowledge live device apply
+/// or the later app preference persistence callback.
+pub fn select_saved_custom_checked(account:u32,app_id:AppId,expected_revision:u64,
+    expected_choice:&BindingChoice,choice:&BindingChoice,steam_root:&Path,doc:&LayoutDocument)->bool {
+    if account==0 || app_id==0 || !matches!(choice,BindingChoice::Custom(_)){return false;}
+    let mut guard=bindings_lock().lock().unwrap_or_else(|e|e.into_inner());
+    let revision=guard.revisions.get(&app_id).copied().unwrap_or(0);
+    let current=guard.choices.get(&app_id).cloned().unwrap_or_default();
+    if revision!=expected_revision || &current!=expected_choice || revision==u64::MAX
+        || binding_document(choice,steam_root,account,app_id).as_ref()!=Some(doc){return false;}
+    guard.choices.insert(app_id,choice.clone());
+    guard.revisions.insert(app_id,revision+1);
+    drop(guard);crate::preferences_changed();true
+}
+
 pub fn managed_bindings_dir(account: u32, app_id: AppId) -> PathBuf {
     crate::store::config_dir()
         .join("controller-bindings")

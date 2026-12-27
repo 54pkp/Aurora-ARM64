@@ -1511,11 +1511,12 @@ impl BindingRowControlLayout {
         let cy = card.center().y;
         let right_edge = card.right() - pad;
 
-        let gear_w = GEAR_BTN_SIZE_CSS * s;
-        let gap = BINDING_GEAR_GAP_CSS * s;
-        let binding_w = BINDING_BTN_W_CSS * s;
-        let dropdown_w = STANDALONE_DROPDOWN_W_CSS * s;
-        let action_w = INLINE_ACTION_BTN_W_CSS * s;
+        let available=(card.width()-2.0*pad).max(1.0);
+        let gap=(BINDING_GEAR_GAP_CSS*s).min(available*0.12);
+        let gear_w=(GEAR_BTN_SIZE_CSS*s).min((available-gap)*0.4).max(1.0);
+        let binding_w=(BINDING_BTN_W_CSS*s).min((available-gear_w-gap).max(1.0));
+        let dropdown_w=(STANDALONE_DROPDOWN_W_CSS*s).min(available);
+        let action_w=(INLINE_ACTION_BTN_W_CSS*s).min(available);
 
         let gear_btn = Rect::from_min_size(
             pos2(right_edge - gear_w, cy - control_h * 0.5),

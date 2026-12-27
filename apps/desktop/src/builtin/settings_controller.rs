@@ -390,6 +390,7 @@ pub struct ControllerPage {
     editor_title: String,
     editor_selected: Option<Control>,
     editor_dirty: bool,
+    editor_review: Option<(model::SteamId,AppId,u64,BindingChoice)>,
 }
 
 #[test]
@@ -1557,6 +1558,7 @@ impl ControllerPage {
         self.editor_app = Some(app_id);
         self.editor_selected.get_or_insert(Control::A);
         self.editor_dirty = false;
+        self.editor_review=None;
     }
 
     fn bindings_editor_tab(
@@ -1580,6 +1582,9 @@ impl ControllerPage {
         }
 
         let account = (ctx.state.steam_id & 0xFFFF_FFFF) as u32;
+        if !self.editor_dirty {
+            self.editor_review=Some((ctx.state.steam_id,app_id,client::ActionSetSummary::selection_revision(app_id),client::app_binding(app_id)));
+        }
         editor_workspace_frame(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             // Start-from template strip
@@ -1831,19 +1836,23 @@ impl ControllerPage {
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                if w::button(ui, t, Some(icons::CONTROLLER), t!("Save & Apply"), w::Kind::Primary, w::Size::Sm).clicked() {
-                    match client::save_custom_layout(account, app_id, &doc) {
-                        Ok(choice) => {
-                            self.editor_dirty = false;
-                            self.supersede_download(app_id);
-                            client::set_app_binding(app_id, choice.clone());
-                            self.inspect_now(ctx, app_id, install_dir, &choice);
-                            ctx.toast(t!("Custom controller layout saved and applied."));
+                if w::button(ui,t,Some(icons::CONTROLLER),t!("Save layout"),w::Kind::Primary,w::Size::Sm).clicked() {
+                    let review=self.editor_review.clone();
+                    if let Some((owner,game,revision,old))=review.filter(|r|r.0==ctx.state.steam_id && r.1==app_id
+                        && r.0!=0 && r.2==client::ActionSetSummary::selection_revision(app_id)
+                        && r.3==client::app_binding(app_id) && ctx.state.phase==client::state::Phase::LoggedIn
+                        && ctx.state.playing!=Some(app_id) && ctx.state.launching!=Some(app_id)) {
+                        let _=(owner,game);
+                        match client::save_custom_layout(account,app_id,&doc) {
+                            Ok(choice) if client::select_saved_custom_checked(account,app_id,revision,&old,&choice,&ctx.local.steam_root,&doc)=>{
+                                self.editor_dirty=false;self.supersede_download(app_id);
+                                self.inspect_now(ctx,app_id,install_dir,&choice);
+                                ctx.toast(t!("Layout saved locally. Preference selected for next launch."));
+                            }
+                            Ok(_)=>ctx.toast(t!("Layout saved locally, but selection changed. Draft kept.")),
+                            Err(err)=>ctx.toast(t!("Could not save layout: {err}",err=err)),
                         }
-                        Err(err) => {
-                            ctx.toast(t!("Could not save layout: {err}", err = err));
-                        }
-                    }
+                    } else {ctx.toast(t!("Settings changed or could not be saved. Go back and reopen."));}
                 }
                 if editor_action_button(ui, t, Some(icons::FOLDER), t!("Export .vdf…"), false).clicked() {
                     if let Some(path) = rfd::FileDialog::new()
