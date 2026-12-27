@@ -5669,3 +5669,4 @@
 "Clear Wine version" = "Effacer le choix de la version de Wine"
 "This game's custom launch wrapper prevents Wine version verification. Temporarily remove the wrapper in Properties > Launch Options, or leave the Wine version unset." = "Le lanceur personnalisé de ce jeu empêche de vérifier la version de Wine. Retirez-le temporairement dans Propriétés > Options de lancement ou ne spécifiez pas de version de Wine."
 "Wine version was not confirmed. Check the current selection." = "Le changement de version de Wine n’a pas été confirmé. Vérifiez la sélection actuelle."
+"No trusted desktop handoff is available." = "Aucun basculement fiable vers le bureau n’est disponible."
