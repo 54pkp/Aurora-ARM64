@@ -208,7 +208,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W21.02 | XR30无特效直出 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W21.03 | AR24无特效直出 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W21.04 | 补帧与直出同时工作 | 通过 | [Wave 42H DSH QA（qa-dsh13）](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh13-回填) · `aurora.wave42h` 实机 PASS：TUNIC 运行中 LSFG global 2×（fg_active=true, backend=lsfg, multiplier=2, native≈60.03–60.04, output≈120.07–120.09, actual_gen_frames 34→969 递增），同窗 odin3-planes 30/30 单主 plane47 / CRTC257 stable=true、无其他 plane；DPU/LUT/enc35=0、无 blank-frame。限定：global 2× 配置，非逐游戏 override（P06d.04 仍受阻）；SGSR 未激活（native 1080p）；只读 DRM 采样，未跑 odin3-scanout-test.py |
-| W21.05 | 自动HDR与补帧同时工作 | 受阻 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：内屏 DSI-1 无 HDR_OUTPUT_METADATA，只能回落 SDR。 |
+| W21.05 | 自动HDR与补帧同时工作 | 通过 | [W135b 实机记录](odin3-game-mode.zh-CN.md#w135b-自动映射与补帧) · 《Mighty Goose》在 SDR 自动映射表生效时，LSFG 2× 实际生成帧从 730 增至 1242，菜单返回后达 4799。未测量峰值亮度。 |
 | W21.06 | 组合开启后保留掌机控制 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` `TUNIC` 同开 `60 FPS`+详细 HUD+`FSR`+锐度时游戏/覆盖层/QAM 控制均正常并还原 |
 | W22.01 | 能力回放简中提示 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W22.02 | 展开检测结果焦点跟随 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
