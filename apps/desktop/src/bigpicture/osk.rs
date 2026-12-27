@@ -4909,7 +4909,7 @@ fn paint_key_cap_with_face(
     }
 
     if hit.focused {
-        state.focus.ring_around_clipped(shown, radius, clip);
+        state.focus.ring_around_clipped(shown, radius, key_clip);
     }
     (activated, ptr_down)
 }
