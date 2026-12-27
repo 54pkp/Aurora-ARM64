@@ -18,6 +18,10 @@ use super::color_pass::{
 use super::system::display_ergonomics::NightModeConfig;
 use super::system::recording::{RecordingManager, RecordingState};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use super::system::recording::RecordingScope;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use super::system::recording::{self, RecordingMode, RecordingSaveAdmission};
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::panel_refresh::{self, OdinRefreshRate};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use super::system::panel_refresh::PanelCalibrationStatus;
@@ -872,6 +876,8 @@ pub struct QuickAccess {
     perf_profile: perf_profile::Panel,
     perf_status: perf_status::Panel,
     recording_notice: Option<String>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    steam_recording: SteamQamRecording,
     mic_level_pct: Option<u8>,
     auto_scale_ui: bool,
     opened: f64,
@@ -966,6 +972,8 @@ impl QuickAccess {
             perf_profile: perf_profile::Panel::default(),
             perf_status: perf_status::Panel::default(),
             recording_notice: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            steam_recording: SteamQamRecording::default(),
             mic_level_pct: None,
             auto_scale_ui: true,
             opened: now,
@@ -2278,6 +2286,26 @@ fn w113_qam_mt26_scope_retarget_and_no_wake_after_completion() {
     assert!(motion.painted.is_none() && motion.slide.is_none()); // not drawn for a frame
 }
 
+#[test]
+fn w09_qam_ingame_tab_body_uses_80_then_320_ms_inside_its_clip() {
+    let before_switch = qam_tab_poses(0.079, true);
+    assert!(before_switch.0.is_some() && before_switch.1.alpha == 0.0);
+    let at_switch = qam_tab_poses(0.080, true);
+    assert!(at_switch.0.is_none() && at_switch.1.alpha == 0.0);
+    assert!((0.0..1.0).contains(&qam_tab_poses(0.240, true).1.alpha));
+    assert_eq!(qam_tab_poses(0.400, true), (None, QamTabPose::SETTLED));
+
+    // Synthetic 660 px drawer, not an actual Sway or physical screenshot.
+    let body = Rect::from_min_max(pos2(1260.0, 80.0), pos2(1850.0, 980.0));
+    let mut old_body = egui::epaint::ClippedShape::new(
+        body, egui::Shape::rect_filled(body, 0.0, Color32::WHITE),
+    );
+    qam_apply_tab_pose(&mut old_body, body, before_switch.0.unwrap());
+    assert!(old_body.clip_rect.is_positive()
+        && body.contains(old_body.clip_rect.min)
+        && body.contains(old_body.clip_rect.max));
+}
+
 fn qam_body_input_active(ui: &mut Ui, active: bool, blocked: bool) -> bool {
     if blocked {
         // Rows already clip inactive responses; also disable raw egui
@@ -2517,7 +2545,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let header_clip = steam_layout.map_or_else(|| panel.intersect(outer_clip), |l| l.visible_panel());
     let mut header_ui = clipped_child(ui, panel, header_clip);
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
-    let qam_motion_foreground = steam_skin && active && bp.active && !bp.in_game() && !animating
+    // Native Sway's in-game drawer owns the same body-layer transition. Do
+    // not replay the outer glass, scrim, rail, or live game underlay.
+    let qam_motion_foreground = steam_skin && active && bp.active && !animating
         && !decky_subpage && !f.app.exiting && !qam_reduced_motion && !acc_high_contrast
         && !qam_tab_motion_low_power() && ui.is_visible() && ui.opacity() >= 0.99
         && !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
@@ -2572,6 +2602,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !active || drawer.help_active || drawer.section != Section::System {
         drawer.controls.reset_app_volume();
+        drawer.steam_recording.cancel_review();
     }
     #[cfg(target_os = "linux")]
     super::system::panel_refresh::reconcile_active_game_refresh_background(playing);
@@ -2764,6 +2795,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         &mut drawer.night_mode,
                         &mut drawer.mic_level_pct,
                         &mut drawer.auto_scale_ui,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        &mut drawer.controls,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        &mut drawer.steam_recording,
                     )
                 } else {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5345,6 +5380,8 @@ fn steam_quick_settings_rows(
     night_mode: &mut NightModeConfig,
     mic_level_pct: &mut Option<u8>,
     auto_scale_ui: &mut bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] controls: &mut host_controls::Panel,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] recording: &mut SteamQamRecording,
 ) -> bool {
     use quick_settings::{QuickSettingsSectionIntent, QuickSettingsSectionsModel};
 
@@ -5421,6 +5458,11 @@ fn steam_quick_settings_rows(
         &model,
     );
     rows.y = end_y;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let volume_action = controls.show_game_volume(rows, bp, f, step, action.is_none());
+        recording.show(rows, bp, f, action.is_none() && !volume_action);
+    }
     let Some(action) = action else {
         return false;
     };
@@ -5569,6 +5611,201 @@ fn steam_quick_settings_rows(
         }
     }
     false
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct SteamQamRecordingReview {
+    scope: RecordingScope,
+    page_epoch: u64,
+    frame: u64,
+    deadline: f64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl SteamQamRecordingReview {
+    fn current(&self, scope: &RecordingScope, page_epoch: u64, frame: u64, now: f64) -> bool {
+        &self.scope == scope && self.page_epoch == page_epoch && frame > self.frame && now.is_finite()
+            && now < self.deadline
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Default)]
+struct SteamQamRecording {
+    review: Option<SteamQamRecordingReview>,
+    pending: Option<(RecordingScope, u64)>,
+    notice: Option<(RecordingScope, &'static str)>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl SteamQamRecording {
+    fn cancel_review(&mut self) {
+        self.review = None;
+    }
+
+    fn show(&mut self, rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<'_>, action_free: bool) {
+        use quick_settings::draw_recording_button;
+        let ctx = rows.ui.ctx().clone();
+        let frame = ctx.cumulative_frame_nr();
+        let page_epoch = bp.page_focus_epoch;
+        let now = f.now;
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let owner = f.app.state.steam_id;
+        let playing = f.app.state.playing.filter(|id| *id != 0);
+        let authenticated = !f.app.demo && !f.app.exiting && owner != 0
+            && f.app.state.phase == client::state::Phase::LoggedIn;
+        let owns_input = rows.active && rows.ui.is_enabled() && super::handoff::focused(&ctx);
+        let mut mgr = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        // This is the broker's verified running game, launch generation and
+        // exclusive Wayland output. Never manufacture it from the current page.
+        let scope = mgr.running_scope().filter(|s| authenticated && s.account == owner && Some(s.app_id) == playing);
+        if !owns_input || !scope.as_ref().is_some_and(|scope| {
+            self.review.as_ref().is_some_and(|r| r.current(scope, page_epoch, frame, now))
+        }) {
+            self.cancel_review();
+        }
+        if self.notice.as_ref().is_some_and(|(s, _)| Some(s) != scope.as_ref()) {
+            self.notice = None;
+        }
+        if let Some((job_scope, job_id)) = self.pending.clone() {
+            if Some(&job_scope) != scope.as_ref() {
+                self.pending = None;
+            } else if let Some(receipt) = mgr.save_receipt(&job_scope, job_id) {
+                self.pending = None;
+                // The global owner alone drains terminal receipts and posts a
+                // success notification. Show a matching failure locally only.
+                self.notice = receipt.result.err().map(|e| (job_scope, e));
+            }
+        }
+        let actual = scope.as_ref().map(|s| mgr.state_for_scope(s));
+        let recording = matches!(actual.as_ref(), Some(RecordingState::Recording { .. }));
+        let saving = self.pending.is_some() || matches!(actual.as_ref(), Some(RecordingState::Saving));
+        let background = recording && mgr.background_capture_requested();
+        if recording || saving {
+            ctx.request_repaint_after(Duration::from_millis(if saving { 200 } else { 1000 }));
+        }
+
+        rows.separator();
+        section_caption(rows, true, &SteamSkinPalette::steam_deck_dark(), t!("Game Recording"));
+        let unavailable = if !authenticated {
+            Some(t!("Unavailable"))
+        } else if playing.is_none() {
+            Some(t!("Start a game first"))
+        } else if scope.is_none() {
+            Some(t!("Checking recording support"))
+        } else if saving {
+            Some(t!("Saving recording clip…"))
+        } else if !recording && mgr.config().mode == RecordingMode::Off {
+            Some(t!("Enable recording in Settings first"))
+        } else if let Some(RecordingState::Unavailable { reason }) = actual.as_ref() {
+            Some(*reason)
+        } else if !recording {
+            mgr.recording_backend_ready().err()
+        } else {
+            None
+        };
+
+        let (icon, label) = if background {
+            (icons::STOP, t!("Stop background recording"))
+        } else if recording {
+            (icons::STOP, t!("Stop recording"))
+        } else {
+            (icons::PLAY, t!("Start recording"))
+        };
+        fn draw(rows: &mut DrawerRows<'_>, key: &'static str, icon: &str, title: &str, detail: &str, enabled: bool) -> bool {
+            let rect = steam_qam_field_rect(rows, 48.0);
+            draw_recording_button(rows.ui, rows.focus, rect, rows.clip, rows.s, rows.place,
+                key, icon, title, detail, enabled)
+        }
+        let interactive = owns_input && action_free;
+        let mut op = None;
+        if self.review.is_some() && unavailable.is_none() && !recording {
+            rows.note(t!("Start manual recording"));
+            let allowed = draw(rows, "recording-confirm", icons::PLAY, t!("Confirm"), "", interactive);
+            let cancelled = draw(rows, "recording-cancel", icons::X, t!("Cancel"), "", interactive);
+            if cancelled {
+                self.cancel_review();
+            } else if allowed {
+                self.cancel_review();
+                op = Some(quick_settings::RecordingIntent::Start);
+            }
+        } else {
+            self.cancel_review();
+            let badge = if recording && unavailable.is_none() {
+                let elapsed = match actual.as_ref() {
+                    Some(RecordingState::Recording { started_unix_secs, .. }) => wall.saturating_sub(*started_unix_secs),
+                    _ => 0,
+                };
+                format!("{} · {}:{:02}", t!("Recording active"), elapsed / 60, elapsed % 60)
+            } else {
+                String::new()
+            };
+            if draw(rows, "recording-toggle", icon, label, &badge, interactive && unavailable.is_none()) {
+                if recording {
+                    op = Some(quick_settings::RecordingIntent::Stop);
+                } else if let Some(scope) = scope.clone() {
+                    self.review = Some(SteamQamRecordingReview { scope, page_epoch, frame, deadline: now + 10.0 });
+                    self.notice = None;
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(reason) = unavailable {
+            rows.note(reason);
+        }
+        let clip_reason = unavailable.or_else(|| (!background).then(|| t!("No replay segments have been recorded yet")));
+        if draw(rows, "recording-save-30s", icons::DOWNLOAD, t!("Save 30s clip"),
+            "", interactive && clip_reason.is_none()) && op.is_none()
+        {
+            op = Some(quick_settings::RecordingIntent::Save30);
+        }
+        if let Some(reason) = clip_reason.filter(|why| Some(*why) != unavailable) {
+            rows.note(reason);
+        }
+        if let Some((_, why)) = self.notice.as_ref() {
+            rows.note(why);
+        }
+        if let (Some(intent), Some(scope)) = (op, scope) {
+            // The backend revalidates scope/lease on admission. No file path
+            // or acceptance is shown as saved. Never consume the shared FIFO.
+            let submitted: Result<Option<RecordingSaveAdmission>, &'static str> = match intent {
+                quick_settings::RecordingIntent::Start => mgr.start_manual_scoped(&scope, wall).map(|_| None),
+                quick_settings::RecordingIntent::Stop => mgr.stop_and_save_scoped(&scope),
+                quick_settings::RecordingIntent::Save30 =>
+                    mgr.save_recent_clip_scoped(&scope, recording::DEFAULT_CLIP_DURATION_SECS).map(Some),
+            };
+            drop(mgr);
+            match submitted {
+                Ok(admission) => {
+                    self.pending = admission.map(|admission| (admission.scope, admission.job_id));
+                    self.notice = None;
+                    play_sound(bp, f, Cue::Confirm);
+                }
+                Err(reason) => self.notice = Some((scope, reason)),
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w09_qam_recording_review_requires_a_later_frame_and_same_running_output() {
+    let scope = RecordingScope { account: 17, app_id: 42, session: 5, output: "DSI-1".into() };
+    let review = SteamQamRecordingReview { scope: scope.clone(), page_epoch: 6, frame: 101, deadline: 20.0 };
+    assert!(!review.current(&scope, 6, 101, 10.0));
+    assert!(!review.current(&scope, 6, 102, 20.0));
+    assert!(!review.current(&scope, 7, 102, 10.0));
+    assert!(review.current(&scope, 6, 102, 10.0));
+    for changed in [
+        RecordingScope { account: 18, ..scope.clone() },
+        RecordingScope { app_id: 43, ..scope.clone() },
+        RecordingScope { session: 6, ..scope.clone() },
+        RecordingScope { output: "HDMI-A-1".into(), ..scope.clone() },
+    ] {
+        assert!(!review.current(&changed, 6, 102, 10.0));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

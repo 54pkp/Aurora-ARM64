@@ -489,6 +489,50 @@ pub(crate) fn draw_quick_settings_sections(
     (y, intent)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum RecordingIntent {
+    Start,
+    Stop,
+    Save30,
+}
+
+/// Recording rows retain their native capsule while unavailable. A covered,
+/// clipped or disabled action never participates in focus or pointer capture.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn draw_recording_button(
+    ui: &Ui,
+    focus: &mut Focus,
+    rect: Rect,
+    clip: Rect,
+    scale: f32,
+    place: Place,
+    key: &'static str,
+    icon: &str,
+    label: &str,
+    detail: &str,
+    enabled: bool,
+) -> bool {
+    let paint_clip = rect.intersect(clip).intersect(ui.clip_rect());
+    if !paint_clip.is_positive() {
+        return false;
+    }
+    let painter = &mut ui.painter().with_clip_rect(paint_clip);
+    let interactive = enabled && ui.is_enabled() && (paint_clip.height() + 0.5 >= rect.height());
+    let hit = interactive.then(|| focus.item(ui, row_id(key), rect, paint_clip, place));
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    if focused {
+        focus.hide_ring();
+    }
+    if !enabled {
+        painter.set_opacity(ui.opacity() * 0.55);
+    }
+    steam_skin_panels::paint_qam_action_row(painter, rect, icon, label, detail, focused, false, scale,
+        &SteamSkinPalette::steam_deck_dark());
+    hit.is_some_and(|h| h.activated)
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{Pos2, vec2};
@@ -735,6 +779,28 @@ mod tests {
         for s in [0.8_f32, 1.0, 1.5, 2.0] {
             assert!(compact_navigation(140.0 * s, 105.0 * s, 10.0 * s, s));
             assert!(!compact_navigation(140.0 * s, 42.0 * s, 10.0 * s, s));
+        }
+    }
+
+    #[test]
+    fn w09_qam_recording_button_keeps_disabled_and_clipped_actions_inert() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let button = Rect::from_min_size(Pos2::new(80.0, 120.0), vec2(380.0, 48.0));
+        for (enabled, clip, expect) in [
+            (false, screen, false),
+            (true, Rect::from_min_max(Pos2::ZERO, Pos2::new(640.0, 134.0)), false),
+            (true, screen, true),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut focus = Focus::default();
+                let id = row_id("recording-confirm");
+                focus.current = Some(id);
+                focus.begin(ui, None, true);
+                assert_eq!(draw_recording_button(ui, &mut focus, button, clip, 1.0, Place::Page,
+                    "recording-confirm", icons::PLAY, "Confirm", "", enabled), expect);
+                assert_eq!(focus.exists(id), expect);
+            }).textures_delta.clear();
         }
     }
 

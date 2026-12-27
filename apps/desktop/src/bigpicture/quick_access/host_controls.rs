@@ -407,6 +407,7 @@ impl FrontLevelRhythm {
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
     app_volume: super::app_volume_target::Gate,
+    game_audio_owner: Option<(u64, u32)>,
     last_output: Option<Output>,
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
@@ -451,8 +452,48 @@ impl Panel {
         true
     }
 
+    /// The Steam Game Mode route uses the same owner/receipt-bound mixer
+    /// worker, never a default-sink write or a second native control panel.
+    pub(super) fn show_game_volume(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        bp: &mut BigPicture,
+        f: &Frame<'_>,
+        step: Step,
+        action_free: bool,
+    ) -> bool {
+        let Some(game) = f.app.state.playing.filter(|id| *id != 0) else {
+            self.reset_app_volume();
+            return false;
+        };
+        let owner = (f.app.state.steam_id, game);
+        if self.game_audio_owner != Some(owner) {
+            self.reset_app_volume();
+            self.game_audio_owner = Some(owner);
+        }
+        let control = &bp.sys_status.controls;
+        let publication = (!f.app.demo && !control.unavailable && !control.switching)
+            .then(|| control.app_stream_backend.map(|backend| super::app_volume_target::Publication {
+                backend, streams: &control.app_streams,
+            }))
+            .flatten();
+        let eligible = rows.active && !f.app.exiting && super::super::handoff::focused(rows.ui.ctx());
+        let pending = control.pending_mixer;
+        let ctx = rows.ui.ctx().clone();
+        let intent = self.app_volume.draw_live_game(rows, step, game, publication, eligible && action_free, pending);
+        if let Some(intent) = intent {
+            if bp.system.set_qam_stream_volume(intent, &ctx) {
+                play_sound(bp, f, Cue::FocusMove);
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        false
+    }
+
     pub(super) fn reset_app_volume(&mut self) {
         self.app_volume.reset();
+        self.game_audio_owner = None;
     }
 
     pub(super) fn cancel(&mut self) -> bool {

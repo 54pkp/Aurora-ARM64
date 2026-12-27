@@ -16,6 +16,8 @@ use super::{DrawerRows, Step, level, qa_id};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::bigpicture) enum StreamBackend {
     PulseSinkInput,
+    // Published only by parse_observed_pulse_streams on an actual snapshot.
+    ObservedPulseSinkInput,
     WirePlumberNode,
 }
 
@@ -57,8 +59,47 @@ fn transient_source(stream: &AppAudioStream) -> bool {
 // Never offer a launcher/system stream as a substitute for a running game.
 fn display(playing: Option<AppId>, latest: Publication<'_>) -> Option<&AppAudioStream> {
     let game = playing.filter(|id| *id != 0)?;
+    if latest.backend == StreamBackend::ObservedPulseSinkInput {
+        // An unnamed or transient stream tagged with this same game still
+        // contests ownership. Do not hide the ambiguity by filtering it out.
+        let mut candidates = latest.streams.iter().filter(|s| s.app_id == Some(game));
+        return candidates.next().filter(|s| has_label(s) && !transient_source(s) && candidates.next().is_none());
+    }
     let mut candidates = latest.streams.iter().filter(|s| s.app_id == Some(game) && has_label(s) && !transient_source(s));
     candidates.next().filter(|_| candidates.next().is_none())
+}
+
+/// A legacy snapshot inserts 100% when Volume was absent or malformed.
+/// Preserve the complete stream inventory (including competing owners) or
+/// reject the publication; never infer an observation from that default.
+pub(in crate::bigpicture) fn parse_observed_pulse_streams(raw: &str) -> Vec<AppAudioStream> {
+    use std::collections::BTreeMap;
+    let mut observed = BTreeMap::new();
+    let mut seen = None;
+    for line in raw.lines() {
+        if let Some(id) = line.strip_prefix("Sink Input #") {
+            let id = id.trim();
+            let Some(number) = numeric_id(id) else { return Vec::new() };
+            if observed.insert(number, false).is_some() { return Vec::new(); }
+            seen = Some(number);
+        } else if let Some(volume) = line.trim().strip_prefix("Volume:")
+            && let Some(id) = seen
+        {
+            let levels: Vec<_> = volume.split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+                .filter_map(|token| token.strip_suffix('%'))
+                .collect();
+            if levels.is_empty() || levels.iter().any(|p| p.parse::<u32>().is_err())
+                || observed.insert(id, true) != Some(false)
+            {
+                return Vec::new();
+            }
+        }
+    }
+    let streams = parse_pactl_list_sink_inputs(raw);
+    if observed.len() != streams.len() || observed.values().any(|has| !has) {
+        return Vec::new();
+    }
+    streams
 }
 
 impl Binding {
@@ -93,7 +134,7 @@ impl Binding {
     }
 
     fn verified_stream<'a>(&self, latest: Publication<'a>) -> Option<&'a AppAudioStream> {
-        if latest.backend != StreamBackend::PulseSinkInput {
+        if !matches!(latest.backend, StreamBackend::PulseSinkInput | StreamBackend::ObservedPulseSinkInput) {
             return None;
         }
         let stream = display(self.scope, latest)?;
@@ -192,9 +233,9 @@ pub(in crate::bigpicture) fn execute_pulse(
     let Some(raw) = command("pactl", &["list", "sink-inputs"]) else {
         return false;
     };
-    let streams = parse_pactl_list_sink_inputs(&raw);
+    let streams = parse_observed_pulse_streams(&raw);
     let Some((id, requested)) = intent.authorize(Publication {
-        backend: StreamBackend::PulseSinkInput,
+        backend: StreamBackend::ObservedPulseSinkInput,
         streams: &streams,
     }) else {
         return false;
@@ -207,10 +248,10 @@ pub(in crate::bigpicture) fn execute_pulse(
     let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
     if !fresh() || !intent.visit.load(Ordering::Acquire) || command(&cmd.program, &args).is_none() || !fresh() { return false; }
     let Some(raw) = command("pactl", &["list","sink-inputs"]) else { return false };
-    let observed = parse_pactl_list_sink_inputs(&raw);
+    let observed = parse_observed_pulse_streams(&raw);
     let applied = requested.min(clamp_safe_volume_ceiling(ceiling));
     fresh() && intent.visit.load(Ordering::Acquire) && intent.binding.verified_stream(Publication {
-        backend: StreamBackend::PulseSinkInput, streams: &observed,
+        backend: StreamBackend::ObservedPulseSinkInput, streams: &observed,
     }).is_some_and(|stream| stream.volume_pct.abs_diff(applied) <= 1)
 }
 
@@ -292,6 +333,35 @@ impl Gate {
             visit: Arc::clone(visit),
             volume_pct: proposed?.min(100),
         })
+    }
+
+    /// Production game audio preserves the slider shape even when the raw
+    /// publication is absent or ambiguous. No sample must look like 0%.
+    pub(super) fn draw_live_game(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        step: Step,
+        game: AppId,
+        latest: Option<Publication<'_>>,
+        usable: bool,
+        pending: bool,
+    ) -> Option<Intent> {
+        let scope = Some(game);
+        let latest = latest.filter(|p| p.backend == StreamBackend::ObservedPulseSinkInput);
+        if latest.and_then(|p| display(scope, p)).is_none() {
+            self.reset();
+            level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
+                super::t!("Per-app volume"), None, 0, false);
+            rows.note(super::t!("Cannot read audio output."));
+            return None;
+        }
+        let result = self.draw(rows, step, scope, latest, usable, pending);
+        if pending {
+            rows.note(super::t!("Applying the confirmed change…"));
+        } else if latest.and_then(|p| select(scope, p)).is_none() {
+            rows.note(super::t!("Unavailable"));
+        }
+        result
     }
 
     /// Reuse exactly the existing `level` widget (not a second focus/slider
@@ -791,6 +861,25 @@ mod tests {
         format!(
             "Sink Input #{id}\n\tSink: {sink}\n\tVolume: front-left: 17039 / 26% / 0.00 dB\n\tProperties:\n\t\tapplication.name = \"{name}\"\n\t\tapplication.process.binary = \"binary\"\n\t\tobject.serial = \"{serial}\"\n{game_prop}\n"
         )
+    }
+
+    #[test]
+    fn w09_qam_game_volume_requires_an_observed_sample_and_uncontested_owner() {
+        let one = raw("41", 7, 341, Some(42), "Game").replace("26%", "100%");
+        let valid = parse_observed_pulse_streams(&one);
+        let publish = |streams| Publication { backend: StreamBackend::ObservedPulseSinkInput, streams };
+        assert_eq!(display(Some(42), publish(&valid)).unwrap().volume_pct, 100);
+        assert!(display(None, publish(&valid)).is_none());
+        assert!(select(Some(42), publish(&valid)).is_some());
+        let missing = one.replace("100%", "unknown");
+        assert_eq!(parse_pactl_list_sink_inputs(&missing)[0].volume_pct, 100);
+        assert!(parse_observed_pulse_streams(&missing).is_empty());
+        let duplicate = one.replace("\tProperties:", "\tVolume: front-left: 2000 / 3%\n\tProperties:");
+        assert!(parse_observed_pulse_streams(&duplicate).is_empty());
+        let both = one + &raw("42", 7, 342, Some(42), "Unknown App");
+        let both = parse_observed_pulse_streams(&both);
+        assert_eq!(both.len(), 2);
+        assert!(select(Some(42), publish(&both)).is_none());
     }
 
     #[test]
