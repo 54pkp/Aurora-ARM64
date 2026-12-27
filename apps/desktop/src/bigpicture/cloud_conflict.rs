@@ -3,8 +3,8 @@
 //! Safety invariants:
 //! - Never auto-resolves a cloud save conflict or silently overwrites saves.
 //! - Always opens with focus on `Cancel` (safe, non-destructive default).
-//! - Requires an explicit move off `Cancel` and a fresh confirmation press
-//!   (never accepts a stale press on the opening frame).
+//! - Source cards only stage a window-local draft; independent Continue acts
+//!   on it once, on a fresh frame (never on open or while switching receipt).
 //! - Latches each accepted confirmation until focus explicitly moves, so
 //!   rapid controller button spam cannot activate two actions in a row.
 //! - Presents clear local vs cloud metadata (file count, latest modified
@@ -139,7 +139,7 @@ impl ConflictSummary {
 
 /// Explicit user decisions in the conflict review modal.
 /// `Cancel` is always the first option and the default focus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ConflictAction {
     Cancel,
     KeepLocalUpload,
@@ -178,6 +178,41 @@ impl ConflictAction {
             Self::CheckAgain => paint::Kind::Secondary,
         }
     }
+}
+
+/// UI controls are not backend actions: Continue is the only control that
+/// can consume a source draft. Never pass a source-card click to the RPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ReviewControl {
+    Action(ConflictAction),
+    Continue,
+}
+
+impl ReviewControl {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Action(action) => action.label(),
+            Self::Continue => t!("Continue"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Action(action) => action.icon(),
+            Self::Continue => icons::PLAY,
+        }
+    }
+
+    fn kind(self) -> paint::Kind {
+        match self {
+            Self::Action(action) => action.kind(),
+            Self::Continue => paint::Kind::Primary,
+        }
+    }
+}
+
+fn is_source(action: ConflictAction) -> bool {
+    matches!(action, ConflictAction::UseCloudWithBackup | ConflictAction::KeepLocalUpload)
 }
 
 pub(crate) fn available_actions(can_use_cloud: bool, held_launch: bool) -> Vec<ConflictAction> {
@@ -383,6 +418,8 @@ pub(crate) struct ReviewSession {
     opened_frame: u64,
     confirm_latched: bool,
     last_confirm_frame: Option<u64>,
+    continue_focused: bool,
+    pending_source: Option<ConflictAction>,
 }
 
 impl ReviewSession {
@@ -408,6 +445,8 @@ impl ReviewSession {
             opened_frame: frame,
             confirm_latched: false,
             last_confirm_frame: None,
+            continue_focused: false,
+            pending_source: None,
         }
     }
 
@@ -446,8 +485,8 @@ impl ReviewSession {
 
     pub(crate) fn begin_resolving(&mut self, action: ConflictAction) {
         self.resolving = Some(ResolvingState { action, error: None });
-        self.focused = ConflictAction::Cancel;
-        self.confirm_latched = false;
+        self.pending_source = None;
+        self.reset_focus();
     }
 
     pub(crate) fn armed(&self, frame: u64) -> bool {
@@ -469,74 +508,153 @@ impl ReviewSession {
         })
     }
 
-    /// Mouse/pointer hover may move focus only after the opening-frame guard,
-    /// so the safe default focus never jumps to a destructive action.
-    pub(crate) fn focus_pointer(&mut self, action: ConflictAction, armed: bool) {
-        if !armed || !self.actions().contains(&action) {
-            return;
+    fn selected_source(&self) -> Option<ConflictAction> {
+        self.pending_source.filter(|action| is_source(*action) && self.can_apply(*action))
+    }
+
+    fn focused_control(&self) -> ReviewControl {
+        if self.continue_focused {
+            ReviewControl::Continue
+        } else {
+            ReviewControl::Action(self.focused)
         }
-        if self.focused != action {
-            self.focused = action;
+    }
+
+    fn set_focus(&mut self, target: ReviewControl) {
+        if self.focused_control() != target {
             self.confirm_latched = false;
+        }
+        self.continue_focused = target == ReviewControl::Continue;
+        if let ReviewControl::Action(action) = target {
+            self.focused = action;
+        }
+    }
+
+    fn reset_focus(&mut self) {
+        self.set_focus(ReviewControl::Action(ConflictAction::Cancel));
+        self.confirm_latched = false;
+    }
+
+    fn reset_controls(&mut self, frame: u64) {
+        self.pending_source = None;
+        self.opened_frame = frame;
+        self.reset_focus();
+    }
+
+    fn footer_controls(&self) -> Vec<ReviewControl> {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        // Preserve existing read-only retry / guarded offline launch as separate
+        // actions. They are not alternate ways to consume a source choice.
+        let available = self.actions();
+        let mut controls = Vec::with_capacity(3);
+        if self.resolving.is_none() {
+            controls.push(Continue);
+        }
+        controls.push(Action(Cancel));
+        for action in [PlayWithoutSyncing, CheckAgain] {
+            if available.contains(&action) {
+                controls.push(Action(action));
+            }
+        }
+        controls
+    }
+
+    fn control_enabled(&self, control: ReviewControl) -> bool {
+        match control {
+            ReviewControl::Action(action) => self.can_apply(action),
+            ReviewControl::Continue => self.selected_source().is_some(),
+        }
+    }
+
+    fn focus_control_pointer(&mut self, control: ReviewControl, armed: bool) {
+        if armed && self.control_enabled(control) {
+            self.set_focus(control);
         }
     }
 
     pub(crate) fn move_focus(&mut self, dir: Dir) {
-        let actions = self.actions();
-        let before = self.focused;
-        let Some(pos) = actions.iter().position(|a| *a == self.focused) else {
-            self.focused = ConflictAction::Cancel;
-            if self.focused != before {
-                self.confirm_latched = false;
-            }
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let current = self.focused_control();
+        if !self.control_enabled(current) {
+            self.reset_focus();
             return;
-        };
-        let next = match dir {
-            // Clamp at ends so pressing Left/Up from Cancel never wraps onto a destructive action.
-            Dir::Left | Dir::Up => pos.saturating_sub(1),
-            Dir::Right | Dir::Down => (pos + 1).min(actions.len().saturating_sub(1)),
-        };
-        self.focused = actions[next];
-        if self.focused != before {
-            self.confirm_latched = false;
         }
+        let target = match (current, dir) {
+            // Card order is cloud (left), then local (right).
+            (Action(UseCloudWithBackup), Dir::Right) => Some(Action(KeepLocalUpload)),
+            (Action(KeepLocalUpload), Dir::Left) => Some(Action(UseCloudWithBackup)),
+            (Action(action), Dir::Down) if is_source(action) => Some(if self.selected_source().is_some() {
+                Continue
+            } else {
+                Action(Cancel)
+            }),
+            (Action(action), _) if is_source(action) => None,
+            (_, Dir::Up) => self.selected_source()
+                .or_else(|| [UseCloudWithBackup, KeepLocalUpload].into_iter().find(|action| self.can_apply(*action)))
+                .map(Action),
+            (_, Dir::Left | Dir::Right) => {
+                let footer: Vec<_> = self.footer_controls().into_iter()
+                    .filter(|control| self.control_enabled(*control)).collect();
+                footer.iter().position(|control| *control == current).and_then(|index| {
+                    let next = if matches!(dir, Dir::Left) { index.checked_sub(1) } else { index.checked_add(1) };
+                    next.and_then(|next| footer.get(next).copied())
+                })
+            }
+            (_, Dir::Down) => None,
+        };
+        if let Some(target) = target.filter(|target| self.control_enabled(*target)) {
+            self.set_focus(target);
+        }
+    }
+
+    fn activate_control(&mut self, control: ReviewControl, frame: u64) -> Option<ConflictAction> {
+        if !self.armed(frame) || self.confirm_latched || self.last_confirm_frame == Some(frame) {
+            return None;
+        }
+        if !self.control_enabled(control) {
+            self.reset_controls(frame);
+            return None;
+        }
+        self.confirm_latched = true;
+        self.last_confirm_frame = Some(frame);
+        match control {
+            ReviewControl::Action(action) if is_source(action) => {
+                self.pending_source = Some(action);
+                None
+            }
+            ReviewControl::Continue => self.pending_source.take(),
+            ReviewControl::Action(action) => Some(action),
+        }
+    }
+
+    fn click_control(&mut self, control: ReviewControl, frame: u64) -> Option<ConflictAction> {
+        if !self.armed(frame) || !self.control_enabled(control) {
+            return None;
+        }
+        self.set_focus(control);
+        self.activate_control(control, frame)
     }
 
     pub(crate) fn handle_press(&mut self, press: Press, frame: u64) -> Option<ConflictAction> {
         match press {
-            // Back/Escape always cancels safely, even on the opening frame.
-            Press::B => Some(ConflictAction::Cancel),
+            // Back/Escape cancels even on the opening frame. The caller scans
+            // all inputs first, so same-frame A cannot win.
+            Press::B => {
+                self.pending_source = None;
+                self.reset_focus();
+                Some(ConflictAction::Cancel)
+            },
             Press::Move(dir) => {
-                // The previous screen's final navigation event can arrive in
-                // the same frame as a new or refreshed conflict receipt.
                 if self.armed(frame) { self.move_focus(dir); }
                 None
             }
-            Press::A => {
-                if !self.armed(frame) {
-                    return None;
-                }
-                // Debounce button spam: one accepted confirmation per explicit
-                // focus choice and never two in the same frame.
-                if self.confirm_latched || self.last_confirm_frame == Some(frame) {
-                    return None;
-                }
-                let actions = self.actions();
-                if !actions.contains(&self.focused) {
-                    self.focused = ConflictAction::Cancel;
-                    return None;
-                }
-                if !action_allowed(self.focused, &self.report, self.held_launch.is_some()) {
-                    self.focused = ConflictAction::Cancel;
-                    return None;
-                }
-                self.confirm_latched = true;
-                self.last_confirm_frame = Some(frame);
-                Some(self.focused)
-            }
+            Press::A => self.activate_control(self.focused_control(), frame),
             _ => None,
         }
     }
+
 }
 
 /// Controller for Big Picture's Cloud Save Conflict Review modal.
@@ -681,19 +799,15 @@ impl ReviewModal {
                     if let Some(res) = session.resolving.as_mut()
                         && res.error.as_deref() != Some(msg.as_str()) {
                         res.error = Some(msg);
-                        session.focused = ConflictAction::Cancel;
-                        session.opened_frame = frame;
-                        session.confirm_latched = false;
+                        session.reset_controls(frame);
                     }
                     return;
                 }
                 if report_ready(rep) {
                     // Concurrent external mutation (`review_changed`): refresh diff with Cancel focused.
                     session.report = rep.clone();
-                    session.opened_frame = frame;
                     session.resolving = None;
-                    session.focused = ConflictAction::Cancel;
-                    session.confirm_latched = false;
+                    session.reset_controls(frame);
                     return;
                 }
             }
@@ -730,11 +844,11 @@ impl ReviewModal {
             return self.handle_press(Press::B, frame);
         }
         for &(press, _) in presses {
-            let before = self.session.as_ref().map(|s| s.focused);
+            let before = self.session.as_ref().map(ReviewSession::focused_control);
             if let Some(action) = self.handle_press(press, frame) {
                 return Some(action);
             }
-            let after = self.session.as_ref().map(|s| s.focused);
+            let after = self.session.as_ref().map(ReviewSession::focused_control);
             if matches!(press, Press::Move(_)) && before != after {
                 focus_moved();
             }
@@ -831,14 +945,22 @@ pub(crate) fn sync_state(
     }
 }
 
-// A pointer click is only a fallback; it cannot supersede a pad/key choice.
-fn merge_review_pointer_choice(
-    chosen: Option<ConflictAction>,
-    clicked_focused: bool,
-    armed: bool,
-    action: ConflictAction,
+/// Pointer fallback cannot stack with a hardware action/selection; an
+/// unambiguous click on Cancel may still veto a proposed confirmation.
+fn apply_review_pointer(
+    session: &mut ReviewSession,
+    hardware: Option<ConflictAction>,
+    hardware_activation: bool,
+    clicked: Option<ReviewControl>,
+    frame: u64,
 ) -> Option<ConflictAction> {
-    chosen.or_else(|| (clicked_focused && (armed || action == ConflictAction::Cancel)).then_some(action))
+    if clicked == Some(ReviewControl::Action(ConflictAction::Cancel)) && session.armed(frame) {
+        return Some(ConflictAction::Cancel);
+    }
+    if hardware.is_some() || hardware_activation {
+        return hardware;
+    }
+    clicked.and_then(|control| session.click_control(control, frame))
 }
 
 /// Draw the Big Picture Cloud Save Conflict Review modal overlay and apply any
@@ -865,15 +987,24 @@ pub(crate) fn show(
     };
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
+    if !window_focused {
+        session.reset_controls(frame);
+    }
     let armed = session.armed(frame);
     if !armed {
         ui.ctx().request_repaint();
     }
-    let actions = session.actions();
-    if !actions.contains(&session.focused) {
-        session.focused = ConflictAction::Cancel;
-        session.confirm_latched = false;
+    // Do not change focus while a Continue dispatch chosen earlier in this
+    // frame is being revalidated. Otherwise retain a valid control only.
+    if chosen.is_none() && !session.control_enabled(session.focused_control()) {
+        session.reset_focus();
     }
+    let footer = session.footer_controls();
+    let hardware_activation = presses.iter()
+        .any(|&(press, _)| matches!(press, Press::A | Press::B | Press::Move(_)));
+    let pointer_focus = window_focused && armed && !hardware_activation
+        && ui.input(|i| i.pointer.delta().length_sq() > 0.0);
+    let mut clicked = None;
     let summary = session.summary();
     let app_id = session.app_id;
     let game_name = f
@@ -891,7 +1022,9 @@ pub(crate) fn show(
         })
         .unwrap_or_else(|| format!("App {app_id}"));
 
-    let s = f.s;
+    // Preserve ordinary 1.42x and text scaling; compact windows still keep
+    // both card targets and the separate footer within the modal viewport.
+    let s = f.s.min((screen.width() / 700.0).max(0.1)).min((screen.height() / 620.0).max(0.1));
     let steam_skin = f.is_steam_skin();
     let steam_theme = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
     let t = steam_theme.as_ref().unwrap_or(&f.t);
@@ -919,9 +1052,9 @@ pub(crate) fn show(
     // reserve exact room and never overlap the bottom action buttons.
     let btn_h = (if steam_skin { zoo::BUTTON_HEIGHT_CSS * s } else { 54.0 * s }).max(44.0);
     let btn_gap = if steam_skin { zoo::MODAL_BUTTON_ROW_GAP_CSS * s } else { 12.0 * s };
-    let widths: Vec<f32> = actions
+    let widths: Vec<f32> = footer
         .iter()
-        .map(|a| paint::pill_width(ui, true, a.label(), s * 0.88).min(inner_w))
+        .map(|control| paint::pill_width(ui, true, control.label(), s * 0.88).min(inner_w))
         .collect();
     let mut btn_rows = 1usize;
     let mut row_x = 0.0f32;
@@ -936,7 +1069,11 @@ pub(crate) fn show(
 
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
     let header_h = 66.0 * s;
-    let subtitle_h = 44.0 * s;
+    let guide = p.layout(
+        t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud.").to_owned(),
+        w::font(17.5 * s), t.text_dim, inner_w,
+    );
+    let subtitle_h = guide.size().y + 14.0 * s;
     let gap = if steam_skin { zoo::MODAL_DUAL_COLUMN_GAP_CSS * s } else { 16.0 * s };
     let col_w = ((inner_w - gap) / 2.0).max(1.0);
     let cloud_files = if summary.cloud_file_count == 0 { t!("No cloud copy").to_string() }
@@ -962,7 +1099,49 @@ pub(crate) fn show(
     } else {
         0.0
     };
-    let backup_note_h = 46.0 * s;
+    let (note_icon, note_text, note_color): (&str, std::borrow::Cow<'_, str>, Color32) =
+        if let Some(res) = &session.resolving {
+            if let Some(err) = &res.error {
+                (icons::WARNING, std::borrow::Cow::Borrowed(err.as_str()), t.away)
+            } else {
+                ui.ctx().request_repaint();
+                let msg = match res.action {
+                    ConflictAction::UseCloudWithBackup => {
+                        t!("Backing up local saves and downloading from Steam Cloud…")
+                    }
+                    ConflictAction::KeepLocalUpload => t!("Uploading local saves to Steam Cloud…"),
+                    _ => t!("Syncing…"),
+                };
+                (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.accent)
+            }
+        } else if summary.can_use_cloud && summary.cloud_file_count < summary.local_file_count {
+            (
+                icons::SHIELD,
+                std::borrow::Cow::Borrowed(t!(
+                    "Cloud restore backs up files it replaces. Files found only on this device stay here and are not uploaded."
+                )),
+                t.text_dim,
+            )
+        } else if summary.can_use_cloud {
+            (
+                icons::SHIELD,
+                std::borrow::Cow::Borrowed(t!(
+                    "Before overwriting local saves, Aurora copies conflicting files to a timestamped rollback backup."
+                )),
+                t.text_dim,
+            )
+        } else {
+            (
+                icons::WARNING,
+                std::borrow::Cow::Borrowed(t!(
+                    "Some conflicting files have no cloud copy. Review them before uploading, or cancel to leave saves untouched."
+                )),
+                t.away,
+            )
+        };
+    let note_galley = p.layout(note_text.into_owned(), w::font(15.5 * s), note_color,
+        (inner_w - 26.0 * s).max(1.0));
+    let backup_note_h = note_galley.size().y.max(20.0 * s) + 6.0 * s;
     let total_h = (inner_pad * 2.0
         + header_h
         + subtitle_h
@@ -1044,51 +1223,44 @@ pub(crate) fn show(
     y += header_h;
 
     // ---- Guidance text ----
-    y = paint::wrapped(
-        p,
-        pos2(inner.left(), y),
-        t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud."),
-        w::font(17.5 * s),
-        t.text_dim,
-        inner.width(),
-        2,
-    )
-    .bottom()
-        + 14.0 * s;
+    p.galley(pos2(inner.left(), y), guide, t.text_dim);
+    y += subtitle_h;
 
-    // ---- Side-by-side Local vs Cloud metadata comparison ----
-
-    let local_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(col_w, compare_h));
-    let cloud_rect = Rect::from_min_size(pos2(local_rect.right() + gap, y), vec2(col_w, compare_h));
-
-    paint_meta_card(
-        p,
-        t,
-        s,
-        steam_skin,
-        local_rect,
-        icons::DESKTOP,
-        t!("Local saves"),
-        &local_rows,
-        if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent },
-    );
-
-
-    paint_meta_card(
-        p,
-        t,
-        s,
-        steam_skin,
-        cloud_rect,
-        icons::CLOUD_CHECK,
-        t!("Cloud saves"),
-        &cloud_rows,
-        if summary.can_use_cloud {
-            if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent_2 }
-        } else {
-            t.away
-        },
-    );
+    // ---- Independent source cards, cloud before local ----
+    let cloud_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(col_w, compare_h));
+    let local_rect = Rect::from_min_size(pos2(cloud_rect.right() + gap, y), vec2(col_w, compare_h));
+    let source_cards = [
+        (ConflictAction::UseCloudWithBackup, cloud_rect, icons::CLOUD_CHECK, t!("Cloud saves"), &cloud_rows,
+            if summary.can_use_cloud {
+                if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent_2 }
+            } else { t.away }),
+        (ConflictAction::KeepLocalUpload, local_rect, icons::DESKTOP, t!("Local saves"), &local_rows,
+            if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent }),
+    ];
+    for (action, rect, icon, title, rows, accent) in source_cards {
+        paint_meta_card(p, t, s, steam_skin, rect, icon, title, rows, accent);
+        let control = ReviewControl::Action(action);
+        let enabled = session.control_enabled(control);
+        let hit_rect = rect.intersect(ui.clip_rect());
+        if window_focused && armed && enabled && hit_rect.is_positive() {
+            let response = ui.interact(hit_rect,
+                Id::new(("bp-cloud-conflict-source", session.owner, app_id, session.opened_frame, action)),
+                Sense::click());
+            if pointer_focus && response.hovered() {
+                session.focus_control_pointer(control, armed);
+            }
+            if response.clicked() {
+                clicked = Some(control);
+            }
+        }
+        let radius = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 12.0 * s });
+        if session.selected_source() == Some(action) {
+            p.rect_stroke(rect.shrink(2.0 * s), radius, Stroke::new(3.0 * s, accent), StrokeKind::Inside);
+        }
+        if enabled && session.focused_control() == control {
+            p.rect_stroke(rect, radius, Stroke::new(2.0 * s, t.text), StrokeKind::Outside);
+        }
+    }
     y = local_rect.bottom() + 14.0 * s;
 
     // ---- Conflicting files preview (dynamically clamped above backup note + buttons) ----
@@ -1115,47 +1287,8 @@ pub(crate) fn show(
         y += list_h + 6.0 * s;
     }
 
-    // ---- Non-destructive backup guarantee / in-progress / error note ----
-    let (note_icon, note_text, note_color): (&str, std::borrow::Cow<'_, str>, Color32) =
-        if let Some(res) = &session.resolving {
-            if let Some(err) = &res.error {
-                (icons::WARNING, std::borrow::Cow::Borrowed(err.as_str()), t.away)
-            } else {
-                ui.ctx().request_repaint();
-                let msg = match res.action {
-                    ConflictAction::UseCloudWithBackup => {
-                        t!("Backing up local saves and downloading from Steam Cloud…")
-                    }
-                    ConflictAction::KeepLocalUpload => t!("Uploading local saves to Steam Cloud…"),
-                    _ => t!("Syncing…"),
-                };
-                (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.accent)
-            }
-        } else if summary.can_use_cloud && summary.cloud_file_count < summary.local_file_count {
-            (
-                icons::SHIELD,
-                std::borrow::Cow::Borrowed(t!(
-                    "Cloud restore backs up files it replaces. Files found only on this device stay here and are not uploaded."
-                )),
-                t.text_dim,
-            )
-        } else if summary.can_use_cloud {
-            (
-                icons::SHIELD,
-                std::borrow::Cow::Borrowed(t!(
-                    "Before overwriting local saves, Aurora copies conflicting files to a timestamped rollback backup."
-                )),
-                t.text_dim,
-            )
-        } else {
-            (
-                icons::WARNING,
-                std::borrow::Cow::Borrowed(t!(
-                    "Some conflicting files have no cloud copy. Review them before uploading, or cancel to leave saves untouched."
-                )),
-                t.away,
-            )
-        };
+    // Render the complete measured note; the bounded file viewport is
+    // what yields room, not the restore/backup warning or the footer.
     let note_clip = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), buttons_top.max(y)));
     let np = p.with_clip_rect(note_clip);
     np.text(
@@ -1165,49 +1298,52 @@ pub(crate) fn show(
         w::font(18.0 * s),
         note_color,
     );
-    paint::wrapped(
-        &np,
-        pos2(inner.left() + 26.0 * s, y),
-        note_text.as_ref(),
-        w::font(15.5 * s),
-        note_color,
-        inner.width() - 26.0 * s,
-        2,
-    );
+    np.galley(pos2(inner.left() + 26.0 * s, y), note_galley, note_color);
 
-    // ---- Action buttons (Cancel focused by default) ----
+    // ---- Independent Continue / Cancel footer (Cancel focused by default) ----
     let mut bx = inner.left();
     let mut by = buttons_top;
-    for (action, bw) in actions.into_iter().zip(widths) {
-        let label = action.label();
+    for (control, bw) in footer.into_iter().zip(widths) {
+        let label = control.label();
+        let enabled = session.control_enabled(control);
         if bx > inner.left() && bx + bw > inner.right() + 1.0 {
             bx = inner.left();
             by += btn_h + btn_gap;
         }
         let rect = Rect::from_min_size(pos2(bx, by), vec2(bw, btn_h));
-        let resp = ui.interact(rect, Id::unique(("bp-cloud-conflict-btn", app_id, action as u8)), Sense::click());
-        if armed && resp.hovered() && ui.input(|i| i.pointer.delta().length_sq() > 0.0) {
-            session.focus_pointer(action, armed);
+        let hit_rect = rect.intersect(ui.clip_rect());
+        let response = (window_focused && armed && enabled && hit_rect.is_positive()).then(|| {
+            ui.interact(hit_rect,
+                Id::new(("bp-cloud-conflict-btn", session.owner, app_id, session.opened_frame, control)),
+                Sense::click())
+        });
+        let hovered = response.as_ref().is_some_and(|response| response.hovered());
+        if pointer_focus && hovered {
+            session.focus_control_pointer(control, armed);
         }
-        let is_focused = session.focused == action;
+        let is_focused = enabled && session.focused_control() == control;
         let hit = Hit {
             focused: is_focused,
             activated: false,
-            glow: if is_focused { 1.0 } else if resp.hovered() { 0.45 } else { 0.0 },
+            glow: if is_focused { 1.0 } else if hovered { 0.45 } else { 0.0 },
             response: None,
         };
-        if steam_skin {
+        if !enabled {
+            ui.painter().rect_filled(rect, paint::radius(zoo::CARD_RADIUS_CSS * s), t.surface);
+            paint::line(ui.painter(), rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(17.0 * s),
+                t.text_dim.gamma_multiply(0.65), (bw - 14.0 * s).max(1.0));
+        } else if steam_skin {
             let state = if is_focused {
                 zoo::ZooButtonState::Focused
-            } else if action == ConflictAction::KeepLocalUpload {
+            } else if control == ReviewControl::Continue {
                 zoo::ZooButtonState::PrimaryBlue
             } else {
                 zoo::ZooButtonState::Idle
             };
-            let text = format!("{}  {label}", action.icon());
+            let text = format!("{}  {label}", control.icon());
             zoo::paint_zoo_button(ui.painter(), rect, &text, state, s);
         } else {
-            let drawn = paint::pill(ui, t, rect, Some(action.icon()), label, action.kind(), &hit, s * 0.88, None);
+            let drawn = paint::pill(ui, t, rect, Some(control.icon()), label, control.kind(), &hit, s * 0.88, None);
             if is_focused {
                 ui.painter().rect_stroke(
                     drawn.expand(4.0 * s),
@@ -1217,8 +1353,17 @@ pub(crate) fn show(
                 );
             }
         }
-        chosen = merge_review_pointer_choice(chosen, resp.clicked() && window_focused, armed, action);
+        if response.is_some_and(|response| response.clicked()) {
+            // A click registers exactly one control. Cancel is the only veto.
+            if clicked.is_none() || control == ReviewControl::Action(ConflictAction::Cancel) {
+                clicked = Some(control);
+            }
+        }
         bx = rect.right() + btn_gap;
+    }
+    chosen = apply_review_pointer(session, chosen, hardware_activation, clicked, frame);
+    if clicked.is_some() || hardware_activation {
+        ui.ctx().request_repaint();
     }
 
     if let Some(action) = chosen {
@@ -1232,8 +1377,7 @@ pub(crate) fn show(
         }) {
             nav_sound::play_with_policy(Cue::Back, nav_sounds);
             if let Some(session) = bp.cloud_conflict.session.as_mut() {
-                session.focused = ConflictAction::Cancel;
-                session.confirm_latched = false;
+                session.reset_controls(frame);
             }
             ui.ctx().request_repaint();
             return;
@@ -1595,38 +1739,90 @@ mod tests {
     #[test]
     fn review_frame_cancel_beats_confirm_and_pointer_without_touching_saves() {
         use ConflictAction::*;
+        use ReviewControl::*;
         for buttons in [
             &[(Press::A, false), (Press::B, false)][..],
             &[(Press::B, false), (Press::A, false)][..],
             &[(Press::B, false)][..],
         ] {
             let mut modal = inert_launch_review();
-            modal.session.as_mut().unwrap().focused = UseCloudWithBackup;
-            let hardware = modal.choose_frame_press(buttons, 11, || {});
-            let merged = merge_review_pointer_choice(hardware, true, true, KeepLocalUpload);
-            assert_eq!(inert_request_sink(&modal, merged), [Cancel], "a same-frame Cancel must veto all other intent");
+            let session = modal.session.as_mut().unwrap();
+            assert_eq!(session.click_control(Action(UseCloudWithBackup), 11), None);
+            session.move_focus(Dir::Down);
+            assert_eq!(session.focused_control(), Continue);
+            let hardware = modal.choose_frame_press(buttons, 12, || {});
+            let merged = apply_review_pointer(modal.session.as_mut().unwrap(), hardware, true,
+                Some(Action(KeepLocalUpload)), 12);
+            assert_eq!(inert_request_sink(&modal, merged), [Cancel]);
             let session = modal.session.as_ref().unwrap();
-            assert!(session.held_launch.is_some(), "the inert sink never consumes the held launch");
-            assert!(session.resolving.is_none() && !session.confirm_latched);
+            assert!(session.pending_source.is_none());
+            assert!(session.held_launch.is_some() && session.resolving.is_none());
         }
 
-        // Both genuine single inputs still take their unchanged, typed paths.
         let mut modal = inert_launch_review();
-        assert_eq!(modal.focused(), Some(Cancel));
-        assert_eq!(
-            inert_request_sink(&modal, merge_review_pointer_choice(None, true, false, KeepLocalUpload)),
-            []
-        );
-        assert_eq!(
-            inert_request_sink(&modal, merge_review_pointer_choice(None, true, true, KeepLocalUpload)),
-            [KeepLocalUpload]
-        );
-        modal.session.as_mut().unwrap().focused = UseCloudWithBackup;
-        let hardware = modal.choose_frame_press(&[(Press::A, false)], 11, || {});
-        assert_eq!(
-            inert_request_sink(&modal, merge_review_pointer_choice(hardware, true, true, PlayWithoutSyncing)),
-            [UseCloudWithBackup]
-        );
+        let session = modal.session.as_mut().unwrap();
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 11), None);
+        session.move_focus(Dir::Down);
+        let hardware = modal.choose_frame_press(&[(Press::A, false)], 12, || {});
+        assert_eq!(hardware, Some(UseCloudWithBackup));
+        assert_eq!(apply_review_pointer(modal.session.as_mut().unwrap(), hardware, true,
+            Some(Action(Cancel)), 12), Some(Cancel));
+    }
+
+    #[test]
+    fn w10_st03_sources_only_stage_latest_choice_and_continue_emits_once() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        assert_eq!(session.footer_controls(), [Continue, Action(Cancel), Action(PlayWithoutSyncing)]);
+        assert!(!session.control_enabled(Continue));
+        assert_eq!(session.click_control(Continue, 10), None);
+        assert_eq!(session.click_control(Continue, 11), None);
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 11), None);
+        assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 12), None);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        assert_eq!(session.click_control(Continue, 12), None, "same source-selection frame cannot commit");
+        let report = session.report.clone();
+        let mut requests = Vec::new();
+        for frame in [13, 13, 14, 15] {
+            if let Some(action) = session.click_control(Continue, frame)
+                && session.admits_dispatch(action, 1, true, Some(&report))
+            {
+                requests.push(action);
+            }
+        }
+        assert_eq!(requests, [KeepLocalUpload]);
+        assert!(session.selected_source().is_none());
+        assert!(session.resolving.is_none() && session.held_launch.is_some());
+    }
+
+    #[test]
+    fn w10_st03_owner_receipt_and_focus_loss_retire_a_staged_source() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let report = modal.session.as_ref().unwrap().report.clone();
+        let session = modal.session.as_mut().unwrap();
+        session.click_control(Action(UseCloudWithBackup), 11);
+        let choice = session.click_control(Continue, 12).unwrap();
+        for (owner, online, latest) in [(2, true, Some(&report)), (1, false, Some(&report)),
+            (1, true, None)]
+        {
+            assert!(!session.admits_dispatch(choice, owner, online, latest));
+        }
+        let newer = sample_report(true);
+        assert!(!session.admits_dispatch(choice, 1, true, Some(&newer)));
+
+        session.click_control(Action(KeepLocalUpload), 13);
+        session.reset_controls(14);
+        assert_eq!(session.click_control(Continue, 14), None);
+        assert_eq!(session.click_control(Continue, 15), None);
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 15), None);
+        assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+        modal.revalidate(16, 1, true, |_| false, None, None, |_| Some(&newer));
+        assert!(!modal.is_open());
     }
 
     #[test]
@@ -1641,18 +1837,24 @@ mod tests {
         let session = modal.session.as_mut().unwrap();
         session.begin_resolving(UseCloudWithBackup);
         assert_eq!(session.actions(), [Cancel]);
-        let stale_pointer = merge_review_pointer_choice(None, true, true, KeepLocalUpload);
-        assert!(inert_request_sink(&modal, stale_pointer).is_empty());
+        let stale_pointer = ReviewControl::Action(KeepLocalUpload);
+        let staged = apply_review_pointer(session, None, false, Some(stale_pointer), 11);
+        assert!(inert_request_sink(&modal, staged).is_empty());
 
         modal.session.as_mut().unwrap().resolving.as_mut().unwrap().error = Some("synthetic failure".into());
         assert_eq!(modal.session.as_ref().unwrap().actions(), [Cancel, CheckAgain]);
-        assert!(inert_request_sink(&modal, stale_pointer).is_empty());
-        let retry = merge_review_pointer_choice(None, true, true, CheckAgain);
-        assert_eq!(inert_request_sink(&modal, retry), [CheckAgain]);
+        let session = modal.session.as_mut().unwrap();
+        let staged = apply_review_pointer(session, None, false, Some(stale_pointer), 12);
+        assert!(staged.is_none());
+        let retry = ReviewControl::Action(CheckAgain);
+        let requested = apply_review_pointer(session, None, false, Some(retry), 12);
+        assert_eq!(inert_request_sink(&modal, requested), [CheckAgain]);
 
-        modal.session.as_mut().unwrap().report.review = None;
-        assert_eq!(modal.session.as_ref().unwrap().actions(), [Cancel]);
-        assert!(inert_request_sink(&modal, retry).is_empty());
+        let session = modal.session.as_mut().unwrap();
+        session.report.review = None;
+        assert_eq!(session.actions(), [Cancel]);
+        let requested = apply_review_pointer(session, None, false, Some(retry), 13);
+        assert!(inert_request_sink(&modal, requested).is_empty());
         let hardware = modal.choose_frame_press(&[(Press::A, false), (Press::B, false)], 12, || {});
         assert_eq!(inert_request_sink(&modal, hardware), [Cancel]);
     }
@@ -1687,10 +1889,10 @@ mod tests {
         assert_eq!(modal.handle_press(Press::A, 10), None);
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
 
-        // Pressing Left/Up from Cancel clamps on Cancel (never wraps to destructive action).
+        // Empty Continue is skipped to the left. Down does not wrap.
         assert_eq!(modal.handle_press(Press::Move(Dir::Left), 11), None);
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
-        assert_eq!(modal.handle_press(Press::Move(Dir::Up), 11), None);
+        assert_eq!(modal.handle_press(Press::Move(Dir::Down), 11), None);
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
 
         // Pressing A on the next frame with default focus chooses Cancel (non-destructive).
@@ -1701,62 +1903,35 @@ mod tests {
 
     #[test]
     fn conflict_modal_navigates_explicit_actions_and_respects_cloud_copy_guard() {
+        use ConflictAction::*;
         let mut modal = ReviewModal::default();
-        modal.open_manual(
-            76561198000000001,
-            440,
-            PathBuf::from("/home/user/.local/share/Steam/steamapps/common/Game"),
-            sample_report(true),
-            DriveLocation::Internal,
-            5,
-        );
-        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
-
-        // Move right -> Keep local & upload.
-        assert_eq!(modal.handle_press(Press::Move(Dir::Right), 6), None);
-        assert_eq!(modal.focused(), Some(ConflictAction::KeepLocalUpload));
-        assert_eq!(modal.handle_press(Press::A, 6), Some(ConflictAction::KeepLocalUpload));
-
-        // Move right -> Use cloud & back up local first.
+        let dir = PathBuf::from("synthetic/game");
+        modal.open_manual(17, 440, dir.clone(), sample_report(true), DriveLocation::Internal, 5);
+        assert_eq!(modal.focused(), Some(Cancel));
+        assert_eq!(modal.handle_press(Press::Move(Dir::Up), 6), None);
+        assert_eq!(modal.focused(), Some(UseCloudWithBackup));
+        assert_eq!(modal.handle_press(Press::A, 6), None);
         assert_eq!(modal.handle_press(Press::Move(Dir::Right), 7), None);
-        assert_eq!(modal.focused(), Some(ConflictAction::UseCloudWithBackup));
-        assert_eq!(modal.handle_press(Press::A, 7), Some(ConflictAction::UseCloudWithBackup));
+        assert_eq!(modal.focused(), Some(KeepLocalUpload));
+        assert_eq!(modal.handle_press(Press::A, 7), None);
+        assert_eq!(modal.handle_press(Press::Move(Dir::Down), 8), None);
+        assert_eq!(modal.session.as_ref().unwrap().focused_control(), ReviewControl::Continue);
+        assert_eq!(modal.handle_press(Press::A, 8), Some(KeepLocalUpload));
+        assert_eq!(modal.handle_press(Press::B, 8), Some(Cancel));
 
-        // Pressing B from a destructive focus still cancels safely.
-        assert_eq!(modal.handle_press(Press::B, 7), Some(ConflictAction::Cancel));
+        modal.open_manual(17, 440, dir.clone(), sample_local_only_report(), DriveLocation::Internal, 20);
+        modal.handle_press(Press::Move(Dir::Up), 21);
+        assert_eq!(modal.focused(), Some(KeepLocalUpload));
+        modal.handle_press(Press::Move(Dir::Left), 21);
+        assert_eq!(modal.focused(), Some(KeepLocalUpload));
+        assert_eq!(modal.handle_press(Press::A, 21), None);
 
-        // When every conflicting file is local-only (no cloud copy), UseCloudWithBackup is unavailable.
-        let mut local_only = ReviewModal::default();
-        local_only.open_manual(
-            76561198000000001,
-            440,
-            PathBuf::from("/home/user/.local/share/Steam/steamapps/common/Game"),
-            sample_local_only_report(),
-            DriveLocation::Internal,
-            20,
-        );
-        assert_eq!(local_only.focused(), Some(ConflictAction::Cancel));
-        local_only.handle_press(Press::Move(Dir::Right), 21);
-        assert_eq!(local_only.focused(), Some(ConflictAction::KeepLocalUpload));
-        local_only.handle_press(Press::Move(Dir::Right), 21);
-        assert_eq!(local_only.focused(), Some(ConflictAction::KeepLocalUpload));
-
-        // When a remote conflict is paired with a local-only Auto-Cloud file, UseCloudWithBackup IS enabled.
-        let mut mixed = ReviewModal::default();
-        mixed.open_manual(
-            76561198000000001,
-            440,
-            PathBuf::from("/home/user/.local/share/Steam/steamapps/common/Game"),
-            sample_report(false),
-            DriveLocation::Internal,
-            30,
-        );
-        assert_eq!(mixed.focused(), Some(ConflictAction::Cancel));
-        mixed.handle_press(Press::Move(Dir::Right), 31);
-        assert_eq!(mixed.focused(), Some(ConflictAction::KeepLocalUpload));
-        mixed.handle_press(Press::Move(Dir::Right), 31);
-        assert_eq!(mixed.focused(), Some(ConflictAction::UseCloudWithBackup));
-        assert_eq!(mixed.handle_press(Press::A, 31), Some(ConflictAction::UseCloudWithBackup));
+        modal.open_manual(17, 440, dir, sample_report(false), DriveLocation::Internal, 30);
+        modal.handle_press(Press::Move(Dir::Up), 31);
+        assert_eq!(modal.focused(), Some(UseCloudWithBackup));
+        assert_eq!(modal.handle_press(Press::A, 31), None);
+        modal.handle_press(Press::Move(Dir::Down), 32);
+        assert_eq!(modal.handle_press(Press::A, 32), Some(UseCloudWithBackup));
     }
 
     #[test]
@@ -1764,9 +1939,9 @@ mod tests {
         let mut modal = ReviewModal::default();
         let dir = PathBuf::from("/run/media/sd0/SteamLibrary/steamapps/common/Game");
         modal.open_manual(76561198000000001, 440, dir.clone(), sample_report(true), DriveLocation::SdCard, 1);
-        modal.handle_press(Press::Move(Dir::Right), 2);
-        modal.handle_press(Press::Move(Dir::Right), 2);
+        modal.handle_press(Press::Move(Dir::Up), 2);
         assert_eq!(modal.focused(), Some(ConflictAction::UseCloudWithBackup));
+        assert_eq!(modal.handle_press(Press::A, 2), None);
 
         // A refreshed report with a new receipt must reset focus back to Cancel.
         modal.open_manual(76561198000000001, 440, dir, sample_report(true), DriveLocation::SdCard, 3);
@@ -1849,11 +2024,7 @@ mod tests {
         assert!(modal.is_open());
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
 
-        // Walk across all 4 launch-held actions: Cancel -> KeepLocalUpload -> UseCloudWithBackup -> PlayWithoutSyncing.
-        modal.handle_press(Press::Move(Dir::Right), 11);
-        assert_eq!(modal.focused(), Some(ConflictAction::KeepLocalUpload));
-        modal.handle_press(Press::Move(Dir::Right), 11);
-        assert_eq!(modal.focused(), Some(ConflictAction::UseCloudWithBackup));
+        // The guarded offline launch is a separate footer action.
         modal.handle_press(Press::Move(Dir::Right), 11);
         assert_eq!(modal.focused(), Some(ConflictAction::PlayWithoutSyncing));
 
@@ -1984,12 +2155,14 @@ mod tests {
             DriveLocation::Internal,
             1,
         );
-        modal.handle_press(Press::Move(Dir::Right), 2);
-        modal.handle_press(Press::Move(Dir::Right), 2);
+        modal.handle_press(Press::Move(Dir::Up), 2);
         assert_eq!(modal.focused(), Some(ConflictAction::UseCloudWithBackup));
+        assert_eq!(modal.handle_press(Press::A, 2), None);
 
+        modal.handle_press(Press::Move(Dir::Down), 2);
+        assert_eq!(modal.handle_press(Press::A, 2), None, "same-frame source and Continue do not submit");
         assert_eq!(modal.handle_press(Press::A, 3), Some(ConflictAction::UseCloudWithBackup));
-        // Spam on the same frame or later frames without moving is ignored.
+        // Spam on the same frame or later frames is ignored.
         assert_eq!(modal.handle_press(Press::A, 3), None);
         assert_eq!(modal.handle_press(Press::A, 4), None);
         assert_eq!(modal.handle_press(Press::A, 100), None);
@@ -1997,11 +2170,14 @@ mod tests {
         // Back/Escape remains an immediate safe cancellation.
         assert_eq!(modal.handle_press(Press::B, 101), Some(ConflictAction::Cancel));
 
-        // A real focus move re-arms one fresh confirmation.
-        assert_eq!(modal.handle_press(Press::Move(Dir::Left), 102), None);
+        // A fresh source selection is required before the next Continue.
+        assert_eq!(modal.handle_press(Press::Move(Dir::Up), 102), None);
+        assert_eq!(modal.handle_press(Press::Move(Dir::Right), 102), None);
         assert_eq!(modal.focused(), Some(ConflictAction::KeepLocalUpload));
-        assert_eq!(modal.handle_press(Press::A, 102), Some(ConflictAction::KeepLocalUpload));
         assert_eq!(modal.handle_press(Press::A, 102), None);
+        assert_eq!(modal.handle_press(Press::Move(Dir::Down), 103), None);
+        assert_eq!(modal.handle_press(Press::A, 103), Some(ConflictAction::KeepLocalUpload));
+        assert_eq!(modal.handle_press(Press::A, 103), None);
     }
 
     #[test]
@@ -2052,9 +2228,9 @@ mod tests {
 
         let mut modal = ReviewModal::default();
         modal.open_manual(owner, 440, dir, sample_report(true), DriveLocation::Internal, 1);
-        modal.handle_press(Press::Move(Dir::Right), 2);
-        modal.handle_press(Press::Move(Dir::Right), 2);
+        modal.handle_press(Press::Move(Dir::Up), 2);
         assert_eq!(modal.focused(), Some(ConflictAction::UseCloudWithBackup));
+        assert_eq!(modal.handle_press(Press::A, 2), None);
         modal
             .session
             .as_mut()
@@ -2230,8 +2406,6 @@ mod tests {
         );
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
         modal.handle_press(Press::Move(Dir::Right), 11);
-        modal.handle_press(Press::Move(Dir::Right), 11);
-        modal.handle_press(Press::Move(Dir::Right), 11);
         assert_eq!(modal.focused(), Some(ConflictAction::PlayWithoutSyncing));
 
         // Same receipt preserves the focused action.
@@ -2279,14 +2453,15 @@ mod tests {
             DriveLocation::Internal,
             50,
         );
-        session.focus_pointer(ConflictAction::UseCloudWithBackup, false);
+        let cloud = ReviewControl::Action(ConflictAction::UseCloudWithBackup);
+        session.focus_control_pointer(cloud, false);
         assert_eq!(session.focused, ConflictAction::Cancel);
-        session.focus_pointer(ConflictAction::UseCloudWithBackup, true);
+        session.focus_control_pointer(cloud, true);
         assert_eq!(session.focused, ConflictAction::UseCloudWithBackup);
         assert!(session.can_apply(ConflictAction::UseCloudWithBackup));
         assert_eq!(session.handle_press(Press::A, 50), None);
         assert_eq!(session.focused, ConflictAction::UseCloudWithBackup);
-        assert_eq!(session.handle_press(Press::Move(Dir::Left), 51), None);
+        assert_eq!(session.handle_press(Press::Move(Dir::Right), 51), None);
         assert_eq!(session.focused, ConflictAction::KeepLocalUpload);
     }
 
@@ -2382,8 +2557,10 @@ mod tests {
         let report = sample_report(true);
         let dir = PathBuf::from("synthetic/game");
         modal.open_manual(17, 440, dir.clone(), report.clone(), DriveLocation::Internal, 10);
+        modal.handle_press(Press::Move(Dir::Up), 11);
         modal.handle_press(Press::Move(Dir::Right), 11);
         assert_eq!(modal.focused(), Some(KeepLocalUpload));
+        assert_eq!(modal.handle_press(Press::A, 11), None);
         // Same app, directory string and receipt, but different drive context.
         modal.open_manual(17, 440, dir.clone(), report.clone(), DriveLocation::SdCard, 12);
         let queued = [(Press::Move(Dir::Right), false), (Press::A, false), (Press::A, false)];
@@ -2436,8 +2613,11 @@ mod tests {
         modal.handle_press(Press::Move(Dir::Right), 9);
         assert_eq!(modal.focused(), Some(Cancel));
         assert_eq!(modal.handle_press(Press::A, 9), None);
+        modal.handle_press(Press::Move(Dir::Up), 10);
         modal.handle_press(Press::Move(Dir::Right), 10);
-        assert_eq!(modal.handle_press(Press::A, 10), Some(KeepLocalUpload));
+        assert_eq!(modal.handle_press(Press::A, 10), None);
+        modal.handle_press(Press::Move(Dir::Down), 11);
+        assert_eq!(modal.handle_press(Press::A, 11), Some(KeepLocalUpload));
     }
 
     #[test]
