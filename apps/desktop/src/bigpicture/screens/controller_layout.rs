@@ -3566,7 +3566,8 @@ pub(super) fn open_from_overview(
     let root = f.app.local.steam_root.clone();
     let steam_skin = bp.is_steam_skin();
     let open_gyro = section == Some(ControllerBindingSection::Gyro)
-        && controller_sheet_unit(bp, ui, f.view, f.s).is_some();
+        && bp.is_steam_skin() && !bp.in_game() && f.view.intersect(ui.clip_rect()).is_positive();
+    let gyro_intro = open_gyro && controller_sheet_unit(bp, ui, f.view, f.s).is_some();
     let picker = &mut bp.settings.layout;
     if picker.root != root || picker.wake != wake {
         *picker = Picker::default();
@@ -3588,7 +3589,7 @@ pub(super) fn open_from_overview(
     picker.selection.items.clear();
     if open_gyro {
         picker.gyro_from_overview = true;
-        picker.switch(View::GyroIntro);
+        picker.switch(if gyro_intro { View::GyroIntro } else { View::GyroChoices });
         ui.ctx().request_repaint();
         return;
     }
@@ -3827,7 +3828,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     if matches!(picker.view, View::GyroIntro | View::GyroChoices) {
         use crate::bigpicture::steam_ui::{gap5_geometry::Menu, gap5_picker, primitives::{self, SpButtonKind, SpDropdownOutcome}};
         let screen = f.view;
-        if let Some(unit) = controller_sheet_unit(bp, ui, screen, s) {
+        if let Some(unit) = if picker.view == View::GyroChoices && bp.is_steam_skin()
+            && !bp.in_game() && screen.intersect(ui.clip_rect()).is_positive() {
+            Some(gap5_picker::adaptive_unit(screen, s))
+        } else { controller_sheet_unit(bp, ui, screen, s) } {
             if picker.view == View::GyroIntro {
                 let card = Rect::from_center_size(screen.center(), vec2(780.0 * unit, 290.0 * unit));
                 let chrome = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(t!("Gyro behavior")), s);
@@ -3848,8 +3852,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let current = controller_config(id).gyro_behavior;
                 let mut labels: Vec<_> = modes.iter().map(|mode| mode.label()).collect();
                 labels.push(t!("Cancel"));
-                match gap5_picker::show(ui,&mut bp.focus,screen,key(1),Menu::Gyro,&labels,
-                    modes.iter().position(|&mode| mode == current),unit,s) {
+                if !ready { bp.focus.take_press(); }
+                match gap5_picker::show_with_title(ui,&mut bp.focus,screen,key(1),Menu::Gyro,&labels,
+                    modes.iter().position(|&mode| mode == current),unit,s,t!("Gyro behavior")) {
                     SpDropdownOutcome::Selected(i) if ready => {
                         if let Some(&mode) = modes.get(i) {
                             let apply = || {
@@ -3869,6 +3874,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     _ => {}
                 }
             }
+        } else if picker.view == View::GyroIntro && bp.is_steam_skin() && !bp.in_game()
+            && screen.intersect(ui.clip_rect()).is_positive() {
+            // The introductory text is not an authorization step; on a smaller
+            // or accessibility-scaled screen go directly to the real choices.
+            bp.focus.take_press();
+            picker.switch(View::GyroChoices);
         } else { picker.back(); }
         if before != picker.epoch { ui.ctx().request_repaint(); }
         bp.settings.layout = picker;

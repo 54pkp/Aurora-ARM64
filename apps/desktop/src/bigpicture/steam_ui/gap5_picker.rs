@@ -29,6 +29,18 @@ pub(crate) fn unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -> Opti
     (u*91.0 >= paint::MIN_HIT_TARGET_PX).then_some(u)
 }
 
+/// Layout unit for real option sheets, independent of the legacy portrait
+/// and paired-board admission gates. The adaptive renderer owns the actual
+/// clipping, minimum target height and scrolling at this scale.
+pub(crate) fn adaptive_unit(view: Rect, scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    if view.is_finite() && view.width() > 0.0 {
+        (view.width() / 1920.0).clamp(0.5 * s, s / 1.5)
+    } else {
+        0.5 * s
+    }
+}
+
 /// The legacy Gap4 board is not the scrollable option sheet.
 pub(crate) fn gap4_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -> Option<f32> {
     let u = unit(bp, ui, view, scale)?;
@@ -280,7 +292,7 @@ pub(crate) fn show_with_title(
             if target_fits && !scrolling { body } else { Rect::NOTHING }, Place::Page);
         if let Some(response) = &hit.response {
             response.widget_info(|| egui::WidgetInfo::selected(
-                egui::WidgetType::SelectableLabel, ui.is_enabled(), selected == Some(i), *label,
+                egui::WidgetType::RadioButton, ui.is_enabled(), selected == Some(i), *label,
             ));
         }
         if hit.activated && !scrolling {

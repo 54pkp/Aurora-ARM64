@@ -2639,7 +2639,7 @@ pub(crate) fn sp_dropdown_overlay(
 /// Owner-scoped picker. Route Back here and keep drawing while Open, then
 /// remove the overlay on a terminal outcome. Use the launcher's stable logical
 /// ID, not a translated title. The exit pose owns no option interaction.
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sp_dropdown_overlay_owned(
     ui: &Ui,
     focus: &mut Focus,
@@ -2838,9 +2838,22 @@ fn dropdown_overlay(
         && pointer.is_some_and(|p| list_rect.contains(p))
     {
         let wheel = ctx.input_mut(|input| {
-            // Use only delivered deltas, not egui's leftover easing from a prior owner.
+            // Use only delivered events, not egui's leftover easing from a prior owner.
+            let mut wheel = 0.0;
+            input.events.retain(|event| {
+                if let egui::Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers, .. } = event
+                    && !modifiers.command {
+                    let points = match unit {
+                        egui::MouseWheelUnit::Point => delta.y,
+                        egui::MouseWheelUnit::Line => delta.y * (24.0 * s),
+                        egui::MouseWheelUnit::Page => delta.y * list_rect.height(),
+                    };
+                    if points.is_finite() { wheel += points; }
+                    false
+                } else { true }
+            });
             input.smooth_scroll_delta.y = 0.0;
-            std::mem::take(&mut input.raw_scroll_delta.y)
+            wheel
         });
         if wheel.is_finite() {
             state.scroll = (state.scroll - wheel).clamp(0.0, max_scroll);
@@ -3283,6 +3296,8 @@ mod tests {
                 events: vec![egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
                     delta: vec2(0.0, -65.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                     modifiers: egui::Modifiers::NONE,
                 }],
                 ..Default::default()

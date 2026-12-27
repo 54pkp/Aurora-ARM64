@@ -1854,6 +1854,7 @@ struct PropertiesDropdownSession {
     scope: PropertiesDropdownScope,
     kind: PropertiesDropdownKind,
     last_frame: u64,
+    opened_frame: u64,
     shown: Option<PropertiesInputShown>,
     primary_press_armed: bool,
     primary_release_frame: Option<u64>,
@@ -1865,7 +1866,7 @@ impl PropertiesDropdownSession {
         (scope.owner != 0 && scope.app != 0 && scope.tab == kind.tab()
             && (kind != PropertiesDropdownKind::Resolution || cfg!(target_os = "linux")))
             .then_some(Self {
-                scope, kind, last_frame: frame, shown: None, primary_press_armed: false,
+                scope, kind, last_frame: frame, opened_frame: frame, shown: None, primary_press_armed: false,
                 primary_release_frame: None, blocked_activation_frame: None,
             })
     }
@@ -4374,14 +4375,16 @@ fn draw_properties_inner(
             let selected = sheet.options.iter().position(|(name,_)| is_selected(name));
             if !sheet.armed {
                 bp.focus.current = None; // Do not borrow a stale option ID from another visit.
+                bp.focus.take_press();
             }
             let select_tool_title =
                 i18n::steam_loc_or("#AppProperties_Compat_SelectTool", "Select compatibility tool");
             let outcome = if steam_launcher {
-                paint_properties_d01_dropdown(
-                    ui, &mut bp.focus, screen, orig_view, &select_tool_title,
-                    &labels, sheet.initial_index, false, true, s,
-                )
+                let owner = Id::new(("compat-picker", sheet.owner, sheet.id, &sheet.path,
+                    &sheet.options, &sheet.current, bp.page_since.to_bits()));
+                super::gap5_picker::show_with_title(ui, &mut bp.focus, orig_view, owner,
+                    super::gap5_geometry::Menu::Proton, &labels, selected,
+                    super::gap5_picker::adaptive_unit(orig_view, s), s, &select_tool_title)
             } else {
                 primitives::sp_dropdown_overlay(
                     ui, &mut bp.focus, orig_view, &select_tool_title,
@@ -4524,21 +4527,53 @@ fn draw_properties_inner(
                 i.pointer.button_released(egui::PointerButton::Primary))
         });
         let (ready, reset_focus) = sheet.observe(signature, frame, pointer_down || pointer_released, pointer_pressed);
-        let cancel_id = properties_dropdown_cancel_id(dd_title);
+        let adaptive_menu = if steam_launcher {
+            match dd_kind {
+                PropertiesDropdownKind::Language => Some(super::gap5_geometry::Menu::Language),
+                PropertiesDropdownKind::Resolution => Some(super::gap5_geometry::Menu::Resolution),
+                _ => None,
+            }
+        } else { None };
+        let adaptive_owner = signature.with(("properties-picker", sheet.opened_frame));
+        let option_id = |i| if adaptive_menu.is_some() { adaptive_owner.with(i) }
+            else { properties_dropdown_option_id(dd_title, i) };
+        let cancel_id = if adaptive_menu.is_some() { adaptive_owner.with(options.len()) }
+            else { properties_dropdown_cancel_id(dd_title) };
         let on_cancel = steam_launcher && bp.focus.current == Some(cancel_id);
         let has_valid_focus = on_cancel
-            || properties_dropdown_focused_index(&bp.focus, dd_title, options.len()).is_some();
+            || (0..options.len()).any(|i| bp.focus.current == Some(option_id(i)));
         let ready = ready && !reset_focus && has_valid_focus;
         if !ready { sheet.block_activation(frame); }
         let controller_choice = if on_cancel && ready {
             None
+        } else if adaptive_menu.is_some() {
+            let prior = (0..options.len()).find(|&i| bp.focus.current == Some(option_id(i)));
+            if !ready || reset_focus || prior.is_none() {
+                bp.focus.current = (!options.is_empty()).then(|| option_id(selected.min(options.len().saturating_sub(1))));
+                bp.focus.by_pointer = false;
+                bp.focus.take_press();
+                None
+            } else {
+                let choice = prior.filter(|&i| bp.focus.controller_press_on(option_id(i)));
+                if choice.is_none() { bp.focus.take_press(); }
+                choice
+            }
         } else {
             prepare_properties_dropdown_input(
                 &mut bp.focus, dd_title, options.len(), selected, ready, reset_focus,
             )
         };
         if !ready && !pointer_down { ui.ctx().request_repaint(); }
-        let outcome = if steam_launcher {
+        let outcome = if let Some(menu) = adaptive_menu {
+            let mut visible = options.clone();
+            visible.push(t!("Cancel"));
+            match super::gap5_picker::show_with_title(ui, &mut bp.focus, orig_view,
+                adaptive_owner, menu, &visible, (selected < options.len()).then_some(selected),
+                super::gap5_picker::adaptive_unit(orig_view, s), s, dd_title) {
+                SpDropdownOutcome::Selected(i) if i == options.len() => SpDropdownOutcome::Cancelled,
+                other => other,
+            }
+        } else if steam_launcher {
             paint_properties_d01_dropdown(
                 ui,
                 &mut bp.focus,
@@ -4565,9 +4600,18 @@ fn draw_properties_inner(
         let mut dismiss = false;
         let mut open_language_review = false;
         let rejected_selection = matches!(&outcome, SpDropdownOutcome::Selected(_));
-        let pointer_choice = properties_dropdown_pointer_choice(
-            ui.ctx(), &sheet, dd_title, &outcome, options.len(), pointer_released,
-        );
+        let pointer_choice = if adaptive_menu.is_some() {
+            match &outcome {
+                SpDropdownOutcome::Selected(i) if sheet.primary_press_armed && pointer_released
+                    && *i < options.len() && ui.ctx().read_response(option_id(*i))
+                        .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)) => Some(*i),
+                _ => None,
+            }
+        } else {
+            properties_dropdown_pointer_choice(
+                ui.ctx(), &sheet, dd_title, &outcome, options.len(), pointer_released,
+            )
+        };
         if pointer_released { sheet.consume_primary_release(frame); }
         match outcome {
             SpDropdownOutcome::Open => {}
@@ -4633,9 +4677,18 @@ fn draw_properties_inner(
             // for the next A. Normal ready navigation (Open) stays intact.
             if !ready || rejected_selection {
                 sheet.block_activation(frame);
-                let changed = restore_properties_dropdown_selection(
-                    &mut bp.focus, dd_title, options.len(), selected,
-                );
+                let changed = if adaptive_menu.is_some() {
+                    let target = (!options.is_empty()).then(|| option_id(selected.min(options.len().saturating_sub(1))));
+                    let changed = bp.focus.current != target;
+                    bp.focus.current = target;
+                    bp.focus.by_pointer = false;
+                    bp.focus.take_press();
+                    changed
+                } else {
+                    restore_properties_dropdown_selection(
+                        &mut bp.focus, dd_title, options.len(), selected,
+                    )
+                };
                 if changed { ui.ctx().request_repaint(); }
             }
             ui.ctx().data_mut(|d| d.insert_temp(dropdown_key, sheet));

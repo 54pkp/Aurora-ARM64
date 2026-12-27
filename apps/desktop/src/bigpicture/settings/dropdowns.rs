@@ -1,6 +1,7 @@
 //! Setting choices, sliders and picker focus, painting and input.
 
 use super::*;
+use crate::bigpicture::steam_skin::SpPalette;
 
 #[cfg(test)]
 pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
@@ -634,7 +635,7 @@ impl ListedDropdown {
         let s = primitives::sanitize_scale(scale);
         let fresh = self.fresh.as_ref().is_some_and(|(at, _)| *at == frame);
         if !fresh || !crate::bigpicture::handoff::focused(ctx) || !ui.is_enabled()
-            || !settings_picker_fits(screen, s)
+            || !screen.is_finite() || !screen.is_positive()
             || ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
             return self.close(ctx).map(|(section, row)| (section, row, None));
@@ -648,24 +649,23 @@ impl ListedDropdown {
         self.focus.begin_drawer(ui, dir, input.confirm && !pointer && dir.is_none(), |_| false, false);
         let names: Vec<_> = origin.options.entries.iter().map(|(_, label)| label.as_str()).collect();
         let selected = origin.options.selected.unwrap_or(names.len());
-        if origin.options.selected.is_none() && self.focus.current.is_none() {
-            self.focus.current = Some(Id::unique(("sp-dropdown-opt", origin.title.as_str(), 0usize)));
-        }
-        let outcome = if let Some((menu, unit)) = gap4_menu(origin.section, origin.row).zip(gap4_unit) {
+        let sheet_id = origin.row.with(("listed-options", origin.section, *opened_frame));
+        let outcome = if let Some(menu) = gap4_menu(origin.section, origin.row) {
+            let unit = gap4_unit.unwrap_or_else(|| crate::bigpicture::steam_ui::gap5_picker::adaptive_unit(screen, s));
             // Only explicit picks from the fresh authoritative option snapshot may reach the backend.
             // The final row is a dismissal, never an out-of-range display or language preference.
             let cancel = t!("Cancel");
             let mut visible = names.clone();
             visible.push(&cancel);
-            let sheet_id = origin.row.with(("gap4-options", *opened_frame));
-            match crate::bigpicture::steam_ui::gap5_picker::show(ui, &mut self.focus, screen, sheet_id, menu,
-                &visible, origin.options.selected, unit, s) {
+            match crate::bigpicture::steam_ui::gap5_picker::show_with_title(ui, &mut self.focus, screen, sheet_id, menu,
+                &visible, origin.options.selected, unit, s, &origin.title) {
                 primitives::SpDropdownOutcome::Selected(index) if index == names.len() =>
                     primitives::SpDropdownOutcome::Cancelled,
                 outcome => outcome,
             }
         } else {
-            primitives::sp_dropdown_overlay(ui, &mut self.focus, screen, &origin.title, &names, selected, s)
+            primitives::sp_dropdown_overlay_owned(ui, &mut self.focus, screen, &origin.title, &names,
+                selected, s, sheet_id, origin.row, false)
         };
         match outcome {
             primitives::SpDropdownOutcome::Open => None,
