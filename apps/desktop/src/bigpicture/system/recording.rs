@@ -264,6 +264,18 @@ struct ProbeCell {
 static BACKEND_PROBE: OnceLock<Arc<Mutex<ProbeCell>>> = OnceLock::new();
 static GLOBAL_MANAGER: OnceLock<Mutex<RecordingManager>> = OnceLock::new();
 static CLIP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static RECORDING_SAVE_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Completion order, not submission order. The account is not available to this
+/// existing manager API; requested_app_id is the caller's game tag, not an
+/// attested ownership proof. Future consumers must bind the account separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordingSaveReceipt {
+    pub job_id: u64,
+    pub requested_app_id: Option<u32>,
+    pub expected_path: Option<PathBuf>,
+    pub result: Result<PathBuf, &'static str>,
+}
 
 #[derive(Clone, Debug, Default)]
 struct AsyncSaveStatus {
@@ -272,7 +284,7 @@ struct AsyncSaveStatus {
     in_flight: usize,
     last_completed_clip: Option<PathBuf>,
     last_error: Option<&'static str>,
-    pending_delivery: Option<Result<PathBuf, &'static str>>,
+    pending_delivery: std::collections::VecDeque<RecordingSaveReceipt>,
 }
 
 #[cfg(target_os = "linux")]
@@ -717,40 +729,18 @@ pub(crate) fn save_config_to(path: &Path, cfg: &RecordingConfig) -> io::Result<(
         ));
     }
 
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or(RECORDING_CONFIG_FILENAME),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
+    use std::io::Write;
     let payload = serde_json::to_vec_pretty(&clamped)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(&tmp_path, &payload)?;
-    }
-
-    fs::rename(&tmp_path, path)
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&payload)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 
 /// Prune oldest regular clip files in `dir` until total clip size is `<= max_bytes`.
 /// Ignores symlinks and subdirectories. Returns the number of deleted files.
+#[cfg(test)]
 pub(crate) fn prune_storage_quota(dir: &Path, max_bytes: u64) -> io::Result<usize> {
     if !dir.exists() {
         return Ok(0);
@@ -1208,6 +1198,84 @@ pub(crate) fn ffmpeg_binary() -> Option<PathBuf> {
     resolve_backend_caps().ffmpeg
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecordingUsage {
+    pub saved_count: usize,
+    pub saved_bytes: u64,
+    pub ring_bytes: u64,
+}
+
+#[derive(Default)]
+struct UsageProbe {
+    pending: bool,
+    checked: Option<std::time::Instant>,
+    value: Option<Result<RecordingUsage, &'static str>>,
+}
+
+fn existing_recording_directory(path: &Path) -> io::Result<bool> {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(io::Error::other("Unsafe recording directory"));
+    }
+    let mut current = PathBuf::new();
+    for c in path.components() {
+        current.push(c.as_os_str());
+        if !matches!(c, Component::Normal(_)) { continue; }
+        match fs::symlink_metadata(&current) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {},
+            Ok(_) => return Err(io::Error::other("Unsafe recording directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn recording_usage(root: &Path) -> io::Result<RecordingUsage> {
+    let mut usage = RecordingUsage::default();
+    if !existing_recording_directory(root)? { return Ok(usage); }
+    let mut budget = 8192usize;
+    let mut spend = || {
+        budget = budget.checked_sub(1).ok_or_else(|| io::Error::other("Recording inventory too large"))?;
+        Ok::<(), io::Error>(())
+    };
+    for entry in fs::read_dir(root)? {
+        spend()?;
+        let path = entry?.path();
+        if !is_supported_clip_extension(&path) { continue; }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_file() && !meta.file_type().is_symlink() {
+            usage.saved_count += 1;
+            usage.saved_bytes = usage.saved_bytes.saturating_add(meta.len());
+        }
+    }
+    let ring_root = root.join(RING_SUBDIR_NAME);
+    if existing_recording_directory(&ring_root)? {
+        for session in fs::read_dir(&ring_root)? {
+            spend()?;
+            let session = session?.path();
+            if !session.file_name().and_then(OsStr::to_str).is_some_and(|n| n.starts_with("session-")) { continue; }
+            if !fs::symlink_metadata(&session)?.is_dir() || !existing_recording_directory(&session)? { continue; }
+            for entry in fs::read_dir(&session)? {
+                spend()?;
+                let path = entry?.path();
+                if !is_ring_segment_extension(&path) { continue; }
+                let meta = fs::symlink_metadata(&path)?;
+                if meta.is_file() && !meta.file_type().is_symlink() {
+                    usage.ring_bytes = usage.ring_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    Ok(usage)
+}
+
+#[cfg(target_os = "linux")]
+struct PendingRing {
+    cancelled: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<RingCapture, &'static str>>>>,
+}
+
 /// Steam Game Recording manager owning config persistence, capture lifecycle,
 /// segmented background ring-buffer capture, non-blocking save workers, local
 /// disk quota enforcement, and local clip trimming.
@@ -1220,6 +1288,13 @@ pub(crate) struct RecordingManager {
     active_staging: Option<PathBuf>,
     capture_dir: Option<Arc<tempfile::TempDir>>,
     backend_override: Option<BackendCaps>,
+    /// Explicit background opt-in for this process. Never restored from disk.
+    background_armed: bool,
+    usage_probe: Arc<Mutex<UsageProbe>>,
+    #[cfg(target_os = "linux")]
+    pending_ring: Option<PendingRing>,
+    #[cfg(target_os = "linux")]
+    ring_stopping: Option<Arc<AtomicBool>>,
     async_save: Arc<Mutex<AsyncSaveStatus>>,
     #[cfg(target_os = "linux")]
     ring: Option<RingCapture>,
@@ -1259,12 +1334,8 @@ impl RecordingManager {
         warm_backend_probe();
         let config_path = default_config_path();
         let recordings_dir = default_recordings_dir();
-        let mut config = config_path
-            .as_deref()
-            .map(load_config_from)
-            .unwrap_or_default();
-        // Persist preferences, not permission to capture a new login/session silently.
-        if config.mode == RecordingMode::Background { config.mode = RecordingMode::Manual; }
+        let config = config_path.as_deref().map(load_config_from).unwrap_or_default();
+        // Restore the preference, not permission to capture a new login/session silently.
         let state = match cached_backend_caps() {
             Some(caps) if caps.recorder.is_none() => RecordingState::Unavailable {
                 reason: caps.unavailable_reason_text(),
@@ -1280,6 +1351,12 @@ impl RecordingManager {
             active_staging: None,
             capture_dir: None,
             backend_override: None,
+            background_armed: false,
+            usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
+            #[cfg(target_os = "linux")]
+            pending_ring: None,
+            #[cfg(target_os = "linux")]
+            ring_stopping: None,
             async_save: Arc::new(Mutex::new(AsyncSaveStatus::default())),
             #[cfg(target_os = "linux")]
             ring: None,
@@ -1311,6 +1388,12 @@ impl RecordingManager {
             active_staging: None,
             capture_dir: None,
             backend_override: Some(backend_override),
+            background_armed: false,
+            usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
+            #[cfg(target_os = "linux")]
+            pending_ring: None,
+            #[cfg(target_os = "linux")]
+            ring_stopping: None,
             async_save: Arc::new(Mutex::new(AsyncSaveStatus::default())),
             #[cfg(target_os = "linux")]
             ring: None,
@@ -1329,6 +1412,7 @@ impl RecordingManager {
 
     /// Synchronize `self.state` when a background save worker has finished.
     fn sync_async_state(&mut self) {
+        self.poll_ring_start();
         if matches!(self.state, RecordingState::Saving) {
             let done = {
                 let guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
@@ -1346,61 +1430,164 @@ impl RecordingManager {
 
     fn stop_ring_capture(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(ring) = self.ring.take() {
-            drop(ring);
+        {
+            if let Some(pending) = self.pending_ring.take() {
+                pending.cancelled.store(true, Ordering::Release);
+            }
+            if let Some(ring) = self.ring.take() { drop(ring); }
         }
     }
 
-    /// Start, reconfigure, or stop the background segmented ring-buffer capture
-    /// according to `self.config.mode` and `self.config.quality`.
-    fn sync_background_ring(&mut self) {
-        if self.config.mode != RecordingMode::Background || self.manual_recording() {
-            self.stop_ring_capture();
-            return;
+    #[cfg(target_os = "linux")]
+    fn poll_ring_start(&mut self) {
+        let ready = self.pending_ring.as_ref().and_then(|p|
+            p.result.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some(result) = ready {
+            self.pending_ring = None;
+            let mut report = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
+            match result {
+                Ok(ring) => { self.ring = Some(ring); report.ring_issue = None; }
+                Err(e) => { self.background_armed = false; report.ring_issue = Some(e); }
+            }
         }
+        if self.ring_stopping.as_ref().is_some_and(|r| r.load(Ordering::Acquire)) {
+            self.ring_stopping = None;
+        }
+    }
 
+    #[cfg(not(target_os = "linux"))]
+    fn poll_ring_start(&mut self) {}
+
+    /// Explicit session capture request. Returns admission, not recording success.
+    pub(crate) fn start_background_capture(&mut self) -> Result<(), &'static str> {
+        self.poll_ring_start();
+        if self.config.mode != RecordingMode::Background { return Err(i18n::t!("Enable background recording in Settings first")); }
+        if self.manual_recording() { return Err(i18n::t!("Stop the manual recording first")); }
         #[cfg(target_os = "linux")]
         {
-            let max_segments = self.config.max_ring_segments();
-            let max_bytes = self.config.max_storage_bytes();
-            if let Some(ref mut existing) = self.ring {
-                let same_segment_limit = existing.limits.lock().unwrap_or_else(|e| e.into_inner()).0 == max_segments;
-                if same_segment_limit && existing.quality == self.config.quality
-                    && existing.healthy() {
-                    *existing.limits.lock().unwrap_or_else(|e| e.into_inner()) = (max_segments, max_bytes);
-                    return;
-                }
-                self.stop_ring_capture();
+            if self.pending_ring.is_some() || self.ring_stopping.is_some() || self.ring.is_some() {
+                return Err(i18n::t!("Recording is busy"));
             }
-            let caps = self.effective_caps();
-            let reason = caps.unavailable_reason_text();
-            let result = (|| {
-                let recorder = caps.recorder.as_ref().ok_or(reason)?;
-                let dir = self.recordings_dir.as_ref().ok_or("Local recording directory is unavailable")?;
-                let ring_dir = dir.join(RING_SUBDIR_NAME);
-                ensure_safe_directory(dir).and_then(|_| ensure_safe_directory(&ring_dir))
-                    .map_err(|_| "Unable to access the replay buffer directory")?;
-                // Every capture gets an empty private directory: segment wrapping cannot
-                // follow pre-existing names, and exports cannot mix previous sessions.
-                let directory = Arc::new(tempfile::Builder::new().prefix("session-").tempdir_in(&ring_dir)
-                    .map_err(|_| "Unable to access the replay buffer directory")?);
-                let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder,
-                    caps.ffmpeg.as_deref(), directory.path(), self.config.quality, max_segments)?));
-                let stop_flag = Arc::new(AtomicBool::new(false));
-                let limits = Arc::new(Mutex::new((max_segments, max_bytes)));
-                let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(), worker: None, stop_flag: stop_flag.clone(),
-                    quality: self.config.quality, limits: limits.clone(), children: children.clone() };
-                ring.worker = Some(spawn_ring_pruner(stop_flag, directory, limits, children, self.async_save.clone())
-                    .map_err(|_| "Unable to start replay buffer quota cleanup")?);
-                self.ring = Some(ring);
-                Ok::<usize, &'static str>(0)
-            })();
-            let mut info = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-            match result {
-                Ok(count) => { info.ring_pruned = info.ring_pruned.saturating_add(count); info.ring_issue = None; }
-                Err(e) => info.ring_issue = Some(e),
+            let caps = self.backend_override.clone().or_else(cached_backend_caps)
+                .ok_or(i18n::t!("Checking recording support"))?;
+            if caps.recorder.is_none() { return Err(caps.unavailable_reason_text()); }
+            let dir = self.recordings_dir.clone().ok_or("Local recording directory is unavailable")?;
+            let cfg = self.config.clone();
+            let report = self.async_save.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let result = Arc::new(Mutex::new(None));
+            let finished = Arc::new(AtomicBool::new(false));
+            let worker_finished = finished.clone();
+            let worker_cancel = cancelled.clone();
+            let worker_result = result.clone();
+            std::thread::Builder::new().name("aurora-rec-ring-start".into()).spawn(move || {
+                let build = (|| {
+                    if worker_cancel.load(Ordering::Acquire) { return Err("Replay start cancelled"); }
+                    let ring_dir = dir.join(RING_SUBDIR_NAME);
+                    ensure_safe_directory(&dir).and_then(|_| ensure_safe_directory(&ring_dir))
+                        .map_err(|_| "Unable to access the replay buffer directory")?;
+                    let directory = Arc::new(tempfile::Builder::new().prefix("session-").tempdir_in(&ring_dir)
+                        .map_err(|_| "Unable to access the replay buffer directory")?);
+                    if worker_cancel.load(Ordering::Acquire) { return Err("Replay start cancelled"); }
+                    let recorder = caps.recorder.as_ref().ok_or(caps.unavailable_reason_text())?;
+                    let max_segments = cfg.max_ring_segments();
+                    let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder, caps.ffmpeg.as_deref(),
+                        directory.path(), cfg.quality, max_segments)?));
+                    let stop_flag = Arc::new(AtomicBool::new(false));
+                    let limits = Arc::new(Mutex::new((max_segments,cfg.max_storage_bytes())));
+                    let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(),
+                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, limits: limits.clone(), children: children.clone() };
+                    if worker_cancel.load(Ordering::Acquire) { return Err("Replay start cancelled"); }
+                    ring.worker = Some(spawn_ring_pruner(stop_flag,directory,limits,children,report)
+                        .map_err(|_| "Unable to start replay buffer quota cleanup")?);
+                    Ok(ring)
+                })();
+                if worker_cancel.load(Ordering::Acquire) { drop(build); }
+                else { *worker_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(build); }
+                worker_finished.store(true, Ordering::Release);
+            }).map_err(|_| "Unable to start replay capture worker")?;
+            self.pending_ring = Some(PendingRing { cancelled, finished, result });
+            self.background_armed = true;
+            self.async_save.lock().unwrap_or_else(|e| e.into_inner()).ring_issue = None;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        { Err(unavailable_reason()) }
+    }
+
+    /// Stop only the current opt-in session; the saved Background preference stays.
+    pub(crate) fn stop_background_capture(&mut self) {
+        self.background_armed = false;
+        #[cfg(target_os = "linux")]
+        {
+            let pending = self.pending_ring.take();
+            if let Some(p) = &pending { p.cancelled.store(true, Ordering::Release); }
+            let ring = self.ring.take();
+            if let Some(r) = &ring { r.stop_flag.store(true, Ordering::Release); }
+            if ring.is_some() || pending.is_some() {
+                let done = Arc::new(AtomicBool::new(false));
+                let signal = done.clone();
+                let stopped = std::thread::Builder::new().name("aurora-rec-ring-stop".into()).spawn(move || {
+                    drop(ring);
+                    if let Some(pending) = pending {
+                        while !pending.finished.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(20)); }
+                        drop(pending);
+                    }
+                    signal.store(true, Ordering::Release);
+                });
+                if stopped.is_err() {
+                    self.async_save.lock().unwrap_or_else(|e| e.into_inner()).ring_issue = Some("Unable to start replay stop worker");
+                    // Fail closed: a previous start may still be unwinding.
+                }
+                self.ring_stopping = Some(done);
             }
         }
+    }
+
+    fn sync_background_ring(&mut self) {
+        // Settings paint and asynchronous clip completion never grant permission.
+        // An explicitly armed session may update live bounds, not silently restart.
+        self.poll_ring_start();
+        if self.config.mode != RecordingMode::Background || self.manual_recording() {
+            self.stop_background_capture();
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = &self.ring {
+            *ring.limits.lock().unwrap_or_else(|e| e.into_inner()) =
+                (self.config.max_ring_segments(), self.config.max_storage_bytes());
+        }
+    }
+
+    pub(crate) fn background_capture_requested(&self) -> bool { self.background_armed }
+
+    pub(crate) fn recording_backend_ready(&self) -> Result<(), &'static str> {
+        let caps = self.backend_override.clone().or_else(cached_backend_caps)
+            .ok_or(i18n::t!("Checking recording support"))?;
+        caps.recorder.as_ref().map(|_| ()).ok_or(caps.unavailable_reason_text())
+    }
+
+    pub(crate) fn recording_usage_snapshot(&self) -> Option<Result<RecordingUsage, &'static str>> {
+        let mut probe = self.usage_probe.lock().unwrap_or_else(|e| e.into_inner());
+        if !probe.pending && probe.checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(3)) {
+            let Some(root) = self.recordings_dir.clone() else {
+                return Some(Err("Local recording directory is unavailable"));
+            };
+            let result = self.usage_probe.clone();
+            probe.pending = true;
+            if std::thread::Builder::new().name("aurora-rec-usage".into()).spawn(move || {
+                let value = recording_usage(&root).map_err(|_| "Unable to read local recording usage");
+                let mut p = result.lock().unwrap_or_else(|e| e.into_inner());
+                p.value = Some(value);
+                p.checked = Some(std::time::Instant::now());
+                p.pending = false;
+            }).is_err() {
+                probe.pending = false;
+                probe.checked = Some(std::time::Instant::now());
+                probe.value = Some(Err("Unable to read local recording usage"));
+            }
+        }
+        probe.value
     }
 
     /// Non-destructive inspection: do not consume the media gallery's save receipt.
@@ -1416,6 +1603,13 @@ impl RecordingManager {
         }];
         if let Some(err) = info.last_error { lines.push(err.to_string()); }
         if self.config.mode == RecordingMode::Background {
+            if !self.background_armed { lines.push(i18n::t!("Background recording is not active in this session").to_string()); }
+            #[cfg(target_os = "linux")]
+            if self.pending_ring.is_some() { lines.push(i18n::t!("Starting replay buffer").to_string()); }
+            #[cfg(target_os = "linux")]
+            if let Some(ring) = &self.ring && ring.quality != self.config.quality {
+                lines.push(i18n::t!("Restart background recording to apply recording quality").to_string());
+            }
             if let Some(reason) = info.ring_issue { lines.push(reason.to_string()); }
             #[cfg(target_os = "linux")]
             if let Some(ring) = self.ring.as_mut() {
@@ -1441,19 +1635,34 @@ impl RecordingManager {
     /// starting or stopping background segmented ring-buffer capture cleanly.
     pub(crate) fn update_config(&mut self, cfg: RecordingConfig) -> io::Result<()> {
         let clamped = cfg.clamped();
-        if clamped.mode != RecordingMode::Off { self.sync_async_state(); }
-        if clamped.mode == RecordingMode::Off {
-            self.config.mode = RecordingMode::Off;
-            self.stop_ring_capture();
-            if self.is_recording() {
-                self.stop_and_save().map_err(io::Error::other)?;
-            }
-        }
-        if let Some(ref path) = self.config_path {
-            save_config_to(path, &clamped)?;
+        let old_mode = self.config.mode;
+        // Persistence failure must not change preference or capture lifecycle.
+        let path = self.config_path.as_ref().ok_or_else(|| io::Error::other("Recording configuration path unavailable"))?;
+        save_config_to(path, &clamped)?;
+        // A disk preference does not grant a new capture session. Selecting
+        // Background arms only this current process; the dedicated explicit
+        // start action is available after a cold launch.
+        if clamped.mode != RecordingMode::Background {
+            self.background_armed = false;
+        } else if old_mode != RecordingMode::Background {
+            // The preference is saved; capture requires the separate explicit action.
+            self.background_armed = false;
         }
         self.config = clamped;
-        self.sync_background_ring();
+        if self.config.mode == RecordingMode::Off {
+            self.stop_background_capture();
+            if self.manual_recording() { self.stop_and_save().map_err(io::Error::other)?; }
+        } else {
+            self.sync_async_state();
+        }
+        // Changing duration/quality while a live ring exists updates its limits,
+        // but never implicitly starts a new display capture.
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = &self.ring {
+            *ring.limits.lock().unwrap_or_else(|e| e.into_inner()) =
+                (self.config.max_ring_segments(), self.config.max_storage_bytes());
+        }
+        if self.config.mode != RecordingMode::Background { self.stop_background_capture(); }
         Ok(())
     }
 
@@ -1461,6 +1670,13 @@ impl RecordingManager {
     /// background save transitions, finished backend probes, and early recorder
     /// process exit without blocking).
     pub(crate) fn state(&self) -> RecordingState {
+        #[cfg(target_os = "linux")]
+        if let Some(pending) = &self.pending_ring {
+            if let Ok(guard) = pending.result.try_lock()
+                && let Some(Ok(ring)) = guard.as_ref() && ring.healthy() {
+                return RecordingState::Recording { started_unix_secs: ring.started_unix_secs, app_id: None };
+            }
+        }
         #[cfg(target_os = "linux")]
         if let Some(ring) = &self.ring {
             return if ring.healthy() {
@@ -1558,13 +1774,17 @@ impl RecordingManager {
         guard.in_flight > 0
     }
 
-    /// Drain the most recently finished background save outcome (for Media Gallery
-    /// auto-refresh and toast notifications).
+    /// Drain oldest *completed* job, retaining every completion independently of
+    /// arrival order. Legacy consumers and scoped consumers drain the same FIFO.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn take_completed_save(&mut self) -> Option<Result<PathBuf, &'static str>> {
+        self.take_completed_save_receipt().map(|r| r.result)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn take_completed_save_receipt(&mut self) -> Option<RecordingSaveReceipt> {
         self.sync_async_state();
-        let mut guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending_delivery.take()
+        self.async_save.lock().unwrap_or_else(|e| e.into_inner()).pending_delivery.pop_front()
     }
 
     #[cfg(test)]
@@ -1611,6 +1831,10 @@ impl RecordingManager {
         if self.manual_recording() {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        if self.pending_ring.is_some() || self.ring_stopping.is_some() || self.ring.is_some() {
+            return Err(i18n::t!("Stop background recording first"));
+        }
         // Clear any stale capture state if a prior recorder process exited early.
         if matches!(self.state, RecordingState::Recording { .. }) {
             #[cfg(target_os = "linux")]
@@ -1648,8 +1872,10 @@ impl RecordingManager {
             if ensure_safe_directory(dir).is_err() {
                 return Err("Unable to access local recordings directory");
             }
-            prune_storage_quota(dir, self.config.max_storage_bytes())
-                .map_err(|_| "Unable to clean the recording quota")?;
+            // Never silently delete permanent local recordings to make space.
+            if recording_usage(dir).map_err(|_| "Unable to read recording usage")?.saved_bytes >= self.config.max_storage_bytes() {
+                return Err(i18n::t!("Recording storage limit reached; review saved recordings in Media."));
+            }
 
             let app_tag = app_id.unwrap_or(0);
             let work = Arc::new(tempfile::Builder::new().prefix(".capture-").tempdir_in(dir)
@@ -1684,10 +1910,8 @@ impl RecordingManager {
     pub(crate) fn stop_and_save(&mut self) -> Result<Option<PathBuf>, &'static str> {
         self.sync_async_state();
         #[cfg(target_os = "linux")]
-        if self.ring.is_some() {
-            let mut next = self.config.clone();
-            next.mode = RecordingMode::Off;
-            self.update_config(next).map_err(|_| "Capture stopped but preference could not be saved")?;
+        if self.ring.is_some() || self.pending_ring.is_some() {
+            self.stop_background_capture();
             return Ok(None);
         }
         if !self.manual_recording() {
@@ -1703,6 +1927,7 @@ impl RecordingManager {
             }
             return Ok(None);
         }
+        let requested_app_id = match self.state { RecordingState::Recording { app_id, .. } => app_id, _ => None };
         self.state = RecordingState::Saving;
 
         let output = self.active_output.take();
@@ -1724,6 +1949,8 @@ impl RecordingManager {
         }
 
         let expected = output.clone();
+        let receipt_path = expected.clone();
+        let job_id = RECORDING_SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let spawn = std::thread::Builder::new()
             .name("aurora-rec-save".into())
             .spawn(move || {
@@ -1742,7 +1969,7 @@ impl RecordingManager {
                     let _ = (staging, recordings_dir, max_bytes, ffmpeg);
                     Ok(output)
                 };
-                record_async_save_outcome(&async_save, result);
+                record_async_save_receipt(&async_save, job_id, requested_app_id, receipt_path, result);
             });
 
         if spawn.is_err() {
@@ -1793,6 +2020,9 @@ impl RecordingManager {
         if self.config.mode == RecordingMode::Off {
             return Err(i18n::t!("Enable recording in Settings first"));
         }
+        if self.recording_usage_snapshot().is_some_and(|r| r.is_ok_and(|u|u.saved_bytes>=self.config.max_storage_bytes())) {
+            return Err(i18n::t!("Recording storage limit reached; review saved recordings in Media."));
+        }
         // Snapshot only closed fragments from the live, opted-in session. A lease
         // keeps its private directory alive until the export worker has finished.
         #[cfg(target_os = "linux")]
@@ -1829,6 +2059,8 @@ impl RecordingManager {
         }
 
         let expected = out_path.clone();
+        let receipt_path = Some(expected.clone());
+        let job_id = RECORDING_SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let spawn = std::thread::Builder::new()
             .name("aurora-rec-replay".into())
             .spawn(move || {
@@ -1842,7 +2074,7 @@ impl RecordingManager {
                     max_bytes,
                 )
                 .map(Some);
-                record_async_save_outcome(&async_save, res);
+                record_async_save_receipt(&async_save, job_id, app_id, receipt_path, res);
             });
 
         if spawn.is_err() {
@@ -1904,16 +2136,27 @@ impl Drop for RecordingManager {
 }
 
 fn unique_clip_path(dir: &Path, prefix: &str, app_tag: u32, ts: u64) -> PathBuf {
-    let candidate = dir.join(format!("{prefix}_{app_tag}_{ts}.mp4"));
-    if !candidate.exists() {
-        return candidate;
+    // Two pending jobs can reach this function before either publishes its
+    // file. Reserve distinct process-local sequence names even in that case.
+    loop {
+        let seq = CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("{prefix}_{app_tag}_{ts}_{seq}.mp4"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
     }
-    let seq = CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!("{prefix}_{app_tag}_{ts}_{seq}.mp4"))
 }
 
-fn record_async_save_outcome(
+#[cfg(test)]
+fn record_async_save_outcome(async_save: &Mutex<AsyncSaveStatus>, result: Result<Option<PathBuf>, &'static str>) {
+    record_async_save_receipt(async_save, RECORDING_SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed), None, None, result);
+}
+
+fn record_async_save_receipt(
     async_save: &Mutex<AsyncSaveStatus>,
+    job_id: u64,
+    requested_app_id: Option<u32>,
+    expected_path: Option<PathBuf>,
     result: Result<Option<PathBuf>, &'static str>,
 ) {
     let mut guard = async_save.lock().unwrap_or_else(|e| e.into_inner());
@@ -1922,14 +2165,14 @@ fn record_async_save_outcome(
         Ok(Some(path)) => {
             guard.last_completed_clip = Some(path.clone());
             guard.last_error = None;
-            guard.pending_delivery = Some(Ok(path));
+            guard.pending_delivery.push_back(RecordingSaveReceipt { job_id, requested_app_id, expected_path, result: Ok(path) });
         }
         Ok(None) => {
             guard.last_error = None;
         }
         Err(err) => {
             guard.last_error = Some(err);
-            guard.pending_delivery = Some(Err(err));
+            guard.pending_delivery.push_back(RecordingSaveReceipt { job_id, requested_app_id, expected_path, result: Err(err) });
         }
     }
 }
@@ -2006,7 +2249,9 @@ fn finalize_manual_recording_worker(
     };
 
     if let Some(ref dir) = recordings_dir {
-        prune_storage_quota(dir, max_bytes).map_err(|_| "Recording finalized; storage quota cleanup failed")?;
+        // Preserve the successfully finalized recording even if it crosses the quota.
+        // Subsequent capture admission enforces the configured limit.
+        let _ = max_bytes;
         if final_path.as_ref().is_some_and(|p| !is_valid_non_empty_file(p)) {
             return Err("Recording exceeded the storage quota and was removed");
         }
@@ -2119,7 +2364,8 @@ fn export_recent_clip_worker(
             "export-ring", duration_secs).ok_or("Failed to export recent clip")?;
         Ok(())
     })?;
-    prune_storage_quota(recordings_dir, max_bytes).map_err(|_| "Clip exported; storage quota cleanup failed")?;
+    // A published replay is not disposable ring data. Never prune saved media here.
+    let _ = max_bytes;
     if !is_valid_non_empty_file(out_path) { return Err("Exported clip exceeded the storage quota and was removed"); }
     Ok(out_path.to_path_buf())
 }
@@ -2341,7 +2587,7 @@ mod tests {
         let mut mgr = RecordingManager::new_for_test(dir.path().join("cfg.json"), dir.path().to_path_buf(),
             BackendCaps::default());
         { let mut s = mgr.async_save.lock().unwrap(); s.last_error = Some("export failed");
-          s.pending_delivery = Some(Err("export failed")); }
+          s.pending_delivery.push_back(RecordingSaveReceipt { job_id: 1, requested_app_id: None, expected_path: None, result: Err("export failed") }); }
         assert!(mgr.display_status().contains("export failed"));
         assert_eq!(mgr.take_completed_save(), Some(Err("export failed")));
     }
@@ -2395,6 +2641,63 @@ mod tests {
         assert_eq!(in_range.buffer_minutes, 45);
         assert_eq!(in_range.max_storage_gb, 16);
         assert_eq!(in_range.max_storage_bytes(), 16 * BYTES_PER_GIB);
+    }
+
+    #[test]
+    fn w07_recording_fifo_and_typed_receipts_preserve_two_independent_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = RecordingManager::new_for_test(dir.path().join("cfg.json"),dir.path().join("recordings"),BackendCaps::default());
+        let shared = mgr.async_save.clone();
+        let a = unique_clip_path(dir.path(),"aurora_replay",42,1);
+        let b = unique_clip_path(dir.path(),"aurora_replay",42,1);
+        assert_ne!(a,b);
+        assert!(!a.exists() && !b.exists());
+        shared.lock().unwrap().in_flight = 2;
+        record_async_save_receipt(&shared, 9, Some(99), Some(b.clone()), Err("failed B"));
+        record_async_save_receipt(&shared, 8, Some(42), Some(a.clone()), Ok(Some(a.clone())));
+        assert_eq!(mgr.take_completed_save_receipt(),Some(RecordingSaveReceipt{
+            job_id:9,requested_app_id:Some(99),expected_path:Some(b),result:Err("failed B")}));
+        assert_eq!(mgr.take_completed_save(),Some(Ok(a)));
+        assert_eq!(mgr.take_completed_save(),None);
+        assert_eq!(shared.lock().unwrap().in_flight,0);
+    }
+
+    #[test]
+    fn w07_recording_mode_save_failure_and_cold_background_do_not_start_capture() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("cfg.json");
+        let mut prefs=RecordingConfig::default();
+        prefs.mode=RecordingMode::Background;
+        save_config_to(&path,&prefs).unwrap();
+        let mut mgr=RecordingManager::new_for_test(path.clone(),dir.path().join("recordings"),BackendCaps::default());
+        assert_eq!(mgr.config().mode,RecordingMode::Background);
+        assert!(!mgr.background_capture_requested());
+        assert!(!mgr.is_recording());
+        assert!(mgr.start_background_capture().is_err());
+        let blocker=dir.path().join("blocker");
+        fs::write(&blocker,b"unchanged").unwrap();
+        mgr.config_path=Some(blocker.join("cfg.json"));
+        let mut next=prefs.clone();next.mode=RecordingMode::Off;
+        assert!(mgr.update_config(next).is_err());
+        assert_eq!(mgr.config(),&prefs);
+        assert_eq!(load_config_from(&path),prefs);
+        assert!(!dir.path().join("recordings").exists());
+    }
+
+    #[test]
+    fn w07_recording_usage_counts_only_local_saved_clips_and_ring_fragments() {
+        let dir=tempfile::tempdir().unwrap();
+        let root=dir.path().join("saved");
+        assert_eq!(recording_usage(&root).unwrap(),RecordingUsage::default());
+        assert!(!root.exists());
+        let ring=root.join(RING_SUBDIR_NAME).join("session-test");
+        fs::create_dir_all(&ring).unwrap();
+        fs::write(root.join("a.mp4"),b"1234").unwrap();
+        fs::write(root.join(".hidden.mp4"),b"123456").unwrap();
+        fs::write(root.join("ignored.txt"),b"123456789").unwrap();
+        fs::write(ring.join("ring_123_0001.ts"),b"123").unwrap();
+        fs::write(ring.join("ignore.ts"),b"12").unwrap();
+        assert_eq!(recording_usage(&root).unwrap(),RecordingUsage{saved_count:1,saved_bytes:4,ring_bytes:3});
     }
 
     #[test]

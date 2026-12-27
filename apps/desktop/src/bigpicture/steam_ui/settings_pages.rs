@@ -1467,6 +1467,38 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && section == GAME_RECORDING && key.starts_with("rec-") {
+                            let disabled = key.ends_with(".disabled");
+                            let cta = if key.starts_with("rec-manage") {t!("Manage")}
+                                else if key.starts_with("rec-help") {t!("View FAQ")}
+                                else if key.starts_with("rec-stop") {t!("Stop")} else {t!("Start")};
+                            let u=control_scale;
+                            let inset=12.0*u;
+                            let button_w=(160.0*u).min(width*0.42).max(1.0);
+                            let label_w=(width-button_w-3.0*inset).max(1.0);
+                            let galley=layout_wrapped(&q,&label,field_label_font.clone(),SpPalette::HIGH_EMPHASIS,label_w,usize::MAX);
+                            let h=(galley.size().y+2.0*inset).max(64.0*u).max(paint::MIN_HIT_TARGET_PX);
+                            let rect=Rect::from_min_size(pos2(x,y),vec2(width,h));
+                            let focused = if disabled {
+                                q.rect_filled(rect,paint::radius(2.0*u),Color32::from_rgb(35,38,46));
+                                false
+                            } else {
+                                let (_,hit,_) = register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,rect,&label);
+                                route_settings_action(&mut picked,f.actions,hit.activated,None,act);
+                                hit.focused
+                            };
+                            let button=Rect::from_center_size(pos2(rect.right()-inset-button_w/2.0,rect.center().y),
+                                vec2(button_w,(40.0*u).max(paint::MIN_HIT_TARGET_PX).min(h)));
+                            q.rect_filled(button,paint::radius(2.0*u),if disabled {Color32::from_rgb(30,33,38)}
+                                else if focused {SpPalette::FOCUS_BG} else {Color32::from_rgb(66,69,76)});
+                            let ink=if disabled {SpPalette::GREYNEUTRAL_11} else if focused {SpPalette::FOCUS_INK} else {SpPalette::HIGH_EMPHASIS};
+                            paint::line(&q,button.center(),Align2::CENTER_CENTER,cta,field_label_font.clone(),ink,(button.width()-8.0*u).max(1.0));
+                            let label_h=galley.size().y;
+                            q.galley(pos2(rect.left()+inset,rect.center().y-label_h/2.0),galley,
+                                if disabled {SpPalette::GREYNEUTRAL_11} else {SpPalette::HIGH_EMPHASIS});
+                            y=rect.bottom()+row_gap;
+                            continue;
+                        }
                         if gap7_screen && let Some(style) = gap_style
                             && matches!(key.as_str(), "manage-hidden-games" | "library-activate") {
                             let u = style.unit;
@@ -1765,6 +1797,105 @@ mod categories {
             list
         }
 
+        fn recording_steam_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Vec<Row> {
+            use recording::{RecordingManager, RecordingMode, RecordingState};
+            let mut base = system::game_recording_rows();
+            let (mode, status, usage, requested, actual, ready) = {
+                let mut mgr = RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
+                let status = mgr.display_status();
+                (mgr.config().mode, status, mgr.recording_usage_snapshot(),
+                    mgr.background_capture_requested(), mgr.state(), mgr.recording_backend_ready())
+            };
+            ctx.request_repaint_after(Duration::from_secs(1));
+            // Status belongs below the mode cards; retain existing actual parameter effects.
+            base.retain(|r| !matches!(r,Row::Info { .. }));
+            let mode_row = base.iter().position(|r| matches!(r,Row::Choice {key,..} if key=="rec-mode"));
+            let mut out = Vec::new();
+            if let Some(i) = mode_row { out.push(base.remove(i)); }
+            if mode != RecordingMode::Off {
+                for mut row in base {
+                    match &mut row {
+                        Row::Choice { key, .. } if key=="rec-buffer-min" && mode!=RecordingMode::Background => continue,
+                        Row::Choice { key,note,.. } if key=="rec-max-storage" => {
+                            *note = t!("Bound temporary replay storage. Saved clips are not automatically deleted; review saved recordings in Media.").into();
+                        }
+                        _ => {},
+                    }
+                    out.push(row);
+                }
+            }
+            let info = |label: &str, value: String| Row::Info { label: label.into(), value };
+            let usage_text = match usage {
+                Some(Ok(u)) => format!("{} · {}: {}", recording::format_size_bytes(u.saved_bytes.saturating_add(u.ring_bytes)),
+                    t!("Saved recordings"), u.saved_count),
+                Some(Err(reason)) => reason.into(),
+                None => t!("Measuring local recording usage").into(),
+            };
+            out.push(info(if mode == RecordingMode::Off { t!("Background recording is off") } else { t!("Recording status") },
+                format!("{status}\n{}",t!("Existing recordings remain on this device."))));
+            out.push(info(t!("Current total usage"), usage_text));
+            let button = |key:&str,label:&str,reason:Option<&str>,action:Act| Row::Button {
+                key: if reason.is_some() {format!("{key}.disabled")} else {key.into()},
+                icon: icons::CAMERA, label: reason.map_or_else(||label.into(), |why|format!("{label} · {why}")),
+                danger:false,checked:false,act:action,
+            };
+            if mode == RecordingMode::Background {
+                if requested {
+                    out.push(button("rec-stop-background",t!("Stop background recording"),None,act(|_,_,ctx|{
+                        RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).stop_background_capture();
+                        ctx.request_repaint();
+                    })));
+                } else {
+                    let reason = if f.app.demo {Some(t!("Unavailable"))} else {ready.err()};
+                    out.push(button("rec-start-background",t!("Start background screen recording"),reason,act(|_,f,ctx|{
+                        if f.app.demo {return;}
+                        let mut mgr=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
+                        if let Err(err)=mgr.start_background_capture() { f.actions.push(Action::Toast(err.into())); }
+                        ctx.request_repaint();
+                    })));
+                }
+            }
+            if mode == RecordingMode::Manual {
+                if matches!(actual,RecordingState::Recording{..}) {
+                    out.push(button("rec-stop-manual",t!("Stop and save recording"),None,act(|_,f,ctx|{
+                        if f.app.demo {return;}
+                        let mut mgr=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
+                        if let Err(err)=mgr.stop_and_save() {f.actions.push(Action::Toast(err.into()));}
+                        ctx.request_repaint();
+                    })));
+                } else {
+                    let reason=if f.app.demo {Some(t!("Unavailable"))} else if f.app.state.playing.is_none() {Some(t!("Start a game first"))}
+                        else if matches!(actual,RecordingState::Saving) {Some(t!("Saving"))} else {ready.err()};
+                    out.push(button("rec-start-manual",t!("Start manual recording"),reason,act(|_,f,ctx|{
+                        let Some(id)=f.app.state.playing.filter(|id|*id!=0) else {return;};
+                        if f.app.demo {return;}
+                        let mut mgr=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
+                        if let Err(err)=mgr.start_manual(Some(id),recording::now_unix_secs()) {f.actions.push(Action::Toast(err.into()));}
+                        ctx.request_repaint();
+                    })));
+                }
+            }
+            // Manage uses the same existing Media surface as the launcher menu,
+            // which already owns per-file review/confirmation. Never bulk-delete here.
+            let reason = (f.app.demo || f.app.state.steam_id==0 || bp.in_game()).then_some(t!("Available in the launcher"));
+            out.push(button("rec-manage",t!("Manage recordings"),reason,act(|bp,f,_|{
+                if !f.app.demo && f.app.state.steam_id!=0 && !bp.in_game() {
+                    bp.open(Page::Media(f.app.state.playing.unwrap_or(0)),f.now);
+                }
+            })));
+            let help_id = Id::unique("bp-rec-local-help");
+            let show_help = ctx.data(|d| d.get_temp::<bool>(help_id)).unwrap_or(false);
+            out.push(button("rec-help",t!("View FAQ"),None,act(move|_,_,ctx|{
+                ctx.data_mut(|d| d.insert_temp(help_id,!show_help));
+                ctx.request_repaint();
+            })));
+            if show_help {
+                out.push(info(t!("Learn more about game recording"),
+                    t!("Choose a mode, then start recording explicitly. Background recordings temporarily capture the display for replay. Open Media to review saved clips. Stop capture before changing sessions.").into()));
+            }
+            out
+        }
+
         pub(in crate::bigpicture::settings) fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
             let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
             let steam_launcher = steam_skin && !bp.in_game();
@@ -1796,6 +1927,7 @@ mod categories {
                 POWER => power::power_rows(bp, f, ctx),
                 SECURITY => family_pin_rows(bp, "sec-pin"),
                 KEYBOARD => notifications::keyboard_rows(bp, ctx),
+                GAME_RECORDING if steam_skin => Self::recording_steam_rows(bp, f, ctx),
                 GAME_RECORDING => system::game_recording_rows(),
                 _ => account::general_rows(bp, f, flags),
             }

@@ -1244,6 +1244,21 @@ fn w06_cap_display_unknown_backlight_paints_locked_rail_and_visible_reason() {
         egui::Shape::Circle(c) if c.center == geometry.handle_center)));
 }
 
+/// Preserve system::game_recording_rows' authoritative serial order (Off, Manual, Background)
+/// while painting the official radio order (Off, Background, Manual).
+fn recording_radio_indices() -> [(recording::RecordingMode, usize); 3] {
+    use recording::RecordingMode::*;
+    [(Off, 0), (Background, 2), (Manual, 1)]
+}
+
+#[cfg(test)]
+#[test]
+fn w07_recording_radio_choice_maps_visual_rows_to_real_pick_indices() {
+    use recording::RecordingMode::*;
+    assert_eq!(recording_radio_indices().map(|(mode, i)| (mode, ChoiceChange::Pick(i))),
+        [(Off,ChoiceChange::Pick(0)), (Background,ChoiceChange::Pick(2)), (Manual,ChoiceChange::Pick(1))]);
+}
+
 /// Returns the next layout cursor and only an explicitly selected preference effect.
 pub(super) fn draw_choice(
     bp: &mut BigPicture, f: &Frame, child: &Ui, mut y: f32,
@@ -1256,6 +1271,57 @@ pub(super) fn draw_choice(
     let ChoiceEntry { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } = entry;
     let q = child.painter();
     let mut picked_step = None;
+    // Steam launcher recording mode is a single mutually exclusive radio group,
+    // not a dropdown plus a second set of choices. Preserve real option tokens.
+    if steam_skin && section == GAME_RECORDING && key == "rec-mode"
+        && let Some(options) = step.menu.as_ref()
+        && options.entries.len() == 3
+    {
+        let u = control_scale.max(0.1);
+        let heading = layout_wrapped(q, t!("Choose your recording mode:"), field_label_font.clone(),
+            SpPalette::HIGH_EMPHASIS, width.max(1.0), usize::MAX);
+        q.galley(pos2(x,y), heading.clone(), SpPalette::HIGH_EMPHASIS);
+        y += heading.size().y + 6.0*u;
+        let buffer = recording::RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().buffer_minutes;
+        let mut chosen = None;
+        for (mode, index) in recording_radio_indices() {
+            let (token, _) = &options.entries[index];
+            let selected = options.selected == Some(index);
+            let (title, description) = match mode {
+                recording::RecordingMode::Off => (t!("Recording off"), t!("Aurora will not record your display.").to_string()),
+                recording::RecordingMode::Background => (t!("Record in background"),
+                    t!("Keep the last {min} minutes of this display for replay after starting a recording session.", min = buffer)),
+                recording::RecordingMode::Manual => (t!("Record manually"),
+                    t!("Start and stop explicitly. Saved clips remain on this device.").to_string()),
+            };
+            let inset = 14.0*u;
+            let room = (width - 2.0*inset - 38.0*u).max(1.0);
+            let title_g = layout_wrapped(q, title, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, room, usize::MAX);
+            let desc_g = layout_wrapped(q, &description, field_note_font.clone(), SpPalette::GREYNEUTRAL_12, room, usize::MAX);
+            let h = (title_g.size().y + desc_g.size().y + 2.0*inset + 5.0*u).max(paint::MIN_HIT_TARGET_PX);
+            let rect = Rect::from_min_size(pos2(x,y), vec2(width,h));
+            let choice_key = format!("rec-mode-option-{token}");
+            let (_, hit, shown) = register_row(bp, &choice_key, rect);
+            let p = q.with_clip_rect(shown.intersect(row_clip));
+            let bg = if hit.focused || selected { Color32::from_rgb(47,52,61) } else { Color32::from_rgb(35,38,46) };
+            p.rect_filled(shown, paint::radius(2.0*u), bg);
+            let center = pos2(shown.left()+inset+10.0*u, shown.top()+inset+10.0*u);
+            p.circle_filled(center, 10.0*u, if selected { Color32::from_rgb(26,159,255) } else { Color32::from_rgb(103,112,123) });
+            if selected { p.circle_stroke(center, 10.0*u, egui::Stroke::new(2.0*u, Color32::WHITE)); }
+            let tx = shown.left()+inset+38.0*u;
+            let ty = shown.top()+inset;
+            let title_h = title_g.size().y;
+            p.galley(pos2(tx,ty), title_g, SpPalette::HIGH_EMPHASIS);
+            p.galley(pos2(tx,ty+title_h+5.0*u), desc_g, SpPalette::GREYNEUTRAL_12);
+            if hit.focused { bp.focus.ring_around_clipped(shown, 2.0*u, row_clip); }
+            paint::qa_record_control(&p, shown.intersect(row_clip), title);
+            if hit.activated && !selected && !skin_overlay && child.is_enabled() && shown.intersects(row_clip) && !bp.focus.moved {
+                chosen.get_or_insert(index);
+            }
+            y = rect.bottom()+row_gap;
+        }
+        return (y, chosen.map(|index| (step, ChoiceChange::Pick(index))));
+    }
     // Only the actual wizard current step owns a graph. Do not invent a
     // centered live sample: actual stick telemetry stays in Test Device Inputs.
     if let Some(style) = reference
@@ -1392,11 +1458,7 @@ pub(super) fn draw_choice(
     let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
     let disabled_night_time = steam_launcher && section == DISPLAY && at_start && at_end
         && matches!(key.as_str(), "disp-night-from" | "disp-night-to");
-    // Move the real local-storage note (not another copy of it) to
-    // its full-width information panel after the recording choices.
-    let mut note = note;
-    let radio_note = (gap_style.is_some() && listed_row && section == GAME_RECORDING
-        && key == "rec-mode" && !note.is_empty()).then(|| std::mem::take(&mut note));
+    let note = note;
     let dropdown = position_row || theme_row || listed_row;
     let launcher_theme_row = theme_row && steam_launcher;
     let compact_refresh = settings_compact_display_refresh(
@@ -1514,32 +1576,7 @@ pub(super) fn draw_choice(
             }
         }
         let visible = r.intersect(row_clip).is_positive();
-        // Keep the original picker, including its keyboard/controller activation
-        // and stable ID. Inline radio rows share that same authoritative menu
-        // and Choose/Pick effect, not a second settings writer.
-        let mut radio_pick = None;
-        if let (Some(style), Some(options)) = (gap_style, step.menu.as_ref())
-            && listed_row && section == GAME_RECORDING && key == "rec-mode"
-        {
-            for (i, (token, caption)) in options.entries.iter().enumerate() {
-                let h = (105.0 * style.unit).max(paint::MIN_HIT_TARGET_PX);
-                let rr = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                let choice_key = format!("rec-mode-option-{token}");
-                let (_, radio, _) = register_row(bp, &choice_key, rr);
-                style.paint_radio(q, rr, caption, options.selected == Some(i), radio.focused);
-                if radio.activated && !skin_overlay && rr.intersect(row_clip).is_positive()
-                    && options.selected != Some(i) { radio_pick = Some(i); }
-                y = rr.bottom() + row_gap;
-            }
-            if let Some(note) = radio_note.as_deref() {
-                let info = style.readout(q, pos2(x, y), width, t!("Local recordings"),
-                    note, false, true, false);
-                y = info.bottom() + row_gap;
-            }
-        }
-        if let Some(index) = radio_pick {
-            picked_step = Some((step, ChoiceChange::Pick(index)));
-        } else if listed_row && !disabled_night_time {
+        if listed_row && !disabled_night_time {
             route_listed_setting_row(bp, child.ctx(), id, &label, &value, visible, hit.activated, step);
         } else if theme_row {
             try_open_osk_theme_row(bp, child.ctx(), &key, visible, hit.activated);
