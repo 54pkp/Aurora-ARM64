@@ -470,6 +470,9 @@ pub struct SettingsState {
     /// Wave 26 (`A4`): Native Big Picture Wi-Fi password / hidden-SSID / forget modal state.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     wifi_modal: Option<WifiModalState>,
+    /// In-memory, exact-AP presentation of the accepted Settings action only.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    wifi_card_attempt: Option<system::WifiCardAttempt>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     wifi_scanned_once: bool,
     /// P-P1-4: Async picture cache clear in flight.

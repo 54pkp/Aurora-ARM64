@@ -98,6 +98,83 @@ impl SettingsClockReadback {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WifiCardPhase {
+    Connecting,
+    Unconfirmed,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) struct WifiCardAttempt {
+    target: WifiOrigin,
+    scan_epoch: u64,
+    before_receipt: u64,
+    started: Instant,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiCardAttempt {
+    fn phase(
+        &self,
+        net: &net_diag::WifiNetwork,
+        scan: &[net_diag::WifiNetwork],
+        scan_epoch: u64,
+        receipt: u64,
+        busy: bool,
+        has_result: bool,
+        now: Instant,
+    ) -> Option<WifiCardPhase> {
+        let WifiOrigin::AccessPoint { bssid, ssid, security } = &self.target else { return None; };
+        if now.checked_duration_since(self.started)? >= Duration::from_secs(25)
+            || net.in_use || !net.bssid.eq_ignore_ascii_case(bssid) || net.ssid != *ssid
+            || net.security != *security
+            || unique_wifi_index(scan, |row| row.bssid.eq_ignore_ascii_case(bssid)).is_none()
+        {
+            return None;
+        }
+        if scan_epoch != self.scan_epoch {
+            return None;
+        }
+        if busy && receipt == self.before_receipt {
+            Some(WifiCardPhase::Connecting)
+        } else if !busy && has_result && receipt == self.before_receipt.wrapping_add(1) {
+            // The immutable W09 AP action owns this receipt. It could not prove
+            // association to this card. Do not turn this into a success by SSID.
+            Some(WifiCardPhase::Unconfirmed)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn steam_wifi_card_title(ssid: &str, phase: Option<WifiCardPhase>) -> String {
+    // The title is presentation only. Preserve the unmodified SSID in the
+    // actual action; do not render line separators or bidi override controls.
+    // The existing native peer painter gives this run its own width and clip.
+    let name = ssid.chars().map(|ch| match ch {
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
+        ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => ' ',
+        ch => ch,
+    }).collect::<String>();
+    let name = if name.trim().is_empty() { t!("Unknown") } else { &name };
+    match phase {
+        None => name.to_owned(),
+        Some(WifiCardPhase::Connecting) => format!("{name} · {}", t!("Connecting…")),
+        Some(WifiCardPhase::Unconfirmed) => format!("{name} · {}", t!("Wi-Fi connection not confirmed.")),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn remember_wifi_card(bp: &mut BigPicture, origin: &WifiOrigin, scan_epoch: u64, before_receipt: u64) {
+    if bp.is_steam_skin() && !bp.in_game() && matches!(origin, WifiOrigin::AccessPoint { .. }) {
+        bp.settings.wifi_card_attempt = Some(WifiCardAttempt {
+            target: origin.clone(), scan_epoch, before_receipt, started: Instant::now(),
+        });
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone)]
 pub(super) enum WifiOrigin {
     Hidden,
@@ -142,6 +219,16 @@ impl WifiOrigin {
             || unique_wifi_index(scan, |n| n.bssid.eq_ignore_ascii_case(&net.bssid)).is_none()
         { return Self::Scan; }
         Self::AccessPoint { bssid: net.bssid.clone(), ssid: net.ssid.clone(), security: net.security }
+    }
+
+    fn confirmed_active(&self, scan: &[net_diag::WifiNetwork]) -> bool {
+        let Self::AccessPoint { bssid, ssid, security } = self else { return false; };
+        let Some(exact) = unique_wifi_index(scan, |n| n.bssid.eq_ignore_ascii_case(bssid)) else {
+            return false;
+        };
+        let net = &scan[exact];
+        net.ssid == *ssid && net.security == *security
+            && unique_wifi_index(scan, |n| n.in_use) == Some(exact)
     }
 
     fn forget(uuid: &str, profiles: &[net_diag::SavedWifiNetwork]) -> Self {
@@ -1670,6 +1757,15 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             bp.system.scan_wifi(ctx);
         }
         let ctrl = &bp.sys_status.controls;
+        let now = Instant::now();
+        if let Some(attempt) = &bp.settings.wifi_card_attempt
+            && (!steam_launcher || ctrl.unavailable || !ctrl.wifi_scan_device_ready
+                || now.duration_since(attempt.started) >= Duration::from_secs(25)
+                || (ctrl.wifi_receipt_epoch != attempt.before_receipt
+                    && ctrl.wifi_receipt_epoch != attempt.before_receipt.wrapping_add(1)))
+        {
+            bp.settings.wifi_card_attempt = None;
+        }
         if steam_launcher {
             use crate::bigpicture::system::{RadioError, RadioState};
             // Use confirmed radio state, not an SSID or optimistic write.
@@ -1692,6 +1788,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                             // Reject a stale rendered row. The monitor independently
                             // rechecks pending/SSH and observes actual readback.
                             if !f.app.demo && bp.sys_status.controls.wifi_toggle_target() == Some(!on) {
+                                bp.settings.wifi_card_attempt = None;
                                 bp.system.set_wifi(!on, ctx);
                                 ctx.request_repaint();
                             }
@@ -1734,7 +1831,10 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             danger: false,
             checked: ctrl.wifi_busy,
             act: act(|bp, _, ctx| {
-                bp.system.scan_wifi(ctx);
+                if !bp.sys_status.controls.wifi_busy {
+                    bp.settings.wifi_card_attempt = None;
+                    bp.system.scan_wifi(ctx);
+                }
             }),
         });
         out.push(Row::Button {
@@ -1744,6 +1844,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             danger: false,
             checked: false,
             act: act(|bp, _, _| {
+                bp.settings.wifi_card_attempt = None;
                 bp.settings.wifi_modal = Some(WifiModalState::Connect {
                     ssid: String::new(),
                     security: net_diag::WifiSecurity::Wpa2,
@@ -1768,6 +1869,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 danger: true,
                 checked: false,
                 act: act(|bp, _, ctx| {
+                    bp.settings.wifi_card_attempt = None;
                     bp.system.disconnect_wifi(ctx);
                 }),
             });
@@ -1776,39 +1878,43 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         let mut access_points: Vec<_> = ctrl.wifi_networks.iter().take(WIFI_SCAN_ROWS).enumerate().collect();
         if steam_launcher { access_points.sort_by_key(|(_, ap)| !ap.in_use); }
         for (idx, net) in access_points {
-            let band = net.band.label();
-            let band_part = if band.is_empty() {
-                String::new()
-            } else {
-                format!(" · {band}")
-            };
-            let state_badge = if net.in_use {
-                format!(" · {}", t!("Connected"))
-            } else if net.saved {
-                format!(" · {}", t!("Saved"))
-            } else {
-                String::new()
-            };
-            let signal = net.signal.map_or_else(|| "—".into(), |s| format!("{s}%"));
             let ssid = net.ssid.clone();
             let sec = net.security;
             let saved_uuid = net.saved_uuid.clone();
             let in_use = net.in_use;
-            let signal_text = net.signal.map_or_else(|| t!("Unknown").to_owned(), |n| format!("{n}%"));
             let origin = WifiOrigin::ap(net, &ctrl.wifi_networks);
             let bssid = net.bssid.clone();
             let scan_epoch = ctrl.wifi_scan_epoch;
+            let label = if steam_launcher {
+                let phase = bp.settings.wifi_card_attempt.as_ref().and_then(|attempt| {
+                    attempt.phase(net, &ctrl.wifi_networks, scan_epoch, ctrl.wifi_receipt_epoch,
+                        ctrl.wifi_busy, ctrl.wifi_status.is_some(), now)
+                });
+                steam_wifi_card_title(&ssid, phase)
+            } else {
+                // Legacy surfaces retain their existing detailed text layout.
+                let band = net.band.label();
+                let band_part = if band.is_empty() { String::new() } else { format!(" · {band}") };
+                let state_badge = if in_use {
+                    format!(" · {}", t!("Connected"))
+                } else if net.saved {
+                    format!(" · {}", t!("Saved"))
+                } else {
+                    String::new()
+                };
+                let signal_text = net.signal.map_or_else(|| t!("Unknown").to_owned(), |n| format!("{n}%"));
+                format!("{ssid} ({signal_text}{band_part} · {}{state_badge})", sec.label())
+            };
             out.push(Row::Button {
                 key: wifi_ap_key(idx, &net.bssid),
                 icon: icons::LINK,
-                label: format!(
-                    "{} ({}{band_part} · {}{state_badge})",
-                    net.ssid,
-                    signal_text,
-                    net.security.label(),
-                ),
+                label,
                 danger: false,
-                checked: in_use,
+                checked: if steam_launcher {
+                    ctrl.wifi_scan_device_ready
+                        && ctrl.radios.wifi == crate::bigpicture::system::RadioState::On
+                        && origin.confirmed_active(&ctrl.wifi_networks)
+                } else { in_use },
                 act: act(move |bp, f, ctx| {
                     if in_use || f.app.demo { return; }
                     let live = &bp.sys_status.controls;
@@ -1819,10 +1925,14 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                         return;
                     }
                     if saved_uuid.is_some() || !sec.requires_password() {
-                        if !bp.system.connect_wifi_ap(scan_epoch, &bssid, &ssid, sec, None, ctx) {
+                        let before_receipt = live.wifi_receipt_epoch;
+                        if bp.system.connect_wifi_ap(scan_epoch, &bssid, &ssid, sec, None, ctx) {
+                            remember_wifi_card(bp, &origin, scan_epoch, before_receipt);
+                        } else {
                             f.actions.push(Action::Toast(t!("Wi-Fi connection not confirmed.").into()));
                         }
                     } else {
+                        bp.settings.wifi_card_attempt = None;
                         bp.settings.wifi_modal = Some(WifiModalState::Connect {
                             ssid: ssid.clone(),
                             security: sec,
@@ -1860,7 +1970,10 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     danger: false,
                     checked: false,
                     act: act(move |bp, _, ctx| {
-                        bp.system.reconnect_saved_wifi(uuid_conn.clone(), ctx);
+                        if !bp.sys_status.controls.wifi_busy {
+                            bp.settings.wifi_card_attempt = None;
+                            bp.system.reconnect_saved_wifi(uuid_conn.clone(), ctx);
+                        }
                     }),
                 });
             }
@@ -1871,6 +1984,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 danger: true,
                 checked: false,
                 act: act(move |bp, _, _| {
+                    bp.settings.wifi_card_attempt = None;
                     bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
                         name: name_forget.clone(),
                         uuid: uuid_forget.clone(),
@@ -3107,6 +3221,7 @@ pub(super) fn show_wifi_modal(
                 return true;
             }
             if forget_hit.activated {
+                bp.settings.wifi_card_attempt = None;
                 bp.system.forget_saved_wifi(uuid.clone(), ui.ctx());
                 // The worker removes the row asynchronously; do not leave a
                 // dangerous index-based fallback behind after explicit Forget.
@@ -3132,7 +3247,11 @@ pub(super) fn show_wifi_modal(
             if let Some((at, before)) = submitted_at.as_mut() {
                 let ctrl = &bp.sys_status.controls;
                 if !ctrl.wifi_busy && ctrl.wifi_status.is_some() && ctrl.wifi_receipt_epoch != *before {
-                    if ctrl.wifi_status.as_deref() == Some(format!("Connected to {ssid}").as_str()) {
+                    let exact_visible = *hidden
+                        || (ctrl.wifi_scan_device_ready && origin.confirmed_active(&ctrl.wifi_networks));
+                    if ctrl.wifi_receipt_epoch == before.wrapping_add(1) && exact_visible
+                        && ctrl.wifi_status.as_deref() == Some(format!("Connected to {ssid}").as_str())
+                    {
                         bp.osk.reset_focus(); restore_wifi_origin(bp, origin); return true;
                     }
                     *submitted_at = None;
@@ -3359,6 +3478,9 @@ pub(super) fn show_wifi_modal(
                     };
                     *osk_open = false; *show_psk = false;
                     if accepted {
+                        if let Some(epoch) = *scan_epoch {
+                            remember_wifi_card(bp, origin, epoch, before);
+                        }
                         *submitted_at = Some((Instant::now(), before));
                         *error = Some(t!("Connecting…").into());
                         bp.focus.current = Some(wifi_field(*active_field));
@@ -3828,6 +3950,46 @@ mod wave8_settings_tests {
         }
         let err = std::io::Error::other("write failed");
         assert_eq!(recording_mode_feedback(Off, Err(err), || unreachable!()).as_deref(), Some("write failed"));
+    }
+
+    #[test]
+    fn w10_wifi_peer_name_does_not_mix_metadata_or_line_overrides() {
+        assert_eq!(steam_wifi_card_title("A (guest) 5G", None), "A (guest) 5G");
+        assert_eq!(steam_wifi_card_title("A\nB\u{202e}C", None), "A B C");
+        assert_eq!(steam_wifi_card_title("\t", None), t!("Unknown"));
+        let name = "Cafe (73%)";
+        assert_eq!(steam_wifi_card_title(name, None), name);
+        let pending = steam_wifi_card_title(name, Some(WifiCardPhase::Connecting));
+        assert!(pending.starts_with(name) && pending.ends_with(t!("Connecting…")));
+    }
+
+    #[test]
+    fn w10_wifi_peer_attempt_does_not_leak_to_duplicate_ssid_or_stale_receipt() {
+        let row = |id: &str| net_diag::WifiNetwork {
+            ssid: "Offline reference only".into(), bssid: id.into(), security: net_diag::WifiSecurity::Wpa2,
+            signal: None, band: Default::default(), in_use: false, saved: false, saved_uuid: None,
+        };
+        let a = row("02:00:00:00:00:01");
+        let b = row("02:00:00:00:00:02");
+        let scan = [a.clone(), b.clone()];
+        let now = Instant::now();
+        let attempt = WifiCardAttempt { target: WifiOrigin::ap(&a, &scan), scan_epoch: 4, before_receipt: 9, started: now };
+        let phase = |net, epoch, receipt, busy, result| attempt.phase(net, &scan, epoch, receipt, busy, result, now);
+        assert_eq!(phase(&a, 4, 9, true, false), Some(WifiCardPhase::Connecting));
+        assert_eq!(phase(&b, 4, 9, true, false), None);
+        assert_eq!(phase(&a, 5, 9, true, false), None);
+        assert_eq!(phase(&a, 4, 9, false, true), None);
+        assert_eq!(phase(&a, 4, 10, false, true), Some(WifiCardPhase::Unconfirmed));
+        assert_eq!(phase(&a, 5, 10, false, true), None);
+        assert_eq!(phase(&a, 4, 11, false, true), None);
+        let active = net_diag::WifiNetwork { in_use: true, ..a.clone() };
+        let other = net_diag::WifiNetwork { in_use: true, ..b.clone() };
+        assert_eq!(phase(&active, 4, 10, false, true), None);
+        assert!(attempt.target.confirmed_active(&[b.clone(), active.clone()]));
+        assert!(!attempt.target.confirmed_active(&[a.clone(), other.clone()]));
+        assert!(!attempt.target.confirmed_active(&[active, other]));
+        assert_eq!(attempt.phase(&a, &[a.clone(),a.clone()], 4, 9, true, false, now), None);
+        assert_eq!(attempt.phase(&a, &scan, 4, 9, true, false, now + Duration::from_secs(25)), None);
     }
 
     #[test]
