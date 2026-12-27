@@ -53,33 +53,6 @@ pub(super) struct Navigation {
     pub(super) edit: Option<Group>,
     pub(super) advanced: bool,
     pub(super) started: bool,
-    pub(super) pending_ready: Option<(model::SteamId, LibraryTab, bool)>,
-}
-
-impl Navigation {
-    pub(super) fn ready_draft(&self, view: W08View) -> Option<bool> {
-        self.pending_ready.and_then(|(owner, tab, value)| {
-            (view.owner == owner && view.tab == tab && view.ready != value).then_some(value)
-        })
-    }
-
-    pub(super) fn stage_ready(&mut self, view: W08View, value: bool) {
-        self.pending_ready = (view.ready != value).then_some((view.owner, view.tab, value));
-    }
-
-    pub(super) fn apply_ready(&mut self, ui: &Ui, view: W08View) -> bool {
-        let draft = self.ready_draft(view);
-        self.pending_ready = None;
-        let Some(ready) = draft else { return false };
-        w08_store_view(ui, W08View { ready, ..view });
-        true
-    }
-}
-
-pub(super) fn clear_ready(ui: &Ui, view: W08View) {
-    if view.ready {
-        w08_store_view(ui, W08View { ready: false, ..view });
-    }
 }
 
 pub(super) fn apply_id() -> Id {
@@ -137,8 +110,13 @@ impl Profile {
 
 /// Explicit install scope takes precedence over the tab's implicit scope.
 /// All Games with no scope selected must not claim Installed or set filters.
+#[cfg(test)]
 pub(super) fn scope_hint(m: &LibraryModel) -> Option<InstallScope> {
-    match (m.active_tab, m.install_scope) {
+    scope_hint_for(m.active_tab, m.install_scope)
+}
+
+fn scope_hint_for(tab: LibraryTab, install: InstallScope) -> Option<InstallScope> {
+    match (tab, install) {
         (LibraryTab::Installed, InstallScope::All) => Some(InstallScope::InstalledLocal),
         (_, InstallScope::All) => None,
         (_, selected) => Some(selected),
@@ -204,7 +182,7 @@ struct Choice {
     // None means selected by the tab itself, not an editable stored facet.
     action: Option<LibraryAction>,
 }
-fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
+fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choice> {
     let mut rows = Vec::new();
     let mut add = |id: Id, label: &str, checked: bool, action| {
         rows.push(Choice {
@@ -237,7 +215,7 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
                 add(
                     cat(n),
                     label,
-                    m.gap16_facets.categories.contains(&n),
+                    selection.categories.contains(&n),
                     LibraryAction::ToggleCategory(n),
                 );
             }
@@ -251,12 +229,12 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
                 add(
                     drawer_scope_id(scope),
                     scope.localized_label(),
-                    scope_hint(m).unwrap_or(InstallScope::All) == scope,
+                    scope_hint_for(m.active_tab, selection.install).unwrap_or(InstallScope::All) == scope,
                     LibraryAction::SetInstallScope(scope),
                 );
             }
             for (played, label) in [(true, t!("Played")), (false, t!("Never played"))] {
-                let chosen = m.gap16_facets.played == Some(played);
+                let chosen = selection.played == Some(played);
                 add(
                     Id::unique(("gap16-played", played)),
                     label,
@@ -269,13 +247,13 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
             add(
                 cat(18),
                 t!("Partial controller support"),
-                m.gap16_facets.categories.contains(&18),
+                selection.categories.contains(&18),
                 LibraryAction::ToggleCategory(18),
             );
             add(
                 drawer_controller_full_id(),
                 t!("Full controller support"),
-                m.controller_full_only,
+                selection.controller_full,
                 LibraryAction::ToggleControllerFull,
             );
         }
@@ -283,7 +261,7 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
             add(
                 Id::unique("gap16-all-languages"),
                 t!("All languages"),
-                m.gap16_facets.language.is_none(),
+                selection.language.is_none(),
                 LibraryAction::SetFacetLanguage(None),
             );
             for lang in &m.gap16_languages {
@@ -294,7 +272,7 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
                 add(
                     Id::unique(("gap16-language", lang)),
                     label,
-                    m.gap16_facets.language.as_deref() == Some(lang.as_str()),
+                    selection.language.as_deref() == Some(lang.as_str()),
                     LibraryAction::SetFacetLanguage(Some(lang.clone())),
                 );
             }
@@ -303,12 +281,12 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
             add(
                 Id::unique("gap16-all-genres"),
                 t!("All"),
-                m.selected_tag.is_none(),
+                selection.tag.is_none(),
                 LibraryAction::ToggleTag(None),
             );
             for tag in &m.available_tags {
-                let on = m
-                    .selected_tag
+                let on = selection
+                    .tag
                     .as_deref()
                     .is_some_and(|v| v.eq_ignore_ascii_case(tag));
                 add(
@@ -322,7 +300,7 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
     }
     if group == Group::Status
         && m.active_tab == LibraryTab::Installed
-        && m.install_scope == InstallScope::All
+        && selection.install == InstallScope::All
     {
         if let Some(row) = rows
             .iter_mut()
@@ -335,7 +313,7 @@ fn choices(group: Group, m: &LibraryModel) -> Vec<Choice> {
 }
 #[cfg(test)]
 pub(super) fn scope_row_state(m: &LibraryModel, wanted: InstallScope) -> (bool, bool) {
-    let row = choices(Group::Status, m)
+    let row = choices(Group::Status, m, &FilterValues::from_model(m, None))
         .into_iter()
         .find(|r| r.id == drawer_scope_id(wanted))
         .unwrap();
@@ -479,8 +457,7 @@ pub(super) fn draw(
     let p0 = state.scroll.pos.max(0.);
     let panel = profile.panel_rect(p0);
     if draw_reference_sort_picker_shell(ui, bounds, panel) && !touch.blocks_tap {
-        state.pending_filter = None;
-        state.gap16.pending_ready = None;
+        state.filter_draft = None;
         return (None, true);
     }
     let body = menu::clipped_child(ui, panel, panel);
@@ -522,11 +499,9 @@ pub(super) fn draw(
     let mut stage_ready = None;
     let mut apply = false;
     let live = state.w08_controls.then(|| w08_live_view(ui, m)).flatten();
-    let ready_draft = live.and_then(|view| state.gap16.ready_draft(view));
-    let shown_steamos = match &state.pending_filter {
-        Some(LibraryAction::SetSteamOsFilter(mode)) => *mode,
-        _ => m.steamos_filter,
-    };
+    let fresh = FilterDraft::fresh(m, live);
+    let selection = if state.w08_controls { state.filter_selection(&fresh) } else { fresh.selected.clone() };
+    let shown_steamos = selection.steamos;
     line(
         &p,
         pos(390., 204.),
@@ -604,15 +579,9 @@ pub(super) fn draw(
         if !touch.blocks_tap && hit.is_some_and(|h| h.activated) && r.intersect(panel).is_positive() {
             if let Some(v) = facet {
                 if v != shown_steamos {
-                    if v == m.steamos_filter {
-                        state.pending_filter = None;
-                    } else {
-                        action = Some(LibraryAction::SetSteamOsFilter(v));
-                    }
+                    action = Some(LibraryAction::SetSteamOsFilter(v));
                 }
             } else {
-                state.pending_filter = None;
-                state.gap16.pending_ready = None;
                 state.gap16.advanced = true;
                 state.scroll = Default::default();
                 state.focus = Default::default();
@@ -626,11 +595,10 @@ pub(super) fn draw(
     // this row only if the user actually selected an install-scope facet.
     let mut detail_y = 809.;
     if state.w08_controls {
-        if let Some(view) = live {
+        if let Some(checked) = selection.ready {
             let ready = rect(390., detail_y, 1531., detail_y + 76.);
-            let checked = ready_draft.unwrap_or(view.ready);
             if editing.is_none() && ready_choice(&body, &mut state.focus, ready, panel, checked, 1.8 * u) {
-                stage_ready = Some((view, !checked));
+                stage_ready = Some(!checked);
             } else if editing.is_some() {
                 line(&p, ready.left_center() + vec2(20. * u, 0.), ready.width() - 40. * u,
                     t!("Ready to play"), 28. * u, MUTED, false);
@@ -642,7 +610,7 @@ pub(super) fn draw(
         line(&p, pos(401., detail_y + 20.), 1100. * u, &rating_legend(), 26. * u, MUTED, false);
         detail_y += 54.;
     }
-    let hint = scope_hint(m);
+    let hint = scope_hint_for(m.active_tab, selection.install);
     if let Some(scope) = hint {
         line(
             &p,
@@ -656,18 +624,19 @@ pub(super) fn draw(
     }
     let mut y = detail_y + if hint.is_some() { 55. } else { 0. };
     let apply_slot = state.w08_controls.then(|| rect(390., y, 1531., y + 76.));
-    if editing.is_none() && (state.pending_filter.is_some() || ready_draft.is_some())
+    if editing.is_none() && let Some(draft) = state.filter_draft.as_ref()
         && let Some(r) = apply_slot
     {
+        let available = state.filter_apply_available(draft);
         let hit = primitives::sp_row_action(&body, &mut state.focus, apply_id(), r, panel,
-            t!("Apply"), ready_draft.map(|_| t!("Ready to play")), None, false, 1.8 * u);
-        apply = hit.activated && r.intersect(panel).is_positive();
+            t!("Apply"), (!available).then(|| t!("Unavailable")), None, !available, 1.8 * u);
+        apply = available && hit.activated && r.intersect(panel).is_positive();
         y += 88.;
     }
     let mut reveal = None;
     for group in Group::ALL {
         let open = editing == Some(group);
-        let rows = choices(group, m);
+        let rows = choices(group, m, &selection);
         let pitch = profile.choice_pitch(open);
         let height = group.height(rows.len(), open) + rows.len() as f32 * (pitch - 55.);
         let card = rect(390., y, 1531., y + height);
@@ -874,39 +843,21 @@ pub(super) fn draw(
     }
     if state.w08_controls {
         if apply {
-            if let Some(view) = live && state.gap16.apply_ready(ui, view) {
-                return (None, true);
-            }
-            return (state.pending_filter.take(), true);
+            return state.filter_apply(ui, live);
         }
-        if matches!(action, Some(LibraryAction::ClearFilters)) {
-            state.pending_filter = None;
-            state.gap16.pending_ready = None;
-            if let Some(view) = live {
-                clear_ready(ui, view);
-            }
-            return (action, true);
-        }
-        if let Some((view, value)) = stage_ready {
-            state.pending_filter = None;
-            state.gap16.stage_ready(view, value);
-            if value == view.ready {
-                return (None, false);
-            }
-        } else if let Some(intent) = action.take() {
-            state.gap16.pending_ready = None;
-            state.pending_filter = Some(intent);
-        } else {
+        if action.is_none() && stage_ready.is_none() {
             return (None, false);
         }
-        // A staged row never reaches the host before explicit Apply. Return to
-        // the top-level Apply target when staging from an expanded group.
-        state.gap16.edit = None;
-        state.focus.current = Some(apply_id());
-        if let Some(r) = apply_slot {
-            state.scroll.reveal(r.top() - view.top() + p0, r.bottom() - view.top() + p0,
-                view.height(), 0.0);
-            state.scroll.clamp(content + 88. * u, view.height());
+        state.stage_filter(fresh, action.take(), stage_ready, m.active_filter_count > 0);
+        // Keep an expanded group available for multi-check; B returns to the
+        // shared draft, while B on the main sheet leaves everything untouched.
+        if editing.is_none() && state.filter_draft.is_some() {
+            state.focus.current = Some(apply_id());
+            if let Some(r) = apply_slot {
+                state.scroll.reveal(r.top() - view.top() + p0, r.bottom() - view.top() + p0,
+                    view.height(), 0.0);
+                state.scroll.clamp(content + 88. * u, view.height());
+            }
         }
         ui.ctx().request_repaint();
         return (None, false);

@@ -434,6 +434,143 @@ enum LibraryOverlayView {
     Options,
 }
 
+/// The session-owned F3 transaction stores selections, not a sequence of
+/// clicks. Toggling a checkbox twice cancels it; choosing a radio row replaces
+/// only that field. The live collection/model is never edited while drafting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilterValues {
+    deck: DeckFilter,
+    steamos: SteamOsFilter,
+    controller_full: bool,
+    install: InstallScope,
+    categories: std::collections::BTreeSet<u32>,
+    played: Option<bool>,
+    language: Option<String>,
+    tag: Option<String>,
+    ready: Option<bool>,
+}
+
+impl FilterValues {
+    fn from_model(model: &LibraryModel, live: Option<W08View>) -> Self {
+        Self {
+            deck: model.deck_filter,
+            steamos: model.steamos_filter,
+            controller_full: model.controller_full_only,
+            install: model.install_scope,
+            categories: model.gap16_facets.categories.iter().copied().collect(),
+            played: model.gap16_facets.played,
+            language: model.gap16_facets.language.clone(),
+            tag: model.selected_tag.clone(),
+            ready: live.map(|view| view.ready),
+        }
+    }
+
+    fn cleared(ready: Option<bool>) -> Self {
+        Self {
+            deck: DeckFilter::Any,
+            steamos: SteamOsFilter::All,
+            controller_full: false,
+            install: InstallScope::All,
+            categories: Default::default(),
+            played: None,
+            language: None,
+            tag: None,
+            ready: ready.map(|_| false),
+        }
+    }
+
+    fn stage(&mut self, action: LibraryAction) -> bool {
+        match action {
+            LibraryAction::ToggleDeckFilter(value) => {
+                self.deck = if self.deck == value { DeckFilter::Any } else { value };
+            }
+            LibraryAction::SetSteamOsFilter(value) => self.steamos = value,
+            LibraryAction::ToggleControllerFull => self.controller_full = !self.controller_full,
+            LibraryAction::SetInstallScope(value) => self.install = value,
+            LibraryAction::ToggleCategory(value) => {
+                if !self.categories.remove(&value) {
+                    self.categories.insert(value);
+                }
+            }
+            LibraryAction::SetPlayed(value) => self.played = value,
+            LibraryAction::SetFacetLanguage(value) => self.language = value,
+            LibraryAction::ToggleTag(value) => self.tag = value,
+            _ => return false,
+        }
+        true
+    }
+
+    fn actions_from(&self, previous: &Self) -> Vec<LibraryAction> {
+        let mut out = Vec::new();
+        if self.deck != previous.deck {
+            let value = if self.deck == DeckFilter::Any { previous.deck } else { self.deck };
+            out.push(LibraryAction::ToggleDeckFilter(value));
+        }
+        if self.steamos != previous.steamos {
+            out.push(LibraryAction::SetSteamOsFilter(self.steamos));
+        }
+        if self.controller_full != previous.controller_full {
+            out.push(LibraryAction::ToggleControllerFull);
+        }
+        if self.install != previous.install {
+            out.push(LibraryAction::SetInstallScope(self.install));
+        }
+        for &category in self.categories.symmetric_difference(&previous.categories) {
+            out.push(LibraryAction::ToggleCategory(category));
+        }
+        if self.played != previous.played {
+            out.push(LibraryAction::SetPlayed(self.played));
+        }
+        if self.language != previous.language {
+            out.push(LibraryAction::SetFacetLanguage(self.language.clone()));
+        }
+        if self.tag != previous.tag {
+            out.push(LibraryAction::ToggleTag(self.tag.clone()));
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilterDraft {
+    owner: Option<model::SteamId>,
+    tab: LibraryTab,
+    base: FilterValues,
+    selected: FilterValues,
+    clear_host: bool,
+}
+
+impl FilterDraft {
+    fn fresh(model: &LibraryModel, live: Option<W08View>) -> Self {
+        let base = FilterValues::from_model(model, live);
+        Self { owner: live.map(|view| view.owner), tab: model.active_tab,
+            selected: base.clone(), base, clear_host: false }
+    }
+
+    fn matches_live(&self, fresh: &Self) -> bool {
+        self.owner == fresh.owner && self.tab == fresh.tab && self.base == fresh.base
+    }
+
+    fn dirty(&self) -> bool {
+        self.clear_host || self.selected != self.base
+    }
+
+    fn clear(&mut self, host_active: bool) {
+        self.selected = FilterValues::cleared(self.base.ready);
+        self.clear_host = host_active || !self.selected.actions_from(&self.base).is_empty();
+    }
+
+    fn actions(&self) -> Vec<LibraryAction> {
+        if self.clear_host {
+            let mut actions = vec![LibraryAction::ClearFilters];
+            actions.extend(self.selected.actions_from(&FilterValues::cleared(self.base.ready)));
+            actions
+        } else {
+            self.selected.actions_from(&self.base)
+        }
+    }
+}
+
 /// State for the exclusive Library overlay slot: `X` opens Filters, `Y` opens Sort and `☰` opens Options.
 /// Each instance has its own focus and scroll; the library grid remains paused.
 pub(crate) struct LibraryFilterDrawerState {
@@ -446,7 +583,9 @@ pub(crate) struct LibraryFilterDrawerState {
     center_fallback: bool,
     w08_touch: W08Touch,
     stage_filters: bool,
-    pending_filter: Option<LibraryAction>,
+    filter_draft: Option<FilterDraft>,
+    accepts_filter_batch: bool,
+    filter_batch: Vec<LibraryAction>,
     dir: Option<Dir>,
     press: bool,
 }
@@ -465,9 +604,62 @@ impl LibraryFilterDrawerState {
             center_fallback: false,
             w08_touch: W08Touch::default(),
             stage_filters: false,
-            pending_filter: None,
+            filter_draft: None,
+            accepts_filter_batch: false,
+            filter_batch: Vec::new(),
             dir: None,
             press: false,
+        }
+    }
+
+    fn filter_selection(&mut self, draft: &FilterDraft) -> FilterValues {
+        if self.filter_draft.as_ref().is_some_and(|current| !current.matches_live(draft)) {
+            self.filter_draft = None;
+        }
+        self.filter_draft.as_ref().unwrap_or(draft).selected.clone()
+    }
+
+    fn stage_filter(
+        &mut self,
+        fresh: FilterDraft,
+        action: Option<LibraryAction>,
+        ready: Option<bool>,
+        host_active: bool,
+    ) {
+        let mut draft = self.filter_draft.take().filter(|current| current.matches_live(&fresh))
+            .unwrap_or(fresh);
+        match action {
+            Some(LibraryAction::ClearFilters) => draft.clear(host_active),
+            Some(action) => { draft.selected.stage(action); }
+            None => {}
+        }
+        if let Some(ready) = ready && draft.selected.ready.is_some() {
+            draft.selected.ready = Some(ready);
+        }
+        self.filter_draft = draft.dirty().then_some(draft);
+    }
+
+    fn filter_apply_available(&self, draft: &FilterDraft) -> bool {
+        self.accepts_filter_batch || draft.actions().len() <= 1
+    }
+
+    fn filter_apply(&mut self, ui: &Ui, live: Option<W08View>) -> (Option<LibraryAction>, bool) {
+        let Some(draft) = self.filter_draft.as_ref() else { return (None, false) };
+        // The legacy host accepts one action only. Never apply the first of
+        // several changes or commit Ready before the whole batch is accepted.
+        if !self.filter_apply_available(draft) {
+            return (None, false);
+        }
+        let mut actions = draft.actions();
+        if let (Some(view), Some(ready)) = (live, draft.selected.ready) {
+            w08_store_view(ui, W08View { ready, ..view });
+        }
+        self.filter_draft = None;
+        if actions.len() > 1 {
+            self.filter_batch = actions;
+            (None, true)
+        } else {
+            (actions.pop(), true)
         }
     }
 
@@ -504,8 +696,6 @@ impl LibraryFilterDrawerState {
         if matches!(press, Press::B) && self.w08_controls && self.gap16.advanced {
             self.gap16.advanced = false;
             self.gap16.started = true;
-            self.gap16.pending_ready = None;
-            self.pending_filter = None;
             self.scroll = Scroller::default();
             self.focus = Focus::default();
             self.focus.current = Some(gap16_filter::more_filters_id());
@@ -514,8 +704,7 @@ impl LibraryFilterDrawerState {
             return false;
         }
         if self.cancels(press) {
-            self.pending_filter = None;
-            self.gap16.pending_ready = None;
+            self.filter_draft = None;
             self.press = false;
             self.dir = None;
             return true;
@@ -4316,6 +4505,26 @@ fn draw_w08_nonsteam(
 }
 
 
+/// The host must consume the returned batch in this frame, before painting
+/// another Library model. It is ordered, drained once, and never a list of
+/// clicks emitted while editing. Do not apply both an ordinary action and a
+/// nonempty batch: those outcomes are mutually exclusive.
+#[allow(dead_code)] // Host consumer is composable by B3; the old entry stays intact.
+pub(crate) fn draw_library_overlay_with_filter_batch(
+    state: &mut LibraryFilterDrawerState,
+    ui: &mut Ui,
+    screen: Rect,
+    scale: f32,
+    now: f64,
+    model: &LibraryModel,
+    allow_gap16: bool,
+) -> (Option<LibraryAction>, bool, Vec<LibraryAction>) {
+    state.accepts_filter_batch = true;
+    let (action, close) = draw_library_overlay(state, ui, screen, scale, now, model, allow_gap16);
+    state.accepts_filter_batch = false;
+    (action, close, std::mem::take(&mut state.filter_batch))
+}
+
 /// Draw the host's currently active Library overlay and return a pure intent.
 pub(crate) fn draw_library_overlay(
     state: &mut LibraryFilterDrawerState,
@@ -4481,34 +4690,22 @@ fn draw_filter_drawer(
     let apply_id = gap16_filter::apply_id();
     let live_ready = state.w08_controls.then(|| w08_live_view(ui, model)).flatten()
         .filter(|_| model.active_tab.has_gap16_filter_sheet());
-    let ready_draft = live_ready.and_then(|view| state.gap16.ready_draft(view));
+    let fresh = FilterDraft::fresh(model, live_ready);
+    let selection = if state.stage_filters { state.filter_selection(&fresh) } else { fresh.selected.clone() };
     let mut stage_ready = None;
-    if ready_draft.is_some() {
+    if let Some(draft) = state.filter_draft.as_ref().filter(|_| state.stage_filters) {
         let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+        let available = state.filter_apply_available(draft);
         apply_pending = primitives::sp_row_action(&body_ui, &mut state.focus, apply_id, row,
-            body_clip, t!("Apply"), Some(t!("Ready to play")), None, false, s).activated;
-        y = row.bottom() + sec_gap;
-    }
-    if let Some(pending) = state.pending_filter.as_ref() {
-        let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        let description = match pending {
-            LibraryAction::SetInstallScope(scope) => Some(scope.localized_label()),
-            LibraryAction::SetSteamOsFilter(mode) => SteamOsFilter::MODES.iter()
-                .position(|m| m == mode).map(|i| steamos_filter_labels(i18n::language())[i + 1]),
-            LibraryAction::SetFacetLanguage(Some(language)) => Some(language.as_str()),
-            LibraryAction::ToggleTag(Some(tag)) => Some(tag.as_str()),
-            _ => None,
-        };
-        apply_pending = primitives::sp_row_action(&body_ui, &mut state.focus, apply_id, row,
-            body_clip, t!("Apply"), description, None, false, s).activated;
+            body_clip, t!("Apply"), (!available).then(|| t!("Unavailable")), None, !available, s)
+            .activated && available;
         y = row.bottom() + sec_gap;
     }
 
-    if let Some(view) = live_ready {
+    if let Some(checked) = selection.ready {
         let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        let checked = ready_draft.unwrap_or(view.ready);
         if gap16_filter::ready_choice(&body_ui, &mut state.focus, row, body_clip, checked, s) {
-            stage_ready = Some(view);
+            stage_ready = Some(!checked);
         }
         y = row.bottom() + sec_gap;
     }
@@ -4518,8 +4715,8 @@ fn draw_filter_drawer(
     primitives::sp_section_header(body_ui.painter(), compat_hdr, t!("Compatibility"), s);
     y = compat_hdr.bottom();
 
-    let verified_enabled = matches!(model.deck_filter, DeckFilter::Verified);
-    let playable_enabled = matches!(model.deck_filter, DeckFilter::PlayableOrVerified);
+    let verified_enabled = matches!(selection.deck, DeckFilter::Verified);
+    let playable_enabled = matches!(selection.deck, DeckFilter::PlayableOrVerified);
 
     let r_verified = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
     if primitives::sp_row_toggle(
@@ -4567,7 +4764,7 @@ fn draw_filter_drawer(
         body_clip,
         t!("Full controller support"),
         None,
-        model.controller_full_only,
+        selection.controller_full,
         s,
     )
     .activated
@@ -4581,22 +4778,14 @@ fn draw_filter_drawer(
     let steamos_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
     primitives::sp_section_header(body_ui.painter(), steamos_hdr, heading, s);
     y = steamos_hdr.bottom();
-    let pending_steamos = match state.pending_filter.as_ref() {
-        Some(LibraryAction::SetSteamOsFilter(mode)) => Some(*mode),
-        _ => None,
-    };
-    let shown_steamos = pending_steamos.unwrap_or(model.steamos_filter);
+    let shown_steamos = selection.steamos;
     for (mode, label) in SteamOsFilter::MODES.into_iter().zip([compatible, untested, all]) {
         let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         let selected = shown_steamos == mode;
         let hit = primitives::sp_row_toggle(&body_ui, &mut state.focus, steamos_filter_id(mode),
             row, body_clip, label, None, selected, s);
         if hit.activated && !selected && action.is_none() {
-            if pending_steamos.is_some() && mode == model.steamos_filter {
-                state.pending_filter = None;
-            } else {
-                action = Some(LibraryAction::SetSteamOsFilter(mode));
-            }
+            action = Some(LibraryAction::SetSteamOsFilter(mode));
         }
         y = row.bottom();
     }
@@ -4614,12 +4803,12 @@ fn draw_filter_drawer(
     y = scope_hdr.bottom();
 
     for scope in InstallScope::ALL {
-        if scope == InstallScope::InstalledRemote && model.install_scope != scope {
+        if scope == InstallScope::InstalledRemote && selection.install != scope {
             continue;
         }
         let row_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        let implicit = model.active_tab == LibraryTab::Installed && model.install_scope == InstallScope::All;
-        let selected = if implicit { scope == InstallScope::InstalledLocal } else { model.install_scope == scope };
+        let implicit = model.active_tab == LibraryTab::Installed && selection.install == InstallScope::All;
+        let selected = if implicit { scope == InstallScope::InstalledLocal } else { selection.install == scope };
         if implicit && scope == InstallScope::InstalledLocal {
             primitives::sp_row_info(body_ui.painter(), row_rect, scope.localized_label(), icons::CHECK, s);
             y = row_rect.bottom();
@@ -4672,22 +4861,22 @@ fn draw_filter_drawer(
                 _ => t!("Game features|library-filter"),
             };
             facet(group, Id::unique(("bp-library-facet-category",key)), label,
-                model.gap16_facets.categories.contains(&key), LibraryAction::ToggleCategory(key));
+                selection.categories.contains(&key), LibraryAction::ToggleCategory(key));
         }
         for (played,label) in [(true,t!("Played")),(false,t!("Never played"))] {
-            let checked = model.gap16_facets.played == Some(played);
+            let checked = selection.played == Some(played);
             facet(t!("Game status|library-filter"),Id::unique(("bp-library-played",played)),label,checked,
                 LibraryAction::SetPlayed((!checked).then_some(played)));
         }
-        if !model.gap16_languages.is_empty() || model.gap16_facets.language.is_some() {
+        if !model.gap16_languages.is_empty() || selection.language.is_some() {
             facet(t!("Language"),Id::unique("bp-library-all-languages"),t!("All languages"),
-                model.gap16_facets.language.is_none(),LibraryAction::SetFacetLanguage(None));
+                selection.language.is_none(),LibraryAction::SetFacetLanguage(None));
             for lang in &model.gap16_languages {
                 let label = i18n::Lang::ALL.into_iter()
                     .find(|l| l.steam_name().eq_ignore_ascii_case(lang))
                     .map_or(lang.as_str(), |l| l.native_name());
                 facet(t!("Language"),Id::unique(("bp-library-filter-language",lang)),label,
-                    model.gap16_facets.language.as_ref() == Some(lang),
+                    selection.language.as_ref() == Some(lang),
                     LibraryAction::SetFacetLanguage(Some(lang.clone())));
             }
         }
@@ -4708,7 +4897,7 @@ fn draw_filter_drawer(
     y += sec_gap;
 
     // 4. Optional Tags section (top available tags).
-    let tags = drawer_tags(&model.available_tags, model.selected_tag.as_deref());
+    let tags = drawer_tags(&model.available_tags, selection.tag.as_deref());
     if !tags.is_empty() {
         let tags_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
         primitives::sp_section_header(body_ui.painter(), tags_hdr, t!("Tags"), s);
@@ -4716,8 +4905,8 @@ fn draw_filter_drawer(
 
         for tag in tags {
             let row_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-            let selected = model
-                .selected_tag
+            let selected = selection
+                .tag
                 .as_deref()
                 .is_some_and(|sel| sel.eq_ignore_ascii_case(tag));
             if primitives::sp_row_action(
@@ -4778,7 +4967,7 @@ fn draw_filter_drawer(
         s,
     );
 
-    let first = if state.pending_filter.is_some() || ready_draft.is_some() {
+    let first = if state.filter_draft.is_some() {
         apply_id
     } else { drawer_deck_verified_id() };
     state.focus.end(&[first], first);
@@ -4794,41 +4983,26 @@ fn draw_filter_drawer(
     if touch.blocks_tap { return (None, false); }
 
     if dismissed_outside {
-        state.pending_filter = None;
-        state.gap16.pending_ready = None;
+        state.filter_draft = None;
         return (None, true);
     }
     if apply_pending {
-        if let Some(view) = live_ready && state.gap16.apply_ready(ui, view) {
-            return (None, true);
-        }
-        return (state.pending_filter.take(), true);
+        return state.filter_apply(ui, live_ready);
     }
-    if matches!(action, Some(LibraryAction::ClearFilters)) && let Some(view) = live_ready {
-        gap16_filter::clear_ready(ui, view);
-    }
-    if let Some(view) = stage_ready && action.is_none() {
-        let next = !ready_draft.unwrap_or(view.ready);
-        state.gap16.stage_ready(view, next);
-        state.pending_filter = None;
-        state.focus.current = Some(if next == view.ready { gap16_filter::ready_id() } else { apply_id });
-        state.scroll = Scroller::default();
-        ui.ctx().request_repaint();
-        return (None, false);
-    }
-    if state.stage_filters && action.is_some() {
-        state.gap16.pending_ready = None;
-        if matches!(&action, Some(LibraryAction::ClearFilters | LibraryAction::SetSort(_))) {
-            state.pending_filter = None;
+    if state.stage_filters {
+        if matches!(&action, Some(LibraryAction::SetSort(_))) {
+            state.filter_draft = None;
             return (action, true);
         }
-        // Focus and scroll to the confirmation. Closing/Esc drops the
-        // drawer-owned draft; only Apply reaches the host's persisted model.
-        state.pending_filter = action.take();
-        state.focus.current = Some(apply_id);
-        state.scroll.pos = 0.0;
-        state.scroll.target = 0.0;
-        ui.ctx().request_repaint();
+        if action.is_some() || stage_ready.is_some() {
+            state.stage_filter(fresh, action.take(), stage_ready, model.active_filter_count > 0);
+            if state.filter_draft.is_some() {
+                state.focus.current = Some(apply_id);
+                state.scroll.pos = 0.0;
+                state.scroll.target = 0.0;
+            }
+            ui.ctx().request_repaint();
+        }
     }
     (action, false)
 }
@@ -8657,7 +8831,7 @@ mod tests {
             let expected = Some(LibraryAction::SetSteamOsFilter(mode));
             if drawer.stage_filters {
                 assert_eq!(result, (None, false), "native F3 requires Apply");
-                assert_eq!(drawer.pending_filter, expected);
+                assert_eq!(drawer.filter_draft.as_ref().map(FilterDraft::actions), expected.clone().map(|action| vec![action]));
                 assert_eq!(run(&mut drawer, 2.1, vec![]), (None, false));
                 assert!(!drawer.handle_press(Press::A, 2.2));
                 assert_eq!(run(&mut drawer, 2.2, vec![]), (expected, true));
@@ -8804,9 +8978,99 @@ mod tests {
     #[test]
     fn cancel_discards_draft_without_creating_an_applied_filter() {
         let mut drawer = LibraryFilterDrawerState::new(0.);
-        drawer.pending_filter = Some(LibraryAction::SetInstallScope(InstallScope::InstalledLocal));
+        let model = sample_model(LibraryTab::AllGames);
+        drawer.stage_filter(FilterDraft::fresh(&model, None),
+            Some(LibraryAction::SetInstallScope(InstallScope::InstalledLocal)), None, false);
         assert!(drawer.handle_press(Press::B, 1.));
-        assert!(drawer.pending_filter.is_none());
+        assert!(drawer.filter_draft.is_none());
+    }
+
+    #[test]
+    fn w09_f3_multigroup_draft_outputs_one_ordered_batch_and_toggles_back() {
+        let model = sample_model(LibraryTab::AllGames);
+        let mut drawer = LibraryFilterDrawerState::new(0.0);
+        let fresh = FilterDraft::fresh(&model, None);
+        for intent in [
+            LibraryAction::ToggleCategory(2),
+            LibraryAction::SetPlayed(Some(true)),
+            LibraryAction::ToggleCategory(30),
+            LibraryAction::SetFacetLanguage(Some("english".into())),
+            LibraryAction::ToggleCategory(2), // cancel only this checkbox
+            LibraryAction::SetInstallScope(InstallScope::InstalledLocal),
+        ] {
+            drawer.stage_filter(fresh.clone(), Some(intent), None, false);
+        }
+        let shown = drawer.filter_selection(&fresh);
+        assert_eq!(shown.categories.into_iter().collect::<Vec<_>>(), vec![30]);
+        assert_eq!(model.install_scope, InstallScope::All);
+        assert!(model.gap16_facets.categories.is_empty());
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(drawer.filter_apply(ui, None), (None, false), "no partial host commit");
+            drawer.accepts_filter_batch = true;
+            assert_eq!(drawer.filter_apply(ui, None), (None, true));
+            assert_eq!(std::mem::take(&mut drawer.filter_batch), vec![
+                LibraryAction::SetInstallScope(InstallScope::InstalledLocal),
+                LibraryAction::ToggleCategory(30),
+                LibraryAction::SetPlayed(Some(true)),
+                LibraryAction::SetFacetLanguage(Some("english".into())),
+            ]);
+            assert_eq!(drawer.filter_apply(ui, None), (None, false));
+        });
+    }
+
+    #[test]
+    fn w09_f3_clear_cancel_and_reopen_restore_the_current_model() {
+        let mut model = sample_model(LibraryTab::Installed);
+        model.gap16_facets.played = Some(true);
+        model.active_filter_count = 1;
+        let fresh = FilterDraft::fresh(&model, None);
+        let mut drawer = LibraryFilterDrawerState::new(0.0);
+        drawer.stage_filter(fresh.clone(), Some(LibraryAction::ClearFilters), None, true);
+        assert_eq!(drawer.filter_selection(&fresh).played, None);
+        assert_eq!(drawer.filter_draft.as_ref().unwrap().actions(), vec![LibraryAction::ClearFilters]);
+        assert!(drawer.handle_press(Press::B, 1.0));
+        assert_eq!(drawer.filter_selection(&fresh).played, Some(true));
+        assert!(drawer.filter_draft.is_none());
+
+        drawer.stage_filter(fresh, Some(LibraryAction::ToggleCategory(2)), None, true);
+        model.gap16_facets.played = Some(false);
+        let changed = FilterDraft::fresh(&model, None);
+        assert_eq!(drawer.filter_selection(&changed).played, Some(false));
+        assert!(drawer.filter_draft.is_none(), "discard stale draft, never overwrite new host values");
+    }
+
+    #[test]
+    fn w09_f3_compact_empty_grid_can_apply_and_drain_batch_by_controller() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.games.clear();
+        model.loading_library = false;
+        let mut drawer = LibraryFilterDrawerState::new(0.0);
+        let frame = |drawer: &mut LibraryFilterDrawerState, time| {
+            let mut out = (None, false, vec![]);
+            let _ = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), ..Default::default()
+            }, |ui| {
+                out = draw_library_overlay_with_filter_batch(
+                    drawer, ui, screen, 1.0, time, &model, false,
+                );
+            });
+            out
+        };
+        assert_eq!(frame(&mut drawer, 1.0), (None, false, vec![]));
+        let fresh = FilterDraft::fresh(&model, None);
+        drawer.stage_filter(fresh.clone(), Some(LibraryAction::ToggleCategory(2)), None, false);
+        drawer.stage_filter(fresh, Some(LibraryAction::ToggleCategory(30)), None, false);
+        drawer.focus.current = Some(gap16_filter::apply_id());
+        assert_eq!(frame(&mut drawer, 1.1), (None, false, vec![]));
+        assert!(!drawer.handle_press(Press::A, 1.2));
+        assert_eq!(frame(&mut drawer, 1.2), (None, true, vec![
+            LibraryAction::ToggleCategory(2), LibraryAction::ToggleCategory(30),
+        ]));
+        assert_eq!(frame(&mut drawer, 1.3), (None, false, vec![]));
     }
 
     #[test]
