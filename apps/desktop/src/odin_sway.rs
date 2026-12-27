@@ -151,6 +151,7 @@ const TITLELESS_STACKS: &str = "AURORA_ODIN_SWAY_TITLELESS_STACKS";
 
 const NATIVE_HDR: &str = "WLR_ODIN_DSI_NATIVE_HDR";
 const UNTAGGED_APP: &str = "WLR_ODIN_DSI_UNTAGGED_SDR_APPID";
+const G22_POLICY: &str = "WLR_ODIN_DSI_G22_POLICY";
 const HDR_REQUEST_APP: &str = "AURORA_ODIN_UNTAGGED_SDR_REQUEST";
 
 fn selected_sdr_app(raw: Option<&OsStr>) -> Option<u32> {
@@ -160,15 +161,31 @@ fn selected_sdr_app(raw: Option<&OsStr>) -> Option<u32> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum G22Policy {
+    Native,
+    NativePreview,
+}
+
+impl G22Policy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::NativePreview => "native-preview",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NativeHdrLab {
     selected_sdr_app: Option<u32>,
+    g22_policy: Option<G22Policy>,
 }
 
 // Check the requested CLI before plan::select can auto-enable a rotation lab.
 // No environment-only opt-in, and no invalid native request reaching a retry path.
 fn native_hdr_lab(
     requested: Settings, enabled: Option<&OsStr>, nits: Option<&OsStr>,
-    pq: Option<&OsStr>, untagged: Option<&OsStr>,
+    pq: Option<&OsStr>, untagged: Option<&OsStr>, policy: Option<&OsStr>,
 ) -> Result<Option<NativeHdrLab>> {
     if enabled.is_none() || enabled == Some(OsStr::new("0")) {
         return Ok(None); // Do not change ordinary SDR or the separate legacy PQ path.
@@ -183,17 +200,32 @@ fn native_hdr_lab(
         None => None,
         Some(raw) => Some(selected_sdr_app(Some(raw)).ok_or("invalid untagged SDR app id")?),
     };
-    Ok(Some(NativeHdrLab { selected_sdr_app }))
+    // The policy cannot authorize a game. The existing OWNER/BIND checks
+    // still decide whether the nominated game's frames may use it.
+    let g22_policy = match policy {
+        None => None,
+        Some(raw) if selected_sdr_app.is_some() => Some(match raw.to_str() {
+            Some("native") => G22Policy::Native,
+            Some("native-preview") => G22Policy::NativePreview,
+            _ => return Err("invalid native G22 policy".into()),
+        }),
+        Some(_) => return Err("native G22 policy requires one untagged SDR app id".into()),
+    };
+    Ok(Some(NativeHdrLab { selected_sdr_app, g22_policy }))
 }
 
 // The raw nomination never reaches either child; only the supervised Aurora
 // gets the request hint, which cannot authorize BIND without the parent's OWNER.
 fn apply_native_hdr_env(cmd: &mut Command, lab: Option<NativeHdrLab>, aurora: bool) {
-    cmd.env_remove(NATIVE_HDR).env_remove(UNTAGGED_APP).env_remove(HDR_REQUEST_APP);
+    cmd.env_remove(NATIVE_HDR).env_remove(UNTAGGED_APP).env_remove(HDR_REQUEST_APP)
+        .env_remove(G22_POLICY);
     if let Some(lab) = lab {
         cmd.env(NATIVE_HDR, "1").env("ARMADA_HDR_NITS", "650").env_remove("WLR_ODIN_DSI_HDR");
         if let Some(id) = lab.selected_sdr_app.filter(|_| aurora) {
             cmd.env(HDR_REQUEST_APP, id.to_string());
+        }
+        if let Some(policy) = lab.g22_policy.filter(|_| !aurora && lab.selected_sdr_app.is_some()) {
+            cmd.env(G22_POLICY, policy.as_str());
         }
     }
 }
@@ -299,7 +331,8 @@ impl Settings {
         let mut settings = Self::parse(args)?;
         settings.native_hdr = native_hdr_lab(settings,
             env::var_os(NATIVE_HDR).as_deref(), env::var_os("ARMADA_HDR_NITS").as_deref(),
-            env::var_os("WLR_ODIN_DSI_HDR").as_deref(), env::var_os(UNTAGGED_APP).as_deref())?;
+            env::var_os("WLR_ODIN_DSI_HDR").as_deref(), env::var_os(UNTAGGED_APP).as_deref(),
+            env::var_os(G22_POLICY).as_deref())?;
         if [
             "WAYLAND_DISPLAY",
             "WAYLAND_SOCKET",
@@ -1294,26 +1327,68 @@ mod tests {
         let settings = Settings::parse(&["--drm", "--lab-on", "--single-attempt"]).unwrap();
         let on = Some(OsStr::new("1"));
         let nits = Some(OsStr::new("650"));
-        let apply = |s| native_hdr_lab(s, on, nits, None, None);
-        assert_eq!(apply(settings).unwrap(), Some(NativeHdrLab { selected_sdr_app: None }));
+        let apply = |s| native_hdr_lab(s, on, nits, None, None, None);
+        assert_eq!(apply(settings).unwrap(), Some(NativeHdrLab { selected_sdr_app: None, g22_policy: None }));
         for argv in [vec!["--drm"], vec!["--drm", "--lab-on"], vec!["--drm", "--stock"],
             vec!["--drm", "--lab-off", "--single-attempt"], vec!["--drm", "--lab-on", "--60hz", "--single-attempt"],
             vec!["--virtual", "--lab-on"]] {
             assert!(apply(Settings::parse(&argv).unwrap()).is_err(), "{argv:?}");
         }
         for bad in [Some(OsStr::new("")), Some(OsStr::new("yes")), Some(OsStr::new("01"))] {
-            assert!(native_hdr_lab(settings, bad, nits, None, None).is_err());
+            assert!(native_hdr_lab(settings, bad, nits, None, None, None).is_err());
         }
-        assert!(native_hdr_lab(settings, on, None, None, None).is_err());
-        assert!(native_hdr_lab(settings, on, Some(OsStr::new("649")), None, None).is_err());
+        assert!(native_hdr_lab(settings, on, None, None, None, None).is_err());
+        assert!(native_hdr_lab(settings, on, Some(OsStr::new("649")), None, None, None).is_err());
         for pq in [OsStr::new("1"), OsStr::new("0")] {
-            assert!(native_hdr_lab(settings, on, nits, Some(pq), None).is_err());
+            assert!(native_hdr_lab(settings, on, nits, Some(pq), None, None).is_err());
         }
-        assert!(native_hdr_lab(settings, on, nits, None, Some(OsStr::new("01"))).is_err());
-        assert_eq!(native_hdr_lab(settings, on, nits, None, Some(OsStr::new("42"))).unwrap(),
-            Some(NativeHdrLab { selected_sdr_app: Some(42) }));
+        assert!(native_hdr_lab(settings, on, nits, None, Some(OsStr::new("01")), None).is_err());
+        assert_eq!(native_hdr_lab(settings, on, nits, None, Some(OsStr::new("42")), None).unwrap(),
+            Some(NativeHdrLab { selected_sdr_app: Some(42), g22_policy: None }));
         for off in [None, Some(OsStr::new("0"))] {
-            assert_eq!(native_hdr_lab(settings, off, None, on, None).unwrap(), None);
+            assert_eq!(native_hdr_lab(settings, off, None, on, None, None).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn g22_policy_is_explicit_and_requires_the_native_lab_and_one_app() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let settings = Settings::parse(&["--drm", "--lab-on", "--single-attempt"]).unwrap();
+        let on = Some(OsStr::new("1"));
+        let nits = Some(OsStr::new("650"));
+        let app = Some(OsStr::new("42"));
+        for (raw, expected) in [
+            ("native", G22Policy::Native),
+            ("native-preview", G22Policy::NativePreview),
+        ] {
+            let policy = Some(OsStr::new(raw));
+            assert_eq!(native_hdr_lab(settings, on, nits, None, app, policy).unwrap(),
+                Some(NativeHdrLab { selected_sdr_app: Some(42), g22_policy: Some(expected) }));
+            for bad_app in [None, Some(OsStr::new("")), Some(OsStr::new("0")),
+                Some(OsStr::new("01")), Some(OsStr::new("42,43"))] {
+                assert!(native_hdr_lab(settings, on, nits, None, bad_app, policy).is_err());
+            }
+            for argv in [vec!["--drm"], vec!["--drm", "--lab-on"], vec!["--drm", "--stock"],
+                vec!["--drm", "--lab-off", "--single-attempt"],
+                vec!["--drm", "--lab-on", "--60hz", "--single-attempt"],
+                vec!["--virtual", "--lab-on"]] {
+                assert!(native_hdr_lab(Settings::parse(&argv).unwrap(),
+                    on, nits, None, app, policy).is_err(), "{argv:?}");
+            }
+            assert!(native_hdr_lab(settings, on, nits, on, app, policy).is_err());
+            assert!(native_hdr_lab(settings, on, None, None, app, policy).is_err());
+        }
+        for bad in [OsStr::new(""), OsStr::new("Native"), OsStr::new("native "),
+            OsStr::new("native-preview,native"), OsStr::new("0"), OsStr::from_bytes(b"\xff")] {
+            assert!(native_hdr_lab(settings, on, nits, None, app, Some(bad)).is_err());
+        }
+        let ordinary = Settings::parse(&["--drm"]).unwrap();
+        for off in [None, Some(OsStr::new("0"))] {
+            for raw in ["native", "native-preview", "", "invalid"] {
+                assert_eq!(native_hdr_lab(ordinary, off, None, on, app, Some(OsStr::new(raw))).unwrap(),
+                    None);
+            }
         }
     }
 
@@ -1321,7 +1396,8 @@ mod tests {
     fn native_hdr_clears_inherited_nomination_and_scopes_the_request_hint() {
         let make = |lab, client| {
             let mut cmd = Command::new("unused");
-            cmd.env(UNTAGGED_APP, "999").env(HDR_REQUEST_APP, "999");
+            cmd.env(UNTAGGED_APP, "999").env(HDR_REQUEST_APP, "999")
+                .env(G22_POLICY, "inherited");
             apply_native_hdr_env(&mut cmd, lab, client);
             cmd
         };
@@ -1330,20 +1406,26 @@ mod tests {
         }
         for client in [false, true] {
             let off = make(None, client);
-            for key in [UNTAGGED_APP, HDR_REQUEST_APP, NATIVE_HDR] {
+            for key in [UNTAGGED_APP, HDR_REQUEST_APP, NATIVE_HDR, G22_POLICY] {
                 assert_eq!(entry(&off, key), Some(None));
             }
             // No override for the existing PQ path or its brightness environment.
             assert_eq!(entry(&off, "WLR_ODIN_DSI_HDR"), None);
             assert_eq!(entry(&off, "ARMADA_HDR_NITS"), None);
             for selected_sdr_app in [None, Some(42)] {
-                let cmd = make(Some(NativeHdrLab { selected_sdr_app }), client);
-                assert_eq!(entry(&cmd, UNTAGGED_APP), Some(None));
-                assert_eq!(entry(&cmd, HDR_REQUEST_APP),
-                    Some(if client && selected_sdr_app.is_some() { Some(OsStr::new("42")) } else { None }));
-                assert_eq!(entry(&cmd, NATIVE_HDR), Some(Some(OsStr::new("1"))));
-                assert_eq!(entry(&cmd, "ARMADA_HDR_NITS"), Some(Some(OsStr::new("650"))));
-                assert_eq!(entry(&cmd, "WLR_ODIN_DSI_HDR"), Some(None));
+                for (policy, raw) in [(None, None),
+                    (Some(G22Policy::Native), Some("native")),
+                    (Some(G22Policy::NativePreview), Some("native-preview"))] {
+                    let cmd = make(Some(NativeHdrLab { selected_sdr_app, g22_policy: policy }), client);
+                    assert_eq!(entry(&cmd, UNTAGGED_APP), Some(None));
+                    assert_eq!(entry(&cmd, HDR_REQUEST_APP),
+                        Some(if client && selected_sdr_app.is_some() { Some(OsStr::new("42")) } else { None }));
+                    assert_eq!(entry(&cmd, G22_POLICY),
+                        Some(if !client && selected_sdr_app.is_some() { raw.map(OsStr::new) } else { None }));
+                    assert_eq!(entry(&cmd, NATIVE_HDR), Some(Some(OsStr::new("1"))));
+                    assert_eq!(entry(&cmd, "ARMADA_HDR_NITS"), Some(Some(OsStr::new("650"))));
+                    assert_eq!(entry(&cmd, "WLR_ODIN_DSI_HDR"), Some(None));
+                }
             }
         }
     }
