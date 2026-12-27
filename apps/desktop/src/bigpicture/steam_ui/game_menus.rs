@@ -3159,8 +3159,8 @@ fn paint_property_language(
     property_field_background(ui, rect, clip, s, if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 });
     let pad = (12.0 * s).min(rect.width() * 0.08);
     let value_max = (rect.width() - 2.0 * pad).max(1.0);
-    // Gamepad fields cap the trailing control at half the inner row (P13).
-    // Keep the established wide well preference; narrow rows preserve label space.
+    // Prefer the calibrated 250 CSS-px well. A narrow form always keeps
+    // at least half of the padded row available to the label.
     let value_w = (250.0 * s).min(value_max * 0.5);
     // In the narrow half-row case value_w is exactly half of the inner row:
     // the well meets the row centre. The two f32 subtractions below can round
@@ -4766,14 +4766,17 @@ fn draw_properties_inner(
     let enter_controls = bp.focus.take_first_page_entry();
     let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
     let overlay_id = Id::unique(("bp-manage-overlay", id));
-    // Language belongs in the first fold. Without a selector, preserve the
-    // existing way to reach the extended cloud action list.
-    let unfold_on_down = !show_language && calibrated && !expanded && bp.manage.launch.is_none()
+    let cloud_id = Id::unique(("bp-manage-cloud-toggle", id));
+    // Keep the inline language and switches in the first fold. Down from its
+    // Cloud row reveals the omitted cloud actions. Titles without a language
+    // row keep their existing overlay-to-expanded-form shortcut.
+    let unfold_from = if show_language { cloud_id } else { overlay_id };
+    let unfold_on_down = calibrated && !expanded && bp.manage.launch.is_none()
         && bp.focus.last_dir == Some(Dir::Down)
-        && bp.focus.direction_source() == Some((overlay_id, Place::Page));
+        && bp.focus.direction_source() == Some((unfold_from, Place::Page));
     if unfold_on_down {
         expanded = true;
-        bp.focus.redirect_direction(overlay_id);
+        bp.focus.redirect_direction(unfold_from);
         bp.focus.take_press();
         ui.ctx().data_mut(|d| d.insert_temp(advanced_key, true));
         ui.ctx().request_repaint();
@@ -4884,7 +4887,7 @@ fn draw_properties_inner(
                     lib.set_game_overlay(id, !snap.overlay_on)
                 });
             }
-            if unfold_on_down {
+            if unfold_on_down && unfold_from == overlay_id {
                 // Next actual registered Page row; an absent/read-only
                 // language row registers nothing. The hint is consumed once.
                 bp.focus.set_first_page_entry(true);
@@ -5057,7 +5060,6 @@ fn draw_properties_inner(
                     row_h
                 };
                 let cloud_tile = Rect::from_min_size(pos2(left, y), vec2(width, cloud_h));
-                let cloud_id = Id::unique(("bp-manage-cloud-toggle", id));
                 let cloud_hit = if compact {
                     let label = t!("Keep {game} saves in Steam Cloud", game = name.clone());
                     general_fold::toggle(ui, &mut bp.focus, cloud_id, form.rect(Band::Cloud), clip, &label, cloud_on, unit)
@@ -5161,18 +5163,23 @@ fn draw_properties_inner(
                         }
                     };
 
+                    let refresh_id = Id::unique(("bp-manage-cloud-check", id));
+                    if unfold_on_down && unfold_from == cloud_id {
+                        // This branch actually draws Refresh. Select its registered
+                        // geometry even if it needs scrolling; never transfer A.
+                        bp.focus.redirect_direction(refresh_id);
+                    }
                     let refresh_act = if odin_body {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                         y += card_detail_h + card_gap;
                         paint_properties_card_action(
-                            ui, &mut bp.focus, Id::unique(("bp-manage-cloud-check", id)), r, clip,
+                            ui, &mut bp.focus, refresh_id, r, clip,
                             t!("Refresh cloud files"), None,
                             Some(if cloud_locked { t!("Busy") } else { t!("Refresh") }), false, s,
                         )
                     } else {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                         y += row_h;
-                        let refresh_id = Id::unique(("bp-manage-cloud-check", id));
                         let hit = primitives::sp_row_action(
                             ui, &mut bp.focus, refresh_id, r, clip,
                             t!("Refresh cloud files"), None,
@@ -7736,16 +7743,38 @@ mod tests {
             let refresh = Id::unique(("bp-manage-cloud-check", id));
             let sync = Id::unique(("bp-manage-cloud-sync", id));
             self.w105_assert_row(overlay, t!("Enable the Steam Overlay while in-game"));
-            // Compact initial fold does not contain the omitted native actions.
+            // Real picker is available even before expanding; the native cloud actions are not.
+            assert!(self.bp.focus.exists(language), "compact General must register its language selector");
             assert!(!self.bp.focus.exists(refresh) && !self.bp.focus.exists(sync));
             let mut rows = vec![(language, t!("Language"))];
             #[cfg(target_os = "linux")]
-            rows.push((Id::unique(("bp-manage-resolution", id)), t!("Maximum game resolution")));
+            rows.extend([
+                (Id::unique(("bp-manage-resolution", id)), t!("Maximum game resolution")),
+                (Id::unique(("bp-manage-resolution-internal", id)), t!("Apply to internal display")),
+            ]);
+            let game = &self.app.state.apps.as_ref().expect("fixture apps")[&id].name;
+            let compact_cloud = t!("Keep {game} saves in Steam Cloud", game = game);
             rows.extend([(cloud, t!("Keep saves in sync with Steam Cloud")),
                 (refresh, t!("Refresh cloud files")), (sync, t!("Sync now"))]);
             for &(row, label) in &rows {
-                assert!(!self.frame(Some(Dir::Down), false, 0), "Down must reveal the real expanded form");
-                self.w105_assert_row(row, label);
+                let compact = self.frame(Some(Dir::Down), false, 0);
+                if row == refresh || row == sync {
+                    assert!(!compact, "Down from Cloud must reveal the real expanded form");
+                    self.w105_assert_row(row, label);
+                    if row == refresh {
+                        assert!(!self.frame(None, false, 0));
+                        self.w105_assert_row(row, label);
+                        let (rect, _) = self.bp.focus.focused().expect("revealed Refresh row");
+                        assert!(rect.top() >= 76.0 && rect.bottom() <= 1008.0,
+                            "Down must expose the whole real Refresh control: {rect:?}");
+                    }
+                } else {
+                    assert!(compact, "inline controls must remain in the compact form");
+                    self.w105_assert_row(row, if row == cloud { &compact_cloud } else { label });
+                    assert!(!self.bp.focus.exists(refresh) && !self.bp.focus.exists(sync));
+                }
+                assert!(self.ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(properties_dropdown_key())).is_none(),
+                    "navigation alone must not open a dropdown");
             }
             self.frame(None, false, 0);
             self.w105_assert_row(sync, t!("Sync now"));
@@ -9321,26 +9350,39 @@ mod tests {
 
     #[test]
     fn w15_property_language_well_is_a_single_real_click_target() {
-        let ctx = egui::Context::default();
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-        let row = Rect::from_min_size(pos2(285.0, 220.0), vec2(880.0, 64.0));
         let id = Id::unique(("bp-manage-language", 440_u32));
-        let at = pos2(row.right() - 35.0, row.center().y);
-        let pointer = |pressed| egui::Event::PointerButton {
-            pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
-        };
-        let mut focus = Focus::default();
-        for (i, events) in [vec![], vec![egui::Event::PointerMoved(at), pointer(true)], vec![pointer(false)]].into_iter().enumerate() {
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(i as f64 / 60.0), events, ..Default::default() }, |ui| {
-                focus.begin(ui, None, false);
-                assert_eq!(paint_property_language(ui, &mut focus, id, row, bounds, "English", 1.0).activated, i == 2);
-                assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
-            });
-            out.textures_delta.clear();
-            assert!(collect_text_strings(&out.shapes).iter().any(|label| label == "English"));
-            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-                if (rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d) || rect.fill == SpPalette::FOCUS_BG)
-                    && (rect.rect.width() - 308.0).abs() < 1e-3)));
+        // Press the trailing well at 1x and the label at 1.25x. Both belong to
+        // the same row, and only releasing the real primary click activates it.
+        for (s, width, on_label) in [(1.0, 880.0, false), (1.25, 700.0, true)] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let row = Rect::from_min_size(pos2(285.0, 220.0), vec2(width, 64.0 * s));
+            let at = pos2(if on_label { row.left() + 24.0 } else { row.right() - 35.0 }, row.center().y);
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            // The current field is 250 CSS px, not 35% of the entire row.
+            let well = Rect::from_min_max(
+                pos2(row.right() - 262.0 * s, row.center().y - 20.0 * s),
+                pos2(row.right() - 12.0 * s, row.center().y + 20.0 * s),
+            );
+            assert_eq!(well.contains(at), !on_label);
+            for (i, events) in [vec![], vec![egui::Event::PointerMoved(at), pointer(true)], vec![pointer(false)]].into_iter().enumerate() {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(i as f64 / 60.0), events, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    let hit = paint_property_language(ui, &mut focus, id, row, bounds, "English", s);
+                    assert_eq!(hit.activated, i == 2);
+                    assert_eq!(hit.primary_clicked, i == 2);
+                    assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
+                });
+                out.textures_delta.clear();
+                assert!(collect_text_strings(&out.shapes).iter().any(|label| label == "English"));
+                assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                    if (rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d) || rect.fill == SpPalette::FOCUS_BG)
+                        && rect.rect == well && shape.clip_rect.contains_rect(well))).count(), 1,
+                    "one visible value well inside the single interactive row");
+            }
         }
     }
 
