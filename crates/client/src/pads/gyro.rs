@@ -827,6 +827,65 @@ pub(super) struct TimedRate {
     pub degrees_per_second: [f32; 3],
 }
 
+/// Timed SDL observations for one reader instance. The held absolute value
+/// expires by reader time, while the per-clock high water mark survives a loss
+/// so a replayed report cannot renew that value or reopen a calibration grant.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(super) struct FreshSdlRates {
+    high_water: [u64; 2],
+    live: Option<(std::time::Instant, [f32; 3])>,
+    discontinuity: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl FreshSdlRates {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(150);
+
+    pub fn accept(&mut self, sample: TimedRate, now: std::time::Instant) -> bool {
+        let lane = match sample.clock {
+            MotionClock::Sdl => 0,
+            MotionClock::SdlDevice => 1,
+            MotionClock::Evdev(_) => return false,
+        };
+        if sample.ns <= self.high_water[lane] {
+            return false;
+        }
+        self.high_water[lane] = sample.ns;
+        if !sample.degrees_per_second.iter().all(|v| v.is_finite()) {
+            self.discontinuity = true;
+            self.discard();
+            return false;
+        }
+        self.live = Some((now, sample.degrees_per_second));
+        true
+    }
+
+    pub fn current(&self, now: std::time::Instant) -> Option<[f32; 3]> {
+        self.live.and_then(|(received, value)| {
+            (now.saturating_duration_since(received) < Self::MAX_AGE).then_some(value)
+        })
+    }
+
+    pub fn discard(&mut self) {
+        self.live = None;
+    }
+
+    pub fn take_discontinuity(&mut self) -> bool {
+        std::mem::take(&mut self.discontinuity)
+    }
+
+    /// Reports whether a previously live input just expired.
+    pub fn expire(&mut self, now: std::time::Instant) -> bool {
+        if self.live.is_some() && self.current(now).is_none() {
+            self.discard();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// One processor and relative remainder per live connection, never per model
 /// or slot. No input samples are persisted here.
 #[derive(Default)]
@@ -985,6 +1044,69 @@ mod tests {
 
     fn motion(ns: u64, clock: MotionClock, degrees_per_second: [f32; 3]) -> TimedRate {
         TimedRate { ns, clock, degrees_per_second }
+    }
+
+    #[test]
+    fn w10_k6_sdl_stale_duplicate_cannot_keep_a_stick_active_or_cross_instances() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let later = |ms| start + Duration::from_millis(ms);
+        let mut first = FreshSdlRates::default();
+        let mut twin = FreshSdlRates::default();
+        let sample = motion(41, MotionClock::SdlDevice, [4., 5., 6.]);
+        assert!(first.accept(sample, start));
+        assert_eq!(first.current(later(149)), Some(sample.degrees_per_second));
+        assert!(!first.accept(sample, later(149)));
+        assert!(first.expire(later(150)));
+        assert_eq!(first.current(later(150)), None);
+        assert!(!first.accept(sample, later(151)));
+        assert_eq!(first.current(later(151)), None);
+        assert!(twin.accept(sample, later(152))); // independent device, same sensor stamp
+        assert_eq!(first.current(later(152)), None);
+        assert!(first.accept(motion(42, MotionClock::SdlDevice, [0.; 3]), later(153)));
+        assert_eq!(first.current(later(153)), Some([0.; 3]));
+    }
+
+    #[test]
+    fn w10_k6_sdl_bad_reports_neutralize_and_reject_stale_after_route_loss() {
+        let now = std::time::Instant::now();
+        let mut lease = FreshSdlRates::default();
+        assert!(lease.accept(motion(10, MotionClock::SdlDevice, [1.; 3]), now));
+        assert!(lease.accept(motion(100, MotionClock::Sdl, [2.; 3]), now));
+        assert!(!lease.accept(motion(10, MotionClock::SdlDevice, [3.; 3]), now));
+        assert_eq!(lease.current(now), Some([2.; 3]));
+        assert!(!lease.accept(motion(11, MotionClock::SdlDevice, [f32::NAN; 3]), now));
+        assert!(lease.take_discontinuity());
+        assert!(!lease.take_discontinuity());
+        assert_eq!(lease.current(now), None);
+        lease.discard();
+        assert!(!lease.accept(motion(99, MotionClock::Sdl, [3.; 3]), now));
+        assert_eq!(lease.current(now), None);
+    }
+
+    #[test]
+    fn w10_k6_timed_admission_integrates_equal_angles_at_60_and_120_hz() {
+        use std::time::{Duration, Instant};
+        let simulate = |hz| {
+            let epoch = Instant::now();
+            let mut lease = FreshSdlRates::default();
+            let mut stream = AimStream::default();
+            stream.configure(42, Some(mouse_cfg()), GyroBias::default());
+            let input = GyroTriggerState::default();
+            let mut total = crate::vpad::RelativeMotion::default();
+            for i in 0..=hz {
+                let ns = 1 + i * 1_000_000_000 / hz;
+                let now = epoch + Duration::from_nanos(ns);
+                let report = motion(ns, MotionClock::SdlDevice, [1.25, -19.75, 0.]);
+                if lease.accept(report, now) {
+                    total.accumulate(stream.relative(report, input));
+                }
+                assert!(!lease.accept(report, now)); // duplicate must never reach the output
+            }
+            total
+        };
+        assert_eq!(simulate(60), crate::vpad::RelativeMotion { dx: 20, dy: -1 });
+        assert_eq!(simulate(120), simulate(60));
     }
 
     #[test]

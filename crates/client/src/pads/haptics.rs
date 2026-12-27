@@ -186,11 +186,14 @@ impl InstancePulses {
     pub fn request(&mut self, id: &str, now: std::time::Instant) -> bool {
         self.entries.retain(|_, entry| now.saturating_duration_since(entry.created).as_secs() < 8);
         if self.entries.get(id).is_some_and(|entry| {
-            now.saturating_duration_since(entry.created).as_millis() < 350
+            let elapsed = now.saturating_duration_since(entry.created);
+            elapsed.as_millis() < 350
+                || (elapsed.as_secs() < 2 && entry.state == PulseFeedback::Requested)
         }) || (self.entries.len() >= 32 && !self.entries.contains_key(id)) {
             return false;
         }
-        self.sequence = self.sequence.wrapping_add(1);
+        let Some(next) = self.sequence.checked_add(1) else { return false; };
+        self.sequence = next;
         self.entries.insert(id.to_owned(), PulseEntry {
             stamp: self.sequence, created: now, state: PulseFeedback::Requested, queued: true,
         });
@@ -223,6 +226,12 @@ impl InstancePulses {
             && now.saturating_duration_since(entry.created).as_secs() < 2)
     }
 
+    pub fn active_for(&self, id: &str, stamp: PulseStamp, now: std::time::Instant) -> bool {
+        self.entries.get(id).is_some_and(|entry| entry.stamp == stamp
+            && entry.state == PulseFeedback::Requested
+            && now.saturating_duration_since(entry.created).as_secs() < 2)
+    }
+
     pub fn record(&mut self, stamp: PulseStamp, success: bool, now: std::time::Instant) {
         if self.active(stamp, now)
             && let Some(entry) = self.entries.values_mut().find(|entry| entry.stamp == stamp)
@@ -235,6 +244,26 @@ impl InstancePulses {
         let entry = self.entries.get(id)?;
         entry.state.observed(now.saturating_duration_since(entry.created))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w10_k6_vibration_claim_is_exact_and_inflight_is_not_replaced() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut tracker = InstancePulses::default();
+    assert!(tracker.request("pad-original", now));
+    let old = tracker.take(now)["pad-original"];
+    let later = now + Duration::from_millis(600);
+    assert!(!tracker.request("pad-original", later));
+    assert!(tracker.request("pad-twin", later));
+    assert!(tracker.active_for("pad-original", old, later));
+    assert!(!tracker.active_for("pad-twin", old, later));
+    tracker.cancel("pad-original");
+    assert!(!tracker.active_for("pad-original", old, later));
+    assert!(tracker.request("pad-original", later));
+    tracker.record(old, true, later);
+    assert_eq!(tracker.feedback("pad-original", later), Some(PulseFeedback::Requested));
 }
 
 #[cfg(test)]

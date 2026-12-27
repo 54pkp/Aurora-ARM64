@@ -14,6 +14,10 @@ impl Activity {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.last_input = None;
+    }
+
     pub fn last_input(&self) -> Option<Instant> {
         self.last_input
     }
@@ -26,6 +30,18 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w10_k6_idle_losing_ownership_drops_only_that_instances_activity() {
+        let now = Instant::now();
+        let mut removed = Activity::default();
+        let mut unaffected = Activity::default();
+        removed.observe(now, true);
+        unaffected.observe(now, true);
+        removed.reset();
+        assert_eq!(removed.last_input(), None);
+        assert_eq!(unaffected.last_input(), Some(now));
+    }
 
     #[test]
     fn w08_k6_idle_is_per_instance_and_reconnect_starts_without_old_timer() {

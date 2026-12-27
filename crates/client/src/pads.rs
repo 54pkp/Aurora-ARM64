@@ -985,12 +985,38 @@ pub fn slot_order_rank(
     conn_id: &str,
     name: &str,
 ) -> usize {
+    slot_order_rank_for_live(preferred, vendor, product, conn_id, name, true)
+}
+
+fn live_slot_models(
+    models: impl IntoIterator<Item = (u16, u16)>,
+) -> BTreeMap<(u16, u16), usize> {
+    let mut counts = BTreeMap::new();
+    for model in models {
+        *counts.entry(model).or_default() += 1;
+    }
+    counts
+}
+
+fn slot_order_rank_for_live(
+    preferred: &[reorder::PhysicalDeviceKey],
+    vendor: u16,
+    product: u16,
+    conn_id: &str,
+    name: &str,
+    model_is_unique: bool,
+) -> usize {
     if preferred.is_empty() {
         return usize::MAX;
     }
     let exact = reorder::PhysicalDeviceKey::from_hardware(vendor, product, Some(conn_id), name);
     if let Some(pos) = preferred.iter().position(|k| k == &exact) {
         return pos;
+    }
+    // Two concurrently observed twins cannot both consume a single historical
+    // model preference. A live exact hardware/connection match still wins.
+    if !model_is_unique {
+        return usize::MAX;
     }
     let by_name = reorder::PhysicalDeviceKey::from_hardware(vendor, product, None, name);
     if let Some(pos) = preferred.iter().position(|k| k == &by_name) {
@@ -1733,7 +1759,7 @@ mod sdl_dyn {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn gyro_events(sdl: &Sdl, out: &mut Vec<(u32, super::gyro::TimedRate)>) -> bool {
+    pub fn gyro_events(sdl: &Sdl, out: &mut Vec<(u32, super::gyro::TimedRate, bool)>) -> bool {
         out.clear();
         let (Some(peep), Some(flush)) = (sdl.peep_events, sdl.flush_event) else { return false; };
         let mut buf = [SdlEvent { padding: [0; 128] }; 32];
@@ -1757,7 +1783,7 @@ mod sdl_dyn {
                     clock,
                     ns,
                     degrees_per_second: e.data.map(f32::to_degrees),
-                }));
+                }, false));
             }
             if n < 32 { return true; }
         }
@@ -1898,6 +1924,11 @@ fn take_test_rumble() -> BTreeMap<String, PulseStamp> {
 
 fn cancel_pulse(id: &str) {
     TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).cancel(id);
+}
+
+fn pulse_active_for(id: &str, stamp: PulseStamp) -> bool {
+    TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner())
+        .active_for(id, stamp, std::time::Instant::now())
 }
 
 #[cfg(not(windows))]
@@ -2662,8 +2693,10 @@ mod platform {
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             let preferred_slots = super::slot_order();
             if !preferred_slots.is_empty() && pads.len() > 1 {
+                let models = super::live_slot_models(pads.iter().map(|pad| (pad.vendor, pad.product)));
                 pads.sort_by_key(|o| {
-                    super::slot_order_rank(&preferred_slots, o.vendor, o.product, &o.conn_id, &o.name)
+                    super::slot_order_rank_for_live(&preferred_slots, o.vendor, o.product, &o.conn_id, &o.name,
+                        models.get(&(o.vendor, o.product)) == Some(&1))
                 });
             }
             if last_families != Some(cfg.families) {
@@ -2763,6 +2796,8 @@ mod platform {
                 if let Some(stamp) = rumble_targets.remove(&o.conn_id) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     let accepted = (low != 0 || high != 0)
+                        && super::pulse_active_for(&o.conn_id, stamp)
+                        && unsafe { (sdl.connected)(o.gp) }
                         && unsafe { (sdl.rumble)(o.gp, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS) };
                     super::record_pulse(Some(stamp), accepted);
                 }
@@ -3267,8 +3302,11 @@ mod platform {
         kernel: PathBuf,
         file: File,
         last_report: Option<Instant>,
+        last_device_ns: Option<u64>,
+        last_motion: Option<([f32; 3], [f32; 3])>,
         clock: Option<super::gyro::MotionClock>,
         lost_report: bool,
+        read_failed: bool,
         generation: u32,
     }
     impl OdinMotion {
@@ -3291,50 +3329,89 @@ mod platform {
             }
             found
         }
+        fn discard_report(&mut self) {
+            self.last_report = None;
+            self.last_motion = None;
+            self.lost_report = true;
+        }
+
         fn sample(&mut self) -> Option<OdinMotionSample> {
+            if self.last_report.is_some_and(|t| t.elapsed() >= Duration::from_millis(150)) {
+                self.discard_report();
+            }
             let mut fresh_ns = None;
+            let mut drained = false;
             let size = std::mem::size_of::<InputEvent>();
             let mut buf = [0u8; std::mem::size_of::<InputEvent>() * 32];
             for _ in 0..8 {
                 let Ok(n) = input_batch(&mut self.file, &mut buf, size) else {
-                    self.last_report = None;
-                    self.lost_report = true;
+                    self.discard_report();
+                    self.read_failed = true;
                     return None;
                 };
-                if n == 0 { break; }
+                if n == 0 {
+                    drained = true;
+                    break;
+                }
                 for b in buf[..n].chunks_exact(size) {
                     let e = unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<InputEvent>()) };
-                    if e.kind == 0 && e.code == 3 { // SYN_DROPPED
-                        self.last_report = None;
-                        self.lost_report = true;
+                    if e.kind != 0 { continue; }
+                    if e.code == 3 { // SYN_DROPPED: skip through the next SYN_REPORT.
+                        self.discard_report();
                         fresh_ns = None;
-                    }
-                    if e.kind == 0 && e.code == 0 { // SYN_REPORT
-                        self.last_report = Some(Instant::now());
+                    } else if e.code == 0 {
                         let (sec, usec) = (u64::try_from(e.time.tv_sec).ok(), u64::try_from(e.time.tv_usec).ok());
-                        fresh_ns = sec.zip(usec).filter(|(_, us)| *us < 1_000_000)
+                        let stamp = sec.zip(usec).filter(|(_, us)| *us < 1_000_000)
                             .and_then(|(s, us)| s.checked_mul(1_000_000_000)?.checked_add(us * 1000));
+                        let Some(stamp) = stamp.filter(|ns| *ns > self.last_device_ns.unwrap_or(0)) else {
+                            // Repeated or out-of-order kernel stamp never renews the lease.
+                            continue;
+                        };
+                        self.last_device_ns = Some(stamp);
                         if self.lost_report {
-                            // The clock generation is different after a desync; no integration crosses it.
+                            // The report closing an overrun is a synchronization boundary,
+                            // not a sample. No calibration/integration crosses it.
                             self.generation = next_sdl_connection();
                             self.clock = self.clock.map(|_| super::gyro::MotionClock::Evdev(u64::from(self.generation)));
                             self.lost_report = false;
+                            continue;
                         }
+                        self.last_report = Some(Instant::now());
+                        fresh_ns = Some(stamp);
                     }
                 }
             }
-            if self.last_report.is_none_or(|t| t.elapsed() > Duration::from_millis(150)) { return None; }
-            let axis = |code: u32| -> Option<f32> {
-                let mut abs = [0_i32; 6]; // input_absinfo: value, min, max, fuzz, flat, resolution
-                let req = ((2u32 << 30) | (24u32 << 16) | ((b'E' as u32) << 8) | (0x40 + code)) as libc::Ioctl;
-                if unsafe { libc::ioctl(self.file.as_raw_fd(), req, abs.as_mut_ptr()) } < 0 { return None; }
-                super::gyro::evdev_rate(abs[0], abs[5])
-            };
-            let rate = [axis(3)?, axis(4)?, axis(5)?]; // INPUT_PROP_ACCELEROMETER: units per degree/s
-            let accel = match (axis(0), axis(1), axis(2)) {
-                (Some(x), Some(y), Some(z)) => [x, y, z].map(|v| v * 9.80665),
-                _ => [0.; 3],
-            };
+            if !drained {
+                // Pairing an old queued timestamp with current EVIOCGABS is not
+                // a sample; suppress motion until another synchronization point.
+                self.discard_report();
+                return None;
+            }
+            if self.last_report.is_some_and(|t| t.elapsed() >= Duration::from_millis(150)) {
+                self.discard_report();
+            }
+            // A poll with no new sample after a SYN_DROPPED boundary is
+            // not another loss. Otherwise a 1-report-per-poll device
+            // could never leave resynchronization.
+            self.last_report?;
+            if fresh_ns.is_some() {
+                let axis = |code: u32| -> Option<f32> {
+                    let mut abs = [0_i32; 6]; // input_absinfo: value, min, max, fuzz, flat, resolution
+                    let req = ((2u32 << 30) | (24u32 << 16) | ((b'E' as u32) << 8) | (0x40 + code)) as libc::Ioctl;
+                    if unsafe { libc::ioctl(self.file.as_raw_fd(), req, abs.as_mut_ptr()) } < 0 { return None; }
+                    super::gyro::evdev_rate(abs[0], abs[5])
+                };
+                let (Some(x), Some(y), Some(z)) = (axis(3), axis(4), axis(5)) else {
+                    self.discard_report();
+                    return None;
+                };
+                let accel = match (axis(0), axis(1), axis(2)) {
+                    (Some(x), Some(y), Some(z)) => [x, y, z].map(|v| v * 9.80665),
+                    _ => [0.; 3],
+                };
+                self.last_motion = Some((accel, [x, y, z]));
+            }
+            let (accel, rate) = self.last_motion?;
             Some(OdinMotionSample { accel, rate_deg_s: rate, generation: self.generation, fresh: self.clock.zip(fresh_ns)
                 .map(|(clock, ns)| super::gyro::TimedRate { clock, ns, degrees_per_second: rate }) })
         }
@@ -3360,7 +3437,8 @@ mod platform {
                 });
             }
             let imu = OdinMotion::sibling(primary);
-            if self.imu.as_ref().map(|m| &m.kernel) != imu.as_ref().map(|(_, key)| key) {
+            if self.imu.as_ref().map(|m| &m.kernel) != imu.as_ref().map(|(_, key)| key)
+                || self.imu.as_ref().is_some_and(|m| m.read_failed) {
                 self.imu = imu.and_then(|(path, kernel)| {
                     let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(&path).ok()?;
                     if evdev_identity(&path).as_ref() != Some(&kernel) { return None; }
@@ -3370,7 +3448,8 @@ mod platform {
                     let generation = next_sdl_connection();
                     let clock = (unsafe { libc::ioctl(file.as_raw_fd(), request, &clock_id) } >= 0)
                         .then(|| super::gyro::MotionClock::Evdev(u64::from(generation)));
-                    Some(OdinMotion { kernel, file, last_report: None, clock, lost_report: false, generation })
+                    Some(OdinMotion { kernel, file, last_report: None, last_device_ns: None,
+                        last_motion: None, clock, lost_report: false, read_failed: false, generation })
                 });
             }
             self.motor = endpoint("qcom-hv-haptics").filter(|(_, kernel)| advertises_ff_rumble(Some(kernel)));
@@ -3510,6 +3589,7 @@ mod platform {
         pointer_retry: Option<Instant>,
         last_aim_game: Option<model::AppId>,
         idle: super::idle::Activity,
+        sdl_rates: super::gyro::FreshSdlRates,
     }
 
     fn build_sdl_linux_summary(pads: &[SdlPad], families: &FamilyToggles, pair: &OdinPair) -> ConnectedPadSummary {
@@ -4086,6 +4166,7 @@ mod platform {
                         pointer_retry: None,
                         last_aim_game: None,
                         idle: Default::default(),
+                        sdl_rates: Default::default(),
                     });
                     summary_dirty = true;
                 }
@@ -4102,8 +4183,11 @@ mod platform {
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             let preferred_slots = super::slot_order();
             if !preferred_slots.is_empty() && pads.len() > 1 {
-                pads.sort_by_key(|o| super::slot_order_rank(&preferred_slots, o.vendor, o.product,
-                    &pair.bound_id(o.kernel_input.as_deref(), &o.conn_id), &o.name));
+                let models = super::live_slot_models(pads.iter().filter(|pad| !pair.defer_input(pad.kernel_input.as_deref()))
+                    .map(|pad| (pad.vendor, pad.product)));
+                pads.sort_by_key(|o| super::slot_order_rank_for_live(&preferred_slots, o.vendor, o.product,
+                    &pair.bound_id(o.kernel_input.as_deref(), &o.conn_id), &o.name,
+                    models.get(&(o.vendor, o.product)) == Some(&1)));
             }
             if last_families != Some(cfg.families) {
                 last_families = Some(cfg.families);
@@ -4159,6 +4243,8 @@ mod platform {
                     o.r5 = Default::default();
                     o.aim.reset_motion();
                     o.gyro_endpoint.revoke();
+                    o.sdl_rates.discard();
+                    o.idle.reset();
                     o.pointer = None;
                     return true; // Keep the verified output handle for rumble, not input.
                 }
@@ -4208,12 +4294,36 @@ mod platform {
                     && !(pair.verified && pair.is_primary(o.kernel_input.as_deref()))
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
                 let bound_imu = imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()));
-                let sdl_gyro_selected = o.has_gyro && motion.is_some();
-                let sdl_motion = motion.filter(|_| sdl_gyro_selected);
-                let degree_rate = sdl_motion.map(|(_, rate)| rate.map(f32::to_degrees))
-                    .or_else(|| bound_imu.map(|m| m.rate_deg_s));
+                let report_now = Instant::now();
+                // Renew only from timestamped reports on this SDL connection, not
+                // SDL_GetGamepadSensorData's cached last value on every poll.
+                let sdl_gyro_selected = timed_gyro && o.has_gyro && motion.is_some();
+                if o.sdl_rates.expire(report_now) {
+                    o.aim.reset_motion();
+                    o.gyro_endpoint.revoke();
+                }
+                if sdl_gyro_selected && gyro_stream_ok && !flush_neutral {
+                    for (id, sample, accepted) in &mut gyro_events {
+                        if *id == o.id {
+                            *accepted = o.sdl_rates.accept(*sample, report_now);
+                        }
+                    }
+                } else {
+                    o.sdl_rates.discard();
+                }
+                let discontinuity = o.sdl_rates.take_discontinuity();
+                if discontinuity {
+                    o.aim.reset_motion();
+                    o.gyro_endpoint.revoke();
+                }
+                let sdl_rate = o.sdl_rates.current(report_now);
+                let degree_rate = if sdl_gyro_selected {
+                    sdl_rate
+                } else {
+                    bound_imu.map(|m| m.rate_deg_s).filter(|_| !flush_neutral)
+                };
                 let source = if sdl_gyro_selected {
-                    Some(super::inspection::GyroSource::Sdl3)
+                    sdl_rate.map(|_| super::inspection::GyroSource::Sdl3)
                 } else {
                     let generation = if ui_on || virtual_on {
                         bound_imu.map(|m| m.generation)
@@ -4314,7 +4424,11 @@ mod platform {
 
                 let owns_relative = want_vpad && o.vpad.is_some() && game_id != 0 && !flush_neutral
                     && gyro_config.is_some_and(|cfg| cfg.behavior == super::gyro::GyroBehavior::AsMouse)
-                    && (if sdl_gyro_selected { gyro_stream_ok } else { bound_imu.is_some() });
+                    && (if sdl_gyro_selected {
+                        sdl_rate.is_some()
+                    } else {
+                        bound_imu.is_some() && pair.aux.imu.as_ref().is_some_and(|imu| imu.clock.is_some())
+                    });
                 if !owns_relative || o.last_aim_game != Some(game_id) || flush_neutral {
                     o.pointer = None;
                     o.pointer_retry = None;
@@ -4331,10 +4445,10 @@ mod platform {
                     }
                 }
                 o.last_aim_game = Some(game_id);
-                if o.aim.begin_relative(owns_relative && o.pointer.is_some() && !gyro_changed, trigger) {
+                if o.aim.begin_relative(owns_relative && o.pointer.is_some() && !gyro_changed && !discontinuity, trigger) {
                     let mut relative = crate::vpad::RelativeMotion::default();
                     if sdl_gyro_selected {
-                        for (_, sample) in gyro_events.iter().filter(|(id, _)| *id == o.id) {
+                        for (_, sample, _) in gyro_events.iter().filter(|(id, _, accepted)| *id == o.id && *accepted) {
                             relative.accumulate(o.aim.relative(*sample, trigger));
                         }
                     } else if let Some(sample) = bound_imu.and_then(|m| m.fresh) {
@@ -4352,9 +4466,11 @@ mod platform {
 
                 if ui_on {
                     let (conn, batt) = sdl_dyn::connection_and_battery(sdl, o.gp);
-                    let (accel, gyro, has_m) = match sdl_motion {
-                        Some((a, g)) => (a, g.map(f32::to_degrees), true),
-                        None => bound_imu.map_or(([0.; 3], [0.; 3], false), |m| (m.accel, m.rate_deg_s, true)),
+                    let (accel, gyro, has_m) = if sdl_gyro_selected {
+                        motion.zip(sdl_rate).map_or(([0.; 3], [0.; 3], false), |((a, _), rate)| (a, rate, true))
+                    } else {
+                        bound_imu.filter(|_| !flush_neutral)
+                            .map_or(([0.; 3], [0.; 3], false), |m| (m.accel, m.rate_deg_s, true))
                     };
                     let mut live = build_live_input_runtime(
                         buttons,
@@ -4409,7 +4525,11 @@ mod platform {
                     super::record_pulse(stamp, false);
                     continue;
                 };
-                if !super::pulse_active(stamp) { continue; }
+                let endpoint = pair.bound_id(origin.kernel_input.as_deref(), &origin.conn_id);
+                if stamp.is_some_and(|stamp| !super::pulse_active_for(endpoint.as_ref(), stamp)) {
+                    super::record_pulse(stamp, false);
+                    continue;
+                }
                 let target = if pair.is_primary(origin.kernel_input.as_deref()) {
                     pads.iter().find(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble)
                 } else { None }.unwrap_or(origin);
@@ -5183,8 +5303,11 @@ mod platform {
             } else { None };
             let preferred = super::slot_order();
             if !preferred.is_empty() && nodes.len() > 1 {
+                let models = super::live_slot_models(nodes.iter().map(|(pad, _)| (pad.vendor_id, pad.product_id)));
                 nodes.sort_by_key(|(pad, _)| pad_keys.get(&pad.launcher_id).map_or(usize::MAX, |(_, id)|
-                    super::slot_order_rank(&preferred, pad.vendor_id, pad.product_id, &pair.bound_id(pad.kernel_path.as_deref(), id), &pad.name)));
+                    super::slot_order_rank_for_live(&preferred, pad.vendor_id, pad.product_id,
+                        &pair.bound_id(pad.kernel_path.as_deref(), id), &pad.name,
+                        models.get(&(pad.vendor_id, pad.product_id)) == Some(&1))));
             }
             let mut list = if ui_on { Vec::with_capacity(nodes.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(nodes.len());
@@ -5221,7 +5344,8 @@ mod platform {
                 };
                 let bound = conn_id.map(|id| pair.bound_id(pad.kernel_path.as_deref(), id));
                 let pad_cal = cfg.calibration_for(cal_key);
-                if let Some(stamp) = bound.as_deref().and_then(|id| rumble_targets.remove(id)) {
+                if let Some((id, stamp)) = bound.as_deref().and_then(|id| rumble_targets.remove(id).map(|stamp| (id, stamp)))
+                    && super::pulse_active_for(id, stamp) {
                     let pulse_stamp = Some(stamp);
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if pair.is_primary(pad.kernel_path.as_deref()) && let Some((path, vid, pid)) = &companion_ff {
@@ -6269,6 +6393,18 @@ mod tests {
         store.publish(PaddleConfig::default());
         assert_eq!(output(570), original);
         assert_eq!(apply_configured_paddles(store.effective_mapping(0), physical, pressed), physical);
+    }
+
+    #[test]
+    fn w10_k6_same_model_order_never_guesses_an_unmatched_live_twin() {
+        let (vid, pid) = (0x054c, 0x0ce6);
+        let key = reorder::PhysicalDeviceKey::from_hardware(vid, pid, Some("sdl-2-1#hw=3132"), "Twin");
+        let order = [key];
+        let models = live_slot_models([(vid, pid), (vid, pid)]);
+        let unique = models.get(&(vid, pid)) == Some(&1);
+        assert_eq!(slot_order_rank_for_live(&order, vid, pid, "sdl-2-1#hw=3132", "Twin", unique), 0);
+        assert_eq!(slot_order_rank_for_live(&order, vid, pid, "sdl-3-2#hw=3536", "Twin", unique), usize::MAX);
+        assert_eq!(models.get(&(vid, pid)), Some(&2));
     }
 
     #[test]
