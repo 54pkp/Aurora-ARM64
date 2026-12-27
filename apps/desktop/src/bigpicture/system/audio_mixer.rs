@@ -219,6 +219,40 @@ impl AppAudioStream {
     }
 }
 
+/// Fingerprint of the one observed Pulse playback stream selected for a
+/// game-audio admission. Neither Pulse index nor sink is a PipeWire node ID.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct GamePlaybackHint {
+    pub stream: u32,
+    pub sink: u32,
+    pub serial: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) fn unique_game_playback_hint(
+    streams: &[AppAudioStream],
+    game: u32,
+) -> Option<GamePlaybackHint> {
+    if game == 0 {
+        return None;
+    }
+    let mut hits = streams.iter().filter(|stream| {
+        stream.app_id == Some(game)
+            || stream.pulse_receipt.and_then(|receipt| receipt.game) == Some(game)
+    });
+    let stream = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    let receipt = stream.pulse_receipt.filter(|r| r.game == Some(game) && r.serial != 0)?;
+    Some(GamePlaybackHint {
+        stream: stream.stream_id.parse().ok()?,
+        sink: receipt.sink,
+        serial: receipt.serial,
+    })
+}
+
 /// Persistent user preferences for the Game Mode Audio UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
