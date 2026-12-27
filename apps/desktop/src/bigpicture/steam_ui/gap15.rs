@@ -585,23 +585,23 @@ fn named_cached_game_art(
 /// Bytes supplied only by same-app artwork resolvers, not a general file loader.
 /// Keep a small compressed LRU so a texture can reload after a GPU eviction.
 #[derive(Default)]
-struct LocalGameArtBytes(egui::mutex::Mutex<std::collections::VecDeque<(String, Bytes)>>);
+struct LocalGameArtBytes(egui::mutex::Mutex<std::collections::VecDeque<(String, (Bytes, egui::Vec2))>>);
 
 impl LocalGameArtBytes {
     fn contains(&self, uri: &str) -> bool {
         self.0.lock().iter().any(|(key, _)| key == uri)
     }
 
-    fn insert(&self, uri: String, bytes: Bytes) {
+    fn insert(&self, uri: String, source: (Bytes, egui::Vec2)) {
         const MAX_BYTES: usize = 24 * 1024 * 1024;
         let mut entries = self.0.lock();
         entries.retain(|(key, _)| key != &uri);
-        let mut total = bytes.len() + entries.iter().map(|(_, data)| data.len()).sum::<usize>();
+        let mut total = source.0.len() + entries.iter().map(|(_, (data, _))| data.len()).sum::<usize>();
         while total > MAX_BYTES || entries.len() >= 64 {
             let Some((_, oldest)) = entries.pop_front() else { break };
-            total -= oldest.len();
+            total -= oldest.0.len();
         }
-        entries.push_back((uri, bytes));
+        entries.push_back((uri, source));
     }
 }
 
@@ -612,16 +612,16 @@ impl BytesLoader for LocalGameArtBytes {
         let mut entries = self.0.lock();
         let index = entries.iter().position(|(key, _)| key == uri).ok_or(LoadError::NotSupported)?;
         let entry = entries.remove(index).expect("the artwork LRU is locked");
-        let bytes = entry.1.clone();
+        let (bytes, size) = entry.1.clone();
         entries.push_back(entry);
-        Ok(BytesPoll::Ready { size: None, bytes, mime: None })
+        Ok(BytesPoll::Ready { size: Some(size), bytes, mime: None })
     }
 
     // egui also calls this when uploading a texture. Keep the bounded source
     // cache across uploads; a full image reset still drops all sources.
     fn forget(&self, _: &str) {}
     fn forget_all(&self) { self.0.lock().clear(); }
-    fn byte_size(&self) -> usize { self.0.lock().iter().map(|(_, data)| data.len()).sum() }
+    fn byte_size(&self) -> usize { self.0.lock().iter().map(|(_, (data, _))| data.len()).sum() }
 }
 
 fn local_game_art_loader(ui: &Ui) -> Arc<LocalGameArtBytes> {
@@ -634,7 +634,7 @@ fn local_game_art_loader(ui: &Ui) -> Arc<LocalGameArtBytes> {
     loader
 }
 
-fn read_selected_game_art(root: &Path, uri: &str, kind: CachedArtwork) -> Option<Bytes> {
+fn read_selected_game_art(root: &Path, uri: &str, kind: CachedArtwork) -> Option<(Bytes, egui::Vec2)> {
     use std::io::Read as _;
     let path = reqwest::Url::parse(uri).ok()?.to_file_path().ok()?;
     let relative = path.strip_prefix(root).ok()?;
@@ -658,7 +658,7 @@ fn read_selected_game_art(root: &Path, uri: &str, kind: CachedArtwork) -> Option
     file.take(LOCAL_ART_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > LOCAL_ART_MAX_BYTES { return None; }
     let (w, h) = static_art_dimensions(std::io::Cursor::new(&bytes))?;
-    valid_game_art_size(kind, w, h).then(|| Bytes::from(bytes))
+    valid_game_art_size(kind, w, h).then(|| (Bytes::from(bytes), egui::vec2(w as f32, h as f32)))
 }
 
 /// Card artwork lookup result distinguishing an in-flight/throttled local disk
@@ -1122,7 +1122,8 @@ mod tests {
         let first = resolve();
         assert_eq!(first.len(), 2);
         assert_eq!(first[0], uri);
-        assert!(matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { .. })));
+        assert!(matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { size: Some(size), .. })
+            if size == egui::vec2(192.0, 62.0)));
         assert!(ctx.try_load_bytes(&other).is_err());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1140,7 +1141,8 @@ mod tests {
         ctx.forget_all_images();
         assert!(ctx.try_load_bytes(&uri).is_err());
         assert_eq!(resolve(), first);
-        assert!(matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { .. })));
+        assert!(matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { size: Some(size), .. })
+            if size == egui::vec2(192.0, 62.0)));
         assert!(ctx.try_load_bytes(&other).is_err());
     }
 

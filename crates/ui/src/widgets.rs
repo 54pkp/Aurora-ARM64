@@ -5,7 +5,8 @@ use crate::{Theme, WidgetStyle};
 use crate::theme::{bold, medium, semibold};
 use std::borrow::Cow;
 use std::sync::{Mutex, MutexGuard};
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Rect, Response, RichText, Sense,
     Stroke, StrokeKind, Ui, Vec2, load::{Bytes, BytesPoll, LoadError, TextureLoadResult, TexturePoll}, pos2, vec2,
@@ -187,6 +188,18 @@ fn step(px: f32) -> Option<u32> {
     STEPS.iter().copied().find(|s| *s as f32 >= px.ceil())
 }
 
+// Only the registered local-art capability may enter this loader; never
+// interpret an arbitrary file URI as a local path.
+fn sized_source(url: &str) -> bool {
+    if url.contains('#') { return false; }
+    if url.starts_with("https://") || url.starts_with("http://") { return true; }
+    url.strip_prefix("file:///aurora-local-art/")
+        .and_then(|leaf| leaf.rsplit_once('.'))
+        .is_some_and(|(token, ext)| token.len() == 32
+            && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && matches!(ext, "jpg" | "jpeg" | "png" | "webp"))
+}
+
 /// `url` with the size it's drawn at (`px`, in pixels), so the picture is
 /// decoded at that size instead of in full: `<url>#sir-fit=<cover|contain>,<w>x<h>`.
 /// Animations, unknown formats and very large draws keep the plain URL.
@@ -196,7 +209,7 @@ pub fn sized_url(url: &str, px: Vec2, cover: bool) -> String {
         path.len() >= extension.len() && path[path.len() - extension.len()..].eq_ignore_ascii_case(extension)
     });
     match (still, step(px.x), step(px.y)) {
-        (true, Some(w), Some(h)) if url.starts_with("http") && !url.contains('#') => format!("{url}{SIZED}{},{w}x{h}", if cover { "cover" } else { "contain" }),
+        (true, Some(w), Some(h)) if sized_source(url) => format!("{url}{SIZED}{},{w}x{h}", if cover { "cover" } else { "contain" }),
         _ => url.to_string(),
     }
 }
@@ -208,7 +221,29 @@ pub fn parse_sized(uri: &str) -> Option<(&str, bool, u32, u32)> {
     let (url, spec) = uri.split_once(SIZED)?;
     let (mode, size) = spec.split_once(',')?;
     let (w, h) = size.split_once('x')?;
-    Some((url, mode == "cover", w.parse().ok()?, h.parse().ok()?))
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    (sized_source(url) && matches!(mode, "cover" | "contain") && STEPS.contains(&w) && STEPS.contains(&h))
+        .then_some((url, mode == "cover", w, h))
+}
+
+#[cfg(test)]
+mod sized_uri_boundary_tests {
+    use super::*;
+    #[test]
+    fn sized_source_is_http_or_one_registered_opaque_leaf() {
+        let good = "file:///aurora-local-art/1234567890abcdef1234567890abcdef.png";
+        let sized = sized_url(good, vec2(129.0, 65.0), false);
+        assert_eq!(parse_sized(&sized), Some((good, false, 192, 96)));
+        for raw in ["file:///tmp/a.png", "file://server/share/a.png",
+            "file:///aurora-local-art/../../a.png",
+            "file:///aurora-local-art/1234567890abcdef1234567890abcdef.png?path=1",
+            "http-fake://evil/a.png"] {
+            assert_eq!(sized_url(raw, vec2(64.0, 64.0), false), raw);
+            assert!(parse_sized(&format!("{raw}#sir-fit=cover,64x64")).is_none());
+        }
+        assert!(parse_sized(&format!("{good}#sir-fit=other,64x64")).is_none());
+        assert!(parse_sized(&format!("{good}#sir-fit=cover,0x4294967295")).is_none());
+    }
 }
 
 /// Plain URLs known missing for good, and ones asked for (see [`image_state`]).
@@ -1100,7 +1135,8 @@ enum Apng {
     Ready(std::sync::Arc<Vec<egui::TextureHandle>>, std::sync::Arc<Vec<u32>>, bool),
 }
 
-static APNGS: std::sync::Mutex<Option<std::collections::HashMap<String, Apng>>> = std::sync::Mutex::new(None);
+struct AnimationEntry { generation: std::sync::Arc<()>, body: Apng }
+static APNGS: std::sync::Mutex<Option<std::collections::HashMap<String, AnimationEntry>>> = std::sync::Mutex::new(None);
 /// Animations kept decoded at once.
 const APNG_CACHE: usize = 24;
 /// Frames kept per animation (longer ones skip frames) and their largest side.
@@ -1110,20 +1146,28 @@ const APNG_MAX_SIDE: u32 = 256;
 const MAX_ANIMATION_DIMENSION: u32 = 4096;
 const MAX_ANIMATION_ALLOC: u64 = 64 << 20;
 const MAX_ANIMATION_DECODERS: usize = 4;
-static ACTIVE_ANIMATION_DECODERS: AtomicUsize = AtomicUsize::new(0);
+const MAX_ANIMATION_SOURCE: usize = 16 << 20;
+const MAX_ANIMATION_INFLIGHT_SOURCE: usize = 32 << 20;
+static ANIMATION_USAGE: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
 
-struct AnimationDecodeSlot;
+struct AnimationDecodeSlot(usize);
 
 impl AnimationDecodeSlot {
-    fn acquire() -> Option<Self> {
-        let slot = Self;
-        (ACTIVE_ANIMATION_DECODERS.fetch_add(1, Ordering::Relaxed) < MAX_ANIMATION_DECODERS).then_some(slot)
+    fn acquire(bytes: usize) -> Option<Self> {
+        let mut used = lock_unpoisoned(&ANIMATION_USAGE);
+        if used.0 >= MAX_ANIMATION_DECODERS || bytes > MAX_ANIMATION_SOURCE
+            || bytes > MAX_ANIMATION_INFLIGHT_SOURCE.saturating_sub(used.1) { return None; }
+        used.0 += 1;
+        used.1 += bytes;
+        Some(Self(bytes))
     }
 }
 
 impl Drop for AnimationDecodeSlot {
     fn drop(&mut self) {
-        ACTIVE_ANIMATION_DECODERS.fetch_sub(1, Ordering::Relaxed);
+        let mut used = lock_unpoisoned(&ANIMATION_USAGE);
+        used.0 -= 1;
+        used.1 -= self.0;
     }
 }
 
@@ -1197,7 +1241,13 @@ fn decode_apng(bytes: &[u8]) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
     decode_animation(bytes, |_, _| {})
 }
 
-fn decode_animation(bytes: &[u8], mut preview: impl FnMut(&[egui::ColorImage], &[u32])) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+#[cfg(test)]
+fn decode_animation(bytes: &[u8], preview: impl FnMut(&[egui::ColorImage], &[u32])) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+    decode_animation_live(bytes, || true, preview)
+}
+
+fn decode_animation_live(bytes: &[u8], live: impl Fn() -> bool, mut preview: impl FnMut(&[egui::ColorImage], &[u32])) -> Option<(Vec<egui::ColorImage>, Vec<u32>)> {
+    if !live() || bytes.len() > MAX_ANIMATION_SOURCE { return None; }
     use image::{AnimationDecoder, ImageDecoder};
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_ANIMATION_DIMENSION);
@@ -1226,7 +1276,9 @@ fn decode_animation(bytes: &[u8], mut preview: impl FnMut(&[egui::ColorImage], &
     // the frame budget, merge adjacent frames and retain their total delay.
     let mut stride = 1usize;
     let mut seen = 0usize;
-    for frame in frames {
+    let mut frames = frames;
+    while live() {
+        let Some(frame) = frames.next() else { break };
         // Some Steam uploads have malformed trailing metadata after valid
         // frames. Preserve the frames already decoded, as browsers do.
         let Ok(frame) = frame else { break };
@@ -1261,7 +1313,7 @@ fn decode_animation(bytes: &[u8], mut preview: impl FnMut(&[egui::ColorImage], &
         // Start playing while the rest of a long animation is decoded.
         if seen % 24 == 0 { preview(&images, &delays); }
     }
-    (!images.is_empty()).then_some((images, delays))
+    (live() && !images.is_empty()).then_some((images, delays))
 }
 
 /// The frame to show at `time` (seconds) and how long until the next one.
@@ -1283,36 +1335,47 @@ fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool
     let mut guard = lock_unpoisoned(&APNGS);
     let map = guard.get_or_insert_with(Default::default);
     if !map.contains_key(url) {
-        let Some(slot) = AnimationDecodeSlot::acquire() else {
+        if bytes.len() > MAX_ANIMATION_SOURCE {
+            return Err(LoadError::Loading("animation source exceeds byte limit".into()));
+        }
+        let Some(slot) = AnimationDecodeSlot::acquire(bytes.len()) else {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return Ok(TexturePoll::Pending { size: None });
         };
         if map.len() >= APNG_CACHE {
             // Active decoders also own their preview entries until they finish.
-            map.retain(|_, entry| matches!(entry, Apng::Decoding | Apng::Decoded(_, _, false) | Apng::Ready(_, _, false)));
+            map.retain(|_, entry| matches!(&entry.body, Apng::Decoding | Apng::Decoded(_, _, false) | Apng::Ready(_, _, false)));
         }
         let worker_ctx = ctx.clone();
         let worker_url = url.to_string();
+        let generation = std::sync::Arc::new(());
+        let ticket = std::sync::Arc::downgrade(&generation);
         std::thread::Builder::new().spawn(move || {
-            let result = decode_animation(&bytes, |images, delays| {
-                if let Some(map) = lock_unpoisoned(&APNGS).as_mut() {
-                    map.insert(worker_url.clone(), Apng::Decoded(images.to_vec(), delays.to_vec(), false));
+            let live = || ticket.strong_count() != 0;
+            let publish = |body: Apng| {
+                let mut guard = lock_unpoisoned(&APNGS);
+                if let Some(entry) = guard.as_mut().and_then(|m| m.get_mut(&worker_url))
+                    && std::sync::Weak::ptr_eq(&ticket, &std::sync::Arc::downgrade(&entry.generation)) {
+                    entry.body = body;
                 }
-                worker_ctx.request_repaint();
+            };
+            let result = decode_animation_live(&bytes, live, |images, delays| {
+                if live() {
+                    publish(Apng::Decoded(images.to_vec(), delays.to_vec(), false));
+                    worker_ctx.request_repaint();
+                }
             });
-            if let Some(map) = lock_unpoisoned(&APNGS).as_mut() {
-                map.insert(worker_url, match result {
-                    Some((images, delays)) => Apng::Decoded(images, delays, true),
-                    None => Apng::Failed,
-                });
-            }
+            publish(match result {
+                Some((images, delays)) => Apng::Decoded(images, delays, true),
+                None => Apng::Failed,
+            });
             drop(slot);
             worker_ctx.request_repaint();
         }).map_err(|err| LoadError::Loading(err.to_string()))?;
-        map.insert(url.to_string(), Apng::Decoding);
+        map.insert(url.to_string(), AnimationEntry { generation, body: Apng::Decoding });
         return Ok(TexturePoll::Pending { size: None });
     }
-    let Some(entry) = map.get_mut(url) else {
+    let Some(AnimationEntry { body: entry, .. }) = map.get_mut(url) else {
         return Ok(TexturePoll::Pending { size: None });
     };
     if matches!(entry, Apng::Failed) {
@@ -2311,10 +2374,17 @@ mod markup_tests {
 
     #[test]
     fn animation_decoder_slots_are_bounded_and_reusable() {
-        let mut slots: Vec<_> = (0..4).map(|_| super::AnimationDecodeSlot::acquire().unwrap()).collect();
-        assert!(super::AnimationDecodeSlot::acquire().is_none());
+        let mut slots: Vec<_> = (0..4).map(|_| super::AnimationDecodeSlot::acquire(1).unwrap()).collect();
+        assert!(super::AnimationDecodeSlot::acquire(1).is_none());
         drop(slots.pop());
-        assert!(super::AnimationDecodeSlot::acquire().is_some());
+        assert!(super::AnimationDecodeSlot::acquire(1).is_some());
+        drop(slots);
+        assert!(super::AnimationDecodeSlot::acquire(super::MAX_ANIMATION_SOURCE + 1).is_none());
+        let a = super::AnimationDecodeSlot::acquire(super::MAX_ANIMATION_SOURCE).unwrap();
+        let b = super::AnimationDecodeSlot::acquire(super::MAX_ANIMATION_SOURCE).unwrap();
+        assert!(super::AnimationDecodeSlot::acquire(1).is_none());
+        drop((a, b));
+        assert!(super::AnimationDecodeSlot::acquire(1).is_some());
     }
 
     #[test]
@@ -2360,7 +2430,7 @@ mod markup_tests {
             ctx.load_texture("loop-frame", egui::ColorImage::filled([2, 2], color), egui::TextureOptions::LINEAR)
         }).collect();
         let ids: Vec<_> = textures.iter().map(|t| t.id()).collect();
-        super::APNGS.lock().unwrap().get_or_insert_with(Default::default).insert(url.into(), super::Apng::Ready(Arc::new(textures), Arc::new(vec![100, 100]), true));
+        super::APNGS.lock().unwrap().get_or_insert_with(Default::default).insert(url.into(), super::AnimationEntry { generation: Arc::new(()), body: super::Apng::Ready(Arc::new(textures), Arc::new(vec![100, 100]), true) });
         let mut seen = Vec::new();
         for time in [0.0, 0.1, 0.2, 0.3] {
             let input = egui::RawInput { time: Some(time), ..Default::default() };

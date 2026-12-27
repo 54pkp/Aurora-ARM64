@@ -453,6 +453,10 @@ const NEWS_UPDATES: &str = "home-news-updates";
 const NEWS_POPULAR: &str = "home-news-popular";
 
 impl HomeModel {
+    fn news_continuations(&self) -> impl Iterator<Item=(&'static str, &[HomeRecommendedCard], bool)> {
+        [(NEWS_UPDATES, self.updates.as_slice(), false), (NEWS_POPULAR, self.popular.as_slice(), true)]
+            .into_iter().filter(move |(_, cards, _)| self.active_tab == HomeTab::WhatsNew && !cards.is_empty())
+    }
     fn news_feed_focus(&self, id: Id) -> bool {
         id == HomeTab::WhatsNew.id() || id == news_store_id()
             || self.news.iter().any(|n| id == news_card_id(None, n))
@@ -460,7 +464,9 @@ impl HomeModel {
             || self.popular.iter().any(|c| id == Id::unique((NEWS_POPULAR, c.app_id)))
     }
     pub(crate) fn friends_panel_focus(&self, id: Id) -> bool {
-        self.friends.iter().any(|friend| id == home_friend_row_id(friend))
+        (matches!(&self.friend_activity, HomeFriendActivity::Ready(_) | HomeFriendActivity::Unavailable)
+            && self.friend_owner.is_some_and(|owner| id == Id::unique(("steam-home-refresh-activity", owner, i18n::language().steam_name()))))
+            || self.friends.iter().any(|friend| id == home_friend_row_id(friend))
             || self.friend_favorites.iter().any(|favorite| id == favorite.id())
             || matches!(&self.friend_activity, HomeFriendActivity::Ready(rows)
                 if rows.iter().any(|row| row.focus_id == id))
@@ -526,6 +532,7 @@ pub(crate) enum HomeAction {
     OpenStore,
     SelectTab(HomeTab),
     OpenNews(AppId, usize),
+    RefreshFriendActivity(SteamId, &'static str),
     OpenFriend(SteamId),
     OpenStoreApp(AppId),
     OpenDiscoveryQueue,
@@ -816,11 +823,14 @@ pub(crate) fn draw(
     } else { None };
     // The old upstream model can contain the previous slot until the end-of-
     // frame flush. No old-owner or unbound cards may be painted or activated.
-    let masked = live.as_ref().filter(|v| !v.scope_valid && (!model.news.is_empty() || model.news_loading != v.pending)).map(|v| {
-        let mut model = model.clone();
-        model.news.clear();
-        model.news_loading = v.pending;
-        model
+    let masked = live.as_ref().and_then(|v| {
+        let matches = |card: &HomeNewsCard| verified_news_gid(v, card).is_some();
+        if (!v.scope_valid && model.news_loading != v.pending) || model.news.iter().any(|card| !matches(card)) {
+            let mut projected = model.clone();
+            projected.news.retain(matches);
+            projected.news_loading = v.pending;
+            Some(projected)
+        } else { None }
     });
     let model = masked.as_ref().unwrap_or(model);
     ui.ctx().data_mut(|d| {
@@ -2049,8 +2059,7 @@ fn draw_lower_tabs(
     };
     // The in-flow tab rectangle remains the layout/anchor reference. Only its
     // visual and hit rectangle sticks; the store banner and stories still scroll.
-    let odin_news = odin_tabs && home_visuals_enabled(bp, ui) && model.active_tab == HomeTab::WhatsNew
-        && model.show_whats_new && !model.news.is_empty();
+    let odin_news = odin_tabs && home_visuals_enabled(bp, ui) && model.active_tab == HomeTab::WhatsNew;
     let rail = if let Some(css) = cal_css.filter(|_| odin_tabs) {
         NewsRail::calibrated(content_left, content_w, css)
     } else {
@@ -2180,18 +2189,14 @@ fn draw_lower_tabs(
         action = panel_action;
     }
 
-    if odin_news {
-        for (key, heading, cards, wide_art) in [
-            (NEWS_UPDATES, t!("Recently updated"), &model.updates, false),
-            (NEWS_POPULAR, t!("Popular with your friends"), &model.popular, true),
-        ] {
-            if cards.is_empty() { continue; }
-            panel_h += 24.0 * panel_s;
-            let (height, next) = news_continuation(bp, ui, rail, panel_top + panel_h,
-                feed_clip, key, &heading, cards, wide_art, panel_s);
-            panel_h += height;
-            if action.is_none() { action = next; }
-        }
+    // Each continuation has its own source; an empty news feed does not hide the shelf.
+    for (key, cards, wide_art) in model.news_continuations() {
+        let heading = if wide_art { t!("Popular with your friends") } else { t!("Recently updated") };
+        panel_h += 24.0 * panel_s;
+        let (height, next) = news_continuation(bp, ui, rail, panel_top + panel_h,
+            feed_clip, key, &heading, cards, wide_art, panel_s);
+        panel_h += height;
+        if action.is_none() { action = next; }
     }
     if sticky {
         ui.set_clip_rect(clip);
@@ -3479,7 +3484,7 @@ fn draw_home_friends(
         (0.0, None)
     };
     let (activity_h, activity_action) = draw_home_friend_activity(
-        bp, ui, left, live_top + live_h, width, clip, &model.friend_activity, scale,
+        bp, ui, left, live_top + live_h, width, clip, &model.friend_activity, model.friend_owner, scale,
     );
     (favorites_h + live_h + activity_h, favorite_action.or(live_action).or(activity_action))
 }
@@ -3548,7 +3553,7 @@ fn draw_home_friend_favorites(
 #[allow(clippy::too_many_arguments)]
 fn draw_home_friend_activity(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
-    activity: &HomeFriendActivity, s: f32,
+    activity: &HomeFriendActivity, owner: Option<SteamId>, s: f32,
 ) -> (f32, Option<HomeAction>) {
     if matches!(activity, HomeFriendActivity::Inactive) {
         return (0.0, None);
@@ -3558,6 +3563,18 @@ fn draw_home_friend_activity(
     paint::line(&p, pos2(left,heading_y), Align2::LEFT_TOP, t!("Activity"),
         w::font_medium(18.0*s), Color32::WHITE, width);
     let mut y = heading_y + 32.0 * s;
+    let mut action = None;
+    if let Some(owner) = owner.filter(|_| matches!(activity, HomeFriendActivity::Ready(_) | HomeFriendActivity::Unavailable)) {
+        let language = i18n::language().steam_name();
+        let button = Rect::from_min_size(pos2(left, y), vec2((174.0*s).min(width), 42.0*s));
+        let id = Id::unique(("steam-home-refresh-activity", owner, language));
+        let hit = bp.focus.item(ui, id, button, clip, Place::Page);
+        p.rect_filled(button, CornerRadius::ZERO, if hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
+        p.text(button.center(), Align2::CENTER_CENTER, t!("Refresh"), w::font(15.0*s), Color32::WHITE);
+        if hit.focused { bp.focus.ring_around(button, 0.0); }
+        if hit.activated && ui.is_enabled() { action = Some(HomeAction::RefreshFriendActivity(owner, language)); }
+        y += button.height() + 8.0*s;
+    }
     let note = match activity {
         HomeFriendActivity::Offline => Some(t!("Offline")),
         HomeFriendActivity::Loading => Some(t!("Loading…")),
@@ -3566,10 +3583,9 @@ fn draw_home_friend_activity(
         _ => None,
     };
     if let Some(note) = note {
-        return (y-top + paint_lower_empty_notice(&p, left, y, width, note, s), None);
+        return (y-top + paint_lower_empty_notice(&p, left, y, width, note, s), action);
     }
     let HomeFriendActivity::Ready(rows) = activity else { return (0.0, None) };
-    let mut action = None;
     let height = 62.0 * s;
     for row in rows {
         let rect = Rect::from_min_size(pos2(left,y), vec2(width,height));
@@ -7491,6 +7507,44 @@ mod tests {
     }
 
     #[test]
+    fn w12_empty_loading_or_disabled_news_does_not_hide_independent_local_shelves() {
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        model.news.clear();
+        model.updates = vec![HomeRecommendedCard { app_id: 42, title: "Local update".into(),
+            subtitle: String::new(), update_size: None, owned_play_next: true }];
+        model.popular.clear();
+        for enabled in [false, true] {
+            for loading in [false, true] {
+                model.show_whats_new = enabled;
+                model.news_loading = loading;
+                assert_eq!(model.news_continuations().map(|(key, cards, _)| (key, cards[0].app_id))
+                    .collect::<Vec<_>>(), vec![(NEWS_UPDATES, 42)]);
+            }
+        }
+        model.active_tab = HomeTab::Friends;
+        assert_eq!(model.news_continuations().count(), 0);
+    }
+
+    #[test]
+    fn w12_refresh_is_available_only_in_an_owned_refreshable_friend_scope() {
+        let mut model = sample_home_model(HomeTab::Friends);
+        let language = i18n::language().steam_name();
+        let id = Id::unique(("steam-home-refresh-activity", 30_u64, language));
+        model.friend_owner = Some(30);
+        for status in [HomeFriendActivity::Unavailable, HomeFriendActivity::Ready(Vec::new())] {
+            model.friend_activity = status;
+            assert!(model.friends_panel_focus(id));
+        }
+        for status in [HomeFriendActivity::Offline, HomeFriendActivity::Inactive, HomeFriendActivity::Loading] {
+            model.friend_activity = status;
+            assert!(!model.friends_panel_focus(id));
+        }
+        model.friend_activity = HomeFriendActivity::Unavailable;
+        model.friend_owner = Some(31);
+        assert!(!model.friends_panel_focus(id));
+    }
+
+    #[test]
     fn w197_news_continuation_preserves_band_focus_and_routes_the_live_app() {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         for (key, wide, owned) in [(NEWS_UPDATES, false, true), (NEWS_POPULAR, true, false),
@@ -8766,7 +8820,7 @@ mod tests {
                         let (_, next) = if favorite {
                             draw_home_friend_favorites(bp, ui, 10.0, 10.0, 780.0, bounds, &favorites, 1.0)
                         } else {
-                            draw_home_friend_activity(bp, ui, 10.0, 10.0, 780.0, bounds, &activity, 1.0)
+                            draw_home_friend_activity(bp, ui, 10.0, 10.0, 780.0, bounds, &activity, Some(author), 1.0)
                         };
                         action = action.or(next);
                         bp.focus.end(&[], HomeTab::Friends.id());
