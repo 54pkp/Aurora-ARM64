@@ -771,6 +771,7 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
                 row = use_wide_slider(row, WideSlider { kind, steps, enabled: sdr_editable }, fraction);
             }
         }
+        let color_group_member = display_color_group_member(&row);
         match &mut row {
             Row::Choice { key, .. } if key == "disp-brightness" => brightness.push(row),
             Row::Info { label, .. } if label == t!("Brightness") => brightness.push(row),
@@ -792,7 +793,7 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
                 // expanded detail area, not ordinary Display's main content.
                 if expanded { advanced.push(row); }
             }
-            _ if display_color_group_member(&row) => colors.push(row),
+            _ if color_group_member => colors.push(row),
             _ => advanced.push(row),
         }
     }
