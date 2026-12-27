@@ -7951,16 +7951,29 @@ mod tests {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         }];
         let idle = OskInput::default;
+        // Area's first frame establishes its size and interaction layer.
+        // A response from that sizing pass is not proof of a live hit target.
+        // Drive another genuine neutral frame, as in the existing real-touch
+        // regression; no synthetic focus, pointer hover or gate override.
+        assert!(run(&mut state, 0.9, vec![], idle()).is_empty());
         assert!(run(&mut state, 1.0, vec![], idle()).is_empty());
-        let faces = ctx.read_response(emoji_category_id(5)).unwrap().rect.center();
+        assert_eq!(state.steam_emoji_category, 0);
+        let faces = ctx.read_response(emoji_category_id(5)).expect("current visible tab").interact_rect.center();
         assert!(run(&mut state, 1.1, edge(faces, true), idle()).is_empty());
+        assert_eq!(state.emoji_pointer_nav.map(|(id, _)| id), Some(emoji_category_id(5)),
+            "a fresh primary press owns the current actual tab without selecting it");
+        assert_eq!(state.steam_emoji_category, 0);
         assert!(run(&mut state, 1.2, edge(faces, false), idle()).is_empty());
         assert_eq!(state.steam_emoji_category, 5);
+        assert!(state.emoji_pointer_nav.is_none(), "release consumes the exact navigation owner");
         assert!(run(&mut state, 1.3, vec![], idle()).is_empty());
-        let next = ctx.read_response(emoji_page_id(true)).unwrap().rect.center();
+        let next = ctx.read_response(emoji_page_id(true)).expect("current visible page arrow").interact_rect.center();
         assert!(run(&mut state, 1.4, edge(next, true), idle()).is_empty());
+        assert_eq!(state.emoji_pointer_nav.map(|(id, _)| id), Some(emoji_page_id(true)));
+        assert_eq!(state.steam_emoji_page, 0);
         assert!(run(&mut state, 1.5, edge(next, false), idle()).is_empty());
         assert_eq!(state.steam_emoji_page, 1);
+        assert!(state.emoji_pointer_nav.is_none());
         assert!(run(&mut state, 1.6, vec![], idle()).is_empty());
         let old = ctx.read_response(EMOJI_DEV.id()).unwrap().rect.center();
         assert!(run(&mut state, 1.7, edge(old, true), idle()).is_empty());
