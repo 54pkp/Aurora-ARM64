@@ -908,6 +908,8 @@ pub struct GameControllerRuntimeConfig {
     pub gyro_behavior: GyroBehaviorMode,
     pub stick_deadzone_pct: u8,
     pub trigger_curve: TriggerCurvePreset,
+    /// Per-title extended inputs; old documents retain their previous behavior.
+    pub extended_buttons_enabled: bool,
     pub back_paddles: BackPaddleBindings,
     pub r5_program: Option<crate::pads::action_layers::R5Program>,
 }
@@ -919,6 +921,7 @@ impl Default for GameControllerRuntimeConfig {
             gyro_behavior: GyroBehaviorMode::Off,
             stick_deadzone_pct: 10,
             trigger_curve: TriggerCurvePreset::Linear,
+            extended_buttons_enabled: true,
             back_paddles: BackPaddleBindings::default(),
             r5_program: None,
         }
@@ -928,8 +931,14 @@ impl Default for GameControllerRuntimeConfig {
 impl GameControllerRuntimeConfig {
     /// SDL paddle 3 (index 2) is R5; extended and legacy binding must not both fire.
     pub(crate) fn legacy_paddle_mask(&self, mut paddles: [bool; 4]) -> u16 {
+        if !self.extended_buttons_enabled { return 0; }
         if self.r5_program.is_some() { paddles[2] = false; }
         self.back_paddles.remap_buttons(paddles)
+    }
+
+    /// Disabled does not delete the program. Tick(None) cancels its live activator and delays.
+    pub(crate) fn active_r5_program(&self) -> Option<crate::pads::action_layers::R5Program> {
+        self.extended_buttons_enabled.then_some(self.r5_program).flatten()
     }
 
     /// Clamped radial stick deadzone in `0.0..=0.50`.
@@ -1197,6 +1206,39 @@ mod tests {
             press: R5Press::Long, sub: R5Button::X, main_delay_ms: 50, main_duration_ms: 100,
             delay_ms: 100, duration_ms: 250 }));
         assert_eq!(store.games[&43].r5_program, None);
+    }
+
+    #[test]
+    fn ui_w06_rear14_runtime_config_legacy_and_per_game_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game_controller_config.json");
+        let doc = r#"{"schema_version":1,"games":{"42":{"extended_buttons_enabled":false,"back_paddles":{"r5":"Y","l4":"B"},"r5_program":{}},"43":{}}}"#;
+        // Inspect only the isolated fixture, never the user's real config.
+        std::fs::write(&path, doc).unwrap();
+        let loaded = load_game_controller_configs_from_path(&path);
+        let off = loaded.games.get(&42).unwrap();
+        let original = off.clone();
+        assert!(!off.extended_buttons_enabled);
+        assert_eq!(off.back_paddles.l4, "B");
+        assert_eq!(off.legacy_paddle_mask([true; 4]), 0);
+        assert!(off.r5_program.is_some());
+        assert!(off.active_r5_program().is_none());
+        assert!(loaded.games[&43].extended_buttons_enabled);
+        assert!(!loaded.games.contains_key(&44));
+        assert_eq!(loaded.games[&43].legacy_paddle_mask([true; 4]), 0xf000);
+        let serialized = serde_json::to_vec(&loaded).unwrap();
+        let round: GameControllerRuntimeStore = serde_json::from_slice(&serialized).unwrap();
+        assert_eq!(round, loaded);
+        let mut enabled = original.clone();
+        enabled.extended_buttons_enabled = true;
+        assert_eq!(enabled.back_paddles, original.back_paddles);
+        assert_eq!(enabled.r5_program, original.r5_program);
+        assert_eq!(enabled.gyro_behavior, original.gyro_behavior);
+        assert!(enabled.active_r5_program().is_some());
+        assert_eq!(enabled.legacy_paddle_mask([false,false,true,false]), 0);
+        enabled.r5_program = None;
+        assert_eq!(enabled.legacy_paddle_mask([false,false,true,false]), 0x8000);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc);
     }
 
     #[test]

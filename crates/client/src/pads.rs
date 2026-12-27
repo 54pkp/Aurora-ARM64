@@ -1107,7 +1107,39 @@ fn apply_trigger_ergonomics(
     shaped.clamp(0.0, 1.0)
 }
 
-/// Read the physical paddle once per SDL sample for both the virtual pad and UI monitor.
+/// Carry physical samples separately from game-output samples. Gyro triggers and
+/// controller diagnostics still observe the real paddle state even when remaps are off.
+#[derive(Clone, Copy)]
+struct PaddleSample {
+    physical: [bool; 4],
+    effective: [bool; 4],
+}
+impl From<[bool; 4]> for PaddleSample {
+    fn from(physical: [bool; 4]) -> Self {
+        Self { physical, effective: physical }
+    }
+}
+impl PaddleSample {
+    fn gated(gate: &mut action_layers::ExtendedButtonsGate,
+        cfg: Option<&crate::input_config::GameControllerRuntimeConfig>, physical: [bool; 4],
+    ) -> Self {
+        Self { physical, effective: gate.sample(cfg.is_none_or(|g| g.extended_buttons_enabled), physical) }
+    }
+}
+fn runtime_configured_paddles(
+    cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    mapping: Option<reorder::PaddleMapping>, buttons: u16, mut paddles: [bool; 4],
+) -> u16 {
+    if let Some(g) = cfg {
+        if !g.extended_buttons_enabled { return buttons; }
+        // A programmed R5 owns that source; do not emit the additional reorder
+        // mapping alongside the program, even if a legacy profile is installed.
+        if g.active_r5_program().is_some() { paddles[2] = false; }
+    }
+    apply_configured_paddles(mapping, buttons, paddles)
+}
+
+/// Read one gated paddle sample per SDL tick for both virtual pad and UI monitor.
 fn r5_sample(
     state: &mut action_layers::R5Runtime,
     app: u32,
@@ -1120,10 +1152,21 @@ fn r5_sample(
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_millis() as u64;
+    r5_sample_at(state, app, cfg, paddles, buttons, elapsed)
+}
+
+fn r5_sample_at(
+    state: &mut action_layers::R5Runtime,
+    app: u32,
+    cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    paddles: [bool; 4],
+    buttons: u16,
+    elapsed: u64,
+) -> u16 {
     state.tick(
         app,
         cfg.map_or(0, |g| g.active_action_set),
-        cfg.and_then(|g| g.r5_program),
+        cfg.and_then(|g| g.active_r5_program()),
         paddles[2],
         buttons,
         elapsed,
@@ -1137,7 +1180,7 @@ fn build_live_input_runtime(
     buttons: u16,
     misc: bool,
     touchpad: bool,
-    paddles: [bool; 4],
+    paddles: impl Into<PaddleSample>,
     raw_lx: f32,
     raw_ly: f32,
     raw_rx: f32,
@@ -1155,10 +1198,13 @@ fn build_live_input_runtime(
 ) -> LiveInput {
     let c = cal.clamped();
     let raw_buttons = buttons;
-    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(paddles));
+    let sample = paddles.into();
+    let paddles = sample.physical;
+    let effective = sample.effective;
+    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(effective));
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
-    let mapped_buttons = apply_configured_paddles(paddle_mapping, mapped_buttons, paddles);
+    let mapped_buttons = runtime_configured_paddles(game_cfg, paddle_mapping, mapped_buttons, effective);
     let game_dz = game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32);
     let game_trig = game_cfg.map(|g| g.trigger_curve);
     let (lx, ly) = apply_stick_ergonomics(raw_lx, raw_ly, c.left_deadzone, ergo.left_stick, game_dz);
@@ -1265,7 +1311,7 @@ impl GyroPadFrame {
 #[allow(clippy::too_many_arguments)]
 fn build_virtual_pad_state(
     buttons: u16,
-    paddles: [bool; 4],
+    paddles: impl Into<PaddleSample>,
     sticks: [i16; 4],
     triggers: [i16; 2],
     cal: &PadCalibration,
@@ -1275,10 +1321,13 @@ fn build_virtual_pad_state(
     gyro_frame: Option<GyroPadFrame>,
 ) -> crate::vpad::VirtualPadState {
     let c = cal.clamped();
-    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(paddles));
+    let sample = paddles.into();
+    let paddles = sample.physical;
+    let effective = sample.effective;
+    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(effective));
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
-    let mapped_buttons = apply_configured_paddles(paddle_mapping, mapped_buttons, paddles);
+    let mapped_buttons = runtime_configured_paddles(game_cfg, paddle_mapping, mapped_buttons, effective);
     let game_dz = game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32);
     let game_trig = game_cfg.map(|g| g.trigger_curve);
     let raw_lx = (sticks[0] as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -2292,6 +2341,7 @@ mod platform {
 
     struct OpenPad {
         r5: super::action_layers::R5Runtime,
+        extended_gate: super::action_layers::ExtendedButtonsGate,
         id: u32,
         gp: Gp,
         name: String,
@@ -2503,6 +2553,7 @@ mod platform {
                     let conn_id = super::with_hardware_token(format!("sdl-{id}"), sdl_dyn::serial(sdl, gp).as_deref());
                     pads.push(OpenPad {
                         r5: Default::default(),
+                        extended_gate: Default::default(),
                         id,
                         gp,
                         name,
@@ -2559,7 +2610,8 @@ mod platform {
                 }
                 let pad_cal = cfg.calibration_for(&o.cal_key);
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
-                let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles, buttons);
+                let paddles = super::PaddleSample::gated(&mut o.extended_gate, game_cfg.as_ref(), paddles);
+                let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles.effective, buttons);
                 let lx_f = sticks[0] as f32 / 32767.0;
                 let ly_f = sticks[1] as f32 / 32767.0;
                 let rx_f = sticks[2] as f32 / 32767.0;
@@ -2569,7 +2621,7 @@ mod platform {
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
                 launcher_pads.push(build_launcher_sample(
                     o.id,
-                    super::apply_configured_paddles(paddle_mapping, buttons, paddles),
+                    super::runtime_configured_paddles(game_cfg.as_ref(), paddle_mapping, buttons, paddles.effective),
                     misc,
                     lx_f,
                     ly_f,
@@ -2599,7 +2651,7 @@ mod platform {
                     let mut st = State {
                         packet: 0,
                         buttons: vstate.buttons,
-                        paddles: paddles.iter().enumerate().fold(0, |mask, (i, down)| mask | (u8::from(*down) << i)),
+                        paddles: paddles.effective.iter().enumerate().fold(0, |mask, (i, down)| mask | (u8::from(*down) << i)),
                         lx: vstate.lx,
                         ly: vstate.ly,
                         rx: vstate.rx,
@@ -3321,6 +3373,7 @@ mod platform {
 
     struct SdlPad {
         r5: super::action_layers::R5Runtime,
+        extended_gate: super::action_layers::ExtendedButtonsGate,
         id: u32,
         // SDL may recycle its ID after the subsystem is reinitialized.
         launcher_id: u32,
@@ -3868,6 +3921,7 @@ mod platform {
                     let conn_id = super::with_hardware_token(sdl_connection_id(id, launcher_id), hardware.as_deref());
                     pads.push(SdlPad {
                         r5: Default::default(),
+                        extended_gate: Default::default(),
                         id,
                         launcher_id,
                         gp,
@@ -3962,7 +4016,8 @@ mod platform {
                 }
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
                 let paddles = pair.paddles(o.kernel_input.as_deref(), paddles);
-                let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles, buttons);
+                let paddles = super::PaddleSample::gated(&mut o.extended_gate, game_cfg.as_ref(), paddles);
+                let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles.effective, buttons);
                 let lx_f = (sticks[0] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let ly_f = (sticks[1] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let rx_f = (sticks[2] as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -3972,7 +4027,7 @@ mod platform {
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
                 launcher_pads.push(build_launcher_sample(
                     o.launcher_id,
-                    super::apply_configured_paddles(paddle_mapping, buttons, paddles),
+                    super::runtime_configured_paddles(game_cfg.as_ref(), paddle_mapping, buttons, paddles.effective),
                     misc,
                     lx_f,
                     ly_f,
@@ -4824,6 +4879,7 @@ mod platform {
         let mut ff_capable: HashSet<PathBuf> = HashSet::new();
         let mut nodes: Vec<(SysfsPad, OpenNode)> = Vec::new();
         let mut pad_keys: HashMap<u32, (String, String)> = HashMap::new();
+        let mut extended_gates: HashMap<u32, super::action_layers::ExtendedButtonsGate> = HashMap::new();
         let mut pollfds: Vec<libc::pollfd> = Vec::new();
         let mut poll_node_indices: Vec<usize> = Vec::new();
         let uevent = UeventMonitor::open();
@@ -4902,6 +4958,7 @@ mod platform {
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
+            extended_gates.retain(|id, _| nodes.iter().any(|(pad, _)| pad.launcher_id == *id));
             for (idx, (pad, node)) in nodes.iter_mut().enumerate() {
                 let backend = match node {
                     OpenNode::Evdev { .. } => "evdev",
@@ -4927,14 +4984,16 @@ mod platform {
                         evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high, pulse_stamp);
                     }
                 }
-                let mut paddles = [false; 4];
+                let mut paddles = super::PaddleSample::from([false; 4]);
                 if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
-                    if ui_on || paddle_mapping.is_some() {
-                        paddles = pair.paddles(pad.kernel_path.as_deref(), raw.paddles);
-                    }
+                    // Always observe the actual release, including during an OFF period
+                    // with UI closed and no reorder mapping. Do not synthesize neutral.
+                    let physical = pair.paddles(pad.kernel_path.as_deref(), raw.paddles);
+                    paddles = super::PaddleSample::gated(extended_gates.entry(pad.launcher_id).or_default(),
+                        game_cfg.as_ref(), physical);
                     launcher_pads.push(build_launcher_sample(
                         pad.launcher_id,
-                        super::apply_configured_paddles(paddle_mapping, raw.buttons, paddles),
+                        super::runtime_configured_paddles(game_cfg.as_ref(), paddle_mapping, raw.buttons, paddles.effective),
                         raw.misc,
                         raw.lx,
                         raw.ly,
@@ -5744,6 +5803,7 @@ mod tests {
         };
         let game_cfg = crate::input_config::GameControllerRuntimeConfig {
             active_action_set: 0,
+            extended_buttons_enabled: true,
             r5_program: None,
             gyro_behavior: crate::input_config::GyroBehaviorMode::Off,
             stick_deadzone_pct: 15,
@@ -5801,6 +5861,92 @@ mod tests {
         assert!(vstate.lx > vstate.rx && vstate.rx > 0);
         assert_eq!(vstate.lt, 255);
         assert_eq!(vstate.rt, 0);
+    }
+
+    #[test]
+    fn ui_w06_rear14_sdl_game_output_off_keeps_gyro_physical_inputs_and_other_buttons() {
+        use crate::input_config::GameControllerRuntimeConfig;
+        use reorder::{PaddleAction as A, PaddleMapping};
+        let mut cfg = GameControllerRuntimeConfig::default();
+        let mapping = Some(PaddleMapping::new(A::B, A::Unbound, A::A, A::Lb));
+        let raw = 0x40; // physical L3
+        let cal = PadCalibration::default();
+        let ergo = haptics::ControllerErgonomicsProfile::default();
+        let mut gate = action_layers::ExtendedButtonsGate::default();
+        cfg.extended_buttons_enabled = false;
+        let sample = PaddleSample::gated(&mut gate, Some(&cfg), [true; 4]);
+        let live = build_live_input_runtime(raw,false,false,sample,0.,0.,0.,0.,0.,0.,[0.;3],[0.;3],false,
+            &cal,&ergo,Default::default(),Some(&cfg),mapping);
+        assert_eq!(live.buttons, raw);
+        assert_eq!(live.paddles, [true; 4]); // raw diagnostic/gyro trigger, not an emitted remap
+        assert_eq!(build_virtual_pad_state(raw,sample,[0;4],[0;2],&cal,&ergo,Some(&cfg),mapping,None).buttons, raw);
+        cfg.extended_buttons_enabled = true;
+        cfg.r5_program = Some(Default::default());
+        let held = PaddleSample::gated(&mut gate, Some(&cfg), [true; 4]);
+        assert_eq!(held.effective, [false; 4]);
+        let _ = PaddleSample::gated(&mut gate, Some(&cfg), [false; 4]);
+        let fresh = PaddleSample::gated(&mut gate, Some(&cfg), [false,false,true,false]);
+        // Both legacy R5 and the global reorder R5 must yield to the active program.
+        assert_eq!(build_virtual_pad_state(raw,fresh,[0;4],[0;2],&cal,&ergo,Some(&cfg),mapping,None).buttons, raw);
+        cfg.r5_program = None;
+        assert_ne!(build_virtual_pad_state(raw,fresh,[0;4],[0;2],&cal,&ergo,Some(&cfg),mapping,None).buttons, raw);
+        assert_eq!(build_virtual_pad_state(raw,[false,false,true,false],[0;4],[0;2],&cal,&ergo,None,mapping,None).buttons, raw|A::A.xinput_bit());
+    }
+
+    #[test]
+    fn ui_w06_rear14_r5_disable_cancels_release_delay_and_waits_for_actual_rearm() {
+        use crate::input_config::GameControllerRuntimeConfig;
+        use action_layers::{R5Button, R5Press, R5Program, R5Runtime};
+        let mut cfg = GameControllerRuntimeConfig { r5_program: Some(R5Program {
+            press: R5Press::Release, main: R5Button::A, sub: R5Button::X,
+            delay_ms: 100, duration_ms: 200, ..Default::default()
+        }), ..Default::default() };
+        let mut rt = R5Runtime::default();
+        let mut gate = action_layers::ExtendedButtonsGate::default();
+        let mut tick = |app, cfg: &GameControllerRuntimeConfig, down, time| {
+            let p = PaddleSample::gated(&mut gate, Some(cfg), [false,false,down,false]);
+            r5_sample_at(&mut rt, app, Some(cfg), p.effective, 0, time)
+        };
+        assert_eq!(tick(42,&cfg,false,0),0);
+        assert_eq!(tick(42,&cfg,true,10),0);
+        assert_eq!(tick(42,&cfg,false,20),0x1000); // delay pending
+        cfg.extended_buttons_enabled = false;
+        assert_eq!(tick(42,&cfg,true,50),0);
+        assert_eq!(tick(42,&cfg,true,120),0);
+        cfg.extended_buttons_enabled = true;
+        assert_eq!(tick(43,&cfg,true,130),0);
+        assert_eq!(tick(43,&cfg,false,140),0); // held from OFF cannot trigger release
+        assert_eq!(tick(43,&cfg,false,220),0); // no stale helper
+        assert_eq!(tick(43,&cfg,true,230),0);
+        assert_eq!(tick(43,&cfg,false,240),0x1000);
+        assert_eq!(tick(43,&cfg,false,340),0x4000);
+    }
+
+    #[test]
+    fn ui_w06_rear14_r5_held_program_releases_immediately_and_no_config_does_not_inherit() {
+        use crate::input_config::GameControllerRuntimeConfig;
+        use action_layers::{R5Button, R5Program, R5Runtime};
+        let mut cfg = GameControllerRuntimeConfig {
+            r5_program: Some(R5Program { main: R5Button::A, sub: R5Button::X,
+                delay_ms: 100, duration_ms: 200, ..Default::default() }),
+            ..Default::default()
+        };
+        let mut rt = R5Runtime::default();
+        let mut gate = action_layers::ExtendedButtonsGate::default();
+        let mut tick = |app, cfg: Option<&GameControllerRuntimeConfig>, down, time| {
+            let p = PaddleSample::gated(&mut gate, cfg, [false,false,down,false]);
+            r5_sample_at(&mut rt, app, cfg, p.effective, 0, time)
+        };
+        assert_eq!(tick(42,Some(&cfg),false,0),0);
+        assert_eq!(tick(42,Some(&cfg),true,10),0x1000);
+        assert_eq!(tick(42,Some(&cfg),true,110),0x5000);
+        cfg.extended_buttons_enabled = false;
+        assert_eq!(tick(42,Some(&cfg),true,111),0);
+        assert_eq!(tick(0,None,true,112),0);
+        cfg.extended_buttons_enabled = true;
+        assert_eq!(tick(42,Some(&cfg),true,113),0);
+        assert_eq!(tick(42,Some(&cfg),false,114),0);
+        assert_eq!(tick(42,Some(&cfg),true,115),0x1000);
     }
 
     #[test]

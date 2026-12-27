@@ -355,6 +355,33 @@ impl R5Program {
     }
 }
 
+/// A per-device neutral barrier for extended-button preference changes.
+/// The default preserves the legacy behavior, including no per-game config.
+/// Turning off releases extended outputs immediately. When enabled again or a new game
+/// becomes active, held paddles stay blocked independently until actual release.
+#[derive(Default)]
+pub(crate) struct ExtendedButtonsGate {
+    disabled: bool,
+    waiting_release: [bool; 4],
+}
+impl ExtendedButtonsGate {
+    pub(crate) fn sample(&mut self, enabled: bool, physical: [bool; 4]) -> [bool; 4] {
+        if !enabled {
+            self.disabled = true;
+            self.waiting_release = physical;
+            return [false; 4];
+        }
+        if self.disabled {
+            self.disabled = false;
+            self.waiting_release = physical;
+        }
+        std::array::from_fn(|i| {
+            self.waiting_release[i] &= physical[i];
+            physical[i] && !self.waiting_release[i]
+        })
+    }
+}
+
 /// One state machine per SDL device. App, action set and config changes discard pending
 /// commands; a held paddle must return to neutral after a change or reconnect.
 #[derive(Default)]
@@ -899,6 +926,20 @@ mod tests {
 
     fn actions(list: &[&str]) -> BTreeSet<ActionId> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn ui_w06_rear14_gate_requires_independent_neutral_after_off_and_scope_change() {
+        let mut gate = ExtendedButtonsGate::default();
+        assert_eq!(gate.sample(true, [true; 4]), [true; 4]); // true/legacy/no config
+        assert_eq!(gate.sample(false, [true; 4]), [false; 4]);
+        assert_eq!(gate.sample(false, [true, false, true, false]), [false; 4]);
+        // A new game (or no config) is enabled, but the old hold is not a new press.
+        assert_eq!(gate.sample(true, [true, false, true, true]), [false; 4]);
+        assert_eq!(gate.sample(true, [true, true, false, true]), [false, true, false, false]);
+        assert_eq!(gate.sample(true, [true, true, true, false]), [false, true, true, false]);
+        assert_eq!(gate.sample(true, [false; 4]), [false; 4]);
+        assert_eq!(gate.sample(true, [true; 4]), [true; 4]);
     }
 
     #[test]
