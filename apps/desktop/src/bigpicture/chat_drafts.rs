@@ -2,8 +2,10 @@
 //! AURORA_SAVE_CHAT_DRAFTS=1 enables user-private, local plaintext recovery
 //! of unsent text. Never persist commands, confirmations, credentials or VDF.
 use super::{ChatTarget, SteamId};
+use client::chat_delivery::{Receipt, Status as SendStatus, Target as ReceiptTarget};
 
 const PARKED: usize = 16;
+const MAX_UNRESOLVED_SENDS: usize = 16;
 const MAX_DRAFT_CHARS: usize = 4096;
 
 fn is_disallowed_control(ch: char) -> bool {
@@ -69,16 +71,17 @@ struct DraftDisk {
     dir: std::path::PathBuf,
     generation: u64,
     seen: String,
+    read_failed: bool,
     checked: Option<std::time::Instant>,
 }
 
 impl DraftDisk {
-    fn for_owner(owner: SteamId) -> Option<Self> {
+    fn for_owner(owner: SteamId) -> std::io::Result<Option<Self>> {
         if cfg!(test) || owner == 0 || std::env::var_os("AURORA_SAVE_CHAT_DRAFTS").as_deref()
             != Some(std::ffi::OsStr::new("1")) {
-            return None;
+            return Ok(None);
         }
-        Self::at(&client::store::config_dir(), owner).ok()
+        Self::at(&client::store::config_dir(), owner).map(Some)
     }
 
     fn at(base: &std::path::Path, owner: SteamId) -> std::io::Result<Self> {
@@ -106,7 +109,7 @@ impl DraftDisk {
             }
         }
         let generation = Self::current_generation(&dir)?;
-        Ok(Self { dir, generation, seen: String::new(), checked: None })
+        Ok(Self { dir, generation, seen: String::new(), read_failed: false, checked: None })
     }
 
     // Generation zero keeps the previous opt-in recovery format. Switching
@@ -176,13 +179,30 @@ impl DraftDisk {
 
     fn open(&mut self, target: ChatTarget) -> String {
         self.checked = None;
-        self.seen = self.read(target).unwrap_or_default();
+        match self.read(target) {
+            Ok(text) => {
+                self.read_failed = false;
+                self.seen = text;
+            }
+            Err(_) => {
+                // An unreadable checkpoint cannot be treated as missing/empty
+                // for a later compare-and-swap.
+                self.read_failed = true;
+                self.seen.clear();
+            }
+        }
         self.seen.clone()
     }
 
     fn checkpoint(&mut self, target: ChatTarget, text: &str, force: bool) -> std::io::Result<()> {
         use std::io::Write as _;
-        if self.seen == text { return Ok(()); }
+        if self.read_failed { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+        if self.seen == text {
+            if force && has_visible_content(text) && self.read(target)? != text {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            return Ok(());
+        }
         if !force && self.checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
             return Ok(());
         }
@@ -219,6 +239,29 @@ struct DraftKey {
     target: ChatTarget,
 }
 
+fn receipt_target(target: ChatTarget) -> ReceiptTarget {
+    match target {
+        ChatTarget::Friend(friend) => ReceiptTarget::Friend(friend),
+        ChatTarget::Group(group, room) => ReceiptTarget::Group { group, room },
+    }
+}
+
+struct TrackedSend {
+    key: DraftKey,
+    id: u64,
+    original: String,
+    status: SendStatus,
+    receipt: Option<Receipt>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DraftProblem {
+    Capacity,
+    CheckpointConflict,
+    CheckpointUnavailable,
+    TooManyUnconfirmed,
+}
+
 #[derive(Default)]
 pub(super) struct Drafts {
     owner: SteamId,
@@ -231,7 +274,14 @@ pub(super) struct Drafts {
     // A local queue rejection belongs to the editable draft, never to a
     // different room or to a later sign-in. No extra text snapshot is kept.
     rejected: bool,
-    saved: Vec<(DraftKey, String, bool, Option<String>)>,
+    saved: Vec<(DraftKey, String, bool, Option<String>, Option<DraftProblem>)>,
+    tracked: Vec<TrackedSend>,
+    wake: Option<egui::Context>,
+    navigation_blocked: bool,
+    draft_limit_reached: bool,
+    send_limit_reached: bool,
+    recovery_unavailable: bool,
+    checkpoint_problem: Option<DraftProblem>,
     // No editor is shown for a missing room. Keep its committed draft
     // separate from the physical input buffer until the room returns.
     suspended: Option<(String, usize)>,
@@ -259,9 +309,19 @@ impl Drafts {
         if switched && self.disk.as_ref().is_some_and(|disk| disk.retire().is_err()) {
             blocked_recovery.insert(self.owner);
         }
-        let disk = if blocked_recovery.contains(&owner) { None } else { DraftDisk::for_owner(owner) };
+        for entry in &self.tracked {
+            if let Some(receipt) = &entry.receipt { receipt.disconnect(); }
+        }
+        let (disk, recovery_unavailable) = if blocked_recovery.contains(&owner) {
+            (None, true)
+        } else {
+            match DraftDisk::for_owner(owner) {
+                Ok(disk) => (disk, false),
+                Err(_) => (None, true),
+            }
+        };
         *self = Self {
-            owner, disk, blocked_recovery,
+            owner, disk, blocked_recovery, recovery_unavailable,
             ..Self::default()
         };
         switched
@@ -270,8 +330,121 @@ impl Drafts {
     fn checkpoint(&mut self, force: bool) {
         if let (Some(disk), Some(target)) = (self.disk.as_mut(), self.target) {
             let text = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
-            let _ = disk.checkpoint(target, text, force);
+            match disk.checkpoint(target, text, force) {
+                Ok(()) if disk.seen == text || (!has_visible_content(text) && disk.seen.is_empty()) => {
+                    self.checkpoint_problem = None;
+                }
+                Ok(()) => {} // Throttled, not a successful new checkpoint.
+                Err(err) => {
+                    self.checkpoint_problem = Some(if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        DraftProblem::CheckpointConflict
+                    } else {
+                        DraftProblem::CheckpointUnavailable
+                    });
+                }
+            }
         }
+    }
+
+    pub(super) fn set_send_wake(&mut self, ctx: &egui::Context) {
+        self.wake = Some(ctx.clone());
+    }
+
+    fn refresh_receipts(&mut self, disconnected: bool) {
+        for entry in &mut self.tracked {
+            if let Some(receipt) = entry.receipt.as_ref() {
+                if disconnected { receipt.disconnect(); }
+                entry.status = receipt.status();
+                if entry.status != SendStatus::Pending { entry.receipt = None; }
+                if entry.status == SendStatus::Accepted {
+                    // Never retain or expose accepted text as a retryable draft.
+                    entry.original = String::new();
+                }
+            }
+        }
+        let mut accepted_count = 0;
+        self.tracked.reverse();
+        self.tracked.retain(|entry| {
+            if entry.status != SendStatus::Accepted { return true; }
+            accepted_count += 1;
+            accepted_count <= PARKED
+        });
+        self.tracked.reverse();
+        if self.tracked.iter().filter(|e| e.status != SendStatus::Accepted).count() < MAX_UNRESOLVED_SENDS {
+            self.send_limit_reached = false;
+        }
+    }
+
+    pub(super) fn delivery_status(&mut self, target: ChatTarget, online: bool) -> Option<SendStatus> {
+        self.refresh_receipts(!online);
+        if self.owner == 0 || self.target != Some(target) {
+            return None;
+        }
+        let key = self.key(target);
+        let entries = || self.tracked.iter().filter(|entry| entry.key == key);
+        if entries().any(|entry| entry.status == SendStatus::Unconfirmed) {
+            Some(SendStatus::Unconfirmed)
+        } else if entries().any(|entry| entry.status == SendStatus::Pending) {
+            Some(SendStatus::Pending)
+        } else {
+            entries().last().map(|entry| entry.status)
+        }
+    }
+
+    pub(super) fn restore_offer(&self, target: ChatTarget) -> Option<(u64, bool)> {
+        if self.owner == 0 || self.target != Some(target) {
+            return None;
+        }
+        let key = self.key(target);
+        self.tracked.iter().find(|entry| entry.key == key && entry.status == SendStatus::Unconfirmed
+            && has_visible_content(&entry.original)).map(|entry| (
+            entry.id,
+            self.text.is_empty() && self.suspended.is_none() && !self.system_preedit && !self.navigation_blocked,
+        ))
+    }
+
+    pub(super) fn restore_unconfirmed(&mut self, owner: SteamId, target: ChatTarget, id: u64) -> bool {
+        if self.owner != owner || self.restore_offer(target) != Some((id, true)) {
+            return false;
+        }
+        let key = self.key(target);
+        let Some(index) = self.tracked.iter().position(|entry| entry.key == key && entry.id == id
+            && entry.status == SendStatus::Unconfirmed) else { return false };
+        // This is a local edit only; old Enter/release events cannot confirm it.
+        self.cancel_confirmation();
+        self.text = self.tracked.remove(index).original;
+        self.rejected = false;
+        self.checkpoint(true);
+        self.refresh_receipts(false);
+        true
+    }
+
+    pub(super) fn draft_problem(&self, visible_target: ChatTarget) -> Option<DraftProblem> {
+        if self.owner == 0 { return None; }
+        if self.draft_limit_reached { return Some(DraftProblem::Capacity); }
+        if self.target != Some(visible_target) { return None; }
+        let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
+        if self.saved.len() >= PARKED && has_visible_content(current) {
+            return Some(DraftProblem::Capacity);
+        }
+        if self.send_limit_reached { return Some(DraftProblem::TooManyUnconfirmed); }
+        self.checkpoint_problem.or(self.recovery_unavailable.then_some(DraftProblem::CheckpointUnavailable))
+    }
+
+    /// The close owner must ask before throwing away unresolved local text.
+    /// Do not persist or reissue receipts to make a close succeed.
+    pub(super) fn exit_blocked(&mut self) -> bool {
+        self.refresh_receipts(false);
+        if !self.system_preedit { self.checkpoint(true); }
+        let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
+        let current_unsaved = has_visible_content(current) && (self.system_preedit
+            || self.checkpoint_problem.is_some()
+            || self.disk.as_ref().is_none_or(|disk| disk.read_failed || disk.seen != current));
+        current_unsaved
+            || self.saved.iter().any(|(_, text, _, expected, problem)| {
+                has_visible_content(text) && (problem.is_some() || expected.as_ref() != Some(text))
+            })
+            || self.tracked.iter().any(|entry| entry.status != SendStatus::Accepted)
     }
 
     pub(super) fn cancel_confirmation(&mut self) {
@@ -286,7 +459,8 @@ impl Drafts {
     // Physical edits run before painting. The first unavailable frame must
     // not modify or copy the draft that belonged to the previous view.
     pub(super) fn accepts_editor_input(&self, state: &client::State) -> bool {
-        self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none() && match self.target {
+        self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none()
+            && !self.navigation_blocked && match self.target {
             Some(ChatTarget::Group(group, room)) => state.chat_groups.get(&group)
                 .and_then(|g| g.channel(room)).is_some_and(|ch| !ch.voice_allowed),
             Some(ChatTarget::Friend(_)) => true,
@@ -315,9 +489,29 @@ impl Drafts {
         Some(caret.min(self.text.chars().count()))
     }
 
-    /// Run before processing input and on every navigation, even Back.
-    /// A confirmation can never survive a frame or a trip away and back.
+    /// Compatibility for callers that already selected a page. A refused
+    /// selection preserves the old scope and blocks input until it is revisited.
     pub(super) fn select(&mut self, next: Option<ChatTarget>) {
+        if !self.try_select(next) {
+            self.navigation_blocked = true;
+            let caret = self.text.chars().count();
+            self.suspend(caret);
+        }
+    }
+
+    pub(super) fn observe_visible_target(&mut self, target: ChatTarget) -> bool {
+        // A compatibility caller may have already changed the page when
+        // parking was denied. Input is safe again only on the old owner/target.
+        let current = self.target == Some(target);
+        if current {
+            self.navigation_blocked = false;
+        }
+        current
+    }
+
+    /// Call before committing navigation. False leaves the text and page
+    /// scope in place; the caller must not publish the destination.
+    pub(super) fn try_select(&mut self, next: Option<ChatTarget>) -> bool {
         self.cancel_confirmation();
         if self.owner == 0 {
             self.target = None;
@@ -326,42 +520,65 @@ impl Drafts {
             self.saved.clear();
             self.suspended = None;
             self.system_preedit = false;
-            return;
+            return true;
         }
         if next == self.target {
-            return;
+            self.navigation_blocked = false;
+            return true;
         }
+        let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
+        let will_unpark = next.is_some_and(|dest| self.saved.iter().any(|(key, ..)| *key == self.key(dest)));
+        if self.target.is_some() && has_visible_content(current)
+            && self.saved.len().saturating_sub(if will_unpark { 1 } else { 0 }) >= PARKED
+        {
+            self.draft_limit_reached = true;
+            return false;
+        }
+        self.navigation_blocked = false;
+        self.draft_limit_reached = false;
+        self.send_limit_reached = false;
         let _ = self.resume();
         self.system_preedit = false;
         self.checkpoint(true);
-        let prior_seen = self.disk.as_ref().map(|disk| disk.seen.clone());
+        let prior_seen = self.disk.as_ref().filter(|disk| !disk.read_failed).map(|disk| disk.seen.clone());
+        let prior_problem = self.checkpoint_problem.take();
         let recovered = next.and_then(|target| self.disk.as_mut().map(|disk| disk.open(target)));
-        let (restored, rejected) = next.and_then(|target| {
+        let load_problem = self.disk.as_ref().is_some_and(|disk| disk.read_failed)
+            .then_some(DraftProblem::CheckpointUnavailable);
+        let (restored, rejected, problem) = next.and_then(|target| {
             let scope = self.key(target);
             let index = self.saved.iter().position(|(key, ..)| *key == scope)?;
-            let (_, mut text, rejected, expected) = self.saved.remove(index);
+            let (_, mut text, rejected, expected, problem) = self.saved.remove(index);
             sanitize_in_place(&mut text);
             if let (Some(expected), Some(disk)) = (expected, self.disk.as_mut()) {
-                if expected == text && !rejected {
+                if !disk.read_failed && expected == text && !rejected && problem.is_none() {
                     // An unchanged parked copy must not replace another surface's edit.
-                    return Some((disk.seen.clone(), false));
+                    return Some((disk.seen.clone(), false, None));
+                }
+                if !disk.read_failed && disk.seen != expected {
+                    // Keep the divergent text, but preserve its original CAS
+                    // expectation. Never overwrite the other window's draft.
+                    disk.seen = expected;
+                    return Some((text, rejected, Some(DraftProblem::CheckpointConflict)));
                 }
                 disk.seen = expected;
+            } else if problem.is_some() {
+                // No readable old checkpoint can authorize an overwrite.
+                if let Some(disk) = self.disk.as_mut() { disk.read_failed = true; }
             }
-            Some((text, rejected))
-        }).unwrap_or_else(|| (recovered.unwrap_or_default(), false));
+            Some((text, rejected, problem.or(load_problem)))
+        }).unwrap_or_else(|| (recovered.unwrap_or_default(), false, load_problem));
         let mut old = std::mem::replace(&mut self.text, restored);
         let was_rejected = std::mem::replace(&mut self.rejected, rejected);
         sanitize_in_place(&mut old);
         if let Some(key) = self.target
             && has_visible_content(&old)
         {
-            if self.saved.len() == PARKED {
-                self.saved.remove(0);
-            }
-            self.saved.push((self.key(key), old, was_rejected, prior_seen));
+            self.saved.push((self.key(key), old, was_rejected, prior_seen, prior_problem));
         }
         self.target = next;
+        self.checkpoint_problem = problem;
+        true
     }
 
     pub(super) fn has(&self, target: ChatTarget) -> bool {
@@ -390,10 +607,19 @@ impl Drafts {
     /// Neither may consume a draft while the session is disconnected.
     pub(super) fn render_connected(&mut self, target: ChatTarget, online: bool) {
         self.offline = !online;
+        self.refresh_receipts(!online);
+        self.observe_visible_target(target);
+        if self.navigation_blocked || self.target != Some(target) {
+            self.cancel_confirmation();
+            return;
+        }
         if self.suspended.is_none() {
             sanitize_in_place(&mut self.text);
         }
         if !self.system_preedit { self.checkpoint(false); }
+        if !has_visible_content(&self.text) && self.suspended.is_none() {
+            self.draft_limit_reached = false;
+        }
         if self.rejected && self.suspended.is_none() && !has_visible_content(&self.text) {
             self.rejected = false;
         }
@@ -405,7 +631,13 @@ impl Drafts {
     }
 
     pub(super) fn request(&mut self, target: ChatTarget) {
-        if !self.offline && self.owner != 0 && self.target == Some(target) && self.suspended.is_none() && self.pending.is_none() {
+        if !self.offline && self.owner != 0 && self.target == Some(target)
+            && self.suspended.is_none() && self.pending.is_none() && !self.navigation_blocked {
+            self.refresh_receipts(false);
+            if self.tracked.iter().filter(|entry| entry.status != SendStatus::Accepted).count() >= MAX_UNRESOLVED_SENDS {
+                self.send_limit_reached = true;
+                return;
+            }
             sanitize_in_place(&mut self.text);
             if has_visible_content(&self.text) {
                 self.pending = Some((self.key(target), self.text.clone()));
@@ -417,15 +649,24 @@ impl Drafts {
         &mut self, owner: SteamId, target: ChatTarget, unblocked: bool, composing: bool, client: &client::Client,
     ) -> bool {
         let Some((command, original)) = self.take_send(owner, target, unblocked, composing) else { return false };
-        // An accepted enqueue has no delivery guarantee. Any later RPC
-        // uncertainty is already handled by Event::ChatTextUnconfirmed.
-        let queued = client.queue_chat_text(owner, command);
-        self.rejected = !queued;
-        if !queued {
+        let wake = self.wake.clone();
+        let receipt = client.send_chat_tracked(owner, command, move || {
+            if let Some(ctx) = &wake { ctx.request_repaint(); }
+        });
+        let admitted = receipt.admitted() && receipt.matches(owner, receipt_target(target));
+        self.rejected = !admitted;
+        if admitted {
+            self.tracked.push(TrackedSend {
+                key: self.key(target), id: receipt.attempt_id(), original,
+                status: SendStatus::Pending, receipt: Some(receipt),
+            });
+            self.refresh_receipts(false);
+        } else {
+            // A closed or unsupported local queue never consumed this draft.
             self.text = original;
         }
         self.checkpoint(true);
-        queued
+        admitted
     }
 
     /// Pair the command with the exact editable draft for a rejected queue.
@@ -439,7 +680,7 @@ impl Drafts {
     ) -> Option<(client::Command, String)> {
         let (confirmed_target, confirmed_text) = self.pending.take()?;
         let scope = DraftKey { owner, target };
-        if self.offline || confirmed_target != scope
+        if self.offline || self.navigation_blocked || confirmed_target != scope
             || confirmed_text != self.text
             || self.system_preedit
             || self.suspended.is_some()
@@ -720,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn only_fresh_manual_confirmation_can_clear_queue_rejection() {
+    fn untracked_custom_transport_cannot_clear_queue_rejection_or_send() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
         let closed = client::Client::from_sender(tx);
@@ -736,9 +977,9 @@ mod tests {
         assert!(d.not_sent(target));
         assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
         d.request(target);
-        assert!(d.queue_send(1, target, true, false, &local));
-        assert!(!d.not_sent(target) && d.text.is_empty());
-        assert!(matches!(rx.try_recv(), Ok(client::Command::SendMessage { to: 2, text }) if text == "你好 A"));
+        assert!(!d.queue_send(1, target, true, false, &local));
+        assert!(d.not_sent(target));
+        assert_eq!(d.text, "  你好 A  ");
         assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
     }
 
@@ -1027,16 +1268,104 @@ mod tests {
     }
 
     #[test]
-    fn parked_drafts_are_bounded() {
+    fn w11_seventeenth_draft_refuses_eviction_and_existing_room_can_be_revisited() {
         let mut d = ready();
-        for id in 10..=10 + PARKED as u64 {
-            d.select(Some(Friend(id)));
-            d.text = "draft".into();
+        let last = Friend(9 + PARKED as u64);
+        for id in 10..=9 + PARKED as u64 {
+            assert!(d.try_select(Some(Friend(id))));
+            d.text = format!("draft-{id}");
         }
-        d.select(None);
+        assert!(!d.try_select(None));
         assert_eq!(d.saved.len(), PARKED);
-        assert!(!d.has(Friend(2)));
-        assert!(d.has(Friend(10 + PARKED as u64)));
+        assert!(d.has(Friend(2)) && d.has(last));
+        assert_eq!(d.draft_problem(last), Some(DraftProblem::Capacity));
+        assert!(d.exit_blocked());
+        assert!(d.try_select(Some(Friend(2))));
+        assert_eq!(d.text, "  你好 A  ");
+        assert!(d.has(last));
+    }
+
+    #[test]
+    fn w11_legacy_navigation_cannot_expose_the_full_cache_draft_to_a_different_room() {
+        let mut d = ready();
+        let current = Friend(9 + PARKED as u64);
+        for id in 10..=9 + PARKED as u64 {
+            assert!(d.try_select(Some(Friend(id))));
+            d.text = "retain current".into();
+        }
+        let other = Group(55, 44);
+        d.select(Some(other)); // old router may already have changed the page
+        assert!(d.text.is_empty());
+        assert!(d.has(current) && !d.has(other));
+        assert!(!d.observe_visible_target(other));
+        d.render_connected(other, true);
+        d.request(other);
+        assert!(d.take_send(1, other, true, false).is_none());
+        assert!(d.observe_visible_target(current));
+        assert!(d.resume().is_some());
+        assert_eq!(d.text, "retain current");
+    }
+
+    #[test]
+    fn w11_explicit_restore_is_scoped_single_use_and_never_overwrites_newer_text() {
+        let mut d = ready();
+        let target = Friend(2);
+        let key = d.key(target);
+        d.tracked.push(TrackedSend {
+            key, id: 42, original: "旧稿\n🙂".into(),
+            status: SendStatus::Unconfirmed, receipt: None,
+        });
+        assert_eq!(d.restore_offer(target), Some((42, false)));
+        assert!(!d.restore_unconfirmed(1, target, 42));
+        assert_eq!(d.text, "  你好 A  ");
+        d.text.clear();
+        assert!(!d.restore_unconfirmed(9, target, 42));
+        assert!(!d.restore_unconfirmed(1, Group(2, 2), 42));
+        assert!(!d.restore_unconfirmed(1, target, 43));
+        assert!(d.restore_unconfirmed(1, target, 42));
+        assert_eq!(d.text, "旧稿\n🙂");
+        assert!(d.take_send(1, target, true, false).is_none());
+        assert!(!d.restore_unconfirmed(1, target, 42));
+        d.tracked.push(TrackedSend {
+            key, id: 44, original: String::new(), status: SendStatus::Accepted, receipt: None,
+        });
+        assert_eq!(d.delivery_status(target, true), Some(SendStatus::Accepted));
+        d.bind(9);
+        d.select(Some(target));
+        assert_eq!(d.delivery_status(target, true), None);
+    }
+
+    #[test]
+    fn w11_cas_and_lock_failure_keep_both_real_checkpoints_and_session_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = Friend(2);
+        let mut d = ready();
+        let mut first = DraftDisk::at(temp.path(), 1).unwrap();
+        first.open(target);
+        d.disk = Some(first);
+        d.text = "local".into();
+        d.checkpoint(true);
+        let mut second = DraftDisk::at(temp.path(), 1).unwrap();
+        assert_eq!(second.open(target), "local");
+        second.checkpoint(target, "other editor", true).unwrap();
+        d.text = "new unsaved local".into();
+        d.checkpoint(true);
+        assert_eq!(d.draft_problem(target), Some(DraftProblem::CheckpointConflict));
+        assert_eq!(d.text, "new unsaved local");
+        assert_eq!(second.open(target), "other editor");
+        assert!(d.exit_blocked());
+        assert!(d.try_select(Some(Friend(3))));
+        assert!(d.try_select(Some(target)));
+        assert_eq!(d.text, "new unsaved local");
+        assert_eq!(d.draft_problem(target), Some(DraftProblem::CheckpointConflict));
+
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(second.dir.join("checkpoint.lock")).unwrap();
+        lock.try_lock().unwrap();
+        d.checkpoint(true);
+        assert_eq!(d.draft_problem(target), Some(DraftProblem::CheckpointUnavailable));
+        assert_eq!(d.text, "new unsaved local");
+        assert_eq!(second.open(target), "other editor");
     }
 
     #[test]

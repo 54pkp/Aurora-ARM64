@@ -758,12 +758,16 @@ pub(super) fn header(
         enter_draft_target(bp, target);
         super::chat_invites::returned_to_history(bp, ui, state.steam_id, target);
     }
-    if let Some(caret) = bp.drafts.resume() {
+    if bp.drafts.observe_visible_target(target) && let Some(caret) = bp.drafts.resume() {
         bp.osk.reset_focus();
         bp.osk.caret = caret;
     }
     let signed_in = is_signed_in(state);
     let online = state.online() && signed_in;
+    bp.drafts.set_send_wake(ui.ctx());
+    let delivery = bp.drafts.delivery_status(target, online);
+    let restore_offer = bp.drafts.restore_offer(target);
+    let draft_problem = bp.drafts.draft_problem(target);
     let send_guard = evaluate_send_guard(online, &bp.drafts.text);
     preserve_blocked_composer(bp, target, send_guard);
     let (cached, cursor) = match target {
@@ -809,14 +813,62 @@ pub(super) fn header(
             egui::Stroke::new(1.0, STEAM_BORDER_SUBTLE),
         );
     }
-    let warning = t!("Not sent");
-    let show_link = show_connection_notice(online, has_visible_messages(state, target));
-    let (notice_size, notice_offset) = notice_layout(rejected, show_link, s);
-    let reserved = if rejected {
-        paint::text_width(ui.painter(), warning, super::w::font_semibold(notice_size))
-    } else {
-        0.0
+    use super::super::chat_drafts::DraftProblem;
+    use client::chat_delivery::Status as SendStatus;
+    let warning = match draft_problem {
+        Some(DraftProblem::Capacity) => Some(t!("Draft limit reached")),
+        Some(DraftProblem::CheckpointConflict) => Some(t!("Draft changed in another window")),
+        Some(DraftProblem::CheckpointUnavailable) => Some(t!("Draft could not be saved")),
+        Some(DraftProblem::TooManyUnconfirmed) => Some(t!("Too many unconfirmed sends")),
+        None if rejected => Some(t!("Not sent")),
+        None => match delivery {
+            Some(SendStatus::Pending) => Some(t!("Sending…")),
+            Some(SendStatus::Accepted) => Some(t!("Send accepted")),
+            Some(SendStatus::Unconfirmed) => Some(t!("Send unconfirmed")),
+            None => None,
+        },
     };
+    if delivery == Some(SendStatus::Pending) {
+        // A long-lived RPC must not depend only on input-driven frames.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    if let Some((attempt, enabled)) = restore_offer {
+        let label = t!("Restore draft");
+        let min = 60.0 * s;
+        let width = (paint::text_width(ui.painter(), label, super::w::font(16.0 * s)) + 30.0 * s)
+            .max(min).min((right - center.x).max(0.0));
+        if width >= min {
+            let shown = if width < paint::text_width(ui.painter(), label, super::w::font(16.0 * s)) + 20.0 * s {
+                t!("Restore")
+            } else { label };
+            let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+            let rect = egui::Rect::from_min_size(pos2(right - width, center.y - btn_h * 0.5), egui::vec2(width, btn_h));
+            let id = Id::unique(("bp-chat-restore-draft", state.steam_id, target, attempt));
+            let hit = zoo::zoo_focus_button(
+                ui, &mut bp.focus, id, rect, ui.clip_rect(), None, shown,
+                zoo::ZooButtonState::Idle, false, enabled, s,
+            );
+            if hit.activated && enabled && !fresh_view && ui.ctx().current_pass_index() == 0
+                && !bp.focus.moved && !bp.chat_keys && !bp.osk.composing()
+                && bp.chat_visible(target, ui.ctx()) && super::super::handoff::focused(ui.ctx())
+                && bp.drafts.restore_unconfirmed(state.steam_id, target, attempt)
+            {
+                let input = super::chat_input_id();
+                bp.osk.reset_focus();
+                bp.osk.caret = bp.drafts.text.chars().count();
+                bp.focus.current = Some(input);
+                bp.focus.by_pointer = false;
+                bp.focus.moved = true;
+                bp.preferred = Some(input);
+                ui.ctx().request_repaint();
+            }
+            right = rect.left() - 16.0 * s;
+        }
+    }
+    let show_link = show_connection_notice(online, has_visible_messages(state, target));
+    let (notice_size, notice_offset) = notice_layout(warning.is_some(), show_link, s);
+    let reserved = warning.map(|text| paint::text_width(ui.painter(), text, super::w::font_semibold(notice_size)))
+        .unwrap_or(0.0);
     let available = action_area(right - center.x, s, reserved);
     if let Earlier::Pending(delay) = earlier {
         ui.ctx().request_repaint_after(delay);
@@ -930,20 +982,23 @@ pub(super) fn header(
         Step::Offline | Step::Ready => {}
     }
     let empty = empty_history_label(&step, cached, state.link, signed_in);
-    if rejected || show_link {
+    if warning.is_some() || show_link {
         let painter = ui.painter();
         let font = super::w::font_semibold(notice_size);
         let mut used = 0.0_f32;
         let danger_col = if steam_skin { STEAM_DANGER_RED } else { f.t.danger };
         let away_col = if steam_skin { STEAM_WARNING_AMBER } else { f.t.away };
-        for (show, label, y, color) in [
-            (rejected, warning, center.y - notice_offset, danger_col),
-            (show_link, empty, center.y + notice_offset, away_col),
+        let warning_col = if draft_problem.is_some() || rejected || delivery == Some(SendStatus::Unconfirmed) {
+            danger_col
+        } else if steam_skin { STEAM_TEXT_SECONDARY } else { f.t.text_dim };
+        for (label, y, color, exact_width) in [
+            (warning, center.y - notice_offset, warning_col, Some(reserved)),
+            (show_link.then_some(empty), center.y + notice_offset, away_col, None),
         ] {
-            if show {
+            if let Some(label) = label {
                 let room = right - center.x;
-                let text_width = if label == warning && rejected { reserved } else { paint::text_width(painter, label, font.clone()) };
-                let width = notice_budget(room, text_width, rejected && online, s);
+                let text_width = exact_width.unwrap_or_else(|| paint::text_width(painter, label, font.clone()));
+                let width = notice_budget(room, text_width, warning.is_some() && online, s);
                 if width > 0.0 {
                     paint::line(painter, pos2(right, y), egui::Align2::RIGHT_CENTER, label, font.clone(), color, width);
                     used = used.max(width);
@@ -954,7 +1009,7 @@ pub(super) fn header(
             right -= used + 16.0 * s;
         }
     }
-    if !rejected && !show_link && let ChatTarget::Group(g, _) = target
+    if warning.is_none() && !show_link && let ChatTarget::Group(g, _) = target
         && let Some(voice) = state.chat_groups.get(&g).and_then(crate::builtin::group_chat::voice_summary)
     {
         let width = notice_width(right - center.x, paint::text_width(ui.painter(), &voice, super::w::font_medium(16.0 * s)));

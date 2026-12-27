@@ -12,11 +12,59 @@ pub enum Status {
     Unconfirmed,
 }
 
-pub struct Receipt(Arc<AtomicU8>);
+/// Stable recipient carried by a single explicit send, not its display name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Friend(u64),
+    Group { group: u64, room: u64 },
+}
+
+impl Target {
+    fn for_text(command: &Command) -> Option<Self> {
+        match command {
+            Command::SendMessage { to, .. } if *to != 0 => Some(Self::Friend(*to)),
+            Command::SendGroupMessage { group_id, chat_id, .. } if *group_id != 0 && *chat_id != 0 => {
+                Some(Self::Group { group: *group_id, room: *chat_id })
+            }
+            _ => None,
+        }
+    }
+
+    fn acknowledges(self, owner: u64, event: &Event) -> bool {
+        match (self, event) {
+            (Self::Friend(friend), Event::Message(m)) => m.from == owner && m.friend == friend,
+            (Self::Group { group, room }, Event::GroupMessage(m)) => {
+                m.from == owner && m.group_id == group && m.chat_id == room
+            }
+            _ => false,
+        }
+    }
+}
+
+pub struct Receipt {
+    owner: u64,
+    target: Option<Target>,
+    id: u64,
+    admitted: bool,
+    result: Arc<AtomicU8>,
+}
 
 impl Receipt {
+    pub fn attempt_id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn matches(&self, owner: u64, target: Target) -> bool {
+        self.owner == owner && self.target == Some(target)
+    }
+
+    /// Local engine admission only: never an acceptance or delivery result.
+    pub fn admitted(&self) -> bool {
+        self.admitted
+    }
+
     pub fn status(&self) -> Status {
-        match self.0.load(Ordering::Acquire) {
+        match self.result.load(Ordering::Acquire) {
             0 => Status::Pending,
             1 => Status::Accepted,
             _ => Status::Unconfirmed,
@@ -24,7 +72,7 @@ impl Receipt {
     }
 
     pub fn disconnect(&self) {
-        let _ = self.0.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.result.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
@@ -64,11 +112,11 @@ impl Client {
         let queued = match &self.tx {
             ClientTx::Custom(tx) => tx.send(command).is_ok(),
             ClientTx::Engine(tx, inbox) => {
-                let direct = matches!(&command, Command::SendMessage { .. });
+                let target = Target::for_text(&command);
                 let mut queued = session::Queued::new(command, inbox);
-                if direct {
-                    // Bind an admitted text to its owner as well as its queue stamp.
-                    queued.chat = Some(Attempt::new(owner, || {}).0);
+                if let Some(target) = target {
+                    // Bind admitted text to the account and peer as well as its queue stamp.
+                    queued.chat = Some(Attempt::new(owner, Some(target), || {}).0);
                 }
                 tx.send(queued).is_ok()
             }
@@ -88,22 +136,25 @@ pub(crate) fn stamp(cmd: &Command) -> Option<u64> {
 
 pub(crate) struct Attempt {
     owner: u64,
+    target: Option<Target>,
     issued: u64,
     result: Arc<AtomicU8>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Attempt {
-    fn new(owner: u64, wake: impl Fn() + Send + Sync + 'static) -> (Self, Receipt) {
+    fn new(owner: u64, target: Option<Target>, wake: impl Fn() + Send + Sync + 'static) -> (Self, Receipt) {
         let result = Arc::new(AtomicU8::new(0));
+        let issued = order();
         (
             Self {
                 owner,
-                issued: order(),
+                target,
+                issued,
                 result: result.clone(),
                 wake: Box::new(wake),
             },
-            Receipt(result),
+            Receipt { owner, target, id: issued, admitted: false, result },
         )
     }
 }
@@ -111,8 +162,9 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         // Closed channel, discarded command, cancelled task or no usable RPC reply.
-        let _ = self.result.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
-        (self.wake)();
+        if self.result.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            (self.wake)();
+        }
     }
 }
 
@@ -120,13 +172,14 @@ impl Client {
     /// Keep the existing editable-after-submit behavior. A closed queue is
     /// not a send. Successful enqueue is not a server acknowledgment.
     pub fn queue_chat_text(&self, owner: u64, command: Command) -> bool {
-        if owner == 0 || !matches!(&command, Command::SendMessage { .. } | Command::SendGroupMessage { .. }) {
+        let Some(target) = Target::for_text(&command) else { return false };
+        if owner == 0 || target == Target::Friend(owner) {
             return false;
         }
         match &self.tx {
             ClientTx::Custom(tx) => tx.send(command).is_ok(),
             ClientTx::Engine(tx, inbox) => {
-                let (attempt, _) = Attempt::new(owner, || {});
+                let (attempt, _) = Attempt::new(owner, Some(target), || {});
                 let mut queued = session::Queued::new(command, inbox);
                 queued.chat = Some(attempt);
                 tx.send(queued).is_ok()
@@ -137,14 +190,15 @@ impl Client {
     /// The only supported inputs are SendMessage and SendGroupMessage.
     /// Acceptance means the sending RPC returned OK, never delivery or read.
     pub fn send_chat_tracked(&self, owner: u64, command: Command, wake: impl Fn() + Send + Sync + 'static) -> Receipt {
-        let (attempt, receipt) = Attempt::new(owner, wake);
+        let target = Target::for_text(&command);
+        let (attempt, mut receipt) = Attempt::new(owner, target, wake);
         if owner != 0
-            && matches!(&command, Command::SendMessage { .. } | Command::SendGroupMessage { .. })
+            && target.is_some_and(|t| t != Target::Friend(owner))
             && let ClientTx::Engine(tx, inbox) = &self.tx
         {
             let mut queued = session::Queued::new(command, inbox);
             queued.chat = Some(attempt);
-            let _ = tx.send(queued);
+            receipt.admitted = tx.send(queued).is_ok();
         }
         receipt
     }
@@ -202,8 +256,12 @@ impl Window {
             if guard.is_none() {
                 return;
             }
-            let accepted =
-                matches!(&event, Event::Message(m) if m.from == owner) || matches!(&event, Event::GroupMessage(m) if m.from == owner);
+            let accepted = attempt.target.is_some_and(|target| target.acknowledges(owner, &event));
+            // This is the isolated RPC sink, never an incoming-message subscription.
+            // An unrelated echo cannot accept (or consume) the pending attempt.
+            if !accepted && !matches!(&event, Event::Error(_)) {
+                return;
+            }
             let status = if accepted { 1 } else { 2 };
             if attempt
                 .result
@@ -211,6 +269,8 @@ impl Window {
                 .is_ok()
             {
                 output(if accepted { event } else { Event::ChatTextUnconfirmed });
+                drop(guard);
+                (attempt.wake)();
             }
         }))
     }
@@ -251,12 +311,12 @@ mod tests {
     #[test]
     fn stale_queue_and_other_owner_cannot_reach_rpc() {
         let output: Sink = Arc::new(|_| panic!("unexpected dispatch"));
-        let (old, receipt) = Attempt::new(4, || {});
+        let (old, receipt) = Attempt::new(4, None, || {});
         let window = Window::new();
         assert!(window.sink(Some(old), 4, true, &output).is_none());
         assert_eq!(receipt.status(), Status::Unconfirmed);
         for (owner, online) in [(5, true), (4, false)] {
-            let (ticket, receipt) = Attempt::new(4, || {});
+            let (ticket, receipt) = Attempt::new(4, None, || {});
             assert!(window.sink(Some(ticket), owner, online, &output).is_none());
             assert_eq!(receipt.status(), Status::Unconfirmed);
         }
@@ -267,8 +327,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let output: Sink = Arc::new(move |e| tx.send(e).unwrap());
         let window = Window::new();
-        let (a, first) = Attempt::new(5, || {});
-        let (b, second) = Attempt::new(5, || {});
+        let (a, first) = Attempt::new(5, None, || {});
+        let (b, second) = Attempt::new(5, None, || {});
         let send = window.sink(Some(a), 5, true, &output).unwrap();
         let late = window.sink(Some(b), 5, true, &output).unwrap();
         send(Event::Error("mock".into()));
@@ -283,10 +343,64 @@ mod tests {
     }
 
     #[test]
+    fn w11_tracked_rpc_readback_is_owner_recipient_and_attempt_scoped() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |e| tx.send(e).unwrap());
+        let window = Window::new();
+        let (t1, direct) = Attempt::new(5, Some(Target::Friend(8)), || {});
+        let (t2, same_peer) = Attempt::new(5, Some(Target::Friend(8)), || {});
+        let (t3, group) = Attempt::new(5, Some(Target::Group { group: 8, room: 9 }), || {});
+        let (t4, other_group) = Attempt::new(5, Some(Target::Group { group: 8, room: 9 }), || {});
+        assert_ne!(direct.attempt_id(), same_peer.attempt_id());
+        assert!(direct.matches(5, Target::Friend(8)));
+        assert!(!direct.matches(6, Target::Friend(8)));
+        assert!(!direct.matches(5, Target::Group { group: 8, room: 9 }));
+        let send = window.sink(Some(t1), 5, true, &output).unwrap();
+        let other = window.sink(Some(t2), 5, true, &output).unwrap();
+        let grouped = window.sink(Some(t3), 5, true, &output).unwrap();
+        let grouped_late = window.sink(Some(t4), 5, true, &output).unwrap();
+        let group_message = |group_id, chat_id| Event::GroupMessage(model::GroupMessage {
+            group_id, chat_id, from: 5, text: "fixture".into(), time: 0, ordinal: 0,
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: Vec::new(), mentioned_me: false, media: Vec::new(),
+        });
+        let message = |friend, from| Event::Message(model::ChatMessage {
+            friend, from, time: 0, text: "fixture".into(),
+            invite: None, group_invite: None, media: Vec::new(),
+        });
+        send(message(99, 5));
+        send(message(8, 6));
+        grouped(message(8, 5));
+        grouped(group_message(8, 99));
+        grouped(group_message(99, 9));
+        assert_eq!(direct.status(), Status::Pending);
+        assert_eq!(group.status(), Status::Pending);
+        assert!(rx.try_recv().is_err());
+        send(message(8, 5));
+        assert_eq!(direct.status(), Status::Accepted);
+        assert_eq!(same_peer.status(), Status::Pending);
+        assert!(matches!(rx.try_recv(), Ok(Event::Message(_))));
+        grouped(group_message(8, 9));
+        assert_eq!(group.status(), Status::Accepted);
+        assert_eq!(other_group.status(), Status::Pending);
+        assert!(matches!(rx.try_recv(), Ok(Event::GroupMessage(_))));
+        window.disconnect(&output);
+        assert_eq!(same_peer.status(), Status::Unconfirmed);
+        assert_eq!(group.status(), Status::Accepted);
+        assert_eq!(other_group.status(), Status::Unconfirmed);
+        grouped_late(group_message(8, 9));
+        assert_eq!(other_group.status(), Status::Unconfirmed);
+        other(message(8, 5));
+        assert_eq!(same_peer.status(), Status::Unconfirmed);
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatTextUnconfirmed)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn retired_connection_cannot_publish_an_old_error() {
         let output: Sink = Arc::new(|_| panic!("old callback escaped"));
         let window = Window::new();
-        let (ticket, receipt) = Attempt::new(4, || {});
+        let (ticket, receipt) = Attempt::new(4, None, || {});
         let send = window.sink(Some(ticket), 4, true, &output).unwrap();
         drop(window);
         send(Event::Error("synthetic".into()));
