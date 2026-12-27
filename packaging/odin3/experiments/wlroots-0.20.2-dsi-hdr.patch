@@ -1,10 +1,11 @@
 diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
 --- a/backend/drm/atomic.c
 +++ b/backend/drm/atomic.c
-@@ -1,5 +1,10 @@
+@@ -1,5 +1,11 @@
  #include <drm_fourcc.h>
  #include <errno.h>
 +#include <fcntl.h>
++#include <inttypes.h>
 +#include <string.h>
 +#include <sys/stat.h>
 +#include <xf86drm.h>
@@ -12,7 +13,7 @@ diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
  #include <stdlib.h>
  #include <stdio.h>
  #include <unistd.h>
-@@ -106,6 +111,9 @@
+@@ -106,6 +112,9 @@
  		atom->failed = true;
  	}
  }
@@ -22,7 +23,7 @@ diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
  
  static bool create_mode_blob(struct wlr_drm_connector *conn,
  		const struct wlr_drm_connector_state *state, uint32_t *blob_id) {
-@@ -427,6 +435,10 @@
+@@ -427,6 +436,16 @@
  		close(state->primary_in_fence_fd);
  	}
  
@@ -30,10 +31,16 @@ diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
 +	crtc->primary->odin_native_kind=state->odin_native_kind;
 +	memcpy(crtc->primary->odin_native_saved_bypass,state->odin_native_saved_bypass,
 +		sizeof(state->odin_native_saved_bypass));
++	if (state->odin_native_change) {
++		crtc->primary->odin_native_connector = conn->id;
++		crtc->primary->odin_native_crtc = crtc->id;
++		// Do not declare SDR restoration until the independent flip proof.
++		crtc->primary->odin_native_restore_unverified = !state->odin_native_kind;
++	}
  	conn->colorspace = state->colorspace;
  }
  
-@@ -537,6 +549,27 @@
+@@ -537,6 +556,28 @@
  	if (active && !clean_all && !drm->odin_takeover_clean_done &&
  			crtc->primary->props.color_pipeline != 0) {
  		atomic_add(atom, crtc->primary->id, crtc->primary->props.color_pipeline, 0);
@@ -48,7 +55,8 @@ diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
 +		if (state->base->committed & (OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT)) {
 +			atom->failed = true;
 +		}
-+	} else if ((state->base->committed & OUTPUT_ODIN_NATIVE_LUT) || crtc->primary->odin_native_kind) {
++	} else if ((state->base->committed & OUTPUT_ODIN_NATIVE_LUT) ||
++			crtc->primary->odin_native_kind || crtc->primary->odin_native_restore_unverified) {
 +		// Never add both native and standard-PQ properties in a transaction.
 +		if ((state->base->committed & OUTPUT_ODIN_DSI_HDR_LUT) || crtc->primary->odin_hdr_bound) {
 +			atom->failed=true;
@@ -61,12 +69,68 @@ diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
  	}
  	if (active) {
  		if (crtc->props.gamma_lut != 0) {
-@@ -737,6 +770,12 @@
+@@ -694,12 +735,45 @@
+ 		struct wlr_drm_page_flip *page_flip, uint32_t flags, bool test_only) {
+ 	bool ok = false;
+ 	int commit_errno = 0;
++	bool native_lab = odin_native_lab();
++	bool native_start_active = false;
++	for (size_t i = 0; i < state->connectors_len; ++i) {
++		native_start_active |= state->connectors[i].active ||
++			(state->connectors[i].base->committed & OUTPUT_ODIN_NATIVE_LUT);
++	}
++	// Pure ordinary disable cannot exercise rotation's takeover/reset.
++	// This decision precedes rotation's off+ALLOW_MODESET reset and its
++	// partial-primary bypass. No unknown head is touched in native lab.
++	if (native_lab && native_start_active && !drm->odin_takeover_clean_done &&
++			!odin_native_clean_start(drm)) {
++		if (!test_only) {
++			drm->odin_native_takeover_blocked = true;
++			drm_odin_native_fail(drm, "unknown/stale initial color pipeline");
++		}
++		errno = EACCES;
++		return false;
++	}
+ 	bool takeover = !test_only && !drm->odin_takeover_clean_done &&
+ 		odin_can_take_over(drm, state);
+-	bool reset = takeover && drm->odin_stale_color_pipeline;
++	bool reset = takeover && !native_lab && drm->odin_stale_color_pipeline;
+ 	bool modeset = state->modeset || reset;
+ 
+ 	for (size_t i = 0; i < state->connectors_len; i++) {
++		struct wlr_drm_connector_state *s = &state->connectors[i];
++		struct wlr_drm_plane *pl = s->connector->crtc->primary;
++		struct wlr_drm_page_flip *old = s->connector->pending_page_flip;
++		if (!test_only && old) {
++			for (size_t j = 0; j < old->connectors_len; ++j) {
++				if (old->connectors[j].connector == s->connector && old->connectors[j].native.pending) {
++					drm_odin_native_fail(drm, "native verification still pending on new commit");
++				}
++			}
++		}
++		if (!test_only && (pl->odin_native_kind || pl->odin_native_restore_unverified ||
++				(s->base->committed & OUTPUT_ODIN_NATIVE_LUT)) &&
++				(!s->active || modeset || !s->odin_native_single_output)) {
++			drm_odin_native_fail(drm, "native binding interrupted by normal output reconfiguration");
++		}
+ 		// Allocate our own MODE_ID before dropping the previous master's blob.
+ 		if (!drm_atomic_connector_prepare(&state->connectors[i], modeset)) {
+ 			commit_errno = errno;
+@@ -737,6 +811,21 @@
  		}
  	}
  
 +	for(size_t i=0;i<state->connectors_len;i++) {
-+		if(state->connectors[i].odin_native_change) {
++		struct wlr_drm_connector_state *s = &state->connectors[i];
++		if (s->odin_native_change || (s->base->committed & OUTPUT_ODIN_NATIVE_LUT)) {
++			// Both real commit and TEST_ONLY validate this *actual* state,
++			// including unchanged MODE stripped by output_compare_state.
++			if (modeset || takeover || state->connectors_len != 1 ||
++					!s->odin_native_single_output || !s->active || !s->primary_fb ||
++					!(s->base->committed & WLR_OUTPUT_STATE_BUFFER) ||
++					(!test_only && (!page_flip || !(flags & DRM_MODE_PAGE_FLIP_EVENT)))) {
++				atom.failed = true;
++			}
 +			flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
 +			if(page_flip) page_flip->async=false;
 +		}
@@ -98,11 +162,86 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		drm_plane_finish_surface(plane);
  		wlr_drm_format_set_finish(&plane->formats);
  		free(plane->cursor_sizes);
-@@ -966,6 +971,15 @@
- 			!drm_output_can_rotate_odin(output, rotation))) {
+@@ -627,7 +632,8 @@
+ }
+ 
+ static struct wlr_drm_connector *drm_page_flip_pop(
+-		struct wlr_drm_page_flip *page_flip, uint32_t crtc_id) {
++		struct wlr_drm_page_flip *page_flip, uint32_t crtc_id,
++		struct odin_native_flip_check *native) {
+ 	bool found = false;
+ 	size_t i;
+ 	for (i = 0; i < page_flip->connectors_len; i++) {
+@@ -641,6 +647,9 @@
+ 	}
+ 
+ 	struct wlr_drm_connector *conn = page_flip->connectors[i].connector;
++	if (native) {
++		*native = page_flip->connectors[i].native; // value copy before move/free
++	}
+ 	if (i != page_flip->connectors_len - 1) {
+ 		page_flip->connectors[i] = page_flip->connectors[page_flip->connectors_len - 1];
+ 	}
+@@ -654,6 +663,10 @@
+ 		struct wlr_drm_page_flip *page_flip = conn->pending_page_flip;
+ 		for (size_t i = 0; i < page_flip->connectors_len; i++) {
+ 			if (page_flip->connectors[i].connector == conn) {
++				if (page_flip->connectors[i].native.pending) {
++					drm_odin_native_fail(conn->backend, "native flip superseded or output lost");
++					page_flip->connectors[i].native.pending = false;
++				}
+ 				page_flip->connectors[i].connector = NULL;
+ 			}
+ 		}
+@@ -704,6 +717,35 @@
+ 	}
+ 
+ 	drm_connector_set_pending_page_flip(conn, page_flip);
++	if (state->odin_native_change) {
++		// Called only after a successful real atomic commit. output_apply_commit
++		// increments commit_seq after the backend returns, including wrap.
++		struct odin_native_flip_check *e = NULL;
++		if (page_flip && state->active && state->primary_fb) {
++			for (size_t i = 0; i < page_flip->connectors_len; ++i) {
++				if (page_flip->connectors[i].connector == conn &&
++						page_flip->connectors[i].crtc_id == crtc->id) {
++					e = &page_flip->connectors[i].native;
++					break;
++				}
++			}
++		}
++		if (!e) {
++			drm_odin_native_fail(conn->backend, "native transition lacks completion event");
++		} else {
++			struct wlr_drm_plane *pl = crtc->primary;
++			*e = (struct odin_native_flip_check){
++				.pending = true, .connector = conn->id, .crtc = crtc->id,
++				.plane = pl->id, .fb = state->primary_fb->id,
++				.commit_seq = conn->output.commit_seq + 1u, .kind = state->odin_native_kind,
++			};
++			memcpy(e->op, pl->odin_native_op, sizeof(e->op));
++			memcpy(e->data_prop, pl->odin_native_data, sizeof(e->data_prop));
++			memcpy(e->bypass_prop, pl->odin_native_bypass, sizeof(e->bypass_prop));
++			if (e->kind) memcpy(e->blobs, pl->odin_native_blob[e->kind - 1], sizeof(e->blobs));
++			memcpy(e->saved_bypass, state->odin_native_saved_bypass, sizeof(e->saved_bypass));
++		}
++	}
+ 
+ 	if (state->base->committed & WLR_OUTPUT_STATE_MODE) {
+ 		conn->refresh = calculate_refresh_rate(&state->mode);
+@@ -720,7 +762,7 @@
+ 		// Legacy uAPI doesn't support requesting page-flip events when
+ 		// turning off a CRTC
+ 		if (page_flip != NULL && conn->backend->iface == &legacy_iface) {
+-			drm_page_flip_pop(page_flip, crtc->id);
++			drm_page_flip_pop(page_flip, crtc->id, NULL);
+ 			conn->pending_page_flip = NULL;
+ 			if (page_flip->connectors_len == 0) {
+ 				drm_page_flip_destroy(page_flip);
+@@ -967,6 +1009,15 @@
  		return false;
  	}
-+
+ 
 +	if ((state->committed & OUTPUT_ODIN_DSI_HDR_LUT) &&
 +			(!(state->committed & WLR_OUTPUT_STATE_BUFFER) || (state->committed & WLR_OUTPUT_STATE_LAYERS) ||
 +			 !drm_output_odin_hdr_ready(output, state))) return false;
@@ -111,10 +250,59 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
 +	if(native && ((native & (native-1)) || !(state->committed & WLR_OUTPUT_STATE_BUFFER) ||
 +		(state->committed & (OUTPUT_ODIN_DSI_HDR_LUT | WLR_OUTPUT_STATE_LAYERS)) ||
 +		!drm_output_odin_native_ready(output,state))) return false;
- 
++
  	uint32_t unsupported = state->committed & ~SUPPORTED_OUTPUT_STATE;
  	if (unsupported != 0) {
-@@ -1131,7 +1145,8 @@
+ 		wlr_log(WLR_DEBUG, "Unsupported output state fields: 0x%"PRIx32,
+@@ -1053,8 +1104,16 @@
+ static bool drm_connector_commit_state(struct wlr_drm_connector *conn,
+ 		const struct wlr_output_state *state, bool test_only) {
+ 	struct wlr_drm_backend *drm = conn->backend;
+-
++	struct wlr_drm_plane *native_plane = conn->crtc ? conn->crtc->primary : NULL;
++	bool native_requested = (state->committed & OUTPUT_ODIN_NATIVE_LUT) != 0;
++	bool native_prior = native_plane && native_plane->odin_native_kind;
++	bool native_attempt = native_requested || native_prior;
++	bool withdrawal = native_prior && !native_requested &&
++		output_pending_enabled(&conn->output, state) && !state->allow_reconfiguration &&
++		(state->committed & WLR_OUTPUT_STATE_BUFFER) &&
++		!(state->committed & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED));
+ 	if (!drm->session->active) {
++		if (!test_only && native_attempt) drm_odin_native_fail(drm, "native commit without active session");
+ 		return false;
+ 	}
+ 
+@@ -1066,12 +1125,26 @@
+ 	if (output_pending_enabled(&conn->output, state) && !drm_connector_alloc_crtc(conn)) {
+ 		wlr_drm_conn_log(conn, WLR_DEBUG,
+ 			"No CRTC available for this connector");
+-		return false;
+-	}
+-
++		if (!test_only && native_attempt) drm_odin_native_fail(drm, "native CRTC allocation");
++		return false;
++	}
++
++	if (!test_only && native_attempt && conn->pending_page_flip &&
++			output_pending_enabled(&conn->output, state) && !state->allow_reconfiguration) {
++		struct wlr_drm_page_flip *old = conn->pending_page_flip;
++		for (size_t i = 0; i < old->connectors_len; ++i) {
++			if (old->connectors[i].connector == conn && old->connectors[i].native.pending) {
++				drm_odin_native_fail(drm, "native transition still awaiting completion");
++				return false;
++			}
++		}
++	}
+ 	bool ok = false;
+ 	struct wlr_drm_connector_state pending = {0};
+ 	drm_connector_state_init(&pending, conn, state);
++	pending.odin_native_single_output = true;
++	pending.odin_native_recovery = withdrawal && drm->odin_native_failed &&
++		!native_plane->odin_native_withdraw_spent;
+ 	struct wlr_drm_device_state pending_dev = {
+ 		.modeset = state->allow_reconfiguration,
+ 		// The wlr_output API requires non-modeset commits with a new buffer to
+@@ -1131,7 +1204,8 @@
  	}
  
  	bool preflight_failed = false;
@@ -124,6 +312,73 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		// Test the same FB/viewport, without borrowing the live event, flags
  		// or connector scratch (blob IDs/fence fd are rolled back by tests).
  		struct wlr_drm_connector_state test_conn = pending;
+@@ -1147,7 +1221,7 @@
+ 		ok = drm_commit(drm, &pending_dev, flags, test_only);
+ 	}
+ 	int commit_errno = errno;
+-	if (!ok && !test_only && (state->committed & OUTPUT_ODIN_ROTATION) &&
++	if (!ok && !test_only && !native_attempt && (state->committed & OUTPUT_ODIN_ROTATION) &&
+ 			conn->crtc && conn->crtc->primary) {
+ 		struct wlr_drm_plane *primary = conn->crtc->primary;
+ 		// Count all failed rotated attempts together. A mixed error stream
+@@ -1171,6 +1245,14 @@
+ 	}
+ 
+ out:
++	if (!test_only && !ok && native_attempt) {
++		drm_odin_native_fail(drm, "native preflight or real commit failed");
++		// A failed ordinary withdrawal is not retried. Never spend budget
++		// in standalone TEST_ONLY; never drop the old kind on commit failure.
++		if (withdrawal) native_plane->odin_native_withdraw_spent = true;
++	} else if (!test_only && ok && pending.odin_native_recovery) {
++		native_plane->odin_native_withdraw_spent = true;
++	}
+ 	drm_connector_state_finish(&pending);
+ 	return ok;
+ }
+@@ -1408,7 +1490,11 @@
+  */
+ static void drm_connector_destroy_output(struct wlr_output *output) {
+ 	struct wlr_drm_connector *conn = get_drm_connector_from_output(output);
+-
++	if (conn->crtc && conn->crtc->primary &&
++			(conn->crtc->primary->odin_native_kind ||
++			 conn->crtc->primary->odin_native_restore_unverified)) {
++		drm_odin_native_fail(conn->backend, "native output generation ended");
++	}
+ 	wlr_output_finish(output);
+ 
+ 	dealloc_crtc(conn);
+@@ -2175,7 +2261,9 @@
+ 		unsigned tv_sec, unsigned tv_usec, unsigned crtc_id, void *data) {
+ 	struct wlr_drm_page_flip *page_flip = data;
+ 
+-	struct wlr_drm_connector *conn = drm_page_flip_pop(page_flip, crtc_id);
++	struct odin_native_flip_check native = {0};
++	struct wlr_drm_connector *conn = drm_page_flip_pop(page_flip, crtc_id, &native);
++	bool current = conn && conn->pending_page_flip == page_flip;
+ 	if (conn != NULL) {
+ 		conn->pending_page_flip = NULL;
+ 	}
+@@ -2196,6 +2284,7 @@
+ 	struct wlr_drm_backend *drm = conn->backend;
+ 
+ 	if (conn->status != DRM_MODE_CONNECTED || conn->crtc == NULL) {
++		if (native.pending) drm_odin_native_fail(drm, "native flip on lost output");
+ 		wlr_drm_conn_log(conn, WLR_DEBUG,
+ 			"Ignoring page-flip event for disabled connector");
+ 		return;
+@@ -2244,6 +2333,10 @@
+ 		.refresh = mhz_to_nsec(conn->refresh),
+ 		.flags = present_flags,
+ 	};
++	// Readback must happen before either compositor callback can reconfigure
++	// the output; neither callback nor logging submits a replacement.
++	drm_odin_native_complete(conn, &native, seq, crtc_id, current,
++		present_event.presented, fd);
+ 	// Match the physical completion event to wp_presentation. The KMS
+ 	// backend alone cannot tell whether the client bypassed composition.
+ 	if (plane->odin_trace_left && plane->current_fb && present_event.presented) {
 diff --git a/backend/drm/odin_dsi_hdr.h b/backend/drm/odin_dsi_hdr.h
 new file mode 100644
 --- /dev/null
@@ -332,7 +587,7 @@ diff --git a/backend/drm/odin_dsi_native.h b/backend/drm/odin_dsi_native.h
 new file mode 100644
 --- /dev/null
 +++ b/backend/drm/odin_dsi_native.h
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,407 @@
 +/* Native encoded internal-panel experiment, independent of standard PQ output.
 + * Included in atomic.c after odin_dsi_hdr.h. No connector signaling or modeset. */
 +#include "odin_native_policy.h"
@@ -346,6 +601,18 @@ new file mode 100644
 +	default:return ODIN_NATIVE_NONE;
 +	}
 +}
++static bool odin_native_lab(void) {
++	const char *gate = getenv("WLR_ODIN_DSI_NATIVE_HDR");
++	return gate && !strcmp(gate, "1");
++}
++
++void drm_odin_native_fail(struct wlr_drm_backend *drm, const char *reason) {
++	if (!drm->odin_native_failed) {
++		drm->odin_native_failed = true;
++		wlr_log(WLR_ERROR, "Odin native experiment locked: %s", reason);
++	}
++}
++
 +bool drm_output_odin_native_ready(struct wlr_output *out,const struct wlr_output_state *state) {
 +	const char *gate=getenv("WLR_ODIN_DSI_NATIVE_HDR"),*nits=getenv("ARMADA_HDR_NITS");
 +	const char *standard=getenv("WLR_ODIN_DSI_HDR");
@@ -354,11 +621,12 @@ new file mode 100644
 +			!wlr_output_is_drm(out) || !out->name || strcmp(out->name,"DSI-1")) return false;
 +	struct wlr_drm_connector *conn=wl_container_of(out,conn,output);
 +	struct wlr_drm_backend *drm=conn->backend;
-+	if(drm->iface!=&atomic_iface || !drm->odin_color_pipeline_cap ||
++	if(drm->odin_native_failed || drm->iface!=&atomic_iface || !drm->odin_color_pipeline_cap ||
 +			!drm->odin_takeover_clean_done || drm->odin_stale_color_pipeline ||
 +			drm->parent || drm->mgpu_renderer.wlr_rend || conn->lease ||
 +			!conn->crtc || !conn->crtc->primary || out->non_desktop || !out->enabled ||
-+			!odin_dsi_mode_ready(out->width,out->height,out->refresh) ||
++			!odin_dsi_mode_ready(out->width,out->height,out->refresh) || state->allow_reconfiguration ||
++			conn->crtc->primary->odin_native_restore_unverified ||
 +			conn->props.hdr_output_metadata || conn->hdr_output_metadata || conn->colorspace ||
 +			!conn->crtc->primary->props.color_pipeline ||
 +			(state->committed & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED |
@@ -469,22 +737,156 @@ new file mode 100644
 +	}
 +	return true;
 +}
-+static bool odin_native_snapshot(struct wlr_drm_backend *drm,struct wlr_drm_plane *pl,
-+		uint64_t *head,uint64_t data[2],uint64_t bypass[2]) {
-+	if(!get_drm_prop(drm->fd,pl->id,pl->props.color_pipeline,head)) return false;
++static bool odin_native_snapshot_ops(struct wlr_drm_backend *drm,
++		const uint32_t op[2], const uint32_t data_prop[2], const uint32_t bypass_prop[2],
++		uint64_t data[2], uint64_t bypass[2]) {
 +	for(size_t i=0;i<2;i++) {
-+		drmModeObjectProperties *p=drmModeObjectGetProperties(drm->fd,pl->odin_native_op[i],DRM_MODE_OBJECT_COLOROP);
++		drmModeObjectProperties *p=drmModeObjectGetProperties(drm->fd,op[i],DRM_MODE_OBJECT_COLOROP);
 +		if(!p) return false;
 +		unsigned found=0;
 +		for(uint32_t j=0;j<p->count_props;j++){
-+			if(p->props[j]==pl->odin_native_data[i]) {data[i]=p->prop_values[j];found|=1;}
-+			if(p->props[j]==pl->odin_native_bypass[i]) {bypass[i]=p->prop_values[j];found|=2;}
++			if(p->props[j]==data_prop[i]) {data[i]=p->prop_values[j];found|=1;}
++			if(p->props[j]==bypass_prop[i]) {bypass[i]=p->prop_values[j];found|=2;}
 +		}
 +		drmModeFreeObjectProperties(p);
 +		if(found!=3) return false;
 +	}
 +	return true;
 +}
++static bool odin_native_snapshot(struct wlr_drm_backend *drm,struct wlr_drm_plane *pl,
++		uint64_t *head,uint64_t data[2],uint64_t bypass[2]) {
++	return get_drm_prop(drm->fd,pl->id,pl->props.color_pipeline,head) &&
++		odin_native_snapshot_ops(drm, pl->odin_native_op, pl->odin_native_data,
++			pl->odin_native_bypass, data, bypass);
++}
++
++// Before the rotation takeover can clear any plane or run its legacy off
++// reset, prove every exposed pipeline head empty. The exact two-op chain
++// must also be vacant even if a stale DATA blob has no active head.
++static bool odin_native_clean_start(struct wlr_drm_backend *drm) {
++	if (drm->odin_stale_color_pipeline || drm->odin_native_takeover_blocked) {
++		return false;
++	}
++	for (size_t i = 0; i < drm->num_planes; ++i) {
++		struct wlr_drm_plane *pl = &drm->planes[i];
++		if (!pl->props.color_pipeline) {
++			continue;
++		}
++		uint64_t head = 0, data[2] = {0}, bypass[2] = {0};
++		if (!get_drm_prop(drm->fd, pl->id, pl->props.color_pipeline, &head) || head) {
++			return false;
++		}
++		struct odin_op ops[2];
++		if (!odin_find_pair(drm->fd, pl, ops)) {
++			continue; // no supported native chain to acquire; zero head is proven
++		}
++		uint32_t ids[2] = { ops[0].id, ops[1].id };
++		uint32_t dp[2] = { ops[0].data, ops[1].data };
++		uint32_t bp[2] = { ops[0].bypass, ops[1].bypass };
++		if (!odin_native_snapshot_ops(drm, ids, dp, bp, data, bypass) ||
++				!odin_native_unoccupied(head, data, bypass)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool odin_native_plane_read(struct wlr_drm_backend *drm, struct wlr_drm_plane *pl,
++		uint64_t *fb, uint64_t *crtc, uint64_t *head) {
++	drmModeObjectProperties *p = drmModeObjectGetProperties(drm->fd, pl->id, DRM_MODE_OBJECT_PLANE);
++	if (!p) return false;
++	unsigned seen = 0;
++	for (uint32_t i = 0; i < p->count_props; ++i) {
++		if (p->props[i] == pl->props.fb_id) { *fb = p->prop_values[i]; seen |= 1; }
++		if (p->props[i] == pl->props.crtc_id) { *crtc = p->prop_values[i]; seen |= 2; }
++		if (p->props[i] == pl->props.color_pipeline) { *head = p->prop_values[i]; seen |= 4; }
++	}
++	drmModeFreeObjectProperties(p);
++	return seen == 7;
++}
++
++// Read the actual DATA blob bytes, not the submitted CPU copy or a digest
++// of its object ID. Size and ABI-reserved channels must agree with policy.
++static bool odin_native_readback_tables(int fd, const uint64_t data[2],
++		unsigned kind, char hash[65]) {
++	struct odin_rgb *lut = malloc(ODIN_ENTRIES * sizeof(*lut));
++	if (!lut) return false;
++	const size_t entries[2] = { ODIN_1D, ODIN_3D };
++	bool ok = true;
++	for (size_t i = 0, off = 0; i < 2; off += entries[i++]) {
++		drmModePropertyBlobRes *b = data[i] && data[i] <= UINT32_MAX ?
++			drmModeGetPropertyBlob(fd, (uint32_t)data[i]) : NULL;
++		if (!b || !b->data || b->length != entries[i] * sizeof(*lut)) {
++			ok = false;
++		} else {
++			memcpy(lut + off, b->data, b->length);
++		}
++		if (b) drmModeFreePropertyBlob(b);
++		if (!ok) break;
++	}
++	if (ok) {
++		odin_sha256(lut, ODIN_ENTRIES * sizeof(*lut), hash);
++		ok = odin_native_tables(lut, ODIN_ENTRIES, kind);
++	}
++	free(lut);
++	return ok;
++}
++
++void drm_odin_native_complete(struct wlr_drm_connector *conn,
++		const struct odin_native_flip_check *e, unsigned seq, uint32_t crtc_id,
++		bool current, bool presented, int event_fd) {
++	if (!e->pending) return;
++	struct wlr_drm_backend *drm = conn->backend;
++	struct wlr_drm_plane *pl = conn->crtc ? conn->crtc->primary : NULL;
++	uint64_t fb = 0, crtc = 0, head = 0, route = 0, data[2] = {0}, bypass[2] = {0};
++	char hash[65] = "unread";
++	bool identity = current && presented && event_fd == drm->fd && drm->session->active &&
++		conn->status == DRM_MODE_CONNECTED && !conn->lease && conn->crtc &&
++		!conn->crtc->lease && pl && pl->current_fb &&
++		conn->id == e->connector && conn->crtc->id == e->crtc &&
++		crtc_id == e->crtc && pl->id == e->plane && pl->current_fb->id == e->fb &&
++		conn->output.commit_seq == e->commit_seq && pl->odin_native_kind == e->kind &&
++		pl->odin_native_connector == e->connector && pl->odin_native_crtc == e->crtc &&
++		!memcmp(e->op, pl->odin_native_op, sizeof(e->op)) &&
++		!memcmp(e->data_prop, pl->odin_native_data, sizeof(e->data_prop)) &&
++		!memcmp(e->bypass_prop, pl->odin_native_bypass, sizeof(e->bypass_prop));
++	struct odin_op ops[2];
++	bool read = identity && odin_find_pair(drm->fd, pl, ops) &&
++		ops[0].id == e->op[0] && ops[1].id == e->op[1] &&
++		ops[0].data == e->data_prop[0] && ops[1].data == e->data_prop[1] &&
++		ops[0].bypass == e->bypass_prop[0] && ops[1].bypass == e->bypass_prop[1] &&
++		odin_native_plane_read(drm, pl, &fb, &crtc, &head) &&
++		get_drm_prop(drm->fd, conn->id, conn->props.crtc_id, &route) &&
++		odin_native_snapshot_ops(drm, e->op, e->data_prop, e->bypass_prop, data, bypass);
++	bool ok = read && fb == e->fb && crtc == e->crtc && route == e->crtc;
++	if (ok && e->kind) {
++		ok = odin_native_owns(head, data, bypass, e->op[0], e->blobs) &&
++			odin_native_readback_tables(drm->fd, data, e->kind, hash);
++	} else if (ok) {
++		ok = odin_native_unoccupied(head, data, bypass) &&
++			bypass[0] == e->saved_bypass[0] && bypass[1] == e->saved_bypass[1];
++		if (ok) strcpy(hash, "none");
++	}
++	// One line per transition only. This is KMS state at a real completion,
++	// not proof of optical output or that the panel's LUTDMA did not time out.
++	wlr_drm_conn_log(conn, ok ? WLR_INFO : WLR_ERROR,
++		"Odin native readback %s seq=%u commit=%u kind=%u crtc=%u plane=%u fb=%"PRIu64"/%u"
++		" head=%"PRIu64" data=%"PRIu64"/%"PRIu64" bypass=%"PRIu64"/%"PRIu64" sha=%s",
++		ok ? "verified" : "UNVERIFIED", seq, e->commit_seq, e->kind, crtc_id,
++		pl ? pl->id : 0, fb, e->fb, head, data[0], data[1], bypass[0], bypass[1], hash);
++	if (!ok) {
++		drm_odin_native_fail(drm, "transition readback");
++		if (!e->kind && identity) pl->odin_native_withdraw_spent = true;
++		return; // keep the independently last verified kind, never claim SDR
++	}
++	pl->odin_native_verified_kind = e->kind;
++	if (!e->kind) {
++		pl->odin_native_restore_unverified = false;
++		pl->odin_native_connector = 0;
++		pl->odin_native_crtc = 0;
++	}
++}
++
 +static void odin_set_native_pipeline(struct atomic *atom,struct wlr_drm_connector_state *s) {
 +	struct wlr_drm_connector *conn=s->connector;
 +	struct wlr_drm_backend *drm=conn->backend;
@@ -496,9 +898,50 @@ new file mode 100644
 +		WLR_OUTPUT_STATE_IMAGE_DESCRIPTION | WLR_OUTPUT_STATE_LAYERS);
 +	enum odin_native_kind want=s->active?(requested?requested:replaced?ODIN_NATIVE_NONE:prior):ODIN_NATIVE_NONE;
 +	if((changed&OUTPUT_ODIN_NATIVE_LUT) && (!requested || !want)) {atom->failed=true;return;}
-+	if(want && !drm_output_odin_native_ready(&conn->output,s->base)) {
++	if (pl->odin_native_restore_unverified) {
++		// Don't modify a potentially stale plane while the normal output
++		// shutdown is in progress. Active frames cannot assert a clean SDR state.
++		if (!requested && (!s->active || s->base->allow_reconfiguration ||
++				!s->odin_native_single_output)) {
++			s->odin_native_kind = prior;
++			memcpy(s->odin_native_saved_bypass, pl->odin_native_saved_bypass,
++				sizeof(s->odin_native_saved_bypass));
++			return;
++		}
++		atom->failed = true; return;
++	}
++	if (prior && (pl->odin_native_connector != conn->id ||
++			pl->odin_native_crtc != conn->crtc->id || conn->lease || conn->crtc->lease ||
++			!drm->session->active)) {
++		if (!s->active && !requested) {
++			s->odin_native_kind = prior;
++			memcpy(s->odin_native_saved_bypass, pl->odin_native_saved_bypass,
++				sizeof(s->odin_native_saved_bypass));
++			return; // ordinary disable, not a color ownership claim
++		}
++		atom->failed = true; return;
++	}
++	// Ordinary upstream disable/modeset may proceed, without adding native
++	// color changes. Retain the old binding for a later proven normal frame.
++	if (prior && (!s->active || s->base->allow_reconfiguration || (changed & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED)) ||
++			!s->odin_native_single_output)) {
++		if (requested) { atom->failed = true; return; }
++		s->odin_native_kind = prior;
++		memcpy(s->odin_native_saved_bypass, pl->odin_native_saved_bypass,
++			sizeof(s->odin_native_saved_bypass));
++		return;
++	}
++	if (drm->odin_native_failed) {
++		if (requested) { atom->failed = true; return; }
++		if (prior && !replaced) want = prior; // no replacement FB, no color change
++		else want = ODIN_NATIVE_NONE;
++	} else if(want && !drm_output_odin_native_ready(&conn->output,s->base)) {
 +		if(requested) {atom->failed=true;return;}
 +		want=ODIN_NATIVE_NONE;
++	}
++	if (prior && !want && (pl->odin_native_withdraw_spent ||
++			(drm->odin_native_failed && !s->odin_native_recovery))) {
++		atom->failed = true; return;
 +	}
 +	if(want && !odin_native_cache(drm,pl,want)) {atom->failed=true;return;}
 +	if(!want && !prior) return;
@@ -506,8 +949,9 @@ new file mode 100644
 +	if(!odin_native_snapshot(drm,pl,&head,data,bypass)) {atom->failed=true;return;}
 +	if(prior) {
 +		if(!odin_native_owns(head,data,bypass,pl->odin_native_op[0],pl->odin_native_blob[prior-1])) {
-+			// An external state no longer belongs to us. Do not touch it.
-+			if(want) atom->failed=true;
++			// Even on withdrawal, do not clear the software owner on a mismatch.
++			// This atomic transaction must not overwrite a foreign pipeline.
++			atom->failed=true;
 +			return;
 +		}
 +		memcpy(s->odin_native_saved_bypass,pl->odin_native_saved_bypass,sizeof(s->odin_native_saved_bypass));
@@ -517,6 +961,25 @@ new file mode 100644
 +	}
 +	s->odin_native_kind=want;
 +	if(want==prior)return;
++	// Prove the live routing and the exact discovered pair immediately
++	// before actually changing its properties. A recovered connector can
++	// have a new FB, but cannot inherit a different plane/CRTC/owner.
++	uint64_t live_fb = 0, live_crtc = 0, live_head = 0, live_route = 0;
++	struct odin_op ops[2];
++	if (!odin_native_plane_read(drm, pl, &live_fb, &live_crtc, &live_head) ||
++			!live_fb || (pl->current_fb && live_fb != pl->current_fb->id) ||
++			live_crtc != conn->crtc->id || live_head != head ||
++			!get_drm_prop(drm->fd, conn->id, conn->props.crtc_id, &live_route) ||
++			live_route != conn->crtc->id ||
++			!odin_find_pair(drm->fd, pl, ops) ||
++			ops[0].id != pl->odin_native_op[0] || ops[1].id != pl->odin_native_op[1] ||
++			ops[0].data != pl->odin_native_data[0] || ops[1].data != pl->odin_native_data[1] ||
++			ops[0].bypass != pl->odin_native_bypass[0] || ops[1].bypass != pl->odin_native_bypass[1]) {
++		atom->failed = true; return;
++	}
++	// No native property changes except an active, ordinary buffer flip.
++	if (!s->active || !s->odin_native_single_output || !s->primary_fb ||
++			!(changed & WLR_OUTPUT_STATE_BUFFER)) { atom->failed = true; return; }
 +	s->odin_native_change=true;
 +	if(want){
 +		for(size_t i=0;i<2;i++){
@@ -681,7 +1144,7 @@ new file mode 100644
 diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
 --- a/include/backend/drm/drm.h
 +++ b/include/backend/drm/drm.h
-@@ -22,6 +22,14 @@
+@@ -22,6 +22,17 @@
  };
  
  struct wlr_drm_plane {
@@ -689,14 +1152,17 @@ diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
 +	uint32_t odin_hdr_op[2], odin_hdr_data[2], odin_hdr_bypass[2], odin_hdr_blob[2];
 +	// Independent native-output cache. Applied kind and baseline are updated
 +	// only by a successful, real atomic commit.
-+	unsigned odin_native_kind;
++	unsigned odin_native_kind; // submitted, not yet verified
++	unsigned odin_native_verified_kind; // only a matching real flip may update this
++	bool odin_native_withdraw_spent, odin_native_restore_unverified;
++	uint32_t odin_native_connector, odin_native_crtc;
 +	bool odin_native_saved_bypass[2];
 +	uint32_t odin_native_op[2], odin_native_data[2], odin_native_bypass[2];
 +	uint32_t odin_native_blob[4][2];
  	uint32_t odin_rotations; // Allowed quarter turns, zero unless opted in
  	uint32_t odin_fail_streak; // Failed rotated attempts since success/cooldown
  	uint64_t odin_cooldown_until_ns; // CLOCK_MONOTONIC deadline before re-arming
-@@ -94,6 +102,7 @@
+@@ -94,6 +105,7 @@
  };
  
  struct wlr_drm_backend {
@@ -704,16 +1170,58 @@ diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
  	struct wlr_backend backend;
  
  	struct wlr_drm_backend *parent;
-@@ -153,6 +162,9 @@
+@@ -102,6 +114,8 @@
+ 	bool odin_color_pipeline_cap;
+ 	bool odin_takeover_clean_done;
+ 	bool odin_stale_color_pipeline;
++	bool odin_native_failed; // irreversible for this backend lifetime
++	bool odin_native_takeover_blocked;
+ 
+ 	int fd;
+ 	char *name;
+@@ -153,6 +167,11 @@
  };
  
  struct wlr_drm_connector_state {
 +	bool odin_hdr_bound; // applied only after a successful non-TEST_ONLY commit
 +	unsigned odin_native_kind;
 +	bool odin_native_saved_bypass[2], odin_native_change;
++	bool odin_native_single_output; // real single-output path has preflight
++	bool odin_native_recovery; // one ordinary, owner-checked withdrawal
  	struct wlr_drm_connector *connector;
  	const struct wlr_output_state *base;
  	bool active;
+@@ -194,7 +213,18 @@
+ 	bool async;
+ };
+ 
++// Expected KMS state attached only to a successfully submitted transition.
++// IDs and values, not pointers: safe even when flip or surface is destroyed.
++struct odin_native_flip_check {
++	bool pending;
++	uint32_t connector, crtc, plane, fb, commit_seq;
++	unsigned kind;
++	uint32_t op[2], data_prop[2], bypass_prop[2], blobs[2];
++	bool saved_bypass[2];
++};
++
+ struct wlr_drm_page_flip_connector {
++	struct odin_native_flip_check native;
+ 	uint32_t crtc_id;
+ 	struct wlr_drm_connector *connector; // may be NULL
+ };
+@@ -232,6 +262,11 @@
+ 
+ 	int32_t refresh;
+ };
++
++void drm_odin_native_fail(struct wlr_drm_backend *drm, const char *reason);
++void drm_odin_native_complete(struct wlr_drm_connector *conn,
++	const struct odin_native_flip_check *check, unsigned seq, uint32_t crtc_id,
++	bool current, bool presented, int event_fd);
+ 
+ struct wlr_drm_backend *get_drm_backend_from_backend(
+ 	struct wlr_backend *wlr_backend);
 diff --git a/include/render/color.h b/include/render/color.h
 --- a/include/render/color.h
 +++ b/include/render/color.h
