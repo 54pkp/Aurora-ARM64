@@ -354,11 +354,14 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             }),
         },
     ]);
+    // A detected controller belongs to the connected inventory, not below the
+    // global reset/desktop rows. Preserve the original capability-bound action.
+    let mut device_cards = Vec::new();
     for (index, pad) in devices.controllers.iter().enumerate() {
-        out.push(pad_details::device(ctx, index, &devices.controllers, &cfg.families));
+        device_cards.push(pad_details::device(ctx, index, &devices.controllers, &cfg.families));
         if pad.has_rumble && cal.rumble_enabled && pad_details::addressable(&devices.controllers, pad) {
             let address = pad_test::ProbeAddress::from(pad);
-            out.push(Row::Button {
+            device_cards.push(Row::Button {
                 key: format!("ctrl-rumble-{}", pad.id),
                 icon: icons::CONTROLLER,
                 label: address.annotate(ctx, t!("Test vibration: {controller}", controller = format!("#{} · {}", index + 1, pad_details::controller_label(pad)))),
@@ -367,6 +370,11 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
                 act: act(move |_, _, ctx| { address.request(ctx); }),
             });
         }
+    }
+    if steam_skin {
+        out.splice(2..2, device_cards);
+    } else {
+        out.extend(device_cards);
     }
     out
 }
@@ -421,17 +429,17 @@ pub(super) fn controller_cloud_row() -> Row {
 
 pub(super) fn steam_controller_inventory_first(mut rows: Vec<Row>, calibration: Row) -> Vec<Row> {
     // Controller root starts with the detected-count status and refresh.
-    // Test rows in between refresh and the first choice are already filtered
-    // by the detection/addressability path. Only change their presentation.
+    // A connected device can also own a choice. Split at the first actual
+    // global setting, never at an arbitrary device row based on widget type.
     if matches!(rows.first(), Some(Row::Info { .. }))
         && matches!(rows.get(1), Some(Row::Button { key, .. }) if key == "ctrl-refresh")
-        && let Some(first_choice) = rows.iter().position(|r|
-            matches!(r, Row::Choice { key, .. } if !key.starts_with("ctrl-order-")))
+        && let Some(first_global) = rows.iter().position(|r|
+            matches!(r, Row::Choice { key, .. } if key == "ctrl-shortcuts" || key == "ctrl-hints"))
     {
         let refresh = rows.remove(1);
         // gap18 keeps rows before Refresh on the actual inventory; append the
         // four mappings after device rows without replacing either curve row.
-        let tail = rows.split_off(first_choice - 1);
+        let tail = rows.split_off(first_global - 1);
         let (paddles, rest): (Vec<_>, Vec<_>) = tail.into_iter().partition(|r|
             matches!(r, Row::Choice { key, .. } if key.starts_with("ctrl-paddle-")));
         rows.extend(paddles);
@@ -529,10 +537,9 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                         deadzone("ctrl-rdz", panel_text(step.title()), cfg.right_deadzone, |c| &mut c.right_deadzone)
                     });
                     let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
-                    out.extend(pad_test::device_rows(bp, &devices, pad_test::TestOrigin::WizardObserve));
-                    if devices.controllers.is_empty() {
-                        out.push(Row::Info { label: t!("Test Device Inputs").into(), value: t!("Input unavailable").into() });
-                    }
+                    out.extend(input_selector_rows(pad_test::device_rows(
+                        bp, &devices, pad_test::TestOrigin::WizardObserve,
+                    )));
                     out.push(controller_refresh_row());
                 }
                 Step::Gyro => {
@@ -828,6 +835,19 @@ pub(super) fn controller_refresh_row() -> Row {
     }
 }
 
+// Base the empty state on the real selector, not on the number of detected
+// devices: a present device need not expose an addressable input endpoint.
+fn input_selector_rows(tests: Vec<Row>) -> Vec<Row> {
+    if tests.is_empty() {
+        vec![Row::Info {
+            label: t!("Test Device Inputs").into(),
+            value: t!("Input unavailable").into(),
+        }]
+    } else {
+        tests
+    }
+}
+
 pub(super) fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::DetectionSnapshot) -> Vec<Row> {
     let mut rows = vec![
         Row::Button {
@@ -838,17 +858,42 @@ pub(super) fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::De
             checked: false,
             act: Act::BackControllerCalibration,
         },
-        controller_refresh_row(),
     ];
-    let tests = pad_test::device_rows(bp, snapshot, pad_test::TestOrigin::CalibrationReadOnly);
-    if tests.is_empty() {
-        rows.push(Row::Info {
-            label: t!("Test Device Inputs").into(),
-            value: t!("Input unavailable").into(),
-        });
-    }
-    rows.extend(tests);
+    rows.extend(input_selector_rows(pad_test::device_rows(
+        bp, snapshot, pad_test::TestOrigin::CalibrationReadOnly,
+    )));
+    rows.push(controller_refresh_row());
     rows
+}
+
+#[cfg(test)]
+mod ui_w06_settings_controller {
+    use super::*;
+
+    #[test]
+    fn connected_device_choice_does_not_start_advanced_settings() {
+        let picker = |key| choice(key, "Selector", "", "1".into(), true, false,
+            menu_step(["1", "2"], Some(0), |_, _, _, _| {}));
+        let rows = vec![Row::Info { label: "Controllers".into(), value: "1".into() },
+            controller_refresh_row(), picker("fixture-connected-device"),
+            picker("ctrl-order-pad-a"), picker("ctrl-hints")];
+        let rows = steam_controller_inventory_first(rows, hub_button("fixture-calibration", "",
+            Act::BackControllerCalibration));
+        let refresh = rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "ctrl-refresh")).unwrap();
+        let pos = |name: &str| rows.iter().position(|r| matches!(r, Row::Choice { key, .. } if key == name)).unwrap();
+        assert!(pos("fixture-connected-device") < refresh);
+        assert!(pos("ctrl-order-pad-a") < refresh);
+        assert!(pos("ctrl-hints") > refresh);
+    }
+
+    #[test]
+    fn input_selector_has_no_action_without_a_real_target() {
+        let rows = input_selector_rows(Vec::new());
+        assert!(matches!(rows.as_slice(), [Row::Info { label, value }]
+            if label == t!("Test Device Inputs") && value == t!("Input unavailable")));
+        let rows = input_selector_rows(vec![controller_refresh_row()]);
+        assert!(matches!(rows.as_slice(), [Row::Button { key, .. }] if key == "ctrl-refresh"));
+    }
 }
 
 #[cfg(test)]
