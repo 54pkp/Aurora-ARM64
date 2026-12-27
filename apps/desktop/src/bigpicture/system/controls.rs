@@ -8,7 +8,7 @@ use super::audio_mixer::{
 use super::display_ergonomics::{BacklightCurve, ODIN3_MAX_BRIGHTNESS};
 use super::net_diag::{
     SavedWifiNetwork, WifiConnectionDetail, WifiNetwork, WifiSecurity, is_valid_nmcli_uuid,
-    validate_wifi_ssid,
+    validate_wifi_ssid, WifiNetworkDetails,
 };
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
 use super::telemetry::{BluetoothPower, Health, Refresh, minute};
@@ -33,6 +33,8 @@ impl super::super::BigPicture {
 
 const RADIO_JOB_DEADLINE: Duration = Duration::from_secs(5);
 const WIFI_JOB_DEADLINE: Duration = Duration::from_secs(20);
+const WIFI_DETAIL_RECHECK: Duration = Duration::from_secs(4);
+const WIFI_DETAIL_VALID: Duration = Duration::from_secs(7);
 const RADIO_FRESH_WINDOW: Duration = Duration::from_secs(4);
 const BT_SETTLE_TIMEOUT: Duration = Duration::from_millis(2500);
 const BT_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -229,11 +231,18 @@ pub struct Controls {
     pub wifi_scan_device_ready: bool,
     pub saved_wifi: Vec<SavedWifiNetwork>,
     pub wifi_detail: Option<WifiConnectionDetail>,
+    pub(crate) wifi_network_details: Option<WifiNetworkDetails>,
     pub wifi_busy: bool,
     pub wifi_status: Option<String>,
 }
 
 impl Controls {
+    /// This is distinct from the legacy AP picker/detail cache. A current
+    /// connected receipt and non-busy controls are required for publication.
+    pub(crate) fn wifi_network_details(&self) -> Option<&WifiNetworkDetails> {
+        self.wifi_network_details.as_ref()
+    }
+
     /// Only a confirmed idle radio can be toggled; queue_radio and its
     /// worker independently recheck SSH, pending state and readback.
     pub(crate) fn wifi_toggle_target(&self) -> Option<bool> {
@@ -290,6 +299,7 @@ pub(super) struct WifiSnapshot {
     pub networks: Vec<WifiNetwork>,
     pub saved: Vec<SavedWifiNetwork>,
     pub detail: Option<WifiConnectionDetail>,
+    pub scoped_details: Option<(WifiNetworkDetails, Instant)>,
     pub scan_device: Option<WifiScanDevice>,
 }
 
@@ -1411,6 +1421,7 @@ struct State {
     eager_light_at: Option<Instant>,
     radios_at: Option<Instant>,
     mixer_at: Option<Instant>,
+    network_details_at: Option<Instant>,
     unplug_guard: HeadphoneUnplugGuard,
     audio_prefs_cache: Option<AudioPrefsCache>,
     #[cfg(test)]
@@ -1666,6 +1677,7 @@ impl State {
             self.mixer_at = Some(Instant::now());
         }
         if job.wifi.is_some() || job.read_wifi {
+            self.network_details_at = Some(now);
             if let Some(wifi) = report.wifi {
                 if matches!(job.wifi, Some(WifiRequest::Scan))
                     || !self.report.wifi.as_ref().is_some_and(|old| old.same_scan(&wifi))
@@ -1754,10 +1766,12 @@ impl State {
                 // lease, DNS or gateway from the preceding association.
                 if let Some(snap) = &mut self.report.wifi {
                     snap.detail = None;
+                    snap.scoped_details = None;
                     for profile in &mut snap.saved { profile.active = false; }
                     for network in &mut snap.networks { network.in_use = false; }
                 }
                 self.queued.read_wifi = new_association;
+                self.network_details_at = None;
             }
             self.report.health = report.health;
             if self.report.health.bluetooth.power == BluetoothPower::Unknown
@@ -1862,6 +1876,14 @@ impl State {
             state.wifi_detail = w.detail.clone();
         }
         state.wifi_busy = self.active.wifi.is_some() || self.queued.wifi.is_some();
+        if !state.unavailable && !state.wifi_busy && !state.pending_radio
+            && self.report.health.wifi == super::telemetry::Wifi::Connected
+        {
+            state.wifi_network_details = self.report.wifi.as_ref()
+                .and_then(|snap| snap.scoped_details.as_ref())
+                .filter(|(_, at)| at.elapsed() < WIFI_DETAIL_VALID)
+                .map(|(details, _)| details.clone());
+        }
         state.wifi_status = self.report.wifi_status.clone();
         state.wifi_receipt_epoch = self.wifi_receipt_epoch;
         state.pending_mixer = self.active_fast.mixer.is_some() || self.queued.mixer.is_some();
@@ -2255,6 +2277,7 @@ impl SystemMonitor {
         state.eager_light_at = None;
         state.radios_at = None;
         state.mixer_at = None;
+        state.network_details_at = None;
         state.unplug_guard.reset();
         state.refresh = Refresh::after_gap();
         state.report = Report::default();
@@ -2419,6 +2442,22 @@ impl SystemMonitor {
             }
         });
         switched
+    }
+
+    /// Read-only and throttled. Call only while displaying the Internet
+    /// details panel; no rescan, radio change, auto-connect or proxy mutation.
+    pub(crate) fn refresh_network_details(&mut self, ctx: &egui::Context) {
+        self.update(Some(ctx), |s| {
+            if !s.unavailable && s.active.wifi.is_none() && s.queued.wifi.is_none()
+                && s.active.radio.is_none() && s.queued.radio.is_none()
+                && !s.active.read_wifi && !s.queued.read_wifi
+                && s.report.health.wifi == super::telemetry::Wifi::Connected
+                && s.network_details_at.is_none_or(|at| at.elapsed() >= WIFI_DETAIL_RECHECK)
+            {
+                s.queued.read_wifi = true;
+            }
+        });
+        ctx.request_repaint_after(WIFI_DETAIL_RECHECK);
     }
 
     pub fn scan_wifi(&mut self, ctx: &egui::Context) {

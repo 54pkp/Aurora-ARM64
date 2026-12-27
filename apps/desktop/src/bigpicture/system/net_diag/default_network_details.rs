@@ -1,7 +1,7 @@
 //! Pure projection of the AuroraDefault Internet root's Wi-Fi details.
 //! A NetworkManager profile label does not identify the broadcast SSID.
 
-use super::WifiConnectionDetail;
+use super::{HttpProxyState, WifiConnectionDetail, WifiNetworkDetails};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) use crate::bigpicture::system::telemetry::Wifi;
 
@@ -35,6 +35,7 @@ pub(crate) struct RootWifiReadout<'a> {
     pub(crate) ipv4: Option<&'a str>,
     pub(crate) gateway: Option<&'a str>,
     pub(crate) dns: Vec<&'a str>,
+    proxy_mode: Option<HttpProxyState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +93,20 @@ impl RootWifiReadout<'_> {
         } else {
             unknown.to_owned()
         };
-        with_system_proxy_hint(link)
+        // The scoped receipt can report only the profile policy, not the
+        // application's routing. Do not confuse inherited proxy hints with it.
+        match (self.link, self.proxy_mode) {
+            (Wifi::Connected, Some(mode)) => {
+                let configured = match mode {
+                    HttpProxyState::NotConfigured => i18n::t!("None"),
+                    HttpProxyState::Automatic => i18n::t!("Automatic"),
+                    HttpProxyState::Unknown => i18n::t!("Unknown"),
+                };
+                format!("{link} · {}: {configured}", i18n::t!("Configured proxy"))
+            }
+            (_, Some(_)) => link,
+            (_, None) => with_system_proxy_hint(link),
+        }
     }
 }
 
@@ -122,15 +136,38 @@ pub(crate) fn project<'a>(
     current: Option<Association<'a>>,
     cached: Option<CachedRoutes<'a>>,
 ) -> RootWifiReadout<'a> {
-    let active = link == Wifi::Connected && !unsettled;
-    let ssid = active.then(|| observed_ssid.and_then(known)).flatten();
-    // Current SystemMonitor Controls publishes no association or lease
-    // receipt. Its callers pass None, so those addresses fail closed even
-    // when a fresh worker reply and AP display name appear to match.
     let details = cached
-        .filter(|data| active && current.is_some() && data.association == current
+        .filter(|data| current.is_some() && data.association == current
             && current.is_some_and(|identity| identity.device == data.detail.device.as_str()))
         .map(|data| data.detail);
+    project_readback(link, observed_ssid, unsettled, details, None)
+}
+
+/// Pass only Controls::wifi_network_details(), never the bare AP picker cache.
+/// Its worker already bracketed the route and non-secret mode with the same
+/// NetworkManager service, interface object and active connection. The UI still
+/// suppresses the entire receipt whenever its current link is busy or unknown.
+pub(crate) fn project_scoped<'a>(
+    link: Wifi,
+    observed_ssid: Option<&'a str>,
+    unsettled: bool,
+    observed: Option<&'a WifiNetworkDetails>,
+) -> RootWifiReadout<'a> {
+    project_readback(link, observed_ssid, unsettled,
+        observed.map(|sample| &sample.detail),
+        Some(observed.map_or(HttpProxyState::Unknown, |sample| sample.proxy)))
+}
+
+fn project_readback<'a>(
+    link: Wifi,
+    observed_ssid: Option<&'a str>,
+    unsettled: bool,
+    details: Option<&'a WifiConnectionDetail>,
+    proxy_mode: Option<HttpProxyState>,
+) -> RootWifiReadout<'a> {
+    let active = link == Wifi::Connected && !unsettled;
+    let ssid = active.then(|| observed_ssid.and_then(known)).flatten();
+    let details = if active { details } else { None };
     let dns = details.into_iter().flat_map(|data| &data.dns)
         .filter_map(|value| {
             let text = known(value)?;
@@ -143,6 +180,7 @@ pub(crate) fn project<'a>(
         ipv4: details.and_then(|data| ipv4(&data.ip4_address, true)),
         gateway: details.and_then(|data| ipv4(&data.gateway, false)),
         dns,
+        proxy_mode: proxy_mode.map(|mode| if active { mode } else { HttpProxyState::Unknown }),
     }
 }
 
@@ -253,4 +291,24 @@ mod tests {
         let unknown = i18n::t!("Unknown");
         assert_eq!(projected.detail_value(), format!("Guest Air · IP {unknown} · GW {unknown} · DNS {unknown}"));
     }
+
+    #[test]
+    fn w11_network_scoped_projection_drops_busy_route_and_proxy() {
+        let proven = WifiNetworkDetails { detail: worker(), proxy: HttpProxyState::Automatic };
+        let readout = project_scoped(Wifi::Connected, Some("Broadcast"), false, Some(&proven));
+        assert_eq!(readout.ipv4, Some("192.0.2.10/24"));
+        assert_eq!(readout.ssid, Some("Broadcast"));
+        assert_eq!(readout.proxy_mode, Some(HttpProxyState::Automatic));
+        assert!(!readout.detail_value().contains("Meeting Room Profile"));
+        for (link, busy) in [(Wifi::Connected, true), (Wifi::Disconnected, false)] {
+            let retired = project_scoped(link, Some("Broadcast"), busy, Some(&proven));
+            assert_eq!((retired.ssid, retired.ipv4, retired.gateway), (None, None, None));
+            assert!(retired.dns.is_empty());
+            assert_eq!(retired.detail_value(), i18n::t!("Unknown"));
+        }
+        let missing = project_scoped(Wifi::Connected, Some("Broadcast"), false, None);
+        assert_eq!(missing.proxy_mode, Some(HttpProxyState::Unknown));
+        assert_eq!(missing.ipv4, None);
+    }
+
 }

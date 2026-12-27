@@ -410,6 +410,103 @@ pub(crate) struct WifiConnectionDetail {
     pub(crate) dns: Vec<String>,
 }
 
+/// Only the NetworkManager profile's declared proxy mode. Automatic is not
+/// proof that a PAC runner or the application's HTTP client uses a proxy.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum HttpProxyState {
+    #[default]
+    Unknown,
+    NotConfigured,
+    Automatic,
+}
+
+/// Fresh readback from one stable NetworkManager service/device/activation.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WifiNetworkDetails {
+    pub(crate) detail: WifiConnectionDetail,
+    pub(crate) proxy: HttpProxyState,
+}
+
+// Keep the actual identity inside the worker; UI never receives device object
+// paths, active profile UUIDs, proxy URLs, PAC contents or credentials.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct WifiLinkIdentity {
+    pub(super) device: String,
+    pub(super) device_path: String,
+    pub(super) activation_path: String,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn nm_object_path(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|id| {
+        !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn active_wifi_identity(raw: &str) -> Option<WifiLinkIdentity> {
+    const DEVICE: &str = "GENERAL.DEVICE:";
+    let mut connected = None;
+    for record in raw.split(DEVICE).skip(1) {
+        let mut fields = record.lines();
+        let device = fields.next()?.trim();
+        let unique = |key: &str| {
+            let mut found = record.lines().skip(1).filter_map(|line| line.strip_prefix(key));
+            let value = found.next()?.trim();
+            found.next().is_none().then_some(value)
+        };
+        let kind = unique("GENERAL.TYPE:");
+        let state = unique("GENERAL.STATE:").and_then(|v| v.split_whitespace().next());
+        if !matches!(kind, Some("wifi" | "802-11-wireless")) || state != Some("100") {
+            continue;
+        }
+        let device_path = unique("GENERAL.DBUS-PATH:")?;
+        let activation_path = unique("GENERAL.CON-PATH:")?;
+        if !is_valid_net_device(device)
+            || !nm_object_path(device_path, "/org/freedesktop/NetworkManager/Devices/")
+            || !nm_object_path(activation_path, "/org/freedesktop/NetworkManager/ActiveConnection/")
+            || connected.is_some()
+        {
+            return None;
+        }
+        connected = Some(WifiLinkIdentity {
+            device: device.to_owned(),
+            device_path: device_path.to_owned(),
+            activation_path: activation_path.to_owned(),
+        });
+    }
+    connected
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn decode_busctl_string(raw: &str) -> Option<&str> {
+    let value = raw.trim().strip_prefix("s \"")?.strip_suffix('"')?;
+    (!value.is_empty() && !value.chars().any(|ch| matches!(ch, '"' | '\\') || ch.is_control()))
+        .then_some(value)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn is_nm_bus_owner(value: &str) -> bool {
+    let Some((major, minor)) = value.strip_prefix(':').and_then(|s| s.split_once('.')) else {
+        return false;
+    };
+    [major, minor].into_iter().all(|part| {
+        !part.is_empty() && part.len() <= 20 && part.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn nm_http_proxy_mode(raw: &str) -> HttpProxyState {
+    match raw.trim() {
+        "0" | "none" | "0 (none)" => HttpProxyState::NotConfigured,
+        "1" | "auto" | "1 (auto)" => HttpProxyState::Automatic,
+        _ => HttpProxyState::Unknown,
+    }
+}
+
 /// Validate the canonical 8-4-4-4-12 NetworkManager connection UUID.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn is_valid_nmcli_uuid(uuid: &str) -> bool {

@@ -8,7 +8,7 @@ use super::super::audio_mixer::{
     set_stream_mute,
 };
 use super::super::net_diag::{
-    self, WifiSecurity, build_nmcli_add_profile_args, build_nmcli_connect_open_args,
+    self, WifiNetworkDetails, WifiSecurity, build_nmcli_add_profile_args, build_nmcli_connect_open_args,
     build_nmcli_delete_uuid_args, build_nmcli_disconnect_device_args, build_nmcli_saved_wifi_args,
     build_nmcli_up_uuid_args, build_nmcli_wifi_scan_args, extract_nmcli_added_uuid,
     format_nmcli_passwd_file, parse_nmcli_device_detail, parse_nmcli_saved_wifi,
@@ -1413,6 +1413,74 @@ impl<E: Executor> Host<E> {
         Some(WifiScanDevice { name: name.to_owned(), object: self.wifi_device_object(name)? })
     }
 
+    fn nm_service_owner(&mut self) -> Option<String> {
+        let output = self.exec.command("/usr/bin/busctl", &[
+            "--system", "--no-pager", "call", "org.freedesktop.DBus",
+            "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "GetNameOwner", "s", "org.freedesktop.NetworkManager",
+        ])?;
+        let owner = net_diag::decode_busctl_string(&output)?;
+        net_diag::is_nm_bus_owner(owner).then(|| owner.to_owned())
+    }
+
+    fn read_profile_proxy_mode(
+        &mut self,
+        owner: &str,
+        identity: &net_diag::WifiLinkIdentity,
+    ) -> net_diag::HttpProxyState {
+        use net_diag::HttpProxyState;
+        let uuid_out = self.exec.command("/usr/bin/busctl", &[
+            "--system", "--no-pager", "get-property", owner, &identity.activation_path,
+            "org.freedesktop.NetworkManager.Connection.Active", "Uuid",
+        ]);
+        let Some(uuid) = uuid_out.as_deref().and_then(net_diag::decode_busctl_string)
+            .filter(|uuid| net_diag::is_valid_nmcli_uuid(uuid)) else {
+            return HttpProxyState::Unknown;
+        };
+        // Query only the enum. Never dump a whole profile, PAC script/URL,
+        // HTTP endpoint, secrets or the user's inherited environment.
+        self.exec.command("/usr/bin/nmcli", &[
+            "--wait", "2", "--colors", "no", "-g", "proxy.method",
+            "connection", "show", "uuid", uuid,
+        ]).as_deref().map(net_diag::nm_http_proxy_mode).unwrap_or_default()
+    }
+
+    pub(super) fn read_scoped_wifi_details(
+        &mut self,
+    ) -> (Option<net_diag::WifiConnectionDetail>, Option<(WifiNetworkDetails, Instant)>) {
+        let owner = self.nm_service_owner();
+        let before = self.exec.command("/usr/bin/nmcli", &[
+            "--wait", "2", "--colors", "no", "-t", "-f",
+            "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.DNS",
+            "device", "show",
+        ]);
+        let detail = before.as_deref().and_then(parse_nmcli_device_detail);
+        let observed = (|| {
+            let observed_at = Instant::now();
+            let owner = owner?;
+            let mut fresh = detail.clone()?;
+            let before = net_diag::active_wifi_identity(before.as_deref()?)?;
+            if fresh.device != before.device {
+                return None;
+            }
+            let proxy = self.read_profile_proxy_mode(&owner, &before);
+            let after = self.exec.command("/usr/bin/nmcli", &[
+                "--wait", "2", "--colors", "no", "-t", "-f",
+                "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH",
+                "device", "show",
+            ])?;
+            if net_diag::active_wifi_identity(&after).as_ref() != Some(&before)
+                || self.nm_service_owner().as_deref() != Some(owner.as_str())
+            {
+                return None;
+            }
+            // GENERAL.CONNECTION is a profile label, not the broadcast name.
+            fresh.ssid.clear();
+            Some((WifiNetworkDetails { detail: fresh, proxy }, observed_at))
+        })();
+        (detail, observed)
+    }
+
     fn read_wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
         let saved_args = build_nmcli_saved_wifi_args();
         let saved_refs: Vec<&str> = saved_args.iter().map(String::as_str).collect();
@@ -1448,26 +1516,8 @@ impl<E: Executor> Host<E> {
         networks.sort_by(|a, b| b.in_use.cmp(&a.in_use).then_with(|| b.signal.cmp(&a.signal))
             .then_with(|| a.ssid.cmp(&b.ssid)).then_with(|| a.bssid.cmp(&b.bssid)));
 
-        let detail = self
-            .exec
-            .command(
-                "/usr/bin/nmcli",
-                &[
-                    "--wait",
-                    "2",
-                    "--colors",
-                    "no",
-                    "-t",
-                    "-f",
-                    "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS",
-                    "device",
-                    "show",
-                ],
-            )
-            .as_deref()
-            .and_then(parse_nmcli_device_detail);
-
-        WifiSnapshot { networks, saved, detail, scan_device }
+        let (detail, scoped_details) = self.read_scoped_wifi_details();
+        WifiSnapshot { networks, saved, detail, scan_device, scoped_details }
     }
 
     fn write_wifi_connect(

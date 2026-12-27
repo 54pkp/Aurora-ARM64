@@ -1564,6 +1564,7 @@ fn wifi_ssh_guard_blocks_switching_disconnecting_or_forgetting_active_wifi() {
                     dns: vec!["1.1.1.1".into()],
                 }),
                 scan_device: None,
+                scoped_details: None,
             }
         }
         fn wifi_connect(
@@ -1850,4 +1851,89 @@ fn w09_a1_saved_wifi_profile_label_cannot_substitute_for_real_ssid() {
     let mut h = script.host();
     assert!(Backend::wifi_connect_ap(&mut h, &ap, None, &|| true).is_err());
     assert!(h.exec.0.is_empty());
+}
+
+const W11_NM_OWNER_QUERY: &str = "/usr/bin/busctl --system --no-pager call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.NetworkManager";
+const W11_DETAIL_QUERY: &str = "/usr/bin/nmcli --wait 2 --colors no -t -f GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.DNS device show";
+const W11_IDENTITY_QUERY: &str = "/usr/bin/nmcli --wait 2 --colors no -t -f GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH device show";
+const W11_IDENTITY: &str = concat!(
+    "GENERAL.DEVICE:wlan0\n", "GENERAL.TYPE:wifi\n", "GENERAL.STATE:100 (connected)\n",
+    "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/6\n",
+    "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+);
+
+fn w11_network_script(after: &str, final_owner: Option<&str>, mode: Option<&str>) -> Script {
+    let mut script = Script::default();
+    let details = format!("{W11_IDENTITY}GENERAL.CONNECTION:Example Profile\nIP4.ADDRESS[1]:192.0.2.17/24\nIP4.GATEWAY:192.0.2.1\nIP4.DNS[1]:192.0.2.53\n");
+    script.push(W11_NM_OWNER_QUERY, Some("s \":1.31\"\n"));
+    script.push(W11_DETAIL_QUERY, Some(&details));
+    script.push(
+        "/usr/bin/busctl --system --no-pager get-property :1.31 /org/freedesktop/NetworkManager/ActiveConnection/9 org.freedesktop.NetworkManager.Connection.Active Uuid",
+        Some("s \"550e8400-e29b-41d4-a716-446655440000\"\n"),
+    );
+    script.push("/usr/bin/nmcli --wait 2 --colors no -g proxy.method connection show uuid 550e8400-e29b-41d4-a716-446655440000", mode);
+    script.push(W11_IDENTITY_QUERY, Some(after));
+    if after == W11_IDENTITY { script.push(W11_NM_OWNER_QUERY, final_owner); }
+    script
+}
+
+#[test]
+fn w11_network_detail_and_proxy_only_use_same_live_activation() {
+    use super::super::net_diag::HttpProxyState;
+    for (read, expected) in [
+        (Some("0 (none)"), HttpProxyState::NotConfigured),
+        (Some("1 (auto)"), HttpProxyState::Automatic),
+        (None, HttpProxyState::Unknown),
+        (Some("http://fixture:secret@example.invalid"), HttpProxyState::Unknown),
+    ] {
+        let mut host = w11_network_script(W11_IDENTITY, Some("s \":1.31\"\n"), read).host();
+        let (_, scoped) = host.read_scoped_wifi_details();
+        let (receipt, _) = scoped.expect("fresh identity");
+        assert_eq!(receipt.proxy, expected);
+        assert_eq!(receipt.detail.ip4_address, "192.0.2.17/24");
+        assert_eq!(receipt.detail.gateway, "192.0.2.1");
+        assert!(receipt.detail.ssid.is_empty(), "never project the profile name");
+        assert!(host.exec.0.is_empty());
+    }
+}
+
+#[test]
+fn w11_network_service_restart_reconnect_and_duplicate_retire_previous_readback() {
+    for (identity, owner) in [
+        (W11_IDENTITY.to_owned(), Some("s \":1.32\"\n")),
+        (W11_IDENTITY.replace("ActiveConnection/9", "ActiveConnection/10"), None),
+        (W11_IDENTITY.replace("Devices/6", "Devices/12"), None),
+        (W11_IDENTITY.replace("GENERAL.STATE:100 (connected)", "GENERAL.STATE:30 (disconnected)"), None),
+        (format!("{W11_IDENTITY}{}", W11_IDENTITY.replace("wlan0", "wlan1")), None),
+    ] {
+        let mut host = w11_network_script(&identity, owner, Some("1 (auto)")).host();
+        let (_, scoped) = host.read_scoped_wifi_details();
+        assert!(scoped.is_none());
+        assert!(host.exec.0.is_empty());
+    }
+}
+
+#[test]
+fn w11_network_control_retains_only_fresh_connected_non_busy_receipt() {
+    use super::super::net_diag::HttpProxyState;
+    use super::super::telemetry::Wifi;
+    let mut s = State::default();
+    s.report.health.wifi = Wifi::Connected;
+    let proven = WifiNetworkDetails {
+        detail: WifiConnectionDetail { device: "wlan0".into(), ip4_address: "192.0.2.17/24".into(), ..Default::default() },
+        proxy: HttpProxyState::Automatic,
+    };
+    s.report.wifi = Some(WifiSnapshot { scoped_details: Some((proven, Instant::now())), ..Default::default() });
+    assert!(s.cached().controls.wifi_network_details().is_some());
+    s.queued.wifi = Some(WifiRequest::DisconnectActive);
+    assert!(s.cached().controls.wifi_network_details().is_none());
+    s.queued.wifi = None;
+    s.report.wifi.as_mut().unwrap().scoped_details.as_mut().unwrap().1 -= WIFI_DETAIL_VALID;
+    assert!(s.cached().controls.wifi_network_details().is_none());
+    s.report.wifi.as_mut().unwrap().scoped_details.as_mut().unwrap().1 = Instant::now();
+    s.queued.read_sysfs = true;
+    s.next_slow();
+    s.complete(Report { health: Health { wifi: Wifi::Disconnected, ..Default::default() }, ..Default::default() });
+    assert!(s.report.wifi.as_ref().unwrap().scoped_details.is_none());
+    assert!(!s.queued.read_wifi && s.queued.wifi.is_none());
 }
