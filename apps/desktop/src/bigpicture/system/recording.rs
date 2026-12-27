@@ -359,6 +359,144 @@ impl Capture {
     }
 }
 
+// Native encoder emits a CSV row only after each segment has been closed.
+// Use monotonically increasing names; the ring's own pruner, never the
+// encoder's segment_wrap, retires old immutable fragments.
+#[cfg(any(target_os="linux",test))]
+const LIVE_SEGMENT_SECS:u32=2;
+#[cfg(target_os="linux")]
+fn live_segment_limit(cfg:&RecordingConfig)->usize{(u32::from(cfg.buffer_minutes)*60).div_ceil(LIVE_SEGMENT_SECS) as usize + 1;}
+#[cfg(any(target_os="linux",test))]
+const TIMELINE_TOL_MS:u64=150;
+#[cfg(any(target_os="linux",test))]
+const MAX_CAPTURE_GAP_MS:u64=150;
+#[cfg(any(target_os="linux",test))]
+const SEGMENT_GAP_TOL_MS:u64=50;
+#[cfg(any(target_os="linux",test))]
+#[derive(Clone,Debug)]
+struct ClosedReplaySegment{seq:u64,start_ms:u64,end_ms:u64,path:PathBuf,stamp:TrimSourceStamp}
+#[cfg(any(target_os="linux",test))]
+#[derive(Default)]
+struct ReplayLedgerState{
+    origin:Option<(Instant,SystemTime)>,
+    last_frame:Option<Instant>,
+    latest_ms:u64,
+    pts_origin:Option<u64>,
+    next_seq:u64,
+    last_end:Option<u64>,
+    closed:std::collections::VecDeque<ClosedReplaySegment>,
+    readers:usize,
+    ended:bool,
+    error:Option<&'static str>,
+}
+#[cfg(any(target_os="linux",test))]
+struct ReplayLedger{
+    root:PathBuf,prefix:String,
+    state:Mutex<ReplayLedgerState>,changed:std::sync::Condvar,
+}
+#[cfg(any(target_os="linux",test))]
+fn csv_ms(s:&str)->Option<u64>{
+    let v=s.parse::<f64>().ok()?;
+    (v.is_finite()&&v>=0.0&&v<1e12).then(||(v*1000.0).round() as u64)
+}
+#[cfg(any(target_os="linux",test))]
+impl ReplayLedger{
+    fn new(root:PathBuf,prefix:String)->Self{
+        Self{root,prefix,state:Mutex::new(ReplayLedgerState::default()),changed:std::sync::Condvar::new()}
+    }
+    fn fail(&self,why:&'static str){
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.error.get_or_insert(why);s.ended=true;self.changed.notify_all();
+    }
+    fn finish(&self){self.state.lock().unwrap_or_else(|e|e.into_inner()).ended=true;self.changed.notify_all();}
+    fn healthy(&self)->bool{self.state.lock().is_ok_and(|s|!s.ended&&s.error.is_none())}
+    // Actual ready-fence time, after successfully submitting that same frame.
+    // Wallclock is used by FFmpeg's rawvideo demuxer. A clock step or large
+    // real acquisition gap invalidates this interval rather than inventing
+    // time by duplicating frames or stitching over the missing period.
+    fn note_frame(&self,at:Instant,wall:SystemTime)->Result<(),&'static str>{
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if s.error.is_some()||s.ended{return Err("Replay segment timeline closed");}
+        let (origin,wall_origin)=*s.origin.get_or_insert((at,wall));
+        let elapsed=u64::try_from(at.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX);
+        let wall_elapsed=wall.duration_since(wall_origin).ok().and_then(|d|u64::try_from(d.as_millis()).ok());
+        if s.last_frame.is_some_and(|previous|at<=previous||at.saturating_duration_since(previous).as_millis()>MAX_CAPTURE_GAP_MS as u128)
+            || wall_elapsed.is_none_or(|w|w.abs_diff(elapsed)>TIMELINE_TOL_MS){
+            s.error=Some("Replay frame timeline interrupted");s.ended=true;self.changed.notify_all();return Err("Replay frame timeline interrupted");
+        }
+        s.last_frame=Some(at);s.latest_ms=elapsed;self.changed.notify_all();Ok(())
+    }
+    fn append_closed(&self,line:&str)->Result<(),&'static str>{
+        let mut fields=line.trim_end_matches('\r').split(',');
+        let name=fields.next().ok_or("Invalid replay segment receipt")?;
+        let name=name.strip_prefix('"').and_then(|s|s.strip_suffix('"')).unwrap_or(name);
+        let start=csv_ms(fields.next().ok_or("Invalid replay segment receipt")?).ok_or("Invalid replay start timestamp")?;
+        let end=csv_ms(fields.next().ok_or("Invalid replay segment receipt")?).ok_or("Invalid replay end timestamp")?;
+        if fields.next().is_some()||end<=start||!is_ring_segment_extension(Path::new(name)){return Err("Invalid replay segment receipt");}
+        let index=name.strip_prefix(self.prefix.as_str()).and_then(|s|s.strip_suffix(".ts")).and_then(|s|s.parse::<u64>().ok()).ok_or("Foreign replay segment")?;
+        // Only our exact basename, never an absolute path or another session.
+        if name!=format!("{}{:06}.ts",self.prefix,index){return Err("Foreign replay segment");}
+        let path=self.root.join(name);let stamp=TrimSourceStamp::read(&path)?;
+        let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.ended||state.error.is_some()||index!=state.next_seq{return Err("Replay segment sequence changed");}
+        let origin=*state.pts_origin.get_or_insert(start);
+        let begin=start.checked_sub(origin).ok_or("Replay timestamp moved backwards")?;
+        let finish=end.checked_sub(origin).ok_or("Replay timestamp moved backwards")?;
+        if state.origin.is_none()||finish.abs_diff(state.latest_ms)>TIMELINE_TOL_MS
+            || state.last_end.is_some_and(|previous|previous.abs_diff(begin)>SEGMENT_GAP_TOL_MS||finish<=previous){
+            return Err("Replay segment timing discontinuity");
+        }
+        state.next_seq=state.next_seq.checked_add(1).ok_or("Replay segment sequence exhausted")?;
+        state.last_end=Some(finish);
+        state.closed.push_back(ClosedReplaySegment{seq:index,start_ms:begin,end_ms:finish,path,stamp});
+        self.changed.notify_all();Ok(())
+    }
+    fn admit(self:&Arc<Self>,seconds:u32)->Result<ReplayReadLease,&'static str>{self.admit_at(seconds,Instant::now())}
+    fn admit_at(self:&Arc<Self>,seconds:u32,now:Instant)->Result<ReplayReadLease,&'static str>{
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if s.error.is_some()||s.ended||s.origin.is_none()||s.latest_ms==0||s.last_frame.is_none_or(|last|now.saturating_duration_since(last).as_millis()>MAX_CAPTURE_GAP_MS as u128){return Err("Replay has no live frame timeline yet");}
+        if s.readers>=4{return Err("Replay save is busy");}
+        let end=s.latest_ms;
+        let begin=end.saturating_sub(u64::from(seconds)*1000);
+        s.readers+=1;
+        Ok(ReplayReadLease{ledger:self.clone(),begin,end})
+    }
+}
+#[cfg(any(target_os="linux",test))]
+struct ReplayReadLease{ledger:Arc<ReplayLedger>,begin:u64,end:u64}
+#[cfg(any(target_os="linux",test))]
+impl Drop for ReplayReadLease{
+    fn drop(&mut self){
+        let mut s=self.ledger.state.lock().unwrap_or_else(|e|e.into_inner());s.readers=s.readers.saturating_sub(1);self.ledger.changed.notify_all();
+    }
+}
+#[cfg(any(target_os="linux",test))]
+fn select_replay_span(closed:&std::collections::VecDeque<ClosedReplaySegment>,begin:u64,end:u64)
+->Result<Option<Vec<ClosedReplaySegment>>,&'static str>{
+    if end<=begin{return Err("Empty replay interval");}
+    if let Some(first)=closed.front() && first.start_ms>begin{return Err("Requested replay interval expired");}
+    let selected:Vec<_>=closed.iter().filter(|s|s.end_ms>begin && s.start_ms<end).cloned().collect();
+    if selected.is_empty()||selected.last().is_none_or(|s|s.end_ms<end){return Ok(None);}
+    if selected[0].start_ms>begin||selected.windows(2).any(|w|w[1].seq!=w[0].seq+1||w[0].end_ms.abs_diff(w[1].start_ms)>SEGMENT_GAP_TOL_MS){
+        return Err("Requested replay interval contains a gap");
+    }
+    Ok(Some(selected))
+}
+#[cfg(any(target_os="linux",test))]
+impl ReplayReadLease{
+    fn wait_closed(&self)->Result<Vec<ClosedReplaySegment>,&'static str>{
+        let until=Instant::now()+std::time::Duration::from_secs(u64::from(LIVE_SEGMENT_SECS)+4);
+        let mut s=self.ledger.state.lock().unwrap_or_else(|e|e.into_inner());
+        loop{
+            if let Some(error)=s.error{return Err(error);}
+            if let Some(segments)=select_replay_span(&s.closed,self.begin,self.end)?{return Ok(segments);}
+            if s.ended{return Err("Capture ended before requested replay interval sealed");}
+            let Some(remaining)=until.checked_duration_since(Instant::now()) else{return Err("Timed out waiting for replay segment seal");};
+            let (next,timeout)=self.ledger.changed.wait_timeout(s,remaining).unwrap_or_else(|e|e.into_inner());
+            s=next;if timeout.timed_out(){return Err("Timed out waiting for replay segment seal");}
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct RingCapture {
     limits: Arc<Mutex<(usize, u64)>>,
@@ -368,6 +506,7 @@ struct RingCapture {
     worker: Option<std::thread::JoinHandle<()>>,
     directory: Arc<tempfile::TempDir>,
     children: Arc<Mutex<Vec<Capture>>>,
+    ledger:Arc<ReplayLedger>,
 }
 
 #[cfg(target_os = "linux")]
@@ -382,7 +521,7 @@ impl RingCapture {
     }
     fn healthy(&self) -> bool {
         let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        !children.is_empty() && children.iter_mut().all(Capture::running)
+        self.ledger.healthy() && !children.is_empty() && children.iter_mut().all(Capture::running)
     }
 }
 
@@ -1540,6 +1679,11 @@ impl RecordingManager {
     /// Synchronize `self.state` when a background save worker has finished.
     fn sync_async_state(&mut self) {
         self.poll_ring_start();
+        #[cfg(target_os="linux")]
+        if self.ring.as_ref().is_some_and(|ring|!ring.healthy()){
+            // Never rearm after a broken timeline or an exited recorder.
+            self.stop_background_capture();
+        }
         if matches!(self.state, RecordingState::Saving) {
             let done = {
                 let guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
@@ -1590,7 +1734,7 @@ impl RecordingManager {
         Err("Explicit current game recording confirmation is required")
     }
     pub(crate) fn start_background_capture_scoped(&mut self,scope:&RecordingScope) -> Result<(), &'static str> {
-        self.poll_ring_start();
+        self.sync_async_state();
         let grant=self.authorize_scope(scope)?;
         let result=self.start_background_capture_inner(grant);
         if result.is_err(){self.revoke_capture();}
@@ -1632,15 +1776,16 @@ impl RecordingManager {
                         .map_err(|_| "Unable to access the replay buffer directory")?);
                     if worker_cancel.load(Ordering::Acquire) { return Err("Replay start cancelled"); }
                     let recorder = caps.recorder.as_ref().ok_or(caps.unavailable_reason_text())?;
-                    let max_segments = cfg.max_ring_segments();
-                    let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder, caps.ffmpeg.as_deref(),
-                        directory.path(), cfg.quality, max_segments, grant.clone())?));
+                    let max_segments = live_segment_limit(&cfg);
+                    let prefix=format!("ring_{}_",now_unix_secs());
+                    let ledger=Arc::new(ReplayLedger::new(directory.path().to_owned(),prefix));
+                    let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?));
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     let limits = Arc::new(Mutex::new((max_segments,remaining)));
                     let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(),
-                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, limits: limits.clone(), children: children.clone() };
+                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
                     if worker_cancel.load(Ordering::Acquire) || !grant.valid() { return Err("Replay start cancelled"); }
-                    ring.worker = Some(spawn_ring_pruner(stop_flag,directory,limits,children,report)
+                    ring.worker = Some(spawn_ring_pruner(stop_flag,directory,limits,children,report,ledger)
                         .map_err(|_| "Unable to start replay buffer quota cleanup")?);
                     Ok(ring)
                 })();
@@ -1701,7 +1846,7 @@ impl RecordingManager {
         #[cfg(target_os = "linux")]
         if let Some(ring) = &self.ring {
             *ring.limits.lock().unwrap_or_else(|e| e.into_inner()) =
-                (self.config.max_ring_segments(),self.consent.as_ref().map_or(0,CaptureGrant::budget));
+                (live_segment_limit(&self.config),self.consent.as_ref().map_or(0,CaptureGrant::budget));
         }
     }
 
@@ -1811,7 +1956,7 @@ impl RecordingManager {
         #[cfg(target_os = "linux")]
         if let Some(ring) = &self.ring {
             *ring.limits.lock().unwrap_or_else(|e| e.into_inner()) =
-                (self.config.max_ring_segments(),self.consent.as_ref().map_or(0,CaptureGrant::budget));
+                (live_segment_limit(&self.config),self.consent.as_ref().map_or(0,CaptureGrant::budget));
         }
         if self.config.mode != RecordingMode::Background { self.stop_background_capture(); }
         Ok(())
@@ -2171,8 +2316,8 @@ impl RecordingManager {
         Ok(expected.map(|p|(job_id,p)))
     }
 
-    /// Save the most recent `duration_secs` from the local rolling ring buffer
-    /// (or active recording) into `$XDG_DATA_HOME/aurora/recordings/` on a
+    /// Save the most recent `duration_secs` from the authorized rolling ring
+    /// without stopping that same session, into the recording directory on a
     /// background worker thread (`< 1 ms` UI lock hold), producing a valid
     /// `-movflags +faststart` `.mp4` clip.
     pub(crate) fn save_recent_clip(&mut self, _duration_secs:u32,_app_id:Option<u32>) -> Result<PathBuf,&'static str> {
@@ -2189,30 +2334,25 @@ impl RecordingManager {
             let dir=self.recordings_dir.clone().ok_or(unavailable_reason())?;
             let probe=find_executable_in_path("ffprobe").ok_or("Replay duration validation requires ffprobe")?;
             if recording_usage(&dir).map_err(|_|"Unable to read recording usage")?.saved_bytes>=self.config.max_storage_bytes(){return Err("Recording storage limit reached");}
-            let Some(ring)=self.ring.take() else{return Err("No active replay buffer; start background recording first");};
-            if !ring.healthy(){let lease=ring.directory.clone();drop(ring);let _=preserve_capture_dir(Some(lease));self.revoke_capture();self.background_armed=false;return Err("Replay capture stopped unexpectedly");}
-            // Seal the actual newest (possibly short) segment. Dropping it as
-            // open would produce an earlier interval, not the last 30 seconds.
-            ring.stop_flag.store(true,Ordering::Release);
-            self.revoke_capture();self.background_armed=false;
+            let Some(ring)=self.ring.as_ref() else{return Err("No active replay buffer; start background recording first");};
+            if !ring.healthy(){return Err("Replay capture stopped unexpectedly");}
+            // Freeze the requested media cutoff now, not at worker scheduling
+            // or a later closed segment. The same ring/encoder keeps capturing.
+            if self.async_save.lock().unwrap_or_else(|e|e.into_inner()).in_flight>=2{return Err("Replay save is busy");}
+            let read=ring.ledger.admit(duration)?;
+            let directory=ring.directory.clone();
             let expected=unique_clip_path(&dir,"aurora_replay",scope.app_id,now_unix_secs());
             let job_id=RECORDING_SAVE_JOB_SEQ.fetch_add(1,Ordering::Relaxed);
             let admission=RecordingSaveAdmission{job_id,expected_path:expected.clone(),scope:scope.clone()};
             let shared=self.async_save.clone();let worker_shared=shared.clone();let worker_scope=scope.clone();let worker_path=expected.clone();
-            let slot=Arc::new(Mutex::new(Some(ring)));let worker_slot=slot.clone();
             {let mut status=shared.lock().unwrap_or_else(|e|e.into_inner());status.in_flight+=1;status.scoped_pending.insert(job_id,scope.clone());}
-            self.state=RecordingState::Saving;
             let spawn=std::thread::Builder::new().name("aurora-rec-scoped-tail".into()).spawn(move||{
-                let Some(mut ring)=worker_slot.lock().unwrap_or_else(|e|e.into_inner()).take() else{return;};
-                let lease=ring.directory.clone();let sealed=ring.seal();drop(ring);
-                let result=if sealed{export_scoped_tail(&ffmpeg,&probe,encoder,lease.path(),&dir,&worker_path,duration)}else{Err("Replay encoder could not finalize the tail")};
+                let (result,recovery)=export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path);
                 let (path,ms)=match result{Ok((p,ms))=>(Ok(Some(p)),Some(ms)),Err(e)=>(Err(e),None)};
-                let recovery=if path.is_err(){preserve_capture_dir(Some(lease))}else{None};
                 record_scoped_save_receipt(&worker_shared,job_id,Some(worker_scope.app_id),Some(worker_path),Some(worker_scope),path,ms,recovery);
             });
             if spawn.is_err(){
-                let recovery=slot.lock().unwrap_or_else(|e|e.into_inner()).take().and_then(|mut r|{let lease=r.directory.clone();let _=r.seal();drop(r);preserve_capture_dir(Some(lease))});
-                record_scoped_save_receipt(&shared,job_id,Some(scope.app_id),Some(expected),Some(scope.clone()),Err("Failed to spawn clip export worker"),None,recovery);
+                record_scoped_save_receipt(&shared,job_id,Some(scope.app_id),Some(expected),Some(scope.clone()),Err("Failed to spawn clip export worker"),None,None);
                 return Err("Failed to spawn clip export worker");
             }
             Ok(admission)
@@ -2488,56 +2628,61 @@ fn tail_output_duration_ok(measured:u64, requested:u64)->bool{
     measured>0 && measured.abs_diff(requested)<=250 // bounded encoder timestamp/frame tolerance
 }
 #[cfg(target_os="linux")]
-fn export_scoped_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,ring:&Path,root:&Path,target:&Path,secs:u32)
-->Result<(PathBuf,u64),&'static str>{
+fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayReadLease,
+    directory:Arc<tempfile::TempDir>,root:&Path,target:&Path)
+->(Result<(PathBuf,u64),&'static str>,Option<PathBuf>){
     use std::io::Write;
-    if target.parent()!=Some(root)||!is_supported_clip_extension(target){return Err("Invalid replay destination");}
-    ensure_safe_directory(root).map_err(|_|"Invalid replay directory")?;
-    let work=tempfile::Builder::new().prefix(".replay-").tempdir_in(root).map_err(|_|"Cannot create a private export directory")?;
-    let mut candidates=Vec::new();
-    // The ring was stopped and finalized before enumeration: the newest
-    // fragment is complete too. Select by measured duration, not nominal count.
-    for entry in fs::read_dir(ring).map_err(|_|"No replay segments")?{
-        let p=entry.map_err(|_|"No replay segments")?.path();
-        if !is_ring_segment_extension(&p){continue;}
-        let stamp=TrimSourceStamp::read(&p)?;
-        candidates.push((stamp.modified,p,stamp));
-    }
-    candidates.sort_by(|a,b|a.0.cmp(&b.0).then_with(||a.1.cmp(&b.1)));
-    if candidates.windows(2).any(|w|w[0].0==w[1].0){return Err("Replay segment order is ambiguous");}
-    let mut selected=Vec::new();let mut total=0u64;
-    for (_,path,stamp) in candidates.into_iter().rev(){
-        if TrimSourceStamp::read(&path)?!=stamp{return Err("Replay source changed");}
-        let snap=snapshot_ring_segment(&path,ring,work.path())?;
-        if TrimSourceStamp::read(&path)?!=stamp{return Err("Replay source changed");}
-        let ms=measured_video_duration(probe,&snap).ok_or("Replay segment duration unavailable")?;
-        total=total.checked_add(ms).ok_or("Replay duration overflow")?;
-        selected.push((snap,stamp,path));
-        if total>=u64::from(secs)*1000{break;}
-    }
-    let (start,length)=tail_range_ms(total,secs).ok_or("No replay video has been recorded yet")?;
-    selected.reverse();
-    let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|_|"Failed to prepare replay")?;
-    for (snap,_,_) in &selected{
-        let name=snap.file_name().and_then(OsStr::to_str).ok_or("Invalid replay segment")?;
-        if !is_ring_segment_extension(snap){return Err("Invalid replay segment");}
-        writeln!(file,"file '{}'",name).map_err(|_|"Failed to prepare replay")?;
-    }
-    file.sync_all().map_err(|_|"Failed to prepare replay")?;
-    let stage=work.path().join("tail.mp4");
-    let offset=format!("{:.3}",start as f64/1000.0);let duration=format!("{:.3}",length as f64/1000.0);
-    let mut cmd=media_command(ffmpeg);
-    cmd.args(["-nostdin","-n","-v","error","-xerror","-protocol_whitelist","file","-f","concat","-safe","1","-i"]).arg(&list)
-        .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-an","-c:v",encoder.name(),"-pix_fmt","yuv420p","-movflags","+faststart"]).arg(&stage);
-    bounded_media_output(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240))).ok_or("Failed to export actual replay tail")?;
-    let measured=verified_video(ffmpeg,probe,&stage).ok_or("Replay output could not be decoded")?;
-    if !tail_output_duration_ok(measured,length){return Err("Replay output duration differs from measured tail");}
-    for (_,stamp,source) in &selected{
-        if TrimSourceStamp::read(source)?!=*stamp{return Err("Replay source changed during export");}
-    }
-    fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
-    fs::hard_link(&stage,target).map_err(|_|"Could not publish clip without overwriting media")?;
-    Ok((target.to_owned(),measured))
+    if target.parent()!=Some(root)||!is_supported_clip_extension(target){return (Err("Invalid replay destination"),None);}
+    if ensure_safe_directory(root).is_err(){return (Err("Invalid replay directory"),None);}
+    let work=match tempfile::Builder::new().prefix(".replay-").tempdir_in(root){Ok(d)=>d,Err(_)=>return (Err("Cannot create a private export directory"),None)};
+    let mut copied=false;
+    let result=(||{
+        let selected=read.wait_closed()?;
+        let begin=read.begin;let length=read.end.checked_sub(begin).ok_or("Invalid replay interval")?;
+        let offset=begin.checked_sub(selected.first().ok_or("No closed replay fragments")?.start_ms).ok_or("Invalid replay start")?;
+        let mut snapshots=Vec::new();
+        for seg in &selected{
+            if TrimSourceStamp::read(&seg.path)?!=seg.stamp{return Err("Replay closed fragment changed");}
+            let snap=snapshot_ring_segment(&seg.path,directory.path(),work.path())?;
+            copied=true;
+            if TrimSourceStamp::read(&seg.path)?!=seg.stamp{return Err("Replay closed fragment changed");}
+            snapshots.push(snap);
+        }
+        // Freeze all source bytes before releasing pins, then do slow probes
+        // and encode on the private copies. No ring access after this point.
+        drop(read);drop(directory);
+        let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|_|"Failed to prepare replay")?;
+        for (index,(seg,snap)) in selected.iter().zip(&snapshots).enumerate(){
+            let duration=measured_video_duration(probe,snap).ok_or("Replay segment duration unavailable")?;
+            let interval=seg.end_ms.checked_sub(seg.start_ms).ok_or("Invalid segment timestamp")?;
+            if duration.abs_diff(interval)>250{return Err("Replay segment duration disagrees with encoder close receipt");}
+            let name=snap.file_name().and_then(OsStr::to_str).ok_or("Invalid replay segment")?;
+            if !is_ring_segment_extension(snap.as_path()){return Err("Invalid replay segment");}
+            // Concat's timestamps are based on the authoritative closed interval,
+            // not a guessed 2-second duration or file modified time.
+            let span=selected.get(index+1).map_or(interval,|next|next.start_ms.saturating_sub(seg.start_ms));
+            writeln!(file,"file '{}'\nduration {:.3}",name,span as f64/1000.0).map_err(|_|"Failed to prepare replay")?;
+        }
+        file.sync_all().map_err(|_|"Failed to prepare replay")?;
+        // Every required byte is now frozen in a private independent directory.
+        // Capture and quota pruning continue while we encode and verify.
+        let stage=work.path().join("tail.mp4");
+        let offset=format!("{:.3}",offset as f64/1000.0);let duration=format!("{:.3}",length as f64/1000.0);
+        let export_encoder=if encoder==VideoEncoder::V4l2{VideoEncoder::Mpeg4}else{encoder};
+        // Avoid competing for the sole native hardware encoder; explicit failure
+        // is preferable to interrupting capture or restarting to save a clip.
+        let mut cmd=media_command(ffmpeg);
+        cmd.args(["-nostdin","-n","-v","error","-xerror","-protocol_whitelist","file","-f","concat","-safe","1","-i"]).arg(&list)
+            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-an","-c:v",export_encoder.name(),"-pix_fmt","yuv420p","-fps_mode","vfr","-movflags","+faststart"]).arg(&stage);
+        bounded_media_output(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240))).ok_or("Failed to export actual replay interval")?;
+        let measured=verified_video(ffmpeg,probe,&stage).ok_or("Replay output could not be decoded")?;
+        if !tail_output_duration_ok(measured,length){return Err("Replay output duration differs from requested captured interval");}
+        fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
+        fs::hard_link(&stage,target).map_err(|_|"Could not publish clip without overwriting media")?;
+        Ok((target.to_owned(),measured))
+    })();
+    let recovery=if result.is_err()&&copied{Some(work.keep())}else{None};
+    (result,recovery)
 }
 
 #[cfg(target_os = "linux")]
@@ -2609,8 +2754,13 @@ fn snapshot_ring_segment(seg: &Path, ring_dir: &Path, work: &Path) -> Result<Pat
         use std::os::unix::fs::OpenOptionsExt;
         opt.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let source = opt.open(seg).map_err(|_| "Replay segment expired during export")?;
-    if !source.metadata().is_ok_and(|m| m.is_file() && m.len() == before.len) {
+    let mut source = opt.open(seg).map_err(|_| "Replay segment expired during export")?;
+    let matches_stamp=|m:fs::Metadata|{
+        if !m.is_file()||m.len()!=before.len||m.modified().ok()!=Some(before.modified){return false;}
+        #[cfg(unix)] {use std::os::unix::fs::MetadataExt;(m.dev(),m.ino(),m.ctime(),m.ctime_nsec())==before.unix}
+        #[cfg(not(unix))] {true}
+    };
+    if !source.metadata().is_ok_and(|m|matches_stamp(m)) {
         return Err("Replay segment expired during export");
     }
     // Cap the copy at the size actually observed. An active or replaced fragment
@@ -2618,11 +2768,12 @@ fn snapshot_ring_segment(seg: &Path, ring_dir: &Path, work: &Path) -> Result<Pat
     use std::io::Read;
     let path = work.join(seg.file_name().ok_or("Invalid replay segment")?);
     let mut dest = fs::File::create_new(&path).map_err(|_| "Failed to prepare replay")?;
-    let copied = io::copy(&mut source.take(before.len), &mut dest)
+    let copied = io::copy(&mut (&mut source).take(before.len), &mut dest)
         .map_err(|_| "Replay segment expired during export")?;
-    if copied != before.len || TrimSourceStamp::read(seg)? != before {
+    if copied != before.len || !source.metadata().is_ok_and(|m|matches_stamp(m)) || TrimSourceStamp::read(seg)? != before {
         return Err("Replay segment expired during export");
     }
+    dest.sync_all().map_err(|_|"Could not freeze replay segment")?;
     Ok(path)
 }
 
@@ -2681,54 +2832,59 @@ fn export_recent_clip_worker(
 
 #[cfg(target_os = "linux")]
 fn spawn_ring_pruner(
-    stop_flag: Arc<AtomicBool>,
-    directory: Arc<tempfile::TempDir>,
-    limits: Arc<Mutex<(usize, u64)>>,
-    children: Arc<Mutex<Vec<Capture>>>,
-    report: Arc<Mutex<AsyncSaveStatus>>,
-) -> io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new().name("aurora-rec-ring-prune".into()).spawn(move || {
-        let root = directory.path();
-        while !stop_flag.load(Ordering::Acquire) {
+    stop_flag:Arc<AtomicBool>,directory:Arc<tempfile::TempDir>,limits:Arc<Mutex<(usize,u64)>>,
+    children:Arc<Mutex<Vec<Capture>>>,report:Arc<Mutex<AsyncSaveStatus>>,ledger:Arc<ReplayLedger>,
+)->io::Result<std::thread::JoinHandle<()>>{
+    std::thread::Builder::new().name("aurora-rec-ring-prune".into()).spawn(move||{
+        let root=directory.path();
+        while !stop_flag.load(Ordering::Acquire){
             std::thread::sleep(Duration::from_millis(400));
-            if stop_flag.load(Ordering::Acquire) { break; }
-            let (count_limit, budget) = *limits.lock().unwrap_or_else(|e| e.into_inner());
-            let window = Duration::from_secs((count_limit as u64).saturating_mul(RING_SEGMENT_SECS as u64));
-            let usage = (|| -> io::Result<usize> {
-                let mut segments = Vec::new();
-                for entry in fs::read_dir(root)? {
-                    let p = entry?.path();
-                    if !is_ring_segment_extension(&p) { continue; }
-                    let m = fs::symlink_metadata(&p)?;
-                    if !m.is_file() || m.file_type().is_symlink() { return Err(io::Error::other("invalid segment")); }
-                    segments.push((m.modified()?, p, m.len()));
+            if stop_flag.load(Ordering::Acquire){break;}
+            let (count_limit,budget)=*limits.lock().unwrap_or_else(|e|e.into_inner());
+            let window=(count_limit.saturating_sub(1) as u64).saturating_mul(u64::from(LIVE_SEGMENT_SECS)*1000);
+            let usage=(||->io::Result<usize>{
+                // Include still-open data in capacity. Only encoder-asserted
+                // closed fragments may ever be removed, and never while pinned.
+                let mut used=0u64;
+                for entry in fs::read_dir(root)?{
+                    let p=entry?.path();
+                    if !is_ring_segment_extension(&p){continue;}
+                    let name=p.file_name().and_then(OsStr::to_str).ok_or_else(||io::Error::other("invalid segment name"))?;
+                    if !name.starts_with(ledger.prefix.as_str()){return Err(io::Error::other("foreign replay segment"));}
+                    let m=fs::symlink_metadata(&p)?;
+                    if !m.is_file()||m.file_type().is_symlink(){return Err(io::Error::other("invalid segment"));}
+                    used=used.saturating_add(m.len());
                 }
-                segments.sort();
-                let mut used = segments.iter().fold(0u64, |n, s| n.saturating_add(s.2));
-                let mut removed = 0;
-                // Never unlink a growing file: its blocks would continue consuming disk invisibly.
-                let n = segments.len().saturating_sub(1);
-                for (modified, p, len) in segments.into_iter().take(n) {
-                    if used <= budget && modified.elapsed().unwrap_or_default() <= window { break; }
-                    fs::remove_file(p)?;
-                    used = used.saturating_sub(len);
-                    removed += 1;
+                let mut s=ledger.state.lock().unwrap_or_else(|e|e.into_inner());
+                if s.error.is_some(){return Err(io::Error::other("invalid replay close receipts"));}
+                let mut removed=0usize;
+                if s.readers==0{
+                    let floor=s.last_end.unwrap_or_default().saturating_sub(window);
+                    while let Some(seg)=s.closed.front(){
+                        if used<=budget&&s.closed.len()<=count_limit&&seg.end_ms>floor{break;}
+                        // A changed closed file is an integrity failure, not an
+                        // invitation to unlink a path we no longer own.
+                        if TrimSourceStamp::read(&seg.path).ok()!=Some(seg.stamp){return Err(io::Error::other("closed segment changed"));}
+                        fs::remove_file(&seg.path)?;used=used.saturating_sub(seg.stamp.len);
+                        s.closed.pop_front();removed+=1;
+                    }
                 }
-                if used > budget { return Err(io::Error::other("active segment exceeds quota")); }
+                if used>budget{return Err(io::Error::other("replay capacity reached with pinned or active segments"));}
                 Ok(removed)
             })();
-            let stopped = {
-                let mut group = children.lock().unwrap_or_else(|e| e.into_inner());
-                group.is_empty() || group.iter_mut().any(|c| !c.running())
+            let stopped={
+                let mut group=children.lock().unwrap_or_else(|e|e.into_inner());
+                group.is_empty()||group.iter_mut().any(|c|!c.running())
             };
-            if usage.is_err() || stopped {
+            if usage.is_err()||stopped{
+                if usage.is_err(){ledger.fail("Replay stopped: storage quota or segment integrity error");}
                 finish_capture_set(&children);
-                let mut r = report.lock().unwrap_or_else(|e| e.into_inner());
-                r.ring_issue = Some(if stopped { capture_exited_reason() } else { "Replay stopped: storage quota or filesystem error" });
+                if stopped{ledger.finish();}
+                let mut r=report.lock().unwrap_or_else(|e|e.into_inner());
+                r.ring_issue=Some(if stopped{capture_exited_reason()}else{"Replay stopped: storage quota or filesystem error"});
                 break;
             }
-            let mut r = report.lock().unwrap_or_else(|e| e.into_inner());
-            r.ring_pruned = r.ring_pruned.saturating_add(usage.unwrap_or(0));
+            let mut r=report.lock().unwrap_or_else(|e|e.into_inner());r.ring_pruned=r.ring_pruned.saturating_add(usage.unwrap_or(0));
         }
     })
 }
@@ -2755,56 +2911,13 @@ pub(crate) fn media_command(bin: &Path) -> std::process::Command {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_linux_ring_recorder(
-    recorder: &RecorderBackend,
-    ffmpeg: Option<&Path>,
-    ring_dir: &Path,
-    quality: RecordingQuality,
-    max_segments: usize,
-    grant:CaptureGrant,
-) -> Result<Vec<Capture>, &'static str> {
-    let seg_pattern = ring_dir.join(format!("ring_{}_%06d.ts", now_unix_secs()));
+fn spawn_linux_ring_recorder(recorder:&RecorderBackend,quality:RecordingQuality,ledger:Arc<ReplayLedger>,grant:CaptureGrant)
+->Result<Vec<Capture>,&'static str>{
     if !grant.valid(){return Err("Current recording authorization expired");}
-    // External recorders cannot attest a current exclusive game frame and
-    // cannot check our lease before every frame; do not use them here.
-    if !matches!(recorder, RecorderBackend::NativeScreencopyFfmpeg { .. }) { return Err("Exclusive output recording backend is unavailable"); }
-    let mut source = match recorder {
-        RecorderBackend::NativeScreencopyFfmpeg { ffmpeg, encoder } => {
-            let target = screencopy::Target::Ring(seg_pattern, max_segments);
-            return screencopy::Capture::start(ffmpeg, *encoder, quality, target, grant)
-                .map(|h| vec![Capture::Native(h)]).map_err(|_| unavailable_reason());
-        }
-        RecorderBackend::WfRecorder(bin) => {
-            let mut c = media_command(bin);
-            c.args(["-c", "libx264", "-p", &format!("crf={}", quality.crf()),
-                    "-m", "mpegts", "-f", "/dev/stdout"]);
-            c
-        }
-        RecorderBackend::WlScreenrec(bin) => {
-            let mut c = media_command(bin);
-            c.args(["--codec", "avc", "--ffmpeg-muxer", "mpegts", "-f", "/dev/stdout"]);
-            c
-        }
-    };
-    let muxer = ffmpeg.ok_or(i18n::t!("Replay buffer requires ffmpeg for bounded segments"))?;
-    let mut capture = source.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()
-        .map_err(|_| unavailable_reason())?;
-    let Some(output) = capture.stdout.take() else {
-        stop_child_gracefully(&mut capture);
-        return Err(unavailable_reason());
-    };
-    let mut mux = media_command(muxer);
-    mux.args(["-nostdin", "-v", "error", "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0",
-              "-c", "copy", "-f", "segment", "-segment_time", &RING_SEGMENT_SECS.to_string(),
-              "-segment_wrap", &max_segments.max(1).to_string(), "-segment_format", "mpegts",
-              "-reset_timestamps", "1"]).arg(seg_pattern)
-        .stdin(std::process::Stdio::from(output)).stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    match mux.spawn() {
-        Ok(child) => Ok(vec![Capture::External(capture), Capture::External(child)]),
-        Err(_) => { stop_child_gracefully(&mut capture); Err(unavailable_reason()) }
-    }
+    let RecorderBackend::NativeScreencopyFfmpeg{ffmpeg,encoder}=recorder else{return Err("Exclusive output recording backend is unavailable");};
+    let pattern=ledger.root.join(format!("{}%06d.ts",ledger.prefix));
+    screencopy::Capture::start(ffmpeg,*encoder,quality,screencopy::Target::Ring(pattern,ledger),grant)
+        .map(|h|vec![Capture::Native(h)]).map_err(|_|unavailable_reason())
 }
 
 #[cfg(target_os = "linux")]
@@ -3963,5 +4076,84 @@ mod ui_w09_k3_scope_tests{
         assert!(mgr.save_recent_clip(30,Some(42)).is_err());
         assert!(mgr.start_manual(Some(42),1).is_err());
         assert!(!dir.path().join("recordings").exists());
+    }
+}
+
+
+#[cfg(test)]
+mod ui_w10_rolling_replay_tests{
+    use super::*;
+    const PREFIX:&str="ring_777_";
+    fn ledger(dir:&Path)->Arc<ReplayLedger>{Arc::new(ReplayLedger::new(dir.to_owned(),PREFIX.into()))}
+    fn frame_range(l:&ReplayLedger,base:Instant,wall:SystemTime,first:u64,last:u64){
+        for i in first..=last{let d=Duration::from_millis(i*100);l.note_frame(base+d,wall+d).unwrap();}
+    }
+    fn closed(l:&ReplayLedger,seq:u64,start:u64,end:u64){
+        let name=format!("{PREFIX}{seq:06}.ts");
+        // Strictly synthetic non-media bytes exercise close provenance only.
+        fs::write(l.root.join(&name),format!("fixture-{seq}")).unwrap();
+        let row=format!("{name},{:.3},{:.3}",start as f64/1000.0,end as f64/1000.0);
+        l.append_closed(&row).unwrap();
+    }
+    #[test]
+    fn ui_w10_rolling_two_admissions_freeze_distinct_cutoffs_without_sealing(){
+        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());
+        let base=Instant::now();let wall=SystemTime::now();
+        frame_range(&l,base,wall,0,20);closed(&l,0,0,2000);
+        for seq in 1..17{frame_range(&l,base,wall,seq*20+1,(seq+1)*20);closed(&l,seq,seq*2000,(seq+1)*2000);}
+        frame_range(&l,base,wall,341,351);
+        let a=l.admit_at(30,base+Duration::from_millis(35100)).unwrap();
+        assert_eq!((a.begin,a.end),(5100,35100));
+        {let s=l.state.lock().unwrap();assert!(select_replay_span(&s.closed,a.begin,a.end).unwrap().is_none());assert_eq!(s.readers,1);}
+        frame_range(&l,base,wall,352,360);closed(&l,17,34000,36000);
+        frame_range(&l,base,wall,361,371);
+        let b=l.admit_at(30,base+Duration::from_millis(37100)).unwrap();
+        assert_eq!((b.begin,b.end),(7100,37100));
+        let frozen=a.wait_closed().unwrap();
+        assert_eq!((frozen.first().unwrap().seq,frozen.last().unwrap().seq),(2,17));
+        frame_range(&l,base,wall,372,380);closed(&l,18,36000,38000);
+        let second=b.wait_closed().unwrap();
+        assert_eq!((second.first().unwrap().seq,second.last().unwrap().seq),(3,18));
+        assert_eq!(l.state.lock().unwrap().readers,2);
+        drop(a);drop(b);
+        assert_eq!(l.state.lock().unwrap().readers,0);
+        assert!(l.healthy()); // no stop/restart/renewal required
+    }
+    #[test]
+    fn ui_w10_rolling_short_interval_requires_real_coverage_not_nominal_count(){
+        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let base=Instant::now();let wall=SystemTime::now();
+        frame_range(&l,base,wall,0,20);closed(&l,0,0,2000);frame_range(&l,base,wall,21,31);
+        let a=l.admit_at(30,base+Duration::from_millis(3100)).unwrap();
+        assert_eq!((a.begin,a.end),(0,3100));
+        frame_range(&l,base,wall,32,40);closed(&l,1,2000,4000);
+        assert_eq!(a.wait_closed().unwrap().len(),2);
+        let mut s=l.state.lock().unwrap();s.closed.pop_front();
+        assert_eq!(select_replay_span(&s.closed,0,3100).unwrap_err(),"Requested replay interval expired");
+    }
+    #[test]
+    fn ui_w10_rolling_foreign_duplicate_gap_and_clock_step_are_rejected(){
+        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let base=Instant::now();let wall=SystemTime::now();
+        frame_range(&l,base,wall,0,20);closed(&l,0,0,2000);
+        assert!(l.append_closed("ring_999_000001.ts,2.000,4.000").is_err());
+        assert!(l.append_closed("ring_777_000000.ts,0.000,2.000").is_err());
+        assert!(l.append_closed("../ring_777_000001.ts,2.000,4.000").is_err());
+        frame_range(&l,base,wall,21,40);
+        let name=format!("{PREFIX}000001.ts");fs::write(dir.path().join(&name),b"fixture").unwrap();
+        assert!(l.append_closed(&format!("{name},2.500,4.000")).is_err());
+        assert!(l.note_frame(base+Duration::from_millis(4100),wall+Duration::from_millis(4500)).is_err());
+        assert!(l.admit_at(30,base+Duration::from_millis(4100)).is_err());assert!(!l.healthy());
+    }
+    #[test]
+    fn ui_w10_rolling_capture_gap_and_revoked_timeline_cannot_rearm(){
+        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let base=Instant::now();let wall=SystemTime::now();
+        frame_range(&l,base,wall,0,20);closed(&l,0,0,2000);frame_range(&l,base,wall,21,25);
+        let a=l.admit_at(30,base+Duration::from_millis(2500)).unwrap();
+        l.finish();
+        assert_eq!(a.wait_closed().unwrap_err(),"Capture ended before requested replay interval sealed");
+        assert!(l.admit_at(30,base+Duration::from_millis(2500)).is_err());
+        assert!(l.note_frame(base+Duration::from_millis(2600),wall+Duration::from_millis(2600)).is_err());
+        let b=ledger(dir.path());frame_range(&b,base,wall,0,1);
+        assert!(b.note_frame(base+Duration::from_millis(500),wall+Duration::from_millis(500)).is_err());
+        assert!(!b.healthy());
     }
 }

@@ -2,10 +2,10 @@
 //! Each user-enabled capture owns one connection, one bounded SHM allocation
 //! and one encoder. Empty/locked/unsupported outputs fail rather than trying
 //! PipeWire, a camera, another session or a different screen mid-recording.
-use super::{CaptureGrant, RecordingQuality, VideoEncoder, RING_SEGMENT_SECS, media_command};
-use std::{fs::File, io::{self, Write}, os::{fd::{AsFd, AsRawFd, RawFd}, unix::fs::FileExt},
+use super::{CaptureGrant, ReplayLedger, RecordingQuality, VideoEncoder, LIVE_SEGMENT_SECS, media_command};
+use std::{fs::File, io::{self, Read, Write}, os::{fd::{AsFd, AsRawFd, RawFd}, unix::fs::FileExt},
     path::{Path, PathBuf}, process::{Child, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
-    thread::{self, JoinHandle}, time::{Duration, Instant}};
+    thread::{self, JoinHandle}, time::{Duration, Instant, SystemTime}};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum,
     protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool}};
 use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1 as frame,
@@ -17,7 +17,8 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_FRAME: usize = 128 * 1024 * 1024;
 type Result<T> = io::Result<T>;
 
-pub(super) enum Target { Manual(PathBuf), Ring(PathBuf, usize) }
+pub(super) enum Target { Manual(PathBuf), Ring(PathBuf, Arc<ReplayLedger>) }
+impl Target {fn replay(&self)->Option<&Arc<ReplayLedger>>{match self{Self::Ring(_,ledger)=>Some(ledger),_=>None}}}
 
 /// Probe with synthetic pixels, not a capture. An encoder in `-encoders` (notably
 /// V4L2) can be compiled in without a usable device. Fall through in that case.
@@ -202,7 +203,7 @@ impl Dispatch<wl_output::WlOutput,u32> for State {
                 // this dispatch batch: intermediate buffers may already be in flight.
                 s.transform_changed |= o.set_transform(t) && s.selected == Some(*id);
             }
-            wl_output::Event::Name{name} => o.name=name,
+            wl_output::Event::Name{name} => {if s.selected==Some(*id)&&o.name!=name{s.selected_removed=true;}o.name=name;}
             wl_output::Event::Mode{flags:WEnum::Value(f),..} if f.contains(wl_output::Mode::Current) => o.current=true,
             _=>{}
         }
@@ -297,21 +298,25 @@ fn ffmpeg_args(spec:Spec,invert:bool,transform:wl_output::Transform,encoder:Vide
     -> Result<Vec<std::ffi::OsString>> {
     let mut args=Vec::<std::ffi::OsString>::new();
     let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
-    add(&["-hide_banner","-loglevel","error","-nostdin","-y","-protocol_whitelist","pipe",
+    add(&["-hide_banner","-loglevel","error","-nostdin","-n","-protocol_whitelist","pipe",
         "-f","rawvideo","-pix_fmt",spec.pix_fmt()?,"-video_size",&format!("{}x{}",spec.width,spec.height),
         "-framerate",&FPS.to_string(),"-use_wallclock_as_timestamps","1","-i","pipe:0","-an","-map","0:v:0"]);
     add(&["-vf", &capture_filter(invert, transform)?]);
-    add(&["-c:v",encoder.name(),"-pix_fmt","yuv420p","-r",&FPS.to_string()]);
+    add(&["-c:v",encoder.name(),"-pix_fmt","yuv420p"]);
+    if target.replay().is_some(){add(&["-fps_mode","vfr","-bf","0"]);}else{add(&["-r",&FPS.to_string()]);}
     match encoder {
         VideoEncoder::X264=>add(&["-preset","ultrafast","-crf",quality.crf()]),
         _=>add(&["-b:v",&format!("{}k",quality.bitrate_kbps())]),
     }
     let out = match target {
         Target::Manual(out)=>{add(&["-f","matroska"]);out}
-        Target::Ring(out,limit)=>{
-            add(&["-force_key_frames",&format!("expr:gte(t,n_forced*{RING_SEGMENT_SECS})"),
-                "-g",&(FPS*RING_SEGMENT_SECS).to_string(),"-f","segment","-segment_time",
-                &RING_SEGMENT_SECS.to_string(),"-segment_wrap",&limit.max(&1).to_string(),
+        Target::Ring(out,_)=>{
+            // Append-only segment names and FFmpeg's close receipts on stdout.
+            // No filename wrap/restart, and no guessed mtime for clipping.
+            add(&["-force_key_frames",&format!("expr:gte(t,n_forced*{LIVE_SEGMENT_SECS})"),
+                "-g",&(FPS*LIVE_SEGMENT_SECS).to_string(),"-f","segment","-segment_time",
+                &LIVE_SEGMENT_SECS.to_string(),"-segment_start_number","0",
+                "-segment_list","pipe:1","-segment_list_type","csv","-segment_list_size","0",
                 "-segment_format","mpegts","-reset_timestamps","1"]);out
         }
     };
@@ -319,20 +324,46 @@ fn ffmpeg_args(spec:Spec,invert:bool,transform:wl_output::Transform,encoder:Vide
     Ok(args)
 }
 
-struct Encoder { child: Child, finalized: Option<bool> }
+fn read_segment_receipts(mut input:impl Read,ledger:&ReplayLedger){
+    let mut chunk=[0u8;1024];let mut row=Vec::new();
+    loop{match input.read(&mut chunk){
+        Ok(0)=>{if !row.is_empty(){ledger.fail("Incomplete replay segment close receipt");}else{ledger.finish();}return;}
+        Ok(n)=>for &byte in &chunk[..n]{
+            if byte==b'\n'{
+                let result=std::str::from_utf8(&row).map_err(|_|"Invalid replay close receipt").and_then(|line|ledger.append_closed(line));
+                if let Err(e)=result{ledger.fail(e);return;}
+                row.clear();
+            }else{if row.len()>=4096{ledger.fail("Oversized replay close receipt");return;}row.push(byte);}
+        },
+        Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+        Err(_)=>{ledger.fail("Replay close receipt stream interrupted");return;}
+    }}
+}
+
+struct Encoder { child: Child, finalized: Option<bool>, receipts:Option<JoinHandle<()>> }
 impl Encoder {
     fn start(path:&Path,spec:Spec,invert:bool,transform:wl_output::Transform,e:VideoEncoder,quality:RecordingQuality,t:&Target)->Result<Self>{
         let args=ffmpeg_args(spec,invert,transform,e,quality,t)?;
         let mut child=media_command(path).args(args).stdin(Stdio::piped())
-            .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            .stdout(if t.replay().is_some(){Stdio::piped()}else{Stdio::null()}).stderr(Stdio::null()).spawn()?;
         if let Err(e)=child.stdin.as_ref().ok_or_else(|| io::Error::other("missing pipe"))
             .and_then(|s|set_nonblock(s.as_raw_fd())) {
             super::terminate_and_reap(&mut child); return Err(e);
         }
-        Ok(Self{child, finalized: None})
+        let receipts=if let Some(ledger)=t.replay(){
+            let Some(stdout)=child.stdout.take() else{super::terminate_and_reap(&mut child);return Err(io::Error::other("missing segment close receipt pipe"));};
+            let ledger=ledger.clone();
+            match thread::Builder::new().name("aurora-rec-segment-receipts".into()).spawn(move||read_segment_receipts(stdout,&ledger)){
+                Ok(worker)=>Some(worker),Err(e)=>{super::terminate_and_reap(&mut child);return Err(e);}
+            }
+        }else{None};
+        Ok(Self{child, finalized: None,receipts})
     }
     fn finish(&mut self) -> bool {
-        *self.finalized.get_or_insert_with(|| finish_child(&mut self.child, TIMEOUT))
+        *self.finalized.get_or_insert_with(|| {
+            let ok=finish_child(&mut self.child,TIMEOUT);
+            let receipts=self.receipts.take().is_none_or(|h|h.join().is_ok());ok&&receipts
+        })
     }
 }
 impl Drop for Encoder { fn drop(&mut self){self.finish();} }
@@ -360,6 +391,7 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
     let mut frames = 0u64;
     let result=(|| {
         while !stop.load(Ordering::Acquire) && grant.valid() {
+            if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
             // Do not continue writing a manual file beyond the space admitted
             // for this recording. Already captured frames can still finalize.
             if let Target::Manual(path)=&target && std::fs::metadata(path).is_ok_and(|m|m.len()>=grant.budget()) {break;}
@@ -377,16 +409,23 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
             pump(&conn,&mut q,&mut s,stop,grant,|s|s.ready)?;
             // Protocol v1 ready is the read fence. Finish reading/feeding all
             // bytes before requesting the next frame on the very same storage.
+            let captured_at=Instant::now();let captured_wall=SystemTime::now();
             frame.destroy();
             // Ready is the compositor read fence. Do not feed a frame that
             // arrived after scope revocation, expiry or a changed output.
             if !grant.valid(){break;}
-            if encoder.is_none(){encoder=Some((Encoder::start(path,spec,s.invert,transform,codec,quality,&target)?, s.invert));}
+            if encoder.is_none(){
+                encoder=Some((Encoder::start(path,spec,s.invert,transform,codec,quality,&target)?, s.invert));
+                // The initial frame preceded process startup. A rolling timeline
+                // begins on the next fresh ready fence, not a stale buffered image.
+                if target.replay().is_some(){continue;}
+            }
             let (enc,flip)=encoder.as_mut().ok_or_else(||io::Error::other("no encoder"))?;
             if *flip!=s.invert {return Err(io::Error::other("capture orientation changed"));}
             let out=enc.child.stdin.as_mut().ok_or_else(||io::Error::other("encoder pipe closed"))?;
             if !grant.valid(){break;}
             bytes.feed(out,stop)?;
+            if let Some(ledger)=target.replay(){ledger.note_frame(captured_at,captured_wall).map_err(io::Error::other)?;}
             frames = frames.saturating_add(1);
             if enc.child.try_wait()?.is_some(){return Err(io::Error::other("encoder stopped"));}
             if let Some(ack)=ready.take(){ack.send(()).map_err(io::Error::other)?;}
@@ -396,6 +435,7 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
     })();
     let flushed=encoder.as_mut().is_some_and(|(enc,_)|enc.finish());
     let end = capture_end(result, stop.load(Ordering::Acquire) || !grant.valid(), s.selected_removed || s.transform_changed, ready.is_none(), flushed);
+    if let Some(ledger)=target.replay(){if end.is_err(){ledger.fail("Replay capture ended unsuccessfully");}else{ledger.finish();}}
     if let Err(err) = &end {
         tracing::warn!(codec = codec.name(), frames, elapsed_ms = ?started.elapsed().as_millis(),
             kind = ?err.kind(), finalized = flushed, "native recording interrupted");
@@ -424,11 +464,14 @@ mod tests {
             assert_eq!(desc.size().unwrap(),(640*4+8)*480);
             for flip in [false,true] {
                 let args=ffmpeg_args(desc,flip,wl_output::Transform::Normal,VideoEncoder::X264,RecordingQuality::Medium,
-                    &Target::Ring("ring_%06d.ts".into(),8)).unwrap();
+                    &Target::Ring("ring_%06d.ts".into(),Arc::new(ReplayLedger::new(PathBuf::new(),"ring_1_".into())))).unwrap();
                 let args:Vec<_>=args.iter().map(|s|s.to_str().unwrap()).collect();
                 assert!(args.windows(2).any(|p|p==["-pix_fmt",name]));
-                assert!(args.windows(2).any(|p|p==["-segment_time","15"]));
-                assert!(args.windows(2).any(|p|p==["-segment_wrap","8"]));
+                assert!(args.windows(2).any(|p|p==["-segment_time","2"]));
+                assert!(args.windows(2).any(|p|p==["-segment_list","pipe:1"]));
+                assert!(!args.iter().any(|s|*s=="-segment_wrap"));
+                assert!(args.windows(2).any(|p|p==["-fps_mode","vfr"]));
+                assert!(args.iter().any(|s|*s=="-n"));assert!(args.iter().any(|s|*s=="-an"));
                 assert_eq!(args.iter().any(|s|s.starts_with("vflip")),flip);
             }
         }
