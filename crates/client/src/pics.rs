@@ -3165,8 +3165,13 @@ fn classify_app_with_policy(id: AppId, text: &str, language: &str, for_catalog: 
         },
         categories: common.obj("category").map(|c| c.iter().filter_map(|(k, _)| k.strip_prefix("category_")?.parse().ok()).collect()).unwrap_or_default(),
         genres: common.obj("genres").map(|g| g.iter().filter_map(|(_, v)| v.as_str()?.parse().ok()).collect()).unwrap_or_default(),
-        deck: common.obj("steam_deck_compatibility").and_then(|d| d.u64("category")).unwrap_or(0) as u8,
-        steamos_compat: common.obj("steamos_compatibility").and_then(|d| d.u64("category")).unwrap_or(0) as u8,
+        // Validate the independent category enums at their original u64 width.
+        // Narrowing first would turn e.g. Deck 259 into Verified or SteamOS
+        // 258 into Compatible; unknown values must remain Unknown.
+        deck: common.obj("steam_deck_compatibility").and_then(|d| d.u64("category"))
+            .filter(|v| *v <= 3).map(|v| v as u8).unwrap_or_default(),
+        steamos_compat: common.obj("steamos_compatibility").and_then(|d| d.u64("category"))
+            .filter(|v| *v <= 2).map(|v| v as u8).unwrap_or_default(),
     })
 }
 
@@ -4571,6 +4576,55 @@ mod tests {
         assert_eq!(app.kind, "game");
         assert_eq!(app.launch[0].executable, "tf_win64.exe");
         assert_eq!(app.launch[0].beta_key, "");
+    }
+
+    #[test]
+    fn w05_pics_compat_categories_validate_before_narrowing() {
+        let field = |name: &str, value: Option<&str>| match value {
+            Some(value) => format!(r#""{name}" {{ "category" "{value}" }}"#),
+            None => format!(r#""{name}" {{}}"#),
+        };
+        let parse = |deck: Option<&str>, os: Option<&str>, expected: (u8, u8)| {
+            let deck_field = field("steam_deck_compatibility", deck);
+            let os_field = field("steamos_compatibility", os);
+            let text = format!(
+                r#""appinfo" {{ "appid" "42" "common" {{ "name" "Fixture" "type" "Game"
+                    {deck_field} {os_field} }} }}"#
+            );
+            // The actual VDF -> OwnedApp path, in library and catalog policy
+            // and independently of the requested display language.
+            for language in ["english", "schinese"] {
+                for for_catalog in [false, true] {
+                    let app = super::parse_app_with_policy(42, &text, language, for_catalog).unwrap();
+                    assert_eq!((app.deck, app.steamos_compat), expected,
+                        "deck={deck:?}, steamos={os:?}, language={language}, catalog={for_catalog}");
+                    assert_eq!(app.app_id, 42);
+                    assert_eq!(app.name, "Fixture");
+                }
+            }
+        };
+
+        for (deck, d) in [("0", 0), ("1", 1), ("2", 2), ("3", 3)] {
+            for (os, s) in [("0", 0), ("1", 1), ("2", 2)] {
+                parse(Some(deck), Some(os), (d, s));
+            }
+        }
+        // SteamOS category 3 is not the distinct display-type value.
+        parse(Some("3"), Some("3"), (3, 0));
+        for raw in ["4", "255", "256", "257", "258", "259", "260",
+            "18446744073709551615", "18446744073709551616", "-1", "not-a-number", ""]
+        {
+            parse(Some(raw), Some("2"), (0, 2));
+            parse(Some("3"), Some(raw), (3, 0));
+            parse(Some(raw), Some(raw), (0, 0));
+        }
+        parse(None, Some("2"), (0, 2));
+        parse(Some("3"), None, (3, 0));
+        parse(None, None, (0, 0));
+
+        let absent = r#""appinfo" { "appid" "42" "common" { "name" "Fixture" "type" "Game" } }"#;
+        let app = super::parse_app(42, absent).unwrap();
+        assert_eq!((app.deck, app.steamos_compat), (0, 0));
     }
 
     #[test]

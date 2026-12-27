@@ -128,6 +128,8 @@ impl LibrarySortMode {
 pub(crate) struct LibraryFacetEntry<'a> {
     /// Steam Deck compatibility category (`3` = Verified, `2` = Playable, `1` = Unsupported).
     pub deck_compat: Option<u8>,
+    /// SteamOS PICS category, independent of the Steam Deck rating.
+    pub steamos_compat: Option<u8>,
     /// Whether the game declares full controller support.
     pub controller_full: bool,
     /// Whether the game is installed locally on this device.
@@ -154,12 +156,34 @@ pub(crate) struct LibrarySortKey<'a> {
     pub achievements: Option<(u32,u32)>,
 }
 
+/// The SteamOS compatibility facet uses the catalog's SteamOS rating only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SteamOsFilter {
+    Compatible,
+    CompatibleOrUntested,
+    #[default]
+    All,
+}
+
+impl SteamOsFilter {
+    pub(crate) const MODES: [Self; 3] = [Self::Compatible, Self::CompatibleOrUntested, Self::All];
+
+    pub(crate) fn includes(self, category: Option<u8>) -> bool {
+        match self {
+            Self::Compatible => category == Some(2),
+            Self::CompatibleOrUntested => matches!(category, None | Some(0 | 2)),
+            Self::All => true,
+        }
+    }
+}
+
 /// Multi-facet filter and sort state for the Steam Library Filter & Sort drawer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibraryFilterState {
     pub extra: Gap16Facets,
     pub deck_verified_only: bool,
     pub deck_playable_or_verified: bool,
+    pub steamos: SteamOsFilter,
     pub controller_full: bool,
     pub install_scope: LibraryInstallScope,
     pub genre_tag: Option<String>,
@@ -171,6 +195,7 @@ impl LibraryFilterState {
     pub(crate) fn active_filter_count(&self) -> usize {
         self.extra.count() + usize::from(self.deck_verified_only)
             + usize::from(self.deck_playable_or_verified)
+            + usize::from(self.steamos != SteamOsFilter::All)
             + usize::from(self.controller_full)
             + usize::from(self.install_scope != LibraryInstallScope::All)
             + usize::from(self.genre_tag.as_deref().is_some_and(|t| !t.trim().is_empty()))
@@ -181,6 +206,7 @@ impl LibraryFilterState {
         self.extra = Gap16Facets::default();
         self.deck_verified_only = false;
         self.deck_playable_or_verified = false;
+        self.steamos = SteamOsFilter::All;
         self.controller_full = false;
         self.install_scope = LibraryInstallScope::All;
         self.genre_tag = None;
@@ -188,6 +214,9 @@ impl LibraryFilterState {
 
     /// Pure multi-facet predicate checking whether `entry` satisfies all active filters.
     pub(crate) fn matches(&self, entry: &LibraryFacetEntry<'_>) -> bool {
+        if !self.steamos.includes(entry.steamos_compat) {
+            return false;
+        }
         if self.deck_verified_only && entry.deck_compat != Some(3) {
             return false;
         }
@@ -1179,6 +1208,7 @@ mod tests {
 
         let verified_local = LibraryFacetEntry {
             deck_compat: Some(3),
+            steamos_compat: None,
             controller_full: true,
             installed_local: true,
             installed_remote: false,
@@ -1186,6 +1216,7 @@ mod tests {
         };
         let playable_remote = LibraryFacetEntry {
             deck_compat: Some(2),
+            steamos_compat: None,
             controller_full: true,
             installed_local: false,
             installed_remote: true,
@@ -1193,6 +1224,7 @@ mod tests {
         };
         let unsupported_uninstalled = LibraryFacetEntry {
             deck_compat: Some(1),
+            steamos_compat: None,
             controller_full: false,
             installed_local: false,
             installed_remote: false,

@@ -1402,19 +1402,9 @@ pub(super) fn steam_views_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 
 }
 
 /// In this view both Playable and Verified qualify; preserve the distinct badge.
-fn is_great_on_deck_rating(deck: u8) -> bool {
-    matches!(deck, 2 | 3)
-}
-
-/// SteamOS compatibility check: explicit PICS `steamos_compatibility/category`
-/// (`2` = Compatible, `1` = Unsupported) takes precedence; when unknown (`0`),
-/// fall back to Steam Deck Playable/Verified.
+/// Explicit PICS SteamOS compatibility is not inferred from a Deck badge.
 fn is_steamos_compatible_app(app: &model::OwnedApp) -> bool {
-    match app.steamos_compat {
-        2 => true,
-        1 => false,
-        _ => is_great_on_deck_rating(app.deck),
-    }
+    library_search::SteamOsFilter::Compatible.includes(Some(app.steamos_compat))
 }
 
 /// PICS supplies lowercase kinds. Keep local-only installations with unknown type
@@ -1470,6 +1460,7 @@ fn matches_steam_library_filter(
     }
     let entry = library_search::LibraryFacetEntry {
         deck_compat: app.map(|o| o.deck.min(3)),
+        steamos_compat: app.map(|o| o.steamos_compat),
         controller_full: app.is_some_and(|o| o.categories.contains(&28)),
         installed_local,
         installed_remote,
@@ -3330,10 +3321,61 @@ fn hash_steam_filter(filter: &library_search::LibraryFilterState, h: &mut impl s
     use std::hash::Hash;
     // Exhaustive destructuring makes new facets a compile error, not a stale hit.
     let library_search::LibraryFilterState { extra, deck_verified_only, deck_playable_or_verified,
-        controller_full, install_scope, genre_tag, sort_mode } = filter;
+        steamos, controller_full, install_scope, genre_tag, sort_mode } = filter;
     let library_search::Gap16Facets { categories, language, played } = extra;
-    (categories, language, played, deck_verified_only, deck_playable_or_verified, controller_full,
+    (categories, language, played, deck_verified_only, deck_playable_or_verified, steamos, controller_full,
         std::mem::discriminant(install_scope), genre_tag, std::mem::discriminant(sort_mode)).hash(h);
+}
+
+#[cfg(test)]
+#[test]
+fn p0_03_steamos_filter_projects_real_catalog_status_and_resets() {
+    use library_search::{LibraryFilterState, LibrarySortMode, SteamOsFilter};
+    use std::hash::Hasher;
+
+    let rows = [
+        Some(model::OwnedApp { steamos_compat: 2, deck: 1, ..Default::default() }),
+        Some(model::OwnedApp { steamos_compat: 0, deck: 3, ..Default::default() }),
+        Some(model::OwnedApp { steamos_compat: 1, deck: 3, ..Default::default() }),
+        None,
+    ];
+    let key = |filter: &LibraryFilterState| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_steam_filter(filter, &mut h);
+        h.finish()
+    };
+    let mut filter = LibraryFilterState { sort_mode: LibrarySortMode::Playtime, ..Default::default() };
+    let mut keys = std::collections::HashSet::new();
+    for (mode, expected) in [
+        (SteamOsFilter::Compatible, [true, false, false, false]),
+        (SteamOsFilter::CompatibleOrUntested, [true, true, false, true]),
+        (SteamOsFilter::All, [true, true, true, true]),
+    ] {
+        filter.steamos = mode;
+        let actual: Vec<_> = rows.iter().map(|row| {
+            matches_steam_library_filter(&filter, false, row.as_ref(), false, false)
+        }).collect();
+        assert_eq!(actual.as_slice(), &expected);
+        assert!(keys.insert(key(&filter)), "mode must change the projection key");
+        assert_eq!(filter.active_filter_count(), usize::from(mode != SteamOsFilter::All));
+    }
+    filter.steamos = SteamOsFilter::Compatible;
+    filter.deck_verified_only = true;
+    assert_eq!(filter.active_filter_count(), 2);
+    // Conflicting explicit ratings: both facets are applied independently.
+    assert!(!rows.iter().any(|row| {
+        matches_steam_library_filter(&filter, false, row.as_ref(), false, false)
+    }));
+    filter.clear_filters();
+    assert_eq!(filter.steamos, SteamOsFilter::All);
+    assert!(!filter.deck_verified_only);
+    assert_eq!(filter.active_filter_count(), 0);
+    assert_eq!(filter.sort_mode, LibrarySortMode::Playtime);
+    assert!(rows.iter().all(|row| {
+        matches_steam_library_filter(&filter, false, row.as_ref(), false, false)
+    }));
+    assert!(matches_steam_library_filter(&filter, true, rows[0].as_ref(), false, false));
+    assert!(!matches_steam_library_filter(&filter, true, rows[1].as_ref(), false, false));
 }
 
 #[cfg(test)]
@@ -3715,6 +3757,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
         search_open: bp.library_search_open,
         search_query: bp.library_query.clone(),
         deck_filter,
+        steamos_filter: steam_filter.steamos,
         controller_full_only: steam_filter.controller_full,
         install_scope: steam_filter.install_scope,
         selected_tag: steam_filter.genre_tag,
@@ -3734,6 +3777,113 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     }
 }
 
+#[derive(Clone)]
+struct CollectionReturn {
+    visit: u64,
+    key: super::steam_ui::library::CollectionKey,
+    opener: Id,
+    scroll: super::focus::Scroller,
+}
+
+fn collection_return_slot(bp: &BigPicture) -> Id {
+    Id::unique(("bp-library-collection-return", bp.in_game()))
+}
+
+fn remember_collection_return(bp: &mut BigPicture, ctx: &egui::Context, key: &super::steam_ui::library::CollectionKey) {
+    let slot = collection_return_slot(bp);
+    let saved = bp.focus.current.map(|opener| CollectionReturn {
+        visit: bp.page_focus_epoch, key: key.clone(), opener, scroll: *bp.scroller("page"),
+    });
+    ctx.data_mut(|data| {
+        data.remove::<CollectionReturn>(slot);
+        if let Some(saved) = saved { data.insert_temp(slot, saved); }
+    });
+}
+
+// Both B (which removes the shared page scroller) and the breadcrumb reach this
+// parent paint. The opener is the actual registered input ID, not a name/index.
+fn restore_collection_return(
+    bp: &mut BigPicture, ctx: &egui::Context, owner: model::SteamId,
+    parent_interactive: bool, cards: &[super::steam_ui::library::LibraryCollectionCard],
+) -> Option<Option<Id>> {
+    if !parent_interactive { return None; }
+    let slot = collection_return_slot(bp);
+    let saved = ctx.data_mut(|d| {
+        let saved = d.get_temp::<CollectionReturn>(slot)?;
+        d.remove::<CollectionReturn>(slot);
+        Some(saved)
+    })?;
+    if saved.visit != bp.page_focus_epoch { return None; }
+    let valid = saved.key.owner() == owner && cards.iter().any(|card| card.key == saved.key);
+    *bp.scroller("page") = if valid { saved.scroll } else { Default::default() };
+    bp.focus.current = valid.then_some(saved.opener);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = false;
+    Some(bp.focus.current)
+}
+
+fn reveal_returned_collection(
+    scroll: &mut super::focus::Scroller,
+    rect: Rect,
+    viewport: Rect,
+) {
+    if viewport.is_positive() && rect.is_positive() && !rect.intersect(viewport).is_positive() {
+        let top = rect.top() - viewport.top() + scroll.pos;
+        scroll.reveal(top, top + rect.height(), viewport.height(), 0.0);
+    }
+}
+
+#[test]
+fn collection_return_reveals_moved_card_without_changing_visible_scroll() {
+    let viewport = Rect::from_min_max(pos2(0.0, 100.0), pos2(700.0, 500.0));
+    let mut scroll = super::focus::Scroller::default();
+    scroll.pos = 412.0;
+    scroll.target = 435.0;
+
+    let unchanged = Rect::from_min_max(pos2(20.0, 285.0), pos2(160.0, 390.0));
+    reveal_returned_collection(&mut scroll, unchanged, viewport);
+    assert_eq!((scroll.pos, scroll.target), (412.0, 435.0));
+
+    let reordered = Rect::from_min_max(pos2(20.0, 570.0), pos2(160.0, 670.0));
+    reveal_returned_collection(&mut scroll, reordered, viewport);
+    assert_eq!((scroll.pos, scroll.target), (412.0, 582.0));
+}
+
+#[test]
+fn collection_return_restores_exact_card_and_scroll_once() {
+    use super::steam_ui::library::{CollectionKey, LibraryCollectionCard};
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::default();
+    let key = |owner, id: &str| CollectionKey::AccountStatic { owner, id: id.into() };
+    let card = |key| LibraryCollectionCard { key, name: "renamed".into(), count: 0,
+        read_only_steam: true, collage_apps: vec![] };
+    let first = key(7, "first");
+    let source = key(7, "second");
+    let other = key(8, "second");
+    let opener = Id::new("actual non-first widget");
+    for (owner, present, expect_restore) in [(7, true, true), (7, false, false), (8, true, false)] {
+        let cards = vec![card(first.clone()), card(if present { source.clone() } else { other.clone() })];
+        bp.focus.current = Some(opener);
+        bp.scroller("page").pos = 412.0;
+        bp.scroller("page").target = 435.0;
+        remember_collection_return(&mut bp, &ctx, &source);
+        bp.focus.current = None;
+        *bp.scroller("page") = Default::default();
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, false, &cards), None);
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, true, &cards), Some(expect_restore.then_some(opener)));
+        assert_eq!(bp.focus.current, expect_restore.then_some(opener));
+        let s = bp.scroller("page");
+        assert_eq!((s.pos, s.target), if expect_restore { (412.0, 435.0) } else { (0.0, 0.0) });
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, true, &cards), None);
+    }
+    bp.focus.current = Some(opener);
+    remember_collection_return(&mut bp, &ctx, &source);
+    bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+    bp.focus.current = None;
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, true, &[card(source)]), None);
+    assert_eq!(bp.focus.current, None);
+}
+
 pub(crate) fn apply_library_action(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -3749,6 +3899,8 @@ pub(crate) fn apply_library_action(
     match action {
         LibraryAction::SelectTab(tab) => {
             if bp.steam_library_tab != tab || bp.steam_library_collection.is_some() {
+                let slot = collection_return_slot(bp);
+                ui.ctx().data_mut(|d| d.remove::<CollectionReturn>(slot));
                 bp.steam_library_tab = tab;
                 bp.steam_library_collection = None;
                 let sc = bp.scroller("page");
@@ -3768,6 +3920,7 @@ pub(crate) fn apply_library_action(
         }
         LibraryAction::OpenCollection(key, name) => {
             if key.owner() != owner { return; }
+            remember_collection_return(bp, ui.ctx(), &key);
             bp.steam_library_collection = Some((key, name));
             let sc = bp.scroller("page");
             sc.pos = 0.0;
@@ -3846,6 +3999,12 @@ pub(crate) fn apply_library_action(
                 dirty_view = true;
             }
         }
+        LibraryAction::SetSteamOsFilter(mode) => {
+            if view.steam_filter.steamos != mode {
+                view.steam_filter.steamos = mode;
+                dirty_view = true;
+            }
+        }
         LibraryAction::ToggleDeckFilter(df) => {
             match df {
                 DeckFilter::Any => {
@@ -3908,8 +4067,31 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
     }
     if bp.is_steam_skin() {
         let model = cached_library_model(bp, ui, f, false);
+        let parent_interactive = model.active_tab == super::steam_ui::library::LibraryTab::Collections
+            && model.drilled_collection.is_none() && ui.is_enabled() && ui.is_visible()
+            && ui.opacity() >= 0.99 && ui.is_rect_visible(f.view) && !bp.osk_open()
+            && bp.library_filter_drawer.is_none();
+        let restored = restore_collection_return(bp, ui.ctx(), f.app.state.steam_id, parent_interactive, &model.collections);
+        // The host sampled the (possibly deleted) child offset before this call.
+        let top = if restored.is_some() { f.view.top() - bp.scroller("page").pos } else { top };
         let (height, action) = super::steam_ui::library::draw(bp, ui, f, top, model.as_ref());
-        if let Some(act) = action {
+        if let Some(opener) = restored {
+            // Consume stale A/touch release from the retired surface, never reopen it.
+            bp.focus.current = opener;
+            bp.focus.by_pointer = false;
+            bp.focus.moved = false;
+            if let Some((rect, super::focus::Place::Page)) = bp.focus.focused() {
+                // The same key may have moved after a reorder or layout change.
+                // Preserve the ordinary position; only reveal a now-hidden opener.
+                let viewport = f.view.intersect(ui.clip_rect());
+                reveal_returned_collection(bp.scroller("page"), rect, viewport);
+            } else {
+                // Do not install an ID that the current parent paint did not register.
+                bp.focus.current = None;
+                *bp.scroller("page") = Default::default();
+            }
+            ui.ctx().request_repaint();
+        } else if let Some(act) = action {
             apply_library_action(bp, ui, f, act);
         }
         return height;
@@ -17401,7 +17583,6 @@ mod steam_skin_screens_tests {
     fn w177_known_game_kinds_and_fallback() {
         assert!(game_kind(None) && game_kind(Some("demo")) && game_kind(Some("game")));
         for k in ["music","application","tool","video","dlc"] { assert!(!game_kind(Some(k))); }
-        assert!(!is_great_on_deck_rating(4));
     }
 
     #[test]
@@ -17436,12 +17617,9 @@ mod steam_skin_screens_tests {
         let playable = make_app(20, "Factorio", 2, vec![]);
         let unsupported = make_app(30, "VR Only", 1, vec![]);
 
-        assert!(is_great_on_deck_rating(3));
-        assert!(is_great_on_deck_rating(2));
-        assert!(!is_great_on_deck_rating(0));
         assert!(is_steamos_compatible_app(&model::OwnedApp { deck: 0, steamos_compat: 2, ..Default::default() }));
         assert!(!is_steamos_compatible_app(&model::OwnedApp { deck: 3, steamos_compat: 1, ..Default::default() }));
-        assert!(is_steamos_compatible_app(&verified));
+        assert!(!is_steamos_compatible_app(&verified));
         assert!(!is_steamos_compatible_app(&unsupported));
         let mut details = store::Details::default();
         assert_eq!(format_developer_publisher(&details), "");
@@ -17452,14 +17630,15 @@ mod steam_skin_screens_tests {
         assert_eq!(format_developer_publisher(&details), "Valve · Publisher Co");
 
         let default_filter = LibraryFilterState::default();
-        assert!(matches_steam_library_filter(&default_filter, true, Some(&verified), true, false));
-        assert!(matches_steam_library_filter(&default_filter, true, Some(&playable), true, false));
+        assert!(!matches_steam_library_filter(&default_filter, true, Some(&verified), true, false));
+        assert!(!matches_steam_library_filter(&default_filter, true, Some(&playable), true, false));
         assert!(!matches_steam_library_filter(&default_filter, true, Some(&unsupported), true, false));
 
         let multi = LibraryFilterState {
             extra: Default::default(),
             deck_verified_only: false,
             deck_playable_or_verified: true,
+            steamos: Default::default(),
             controller_full: true,
             install_scope: LibraryInstallScope::InstalledLocal,
             genre_tag: None,

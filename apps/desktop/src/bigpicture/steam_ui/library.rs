@@ -43,7 +43,7 @@ use super::super::menu;
 use super::super::osk;
 use super::super::paint::{self, GlyphFamily};
 pub(crate) use super::super::screens::library_search::LibraryInstallScope as InstallScope;
-use super::super::screens::library_search::LibrarySortMode;
+use super::super::screens::library_search::{LibrarySortMode, SteamOsFilter};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 use super::chrome;
@@ -73,6 +73,20 @@ pub(crate) enum DeckFilter {
     Any,
     Verified,
     PlayableOrVerified,
+}
+
+fn steamos_filter_labels(lang: i18n::Lang) -> [&'static str; 4] {
+    match lang {
+        i18n::Lang::English => ["SteamOS compatibility", "Compatible", "Compatible + untested", "All games"],
+        i18n::Lang::SimplifiedChinese => ["SteamOS 兼容性", "兼容", "兼容 + 未经测试", "所有游戏"],
+        i18n::Lang::French => ["Compatibilité SteamOS", "Compatibles", "Compatibles + non testés", "Tous les jeux"],
+        i18n::Lang::Spanish => ["Compatibilidad con SteamOS", "Compatibles", "Compatibles + sin probar", "Todos los juegos"],
+        i18n::Lang::Russian => ["Совместимость со SteamOS", "Совместимые", "Совместимые и непроверенные", "Все игры"],
+    }
+}
+
+fn steamos_filter_id(mode: SteamOsFilter) -> Id {
+    Id::unique(("bp-library-steamos-filter", mode))
 }
 
 /// Official SteamOS Library top category tabs in exact empirical order (`sp.js @ 10834874`).
@@ -363,6 +377,7 @@ pub(crate) struct LibraryModel {
     pub search_open: bool,
     pub search_query: String,
     pub deck_filter: DeckFilter,
+    pub steamos_filter: SteamOsFilter,
     pub controller_full_only: bool,
     pub install_scope: InstallScope,
     pub selected_tag: Option<String>,
@@ -403,6 +418,7 @@ pub(crate) enum LibraryAction {
     UpdateSearchQuery(String),
     SetSort(LibrarySortMode),
     ToggleDeckFilter(DeckFilter),
+    SetSteamOsFilter(SteamOsFilter),
     ToggleControllerFull,
     ToggleCategory(u32),
     SetPlayed(Option<bool>),
@@ -1682,6 +1698,8 @@ struct LibraryGridFocusObservation {
     focused: Option<(Id, usize)>,
     anchor: Option<super::super::screens::library_search::GridAnchor<Id>>,
     revealing: Option<Id>,
+    // A manual scroll can keep animating after its last wheel/stick event.
+    manual_owner: Option<Id>,
 }
 
 pub(crate) fn forget_grid_focus(ui: &Ui, in_game: bool) {
@@ -1691,12 +1709,12 @@ pub(crate) fn forget_grid_focus(ui: &Ui, in_game: bool) {
 
 /// A facet/catalog repack can retain an AppId but move it out of the view.
 /// Keep that focus and reveal it, rather than opening a virtual-only item.
-/// Unchanged indices (including manual scrolling) retain their old policy.
+/// Manual scrolling is passive until the user confirms its now-hidden selection.
 #[allow(clippy::too_many_arguments)]
 fn recover_repacked_game_focus(
     bp: &mut BigPicture, ui: &Ui, model: &LibraryModel,
     focus: Option<(Id, usize)>, card: impl Fn(usize) -> Rect, row: impl Fn(usize) -> usize,
-    interact: Rect, defer_reveal: bool, replaced: bool,
+    interact: Rect, manual_scroll: bool, paging: bool, replaced: bool,
 ) -> Option<Id> {
     if !ui.is_enabled() || model.search_open || !interact.is_positive() {
         // A drawer or text entry must not overwrite the last interactive layout.
@@ -1706,16 +1724,19 @@ fn recover_repacked_game_focus(
     let collection = model.drilled_collection.as_ref().map(|(key, _)| key.clone());
     let previous = ui.ctx().data(|data| data.get_temp::<LibraryGridFocusObservation>(key))
         .filter(|old| old.tab == model.active_tab && old.collection == collection);
+    let manual_owner = focus.map(|(id, _)| id).filter(|&id|
+        !paging && (manual_scroll || previous.as_ref().is_some_and(|p| p.manual_owner == Some(id))));
     let revealing = focus.and_then(|(id, index)| {
-        let previous = previous.as_ref()?;
         let rect = card(index);
         let hidden = !rect.intersect(interact).is_positive();
-        let relocated = previous.focused.is_some_and(|(old_id, old_row)|
+        let relocated = previous.as_ref().and_then(|p| p.focused).is_some_and(|(old_id, old_row)|
             old_id == id && old_row != row(index));
-        if !hidden || (!replaced && !relocated && previous.revealing != Some(id)) {
+        let manual_confirm = manual_owner == Some(id) && bp.focus.controller_press_on(id);
+        if !hidden || (!manual_confirm && !replaced && !relocated
+            && !previous.as_ref().is_some_and(|p| p.revealing == Some(id))) {
             return None;
         }
-        if !defer_reveal {
+        if !manual_scroll && !paging {
             let sc = bp.scroller("page");
             let y = rect.top() - interact.top() + sc.pos;
             sc.reveal(y, y + rect.height(), interact.height(), interact.height() * 0.2);
@@ -1726,7 +1747,7 @@ fn recover_repacked_game_focus(
         Some(id)
     });
     ui.ctx().data_mut(|data| data.insert_temp(key, LibraryGridFocusObservation {
-        tab: model.active_tab, collection, focused: focus.map(|(id, index)| (id, row(index))), revealing,
+        tab: model.active_tab, collection, focused: focus.map(|(id, index)| (id, row(index))), revealing, manual_owner,
         anchor: focus.and_then(|(_, index)| super::super::screens::library_search::GridAnchor::at(
             index, model.games.len(), |i| model.games[i].focus_id)),
     }));
@@ -1877,7 +1898,7 @@ fn draw_capsule_grid(
         || (ui.rect_contains_pointer(input.view) && ui.input(|i| i.smooth_scroll_delta.y != 0.0));
     let recovering = recover_repacked_game_focus(
         bp, ui, model, focused, tile, row_of, clip.intersect(input.view),
-        manual_scroll || jump.is_some(), replaced,
+        manual_scroll, jump.is_some(), replaced,
     );
     if !model.search_open {
         bp.preferred = Some(model.games[0].focus_id);
@@ -4044,6 +4065,8 @@ fn draw_filter_drawer(
         let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         let description = match pending {
             LibraryAction::SetInstallScope(scope) => Some(scope.localized_label()),
+            LibraryAction::SetSteamOsFilter(mode) => SteamOsFilter::MODES.iter()
+                .position(|m| m == mode).map(|i| steamos_filter_labels(i18n::language())[i + 1]),
             LibraryAction::SetFacetLanguage(Some(language)) => Some(language.as_str()),
             LibraryAction::ToggleTag(Some(tag)) => Some(tag.as_str()),
             _ => None,
@@ -4116,6 +4139,31 @@ fn draw_filter_drawer(
         action = Some(LibraryAction::ToggleControllerFull);
     }
     y = r_ctrl.bottom() + sec_gap;
+
+    let [heading, compatible, untested, all] = steamos_filter_labels(i18n::language());
+    let steamos_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
+    primitives::sp_section_header(body_ui.painter(), steamos_hdr, heading, s);
+    y = steamos_hdr.bottom();
+    let pending_steamos = match state.pending_filter.as_ref() {
+        Some(LibraryAction::SetSteamOsFilter(mode)) => Some(*mode),
+        _ => None,
+    };
+    let shown_steamos = pending_steamos.unwrap_or(model.steamos_filter);
+    for (mode, label) in SteamOsFilter::MODES.into_iter().zip([compatible, untested, all]) {
+        let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+        let selected = shown_steamos == mode;
+        let hit = primitives::sp_row_toggle(&body_ui, &mut state.focus, steamos_filter_id(mode),
+            row, body_clip, label, None, selected, s);
+        if hit.activated && !selected && action.is_none() {
+            if pending_steamos.is_some() && mode == model.steamos_filter {
+                state.pending_filter = None;
+            } else {
+                action = Some(LibraryAction::SetSteamOsFilter(mode));
+            }
+        }
+        y = row.bottom();
+    }
+    y += sec_gap;
 
     // 2. Install Scope section (`All` / `Installed locally` / `Not installed`).
     let scope_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
@@ -5615,6 +5663,101 @@ mod tests {
     }
 
     #[test]
+    fn w05_library_manual_offscreen_confirm_reveals_before_opening_in_high_contrast() {
+        for size in [vec2(1280.0, 720.0), vec2(1920.0, 1080.0)] {
+            for count in [999, 1000, 1001] {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+                let screen = Rect::from_min_size(Pos2::ZERO, size);
+                let view = screen.shrink2(vec2(0.0, 40.0));
+                let (mut model, _, stride) = multirow_fixture(view);
+                let seed = model.games[0].clone();
+                model.games = (0..count).map(|i| {
+                    let app_id = seed.app_id + i;
+                    LibraryCapsuleItem { app_id, focus_id: Id::unique(("bp-lib", app_id)), ..seed.clone() }
+                }).collect();
+                model.counts.all_games = model.games.len();
+                let selected = &model.games[0];
+                let mut bp = BigPicture::default();
+                bp.focus.current = Some(selected.focus_id);
+                multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+                multirow_frame_with_scroll(&ctx, &mut bp, screen, view, &model, false, stride * 1000.0, None);
+                let bottom = bp.scroller("page").target;
+                bp.scroller("page").pos = bottom; // wheel/stick has stopped at the final row
+                let (_, _, idle) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+                assert!(idle.is_none());
+                assert!(!bp.focus.focused().unwrap().0.intersect(view).is_positive());
+                assert_eq!(bp.scroller("page").target, bottom, "manual scrolling must not fight focus");
+                let (_, _, first) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+                assert!(first.is_none(), "do not open the virtual-only selected card");
+                assert_eq!(bp.focus.current, Some(selected.focus_id));
+                let restored = bp.scroller("page").target;
+                assert!(restored < bottom);
+                bp.scroller("page").pos = restored;
+                assert!(multirow_frame(&ctx, &mut bp, screen, view, &model, false).2.is_none());
+                assert!(bp.focus.focused().unwrap().0.intersect(view).is_positive());
+                assert_eq!(multirow_frame(&ctx, &mut bp, screen, view, &model, true).2,
+                    Some(LibraryAction::OpenGame(selected.app_id)));
+            }
+        }
+    }
+
+    #[test]
+    fn w05_library_manual_scroll_keeps_directional_confirm_and_visible_touch_target() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = screen.shrink2(vec2(0.0, 40.0));
+        let (model, cols, stride) = multirow_fixture(view);
+        for touch in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+            let mut bp = BigPicture::default();
+            let old = &model.games[0];
+            bp.focus.current = Some(old.focus_id);
+            multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+            multirow_frame_with_scroll(&ctx, &mut bp, screen, view, &model, false, stride * 100.0, None);
+            let bottom = bp.scroller("page").target;
+            bp.scroller("page").pos = bottom;
+            multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+            assert!(!bp.focus.focused().unwrap().0.intersect(view).is_positive());
+            let frame = |bp: &mut BigPicture, now, dir, press, events| {
+                let mut action = None;
+                let theme = Theme::default();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                    child.set_clip_rect(view);
+                    bp.focus.begin(&child, dir, press);
+                    let mut input = base_draw_input(view, &theme);
+                    input.top -= bp.scroller("page").pos;
+                    input.now = now;
+                    action = draw_inner(bp, &mut child, input, &model).1;
+                });
+                out.textures_delta.clear();
+                action
+            };
+            if touch {
+                let item = model.games.last().unwrap();
+                let target = ctx.read_response(item.focus_id).unwrap().interact_rect.intersect(view);
+                assert!(target.is_positive());
+                let point = target.center();
+                // The egui touch backend supplies a primary-pointer press/release for a tap.
+                let tap = |pressed| egui::Event::PointerButton { pos: point, pressed,
+                    button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                assert_eq!(frame(&mut bp, 2.0, None, false, vec![egui::Event::PointerMoved(point)]), None);
+                assert_eq!(frame(&mut bp, 2.1, None, false, vec![tap(true)]), None);
+                assert_eq!(frame(&mut bp, 2.2, None, false, vec![tap(false)]), Some(LibraryAction::OpenGame(item.app_id)));
+                assert_eq!(bp.focus.current, Some(item.focus_id));
+                assert_eq!(frame(&mut bp, 2.3, None, false, vec![]), None, "tap is one-shot");
+            } else {
+                // A direction changes the logical owner even while the view is still at the bottom.
+                let next = &model.games[cols];
+                assert_eq!(frame(&mut bp, 2.0, Some(Dir::Down), true, vec![]), Some(LibraryAction::OpenGame(next.app_id)));
+                assert_eq!(bp.focus.current, Some(next.focus_id));
+                assert!(bp.focus.moved, "the host still sees the direction's scroll-into-view signal");
+            }
+        }
+    }
+
+    #[test]
     fn steam_library_multirow_settled_return_starts_at_saved_offset_and_app_focus() {
         use super::super::super::{Page, Tab};
         let ctx = egui::Context::default();
@@ -6001,6 +6144,7 @@ mod tests {
             search_open: false,
             search_query: String::new(),
             deck_filter: DeckFilter::Any,
+            steamos_filter: SteamOsFilter::All,
             controller_full_only: false,
             install_scope: InstallScope::All,
             selected_tag: None,
@@ -7235,7 +7379,7 @@ mod tests {
             a
         };
         assert_eq!(step(&mut state,None),None);
-        assert_eq!(state.focus.current,Some(Id::unique("gap16-deck-any")));
+        assert_eq!(state.focus.current,Some(steamos_filter_id(SteamOsFilter::All)));
         assert_eq!(step(&mut state,Some(Press::Move(Dir::Down))),None);
         assert_eq!(state.focus.current,Some(Id::unique("gap16-more-filters")));
         for group in [gap16_filter::Group::Mode,gap16_filter::Group::Status,gap16_filter::Group::Hardware,
@@ -7273,7 +7417,7 @@ mod tests {
         let mut state = LibraryFilterDrawerState::new(0.);
         m.active_tab = LibraryTab::AllGames;
         for (step, target) in [
-            Id::unique("gap16-deck-any"), Id::unique("gap16-more-filters"),
+            steamos_filter_id(SteamOsFilter::All), Id::unique("gap16-more-filters"),
             gap16_filter::Group::Mode.id(), gap16_filter::Group::Status.id(),
             gap16_filter::Group::Hardware.id(), gap16_filter::Group::Features.id(),
             gap16_filter::Group::Language.id(),
@@ -7925,6 +8069,63 @@ mod tests {
         assert!(bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(view).is_positive()));
         let (_, _, confirm) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
         assert_eq!(confirm, Some(LibraryAction::OpenGame(app_id)));
+    }
+
+    #[test]
+    fn p0_03_steamos_filter_drawer_uses_distinct_modes_and_localized_labels() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1100.0));
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.deck_filter = DeckFilter::Verified;
+        for lang in i18n::Lang::ALL {
+            let labels = steamos_filter_labels(lang);
+            assert!(labels.iter().all(|label| !label.is_empty()));
+            assert!(labels[1] != labels[2] && labels[2] != labels[3] && labels[1] != labels[3]);
+        }
+
+        for (index, mode) in SteamOsFilter::MODES.into_iter().enumerate() {
+            let ctx = egui::Context::default();
+            let mut drawer = LibraryFilterDrawerState::new(0.0);
+            drawer.stage_filters = mode == SteamOsFilter::All;
+            drawer.focus.current = Some(steamos_filter_id(mode));
+            let run = |drawer: &mut LibraryFilterDrawerState, now, events| {
+                let mut result = (None, false);
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
+                    |ui| result = draw_filter_drawer(drawer, ui, screen, 1.0, now, 0.0, &model),
+                );
+                out.textures_delta.clear();
+                result
+            };
+            assert_eq!(run(&mut drawer, 1.0, vec![]), (None, false));
+            assert_eq!(drawer.focus.current, Some(steamos_filter_id(mode)));
+            let result = if index == 1 {
+                // The same row publishes the same action through pointer input.
+                let target = ctx.read_response(steamos_filter_id(mode)).expect("actual SteamOS row").interact_rect.intersect(screen);
+                assert!(target.is_positive());
+                let pos = target.center();
+                let pointer = |pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                assert_eq!(run(&mut drawer, 1.8, vec![egui::Event::PointerMoved(pos)]), (None, false));
+                assert_eq!(run(&mut drawer, 1.9, vec![pointer(true)]), (None, false));
+                run(&mut drawer, 2.0, vec![pointer(false)])
+            } else {
+                assert!(!drawer.handle_press(Press::A, 1.1));
+                run(&mut drawer, 1.1, vec![])
+            };
+            let expected = Some(LibraryAction::SetSteamOsFilter(mode));
+            if drawer.stage_filters {
+                assert_eq!(result, (None, false), "native F3 requires Apply");
+                assert_eq!(drawer.pending_filter, expected);
+                assert_eq!(run(&mut drawer, 2.1, vec![]), (None, false));
+                assert!(!drawer.handle_press(Press::A, 2.2));
+                assert_eq!(run(&mut drawer, 2.2, vec![]), (expected, true));
+            } else {
+                assert_eq!(result.0, expected);
+            }
+            model.steamos_filter = mode;
+            assert_eq!(model.deck_filter, DeckFilter::Verified);
+        }
     }
 
     #[test]

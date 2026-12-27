@@ -417,13 +417,8 @@ pub(super) fn draw(
     }
     let pos = |x, y| o + vec2(x * u, y * u - p0);
     let rect = |x, y, xx, yy| Rect::from_min_max(pos(x, y), pos(xx, yy));
-    let any_id = Id::unique("gap16-deck-any");
     let info_id = Id::unique("gap16-more-filters");
-    let first = match m.deck_filter {
-        DeckFilter::Any => any_id,
-        DeckFilter::Verified => drawer_deck_verified_id(),
-        DeckFilter::PlayableOrVerified => drawer_deck_playable_id(),
-    };
+    let first = steamos_filter_id(m.steamos_filter);
     let opening = !state.gap16.started;
     if opening {
         state.gap16.started = true;
@@ -462,40 +457,12 @@ pub(super) fn draw(
         MUTED,
         false,
     );
-    line(
-        &p,
-        pos(390., 377.),
-        1138. * u,
-        t!("Steam Deck compatibility|library-filter"),
-        31. * u,
-        INK,
-        false,
-    );
-    for (idx, (id, label, facet, top, h, sub)) in [
-        (
-            drawer_deck_verified_id(),
-            t!("Deck Verified"),
-            Some(DeckFilter::Verified),
-            401.,
-            75.,
-            "",
-        ),
-        (
-            drawer_deck_playable_id(),
-            t!("Deck Playable"),
-            Some(DeckFilter::PlayableOrVerified),
-            480.,
-            76.,
-            "",
-        ),
-        (
-            any_id,
-            t!("All Games"),
-            Some(DeckFilter::Any),
-            559.,
-            116.,
-            t!("Show games regardless of their Steam Deck rating."),
-        ),
+    let [heading, compatible, untested, all] = steamos_filter_labels(i18n::language());
+    line(&p, pos(390., 377.), 1138. * u, heading, 31. * u, INK, false);
+    for (id, label, facet, top, h, sub) in [
+        (steamos_filter_id(SteamOsFilter::Compatible), compatible, Some(SteamOsFilter::Compatible), 401., 75., ""),
+        (steamos_filter_id(SteamOsFilter::CompatibleOrUntested), untested, Some(SteamOsFilter::CompatibleOrUntested), 480., 76., ""),
+        (steamos_filter_id(SteamOsFilter::All), all, Some(SteamOsFilter::All), 559., 116., ""),
         (
             info_id,
             t!("Use Steam Deck filters|library-filter"),
@@ -504,10 +471,7 @@ pub(super) fn draw(
             115.,
             t!("Open the full library filter and sort controls."),
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         let r = rect(390., top, 1531., top + h);
         let hit = editing
             .is_none()
@@ -520,45 +484,24 @@ pub(super) fn draw(
         };
         let ink = if focused { SpPalette::FOCUS_INK } else { INK };
         p.rect_filled(r, CornerRadius::ZERO, bg);
-        let x = if idx == 3 { 417. } else { 478. };
+        let x = if facet.is_none() { 417. } else { 478. };
         let y = if h < 90. { top + h * 0.5 } else { top + 38. };
         if let Some(v) = facet {
             let c = pos(436., top + h / 2.);
             p.circle_filled(
                 c,
                 15. * u,
-                if m.deck_filter == v {
+                if m.steamos_filter == v {
                     CHECK
                 } else {
                     SpPalette::GREYNEUTRAL_2
                 },
             );
-            if m.deck_filter == v {
+            if m.steamos_filter == v {
                 p.circle_filled(c, 7. * u, bg);
             }
         }
-        // Accepted Deck-rating symbols use geometry, never a capture. Unknown/missing
-        // metadata is included only by All. They are explanatory, not extra controls.
-        if facet.is_some() {
-            let cy = top + h * 0.5;
-            let c = pos(1389., cy);
-            p.circle_filled(c, 16. * u, CHECK);
-            let st = Stroke::new(3.5 * u, bg);
-            p.line_segment([c + vec2(-8., 0.) * u, c + vec2(-2., 6.) * u], st);
-            p.line_segment([c + vec2(-2., 6.) * u, c + vec2(9., -7.) * u], st);
-            for (i, mark) in ["!", "⋯"].into_iter().enumerate() {
-                let c = pos(1431. + i as f32 * 42., cy);
-                let tone = if idx > i {
-                    ink
-                } else {
-                    Color32::from_rgb(78, 83, 89)
-                };
-                p.circle_stroke(c, 15. * u, Stroke::new(3. * u, tone));
-                p.text(c, Align2::CENTER_CENTER, mark, w::font_bold(21. * u), tone);
-            }
-        }
-        let right = if facet.is_some() { 1354. } else { 1500. };
-        line(&p, pos(x, y), (right - x) * u, label, 31. * u, ink, false);
+        line(&p, pos(x, y), (1500. - x) * u, label, 31. * u, ink, false);
         if !sub.is_empty() {
             line(
                 &p,
@@ -572,8 +515,8 @@ pub(super) fn draw(
         }
         if hit.is_some_and(|h| h.activated) && r.intersect(panel).is_positive() {
             if let Some(v) = facet {
-                if v != m.deck_filter {
-                    action = Some(LibraryAction::ToggleDeckFilter(v));
+                if v != m.steamos_filter {
+                    action = Some(LibraryAction::SetSteamOsFilter(v));
                 }
             } else {
                 state.gap16.advanced = true;
