@@ -623,7 +623,6 @@ pub struct Overlay {
     guide_toc_selected: Option<usize>,
     /// Steam Game Recording compact `#AppOverlay_GR` toolbar state (Contract B6).
     recording_toolbar_open: bool,
-    recording_status: Option<(String, bool)>,
     /// Last rendered in-game toast signature, used to wake `ingame::Session` when toasts change.
     last_toast_sig: Vec<(String, String, u64)>,
     last_achievement_visible: bool,
@@ -764,7 +763,6 @@ impl Overlay {
             guide_toc_open: false,
             guide_toc_selected: None,
             recording_toolbar_open: false,
-            recording_status: None,
             last_toast_sig: Vec::new(),
             last_achievement_visible: false,
             achievement_cues: Default::default(),
@@ -1349,7 +1347,6 @@ impl Overlay {
             }
             OverlayMenuItem::GameRecording => {
                 self.recording_toolbar_open = true;
-                self.recording_status = None;
             }
             OverlayMenuItem::ExitGame => {
                 if self.open && app_id != 0 && self.game.map(|(id, _)| id) == Some(app_id) {
@@ -1399,6 +1396,10 @@ impl Overlay {
 
     // Overlay is a navigation surface only. Capture and all save receipts
     // are owned by the root recording service and its consent page.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn recording_covers_game(&self) -> bool {
+        self.is_visible() || self.active_panel_pin_opacity().0
+    }
 
     pub(crate) fn toggle_active_panel_pin(&mut self) -> bool {
         self.panels.toggle_active_pin(self.enabled)
@@ -1465,7 +1466,6 @@ impl Overlay {
         self.guide_toc_open = false;
         self.guide_toc_selected = None;
         self.recording_toolbar_open = false;
-        self.recording_status = None;
         self.community = Default::default();
         self.pages.clear();
         self.tab = None;
@@ -1521,7 +1521,6 @@ impl Overlay {
         self.guide_toc_open = false;
         self.guide_toc_selected = None;
         self.recording_toolbar_open = false;
-        self.recording_status = None;
         self.panels.clear_for_account();
         if let Some(session) = &self.ingame {
             crate::builtin::chat_render::clear_account_ui(&session.ctx);
@@ -2800,6 +2799,8 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
     // consume a second unregistered press after polling popups.
     let toggled = app.overlay.take_hotkey();
     if toggled && (app.overlay.open || app.prefs.overlay_enabled) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !app.overlay.open { crate::bigpicture::fence_recording_cover(app, true); }
         app.overlay.toggle();
         repaint_fallback(ctx);
     }

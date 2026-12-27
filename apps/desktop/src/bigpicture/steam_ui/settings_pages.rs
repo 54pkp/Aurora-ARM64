@@ -1819,7 +1819,7 @@ mod categories {
             if let Some(i) = mode_row { out.push(base.remove(i)); }
             if mode != RecordingMode::Off {
                 for mut row in base {
-                    if matches!(&row, Row::Button { key, .. } if key == "rec-scoped-session") {
+                    if matches!(&row, Row::Button { key, .. } if key.starts_with("rec-consent-") || matches!(key.as_str(),"rec-sealed-save"|"rec-revoke")) {
                         session_rows.push(row);
                         continue;
                     }
@@ -1870,7 +1870,7 @@ mod categories {
             })));
             if show_help {
                 out.push(info(t!("Learn more about game recording"),
-                    t!("Choose a mode, then start recording explicitly. Background recordings temporarily capture the display for replay. Open Media to review saved clips. Stop capture before changing sessions.").into()));
+                    t!("Choose a mode, then authorize recording for the current game. Background recording retains only that game for replay. Open Media to review saved clips.").into()));
             }
             out
         }
@@ -1913,66 +1913,80 @@ mod categories {
         }
 
         fn scoped_recording_rows(f: &Frame) -> Vec<Row> {
+            use crate::app::client_lifecycle::RecordingSurface;
+            use crate::bigpicture::{RecordingUiAction, recording_controls, request_recording_control};
             use crate::bigpicture::system::recording::{RecordingManager, RecordingMode, RecordingState};
-            // Keep existing configuration sliders and storage/quality controls,
-            // but do not project an unscoped global last result or start a capture
-            // merely because a preference was changed.
+            let surface = RecordingSurface::Settings;
+            let control = recording_controls(f.app, surface);
+            let mode = control.mode;
             let mut rows = system::game_recording_rows();
-            let (scope, mode, state) = {
-                let manager = RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-                let scope = crate::bigpicture::scoped_recording_running(f.app, &manager);
-                let state = scope.as_ref().map(|s|manager.state_for_scope(s));
-                (scope, manager.config().mode, state)
-            };
-            let status = match &state {
-                Some(RecordingState::Recording {..}) => t!("Recording"),
-                Some(RecordingState::Saving) => t!("Saving"),
-                Some(RecordingState::Idle) => t!("Idle"),
-                Some(RecordingState::Unavailable{reason}) => i18n::tr(*reason),
-                None => t!("No authorized game recording session"),
+            let status = if control.awaiting_return {
+                t!("Return to the game to start recording")
+            } else if control.reviewing {
+                t!("Record only this game, without audio")
+            } else if mode == RecordingMode::Off {
+                t!("Off")
+            } else {
+                match &control.state {
+                    Some(RecordingState::Recording { .. }) => t!("Recording"),
+                    Some(RecordingState::Saving) => t!("Saving"),
+                    Some(RecordingState::Idle) => t!("Idle"),
+                    Some(RecordingState::Unavailable { reason }) => i18n::tr(*reason),
+                    None => t!("Recording requires the active game and exclusive output"),
+                }
             };
             if let Some(row) = rows.first_mut() {
                 *row = Row::Info { label: t!("Game Recording").into(), value: status.into() };
             }
-            let modes = [RecordingMode::Off,RecordingMode::Manual,RecordingMode::Background];
+            let modes = [RecordingMode::Off, RecordingMode::Manual, RecordingMode::Background];
             for row in &mut rows {
                 if let Row::Choice { key, note, step, .. } = row && key == "rec-mode" {
                     *note = t!("Capture requires authorization for the current game. Clips stay on this device.").into();
                     let selected = modes.iter().position(|m| *m == mode);
                     *step = menu_step(modes.map(system::recording_mode_label), selected, move |_, f, _, change| {
-                        let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-                        let mut config = manager.config().clone();
-                        config.mode = change.item(&modes, config.mode);
-                        if let Err(err)=manager.update_config(config) {
+                        let result = {
+                            let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+                            let mut config = manager.config().clone();
+                            let next = change.item(&modes, config.mode);
+                            if next == config.mode { return; }
+                            config.mode = next;
+                            manager.update_config(config)
+                        };
+                        // Configuration can revoke permission; it can never arm capture.
+                        crate::bigpicture::revoke_capture_for_mode_change(f.app);
+                        if let Err(err) = result {
                             f.actions.push(Action::Toast(err.to_string()));
                         }
                     });
                 }
             }
-            let Some(expected) = scope else { return rows; };
-            if mode == RecordingMode::Off { return rows; }
-            let recording = matches!(&state,Some(RecordingState::Recording{..}));
-            let saving = matches!(&state,Some(RecordingState::Saving));
-            if saving { return rows; }
-            let label = match (mode, recording) {
-                (RecordingMode::Background, true) => t!("Stop background recording"),
-                (RecordingMode::Background, false) => t!("Start background screen recording"),
-                (RecordingMode::Manual, true) => t!("Stop and save recording"),
-                (RecordingMode::Manual, false) => t!("Start manual recording"),
-                _ => return rows,
+            if control.reviewing && let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) {
+                rows.push(Row::Info { label: t!("Game").into(), value: name.into() });
+            }
+            let mut add = |key: &str, label: &'static str, icon: &'static str, action| {
+                rows.push(Row::Button {
+                    key: key.into(), icon, label: label.into(), danger: false, checked: false,
+                    act: act(move |_, f, _| {
+                        if let Err(reason) = request_recording_control(f.app, surface, action) {
+                            f.actions.push(Action::Toast(i18n::tr(reason).into()));
+                        }
+                    }),
+                });
             };
-            rows.push(Row::Button {
-                key: "rec-scoped-session".into(), icon: icons::CAMERA, label: label.into(),
-                danger: false, checked: recording,
-                act: act(move |_, f, _| {
-                    use crate::bigpicture::ScopedRecordingAction;
-                    let action = if recording { ScopedRecordingAction::Stop }
-                        else if mode == RecordingMode::Background { ScopedRecordingAction::StartBackground }
-                        else { ScopedRecordingAction::StartManual };
-                    let result=crate::bigpicture::request_recording_action(f.app,&expected,action);
-                    if let Err(reason) = result { f.actions.push(Action::Toast(i18n::tr(reason).into())); }
-                }),
-            });
+            if control.reviewing || control.awaiting_return || control.review_elsewhere {
+                add("rec-consent-cancel", t!("Cancel"), icons::X, RecordingUiAction::Cancel);
+                if control.reviewing {
+                    add("rec-consent-approve", t!("Allow video recording for this game"), icons::CHECK, RecordingUiAction::Confirm);
+                }
+            } else if control.can_review {
+                add("rec-consent-review", t!("Start recording"), icons::CAMERA, RecordingUiAction::Review);
+            }
+            if control.can_save {
+                add("rec-sealed-save", t!("Save 30s clip"), icons::DOWNLOAD, RecordingUiAction::SaveRecent);
+            }
+            if control.can_revoke {
+                add("rec-revoke", t!("Stop recording"), icons::STOP, RecordingUiAction::Revoke);
+            }
             rows
         }
 

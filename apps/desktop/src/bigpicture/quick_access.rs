@@ -16,11 +16,11 @@ use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, DisplayColorEngine, VIBRANCY_MAX, VIBRANCY_MIN,
 };
 use super::system::display_ergonomics::NightModeConfig;
-use super::system::recording::{RecordingManager, RecordingState};
+use super::system::recording::RecordingState;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::recording::RecordingScope;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use super::system::recording::{self, RecordingMode, RecordingSaveAdmission};
+use super::system::recording::{RecordingManager, RecordingMode};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::panel_refresh::{self, OdinRefreshRate};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2910,9 +2910,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if !active || drawer.help_active || drawer.section != Section::System {
+    if !active || drawer.closing.is_some() || drawer.help_active || drawer.section != Section::System {
         drawer.controls.reset_app_volume();
-        drawer.steam_recording.cancel_review();
+        drawer.steam_recording.cancel_review(f.app);
     }
     #[cfg(target_os = "linux")]
     super::system::panel_refresh::reconcile_active_game_refresh_background(playing);
@@ -5789,8 +5789,10 @@ fn steam_quick_settings_rows(
         free &= !controls.show_game_volume(rows, bp, f, step, free);
         free &= !controls.show_mic_mute(rows, bp, f, step, free);
         free &= !controls.show_mixer(rows, bp, f, step, free);
-        recording.show(rows, bp, f, free);
+        free &= !recording.show(rows, bp, f, free);
+        draw_offline_switch(rows, bp, f, free);
     }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     draw_offline_switch(rows, bp, f, action.is_none());
     let Some(action) = action else {
         return false;
@@ -6038,159 +6040,117 @@ impl SteamQamRecordingReview {
 #[derive(Default)]
 struct SteamQamRecording {
     review: Option<SteamQamRecordingReview>,
-    pending: Option<(RecordingScope, u64)>,
     notice: Option<(RecordingScope, &'static str)>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl SteamQamRecording {
-    fn cancel_review(&mut self) {
+    fn cancel_review(&mut self, app: &mut crate::app::SteamApp) {
         self.review = None;
+        if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::QuickAccess) {
+            app.recording_ui.cancel_unconfirmed();
+        }
     }
 
-    fn show(&mut self, rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<'_>, action_free: bool) {
-        use quick_settings::draw_recording_button;
+    fn show(&mut self, rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, action_free: bool) -> bool {
+        use crate::app::client_lifecycle::RecordingSurface;
+        use super::{RecordingUiAction, recording_controls, request_recording_control};
+
+        let surface = RecordingSurface::QuickAccess;
         let ctx = rows.ui.ctx().clone();
         let frame = ctx.cumulative_frame_nr();
         let page_epoch = bp.page_focus_epoch;
         let now = f.now;
-        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let owner = f.app.state.steam_id;
-        let playing = f.app.state.playing.filter(|id| *id != 0);
-        let authenticated = !f.app.demo && !f.app.exiting && owner != 0
-            && f.app.state.phase == client::state::Phase::LoggedIn;
+        let launch = super::recording_identity(f.app);
+        let target = f.app.recording_ui.target(launch).cloned();
         let owns_input = rows.active && rows.ui.is_enabled() && super::handoff::focused(&ctx);
-        let mut mgr = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-        // This is the broker's verified running game, launch generation and
-        // exclusive Wayland output. Never manufacture it from the current page.
-        let scope = mgr.running_scope().filter(|s| authenticated && s.account == owner && Some(s.app_id) == playing);
-        if !owns_input || !scope.as_ref().is_some_and(|scope| {
-            self.review.as_ref().is_some_and(|r| r.current(scope, page_epoch, frame, now))
+        if !owns_input || self.review.as_ref().is_some_and(|review| {
+            target.as_ref() != Some(&review.scope) || page_epoch != review.page_epoch
+                || !now.is_finite() || now >= review.deadline
         }) {
-            self.cancel_review();
+            self.cancel_review(f.app);
         }
-        if self.notice.as_ref().is_some_and(|(s, _)| Some(s) != scope.as_ref()) {
+        if self.notice.as_ref().is_some_and(|(scope, _)| target.as_ref() != Some(scope)) {
             self.notice = None;
         }
-        if let Some((job_scope, job_id)) = self.pending.clone() {
-            if Some(&job_scope) != scope.as_ref() {
-                self.pending = None;
-            } else if let Some(receipt) = mgr.save_receipt(&job_scope, job_id) {
-                self.pending = None;
-                // The global owner alone drains terminal receipts and posts a
-                // success notification. Show a matching failure locally only.
-                self.notice = receipt.result.err().map(|e| (job_scope, e));
-            }
-        }
-        let actual = scope.as_ref().map(|s| mgr.state_for_scope(s));
-        let recording = matches!(actual.as_ref(), Some(RecordingState::Recording { .. }));
-        let saving = self.pending.is_some() || matches!(actual.as_ref(), Some(RecordingState::Saving));
-        let background = recording && mgr.background_capture_requested();
-        if recording || saving {
-            ctx.request_repaint_after(Duration::from_millis(if saving { 200 } else { 1000 }));
+        let control = recording_controls(f.app, surface);
+        let recording = matches!(&control.state, Some(RecordingState::Recording { .. }));
+        let saving = matches!(&control.state, Some(RecordingState::Saving));
+        let unavailable = if f.app.demo || f.app.exiting {
+            Some(t!("Unavailable"))
+        } else if launch.is_none() {
+            Some(t!("Start a game first"))
+        } else if saving {
+            Some(t!("Saving recording clip…"))
+        } else if control.mode == RecordingMode::Off {
+            Some(t!("Enable recording in Settings first"))
+        } else if target.is_none() {
+            Some(t!("Checking recording support"))
+        } else if !recording {
+            RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner())
+                .recording_backend_ready().err()
+        } else {
+            None
+        };
+        let eligible = owns_input && action_free;
+        let ready_to_confirm = self.review.as_ref().is_some_and(|review| {
+            target.as_ref().is_some_and(|scope| review.current(scope, page_epoch, frame, now))
+        });
+        fn draw(rows: &mut DrawerRows<'_>, key: &'static str, icon: &str, title: &str, detail: &str, eligible: bool) -> bool {
+            let rect = steam_qam_field_rect(rows, 48.0);
+            let full = rail::visible_whole_row(rect, rows.clip, rows.ui.clip_rect(), false).is_some();
+            quick_settings::draw_recording_button(rows.ui, rows.focus, rect, rows.clip, rows.s, rows.place,
+                key, icon, title, detail, eligible && full)
         }
 
         rows.separator();
         section_caption(rows, true, &SteamSkinPalette::steam_deck_dark(), t!("Game Recording"));
-        let unavailable = if !authenticated {
-            Some(t!("Unavailable"))
-        } else if playing.is_none() {
-            Some(t!("Start a game first"))
-        } else if scope.is_none() {
-            Some(t!("Checking recording support"))
-        } else if saving {
-            Some(t!("Saving recording clip…"))
-        } else if !recording && mgr.config().mode == RecordingMode::Off {
-            Some(t!("Enable recording in Settings first"))
-        } else if let Some(RecordingState::Unavailable { reason }) = actual.as_ref() {
-            Some(*reason)
-        } else if !recording {
-            mgr.recording_backend_ready().err()
-        } else {
-            None
-        };
-
-        let (icon, label) = if background {
-            (icons::STOP, t!("Stop background recording"))
-        } else if recording {
-            (icons::STOP, t!("Stop recording"))
-        } else {
-            (icons::PLAY, t!("Start recording"))
-        };
-        fn draw(rows: &mut DrawerRows<'_>, key: &'static str, icon: &str, title: &str, detail: &str, enabled: bool) -> bool {
-            let rect = steam_qam_field_rect(rows, 48.0);
-            draw_recording_button(rows.ui, rows.focus, rect, rows.clip, rows.s, rows.place,
-                key, icon, title, detail, enabled)
-        }
-        let interactive = owns_input && action_free;
-        let mut op = None;
-        if self.review.is_some() && unavailable.is_none() && !recording {
-            rows.note(t!("Start manual recording"));
-            let allowed = draw(rows, "recording-confirm", icons::PLAY, t!("Confirm"), "", interactive);
-            let cancelled = draw(rows, "recording-cancel", icons::X, t!("Cancel"), "", interactive);
-            if cancelled {
-                self.cancel_review();
-            } else if allowed {
-                self.cancel_review();
-                op = Some(quick_settings::RecordingIntent::Start);
+        let mut intent = None;
+        if control.reviewing || control.awaiting_return || control.review_elsewhere {
+            if control.awaiting_return { rows.note(t!("Return to the game to start recording")); }
+            if control.reviewing {
+                rows.note(t!("Record only this game, without audio"));
+                if let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) { rows.note(name); }
             }
+            let cancelled = draw(rows, "recording-cancel", icons::X, t!("Cancel"), "", eligible);
+            let confirmed = control.reviewing && draw(rows, "recording-confirm", icons::CHECK,
+                t!("Allow video recording for this game"), "", eligible && ready_to_confirm && !cancelled);
+            if cancelled { intent = Some(RecordingUiAction::Cancel); }
+            else if confirmed { intent = Some(RecordingUiAction::Confirm); }
         } else {
-            self.cancel_review();
-            let badge = if recording && unavailable.is_none() {
-                let elapsed = match actual.as_ref() {
-                    Some(RecordingState::Recording { started_unix_secs, .. }) => wall.saturating_sub(*started_unix_secs),
-                    _ => 0,
-                };
-                format!("{} · {}:{:02}", t!("Recording active"), elapsed / 60, elapsed % 60)
-            } else {
-                String::new()
-            };
-            if draw(rows, "recording-toggle", icon, label, &badge, interactive && unavailable.is_none()) {
-                if recording {
-                    op = Some(quick_settings::RecordingIntent::Stop);
-                } else if let Some(scope) = scope.clone() {
-                    self.review = Some(SteamQamRecordingReview { scope, page_epoch, frame, deadline: now + 10.0 });
-                    self.notice = None;
-                    ctx.request_repaint();
-                }
+            let (icon, label) = if control.can_revoke { (icons::STOP, t!("Stop recording")) }
+                else { (icons::PLAY, t!("Start recording")) };
+            let badge = if recording {
+                format!("{} · {}:{:02}", t!("Recording active"), control.elapsed / 60, control.elapsed % 60)
+            } else { String::new() };
+            let pressed = draw(rows, "recording-toggle", icon, label, &badge, eligible &&
+                (control.can_revoke || control.can_review && unavailable.is_none()));
+            if pressed {
+                intent = Some(if control.can_revoke { RecordingUiAction::Revoke } else { RecordingUiAction::Review });
             }
         }
-        if let Some(reason) = unavailable {
-            rows.note(reason);
-        }
-        let clip_reason = unavailable.or_else(|| (!background).then(|| t!("No replay segments have been recorded yet")));
-        if draw(rows, "recording-save-30s", icons::DOWNLOAD, t!("Save 30s clip"),
-            "", interactive && clip_reason.is_none()) && op.is_none()
+        if let Some(reason) = unavailable { rows.note(i18n::tr(reason)); }
+        if draw(rows, "recording-save-30s", icons::DOWNLOAD, t!("Save 30s clip"), "",
+            eligible && intent.is_none() && control.can_save)
         {
-            op = Some(quick_settings::RecordingIntent::Save30);
+            intent = Some(RecordingUiAction::SaveRecent);
         }
-        if let Some(reason) = clip_reason.filter(|why| Some(*why) != unavailable) {
-            rows.note(reason);
-        }
-        if let Some((_, why)) = self.notice.as_ref() {
-            rows.note(why);
-        }
-        if let (Some(intent), Some(scope)) = (op, scope) {
-            // The backend revalidates scope/lease on admission. No file path
-            // or acceptance is shown as saved. Never consume the shared FIFO.
-            let submitted: Result<Option<RecordingSaveAdmission>, &'static str> = match intent {
-                quick_settings::RecordingIntent::Start => mgr.start_manual_scoped(&scope, wall).map(|_| None),
-                quick_settings::RecordingIntent::Stop => mgr.stop_and_save_scoped(&scope),
-                quick_settings::RecordingIntent::Save30 =>
-                    mgr.save_recent_clip_scoped(&scope, recording::DEFAULT_CLIP_DURATION_SECS).map(Some),
-            };
-            drop(mgr);
-            match submitted {
-                Ok(admission) => {
-                    self.pending = admission.map(|admission| (admission.scope, admission.job_id));
+        if let Some((_, why)) = self.notice.as_ref() { rows.note(i18n::tr(*why)); }
+        if let Some(intent) = intent {
+            match request_recording_control(f.app, surface, intent) {
+                Ok(()) => {
+                    self.review = if intent == RecordingUiAction::Review {
+                        target.map(|scope| SteamQamRecordingReview { scope, page_epoch, frame, deadline: now + 10.0 })
+                    } else { None };
                     self.notice = None;
                     play_sound(bp, f, Cue::Confirm);
                 }
-                Err(reason) => self.notice = Some((scope, reason)),
+                Err(reason) => self.notice = target.map(|scope| (scope, reason)),
             }
             ctx.request_repaint();
+            return true;
         }
+        false
     }
 }
 
@@ -6211,6 +6171,71 @@ fn w09_qam_recording_review_requires_a_later_frame_and_same_running_output() {
     ] {
         assert!(!review.current(&changed, 6, 102, 10.0));
     }
+}
+
+fn recording_rows(
+    rows: &mut DrawerRows<'_>,
+    bp: &mut BigPicture,
+    f: &mut Frame<'_>,
+    palette: &SteamSkinPalette,
+    steam_skin: bool,
+    recording_notice: &mut Option<String>,
+) -> bool {
+    use crate::app::client_lifecycle::RecordingSurface;
+    use super::{RecordingUiAction, recording_controls, request_recording_control};
+    let surface = RecordingSurface::QuickAccess;
+    let control = recording_controls(f.app, surface);
+    // No extra control or focus slot in the idle retail Quick Settings skin.
+    if steam_skin && f.app.state.playing.is_none() && !control.awaiting_return && !control.reviewing {
+        *recording_notice = None;
+        return false;
+    }
+    rows.separator();
+    section_caption(rows, steam_skin, palette, t!("Game Recording"));
+    let intent = if control.awaiting_return || control.review_elsewhere || control.reviewing {
+        if control.awaiting_return {
+            rows.note(t!("Return to the game to start recording"));
+        } else if control.reviewing {
+            rows.note(t!("Record only this game, without audio"));
+            if let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) { rows.note(name); }
+        }
+        let cancelled = qa_button(rows, qa_id("recording-consent-cancel"), icons::X, t!("Cancel"), "", false);
+        let confirmed = control.reviewing
+            && qa_button(rows, qa_id("recording-consent-confirm"), icons::CHECK,
+                t!("Allow video recording for this game"), "", false);
+        if cancelled { Some(RecordingUiAction::Cancel) }
+        else if confirmed { Some(RecordingUiAction::Confirm) } else { None }
+    } else {
+        if matches!(&control.state, Some(RecordingState::Saving)) {
+            rows.note(t!("Saving recording clip…"));
+        }
+        let review = control.can_review
+            && qa_button(rows, qa_id("recording-consent-review"), icons::PLAY, t!("Start recording"), "", false);
+        let save = control.can_save
+            && qa_button(rows, qa_id("recording-save-30s"), icons::DOWNLOAD, t!("Save 30s clip"), "", false);
+        let revoke = control.can_revoke
+            && qa_button(rows, qa_id("recording-stop"), icons::STOP, t!("Stop recording"), "", true);
+        if revoke { Some(RecordingUiAction::Revoke) }
+        else if save { Some(RecordingUiAction::SaveRecent) }
+        else if review { Some(RecordingUiAction::Review) }
+        else { None }
+    };
+    if let Some(intent) = intent {
+        play_sound(bp, f, Cue::Confirm);
+        *recording_notice = request_recording_control(f.app, surface, intent)
+            .err().map(|reason| i18n::tr(reason).to_owned());
+        rows.ui.ctx().request_repaint();
+    }
+    if let Some(notice) = recording_notice.as_deref() {
+        rows.note(notice);
+    }
+    if qa_button(rows, qa_id("recording-settings"), icons::GEAR, t!("Game Recording settings"), "", false) {
+        f.app.recording_ui.cancel_unconfirmed();
+        play_sound(bp, f, Cue::Confirm);
+        bp.open_recording_authorization(f.now);
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6241,86 +6266,8 @@ fn system_rows(
     if bp.pads < 2 {
         rows.note(t!("Connect two or more controllers to reorder player slots."));
     }
-    rows.separator();
-    section_caption(rows, steam_skin, palette, t!("Game Recording"));
-    let now_unix_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let (rec_state, elapsed) = {
-        let mut mgr = RecordingManager::global()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = mgr.reconcile_early_exit() {
-            *recording_notice = Some(reason.to_owned());
-        }
-        (mgr.state(), mgr.elapsed_secs(now_unix_secs))
-    };
-    match rec_state {
-        RecordingState::Unavailable { reason } => {
-            *recording_notice = None;
-            rows.note(reason);
-        }
-        RecordingState::Saving => {
-            rows.note(t!("Saving recording clip…"));
-            rows.ui.ctx().request_repaint_after(Duration::from_millis(200));
-        }
-        RecordingState::Recording { .. } => {
-            rows.ui.ctx().request_repaint_after(Duration::from_secs(1));
-            let badge = format!("{} · {}:{:02}", t!("Recording active"), elapsed / 60, elapsed % 60);
-            if qa_button(rows, qa_id("recording-toggle"), icons::STOP, t!("Stop recording"), &badge, true) {
-                play_sound(bp, f, Cue::Confirm);
-                let res = RecordingManager::global()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .stop_and_save();
-                match res {
-                    Ok(_) => *recording_notice = None,
-                    Err(err) => *recording_notice = Some(err.to_owned()),
-                }
-                rows.ui.ctx().request_repaint();
-            }
-            if qa_button(rows, qa_id("recording-save-30s"), icons::DOWNLOAD, t!("Save 30s clip"), "", false) {
-                play_sound(bp, f, Cue::Confirm);
-                let res = RecordingManager::global()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .save_recent_clip(30, f.app.state.playing);
-                match res {
-                    Ok(_) => *recording_notice = None,
-                    Err(err) => *recording_notice = Some(err.to_owned()),
-                }
-                rows.ui.ctx().request_repaint();
-            }
-        }
-        RecordingState::Idle => {
-            if qa_button(rows, qa_id("recording-toggle"), icons::PLAY, t!("Start recording"), "", false) {
-                play_sound(bp, f, Cue::Confirm);
-                let res = RecordingManager::global()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .start_manual(f.app.state.playing, now_unix_secs);
-                match res {
-                    Ok(()) => *recording_notice = None,
-                    Err(err) => *recording_notice = Some(err.to_owned()),
-                }
-                rows.ui.ctx().request_repaint();
-            }
-            if qa_button(rows, qa_id("recording-save-30s"), icons::DOWNLOAD, t!("Save 30s clip"), "", false) {
-                play_sound(bp, f, Cue::Confirm);
-                let res = RecordingManager::global()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .save_recent_clip(30, f.app.state.playing);
-                match res {
-                    Ok(_) => *recording_notice = None,
-                    Err(err) => *recording_notice = Some(err.to_owned()),
-                }
-                rows.ui.ctx().request_repaint();
-            }
-        }
-    }
-    if let Some(notice) = recording_notice.as_deref() {
-        rows.note(notice);
+    if recording_rows(rows, bp, f, palette, steam_skin, recording_notice) {
+        return true;
     }
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));

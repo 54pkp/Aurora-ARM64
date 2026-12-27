@@ -83,6 +83,7 @@ use input::{Device, PadEvent, Press};
 use model::{AppId, ChatRoomId, GroupChatId, SteamId};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
+use std::time::Instant;
 use steam_ui::chrome::{top_avatar_id, top_bell_id, top_download_id, top_search_id, top_settings_id};
 use ui::{Theme, icons, widgets as w};
 
@@ -453,7 +454,6 @@ pub struct BigPicture {
     frame_pacer: frame_pacer::FramePacerState,
     /// Unified foreground layer stack & InputPlumber intercept arbitrator (Hard-6 Topic 4A).
     pub(crate) focus_arbitrator: focus_arbitrator::FocusArbitratorState,
-    recording_receipts_seen: std::collections::HashSet<(u64,u32,u64,u64)>,
     /// Guide + LB screen magnifier toggle state.
     magnifier_active: bool,
     /// Hold-Guide shortcut chord cheat-sheet overlay visibility (event-driven from `input.rs`).
@@ -2037,6 +2037,10 @@ impl BigPicture {
         self.open(Page::Settings, now);
     }
 
+    pub(crate) fn open_recording_authorization(&mut self, now: f64) {
+        self.open_settings_from_qam(settings::GAME_RECORDING, quick_access::Section::System, now);
+    }
+
     pub(crate) fn open_settings_from_qam(&mut self, section: usize, return_qam: quick_access::Section, now: f64) {
         let depth = self.stack.len();
         self.open_settings_at(section, now);
@@ -2568,6 +2572,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
             }
             PadEvent::Press(press) if signed_in || bp.active => {
+                if press == Press::B { app.recording_ui.cancel_unconfirmed(); }
                 if focused && bp.active && bp.menu.as_mut().is_some_and(|m| m.capture_pad(press)) {
                     continue;
                 }
@@ -2623,22 +2628,53 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     }
 }
 
-/// The running owner is independent of the page being browsed. A logical
-/// AppID alone never proves exclusive compositor ownership.
-fn recording_identity(app: &SteamApp) -> Option<(u64, u32, u64)> {
-    if app.demo || app.exiting || app.login.cancelling || app.login.signing_in.is_some()
-        || app.state.phase != client::state::Phase::LoggedIn
-        || app.state.steam_id == 0 || app.state.playing_revision == 0
-        || app.state.launching.is_some()
-        || client::store::qa_transfers_active()
-    { return None; }
-    Some((app.state.steam_id, app.state.playing?, app.state.playing_revision))
+use crate::app::client_lifecycle::{RecordingIdentity, RecordingSurface, identity as recording_scope_identity};
+use system::recording::{RecordingAssetContainer, RecordingManager, RecordingMode, RecordingScope, RecordingState};
+#[cfg(target_os = "linux")]
+pub(crate) use screens::media::RecordingTrimJobs;
+
+fn signed_recording_owner(app: &SteamApp) -> Option<u64> {
+    (!app.demo && !app.exiting && app.state.phase == client::state::Phase::LoggedIn
+        && app.state.steam_id != 0 && !app.login.cancelling && app.login.signing_in.is_none())
+        .then_some(app.state.steam_id)
 }
 
-pub(crate) fn scoped_recording_running(app: &SteamApp,
-    manager: &system::recording::RecordingManager) -> Option<system::recording::RecordingScope> {
-    let (account, app_id, session) = recording_identity(app)?;
-    manager.running_scope().filter(|s| (s.account,s.app_id,s.session)==(account,app_id,session))
+fn recording_identity(app: &SteamApp) -> Option<RecordingIdentity> {
+    let account = signed_recording_owner(app)?;
+    let app_id = app.state.playing.filter(|id| *id != 0)?;
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        || app.state.playing_revision == 0
+        || app.state.launching.is_some()
+        || client::store::qa_transfers_active()
+    {
+        return None;
+    }
+    Some((account, app_id, app.state.playing_revision))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn recording_private_cover(app: &SteamApp) -> bool {
+    let bp = &app.bigpicture;
+    app.recording_private_surface() || bp.odin.recording_private_cover() || bp.pin_modal_open()
+        || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open()
+        || bp.is_lock_screen_active()
+        || bp.launch_dialog
+        || bp.osk_open()
+        || bp.shortcut_picker.is_some()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn recording_game_cover(app: &SteamApp, app_id: u32) -> bool {
+    let bp = &app.bigpicture;
+    bp.playback == Playback::Steam(app_id)
+        && !recording_private_cover(app)
+        && (bp.in_game()
+            || bp.menu.is_some()
+            || bp.quick_access.is_some()
+            || bp.odin.recording_cover_is_menu()
+            || app.overlay.recording_covers_game()
+            || bp.queued.iter().any(|p| matches!(p, Press::Guide | Press::QuickAccess)))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2646,112 +2682,345 @@ fn recording_uncovered(app: &SteamApp, app_id: u32, now: f64) -> bool {
     let bp = &app.bigpicture;
     bp.playback == Playback::Steam(app_id)
         && bp.focus_arbitrator.active_game_for_focus_restore() == Some(app_id)
-        && !bp.in_game() && bp.menu.is_none() && bp.quick_access.is_none()
-        && !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
-        && !bp.is_lock_screen_active() && !bp.launch_dialog && !bp.osk_open()
-        && !bp.guide_chord_sheet && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
-        && bp.shortcut_picker.is_none() && !bp.level_hud.alive(bp.level_hud.presentation_time(now))
+        && !recording_game_cover(app, app_id)
+        && !recording_private_cover(app)
+        && !bp.guide_chord_sheet
+        && bp.game_gear_menu.is_none()
+        && bp.library_filter_drawer.is_none()
+        && !bp.level_hud.alive(bp.level_hud.presentation_time(now))
         && bp.odin.recording_uncovered()
-        && app.overlay.ingame.is_none()
-        && !bp.queued.iter().any(|p| matches!(p, Press::Guide|Press::QuickAccess|Press::ToggleOsk))
+        && !bp.queued.iter().any(|p| matches!(p, Press::ToggleOsk))
 }
 
-/// Called exactly once by App root logic, after applying events/game owner,
-/// before any native/private overlay draws. This is the only destructive FIFO
-/// consumer; Media/QAM query indexed scoped receipts without popping them.
-pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
+/// Process boundary: immediately revoke grants, not just presentation state.
+/// Called for suspend, logout/game changes and exit, including no-draw paths.
+pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    app.recording_ui.revoke();
+    let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+    manager.observe_running_scope(None);
+    manager.clear_sealed_replay();
+}
+
+pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
+    // A remembered output is only a review candidate. Preserve it when the
+    // user changes the capture mode while the game is already covered.
+    app.recording_ui.cancel();
+    app.recording_ui.clear_seal();
+    let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+    manager.observe_running_scope(None);
+    manager.clear_sealed_replay();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
     if app.demo || client::store::qa_transfers_active() { return; }
+    let launch = recording_identity(app);
+    let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+    if ordinary_menu && launch.is_some() {
+        seal_recording_tail(&mut manager, &mut app.recording_ui, launch, Instant::now());
+    } else {
+        app.recording_ui.revoke();
+        manager.clear_sealed_replay();
+    }
+    manager.observe_running_scope(None);
+}
+
+fn seal_recording_tail(
+    manager: &mut RecordingManager,
+    ui: &mut crate::app::client_lifecycle::RecordingUiLifecycle,
+    launch: Option<RecordingIdentity>,
+    now: Instant,
+) {
+    if manager.config().mode == RecordingMode::Background
+        && let Some(scope) = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch)
+        && manager.seal_replay_for_cover(&scope).is_ok()
+    {
+        ui.remember_seal(scope, now);
+    }
+}
+
+/// Called once by App root after applying runtime events and input state.
+/// This is the only destructive consumer of recording terminal receipts.
+pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
+    if app.demo { return; }
+    let current_owner = signed_recording_owner(app);
+    let launch = recording_identity(app);
+    let boundary = app.recording_ui.bind(current_owner, launch);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let observed = {
-        let (owner,id,revision) = recording_identity(app).unwrap_or_default();
-        let uncovered = owner != 0 && recording_uncovered(app,id,now);
-        crate::odin_sway::recording_scope::poll(owner,id,revision,uncovered,&app._rt)
-            .filter(|s| uncovered && (s.account,s.app_id,s.session)==(owner,id,revision))
+    let (covered, private, uncovered) = {
+        let app_id = launch.map_or(0, |(_, id, _)| id);
+        (app_id != 0 && recording_game_cover(app, app_id), recording_private_cover(app),
+            app_id != 0 && recording_uncovered(app, app_id, now))
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let observed = None;
-    let current_owner = (app.state.phase == client::state::Phase::LoggedIn
-        && app.state.steam_id != 0 && !app.login.cancelling && app.login.signing_in.is_none())
-        .then_some(app.state.steam_id);
+    let (covered, private) = (false, false);
+
+    let instant = Instant::now();
     let notices = {
-        let mut manager = system::recording::RecordingManager::global().lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // None immediately revokes the old grant before surfacing a new
-        // owner or an overlay. Merely setting Background is never consent.
-        manager.observe_running_scope(observed);
+        let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        let mode = manager.config().mode;
+        let timed_out = app.recording_ui.expire(instant, mode);
+        if boundary || private || launch.is_none() {
+            app.recording_ui.revoke();
+            manager.clear_sealed_replay();
+            manager.observe_running_scope(None);
+        } else if mode == RecordingMode::Off {
+            app.recording_ui.cancel();
+            app.recording_ui.clear_seal();
+            manager.clear_sealed_replay();
+            if manager.active_scope().is_some() {
+                manager.observe_running_scope(None);
+            }
+        } else if covered {
+            // Freeze only already-closed segments before retiring 02's worker.
+            seal_recording_tail(&mut manager, &mut app.recording_ui, launch, instant);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let observed = {
+            let (owner, id, revision) = launch.unwrap_or_default();
+            crate::odin_sway::recording_scope::poll(owner, id, revision, uncovered, &app._rt)
+                .filter(|scope| uncovered && Some(recording_scope_identity(scope)) == launch)
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let observed: Option<RecordingScope> = None;
+        if let Some(scope) = observed.as_ref() {
+            if app.recording_ui.sealed(launch, instant).is_some_and(|old| old != scope) {
+                app.recording_ui.clear_seal();
+                manager.clear_sealed_replay();
+            }
+            app.recording_ui.observe(scope);
+        }
+        manager.observe_running_scope(observed.clone().filter(|_| !private));
         let mut notices = Vec::new();
+        if timed_out && launch.is_some() {
+            notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned()));
+        }
+        let awaiting_return = app.recording_ui.awaiting_return();
+        if !covered && !private && let Some((scope, mode)) = app.recording_ui.consume_return(observed.as_ref(), instant) {
+            // This is a one-shot, not a desired-state toggle. A failed grant or
+            // early exit never resumes or retries capture without another review.
+            let result = match mode {
+                RecordingMode::Manual => manager.start_manual_scoped(&scope, system::recording::now_unix_secs()),
+                RecordingMode::Background => manager.start_background_capture_scoped(&scope),
+                RecordingMode::Off => Err("Recording is turned off"),
+            };
+            if let Err(reason) = result {
+                notices.push((t!("Recording"), i18n::tr(reason).to_owned()));
+            }
+        } else if observed.is_some() {
+            // Leaving an unapproved review may never start. Do not retain it
+            // when gameplay is already visible or a different surface opens.
+            app.recording_ui.cancel_unconfirmed();
+            if awaiting_return && !app.recording_ui.awaiting_return() {
+                notices.push((t!("Recording"), t!("Recording scope changed or expired").to_owned()));
+            }
+        }
+        if manager.active_scope().is_some_and(|s| Some(recording_scope_identity(&s)) == launch)
+            && let Some(reason) = manager.reconcile_early_exit()
+        {
+            notices.push((t!("Recording"), i18n::tr(reason).to_owned()));
+        }
         while let Some(receipt) = manager.take_completed_save_receipt() {
             let Some(scope) = receipt.scope.as_ref() else { continue };
             if Some(scope.account) != current_owner || scope.app_id == 0 || scope.session == 0
-                || receipt.requested_app_id != Some(scope.app_id) { continue; }
-            if receipt.job_id == 0 || !app.bigpicture.recording_receipts_seen.insert(
-                (scope.account,scope.app_id,scope.session,receipt.job_id)) { continue; }
-            // FIFO admission/terminal result remains non-consumingly indexed
-            // by job_id in the manager. Do not include private recovery paths.
-            match (&receipt.result, receipt.expected_path.as_ref(), receipt.duration_ms) {
-                (Ok(path), Some(expected), Some(ms)) if path == expected && ms > 0 => {
-                    notices.push((t!("Clip saved locally"), format!("{} ms", ms)));
-                }
-                _ => notices.push((t!("Recording"), t!("Unable to save clip").to_owned())),
+                || scope.output.is_empty() || receipt.requested_app_id != Some(scope.app_id)
+                || !app.recording_ui.terminal_once(scope.account, receipt.job_id)
+            {
+                continue;
+            }
+            // Match against the indexed, verified *actual* publication, not
+            // the provisional MP4 admission. MKV is a valid real success.
+            let published = manager.published_asset(scope.account, receipt.job_id);
+            let verified = published.as_ref().filter(|asset| {
+                &asset.scope == scope
+                    && asset.job_id == receipt.job_id
+                    && publication_matches(&receipt.result, receipt.duration_ms, &asset.path,
+                        asset.duration_ms, asset.container, &asset.sha256)
+            });
+            if let Some(asset) = verified {
+                app.recording_ui.mark_published(scope.account, scope.app_id);
+                notices.push((t!("Clip saved locally"), format!("{} ms", asset.duration_ms)));
+            } else {
+                notices.push((t!("Recording"), t!("Unable to save clip").to_owned()));
             }
         }
         notices
     };
-    for (title, body) in notices { app.toast(now, title, body); }
+    for (title, body) in notices {
+        app.toast(now, title, body);
+    }
+    #[cfg(target_os = "linux")]
+    screens::media::poll_recording_trim(app, current_owner, now);
 }
 
-#[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum ScopedRecordingAction { StartManual, StartBackground, Stop, SaveRecent }
+fn publication_matches(
+    result: &Result<std::path::PathBuf, &'static str>,
+    duration: Option<u64>,
+    path: &std::path::Path,
+    verified_duration: u64,
+    container: RecordingAssetContainer,
+    sha256: &str,
+) -> bool {
+    let extension = match container {
+        RecordingAssetContainer::Mp4 => "mp4",
+        RecordingAssetContainer::Matroska => "mkv",
+    };
+    result.as_ref().is_ok_and(|actual| actual.as_path() == path)
+        && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+        && duration == Some(verified_duration) && verified_duration != 0
+        && sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
-/// UI callers carry the exact observed scope from the confirmation surface,
-/// then revalidate it under the same manager lock. Ok is dispatch/admission,
-/// never an assertion that capture started or a file was saved.
-pub(crate) fn request_recording_action(app:&SteamApp, expected:&system::recording::RecordingScope,
-    action:ScopedRecordingAction)->Result<(), &'static str> {
-    use system::recording::{RecordingManager, RecordingMode, RecordingState};
-    let mut manager=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-    if scoped_recording_running(app,&manager).as_ref()!=Some(expected) {
-        return Err("Recording scope changed or expired");
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecordingUiAction { Review, Confirm, Cancel, Revoke, SaveRecent }
+
+pub(crate) struct RecordingControlSnapshot {
+    pub mode: RecordingMode,
+    pub state: Option<RecordingState>,
+    pub reviewing: bool,
+    pub awaiting_return: bool,
+    pub review_elsewhere: bool,
+    pub can_review: bool,
+    pub can_save: bool,
+    pub can_revoke: bool,
+    pub elapsed: u64,
+    pub app_id: Option<u32>,
+}
+
+pub(crate) fn recording_controls(app: &SteamApp, surface: RecordingSurface) -> RecordingControlSnapshot {
+    let launch = recording_identity(app);
+    let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+    let mode = manager.config().mode;
+    let active = manager.active_scope().filter(|scope| Some(recording_scope_identity(scope)) == launch);
+    let sealed = app.recording_ui.sealed(launch, Instant::now());
+    let reviewing = app.recording_ui.is_reviewing(surface);
+    let awaiting_return = app.recording_ui.awaiting_return();
+    let review_elsewhere = !reviewing && !awaiting_return && app.recording_ui.has_review();
+    RecordingControlSnapshot {
+        mode,
+        state: app.recording_ui.target(launch).map(|scope| manager.state_for_scope(scope)),
+        reviewing,
+        awaiting_return,
+        review_elsewhere,
+        can_review: mode != RecordingMode::Off && active.is_none() && sealed.is_none()
+            && app.recording_ui.target(launch).is_some(),
+        can_save: mode == RecordingMode::Background && sealed.is_some(),
+        can_revoke: active.is_some() || sealed.is_some(),
+        elapsed: active.as_ref().map_or(0, |_| manager.elapsed_secs(system::recording::now_unix_secs())),
+        app_id: app.recording_ui.target(launch).map(|scope| scope.app_id),
     }
-    let mode=manager.config().mode;
-    let state=manager.state_for_scope(expected);
+}
+
+pub(crate) fn recording_game_status(app: &SteamApp) -> (bool, u64) {
+    let snapshot = recording_controls(app, RecordingSurface::QuickAccess);
+    (matches!(snapshot.state, Some(RecordingState::Recording { .. })), snapshot.elapsed)
+}
+
+pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSurface,
+    action: RecordingUiAction) -> Result<(), &'static str> {
+    if action == RecordingUiAction::Cancel {
+        app.recording_ui.cancel();
+        return Ok(());
+    }
+    let launch = recording_identity(app).ok_or("No authorized game recording session").map(Some)?;
+    let instant = std::time::Instant::now();
+    let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+    let mode = manager.config().mode;
     match action {
-        ScopedRecordingAction::StartManual if mode==RecordingMode::Manual && matches!(&state,RecordingState::Idle) =>
-            manager.start_manual_scoped(expected,system::recording::now_unix_secs()),
-        ScopedRecordingAction::StartBackground if mode==RecordingMode::Background && matches!(&state,RecordingState::Idle) =>
-            manager.start_background_capture_scoped(expected),
-        ScopedRecordingAction::Stop if manager.active_scope().as_ref()==Some(expected) => {
-            if mode==RecordingMode::Background { manager.stop_background_capture(); Ok(()) }
-            else { manager.stop_and_save_scoped(expected).map(|_| ()) }
+        RecordingUiAction::Review if app.recording_ui.review(launch, mode, surface, instant) => Ok(()),
+        RecordingUiAction::Confirm if app.recording_ui.confirm(launch, mode, surface, instant) => Ok(()),
+        RecordingUiAction::Revoke => {
+            app.recording_ui.cancel();
+            app.recording_ui.clear_seal();
+            manager.clear_sealed_replay();
+            if let Some(scope) = manager.active_scope().filter(|scope| Some(recording_scope_identity(scope)) == launch) {
+                let result = if mode == RecordingMode::Manual {
+                    manager.stop_and_save_scoped(&scope).map(|_| ())
+                } else {
+                    manager.stop_background_capture();
+                    Ok(())
+                };
+                manager.observe_running_scope(None);
+                result
+            } else {
+                Ok(())
+            }
         }
-        ScopedRecordingAction::SaveRecent if manager.active_scope().as_ref()==Some(expected) =>
-            manager.save_recent_clip_scoped(expected,30).map(|_| ()),
+        RecordingUiAction::SaveRecent if mode == RecordingMode::Background => {
+            if let Some(sealed) = app.recording_ui.sealed(launch, instant).cloned() {
+                manager.save_sealed_recent_clip(&sealed, 30).map(|_| ())
+            } else if surface == RecordingSurface::Hotkey {
+                // The live command is only legal with an exact manager scope;
+                // a covered surface is allowed to save *only* the sealed tail.
+                let scope = manager.active_scope().filter(|scope| {
+                    Some(recording_scope_identity(scope)) == launch
+                        && manager.running_scope().as_ref() == Some(scope)
+                }).ok_or("Recording scope changed or expired")?;
+                manager.save_recent_clip_scoped(&scope, 30).map(|_| ())
+            } else {
+                Err("No authorized saved replay is available")
+            }
+        }
         _ => Err("Recording state changed"),
     }
 }
 
-/// Wake the root only while an observed, active/saving grant still needs the
-/// manager's lease or terminal receipt poll (no device on unsupported target).
-pub(crate) fn recording_poll_needs_wake(app:&SteamApp)->bool {
-    if app.demo || client::store::qa_transfers_active() { return false; }
-    let manager=system::recording::RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-    manager.is_saving() || scoped_recording_running(app,&manager).is_some()
+pub(crate) fn recording_poll_needs_wake(app: &SteamApp) -> bool {
+    if app.demo { return false; }
+    let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+    manager.is_saving() || recording_identity(app).is_some() || app.recording_ui.has_review()
+        || recording_trim_needs_wake(app)
 }
 
-/// Save only an admitted 30s segment from the authorized rolling source.
-/// The queue result is not a completed/verified file or toast.
+fn recording_trim_needs_wake(app: &SteamApp) -> bool {
+    #[cfg(target_os = "linux")]
+    { app.recording_trim.is_pending() }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = app; false }
+}
+
+/// The controller chord never starts/rearms capture. Root applies the same
+/// owner and publication policy as the Settings and QAM save affordances.
 pub(crate) fn trigger_save_clip(app: &mut SteamApp, now: f64) {
-    if app.demo || client::store::qa_transfers_active() { return; }
-    let res = {
-        let mut mgr = system::recording::RecordingManager::global().lock()
-            .unwrap_or_else(|e| e.into_inner());
-        scoped_recording_running(app, &mgr).filter(|s| mgr.active_scope().as_ref()==Some(s))
-            .ok_or("Recording scope changed or expired")
-            .and_then(|scope| mgr.save_recent_clip_scoped(&scope, 30))
-    };
-    if res.is_err() { app.toast(now, t!("Recording"), t!("Unable to save clip")); }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let live = recording_identity(app).is_some_and(|(_, app_id, _)| recording_uncovered(app, app_id, now));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let live = false;
+    trigger_save_clip_after_cover_check(app, now, live);
 }
 
+fn trigger_save_clip_after_cover_check(app: &mut SteamApp, now: f64, live: bool) {
+    if app.demo || client::store::qa_transfers_active() { return; }
+    // Covered hotkeys may still request the exact frozen game-only tail; a
+    // live source cannot be authorized by the hotkey itself.
+    let surface = if live { RecordingSurface::Hotkey } else { RecordingSurface::QuickAccess };
+    if let Err(reason) = request_recording_control(app, surface, RecordingUiAction::SaveRecent) {
+        app.toast(now, t!("Recording"), i18n::tr(reason));
+    }
+}
+
+#[cfg(test)]
+mod w12_recording_publication_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn w12_recording_validates_actual_mkv_not_provisional_mp4() {
+        let actual = PathBuf::from("recording.mkv");
+        let expected = PathBuf::from("recording.mp4");
+        let digest = "a".repeat(64);
+        assert!(publication_matches(&Ok(actual.clone()), Some(5300), &actual, 5300,
+            RecordingAssetContainer::Matroska, &digest));
+        assert!(!publication_matches(&Ok(actual.clone()), Some(5300), &expected, 5300,
+            RecordingAssetContainer::Mp4, &digest));
+        assert!(!publication_matches(&Ok(actual.clone()), Some(5300), &actual, 5300,
+            RecordingAssetContainer::Mp4, &digest));
+        assert!(!publication_matches(&Ok(actual.clone()), None, &actual, 5300,
+            RecordingAssetContainer::Matroska, &digest));
+        assert!(!publication_matches(&Err("unpublished"), Some(5300), &actual, 5300,
+            RecordingAssetContainer::Matroska, &digest));
+    }
+}
 
 /// Size everything for the screen: 1.0 on a 1080p TV, bigger on 4K, readable on 1280×800 handhelds.
 fn scale(screen: Rect, pixels_per_point: f32, physical_ppi: Option<f32>, user: f32, deck_mode: bool) -> f32 {
