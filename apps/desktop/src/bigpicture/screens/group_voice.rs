@@ -59,6 +59,7 @@ mod tests {
     fn ui_w12_group_voice_rows_require_current_group_and_connection() {
         use model::{ChatGroup, ChatRoomChannel, voice::VoiceSessionScope};
         let mut state = client::State::default();
+        state.link = client::Link::Offline;
         state.steam_id = 76561197960265829;
         state.chat_groups.insert(1, ChatGroup {
             id: 1,
