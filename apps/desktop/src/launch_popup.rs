@@ -1955,19 +1955,15 @@ mod tests {
 
     #[test]
     fn w11_applied_scoped_started_does_not_discard_window_witness() {
-        use client::{Event, LaunchMode, LaunchOutcome, LaunchPhase, LaunchScope};
-        let (mut progress, mut state, mut popup) = pending_window(LaunchMode::Aurora);
-        state.launch_epoch = 2;
-        let app_id = popup.as_ref().unwrap().app_id;
-        let begin = LaunchScope { owner: state.steam_id, login_epoch: 2, app_id, turn: 3, phase: LaunchPhase::Prepare };
-        state.apply(&Event::LaunchScoped { scope: begin, outcome: LaunchOutcome::Begun });
-        progress.observe_scoped(&mut popup, &state, &begin, &LaunchOutcome::Begun, 0.0);
-        let spawn = LaunchScope { phase: LaunchPhase::Spawn, ..begin };
-        state.apply(&Event::LaunchScoped { scope: spawn, outcome: LaunchOutcome::Advanced });
-        state.apply(&Event::LaunchScoped { scope: spawn, outcome: LaunchOutcome::Started });
+        use client::{Event, LaunchMode, LaunchOutcome};
+        let (mut progress, mut state, mut popup, spawn) = scoped_pending_window(LaunchMode::Aurora);
+        assert_eq!(state.launching, Some(spawn.app_id));
+        assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, spawn, LaunchOutcome::Started), Some(false));
+        assert!(state.matches_applied_launch_outcome(&spawn, &LaunchOutcome::Started));
         assert_eq!(state.launching, None);
-        progress.observe_scoped(&mut popup, &state, &spawn, &LaunchOutcome::Started, 1.0);
-        assert_eq!(progress.observe_window_start(&Event::GameStarted { app_id }, &state, popup.as_ref()),
+        assert_eq!(state.playing, None, "typed success alone is not a window witness");
+        assert!(matches!(popup.as_ref().unwrap().stage, Stage::Launching));
+        assert_eq!(progress.observe_window_start(&Event::GameStarted { app_id: spawn.app_id }, &state, popup.as_ref()),
             StartReceipt::VerifiedGameWindow);
     }
 
@@ -2057,6 +2053,48 @@ mod tests {
         (progress, state, popup)
     }
 
+    // Mirror App's FIFO: pre-State window observation, State authority, progress,
+    // then scoped popup outcome. The worker issues the epoch after login.
+    fn scoped_step(
+        progress: &mut LaunchProgress, state: &mut client::State, popup: &mut Option<LaunchPopup>,
+        scope: client::LaunchScope, outcome: client::LaunchOutcome,
+    ) -> Option<bool> {
+        let event = client::Event::LaunchScoped { scope, outcome: outcome.clone() };
+        let receipt = progress.observe_window_start(&event, state, popup.as_ref());
+        state.apply(&event);
+        progress.observe(&event, state, receipt);
+        progress.observe_scoped(popup, state, &scope, &outcome, 1.0)
+    }
+
+    fn begin_scoped_window(
+        progress: &mut LaunchProgress, state: &mut client::State, popup: &mut Option<LaunchPopup>,
+        mode: client::LaunchMode, epoch: u64, turn: u64,
+    ) -> client::LaunchScope {
+        use client::{Event, LaunchOutcome, LaunchPhase, LaunchScope};
+        let app_id = popup.as_ref().unwrap().app_id;
+        let begin = LaunchScope { owner: state.steam_id, login_epoch: epoch, app_id, turn, phase: LaunchPhase::Prepare };
+        assert_eq!(scoped_step(progress, state, popup, begin, LaunchOutcome::Begun), None);
+        assert!(state.matches_applied_launch_outcome(&begin, &LaunchOutcome::Begun));
+        let spawn = LaunchScope { phase: LaunchPhase::Spawn, ..begin };
+        assert_eq!(scoped_step(progress, state, popup, spawn, LaunchOutcome::Advanced), None);
+        assert!(state.matches_applied_launch_outcome(&spawn, &LaunchOutcome::Advanced));
+        assert_eq!(odin_step(progress, state, popup.as_ref(), Event::LaunchMode { app_id, mode }), StartReceipt::Unmatched);
+        assert_eq!(odin_step(progress, state, popup.as_ref(), Event::GameLaunching { app_id }), StartReceipt::Unmatched);
+        spawn
+    }
+
+    fn scoped_pending_window(mode: client::LaunchMode) -> (LaunchProgress, client::State, Option<LaunchPopup>, client::LaunchScope) {
+        use client::{Event, Link};
+        let mut progress = LaunchProgress::default();
+        let mut state = client::State::default();
+        let mut popup = Some(LaunchPopup::new(42, "Fixture".into(), 1.0));
+        for event in [odin_login(), Event::Link(Link::Online), Event::LaunchEpoch { owner: 7, epoch: 2 }] {
+            odin_step(&mut progress, &mut state, popup.as_ref(), event);
+        }
+        let spawn = begin_scoped_window(&mut progress, &mut state, &mut popup, mode, 2, 3);
+        (progress, state, popup, spawn)
+    }
+
     fn odin_reconnect(progress: &mut LaunchProgress, state: &mut client::State, popup: Option<&LaunchPopup>) {
         use client::{Event, Link};
         for link in [Link::Reconnecting { attempt: 1, retry_in: 1 }, Link::Reconnecting { attempt: 1, retry_in: 0 }, Link::Online] {
@@ -2065,13 +2103,29 @@ mod tests {
     }
 
     #[test]
-    fn odin_transport_reconnect_preserves_exact_pending_window_and_modal() {
-        let (mut progress, mut state, mut popup) = odin_pending();
+    fn odin_transport_reconnect_retires_pending_window_and_modal_until_fresh_turn() {
+        use client::{Event, LaunchMode, LaunchOutcome};
+        let (mut progress, mut state, mut popup, old) = scoped_pending_window(LaunchMode::Aurora);
         progress.record_progress_modal(popup.as_ref(), true);
         odin_reconnect(&mut progress, &mut state, popup.as_ref());
-        assert_eq!(odin_step(&mut progress, &mut state, popup.as_ref(), odin_login()), StartReceipt::TransportResumed);
-        assert_eq!(progress.for_app(42), Preparation::Local);
-        let receipt = odin_step(&mut progress, &mut state, popup.as_ref(), client::Event::GameStarted { app_id: 42 });
+        assert_eq!(state.launch_scope, None);
+        assert_eq!(state.launching, None);
+        assert_eq!(odin_step(&mut progress, &mut state, popup.as_ref(), odin_login()), StartReceipt::Unmatched);
+        assert_eq!(odin_step(&mut progress, &mut state, popup.as_ref(), Event::LaunchEpoch { owner: 7, epoch: 3 }), StartReceipt::Unmatched);
+        assert_eq!(progress.for_app(42), Preparation::Pending);
+        assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, old, LaunchOutcome::Started), None);
+        assert!(!state.matches_applied_launch_outcome(&old, &LaunchOutcome::Started));
+        let late = progress.observe_window_start(&Event::GameStarted { app_id: 42 }, &state, popup.as_ref());
+        assert_eq!(late, StartReceipt::Unmatched);
+        assert_eq!(retire_verified_start(&mut popup, &mut progress, 42, late), None);
+        assert!(popup.is_some());
+
+        // A genuinely new authenticated turn and popup can acquire its own witness.
+        popup = Some(LaunchPopup::new(42, "Fresh".into(), 2.0));
+        let fresh = begin_scoped_window(&mut progress, &mut state, &mut popup, LaunchMode::Aurora, 3, 4);
+        progress.record_progress_modal(popup.as_ref(), true);
+        assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, fresh, LaunchOutcome::Started), Some(false));
+        let receipt = odin_step(&mut progress, &mut state, popup.as_ref(), Event::GameStarted { app_id: 42 });
         assert_eq!(receipt, StartReceipt::VerifiedGameWindow);
         assert_eq!(retire_verified_start(&mut popup, &mut progress, 42, receipt), Some(true));
         assert!(popup.is_none());
@@ -2174,22 +2228,41 @@ mod tests {
 
     #[test]
     fn private_window_start_refuses_same_id_replacement_stale_account_revision_failure_and_cancel() {
-        use client::{Event, LaunchMode};
+        use client::{Event, LaunchMode, LaunchOutcome};
         for change in 0..5 {
-            let (mut progress, mut state, mut popup) = pending_window(LaunchMode::Aurora);
+            let (mut progress, mut state, mut popup, scope) = scoped_pending_window(LaunchMode::Aurora);
             progress.record_progress_modal(popup.as_ref(), true);
             match change {
                 0 => popup = Some(LaunchPopup::new(42, "Replacement".into(), 1.0)),
                 1 => state.steam_id = 8,
                 2 => state.playing_revision = state.playing_revision.wrapping_add(1),
                 3 => popup.as_mut().unwrap().stage = Stage::Failed { message: "fixture".into(), preformatted: false },
-                _ => { progress.observe_window_start(&Event::Error("fixture".into()), &state, popup.as_ref()); }
+                _ => {
+                    // A generic service error is not authority to retire this launch.
+                    assert_eq!(odin_step(&mut progress, &mut state, popup.as_ref(), Event::Error("unrelated".into())), StartReceipt::Unmatched);
+                    assert_eq!(state.launching, Some(42));
+                    assert!(progress.window_start.is_some());
+                    let wrong = client::LaunchScope { turn: scope.turn + 1, ..scope };
+                    assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, wrong, LaunchOutcome::Failed("late".into())), None);
+                    assert!(matches!(popup.as_ref().unwrap().stage, Stage::Launching));
+                    assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, scope, LaunchOutcome::Failed("fixture".into())), Some(false));
+                    assert_eq!(state.launching, None);
+                    assert!(matches!(popup.as_ref().unwrap().stage, Stage::Failed { .. }));
+                }
             }
             let receipt = progress.observe_window_start(&Event::GameStarted { app_id: 42 }, &state, popup.as_ref());
             assert_eq!(receipt, StartReceipt::Unmatched, "change {change}");
             assert_eq!(retire_verified_start(&mut popup, &mut progress, 42, receipt), None);
             assert!(popup.is_some());
         }
+        // A typed cancellation retires only the exact current turn, not a stale one.
+        let (mut progress, mut state, mut popup, scope) = scoped_pending_window(LaunchMode::Aurora);
+        let wrong = client::LaunchScope { turn: scope.turn + 1, ..scope };
+        assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, wrong, LaunchOutcome::Cancelled), None);
+        assert!(popup.is_some());
+        assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, scope, LaunchOutcome::Cancelled), Some(true));
+        assert!(popup.is_none());
+        assert_eq!(progress.observe_window_start(&Event::GameStarted { app_id: 42 }, &state, popup.as_ref()), StartReceipt::Unmatched);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let (mut progress, mut state, popup) = pending_window(LaunchMode::Aurora);
@@ -2202,9 +2275,12 @@ mod tests {
 
     #[test]
     fn progress_only_offers_cancel_for_the_current_local_preparation() {
-        use client::{Event, LaunchMode};
+        use client::{Event, LaunchMode, LaunchOutcome, LaunchPhase, LaunchScope};
         let mut progress = LaunchProgress::default();
         let mut state = client::State::default();
+        state.apply(&odin_login());
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 2 });
         let mut step = |event| {
             state.apply(&event);
             progress.observe(&event, &state, StartReceipt::Unmatched);
@@ -2215,11 +2291,18 @@ mod tests {
         assert_eq!(step(Event::SteamHandoffRequested {
             app_id: 42, request_id: 5, reason: "fixture".into(), by_preference: false,
         }), (Pending, Pending));
-        for mode in [LaunchMode::OfficialSteam { anti_cheat: "fixture".into() }, LaunchMode::HeadlessHost { steam_drm: false }] {
+        for (index, mode) in [LaunchMode::OfficialSteam { anti_cheat: "fixture".into() }, LaunchMode::HeadlessHost { steam_drm: false }].into_iter().enumerate() {
+            let begin = LaunchScope { owner: 7, login_epoch: 2, app_id: 42, turn: index as u64 + 1, phase: LaunchPhase::Prepare };
+            let spawn = LaunchScope { phase: LaunchPhase::Spawn, ..begin };
+            step(Event::LaunchScoped { scope: begin, outcome: LaunchOutcome::Begun });
+            step(Event::LaunchScoped { scope: spawn, outcome: LaunchOutcome::Advanced });
             assert_eq!(step(Event::LaunchMode { app_id: 42, mode }), (Steam, Pending));
             assert_eq!(step(Event::GameLaunching { app_id: 42 }), (Steam, Pending));
             assert_eq!(step(Event::GameStopped { app_id: 7 }), (Steam, Pending));
-            assert_eq!(step(Event::Error("fixture".into())), (Pending, Pending));
+            assert_eq!(step(Event::Error("unrelated".into())), (Steam, Pending));
+            let wrong = LaunchScope { login_epoch: 1, ..spawn };
+            assert_eq!(step(Event::LaunchScoped { scope: wrong, outcome: LaunchOutcome::Failed("stale".into()) }), (Steam, Pending));
+            assert_eq!(step(Event::LaunchScoped { scope: spawn, outcome: LaunchOutcome::Failed("fixture".into()) }), (Pending, Pending));
             assert_eq!(step(Event::GameLaunching { app_id: 42 }), (Local, Pending));
         }
         assert_eq!(step(Event::GameLaunching { app_id: 7 }), (Pending, Local));
