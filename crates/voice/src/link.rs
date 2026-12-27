@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: MIT
+// Ported from SteamInRust (0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8); original MIT notice follows.
+// MIT License
+//
+// Copyright (c) 2026 SteamInRust contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
+// Steam and the Steam logo are trademarks of Valve Corporation. SteamInRust is
+// not affiliated with, endorsed or sponsored by Valve Corporation.
+//
+
+//! The encrypted audio connection to a voice server.
+
+use crate::sdp::{AUDIO_MID, Description, LocalOffer, Setup, is_sha256_fingerprint};
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use str0m::crypto::dtls::DtlsVersion;
+use str0m::format::Codec;
+use str0m::media::{MediaKind, Mid};
+use str0m::net::{Protocol, Receive};
+use str0m::rtp::{RtpWrite, Ssrc};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+
+/// How far a connection got, so a failure says where it stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// Sending reachability checks, no reply yet.
+    Checking,
+    /// The server replied; the encryption handshake is running.
+    Reachable,
+}
+
+/// A connection that is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connected {
+    pub local: SocketAddr,
+    pub took: Duration,
+}
+
+/// What happened on the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkEvent {
+    /// Reachable and encrypted.
+    Connected,
+    /// Someone's audio.
+    Audio { ssrc: u32, seq: u64, payload: Vec<u8> },
+    /// The server stopped answering (it may come back).
+    Lost,
+    /// It's answering again.
+    Back,
+}
+
+/// Session-local reception estimate for expected SSRCs, after SRTP authentication.
+/// Gaps count as missing until a late packet arrives within the last 64 sequences.
+/// This is not a server/RTCP loss report and does not count silence without a sequence gap.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LossStats {
+    pub received: u64,
+    pub missing: u64,
+}
+
+#[derive(Default)]
+struct ReceiveWindow {
+    highest: Option<u64>,
+    gaps: u64,
+}
+
+impl ReceiveWindow {
+    fn observe(&mut self, seq: u64, stats: &mut LossStats) {
+        let Some(highest) = self.highest else {
+            self.highest = Some(seq);
+            stats.received = stats.received.saturating_add(1);
+            return;
+        };
+        if seq > highest {
+            let advance = seq - highest;
+            self.highest = Some(seq);
+            // Bit 0 is the latest received sequence. Bits 1..=63 describe
+            // gaps that a nearby reordered packet can still fill.
+            self.gaps = if advance >= 64 {
+                u64::MAX & !1
+            } else {
+                (self.gaps << advance) | (((1_u64 << advance) - 1) & !1)
+            };
+            stats.missing = stats.missing.saturating_add(advance - 1);
+            stats.received = stats.received.saturating_add(1);
+        } else {
+            let distance = highest - seq;
+            if distance < 64 && self.gaps & (1_u64 << distance) != 0 {
+                self.gaps &= !(1_u64 << distance);
+                stats.missing = stats.missing.saturating_sub(1);
+                stats.received = stats.received.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// One connection to a voice server.
+pub struct Link {
+    rtc: Rtc,
+    mid: Mid,
+    ssrc: Ssrc,
+    opus_pt: u8,
+    socket: Option<(UdpSocket, SocketAddr)>,
+    reached: Reached,
+    connected: bool,
+    lost: bool,
+    closed: bool,
+    offer_issued: bool,
+    speakers: Vec<u32>,
+    receive_window: HashMap<u32, ReceiveWindow>,
+    loss_stats: LossStats,
+}
+
+impl Link {
+    pub fn new() -> Self {
+        let crypto = Arc::new(str0m::crypto::from_feature_flags());
+        let mut rtc = Rtc::builder()
+            .set_rtp_mode(true)
+            .clear_codecs()
+            .enable_opus(true, false)
+            // What Steam's client speaks.
+            .set_dtls_version(DtlsVersion::Dtls12)
+            .set_crypto_provider(crypto)
+            .build(Instant::now());
+        let opus_pt = *rtc.codec_config().find(|p| p.spec().codec == Codec::Opus).expect("Opus was just enabled").pt();
+        let mid: Mid = AUDIO_MID.into();
+        let mut api = rtc.direct_api();
+        api.declare_media(mid, MediaKind::Audio);
+        let ssrc = api.new_ssrc();
+        api.declare_stream_tx(ssrc, None, mid, None);
+        Self {
+            rtc, mid, ssrc, opus_pt, socket: None, reached: Reached::Checking,
+            connected: false, lost: false, closed: false, offer_issued: false,
+            speakers: Vec::new(), receive_window: HashMap::new(), loss_stats: LossStats::default(),
+        }
+    }
+
+    /// The offer to send to the authenticated `WebRTCClient.InitiateWebRTCConnection` service call.
+    /// A closed or already negotiated link requires a fresh [Link::rebuild].
+    pub fn offer(&mut self) -> String {
+        if self.closed || self.socket.is_some() {
+            return String::new();
+        }
+        self.offer_issued = true;
+        let api = self.rtc.direct_api();
+        let creds = api.local_ice_credentials();
+        let fingerprint = api.local_dtls_fingerprint().to_string();
+        let ssrc: u32 = *self.ssrc;
+        let session_id = (ssrc as u64) << 16 | std::process::id() as u64 & 0xffff;
+        LocalOffer { session_id, ufrag: creds.ufrag, pwd: creds.pass, fingerprint, opus_pt: self.opus_pt, ssrc }.to_json()
+    }
+
+    /// Take the answer received for this generation via authenticated Steam signaling.
+    /// A transport is single-use; use [Link::rebuild] and a new answer after terminal loss.
+    pub fn apply_answer(&mut self, answer: &Description) -> Result<(), String> {
+        if answer.kind != "answer" {
+            return Err("expected an answer".into());
+        }
+        if self.closed || !self.offer_issued || self.socket.is_some() {
+            return Err("answer requires a fresh offered link".into());
+        }
+        if matches!(answer.setup, Setup::ActPass) {
+            return Err("answer must commit to a DTLS role".into());
+        }
+        if answer.ufrag.trim().is_empty() || answer.pwd.trim().is_empty() {
+            return Err("missing remote ICE credentials".into());
+        }
+        if !is_sha256_fingerprint(&answer.fingerprint) {
+            return Err("invalid SHA-256 DTLS fingerprint".into());
+        }
+        let fingerprint = answer.fingerprint.parse().map_err(|_: String| "invalid DTLS fingerprint".to_string())?;
+        if answer.opus_pt != Some(self.opus_pt) {
+            return Err(format!("the server chose audio format {:?}, we offered {}", answer.opus_pt, self.opus_pt));
+        }
+        let candidates: Vec<Candidate> = answer
+            .candidates
+            .iter()
+            .filter_map(|c| Candidate::from_sdp_string(c).ok())
+            .filter(|c| c.proto() == Protocol::Udp && c.addr().is_ipv4())
+            .collect();
+        let first = candidates.first().ok_or("the server gave no address we can reach")?.addr();
+
+        // Ask the system which of our addresses reaches the server.
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
+        probe.connect(first).map_err(|e| e.to_string())?;
+        let ip: IpAddr = probe.local_addr().map_err(|e| e.to_string())?.ip();
+        let socket = UdpSocket::bind((ip, 0)).map_err(|e| e.to_string())?;
+        socket.set_write_timeout(Some(Duration::from_millis(10))).map_err(|e| e.to_string())?;
+        let local = socket.local_addr().map_err(|e| e.to_string())?;
+
+        let host = Candidate::host(local, "udp").map_err(|e| e.to_string())?;
+        self.rtc.add_local_candidate(host);
+        for c in candidates {
+            self.rtc.add_remote_candidate(c);
+        }
+
+        let started = {
+            let mut api = self.rtc.direct_api();
+            api.set_remote_fingerprint(fingerprint);
+            api.set_remote_ice_credentials(str0m::IceCreds { ufrag: answer.ufrag.clone(), pass: answer.pwd.clone() });
+            // We made the offer, so we lead the reachability checks.
+            api.set_ice_controlling(true);
+            // Whoever isn't "active" waits for the other to start the handshake.
+            api.start_dtls(answer.setup != Setup::Active)
+        };
+        if let Err(error) = started {
+            self.close();
+            return Err(error.to_string());
+        }
+        self.socket = Some((socket, local));
+        self.expect_speakers(&answer.ssrcs);
+        Ok(())
+    }
+
+    /// Run until the connection is up, or say how far it got.
+    pub fn wait_connected(&mut self, timeout: Duration) -> Result<Connected, String> {
+        let start = Instant::now();
+        let local = self.socket.as_ref().ok_or("no answer applied yet")?.1;
+        let mut events = Vec::new();
+        loop {
+            if self.connected && !self.lost {
+                return Ok(Connected { local, took: start.elapsed() });
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                self.close();
+                return Err(self.how_far());
+            }
+            self.step(remaining.min(Duration::from_millis(50)), &mut events)?;
+            events.clear();
+        }
+    }
+
+    /// Stop media and drop the bound socket. No worker is retained by Link.
+    /// Discard this generation (including already delivered external events) on revoke.
+    pub fn close(&mut self) {
+        self.socket = None;
+        self.closed = true;
+        self.connected = false;
+        self.lost = false;
+        self.speakers.clear();
+        self.receive_window.clear();
+    }
+
+    /// Rebuild after terminal loss; drops the previous RTC and socket. The caller must
+    /// obtain a fresh answer for its new authorized generation before media can flow.
+    pub fn rebuild(&mut self) -> String {
+        *self = Self::new();
+        self.offer()
+    }
+
+    pub fn loss_stats(&self) -> LossStats {
+        self.loss_stats
+    }
+
+    /// Why a connection that never came up failed.
+    pub fn how_far(&self) -> String {
+        match self.reached {
+            Reached::Checking => "the voice server never replied (UDP may be blocked)".to_string(),
+            Reached::Reachable => "the voice server replied, but the encryption handshake didn't finish".to_string(),
+        }
+    }
+
+    /// The stream number our own audio goes out on.
+    pub fn ssrc(&self) -> u32 {
+        *self.ssrc
+    }
+
+    /// The people we should expect audio from, replacing the last list.
+    pub fn expect_speakers(&mut self, ssrcs: &[u32]) {
+        if self.closed {
+            return;
+        }
+        self.receive_window.retain(|s, _| ssrcs.contains(s));
+        let mut api = self.rtc.direct_api();
+        for gone in self.speakers.iter().filter(|s| !ssrcs.contains(s)) {
+            api.remove_stream_rx((*gone).into());
+        }
+        for ssrc in ssrcs.iter().filter(|s| **s != *self.ssrc) {
+            api.expect_stream_rx((*ssrc).into(), None, self.mid, None);
+        }
+        self.speakers = ssrcs.to_vec();
+    }
+
+    /// Queue one Opus packet to send.
+    pub fn send_audio(&mut self, seq: u64, time: u32, payload: &[u8]) {
+        if !self.connected || self.lost || self.closed {
+            return;
+        }
+        let (ssrc, pt) = (self.ssrc, self.opus_pt.into());
+        if let Some(stream) = self.rtc.direct_api().stream_tx(&ssrc) {
+            stream.write_rtp(RtpWrite::new(pt, seq.into(), time, Instant::now(), payload.to_vec()));
+        }
+    }
+
+    /// Do one round of network work, waiting at most `max_wait` for a packet.
+    pub fn step(&mut self, max_wait: Duration, events: &mut Vec<LinkEvent>) -> Result<(), String> {
+        let (socket, local) = self.socket.take().ok_or("no answer applied yet")?;
+        let result = self.step_on(&socket, local, max_wait, events);
+        if result.is_ok() {
+            self.socket = Some((socket, local));
+        } else {
+            self.close();
+        }
+        result
+    }
+
+    fn step_on(&mut self, socket: &UdpSocket, local: SocketAddr, max_wait: Duration, events: &mut Vec<LinkEvent>) -> Result<(), String> {
+        let next = self.drain(socket, events)?;
+        let now = Instant::now();
+        if next <= now {
+            self.rtc.handle_input(Input::Timeout(now)).map_err(|e| e.to_string())?;
+            self.drain(socket, events)?;
+            return Ok(());
+        }
+        if max_wait.is_zero() {
+            return Ok(());
+        }
+        let wait = next.saturating_duration_since(now).min(max_wait).max(Duration::from_millis(1));
+        socket.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 2000];
+        let input = match socket.recv_from(&mut buf) {
+            Ok((n, source)) => match (&buf[..n]).try_into() {
+                Ok(contents) => Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination: local, contents }),
+                Err(_) => return Ok(()), // not a packet type this connection uses
+            },
+            // Windows reports an unreachable port as a reset; keep trying.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset) => Input::Timeout(Instant::now()),
+            Err(e) => return Err(e.to_string()),
+        };
+        if self.rtc.accepts(&input) {
+            self.rtc.handle_input(input).map_err(|e| e.to_string())?;
+        }
+        self.drain(socket, events)?;
+        Ok(())
+    }
+
+    /// Send what's waiting and note what happened. The library holds one
+    /// received packet until polled, so this runs after every input.
+    fn drain(&mut self, socket: &UdpSocket, events: &mut Vec<LinkEvent>) -> Result<Instant, String> {
+        loop {
+            match self.rtc.poll_output().map_err(|e| e.to_string())? {
+                Output::Timeout(at) => return Ok(at),
+                Output::Transmit(t) => {
+                    if let Err(e) = socket.send_to(&t.contents, t.destination) {
+                        tracing::debug!("voice: send failed: {e}");
+                    }
+                }
+                Output::Event(Event::Connected) if !self.connected => {
+                    self.connected = true;
+                    self.lost = false;
+                    events.push(LinkEvent::Connected);
+                }
+                Output::Event(Event::IceConnectionStateChange(state)) => match state {
+                    IceConnectionState::Connected | IceConnectionState::Completed => {
+                        self.reached = Reached::Reachable;
+                        if self.connected && self.lost {
+                            self.lost = false;
+                            events.push(LinkEvent::Back);
+                        }
+                    }
+                    IceConnectionState::Disconnected if self.connected && !self.lost => {
+                        self.lost = true;
+                        events.push(LinkEvent::Lost);
+                    }
+                    _ => {}
+                },
+                Output::Event(Event::RtpPacket(p)) if self.connected && !self.lost => {
+                    let (ssrc, seq) = (*p.header.ssrc, *p.seq_no);
+                    if ssrc != *self.ssrc && self.speakers.contains(&ssrc) {
+                        self.receive_window.entry(ssrc).or_default().observe(seq, &mut self.loss_stats);
+                    }
+                    events.push(LinkEvent::Audio { ssrc, seq, payload: p.payload.to_vec() });
+                }
+                Output::Event(_) => {}
+            }
+        }
+    }
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdp::wrap;
+    use std::sync::mpsc;
+    use std::thread;
+
+    /// A stand-in for Valve's server on this machine: reads our real offer,
+    /// answers in Steam's layout and completes the real handshake over UDP.
+    fn fake_server(offer: &str, setup: &str) -> (String, thread::JoinHandle<bool>) {
+        let offer = Description::from_json(offer).unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let local = socket.local_addr().unwrap();
+        let mut rtc = Rtc::builder().set_rtp_mode(true).clear_codecs().enable_opus(true, false).set_dtls_version(DtlsVersion::Dtls12).set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags())).build(Instant::now());
+        rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
+        let mut api = rtc.direct_api();
+        let creds = api.local_ice_credentials();
+        let fingerprint = api.local_dtls_fingerprint().to_string();
+        api.set_remote_ice_credentials(str0m::IceCreds { ufrag: offer.ufrag, pass: offer.pwd });
+        api.set_remote_fingerprint(offer.fingerprint.parse().unwrap());
+        api.set_ice_controlling(false);
+        api.start_dtls(setup == "active").unwrap();
+        let answer = format!(
+            "v=0\r\ns=-\r\na=ice-lite\r\nm=audio {port} UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 udp 2130706431 127.0.0.1 {port} typ host\r\na=ice-ufrag:{u}\r\na=ice-pwd:{p}\r\na=fingerprint:{fingerprint}\r\na=setup:{setup}\r\na=mid:audio\r\na=rtpmap:111 opus/48000/2\r\na=ssrc:1001 cname:a\r\na=ssrc:2002 cname:b\r\n",
+            port = local.port(),
+            u = creds.ufrag,
+            p = creds.pass,
+        );
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut buf = vec![0u8; 2000];
+            let mut up = false;
+            while Instant::now() < deadline {
+                let next = loop {
+                    match rtc.poll_output().unwrap() {
+                        Output::Timeout(at) => break at,
+                        Output::Transmit(t) => {
+                            let _ = socket.send_to(&t.contents, t.destination);
+                        }
+                        Output::Event(Event::Connected) => up = true,
+                        Output::Event(_) => {}
+                    }
+                };
+                if up {
+                    // Keep answering briefly so the client finishes too.
+                    if socket.set_read_timeout(Some(Duration::from_millis(100))).is_ok()
+                        && let Ok((n, source)) = socket.recv_from(&mut buf)
+                        && let Ok(contents) = (&buf[..n]).try_into()
+                    {
+                        let _ = rtc.handle_input(Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination: local, contents }));
+                        continue;
+                    }
+                    return true;
+                }
+                let wait = next.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+                socket.set_read_timeout(Some(wait)).unwrap();
+                let input = match socket.recv_from(&mut buf) {
+                    Ok((n, source)) => match (&buf[..n]).try_into() {
+                        Ok(contents) => Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination: local, contents }),
+                        Err(_) => continue,
+                    },
+                    Err(_) => Input::Timeout(Instant::now()),
+                };
+                if rtc.accepts(&input) {
+                    rtc.handle_input(input).unwrap();
+                }
+            }
+            up
+        });
+        (wrap("answer", &answer), server)
+    }
+
+    fn connects_when_server_is(setup: &str) {
+        let mut link = Link::new();
+        let (answer, server) = fake_server(&link.offer(), setup);
+        let answer = Description::from_json(&answer).unwrap();
+        assert!(answer.ice_lite);
+        link.apply_answer(&answer).unwrap();
+        let up = link.wait_connected(Duration::from_secs(8)).unwrap();
+        assert!(up.local.ip().is_loopback());
+        assert!(server.join().unwrap(), "the server side finished too");
+    }
+
+    #[test]
+    fn connects_when_the_server_waits_for_us() {
+        connects_when_server_is("passive");
+    }
+
+    #[test]
+    fn connects_when_the_server_starts_the_handshake() {
+        connects_when_server_is("active");
+    }
+
+    #[test]
+    fn a_silent_server_is_reported_as_unreachable() {
+        let mut link = Link::new();
+        let (tx, rx) = mpsc::channel();
+        // A socket that receives but never replies.
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let hold = thread::spawn(move || {
+            let _ = rx.recv();
+            drop(silent);
+        });
+        let _ = link.offer();
+        let answer = format!("m=audio {port} UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 udp 2130706431 127.0.0.1 {port} typ host\r\na=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=fingerprint:sha-256 {fp}\r\na=setup:passive\r\na=rtpmap:111 opus/48000/2\r\n", fp = vec!["AB"; 32].join(":"));
+        link.apply_answer(&Description::parse("answer", &answer).unwrap()).unwrap();
+        let err = link.wait_connected(Duration::from_millis(600)).unwrap_err();
+        assert!(err.contains("never replied"), "{err}");
+        tx.send(()).unwrap();
+        hold.join().unwrap();
+    }
+
+    #[test]
+    fn refuses_unusable_answers_before_opening_a_socket() {
+        let mut link = Link::new();
+        let mut answer = Description::from_json(&link.offer()).unwrap();
+        answer.kind = "answer".into();
+        assert!(link.apply_answer(&answer).unwrap_err().contains("DTLS role"));
+        answer.setup = Setup::Passive;
+        answer.fingerprint.clear();
+        assert!(link.apply_answer(&answer).unwrap_err().contains("fingerprint"));
+        assert!(link.socket.is_none());
+    }
+
+    #[test]
+    fn rebuild_replaces_the_offered_identity_and_resets_loss_stats() {
+        let mut link = Link::new();
+        let before = Description::from_json(&link.offer()).unwrap();
+        link.loss_stats.received = 9;
+        link.close();
+        assert!(link.offer().is_empty());
+        assert!(link.socket.is_none());
+        let after = Description::from_json(&link.rebuild()).unwrap();
+        assert!(after.ufrag != before.ufrag || after.pwd != before.pwd);
+        assert!(link.socket.is_none());
+        assert_eq!(link.loss_stats(), LossStats::default());
+    }
+
+    #[test]
+    fn loss_window_handles_gaps_reordering_duplicates_and_wrap() {
+        let mut w = ReceiveWindow::default();
+        let mut stats = LossStats::default();
+        for seq in [65_534, 65_537, 65_535, 65_535, 65_536] {
+            w.observe(seq, &mut stats);
+        }
+        assert_eq!(stats, LossStats { received: 4, missing: 0 });
+        w.observe(65_620, &mut stats);
+        w.observe(65_619, &mut stats);
+        assert_eq!(stats, LossStats { received: 6, missing: 81 });
+    }
+
+    #[test]
+    fn refuses_something_that_is_not_an_answer() {
+        let mut link = Link::new();
+        let offer = Description::from_json(&link.offer()).unwrap();
+        assert!(link.apply_answer(&offer).unwrap_err().contains("expected an answer"));
+    }
+}
