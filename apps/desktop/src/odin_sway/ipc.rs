@@ -123,7 +123,8 @@ enum RestoreFlow {
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const ODIN_OWNER: u32 = 0x4f44_494e;
 
-// Only the authenticated OWNER stream uses this fixed three-state protocol.
+// Only the authenticated OWNER stream carries these states. Menu (3) restores
+// brightness early without claiming LUT removal or retiring the stream; fault (2) is terminal.
 // An idle stream carries no timer or polling; a started frame must finish.
 pub(super) async fn headroom_transition<S: AsyncRead + Unpin>(s: &mut S) -> Result<bool> {
     let mut header = [0u8; 14];
@@ -139,7 +140,7 @@ pub(super) async fn headroom_transition<S: AsyncRead + Unpin>(s: &mut S) -> Resu
         }
         match s.read_u8().await? {
             b'1' => Ok(true),
-            b'0' => Ok(false),
+            b'0' | b'3' => Ok(false),
             b'2' => Err("headroom fault".into()),
             _ => Err("invalid headroom state".into()),
         }
@@ -2577,13 +2578,15 @@ mod tests {
         let packet = |v| encode_ipc_request(ODIN_OWNER, v).unwrap();
         let (mut writer, mut reader) = tokio::io::duplex(1);
         let write = async {
-            for bytes in [packet("1"), packet("0"), packet("2")] {
+            for bytes in [packet("1"), packet("3"), packet("0"), packet("1"), packet("2")] {
                 writer.write_all(&bytes).await.unwrap();
             }
         };
         let read = async {
             assert!(headroom_transition(&mut reader).await.unwrap());
-            assert!(!headroom_transition(&mut reader).await.unwrap());
+            assert!(!headroom_transition(&mut reader).await.unwrap()); // Menu: release early.
+            assert!(!headroom_transition(&mut reader).await.unwrap()); // LUT off.
+            assert!(headroom_transition(&mut reader).await.unwrap()); // Same stream can raise again.
             assert!(headroom_transition(&mut reader).await.is_err());
         };
         tokio::join!(write, read);

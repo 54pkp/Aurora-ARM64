@@ -224,11 +224,11 @@ fn native_hdr_lab(
 // The validated lab already requires explicit DSI DRM/lab/120/single-attempt.
 fn authorized_headroom(lab: Option<NativeHdrLab>, raw: Option<&OsStr>) -> Option<u32> {
     let lab = lab?;
-    lab.selected_sdr_app.filter(|id| *id != 0)?;
-    if lab.g22_policy != Some(G22Policy::Native) {
+    if lab.selected_sdr_app != Some(1299360) || lab.g22_policy != Some(G22Policy::Native) {
         return None;
     }
-    positive_decimal(raw)
+    // This experiment authorizes one raw target, not a general brightness override.
+    positive_decimal(raw).filter(|&target| target == 3123)
 }
 
 fn apply_headroom_env(cmd: &mut Command, sway_target: Option<u32>) {
@@ -537,8 +537,8 @@ impl HeadroomActuator {
                 if !on {
                     lease.off();
                 } else if revision == latest.load(Ordering::Acquire) {
-                    // Do not replay an earlier ON across QAM/another ON or a fault.
-                    lease.on();
+                    // Recheck after the backend reads, immediately before raising brightness.
+                    lease.on(&|| revision == latest.load(Ordering::Acquire));
                 }
             }
             drop(lease); // Restore before acknowledging shutdown.
@@ -1514,20 +1514,22 @@ mod tests {
     }
 
     #[test]
-    fn headroom_requires_canonical_target_nominated_native_and_sway_only() {
-        let lab = NativeHdrLab { selected_sdr_app: Some(42), g22_policy: Some(G22Policy::Native) };
-        let raw = Some(OsStr::new("73"));
-        assert_eq!(authorized_headroom(Some(lab), raw), Some(73));
+    fn headroom_requires_exact_lab_app_and_canonical_target_and_is_sway_only() {
+        let lab = NativeHdrLab { selected_sdr_app: Some(1299360), g22_policy: Some(G22Policy::Native) };
+        let raw = Some(OsStr::new("3123"));
+        assert_eq!(authorized_headroom(Some(lab), raw), Some(3123));
         assert_eq!(authorized_headroom(None, raw), None);
         for other in [NativeHdrLab { selected_sdr_app: None, ..lab },
+            NativeHdrLab { selected_sdr_app: Some(42), ..lab },
             NativeHdrLab { g22_policy: None, ..lab },
             NativeHdrLab { g22_policy: Some(G22Policy::NativePreview), ..lab }] {
             assert_eq!(authorized_headroom(Some(other), raw), None);
         }
-        for invalid in [None, Some("0"), Some("+5"), Some("4.5"), Some("4294967296")] {
+        for invalid in [None, Some("0"), Some("+3123"), Some("03123"), Some("4.5"),
+            Some("3122"), Some("3124"), Some("1041"), Some("4096"), Some("4294967296")] {
             assert_eq!(authorized_headroom(Some(lab), invalid.map(OsStr::new)), None);
         }
-        for target in [Some(73), None] {
+        for target in [Some(3123), None] {
             let mut cmd = Command::new("unused");
             cmd.env(HEADROOM_TARGET, "999").env(HEADROOM_GATE, "inherited");
             apply_headroom_env(&mut cmd, target);
