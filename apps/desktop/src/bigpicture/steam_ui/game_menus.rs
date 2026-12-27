@@ -10,7 +10,7 @@
 //!   `Uninstall`, `Move`, `Compatibility`, `Controller`, or `Properties…`).
 //! - **2-Column Game Properties Multi-Tab Modal**: a `20vw` (`270.5 CSS px` at 1080p @ 1.42×,
 //!   min `240px`) `#2b2d33` left rail flush to `y=0` abuts the `#1a1c21` right content pane
-//!   (`#23262e` `r=2px` field cards). The 15 route keys do not imply 15 visible tabs:
+//!   (`#23262e` `r=2px` field cards). Route identities do not imply permanent tabs:
 //!   language and local profile diagnostics require applicable data, and an official
 //!   Deck feedback or non-Steam shortcut route must not be inferred from an AppID.
 //!   Soundtracks continue through a separate, strictly read-only renderer.
@@ -79,10 +79,8 @@ pub(crate) enum GamePropertiesTab {
     GameRecording,
     Privacy,
     Customization,
-    Language,
     Shortcut,
     Feedback,
-    Performance,
 }
 
 impl GamePropertiesTab {
@@ -102,11 +100,11 @@ impl GamePropertiesTab {
         Self::Customization,
     ];
 
-    const ROUTES: [Self; 15] = [
+    const ROUTES: [Self; 13] = [
         Self::General, Self::Compatibility, Self::Updates, Self::InstalledFiles,
-        Self::Language, Self::Betas, Self::Controller, Self::Shortcut, Self::Dlc,
+        Self::Betas, Self::Controller, Self::Shortcut, Self::Dlc,
         Self::Workshop, Self::GameRecording, Self::Privacy, Self::Customization,
-        Self::Performance, Self::Feedback,
+        Self::Feedback,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -122,10 +120,8 @@ impl GamePropertiesTab {
             Self::GameRecording => t!("Game Recording"),
             Self::Privacy => t!("Privacy"),
             Self::Customization => t!("Customization"),
-            Self::Language => t!("Language"),
             Self::Shortcut => t!("Shortcut"),
             Self::Feedback => t!("Feedback"),
-            Self::Performance => t!("Performance"),
         }
     }
 
@@ -140,29 +136,18 @@ impl GamePropertiesTab {
     }
 }
 
-#[cfg(test)]
+/// The regular-game rail does not change with language choices or local performance profiles.
 fn visible_property_tabs(has_dlc: bool, has_workshop: bool) -> &'static [GamePropertiesTab] {
-    capability_property_tabs(has_dlc, has_workshop, false, false)
-}
-
-fn capability_property_tabs(
-    has_dlc: bool, has_workshop: bool, has_language: bool, has_performance: bool,
-) -> &'static [GamePropertiesTab] {
-    // Capability combinations contain no account-specific data.
-    static TABS: std::sync::OnceLock<[Vec<GamePropertiesTab>; 16]> = std::sync::OnceLock::new();
+    static TABS: std::sync::OnceLock<[Vec<GamePropertiesTab>; 4]> = std::sync::OnceLock::new();
     &TABS.get_or_init(|| std::array::from_fn(|mask| {
         GamePropertiesTab::ROUTES.into_iter().filter(|tab| match tab {
             GamePropertiesTab::Dlc => mask & 1 != 0,
             GamePropertiesTab::Workshop => mask & 2 != 0,
-            GamePropertiesTab::Language => mask & 4 != 0,
-            GamePropertiesTab::Performance => mask & 8 != 0,
-            // The current GameManage context does not carry an owner-scoped
-            // native shortcut identity or Valve's Deck feedback capability.
+            // Native shortcuts and Deck feedback need separate, authenticated capabilities.
             GamePropertiesTab::Shortcut | GamePropertiesTab::Feedback => false,
             _ => true,
         }).collect()
-    }))[has_dlc as usize | ((has_workshop as usize) << 1) |
-        ((has_language as usize) << 2) | ((has_performance as usize) << 3)]
+    }))[has_dlc as usize | ((has_workshop as usize) << 1)]
 }
 
 type GearPropertyDestination = (model::SteamId, GamePropertiesTab, u64);
@@ -273,6 +258,15 @@ fn property_language_access(
     } else {
         PropertyLanguageAccess::Hidden
     }
+}
+
+/// Prefer native depot choices, never infer a writable game language from UI locale.
+fn property_language_tokens(app: &model::OwnedApp, saved: &str) -> (Vec<String>, usize) {
+    let mut codes = vec![String::new()]; // clear the per-game override
+    codes.extend(client::game_language::choices(app));
+    let current = client::game_language::canonical_token(saved).unwrap_or_else(|| saved.to_owned());
+    let selected = codes.iter().position(|code| code.eq_ignore_ascii_case(&current)).unwrap_or(usize::MAX);
+    (codes, selected)
 }
 
 fn property_language_label(saved: &str) -> String {
@@ -1820,6 +1814,7 @@ fn recording_status_for_app(state: &super::super::system::recording::RecordingSt
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PropertiesDropdownKind {
+    Language,
     Resolution,
     AutoUpdate,
     BackgroundDownloads,
@@ -1829,7 +1824,7 @@ enum PropertiesDropdownKind {
 impl PropertiesDropdownKind {
     fn tab(self) -> GamePropertiesTab {
         match self {
-            Self::Resolution => GamePropertiesTab::General,
+            Self::Language | Self::Resolution => GamePropertiesTab::General,
             Self::AutoUpdate | Self::BackgroundDownloads => GamePropertiesTab::Updates,
             Self::SteamInput => GamePropertiesTab::Controller,
         }
@@ -1837,6 +1832,7 @@ impl PropertiesDropdownKind {
 
     fn origin(self, app: AppId) -> Id {
         match self {
+            Self::Language => Id::unique(("bp-manage-language", app)),
             Self::Resolution => Id::unique(("bp-manage-resolution", app)),
             Self::AutoUpdate => Id::unique(("bp-manage-auto-upd", app)),
             Self::BackgroundDownloads => Id::unique(("bp-manage-bg-dl", app)),
@@ -3112,6 +3108,35 @@ fn paint_properties_card_info(ui: &Ui, rect: Rect, clip: Rect, label: &str, valu
     );
 }
 
+/// Advance the lower fold as a unit; no invisible row is reserved for an unsupported title.
+fn properties_language_band(form: general_fold::Fold, access: PropertyLanguageAccess)
+    -> (Option<Rect>, general_fold::Fold)
+{
+    if access == PropertyLanguageAccess::Hidden { return (None, form); }
+    let overlay = form.rect(general_fold::Band::Overlay);
+    let gap = 6.0 * form.s;
+    let rect = Rect::from_min_size(overlay.left_bottom() + vec2(0.0, gap),
+        vec2(overlay.width(), 64.0 * form.s));
+    (Some(rect), general_fold::Fold { top: form.top + rect.height() + gap, ..form })
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn paint_internal_display_toggle(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    enabled: bool, s: f32, compact: bool, odin: bool) -> bool
+{
+    let label = t!("Apply to internal display");
+    let activated = if compact {
+        general_fold::toggle(ui, focus, id, rect, clip, label, enabled, s)
+    } else if odin {
+        paint_properties_card_toggle(ui, focus, id, rect, clip, label, None, enabled, s)
+    } else {
+        primitives::sp_row_toggle(ui, focus, id, rect, clip, label, None, enabled, s).activated
+    };
+    record_qa_focus_label(id, rect, clip, focus.current == Some(id), label);
+    activated
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PropertyLanguageHit {
     activated: bool,
@@ -3136,7 +3161,7 @@ fn paint_property_language(
     let value_max = (rect.width() - 2.0 * pad).max(1.0);
     // Gamepad fields cap the trailing control at half the inner row (P13).
     // Keep the established wide well preference; narrow rows preserve label space.
-    let value_w = (rect.width() * 0.35).max(96.0 * s).min(value_max * 0.5);
+    let value_w = (250.0 * s).min(value_max * 0.5);
     // In the narrow half-row case value_w is exactly half of the inner row:
     // the well meets the row centre. The two f32 subtractions below can round
     // a few ULPs left of centre, so clamp the centre to the right half.
@@ -3186,15 +3211,15 @@ fn paint_property_language_entry(
             activation_ready && !focus.moved && hit.activated && (already_focused || hit.primary_clicked)
         }
         PropertyLanguageAccess::ReadOnly => {
-            paint_properties_card_info(ui, rect, clip, t!("Installed"), value, s);
+            paint_properties_card_info(ui, rect, clip, t!("Language"), value, s);
             false
         }
         PropertyLanguageAccess::Hidden => false,
     }
 }
 
-// General and Language share a visual interaction ID, not an authorization
-// to carry input between those surfaces. Stamp only a genuinely painted,
+// A stable visual interaction ID does not authorize carrying input across
+// account, app or option changes. Stamp only a genuinely painted,
 // selectable entrance. Repeated layout passes in its first frame cannot arm it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PropertiesInputShown {
@@ -3855,7 +3880,7 @@ fn reconcile_property_focus(
     language_access: PropertyLanguageAccess,
 ) -> bool {
     let lost_tab = !tabs.contains(active);
-    let language_page = matches!(*active, GamePropertiesTab::General | GamePropertiesTab::Language);
+    let language_page = *active == GamePropertiesTab::General;
     let stale_focus = |id| {
         (id == language_row && (!language_page || language_access != PropertyLanguageAccess::Select))
             || GamePropertiesTab::ROUTES.iter().any(|tab| tab.id() == id && !tabs.contains(tab))
@@ -4430,7 +4455,31 @@ fn draw_properties_inner(
         let resolution_cfg = (dd_kind == PropertiesDropdownKind::Resolution).then(|| client::runtime_config::get(id));
         let resolution_value = resolution_cfg.as_ref().and_then(|cfg| cfg.resolution_override.as_deref());
         let choices = if resolution_cfg.is_some() { resolution_choices(resolution_value) } else { Vec::new() };
+        // A picker may lose its options, owner or installation between frames.
+        // Fail closed rather than applying an index from the previous catalog.
+        let (language_codes, language_selected) = if dd_kind == PropertiesDropdownKind::Language {
+            if let Some(app) = owned.as_ref().filter(|_| dropdown_owner.is_some())
+                && property_language_access(Some(app), has_manage_snapshot, &snap.language,
+                    bp.manage.installed_language.is_some()) == PropertyLanguageAccess::Select
+            {
+                property_language_tokens(app, &snap.language)
+            } else {
+                retire_properties_dropdown(ui.ctx());
+                bp.focus.current = Some(GamePropertiesTab::General.id());
+                bp.focus.take_press();
+                ui.ctx().request_repaint();
+                return orig_view.height();
+            }
+        } else { (Vec::new(), usize::MAX) };
         let (dd_title, options, selected): (&str, Vec<&str>, usize) = match dd_kind {
+            PropertiesDropdownKind::Language => {
+                let mut labels: Vec<&str> = language_codes.iter().map(|code| {
+                    if code.is_empty() { t!("Keep game language") } else { game_language::label(code) }
+                }).collect();
+                // Existing page supplies mounted-depot download review and in-game-only notes.
+                labels.push(t!("Language options"));
+                (t!("Language"), labels, language_selected)
+            }
             PropertiesDropdownKind::Resolution => (
                 t!("Maximum game resolution"), choices.iter().map(|m| resolution_label(m)).collect(),
                 choices.iter().position(|&m| Some(m) == resolution_value).unwrap_or(0),
@@ -4466,7 +4515,10 @@ fn draw_properties_inner(
         // Option IDs in the shared painter derive from title/index; bind
         // activation to the exact live choices instead, including selection.
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
-            dd_title, &options, selected, &choices));
+            dd_title, &options, selected, &choices, &language_codes,
+            (dd_kind == PropertiesDropdownKind::Language).then(|| (
+                snap.language.as_str(), bp.manage.installed_language.as_deref(),
+                installed.as_ref().map(|g| (&g.library, &g.install_dir))))));
         let (pointer_down, pointer_pressed, pointer_released) = ui.input(|i| {
             (i.pointer.primary_down(), i.pointer.button_pressed(egui::PointerButton::Primary),
                 i.pointer.button_released(egui::PointerButton::Primary))
@@ -4511,6 +4563,7 @@ fn draw_properties_inner(
             )
         };
         let mut dismiss = false;
+        let mut open_language_review = false;
         let rejected_selection = matches!(&outcome, SpDropdownOutcome::Selected(_));
         let pointer_choice = properties_dropdown_pointer_choice(
             ui.ctx(), &sheet, dd_title, &outcome, options.len(), pointer_released,
@@ -4526,6 +4579,20 @@ fn draw_properties_inner(
             {
                 let mode = idx as u8;
                 match dd_kind {
+                    PropertiesDropdownKind::Language => {
+                        if idx == language_codes.len() {
+                            open_language_review = true;
+                        } else if let Some(code) = language_codes.get(idx)
+                            && idx != language_selected
+                            && with_library(f.app, f.actions, |lib, _| lib.set_game_language(id, code)).is_some()
+                        {
+                            // Only the existing native reviewer may plan or confirm an actual
+                            // download. Choosing a language never queues depot writes itself.
+                            open_language_review = !code.is_empty() && installed.is_some()
+                                && bp.manage.installed_language.as_deref()
+                                    .and_then(client::game_language::canonical_token).as_ref() != Some(code);
+                        }
+                    }
                     PropertiesDropdownKind::Resolution => {
                         if let Some(&choice) = choices.get(idx)
                             && let Err(err) = client::runtime_config::set_resolution_override(id, (choice != "Default").then(|| choice.to_owned())) {
@@ -4552,7 +4619,11 @@ fn draw_properties_inner(
         }
         if dismiss {
             retire_properties_dropdown(ui.ctx());
-            bp.focus.current = Some(dd_kind.origin(id));
+            if open_language_review {
+                bp.open(Page::GameLanguage(id), f.now);
+            } else {
+                bp.focus.current = Some(dd_kind.origin(id));
+            }
             bp.focus.take_press();
             bp.focus.moved = true;
             ui.ctx().request_repaint();
@@ -4598,7 +4669,7 @@ fn draw_properties_inner(
     let perf_scope = properties_owner.filter(|_| {
         cfg!(target_os = "linux") && std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() != Some(std::ffi::OsStr::new("1"))
     }).map(|owner| (owner, id, bp.page_since.to_bits()));
-    let tabs = capability_property_tabs(show_dlc, show_workshop, show_language, perf_scope.is_some());
+    let tabs = visible_property_tabs(show_dlc, show_workshop);
     let focus_rebased = reconcile_property_focus(
         &mut bp.focus, &mut bp.manage.property_tab, tabs, language_row, language_access,
     );
@@ -4652,7 +4723,7 @@ fn draw_properties_inner(
     }
     let active_tab = bp.manage.property_tab;
     bp.preferred = Some(active_tab.id());
-    let language_scope = if matches!(active_tab, GamePropertiesTab::General | GamePropertiesTab::Language)
+    let language_scope = if active_tab == GamePropertiesTab::General
         && language_access == PropertyLanguageAccess::Select
         && property_view_clear(bp, ui, id, has_inline_confirm)
         && let (Some(owner), Some(app)) = (properties_owner, language_app)
@@ -4695,10 +4766,9 @@ fn draw_properties_inner(
     let enter_controls = bp.focus.take_first_page_entry();
     let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
     let overlay_id = Id::unique(("bp-manage-overlay", id));
-    // The official compact first fold omits Language and cloud action rows.
-    // Down from its first control unfolds those real rows without activating
-    // the overlay or transferring an A press to a newly exposed control.
-    let unfold_on_down = calibrated && !expanded && bp.manage.launch.is_none()
+    // Language belongs in the first fold. Without a selector, preserve the
+    // existing way to reach the extended cloud action list.
+    let unfold_on_down = !show_language && calibrated && !expanded && bp.manage.launch.is_none()
         && bp.focus.last_dir == Some(Dir::Down)
         && bp.focus.direction_source() == Some((overlay_id, Place::Page));
     if unfold_on_down {
@@ -4719,6 +4789,7 @@ fn draw_properties_inner(
     }
     bp.focus.set_first_page_entry(enter_controls);
     let compact = calibrated && !expanded;
+    let (fold_language, form_below_language) = properties_language_band(form, language_access);
     let odin_body = profile == RailProfile::OdinWide;
     let hit_floor = if odin_body && ppp.is_finite() && ppp > 0.0 {
         paint::MIN_HIT_TARGET_PX / ppp
@@ -4820,24 +4891,30 @@ fn draw_properties_inner(
             }
             y += tile_h + if odin_body { card_gap } else { 6.0 * s };
 
-            if !compact && show_language {
+            let lang_h = if odin_body { card_detail_h } else { (64.0 * s).max(paint::MIN_HIT_TARGET_PX) };
+            let lang_rect = if compact { fold_language } else {
+                show_language.then(|| Rect::from_min_size(pos2(left, y), vec2(width, lang_h)))
+            };
+            if let Some(rect) = lang_rect {
                 let status = if language_access == PropertyLanguageAccess::Select && !snap.language.is_empty() {
                     property_language_label(&snap.language)
                 } else {
                     installed_language.as_deref().map(game_language::label)
                         .unwrap_or_else(|| t!("Keep game language")).to_owned()
                 };
-                let lang_h = if odin_body { card_detail_h } else { (64.0 * s).max(paint::MIN_HIT_TARGET_PX) };
-                let rect = Rect::from_min_size(pos2(left, y), vec2(width, lang_h));
                 let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
                 if paint_property_language_entry(
                     ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access, ready,
                 ) {
                     drawn.language = false;
-                    bp.open(Page::GameLanguage(id), f.now);
+                    active_dropdown = Some(PropertiesDropdownKind::Language);
+                    ui.ctx().request_repaint();
                 }
-                y += lang_h + if odin_body { card_gap } else { 0.0 };
+                y += rect.height() + if odin_body { card_gap } else { 0.0 };
             }
+            // Below the optional row, keep every cloud/launch child, OSK target
+            // and scroll extent in the same translated coordinate space.
+            let form = form_below_language;
 
             #[cfg(target_os = "linux")]
             if !f.app.demo && id != 0 {
@@ -4880,39 +4957,19 @@ fn draw_properties_inner(
                 y += res_h + if !compact && odin_body { card_gap } else { 0.0 };
                 let internal_id = Id::unique(("bp-manage-resolution-internal", id));
                 let int_h = if !compact && odin_body { card_single_h } else { row_h };
-                let internal_hit = if cfg.resolution_override.is_none() {
-                    if compact {
-                        primitives::sp_row_info(ui.painter(), form.rect(Band::Internal), t!("Apply to internal display"), t!("Use global display setting"), s);
-                    } else if odin_body {
-                        paint_properties_card_info(ui, Rect::from_min_size(pos2(left, y), vec2(width, int_h)), clip,
-                            t!("Apply to internal display"), t!("Use global display setting"), s);
-                    } else {
-                        primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                            t!("Apply to internal display"), t!("Use global display setting"), s);
-                    }
-                    false
-                } else if compact {
-                    general_fold::toggle(ui, &mut bp.focus, internal_id, form.rect(Band::Internal), clip,
-                        t!("Apply to internal display"), cfg.apply_resolution_to_internal, unit)
-                } else if odin_body {
-                    paint_properties_card_toggle(
-                        ui, &mut bp.focus, internal_id,
-                        Rect::from_min_size(pos2(left, y), vec2(width, int_h)), clip,
-                        t!("Apply to internal display"), None, cfg.apply_resolution_to_internal, s,
-                    )
-                } else { primitives::sp_row_toggle(ui, &mut bp.focus, internal_id,
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Apply to internal display"),
-                    None, cfg.apply_resolution_to_internal, s).activated };
-                if cfg.resolution_override.is_some() {
-                    let internal_rect = if compact { form.rect(Band::Internal) } else {
-                        Rect::from_min_size(pos2(left, y), vec2(width, int_h))
-                    };
-                    record_qa_focus_label(internal_id, internal_rect, clip, bp.focus.current == Some(internal_id),
-                        t!("Apply to internal display"));
-                }
-                if internal_hit {
-                    if let Err(err) = client::runtime_config::set_apply_resolution_to_internal(id, !cfg.apply_resolution_to_internal) {
-                        f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string())));
+                let internal_rect = if compact { form.rect(Band::Internal) } else {
+                    Rect::from_min_size(pos2(left, y), vec2(width, int_h))
+                };
+                if paint_internal_display_toggle(ui, &mut bp.focus, internal_id,
+                    internal_rect, clip, cfg.apply_resolution_to_internal, s, compact, odin_body)
+                {
+                    // The setter updates only the saved panel preference. Never materialize
+                    // a resolution override (or claim hardware changed) for global/default.
+                    match client::runtime_config::set_apply_resolution_to_internal(id, !cfg.apply_resolution_to_internal) {
+                        Err(err) => f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string()))),
+                        Ok(_) if matches!(cfg.resolution_override.as_deref(), None | Some("Default")) => f.actions.push(extensions::Action::Toast(
+                            t!("Display preference saved. The global resolution is unchanged.").to_owned())),
+                        Ok(_) => {}
                     }
                 }
                 y += int_h + if !compact && odin_body { card_gap } else { 0.0 };
@@ -5495,6 +5552,29 @@ fn draw_properties_inner(
                 ui.ctx().request_repaint();
             }
             y += edit_h;
+
+            if !compact && let Some(scope) = perf_scope
+                && property_view_clear(bp, ui, id, has_inline_confirm)
+            {
+                // The local saved profile is not an official game category or live telemetry.
+                // Only read the store when the owner opens this diagnostic, never on entry.
+                let key = Id::new(("properties-show-saved-profile", scope));
+                let mut open = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+                let rect = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, row_h));
+                if paint_properties_card_action(ui, &mut bp.focus, key, rect, clip,
+                    t!("Performance profile"), Some(t!("Read-only")), None, false, s)
+                {
+                    open = !open;
+                    ui.ctx().data_mut(|d| d.insert_temp(key, open));
+                }
+                y = rect.bottom();
+                if open {
+                    drawn.performance = true;
+                    let readout = property_performance(f, ui.ctx(), scope);
+                    y = paint_property_performance_inner(&ui.painter().with_clip_rect(clip),
+                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)), readout, s, odin_body);
+                }
+            }
 
             if !compact && let Some(notice) = remote_play::game_notice(
                 owned.as_ref().map_or(&[], |a| a.categories.as_slice()),
@@ -7099,66 +7179,6 @@ fn draw_properties_inner(
                 }
             }
         }
-        GamePropertiesTab::Language => {
-            let lang_h = if odin_body { card_detail_h } else { (64.0 * s).max(paint::MIN_HIT_TARGET_PX) };
-            let rect = Rect::from_min_size(pos2(left, y), vec2(width, lang_h));
-            let can_choose = language_access == PropertyLanguageAccess::Select;
-            let status = if can_choose {
-                bp.preferred = Some(language_row);
-                property_language_label(&snap.language)
-            } else {
-                installed_language.as_deref().map(game_language::label)
-                    .unwrap_or_else(|| t!("Unavailable")).to_owned()
-            };
-            let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
-            if paint_property_language_entry(
-                ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access, ready,
-            ) {
-                // Reuse the existing owner/install-bound native selector and review.
-                drawn.language = false;
-                bp.open(Page::GameLanguage(id), f.now);
-            }
-            y += lang_h + if odin_body { card_gap } else { 0.0 };
-            if can_choose && let Some(code) = installed_language.as_deref() {
-                if odin_body {
-                    paint_properties_card_info(
-                        ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                        clip, t!("Installed"), game_language::label(code), s,
-                    );
-                    y += card_single_h + card_gap;
-                } else {
-                    primitives::sp_row_info(&ui.painter().with_clip_rect(clip),
-                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        t!("Installed"), game_language::label(code), s);
-                    y += row_h;
-                }
-            }
-        }
-        GamePropertiesTab::Performance => {
-            // An overlay can change the saved profile (e.g. QAM); never
-            // reuse a snapshot through that obscured interval. The rail stays
-            // stable and the unobscured view re-reads only the saved store.
-            let readout = if let Some(scope) = perf_scope
-                && property_view_clear(bp, ui, id, has_inline_confirm)
-            {
-                drawn.performance = true;
-                property_performance(f, ui.ctx(), scope)
-            } else {
-                PropertyPerformance::Unavailable
-            };
-            let perf_rows = if matches!(readout, PropertyPerformance::Resolved(..)) { 10.0 } else { 2.0 };
-            if odin_body {
-                let card = Rect::from_min_size(pos2(left, y), vec2(width, row_h * perf_rows));
-                property_field_background(ui, card, clip.intersect(card), s, SpPalette::GREYNEUTRAL_6);
-            }
-            y = paint_property_performance_inner(
-                &ui.painter().with_clip_rect(clip),
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                readout,
-                s,
-                odin_body,
-            );
-        }
         GamePropertiesTab::Shortcut | GamePropertiesTab::Feedback => {
             // Do not bridge native shortcut properties or generic Support as a
             // substitute for a route whose backend/type is not proven.
@@ -7326,7 +7346,7 @@ fn draw_properties_inner(
     if compact {
         let frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| d.insert_temp(reveal_key, (frame, 62.0 * unit)));
-        form.height().max(orig_view.height())
+        (form.height() + form_below_language.top - form.top).max(orig_view.height())
     } else if active_tab == GamePropertiesTab::InstalledFiles {
         let tail = manage::action_tail(s);
         if let Some(focused) = bp.focus.current.or(bp.preferred)
@@ -10419,25 +10439,79 @@ mod tests {
     }
 
     #[test]
-    fn w52aa_properties_routes_include_four_conditional_keys_without_adding_false_tabs() {
+    fn ui_w06_properties_regular_rail_matches_general_no_language_or_profile_page() {
         use GamePropertiesTab::*;
-        assert_eq!(GamePropertiesTab::ROUTES.len(), 15);
-        assert_eq!(GamePropertiesTab::ROUTES.iter().collect::<std::collections::HashSet<_>>().len(), 15);
-        let active = capability_property_tabs(false, false, true, true);
-        assert_eq!(active, [General, Compatibility, Updates, InstalledFiles, Language,
-            Betas, Controller, GameRecording, Privacy, Customization, Performance]);
-        assert_eq!(InstalledFiles.step(active, 1), Language);
-        assert_eq!(Performance.step(active, 1), General);
-        for lang in [false, true] {
-            for perf in [false, true] {
-                let tabs = capability_property_tabs(true, true, lang, perf);
-                assert_eq!(tabs.contains(&Language), lang);
-                assert_eq!(tabs.contains(&Performance), perf);
-                assert!(!tabs.contains(&Shortcut) && !tabs.contains(&Feedback));
-            }
-        }
+        let ordinary = visible_property_tabs(false, false);
+        assert_eq!(ordinary, [General, Compatibility, Updates, InstalledFiles, Betas,
+            Controller, GameRecording, Privacy, Customization]);
+        assert_eq!(InstalledFiles.step(ordinary, 1), Betas);
+        assert_eq!(Customization.step(ordinary, 1), General);
+        assert_eq!(visible_property_tabs(true, true), GamePropertiesTab::ALL);
         assert_eq!(property_language_label(""), t!("Keep game language"));
         assert_eq!(property_language_label("zh-CN"), t!("Simplified Chinese"));
+    }
+
+    #[test]
+    fn ui_w06_properties_language_picker_uses_clear_and_real_tokens_no_fabricated_current() {
+        let app = model::OwnedApp { app_id: 42, supported_languages: vec!["schinese".into(), "english".into()],
+            ..Default::default() };
+        let (tokens, zh) = property_language_tokens(&app, "zh-CN");
+        assert_eq!(tokens.first().map(String::as_str), Some(""));
+        assert_eq!(tokens.get(zh).map(String::as_str), Some("schinese"));
+        assert_eq!(property_language_tokens(&app, "").1, 0);
+        assert_eq!(property_language_tokens(&app, "removed_token").1, usize::MAX);
+        assert_eq!(PropertiesDropdownKind::Language.tab(), GamePropertiesTab::General);
+        assert_eq!(PropertiesDropdownKind::Language.origin(42), Id::unique(("bp-manage-language", 42_u32)));
+    }
+
+    #[test]
+    fn ui_w06_properties_language_band_shifts_all_lower_rows_only_when_visible() {
+        use general_fold::{Band, Fold};
+        let form = Fold { top: 42.0, left: 250.0, width: 900.0, s: 1.42 };
+        for access in [PropertyLanguageAccess::Select, PropertyLanguageAccess::ReadOnly, PropertyLanguageAccess::Hidden] {
+            let (row, lower) = properties_language_band(form, access);
+            let dy = lower.top - form.top;
+            if let Some(rect) = row {
+                assert_ne!(access, PropertyLanguageAccess::Hidden);
+                assert!((rect.top() - form.rect(Band::Overlay).bottom() - 6.0 * form.s).abs() < 0.01);
+                assert!(rect.bottom() < lower.rect(Band::ResolutionTitle).top());
+                assert!((dy - 70.0 * form.s).abs() < 0.01);
+            } else {
+                assert_eq!(access, PropertyLanguageAccess::Hidden);
+                assert_eq!(dy, 0.0);
+            }
+            for band in [Band::Internal, Band::Cloud, Band::Launch] {
+                assert!((lower.rect(band).top() - form.rect(band).top() - dy).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn ui_w06_properties_internal_toggle_is_actionable_even_without_a_resolution_override() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let rect = Rect::from_min_size(pos2(250.0, 300.0), vec2(850.0, 46.0));
+        let id = Id::unique(("bp-manage-resolution-internal", 42_u32));
+        for (compact, odin) in [(true, true), (false, true), (false, false)] {
+            for resolution in [None, Some("Default".to_owned()), Some("Native".to_owned()), Some("1600x900".to_owned())] {
+                let mut cfg = client::runtime_config::AppRuntimeConfig {
+                    resolution_override: resolution.clone(), ..Default::default()
+                };
+                let mut focus = Focus::default();
+                focus.current = Some(id);
+                for press in [false, true] {
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                        focus.begin(ui, None, press);
+                        let hit = paint_internal_display_toggle(ui, &mut focus, id, rect, clip, cfg.apply_resolution_to_internal, 1.0, compact, odin);
+                        assert!(focus.exists(id));
+                        assert_eq!(hit, press);
+                        if hit { cfg.apply_resolution_to_internal = !cfg.apply_resolution_to_internal; }
+                    }).textures_delta.clear();
+                }
+                assert!(cfg.apply_resolution_to_internal);
+                assert_eq!(cfg.resolution_override, resolution);
+            }
+        }
     }
 
     #[test]
@@ -10465,8 +10539,8 @@ mod tests {
         ] {
             let access = property_language_access(app, snapshot, saved, installed);
             assert_eq!(access, expected);
-            let tabs = capability_property_tabs(false, false, access != Hidden, false);
-            assert_eq!(tabs.contains(&GamePropertiesTab::Language), expected != Hidden);
+            let tabs = visible_property_tabs(false, false);
+            assert_eq!(tabs.len(), 9); // Language is a body capability, not a rail destination.
             assert!(!tabs.contains(&GamePropertiesTab::Shortcut));
             assert!(!tabs.contains(&GamePropertiesTab::Feedback));
             let mut focus = Focus::default();
@@ -10512,13 +10586,11 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_properties_layout(screen, 1.0);
-        for mask in 0..16 {
-            let tabs = capability_property_tabs(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+        for mask in 0..4 {
+            let tabs = visible_property_tabs(mask & 1 != 0, mask & 2 != 0);
             let expected = |tab| match tab {
                 Dlc => mask & 1 != 0,
                 Workshop => mask & 2 != 0,
-                Language => mask & 4 != 0,
-                Performance => mask & 8 != 0,
                 Shortcut | Feedback => false,
                 _ => true,
             };
@@ -10541,14 +10613,14 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_properties_layout(screen, 1.0);
-        let tabs = capability_property_tabs(false, false, true, false);
+        let tabs = visible_property_tabs(false, false);
         let lang = Id::unique(("bp-manage-language", 42_u32));
         for (previous, focused, direction, access, fallback, blocked) in [
-            (Performance, Performance.id(), None, PropertyLanguageAccess::ReadOnly, General, true),
-            (General, Performance.id(), Some(Dir::Right), PropertyLanguageAccess::ReadOnly, General, true),
+            (Dlc, Dlc.id(), None, PropertyLanguageAccess::ReadOnly, General, true),
+            (General, Dlc.id(), Some(Dir::Right), PropertyLanguageAccess::ReadOnly, General, true),
             (Shortcut, Shortcut.id(), None, PropertyLanguageAccess::ReadOnly, General, true),
             (General, Feedback.id(), None, PropertyLanguageAccess::ReadOnly, General, true),
-            (Language, lang, None, PropertyLanguageAccess::ReadOnly, Language, true),
+            (General, lang, None, PropertyLanguageAccess::ReadOnly, General, true),
             (General, General.id(), None, PropertyLanguageAccess::Select, General, false),
         ] {
             let mut focus = Focus::default();
@@ -10585,12 +10657,12 @@ mod tests {
             (PropertyPerformance::Resolved(ProfileScope::PerGame(42), profile), "60 FPS", 10),
         ] {
             let mut focus = Focus::default();
-            focus.current = Some(GamePropertiesTab::Performance.id());
+            focus.current = Some(GamePropertiesTab::General.id());
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true);
                 let bottom = paint_property_performance(ui.painter(), first, state, 1.0);
                 assert_eq!(bottom, first.top() + (rows as f32) * first.height());
-                assert_eq!(focus.current, Some(GamePropertiesTab::Performance.id()));
+                assert_eq!(focus.current, Some(GamePropertiesTab::General.id()));
                 assert!(focus.take_press(), "a read-only diagnostic cannot consume A");
             });
             let labels = collect_text_strings(&out.shapes);
@@ -10616,12 +10688,12 @@ mod tests {
         let row = Id::unique(("bp-manage-language", 42_u32));
         // Keep the shared row ID but change each input scope component.
         let scope = |owner, app, visit, tab, choices| Id::new((owner, app, visit, tab, choices));
-        let general = scope(7, 42, 1, GamePropertiesTab::General, "english");
-        let language = scope(7, 42, 1, GamePropertiesTab::Language, "english");
-        let changed_owner = scope(8, 42, 1, GamePropertiesTab::Language, "english");
-        let changed_app = scope(8, 43, 1, GamePropertiesTab::Language, "english");
-        let changed_visit = scope(8, 43, 2, GamePropertiesTab::Language, "english");
-        let changed_choices = scope(8, 43, 2, GamePropertiesTab::Language, "schinese");
+        let general = scope(7, 42, 1, GamePropertiesTab::General, "");
+        let language = scope(7, 42, 1, GamePropertiesTab::General, "english");
+        let changed_owner = scope(8, 42, 1, GamePropertiesTab::General, "english");
+        let changed_app = scope(8, 43, 1, GamePropertiesTab::General, "english");
+        let changed_visit = scope(8, 43, 2, GamePropertiesTab::General, "english");
+        let changed_choices = scope(8, 43, 2, GamePropertiesTab::General, "schinese");
         let mut focus = Focus::default();
         for (candidate, clip, pressed, moved, expected_ready, expected_open) in [
             (Some(general), screen, true, false, false, false),
@@ -10666,15 +10738,15 @@ mod tests {
     #[test]
     fn w52ag_language_body_focus_is_retired_on_other_passive_tab() {
         let ctx = egui::Context::default();
-        let tabs = capability_property_tabs(false, false, true, true);
+        let tabs = visible_property_tabs(false, false);
         let row = Id::unique(("bp-manage-language", 42_u32));
         let mut focus = Focus::default();
-        let mut active = GamePropertiesTab::Performance;
+        let mut active = GamePropertiesTab::Customization;
         ctx.run_ui(egui::RawInput::default(), |ui| {
             focus.current = Some(row);
             focus.begin(ui, None, true);
             assert!(reconcile_property_focus(&mut focus, &mut active, tabs, row, PropertyLanguageAccess::Select));
-            assert_eq!(active, GamePropertiesTab::Performance);
+            assert_eq!(active, GamePropertiesTab::Customization);
             assert_eq!(focus.current, Some(active.id()));
             assert!(!focus.take_press());
         }).textures_delta.clear();
@@ -10752,7 +10824,7 @@ mod tests {
         let row = Id::unique(("bp-manage-language", 42_u32));
         let mut focus = Focus::default();
         ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            focus.current = Some(GamePropertiesTab::Language.id());
+            focus.current = Some(GamePropertiesTab::General.id());
             focus.begin(ui, None, true);
             assert!(!focus.moved);
             focus.set_first_page_entry(true);
