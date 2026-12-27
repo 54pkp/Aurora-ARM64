@@ -1,0 +1,85 @@
+name: Odin3 HDR Vulkan client (ARM64 lab build)
+
+on:
+  push:
+    branches:
+      - exp/odin3-hdr-vk-w135d-slot18-7bff2c66
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      LC_ALL: C
+    steps:
+      - name: Check out the pushed client
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /tools/odin3-hdr-vk.c
+
+      - name: Install native build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(dpkg --print-architecture)" = arm64
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential binutils pkg-config libvulkan-dev libwayland-dev libwayland-bin wayland-protocols
+
+      - name: Generate stable xdg-shell protocol and link the application
+        shell: bash
+        run: |
+          set -euo pipefail
+          gen="$RUNNER_TEMP/xdg-generated"
+          pkg="$RUNNER_TEMP/hdr-vk-package"
+          mkdir -p "$gen" "$pkg"
+          pkg-config --exists wayland-protocols wayland-client vulkan
+          xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml"
+          test -s "$xml"
+          wayland-scanner client-header "$xml" "$gen/xdg-shell-client-protocol.h"
+          wayland-scanner private-code "$xml" "$gen/xdg-shell-protocol.c"
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$gen" \
+            $(pkg-config --cflags wayland-client vulkan) \
+            tools/odin3-hdr-vk.c "$gen/xdg-shell-protocol.c" \
+            -o "$pkg/odin3-hdr-vk" $(pkg-config --libs wayland-client vulkan) -lm
+
+      - name: Inspect ELF without running it and package the lab artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/hdr-vk-package"
+          elf="$pkg/odin3-hdr-vk"
+          strip --strip-unneeded "$elf"
+          readelf -hW "$elf" > "$RUNNER_TEMP/hdr-vk-header.txt"
+          readelf -dW "$elf" > "$RUNNER_TEMP/hdr-vk-dynamic.txt"
+          grep -Eq 'Class:[[:space:]]+ELF64' "$RUNNER_TEMP/hdr-vk-header.txt"
+          grep -Eq 'Machine:[[:space:]]+AArch64' "$RUNNER_TEMP/hdr-vk-header.txt"
+          grep -Eq 'Type:[[:space:]]+(DYN|EXEC)' "$RUNNER_TEMP/hdr-vk-header.txt"
+          grep -F 'Shared library: [libwayland-client.so.0]' "$RUNNER_TEMP/hdr-vk-dynamic.txt"
+          grep -F 'Shared library: [libvulkan.so.1]' "$RUNNER_TEMP/hdr-vk-dynamic.txt"
+          {
+            printf 'name=odin3-hdr-vk\nsource_commit=%s\nrunner=ubuntu-24.04-arm\n' "$GITHUB_SHA"
+            printf 'scope=build and ELF inspection only; runtime HDR not tested\n'
+            sha256sum tools/odin3-hdr-vk.c
+            cat "$RUNNER_TEMP/hdr-vk-header.txt" "$RUNNER_TEMP/hdr-vk-dynamic.txt"
+          } > "$pkg/manifest.txt"
+          cd "$pkg"
+          chmod 0755 odin3-hdr-vk
+          sha256sum odin3-hdr-vk manifest.txt > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          # Preserve the executable bit across artifact download.
+          tar -czf "$RUNNER_TEMP/odin3-hdr-vk-aarch64.tar.gz" odin3-hdr-vk manifest.txt SHA256SUMS
+
+      - name: Upload the experiment only
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: odin3-hdr-vk-aarch64
+          path: ${{ runner.temp }}/odin3-hdr-vk-aarch64.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
