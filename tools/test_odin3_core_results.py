@@ -239,6 +239,7 @@ class Results(unittest.TestCase):
             "odin_sway::tests::single_attempt_never_retries_or_falls_back",
             "odin_sway::tests::single_attempt_refuses_busy_or_foreign_seat",
             "odin_sway::tests::single_attempt_requires_explicit_private_drm",
+            "odin_sway::drm_probe::tests::single_attempt_rejects_unknown_master_and_existing_leases",
             "bigpicture::odin::bridge::tests::menu_navigation_needs_confirmed_live_capture_before_map",
             "bigpicture::odin::plumber::tests::menu_navigation_programmatic_acquire_readback_and_loss",
             "odin_sway::tests::w130_titleless_stacks_opt_in_is_limited_to_the_bundled_rotation_compositor",
