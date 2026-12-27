@@ -2095,7 +2095,7 @@ fn footer_blur_blends_scrolling_card_column_only_when_cards_reach_footer() {
 #[test]
 fn w11_native_text_metrics_consume_all_six_t_values_independent_of_decky_v() {
     let ctx = egui::Context::default();
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    ctx.run_ui(egui::RawInput::default(), |ui| {
         for t in [100u8, 110, 120, 130, 140, 150] {
             publish_native_text_scale(ui.ctx(), t);
             for view in [85u8, 100, 115, 130, 150] {
@@ -2108,5 +2108,5 @@ fn w11_native_text_metrics_consume_all_six_t_values_independent_of_decky_v() {
                 assert!((format.line_height.unwrap() - 22.0 * scale).abs() < 0.005);
             }
         }
-    });
+    }).textures_delta.clear();
 }
