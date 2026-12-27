@@ -321,17 +321,37 @@ mod tests {
         };
         let baseline = view.games.clone();
         let mut focus = Focus::default();
-        for (enabled, expected) in [(true, DetailOrder::Smallest), (false, DetailOrder::Smallest), (true, DetailOrder::Largest)] {
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    focus.current = Some(sort_id(root));
-                    focus.begin(ui, None, true);
-                    let clip = ui.max_rect();
-                    let result = draw(ui, &mut focus, clip, clip.top(), 1.0, enabled, root, Some(&view));
-                    assert!(!result.back);
-                    assert_eq!(remembered_order(ui, sort_id(root).with("order"), ctx.cumulative_frame_nr()), expected);
-                });
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut last_frame = None;
+        for (index, (enabled, expected)) in [
+            (true, DetailOrder::Smallest),
+            (false, DetailOrder::Smallest),
+            (true, DetailOrder::Largest),
+        ].into_iter().enumerate() {
+            let mut press = true;
+            let mut frame = 0;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(index as f64 / 60.0),
+                focused: true,
+                ..Default::default()
+            }, |root_ui| {
+                let ui = &*root_ui;
+                focus.current = Some(sort_id(root));
+                focus.begin(ui, None, std::mem::take(&mut press));
+                let clip = ui.max_rect();
+                let result = draw(ui, &mut focus, clip, clip.top(), 1.0, enabled, root, Some(&view));
+                assert!(!result.back);
+                frame = ui.ctx().cumulative_frame_nr();
+                assert_eq!(remembered_order(ui, sort_id(root).with("order"), frame), expected);
             });
+            // Headless: the frame output has no renderer to consume texture changes.
+            out.textures_delta.clear();
+            assert!(!press, "the root UI ran this frame");
+            if let Some(last) = last_frame {
+                assert_eq!(frame, last + 1, "each sort observation is a fresh frame");
+            }
+            last_frame = Some(frame);
         }
         assert_eq!(view.games, baseline);
     }
