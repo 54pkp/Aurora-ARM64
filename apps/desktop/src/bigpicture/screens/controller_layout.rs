@@ -242,6 +242,7 @@ struct GameControllerConfig {
     active_action_set: usize,
     action_set_scope: Option<serde_json::Value>,
     action_set_history: Vec<serde_json::Value>,
+    action_set_only: bool,
     extended_buttons_enabled: bool,
     gyro_behavior: GyroBehaviorMode,
     stick_deadzone_pct: u8,
@@ -258,6 +259,7 @@ impl Default for GameControllerConfig {
             active_action_set: 0,
             action_set_scope: None,
             action_set_history: Vec::new(),
+            action_set_only: false,
             extended_buttons_enabled: true,
             gyro_behavior: GyroBehaviorMode::Off,
             stick_deadzone_pct: 10,
@@ -332,14 +334,19 @@ struct ActionSetContext {
     revision: u64,
     scope: serde_json::Value,
 }
+fn selected_action_document(f: &Frame, scope: Visit, saved: &BindingChoice) -> Option<LayoutDocument> {
+    let install = f.app.local.games.iter().find(|g|g.app_id==scope.game)
+        .map(|game|game.install_dir.as_path()).unwrap_or(Path::new(""));
+    client::ActionSetSummary::selected_document(saved, &f.app.local.steam_root,
+        model::account_id(scope.owner), scope.game, install)
+}
+
 impl ActionSetContext {
     fn read(f: &Frame, scope: Visit, saved: &BindingChoice) -> Option<Self> {
         let account = model::account_id(scope.owner);
         if account == 0 || scope.game == 0 || client::app_binding(scope.game) != *saved { return None; }
         let revision = client::ActionSetSummary::selection_revision(scope.game);
-        // An unresolved automatic/workshop selection is not a locally verified
-        // document; browsing it must not invent an action set.
-        let document = client::binding_document(saved, &f.app.local.steam_root, account, scope.game)?;
+        let document = selected_action_document(f, scope, saved)?;
         let (_, sets) = client::parse_vdf_summary(&document.write());
         let snapshot = client::poll_controllers();
         let mut devices = snapshot.controllers.iter().filter_map(CalDevice::from_pad);
@@ -407,6 +414,7 @@ fn save_real_action_set(
     let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
     let mut next = store.clone();
     let mut cfg = next.get(scope.game);
+    if !next.games.contains_key(&scope.game) { cfg.action_set_only = true; }
     cfg.active_action_set = index;
     // Keep other accounts/devices/layout revisions distinct. Only this exact
     // identity is replaced; do not discard another scope's saved selection.
@@ -470,8 +478,22 @@ fn save_controller_config_to_path(
         std::fs::create_dir_all(parent)?;
     }
     use std::io::Write;
-    let json = serde_json::to_vec_pretty(store)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    // A first action-set-only record is sparse. The default values used by
+    // the editor to draw controls must not become live calibration overrides.
+    let invalid = |err| std::io::Error::new(std::io::ErrorKind::InvalidData, err);
+    let mut document = serde_json::to_value(store).map_err(invalid)?;
+    if let Some(games) = document.get_mut("games").and_then(serde_json::Value::as_object_mut) {
+        for (id, cfg) in &store.games {
+            if cfg.action_set_only
+                && let Some(entry) = games.get_mut(&id.to_string()).and_then(serde_json::Value::as_object_mut) {
+                for key in ["extended_buttons_enabled", "gyro_behavior", "stick_deadzone_pct",
+                    "trigger_curve", "back_paddles", "r5_program", "radial_menu", "touch_menu"] {
+                    entry.remove(key);
+                }
+            }
+        }
+    }
+    let json = serde_json::to_vec_pretty(&document).map_err(invalid)?;
     if json.len() > MAX_CONTROLLER_CONFIG_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -516,6 +538,7 @@ fn update_controller_config(app_id:AppId,expected:&GameControllerConfig,
     if app_id==0 || &guard.get(app_id)!=expected {return false;}
     let mut next=guard.clone();
     let mut cfg=expected.clone(); update(&mut cfg);
+    if cfg != *expected { cfg.action_set_only = false; }
     if !next.set(app_id,cfg) || commit_controller_config_at(&controller_config_path(),&guard,&next).is_err() {
         return false;
     }
@@ -1266,6 +1289,7 @@ fn save_r5_to(
 ) -> bool {
     let mut next = store.clone();
     let mut cfg = next.get(app_id);
+    if cfg.r5_program != program { cfg.action_set_only = false; }
     cfg.r5_program = program.map(R5Program::bounded);
     if !next.set(app_id, cfg) || write(&next).is_err() {
         return false;
@@ -1282,6 +1306,7 @@ fn save_gyro_to(store: &mut GameControllerConfigStore, app_id: AppId, mode: Gyro
     let mut cfg = next.get(app_id);
     if cfg.gyro_behavior == mode { return true; }
     cfg.gyro_behavior = mode;
+    cfg.action_set_only = false;
     if !next.set(app_id, cfg) || write(&next).is_err() { return false; }
     *store = next;
     true
@@ -1425,7 +1450,7 @@ impl ConfigReview {
         if overview_busy(f,scope.game){return None;}
         let revision=client::ActionSetSummary::selection_revision(scope.game);
         let devices=device_roster()?;
-        let document=client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game);
+        let document=if matches!(kind,ReviewKind::ActionSet) { selected_action_document(f,scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
         let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read(f,scope,saved)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
         Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected:controller_config(scope.game),devices,document,sets,
@@ -1478,7 +1503,7 @@ impl ConfigReview {
         if self.scope!=scope || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
             || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
             || device_roster().as_ref()!=Some(&self.devices)
-            || client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)!=self.document
+            || (if matches!(self.kind,ReviewKind::ActionSet) { selected_action_document(f,scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
             || controller_config(scope.game)!=self.expected { return false; }
         let (_,options,_)=self.options(); if index>=options.len(){return false;}
         if self.kind==ReviewKind::ActionSet {
@@ -3698,6 +3723,7 @@ fn save_overview_choice(
         _ => return false,
     }
     if cfg == old { return true; }
+    cfg.action_set_only = false;
     let mut next = store.clone();
     if !next.set(id, cfg) || write(&next).is_err() { return false; }
     *store = next;
@@ -5493,6 +5519,26 @@ mod tests {
         assert_eq!(again.get(43),other);
     }
 
+
+    #[test]
+    fn w12_first_action_set_does_not_materialize_default_calibration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game_controller_config.json");
+        let mut store = GameControllerConfigStore::default();
+        let mut cfg = GameControllerConfig::default();
+        cfg.action_set_only = true;
+        cfg.active_action_set = 2;
+        cfg.action_set_scope = Some(serde_json::json!({"account":1,"game":42,"index":2}));
+        assert!(store.set(42, cfg));
+        save_controller_config_to_path(&path, &store).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &raw["games"]["42"];
+        for key in ["stick_deadzone_pct","gyro_behavior","trigger_curve","back_paddles"] {
+            assert!(entry.get(key).is_none(), "{key} must stay absent");
+        }
+        assert_eq!(entry["active_action_set"], 2);
+        assert_eq!(read_controller_config_strict(&path).unwrap(), store);
+    }
 
     #[test]
     fn w10_action_sets_use_document_identity_not_three_demo_slots() {

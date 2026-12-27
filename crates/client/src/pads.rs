@@ -4180,6 +4180,8 @@ mod platform {
             let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
             let game_cfg = crate::input_config::game_controller_config(game_id);
+            let sole_input = pads.iter().filter(|pad| unsafe { (sdl.connected)(pad.gp) }
+                && !pair.defer_input(pad.kernel_input.as_deref())).count() == 1;
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             let preferred_slots = super::slot_order();
             if !preferred_slots.is_empty() && pads.len() > 1 {
@@ -4260,7 +4262,26 @@ mod platform {
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
                 let paddles = pair.paddles(o.kernel_input.as_deref(), paddles);
                 let paddles = super::PaddleSample::gated(&mut o.extended_gate, game_cfg.as_ref(), paddles);
-                let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles.effective, buttons);
+                // Same actual instance identity used by DetectedController and
+                // the editor. No saved-device data participates in its creation.
+                let slot = (slot_idx < 4).then(|| { let s=slot_idx; slot_idx+=1; s });
+                let (conn,batt) = if ui_on || (sole_input && game_id != 0) {
+                    sdl_dyn::connection_and_battery(sdl,o.gp)
+                } else { (super::ConnectionKind::Unknown,None) };
+                let device = sole_input.then(|| serde_json::json!({
+                    "id": pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned(),
+                    "backend": "SDL3", "vendor": o.vendor, "product": o.product,
+                    "slot": slot, "transport": format!("{:?}",conn),
+                }));
+                let scoped = crate::input_config::runtime_action_set_for_device(game_id,device.as_ref());
+                let r5_cfg = match &scoped {
+                    crate::input_config::ScopedActionSet::Legacy => game_cfg.as_ref(),
+                    crate::input_config::ScopedActionSet::Unavailable => None,
+                    crate::input_config::ScopedActionSet::Ready(config) => Some(config),
+                };
+                // Only the local R5 state context consumes the selected set;
+                // this is NOT a native game's action-set activation/ACK.
+                let r5_mask = super::r5_sample(&mut o.r5, game_id, r5_cfg, paddles.effective, buttons);
                 let lx_f = (sticks[0] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let ly_f = (sticks[1] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let rx_f = (sticks[2] as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -4465,7 +4486,6 @@ mod platform {
                 }
 
                 if ui_on {
-                    let (conn, batt) = sdl_dyn::connection_and_battery(sdl, o.gp);
                     let (accel, gyro, has_m) = if sdl_gyro_selected {
                         motion.zip(sdl_rate).map_or(([0.; 3], [0.; 3], false), |((a, _), rate)| (a, rate, true))
                     } else {
@@ -4495,11 +4515,6 @@ mod platform {
                     super::apply_gyro_to_pad(gyro_output, &mut live);
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
-                    let slot = (slot_idx < 4).then(|| {
-                        let s = slot_idx;
-                        slot_idx += 1;
-                        s
-                    });
                     ui_list.push(DetectedController {
                         id: gyro_endpoint_id.into_owned(),
                         name: o.name.clone(),

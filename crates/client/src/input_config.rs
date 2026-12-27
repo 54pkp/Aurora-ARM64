@@ -119,8 +119,134 @@ pub struct ActionSetSummary {
     pub bindings: Vec<(String, String, Vec<String>)>,
 }
 
+
+/// SHA-256 over canonical parsed layout, matching the editor's prior SHA256
+/// field. Kept here because this crate has no sha2 dependency; use standard
+/// FIPS 180-4 compression and known-answer fixtures, not a process hash.
+fn layout_sha256(doc: &LayoutDocument) -> String {
+    sha256_hex(doc.write().as_bytes())
+}
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+    ];
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 { padded.push(0); }
+    padded.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+    let mut state: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(word.try_into().expect("four bytes"));
+        }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7)^w[i-15].rotate_right(18)^(w[i-15]>>3);
+            let s1 = w[i-2].rotate_right(17)^w[i-2].rotate_right(19)^(w[i-2]>>10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let [mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6)^e.rotate_right(11)^e.rotate_right(25);
+            let ch = (e&f)^(!e&g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2)^a.rotate_right(13)^a.rotate_right(22);
+            let maj = (a&b)^(a&c)^(b&c);
+            let t2 = s0.wrapping_add(maj);
+            h=g; g=f; f=e; e=d.wrapping_add(t1); d=c; c=b; b=a; a=t1.wrapping_add(t2);
+        }
+        for (x,y) in state.iter_mut().zip([a,b,c,d,e,f,g,h]) { *x=x.wrapping_add(y); }
+    }
+    state.iter().map(|v|format!("{v:08x}")).collect::<Vec<_>>().join("")
+}
+
+#[derive(Debug)]
+struct ActionProof {
+    app: AppId,
+    account: u32,
+    revision: u64,
+    choice: BindingChoice,
+    activation: u64,
+    document: LayoutDocument,
+    digest: String,
+    sets: Vec<ActionSetSummary>,
+}
+// Inspection UI snapshot; never creates runtime launch proof.
+struct InspectedDocument {
+    app: AppId, account: u32, revision: u64, choice: BindingChoice, document: LayoutDocument,
+}
+static INSPECTED_DOCUMENT: OnceLock<Mutex<Option<InspectedDocument>>> = OnceLock::new();
+static LAUNCH_PROOF: OnceLock<Mutex<Option<std::sync::Weak<ActionProof>>>> = OnceLock::new();
+static ACTIVE_ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn proof_slot() -> &'static Mutex<Option<std::sync::Weak<ActionProof>>> {
+    LAUNCH_PROOF.get_or_init(|| Mutex::new(None))
+}
+fn current_action_proof(app: AppId) -> Option<std::sync::Arc<ActionProof>> {
+    use std::sync::atomic::Ordering::Acquire;
+    let proof = proof_slot().lock().unwrap_or_else(|e|e.into_inner()).as_ref()?.upgrade()?;
+    if app == 0 || active_game_app_id() != app || proof.app != app || proof.account == 0
+        || ACTIVE_ACTIVATION.load(Acquire) != proof.activation
+        || selection(app) != (proof.revision, proof.choice.clone()) {
+        return None;
+    }
+    Some(proof)
+}
+fn independently_scoped_identity(proof: &ActionProof, device: &serde_json::Value, index: usize) -> Option<serde_json::Value> {
+    let set = proof.sets.get(index)?;
+    if set.is_layer || set.name.is_empty() || proof.sets.iter().filter(|other|other.name == set.name).count()!=1 {
+        return None;
+    }
+    Some(serde_json::json!({
+        "account": proof.account, "game": proof.app, "choice": proof.choice,
+        "layout_sha256": proof.digest, "device": device,
+        "set": set.name, "index": index,
+    }))
+}
+
+
 impl ActionSetSummary {
     pub fn selection_revision(app_id: AppId) -> u64 { selection(app_id).0 }
+    /// Expose the actual document, not the stored desired identity. A resolved
+    /// active launch may prove Auto or Workshop. A local built-in/user layout
+    /// can be inspected offline without starting a game.
+    pub fn selected_document(choice: &BindingChoice, steam_root: &Path, account: u32,
+        app_id: AppId, install_dir: &Path) -> Option<LayoutDocument> {
+        if account == 0 || app_id == 0 || app_binding(app_id) != *choice { return None; }
+        if let Some(proof) = current_action_proof(app_id)
+            && proof.account == account && proof.choice == *choice {
+            return Some(proof.document.clone());
+        }
+        if let Some(doc) = binding_document(choice, steam_root, account, app_id) { return Some(doc); }
+        let revision = selection(app_id).0;
+        if let Some(cache) = INSPECTED_DOCUMENT.get() {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(inspected) = guard.as_ref()
+                && inspected.app == app_id && inspected.account == account
+                && inspected.revision == revision && inspected.choice == *choice
+            {
+                return Some(inspected.document.clone());
+            }
+        }
+        if steam_root.as_os_str().is_empty() { return None; }
+        if *choice != BindingChoice::Auto { return None; }
+        // A discovered user-local file wins before any remote Workshop. Only
+        // use a game file when no higher-priority user Workshop could win.
+        if let Some((text, _)) = player_config(steam_root, account, app_id) {
+            return LayoutDocument::parse(&text).ok();
+        }
+        if !player_workshop_choices(steam_root, account, app_id, true).is_empty() { return None; }
+        if install_dir.as_os_str().is_empty() { return None; }
+        let (text, _) = best_in(install_dir, 3)?;
+        LayoutDocument::parse(&text).ok()
+    }
+
 
     /// Exact on-disk readback, not a notification that native or legacy
     /// bindings were applied. The consumer must provide the independently
@@ -442,12 +568,13 @@ pub(crate) struct ResolvedLayout {
     pub source: String,
     path: Option<PathBuf>,
     workshop_id: Option<u64>,
+    _action_proof: Option<std::sync::Arc<ActionProof>>,
 }
 
 impl ResolvedLayout {
     fn file(text: String, path: PathBuf, label: &str) -> Self {
         let source = format!("{label} ({})", path.display());
-        Self { text, source, path: Some(path), workshop_id: None }
+        Self { text, source, path: Some(path), workshop_id: None, _action_proof: None }
     }
 }
 
@@ -478,12 +605,12 @@ fn explicit_local(choice: &BindingChoice, steam_root: &Path, account: u32, app_i
     let source = doc.title().map(str::to_owned).or_else(|| {
         path.as_ref()?.file_name()?.to_str().map(str::to_owned)
     }).unwrap_or_default();
-    Some(ResolvedLayout { text, source, path, workshop_id })
+    Some(ResolvedLayout { text, source, path, workshop_id, _action_proof: None })
 }
 
 /// The canonical precedence for Settings, launch-time IPC and live updates.
 /// With no online connection, skip remote candidates and use the same local order.
-pub(crate) async fn resolve_layout(
+async fn resolve_layout_inner(
     conn: Option<&Connection>, app_id: AppId, account: u32, steam_root: &Path, install_dir: &Path,
     choice: &BindingChoice, officials: Option<&[(usize, u64, String)]>,
 ) -> ResolvedLayout {
@@ -493,7 +620,7 @@ pub(crate) async fn resolve_layout(
     if let (BindingChoice::Workshop(id), Some(conn)) = (choice, conn)
         && let Some(text) = workshop_file(conn, app_id, *id).await
     {
-        return ResolvedLayout { text, source: format!("Workshop #{id}"), workshop_id: Some(*id), path: None };
+        return ResolvedLayout { text, source: format!("Workshop #{id}"), workshop_id: Some(*id), path: None, _action_proof: None };
     }
     if !steam_root.as_os_str().is_empty() {
         if let Some((text, path)) = player_config(steam_root, account, app_id) {
@@ -502,7 +629,7 @@ pub(crate) async fn resolve_layout(
         if let Some(conn) = conn {
             for (id, _) in player_workshop_choices(steam_root, account, app_id, true).into_iter().take(8) {
                 if let Some(text) = workshop_file(conn, app_id, id).await {
-                    return ResolvedLayout { text, source: format!("User Workshop #{id}"), workshop_id: Some(id), path: None };
+                    return ResolvedLayout { text, source: format!("User Workshop #{id}"), workshop_id: Some(id), path: None, _action_proof: None };
                 }
             }
         }
@@ -523,12 +650,49 @@ pub(crate) async fn resolve_layout(
         };
         for (_, id, _) in list.iter().take(8) {
             if let Some(text) = workshop_file(conn, app_id, *id).await {
-                return ResolvedLayout { text, source: format!("Official Workshop #{id}"), workshop_id: Some(*id), path: None };
+                return ResolvedLayout { text, source: format!("Official Workshop #{id}"), workshop_id: Some(*id), path: None, _action_proof: None };
             }
         }
     }
     ResolvedLayout::default()
 }
+
+/// Only the authenticated game IPC dispatcher calls this wrapper. The
+/// inspection functions below call the inner resolver instead; their previews
+/// cannot establish runtime owner proof. A weak reference survives exactly
+/// while the launch cache retains this resolved document.
+pub(crate) async fn resolve_layout(
+    conn: Option<&Connection>, app_id: AppId, account: u32, steam_root: &Path, install_dir: &Path,
+    choice: &BindingChoice, officials: Option<&[(usize, u64, String)]>,
+) -> ResolvedLayout {
+    use std::sync::atomic::Ordering::Acquire;
+    let activation = ACTIVE_ACTIVATION.load(Acquire);
+    let active = active_game_app_id();
+    let start = selection(app_id);
+    let mut resolved = resolve_layout_inner(conn, app_id, account, steam_root, install_dir, choice, officials).await;
+    // Never turn a fallback for an explicitly chosen but missing Workshop or
+    // other layout into proof of that selected document.
+    let exact = match choice {
+        BindingChoice::Workshop(id) => resolved.workshop_id == Some(*id),
+        BindingChoice::Auto => true,
+        other => explicit_local(other, steam_root, account, app_id).is_some_and(|local| local.text == resolved.text),
+    };
+    if active == app_id && app_id != 0 && account != 0 && exact && start.1 == *choice
+        && active_game_app_id() == active && ACTIVE_ACTIVATION.load(Acquire) == activation
+        && selection(app_id) == start
+        && let Ok(document) = LayoutDocument::parse(&resolved.text)
+    {
+        let (_, sets) = parse_vdf_summary(&document.write());
+        let proof = std::sync::Arc::new(ActionProof {
+            app: app_id, account, revision: start.0, choice: choice.clone(),
+            activation, digest: layout_sha256(&document), document, sets,
+        });
+        resolved._action_proof = Some(proof.clone());
+        *proof_slot().lock().unwrap_or_else(|e|e.into_inner()) = Some(std::sync::Arc::downgrade(&proof));
+    }
+    resolved
+}
+
 
 pub fn binding_document(choice: &BindingChoice, steam_root: &Path, account: u32, app_id: AppId) -> Option<LayoutDocument> {
     LayoutDocument::parse(&explicit_local(choice, steam_root, account, app_id)?.text).ok()
@@ -749,7 +913,7 @@ pub fn inspect_local(steam_root: &Path, account: u32, app_id: AppId, install_dir
     let mut report = InputConfigReport { app_id, active_choice, available, config_dir: cfg_dir, ..Default::default() };
     // With no connection every branch completes immediately.
     use futures_util::FutureExt;
-    let resolved = resolve_layout(None, app_id, account, steam_root, install_dir, &report.active_choice, None)
+    let resolved = resolve_layout_inner(None, app_id, account, steam_root, install_dir, &report.active_choice, None)
         .now_or_never().expect("local resolution has no asynchronous operations");
     populate(&mut report, resolved);
     report
@@ -841,6 +1005,7 @@ fn populate(report: &mut InputConfigReport, resolved: ResolvedLayout) {
 /// Inspect local and online (Workshop + official PICS) Steam Input configurations.
 pub async fn inspect(conn: &Connection, app_id: AppId, me: u64, steam_root: &Path, install_dir: &Path) -> InputConfigReport {
     let account = (me & 0xFFFF_FFFF) as u32;
+    let start = selection(app_id);
     let mut report = inspect_local(steam_root, account, app_id, install_dir);
     let officials = official_list(conn, app_id).await;
     for (_, id, kind) in &officials {
@@ -856,8 +1021,22 @@ pub async fn inspect(conn: &Connection, app_id: AppId, me: u64, steam_root: &Pat
         }
     }
 
-    let resolved = resolve_layout(Some(conn), app_id, account, steam_root, install_dir, &report.active_choice, Some(&officials)).await;
+    let resolved = resolve_layout_inner(Some(conn), app_id, account, steam_root, install_dir, &report.active_choice, Some(&officials)).await;
     populate(&mut report, resolved);
+    if let Some(cache) = INSPECTED_DOCUMENT.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e|e.into_inner());
+        if guard.as_ref().is_some_and(|old|old.app == app_id && old.account == account && old.revision == start.0) {
+            *guard = None;
+        }
+    }
+    if account != 0 && app_id != 0 && selection(app_id) == start
+        && report.active_choice == start.1
+        && matches!(&report.active_choice, BindingChoice::Workshop(id) if Some(*id) == report.active_workshop_id)
+        && let Some(document) = report.document.clone()
+    {
+        *INSPECTED_DOCUMENT.get_or_init(||Mutex::new(None)).lock().unwrap_or_else(|e|e.into_inner()) =
+            Some(InspectedDocument { app: app_id, account, revision: start.0, choice: start.1, document });
+    }
     report
 }
 
@@ -1063,6 +1242,8 @@ struct CachedGameControllerConfigs {
     last_checked: Option<std::time::Instant>,
     store: GameControllerRuntimeStore,
     scoped_games: std::collections::BTreeSet<AppId>,
+    action_only_games: std::collections::BTreeSet<AppId>,
+    identities: BTreeMap<AppId, Vec<serde_json::Value>>,
 }
 
 impl CachedGameControllerConfigs {
@@ -1080,7 +1261,7 @@ impl CachedGameControllerConfigs {
         let meta = std::fs::symlink_metadata(path).ok();
         let next_mtime = meta.as_ref().and_then(|m| m.modified().ok());
         let next_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        if self.path.as_deref() == Some(path) && self.mtime == next_mtime && self.len == next_len {
+        if !force && self.path.as_deref() == Some(path) && self.mtime == next_mtime && self.len == next_len {
             return;
         }
         // Parse runtime records and scoped markers from the same bounded
@@ -1092,6 +1273,22 @@ impl CachedGameControllerConfigs {
             .map(|games| games.iter().filter_map(|(app, value)| {
                 value.get("action_set_scope").filter(|scope| !scope.is_null())
                     .and_then(|_| app.parse::<AppId>().ok())
+            }).collect()).unwrap_or_default();
+        self.action_only_games = parsed.as_ref()
+            .and_then(|json| json.get("games")?.as_object())
+            .map(|games| games.iter().filter_map(|(app, entry)| {
+                (entry.get("action_set_only").and_then(serde_json::Value::as_bool)==Some(true))
+                    .then(|| app.parse::<AppId>().ok()).flatten()
+            }).collect()).unwrap_or_default();
+        self.identities = parsed.as_ref().and_then(|json|json.get("games")?.as_object())
+            .map(|games| games.iter().filter_map(|(app, entry)| {
+                let app = app.parse::<AppId>().ok()?;
+                let mut identities = entry.get("action_set_history").and_then(serde_json::Value::as_array)
+                    .cloned().unwrap_or_default();
+                if let Some(scope) = entry.get("action_set_scope").filter(|s|!s.is_null()) {
+                    if !identities.contains(scope) { identities.push(scope.clone()); }
+                }
+                Some((app, identities))
             }).collect()).unwrap_or_default();
         self.store = parsed.and_then(|doc| serde_json::from_value::<GameControllerRuntimeStore>(doc).ok())
             .filter(|s| s.schema_version == GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)
@@ -1114,6 +1311,8 @@ fn game_config_cache() -> &'static Mutex<CachedGameControllerConfigs> {
 pub fn set_active_game_app_id(app_id: AppId) {
     let prev = ACTIVE_GAME_APP_ID.swap(app_id, std::sync::atomic::Ordering::AcqRel);
     if prev != app_id {
+        ACTIVE_ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *proof_slot().lock().unwrap_or_else(|e|e.into_inner()) = None;
         let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
         guard.last_checked = None;
     }
@@ -1131,6 +1330,7 @@ pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConf
     let path = game_controller_config_path();
     let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.refresh_if_stale(&path, false);
+    if guard.action_only_games.contains(&app_id) { return None; }
     let mut config = guard.store.games.get(&app_id).cloned()?;
     // Legacy callers do not carry current account/device/document proof. Keep
     // their unrelated settings but do not consume the scoped action-set index.
@@ -1142,23 +1342,49 @@ pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConf
 /// provide the independently established identity, not the value read from disk.
 pub(crate) fn active_game_controller_config_scoped(identity: &serde_json::Value, index: usize) -> Option<GameControllerRuntimeConfig> {
     let app_id = active_game_app_id();
-    let key = app_id.to_string();
     if app_id == 0 || identity.get("game").and_then(serde_json::Value::as_u64) != Some(app_id as u64)
         || identity.get("device").is_none() || identity.get("index").and_then(serde_json::Value::as_u64) != Some(index as u64) {
         return None;
     }
-    let raw = storage::read_file(&game_controller_config_path()).ok()?;
-    let document = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
-    let entry = document.get("games")?.get(key.as_str())?;
-    let exact = entry.get("action_set_scope") == Some(identity)
-        || entry.get("action_set_history").and_then(serde_json::Value::as_array)
-            .is_some_and(|history| history.contains(identity));
-    if !exact || active_game_app_id() != app_id { return None; }
-    let store = serde_json::from_value::<GameControllerRuntimeStore>(document).ok()?;
-    if store.schema_version != GAME_CONTROLLER_CONFIG_SCHEMA_VERSION { return None; }
-    let mut config = store.games.get(&app_id)?.clone();
+    let path = game_controller_config_path();
+    let mut guard = game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
+    guard.refresh_if_stale(&path, false);
+    if !guard.identities.get(&app_id)?.contains(identity) || active_game_app_id() != app_id { return None; }
+    let mut config = guard.store.games.get(&app_id)?.clone();
     config.active_action_set = index;
     Some(config)
+}
+
+pub(crate) enum ScopedActionSet {
+    Legacy,
+    Unavailable,
+    Ready(GameControllerRuntimeConfig),
+}
+
+pub(crate) fn runtime_action_set_for_device(app: AppId, device: Option<&serde_json::Value>) -> ScopedActionSet {
+    if app == 0 { return ScopedActionSet::Legacy; }
+    let identities = {
+        let path = game_controller_config_path();
+        let mut guard = game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
+        guard.refresh_if_stale(&path, false);
+        if !guard.scoped_games.contains(&app) { return ScopedActionSet::Legacy; }
+        guard.identities.get(&app).cloned().unwrap_or_default()
+    };
+    let Some(proof) = current_action_proof(app) else { return ScopedActionSet::Unavailable; };
+    let Some(device) = device else { return ScopedActionSet::Unavailable; };
+    let mut matches = proof.sets.iter().enumerate().filter_map(|(index, _)| {
+        let identity = independently_scoped_identity(&proof, device, index)?;
+        identities.contains(&identity).then_some((index, identity))
+    });
+    let Some((index, identity)) = matches.next() else { return ScopedActionSet::Unavailable; };
+    if matches.next().is_some() || current_action_proof(app).is_none_or(|next|!std::sync::Arc::ptr_eq(&proof,&next)) {
+        return ScopedActionSet::Unavailable;
+    }
+    let Some(config) = active_game_controller_config_scoped(&identity, index) else { return ScopedActionSet::Unavailable; };
+    if current_action_proof(app).is_none_or(|next|!std::sync::Arc::ptr_eq(&proof,&next)) {
+        return ScopedActionSet::Unavailable;
+    }
+    ScopedActionSet::Ready(config)
 }
 
 /// Look up per-game controller runtime overrides for the currently active game, if any.
@@ -1170,6 +1396,35 @@ pub fn active_game_controller_config() -> Option<GameControllerRuntimeConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w12_layout_digest_matches_existing_sha256() {
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn w12_independent_scope_rejects_other_account_device_layout_and_layer() {
+        let document = LayoutDocument::parse(SAMPLE_VDF).unwrap();
+        let (_, sets) = parse_vdf_summary(&document.write());
+        let mut proof = ActionProof {
+            app: 42, account: 10, activation: 1, revision: 2,
+            choice: BindingChoice::Auto, digest: layout_sha256(&document), document, sets,
+        };
+        let device = serde_json::json!({"id":"one","slot":0});
+        let saved = independently_scoped_identity(&proof, &device, 0).unwrap();
+        assert_ne!(independently_scoped_identity(&proof, &serde_json::json!({"id":"two","slot":0}), 0).unwrap(), saved);
+        proof.account = 11;
+        assert_ne!(independently_scoped_identity(&proof, &device, 0).unwrap(), saved);
+        proof.account = 10;
+        proof.digest = "changed".into();
+        assert_ne!(independently_scoped_identity(&proof, &device, 0).unwrap(), saved);
+        let layer = proof.sets.iter().position(|set|set.is_layer).unwrap();
+        assert!(independently_scoped_identity(&proof, &device, layer).is_none());
+        let duplicate = proof.sets[0].clone();
+        proof.sets.push(duplicate);
+        assert!(independently_scoped_identity(&proof, &device, 0).is_none());
+    }
 
     const SAMPLE_VDF: &str = r##""controller_mappings"
 {
