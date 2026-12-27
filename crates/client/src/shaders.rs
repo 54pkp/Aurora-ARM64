@@ -363,7 +363,10 @@ pub fn pending(install_dir: &Path, app_id: model::AppId) -> Option<Pending> {
     }
     dbs.sort();
     let stamp = stamp(&dbs, &tool.or_else(replayer)?, &cache);
-    if std::fs::read_to_string(done_file(app_id)).is_ok_and(|s| s.trim() == stamp) {
+    if std::fs::read_to_string(done_file(app_id)).is_ok_and(|s| {
+        let value = s.trim();
+        value == stamp || value.strip_prefix("degraded:") == Some(stamp.as_str())
+    }) {
         return None;
     }
     Some(Pending { app_id, cache, dbs, stamp })
@@ -379,12 +382,25 @@ fn overall(line: &str) -> Option<(u32, u32)> {
 /// Compile the shaders, reporting `(done, total)` as it goes. Stops early
 /// (without remembering it as done) when `cancel` is set. Pipelines already
 /// in the driver's cache go fast, so a skipped run picks up where it was.
-pub fn compile(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMut(u32, u32)) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileOutcome {
+    Compiled,
+    Skipped,
+    Degraded,
+}
+
+/// Legacy caller compatibility. New scoped launch producers consume
+/// compile_outcome, not the historical optional-success projection.
+pub fn compile(p: &Pending, cancel: &AtomicBool, progress: impl FnMut(u32, u32)) -> Result<(), String> {
+    compile_outcome(p, cancel, progress).map(|_| ())
+}
+
+pub fn compile_outcome(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMut(u32, u32)) -> Result<CompileOutcome, String> {
     // Recheck even if a Pending was built before selection of the QA scope.
     ordinary_replay(play_root(p.app_id)).map_err(|e| e.to_string())?;
     // A queued job may have been skipped or disabled before it started.
-    if ARM_HOST && (cancel.load(Ordering::Relaxed) || !precompile()) {
-        return Ok(());
+    if cancel.load(Ordering::Relaxed) || !precompile() {
+        return Ok(CompileOutcome::Skipped);
     }
     let replayer = replayer().ok_or(if ARM_HOST {
         "Steam's fossilize_replay is missing or incompatible"
@@ -425,7 +441,7 @@ pub fn compile(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMut(u32, u
             crate::launch::kill_tree(child.id());
             let _ = child.wait();
             tracing::info!("shader compile for {} skipped", p.app_id);
-            return Ok(());
+            return Ok(CompileOutcome::Skipped);
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -435,21 +451,34 @@ pub fn compile(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMut(u32, u
     };
     // Even a run that crashed in the driver is remembered: running it again
     // would only crash again. The game compiles what's missing itself.
-    if !status.success() {
-        tracing::warn!("fossilize_replay for {} ended with {status}", p.app_id);
+    let (outcome, marker) = compile_marker(status.success(), &p.stamp);
+    if outcome == CompileOutcome::Degraded {
+        tracing::warn!("fossilize_replay for {} ended with {status}; game compiles remaining shaders", p.app_id);
     }
     ordinary_replay(play_root(p.app_id)).map_err(|e| e.to_string())?;
     let done = done_file(p.app_id);
     if let Some(dir) = done.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let _ = std::fs::write(done, &p.stamp);
-    Ok(())
+    std::fs::write(done, marker).map_err(|e| e.to_string())?;
+    Ok(outcome)
+}
+
+fn compile_marker(success: bool, stamp: &str) -> (CompileOutcome, String) {
+    if success { (CompileOutcome::Compiled, stamp.to_owned()) }
+    else { (CompileOutcome::Degraded, format!("degraded:{stamp}")) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w11_shader_completion_and_degradation_have_distinct_markers() {
+        assert_eq!(compile_marker(true, "fixture"), (CompileOutcome::Compiled, "fixture".into()));
+        assert_eq!(compile_marker(false, "fixture"), (CompileOutcome::Degraded, "degraded:fixture".into()));
+        assert_ne!(CompileOutcome::Skipped, CompileOutcome::Compiled);
+    }
 
     #[test]
     fn reads_fossilize_progress() {

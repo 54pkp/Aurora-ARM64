@@ -164,6 +164,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::GameConnect { .. } => C::Game,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Event::LaunchCancelled { .. } | Event::SteamExitRequested { .. } => C::Game,
+        Event::LaunchScoped { .. } => C::Game,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Event::HeldDownloads { .. } => C::Download,
         Event::Link(_) | Event::ConnectionError { .. } | Event::Connecting | Event::LoggedIn { .. }
@@ -2824,14 +2825,34 @@ impl SteamApp {
                         }
                     }
                 }
+                Event::LaunchScoped { scope, outcome } => {
+                    if let Some(cancelled) = self.launch_progress.observe_scoped(
+                        &mut self.launch_popup, &self.state, scope, outcome, now,
+                    ) {
+                        if cancelled {
+                            self.toast(now, i18n::t!("Game launch cancelled."), String::new());
+                        }
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Event::LaunchAbortStatus { app_id, status } => {
+                    // Legacy AppID-only receipt remains informative for an
+                    // actual running game, but never confirms/closes a new
+                    // pre-start transaction. That requires LaunchScoped.
+                    let pending_same_app = self.launch_popup.as_ref().is_some_and(|p| {
+                        p.app_id == *app_id && matches!(p.stage, crate::launch_popup::Stage::Launching)
+                    });
+                    if !pending_same_app && (!matches!(status, client::LaunchAbortStatus::Stopped)
+                        || self.state.playing == Some(*app_id))
+                    {
                     let message = match status {
                         client::LaunchAbortStatus::Waiting => i18n::t!("Stop requested. Waiting to verify the game window."),
                         client::LaunchAbortStatus::Unavailable => i18n::t!("The game may still start. If it does, use Stop Game."),
                         client::LaunchAbortStatus::Stopped => i18n::t!("Stopped"),
                     };
                     self.toast(now, message, self.state.app_name(*app_id).unwrap_or_default().to_owned());
+                    }
                     ctx.request_repaint();
                 }
                 Event::GameStarted { app_id } => {
@@ -2860,7 +2881,8 @@ impl SteamApp {
                             && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty()
                         {
                             self.bigpicture.launch_dialog = false;
-                            self.bigpicture.sync_modal_focus_arbitration();
+                            // Reconcile once after the complete FIFO; a Cloud
+                            // review can become foreground later in this drain.
                         }
                     }
                     if progress_retired.is_some() {
@@ -3060,11 +3082,22 @@ impl SteamApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         ctx.request_repaint();
                     } else if let Some(notice) = crate::launch_popup::dismiss_if_stale_or_cancelled(self, msg) {
-                        self.toast(now, notice.title(), "");
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        let duplicate_scoped_cancel = private_odin_launch_ui
+                            && matches!(self.state.launch_outcome.as_ref(), Some(client::LaunchOutcome::Cancelled))
+                            && msg.trim().eq_ignore_ascii_case("Game launch cancelled.");
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let duplicate_scoped_cancel = false;
+                        if !duplicate_scoped_cancel {
+                            self.toast(now, notice.title(), "");
+                        }
                         ctx.request_repaint();
                     } else {
                         let online = self.state.online();
-                        match self.launch_popup.as_mut().filter(|p| matches!(p.stage, crate::launch_popup::Stage::Launching)) {
+                        let legacy_unscoped = !private_odin_launch_ui
+                            && !self.launch_progress.owns_scoped_popup(self.launch_popup.as_ref());
+                        match self.launch_popup.as_mut().filter(|p| legacy_unscoped
+                            && matches!(p.stage, crate::launch_popup::Stage::Launching)) {
                             Some(p) => {
                                 let (failure_msg, preformatted) = if !online {
                                     let diag = client::diagnose_ordinary_launch_error(msg);
@@ -5451,6 +5484,38 @@ impl SteamApp {
     }
 }
 
+impl SteamApp {
+    /// Synchronize the actual modal owner after the event drain before any
+    /// input is polled. This is a projection, never a backend operation.
+    fn reconcile_launch_foreground(&mut self, ctx: &egui::Context, attached: bool) {
+        if !self.bigpicture.active {
+            return;
+        }
+        let signed_in = self.state.phase == Phase::LoggedIn;
+        let mut none = Vec::new();
+        let env = Env {
+            state: &self.state, local: &self.local, theme: &self.prefs.theme,
+            zoom: self.prefs.zoom, client: &self.client, actions: &mut none,
+        };
+        let (library_modal, cloud_hold) = if signed_in {
+            self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| {
+                (lib.launch_dialog_pending_for(true), lib.has_cloud_hold())
+            }).unwrap_or((false, false))
+        } else { (false, false) };
+        let consent = library_modal || !self.anti_cheat_notices.is_empty()
+            || !self.steam_handoffs.is_empty() || self.confirm_exit;
+        let candidate = !consent && !cloud_hold && !self.exiting && signed_in
+            && self.launch_popup.as_ref().is_some_and(|p| {
+                matches!(p.stage, crate::launch_popup::Stage::Failed { .. })
+                    || (client::STANDALONE_ARM && attached && !self.hidden && self.state.playing.is_none()
+                        && !self.overlay.is_visible() && handoff::focused(ctx)
+                        && matches!(p.stage, crate::launch_popup::Stage::Launching))
+            });
+        self.bigpicture.launch_dialog = consent || candidate;
+        self.bigpicture.sync_modal_focus_arbitration();
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
@@ -5509,6 +5574,7 @@ impl eframe::App for SteamApp {
             }
         }
         self.apply_actions(ctx, actions);
+        self.reconcile_launch_foreground(ctx, frame.is_window_attached());
         let visible = !self.hidden && frame.is_window_attached();
         let show = crate::bigpicture::poll(self, ctx, visible);
         // The poll above fills the controller queue. Give the visible countdown first
@@ -5539,6 +5605,14 @@ impl eframe::App for SteamApp {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.drive_resume_recovery(ctx, frame);
+        // W11-01 e3296a8e: exactly one root consumer after game state
+        // and input update, before odin::logic/overlay draw. No viewport re-poll.
+        if ctx.viewport_id() == egui::ViewportId::ROOT {
+            crate::bigpicture::poll_recording_receipts(self, ctx.input(|i| i.time));
+            if crate::bigpicture::recording_poll_needs_wake(self) {
+                ctx.request_repaint_after_for(std::time::Duration::from_millis(250), egui::ViewportId::ROOT);
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             // A full Pages UI here belongs to the independent layer host,
@@ -5846,16 +5920,21 @@ impl eframe::App for SteamApp {
         let bp_failure = self.bigpicture.active && signed_in_now && !launch_dialog && !cloud_hold_pending
             && !self.exiting && !self.confirm_exit
             && matches!(self.launch_popup.as_ref().map(|p| &p.stage), Some(crate::launch_popup::Stage::Failed { .. }));
-        let dismiss_failure = bp_failure && self.bigpicture.take_launch_failure(handoff::focused(&ctx));
         let launch_dialog = launch_dialog || bp_failure;
         // Only a foreground pre-launch card owns the pad. Once a game starts
         // or a consent/cloud dialog appears, leave input with its real owner.
-        let progress_owns_pad = client::STANDALONE_ARM && self.bigpicture.active && signed_in_now
+        let progress_candidate = client::STANDALONE_ARM && self.bigpicture.active && signed_in_now
             && !launch_dialog && !cloud_hold_pending && !self.exiting && self.state.playing.is_none()
             && !self.overlay.is_visible() && handoff::focused(&ctx)
             && self.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
+        self.bigpicture.launch_dialog = launch_dialog || progress_candidate;
+        self.bigpicture.sync_modal_focus_arbitration();
+        let launch_owner = self.bigpicture.launch_modal_owns_input()
+            && !self.bigpicture.cloud_conflict.is_open() && !self.bigpicture.pin_modal_open();
+        let bp_failure = bp_failure && launch_owner;
+        let dismiss_failure = bp_failure && self.bigpicture.take_launch_failure(handoff::focused(&ctx));
+        let progress_owns_pad = progress_candidate && launch_owner;
         let progress_pad = progress_owns_pad.then(|| self.bigpicture.take_launch_progress_pad());
-        self.bigpicture.launch_dialog = launch_dialog || progress_owns_pad;
         self.launch_progress.record_progress_modal(self.launch_popup.as_ref(), progress_owns_pad);
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();

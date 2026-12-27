@@ -159,6 +159,7 @@ impl StoreClient {
         // Saved for an hour: news doesn't change that often.
         // The request's lang_list also separates the cache entries by locale.
         let (index, req) = self.events_request(app, count)?;
+        // Same checked parser for cache hits, network bytes and stale fallback.
         self.cached_json_checked(req, std::time::Duration::from_secs(60 * 60),
             "events-v2", |resp| parse_events(resp, index)).await
     }
@@ -217,31 +218,33 @@ fn parse_events(resp: &serde_json::Value, language: usize) -> Result<Vec<GameEve
     let mut visible = Vec::new();
     let mut invalid = 0usize;
     for raw in events {
-        // Missing optional fields are allowed, but a zero/default identity
-        // or a malformed hidden flag cannot name a real public event.
+        // Optional fields may be absent; invalid hidden flags and a
+        // non-numeric/zero identity cannot identify a public event.
         let valid_hidden = raw.get("hidden").is_none_or(|v|
             v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).is_some());
         let Ok(event) = serde_json::from_value::<RawEvent>(raw.clone()) else {
             invalid += 1;
             continue;
         };
-        let gid = event.gid.trim();
         let content = !event.event_name.trim().is_empty()
             || !event.announcement_body.headline.trim().is_empty()
             || !event.announcement_body.body.trim().is_empty();
-        if !valid_hidden || gid.is_empty() || gid == "0" || (event.hidden == 0 && !content) {
+        if !valid_hidden || !event.gid.trim().parse::<u64>().is_ok_and(|gid| gid != 0)
+            || (event.hidden == 0 && !content)
+        {
             invalid += 1;
             continue;
         }
         if event.hidden == 0 { visible.push(GameEvent::localized(event, language)); }
     }
-    // Partial valid visible output is useful. But an entirely hidden/empty
-    // projection with malformed siblings cannot certify a genuine zero.
+    // Keep valid partial visible output, but do not certify observed-empty
+    // when malformed siblings remain.
     if visible.is_empty() && invalid > 0 {
         return Err(event_payload_error("no valid visible events in malformed response"));
     }
     Ok(visible)
 }
+
 
 impl GameEvent {
     fn localized(e: RawEvent, language: usize) -> Self {
@@ -591,6 +594,25 @@ mod tests {
             {"gid":"5","event_name":"Real update","rtime32_start_time":"1700000000"}]}), 0).unwrap();
         assert_eq!(valid.len(), 1);
         assert_eq!(valid[0].gid, "5");
+    }
+
+    #[test]
+    fn w11_news_payload_empty_is_not_missing_or_all_corrupt_and_partial_survives() {
+        use serde_json::json;
+        // Same W10 malformed/hidden/partial contract applies, now with
+        // numeric nonzero raw GID validation rather than merely nonempty.
+        for gid in ["bad", "000", "-2", "18446744073709551616"] {
+            let malformed = json!({"events":[{"gid":gid,"event_name":"Not authoritative"}]});
+            assert!(parse_events(&malformed, 0).is_err(), "invalid gid {gid}");
+        }
+        assert!(parse_events(&json!({"events":[]}), 0).unwrap().is_empty());
+        let visible = parse_events(&json!({"events":[
+            {"gid":"not-numeric","event_name":"Malformed"},
+            {"gid":"5","event_name":"Real update","rtime32_start_time":"1700000000"},
+            {"gid":"3","hidden":1}
+        ]}), 0).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].gid, "5");
     }
 
     #[test]

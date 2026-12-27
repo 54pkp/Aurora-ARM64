@@ -1587,6 +1587,8 @@ impl Extension for Library {
                     self.clear_plugin_shortcuts();
                 }
                 self.collections_loaded = false;
+                self.collections_saving = false;
+                self.collections_retry = None;
                 self.send_cloud_settings(ctx);
                 if !client::STANDALONE_ARM || (*steam_id != 0 && ctx.state.online() && ctx.state.account != "demo") {
                     ctx.send(Command::LoadSteamCollections);
@@ -1595,6 +1597,9 @@ impl Extension for Library {
                 ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
             }
             client::Event::LoggedOut { .. } => {
+                self.collections_loaded = false;
+                self.collections_saving = false;
+                self.collections_retry = None;
                 self.cancel_shortcut_dialogs();
                 self.custom_selected = None;
                 self.plugin_selected = None;
@@ -1660,6 +1665,15 @@ impl Extension for Library {
                 self.record_dynamic_collections(ctx.state.steam_id, list);
             }
             client::Event::SteamCollectionsSaved { save, delete, result } => {
+                // A retired save must not advance a newly opened account baseline.
+                // The provider's owner/turn receipt is still required to distinguish
+                // identical old and new transactions.
+                if !self.collections_saving || !self.collections_loaded
+                    || self.account != Some(ctx.state.steam_id)
+                    || self.collections_base.as_ref().map(|(owner, _)| *owner) != Some(ctx.state.steam_id)
+                {
+                    return;
+                }
                 self.collections_saving = false;
                 match result {
                     Ok(()) => {
@@ -6373,6 +6387,13 @@ impl Library {
     }
 
     pub(crate) fn action_for_copy(&mut self, ctx: &Ctx, id: AppId, copy: Option<&InstalledGame>) -> MainAction {
+        // A verified running game outranks stale preparation or download rows.
+        // Never project a different app's running signal into this CTA.
+        if ctx.state.playing == Some(id) && copy.is_some_and(|g| g.app_id == id)
+            && !is_soundtrack_app(ctx, id)
+        {
+            return MainAction::Running;
+        }
         if let Some(progress) = ctx.state.moving.get(&id) {
             return MainAction::Moving(progress.fraction());
         }
