@@ -84,12 +84,13 @@ macro_rules! label_for {
 }
 pub(crate) use label_for;
 
-/// Minimum supported Big Picture UI text scale percentage.
-pub const MIN_UI_TEXT_SCALE_PCT: u8 = 100;
-/// Maximum supported Big Picture UI text scale percentage.
-pub const MAX_UI_TEXT_SCALE_PCT: u8 = 150;
-/// Default Big Picture UI text scale percentage.
-pub const DEFAULT_UI_TEXT_SCALE_PCT: u8 = 100;
+// Shared, pure policy compiled from the same source by native and headless painters.
+#[path = "ui_text_scale.rs"]
+mod ui_text_scale;
+pub use self::ui_text_scale::{
+    clamp_ui_text_scale_pct, DEFAULT_UI_TEXT_SCALE_PCT, MAX_UI_TEXT_SCALE_PCT,
+    MIN_UI_TEXT_SCALE_PCT,
+};
 
 /// Minimum colorblind compensation strength (identity matrix).
 pub const MIN_COLORBLIND_STRENGTH: f32 = 0.0;
@@ -275,17 +276,6 @@ impl AccessibilityConfig {
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let cfg: Self = serde_json::from_str(json)?;
         Ok(cfg.sanitized())
-    }
-}
-
-/// Clamp UI text scale percentage to `100..=150`.
-pub const fn clamp_ui_text_scale_pct(pct: u8) -> u8 {
-    if pct < MIN_UI_TEXT_SCALE_PCT {
-        MIN_UI_TEXT_SCALE_PCT
-    } else if pct > MAX_UI_TEXT_SCALE_PCT {
-        MAX_UI_TEXT_SCALE_PCT
-    } else {
-        pct
     }
 }
 

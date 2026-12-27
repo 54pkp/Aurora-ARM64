@@ -9,22 +9,28 @@ use egui::{
     vec2,
 };
 
+// This painter is shared with the headless rasterizer, which has no desktop
+// crate root. Compile the exact same pure T policy used by accessibility.
+#[path = "../system/ui_text_scale.rs"]
+mod ui_text_scale;
+use self::ui_text_scale::{clamp_ui_text_scale_pct, DEFAULT_UI_TEXT_SCALE_PCT};
+
 pub(crate) const NATIVE_TEXT_SCALE_KEY: &str = "aurora_native_display_text_scale_pct";
 
 /// Keep native T independent of either the responsive viewport unit or
 /// Decky's merged zoom/high-contrast projection.
 pub(crate) fn publish_native_text_scale(ctx: &egui::Context, pct: u8) {
-    let pct = crate::bigpicture::system::accessibility::clamp_ui_text_scale_pct(pct);
+    let pct = clamp_ui_text_scale_pct(pct);
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(NATIVE_TEXT_SCALE_KEY), pct));
 }
 
 pub(crate) fn native_text_scale_pct(ctx: &egui::Context) -> u8 {
     ctx.data(|data| data.get_temp::<u8>(egui::Id::unique(NATIVE_TEXT_SCALE_KEY)))
-        .unwrap_or(crate::bigpicture::system::accessibility::DEFAULT_UI_TEXT_SCALE_PCT)
+        .unwrap_or(DEFAULT_UI_TEXT_SCALE_PCT)
 }
 
 pub(crate) fn text_scale_factor(pct: u8) -> f32 {
-    f32::from(crate::bigpicture::system::accessibility::clamp_ui_text_scale_pct(pct)) / 100.0
+    f32::from(clamp_ui_text_scale_pct(pct)) / 100.0
 }
 
 pub(crate) const CARD_GAP: f32 = 6.0;
