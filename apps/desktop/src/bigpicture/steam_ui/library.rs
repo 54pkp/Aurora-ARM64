@@ -1925,7 +1925,9 @@ fn draw_capsule_grid(
         }
     }
 
-    if let Some(target_id) = jump
+    // The host remembers the current focus when OpenGame leaves this page.
+    // A simultaneous RT/LT must not replace the card that was just opened.
+    if action.is_none() && let Some(target_id) = jump
         && bp.focus.exists(target_id)
     {
         bp.focus.current = Some(target_id);
@@ -5647,6 +5649,45 @@ mod tests {
         assert_eq!(first_return_pos, before_pos);
         assert_eq!(bp.focus.current, Some(picked.focus_id));
         assert_eq!(bp.focus.focused().unwrap().0, before_rect);
+    }
+
+    #[test]
+    fn steam_library_multirow_confirm_and_page_jump_remember_the_opened_card() {
+        use super::super::super::{Page, Tab};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let (model, cols, stride) = multirow_fixture(view);
+        let picked = &model.games[cols * 6 + 1];
+        let offset = stride * 6.0 + 18.0;
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Library;
+        bp.stack.clear();
+        bp.focus.current = Some(picked.focus_id);
+        bp.scroller("page").pos = offset;
+        bp.scroller("page").target = offset;
+        multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let theme = Theme::default();
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+            child.set_clip_rect(view);
+            bp.focus.begin(&child, None, true);
+            let mut input = base_draw_input(view, &theme);
+            input.top -= offset;
+            input.rt = true;
+            let ids: Vec<_> = model.games.iter().map(|game| game.focus_id).collect();
+            let jump = trigger_page_target(&bp, &input, false, cols, stride, &ids).unwrap();
+            assert_ne!(jump, picked.focus_id);
+            let (_, action) = draw_inner(&mut bp, &mut child, input, &model);
+            assert_eq!(action, Some(LibraryAction::OpenGame(picked.app_id)));
+            assert!(bp.focus.exists(jump), "the other row was a real pagination target");
+        });
+        bp.open(Page::Game(picked.app_id), 2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        let (returned, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        assert_eq!(returned, offset);
+        assert_eq!(bp.focus.current, Some(picked.focus_id));
     }
 
     #[test]

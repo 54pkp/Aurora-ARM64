@@ -54,7 +54,10 @@ pub(super) fn stream(method: &std::ffi::OsStr) -> super::Result<()> {
     }
     // The native panel exports are explicit SOURCE fits only. They have no
     // runtime activation side effect and are never standard PQ-output LUTs.
-    if let Some(source) = method.to_str().and_then(lut::native::Source::parse) {
+    let name = method.to_str().unwrap_or("");
+    let tuned = name.starts_with("g22-auto:").then(|| lut::tuning::Tuning::parse(name)).transpose()?;
+    let source = lut::native::Source::parse(name);
+    if tuned.is_some() || source.is_some() {
         if !dsi_native_hdr_requested() {
             return Err("native DSI HDR experiment not selected, or standard PQ gate conflicts".into());
         }
@@ -62,14 +65,19 @@ pub(super) fn stream(method: &std::ffi::OsStr) -> super::Result<()> {
         if out.is_terminal() {
             return Err("binary tables require a file or pipe".into());
         }
-        out.write_all(&lut::native::payload(source))?;
+        let bytes = match (source, tuned) {
+            (Some(src), None) => lut::native::payload(src),
+            (None, Some(t)) => lut::Tables::tuned_bytes(t).ok_or("invalid native G22 model")?,
+            _ => return Err("ambiguous native export method".into()),
+        };
+        out.write_all(&bytes)?;
         out.flush()?;
         return Ok(());
     }
     let kind = match method.to_str() {
         Some("uniform") => lut::Method::Uniform,
         Some("neutral") => lut::Method::Neutral,
-        _ => return Err("expected uniform, neutral, srgb-to-native, g22-709-to-native or pq2020-to-native".into()),
+        _ => return Err("expected uniform, neutral, dsi650-pq, srgb-to-native, g22-709-to-native, pq2020-to-native or g22-auto:<preset>".into()),
     };
     let mut out = io::stdout().lock();
     if out.is_terminal() {

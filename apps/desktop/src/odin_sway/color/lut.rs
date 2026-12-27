@@ -9,6 +9,8 @@
 
 #[path = "native.rs"]
 pub(super) mod native;
+#[path = "tuning.rs"]
+pub(super) mod tuning;
 
 const GAMMA: f64 = 2.2;
 pub(super) const EDGE: usize = 17;
@@ -115,6 +117,14 @@ pub(super) struct Tables {
 
 impl Tables {
     pub(super) fn build(white: f64, peak: f64, method: Method) -> Option<Self> {
+        Self::build_inner(white, peak, method, None)
+    }
+
+    pub(super) fn tuned_bytes(t: tuning::Tuning) -> Option<Vec<u8>> {
+        Some(Self::build_inner(100., 650., Method::Uniform, Some(t))?.bytes())
+    }
+
+    fn build_inner(white: f64, peak: f64, method: Method, tune: Option<tuning::Tuning>) -> Option<Self> {
         let curve = Curve::new(white, peak)?;
         let shaper = (0..IGC)
             .map(|index| {
@@ -138,12 +148,13 @@ impl Tables {
         for blue in knots {
             for green in knots {
                 for red in knots {
-                    cube.push(entry(curve.map([red, green, blue])));
+                    let native = curve.map([red, green, blue]);
+                    cube.push(entry(tune.map_or(native, |t| t.apply(native))));
                 }
             }
         }
         Some(Self {
-            dsi650_uniform: white == 100. && peak == 650. && matches!(method, Method::Uniform),
+            dsi650_uniform: tune.is_none() && white == 100. && peak == 650. && matches!(method, Method::Uniform),
             curve, shaper, cube,
         })
     }

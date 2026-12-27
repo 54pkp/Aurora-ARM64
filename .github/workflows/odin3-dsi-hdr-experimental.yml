@@ -99,7 +99,7 @@ jobs:
           embed="$scratch/native-luts"
           mkdir "$embed"
           model="$repo/apps/desktop/src/odin_sway/color"
-          for src in lut.rs native.rs; do
+          for src in lut.rs native.rs tuning.rs; do
             cp "$model/$src" "$embed/$src"
             cmp "$model/$src" "$embed/$src"
           done

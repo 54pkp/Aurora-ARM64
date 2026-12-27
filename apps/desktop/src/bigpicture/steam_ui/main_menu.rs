@@ -487,7 +487,11 @@ pub(crate) fn draw(
             );
         }
     }
-    let paint_scrim = if is_ingame_drawer {
+    // The non-VR Steam Guide keeps BackgroundGlass darkblur during AppRunning;
+    // QAM deliberately does not. On the game drawer we can reproduce the
+    // single dim, but cannot sample the game's current buffer for a blur.
+    let has_running_game = model.running_game.as_ref().is_some_and(|game| game.in_game);
+    let paint_scrim = if is_ingame_drawer && !has_running_game {
         primitives::paint_standard_drawer_scrim
     } else {
         paint_launcher_dark_tint
@@ -695,26 +699,44 @@ mod tests {
 
 
     #[test]
-    fn launcher_drawer_uses_scoped_dark_tint_without_changing_the_game_drawer() {
+    fn guide_drawer_uses_one_dark_tint_for_launcher_and_running_game() {
         let full = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let launcher = Rect::from_min_max(full.min, pos2(1280.0, 680.0));
-        let model = sample_idle_model(MainMenuRoute::Home);
-        for (screen, in_game, extent, alpha) in [
-            (launcher, false, 1.0, 179),
-            (launcher, false, 0.5, 89),
-            (launcher, false, 0.0, 0),
-            (full, true, 1.0, 128),
+        let idle = sample_idle_model(MainMenuRoute::Home);
+        let game = MainMenuModel {
+            running_game: Some(MainMenuRunningGame {
+                app_id: 440,
+                name: "Running game".to_owned(),
+                icon_uri: None,
+                in_game: true,
+                notes_available: false,
+                can_switch_windows: false,
+            }),
+            ..idle.clone()
+        };
+        for (screen, in_game, model, extent, alpha) in [
+            (launcher, false, &idle, 1.0, 179),
+            (launcher, false, &idle, 0.5, 89),
+            (launcher, false, &idle, 0.0, 0),
+            (full, true, &idle, 1.0, 128),
+            (full, true, &game, 1.0, 179),
+            (full, true, &game, 0.5, 89),
+            (full, true, &game, 0.0, 0),
         ] {
             let ctx = egui::Context::default();
+            let _backdrop = in_game.then(|| super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true));
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
             let body = compute_main_menu_bounds(screen, 1.0, in_game);
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 focus.begin_drawer(ui, None, false, |_| false, true);
                 assert!(!draw(&mut focus, &mut scroll, ui, screen, 1.0, extent, 0.0,
-                    true, in_game, false, &model, None).1);
+                    true, in_game, false, model, None).1);
             });
             output.textures_delta.clear();
+            if in_game {
+                assert!(!output.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Callback(_))));
+            }
             let veils: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.rect == body => Some((r.fill, s.clip_rect)),
                 _ => None,
