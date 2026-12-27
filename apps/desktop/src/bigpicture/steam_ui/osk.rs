@@ -315,7 +315,17 @@ pub(crate) fn paint_host_cap_with_shine(
         return;
     }
     if let SteamOskKeyKind::ExtraCharacter(fallback) = cap.kind {
-        extra_paint::paint_label(&p, rect, cap.label, fallback, s, ink, w::font_semibold(14.0).family);
+        let family = w::font_semibold(14.0).family;
+        if let Some(name) = fallback {
+            if paint_emoji_color_scalar(&p, rect, cap.label, s, ink, &family) {
+                return;
+            }
+            // Don't render unshaped joiner/flag fragments as a fake single glyph.
+            let label = if cap.label.chars().count() > 1 { "" } else { cap.label };
+            extra_paint::paint_label(&p, rect, label, Some(name), s, ink, family);
+        } else {
+            extra_paint::paint_label(&p, rect, cap.label, None, s, ink, family);
+        }
         return;
     }
     let single = cap.label.chars().count() == 1;
@@ -468,6 +478,47 @@ fn idle_reference_modifier_key(cap: &SteamOskHostKey<'_>, localize: impl Fn(&str
             None => cap.label == "Tab" || cap.label == localize("#Key_Paste", "Paste"),
             _ => false,
         }
+}
+
+pub(crate) fn paint_emoji_unavailable(p: &Painter, rect: Rect, s: f32) {
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    p.text(rect.center(), Align2::CENTER_CENTER, t!("Unavailable"),
+        w::font_medium((16.0 * sanitize_scale(s)).clamp(12.0, 23.0)), Color32::from_white_alpha(184));
+}
+
+pub(crate) fn paint_emoji_inactive_arrow(p: &Painter, rect: Rect, label: &str, s: f32, colors: &OskSkinColors) {
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    p.rect_filled(rect, egui::CornerRadius::ZERO, colors.key_modifier);
+    p.text(rect.center(), Align2::CENTER_CENTER, label,
+        w::font_medium((16.0 * sanitize_scale(s)).clamp(12.0, 23.0)), colors.key_text.gamma_multiply(0.4));
+}
+
+fn paint_emoji_color_scalar(
+    p: &Painter, rect: Rect, label: &str, s: f32, ink: Color32, fallback: &egui::FontFamily,
+) -> bool {
+    let mut chars = label.chars();
+    let Some(ch) = chars.next() else { return false };
+    if chars.next().is_some() || ch.is_ascii() {
+        return false;
+    }
+    let size = (16.0 * sanitize_scale(s)).clamp(12.0, 24.0);
+    let primary = egui::FontFamily::Proportional;
+    for family in std::iter::once(&primary).chain((fallback != &primary).then_some(fallback)) {
+        if !p.fonts_mut(|fonts| fonts.families().contains(family)) { continue; }
+        let galley = p.layout_no_wrap(label.to_owned(), egui::FontId::new(size, family.clone()), ink);
+        let mut glyphs = galley.rows.iter().flat_map(|row| row.row.glyphs.iter());
+        let colored = glyphs.next().is_some_and(|g| g.chr == ch && g.is_color && !g.uv_rect.is_nothing())
+            && glyphs.next().is_none();
+        let bounds = galley.mesh_bounds;
+        if colored && !galley.elided && bounds.is_positive()
+            && bounds.width() <= rect.width() - 4.0 && bounds.height() <= rect.height() - 2.0
+        {
+            let origin = rect.center() - bounds.center().to_vec2();
+            p.with_clip_rect(rect.intersect(p.clip_rect())).galley(origin, galley, ink);
+            return true;
+        }
+    }
+    false
 }
 
 /// Steam KeyboardExtendedRow: five ordinary key rows remain unchanged.
