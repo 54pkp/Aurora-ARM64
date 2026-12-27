@@ -447,12 +447,12 @@ impl Scene {
                 search_focused,
                 home_edge_search: home,
                 search_placeholder: tr_for_language(language, "Search games"),
-                download_summary: rich_status.then_some((0.42, "42%")),
+                download_summary: rich_status.then_some(HeaderDownload::Measured { fraction: 0.42, label: "42%" }),
                 download_focused: false,
                 unread_notifications: if rich_status { 9 } else { 1 },
                 bell_focused: rich_status,
-                is_recording: rich_status,
-                bluetooth_active: true,
+                recording: if rich_status { HeaderRecording::Recording } else { HeaderRecording::Stopped },
+                bluetooth: HeaderBluetooth::Powered,
                 wifi_strength: Some(if rich_status { 0 } else { 3 }),
                 battery_percent: Some(if rich_status { 23 } else { 82 }),
                 battery_charging: rich_status,
@@ -475,8 +475,8 @@ impl Scene {
                 screen,
                 scale,
                 state.download_summary.is_some(),
-                state.is_recording,
-                state.bluetooth_active,
+                state.recording.is_visible(),
+                state.bluetooth.is_visible(),
                 state.battery_percent.is_some(),
                 top_appearance,
             );
@@ -714,7 +714,7 @@ fn shared_gear_row_diagnostic_draws_states_and_respects_clip_without_entering_ba
 /// None, which can be mistaken for a real zero-strength reading.
 fn withhold_unverified_settings_status(state: &mut TopBarState<'_>, layout: &mut TopBarLayout) {
     state.unread_notifications = 0; // suppress the fabricated badge
-    state.bluetooth_active = false; // do not emit an unverified active glyph
+    state.bluetooth = HeaderBluetooth::Hidden; // do not emit an unverified active glyph
     state.wifi_strength = None;
     layout.wifi_rect = Rect::NOTHING; // retain other cell bounds, suppress signal ink
     state.battery_percent = None;
@@ -739,8 +739,8 @@ fn measured_settings_status_redaction_suppresses_signal_without_reflow() {
         download_focused: false,
         unread_notifications: 1,
         bell_focused: false,
-        is_recording: false,
-        bluetooth_active: true,
+        recording: HeaderRecording::Stopped,
+        bluetooth: HeaderBluetooth::Powered,
         wifi_strength: Some(3),
         battery_percent: Some(82),
         battery_charging: false,
@@ -760,7 +760,7 @@ fn measured_settings_status_redaction_suppresses_signal_without_reflow() {
     assert_eq!(layout, expected);
     assert_eq!(state.wifi_strength, None);
     assert!(!layout.wifi_rect.is_positive());
-    assert!(!state.bluetooth_active);
+    assert_eq!(state.bluetooth, HeaderBluetooth::Hidden);
     assert_eq!(state.battery_percent, None);
     assert!(state.clock_text.is_empty() && state.avatar_initials.is_empty());
     assert_eq!(state.unread_notifications, 0);
