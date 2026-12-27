@@ -235,6 +235,7 @@ class Results(unittest.TestCase):
             "odin_sway::ipc::tests::w131_nested_focus_handoff_checks_both_seats_and_never_changes_geometry",
             "bigpicture::steam_ui::game_menus::odin_direct_resolution_only_warns_for_unapplied_overrides",
             "odin_layer::navigation::tests::menu_navigation_only_decodes_twelve_actions_and_preserves_grant_history",
+            "odin_layer::navigation::tests::native_navigation_refusal_distinguishes_denial_from_missing_reply",
             "bigpicture::odin::bridge::tests::menu_navigation_needs_confirmed_live_capture_before_map",
             "bigpicture::odin::plumber::tests::menu_navigation_programmatic_acquire_readback_and_loss",
             "odin_sway::tests::w130_titleless_stacks_opt_in_is_limited_to_the_bundled_rotation_compositor",
