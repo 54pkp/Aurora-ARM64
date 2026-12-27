@@ -1226,30 +1226,55 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let mut focus = Focus::default();
         let empty = DetectionSnapshot { backend: "SDL3", ..Default::default() };
-        let model = ControllerOverviewModel {
-            app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
+        let mut model = ControllerOverviewModel {
+            app_id: 42, game_title: "", steam_input_preference: ControllerInputPreference::Enabled,
             virtual_target_label: Some("Configured virtual pad"), virtual_face_label: None, virtual_target_hint: None, device_preset_label: None, observed: Some(&empty),
             layout_name: t!("Unavailable"), can_edit: false, can_view: false, can_open_input: false, can_open_calibration: false,
             rumble_enabled: false, quick: None,
         };
-        for press in [false, true] {
-            let mut out = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                |ui| {
-                    focus.current = Some(settings_id(model.app_id));
-                    focus.begin(ui, None, press);
-                    let (_, intent) = draw_controller_overview(ui, &mut focus, screen, 0.0, 1.0, &model);
-                    assert_eq!(intent, press.then_some(ControllerOverviewAction::OpenControllerSettings));
-                },
-            );
-            out.textures_delta.clear();
-            let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.text()),
-                _ => None,
-            }).collect();
-            assert!(text.iter().any(|item| item.contains("Configured virtual pad")));
-            assert!(text.contains(&t!("No controllers detected")));
-            assert!(!text.contains(&t!("Connected")));
+        let entry = overview_entry_focus(model.app_id, model.can_edit, model.can_view);
+        assert_eq!(entry, settings_id(model.app_id));
+        let bare_notice = t!("No controllers detected");
+        let scoped_notice = format!("{bare_notice} · Synthetic game");
+        let target = format!("{}: Configured virtual pad", t!("Virtual controller target"));
+        // The hardware notice is one complete heading, optionally scoped to the game.
+        // The configured virtual target is a separate preference, not a detected row.
+        for (title, expected_notice) in [("Synthetic game", scoped_notice.as_str()), ("", bare_notice)] {
+            model.game_title = title;
+            for press in [false, true] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        focus.current = Some(entry);
+                        focus.begin(ui, None, press);
+                        let (_, intent) = draw_controller_overview(ui, &mut focus, screen, 0.0, 1.0, &model);
+                        assert_eq!(intent, press.then_some(ControllerOverviewAction::OpenControllerSettings));
+                        assert!(ui.ctx().read_response(entry).is_some());
+                        for id in [choose_layout_id(model.app_id), edit_layout_id(model.app_id),
+                            view_layout_id(model.app_id), quick_id(model.app_id, "virtual-target"),
+                            overview_extended_buttons_id(model.app_id), calibration_entry_id(model.app_id)] {
+                            assert!(ui.ctx().read_response(id).is_none(), "disabled control registered: {id:?}");
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+                let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                }).collect();
+                assert!(text.contains(&target.as_str()));
+                assert!(text.contains(&t!("Edit Layout")));
+                assert!(text.contains(&t!("View Layout")));
+                assert!(!text.contains(&t!("Connected")));
+                let (clip, bounds) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == expected_notice => Some((
+                        shape.clip_rect.intersect(screen), Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    _ => None,
+                }).expect("complete observed-empty notice is painted");
+                assert!(bounds.is_positive());
+                assert!(clip.contains_rect(bounds), "observed-empty notice is clipped");
+            }
         }
     }
 
