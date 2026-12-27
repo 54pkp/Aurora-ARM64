@@ -917,6 +917,99 @@ fn measured_wifi_strength(signal: Option<u8>, known_disconnected: bool) -> Optio
     }
 }
 
+fn top_download_fraction(completed: u64, total: u64) -> Option<f32> {
+    (total != 0).then(|| (completed as f64 / total as f64).clamp(0.0, 1.0) as f32)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeStatusLink {
+    Wifi,
+    Battery,
+}
+
+impl HomeStatusLink {
+    fn id(self) -> Id {
+        match self {
+            Self::Wifi => Id::unique("bp-steam-home-wifi"),
+            Self::Battery => Id::unique("bp-steam-home-battery"),
+        }
+    }
+
+    fn section(self) -> usize {
+        use super::super::settings::{INTERNET, POWER};
+        match self {
+            Self::Wifi => INTERNET,
+            Self::Battery => POWER,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wifi => t!("Internet"),
+            Self::Battery => t!("Power"),
+        }
+    }
+}
+
+/// Use the painted cells for direction navigation and taps. SteamUI routes
+/// Wi-Fi to Internet and host battery to Power. Clock gets the generic header
+/// link role but has no activation callback in the reference.
+fn home_status_links(
+    layout: &TopBarLayout,
+    enabled: bool,
+) -> impl Iterator<Item = (HomeStatusLink, Rect)> {
+    [
+        (HomeStatusLink::Wifi, Some(layout.wifi_rect)),
+        (HomeStatusLink::Battery, layout.battery_rect),
+    ]
+    .into_iter()
+    .filter_map(move |(link, rect)| {
+        let rect = rect?.intersect(layout.bar_rect);
+        (enabled && primitives::rect_is_finite(rect) && rect.is_positive()).then_some((link, rect))
+    })
+}
+
+/// Use the existing Settings and Family View gate; expose static labels only.
+fn draw_home_status_links(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    layout: &TopBarLayout,
+    group: SteamHeaderGroup,
+    now: f64,
+) -> Option<Rect> {
+    let page = bp.page();
+    let enabled = ui.is_enabled()
+        && bp.is_steam_skin()
+        && !bp.in_game()
+        && page == Page::Tab(Tab::Home)
+        && !matches!(group, SteamHeaderGroup::Hidden | SteamHeaderGroup::OverlaySuppressed { .. })
+        && active_overlay_kind(bp, ui, &page) == SteamOverlayKind::None;
+    let clip = layout.bar_rect.intersect(ui.clip_rect());
+    let mut focused = None;
+    for (link, cell) in home_status_links(layout, enabled) {
+        let visible = cell.intersect(clip);
+        if !visible.is_positive() {
+            continue;
+        }
+        let hit = bp.focus.item(ui, link.id(), visible, clip, Place::Bar);
+        if let Some(resp) = &hit.response {
+            let label = link.label();
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            super::super::qa_state::record_focus_label(link.id(), visible, label);
+        }
+        if hit.focused {
+            bp.focus.hide_ring();
+            focused = Some(visible);
+        }
+        if hit.activated {
+            // open/Back use the remembered origin, including this Home link.
+            bp.open_settings_at(link.section(), now);
+            return None;
+        }
+    }
+    focused
+}
+
 /// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
 pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
     let s = f.s;
@@ -932,11 +1025,20 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         model::DownloadPhase::Queued | model::DownloadPhase::Done | model::DownloadPhase::Failed))
         .min_by_key(|d| d.app_id);
     let dl_summary = active.map(|d| {
-        let ratio=if d.download_total==0 {0.0} else {(d.downloaded as f64/d.download_total as f64).clamp(0.0,1.0) as f32};
-        (ratio,format!("{:.0}%",ratio*100.0))
+        top_download_fraction(d.downloaded, d.download_total)
+            .map(|ratio| (ratio, format!("{:.0}%", ratio * 100.0)))
     });
-    let is_recording = super::super::system::recording::RecordingManager::global()
-        .try_lock().ok().is_some_and(|m| m.is_recording());
+    let recording = HeaderRecording::from_probe(
+        super::super::system::recording::RecordingManager::global()
+            .try_lock().ok().map(|m| m.is_recording()),
+    );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bluetooth = HeaderBluetooth::from_probe(
+        bp.sys_status.bluetooth_active(),
+        bp.sys_status.health.bluetooth.connected_count() != 0,
+    );
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let bluetooth = HeaderBluetooth::Hidden;
     let battery_percent = bp.sys_status.battery_percent;
     let high_contrast = chrome_high_contrast(bp);
     let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
@@ -961,8 +1063,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     #[cfg(not(all(target_os="linux", target_arch="aarch64")))]
     let settings_alert = false;
     let flags = Re5Indicators {controller: re5_controller_alert(ui.ctx()), download: dl_summary.is_some(),
-        settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(), recording:is_recording,
-        party, battery:battery_percent.is_some(), avatar:signed_in};
+        settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(),
+        recording: recording.is_visible(), party, bluetooth: bluetooth.is_visible(),
+        battery:battery_percent.is_some(), avatar:signed_in};
     let frame_ctx = ui.ctx().clone();
     let frame_time = f.now;
     let frame_layout = |page: &Page, group| {
@@ -1046,6 +1149,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
     }
 
+    let status_focus = if bp.page() == route_page {
+        draw_home_status_links(bp, ui, &layout, initial_group, f.now)
+    } else {
+        None
+    };
+
     // Focus activation can open QAM or navigate in this frame. Re-resolve the live
     // `<Header>` group before painting the backdrop and left slot.
     let page = bp.page();
@@ -1080,7 +1189,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     // active light field immediately; drawers keep the icon but register no hit.
 
     let focus_in_bar =
-        !suppressed && (search_active || gear_focused || dl_focused || bell_focused || avatar_focused);
+        !suppressed && (search_active || gear_focused || dl_focused || bell_focused
+            || avatar_focused || status_focus.is_some());
     let raw_bg_opacity = if focus_in_bar {
         1.0
     } else {
@@ -1144,7 +1254,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         bp.sys_status.clock.as_str()
     };
 
-    let download_summary = dl_summary.as_ref().map(|(frac, label)| (*frac, label.as_str()));
+    let download_summary = dl_summary.as_ref().map(|summary| match summary {
+        Some((fraction, label)) => HeaderDownload::Measured { fraction: *fraction, label },
+        None => HeaderDownload::Indeterminate,
+    });
     let placeholder = (appearance.expanded_search && (page != Page::Search || bp.query.is_empty()))
         .then(|| i18n::steam_loc_or("#SearchPlaceholder", "Search for games or profiles..."));
     let search_text = if page == Page::Search && !bp.query.is_empty() {
@@ -1163,8 +1276,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         download_focused: dl_focused && !suppressed,
         unread_notifications: unread,
         bell_focused: bell_focused && !suppressed,
-        is_recording,
-        bluetooth_active: false,
+        recording,
+        bluetooth,
         wifi_strength,
         battery_percent,
         battery_charging: bp.sys_status.battery_charging,
@@ -1209,6 +1322,15 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, None);
+    if let Some(rect) = status_focus.filter(|_| !suppressed && page == route_page) {
+        let inset = (paint_layout.status_unit * 2.0).min(rect.width().min(rect.height()) * 0.15);
+        p.with_clip_rect(rect).rect_stroke(
+            rect.shrink(inset),
+            primitives::corner_radius(4.0 * paint_layout.status_unit),
+            Stroke::new(paint_layout.status_unit.max(1.0), SpPalette::HIGH_EMPHASIS),
+            StrokeKind::Inside,
+        );
+    }
     if let Some(r) = paint_layout.live.and_then(|c| c.chat) {
         let side = (24.0 * paint_layout.status_unit).min(r.height()).min(r.width());
         let ink = Rect::from_center_size(r.center(), vec2(side,side));
@@ -1339,6 +1461,12 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
 
 /// Stateful Bottom Action Bar entry point called from `BigPicture::hint_bar()` when `self.is_steam_skin()`.
 /// Builds contextual prompts per screen (ignoring Aurora raw text `left` strings so 0 keyboard strings leak).
+fn add_launcher_guide_prompt(hints: &mut Vec<(Press, String)>, visible: bool) {
+    if visible && !hints.iter().any(|(press, _)| *press == Press::Guide) {
+        hints.insert(0, (Press::Guide, t!("Menu").into()));
+    }
+}
+
 pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect) {
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let drawer_open =
@@ -1375,7 +1503,14 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     };
 
     let page = bp.page();
-    if draw_gap6_keyboard_footer(bp, ui, f, screen, &page) { return; }
+    // This is the Power menu itself, not a confirmation or a retiring
+    // drawer. Only this foreground menu receives the Guide dismissal hint.
+    let power_guide = !bp.in_game() && !modal_open && !osk_open
+        && !bp.launch_dialog && !bp.guide_chord_sheet && !bp.is_lock_screen_active()
+        && bp.quick_access.is_none() && bp.library_filter_drawer.is_none()
+        && bp.shortcut_picker.is_none() && !super::super::settings::settings_dropdown_visible(bp)
+        && bp.menu.as_ref().is_some_and(|menu| menu.power_footer_guide_active());
+    if !power_guide && draw_gap6_keyboard_footer(bp, ui, f, screen, &page) { return; }
     let hints = steam_page_footer_prompts(
         &page,
         drawer_open,
@@ -1392,14 +1527,12 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     }
     let high_contrast = chrome_high_contrast(bp);
     let group = resolve_header_group(bp, ui, &page, false);
-    if overlay_shows_menu_prompt(bp, group, high_contrast)
-        && !hints.iter().any(|(p, _)| *p == Press::Guide)
-    {
-        // QAM (including Decky plugin subpages & file pickers), file pickers,
-        // and Left Menu expose the dynamic bottom-left controller Menu prompt
-        // without ever hardcoding a STEAM pill.
-        hints.insert(0, (Press::Guide, t!("Menu").into()));
-    }
+    // The renderer maps Guide to the live input family, not a fixed STEAM pill.
+    // Do not loosen the separate background/overlay paint or focus gates.
+    add_launcher_guide_prompt(
+        &mut hints,
+        power_guide || overlay_shows_menu_prompt(bp, group, high_contrast),
+    );
 
     if !drawer_open && !modal_open {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1635,6 +1768,156 @@ mod tests {
         }
     }
 
+    #[test]
+    fn w07_home_status_pad_and_tap_open_the_exact_section_then_back_to_the_same_link() {
+        use super::super::super::steam_skin_switch::ActiveSkin;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let home = Page::Tab(Tab::Home);
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let layout = re5_header_layout(
+                screen, scale, Re5Left::Icon,
+                Re5Indicators { battery: true, bluetooth: true, avatar: true, ..Default::default() },
+            );
+            let links: Vec<_> = home_status_links(&layout, true).collect();
+            assert_eq!(links.len(), 2);
+            assert!(links[0].1.right() <= links[1].1.left());
+            assert!(links.iter().all(|(_, cell)| !cell.intersect(layout.clock_rect).is_positive()));
+            for (link, cell) in links {
+                for tap in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut bp = BigPicture::default();
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    assert_eq!(bp.page(), home);
+                    if !tap { bp.focus.current = Some(link.id()); }
+                    let run = |bp: &mut BigPicture, events, activate| {
+                        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                            bp.focus.begin(ui, None, activate);
+                            let group = resolve_header_group(bp, ui, &home, false);
+                            draw_home_status_links(bp, ui, &layout, group, 1.0);
+                        });
+                    };
+                    run(&mut bp, vec![], false);
+                    if tap {
+                        let pos = cell.center();
+                        for pressed in [true, false] {
+                            run(&mut bp, vec![
+                                egui::Event::PointerMoved(pos),
+                                egui::Event::PointerButton {pos, button: egui::PointerButton::Primary,
+                                    pressed, modifiers: egui::Modifiers::NONE},
+                            ], false);
+                        }
+                    } else {
+                        run(&mut bp, vec![], true);
+                    }
+                    assert_eq!(bp.page(), Page::Settings, "{link:?} tap={tap} scale={scale}");
+                    assert_eq!(bp.settings.opened_section_for_test(), link.section());
+                    bp.back(2.0);
+                    assert_eq!(bp.page(), home);
+                    assert_eq!(bp.focus.current, Some(link.id()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w07_home_status_overlay_has_no_background_hit_or_route() {
+        use super::super::super::steam_skin_switch::ActiveSkin;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(500.0, 320.0));
+        let layout = re5_header_layout(
+            screen, 1.5, Re5Left::Icon,
+            Re5Indicators { battery: true, bluetooth: true, avatar: true, ..Default::default() },
+        );
+        for kind in [SteamOverlayKind::LeftMenu, SteamOverlayKind::Modal, SteamOverlayKind::Qam] {
+            let ctx = egui::Context::default();
+            let home = Page::Tab(Tab::Home);
+            let group = SteamHeaderGroup::resolve(SteamHeaderContext {
+                page: &home, is_login: false, in_game_normal_play: false,
+                controller_view_fullscreen: false, overlay: kind,
+            });
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            for (link, cell) in home_status_links(&layout, true) {
+                bp.focus.current = Some(link.id());
+                let pos = cell.center();
+                for pressed in [true, false] {
+                    ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {pos, button: egui::PointerButton::Primary,
+                                pressed, modifiers: egui::Modifiers::NONE},
+                        ], ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, true);
+                        assert!(draw_home_status_links(&mut bp, ui, &layout, group, 1.0).is_none());
+                    });
+                }
+                assert!(ctx.read_response(link.id()).is_none());
+                assert_eq!(bp.page(), home);
+            }
+        }
+    }
+
+    #[test]
+    fn w07_status_probes_keep_zero_busy_and_power_distinct() {
+        assert_eq!(top_download_fraction(0, 50), Some(0.0));
+        assert_eq!(top_download_fraction(10, 0), None);
+        assert_eq!(top_download_fraction(0, 0), None);
+        assert_eq!(top_download_fraction(100, 50), Some(1.0));
+        assert_eq!(HeaderRecording::from_probe(None), HeaderRecording::Busy);
+        assert!(!HeaderRecording::from_probe(Some(false)).is_visible());
+        assert_eq!(HeaderRecording::from_probe(Some(true)), HeaderRecording::Recording);
+        assert_eq!(HeaderBluetooth::from_probe(false, true), HeaderBluetooth::Hidden);
+        assert_eq!(HeaderBluetooth::from_probe(true, false), HeaderBluetooth::Powered);
+        assert_eq!(HeaderBluetooth::from_probe(true, true), HeaderBluetooth::Connected);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
+        for scale in [1.0, 1.42, 1.5] {
+            let off = re5_header_layout(screen, scale, Re5Left::Icon, Re5Indicators::default());
+            let on = re5_header_layout(
+                screen, scale, Re5Left::Icon,
+                Re5Indicators { bluetooth: true, recording: true, battery: true, ..Default::default() },
+            );
+            assert!(off.bt_rect.is_none());
+            assert_eq!(home_status_links(&off, true).count(), 1);
+            let bt = on.bt_rect.unwrap();
+            assert!(bt.is_positive());
+            assert!(on.bar_rect.contains_rect(bt));
+            assert!(!bt.intersect(on.wifi_rect).is_positive());
+            assert!(!bt.intersect(on.recording_rect.unwrap()).is_positive());
+        }
+    }
+
+    #[test]
+    fn w07_download_capsule_does_not_paint_a_percentage_for_an_unknown_total() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(20.0, 10.0), vec2(96.0, 42.0));
+        for (progress, has_zero) in [
+            (HeaderDownload::Indeterminate, false),
+            (HeaderDownload::Measured { fraction: 0.0, label: "0%" }, true),
+        ] {
+            let out = ctx.run_ui(Default::default(), |ui| {
+                paint_download_capsule(ui.painter(), rect, progress, false, 1.42);
+            });
+            let shapes = collect_shapes(&out.shapes);
+            assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(_))));
+            assert_eq!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(text)
+                if text.galley.job.text == "0%")), has_zero);
+        }
+    }
+
+    #[test]
+    fn w07_power_guide_prompt_uses_current_family_and_never_duplicates() {
+        let mut hints = vec![(Press::B, "Back".into())];
+        add_launcher_guide_prompt(&mut hints, false);
+        assert_eq!(hints.len(), 1);
+        add_launcher_guide_prompt(&mut hints, true);
+        add_launcher_guide_prompt(&mut hints, true);
+        assert_eq!(hints.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [Press::Guide, Press::B]);
+        assert_eq!(SteamGlyph::from_press(hints[0].0, GlyphFamily::Keyboard), SteamGlyph::KeyCap("Home"));
+        for family in [GlyphFamily::SteamDeck, GlyphFamily::Xbox] {
+            assert!(!matches!(SteamGlyph::from_press(hints[0].0, family), SteamGlyph::KeyCap(_)));
+        }
+    }
+
     fn sample_top_state() -> TopBarState<'static> {
         TopBarState {
             bg_opacity: 1.0,
@@ -1643,12 +1926,12 @@ mod tests {
             search_focused: false,
             home_edge_search: false,
             search_placeholder: "Search games",
-            download_summary: Some((0.42, "42%")),
+            download_summary: Some(HeaderDownload::Measured { fraction: 0.42, label: "42%" }),
             download_focused: false,
             unread_notifications: 3,
             bell_focused: false,
-            is_recording: true,
-            bluetooth_active: true,
+            recording: HeaderRecording::Recording,
+            bluetooth: HeaderBluetooth::Powered,
             wifi_strength: Some(4),
             battery_percent: Some(85),
             battery_charging: false,
@@ -3292,8 +3575,8 @@ mod tests {
                 download_focused: false,
                 unread_notifications: 1,
                 bell_focused: false,
-                is_recording: false,
-                bluetooth_active: false,
+                recording: HeaderRecording::Stopped,
+                bluetooth: HeaderBluetooth::Hidden,
                 wifi_strength: Some(4),
                 battery_percent: Some(92),
                 battery_charging: true,
@@ -3668,8 +3951,8 @@ mod tests {
                 download_focused: false,
                 unread_notifications: 1,
                 bell_focused: false,
-                is_recording: false,
-                bluetooth_active: false,
+                recording: HeaderRecording::Stopped,
+                bluetooth: HeaderBluetooth::Hidden,
                 wifi_strength: Some(4),
                 battery_percent: Some(88),
                 battery_charging: true,

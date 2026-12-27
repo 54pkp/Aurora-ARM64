@@ -108,6 +108,55 @@ pub(crate) struct TopBarLayout {
     pub avatar_rect: Rect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HeaderDownload<'a> {
+    Measured { fraction: f32, label: &'a str },
+    Indeterminate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderRecording {
+    Stopped,
+    Recording,
+    Busy,
+}
+
+impl HeaderRecording {
+    fn from_probe(recording: Option<bool>) -> Self {
+        match recording {
+            Some(true) => Self::Recording,
+            Some(false) => Self::Stopped,
+            None => Self::Busy,
+        }
+    }
+
+    fn is_visible(self) -> bool {
+        self != Self::Stopped
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderBluetooth {
+    Hidden,
+    Powered,
+    Connected,
+}
+
+impl HeaderBluetooth {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn from_probe(powered: bool, connected: bool) -> Self {
+        match (powered, connected) {
+            (true, true) => Self::Connected,
+            (true, false) => Self::Powered,
+            _ => Self::Hidden,
+        }
+    }
+
+    fn is_visible(self) -> bool {
+        self != Self::Hidden
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TopBarState<'a> {
     /// Normalized backdrop opacity `0.0..=1.0` (`0.0` transparent at Hero top; `1.0` = `rgba(0,0,0,0.5)`).
@@ -119,12 +168,12 @@ pub(crate) struct TopBarState<'a> {
     pub search_focused: bool,
     pub home_edge_search: bool,
     pub search_placeholder: &'a str,
-    pub download_summary: Option<(f32, &'a str)>,
+    pub download_summary: Option<HeaderDownload<'a>>,
     pub download_focused: bool,
     pub unread_notifications: usize,
     pub bell_focused: bool,
-    pub is_recording: bool,
-    pub bluetooth_active: bool,
+    pub recording: HeaderRecording,
+    pub bluetooth: HeaderBluetooth,
     /// Wi-Fi strength 1..=4, known disconnect (0), or unknown (None).
     pub wifi_strength: Option<u8>,
     /// Host battery percentage `Some(0..=100)` when a battery is present.
@@ -439,7 +488,7 @@ enum Re5Left { Browser, Title, Expanded, Icon, Hidden }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Re5Indicators {
     controller: bool, download: bool, settings: bool, support: bool, bell: bool,
-    chat: bool, recording: bool, party: bool, battery: bool, avatar: bool,
+    chat: bool, recording: bool, party: bool, bluetooth: bool, battery: bool, avatar: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -459,10 +508,10 @@ fn re5_header_layout(screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicato
     if !primitives::rect_is_finite(screen) { return out; }
     let bar = Rect::from_min_size(screen.min, vec2(screen.width(),header_height(screen,s)));
     out.bar_rect=bar;
-    let widths = [38.0, 38.0, 72.0, 38.0, 38.0, 38.0, 38.0, 28.0, 38.0, 38.0, 48.0, 86.0, 42.0];
+    let widths = [38.0, 38.0, 72.0, 38.0, 38.0, 38.0, 38.0, 28.0, 38.0, 28.0, 38.0, 48.0, 86.0, 42.0];
     let shown = [left == Re5Left::Icon, flags.controller, flags.download, flags.settings,
-        flags.support, flags.bell, flags.chat, flags.recording, flags.party, true,
-        flags.battery, true, flags.avatar];
+        flags.support, flags.bell, flags.chat, flags.recording, flags.party, flags.bluetooth,
+        true, flags.battery, true, flags.avatar];
     let width: f32 = 20.0 + widths.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum::<f32>();
     let css = primitives::sanitize_scale(scale).min(bar.width()/width).min(bar.height()/32.0);
     let mut x = bar.right() - 20.0 * css;
@@ -472,10 +521,11 @@ fn re5_header_layout(screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicato
         x -= widths[i] * css;
         Some(Rect::from_min_max(pos2(x, bar.top()), pos2(right, bar.bottom())))
     };
-    out.avatar_rect = cell(12).map(|r| Rect::from_center_size(pos2(r.right()-16.0*css, bar.center().y), vec2(32.0,32.0)*css)).unwrap_or(Rect::NOTHING);
-    out.clock_rect = cell(11).unwrap();
-    out.battery_rect = cell(10);
-    out.wifi_rect = cell(9).unwrap();
+    out.avatar_rect = cell(13).map(|r| Rect::from_center_size(pos2(r.right()-16.0*css, bar.center().y), vec2(32.0,32.0)*css)).unwrap_or(Rect::NOTHING);
+    out.clock_rect = cell(12).unwrap();
+    out.battery_rect = cell(11);
+    out.wifi_rect = cell(10).unwrap();
+    out.bt_rect = cell(9);
     let party = cell(8);
     out.recording_rect = cell(7);
     let chat = cell(6);
@@ -485,7 +535,6 @@ fn re5_header_layout(screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicato
     out.download_rect = cell(2);
     let controller = cell(1);
     let icon = cell(0);
-    out.bt_rect = None;
     out.search_rect = match left {
         Re5Left::Icon => icon.unwrap(),
         Re5Left::Hidden => Rect::NOTHING,
@@ -507,11 +556,11 @@ fn re5_header_layout(screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicato
         assert_eq!(screen.right()-base.avatar_rect.right(),20.0);
         assert_eq!(base.avatar_rect.size(),vec2(32.0,32.0));
         let flags=Re5Indicators{controller:true, download:true, settings:true,support:true,bell:true,
-            chat:true,recording:true,party:true,battery:true,avatar:true};
+            chat:true,recording:true,party:true,bluetooth:true,battery:true,avatar:true};
         let all=re5_header_layout(screen,1.0,Re5Left::Icon,flags);
         let c=all.live.unwrap();
         let cells=[all.search_rect,c.controller.unwrap(),all.download_rect.unwrap(),c.settings.unwrap(),c.support.unwrap(),
-            all.bell_rect,c.chat.unwrap(),all.recording_rect.unwrap(),c.party.unwrap(),all.wifi_rect,
+            all.bell_rect,c.chat.unwrap(),all.recording_rect.unwrap(),c.party.unwrap(),all.bt_rect.unwrap(),all.wifi_rect,
             all.battery_rect.unwrap(),all.clock_rect,all.avatar_rect];
         assert!(cells.windows(2).all(|pair|pair[0].right() <= pair[1].left()));
         assert!(cells.iter().all(|r|screen.contains_rect(*r)));
@@ -827,10 +876,10 @@ fn paint_top_bar_with_home_marks(
     // A reference position alone never establishes an update alert.
 
     // 3. Optional Download progress capsule.
-    if let (Some(dl_rect), Some((progress, label))) = (layout.download_rect, state.download_summary)
+    if let (Some(dl_rect), Some(progress)) = (layout.download_rect, state.download_summary)
         && dl_rect.is_positive()
     {
-        paint_download_capsule(p, dl_rect, label, progress, state.download_focused, s);
+        paint_download_capsule(&p.with_clip_rect(dl_rect), dl_rect, progress, state.download_focused, s);
     }
 
     // 4. Notification bell cell (unconditionally solid 18px SteamOS silhouette).
@@ -839,19 +888,35 @@ fn paint_top_bar_with_home_marks(
     }
 
     // 5. Optional Game Recording indicator.
-    if state.is_recording
-        && let Some(rec_rect) = layout.recording_rect
-        && rec_rect.is_positive()
-    {
-        paint_recording_indicator(p, rec_rect, s);
+    if let Some(rec_rect) = layout.recording_rect.filter(|r| r.is_positive()) {
+        let clipped = p.with_clip_rect(rec_rect);
+        match state.recording {
+            HeaderRecording::Recording => paint_recording_indicator(&clipped, rec_rect, s),
+            HeaderRecording::Busy => {
+                clipped.circle_stroke(
+                    rec_rect.center(),
+                    (4.0 * s).min(rec_rect.width().min(rec_rect.height()) * 0.25),
+                    Stroke::new(s.max(1.0), SpPalette::FIELD_LABEL),
+                );
+            }
+            HeaderRecording::Stopped => {}
+        }
     }
 
     // 6. Optional Bluetooth indicator.
-    if state.bluetooth_active
+    if state.bluetooth.is_visible()
         && let Some(bt_rect) = layout.bt_rect
         && bt_rect.is_positive()
     {
-        paint_bluetooth_icon(p, bt_rect, s);
+        let icon = Rect::from_center_size(
+            bt_rect.center(),
+            vec2((16.0 * s).min(bt_rect.width()), (20.0 * s).min(bt_rect.height())),
+        );
+        let ink = match state.bluetooth {
+            HeaderBluetooth::Connected => SpPalette::HIGH_EMPHASIS,
+            _ => SpPalette::FIELD_LABEL,
+        };
+        paint_bluetooth_icon(&p.with_clip_rect(bt_rect), icon, s, ink);
     }
 
     // 7. Wi-Fi quarter-circle fan signal icon (unconditionally single SteamOS engine).
@@ -1094,8 +1159,7 @@ fn paint_search_bar(
 fn paint_download_capsule(
     p: &Painter,
     rect: Rect,
-    label: &str,
-    progress: f32,
+    progress: HeaderDownload<'_>,
     focused: bool,
     s: f32,
 ) {
@@ -1107,11 +1171,16 @@ fn paint_download_capsule(
     };
     p.rect_filled(rect, r_sm, bg);
 
-    let frac = if progress.is_finite() {
-        progress.clamp(0.0, 1.0)
-    } else {
-        0.0
+    let HeaderDownload::Measured { fraction, label } = progress else {
+        // The active transfer has no measured total. Retain its action but
+        // do not paint a fabricated percentage or progress fill.
+        p.text(
+            rect.center(), Align2::CENTER_CENTER, icons::DOWNLOAD, w::font(13.0 * s),
+            if focused { fg } else { SpPalette::BLUE_8 },
+        );
+        return;
     };
+    let frac = fraction.clamp(0.0, 1.0);
     if !focused && frac > 0.005 {
         let fill_rect = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
         p.with_clip_rect(fill_rect)
@@ -1206,8 +1275,8 @@ fn paint_recording_indicator(p: &Painter, rect: Rect, s: f32) {
     p.circle_filled(c, inner_r, SpPalette::DESTRUCTIVE_RED);
 }
 
-fn paint_bluetooth_icon(p: &Painter, rect: Rect, s: f32) {
-    let stroke = Stroke::new((1.5 * s).clamp(1.0, 2.5), SpPalette::FIELD_LABEL);
+fn paint_bluetooth_icon(p: &Painter, rect: Rect, s: f32, ink: Color32) {
+    let stroke = Stroke::new((1.5 * s).clamp(1.0, 2.5), ink);
     let cx = rect.center().x;
     let cy = rect.center().y;
     let top = rect.top() + 2.5 * s;
@@ -1424,7 +1493,7 @@ fn launcher_qam_uses_native_status_but_preserves_opaque_backdrop_and_input_famil
                 bg_opacity: 0.0, opaque: true, page_title: None,
                 search_focused: false, home_edge_search: false, search_placeholder: "",
                 download_summary: None, download_focused: false, unread_notifications: 0,
-                bell_focused: false, is_recording: false, bluetooth_active: false,
+                bell_focused: false, recording: HeaderRecording::Stopped, bluetooth: HeaderBluetooth::Hidden,
                 wifi_strength: level, battery_percent: Some(100), battery_charging: true,
                 clock_text: "", avatar_initials: "", presence: UserPresence::Offline,
                 avatar_focused: false, skip_avatar_fill: true,
@@ -1472,7 +1541,7 @@ fn launcher_main_menu_uses_modern_status_cluster_zero_wattage_and_dynamic_glyphs
             bg_opacity: 0.0, opaque: true, page_title: None,
             search_focused: false, home_edge_search: false, search_placeholder: "",
             download_summary: None, download_focused: false, unread_notifications: 2,
-            bell_focused: false, is_recording: false, bluetooth_active: false,
+            bell_focused: false, recording: HeaderRecording::Stopped, bluetooth: HeaderBluetooth::Hidden,
             wifi_strength: Some(4), battery_percent: Some(100), battery_charging: true,
             clock_text: "2:35 AM", avatar_initials: "A", presence: UserPresence::Online,
             avatar_focused: false, skip_avatar_fill: false,
@@ -2105,8 +2174,8 @@ mod chrome_footer_material_tests {
             download_focused: false,
             unread_notifications: 1,
             bell_focused: false,
-            is_recording: false,
-            bluetooth_active: false,
+            recording: HeaderRecording::Stopped,
+            bluetooth: HeaderBluetooth::Hidden,
             wifi_strength: Some(4),
             battery_percent: Some(85),
             battery_charging: true,
@@ -2171,8 +2240,8 @@ mod chrome_footer_material_tests {
             download_focused: false,
             unread_notifications: 1,
             bell_focused: false,
-            is_recording: false,
-            bluetooth_active: false,
+            recording: HeaderRecording::Stopped,
+            bluetooth: HeaderBluetooth::Hidden,
             wifi_strength: Some(4),
             battery_percent: Some(88),
             battery_charging: true,
