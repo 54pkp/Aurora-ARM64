@@ -1287,6 +1287,9 @@ enum View {
     CachedCommunity,
     GyroIntro,
     GyroChoices,
+    OverviewHelp,
+    OverviewPaddle(usize, bool),
+    OverviewGyro,
     Preview,
     Confirm,
     Verified,
@@ -1384,6 +1387,7 @@ pub(in crate::bigpicture) struct Picker {
     gap10_last_frame: Option<u64>,
     gap11: gap11::Demo,
     gyro_from_overview: bool,
+    overview_r5: bool,
     restore_gyro_focus: bool,
     // Restore the exact R5 field/gear on return from this epoch-scoped editor.
     gap4_restore_r5_gear: Option<bool>,
@@ -1544,6 +1548,7 @@ impl Picker {
         self.key_draft = None;
         self.key_return = None;
         self.help_return = false;
+        self.overview_r5 = false;
         self.catalog_opener = None;
         self.return_catalog = None;
         self.after_catalog_tab = None;
@@ -1587,13 +1592,23 @@ impl Picker {
             self.switch(if self.gyro_from_overview { View::Closed } else { View::Browse });
             return true;
         }
+        if matches!(self.view, View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro) {
+            self.return_to_entry = true;
+            self.switch(View::Closed);
+            return true;
+        }
         if let View::R5(page) = self.view {
             if self.gap11.keys {
                 // Cancel the transient key-family preview, not the real pad editor.
                 self.switch(View::R5(page));
                 return true;
             }
-            self.switch(page.parent().map_or(View::Browse, View::R5));
+            if page.parent().is_none() && std::mem::take(&mut self.overview_r5) {
+                self.return_to_entry = true;
+                self.switch(View::Closed);
+            } else {
+                self.switch(page.parent().map_or(View::Browse, View::R5));
+            }
             self.r5_save_failed = false;
             return true;
         }
@@ -3080,11 +3095,109 @@ fn controller_sheet_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -
 pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller::ControllerQuickSummary {
     use super::super::steam_ui::controller::ControllerQuickSummary;
     let cfg = controller_config(id);
-    let rear_bound = [
+    let rear_bindings = [
         cfg.back_paddles.l4.as_str(), cfg.back_paddles.r4.as_str(), cfg.back_paddles.l5.as_str(),
-    ].into_iter().filter(|binding| *binding != "Unbound").count()
-        + usize::from(cfg.r5_program.map_or(cfg.back_paddles.r5 != "Unbound", |p| p.main != R5Button::Unbound || p.sub != R5Button::Unbound));
-    ControllerQuickSummary { rear_bound, gyro_mode: cfg.gyro_behavior.label(), action_set: cfg.action_set_name() }
+        cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str()),
+    ].map(|binding| preset_action_label(binding).to_owned());
+    ControllerQuickSummary { rear_bindings, gyro_mode: cfg.gyro_behavior.label(),
+        action_sets: ACTION_SET_NAMES.map(preset_action_label), active_action_set: cfg.active_action_set,
+    }
+}
+
+/// Target only the values this runtime accepts. Legacy stored values remain untouched
+/// until that particular binding is actually edited.
+const OVERVIEW_PADDLE_ACTIONS: [&str; 7] = ["Unbound", "A", "B", "X", "Y", "L3", "R3"];
+
+#[derive(Clone, Copy)]
+enum OverviewEdit { ActionSet(usize), Paddle(usize, usize) }
+
+fn save_overview_choice(
+    store: &mut GameControllerConfigStore, id: AppId, edit: OverviewEdit,
+    write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>,
+) -> bool {
+    if id == 0 { return false; }
+    let old = store.get(id);
+    let mut cfg = old.clone();
+    match edit {
+        OverviewEdit::ActionSet(index) if index < ACTION_SET_NAMES.len() => cfg.active_action_set = index,
+        OverviewEdit::Paddle(slot, index) if slot < 3 && index < OVERVIEW_PADDLE_ACTIONS.len() => {
+            let binding = match slot {
+                0 => &mut cfg.back_paddles.l4,
+                1 => &mut cfg.back_paddles.r4,
+                _ => &mut cfg.back_paddles.l5,
+            };
+            *binding = OVERVIEW_PADDLE_ACTIONS[index].to_owned();
+        }
+        _ => return false,
+    }
+    if cfg == old { return true; }
+    let mut next = store.clone();
+    if !next.set(id, cfg) || write(&next).is_err() { return false; }
+    *store = next;
+    true
+}
+
+fn update_overview_choice(id: AppId, edit: OverviewEdit) -> bool {
+    let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+    save_overview_choice(&mut store, id, edit, |next| save_controller_config_to_path(&controller_config_path(), next))
+}
+
+fn overview_busy(f: &Frame, id: AppId) -> bool {
+    f.app.state.playing == Some(id) || f.app.state.launching == Some(id) || f.app.state.download_held(id)
+}
+
+pub(super) fn overview_control(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId,
+    action: super::super::steam_ui::controller::ControllerOverviewAction,
+) {
+    use super::super::steam_ui::controller::{self, ControllerOverviewAction as Action};
+    let Some(scope) = visit(bp, f, id) else { return; };
+    if !interactive(bp, ui) || bp.focus.moved { return; }
+    let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
+    let wake = input.as_ref().map(Input::stamp);
+    if input.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) { return; }
+    if !matches!(action, Action::OpenOverviewHelp) && overview_busy(f, id) {
+        f.actions.push(extensions::Action::Toast(t!("Game is busy").into()));
+        return;
+    }
+    if let Action::SelectActionSet(i) = action {
+        let save = || update_overview_choice(id, OverviewEdit::ActionSet(i));
+        let ok = match (input.as_ref(), wake) {
+            (Some(source), Some(stamp)) => source.if_current(stamp, save).unwrap_or(false),
+            (None, None) => save(),
+            _ => false,
+        };
+        if !ok { f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into())); }
+        ui.ctx().request_repaint();
+        return;
+    }
+    let (view, opener, r5) = match action {
+        Action::OpenOverviewHelp => (View::OverviewHelp, controller::overview_help_id(id), false),
+        Action::OpenOverviewGyro => (View::OverviewGyro, controller::overview_gyro_id(id), false),
+        Action::OpenPaddle(3, gear) => (
+            View::R5(if gear { R5Page::Menu } else { R5Page::Main }),
+            controller::overview_paddle_id(id, 3, gear), true,
+        ),
+        Action::OpenPaddle(slot, gear) if slot < 3 =>
+            (View::OverviewPaddle(slot, gear), controller::overview_paddle_id(id, slot, gear), false),
+        _ => return,
+    };
+    let root = f.app.local.steam_root.clone();
+    let picker = &mut bp.settings.layout;
+    if picker.root != root || picker.wake != wake { *picker = Picker::default(); }
+    picker.root = root;
+    picker.seen = ui.ctx().cumulative_frame_nr();
+    picker.wake = wake;
+    picker.pads = Some(bp.pads);
+    picker.selection.bind(scope, &client::app_binding(id));
+    picker.overview_opener = Some(opener);
+    picker.overview_r5 = r5;
+    picker.r5_save_failed = false;
+    picker.switch(view);
+    // Avoid delivering the activation that opened the sheet to a choice row.
+    bp.focus.current = None;
+    bp.focus.moved = true;
+    ui.ctx().request_repaint();
 }
 
 fn restore_template_focus(bp: &mut BigPicture, card: Id) {
@@ -3141,6 +3254,7 @@ pub(super) fn open_from_overview(
     }
     if steam_skin {
         picker.overview_opener = Some(opener);
+        picker.overview_r5 = false;
         picker.start_in_catalog = start_in_catalog;
         if let Some(section) = section {
             picker.steam_section = section;
@@ -3205,6 +3319,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let before = picker.epoch;
     let read_only_scope = super::controller_view::live_origin(bp, ui, f, id);
     let devices_changed = picker.sync_devices(bp.pads);
+    if picker.overview_r5 && overview_busy(f, id) {
+        picker.interrupt();
+        bp.settings.layout = picker;
+        ui.ctx().request_repaint();
+        return Some(0.0);
+    }
     if matches!(picker.view, View::Keep(_)) {
         let pending = with_settings(f, scope, |settings| settings.pending_auto_apply(scope.owner, id)).flatten();
         picker.review_keep(pending);
@@ -3219,6 +3339,74 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let first_view_frame = picker.displayed.replace(epoch) != Some(epoch);
     let ready = !first_view_frame && !bp.focus.moved;
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
+    if picker.view == View::OverviewHelp {
+        use crate::bigpicture::steam_ui::primitives::{self, SpButtonKind};
+        let screen = f.view.intersect(ui.clip_rect());
+        let r = Rect::from_center_size(screen.center(),
+            vec2((570.0 * s).min(screen.width() * 0.92), (246.0 * s).min(screen.height() * 0.92)));
+        let chrome = primitives::sp_modal_shell(ui, screen, r, 1.0, Some(t!("Controller help")), s);
+        let inner = chrome.content_rect.shrink(14.0 * s);
+        paint::wrapped(ui.painter(), inner.min, t!("View the current layout without changing it. Edit Layout changes this game's bindings. Use the gear to open controller settings."),
+            w::font(17.0 * s), f.t.text_dim, inner.width(), 5);
+        let close_rect = Rect::from_min_max(pos2(inner.left(), inner.bottom()-44.0*s), inner.max);
+        bp.focus.current = Some(key(0));
+        let close = primitives::sp_button(ui, &mut bp.focus, key(0), close_rect, screen,
+            None, t!("OK"), SpButtonKind::Neutral, None, s);
+        if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            || (ready && close.activated) { picker.back(); }
+        if before != picker.epoch { ui.ctx().request_repaint(); }
+        bp.settings.layout = picker;
+        return Some(f.view.height());
+    }
+    if matches!(picker.view, View::OverviewPaddle(..) | View::OverviewGyro) {
+        use crate::bigpicture::steam_ui::{controller, primitives::{self, SpDropdownOutcome}};
+        let cfg = controller_config(id);
+        let mode = picker.view;
+        let (title, mut labels, selected) = match mode {
+            View::OverviewPaddle(slot, gear) => {
+                let text = if gear { t!("Configure rear button") } else { t!("Select binding") };
+                let bindings = [&cfg.back_paddles.l4, &cfg.back_paddles.r4, &cfg.back_paddles.l5];
+                let index = bindings.get(slot).and_then(|r| OVERVIEW_PADDLE_ACTIONS.iter().position(|v| *v == r.as_str()))
+                    .unwrap_or(OVERVIEW_PADDLE_ACTIONS.len());
+                (format!("{}: {text}", controller::OVERVIEW_PADDLES[slot]),
+                    OVERVIEW_PADDLE_ACTIONS.map(preset_action_label).to_vec(), index)
+            }
+            _ => (t!("Gyro behavior").to_owned(), GyroBehaviorMode::CHOICES.map(|m| m.label()).to_vec(),
+                GyroBehaviorMode::CHOICES.iter().position(|m| *m == cfg.gyro_behavior).unwrap_or(0)),
+        };
+        labels.push(t!("Cancel"));
+        if overview_busy(f,id) {
+            picker.back();
+        } else {
+            match primitives::sp_dropdown_overlay(ui, &mut bp.focus, f.view, &title, &labels, selected, s) {
+                SpDropdownOutcome::Selected(index) if ready => {
+                    if index < labels.len()-1 {
+                        let apply = || match mode {
+                            View::OverviewPaddle(slot, _) => update_overview_choice(id, OverviewEdit::Paddle(slot,index)),
+                            View::OverviewGyro => {
+                                let Some(&mode) = GyroBehaviorMode::CHOICES.get(index) else { return false; };
+                                let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+                                save_gyro_to(&mut store,id,mode,|cfg| save_controller_config_to_path(&controller_config_path(),cfg))
+                            }
+                            _ => false,
+                        };
+                        let ok = match (input.as_ref(), wake) {
+                            (Some(source), Some(stamp)) => source.if_current(stamp, apply).unwrap_or(false),
+                            (None, None) => apply(),
+                            _ => false,
+                        };
+                        if !ok { f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into())); }
+                    }
+                    picker.back();
+                }
+                SpDropdownOutcome::Cancelled => { picker.back(); }
+                _ => {}
+            }
+        }
+        if before != picker.epoch { ui.ctx().request_repaint(); }
+        bp.settings.layout = picker;
+        return Some(f.view.height());
+    }
     if picker.view == View::R5(R5Page::Trigger)
         && let Some(u) = controller_sheet_unit(bp, ui, f.view, s)
         && let Some(sheet) = gap10_press::Sheet::fit(ui.ctx().content_rect(), f.view.intersect(ui.clip_rect()), u)
@@ -4587,7 +4775,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     note(ui, f, &mut y, &line);
                 }
             }
-            View::Closed | View::Calibration | View::Verified | View::GyroIntro | View::GyroChoices | View::Gap4RightPad(_) => {}
+            View::Closed | View::Calibration | View::Verified | View::GyroIntro | View::GyroChoices
+            | View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::Gap4RightPad(_) => {}
         }
     }
     // The visible Back row, like B, must retire a queued verification before
@@ -4627,6 +4816,43 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ui_w06_quick_binding_and_action_set_persist_only_the_exact_app_and_slot() {
+        let mut store = GameControllerConfigStore::default();
+        let old = store.get(42);
+        let control = store.get(11);
+        assert!(!save_overview_choice(&mut store, 0, OverviewEdit::ActionSet(1), |_| panic!("invalid game")));
+        assert!(!save_overview_choice(&mut store, 42, OverviewEdit::Paddle(3, 1), |_| panic!("R5 owns a separate editor")));
+        assert!(!save_overview_choice(&mut store, 42, OverviewEdit::ActionSet(1),
+            |_| Err(std::io::Error::other("write failed"))));
+        assert_eq!(store.get(42), old);
+        assert!(save_overview_choice(&mut store, 42, OverviewEdit::ActionSet(2), |s| {
+            assert_eq!(s.get(42).active_action_set, 2);
+            Ok(())
+        }));
+        assert!(save_overview_choice(&mut store, 42, OverviewEdit::Paddle(1, 0), |_| Ok(())));
+        let now = store.get(42);
+        assert_eq!(now.active_action_set, 2);
+        assert_eq!(now.back_paddles.r4, "Unbound");
+        assert_eq!(now.back_paddles.l4, old.back_paddles.l4);
+        assert_eq!(now.back_paddles.l5, old.back_paddles.l5);
+        assert_eq!(now.r5_program, old.r5_program);
+        assert_eq!(store.get(11), control);
+    }
+
+    #[test]
+    fn ui_w06_quick_sheets_return_to_the_original_overview_opener() {
+        let opener = Id::unique("exact-opener");
+        for view in [View::OverviewHelp, View::OverviewPaddle(1,true), View::OverviewGyro, View::R5(R5Page::Menu)] {
+            let mut picker = Picker { view, overview_opener: Some(opener),
+                overview_r5: matches!(view,View::R5(_)), ..Default::default() };
+            assert!(picker.back());
+            assert!(picker.view == View::Closed);
+            assert!(picker.return_to_entry);
+            assert_eq!(picker.overview_opener, Some(opener));
+        }
+    }
+
     #[test]
     fn w36b_translates_controller_display_without_changing_saved_ids() {
         let ids = [super::ACTION_SET_NAMES[0], super::PADDLE_ACTIONS[0],

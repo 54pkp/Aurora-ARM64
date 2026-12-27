@@ -7,10 +7,9 @@ use i18n::t;
 use model::AppId;
 use ui::{icons, widgets as w};
 
-use super::super::focus::Focus;
+use super::super::focus::{Focus, Place};
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpPalette};
-use super::super::steam_skin_controller::ControllerBindingSection;
 #[cfg(test)]
 use super::super::steam_skin_switch::ActiveSkin;
 use super::controller_overview_paint::{self as overview_paint, overview_layout};
@@ -49,10 +48,13 @@ impl ControllerInputPreference {
 }
 
 pub(crate) struct ControllerQuickSummary {
-    pub rear_bound: usize,
+    pub rear_bindings: [String; 4],
     pub gyro_mode: &'static str,
-    pub action_set: &'static str,
+    pub action_sets: [&'static str; 3],
+    pub active_action_set: usize,
 }
+
+pub(crate) const OVERVIEW_PADDLES: [&str; 4] = ["L4", "R4", "L5", "R5"];
 
 pub(crate) struct ControllerOverviewModel<'a> {
     pub app_id: AppId,
@@ -86,7 +88,10 @@ pub(crate) enum ControllerOverviewAction {
     ChooseLayout,
     EditLayout,
     ViewLayout,
-    EditSection(ControllerBindingSection),
+    OpenOverviewHelp,
+    SelectActionSet(usize),
+    OpenPaddle(usize, bool),
+    OpenOverviewGyro,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,13 +166,16 @@ fn quick_id(app_id: AppId, key: &'static str) -> Id {
     Id::unique(("bp-controller-quick", app_id, key))
 }
 
-pub(crate) fn quick_section_id(app_id: AppId, section: ControllerBindingSection) -> Id {
-    quick_id(app_id, match section {
-        ControllerBindingSection::BackPaddles => "rear",
-        ControllerBindingSection::Gyro => "gyro",
-        ControllerBindingSection::ActionSets => "action-sets",
-        _ => return edit_layout_id(app_id),
-    })
+pub(crate) fn overview_help_id(app_id: AppId) -> Id {
+    quick_id(app_id, "help")
+}
+
+pub(crate) fn overview_gyro_id(app_id: AppId) -> Id {
+    quick_id(app_id, "gyro")
+}
+
+pub(crate) fn overview_paddle_id(app_id: AppId, slot: usize, gear: bool) -> Id {
+    quick_id(app_id, "rear").with((slot, gear))
 }
 
 #[cfg(test)]
@@ -192,8 +200,8 @@ pub(crate) fn view_layout_id(app_id: AppId) -> Id {
 }
 
 pub(crate) fn overview_entry_focus(id: AppId, can_edit: bool, can_view: bool) -> Id {
-    if can_edit { choose_layout_id(id) }
-    else if can_view { view_layout_id(id) }
+    if can_view { view_layout_id(id) }
+    else if can_edit { choose_layout_id(id) }
     else { settings_id(id) }
 }
 
@@ -392,6 +400,155 @@ fn overview_button(
     ui.is_enabled() && rect.intersect(clip).is_positive() && hit.activated
 }
 
+fn overview_help_rect(layout: &overview_paint::OverviewLayout, top: f32, s: f32) -> Rect {
+    let y = top + 10.0 * s;
+    let h = (30.0 * s).max(paint::MIN_HIT_TARGET_PX)
+        .min((layout.current.top() - y - 4.0 * s).max(0.0));
+    let w = (40.0 * s).max(paint::MIN_HIT_TARGET_PX).min(layout.width);
+    Rect::from_min_size(pos2(layout.left + layout.width - w, y), vec2(w, h))
+}
+
+pub(crate) fn overview_has_gyro(observed: Option<&DetectionSnapshot>) -> bool {
+    observed.is_some_and(|s| !s.backend.trim().is_empty()
+        && s.controllers.iter().any(|pad| has_input(pad) && pad.has_gyro))
+}
+
+fn quick_columns(width: f32, s: f32) -> usize {
+    if width >= (370.0 * s).max(4.0 * paint::MIN_HIT_TARGET_PX + 44.0 * s) { 2 } else { 1 }
+}
+
+fn quick_geometry(width: f32, s: f32) -> (usize, f32, f32, f32, f32) {
+    let columns = quick_columns(width, s);
+    let gap = 6.0 * s;
+    let pill_h = (34.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let toggle_h = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let card_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX + 12.0 * s);
+    (columns, gap, pill_h, toggle_h, card_h)
+}
+
+// Use the same card boundaries for the touch and directional-focus graph. Disabled
+// controls are drawn without adding any input item. Preserve a visible focus ring.
+#[allow(clippy::too_many_arguments)]
+fn quick_control(
+    ui: &Ui, focus: &mut Focus, clip: Rect, id: Id, rect: Rect,
+    label: &str, tooltip: Option<&str>, fill: egui::Color32, pill: bool, enabled: bool, s: f32,
+) -> bool {
+    if !rect.is_positive() { return false; }
+    let visible = rect.intersect(clip);
+    let hit = (enabled && ui.is_enabled())
+        .then(|| focus.item(ui, id, rect, clip, Place::Page));
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    let p = ui.painter().with_clip_rect(visible);
+    if enabled { paint::qa_record_control(&p, visible, tooltip.unwrap_or(label)); }
+    p.rect_filled(rect, paint::radius(if pill { rect.height() / 2.0 } else { 2.0 * s }), fill);
+    let ink = if enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 };
+    paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font(16.0 * s),
+        ink, (rect.width() - 12.0 * s).max(1.0));
+    if focused && visible.is_positive() {
+        focus.ring_around_clipped(rect, if pill { rect.height() / 2.0 } else { 2.0 * s }, clip);
+    }
+    let activated = hit.as_ref().is_some_and(|h| h.activated);
+    if let Some(response) = hit.and_then(|h| h.response) {
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if let Some(label) = tooltip { response.on_hover_text(label); }
+    }
+    visible.is_positive() && !focus.moved && activated
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_overview_quick(
+    ui: &Ui, focus: &mut Focus, clip: Rect, model: &ControllerOverviewModel<'_>,
+    quick: &ControllerQuickSummary, left: f32, width: f32, mut y: f32, s: f32,
+    intent: &mut Option<ControllerOverviewAction>,
+) -> f32 {
+    use ControllerOverviewAction as Action;
+    let (cols, gap, pill_h, toggle_h, card_h) = quick_geometry(width, s);
+    let p = ui.painter().with_clip_rect(clip);
+    let bg = egui::Color32::from_rgb(35, 38, 46);
+    let field = egui::Color32::from_rgb(66, 69, 76);
+    let right = left + width;
+    let pill_w = ((width - 2.0 * gap) / 3.0).min(124.0 * s);
+    let pills_left = left + (width - (3.0 * pill_w + 2.0 * gap)) / 2.0;
+    for (i, &name) in quick.action_sets.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(pills_left + i as f32 * (pill_w + gap), y), vec2(pill_w, pill_h));
+        if quick_control(ui, focus, clip, quick_id(model.app_id, "action-set-pill").with(i),
+            r, name, Some(t!("Active Action Set")), if i == quick.active_action_set {
+                egui::Color32::from_rgb(50, 55, 61)
+            } else { egui::Color32::TRANSPARENT }, true,
+            model.can_edit && pill_w >= paint::MIN_HIT_TARGET_PX, s)
+        {
+            intent.get_or_insert(Action::SelectActionSet(i));
+        }
+    }
+    y += pill_h + 12.0 * s;
+
+    // An emulated target capability is not a saved per-game enable switch. The
+    // current runtime has no such field; don't create a clickable no-op.
+    let toggle = Rect::from_min_size(pos2(left, y), vec2(width, toggle_h));
+    p.rect_filled(toggle, paint::radius(2.0 * s), bg);
+    let status = t!("Unavailable");
+    let status_font = w::font(14.0 * s);
+    let status_w = (paint::text_width(&p, status, status_font.clone()) + 24.0 * s).min(width * 0.45);
+    paint::line(&p, pos2(left + 12.0 * s, toggle.center().y), Align2::LEFT_CENTER,
+        t!("Enable Extended Buttons"), w::font(16.0 * s), SpPalette::GREYNEUTRAL_11,
+        (width - status_w - 22.0 * s).max(1.0));
+    paint::line(&p, pos2(right - 12.0 * s, toggle.center().y), Align2::RIGHT_CENTER,
+        status, status_font, SpPalette::GREYNEUTRAL_11, (status_w - 8.0 * s).max(1.0));
+    y += toggle_h + gap;
+
+    let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
+    for (slot, &label) in OVERVIEW_PADDLES.iter().enumerate() {
+        let x = left + (slot % cols) as f32 * (card_w + gap);
+        let row_y = y + (slot / cols) as f32 * (card_h + gap);
+        let card = Rect::from_min_size(pos2(x, row_y), vec2(card_w, card_h));
+        p.rect_filled(card, paint::radius(2.0 * s), bg);
+        let side = (40.0 * s).max(paint::MIN_HIT_TARGET_PX);
+        let inset = 12.0 * s;
+        let gear_width = if card_w >= side * 2.0 + 72.0 * s { side } else { 0.0 };
+        let gear = Rect::from_center_size(pos2(card.right()-inset-gear_width/2.0, card.center().y),
+            vec2(gear_width, side));
+        let key_l = x + (card_w * 0.32).min(122.0 * s);
+        let key_r = card.right() - inset - if gear_width > 0.0 { gear_width + gap } else { 0.0 };
+        let key = Rect::from_min_max(pos2(key_l, card.center().y-side/2.0),
+            pos2(key_r, card.center().y+side/2.0));
+        let tag = Rect::from_center_size(pos2(x + inset + 13.0 * s, card.center().y), vec2(26.0 * s, 26.0 * s));
+        let white = egui::Color32::WHITE;
+        p.rect_filled(tag, paint::radius(2.0 * s), white);
+        paint::line(&p, tag.center(), Align2::CENTER_CENTER, label, w::font_bold(13.0 * s),
+            SpPalette::FOCUS_INK, tag.width());
+        if quick_control(ui, focus, clip, overview_paddle_id(model.app_id, slot, false), key,
+            &quick.rear_bindings[slot], Some(label), field, false,
+            model.can_edit && key.width() >= paint::MIN_HIT_TARGET_PX, s)
+        { intent.get_or_insert(Action::OpenPaddle(slot, false)); }
+        if gear_width > 0.0 && quick_control(ui, focus, clip, overview_paddle_id(model.app_id, slot, true),
+            gear, icons::GEAR, Some(t!("Edit binding")), field, false, model.can_edit, s)
+        { intent.get_or_insert(Action::OpenPaddle(slot, true)); }
+    }
+    y += (4 / cols) as f32 * (card_h + gap);
+    let gyro_row = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
+    p.rect_filled(gyro_row, paint::radius(2.0 * s), bg);
+    let choice_w = (250.0 * s).min(width * 0.52);
+    let choice = Rect::from_center_size(
+        pos2(right - 12.0 * s - choice_w / 2.0, gyro_row.center().y),
+        vec2(choice_w, (40.0 * s).max(paint::MIN_HIT_TARGET_PX)),
+    );
+    let gyro_available = model.can_edit && overview_has_gyro(model.observed)
+        && choice.width() >= paint::MIN_HIT_TARGET_PX;
+    paint::line(&p, pos2(left + 12.0 * s, gyro_row.center().y), Align2::LEFT_CENTER,
+        t!("Gyro behavior"), w::font(16.0 * s), SpPalette::HIGH_EMPHASIS,
+        (choice.left() - left - 24.0 * s).max(1.0));
+    let label = if gyro_available { quick.gyro_mode } else { t!("Unavailable") };
+    if quick_control(ui, focus, clip, overview_gyro_id(model.app_id), choice, label,
+        Some(t!("Gyro behavior")), field, false, gyro_available, s)
+    { intent.get_or_insert(Action::OpenOverviewGyro); }
+    let marker = pos2(choice.right() - 14.0 * s, choice.center().y);
+    p.add(egui::Shape::convex_polygon(
+        vec![marker + vec2(-6.0 * s,-3.0 * s), marker + vec2(6.0 * s,-3.0 * s),
+             marker + vec2(0.0,4.0 * s)], SpPalette::GREYNEUTRAL_11, egui::Stroke::NONE,
+    ));
+    y + card_h + 16.0 * s
+}
+
 pub(crate) fn draw_controller_overview(
     ui: &Ui,
     focus: &mut Focus,
@@ -416,7 +573,11 @@ pub(crate) fn draw_controller_overview(
         Observation::NotObserved | Observation::NoDevices => 0,
     };
     let quick_rows = 1 + model.can_open_input as usize + model.can_open_calibration as usize
-        + model.device_preset_label.is_some() as usize + if model.quick.is_some() { 3 } else { 0 };
+        + model.device_preset_label.is_some() as usize;
+    let actual_quick_h = if model.quick.is_some() {
+        let (cols, gap, pill_h, toggle_h, card_h) = quick_geometry(section_w, s);
+        pill_h + 12.0 * s + toggle_h + gap + (4 / cols) as f32 * (card_h + gap) + card_h + 16.0 * s
+    } else { 0.0 };
     // sp_row_action expands the hit target to 44 physical points. Space the
     // actual rows by that amount too, so adjacent targets never cover one another.
     let quick_h = (42.0 * s).max(paint::MIN_HIT_TARGET_PX);
@@ -428,18 +589,33 @@ pub(crate) fn draw_controller_overview(
         else if model.virtual_target_label.is_some() { 28.0 * s } else { 0.0 };
     let target_h = target_rows_h + target_hint.as_ref().map_or(0.0, |hint| hint.size().y + 8.0 * s);
     let saved_summary_h = (if section_w < 300.0 * s { 50.0 } else { 42.0 } + 18.0) * s;
-    let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32 + target_h + saved_summary_h;
+    let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32
+        + target_h + saved_summary_h + actual_quick_h;
     overview_paint::paint_overview_shell(
-        &p, view, top, &layout, bottom_layout_h, s, t!("Controller Layout"), model.game_title,
+        &p, view, top, &layout, bottom_layout_h, s, t!("Controller settings"), t!("Current Button Layout"),
     );
+    let choice = client::app_binding(model.app_id);
+    let community_hint = matches!(&choice, client::BindingChoice::Community(_))
+        .then(|| t!("Community Layouts"));
+    let controller_note = model.can_edit.then(|| t!("Use the gear to open controller settings."));
+    // Inline, data-bound notes are painted by the overview shell's geometry owner.
+    overview_paint::paint_overview_notes(&p, &layout, s, community_hint, controller_note);
 
     let id = model.app_id;
     let mut intent = current_layout_card(ui, focus, layout.current, clip, model, s).then_some(Action::ChooseLayout);
+    if model.can_view && quick_control(ui, focus, clip, view_layout_id(id), layout.inspect,
+        t!("View Layout"), None, egui::Color32::from_rgb(26,159,255), false, true, s)
+    { intent.get_or_insert(Action::ViewLayout); }
+    if model.can_edit && quick_control(ui, focus, clip, overview_help_id(id),
+        overview_help_rect(&layout, top, s), "?", Some(t!("Controller help")),
+        egui::Color32::from_rgb(46,49,52), false, true, s)
+    { intent.get_or_insert(Action::OpenOverviewHelp); }
     for (action, id, rect, icon, label, kind, enabled) in [
         (Action::EditLayout, edit_layout_id(id), layout.edit, None, t!("Edit Layout"), SpButtonKind::Neutral, model.can_edit),
-        (Action::ViewLayout, view_layout_id(id), layout.inspect, None, t!("View Layout"), SpButtonKind::Neutral, model.can_view),
+        (Action::ViewLayout, view_layout_id(id), layout.inspect, None, t!("View Layout"), SpButtonKind::Neutral, false),
         (Action::OpenControllerSettings, settings_id(id), layout.settings, Some(icons::GEAR), "", SpButtonKind::IconSquare, true),
     ] {
+        if action == Action::ViewLayout && model.can_view { continue; }
         if overview_button(ui, focus, clip, id, rect, icon, label, kind, enabled, s) && intent.is_none() {
             intent = Some(action);
         }
@@ -448,7 +624,10 @@ pub(crate) fn draw_controller_overview(
     let mut y = top + layout.top_h + 14.0 * s;
     paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Quick Settings"), w::font_semibold(16.0 * s),
         SpPalette::HIGH_EMPHASIS, section_w);
-    y += 26.0 * s;
+    y += 34.0 * s;
+    if let Some(quick) = &model.quick {
+        y = draw_overview_quick(ui, focus, clip, model, quick, left, section_w, y, s, &mut intent);
+    }
     let input = match model.steam_input_preference {
         ControllerInputPreference::FollowDefault => t!("Use the default settings"),
         ControllerInputPreference::Enabled => t!("Enabled"),
@@ -467,11 +646,6 @@ pub(crate) fn draw_controller_overview(
             }
             y += step;
         };
-        if let Some(quick) = &model.quick {
-            let rear = format!("{}/4", quick.rear_bound);
-            quick_row("rear", t!("Rear buttons"), &rear, Action::EditSection(ControllerBindingSection::BackPaddles));
-            quick_row("gyro", t!("Gyro behavior"), quick.gyro_mode, Action::EditSection(ControllerBindingSection::Gyro));
-        }
         quick_row("rumble", t!("Controller vibration (rumble)"),
             if model.rumble_enabled { t!("On") } else { t!("Off") }, Action::OpenControllerSettings);
         if model.can_open_input {
@@ -479,9 +653,6 @@ pub(crate) fn draw_controller_overview(
         }
         if let Some(preset) = model.device_preset_label {
             quick_row("device-preset", t!("Device emulation preset"), preset, Action::OpenDevicePreferences);
-        }
-        if let Some(quick) = &model.quick {
-            quick_row("action-sets", t!("Action Sets"), quick.action_set, Action::EditSection(ControllerBindingSection::ActionSets));
         }
         if model.can_open_calibration {
             quick_row(CALIBRATION_READBACK, t!("Calibration and advanced settings"), t!("Read-only"),
@@ -512,6 +683,9 @@ pub(crate) fn draw_controller_overview(
         Observation::NotObserved => t!("Input unavailable").to_owned(),
         Observation::NoDevices => t!("No controllers detected").to_owned(),
         Observation::Detected(count) => format!("{} ({count})", t!("Controller")),
+    };
+    let heading = if model.game_title.is_empty() { heading } else {
+        format!("{heading} · {}", model.game_title)
     };
     paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &heading, w::font_semibold(16.0 * s),
         SpPalette::HIGH_EMPHASIS, section_w);
@@ -560,7 +734,6 @@ pub(crate) fn draw_controller_overview(
         }
     }
 
-    let choice = client::app_binding(model.app_id);
     let summary_scope = ReadbackScope::Configuration {
         owner: 0,
         app: model.app_id,
@@ -726,16 +899,18 @@ mod tests {
             app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
             virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None, device_preset_label: None, observed: None, layout_name: "Fixture layout",
             can_edit: true, can_view: true, can_open_input: true, can_open_calibration: true, rumble_enabled: true,
-            quick: Some(ControllerQuickSummary { rear_bound: 2, gyro_mode: "Off", action_set: "Menu" }),
+            quick: Some(ControllerQuickSummary {
+                rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
+                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"], active_action_set: 2,
+            }),
         };
-        let section_width = layout.width;
         for (point, expected) in [
             (layout.current.center(), Action::ChooseLayout),
             (layout.edit.center(), Action::EditLayout),
             (layout.inspect.center(), Action::ViewLayout),
             (layout.settings.center(), Action::OpenControllerSettings),
-            (pos2(layout.left + section_width * 0.5, layout.top_h + 60.0), Action::EditSection(ControllerBindingSection::BackPaddles)),
-            (pos2(layout.left + section_width * 0.5, layout.top_h + 280.0), Action::OpenCalibrationReadback),
+            (overview_help_rect(&layout, 0.0, 1.0).center(), Action::OpenOverviewHelp),
+            (pos2(view.center().x, layout.top_h + 48.0 + 18.0), Action::SelectActionSet(1)),
         ] {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
@@ -771,6 +946,39 @@ mod tests {
     }
 
     #[test]
+    fn ui_w06_paddle_card_and_gear_have_distinct_targets_without_fake_gyro() {
+        use ControllerOverviewAction as Action;
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1000.0));
+        let fixture = ControllerOverviewModel {
+            app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
+            virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+            device_preset_label: None, observed: None, layout_name: "Fixture layout",
+            can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
+            quick: Some(ControllerQuickSummary { rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
+                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"], active_action_set: 0 }),
+        };
+        for (target, expected) in [
+            (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, false))),
+            (overview_paddle_id(42, 2, true), Some(Action::OpenPaddle(2, true))),
+            (overview_gyro_id(42), None),
+        ] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                focus.current = Some(target);
+                focus.begin(ui, None, true);
+                assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &fixture).1, expected);
+                let rect_for = |slot, gear| ui.ctx().read_response(overview_paddle_id(42, slot, gear)).unwrap().rect;
+                assert!(rect_for(0, false).right() < rect_for(1, false).left());
+                assert!(rect_for(0, false).bottom() < rect_for(2, false).top());
+                assert!(rect_for(2, false).right() < rect_for(2, true).left());
+                assert!(ui.ctx().read_response(overview_gyro_id(42)).is_none());
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn reduced_scale_overview_pointer_and_direction_reach_distinct_controls() {
         use crate::bigpicture::focus::Dir;
         use ControllerOverviewAction as Action;
@@ -795,7 +1003,9 @@ mod tests {
             (1.04, vec![egui::Event::PointerMoved(point), pointer(true)], None, false, None),
             (1.09, vec![pointer(false)], None, false, Some(Action::ViewLayout)),
             (1.14, vec![], Some(Dir::Right), false, None),
-            (1.19, vec![], None, true, Some(Action::OpenControllerSettings)),
+            (1.19, vec![], None, true, Some(Action::EditLayout)),
+            (1.24, vec![], Some(Dir::Right), false, None),
+            (1.29, vec![], None, true, Some(Action::OpenControllerSettings)),
         ] {
             let mut actual = None;
             let mut out = ctx.run_ui(egui::RawInput {
@@ -807,7 +1017,8 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(actual, expected);
             if direction.is_some() {
-                assert_eq!(focus.current, Some(settings_id(fixture.app_id)));
+                let expected_focus = if time < 1.2 { edit_layout_id(fixture.app_id) } else { settings_id(fixture.app_id) };
+                assert_eq!(focus.current, Some(expected_focus));
             }
         }
     }
@@ -884,7 +1095,7 @@ mod tests {
         let mut focus = Focus::default();
         let first = overview_entry_focus(42, false, true);
         assert_eq!(first, view_layout_id(42));
-        assert_eq!(overview_entry_focus(42, true, true), choose_layout_id(42));
+        assert_eq!(overview_entry_focus(42, true, true), view_layout_id(42));
         assert_eq!(overview_entry_focus(42, false, false), settings_id(42));
         let layout = overview_layout(screen, 0.0, 1.0);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {

@@ -6941,6 +6941,8 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         client::device_emulation::effective_policy(id).preset));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let device_preset_label = None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let gyro_available = controller::overview_has_gyro(observed);
     let model = ControllerOverviewModel {
         app_id: id,
         game_title: f.app.state.app_name(id).unwrap_or(t!("Controller")),
@@ -7001,9 +7003,12 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 Some(ControllerBindingSection::Buttons), false);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        Some(Intent::EditSection(section)) => {
-            controller_layout::open_from_overview(bp, ui, f, id, controller::quick_section_id(id, section),
-                Some(section), false);
+        Some(Intent::OpenOverviewGyro) if can_edit && gyro_available => {
+            controller_layout::overview_control(bp, ui, f, id, Intent::OpenOverviewGyro);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Some(intent @ (Intent::OpenOverviewHelp | Intent::SelectActionSet(_) | Intent::OpenPaddle(..))) if can_edit => {
+            controller_layout::overview_control(bp, ui, f, id, intent);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Some(Intent::ViewLayout) => {
