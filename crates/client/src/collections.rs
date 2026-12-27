@@ -9,8 +9,10 @@
 //!
 //! The library keeps the state it last agreed on with Steam (the "base").
 //! At sign-in it merges base, this PC and Steam three ways, so changes made
-//! on either side since then both survive; after that, anything this PC
-//! changes is uploaded.
+//! on either side can be reconciled. The upload path is intentionally
+//! limited to pre-existing Favorites/Hidden. Neither refreshing a remote
+//! version nor receiving a transport reply proves a custom compare-and-swap
+//! or conflict contract. Local rule definitions have their own storage.
 
 use model::AppId;
 use net::Connection;
@@ -1177,6 +1179,7 @@ mod tests {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub mod local {
     use super::{AppId, Entry};
+    use std::collections::{BTreeMap, BTreeSet};
     use serde::{Deserialize, Serialize};
     use std::io;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1192,6 +1195,41 @@ pub mod local {
         ids: Vec<u64>,
         #[serde(default)]
         generation: u64,
+        /// Optional backward-compatible local-only rule registry, keyed by
+        /// stable Shelf ID (not display name, ordinal or Steam collection key).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        title_rules: BTreeMap<u64, TitleRule>,
+    }
+
+    /// An Aurora-local literal title rule. No Steam filterSpec interpretation.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TitleRule(String);
+
+    impl TitleRule {
+        pub fn new(query: &str) -> Result<Self, Error> {
+            let query = query.trim();
+            if !valid_edit_name(query) { return Err(Error::Name); }
+            Ok(Self(query.into()))
+        }
+
+        pub fn query(&self) -> &str { &self.0 }
+
+        /// Only the caller's fresh, verified catalog can supply candidates.
+        /// Empty *results* are valid; empty predicates are not.
+        pub fn project<'a>(&self, catalog: impl IntoIterator<Item = (AppId, &'a str)>) -> Result<BTreeSet<AppId>, Error> {
+            if Self::new(self.query()).as_ref() != Ok(self) { return Err(Error::Name); }
+            let needle = canonical_name(self.query());
+            let mut seen = BTreeSet::new();
+            let mut members = BTreeSet::new();
+            for (id, name) in catalog {
+                if id == 0 || !seen.insert(id) { return Err(Error::Stale); }
+                if canonical_name(name).contains(&needle) {
+                    members.insert(id);
+                    if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
+                }
+            }
+            Ok(members)
+        }
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -1281,7 +1319,7 @@ pub mod local {
                 return Err(Error::Account);
             }
             let mut data: Shelf = match input {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Shelf { owner, groups: vec![], ids: vec![], generation: 0 },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Shelf { owner, groups: vec![], ids: vec![], generation: 0, title_rules: BTreeMap::new() },
                 Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
                     tracing::warn!(reason = "invalid_json", "collections::local: snapshot decode failed");
                     Error::Storage
@@ -1323,6 +1361,14 @@ pub mod local {
                 );
                 return Err(Error::Storage);
             }
+            for (&id, rule) in &data.title_rules {
+                let index = data.index(id).map_err(|_| Error::Storage)?;
+                if TitleRule::new(rule.query()).as_ref() != Ok(rule)
+                    || data.groups[index].games.len() > MAX_CREATE_MEMBERS
+                {
+                    return Err(Error::Storage);
+                }
+            }
             Ok(data)
         }
 
@@ -1357,12 +1403,49 @@ pub mod local {
             Ok(CreatedCollection { id: self.id(index), members: self.groups[index].games.len(), generation: self.generation })
         }
 
+        pub fn title_rule(&self, id: u64) -> Option<&TitleRule> {
+            self.title_rules.get(&id)
+        }
+
+        fn title_rule_snapshot(&self, owner: u64, generation: u64, id: u64,
+            rule: TitleRule, members: BTreeSet<AppId>) -> Result<Self, Error> {
+            if owner == 0 || owner != self.owner { return Err(Error::Account); }
+            if generation != self.generation || members.contains(&0) { return Err(Error::Stale); }
+            if TitleRule::new(rule.query()).as_ref() != Ok(&rule) { return Err(Error::Name); }
+            if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
+            let index = self.index(id)?;
+            let mut next = self.clone();
+            next.title_rules.insert(id, rule);
+            // Rule and exact projection are one transaction; never re-union
+            // removed members or persist a rule without its resulting set.
+            next.groups[index].games = members;
+            if next != *self {
+                next.generation = self.generation.checked_add(1).ok_or(Error::Storage)?;
+            }
+            Ok(next)
+        }
+
+        /// Persist the reviewed local projection and rule as one transaction.
+        /// The production caller re-projects the fresh account catalog first.
+        pub fn recompute_title_rule(&mut self, owner: u64, generation: u64, id: u64,
+            rule: TitleRule, members: BTreeSet<AppId>) -> Result<CreatedCollection, Error> {
+            let next = self.title_rule_snapshot(owner, generation, id, rule, members)?;
+            self.commit_at(owner, next, &Self::path(owner), crate::store::write_private)?;
+            let index = self.index(id)?;
+            Ok(CreatedCollection { id, members: self.groups[index].games.len(), generation: self.generation })
+        }
+
         fn index(&self, id: u64) -> Result<usize, Error> {
             self.ids.iter().position(|&key| key == id).ok_or(Error::Stale)
         }
 
         fn edited(&self, owner: u64, edit: Edit<'_>) -> Result<Self, Error> {
             if owner == 0 || owner != self.owner { return Err(Error::Account); }
+            match &edit {
+                Edit::Set(id, ..) | Edit::ReplaceMembers(id, ..) | Edit::SetMany(id, ..)
+                    if self.title_rules.contains_key(id) => return Err(Error::Stale),
+                _ => {}
+            }
             let mut next = self.clone();
             match edit {
                 Edit::Create(_, 0) | Edit::Set(_, 0, _) => return Err(Error::Stale),
@@ -1403,6 +1486,7 @@ pub mod local {
                     let index = self.index(key)?;
                     next.ids.remove(index);
                     next.groups.remove(index);
+                    next.title_rules.remove(&key);
                 }
                 Edit::Set(key, id, add) => {
                     let entry = &mut next.groups[self.index(key)?];
@@ -1471,6 +1555,13 @@ pub mod local {
             let next = self.edited(owner, edit).inspect_err(|err| {
                 tracing::debug!(error = ?err, generation = self.generation, "collections::local: edit rejected");
             })?;
+            self.commit_at(owner, next, path, write)
+        }
+
+        fn commit_at(
+            &mut self, owner: u64, next: Self, path: &std::path::Path,
+            write: impl FnOnce(&std::path::Path, &[u8]) -> io::Result<()>,
+        ) -> Result<(), Error> {
             let _lock = Self::lock(path).inspect_err(|err| {
                 tracing::warn!(error = ?err, "collections::local: failed to acquire shelf lock");
             })?;
@@ -1512,6 +1603,48 @@ pub mod local {
         use super::*;
         fn empty(owner: u64) -> Shelf {
             Shelf::decode(owner, Err(io::Error::from(io::ErrorKind::NotFound))).unwrap()
+        }
+
+        #[test]
+        fn w11_title_rule_projection_is_literal_and_allows_zero_matches() {
+            assert!(TitleRule::new("  ").is_err());
+            assert!(TitleRule::new("bad\u{200b}").is_err());
+            let rule = TitleRule::new("  CAt  ").unwrap();
+            assert_eq!(rule.query(), "CAt");
+            assert_eq!(rule.project([(1, "Cat Hero"), (2, "Dog"), (3, "Caterpillar")]).unwrap(), BTreeSet::from([1, 3]));
+            assert!(rule.project([(2, "Dog")]).unwrap().is_empty());
+            assert_eq!(rule.project([(0, "Cat")]), Err(Error::Stale));
+            assert_eq!(rule.project([(1, "Cat"), (1, "Dog")]), Err(Error::Stale));
+        }
+
+        #[test]
+        fn w11_title_rule_atomic_readback_and_concurrent_rename_keep_authority() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("shelf.json");
+            let mut original = empty(41);
+            original.apply_at(41, Edit::CreateMany("Shelf", vec![9]), &path, crate::store::write_private).unwrap();
+            let key = original.id(0);
+            let generation = original.generation();
+            let rule = TitleRule::new("War").unwrap();
+            assert_eq!(original.title_rule_snapshot(42, generation, key, rule.clone(), BTreeSet::new()), Err(Error::Account));
+            assert_eq!(original.title_rule_snapshot(41, generation + 1, key, rule.clone(), BTreeSet::new()), Err(Error::Stale));
+            let planned = original.title_rule_snapshot(41, generation, key, rule.clone(), BTreeSet::from([2, 4])).unwrap();
+            let mut stale = original.clone();
+            original.apply_at(41, Edit::Rename(key, "Concurrent name"), &path, crate::store::write_private).unwrap();
+            assert_eq!(stale.commit_at(41, planned, &path, |_, _| panic!("conflict wrote data")), Err(Error::Stale));
+            assert_eq!(stale.groups()[0].name, "Shelf");
+            let mut fresh = Shelf::decode(41, std::fs::read(&path)).unwrap();
+            let planned = fresh.title_rule_snapshot(41, fresh.generation(), key, rule, BTreeSet::from([2, 4])).unwrap();
+            assert_eq!(fresh.commit_at(41, planned.clone(), &path, |_, _| Ok(())), Err(Error::Storage));
+            assert!(fresh.title_rule(key).is_none());
+            fresh.commit_at(41, planned, &path, crate::store::write_private).unwrap();
+            assert_eq!(fresh.groups()[0], Entry { name: "Concurrent name".into(), games: BTreeSet::from([2, 4]) });
+            assert_eq!(fresh.title_rule(key).unwrap().query(), "War");
+            assert_eq!(Shelf::decode(41, std::fs::read(&path)).unwrap(), fresh);
+            assert_eq!(fresh.edited(41, Edit::Set(key, 9, true)), Err(Error::Stale));
+            let renamed = fresh.edited(41, Edit::Rename(key, "Renamed")).unwrap();
+            assert_eq!(renamed.title_rule(key), fresh.title_rule(key));
+            assert!(renamed.edited(41, Edit::Delete(key)).unwrap().title_rule(key).is_none());
         }
 
         #[test]

@@ -3,7 +3,7 @@ use super::screens::library_search::{copy_titles, usable_title};
 use super::steam_skin::SpPalette;
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, screens::{compact_row, heading}};
-use client::collections::local::{self, Edit, Error, Shelf};
+use client::collections::local::{self, Edit, Error, Shelf, TitleRule};
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
@@ -17,6 +17,7 @@ enum Mode {
     Browse,
     Options(u64),
     Rename(u64),
+    Rules(u64),
     Delete(u64),
 }
 
@@ -83,6 +84,7 @@ pub(super) struct Local {
     preview_visit: Option<PreviewVisit>,
     preview_return: Option<PreviewReturn>,
     create_editor: Option<AccountCreateEditor>,
+    rule_editor: Option<RuleEditor>,
     pub(super) draft: String,
 }
 
@@ -90,6 +92,7 @@ impl Local {
     pub(super) fn discard_editor(&mut self) {
         self.draft.clear();
         self.create_editor = None;
+        self.rule_editor = None;
         self.preview_input = PreviewInput::default();
         // Only the page transition retiring a real visit gets a one-shot
         // return marker. Any later navigation discards an unconsumed marker.
@@ -113,7 +116,7 @@ impl Local {
         if !self.editing() { return false; }
         let mode = self.mode;
         self.discard_editor();
-        if let Mode::Options(id) | Mode::Rename(id) | Mode::Delete(id) = mode {
+        if let Mode::Options(id) | Mode::Rename(id) | Mode::Rules(id) | Mode::Delete(id) = mode {
             self.reveal_group = Some(id);
         }
         true
@@ -741,6 +744,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let mode = bp.local_groups.mode;
     let s = f.s;
     let steam_skin = f.is_steam_skin();
+    if !steam_skin && matches!(mode, Mode::Rules(_)) {
+        // The fallback page uses this same text buffer for static creation.
+        // Retire the scoped rule before that page can interpret its draft.
+        bp.local_groups.cancel();
+        bp.library_search_open = false;
+        bp.osk.reset_focus();
+        bp.focus.pause_frame();
+        ui.ctx().request_repaint();
+        return 0.0;
+    }
     let item = |code: u8, key: u64| Id::unique(("local-membership", owner, app, code, key));
     if let Some(key) = bp.local_groups.reveal_group.take() {
         // The editor occupied the first rows. Reassign after rendering so
@@ -830,8 +843,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 )
             })
             .collect();
-        let draft = bp.local_groups.draft.clone();
         let mut edit = None;
+        let draft = bp.local_groups.draft.clone();
 
         // Always render the pure 6-column square `185×185` (`r=0px`) collection tile grid
         // beneath any active D01 modal (paint-only while a modal is open).
@@ -877,13 +890,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
 
         for (idx, (key, name, count, member, collage)) in groups.iter().enumerate() {
+            let dynamic = bp.local_groups.shelf.as_ref().is_some_and(|s| s.title_rule(*key).is_some());
             let slot = idx + 1;
             let col = slot % cols;
             let row_idx = slot / cols;
             let tx = left + col as f32 * (tile_side + gap);
             let ty = y + row_idx as f32 * (tile_side + gap);
             let tile_r = Rect::from_min_size(pos2(tx, ty), vec2(tile_side, tile_side));
-            let count_text = format!("({count})");
+            let count_text = if dynamic { format!("{} · {count}", t!("Dynamic collections")) } else { format!("({count})") };
             let tile_hit = paint_steam_collection_tile(
                 bp,
                 ui,
@@ -902,12 +916,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     .response
                     .as_ref()
                     .is_some_and(egui::Response::secondary_clicked);
-            if browse && (right_clicked || (tile_hit.focused && open_opts_key)) {
+            if browse && (right_clicked || (tile_hit.focused && open_opts_key) || (dynamic && tile_hit.activated)) {
                 bp.local_groups.mode = Mode::Options(*key);
-                bp.focus.current = Some(item(11, *key));
+                bp.focus.current = Some(item(if dynamic { 12 } else { 11 }, *key));
                 bp.focus.by_pointer = false;
                 ui.ctx().request_repaint();
-            } else if browse && tile_hit.activated {
+            } else if browse && !dynamic && tile_hit.activated {
                 edit = Some(Edit::Set(*key, app, !member));
             }
         }
@@ -916,7 +930,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         y += total_rows as f32 * (tile_side + gap);
 
         if let Mode::Options(key) = mode {
-            // Centered D01 Options context menu (`Add/Remove`, `Rename`, `Delete`, `Cancel`).
+            // Rule-backed groups are not directly mutable by Add/Remove.
             if let Some((_, name, count, member, _)) = groups.iter().find(|g| g.0 == key) {
                 let screen = ui.max_rect();
                 let row_h = (super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT * vs)
@@ -924,7 +938,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let div_h = (2.0 * vs).max(1.0);
                 let header_h = 40.0 * vs;
                 let menu_w = (300.0 * vs).min((screen.width() - 32.0 * vs).max(200.0));
-                let card_h = header_h + row_h * 4.0 + div_h * 3.0;
+                let card_h = header_h + row_h * 5.0 + div_h * 3.0;
                 let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
                 let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,key,*member,bp.local_groups.revision,"collection-options")), card, screen, ui.clip_rect(), vs);
                 let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,ui.is_enabled() && !bp.library_search_open,identity,true,1.0);
@@ -953,35 +967,40 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 } else {
                     t!("Add to collection")
                 };
+                let dynamic = bp.local_groups.shelf.as_ref().is_some_and(|s| s.title_rule(key).is_some());
+                let rule_label = format!("{} · {}", t!("Local"), t!("Dynamic collections"));
                 let rows_spec = [
-                    (11u8, toggle_lbl, true),
-                    (5u8, t!("Rename local collection"), false),
-                    (6u8, t!("Delete local collection"), true),
-                    (0u8, t!("Cancel"), false),
+                    (11u8, toggle_lbl, true, !dynamic),
+                    (12u8, rule_label.as_str(), false, true),
+                    (5u8, t!("Rename local collection"), false, true),
+                    (6u8, t!("Delete local collection"), true, true),
+                    (0u8, t!("Cancel"), false, true),
                 ];
                 let mut my = head_r.bottom() + div_h;
                 let mut close_opts = chrome.dismissed_outside
                     || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 let mut intent = None;
-                for (code, label, div_after) in rows_spec {
+                for (code, label, div_after, enabled) in rows_spec {
                     let rid = item(code, key);
-                    if code == 11 {
+                    if code == if dynamic { 12 } else { 11 } {
                         bp.preferred = Some(rid);
                     }
                     let r = Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h));
-                    let hit = bp.focus.item(ui, rid, r, clip, super::focus::Place::Page);
-                    if hit.focused {
-                        bp.focus.hide_ring();
-                    }
-                    zoo::paint_context_menu_row(&mp, r, label, hit.focused, true, high_contrast, vs);
-                    if hit.activated && !bp.focus.moved {
-                        if code == 0 {
-                            close_opts = true;
-                        } else if !close_opts && intent.is_none()
-                            && collection_d01_positive(ui, ready, hit.activated, card, r, clip)
-                        {
-                            intent = Some(code);
+                    if enabled {
+                        let hit = bp.focus.item(ui, rid, r, clip, super::focus::Place::Page);
+                        if hit.focused { bp.focus.hide_ring(); }
+                        zoo::paint_context_menu_row(&mp, r, label, hit.focused, true, high_contrast, vs);
+                        if hit.activated && !bp.focus.moved {
+                            if code == 0 {
+                                close_opts = true;
+                            } else if !close_opts && intent.is_none()
+                                && collection_d01_positive(ui, ready, hit.activated, card, r, clip)
+                            {
+                                intent = Some(code);
+                            }
                         }
+                    } else {
+                        zoo::paint_context_menu_row(&mp, r, label, false, false, high_contrast, vs);
                     }
                     my = r.bottom();
                     if div_after {
@@ -1001,6 +1020,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         Some(11) => {
                             edit = Some(Edit::Set(key, app, !member));
                             close_opts = true;
+                        }
+                        Some(12) if preview_ui_active(ui) => {
+                            let draft = bp.local_groups.shelf.as_ref().and_then(|s| s.title_rule(key))
+                                .map(|r| r.query().to_owned()).unwrap_or_default();
+                            bp.local_groups.rule_editor = Some(RuleEditor::new(owner, bp.page_focus_epoch, key));
+                            bp.local_groups.mode = Mode::Rules(key);
+                            bp.local_groups.draft = draft;
+                            bp.focus.pause_frame();
+                            bp.focus.current = Some(item(1, 0));
+                            bp.focus.by_pointer = false;
+                            bp.osk.reset_focus();
+                            ui.ctx().request_repaint();
                         }
                         Some(5) => {
                             bp.local_groups.mode = Mode::Rename(key);
@@ -1084,9 +1115,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             {
                 edit = Some(Edit::Delete(key));
             }
-        } else if matches!(mode, Mode::Rename(_)) || !draft.is_empty() || bp.library_search_open {
-            // Centered D01 collection name editor modal.
+        } else if matches!(mode, Mode::Rename(_) | Mode::Rules(_)) || !draft.is_empty() || bp.library_search_open {
+            let rule_mode = matches!(mode, Mode::Rules(_));
             let title_text = match mode {
+                Mode::Rules(key) => {
+                    let name = groups.iter().find(|g| g.0 == key).map_or("", |g| g.1.as_str());
+                    format!("{} · {} · {name}", t!("Local"), t!("Dynamic collections"))
+                }
                 Mode::Rename(key) => groups
                     .iter()
                     .find(|g| g.0 == key)
@@ -1099,13 +1134,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let card_w = super::steam_ui::modals::confirm_card_width(avail, vs);
             let btn_h = (zoo::BUTTON_HEIGHT_CSS * vs).max(super::paint::MIN_HIT_TARGET_PX);
             let field_h = (52.0 * vs).max(super::paint::MIN_HIT_TARGET_PX);
-            let card_h = (26.0 * vs * 2.0 + 42.0 * vs + field_h + 18.0 * vs + btn_h).min((avail.height() - 16.0 * vs).max(190.0 * vs));
+            let feedback_h = if rule_mode && !bp.library_search_open { 31.0 * vs } else { 0.0 };
+            let card_h = (26.0 * vs * 2.0 + 42.0 * vs + field_h + 18.0 * vs + btn_h + feedback_h)
+                .min((avail.height() - 16.0 * vs).max(190.0 * vs));
             let card = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
             let screen = ui.max_rect();
-            let edit_target = if let Mode::Rename(key) = mode { Some(key) } else { None };
+            let edit_target = match mode { Mode::Rename(key) | Mode::Rules(key) => Some(key), _ => None };
             let valid_target = edit_target.is_none_or(|key| groups.iter().any(|g| g.0 == key));
-            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,edit_target,valid_target,bp.local_groups.revision,draft.trim().is_empty(),"collection-editor")), card, screen, ui.clip_rect(), vs);
-            let active = ui.is_enabled() && !bp.library_search_open;
+            let ready_review = bp.local_groups.rule_editor.as_ref().and_then(|e| e.review_for(&draft));
+            let rule_status = bp.local_groups.rule_editor.as_ref().and_then(|e| e.error)
+                .or_else(|| (!valid_target).then(|| message(Error::Stale)));
+            let rule_preview = ready_review.map(|r| (r.members.len(), r.added, r.removed));
+            let shelf_generation = bp.local_groups.shelf.as_ref().map(Shelf::generation);
+            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,edit_target,valid_target,shelf_generation,draft.trim().is_empty(),rule_mode,rule_preview,"collection-editor")), card, screen, ui.clip_rect(), vs);
+            let active = ui.is_enabled() && !bp.library_search_open && (!rule_mode || preview_ui_active(ui));
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,!bp.library_search_open,1.0);
             let ready = entrance.confirmation_allowed();
             let pad_in = 28.0 * vs;
@@ -1136,7 +1178,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 &ui.painter().with_clip_rect(clip),
                 inner_field,
                 &bp.local_groups.draft,
-                t!("Collection name"),
+                if rule_mode { t!("Search") } else { t!("Collection name") },
                 ui::widgets::font_semibold(18.0 * vs),
                 &ft,
                 f.now,
@@ -1144,7 +1186,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 bp.osk.caret,
                 bp.osk.selected_all,
             );
-            let field_requested = !bp.library_search_open
+            let field_requested = !bp.library_search_open && (!rule_mode || active)
                 && collection_d01_positive(ui, ready, field_hit.activated, card, field_rect, clip.intersect(screen));
 
             let by = card.bottom() - 24.0 * vs - btn_h;
@@ -1153,7 +1195,33 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let cancel_r = Rect::from_min_size(pos2(card.left() + pad_in, by), vec2(btn_w, btn_h));
             let save_r = Rect::from_min_size(pos2(cancel_r.right() + btn_gap, by), vec2(btn_w, btn_h));
             let canceled;
-            if let Mode::Rename(key) = mode {
+            let mut rule_action = None;
+            if let Mode::Rules(key) = mode {
+                if feedback_h > 0.0 && field_rect.bottom() + 20.0 * vs <= by {
+                    let status = if let Some(e) = rule_status { e.to_owned() }
+                        else if let Some((count, added, removed)) = rule_preview { format!("{}: {count} (+{added} / −{removed})", t!("Games")) }
+                        else { t!("Filter rule: {rule}", rule = t!("Search")).to_owned() };
+                    let p = ui.painter().with_clip_rect(clip);
+                    super::paint::line(&p, pos2(field_rect.left(), field_rect.bottom() + 12.0 * vs),
+                        Align2::LEFT_CENTER, &status, ui::widgets::font(14.0 * vs), SpPalette::FIELD_LABEL, field_rect.width());
+                }
+                canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip,
+                    Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, active, vs).activated
+                    || chrome.dismissed_outside) && active;
+                let available = valid_target && active && TitleRule::new(&draft).is_ok();
+                let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip,
+                    Some(icons::CHECK), if rule_preview.is_some() { t!("Confirm") } else { t!("Continue") },
+                    zoo::ZooButtonState::PrimaryBlue, false, available, vs);
+                if canceled {
+                    bp.local_groups.cancel();
+                    bp.library_search_open = false;
+                    ui.ctx().request_repaint();
+                } else if available && !field_requested
+                    && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
+                {
+                    rule_action = Some(key);
+                }
+            } else if let Mode::Rename(key) = mode {
                 canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs).activated
                     || chrome.dismissed_outside) && !bp.library_search_open;
                 let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip, Some(icons::CHECK), t!("Save collection name"), zoo::ZooButtonState::PrimaryBlue, false, valid_target, vs);
@@ -1185,13 +1253,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             }
             // An outside/Cancel gesture wins over a simultaneous field or Save
             // hit. The field handoff and Save cannot both run in one drain.
-            if field_requested && !canceled && edit.is_none() {
+            if field_requested && !canceled && edit.is_none() && rule_action.is_none() {
+                if let Some(editor) = &mut bp.local_groups.rule_editor {
+                    editor.review = None;
+                    editor.error = None;
+                }
                 bp.osk.caret = draft.chars().count();
                 bp.library_search_open = true;
                 bp.osk.reset_focus();
                 ui.ctx().request_repaint();
             }
             drain_blocked_d01(&mut bp.focus, ready);
+            if let Some(key) = rule_action {
+                step_title_rule(bp, f, owner, key, ui.ctx().cumulative_frame_nr());
+                ui.ctx().request_repaint();
+            }
         }
 
         if let Some(edit) = edit {
@@ -1211,7 +1287,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             bp.local_groups.revision = local::revision();
                         } else {
                             let target = match mode {
-                                Mode::Rename(id) | Mode::Options(id) => Some(id),
+                                Mode::Rename(id) | Mode::Options(id) | Mode::Rules(id) => Some(id),
                                 Mode::Browse => shelf.groups().len().checked_sub(1).map(|i| shelf.id(i)),
                                 Mode::Delete(_) => removed.and_then(|i| neighbor_after_delete(i, shelf.groups().len())).map(|i| shelf.id(i)),
                             };
@@ -1227,7 +1303,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         bp.library_cache = None;
                     }
                     Err(e) => {
-                        if matches!(e, Error::Stale | Error::Account | Error::Storage) || bp.local_groups.deleting() {
+                        // On a simultaneous rename/recompute, show the actual
+                        // disk readback but retain the draft for a new explicit
+                        // Save. Do not retry on a new revision automatically.
+                        let refreshed = if e == Error::Stale && matches!(mode, Mode::Rename(_))
+                            && super::identity::viewer(&f.app.state) == Some(owner)
+                        { Shelf::load(owner).ok() } else { None };
+                        if let Some(fresh) = refreshed {
+                            bp.local_groups.shelf = Some(fresh);
+                            bp.local_groups.revision = local::revision();
+                            bp.library_cache = None;
+                        } else if matches!(e, Error::Stale | Error::Account | Error::Storage) || bp.local_groups.deleting() {
                             bp.local_groups.discard_editor();
                             bp.library_search_open = false;
                             bp.focus.current = Some(item(1, 0));
@@ -1367,7 +1453,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         bp.local_groups.revision = local::revision();
                     } else {
                         let target = match mode {
-                            Mode::Rename(id) | Mode::Options(id) => Some(id),
+                            Mode::Rename(id) | Mode::Options(id) | Mode::Rules(id) => Some(id),
                             // Shelf::apply appends the new collection.
                             Mode::Browse => shelf.groups().len().checked_sub(1).map(|i| shelf.id(i)),
                             Mode::Delete(_) => removed.and_then(|i| neighbor_after_delete(i, shelf.groups().len())).map(|i| shelf.id(i)),
@@ -1948,6 +2034,110 @@ fn create_candidates(f: &mut Frame, owner: SteamId) -> Option<Vec<CreateCandidat
 fn insert_create_candidate(rows: &mut std::collections::BTreeMap<AppId, Option<CreateCandidate>>, row: CreateCandidate) {
     // Ambiguous same-number rows cannot be committed as one inferred member.
     rows.entry(row.id).and_modify(|old| *old = None).or_insert(Some(row));
+}
+
+#[derive(Debug)]
+struct RuleReview {
+    generation: u64,
+    rule: TitleRule,
+    members: BTreeSet<AppId>,
+    matched_rows: Vec<CreateCandidate>,
+    added: usize,
+    removed: usize,
+}
+
+struct RuleEditor {
+    owner: SteamId,
+    page_epoch: u64,
+    key: u64,
+    review: Option<RuleReview>,
+    attempted_frame: Option<u64>,
+    error: Option<&'static str>,
+}
+
+impl RuleEditor {
+    fn new(owner: SteamId, page_epoch: u64, key: u64) -> Self {
+        Self { owner, page_epoch, key, review: None, attempted_frame: None, error: None }
+    }
+
+    fn bound(&self, owner: SteamId, page_epoch: u64, key: u64) -> bool {
+        owner != 0 && self.owner == owner && self.page_epoch == page_epoch && self.key == key
+    }
+
+    fn review_for(&self, draft: &str) -> Option<&RuleReview> {
+        self.review.as_ref().filter(|review| TitleRule::new(draft).as_ref() == Ok(&review.rule))
+    }
+
+    fn accepts_frame(&mut self, frame: u64) -> bool {
+        if self.attempted_frame == Some(frame) { return false; }
+        self.attempted_frame = Some(frame);
+        true
+    }
+}
+
+fn step_title_rule(bp: &mut BigPicture, f: &mut Frame, owner: SteamId, key: u64, frame: u64) {
+    let Some(mut editor) = bp.local_groups.rule_editor.take() else { return; };
+    if !editor.bound(owner, bp.page_focus_epoch, key) || f.app.demo
+        || super::identity::viewer(&f.app.state) != Some(owner) {
+        bp.local_groups.cancel();
+        return;
+    }
+    if !editor.accepts_frame(frame) {
+        bp.local_groups.rule_editor = Some(editor);
+        return;
+    }
+    let outcome = (|| {
+        let rule = TitleRule::new(&bp.local_groups.draft)?;
+        let mut fresh = Shelf::load(owner)?;
+        if bp.local_groups.shelf.as_ref() != Some(&fresh) {
+            bp.local_groups.shelf = Some(fresh);
+            bp.local_groups.revision = local::revision();
+            bp.library_cache = None;
+            return Err(Error::Stale);
+        }
+        let index = (0..fresh.groups().len()).find(|&i| fresh.id(i) == key).ok_or(Error::Stale)?;
+        let catalog = create_candidates(f, owner).ok_or(Error::Stale)?;
+        let members = rule.project(catalog.iter().map(|row| (row.id, row.title.as_str())))?;
+        let matched_rows: Vec<_> = catalog.into_iter().filter(|row| members.contains(&row.id)).collect();
+        let generation = fresh.generation();
+        if let Some(review) = editor.review.take().filter(|r| r.rule == rule) {
+            if review.generation != generation || review.members != members || review.matched_rows != matched_rows {
+                return Err(Error::Stale);
+            }
+            if super::identity::viewer(&f.app.state) != Some(owner) { return Err(Error::Account); }
+            let receipt = fresh.recompute_title_rule(owner, generation, key, rule, members)?;
+            bp.local_groups.shelf = Some(fresh);
+            bp.local_groups.revision = local::revision();
+            bp.library_cache = None;
+            Ok(Some(receipt))
+        } else {
+            let current = &fresh.groups()[index].games;
+            let added = members.difference(current).count();
+            let removed = current.difference(&members).count();
+            editor.review = Some(RuleReview { generation, rule, members, matched_rows, added, removed });
+            Ok(None)
+        }
+    })();
+    match outcome {
+        Ok(Some(receipt)) => {
+            bp.local_groups.cancel();
+            bp.library_search_open = false;
+            bp.osk.reset_focus();
+            f.actions.push(Action::Toast(format!("{} · {}: {}", t!("Local"), t!("Games"), receipt.members)));
+        }
+        Ok(None) => {
+            editor.error = None;
+            // The preview and write require two different input frames.
+            bp.local_groups.rule_editor = Some(editor);
+            bp.focus.pause_frame();
+        }
+        Err(error) => {
+            editor.review = None;
+            editor.error = Some(if error == Error::Limit { t!("Unavailable") } else { message(error) });
+            bp.local_groups.rule_editor = Some(editor);
+            bp.focus.pause_frame();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2774,6 +2964,26 @@ mod tests {
         vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         }]
+    }
+
+    #[test]
+    fn w11_local_rule_preview_is_bound_and_confirm_needs_a_new_frame() {
+        let mut editor = RuleEditor::new(41, 3, 70);
+        assert!(editor.bound(41, 3, 70));
+        assert!(!editor.bound(42, 3, 70));
+        assert!(!editor.bound(41, 4, 70));
+        assert!(!editor.bound(41, 3, 71));
+        assert!(editor.accepts_frame(8));
+        editor.review = Some(RuleReview { generation: 4, rule: TitleRule::new("Cat").unwrap(),
+            members: BTreeSet::new(), matched_rows: Vec::new(), added: 0, removed: 0 });
+        assert!(editor.review_for(" Cat ").is_some());
+        assert!(editor.review_for("Dog").is_none());
+        assert!(!editor.accepts_frame(8));
+        assert!(editor.accepts_frame(9));
+        let mut local = Local { mode: Mode::Rules(70), rule_editor: Some(editor), ..Local::default() };
+        assert!(local.cancel());
+        assert!(local.rule_editor.is_none());
+        assert_eq!(local.reveal_group, Some(70));
     }
 
     #[test]
