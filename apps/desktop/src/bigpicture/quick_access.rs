@@ -7107,7 +7107,7 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
         let mut paint_frame = |preferred: Option<Id>, pressed: bool, active: bool, events: Vec<egui::Event>| {
             if preferred.is_some() { focus.current = preferred; }
             let mut nav = None;
-            let _ = ctx.run_ui(egui::RawInput { events, focused: true, screen_rect: Some(full), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { events, focused: true, screen_rect: Some(full), ..Default::default() }, |ui| {
                 let body = clipped_child(ui, clip, clip);
                 focus.begin(&body, None, pressed);
                 let mut rows = DrawerRows {
@@ -7119,6 +7119,7 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
                 assert!(!rows.focus.exists(qa_id("help-chord-0")));
                 assert!((rows.y - y - style.px(342.0)).abs() < 0.01);
             });
+            out.textures_delta.clear();
             nav
         };
         assert_eq!(paint_frame(None, false, true, vec![]), None);
@@ -7193,7 +7194,7 @@ fn w07_qam_help_report_is_editable_and_preview_cannot_change_draft() {
     let mut state = SectionState::default();
     let close = HelpSupport::SignIn;
     let frame = |state: &mut SectionState, visit: &mut HelpVisit, pressed, events| {
-        let _ = ctx.run_ui(egui::RawInput { events, focused: true, screen_rect: Some(bounds), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events, focused: true, screen_rect: Some(bounds), ..Default::default() }, |ui| {
             let child = clipped_child(ui, bounds, bounds);
             state.focus.begin(&child, None, pressed);
             let mut rows = DrawerRows {
@@ -7203,6 +7204,7 @@ fn w07_qam_help_report_is_editable_and_preview_cannot_change_draft() {
             let HelpVisit::Report { draft, preview } = visit else { panic!("missing report"); };
             help_draft_field(&mut rows, draft, *preview);
         });
+        out.textures_delta.clear();
     };
     apply_help_nav(&mut visit, &mut state, HelpNav::Enter(HelpEntry::Report), close);
     frame(&mut state, &mut visit, false, vec![]);

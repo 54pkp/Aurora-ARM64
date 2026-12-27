@@ -4193,7 +4193,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
                 assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll,
                     viewport, scale, scale, 1.0, 0.0, true, &model), (None, false));
@@ -4209,6 +4209,7 @@ mod tests {
                 assert!((cancel.top() - desktop.bottom() - 2.0 * scale).abs() < 0.01);
                 assert!(viewport.contains_rect(cancel));
             });
+            out.textures_delta.clear();
         }
     }
 

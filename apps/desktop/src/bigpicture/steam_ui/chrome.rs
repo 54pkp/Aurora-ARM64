@@ -1790,11 +1790,12 @@ mod tests {
                     assert_eq!(bp.page(), home);
                     if !tap { bp.focus.current = Some(link.id()); }
                     let run = |bp: &mut BigPicture, events, activate| {
-                        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                             bp.focus.begin(ui, None, activate);
                             let group = resolve_header_group(bp, ui, &home, false);
                             draw_home_status_links(bp, ui, &layout, group, 1.0);
                         });
+                        out.textures_delta.clear();
                     };
                     run(&mut bp, vec![], false);
                     if tap {
@@ -1840,7 +1841,7 @@ mod tests {
                 bp.focus.current = Some(link.id());
                 let pos = cell.center();
                 for pressed in [true, false] {
-                    ctx.run_ui(egui::RawInput {
+                    let mut out = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), events: vec![
                             egui::Event::PointerMoved(pos),
                             egui::Event::PointerButton {pos, button: egui::PointerButton::Primary,
@@ -1850,6 +1851,7 @@ mod tests {
                         bp.focus.begin(ui, None, true);
                         assert!(draw_home_status_links(&mut bp, ui, &layout, group, 1.0).is_none());
                     });
+                    out.textures_delta.clear();
                 }
                 assert!(ctx.read_response(link.id()).is_none());
                 assert_eq!(bp.page(), home);
@@ -1894,9 +1896,10 @@ mod tests {
             (HeaderDownload::Indeterminate, false),
             (HeaderDownload::Measured { fraction: 0.0, label: "0%" }, true),
         ] {
-            let out = ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 paint_download_capsule(ui.painter(), rect, progress, false, 1.42);
             });
+            out.textures_delta.clear();
             let shapes = collect_shapes(&out.shapes);
             assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(_))));
             assert_eq!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(text)

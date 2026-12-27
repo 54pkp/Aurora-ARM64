@@ -8258,9 +8258,11 @@ mod tests {
                 (false, true, HomeAction::SelectTab(HomeTab::WhatsNew)),
             ] {
                 let mut action = None;
+                let mut frame_clip = Rect::NOTHING;
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                     |ui| {
+                        frame_clip = ui.clip_rect();
                         bp.focus.current = Some(id);
                         bp.focus.begin(ui, None, true);
                         (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
@@ -8272,8 +8274,31 @@ mod tests {
                 );
                 out.textures_delta.clear();
                 assert_eq!(action, Some(expected));
+                // The painter and D-pad retain the full banner bounds; the
+                // pointer target must be clipped to the accessible viewport.
+                assert_eq!(bp.focus.current, Some(id));
+                let (banner, place) = bp.focus.focused().expect("native recommended discovery bounds");
+                assert_eq!(place, Place::Page);
+                assert!((banner.height() - 150.0 * scale).abs() <= 1.0,
+                    "full banner {banner:?} scale={scale}");
+                let expected_hit = banner.intersect(frame_clip);
+                assert!(expected_hit.is_positive());
                 let response = ctx.read_response(id).expect("native recommended discovery button");
-                assert!((response.rect.height() - 150.0 * scale).abs() <= 1.0);
+                for (actual, expected) in [
+                    (response.rect.left(), expected_hit.left()), (response.rect.right(), expected_hit.right()),
+                    (response.rect.top(), expected_hit.top()), (response.rect.bottom(), expected_hit.bottom()),
+                ] {
+                    assert!((actual - expected).abs() <= 1.0,
+                        "visible hit {:?} expected {expected_hit:?} scale={scale}", response.rect);
+                }
+                let right_panel = Rect::from_min_max(
+                    pos2(banner.left() + banner.width() * 0.55, banner.top()), banner.max);
+                assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
+                    matches!(shape, Shape::Rect(r) if r.fill == Color32::from_rgb(56, 100, 131)
+                        && (r.rect.height() - 150.0 * scale).abs() <= 1.0
+                        && (r.rect.left() - right_panel.left()).abs() <= 1.0
+                        && (r.rect.top() - right_panel.top()).abs() <= 1.0)),
+                    "actual blue banner painter geometry scale={scale}");
             }
         }
 
