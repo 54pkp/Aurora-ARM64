@@ -1130,7 +1130,7 @@ impl Album {
         let meta = file.metadata().ok()?;
         if resolve_validated_clip_path(root, name, &meta)?.as_path() != path
             || !local::media_manager::clip_has_media_payload(&mut file) { return None; }
-        let duration = local::media_manager::clip_trim_limit_secs(&mut file);
+        let duration = Some(local::media_manager::clip_trim_limit_secs(&mut file).filter(|secs|*secs>0)?);
         let modified = match ts {
             Some(ts) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(ts))?,
             None => meta.modified().ok()?,
@@ -1766,17 +1766,24 @@ fn can_choose_shared_source(game: AppId) -> bool {
 fn steam_media_empty_message(
     tab: MediaTab, loading: bool, failed: bool, error: Option<ShotError>,
 ) -> &'static str {
-    if failed {
-        t!("Unable to load local screenshots")
-    } else if error.is_some() {
-        t!("This screenshot file is missing or unreadable.")
-    } else if loading {
+    if loading {
         t!("Loading…")
-    } else if tab == MediaTab::All {
-        t!("No screenshots yet")
+    } else if failed {
+        t!("Unavailable")
+    } else if error.is_some() {
+        if tab==MediaTab::Clips {t!("This video can't be played")}
+        else {t!("This screenshot file is missing or unreadable.")}
     } else {
-        t!("No results")
+        match tab {
+            MediaTab::All=>t!("No items here"),
+            MediaTab::Screenshots=>t!("No screenshots yet"),
+            MediaTab::Clips=>t!("No results"),
+        }
     }
+}
+
+fn media_retry_enabled(browse:bool,same:bool,pending:bool,failed:bool,error:Option<ShotError>)->bool{
+    browse && same && !pending && (failed||error.is_some())
 }
 
 fn steam_grid_scroll(offset: f32, viewport: f32, content: f32, manual: f32, reveal: Option<(f32, f32)>) -> f32 {
@@ -1911,6 +1918,7 @@ impl ConfirmState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TrimModalState {
     source_path: PathBuf,
+    source_stamp: Option<recording::TrimSourceStamp>,
     label: String,
     size_bytes: u64,
     total_duration_secs: u32,
@@ -1935,6 +1943,7 @@ impl TrimModalState {
         let max_end = total_duration_secs.max(1);
         Some(Self {
             source_path,
+            source_stamp: None,
             label,
             size_bytes,
             total_duration_secs: max_end,
@@ -1947,6 +1956,27 @@ impl TrimModalState {
         })
     }
 
+    fn open_bound(source_path:PathBuf,label:String,size_bytes:u64,total_duration_secs:u32,
+        return_focus:Id,expected_visible:FileStamp)->Option<Self>
+    {
+        let mut state=Self::open(source_path,label,size_bytes,total_duration_secs,return_focus)?;
+        let visible=||std::fs::symlink_metadata(&state.source_path).ok()
+            .and_then(|meta|entry_stamp(state.source_path.file_name()?,&meta));
+        if visible()!=Some(expected_visible){return None;}
+        let bound=recording::TrimSourceStamp::read(&state.source_path).ok()?;
+        if visible()!=Some(expected_visible)||recording::TrimSourceStamp::read(&state.source_path).ok()!=Some(bound){
+            return None;
+        }
+        state.source_stamp=Some(bound);
+        Some(state)
+    }
+
+    fn review_key(&self)->Option<TrimReviewKey> {
+        if !self.can_export(){return None;}
+        Some(TrimReviewKey{source:self.source_path.clone(),stamp:self.source_stamp?,
+            range:self.range,total:self.total_duration_secs})
+    }
+
     fn step_start(&mut self, delta_secs: i32) {
         let max_start = self.range.end_secs.saturating_sub(1);
         let next = if delta_secs < 0 {
@@ -1954,7 +1984,8 @@ impl TrimModalState {
         } else {
             self.range.start_secs.saturating_add(delta_secs as u32)
         };
-        self.range.start_secs = next.min(max_start);
+        let next=next.min(max_start);
+        if next!=self.range.start_secs {self.range.start_secs=next;self.reviewed=false;}
     }
 
     fn step_end(&mut self, delta_secs: i32) {
@@ -1965,13 +1996,129 @@ impl TrimModalState {
         } else {
             self.range.end_secs.saturating_add(delta_secs as u32)
         };
-        self.range.end_secs = next.clamp(min_end, max_end);
+        let next=next.clamp(min_end,max_end);
+        if next!=self.range.end_secs {self.range.end_secs=next;self.reviewed=false;}
     }
 
     fn can_export(&self) -> bool {
         ClipTrimRange::checked(i64::from(self.range.start_secs), i64::from(self.range.end_secs),
             self.total_duration_secs).is_some()
     }
+}
+
+
+// A review is tied to the exact selected source AND complete interval.
+// Neither a cached cover image nor a successful decode on an earlier range is
+// accepted as the current review. No persistent thumbnail cache is used here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrimReviewKey {
+    source: PathBuf,
+    stamp: recording::TrimSourceStamp,
+    range: ClipTrimRange,
+    total: u32,
+}
+impl TrimReviewKey {
+    fn current(&self) -> bool {
+        recording::TrimSourceStamp::read(&self.source).ok() == Some(self.stamp)
+            && ClipTrimRange::checked(i64::from(self.range.start_secs),
+                i64::from(self.range.end_secs), self.total).is_some()
+    }
+    fn points_ms(&self) -> (u64,u64) {
+        // End is exclusive. Preview the last interior point, never request a
+        // frame at EOF then silently substitute a frame from the beginning.
+        (u64::from(self.range.start_secs)*1000,
+         u64::from(self.range.end_secs)*1000 - 100)
+    }
+}
+
+static TRIM_PREVIEW_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn seek_seconds(ms:u64)->String { format!("{}.{:03}", ms/1000,ms%1000) }
+
+fn pinned_trim_source(key:&TrimReviewKey) -> Result<File,&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    if !key.current() { return Err(t!("Clip source changed before export")); }
+    let opened=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
+        .open(&key.source).map_err(|_| t!("Clip source changed before export"))?;
+    let a=opened.metadata().map_err(|_|t!("Clip source changed before export"))?;
+    let b=std::fs::symlink_metadata(&key.source).map_err(|_|t!("Clip source changed before export"))?;
+    let stamp=|m:&std::fs::Metadata|(m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+    if !a.is_file() || stamp(&a)!=stamp(&b) || !key.current() {
+        return Err(t!("Clip source changed before export"));
+    }
+    Ok(opened)
+}
+
+fn trim_seek_command(ffmpeg:&Path, source:File, point_ms:u64, out:File) -> std::process::Command {
+    use std::process::Stdio;
+    let mut cmd=recording::media_command(ffmpeg);
+    // The descriptor, not an untrusted/replaced pathname, is the sole input.
+    // FFmpeg's accurate seek on transcoding decodes to the requested timestamp.
+    // No audio decoding/output, playback, external protocol or first-frame fallback.
+    cmd.args(["-nostdin","-hide_banner","-loglevel","error","-xerror","-protocol_whitelist","file",
+        "-format_whitelist","mov,mp4,m4a,3gp,3g2,mj2,matroska,webm","-ss",&seek_seconds(point_ms),
+        "-accurate_seek","-i","/proc/self/fd/0","-map","0:v:0","-an","-sn","-dn","-frames:v","1",
+        "-vf","scale=480:270:force_original_aspect_ratio=decrease","-c:v","mjpeg",
+        "-q:v","4","-fs","2097152","-f","image2pipe","pipe:1"])
+        .stdin(source).stdout(out).stderr(Stdio::null());
+    cmd
+}
+
+fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, point_ms:u64, cancel:&AtomicBool)
+    -> Result<egui::ColorImage,&'static str>
+{
+    use std::io::{Seek,SeekFrom};
+    if cancel.load(Ordering::Acquire) { return Err(t!("This video can't be played")); }
+    let mut source=pinned_trim_source(key)?;
+    if local::media_manager::clip_trim_limit_secs(&mut source)!=Some(key.total)
+        || source.seek(SeekFrom::Start(0)).is_err()
+    {return Err(t!("Clip source changed before export"));}
+    let mut output=tempfile::tempfile().map_err(|_|t!("This video can't be played"))?;
+    let writer=output.try_clone().map_err(|_|t!("This video can't be played"))?;
+    let mut child=ClipChild::spawn(trim_seek_command(ffmpeg,source,point_ms,writer))
+        .map_err(|_|t!("This video can't be played"))?;
+    let deadline=std::time::Instant::now()+Duration::from_secs(5);
+    let status=loop {
+        if cancel.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
+            let _=child.finish(); return Err(t!("This video can't be played"));
+        }
+        match child.exited() {
+            Ok(true)=>break child.finish().map_err(|_|t!("This video can't be played"))?,
+            Ok(false)=>std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => return Err(t!("This video can't be played")),
+        }
+    };
+    if cancel.load(Ordering::Acquire) || !key.current() { return Err(t!("Clip source changed before export")); }
+    let len=output.metadata().map_err(|_|t!("This video can't be played"))?.len();
+    if !status.success() || len==0 || len>2<<20 || output.seek(SeekFrom::Start(0)).is_err() {
+        return Err(t!("This video can't be played"));
+    }
+    let image=Screenshots::decode_file(output,Some((480,270))).map_err(|_|t!("This video can't be played"))?;
+    if !key.current() || cancel.load(Ordering::Acquire) { return Err(t!("Clip source changed before export")); }
+    Ok(image)
+}
+
+type TrimFrames = (egui::ColorImage,egui::ColorImage);
+struct PendingTrimReview {
+    key:TrimReviewKey,
+    cancel:Arc<AtomicBool>,
+    receiver:oneshot::Receiver<Result<TrimFrames,&'static str>>,
+}
+impl Drop for PendingTrimReview {
+    fn drop(&mut self) { self.cancel.store(true,Ordering::Release); }
+}
+enum TrimReview {
+    Pending(PendingTrimReview),
+    Ready { key:TrimReviewKey, start:egui::TextureHandle, end:egui::TextureHandle },
+    Failed { key:TrimReviewKey, message:&'static str },
+}
+impl TrimReview {
+    fn key(&self)->&TrimReviewKey {
+        match self { Self::Pending(p)=>&p.key, Self::Ready{key,..}|Self::Failed{key,..}=>key }
+    }
+}
+fn exact_review_ready(review:Option<&TrimReview>, key:&TrimReviewKey)->bool {
+    matches!(review,Some(TrimReview::Ready{key:actual,..}) if actual==key) && key.current()
 }
 
 struct TrimCompletion {
@@ -1988,7 +2135,16 @@ impl TrimCompletion {
         {
             return Err(t!("Could not publish clip without overwriting media"));
         }
-        self.before.checked_output(&self.source, &self.output)
+        let path=self.before.checked_output(&self.source,&self.output)?;
+        let mut file=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
+            .open(&path).map_err(|_|t!("This video can't be played"))?;
+        if !local::media_manager::clip_has_media_payload(&mut file)
+            || local::media_manager::clip_trim_limit_secs(&mut file).is_none_or(|secs|secs==0)
+            || recording::TrimSourceStamp::read(&path)?!=self.published
+        {return Err(t!("This video can't be played"));}
+        // The checked exporter has already decoded a true video frame from
+        // this exact published file; the stamp keeps that receipt attached.
+        self.before.checked_output(&self.source,&path)
     }
 }
 
@@ -2219,6 +2375,9 @@ pub(in crate::bigpicture) struct Gallery {
     pending_focus: Option<Id>,
     confirm: Option<ConfirmState>,
     trim: Option<TrimModalState>,
+    trim_review: Option<TrimReview>,
+    recording_seen: std::collections::HashSet<(u64,u32,u64,u64)>,
+    recording_receipts_seeded: bool,
     filter_dropdown_open: bool,
     pending_focus_clip: Option<PathBuf>,
     focus_after_delete: bool,
@@ -2338,6 +2497,8 @@ fn confirm_ok_id(kind: ConfirmKind) -> Id {
 fn trim_cancel_id() -> Id {
     Id::unique("media-trim-cancel")
 }
+
+fn trim_retry_id()->Id{Id::unique("media-trim-retry")}
 
 fn trim_export_id() -> Id {
     Id::unique("media-trim-export")
@@ -2583,6 +2744,7 @@ impl Gallery {
             return true;
         }
         if let Some(trim) = self.trim.take() {
+            self.trim_review=None;
             self.step = 0;
             self.page_step = 0;
             self.select_index = None;
@@ -2686,6 +2848,7 @@ impl Gallery {
 
     fn begin_trim(&mut self, focus: &mut super::super::focus::Focus, state: TrimModalState) {
         self.trim = Some(state);
+        self.trim_review=None;
         self.step = 0;
         self.page_step = 0;
         self.select_index = None;
@@ -2698,9 +2861,96 @@ impl Gallery {
         self.step = 0;
         self.page_step = 0;
         self.select_index = None;
+        self.trim_review=None;
         let target = self.trim.take().map_or_else(shot_focus_id, |t| t.return_focus);
         self.pending_focus = Some(target);
         restore_focus(focus, target);
+    }
+
+
+    fn poll_trim_review(&mut self, app:&SteamApp, ctx:&egui::Context) {
+        let Some(key)=self.trim.as_ref().and_then(TrimModalState::review_key) else {
+            self.trim_review=None;return;
+        };
+        if !key.current() {
+            self.trim_review=Some(TrimReview::Failed{key,message:t!("Clip source changed before export")});
+            if let Some(trim)=self.trim.as_mut(){trim.reviewed=false;}
+            return;
+        }
+        if self.trim_review.as_ref().is_some_and(|r| r.key()!=&key) {
+            self.trim_review=None; // cancel owned old seek child/receiver
+            if let Some(trim)=self.trim.as_mut(){trim.reviewed=false;}
+        }
+        if let Some(TrimReview::Pending(pending))=self.trim_review.as_mut() {
+            let outcome=match pending.receiver.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty)=>return,
+                Ok(v)=>v,
+                Err(oneshot::error::TryRecvError::Closed)=>Err(t!("This video can't be played")),
+            };
+            self.trim_review=Some(match outcome {
+                Ok((a,b)) if key.current()=>TrimReview::Ready{key,
+                    start:ctx.load_texture("trim-start-frame",a,egui::TextureOptions::LINEAR),
+                    end:ctx.load_texture("trim-end-frame",b,egui::TextureOptions::LINEAR)},
+                Ok(_)=>TrimReview::Failed{key,message:t!("Clip source changed before export")},
+                Err(message)=>TrimReview::Failed{key,message},
+            });
+            ctx.request_repaint();return;
+        }
+        if self.trim_review.is_some() { return; }
+        let Some(lease)=PlayerLease::take(&TRIM_PREVIEW_BUSY) else {
+            ctx.request_repaint_after(Duration::from_millis(75));return;
+        };
+        let cancel=Arc::new(AtomicBool::new(false));
+        let worker_cancel=Arc::clone(&cancel);
+        let worker_key=key.clone();
+        let wake=ctx.clone();
+        let (tx,receiver)=oneshot::channel();
+        self.trim_review=Some(TrimReview::Pending(PendingTrimReview{key,cancel,receiver}));
+        app._rt.spawn_blocking(move||{
+            let result=(||{
+                if worker_cancel.load(Ordering::Acquire) || tx.is_closed() {
+                    return Err(t!("This video can't be played"));
+                }
+                let ffmpeg=recording::ffmpeg_binary().ok_or(t!("Clip export requires ffmpeg"))?;
+                let (start,end)=worker_key.points_ms();
+                let a=seek_trim_frame(&worker_key,&ffmpeg,start,&worker_cancel)?;
+                if tx.is_closed() {return Err(t!("This video can't be played"));}
+                let b=seek_trim_frame(&worker_key,&ffmpeg,end,&worker_cancel)?;
+                Ok((a,b))
+            })();
+            drop(lease);
+            if !worker_cancel.load(Ordering::Acquire) {let _=tx.send(result);}
+            wake.request_repaint();
+        });
+    }
+
+    fn observe_recording_receipts(&mut self, owner:u64, game:AppId, receipts:&[recording::RecordingSaveReceipt]) {
+        if self.shared || self.scope.as_ref().is_none_or(|(a,g,_)|*a!=owner||*g!=game) {
+            return;
+        }
+        // The manager's non-consuming history is bounded. Mirror the keys only
+        // while present, never pop global FIFO, never toast another feature's job.
+        let mut current=std::collections::HashSet::new();
+        for receipt in receipts {
+            let Some(scope)=receipt.scope.as_ref() else {continue;};
+            if scope.account!=owner || scope.app_id==0 || scope.session==0
+                || (game!=0 && game!=scope.app_id) || receipt.requested_app_id!=Some(scope.app_id)
+            {continue;}
+            let key=(scope.account,scope.app_id,scope.session,receipt.job_id);
+            if !current.insert(key){continue;}
+            if (!self.recording_receipts_seeded&&self.album.is_none()&&self.pending.is_none())
+                ||self.recording_seen.contains(&key){continue;}
+            if let Ok(path)=&receipt.result
+                && receipt.expected_path.as_ref()==Some(path)
+                && path.file_name().and_then(|n|local::media_manager::recording_in_scope(n,Some(scope.app_id))).is_some()
+            {
+                // Scope may have ended; refresh only the matching album. Never
+                // move focus because another caller's job id completed.
+                self.refresh=true;
+            }
+        }
+        self.recording_seen=current;
+        self.recording_receipts_seeded=true;
     }
 
     fn clip_saved(&mut self, path: PathBuf, game: AppId) {
@@ -2798,6 +3048,7 @@ impl Gallery {
         self.pending_focus = None;
         self.confirm = None;
         self.trim = None;
+        self.trim_review=None;
         self.pending_focus_clip = None;
         self.pending_trim_stamp = None;
         self.pending_clip_op = None;
@@ -2812,6 +3063,7 @@ impl Gallery {
                     || id == confirm_ok_id(ConfirmKind::Share)
                     || id == trim_cancel_id()
                     || id == trim_export_id()
+                    || id == trim_retry_id()
                     || id == trim_start_dec_id()
                     || id == trim_start_inc_id()
                     || id == trim_end_dec_id()
@@ -2872,6 +3124,7 @@ impl Gallery {
             self.tab = next_tab;
             self.confirm = None;
             self.trim = None;
+        self.trim_review=None;
             self.fullscreen = false;
             self.cloud_fullscreen = None;
             self.texture = None;
@@ -2883,6 +3136,7 @@ impl Gallery {
             self.sort = self.sort.next();
             self.confirm = None;
             self.trim = None;
+        self.trim_review=None;
             sort_changed = true;
         }
         if tab_changed || sort_changed {
@@ -3097,27 +3351,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         }
     }
 
-    // Poll async RecordingManager background save completions (triggered from QAM,
-    // overlay, or Media Gallery) so newly finalized clips appear immediately.
-    let (completed_save, rec_is_saving) = {
-        let mut mgr = RecordingManager::global()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        (mgr.take_completed_save(), mgr.is_saving())
-    };
-    if let Some(outcome) = completed_save {
-        match outcome {
-            Ok(path) => {
-                bp.media.clip_saved(path, id);
-                f.app.toast(f.now, t!("Clip saved locally"), "");
-            }
-            Err(err_msg) => {
-                f.app.toast(f.now, err_msg, "");
-            }
+    // Root owns the global FIFO and terminal toast. Read, never consume, the
+    // current account's job receipts so another page can also observe its own.
+    if same && !bp.media.shared {
+        let owner=f.app.state.steam_id;
+        if let Ok(mgr)=RecordingManager::global().try_lock() {
+            let receipts=mgr.completed_save_receipts_for_account(owner);
+            bp.media.observe_recording_receipts(owner,id,&receipts);
+            if mgr.is_saving(){ui.ctx().request_repaint_after(Duration::from_millis(200));}
         }
-        ui.ctx().request_repaint();
-    } else if rec_is_saving {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
     }
 
     // Restore the initiating control for either skin. An intentional B must not show an
@@ -3303,196 +3545,171 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         }
     }
 
-    // Gamepad-operable local clip trimmer modal: Cancel is always default-focused.
+
+    // Gamepad/touch trim review: decoded frames at both bound endpoints,
+    // independent cancellation, no export until a previous frame reviewed them.
     if bp.media.trim.is_some() {
-        bp.media.step = 0;
-        bp.media.page_step = 0;
-        bp.media.select_index = None;
+        bp.media.step=0; bp.media.page_step=0; bp.media.select_index=None;
         if !same {
-            bp.media.cancel_trim(&mut bp.focus);
-            ui.ctx().request_repaint();
+            bp.media.cancel_trim(&mut bp.focus);ui.ctx().request_repaint();
         } else {
-            let (ready, label, size_bytes, total_duration_secs, range) = {
-                let trim = bp.media.trim.as_mut().unwrap();
-                let ready = trim.reviewed;
-                trim.reviewed = true;
-                (
-                    ready,
-                    trim.label.as_str(),
-                    trim.size_bytes,
-                    trim.total_duration_secs,
-                    trim.range,
-                )
+            bp.media.poll_trim_review(f.app,ui.ctx());
+            let (label,size,total,range,key,reviewed)={
+                let trim=bp.media.trim.as_ref().unwrap();
+                (trim.label.clone(),trim.size_bytes,trim.total_duration_secs,trim.range,trim.review_key(),trim.reviewed)
             };
-            let s = f.s.min(area.height() / 520.0).min(area.width() / 540.0).max(0.1);
-            let card_w = area.width().min(if steam_skin { 680.0 * s } else { 760.0 * s });
-            let card_h = area.height().min(500.0 * s);
-            let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
-            let mut trim_dismissed = false;
+            let matching=key.as_ref().is_some_and(|k|exact_review_ready(bp.media.trim_review.as_ref(),k));
+            let s=f.s.min(area.height()/650.0).min(area.width()/700.0).max(0.1);
+            let card_w=area.width().min(700.0*s);
+            let card_h=area.height().min(650.0*s+(44.0-48.0*s).max(0.0)*4.0);
+            let card=Rect::from_center_size(area.center(),vec2(card_w,card_h));
+            let mut dismissed=false;
             if steam_skin {
-                ui.painter().rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
-                let chrome = super::super::steam_ui::primitives::sp_modal_dialog_shell(ui, area, card, 1.0, s);
-                trim_dismissed = chrome.dismissed_outside;
+                ui.painter().rect_filled(area,egui::CornerRadius::ZERO,Color32::from_rgba_unmultiplied(0,0,0,115));
+                dismissed=super::super::steam_ui::primitives::sp_modal_dialog_shell(ui,area,card,1.0,s).dismissed_outside;
             }
-            let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+            let clip=card.intersect(area).intersect(ui.clip_rect());
+            let p=ui.painter().with_clip_rect(clip);
             if !steam_skin {
-                p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
-                p.rect_stroke(
-                    card,
-                    paint::radius(16.0 * s),
-                    egui::Stroke::new(1.5 * s, f.t.border),
-                    egui::StrokeKind::Inside,
-                );
+                p.rect_filled(card,paint::radius(16.0*s),f.t.surface);
+                p.rect_stroke(card,paint::radius(16.0*s),egui::Stroke::new(1.5*s,f.t.border),egui::StrokeKind::Inside);
             }
-            let inner = card.shrink2(vec2(26.0 * s, 22.0 * s));
-            let mut y = inner.top();
-            let title_col = if steam_skin { super::super::steam_skin::SpPalette::HIGH_EMPHASIS } else { f.t.text };
-            let accent_col = if steam_skin { super::super::steam_skin::SpPalette::BLUE_8 } else { f.t.accent };
-            let dim_col = if steam_skin { super::super::steam_skin::SpPalette::GREYNEUTRAL_11 } else { f.t.text_dim };
-
-            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, t!("Trim clip"), w::font_bold(24.0 * s), title_col, inner.width());
-            y += 32.0 * s;
-            let meta_line = cached_media_caption(ui, "sp-media-trim-caption",
-                Id::unique(("trim", label, range.start_secs, range.end_secs, total_duration_secs, size_bytes, i18n::language() as u8)), || format!(
-                "{label} · {} / {} · {}",
-                recording::format_duration_secs(range.duration_secs()),
-                recording::format_duration_secs(total_duration_secs),
-                recording::format_size_bytes(size_bytes),
-            ));
-            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &meta_line, w::font_semibold(16.0 * s), accent_col, inner.width());
-            y += 28.0 * s;
-
-            let btn_h = (48.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
-            let row_gap = (10.0 * s).max(6.0);
-            let step_w = (108.0 * s).min(inner.width() * 0.24).max(76.0);
-            let val_w = (96.0 * s).min(inner.width() * 0.22).max(64.0);
-            let label_w = (inner.width() - step_w * 2.0 - val_w - 24.0 * s).max(40.0);
-
-            let step_row = |bp: &mut BigPicture, row_y: f32, row_label: &str, secs: u32, dec_id: Id, inc_id: Id| -> i32 {
-                paint::line(
-                    &p,
-                    pos2(inner.left(), row_y + btn_h * 0.5),
-                    Align2::LEFT_CENTER,
-                    row_label,
-                    w::font_semibold(17.0 * s),
-                    title_col,
-                    label_w,
-                );
-                let dec_x = inner.left() + label_w + 8.0 * s;
-                let dec_rect = Rect::from_min_size(pos2(dec_x, row_y), vec2(step_w, btn_h));
-                let dec_hit = if steam_skin {
-                    super::super::steam_ui::primitives::sp_button(
-                        ui, &mut bp.focus, dec_id, dec_rect, ui.clip_rect(), Some(icons::MINUS), "-5s",
-                        super::super::steam_ui::primitives::SpButtonKind::Neutral, None, s,
-                    )
-                } else {
-                    let h = bp.focus.item(ui, dec_id, dec_rect, ui.clip_rect(), Place::Page);
-                    let dec_shown = paint::pill(ui, &f.t, dec_rect, Some(icons::MINUS), "-5s", Kind::Secondary, &h, s, None);
-                    if h.focused {
-                        bp.focus.ring_around(dec_shown, dec_shown.height() / 2.0);
-                    }
-                    h
-                };
-                let val_x = dec_rect.right() + 8.0 * s;
-                paint::line(
-                    &p,
-                    pos2(val_x + val_w * 0.5, row_y + btn_h * 0.5),
-                    Align2::CENTER_CENTER,
-                    &recording::format_duration_secs(secs),
-                    w::font_bold(18.0 * s),
-                    dim_col,
-                    val_w,
-                );
-                let inc_x = val_x + val_w + 8.0 * s;
-                let inc_rect = Rect::from_min_size(pos2(inc_x, row_y), vec2(step_w, btn_h));
-                let inc_hit = if steam_skin {
-                    super::super::steam_ui::primitives::sp_button(
-                        ui, &mut bp.focus, inc_id, inc_rect, ui.clip_rect(), Some(icons::PLUS), "+5s",
-                        super::super::steam_ui::primitives::SpButtonKind::Neutral, None, s,
-                    )
-                } else {
-                    let h = bp.focus.item(ui, inc_id, inc_rect, ui.clip_rect(), Place::Page);
-                    let inc_shown = paint::pill(ui, &f.t, inc_rect, Some(icons::PLUS), "+5s", Kind::Secondary, &h, s, None);
-                    if h.focused {
-                        bp.focus.ring_around(inc_shown, inc_shown.height() / 2.0);
-                    }
-                    h
-                };
-                if dec_hit.activated && !bp.focus.moved {
-                    -TrimModalState::STEP_SECS
-                } else if inc_hit.activated && !bp.focus.moved {
-                    TrimModalState::STEP_SECS
-                } else {
-                    0
+            let inner=card.shrink2(vec2(24.0*s,20.0*s));
+            let title_col=if steam_skin {super::super::steam_skin::SpPalette::HIGH_EMPHASIS}else{f.t.text};
+            let dim_col=if steam_skin {super::super::steam_skin::SpPalette::GREYNEUTRAL_11}else{f.t.text_dim};
+            let mut y=inner.top();
+            paint::line(&p,pos2(inner.left(),y),Align2::LEFT_TOP,t!("Trim clip"),w::font_bold(24.0*s),title_col,inner.width());
+            y+=32.0*s;
+            let caption=format!("{label} · {} / {} · {}",recording::format_duration_secs(range.duration_secs()),
+                recording::format_duration_secs(total),recording::format_size_bytes(size));
+            paint::line(&p,pos2(inner.left(),y),Align2::LEFT_TOP,&caption,w::font(16.0*s),dim_col,inner.width());
+            y+=27.0*s;
+            let gap=8.0*s;
+            let tile_w=(inner.width()-gap).max(0.0)*0.5;
+            let tile_h=(tile_w*9.0/16.0).min(150.0*s);
+            let first=Rect::from_min_size(pos2(inner.left(),y),vec2(tile_w,tile_h));
+            let last=Rect::from_min_size(pos2(first.right()+gap,y),vec2(tile_w,tile_h));
+            let previews_visible=first.is_positive()&&last.is_positive()&&clip.contains_rect(first)&&clip.contains_rect(last);
+            for r in [first,last] {p.rect_filled(r,egui::CornerRadius::ZERO,Color32::BLACK);}
+            if let Some(TrimReview::Ready{start,end,..})=bp.media.trim_review.as_ref()
+                && matching && previews_visible
+            {
+                for (r,tex) in [(first,start),(last,end)] {
+                    let [w,h]=fit(tex.size(),r.width(),r.height());
+                    p.image(tex.id(),Rect::from_center_size(r.center(),vec2(w,h)),Rect::from_min_max(pos2(0.0,0.0),pos2(1.0,1.0)),Color32::WHITE);
                 }
-            };
-
-            let start_delta = step_row(bp, y, t!("Trim start"), range.start_secs, trim_start_dec_id(), trim_start_inc_id());
-            y += btn_h + row_gap;
-            let end_delta = step_row(bp, y, t!("Trim end"), range.end_secs, trim_end_dec_id(), trim_end_inc_id());
-            y += btn_h + row_gap * 1.4;
-
-            if start_delta != 0
-                && let Some(trim) = bp.media.trim.as_mut()
-            {
-                trim.step_start(start_delta);
-            }
-            if end_delta != 0
-                && let Some(trim) = bp.media.trim.as_mut()
-            {
-                trim.step_end(end_delta);
-            }
-
-            let cancel_id = trim_cancel_id();
-            let export_id = trim_export_id();
-            bp.preferred = Some(cancel_id);
-            let cancel_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), btn_h));
-            let export_rect = Rect::from_min_size(pos2(inner.left(), y + btn_h + row_gap), vec2(inner.width(), btn_h));
-            let (cancel_hit, export_hit) = if steam_skin {
-                use super::super::steam_ui::primitives::{SpButtonKind, sp_button};
-                let c = sp_button(ui, &mut bp.focus, cancel_id, cancel_rect, ui.clip_rect(), Some(icons::X), t!("Cancel"), SpButtonKind::Neutral, None, s);
-                let e = sp_button(ui, &mut bp.focus, export_id, export_rect, ui.clip_rect(), Some(icons::CHECK), t!("Export trimmed clip"), SpButtonKind::InstallBlue, None, s);
-                (c, e)
             } else {
-                let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, ui.clip_rect(), Place::Page);
-                let cancel_shown = paint::pill(ui, &f.t, cancel_rect, Some(icons::X), t!("Cancel"), Kind::Secondary, &cancel_hit, s, None);
-                if cancel_hit.focused {
-                    bp.focus.ring_around(cancel_shown, cancel_shown.height() / 2.0);
+                let status=match bp.media.trim_review.as_ref() {
+                    Some(TrimReview::Failed{message,..})=>*message,
+                    _=>t!("Loading…"),
+                };
+                for r in [first,last] {
+                    paint::line(&p,r.center(),Align2::CENTER_CENTER,status,w::font(14.0*s),dim_col,r.width());
                 }
-                let export_hit = bp.focus.item(ui, export_id, export_rect, ui.clip_rect(), Place::Page);
-                let export_shown = paint::pill(ui, &f.t, export_rect, Some(icons::CHECK), t!("Export trimmed clip"), Kind::Primary, &export_hit, s, None);
-                if export_hit.focused {
-                    bp.focus.ring_around(export_shown, export_shown.height() / 2.0);
-                }
-                (cancel_hit, export_hit)
-            };
+            }
+            y+=tile_h+4.0*s;
+            let (a,b)=(u64::from(range.start_secs)*1000,u64::from(range.end_secs)*1000-100);
+            let start_caption=format!("{} · {}s",t!("Trim start"),seek_seconds(a));
+            let end_caption=format!("{} · {}s",t!("Trim end"),seek_seconds(b));
+            paint::line(&p,pos2(first.left(),y),Align2::LEFT_TOP,&start_caption,w::font(14.0*s),dim_col,tile_w);
+            paint::line(&p,pos2(last.left(),y),Align2::LEFT_TOP,&end_caption,w::font(14.0*s),dim_col,tile_w);
+            y+=24.0*s;
 
-            if (cancel_hit.activated && !bp.focus.moved) || trim_dismissed {
-                bp.media.cancel_trim(&mut bp.focus);
-                ui.ctx().request_repaint();
-            } else if ready && export_hit.activated && !bp.focus.moved && bp.media.pending_clip_op.is_none() {
-                if let Some(trim) = bp.media.trim.as_ref()
-                    && trim.can_export()
-                {
-                    let source = trim.source_path.clone();
-                    let trim_range = trim.range;
-                    let (tx, rx) = oneshot::channel();
-                    bp.media.pending_clip_op = Some(rx);
-                    let ctx_bg = ui.ctx().clone();
-                    f.app._rt.spawn_blocking(move || {
-                        let res = recording::TrimSourceStamp::read(&source).and_then(|before| {
-                            let output = RecordingManager::trim_clip_local(&source, trim_range)?;
-                            let published = recording::TrimSourceStamp::read(&output)?;
-                            Ok(TrimCompletion { source, before, output, published })
-                        });
-                        let _ = tx.send(res);
-                        ctx_bg.request_repaint();
-                    });
-                    bp.media.cancel_trim(&mut bp.focus);
+            let btn_h=(48.0*s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
+            let row_gap=6.0*s;
+            // Disabled shape is drawn separately: no Focus::item, no sp_button
+            // expanded touch hitbox, no pointer or gamepad activation.
+            let button=|bp:&mut BigPicture,id:Id,r:Rect,txt:&str,enabled:bool,primary:bool|->bool{
+                let visible=media_d01_visible(ui,r,clip);
+                if !enabled||!visible {
+                    p.rect_filled(r,paint::radius(2.0*s),
+                        super::super::steam_skin::SpPalette::GREYNEUTRAL_6);
+                    paint::line(&p,r.center(),Align2::CENTER_CENTER,txt,w::font(16.0*s),
+                        dim_col.gamma_multiply(0.65),r.width().max(1.0));
+                    return false;
+                }
+                let h=if steam_skin {
+                    use super::super::steam_ui::primitives::{SpButtonKind,sp_button};
+                    sp_button(ui,&mut bp.focus,id,r,clip,None,txt,
+                        if primary {SpButtonKind::InstallBlue}else{SpButtonKind::Neutral},None,s)
+                } else {
+                    let h=bp.focus.item(ui,id,r,clip,Place::Page);
+                    let shown=paint::pill(ui,&f.t,r,None,txt,if primary{Kind::Primary}else{Kind::Secondary},&h,s,None);
+                    if h.focused{bp.focus.ring_around(shown,shown.height()/2.0);}
+                    h
+                };
+                h.activated&&!bp.focus.moved
+            };
+            let step_w=(inner.width()*0.19).max(44.0);
+            let value_w=(inner.width()*0.22).max(48.0);
+            let label_w=(inner.width()-2.0*step_w-value_w-3.0*gap).max(20.0);
+            let step_row=|bp:&mut BigPicture,row_y:f32,name:&str,secs:u32,dec_id:Id,inc_id:Id,dec:bool,inc:bool|->i32{
+                let left=inner.left();
+                paint::line(&p,pos2(left,row_y+btn_h*0.5),Align2::LEFT_CENTER,name,w::font(16.0*s),title_col,label_w);
+                let r1=Rect::from_min_size(pos2(left+label_w+gap,row_y),vec2(step_w,btn_h));
+                let r2=Rect::from_min_size(pos2(r1.right()+gap+value_w+gap,row_y),vec2(step_w,btn_h));
+                paint::line(&p,pos2(r1.right()+gap+value_w*0.5,row_y+btn_h*0.5),Align2::CENTER_CENTER,
+                    &recording::format_duration_secs(secs),w::font_bold(17.0*s),dim_col,value_w);
+                let less=button(bp,dec_id,r1,"-5s",dec,false);
+                let more=button(bp,inc_id,r2,"+5s",inc,false);
+                if less {-TrimModalState::STEP_SECS}else if more{TrimModalState::STEP_SECS}else{0}
+            };
+            let source_current=key.as_ref().is_some_and(TrimReviewKey::current);
+            let start_delta=step_row(bp,y,t!("Trim start"),range.start_secs,trim_start_dec_id(),trim_start_inc_id(),
+                source_current&&range.start_secs>0,source_current&&range.start_secs+1<range.end_secs);
+            y+=btn_h+row_gap;
+            let end_delta=step_row(bp,y,t!("Trim end"),range.end_secs,trim_end_dec_id(),trim_end_inc_id(),
+                source_current&&range.end_secs>range.start_secs+1,source_current&&range.end_secs<total);
+            y+=btn_h+row_gap;
+            let adjusted=start_delta!=0||end_delta!=0;
+            if adjusted && let Some(trim)=bp.media.trim.as_mut(){
+                trim.step_start(start_delta);trim.step_end(end_delta);
+                bp.media.trim_review=None;ui.ctx().request_repaint();
+            }
+
+            let retry=matches!(bp.media.trim_review.as_ref(),Some(TrimReview::Failed{..}))&&source_current&&!adjusted;
+            if retry {
+                let rect=Rect::from_min_size(pos2(inner.left(),y),vec2(inner.width(),btn_h));
+                if button(bp,trim_retry_id(),rect,t!("Retry"),true,false){
+                    bp.media.trim_review=None;
+                    if let Some(t)=bp.media.trim.as_mut(){t.reviewed=false;}
                     ui.ctx().request_repaint();
                 }
+                y+=btn_h+row_gap;
             }
-            bp.media.update(f.app, ui.ctx(), id, false, false, None);
+            let cancel_rect=Rect::from_min_size(pos2(inner.left(),y),vec2(tile_w,btn_h));
+            let export_rect=Rect::from_min_size(pos2(cancel_rect.right()+gap,y),vec2(tile_w,btn_h));
+            bp.preferred=Some(trim_cancel_id());
+            let cancel=button(bp,trim_cancel_id(),cancel_rect,t!("Cancel"),true,false);
+            let export_available=matching&&previews_visible&&reviewed&&source_current&&!adjusted
+                &&bp.media.pending_clip_op.is_none();
+            let export=button(bp,trim_export_id(),export_rect,t!("Export trimmed clip"),export_available,true);
+            // Only a prior complete review can enable export. Changing range
+            // or binding in this pass clears the review even on repeated input.
+            if matching&&previews_visible&&source_current&&!adjusted {
+                if let Some(t)=bp.media.trim.as_mut(){if !t.reviewed{t.reviewed=true;ui.ctx().request_repaint();}}
+            }
+            if cancel||dismissed {
+                bp.media.cancel_trim(&mut bp.focus);ui.ctx().request_repaint();
+            } else if export&&export_available
+                && let Some(current)=bp.media.trim.as_ref().and_then(TrimModalState::review_key)
+                && key.as_ref()==Some(&current)&&exact_review_ready(bp.media.trim_review.as_ref(),&current)
+            {
+                let source=current.source;
+                let before=current.stamp;
+                let range=current.range;
+                let(tx,rx)=oneshot::channel();
+                bp.media.pending_clip_op=Some(rx);
+                let ctx_bg=ui.ctx().clone();
+                f.app._rt.spawn_blocking(move||{
+                    if tx.is_closed(){return;}
+                    let res=RecordingManager::trim_clip_local_checked(&source,before,range)
+                        .and_then(|output|Ok(TrimCompletion{source,before,published:recording::TrimSourceStamp::read(&output)?,output}));
+                    let _=tx.send(res);ctx_bg.request_repaint();
+                });
+                bp.media.cancel_trim(&mut bp.focus);ui.ctx().request_repaint();
+            }
+            bp.media.update(f.app,ui.ctx(),id,false,false,None);
             return f.view.height();
         }
     }
@@ -3725,13 +3942,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let source_path = album.current_local_path()?;
             let size_bytes = album.current_size_bytes().unwrap_or(0);
             let duration = album.durations.get(album.at).copied().flatten()?;
-            TrimModalState::open(source_path, album.label.clone(), size_bytes, duration, clip_trim_action_id())
+            TrimModalState::open_bound(source_path,album.label.clone(),size_bytes,duration,clip_trim_action_id(),album.inspected?)
         });
         if let Some(trim_state) = pending_trim {
             bp.media.begin_trim(&mut bp.focus, trim_state);
             ui.ctx().request_repaint();
             return f.view.height();
-        }
+        } else {f.app.toast(f.now,t!("Clip source changed before export"),"");}
     }
 
     // Open Delete / Share confirmation (default Cancel) against the currently visible shot.
@@ -3913,6 +4130,13 @@ enum MediaListEntry {
 /// + Dual-Card List view with date group headers (`16px fw=800 #67707B`) and game subheaders (`24×24` icon +
 /// `14px fw=500 #67707B`). Zero redundant top/bottom inline control bars: `Select Game (X)`, `Filters (Y)`,
 /// and `Options (Start / F9)` live cleanly in Footer hints + centered `D01` context menu overlays.
+fn scoped_recording_running(app:&SteamApp,scope:Option<recording::RecordingScope>)->Option<recording::RecordingScope>{
+    scope.filter(|s|!app.demo&&app.state.phase==client::state::Phase::LoggedIn
+        &&s.account==app.state.steam_id&&s.account as u32!=0&&s.app_id!=0
+        &&Some(s.app_id)==app.state.playing&&s.session==app.state.playing_revision
+        &&!s.output.is_empty())
+}
+
 fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
     use super::super::steam_skin::SpPalette;
 
@@ -3938,18 +4162,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
-    let (rec_active, rec_elapsed_secs) = {
-        let mgr = RecordingManager::global()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let active = mgr.is_recording();
-        let elapsed = if active {
-            mgr.elapsed_secs(recording::now_unix_secs())
-        } else {
-            0
-        };
-        (active, elapsed)
-    };
+    let (rec_scope,rec_active,rec_elapsed_secs,rec_toggle_enabled,rec_save_enabled)=
+        if let Ok(mgr)=RecordingManager::global().try_lock(){
+            let running=scoped_recording_running(f.app,mgr.running_scope())
+                .filter(|scope|id==0||id==scope.app_id);
+            let active=mgr.active_scope();
+            let owned=running.as_ref().is_some_and(|s|active.as_ref()==Some(s));
+            let state=running.as_ref().map(|s|mgr.state_for_scope(s));
+            let recording=owned&&matches!(state,Some(recording::RecordingState::Recording{..}));
+            let toggle=running.is_some()&&(recording||(active.is_none()&&matches!(state,Some(recording::RecordingState::Idle))));
+            let secs=if recording{mgr.elapsed_secs(recording::now_unix_secs())}else{0};
+            (running,recording,secs,toggle,recording&&!mgr.is_saving())
+        }else{(None,false,0,false,false)};
 
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     // Align with `tb1d1.media.grid` / `tb1d1.media.list`: deep `#0E141B` SteamOS canvas.
@@ -4337,13 +4561,15 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     } else {
         let shot_id = shot_focus_id();
-        if browse {
-            bp.preferred = Some(shot_id);
-        }
-        let empty_rect = viewport;
-        let empty_hit = shelf_hit(browse, || {
-            bp.focus.item(ui, shot_id, empty_rect, grid_clip, Place::Page)
-        });
+        let retry=media_retry_enabled(browse,same,bp.media.pending.is_some(),bp.media.failed,bp.media.shot_error);
+        let empty_rect=viewport;
+        let retry_size=vec2((260.0*scale).min(empty_rect.width()),(48.0*scale).max(44.0));
+        let retry_rect=Rect::from_center_size(pos2(empty_rect.center().x,
+            (empty_rect.center().y+48.0*scale).min(empty_rect.bottom()-retry_size.y/2.0)),retry_size);
+        let retry=retry&&media_d01_visible(ui,retry_rect,grid_clip);
+        if retry {bp.preferred=Some(shot_id);}
+        // Noninteractive loading/empty panels never supply a focus or touch hitbox.
+        let empty_hit=shelf_hit(false,||unreachable!());
         let show_loading_grid = use_steam_media_loading_grid(
             same,
             bp.media.pending.is_some(),
@@ -4367,8 +4593,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         if empty_hit.focused {
             bp.focus.hide_ring();
         }
-        if browse && same && empty_hit.activated && !bp.focus.moved && (bp.media.failed || bp.media.shot_error.is_some()) {
-            bp.media.refresh = true;
+        if retry {
+            let h=super::super::steam_ui::primitives::sp_button(ui,&mut bp.focus,shot_id,retry_rect,grid_clip,
+                None,t!("Retry"),super::super::steam_ui::primitives::SpButtonKind::Neutral,None,scale);
+            if h.activated&&!bp.focus.moved {bp.media.refresh=true;}
         }
         let text = steam_media_empty_message(
             bp.media.tab,
@@ -4621,19 +4849,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         t!("Start recording").to_owned()
                     };
                     rows.push(MediaD01Row {
-                        label: rec_label,
-                        divider_after: false,
-                        enabled: true,
-                        action: MediaD01Action::ToggleRecording,
+                        label: if rec_toggle_enabled{rec_label}else{format!("{rec_label} · {}",t!("Unavailable"))},
+                        divider_after:false,
+                        enabled:rec_toggle_enabled,
+                        action:MediaD01Action::ToggleRecording,
                     });
-                    if rec_active {
-                        rows.push(MediaD01Row {
-                            label: t!("Save 30s clip").to_owned(),
-                            divider_after: false,
-                            enabled: true,
-                            action: MediaD01Action::SaveRecentClip,
-                        });
-                    }
+                    rows.push(MediaD01Row {
+                        label: if rec_save_enabled{t!("Save 30s clip").to_owned()}
+                            else{format!("{} · {}",t!("Save 30s clip"),t!("Unavailable"))},
+                        divider_after:false,
+                        enabled:rec_save_enabled,
+                        action:MediaD01Action::SaveRecentClip,
+                    });
                     rows.push(MediaD01Row {
                         label: t!("Refresh").to_owned(),
                         divider_after: true,
@@ -4679,8 +4906,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             let name = album.names.get(album.at)?;
             Some((name.as_os_str(), album.selected_id.map(|fid| (fid.0, fid.1))))
         });
-        let content = Id::new((f.app.state.steam_id, id, bp.page_focus_epoch,
-            active_overlay as u8, active_idx, show_shared, rec_active, selected, &caption, rows_id));
+        let rec_identity=rec_scope.as_ref().map(|s|(s.account,s.app_id,s.session,s.output.as_str()));
+        let content = Id::new((f.app.state.steam_id,id,bp.page_focus_epoch,
+            active_overlay as u8,active_idx,show_shared,rec_active,rec_identity,selected,&caption,rows_id));
         let identity = media_d01_identity(bp.media.d01_instance, content, card, screen.intersect(ui.clip_rect()));
         let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
             ui, screen, card, scale, ui.is_enabled(), identity, true, 1.0);
@@ -4706,14 +4934,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
         let mut my = head_r.bottom() + div_h;
         let mut chosen: Option<MediaD01Action> = None;
-        let high_contrast = super::is_high_contrast(bp);
-        for (idx, row) in rows.iter().enumerate() {
+        let high_contrast=super::is_high_contrast(bp);
+        let mut preferred_offered=false;
+        for (idx,row) in rows.iter().enumerate(){
             let rid = steam_overlay_row_id(active_overlay, idx);
-            if idx == 0 {
-                bp.preferred = Some(rid);
-            }
-            let r = Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h));
-            let hit = bp.focus.item(ui, rid, r, card.intersect(screen), Place::Page);
+            let r=Rect::from_min_size(pos2(card.left(),my),vec2(card.width(),row_h));
+            let offered=row.enabled&&media_d01_visible(ui,r,action_clip);
+            if offered&&!preferred_offered{bp.preferred=Some(rid);preferred_offered=true;}
+            let hit=shelf_hit(offered,||bp.focus.item(ui,rid,r,action_clip,Place::Page));
             if hit.focused {
                 bp.focus.hide_ring();
             }
@@ -4726,8 +4954,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 high_contrast,
                 scale,
             );
-            if row.enabled {
-                // Always register/consume the real row. Cancel remains
+            if offered {
+                // Register/consume only a real available and visible row. Cancel remains
                 // available, but all other choices require reviewed visible
                 // geometry (including non-destructive context actions).
                 if row.action == MediaD01Action::Cancel && hit.activated && !bp.focus.moved {
@@ -4839,31 +5067,28 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         return f.view.height();
     }
 
-    if rec_toggle_req {
-        let res = {
-            let mut mgr = RecordingManager::global()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if mgr.is_recording() {
-                mgr.stop_and_save().map(|_| ())
-            } else {
-                mgr.start_manual(Some(id), recording::now_unix_secs())
-            }
-        };
-        if let Err(err_msg) = res {
-            f.app.toast(f.now, err_msg, "");
-        }
-        ui.ctx().request_repaint();
-    } else if rec_save_clip_req {
-        let res = {
-            let mut mgr = RecordingManager::global()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            mgr.save_recent_clip(recording::DEFAULT_CLIP_DURATION_SECS, Some(id))
-        };
-        if let Err(err_msg) = res {
-            f.app.toast(f.now, err_msg, "");
-        }
+    if rec_toggle_req||rec_save_clip_req {
+        let res=(||->Result<(),&'static str>{
+            let reviewed=rec_scope.as_ref().ok_or(t!("Unavailable"))?;
+            let mut mgr=RecordingManager::global().try_lock().map_err(|_|t!("Unavailable"))?;
+            let live=scoped_recording_running(f.app,mgr.running_scope()).ok_or(t!("Unavailable"))?;
+            if &live!=reviewed||(id!=0&&id!=live.app_id){return Err(t!("Unavailable"));}
+            let active=mgr.active_scope();
+            let state=mgr.state_for_scope(&live);
+            let recording=active.as_ref()==Some(&live)&&matches!(state,recording::RecordingState::Recording{..});
+            // The label's reviewed action, not a newly observed opposite
+            // state, decides start versus stop. Browsing id is never authority.
+            if rec_toggle_req && rec_toggle_enabled && recording==rec_active {
+                if recording {mgr.stop_and_save_scoped(&live).map(|_|())}
+                else if active.is_none()&&matches!(state,recording::RecordingState::Idle){
+                    mgr.start_manual_scoped(&live,recording::now_unix_secs()).map(|_|())
+                }else{Err(t!("Unavailable"))}
+            }else if rec_save_clip_req&&rec_save_enabled&&recording&&!mgr.is_saving(){
+                mgr.save_recent_clip_scoped(&live,recording::DEFAULT_CLIP_DURATION_SECS).map(|_|())
+            }else{Err(t!("Unavailable"))}
+        })();
+        // Admission only; the unique root owns the terminal job toast.
+        if let Err(message)=res{f.app.toast(f.now,message,"");}
         ui.ctx().request_repaint();
     }
 
@@ -4892,19 +5117,20 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             let source_path = album.current_local_path()?;
             let size_bytes = album.current_size_bytes().unwrap_or(0);
             let duration = album.durations.get(album.at).copied().flatten()?;
-            TrimModalState::open(
+            TrimModalState::open_bound(
                 source_path,
                 album.label.clone(),
                 size_bytes,
                 duration,
                 steam_tile_id(active_idx),
+                album.inspected?,
             )
         });
         if let Some(trim_state) = pending_trim {
             bp.media.begin_trim(&mut bp.focus, trim_state);
             ui.ctx().request_repaint();
             return f.view.height();
-        }
+        } else {f.app.toast(f.now,t!("Clip source changed before export"),"");}
     }
 
     if bp.media.selection_ready(same)
@@ -6209,6 +6435,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn w09_trim_key_binds_source_range_and_half_open_review() {
+        let dir=tempfile::tempdir().unwrap();
+        let source=dir.path().join("aurora_clip_42_100.mp4");
+        std::fs::write(&source,synthetic_movie(20)).unwrap();
+        let visible=entry_stamp(source.file_name().unwrap(),&std::fs::symlink_metadata(&source).unwrap()).unwrap();
+        let mut trim=TrimModalState::open_bound(source.clone(),"Synthetic".into(),1024,20,clip_trim_action_id(),visible).unwrap();
+        let first=trim.review_key().unwrap();
+        assert!(first.current());assert_eq!(first.points_ms(),(0,19900));
+        trim.reviewed=true;trim.step_start(5);
+        assert!(!trim.reviewed);assert_ne!(first,trim.review_key().unwrap());
+        let current=trim.review_key().unwrap();
+        assert_eq!(current.points_ms(),(5000,19900));
+        assert!(!exact_review_ready(None,&current));
+        assert!(pinned_trim_source(&current).is_ok());
+        std::fs::write(&source,synthetic_movie(10)).unwrap();
+        assert!(!current.current());
+        assert!(pinned_trim_source(&current).is_err());
+        assert!(TrimModalState::open_bound(source,"Synthetic".into(),1024,20,clip_trim_action_id(),visible).is_none());
+    }
+
+    #[test]
+    fn w09_trim_actual_seek_command_is_single_frame_no_audio_or_path() {
+        let input=tempfile::tempfile().unwrap();
+        let output=tempfile::tempfile().unwrap();
+        let cmd=trim_seek_command(Path::new("/not-run/ffmpeg"),input,14900,output);
+        let argv=cmd.get_args().map(|a|a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert!(argv.windows(2).any(|a|a==["-ss","14.900"]));
+        assert!(argv.windows(2).any(|a|a==["-i","/proc/self/fd/0"]));
+        assert!(argv.windows(2).any(|a|a==["-map","0:v:0"]));
+        assert!(argv.windows(2).any(|a|a==["-frames:v","1"]));
+        assert!(argv.iter().any(|a|a=="-an"));
+        assert!(argv.iter().any(|a|a=="-accurate_seek"));
+        assert!(argv.windows(2).any(|a|a==["-protocol_whitelist","file"]));
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore = "Requires local FFmpeg in the isolated synthetic-only media harness; no device, input media or network"]
+    fn w09_trim_real_seek_red_then_blue_fixture() {
+        let ffmpeg=recording::ffmpeg_binary().expect("FFmpeg is required for this synthetic test");
+        let dir=tempfile::tempdir().unwrap();let source=dir.path().join("aurora_clip_42_100.mp4");
+        let ok=recording::media_command(&ffmpeg).args(["-nostdin","-hide_banner","-loglevel","error",
+            "-f","lavfi","-i","color=c=red:size=160x90:rate=10:d=2",
+            "-f","lavfi","-i","color=c=blue:size=160x90:rate=10:d=2",
+            "-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0[out]","-map","[out]","-an","-c:v","mpeg4","-y"])
+            .arg(&source).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).status().unwrap();
+        assert!(ok.success());
+        let key=TrimReviewKey{source:source.clone(),stamp:recording::TrimSourceStamp::read(&source).unwrap(),
+            range:ClipTrimRange{start_secs:0,end_secs:4},total:4};
+        let cancel=AtomicBool::new(false);let(a,b)=key.points_ms();
+        let red=seek_trim_frame(&key,&ffmpeg,a,&cancel).unwrap();
+        let blue=seek_trim_frame(&key,&ffmpeg,b,&cancel).unwrap();
+        let center=|im:&egui::ColorImage|im.pixels[(im.size[1]/2)*im.size[0]+im.size[0]/2];
+        let r=center(&red);let b=center(&blue);
+        assert!(r.r()>150&&r.b()<80);assert!(b.b()>150&&b.r()<80);
+        cancel.store(true,Ordering::Release);
+        assert!(seek_trim_frame(&key,&ffmpeg,a,&cancel).is_err());
+    }
+
+    #[test]
+    fn w09_media_receipts_do_not_consume_or_cross_owner_or_job() {
+        fn receipt(owner:u64,game:u32,session:u64,job:u64,ok:bool)->recording::RecordingSaveReceipt{
+            let path=PathBuf::from(format!("/fixture/aurora_clip_{game}_100.mp4"));
+            recording::RecordingSaveReceipt {
+                job_id:job,scope:Some(recording::RecordingScope{account:owner,app_id:game,session,output:"fixture-output".into()}),
+                requested_app_id:Some(game),expected_path:Some(path.clone()),
+                result:if ok{Ok(path)}else{Err("synthetic failure")},
+                duration_ms:if ok{Some(1000)}else{None},recovery_path:None,
+            }
+        }
+        let mut g=Gallery{scope:Some((7,42,PathBuf::from("/fixture"))),..Default::default()};
+        let first=receipt(7,42,100,10,true);
+        g.observe_recording_receipts(7,42,&[first.clone()]);
+        assert!(!g.refresh); // initial scan already covers existing files
+        let foreign=receipt(8,42,100,11,true);
+        let other_game=receipt(7,77,100,12,true);
+        let fail=receipt(7,42,100,13,false);
+        g.observe_recording_receipts(7,42,&[first.clone(),foreign,other_game,fail.clone()]);
+        assert!(!g.refresh);assert!(g.pending_focus_clip.is_none());
+        let later=receipt(7,42,101,14,true); // a different completed capture generation
+        let history=[later.clone(),fail,first,later];
+        g.observe_recording_receipts(7,42,&history);assert!(g.refresh);
+        assert!(g.pending_focus_clip.is_none());
+        g.refresh=false;g.observe_recording_receipts(7,42,&history);assert!(!g.refresh);
+        assert_eq!(history.len(),4); // non-consuming, reverse completion order preserved
+    }
+
+    #[test]
+    fn w09_empty_retry_only_error_same_scope_not_pending() {
+        for browse in [false,true]{for same in [false,true]{for pending in [false,true]{
+            for failed in [false,true]{
+                assert_eq!(media_retry_enabled(browse,same,pending,failed,None),browse&&same&&!pending&&failed);
+                assert_eq!(media_retry_enabled(browse,same,pending,failed,Some(ShotError::Missing)),browse&&same&&!pending);
+            }
+        }}}
+        assert_eq!(steam_media_empty_message(MediaTab::All,false,false,None),t!("No items here"));
+        assert_eq!(steam_media_empty_message(MediaTab::Screenshots,false,false,None),t!("No screenshots yet"));
+        assert_eq!(steam_media_empty_message(MediaTab::Clips,false,false,None),t!("No results"));
+    }
+
     #[test]
     fn trim_modal_enforces_start_less_than_end_and_cancel_default_focus() {
         // Reject non-clip files cleanly.
@@ -6770,9 +7099,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("aurora_clip_42_100.mp4");
         let out = root.path().join("aurora_clip_42_100_trim_0_1.mp4");
-        std::fs::write(&source, b"original synthetic recording").unwrap();
+        std::fs::write(&source, synthetic_movie(4)).unwrap();
         let before = recording::TrimSourceStamp::read(&source).unwrap();
-        std::fs::write(&out, b"new synthetic trim").unwrap();
+        std::fs::write(&out, synthetic_movie(2)).unwrap();
         let published = recording::TrimSourceStamp::read(&out).unwrap();
         let result = |output: &Path| TrimCompletion { source: source.clone(), before, output: output.to_owned(), published };
         assert_eq!(result(&out).verified_path(), Ok(out.clone()));
