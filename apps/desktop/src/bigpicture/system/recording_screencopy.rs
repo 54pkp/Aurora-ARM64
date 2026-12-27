@@ -2,7 +2,7 @@
 //! Each user-enabled capture owns one connection, one bounded SHM allocation
 //! and one encoder. Empty/locked/unsupported outputs fail rather than trying
 //! PipeWire, a camera, another session or a different screen mid-recording.
-use super::{RecordingQuality, VideoEncoder, RING_SEGMENT_SECS, media_command};
+use super::{CaptureGrant, RecordingQuality, VideoEncoder, RING_SEGMENT_SECS, media_command};
 use std::{fs::File, io::{self, Write}, os::{fd::{AsFd, AsRawFd, RawFd}, unix::fs::FileExt},
     path::{Path, PathBuf}, process::{Child, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
     thread::{self, JoinHandle}, time::{Duration, Instant}};
@@ -62,11 +62,12 @@ fn finish_child(child: &mut Child, wait: Duration) -> bool {
 
 pub(super) struct Capture { stop: Arc<AtomicBool>, worker: Option<JoinHandle<Result<()>>>, finalized: Option<bool> }
 impl Capture {
-    pub(super) fn start(path: &Path, encoder: VideoEncoder, quality: RecordingQuality, target: Target) -> Result<Self> {
+    pub(super) fn start(path: &Path, encoder: VideoEncoder, quality: RecordingQuality, target: Target, grant:CaptureGrant) -> Result<Self> {
+        if !grant.valid(){return Err(cancelled());}
         let stop = Arc::new(AtomicBool::new(false)); let flag = stop.clone();
         let (ready, rx) = mpsc::sync_channel(1); let bin=path.to_owned();
         let worker = thread::Builder::new().name("aurora-rec-screencopy".into())
-            .spawn(move || record(&flag, &bin, encoder, quality, target, ready))?;
+            .spawn(move || record(&flag, &bin, encoder, quality, target, ready, &grant))?;
         let mut handle = Self { stop, worker: Some(worker), finalized: None };
         // Do not acknowledge capture until the compositor granted a frame and FFmpeg accepted it.
         if rx.recv_timeout(TIMEOUT + TICK).is_err() {
@@ -229,12 +230,13 @@ impl Dispatch<frame::ZwlrScreencopyFrameV1,()> for State {
     }
 }
 
-fn pump(conn:&Connection,q:&mut EventQueue<State>,s:&mut State,stop:&AtomicBool,
+fn pump(conn:&Connection,q:&mut EventQueue<State>,s:&mut State,stop:&AtomicBool, grant:&CaptureGrant,
         done:impl Fn(&State)->bool) -> Result<()> {
     use wayland_client::backend::WaylandError;
     let deadline=Instant::now()+TIMEOUT;
     loop {
         check(stop,deadline)?;
+        if !grant.valid(){return Err(cancelled());}
         q.dispatch_pending(s).map_err(io::Error::other)?;
         if s.transform_changed { return Err(cancelled()); }
         if s.failed {return Err(io::Error::other("display denied or interrupted capture"));}
@@ -336,15 +338,16 @@ impl Encoder {
 impl Drop for Encoder { fn drop(&mut self){self.finish();} }
 
 fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQuality,target:Target,
-          ready:mpsc::SyncSender<()>) -> Result<()> {
+          ready:mpsc::SyncSender<()>, grant:&CaptureGrant) -> Result<()> {
+    if !grant.valid(){return Err(cancelled());}
     let conn=Connection::connect_to_env().map_err(io::Error::other)?;
     let mut q=conn.new_event_queue::<State>();let qh=q.handle();let mut s=State::default();
     let display=conn.display(); let _registry=display.get_registry(&qh,());
     // Two bounded barriers: discover globals, then receive output names/modes.
-    for seq in 1..=2 {display.sync(&qh,());pump(&conn,&mut q,&mut s,stop,|s|s.syncs>=seq)?;}
-    let scoped=s.outputs.iter().filter(|o|o.current);
-    let output=scoped.clone().find(|o|o.name=="DSI-1").or_else(||scoped.into_iter().next())
-        .ok_or_else(||io::Error::other("no active output"))?;
+    for seq in 1..=2 {display.sync(&qh,());pump(&conn,&mut q,&mut s,stop,grant,|s|s.syncs>=seq)?;}
+    let mut scoped=s.outputs.iter().filter(|o|o.current && o.name==grant.scope.output);
+    let output=scoped.next().ok_or_else(||io::Error::other("authorized output unavailable"))?;
+    if scoped.next().is_some(){return Err(io::Error::other("authorized output ambiguous"));}
     let object=output.object.clone().ok_or_else(||io::Error::other("lost output"))?;
     let transform=output.transform;
     s.selected=Some(output.global);
@@ -356,24 +359,33 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
     let started = Instant::now();
     let mut frames = 0u64;
     let result=(|| {
-        while !stop.load(Ordering::Acquire) {
+        while !stop.load(Ordering::Acquire) && grant.valid() {
+            // Do not continue writing a manual file beyond the space admitted
+            // for this recording. Already captured frames can still finalize.
+            if let Target::Manual(path)=&target && std::fs::metadata(path).is_ok_and(|m|m.len()>=grant.budget()) {break;}
             let next=Instant::now()+Duration::from_nanos(1_000_000_000/FPS as u64);
             s.spec=None;s.ready=false;s.invert=false;
+            if !grant.valid(){break;}
             let frame=mgr.capture_output(0,&object,&qh,());
-            pump(&conn,&mut q,&mut s,stop,|s|s.spec.is_some())?;
+            pump(&conn,&mut q,&mut s,stop,grant,|s|s.spec.is_some())?;
             let spec=s.spec.ok_or_else(||io::Error::other("missing shared-memory format"))?;
             if shared.is_none(){shared=Some(Shared::new(&shm,&qh,spec)?);}
             let bytes=shared.as_mut().ok_or_else(||io::Error::other("no frame storage"))?;
             if bytes.spec!=spec{return Err(io::Error::other("capture output changed layout"));}
+            if !grant.valid(){frame.destroy();break;}
             frame.copy(&bytes.buffer);
-            pump(&conn,&mut q,&mut s,stop,|s|s.ready)?;
+            pump(&conn,&mut q,&mut s,stop,grant,|s|s.ready)?;
             // Protocol v1 ready is the read fence. Finish reading/feeding all
             // bytes before requesting the next frame on the very same storage.
             frame.destroy();
+            // Ready is the compositor read fence. Do not feed a frame that
+            // arrived after scope revocation, expiry or a changed output.
+            if !grant.valid(){break;}
             if encoder.is_none(){encoder=Some((Encoder::start(path,spec,s.invert,transform,codec,quality,&target)?, s.invert));}
             let (enc,flip)=encoder.as_mut().ok_or_else(||io::Error::other("no encoder"))?;
             if *flip!=s.invert {return Err(io::Error::other("capture orientation changed"));}
             let out=enc.child.stdin.as_mut().ok_or_else(||io::Error::other("encoder pipe closed"))?;
+            if !grant.valid(){break;}
             bytes.feed(out,stop)?;
             frames = frames.saturating_add(1);
             if enc.child.try_wait()?.is_some(){return Err(io::Error::other("encoder stopped"));}
@@ -383,7 +395,7 @@ fn record(stop:&AtomicBool,path:&Path,codec:VideoEncoder,quality:RecordingQualit
         Ok(())
     })();
     let flushed=encoder.as_mut().is_some_and(|(enc,_)|enc.finish());
-    let end = capture_end(result, stop.load(Ordering::Acquire), s.selected_removed || s.transform_changed, ready.is_none(), flushed);
+    let end = capture_end(result, stop.load(Ordering::Acquire) || !grant.valid(), s.selected_removed || s.transform_changed, ready.is_none(), flushed);
     if let Err(err) = &end {
         tracing::warn!(codec = codec.name(), frames, elapsed_ms = ?started.elapsed().as_millis(),
             kind = ?err.kind(), finalized = flushed, "native recording interrupted");
