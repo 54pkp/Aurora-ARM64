@@ -1473,6 +1473,8 @@ mod tests {
 
         // Query / browse / packages / events / news / points / details zero boundaries.
         assert_eq!(offline.query(&super::query::Filters::default(), 0, 0).await.unwrap().1, 0);
+        let no_request = offline.query_page(&super::query::Filters::default(), 0, 0).await.unwrap();
+        assert_eq!((no_request.store_total, no_request.next_start), (None, None));
         assert!(offline.items(&[]).await.unwrap().is_empty());
         assert!(offline.items(&[0, 0]).await.unwrap().is_empty());
         assert!(offline.packages(&[]).await.unwrap().is_empty());

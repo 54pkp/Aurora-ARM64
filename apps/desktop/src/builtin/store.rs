@@ -209,6 +209,7 @@ pub struct Store {
     browse_page: u32,
     page_starts: Vec<u32>,
     page_filters: Option<store::query::Filters>,
+    browse_price_scope: Option<more::BrowsePriceScope>,
     query_view: Option<View>,
     query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, more::PageRest)>>)>,
     hide_owned: bool,
@@ -285,6 +286,7 @@ impl Store {
             browse_page: 0,
             page_starts: vec![0],
             page_filters: None,
+            browse_price_scope: None,
             query_view: None,
             query: None,
             hide_owned: false,
@@ -490,12 +492,44 @@ impl Store {
     fn sync_locale(&mut self, ctx: &Ctx) -> bool {
         let wallet = ctx.state.wallet.map(|w| w.1);
         let Some(country) = model::store_country(wallet, ctx.state.country.trim()) else {
+            self.sync_browse_price_scope(None);
             if ctx.state.steam_id != 0 {
+                // Do not allow workers scoped to the previous country to
+                // reappear if the country first goes unknown and then returns.
+                if !self.locale.0.is_empty() {
+                    self.locale.0.clear();
+                    self.reset_locale_cache();
+                }
                 return false;
             }
             return self.sync_locale_to("us".into());
         };
-        self.sync_locale_to(country)
+        if !self.sync_locale_to(country) {
+            return false;
+        }
+        self.sync_browse_price_scope(more::BrowsePriceScope::resolve(
+            ctx.state.steam_id, &ctx.state.country, &self.locale.0, wallet,
+        ));
+        true
+    }
+
+    fn sync_browse_price_scope(&mut self, scope: Option<more::BrowsePriceScope>) {
+        if self.browse_price_scope != scope {
+            self.browse_price_scope = scope;
+            // Never carry a monetary ceiling into another wallet/market, or
+            // leave its old worker attached to the new Browse view.
+            if self.filters.max_price.take().is_some()
+                || self.page_filters.as_ref().is_some_and(|f| f.max_price.is_some())
+            {
+                self.browse_page = 0;
+                self.page_starts = vec![0];
+                self.page_filters = None;
+                if self.query_view.as_ref() == Some(&View::Browse) {
+                    self.query = None;
+                    self.query_view = None;
+                }
+            }
+        }
     }
 
     fn sync_locale_to(&mut self, country: String) -> bool {
@@ -504,6 +538,9 @@ impl Store {
             return false;
         }
         let language = i18n::language().steam_name();
+        if self.locale.0 != country {
+            self.sync_browse_price_scope(None);
+        }
         if (self.locale.0.as_str(), self.locale.1.as_str()) != (country.as_str(), language) {
             self.api = self.api.with_locale(&country, language);
             self.locale = (country, language.to_string());
@@ -1120,6 +1157,7 @@ impl Extension for Store {
                 self.nav_out = None;
             }
             self.suggest = Default::default();
+            self.sync_browse_price_scope(None);
             self.reset_locale_cache();
             // A new account: its own picks and discovery queue.
             self.recs_language = None;
@@ -1855,8 +1893,9 @@ impl Store {
         if self.query_view.as_ref() != Some(&view) || self.query.as_ref().is_none_or(|(key, p, _)| *key != f || *p != page) {
             let (api, ff) = (self.api.clone(), f.clone());
             let (start, count) = store::query::page_window(page, 48);
-            let slot = self.fetch(async move { api.query(&ff, start, count).await
-                .map(|(items, total)| Arc::new((items, more::PageRest::Total(total)))) });
+            let slot = self.fetch(async move {
+                api.query_page(&ff, start, count).await.map(|p| Arc::new(more::PageRest::query_page(p)))
+            });
             self.query = Some((f, page, slot));
             self.query_view = Some(view);
         }
@@ -1870,10 +1909,7 @@ impl Store {
             }
             Some(Ok(result)) => {
                 let (items, rest) = result.as_ref();
-                let count = match rest {
-                    more::PageRest::Total(n) => Some(t!("{n} games", n = thousands(*n))),
-                    _ => None,
-                };
+                let count = rest.total.map(|n| t!("{n} games", n = thousands(n)));
                 w::page_title(ui, t, &title, count.as_deref());
                 let mut safe = Vec::new();
                 let mut checking = false;
@@ -2973,6 +3009,39 @@ mod tests {
         assert_eq!(store.safe(5), None);
         assert!(*store.ratings_busy.lock().unwrap());
         assert!(store.ratings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn w11_store_market_change_retires_price_ceiling_and_old_page_slot() {
+        let (_rt, mut store) = offline_store();
+        store.sync_locale_to("us".into());
+        let us = super::more::BrowsePriceScope::resolve(41, "US", "us", Some(1));
+        assert!(us.is_some());
+        assert!(super::more::BrowsePriceScope::resolve(41, "CN", "us", Some(1)).is_none());
+        assert!(super::more::BrowsePriceScope::resolve(41, "US", "us", None).is_none());
+        store.sync_browse_price_scope(us.clone());
+        store.filters.max_price = Some(500);
+        store.filters.only_discounted = true;
+        store.browse_page = 1;
+        store.page_starts = vec![0, 87];
+        store.page_filters = Some(store.filters.clone());
+        store.section_page.insert("specials".into(), 3);
+        let old = super::Shared::new(std::sync::Mutex::new(super::Load::Loading));
+        store.query = Some((store.filters.clone(), 1, old.clone()));
+        store.query_view = Some(super::View::Browse);
+        store.sync_browse_price_scope(us);
+        assert_eq!(store.filters.max_price, Some(500));
+        assert_eq!(store.browse_page, 1);
+
+        store.sync_locale_to("cn".into());
+        assert!(store.browse_price_scope.is_none() && store.filters.max_price.is_none());
+        assert!(store.filters.only_discounted);
+        assert_eq!((store.browse_page, store.page_starts.as_slice()), (0, &[0][..]));
+        assert!(store.page_filters.is_none() && store.section_page.is_empty());
+        *old.lock().unwrap() = super::Load::Ready(std::sync::Arc::new(super::more::PageRest::query_page(
+            store::query::QueryPage { store_total: Some(111), next_start: Some(135), ..Default::default() },
+        )));
+        assert!(store.query.is_none() && store.query_view.is_none());
     }
 
     #[test]

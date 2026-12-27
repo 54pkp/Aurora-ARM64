@@ -273,23 +273,50 @@ fn decode_suggestions(mut r: RawResponse) -> SearchPage {
     SearchPage { items, store_total, tag_ids, spellcheck_suggestions }
 }
 
-fn decode_query_response(resp: Envelope) -> (Vec<QueryItem>, u64) {
-    let total = resp.response.metadata.and_then(|m| m.total_matching_records).unwrap_or(0);
+fn decode_query_response(resp: Envelope) -> (Vec<QueryItem>, Option<u64>) {
+    let total = resp.response.metadata.and_then(|m| m.total_matching_records);
     let mut items = decode_store_items(resp.response.store_items);
     let mut seen = std::collections::HashSet::with_capacity(items.len());
     items.retain(|i| seen.insert(i.app_id));
     (items, total)
 }
 
+/// One server query window. The total is absent if Steam omitted it; the next
+/// offset belongs to the source window, not the visible or unique row count.
+#[derive(Debug, Default)]
+pub struct QueryPage {
+    pub items: Vec<QueryItem>,
+    pub store_total: Option<u64>,
+    pub next_start: Option<u32>,
+}
+
+fn decode_query_page(resp: Envelope, start: u32, count: u32) -> Result<QueryPage> {
+    let raw_count = resp.response.store_items.len();
+    if raw_count > count as usize {
+        return Err(query_contract_error("oversized store query window"));
+    }
+    let (items, store_total) = decode_query_response(resp);
+    let next_start = start.checked_add(count).filter(|next| {
+        count != 0 && store_total.map_or(raw_count == count as usize, |total| u64::from(*next) < total)
+    });
+    Ok(QueryPage { items, store_total, next_start })
+}
+
 impl StoreClient {
-    /// One page of results and the total number of matches.
+    /// Compatibility for list consumers. Pagers should use query_page to
+    /// distinguish an absent total from a real zero.
     pub async fn query(&self, f: &Filters, start: u32, count: u32) -> Result<(Vec<QueryItem>, u64)> {
+        let page = self.query_page(f, start, count).await?;
+        Ok((page.items, page.store_total.unwrap_or(0)))
+    }
+
+    pub async fn query_page(&self, f: &Filters, start: u32, count: u32) -> Result<QueryPage> {
         let count = clamp_limit(count);
         if count == 0 {
-            return Ok((Vec::new(), 0));
+            return Ok(QueryPage::default());
         }
         if f.max_price.is_some() { return Err(query_contract_error("use query_under for a price limit")); }
-        Ok(decode_query_response(self.query_raw(f, start, count).await?))
+        decode_query_page(self.query_raw(f, start, count).await?, start, count)
     }
 
     async fn query_raw(&self, f: &Filters, start: u32, count: u32) -> Result<Envelope> {
@@ -330,9 +357,8 @@ impl StoreClient {
             for item in decode_query_response(resp).0 {
                 if price_within(&item, max) && seen.insert(item.app_id) { out.push(item); }
             }
-            let next = next_offset(at, remaining);
-            if next <= at || total.is_some_and(|n| u64::from(next) >= n)
-                || raw_count == 0 && total.is_none()
+            let Some(next) = at.checked_add(remaining) else { return Ok((out, None)); };
+            if total.is_some_and(|n| u64::from(next) >= n) || raw_count == 0 && total.is_none()
             {
                 return Ok((out, None));
             }
@@ -1205,6 +1231,29 @@ mod package_tests {
     }
 
     #[test]
+    fn w11_query_page_binds_pagination_to_the_wire_window_not_unique_rows() {
+        let envelope = |response| serde_json::from_value(serde_json::json!({ "response": response })).unwrap();
+        let dupes = serde_json::json!([
+            { "appid": 91, "name": "A" },
+            { "appid": 91, "name": "A again" }
+        ]);
+        let page = super::decode_query_page(envelope(serde_json::json!({ "store_items": dupes })), 48, 2).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.store_total, None);
+        assert_eq!(page.next_start, Some(50));
+
+        let empty = |total| envelope(serde_json::json!({"store_items": [], "metadata": {"total_matching_records": total}}));
+        assert_eq!(super::decode_query_page(empty(0), 0, 48).unwrap().store_total, Some(0));
+        assert_eq!(super::decode_query_page(empty(90), 0, 48).unwrap().next_start, Some(48));
+        assert_eq!(super::decode_query_page(empty(90), 48, 48).unwrap().next_start, None);
+        assert_eq!(super::decode_query_page(empty(u64::MAX), u32::MAX - 1, 2).unwrap().next_start, None);
+        let sparse = envelope(serde_json::json!({"store_items": [{"appid":91}]}));
+        assert_eq!(super::decode_query_page(sparse, 0, 2).unwrap().next_start, None);
+        let oversized = envelope(serde_json::json!({"store_items": [{"appid":91}, {"appid":93}]}));
+        assert!(super::decode_query_page(oversized, 0, 1).is_err());
+    }
+
+    #[test]
     fn w10_real_discount_wire_and_unknown_price() {
         let f = Filters { only_discounted: true, max_price: Some(500), ..Default::default() };
         let payload = build_query_input(&f, 0, 48, "english", "pl");
@@ -1244,7 +1293,7 @@ mod package_tests {
         }"#;
         let env: Envelope = serde_json::from_str(json).unwrap();
         let (items, total) = decode_query_response(env);
-        assert_eq!(total, 42);
+        assert_eq!(total, Some(42));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].app_id, 570);
         assert_eq!(items[0].price.discount, 100);
@@ -1254,11 +1303,11 @@ mod package_tests {
         assert!(items[0].header.starts_with("https://") && !items[0].header.contains(".."));
         assert_eq!(items[0].capsule, None);
 
-        // Missing metadata defaults total to 0; malformed packages drop zero IDs.
+        // Missing metadata is distinct from an authoritative zero; malformed packages drop zero IDs.
         let env_no_meta: Envelope = serde_json::from_str(r#"{"response":{"store_items":null}}"#).unwrap();
         let (empty_items, empty_total) = decode_query_response(env_no_meta);
         assert!(empty_items.is_empty());
-        assert_eq!(empty_total, 0);
+        assert_eq!(empty_total, None);
 
         let pkgs: GetPackages = serde_json::from_str(
             r#"{"response":{"store_items":[

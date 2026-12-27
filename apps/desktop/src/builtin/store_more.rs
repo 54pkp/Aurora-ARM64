@@ -162,9 +162,41 @@ pub(crate) struct ExternalPurchaseNotice {
 // MIT SteamInRust 80754ac6 + efe5e1d0 (2026 SteamInRust contributors).
 // A local price scan has an opaque advancing offset, not a filtered total.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PageRest {
-    Total(u64),
-    Next(Option<u32>),
+pub(super) struct PageRest {
+    pub(super) total: Option<u64>,
+    pub(super) next_start: Option<u32>,
+}
+
+impl PageRest {
+    pub(super) fn query_page(page: store::query::QueryPage) -> (Vec<QueryItem>, Self) {
+        (page.items, Self { total: page.store_total, next_start: page.next_start })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BrowsePriceScope {
+    owner: model::SteamId,
+    country: String,
+    currency: i32,
+}
+
+impl BrowsePriceScope {
+    pub(super) fn resolve(
+        owner: model::SteamId, country: &str, market: &str, currency: Option<i32>,
+    ) -> Option<Self> {
+        let currency = currency?;
+        let country = country.trim();
+        if owner == 0 || country.is_empty() || !market.eq_ignore_ascii_case(country)
+            || model::currency(currency).0.is_empty()
+        {
+            return None;
+        }
+        Some(Self { owner, country: country.to_ascii_lowercase(), currency })
+    }
+
+    fn code(&self) -> &'static str {
+        model::currency(self.currency).0
+    }
 }
 
 pub(super) fn section_query(id: &str) -> Option<(&'static str, Filters)> {
@@ -185,27 +217,22 @@ fn w10_section_and_cursor_contract() {
     assert_eq!(section_query("new_releases").unwrap().1.sort, Sort::NewAndTrending);
     assert!(section_query("coming_soon").unwrap().1.coming_soon);
     assert!(section_query("you-friends").is_none());
-    assert!(next_page_allowed(0, PageRest::Total(49)));
-    assert!(!next_page_allowed(1, PageRest::Total(49)));
-    assert!(next_page_allowed(3, PageRest::Next(Some(711))));
-    assert!(!next_page_allowed(3, PageRest::Next(None)));
-    assert!(!next_page_allowed(u32::MAX, PageRest::Next(Some(711))));
+    assert!(next_page_allowed(0, PageRest { total: Some(49), next_start: Some(48) }));
+    assert!(!next_page_allowed(1, PageRest { total: Some(49), next_start: None }));
+    assert!(next_page_allowed(3, PageRest { total: None, next_start: Some(711) }));
+    assert!(!next_page_allowed(3, PageRest { total: None, next_start: None }));
+    assert!(!next_page_allowed(u32::MAX, PageRest { total: None, next_start: Some(711) }));
     assert!(!scoped_limit_label(500, None).contains('$'));
 }
 
 fn next_page_allowed(page: u32, rest: PageRest) -> bool {
-    if page == u32::MAX { return false; }
-    match rest {
-        PageRest::Total(total) => u64::from(page) + 1 < total.div_ceil(48).max(1)
-            && store::query::page_window(page + 1, 48).0 > store::query::page_window(page, 48).0,
-        PageRest::Next(next) => next.is_some(),
-    }
+    page < u32::MAX && rest.next_start.is_some()
 }
 
 pub(super) fn pager(ui: &mut Ui, t: &Theme, page: u32, rest: PageRest) -> u32 {
-    let label = match rest {
-        PageRest::Total(total) => t!("Page {page} of {pages}", page = u64::from(page) + 1, pages = total.div_ceil(48).max(1)),
-        PageRest::Next(_) => t!("Page {page}", page = u64::from(page) + 1),
+    let label = match rest.total {
+        Some(total) => t!("Page {page} of {pages}", page = u64::from(page) + 1, pages = total.div_ceil(48).max(1)),
+        None => t!("Page {page}", page = u64::from(page) + 1),
     };
     let mut next = page;
     ui.horizontal(|ui| {
@@ -261,9 +288,7 @@ impl Store {
     // ---------- browse ----------
 
     pub(super) fn browse_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let currency = ctx.state.wallet.map(|w| model::currency(w.1).0)
-            .filter(|code| !code.is_empty() && !ctx.state.country.trim().is_empty()
-                && self.api.country.eq_ignore_ascii_case(ctx.state.country.trim()));
+        let currency = self.browse_price_scope.as_ref().map(BrowsePriceScope::code);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 24.0;
             ui.vertical(|ui| {
@@ -294,10 +319,9 @@ impl Store {
                     let slot = self.fetch(async move {
                         let (items, rest) = if ff.max_price.is_some() {
                             let (items, next) = api.query_under(&ff, start, count).await?;
-                            (items, PageRest::Next(next.filter(|n| *n > start)))
+                            (items, PageRest { total: None, next_start: next.filter(|n| *n > start) })
                         } else {
-                            let (items, total) = api.query(&ff, start, count).await?;
-                            (items, PageRest::Total(total))
+                            PageRest::query_page(api.query_page(&ff, start, count).await?)
                         };
                         Ok(std::sync::Arc::new((items, rest)))
                     });
@@ -310,14 +334,14 @@ impl Store {
                     Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
                     Some(Ok(result)) => {
                         let (items, rest) = result.as_ref();
-                        if let PageRest::Next(next) = rest {
+                        if f.max_price.is_some() {
                             self.page_starts.truncate(self.browse_page as usize + 1);
-                            if let Some(next) = next { self.page_starts.push(*next); }
+                            if let Some(next) = rest.next_start { self.page_starts.push(next); }
                         }
                         let page_has_rows = !items.is_empty();
                         let owned = |id: &AppId| self.owned.contains(id);
                         let items: Vec<_> = items.iter().filter(|i| !self.hide_owned || !owned(&i.app_id)).collect();
-                        if let PageRest::Total(total) = rest {
+                        if let Some(total) = rest.total {
                             ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
                             ui.add_space(8.0);
                         }
@@ -335,7 +359,7 @@ impl Store {
                             else {
                                 let message = if self.hide_owned && page_has_rows {
                                     t!("No results on this page.")
-                                } else if matches!(rest, PageRest::Total(0)) {
+                                } else if rest.total == Some(0) {
                                     t!("Try changing or clearing your filters.")
                                 } else {
                                     t!("No results on this page.")
@@ -384,10 +408,15 @@ impl Store {
                     None => t!("Any price").to_string(),
                 };
                 let on = f.max_price == max && f.only_free == free;
-                if w::radio(ui, t, on, &label).clicked() {
+                let clicked = ui.add_enabled_ui(max.is_none() || currency.is_some(),
+                    |ui| w::radio(ui, t, on, &label).clicked()).inner;
+                if clicked {
                     f.max_price = max;
                     f.only_free = free;
                 }
+            }
+            if currency.is_none() {
+                ui.label(w::text(t!("Wallet currency is unknown."), 13.0, t.text_dim));
             }
             w::check(ui, t, &mut f.only_discounted, t!("Special offers only"));
             ui.add_space(10.0);

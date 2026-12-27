@@ -52,6 +52,12 @@ impl WorkshopTab {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CatalogSearchAction {
+    Submit,
+    Clear,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum WorkshopSort {
     #[default]
@@ -758,6 +764,51 @@ impl History {
         self.sub_receipt = CatalogReceipt::default();
     }
 
+    // The two tabs share one committed term, not their page numbers.
+    // Commit before dispatch (including while offline) so no old response can
+    // repopulate either tab. A same-term submit remains a page-local refresh.
+    fn apply_catalog_search(&mut self, action: CatalogSearchAction) {
+        self.search_osk_open = false;
+        if matches!(action, CatalogSearchAction::Clear) {
+            self.search_text.clear();
+        }
+        let term = self.search_text.trim();
+        if self.submitted_search != term {
+            self.submitted_search = term.to_owned();
+            self.clear_catalog_pages();
+        }
+    }
+
+    // Keep only UI intent across a same-owner reconnect; authoritative rows,
+    // item details, pending mutations and receipt/return anchors start fresh.
+    fn reset_session(&mut self, owner: SteamId, keep_intent: bool) {
+        let mut fresh = Self { owner, language: self.language, next_req: self.next_req, ..Default::default() };
+        if keep_intent && owner != 0 && owner == self.owner {
+            fresh.catalog_app = self.catalog_app;
+            fresh.active_tab = self.active_tab;
+            fresh.sort = self.sort;
+            fresh.search_text = std::mem::take(&mut self.search_text);
+            fresh.submitted_search = std::mem::take(&mut self.submitted_search);
+        }
+        *self = fresh;
+    }
+
+    fn list_query_command(
+        &mut self, app: AppId, tab: WorkshopTab, language: &'static str, online: bool, refresh: bool,
+    ) -> Option<Command> {
+        if !online {
+            return None;
+        }
+        let receipt = match tab {
+            WorkshopTab::Browse => &self.browse_receipt,
+            WorkshopTab::Subscribed => &self.sub_receipt,
+            WorkshopTab::History => return None,
+        };
+        (refresh || receipt.needs_initial_load())
+            .then(|| self.build_query_command(app, tab, language))
+            .flatten()
+    }
+
     fn allocate_req(&mut self) -> u64 {
         if self.next_req < WORKSHOP_REQ_BASE {
             self.next_req = WORKSHOP_REQ_BASE;
@@ -860,13 +911,13 @@ impl History {
                 // Both account switches and same-account reconnects start a fresh
                 // session; prior Workshop records or errors may be stale.
                 let next = if account == "demo" { 0 } else { *steam_id };
-                *self = Self { owner: next, language: self.language, next_req: self.next_req, ..Default::default() };
+                self.reset_session(next, self.disconnected);
                 return;
             }
             Event::Link(link) => {
                 if matches!(link, client::Link::Online) {
                     if self.disconnected {
-                        *self = Self { owner: self.owner, language: self.language, next_req: self.next_req, ..Default::default() };
+                        self.reset_session(self.owner, true);
                     }
                 } else {
                     self.disconnected = true;
@@ -1444,10 +1495,10 @@ fn draw_search_bar(
     owner: SteamId,
     app: AppId,
     active: bool,
-) -> bool {
+) -> Option<CatalogSearchAction> {
     let s = f.s;
     let row_h = (60.0 * s).max(44.0);
-    let can_clear = !bp.workshop.search_text.is_empty();
+    let can_clear = !bp.workshop.search_text.is_empty() || !bp.workshop.submitted_search.is_empty();
     let clear_w = if can_clear {
         paint::pill_width(ui, true, t!("Clear"), s) + 12.0 * s
     } else {
@@ -1528,7 +1579,7 @@ fn draw_search_bar(
         editing && bp.osk.selected_all,
     );
 
-    let mut submit = false;
+    let mut action = None;
     if active && (hit.activated || (f.x && !editing)) {
         bp.workshop.search_osk_open = !bp.workshop.search_osk_open;
         if bp.workshop.search_osk_open {
@@ -1556,15 +1607,17 @@ fn draw_search_bar(
         );
         qa_record(bp.workshop.qa_frame.as_mut(), ui, clear_id, QaAction::ClearSearch, &clear_hit);
         if clear_hit.activated && active {
-            bp.workshop.search_text.clear();
-            bp.workshop.submitted_search.clear();
-            bp.workshop.search_osk_open = false;
-            submit = true;
+            // The Clear control may disappear next frame. Return focus to the
+            // stable field, but do not retire the term until the list commits.
+            bp.focus.current = Some(search_id);
+            bp.focus.by_pointer = false;
+            bp.preferred = Some(search_id);
+            action = Some(CatalogSearchAction::Clear);
             ui.ctx().request_repaint();
         }
     }
 
-    if bp.workshop.search_osk_open {
+    if action.is_none() && bp.workshop.search_osk_open {
         // Stay suppressed this frame even if the OSK closes while painting.
         if let Some(qa) = bp.workshop.qa_frame.as_mut() {
             qa.obscured = true;
@@ -1592,12 +1645,12 @@ fn draw_search_bar(
             t!("Search"),
             osk::OskInput::default(),
         );
-        for action in actions {
+        for osk_action in actions {
             ui.ctx().request_repaint();
             let out = osk::apply_overlay_action(
                 &mut bp.osk,
                 &mut bp.workshop.search_text,
-                action,
+                osk_action,
                 Some(96),
                 false,
             );
@@ -1611,16 +1664,17 @@ fn draw_search_bar(
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
             if out.submitted {
-                bp.workshop.search_osk_open = false;
-                submit = true;
+                action = Some(CatalogSearchAction::Submit);
+                break;
             } else if out.hide {
                 bp.workshop.search_osk_open = false;
+                break;
             }
         }
     }
 
     *y += row_h + (14.0 * s).max(8.0);
-    submit
+    action
 }
 
 fn trigger_catalog_query(bp: &mut BigPicture, f: &mut Frame, app: AppId, tab: WorkshopTab) {
@@ -1984,15 +2038,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     match bp.workshop.active_tab {
         WorkshopTab::Browse | WorkshopTab::Subscribed => {
             let tab = bp.workshop.active_tab;
-            let submitted = draw_search_bar(bp, ui, f, x, rw, &mut y, owner, app, active);
-            if submitted {
-                let search = bp.workshop.search_text.trim().to_owned();
-                if bp.workshop.submitted_search != search {
-                    bp.workshop.submitted_search = search;
-                    // The search field is shared across both tabs.
-                    bp.workshop.clear_catalog_pages();
-                }
-                trigger_catalog_query(bp, f, app, tab);
+            let search_action = draw_search_bar(bp, ui, f, x, rw, &mut y, owner, app, active);
+            let mut refresh = search_action.is_some();
+            if let Some(action) = search_action {
+                bp.workshop.apply_catalog_search(action);
             }
 
             if tab == WorkshopTab::Browse {
@@ -2016,20 +2065,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         bp.workshop.browse_items.clear();
                         bp.workshop.browse_total = 0;
                         bp.workshop.browse_page = 1;
-                        trigger_catalog_query(bp, f, app, WorkshopTab::Browse);
+                        refresh = true;
                         ui.ctx().request_repaint();
                     }
                 }
             }
 
-            // Auto-fetch once when entering Browse or Subscribed online.
-            let needs_load = if tab == WorkshopTab::Browse {
-                bp.workshop.browse_receipt.needs_initial_load()
-            } else {
-                bp.workshop.sub_receipt.needs_initial_load()
-            };
-            if online && needs_load {
-                trigger_catalog_query(bp, f, app, tab);
+            // Dispatch at most once for the final term/sort of this frame.
+            // Only the visible catalog tab can auto-fetch after reconnect.
+            if let Some(cmd) = bp.workshop.list_query_command(app, tab, i18n::language().steam_name(), online, refresh) {
+                f.app.client.send(cmd);
             }
 
             let (receipt, total, entries) = if tab == WorkshopTab::Browse {
@@ -3551,6 +3596,149 @@ mod tests {
         }));
         assert_eq!(h.detail(11, 7).unwrap().title, "中文标题");
         assert_eq!(h.related_rows(11, 7)[0].1, "中文依赖");
+    }
+
+    fn search_test_request(
+        h: &mut History, tab: WorkshopTab, online: bool, refresh: bool, page: u32, term: &str,
+    ) -> u64 {
+        let Some(Command::QueryNativeWorkshop { request_id, app_id: 620, query_type, page: got_page, search, .. }) =
+            h.list_query_command(620, tab, "english", online, refresh)
+        else { panic!("missing expected Workshop query"); };
+        assert_eq!(got_page, page);
+        assert_eq!(search, term);
+        assert_eq!(query_type, match tab {
+            WorkshopTab::Browse => h.sort.query().0,
+            WorkshopTab::Subscribed => client::workshop::WORKSHOP_QUERY_SUBSCRIBED,
+            WorkshopTab::History => unreachable!(),
+        });
+        request_id
+    }
+
+    fn search_test_result(request_id: u64, id: u64) -> Event {
+        Event::WorkshopResults { request_id, total: 180, items: vec![WorkshopEntry {
+            id, title: "Test listing".into(), preview: None, description: String::new(),
+            size: 0, subscriptions: 0, favorited: 0, updated: 0, votes_up: 0, votes_down: 0, tags: vec![],
+        }] }
+    }
+
+    #[test]
+    fn w11_workshop_clear_retires_both_pages_and_interleaved_receipts() {
+        let (browse, sub) = (WorkshopTab::Browse, WorkshopTab::Subscribed);
+        let mut h = History::default();
+        h.bind(41);
+        h.set_language("english");
+        h.reset_catalog_for_app(620);
+        h.search_text = "  portal  ".into();
+        h.search_osk_open = true;
+        h.apply_catalog_search(CatalogSearchAction::Submit);
+        assert_eq!(h.submitted_search, "portal");
+        assert!(!h.search_osk_open);
+
+        (h.browse_page, h.sub_page) = (3, 5);
+        let old_b = search_test_request(&mut h, browse, true, false, 3, "portal");
+        let old_s = search_test_request(&mut h, sub, true, false, 5, "portal");
+        h.event(&search_test_result(old_b, 301));
+        h.event(&search_test_result(old_s, 501));
+        h.catalog_return = Some((sub, 5, ListAnchor { owner: 41, app: 620, item: 501, neighbor: None }));
+        h.sub_page = 6;
+        let failed_s = search_test_request(&mut h, sub, true, true, 6, "portal");
+        h.event(&Event::WorkshopQueryFailed { request_id: failed_s, error: "old failure".into() });
+        assert!(h.sub_receipt.failed());
+        h.browse_page = 4;
+        let late_b = search_test_request(&mut h, browse, true, true, 4, "portal");
+        let late_s = search_test_request(&mut h, sub, true, true, 6, "portal");
+
+        // Same transaction used by native pointer/DPAD Clear. Nothing may
+        // compare against an already erased committed term.
+        h.apply_catalog_search(CatalogSearchAction::Clear);
+        assert!(h.search_text.is_empty() && h.submitted_search.is_empty());
+        assert_eq!((h.browse_page, h.sub_page), (1, 1));
+        assert_eq!((h.browse_total, h.sub_total), (0, 0));
+        assert!(h.browse_items.is_empty() && h.sub_items.is_empty());
+        assert!(!h.browse_receipt.failed() && !h.sub_receipt.failed());
+        assert!(h.catalog_return.is_none());
+
+        let new_b = search_test_request(&mut h, browse, true, true, 1, "");
+        assert!(h.list_query_command(620, browse, "english", true, false).is_none());
+        assert!(h.sub_receipt.needs_initial_load());
+        h.event(&Event::WorkshopQueryFailed { request_id: late_b, error: "late".into() });
+        h.event(&search_test_result(late_s, 999));
+        h.event(&search_test_result(old_b, 998));
+        assert!(h.browse_receipt.loading() && !h.browse_receipt.failed());
+        assert!(h.sub_items.is_empty() && h.browse_items.is_empty());
+
+        let new_s = search_test_request(&mut h, sub, true, false, 1, "");
+        h.event(&search_test_result(new_s, 101));
+        h.event(&search_test_result(late_b, 997));
+        h.event(&search_test_result(new_b, 100));
+        assert_eq!(h.browse_items[0].id, 100);
+        assert_eq!(h.sub_items[0].id, 101);
+        assert_eq!((h.browse_receipt.shown_page(), h.sub_receipt.shown_page()), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn w11_workshop_offline_search_resumes_only_visible_tab_and_keeps_same_term_refresh() {
+        let (browse, sub) = (WorkshopTab::Browse, WorkshopTab::Subscribed);
+        let mut h = History::default();
+        h.bind(41);
+        h.set_language("english");
+        h.reset_catalog_for_app(620);
+        h.active_tab = sub;
+        h.sort = WorkshopSort::Recent;
+        h.search_text = "portal".into();
+        h.apply_catalog_search(CatalogSearchAction::Submit);
+        (h.browse_page, h.sub_page) = (2, 4);
+        let old_b = search_test_request(&mut h, browse, true, false, 2, "portal");
+        let old_s = search_test_request(&mut h, sub, true, false, 4, "portal");
+        h.event(&search_test_result(old_b, 200));
+        h.event(&search_test_result(old_s, 400));
+        h.event(&Event::Link(client::Link::Offline));
+        h.search_text = "  paint  ".into();
+        h.search_osk_open = true;
+        h.apply_catalog_search(CatalogSearchAction::Submit);
+        assert!(h.list_query_command(620, sub, "english", false, true).is_none());
+        h.event(&search_test_result(old_s, 999));
+        assert_eq!((h.browse_page, h.sub_page), (1, 1));
+        assert!(h.browse_items.is_empty() && h.sub_items.is_empty());
+
+        // Both normal in-session reconnect and same-user fresh login followed
+        // by Link::Online preserve only the current query intent.
+        h.event(&Event::LoggedIn { steam_id: 41, account: "fixture".into() });
+        h.event(&Event::Link(client::Link::Online));
+        assert_eq!((h.active_tab, h.sort), (sub, WorkshopSort::Recent));
+        let recovered_tab = h.active_tab;
+        let new_s = search_test_request(&mut h, recovered_tab, true, false, 1, "paint");
+        assert!(new_s > old_s);
+        assert!(h.list_query_command(620, sub, "english", true, false).is_none());
+        assert!(h.browse_receipt.needs_initial_load());
+        h.event(&search_test_result(old_b, 999));
+        h.event(&search_test_result(new_s, 100));
+        assert_eq!(h.sub_items[0].id, 100);
+        let new_b = search_test_request(&mut h, browse, true, false, 1, "paint");
+        h.event(&search_test_result(new_b, 101));
+
+        h.browse_page = 2;
+        let b2 = search_test_request(&mut h, browse, true, true, 2, "paint");
+        h.event(&search_test_result(b2, 202));
+        let anchor = ListAnchor { owner: 41, app: 620, item: 202, neighbor: None };
+        h.catalog_return = Some((browse, 2, anchor));
+        h.search_text = "paint".into();
+        h.apply_catalog_search(CatalogSearchAction::Submit);
+        assert_eq!(h.browse_receipt.shown_page(), Some(2));
+        assert_eq!(h.sub_receipt.shown_page(), Some(1));
+        assert_eq!(catalog_return_target(h.catalog_return.unwrap().2, &[202]), Some(202));
+        let refresh = search_test_request(&mut h, browse, true, true, 2, "paint");
+        assert!(h.list_query_command(620, browse, "english", true, true).is_none());
+        h.event(&search_test_result(refresh, 203));
+        assert_eq!(h.browse_items[0].id, 203);
+        assert_eq!(h.sub_items[0].id, 100);
+
+        h.event(&Event::Link(client::Link::Offline));
+        h.event(&Event::LoggedIn { steam_id: 42, account: "fixture".into() });
+        h.event(&Event::Link(client::Link::Online));
+        assert_eq!(h.owner, 42);
+        assert!(h.submitted_search.is_empty() && h.catalog_return.is_none());
+        assert!(h.list_query_command(620, browse, "english", true, false).is_none());
     }
 
     #[test]
