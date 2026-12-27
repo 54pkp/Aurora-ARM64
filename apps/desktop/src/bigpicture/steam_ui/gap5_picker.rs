@@ -395,10 +395,12 @@ mod tests {
         dir: Option<crate::bigpicture::focus::Dir>, a: bool, events: Vec<egui::Event>,
     ) -> SpDropdownOutcome {
         let mut result = SpDropdownOutcome::Cancelled;
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+        let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
             focus.begin_drawer(ui, dir, a, |_| false, false);
             result = show(ui, focus, screen, key, menu, rows, Some(0), 1.0, 1.42);
         });
+        // This fixture inspects the UI results, but has no texture renderer.
+        frame_output.textures_delta.clear();
         result
     }
 
@@ -409,7 +411,7 @@ mod tests {
             data.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true);
             data.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 150u8);
         });
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut frame_output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let style = PickerAccess::from_ui(ui);
             let colors = PickerColors::new(style.contrast);
             let name = "A compatibility tool with a very long translated name";
@@ -423,6 +425,7 @@ mod tests {
             assert!(galley.size().x <= 146.0);
             assert!(galley.rows.len() <= 4);
         });
+        frame_output.textures_delta.clear();
     }
 
     #[test]

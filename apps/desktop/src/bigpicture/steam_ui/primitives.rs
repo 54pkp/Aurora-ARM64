@@ -5629,12 +5629,32 @@ mod tests {
         out_dd2.textures_delta.clear();
         assert_eq!(outcome_sel, SpDropdownOutcome::Selected(1));
 
-        // Frame 3-4: Outside click cancels the dropdown.
+        // Selection ended the previous generation. Reopen with a clean
+        // foreground frame so egui registers the new generation's outside
+        // targets before a press; an opening gesture is not an outside click.
+        let mut reopened = SpDropdownOutcome::Cancelled;
+        let mut out_reopened = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(3.15),
+                ..Default::default()
+            },
+            |ui| {
+                dd_focus.begin(ui, None, false);
+                reopened = sp_dropdown_overlay(ui, &mut dd_focus, screen,
+                    "Automatic Updates", &options, 1, 1.0);
+            },
+        );
+        out_reopened.textures_delta.clear();
+        assert_eq!(reopened, SpDropdownOutcome::Open);
+
+        // Press/release in the real outside hit region cancels the new sheet.
         let dd_out_pt = pos2(12.0, 12.0);
+        let mut outcome_down = SpDropdownOutcome::Cancelled;
         let mut out_dd3 = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(3.2),
+                time: Some(3.4),
                 events: vec![
                     egui::Event::PointerMoved(dd_out_pt),
                     egui::Event::PointerButton {
@@ -5648,7 +5668,7 @@ mod tests {
             },
             |ui| {
                 dd_focus.begin(ui, None, false);
-                let _ = sp_dropdown_overlay(
+                outcome_down = sp_dropdown_overlay(
                     ui,
                     &mut dd_focus,
                     screen,
@@ -5660,12 +5680,13 @@ mod tests {
             },
         );
         out_dd3.textures_delta.clear();
+        assert_eq!(outcome_down, SpDropdownOutcome::Open);
 
         let mut outcome_cancel = SpDropdownOutcome::Open;
         let mut out_dd4 = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(3.25),
+                time: Some(3.45),
                 events: vec![egui::Event::PointerButton {
                     pos: dd_out_pt,
                     button: egui::PointerButton::Primary,
@@ -5694,7 +5715,7 @@ mod tests {
         let mut out_dd_empty = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
-                time: Some(3.4),
+                time: Some(3.6),
                 ..Default::default()
             },
             |ui| {
