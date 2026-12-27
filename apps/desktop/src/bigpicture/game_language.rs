@@ -1,5 +1,5 @@
 //! Per-title language is a library preference, separate from the shell locale.
-//! Only an explicit confirmation queues content. Reading this page never installs it.
+//! Only an explicit confirmation requests content. Reading this page never installs it.
 use super::paint;
 use super::screens::{compact_row, heading, with_library};
 use super::steam_skin::SpPalette;
@@ -562,6 +562,54 @@ fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bo
     Some(plan)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewNotice {
+    Requested,
+    Ineligible,
+}
+
+impl ReviewNotice {
+    fn text(self, lang: i18n::Lang) -> &'static str {
+        i18n::tr_for_language(lang, match self {
+            Self::Requested => "Download requested",
+            Self::Ineligible => "The game or its installation has changed. Return to the game and try again.",
+        })
+    }
+}
+
+fn submit_review(
+    action: ReviewAction,
+    valid: bool,
+    send_install: impl FnOnce(),
+) -> Option<ReviewNotice> {
+    match action {
+        ReviewAction::Cancel => None,
+        ReviewAction::Apply if !valid => Some(ReviewNotice::Ineligible),
+        ReviewAction::Apply => {
+            // Client::send has no delivery result. Download events do not
+            // acknowledge this exact owner, language, target and request.
+            send_install();
+            Some(ReviewNotice::Requested)
+        }
+    }
+}
+
+fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Option<ReviewAction>) {
+    let Some(action) = action else { return };
+    let valid = action == ReviewAction::Apply && {
+        // Re-read the installation on confirmation, including a removed SD card
+        // or a newly busy download, rather than trusting the visible preview.
+        let current = current_review(bp, f, update, true);
+        update.can_download(f.app.state.online(), super::identity::viewer(&f.app.state), current.as_ref())
+    };
+    if let Some(notice) = submit_review(action, valid, || {
+        f.app.client.send(client::Command::Install(update.request(&f.app.local.steam_root)));
+    }) {
+        f.actions.push(extensions::Action::Toast(notice.text(i18n::language()).into()));
+    }
+    bp.back(f.now);
+}
+
 pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, update: Update) -> f32 {
     use super::steam_ui::modals::{confirm_card_width, zoo};
 
@@ -692,23 +740,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             (cancel_hit.activated || chrome.dismissed_outside) && !bp.focus.moved && can_act,
             apply,
         );
-        if action == Some(ReviewAction::Cancel) {
-            bp.back(f.now);
-        } else if action == Some(ReviewAction::Apply) {
-            let current = current_review(bp, f, &update, true);
-            let valid = update.can_download(f.app.state.online(), super::identity::viewer(&f.app.state), current.as_ref());
-            if valid {
-                f.app
-                    .client
-                    .send(client::Command::Install(update.request(&f.app.local.steam_root)));
-                f.actions.push(extensions::Action::Toast(t!("Added to downloads").into()));
-            } else {
-                f.actions.push(extensions::Action::Toast(
-                    t!("The game or its installation has changed. Return to the game and try again.").into(),
-                ));
-            }
-            bp.back(f.now);
-        }
+        finish_review(bp, f, &update, action);
         return f.view.height();
     }
 
@@ -765,25 +797,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         cancel_hit.activated && !bp.focus.moved && can_act,
         deliberate_activate(can_act, accept_hit.activated, bp.focus.moved, already_focused, accept_clicked),
     );
-    if action == Some(ReviewAction::Cancel) {
-        bp.back(f.now);
-    } else if action == Some(ReviewAction::Apply) {
-        // Re-read the installation on the actual affirmative action, even when
-        // the page was rendered recently. A removed SD card must cancel it.
-        let current = current_review(bp, f, &update, true);
-        let valid = update.can_download(f.app.state.online(), super::identity::viewer(&f.app.state), current.as_ref());
-        if valid {
-            f.app
-                .client
-                .send(client::Command::Install(update.request(&f.app.local.steam_root)));
-            f.actions.push(extensions::Action::Toast(t!("Added to downloads").into()));
-        } else {
-            f.actions.push(extensions::Action::Toast(
-                t!("The game or its installation has changed. Return to the game and try again.").into(),
-            ));
-        }
-        bp.back(f.now);
-    }
+    finish_review(bp, f, &update, action);
     y - top + 155.0 * s
 }
 
@@ -956,15 +970,74 @@ mod tests {
         assert!(!card.exists() && !root.exists());
     }
 
-    #[test]
-    fn language_review_is_preview_only_until_exact_online_receipt_matches() {
-        let reviewed = Update {
+    fn reviewed_language_update() -> Update {
+        Update {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
             owner: 11, id: 42, language: "german".into(), library: PathBuf::from("card-a"),
             install_dir: PathBuf::from("card-a/steamapps/common/Original"), branch: "public".into(),
             installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
+        }
+    }
+
+    #[test]
+    fn w05_game_language_request_never_claims_acceptance() {
+        use ReviewNotice::{Ineligible, Requested};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let reviewed = reviewed_language_update();
+        let root = std::path::Path::new("internal");
+        let submit = |action, valid, update: &Update| {
+            submit_review(action, valid, || client.send(client::Command::Install(update.request(root))))
         };
+        assert_eq!(submit(review_action(true, true).unwrap(), true, &reviewed), None);
+        assert_eq!(submit(ReviewAction::Apply, false, &reviewed), Some(Ineligible));
+        assert!(rx.try_recv().is_err());
+
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 44.0));
+        let other = Update { language: "japanese".into(), ..reviewed.clone() };
+        // A, touch, and a separate later request of the same language each
+        // emit only one command and never infer acceptance from that send.
+        for (focused, clicked, update) in [(true, false, &reviewed), (false, true, &other), (true, false, &reviewed)] {
+            let apply = presented_apply(true, rect, rect, true, false, focused, clicked);
+            let action = review_action(false, apply).unwrap();
+            assert_eq!(submit(action, true, update), Some(Requested));
+            let client::Command::Install(req) = rx.try_recv().unwrap() else { panic!("expected install request") };
+            assert_eq!(req.app_id, update.id);
+            assert_eq!(req.language, update.language);
+            assert_eq!(req.library, update.library);
+            assert_eq!(req.branch, update.branch);
+            assert!(rx.try_recv().is_err());
+        }
+        drop(rx);
+        // A closed command channel is indistinguishable to this public API.
+        assert_eq!(submit(ReviewAction::Apply, true, &reviewed), Some(Requested));
+    }
+
+    #[test]
+    fn w05_game_language_request_and_refusal_use_existing_locales() {
+        use i18n::Lang::{English, French, Russian, SimplifiedChinese, Spanish};
+        for (lang, requested) in [
+            (English, "Download requested"),
+            (French, "Téléchargement demandé"),
+            (Russian, "Запрос на загрузку отправлен"),
+            (Spanish, "Descarga solicitada"),
+            (SimplifiedChinese, "已请求下载"),
+        ] {
+            assert_eq!(ReviewNotice::Requested.text(lang), requested);
+            assert_ne!(requested, i18n::tr_for_language(lang, "Added to downloads"));
+            let changed = "The game or its installation has changed. Return to the game and try again.";
+            let refusal = ReviewNotice::Ineligible.text(lang);
+            assert_eq!(refusal, i18n::tr_for_language(lang, changed));
+            assert_ne!(refusal, requested);
+            assert_eq!(refusal == changed, lang == English);
+        }
+    }
+
+    #[test]
+    fn language_review_is_preview_only_until_exact_online_receipt_matches() {
+        let reviewed = reviewed_language_update();
         let moved = Update { library: PathBuf::from("card-b"), ..reviewed.clone() };
         assert!(!reviewed.can_download(false, Some(11), Some(&reviewed)));
         assert!(!reviewed.can_download(true, None, Some(&reviewed)));
