@@ -115,6 +115,51 @@ pub(super) struct BodyResult {
     pub back: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DetailOrder {
+    #[default]
+    Largest,
+    Smallest,
+}
+
+impl DetailOrder {
+    fn next(self) -> Self {
+        match self { Self::Largest => Self::Smallest, Self::Smallest => Self::Largest }
+    }
+
+    fn label(self) -> &'static str {
+        match self { Self::Largest => t!("Largest first"), Self::Smallest => t!("Smallest first") }
+    }
+}
+
+/// Sort only the rendered index projection. Do not alter the received cache,
+/// conflate multiple libraries, or use the mutable display ordinal as focus ID.
+fn ordered_games(games: &[GameLine], order: DetailOrder) -> Vec<usize> {
+    let mut indices = (0..games.len()).collect::<Vec<_>>();
+    indices.sort_by(|&a, &b| {
+        let size = match order {
+            DetailOrder::Largest => games[b].bytes.cmp(&games[a].bytes),
+            DetailOrder::Smallest => games[a].bytes.cmp(&games[b].bytes),
+        };
+        size.then(games[a].app_id.cmp(&games[b].app_id)).then(a.cmp(&b))
+    });
+    indices
+}
+
+fn sort_id(root: &Path) -> Id {
+    Id::unique(("bp-storage-details-sort", entry_key(root)))
+}
+
+fn game_focus_id(root: &Path, game: &GameLine, source_index: usize) -> Id {
+    Id::unique(("bp-storage-details-game", entry_key(root), game.app_id, source_index))
+}
+
+fn remembered_order(ui: &Ui, id: Id, frame: u64) -> DetailOrder {
+    ui.ctx().data(|data| data.get_temp::<(u64, DetailOrder)>(id))
+        .filter(|&(last, _)| last == frame || last.checked_add(1) == Some(frame))
+        .map_or(DetailOrder::Largest, |(_, order)| order)
+}
+
 /// Presentation only; never use this label as a selection key.
 fn compact_library_label(path: &Path, full: &str, fits: bool) -> String {
     if fits { return full.to_owned(); }
@@ -126,7 +171,9 @@ fn compact_library_label(path: &Path, full: &str, fits: bool) -> String {
     volume.map_or_else(|| full.to_owned(), |name| format!("{name} ({full})"))
 }
 
-/// No actions are attached to cache rows. The only typed result is Back.
+/// Rows expose the existing received inventory only. The sorting action is
+/// presentation-local and never dispatches a storage, mount or app mutation.
+/// The only host transition returned by this read-only child remains Back.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
@@ -162,16 +209,47 @@ pub(super) fn draw(
     if let Some(view) = view {
         paint::wrapped(&painter, pos2(left, header.top() + 16.0 * s + path_h), &view.summary,
             meta, SpPalette::FIELD_LABEL, width, 2);
+        let list_header = row(y, 48.0);
+        y = list_header.bottom();
+        let sort = sort_id(requested_root);
+        let state = sort.with("order");
+        let frame = ui.ctx().cumulative_frame_nr();
+        let mut order = remembered_order(ui, state, frame);
+        let count = format!("{} {} · {}", t!("Items"), view.games.len(), t!("Read-only"));
+        if view.games.len() > 1 {
+            let w = (list_header.width() * 0.46).max(1.0);
+            let action_rect = Rect::from_min_max(
+                pos2(list_header.right() - w, list_header.top()), list_header.max,
+            );
+            let count_rect = Rect::from_min_max(list_header.min, pos2(action_rect.left(), list_header.bottom()));
+            primitives::sp_row_info(&painter, count_rect, &count, "", s);
+            let order_hit = primitives::sp_row_action(ui, focus, sort, action_rect, hit_clip,
+                t!("Sort by size"), None, Some(order.label()), false, s);
+            if active && !hit.activated && order_hit.activated {
+                order = order.next();
+                ui.ctx().request_repaint();
+            }
+        } else {
+            primitives::sp_row_info(&painter, list_header, &count, "", s);
+        }
+        if active && hit.activated {
+            ui.ctx().data_mut(|data| { data.remove::<(u64, DetailOrder)>(state); });
+        } else {
+            ui.ctx().data_mut(|data| data.insert_temp(state, (frame, order)));
+        }
         if view.games.is_empty() {
             let rect = row(y, 56.0);
             primitives::sp_row_info(&painter, rect, t!("Installed games"), t!("None found"), s);
             y = rect.bottom();
         }
-        for (ordinal, game) in view.games.iter().enumerate() {
-            let rect = row(y, 60.0);
+        for source_index in ordered_games(&view.games, order) {
+            let game = &view.games[source_index];
+            let rect = row(y, 58.0);
             y = rect.bottom();
-            let id = Id::unique(("bp-storage-details-game", game.app_id, ordinal));
-            let info = focus.item(ui, id, rect, hit_clip, Place::Page);
+            // Read-only keyboard/DPAD inspection stops for scrolling, not
+            // clickable pseudo-buttons; the parent retains Manage actions.
+            let id = game_focus_id(requested_root, game, source_index);
+            let info = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
             if !rect.intersect(clip).is_positive() {
                 continue;
             }
@@ -210,6 +288,52 @@ mod tests {
 
     fn root(lib: &Library) -> &Path {
         lib.path.as_path()
+    }
+
+    #[test]
+    fn ui_w06_c06_order_keeps_cache_and_focus_identity_with_equal_sizes() {
+        let games = vec![
+            GameLine { app_id: 7, name: "long".into(), bytes: 20 },
+            GameLine { app_id: 4, name: "same size".into(), bytes: 20 },
+            GameLine { app_id: 9, name: "small".into(), bytes: 5 },
+        ];
+        let baseline = games.clone();
+        assert_eq!(ordered_games(&games, DetailOrder::Largest), vec![1, 0, 2]);
+        assert_eq!(ordered_games(&games, DetailOrder::Smallest), vec![2, 1, 0]);
+        assert_eq!(games, baseline);
+        let root = Path::new("/fixture/library");
+        let id = game_focus_id(root, &games[0], 0);
+        assert_eq!(id, game_focus_id(root, &games[0], ordered_games(&games, DetailOrder::Smallest)[2]));
+        assert_ne!(id, game_focus_id(Path::new("/fixture/other"), &games[0], 0));
+    }
+
+    #[test]
+    fn ui_w06_c06_sort_activation_and_passive_render_are_read_only() {
+        let ctx = egui::Context::default();
+        let root = Path::new("/fixture/library");
+        let view = DetailView {
+            library: root.display().to_string(),
+            summary: "fixture bytes".to_owned(),
+            games: vec![
+                GameLine { app_id: 2, name: "big".into(), bytes: 20 },
+                GameLine { app_id: 3, name: "smaller".into(), bytes: 5 },
+            ],
+        };
+        let baseline = view.games.clone();
+        let mut focus = Focus::default();
+        for (enabled, expected) in [(true, DetailOrder::Smallest), (false, DetailOrder::Smallest), (true, DetailOrder::Largest)] {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    focus.current = Some(sort_id(root));
+                    focus.begin(ui, None, true);
+                    let clip = ui.max_rect();
+                    let result = draw(ui, &mut focus, clip, clip.top(), 1.0, enabled, root, Some(&view));
+                    assert!(!result.back);
+                    assert_eq!(remembered_order(ui, sort_id(root).with("order"), ctx.cumulative_frame_nr()), expected);
+                });
+            });
+        }
+        assert_eq!(view.games, baseline);
     }
 
     #[test]
