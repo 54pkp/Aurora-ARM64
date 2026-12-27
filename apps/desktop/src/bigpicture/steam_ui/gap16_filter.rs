@@ -1,5 +1,5 @@
-//! Native F3 sheet for the ordinary All Games and Installed grids. The real
-//! tab and facets decide selection; coordinates are design units, not artwork.
+//! Production F3 sheet for the ordinary All Games and Installed grids. The
+//! real tab and facets decide selection; geometry uses responsive design units.
 use super::*;
 
 const INK: Color32 = Color32::from_rgb(196, 199, 201);
@@ -52,8 +52,57 @@ impl Group {
 pub(super) struct Navigation {
     pub(super) edit: Option<Group>,
     pub(super) advanced: bool,
-    started: bool,
+    pub(super) started: bool,
+    pub(super) pending_ready: Option<(model::SteamId, LibraryTab, bool)>,
 }
+
+impl Navigation {
+    pub(super) fn ready_draft(&self, view: W08View) -> Option<bool> {
+        self.pending_ready.and_then(|(owner, tab, value)| {
+            (view.owner == owner && view.tab == tab && view.ready != value).then_some(value)
+        })
+    }
+
+    pub(super) fn stage_ready(&mut self, view: W08View, value: bool) {
+        self.pending_ready = (view.ready != value).then_some((view.owner, view.tab, value));
+    }
+
+    pub(super) fn apply_ready(&mut self, ui: &Ui, view: W08View) -> bool {
+        let draft = self.ready_draft(view);
+        self.pending_ready = None;
+        let Some(ready) = draft else { return false };
+        w08_store_view(ui, W08View { ready, ..view });
+        true
+    }
+}
+
+pub(super) fn clear_ready(ui: &Ui, view: W08View) {
+    if view.ready {
+        w08_store_view(ui, W08View { ready: false, ..view });
+    }
+}
+
+pub(super) fn apply_id() -> Id {
+    Id::unique("bp-library-apply-filter")
+}
+
+pub(super) fn ready_id() -> Id {
+    Id::unique("bp-library-ready")
+}
+
+pub(super) fn more_filters_id() -> Id {
+    Id::unique("gap16-more-filters")
+}
+
+fn rating_legend() -> String {
+    format!("{}: {} · {} · {} · {}",
+        t!("Steam Deck Compatibility"), t!("Verified"), t!("Playable"), t!("Unsupported"), t!("Untested"))
+}
+
+pub(super) fn paint_legend(p: &Painter, r: Rect, s: f32) {
+    line(p, r.left_center(), r.width(), &rating_legend(), 14.0 * s, MUTED, false);
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Profile {
     bounds: Rect,
@@ -336,9 +385,31 @@ fn check(p: &Painter, r: Rect, on: bool, u: f32, focused: bool, enabled: bool) {
         p.line_segment([a + vec2(13., 22.) * u, a + vec2(25., 8.) * u], stroke);
     }
 }
+/// Real binary facet, independent of the three catalog compatibility radios.
+pub(super) fn ready_choice(
+    ui: &Ui, focus: &mut Focus, rect: Rect, clip: Rect, checked: bool, scale: f32,
+) -> bool {
+    let label = t!("Ready to play");
+    let hit = button(ui, focus, ready_id(), rect, clip, label);
+    let p = ui.painter().with_clip_rect(rect.intersect(clip).intersect(ui.clip_rect()));
+    let box_size = (19.0 * scale).min(rect.height() * 0.66).min(rect.width() * 0.24);
+    let box_rect = Rect::from_center_size(
+        pos2(rect.left() + 18.0 * scale + box_size / 2.0, rect.center().y), Vec2::splat(box_size),
+    );
+    p.rect_filled(rect, CornerRadius::ZERO,
+        if hit.focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 });
+    check(&p, box_rect, checked, box_size / 31.0, hit.focused, ui.is_enabled());
+    let text_x = box_rect.right() + 10.0 * scale;
+    line(&p, pos2(text_x, rect.center().y), rect.right() - text_x - 8.0 * scale, label,
+        16.0 * scale, if hit.focused { SpPalette::FOCUS_INK } else { INK }, false);
+    hit.activated && rect.intersect(clip).is_positive()
+}
+
+#[cfg(test)]
 fn marker() -> Id {
     Id::unique("gap16-installed-filter-return")
 }
+#[cfg(test)]
 pub(super) fn paint_return_chip(
     ui: &Ui,
     m: &LibraryModel,
@@ -401,23 +472,32 @@ pub(super) fn draw(
         origin: o,
         ..
     } = profile;
+    let touch = if state.w08_controls {
+        state.w08_touch.read(ui, profile.panel_rect(state.scroll.pos.max(0.)))
+    } else { W08TouchSample::default() };
+    touch.apply(&mut state.scroll);
     let p0 = state.scroll.pos.max(0.);
     let panel = profile.panel_rect(p0);
-    if draw_reference_sort_picker_shell(ui, bounds, panel) {
+    if draw_reference_sort_picker_shell(ui, bounds, panel) && !touch.blocks_tap {
+        state.pending_filter = None;
+        state.gap16.pending_ready = None;
         return (None, true);
     }
     let body = menu::clipped_child(ui, panel, panel);
     let p = body.painter().with_clip_rect(panel);
     p.rect_filled(panel, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
-    let frame = ui.ctx().cumulative_frame_nr();
-    if m.active_tab == LibraryTab::Installed {
-        ui.data_mut(|d| d.insert_temp(marker(), frame));
-    } else {
-        ui.data_mut(|d| d.remove::<u64>(marker()));
+    #[cfg(test)]
+    if !state.w08_controls {
+        if m.active_tab == LibraryTab::Installed {
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.data_mut(|d| d.insert_temp(marker(), frame));
+        } else {
+            ui.data_mut(|d| d.remove::<u64>(marker()));
+        }
     }
     let pos = |x, y| o + vec2(x * u, y * u - p0);
     let rect = |x, y, xx, yy| Rect::from_min_max(pos(x, y), pos(xx, yy));
-    let info_id = Id::unique("gap16-more-filters");
+    let info_id = more_filters_id();
     let first = steamos_filter_id(m.steamos_filter);
     let opening = !state.gap16.started;
     if opening {
@@ -439,6 +519,14 @@ pub(super) fn draw(
     let editing = state.gap16.edit;
     let mut next_edit = None;
     let mut action = None;
+    let mut stage_ready = None;
+    let mut apply = false;
+    let live = state.w08_controls.then(|| w08_live_view(ui, m)).flatten();
+    let ready_draft = live.and_then(|view| state.gap16.ready_draft(view));
+    let shown_steamos = match &state.pending_filter {
+        Some(LibraryAction::SetSteamOsFilter(mode)) => *mode,
+        _ => m.steamos_filter,
+    };
     line(
         &p,
         pos(390., 204.),
@@ -491,13 +579,13 @@ pub(super) fn draw(
             p.circle_filled(
                 c,
                 15. * u,
-                if m.steamos_filter == v {
+                if shown_steamos == v {
                     CHECK
                 } else {
                     SpPalette::GREYNEUTRAL_2
                 },
             );
-            if m.steamos_filter == v {
+            if shown_steamos == v {
                 p.circle_filled(c, 7. * u, bg);
             }
         }
@@ -513,12 +601,18 @@ pub(super) fn draw(
                 false,
             );
         }
-        if hit.is_some_and(|h| h.activated) && r.intersect(panel).is_positive() {
+        if !touch.blocks_tap && hit.is_some_and(|h| h.activated) && r.intersect(panel).is_positive() {
             if let Some(v) = facet {
-                if v != m.steamos_filter {
-                    action = Some(LibraryAction::SetSteamOsFilter(v));
+                if v != shown_steamos {
+                    if v == m.steamos_filter {
+                        state.pending_filter = None;
+                    } else {
+                        action = Some(LibraryAction::SetSteamOsFilter(v));
+                    }
                 }
             } else {
+                state.pending_filter = None;
+                state.gap16.pending_ready = None;
                 state.gap16.advanced = true;
                 state.scroll = Default::default();
                 state.focus = Default::default();
@@ -530,11 +624,29 @@ pub(super) fn draw(
     }
     // On Installed, the implicit tab scope is real. On the default grid show
     // this row only if the user actually selected an install-scope facet.
+    let mut detail_y = 809.;
+    if state.w08_controls {
+        if let Some(view) = live {
+            let ready = rect(390., detail_y, 1531., detail_y + 76.);
+            let checked = ready_draft.unwrap_or(view.ready);
+            if editing.is_none() && ready_choice(&body, &mut state.focus, ready, panel, checked, 1.8 * u) {
+                stage_ready = Some((view, !checked));
+            } else if editing.is_some() {
+                line(&p, ready.left_center() + vec2(20. * u, 0.), ready.width() - 40. * u,
+                    t!("Ready to play"), 28. * u, MUTED, false);
+            }
+            detail_y += 83.;
+        }
+        // A rating legend is explanatory ink only: no focus target, cursor,
+        // touch response, or mutation alongside the three real radio rows.
+        line(&p, pos(401., detail_y + 20.), 1100. * u, &rating_legend(), 26. * u, MUTED, false);
+        detail_y += 54.;
+    }
     let hint = scope_hint(m);
     if let Some(scope) = hint {
         line(
             &p,
-            pos(401., 833.),
+            pos(401., detail_y + 24.),
             1100. * u,
             &format!("{} {}", icons::CHECK, scope.localized_label()),
             26. * u,
@@ -542,7 +654,16 @@ pub(super) fn draw(
             false,
         );
     }
-    let mut y = if hint.is_some() { 864. } else { 809. };
+    let mut y = detail_y + if hint.is_some() { 55. } else { 0. };
+    let apply_slot = state.w08_controls.then(|| rect(390., y, 1531., y + 76.));
+    if editing.is_none() && (state.pending_filter.is_some() || ready_draft.is_some())
+        && let Some(r) = apply_slot
+    {
+        let hit = primitives::sp_row_action(&body, &mut state.focus, apply_id(), r, panel,
+            t!("Apply"), ready_draft.map(|_| t!("Ready to play")), None, false, 1.8 * u);
+        apply = hit.activated && r.intersect(panel).is_positive();
+        y += 88.;
+    }
     let mut reveal = None;
     for group in Group::ALL {
         let open = editing == Some(group);
@@ -733,15 +854,9 @@ pub(super) fn draw(
     // The scrolling region always starts below the real header, even during the top inset transition.
     let view = Rect::from_min_max(pos2(panel.left(), bounds.top()), panel.max);
     let content = (o.y + (y + 104.) * u - bounds.top()).max(view.height());
-    menu::scroll_body(
-        &body,
-        &state.focus,
-        &mut state.scroll,
-        view,
-        content,
-        0.,
-        true,
-    );
+    menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, view, content,
+        0., true, !touch.blocks_tap);
+    if touch.blocks_tap { return (None, false); }
     if let Some((card, trail)) = reveal {
         state.scroll.reveal(
             card.top() - view.top() + p0,
@@ -756,6 +871,45 @@ pub(super) fn draw(
         state.gap16.edit = Some(group);
         state.focus.current = target.or(Some(group.id()));
         ui.ctx().request_repaint();
+    }
+    if state.w08_controls {
+        if apply {
+            if let Some(view) = live && state.gap16.apply_ready(ui, view) {
+                return (None, true);
+            }
+            return (state.pending_filter.take(), true);
+        }
+        if matches!(action, Some(LibraryAction::ClearFilters)) {
+            state.pending_filter = None;
+            state.gap16.pending_ready = None;
+            if let Some(view) = live {
+                clear_ready(ui, view);
+            }
+            return (action, true);
+        }
+        if let Some((view, value)) = stage_ready {
+            state.pending_filter = None;
+            state.gap16.stage_ready(view, value);
+            if value == view.ready {
+                return (None, false);
+            }
+        } else if let Some(intent) = action.take() {
+            state.gap16.pending_ready = None;
+            state.pending_filter = Some(intent);
+        } else {
+            return (None, false);
+        }
+        // A staged row never reaches the host before explicit Apply. Return to
+        // the top-level Apply target when staging from an expanded group.
+        state.gap16.edit = None;
+        state.focus.current = Some(apply_id());
+        if let Some(r) = apply_slot {
+            state.scroll.reveal(r.top() - view.top() + p0, r.bottom() - view.top() + p0,
+                view.height(), 0.0);
+            state.scroll.clamp(content + 88. * u, view.height());
+        }
+        ui.ctx().request_repaint();
+        return (None, false);
     }
     (action, false)
 }
