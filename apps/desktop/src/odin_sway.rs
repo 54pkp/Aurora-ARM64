@@ -352,38 +352,23 @@ fn local_seat(properties: &str, uid: u32, seat: Option<&str>) -> bool {
         && field("Seat=").is_some_and(|s| !s.is_empty() && seat.is_none_or(|expected| s == expected))
 }
 
-// No signalling, socket probes or DRM opens. Check only the process name
-// and same-user device numbers. The seat backend still owns final exclusion.
-fn check_display_owners(procfs: &Path, uid: u32, card: u64) -> io::Result<()> {
-    let busy = || io::Error::other("existing display owner; refusing single Sway attempt");
+// Reject existing compositors without inspecting anyone's open files.
+// The DRM master check is on our own KMS descriptor in drm_probe.
+fn check_display_owners(procfs: &Path) -> io::Result<()> {
     for entry in fs::read_dir(procfs)? {
         let entry = entry?;
         if !entry.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit) {
             continue;
         }
         let path = entry.path();
-        let inspect = || -> io::Result<()> {
-            let comm = fs::read(path.join("comm"))?;
-            if matches!(comm.trim_ascii(), b"sway" | b"gamescope" | b"gamescope-wl" | b"kwin_wayland"
-                | b"gnome-shell" | b"weston" | b"Hyprland" | b"Xorg" | b"Xwayland") {
-                return Err(busy());
-            }
-            if entry.metadata()?.uid() == uid {
-                for fd in fs::read_dir(path.join("fd"))? {
-                    match fs::metadata(fd?.path()) {
-                        Ok(info) if info.rdev() == card => return Err(busy()),
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                        _ => {}
-                    }
-                }
-            }
-            Ok(())
+        let comm = match fs::read(path.join("comm")) {
+            Ok(name) => name,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) && !path.try_exists()? => continue,
+            Err(e) => return Err(e),
         };
-        if let Err(e) = inspect() {
-            if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) && !path.try_exists()? {
-                continue;
-            }
-            return Err(e);
+        if matches!(comm.trim_ascii(), b"sway" | b"gamescope" | b"gamescope-wl" | b"kwin_wayland"
+            | b"gnome-shell" | b"weston" | b"Hyprland" | b"Xorg" | b"Xwayland") {
+            return Err(io::Error::other("existing display owner; refusing single Sway attempt"));
         }
     }
     Ok(())
@@ -403,17 +388,7 @@ async fn require_free_seat() -> Result<()> {
     if !reply.status.success() || !local_seat(std::str::from_utf8(&reply.stdout)?, uid, env::var("XDG_SEAT").ok().as_deref()) {
         return Err("no active, unlocked local login on this seat".into());
     }
-    let mut primary = None;
-    for entry in fs::read_dir("/sys/class/drm")? {
-        let name = entry?.file_name();
-        if let Some(card) = name.to_str().and_then(drm_probe::dsi1_card) {
-            let rdev = fs::metadata(Path::new("/dev/dri").join(card))?.rdev();
-            if rdev == 0 || primary.replace(rdev).is_some() {
-                return Err("ambiguous DSI primary device".into());
-            }
-        }
-    }
-    check_display_owners(Path::new("/proc"), uid, primary.ok_or("missing DSI primary device")?)?;
+    check_display_owners(Path::new("/proc"))?;
     Ok(())
 }
 
@@ -808,14 +783,14 @@ async fn run_drm_attempt(
     let stale_kms = if let Some(probe) = check_prelaunch_kms(settings, |_| {
         let caps = if settings.stock { drm_probe::WlrootsResetCaps::Stock }
                    else { drm_probe::detect_wlroots_caps(&dir.join("libwlroots-0.20.so")) };
-        drm_probe::wait_for_panel_ready(caps)
+        drm_probe::wait_for_panel_ready(caps, settings.single_attempt)
     }) {
         let report = tokio::select! {
             biased;
             _ = term.recv() => return Ok(()),
             _ = intr.recv() => return Ok(()),
             _ = hup.recv() => return Ok(()),
-            report = probe => report,
+            report = probe => report?,
         };
         if !report.panel_modes_ready || report.has_stale_kms() {
             eprintln!("aurora-sway: advisory prelaunch DRM state {report:?}; verifying actual outputs after Sway startup");
@@ -1254,7 +1229,6 @@ mod tests {
 
     #[test]
     fn single_attempt_refuses_busy_or_foreign_seat() {
-        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let uid = dir.path().metadata().unwrap().uid();
         let properties = format!("Active=yes\nRemote=no\nLockedHint=no\nUser={uid}\nSeat=local\n");
@@ -1265,16 +1239,14 @@ mod tests {
             assert!(!local_seat(&properties.replace(key, ""), uid, None));
         }
         let process = dir.path().join("42");
-        fs::create_dir_all(process.join("fd")).unwrap();
-        let card = fs::metadata("/dev/null").unwrap().rdev();
+        fs::create_dir(&process).unwrap();
+        assert!(check_display_owners(dir.path()).is_err());
         for name in ["sway", "gamescope", "kwin_wayland", "Xwayland"] {
             fs::write(process.join("comm"), name).unwrap();
-            assert!(check_display_owners(dir.path(), uid, card).is_err());
+            assert!(check_display_owners(dir.path()).is_err());
         }
         fs::write(process.join("comm"), "other\n").unwrap();
-        check_display_owners(dir.path(), uid, card).unwrap();
-        symlink("/dev/null", process.join("fd/9")).unwrap();
-        assert!(check_display_owners(dir.path(), uid, card).is_err());
+        check_display_owners(dir.path()).unwrap();
     }
 
     #[tokio::test]

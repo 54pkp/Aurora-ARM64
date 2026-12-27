@@ -63,6 +63,14 @@ struct DrmModeGetPlaneRes {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct DrmModeListLessees {
+    count_lessees: u32,
+    pad: u32,
+    lessees_ptr: u64,
+}
+
+#[repr(C)]
 struct DrmModeObjGetProperties {
     props_ptr: u64,
     prop_values_ptr: u64,
@@ -87,6 +95,7 @@ const DRM_IOCTL_SET_CLIENT_CAP: libc::Ioctl = drm_ioc::<DrmSetClientCap>(IOC_WRI
 const DRM_IOCTL_MODE_GETPROPERTY: libc::Ioctl = drm_ioc::<DrmModeGetProperty>(IOC_READ | IOC_WRITE, 0xaa);
 const DRM_IOCTL_MODE_GETPLANERESOURCES: libc::Ioctl = drm_ioc::<DrmModeGetPlaneRes>(IOC_READ | IOC_WRITE, 0xb5);
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: libc::Ioctl = drm_ioc::<DrmModeObjGetProperties>(IOC_READ | IOC_WRITE, 0xb9);
+const DRM_IOCTL_MODE_LIST_LESSEES: libc::Ioctl = drm_ioc::<DrmModeListLessees>(IOC_READ | IOC_WRITE, 0xc7);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlaneKind {
@@ -793,11 +802,25 @@ fn read_planes(fd: RawFd) -> io::Result<Vec<PlaneSnapshot>> {
     Ok(snapshots)
 }
 
-fn probe_card(card: &Path) -> io::Result<Option<ProbeReport>> {
+// Linux drm_ioctl.c requires DRM_MASTER for LIST_LESSEES. A zero capacity
+// requests only a count. Never create a lease or set/drop master explicitly.
+fn require_unleased_master(query: impl FnOnce(&mut DrmModeListLessees) -> io::Result<()>) -> io::Result<()> {
+    let mut list = DrmModeListLessees::default();
+    query(&mut list)?;
+    if list.count_lessees != 0 {
+        return Err(io::Error::other("active display lease on the DSI primary"));
+    }
+    Ok(())
+}
+
+fn probe_card(card: &Path, require_master: bool) -> io::Result<Option<ProbeReport>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(card)?;
+    if require_master {
+        require_unleased_master(|list| drm_ioctl(file.as_raw_fd(), DRM_IOCTL_MODE_LIST_LESSEES, list))?;
+    }
     let planes = read_planes(file.as_raw_fd())?;
     // Close the DRM node before returning so any implicit DRM master grant is
     // released prior to spawning Sway.
@@ -808,13 +831,28 @@ fn probe_card(card: &Path) -> io::Result<Option<ProbeReport>> {
     Ok(Some(ProbeReport::from_snapshots(card.to_path_buf(), &planes)))
 }
 
-fn probe_system_kms() -> Option<ProbeReport> {
+fn probe_system_kms(single_attempt: bool) -> io::Result<Option<ProbeReport>> {
+    if single_attempt {
+        // Never infer ownership from a different GPU, a clean plane snapshot,
+        // or a generic, possibly unprivileged client holding the node open.
+        let mut primary = None;
+        for entry in fs::read_dir("/sys/class/drm")? {
+            let name = entry?.file_name();
+            if let Some(card) = name.to_str().and_then(dsi1_card)
+                && primary.replace(Path::new("/dev/dri").join(card)).is_some()
+            {
+                return Err(io::Error::other("ambiguous DSI primary device"));
+            }
+        }
+        let card = primary.ok_or_else(|| io::Error::other("missing DSI primary device"))?;
+        return probe_card(&card, true);
+    }
     for card in discover_cards(Path::new("/sys/class/drm"), Path::new("/dev/dri")) {
-        if let Ok(Some(report)) = probe_card(&card) {
-            return Some(report);
+        if let Ok(Some(report)) = probe_card(&card, false) {
+            return Ok(Some(report));
         }
     }
-    None
+    Ok(None)
 }
 
 /// The KMS advisory is distinct from connector readiness. In particular,
@@ -878,13 +916,16 @@ async fn wait_for_panel_modes(sys_drm: &Path, budget: Duration) -> bool {
 
 /// Cancellable, strictly read-only relogin preflight. A missing DSI connector
 /// is advisory (docked operation is valid); GET_OUTPUTS is the launch gate.
-pub(super) async fn wait_for_panel_ready(caps: WlrootsResetCaps) -> PrelaunchDrmReport {
+pub(super) async fn wait_for_panel_ready(caps: WlrootsResetCaps, single_attempt: bool) -> io::Result<PrelaunchDrmReport> {
     if virtual_session() {
-        return PrelaunchDrmReport { panel_modes_ready: false, kms: PrelaunchKms::Unavailable };
+        if single_attempt {
+            return Err(io::Error::other("no physical seat for single Sway attempt"));
+        }
+        return Ok(PrelaunchDrmReport { panel_modes_ready: false, kms: PrelaunchKms::Unavailable });
     }
     let panel_modes_ready =
         wait_for_panel_modes(Path::new("/sys/class/drm"), Duration::from_millis(2500)).await;
-    let kms = match probe_system_kms() {
+    let kms = match probe_system_kms(single_attempt)? {
         Some(report) => {
             for line in report.advisory_messages_for_caps(caps) {
                 eprintln!("{line}");
@@ -899,7 +940,7 @@ pub(super) async fn wait_for_panel_ready(caps: WlrootsResetCaps) -> PrelaunchDrm
         }
         None => PrelaunchKms::Unavailable,
     };
-    PrelaunchDrmReport { panel_modes_ready, kms }
+    Ok(PrelaunchDrmReport { panel_modes_ready, kms })
 }
 
 /// Read-only sysfs snapshot of one DRM connector after suspend/resume.
@@ -1378,6 +1419,8 @@ mod tests {
 
     #[test]
     fn drm_uapi_layouts_and_ioctl_numbers_match_linux_abi() {
+        assert_eq!(std::mem::size_of::<DrmModeListLessees>(), 16);
+        assert_eq!(DRM_IOCTL_MODE_LIST_LESSEES as u32, 0xc010_64c7);
         assert_eq!(std::mem::size_of::<DrmSetClientCap>(), 16);
         assert_eq!(std::mem::size_of::<DrmModeGetPlaneRes>(), 16);
         assert_eq!(std::mem::size_of::<DrmModeObjGetProperties>(), 32);
@@ -1387,6 +1430,22 @@ mod tests {
         assert_eq!(DRM_IOCTL_MODE_GETPROPERTY as u32, 0xc040_64aa);
         assert_eq!(DRM_IOCTL_MODE_GETPLANERESOURCES as u32, 0xc010_64b5);
         assert_eq!(DRM_IOCTL_MODE_OBJ_GETPROPERTIES as u32, 0xc020_64b9);
+    }
+
+    #[test]
+    fn single_attempt_rejects_unknown_master_and_existing_leases() {
+        require_unleased_master(|list| {
+            assert_eq!((list.count_lessees, list.pad, list.lessees_ptr), (0, 0, 0));
+            Ok(())
+        }).unwrap();
+        for errno in [libc::EACCES, libc::ENOTTY, libc::EOPNOTSUPP] {
+            let err = require_unleased_master(|_| Err(io::Error::from_raw_os_error(errno))).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+        assert!(require_unleased_master(|list| {
+            list.count_lessees = 1;
+            Ok(())
+        }).is_err());
     }
 
     #[test]
