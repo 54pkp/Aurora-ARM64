@@ -275,6 +275,27 @@ fn tab_focus_id(tab: SearchTab) -> Id {
     Id::unique(("bp-search-tab", tab))
 }
 
+/// A shoulder edge owns this frame's tab action; an old pill cannot consume
+/// A and override the destination.
+fn begin_shoulder_tab(
+    bp: &mut BigPicture, tab: SearchTab, tabs: &[SearchTab], lb: bool, rb: bool,
+) -> Option<SearchTab> {
+    let next = tab.shoulder(lb, rb, tabs)?;
+    if next == tab {
+        return None;
+    }
+    let _ = bp.focus.take_press();
+    Some(next)
+}
+
+fn settle_switched_tab_focus(bp: &mut BigPicture, next: SearchTab, by_shoulder: bool) {
+    let target = tab_focus_id(next);
+    bp.preferred = Some(target);
+    if by_shoulder {
+        bp.focus.redirect_direction(target);
+    }
+}
+
 fn friend_focus_id(steam_id: SteamId) -> Id {
     Id::unique(("bp-search-friend-row", steam_id))
 }
@@ -797,11 +818,12 @@ impl Entry {
         let qa_stamp = visibility.as_ref().filter(|_| owned_visible && bp.query.is_empty() && self.ext.tab == SearchTab::Tools)
             .map(|v| qa_tools::ScopeStamp::new(self.owner.clone(), v.clone(), bp.page_focus_epoch,
                 bp.page_since.to_bits(), epoch, self.visit.key(Source::Library, qa_tools::TARGET).generation));
-        let mut next_tab = if browse && self.accepts_inputs() {
-            self.ext.tab.shoulder(f.lb, f.rb, tabs).unwrap_or(self.ext.tab)
+        let shoulder_tab = if browse && self.accepts_inputs() {
+            begin_shoulder_tab(bp, self.ext.tab, tabs, f.lb, f.rb)
         } else {
-            self.ext.tab
+            None
         };
+        let mut next_tab = shoulder_tab.unwrap_or(self.ext.tab);
         // Paint-only under the OSK. Do not register a background focus item
         // (even a disabled egui widget still reaches Focus::item).
         for (i, tab) in tabs.iter().copied().enumerate() {
@@ -857,6 +879,10 @@ impl Entry {
             f.now, self.ext.tab as u32, switch, interrupt);
         let outgoing = switched && transition.as_ref().is_some_and(BodyPaint::is_start);
         if switched {
+            // Redirect after capturing the transition's input state. The old
+            // pill is still registered, so a preferred fallback alone cannot
+            // dislodge it (and A on the next frame would select it again).
+            settle_switched_tab_focus(bp, next_tab, shoulder_tab.is_some());
             // Paint the exiting tab once with its own original projection
             // and no body activation. Commit selection once, before save.
             if !outgoing {
@@ -1732,6 +1758,43 @@ mod tests {
         assert_eq!(SearchTab::Store.shoulder(false, true, &SearchTab::ALL), Some(SearchTab::Tools));
         assert_eq!(SearchTab::Tools.shoulder(false, true, &SearchTab::ALL), Some(SearchTab::All));
         assert_eq!(SearchTab::All.shoulder(true, false, &SearchTab::ALL), Some(SearchTab::Tools));
+    }
+
+    #[test]
+    fn library_search_shoulder_switch_drops_old_pill_press_and_focus_in_both_directions() {
+        let mut bp = BigPicture::default();
+        let tabs = &SearchTab::ALL;
+        let mut tab = SearchTab::All;
+        bp.focus.current = Some(tab_focus_id(tab));
+        let ctx = egui::Context::default();
+        for (lb, rb, expected) in [
+            (false, true, SearchTab::Library),
+            (false, true, SearchTab::Friends),
+            (false, true, SearchTab::Store),
+            (false, true, SearchTab::Tools),
+            (false, true, SearchTab::All),
+            (true, false, SearchTab::Tools),
+            (true, false, SearchTab::Store),
+            (true, false, SearchTab::Friends),
+            (true, false, SearchTab::Library),
+            (true, false, SearchTab::All),
+        ] {
+            ctx.run_ui(Default::default(), |ui| {
+                let rect = Rect::from_min_size(ui.min_rect().min, vec2(20.0, 20.0));
+                let next_rect = rect.translate(vec2(30.0, 0.0));
+                bp.focus.begin(ui, None, true);
+                let next = begin_shoulder_tab(&mut bp, tab, tabs, lb, rb).unwrap();
+                assert_eq!(next, expected);
+                assert!(!bp.focus.item(ui, tab_focus_id(tab), rect, rect, Place::Page).activated);
+                let next_id = tab_focus_id(next);
+                bp.focus.item(ui, next_id, next_rect, next_rect, Place::Page);
+                settle_switched_tab_focus(&mut bp, next, true);
+                assert!(!bp.focus.end(&[next_id], tab_focus_id(tab)));
+                assert_eq!(bp.focus.current, Some(next_id));
+                assert_eq!(bp.preferred, Some(next_id));
+            }).textures_delta.clear();
+            tab = expected;
+        }
     }
 
     #[test]
