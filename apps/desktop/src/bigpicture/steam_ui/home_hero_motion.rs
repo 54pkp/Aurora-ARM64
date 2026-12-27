@@ -234,6 +234,18 @@ impl Scene {
         self.selection = Some((id, index));
     }
 
+    fn visible_active(&self, app: AppId, animate: bool) -> Option<&Art> {
+        // Animated transitions may show outgoing art. A snap keeps it resident
+        // for reuse, but neither its pixels nor its URI belong to the new focus.
+        self.active.as_ref().filter(|art| animate || art.app == app)
+    }
+
+    fn backdrop_uri(&self, picked: Option<String>) -> Option<String> {
+        // Keep the displayed texture hot in Home's bounded cache. Rapid
+        // pending choices must not evict the texture we still draw.
+        self.active.as_ref().map(|a| a.uri.clone()).or(picked)
+    }
+
     fn present(&mut self, next: Option<Art>, pending: bool, now: f64, moving: bool) {
         if !moving {
             self.inactive = None;
@@ -246,10 +258,8 @@ impl Scene {
                 self.transition_direction = self.direction;
             }
             self.active = Some(next);
-        } else if !pending
-            || (!moving
-                && self.active.as_ref().map(|a| a.app) != self.selection.map(|(app, _)| app))
-        {
+        } else if !pending {
+            // Preserve resident art while loading, even for a snap swap.
             self.active = None;
             self.inactive = None;
         }
@@ -356,7 +366,7 @@ pub(super) fn paint(
     now: f64,
     css: f32,
     visible: bool,
-    moving: bool,
+    animate: bool,
     visit: u64,
     shapes: &mut Vec<egui::Shape>,
 ) -> Option<String> {
@@ -411,12 +421,12 @@ pub(super) fn paint(
     scene.select(app, index, now);
     if !visible {
         // Keep selection across scrolling below the Hero, don't load or draw.
-        let uri = scene.active.as_ref().map(|art| art.uri.clone());
+        let uri = scene.visible_active(app, animate).map(|art| art.uri.clone());
         ctx.data_mut(|d| d.insert_temp(key(), scene));
         return uri;
     }
     let elapsed = (now - scene.focused_at).max(0.0);
-    let moving = moving && !hold;
+    let moving = animate && !hold;
     // Non-card focus preserves the last decoded frame and its transform. If
     // this visit has yet to load the selected art, only that art may be polled.
     let frozen_resident =
@@ -445,7 +455,8 @@ pub(super) fn paint(
     }
     let mut incoming = SwitchLayer::SETTLED;
     let mut painted_direction = scene.direction;
-    if let Some(old) = scene.inactive.as_ref() {
+    let outgoing = scene.inactive.as_ref().filter(|_| animate);
+    if let Some(old) = outgoing {
         painted_direction = scene.transition_direction;
         let (enter, exit) = switch_layers(now - scene.transition_at, painted_direction);
         incoming = enter;
@@ -469,7 +480,9 @@ pub(super) fn paint(
             }
         }
     }
-    if let Some(active) = scene.active.as_ref() {
+    let active = scene.visible_active(app, animate);
+    let show_active = active.is_some();
+    if let Some(active) = active {
         let z = if !scene.sampled_motion {
             1.0
         } else if active.app != app {
@@ -483,7 +496,7 @@ pub(super) fn paint(
                 crate::bigpicture::qa_cover::hero(
                     ctx.cumulative_pass_nr(),
                     active.app,
-                    scene.inactive.as_ref().map(|old| old.app),
+                    outgoing.map(|old| old.app),
                     z,
                     painted_direction,
                     incoming.alpha,
@@ -512,7 +525,11 @@ pub(super) fn paint(
         }
         scene.preloaded = preload;
     }
-    let uri = picked.or_else(|| scene.active.as_ref().map(|a| a.uri.clone()));
+    let uri = if show_active {
+        scene.backdrop_uri(picked)
+    } else {
+        picked
+    };
     ui.ctx().data_mut(|d| d.insert_temp(key(), scene));
     uri
 }
@@ -583,6 +600,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn home_hero_reduced_motion_keeps_resident_art_until_ready() {
+        let art = |app| Art {
+            app,
+            uri: format!("fixture:{app}"),
+            texture: SizedTexture {
+                id: egui::TextureId::User(u64::from(app)),
+                size: vec2(320.0, 160.0),
+            },
+            _owner: None,
+        };
+        let mut scene = Scene::default();
+        scene.select(11, 0, 0.0);
+        scene.present(Some(art(11)), false, 0.0, false);
+
+        scene.select(22, 1, 0.1);
+        scene.present(None, true, 0.1, false);
+        assert_eq!(scene.active.as_ref().map(|a| a.app), Some(11));
+        assert!(scene.inactive.is_none());
+
+        // An interrupted selection must not blank the already-visible image.
+        scene.select(33, 2, 0.15);
+        scene.present(None, true, 0.15, false);
+        assert_eq!(scene.active.as_ref().map(|a| a.app), Some(11));
+        assert_eq!(scene.backdrop_uri(Some("fixture:33".into())).as_deref(), Some("fixture:11"));
+
+        scene.present(Some(art(33)), false, 0.2, false);
+        assert_eq!(scene.active.as_ref().map(|a| a.app), Some(33));
+        assert!(scene.inactive.is_none(), "ready swaps without animation");
+
+        scene.select(44, 3, 0.25);
+        scene.present(None, false, 0.3, false);
+        assert!(scene.active.is_none(), "terminal failures still clear");
     }
 
     #[test]

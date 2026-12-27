@@ -1821,6 +1821,7 @@ fn hash_home_news(news: &HomeNewsInputs, h: &mut impl std::hash::Hasher) {
 fn home_model_fingerprint(
     bp: &BigPicture, app: &SteamApp, folders: &FolderCheck, recent: &[(AppId, String, u64)],
     hidden: &std::collections::BTreeSet<AppId>, news: &HomeNewsInputs, minute: u64,
+    pinned: &[model::SteamId], activity: &super::steam_ui::home::HomeFriendActivity,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1830,6 +1831,8 @@ fn home_model_fingerprint(
     hidden.hash(&mut h);
     app.state.store_recs.as_ref().map(|r| (&r.queues, &r.friends)).hash(&mut h);
     hash_home_news(news, &mut h);
+    pinned.hash(&mut h);
+    activity.hash(&mut h);
     h.finish()
 }
 
@@ -1874,6 +1877,160 @@ fn steam_home_recent_activity_uses_only_the_active_owner_and_rolling_window() {
     assert!(home_recent_activity(&state).is_empty());
 }
 
+fn home_friend_owner(app: &SteamApp) -> Option<model::SteamId> {
+    (!app.demo).then(|| crate::offline_ui::session_owner(&app.state)).flatten()
+}
+
+/// Accepted friends with a real persona. Never promote the legacy global
+/// favorites slice or last session's presence to this account.
+fn home_friend_roster<'a>(
+    state: &'a client::State, owner: Option<model::SteamId>, pinned: &[model::SteamId],
+) -> Vec<(&'a model::Persona, bool, bool)> {
+    if !crate::offline_ui::matches_session(state, owner) {
+        return Vec::new();
+    }
+    let mut roster = Vec::new();
+    for (&id, &relationship) in &state.friends {
+        if relationship != model::Relationship::Friend || id == 0 || Some(id) == owner {
+            continue;
+        }
+        let Some(persona) = state.personas.get(&id).filter(|p| {
+            p.steam_id == id && p.state != PersonaState::Invisible && !p.name.trim().is_empty()
+        }) else { continue };
+        let online = state.online() && visible_friend(persona);
+        let favorite = pinned.contains(&id);
+        if online || favorite {
+            roster.push((persona, online, favorite));
+        }
+    }
+    roster.sort_by(|(a, _, _), (b, _, _)| {
+        model::cmp_ignore_case(&a.name, &b.name).then_with(|| a.steam_id.cmp(&b.steam_id))
+    });
+    roster
+}
+
+fn home_friends_activity(
+    state: &client::State, owner: Option<model::SteamId>, language: &str,
+) -> super::steam_ui::home::HomeFriendActivity {
+    use super::steam_ui::home::{HomeFriendActivity, HomeFriendActivityRow};
+    let Some(owner) = owner.filter(|&id| state.online() && crate::offline_ui::matches_session(state, Some(id)))
+    else { return HomeFriendActivity::Offline };
+    let feed = match state.hub.home_activity(owner, language) {
+        None => return HomeFriendActivity::Loading,
+        Some(Err(_)) => return HomeFriendActivity::Unavailable,
+        Some(Ok(feed)) => feed,
+    };
+    let mut occurrences = std::collections::HashMap::<Id, usize>::new();
+    let rows = feed.posts.iter().filter_map(|post| {
+        if post.author == 0 || post.author == owner
+            || state.friends.get(&post.author) != Some(&model::Relationship::Friend)
+        {
+            return None;
+        }
+        // Prefer Steam's localized date. A real Unix timestamp is the only
+        // fallback; neither current presence nor today's date is an event.
+        let date = match (post.when.trim(), post.time) {
+            ("", 0) => return None,
+            ("", time) => ui::date(time),
+            (when, _) => when.to_owned(),
+        };
+        let text = [&post.action, &post.title, &post.text]
+            .into_iter().map(|s| s.trim()).find(|s| !s.is_empty())?;
+        let name = state.personas.get(&post.author).map(|p| p.name.trim())
+            .filter(|s| !s.is_empty()).unwrap_or_else(|| post.author_name.trim());
+        let base = if post.file_id != 0 || post.time != 0 || !post.url.is_empty() {
+            Id::unique(("bp-home-activity-event", owner, post.author, post.file_id, post.time, &post.url))
+        } else {
+            Id::unique(("bp-home-activity-dated", owner, post.author, &date, text))
+        };
+        let occurrence = occurrences.entry(base).or_default();
+        let focus_id = Id::unique((base, *occurrence));
+        *occurrence += 1;
+        Some(HomeFriendActivityRow {
+            focus_id, author: post.author, date, name: name.to_owned(), text: text.to_owned(),
+        })
+    }).collect();
+    HomeFriendActivity::Ready(rows)
+}
+
+fn maybe_request_home_friends_activity(
+    ctx: &egui::Context, app: &mut SteamApp, owner: Option<model::SteamId>, language: &'static str, now: f64,
+) {
+    let key = Id::unique("bp-home-friend-activity-request");
+    let Some(owner) = owner.filter(|_| app.state.online()) else {
+        ctx.data_mut(|d| { d.remove::<(model::SteamId, &'static str, f64)>(key); });
+        return;
+    };
+    let retry_after = match app.state.hub.home_activity(owner, language) {
+        Some(Ok(_)) => {
+            ctx.data_mut(|d| { d.remove::<(model::SteamId, &'static str, f64)>(key); });
+            return;
+        }
+        Some(Err(_)) => 45.0,
+        None => 15.0,
+    };
+    let last = ctx.data(|d| d.get_temp::<(model::SteamId, &'static str, f64)>(key));
+    if !last.is_some_and(|(a, l, t)| a == owner && l == language && (0.0..retry_after).contains(&(now-t))) {
+        ctx.data_mut(|d| d.insert_temp(key, (owner, language, now)));
+        app.client.send(Command::Hub(client::hub::Request::HomeActivity { owner, language: language.into() }));
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(retry_after));
+}
+
+#[cfg(test)]
+#[test]
+fn steam_home_friends_roster_keeps_offline_favorites_but_never_uses_stale_presence() {
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 41, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    for id in 100..125 {
+        state.friends.insert(id, model::Relationship::Friend);
+        state.personas.insert(id, model::Persona {
+            steam_id: id, name: format!("Fixture {id}"), state: PersonaState::Online,
+            game_app_id: Some(12), ..Default::default()
+        });
+    }
+    state.personas.get_mut(&101).unwrap().state = PersonaState::Offline;
+    state.personas.get_mut(&102).unwrap().state = PersonaState::Invisible;
+    state.friends.remove(&103);
+    let picked = [101, 102, 103, 999];
+    let roster = home_friend_roster(&state, Some(41), &picked);
+    assert_eq!(roster.iter().filter(|(_, online, _)| *online).count(), 22);
+    assert_eq!(roster.iter().filter(|(_, _, pinned)| *pinned).map(|(p, _, _)| p.steam_id).collect::<Vec<_>>(), vec![101]);
+    assert!(home_friend_roster(&state, Some(42), &picked).is_empty());
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert!(home_friend_roster(&state, Some(41), &picked).iter().all(|(_, online, _)| !online));
+}
+
+#[cfg(test)]
+#[test]
+fn steam_home_friends_activity_uses_real_dates_and_exact_owner_locale() {
+    use super::steam_ui::home::HomeFriendActivity;
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 41, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.friends.insert(100, model::Relationship::Friend);
+    let post = |author, when: &str, time| client::feed::Post {
+        author, when: when.to_owned(), time, action: "Fixture action".into(), ..Default::default()
+    };
+    state.hub.apply(&client::hub::Response::HomeActivity {
+        owner: 41, language: "english".into(), result: Ok(client::feed::Feed {
+            posts: vec![post(100, "18 Nov", 0), post(100, "", 1_700_000_000), post(100, "", 0),
+                post(101, "18 Nov", 0), post(41, "18 Nov", 0)], next: 0,
+        }),
+    });
+    let HomeFriendActivity::Ready(rows) = home_friends_activity(&state, Some(41), "english")
+    else { panic!("matching owner's real feed must be ready") };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].date, "18 Nov");
+    assert_eq!(rows[1].date, ui::date(1_700_000_000));
+    assert_ne!(rows[0].focus_id, rows[1].focus_id);
+    assert!(matches!(home_friends_activity(&state, Some(41), "schinese"), HomeFriendActivity::Loading));
+    assert!(matches!(home_friends_activity(&state, Some(42), "english"), HomeFriendActivity::Offline));
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert!(matches!(home_friends_activity(&state, Some(41), "english"), HomeFriendActivity::Offline));
+}
+
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
@@ -1882,22 +2039,21 @@ fn build_home_model(
     installed: Option<&InstalledRows>,
     recent: &[(AppId, String, u64)],
     hidden: &std::collections::BTreeSet<AppId>,
+    friend_owner: Option<model::SteamId>,
+    pinned: &[model::SteamId],
+    friend_activity: super::steam_ui::home::HomeFriendActivity,
 ) -> super::steam_ui::home::HomeModel {
     use super::steam_ui::home::{
-        HomeCarouselCard, HomeFriendCard, HomeModel, HomeNewsCard, HomeRecommendedCard,
+        HomeCarouselCard, HomeFriendCard, HomeFriendFavorite, HomeModel, HomeNewsCard, HomeRecommendedCard,
     };
 
     let playing = f.app.state.playing;
-    let friend_list = if !f.app.demo && live_social_snapshot(&f.app.state) {
-        f.app.state.friend_list().into_iter().filter(visible_friend).collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+    let roster = home_friend_roster(&f.app.state, friend_owner, pinned);
 
     // Count friends currently playing each AppId for the focused-card metadata band.
     let mut friends_playing_by_app: std::collections::HashMap<AppId, usize> =
         std::collections::HashMap::new();
-    for p in &friend_list {
+    for (p, _, _) in roster.iter().filter(|(_, online, _)| *online) {
         if let Some(gid) = p.game_app_id.filter(|&id| id != 0) {
             *friends_playing_by_app.entry(gid).or_insert(0) += 1;
         }
@@ -2020,44 +2176,42 @@ fn build_home_model(
         (false, Vec::new())
     };
 
-    // Tab 2: Online & in-game friends.
-    let mut online_friends: Vec<&model::Persona> = friend_list.iter().collect();
-    let online_friends_count = online_friends.len();
-    online_friends.sort_by(|a, b| {
-        b.in_game()
-            .cmp(&a.in_game())
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.steam_id.cmp(&b.steam_id))
-    });
-    let friends: Vec<HomeFriendCard> = online_friends
-        .into_iter()
-        .take(16)
-        .map(|p| {
-            let game_app_id = p.game_app_id.filter(|&id| id != 0);
-            let owns_game = game_app_id.is_some_and(|gid| {
-                f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&gid))
-            });
-            let status_text = if let Some(gid) = game_app_id {
-                p.game_name
-                    .clone()
-                    .or_else(|| f.app.state.app_name(gid).map(String::from))
-                    .unwrap_or_else(|| crate::shell::status_text(&f.app.state, p))
-            } else {
-                crate::shell::status_text(&f.app.state, p)
-            };
-            HomeFriendCard {
-                steam_id: p.steam_id,
-                name: p.name.clone(),
-                status_text,
-                game_app_id,
-                owns_game,
-                avatar_hash: p.avatar_hash.as_deref()
-                    .filter(|hash| super::steam_ui::detail::valid_avatar_hash(hash))
-                    .map(str::to_owned),
-                in_game: p.in_game(),
-            }
-        })
-        .collect();
+    // Tab 2: real favorites, live friends and the current account's dated feed.
+    // Counts use the whole roster; layout groups valid live AppIDs without dropping people.
+    let mut friends = Vec::new();
+    let mut friend_favorites = Vec::new();
+    for (p, online, favorite) in roster {
+        let game_app_id = p.game_app_id.filter(|&id| online && id != 0);
+        let owns_game = game_app_id.is_some_and(|gid| {
+            f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&gid))
+        });
+        let in_game = online && (game_app_id.is_some() || p.game_name.as_deref().is_some_and(|n| !n.trim().is_empty()));
+        let status_text = if !online {
+            t!("Offline").to_string()
+        } else if let Some(gid) = game_app_id {
+            p.game_name.as_ref().filter(|n| !n.trim().is_empty()).cloned()
+                .or_else(|| f.app.state.app_name(gid).map(String::from))
+                .unwrap_or_else(|| crate::shell::status_text(&f.app.state, p))
+        } else {
+            crate::shell::status_text(&f.app.state, p)
+        };
+        let card = HomeFriendCard {
+            steam_id: p.steam_id,
+            name: p.name.clone(),
+            status_text,
+            game_app_id,
+            owns_game,
+            avatar_hash: p.avatar_hash.as_deref()
+                .filter(|hash| super::steam_ui::detail::valid_avatar_hash(hash))
+                .map(str::to_owned),
+            in_game,
+        };
+        if favorite {
+            friend_favorites.push(HomeFriendFavorite { card: card.clone(), online });
+        }
+        if online { friends.push(card); }
+    }
+    let online_friends_count = friends.len();
 
     // Tab 3: Play Next (owned unplayed/installed) + Steam Store recommendations.
     let owned_for_play_next: Vec<(AppId, u32, bool)> = f
@@ -2207,6 +2361,9 @@ fn build_home_model(
         news,
         online_friends_count,
         friends,
+        friend_owner,
+        friend_favorites,
+        friend_activity,
         recommended,
     }
 }
@@ -2271,14 +2428,41 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         bp.home_manage = None;
         let updates_only = f.app.prefs.bp_home_updates_only && !bp.in_game();
         let news = home_news_inputs(f, installed, &recent, &hidden);
-        let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news, now_unix() / 60);
+        use super::steam_ui::home::{HomeFriendActivity, HomeTab};
+        let owner = home_friend_owner(f.app);
+        let language = i18n::language().steam_name();
+        let now = f.now;
+        let activity = if bp.steam_home_tab == HomeTab::Friends {
+            maybe_request_home_friends_activity(ui.ctx(), f.app, owner, language, now);
+            home_friends_activity(&f.app.state, owner, language)
+        } else {
+            HomeFriendActivity::Inactive
+        };
+        let pinned = owner.and_then(|id| f.app.prefs.favorite_friends_by_account.get(&id)).cloned().unwrap_or_default();
+        let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news, now_unix() / 60, &pinned, &activity);
         let key = Id::unique(("steam-home-model", bp.in_game()));
-        let model = ui.ctx().data(|d| d.get_temp::<HomeModelCache>(key)).and_then(|c| c.matching(fp))
+        let previous = ui.ctx().data(|d| d.get_temp::<HomeModelCache>(key));
+        let model = previous.clone().and_then(|c| c.matching(fp))
             .unwrap_or_else(|| {
-                let model = std::sync::Arc::new(build_home_model(bp, f, updates_only, news, installed, &recent, &hidden));
+                let model = std::sync::Arc::new(build_home_model(bp, f, updates_only, news, installed,
+                    &recent, &hidden, owner, &pinned, activity));
                 ui.ctx().data_mut(|d| d.insert_temp(key, HomeModelCache { fingerprint: fp, model: model.clone() }));
                 model
             });
+        if let Some(previous) = previous {
+            let owner_changed = previous.model.friend_owner != model.friend_owner;
+            if owner_changed {
+                for key in ["steam-home-friends-favorites", "steam-home-friends-online", "steam-home-friends"] {
+                    *bp.scroller(key) = Default::default();
+                }
+            }
+            if bp.steam_home_tab == HomeTab::Friends && bp.focus.current.is_some_and(|id| {
+                previous.model.friends_panel_focus(id) && (owner_changed || !model.friends_panel_focus(id))
+            }) {
+                bp.focus.current = Some(HomeTab::Friends.id());
+                bp.focus.moved = true;
+            }
+        }
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref());
         if let Some(act) = action {
             apply_home_action(bp, f, act);

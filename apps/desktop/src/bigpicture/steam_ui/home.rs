@@ -208,6 +208,73 @@ pub(crate) struct HomeFriendCard {
     pub in_game: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct HomeFriendFavorite {
+    pub card: HomeFriendCard,
+    pub online: bool,
+}
+
+impl HomeFriendFavorite {
+    fn id(&self) -> Id {
+        Id::unique(("bp-steam-home-favorite-friend", self.card.steam_id))
+    }
+}
+
+#[derive(Clone, Debug, Hash)]
+pub(crate) struct HomeFriendActivityRow {
+    pub focus_id: Id,
+    pub author: SteamId,
+    pub date: String,
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Hash)]
+pub(crate) enum HomeFriendActivity {
+    Inactive,
+    Offline,
+    Loading,
+    Unavailable,
+    Ready(Vec<HomeFriendActivityRow>),
+}
+
+fn home_friend_row_id(friend: &HomeFriendCard) -> Id {
+    if let Some(app) = friend.game_app_id.filter(|&app| app != 0) {
+        Id::unique(("bp-steam-home-friend-game", app))
+    } else {
+        Id::unique(("bp-steam-home-friend", friend.steam_id))
+    }
+}
+
+fn home_friend_game_action(friend: &HomeFriendCard) -> HomeAction {
+    if let Some(app) = friend.game_app_id.filter(|&app| app != 0 && friend.owns_game) {
+        HomeAction::OpenGame(app)
+    } else {
+        HomeAction::OpenFriend(friend.steam_id)
+    }
+}
+
+/// Aggregation only when Steam supplied a nonzero AppID, never by game title.
+fn home_playing_groups(friends: &[HomeFriendCard]) -> Vec<(&HomeFriendCard, usize)> {
+    let mut by_app = std::collections::HashMap::<AppId, usize>::new();
+    let mut groups: Vec<(&HomeFriendCard, usize)> = Vec::new();
+    for friend in friends {
+        let app = friend.game_app_id.filter(|&app| app != 0);
+        if !friend.in_game && app.is_none() {
+            continue;
+        }
+        if let Some(app) = app {
+            if let Some(&i) = by_app.get(&app) {
+                groups[i].1 += 1;
+                continue;
+            }
+            by_app.insert(app, groups.len());
+        }
+        groups.push((friend, 1));
+    }
+    groups
+}
+
 /// View-model for a Play Next (`owned_play_next = true`) or Store recommendation (`owned_play_next = false`) card.
 #[derive(Clone, Debug)]
 pub(crate) struct HomeRecommendedCard {
@@ -230,6 +297,9 @@ pub(crate) struct HomeModel {
     pub popular: Vec<HomeRecommendedCard>,
     pub online_friends_count: usize,
     pub friends: Vec<HomeFriendCard>,
+    pub friend_owner: Option<SteamId>,
+    pub friend_favorites: Vec<HomeFriendFavorite>,
+    pub friend_activity: HomeFriendActivity,
     pub recommended: Vec<HomeRecommendedCard>,
 }
 
@@ -243,10 +313,16 @@ impl HomeModel {
             || self.updates.iter().any(|c| id == Id::unique((NEWS_UPDATES, c.app_id)))
             || self.popular.iter().any(|c| id == Id::unique((NEWS_POPULAR, c.app_id)))
     }
+    pub(crate) fn friends_panel_focus(&self, id: Id) -> bool {
+        self.friends.iter().any(|friend| id == home_friend_row_id(friend))
+            || self.friend_favorites.iter().any(|favorite| id == favorite.id())
+            || matches!(&self.friend_activity, HomeFriendActivity::Ready(rows)
+                if rows.iter().any(|row| row.focus_id == id))
+    }
     fn lower_pane_focus(&self, id: Id) -> bool {
         HomeTab::ALL.iter().any(|tab| id == tab.id())
             || self.news_feed_focus(id)
-            || self.friends.iter().any(|f| id == Id::unique(("bp-steam-home-friend", f.steam_id)))
+            || self.friends_panel_focus(id)
             || self.recommended.iter().any(|r| id == Id::unique(("bp-steam-home-rec", r.app_id, r.owned_play_next)))
     }
     /// Options are for a live library game, not a soundtrack or a store-only card.
@@ -1079,11 +1155,10 @@ fn draw_inner_calibrated(
         // Keep the previous selection/clock whenever Home can't own focus.
         // Reduced motion still permits a legitimate, immediate card change.
         let selected_focus = focused_index.filter(|_| art_interactive && visible);
-        let moving = selected_focus.is_some() && !input.reduced_motion
-            && !hero_motion::power_saver();
+        let animate = !input.reduced_motion && !hero_motion::power_saver();
         let mut shapes = Vec::with_capacity(3);
         let uri = hero_motion::paint(ui, hero, &model.carousel, selected_focus, portrait_art,
-            input.now, layout_css, visible, moving, bp.page_since.to_bits(), &mut shapes);
+            input.now, layout_css, visible, animate, bp.page_since.to_bits(), &mut shapes);
         if let Some((painter, slot)) = hero_slot {
             // Capsule glow remains a card-focus affordance, independent of the
             // persistent Hero. Do not render a glow under tab/header focus.
@@ -1887,31 +1962,10 @@ fn draw_lower_tabs(
             input.reduced_motion,
             panel_s,
         ),
-        HomeTab::Friends => if let Some(css) = cal_css {
-            draw_friends_panel_calibrated(
-                bp,
-                ui,
-                content_left,
-                panel_top,
-                content_w,
-                feed_clip,
-                model,
-                css,
-                portrait_art,
-            )
-        } else {
-            draw_friends_panel(
-                bp,
-                ui,
-                content_left,
-                panel_top,
-                content_w,
-                clip,
-                model,
-                input.reduced_motion,
-                s,
-            )
-        },
+        HomeTab::Friends => draw_home_friends(
+            bp, ui, content_left, panel_top, content_w, feed_clip, model,
+            cal_css, portrait_art, input.reduced_motion, s,
+        ),
         HomeTab::Recommended => if let Some(css) = cal_css {
             draw_recommended_panel_calibrated(
                 bp,
@@ -3202,6 +3256,144 @@ fn draw_whats_new_panel(
     (card_h + date_h, action)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_home_friends(
+    bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect, model: &HomeModel,
+    css: Option<f32>, portrait_art: Option<gap15::PortraitArt<'_>>, reduced_motion: bool, s: f32,
+) -> (f32, Option<HomeAction>) {
+    let scale = css.unwrap_or(s);
+    let (favorites_h, favorite_action) =
+        draw_home_friend_favorites(bp, ui, left, top, width, clip, &model.friend_favorites, scale);
+    let live_top = top + favorites_h;
+    let (live_h, live_action) = if !model.friends.is_empty() || model.friend_favorites.is_empty() {
+        if let Some(css) = css {
+            draw_friends_panel_calibrated(bp, ui, left, live_top, width, clip, model, css, portrait_art)
+        } else {
+            draw_friends_panel(bp, ui, left, live_top, width, clip, model, reduced_motion, s)
+        }
+    } else {
+        (0.0, None)
+    };
+    let (activity_h, activity_action) = draw_home_friend_activity(
+        bp, ui, left, live_top + live_h, width, clip, &model.friend_activity, scale,
+    );
+    (favorites_h + live_h + activity_h, favorite_action.or(live_action).or(activity_action))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_home_friend_favorites(
+    bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
+    favorites: &[HomeFriendFavorite], s: f32,
+) -> (f32, Option<HomeAction>) {
+    if favorites.is_empty() {
+        return (0.0, None);
+    }
+    let p = ui.painter().with_clip_rect(clip);
+    paint::line(&p, pos2(left, top), Align2::LEFT_TOP, t!("Favorites"),
+        w::font_medium(18.0 * s), Color32::WHITE, width);
+    let y = top + 32.0 * s;
+    let card_w = (206.0 * s).min(width);
+    let card_h = 62.0 * s;
+    let gap = 10.0 * s;
+    let scroller = "steam-home-friends-favorites";
+    let scroll = bp.scroller(scroller).pos;
+    let mut action = None;
+    for (i, favorite) in favorites.iter().enumerate() {
+        let local_x = i as f32 * (card_w + gap);
+        let rect = Rect::from_min_size(pos2(left+local_x-scroll, y), vec2(card_w, card_h));
+        let id = favorite.id();
+        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        if hit.focused && bp.focus.moved {
+            bp.scroller(scroller).reveal(local_x, local_x+card_w, width, gap);
+        }
+        if hit.activated && action.is_none() {
+            bp.focus.current = Some(id);
+            action = Some(HomeAction::OpenFriend(favorite.card.steam_id));
+        }
+        if !rect.intersects(clip) { continue; }
+        let alpha = if hit.focused { 66 } else { 36 };
+        p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(172, 178, 201, alpha));
+        let friend = &favorite.card;
+        let avatar = Rect::from_min_size(rect.min + vec2(15.0 * s, 15.5 * s), vec2(31.0 * s, 31.0 * s));
+        let avatar_url = art::avatar(friend.avatar_hash.as_deref());
+        if !w::paint_cover_first(ui, avatar, &[avatar_url.as_str()], CornerRadius::ZERO) {
+            p.rect_filled(avatar, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_5);
+            p.text(avatar.center(), Align2::CENTER_CENTER, icons::USER, w::font(15.0 * s), SpPalette::FIELD_LABEL);
+        }
+        let presence = if !favorite.online { Color32::from_gray(154) }
+            else if friend.in_game { SpPalette::PLAY_GREEN }
+            else { SpPalette::FRIEND_ONLINE };
+        let bar = home_scene_paint::paint_home_friend_presence_bar(&p, avatar, s, presence);
+        let text_x = bar.right() + 6.0 * s;
+        let available = (rect.right()-text_x-8.0*s).max(1.0);
+        paint::line(&p, pos2(text_x, rect.top()+11.5*s), Align2::LEFT_TOP,
+            &friend.name, w::font(15.0*s), Color32::WHITE, available);
+        paint::line(&p, pos2(text_x, rect.top()+32.0*s), Align2::LEFT_TOP,
+            &friend.status_text, w::font(12.0*s), presence, available);
+        if hit.focused {
+            bp.focus.hide_ring();
+            paint_news_entry_border(&p, rect, clip, s, true);
+        }
+    }
+    let row = Rect::from_min_size(pos2(left,y), vec2(width,card_h));
+    let content_w = favorites.len() as f32 * (card_w + gap) - gap;
+    advance_horizontal_scroller(bp.scroller(scroller), ui, row.intersect(clip), content_w, width);
+    (32.0*s + card_h + 24.0*s, action)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_home_friend_activity(
+    bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
+    activity: &HomeFriendActivity, s: f32,
+) -> (f32, Option<HomeAction>) {
+    if matches!(activity, HomeFriendActivity::Inactive) {
+        return (0.0, None);
+    }
+    let p = ui.painter().with_clip_rect(clip);
+    let heading_y = top + 24.0 * s;
+    paint::line(&p, pos2(left,heading_y), Align2::LEFT_TOP, t!("Activity"),
+        w::font_medium(18.0*s), Color32::WHITE, width);
+    let mut y = heading_y + 32.0 * s;
+    let note = match activity {
+        HomeFriendActivity::Offline => Some(t!("Offline")),
+        HomeFriendActivity::Loading => Some(t!("Loading…")),
+        HomeFriendActivity::Unavailable => Some(t!("Unavailable")),
+        HomeFriendActivity::Ready(rows) if rows.is_empty() => Some(t!("No recent activity")),
+        _ => None,
+    };
+    if let Some(note) = note {
+        return (y-top + paint_lower_empty_notice(&p, left, y, width, note, s), None);
+    }
+    let HomeFriendActivity::Ready(rows) = activity else { return (0.0, None) };
+    let mut action = None;
+    let height = 62.0 * s;
+    for row in rows {
+        let rect = Rect::from_min_size(pos2(left,y), vec2(width,height));
+        let hit = bp.focus.item(ui, row.focus_id, rect, clip, Place::Page);
+        if hit.activated && action.is_none() {
+            bp.focus.current = Some(row.focus_id);
+            action = Some(HomeAction::OpenFriend(row.author));
+        }
+        if rect.intersects(clip) {
+            let bg = if hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 };
+            p.rect_filled(rect, CornerRadius::ZERO, bg);
+            let x = rect.left() + 14.0*s;
+            let text_w = (rect.width()-28.0*s).max(1.0);
+            let meta = if row.name.is_empty() { row.date.clone() } else { format!("{} · {}", row.date, row.name) };
+            paint::line(&p, pos2(x,rect.top()+9.0*s), Align2::LEFT_TOP, &meta,
+                w::font(12.0*s), SpPalette::FIELD_LABEL, text_w);
+            paint::line(&p, pos2(x,rect.top()+29.0*s), Align2::LEFT_TOP, &row.text,
+                w::font(16.0*s), Color32::WHITE, text_w);
+            if hit.focused {
+                bp.focus.hide_ring();
+                paint_news_entry_border(&p, rect, clip, s, true);
+            }
+        }
+        y += height + 8.0 * s;
+    }
+    (y-top, action)
+}
+
 /// Official calibrated 1.42x SteamOS Friends tab (`home.tab.friends.default.layout.json`):
 /// - Online-only friends: compact `206×62 CSS` sharp cards (`rgba(172,178,201,0.14)`),
 ///   `32×32` avatar + `2.5×31` `#4CB4FF` bar + `15px #B3DFFF` name + `12px #4CB4FF` status.
@@ -3230,13 +3422,9 @@ fn draw_friends_panel_calibrated(
     let online_only: Vec<&HomeFriendCard> = model
         .friends
         .iter()
-        .filter(|f| !f.in_game && f.game_app_id.is_none())
+        .filter(|f| !f.in_game && f.game_app_id.is_none_or(|app| app == 0))
         .collect();
-    let playing: Vec<&HomeFriendCard> = model
-        .friends
-        .iter()
-        .filter(|f| f.in_game || f.game_app_id.is_some())
-        .collect();
+    let playing = home_playing_groups(&model.friends);
 
     let card_bg = Color32::from_rgba_unmultiplied(172, 178, 201, 36);
     let card_bg_focused = Color32::from_rgba_unmultiplied(172, 178, 201, 66);
@@ -3268,13 +3456,14 @@ fn draw_friends_panel_calibrated(
         for (i, friend) in online_only.iter().enumerate() {
             let local_x = i as f32 * (card_w + gap);
             let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, cursor_y), vec2(card_w, card_h));
-            let id = Id::unique(("bp-steam-home-friend", friend.steam_id));
+            let id = home_friend_row_id(friend);
             let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
             if hit.focused && bp.focus.moved {
                 bp.scroller("steam-home-friends-online")
                     .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
             }
             if hit.activated && action.is_none() {
+                bp.focus.current = Some(id);
                 action = Some(HomeAction::OpenFriend(friend.steam_id));
             }
             if rect.right() < clip.left() - 40.0 * css || rect.left() > clip.right() + 40.0 * css {
@@ -3332,7 +3521,8 @@ fn draw_friends_panel_calibrated(
     }
 
     if !playing.is_empty() {
-        let heading = t!("Friends playing right now: {n}", n = playing.len());
+        let count: usize = playing.iter().map(|(_, count)| *count).sum();
+        let heading = t!("Friends playing right now: {n}", n = count);
         paint::line(
             ui.painter(),
             pos2(left, cursor_y),
@@ -3348,25 +3538,18 @@ fn draw_friends_panel_calibrated(
         let card_h = 152.0 * css;
         let gap = 10.0 * css;
         let scroll_x = bp.scroller("steam-home-friends").pos;
-        for (i, friend) in playing.iter().enumerate() {
+        for (i, &(friend, count)) in playing.iter().enumerate() {
             let local_x = i as f32 * (card_w + gap);
             let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, cursor_y), vec2(card_w, card_h));
-            let id = Id::unique(("bp-steam-home-friend", friend.steam_id));
+            let id = home_friend_row_id(friend);
             let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
             if hit.focused && bp.focus.moved {
                 bp.scroller("steam-home-friends")
                     .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
             }
             if hit.activated && action.is_none() {
-                action = Some(
-                    if friend.owns_game
-                        && let Some(gid) = friend.game_app_id.filter(|&g| g != 0)
-                    {
-                        HomeAction::OpenGame(gid)
-                    } else {
-                        HomeAction::OpenFriend(friend.steam_id)
-                    },
-                );
+                bp.focus.current = Some(id);
+                action = Some(home_friend_game_action(friend));
             }
             if rect.right() < clip.left() - 40.0 * css || rect.left() > clip.right() + 40.0 * css {
                 continue;
@@ -3408,11 +3591,13 @@ fn draw_friends_panel_calibrated(
                 Color32::WHITE,
                 max_text_w,
             );
+            let status = if count == 1 { t!("Friends playing now").to_owned() }
+                else { t!("Friends playing right now: {n}", n = count) };
             paint::line(
                 p,
                 pos2(text_x, rect.top() + 43.5 * css),
                 Align2::LEFT_TOP,
-                t!("Friends playing now"),
+                &status,
                 w::font(12.0 * css),
                 SpPalette::PLAY_GREEN,
                 max_text_w,
@@ -3498,10 +3683,14 @@ fn draw_friends_panel(
 
     let scroll_x = bp.scroller("steam-home-friends").pos;
     let mut action = None;
-    for (i, friend) in model.friends.iter().enumerate() {
+    let rows = home_playing_groups(&model.friends).into_iter()
+        .chain(model.friends.iter().filter(|f| !f.in_game && f.game_app_id.is_none_or(|app| app == 0))
+            .map(|f| (f, 1)))
+        .collect::<Vec<_>>();
+    for (i, &(friend, count)) in rows.iter().enumerate() {
         let local_x = i as f32 * (card_w + gap);
         let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
-        let id = Id::unique(("bp-steam-home-friend", friend.steam_id));
+        let id = home_friend_row_id(friend);
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
         if hit.focused {
             if bp.focus.moved {
@@ -3510,15 +3699,8 @@ fn draw_friends_panel(
             }
         }
         if hit.activated && action.is_none() {
-            action = Some(
-                if friend.owns_game
-                    && let Some(gid) = friend.game_app_id.filter(|&g| g != 0)
-                {
-                    HomeAction::OpenGame(gid)
-                } else {
-                    HomeAction::OpenFriend(friend.steam_id)
-                },
-            );
+            bp.focus.current = Some(id);
+            action = Some(home_friend_game_action(friend));
         }
 
         if rect.right() < clip.left() - 40.0 * s || rect.left() > clip.right() + 40.0 * s {
@@ -3585,17 +3767,19 @@ fn draw_friends_panel(
             p,
             pos2(text_x, banner_rect.bottom() + 10.0 * s),
             Align2::LEFT_TOP,
-            &friend.name,
+            if count > 1 && !friend.status_text.is_empty() { &friend.status_text } else { &friend.name },
             w::font_semibold(15.0 * s),
             SpPalette::HIGH_EMPHASIS,
             max_text_w,
         );
-        if !friend.status_text.is_empty() {
+        let status = if count > 1 { t!("Friends playing right now: {n}", n = count) }
+            else { friend.status_text.clone() };
+        if !status.is_empty() {
             paint::line(
                 p,
                 pos2(text_x, banner_rect.bottom() + 34.0 * s),
                 Align2::LEFT_TOP,
-                &friend.status_text,
+                &status,
                 w::font(SpTypography::ACTIVITY_META * s),
                 presence_col,
                 max_text_w,
@@ -3612,7 +3796,7 @@ fn draw_friends_panel(
         }
     }
 
-    let content_w = (model.friends.len() as f32 * (card_w + gap) - gap).max(0.0);
+    let content_w = (rows.len() as f32 * (card_w + gap) - gap).max(0.0);
     let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
     advance_horizontal_scroller(bp.scroller("steam-home-friends"), ui, row_rect, content_w, width);
     (card_h, action)
@@ -4038,6 +4222,9 @@ mod tests {
                 image_urls: Vec::new(),
             }],
             online_friends_count: 3,
+            friend_owner: None,
+            friend_favorites: Vec::new(),
+            friend_activity: HomeFriendActivity::Inactive,
             friends: vec![HomeFriendCard {
                 steam_id: 76561198000000001,
                 name: "Alex".into(),
@@ -4500,6 +4687,47 @@ mod tests {
         let mid = render(2, 25.35);
         assert_eq!(mid.iter().map(|m| m.texture_id).collect::<Vec<_>>(),
             [egui::TextureId::Managed(1190), egui::TextureId::Managed(1192)]);
+    }
+
+    #[test]
+    fn home_hero_snap_pending_never_reveals_resident_art_on_header_or_clip() {
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 400.0));
+        let urls = [0, 1].map(|i| home_hero_uri(
+            &art::hero(model.carousel[i].app_id), rect.size(), 1.0));
+        let loader = Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(vec![
+                (urls[0].clone(), HeroTestState::Ready(1200)),
+                (urls[1].clone(), HeroTestState::Pending),
+            ]),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let render = |focus, now, visible| {
+            let mut result = (None, Vec::new());
+            ctx.run_ui(
+                egui::RawInput { screen_rect: Some(rect), time: Some(now), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(rect);
+                    let mut shapes = Vec::new();
+                    let uri = hero_motion::paint(ui, rect, &model.carousel, focus, None,
+                        now, 1.0, visible, false, 0, &mut shapes);
+                    result = (uri, shapes.into_iter().filter_map(|s| match s {
+                        Shape::Mesh(mesh) => Some(mesh.texture_id), _ => None,
+                    }).collect());
+                },
+            ).textures_delta.clear();
+            result
+        };
+        assert_eq!(render(Some(0), 0.0, true),
+            (Some(urls[0].clone()), vec![egui::TextureId::Managed(1200)]));
+        assert_eq!(render(Some(1), 0.1, true), (Some(urls[1].clone()), vec![]));
+        assert_eq!(render(None, 0.2, false), (None, vec![]));
+        assert_eq!(render(None, 0.3, true), (Some(urls[1].clone()), vec![]));
+        loader.assets.lock().unwrap()[1].1 = HeroTestState::Ready(1201);
+        assert_eq!(render(None, 0.4, true),
+            (Some(urls[1].clone()), vec![egui::TextureId::Managed(1201)]));
     }
 
     #[test]
@@ -7768,7 +7996,7 @@ mod tests {
                     }
                     HomeTab::Friends => {
                         let f = &model.friends[0];
-                        (Id::unique(("bp-steam-home-friend", f.steam_id)), HomeAction::OpenGame(f.game_app_id.unwrap()))
+                        (home_friend_row_id(f), HomeAction::OpenGame(f.game_app_id.unwrap()))
                     }
                     HomeTab::Recommended => {
                         let r = &model.recommended[0];
@@ -8002,6 +8230,75 @@ mod tests {
     }
 
 
+    #[test]
+    fn steam_home_offline_favorite_and_dated_activity_return_to_exact_pad_or_touch_source() {
+        use crate::bigpicture::{Page, Tab};
+        use egui::{Event, Modifiers, PointerButton};
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        for favorite in [true, false] {
+            for touch in [true, false] {
+                let ctx = egui::Context::default();
+                let mut card = sample_home_model(HomeTab::Friends).friends.remove(0);
+                card.game_app_id = None;
+                card.owns_game = false;
+                card.in_game = false;
+                card.status_text = "Offline".into();
+                let author = card.steam_id;
+                let favorites = [HomeFriendFavorite { card, online: false }];
+                let row = HomeFriendActivityRow {
+                    focus_id: Id::unique("fixture-dated-feed-row"), author, date: "12 Sep".into(),
+                    name: "Fixture".into(), text: "Fixture activity".into(),
+                };
+                let id = if favorite { favorites[0].id() } else { row.focus_id };
+                let activity = HomeFriendActivity::Ready(vec![row]);
+                let mut bp = BigPicture::default();
+                bp.tab = Tab::Home;
+                bp.steam_home_tab = HomeTab::Friends;
+                if !touch { bp.focus.current = Some(id); }
+                let draw = |bp: &mut BigPicture, now, events, accept| {
+                    let mut action = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        events, time: Some(now), screen_rect: Some(bounds), ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, accept);
+                        let (_, next) = if favorite {
+                            draw_home_friend_favorites(bp, ui, 10.0, 10.0, 780.0, bounds, &favorites, 1.0)
+                        } else {
+                            draw_home_friend_activity(bp, ui, 10.0, 10.0, 780.0, bounds, &activity, 1.0)
+                        };
+                        action = action.or(next);
+                        bp.focus.end(&[], HomeTab::Friends.id());
+                    });
+                    out.textures_delta.clear();
+                    action
+                };
+                assert_eq!(draw(&mut bp, 1.0, vec![], false), None);
+                let next = if touch {
+                    let target = ctx.read_response(id).expect("actual friend/activity row").interact_rect.intersect(bounds);
+                    assert!(target.is_positive());
+                    let pos = target.center();
+                    let input = |pressed| vec![Event::PointerButton {
+                        pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                    }];
+                    assert_eq!(draw(&mut bp, 1.8, vec![Event::PointerMoved(pos)], false), None);
+                    assert_eq!(draw(&mut bp, 1.9, input(true), false), None);
+                    draw(&mut bp, 2.0, input(false), false)
+                } else {
+                    draw(&mut bp, 2.0, vec![], true)
+                };
+                assert_eq!(next, Some(HomeAction::OpenFriend(author)));
+                assert_eq!(bp.focus.current, Some(id));
+                assert_eq!(draw(&mut bp, 2.1, vec![], false), None, "one shot");
+                bp.open(Page::Friend(author), 2.2);
+                assert!(matches!(bp.page(), Page::Friend(id) if id == author));
+                bp.back(3.0);
+                assert!(matches!(bp.page(), Page::Tab(Tab::Home)));
+                assert_eq!(bp.focus.current, Some(id));
+            }
+        }
+    }
+
+
     fn assert_visible_lower_panel_clicks(empty_recents: bool) {
         use egui::{Event, Modifiers, PointerButton};
 
@@ -8027,7 +8324,7 @@ mod tests {
                     model.friends[0].owns_game = false;
                     let friend = &model.friends[0];
                     (
-                        Id::unique(("bp-steam-home-friend", friend.steam_id)),
+                        home_friend_row_id(friend),
                         HomeAction::OpenFriend(friend.steam_id),
                     )
                 }
@@ -8790,4 +9087,29 @@ mod tests {
             _ => false,
         }));
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn steam_home_friends_groups_full_roster_by_real_app_and_keep_stable_focus() {
+    let make = |steam_id, game_app_id, owns_game| HomeFriendCard {
+        steam_id, name: format!("Fixture {steam_id}"), status_text: "Fixture title".into(),
+        game_app_id, owns_game, avatar_hash: None, in_game: true,
+    };
+    let mut cards = (100..121).map(|id| make(id, Some(25), true)).collect::<Vec<_>>();
+    cards.push(make(121, Some(26), false));
+    cards.push(make(122, None, false));
+    cards.push(make(123, Some(0), false));
+    let groups = home_playing_groups(&cards);
+    assert_eq!(groups.iter().map(|(_, n)| *n).collect::<Vec<_>>(), vec![21, 1, 1, 1]);
+    assert_eq!(home_friend_game_action(groups[0].0), HomeAction::OpenGame(25));
+    assert_eq!(home_friend_game_action(groups[1].0), HomeAction::OpenFriend(121));
+    assert_ne!(home_friend_row_id(groups[2].0), home_friend_row_id(groups[3].0));
+    let source = home_friend_row_id(groups[0].0);
+    drop(groups);
+    cards.remove(0);
+    assert_eq!(home_friend_row_id(home_playing_groups(&cards)[0].0), source);
+    let favorite = HomeFriendFavorite { card: cards[0].clone(), online: false };
+    assert_ne!(favorite.id(), source);
 }

@@ -59,6 +59,8 @@ pub enum Request {
     /// Your friends' activity feed (`start` = 0 for the newest, else the
     /// `next` time of the page before). Read-only (madonchik123 PR #101).
     Activity { start: u64, language: String },
+    /// Latest friends' activity for the authenticated Steam Home owner, in the requested language.
+    HomeActivity { owner: SteamId, language: String },
     /// Steam's community-wide feed of popular or recent posts (madonchik123 PR #101).
     Explore(crate::feed::ExploreQuery),
     /// Post a status for your friends (public to them, under your name),
@@ -80,6 +82,7 @@ pub enum Response {
     Voted { file_id: u64, up: bool, result: Result<(), String> },
     Favorited { file_id: u64, add: bool, result: Result<(), String> },
     Activity { start: u64, result: Result<crate::feed::Feed, String> },
+    HomeActivity { owner: SteamId, language: String, result: Result<crate::feed::Feed, String> },
     Explore { key: String, result: Result<crate::feed::Feed, String> },
     StatusPosted { result: Result<(), String> },
 }
@@ -395,11 +398,17 @@ pub struct Cache {
     pub favorites: HashMap<u64, bool>,
     /// Pages of your friends' activity by their start time.
     pub activity: crate::read_cache::ReadCache<u64, Result<crate::feed::Feed, String>, 64>,
+    // Home reads only its exact account and language. The unscoped Community cache is not a fallback.
+    home_activity: crate::read_cache::ReadCache<(SteamId, String), Result<crate::feed::Feed, String>, 8>,
     /// Pages of the community-wide feed by [`crate::feed::ExploreQuery::key`].
     pub explore: crate::read_cache::ReadCache<String, Result<crate::feed::Feed, String>, 64>,
 }
 
 impl Cache {
+    pub fn home_activity(&self, owner: SteamId, language: &str) -> Option<&Result<crate::feed::Feed, String>> {
+        self.home_activity.get(&(owner, language.to_owned()))
+    }
+
     pub fn apply(&mut self, r: &Response) {
         match r {
             Response::Item { file_id, result, .. } => {
@@ -451,6 +460,9 @@ impl Cache {
             Response::Activity { start, result } => {
                 self.activity.insert(*start, result.clone());
             }
+            Response::HomeActivity { owner, language, result } => {
+                self.home_activity.insert((*owner, language.clone()), result.clone());
+            }
             Response::Explore { key, result } => {
                 self.explore.insert(key.clone(), result.clone());
             }
@@ -458,6 +470,7 @@ impl Cache {
                 // The feed changed: read it again.
                 if result.is_ok() {
                     self.activity.clear();
+                    self.home_activity.clear();
                 }
             }
             Response::Voted { .. } | Response::Favorited { .. } => {}
@@ -640,6 +653,17 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
                 want_personas(&conn, f.posts.iter().map(|p| p.author).collect());
             }
             out(Response::Activity { start, result });
+        }
+        Request::HomeActivity { owner, language } => {
+            // A queued UI read may cross an account transition. Never fetch for the wrong owner
+            // or label a different session's authenticated response as this owner's data.
+            if owner != 0 && owner == me {
+                let result = match web {
+                    Ok(w) => crate::feed::activity(&w, me, 0, &language).await,
+                    Err(e) => Err(e),
+                };
+                out(Response::HomeActivity { owner, language, result });
+            }
         }
         Request::Explore(q) => {
             let key = q.key();
@@ -1493,4 +1517,29 @@ mod url_tests {
         let top = topics_url(440, "discussions/0/", 1, "english&evil=1").unwrap();
         assert!(!top.contains("&evil=1"), "language must be percent-encoded: {top}");
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn home_activity_isolated_by_owner_and_language_and_cleared_after_post() {
+    let mut cache = Cache::default();
+    cache.apply(&Response::Activity { start: 0, result: Ok(crate::feed::Feed::default()) });
+    assert!(cache.home_activity(1, "english").is_none());
+    cache.apply(&Response::HomeActivity {
+        owner: 1, language: "schinese".into(), result: Ok(crate::feed::Feed {
+            posts: vec![crate::feed::Post { time: 1_700_000_000, ..Default::default() }], next: 0,
+        }),
+    });
+    cache.apply(&Response::HomeActivity {
+        owner: 2, language: "english".into(), result: Err("another owner".into()),
+    });
+    cache.apply(&Response::HomeActivity {
+        owner: 1, language: "english".into(), result: Err("another language".into()),
+    });
+    assert_eq!(cache.home_activity(1, "schinese").unwrap().as_ref().unwrap().posts[0].time, 1_700_000_000);
+    assert!(cache.home_activity(1, "english").unwrap().is_err());
+    assert!(cache.home_activity(2, "schinese").is_none());
+    cache.apply(&Response::StatusPosted { result: Ok(()) });
+    assert!(cache.home_activity(1, "schinese").is_none());
 }
