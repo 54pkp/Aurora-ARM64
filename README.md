@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**: sign in, pick a game, launch it, use the in-game menu and resume. The interface is Rust + egui; games use native Wayland, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 27 Dec 2026, 09:30 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
+**Development preview · 27 Dec 2026, 09:37 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
 
 ## Latest progress
 
@@ -32,12 +32,12 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 
 ### Feature acceptance
 
-**Feature checks passed: 791/845 (93.6%).** 2 failed, 51 blocked, 1 untested. 0 unsupported checks are excluded.
+**Feature checks passed: 792/845 (93.7%).** 2 failed, 50 blocked, 1 untested. 0 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Builds, sessions and rollback | 41 | 39 | 0 | 2 | 0 | 0 |
-| Wayland, direct scanout and HDR | 108 | 103 | 0 | 5 | 0 | 0 |
+| Wayland, direct scanout and HDR | 108 | 104 | 0 | 4 | 0 | 0 |
 | Accounts, offline mode and Chinese support | 84 | 78 | 0 | 6 | 0 | 0 |
 | Home, library and installation | 97 | 96 | 0 | 1 | 0 | 0 |
 | Game launch, overlay and cloud saves | 115 | 100 | 0 | 15 | 0 | 0 |
@@ -46,18 +46,18 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | Store, social features and community | 79 | 72 | 0 | 7 | 0 | 0 |
 | Decky Loader and plugin UI host | 40 | 40 | 0 | 0 | 0 | 0 |
 | Plugin features and interoperability | 159 | 156 | 0 | 2 | 1 | 0 |
-| **Total** | 845 | 791 | 2 | 51 | 1 | 0 |
+| **Total** | 845 | 792 | 2 | 50 | 1 | 0 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 
 ### Scenario acceptance
 
-**99/118 acceptance checks passed (83.9%).** 14 in development, 1 untested and 4 with known gaps.
+**100/118 acceptance checks passed (84.7%).** 14 in development, 1 untested and 3 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Builds, sessions and rollback | 7 | 6 | 1 | 0 | 0 |
-| Wayland, direct scanout and HDR | 23 | 20 | 2 | 0 | 1 |
+| Wayland, direct scanout and HDR | 23 | 21 | 2 | 0 | 0 |
 | Accounts, offline mode and Chinese support | 11 | 9 | 2 | 0 | 0 |
 | Home, library and installation | 11 | 10 | 1 | 0 | 0 |
 | Game launch, overlay and cloud saves | 17 | 15 | 0 | 1 | 1 |
@@ -66,7 +66,7 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | Store, social features and community | 8 | 5 | 3 | 0 | 0 |
 | Decky Loader and plugin UI host | 6 | 6 | 0 | 0 | 0 |
 | Plugin features and interoperability | 21 | 18 | 1 | 0 | 2 |
-| **Total** | 118 | 99 | 14 | 1 | 4 |
+| **Total** | 118 | 100 | 14 | 1 | 3 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. This retains the original verdict for each scenario, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 

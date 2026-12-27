@@ -10,6 +10,14 @@
 
 回填时以有记录的实际范围为准。即使场景已通过，也不推定扩展条件全部通过。遇到相反实测时记录版本、入口与复现条件，分别复核受影响的功能和原场景。更新两份清单后运行 `python tools/odin3-progress.py`，提交前用 `--check` 核对。
 
+## W135 HDR 图层兼容
+
+2026 年 12 月 27 日，Odin 3 在 W135c `ba23a11e` 的受管 Sway 内屏上以 ARM64 Proton 运行《Mighty Goose》（1299360）。本局仅向游戏提供只读挂载的 ARM64 `VK_LAYER_hdr_wsi` 和 `ENABLE_HDR_WSI=1`，未全局安装。进程 151084 在启动和返回游戏时均实际映射 `libVkLayer_hdr_wsi.so` 的可执行段，所载文件与只读副本的设备号、inode 相同，摘要匹配实验包 17960777570，SHA-256 前缀 `6c6ea9088a80`。
+
+Wayland 窗口 7 在游戏、Guide、快捷菜单及返回后均保持 1920×1080。主平面 47 翻页后依次读回 357626、360139、365488、367470，对应 SDR 自动映射启用、菜单撤回、同窗恢复、再次撤回（4 → 0 → 4 → 0）。退游后原管线头为 0，DATA 269/272、BYPASS 0/0、原表摘要 `3a50f281aa95`。返回在线主页后，704 份 VDF、4085 项 userdata、421 项存档、10 项启动配置、正式配置及队列与原件一致，内核 DPU、LUT、enc35 错误增量为 0。
+
+可核对 `w135wsi-qa` 的 `launch.out`、`guide.out`、`qam.out`、`esc.out`、`return.out`、`gate.json` 和 `verify.out`。本次验证游戏加载图层后仍可运行、显示菜单、恢复和退出。SDR 映射由合成器执行，未验证图层接管每个交换链、原生 PQ 输出或面板亮度。
+
 ## W135 双接口自动映射
 
 2026 年 12 月 27 日在同一台 Odin 3 的 Sway 物理内屏，用《Mighty Goose》（1299360）分别走两条显示路径。W17.10 记录 SDR 游戏自动 HDR 映射的启用、菜单撤回、原窗恢复和退出归还。两局均使用各自的私有启动项，未改正式游戏配置。
@@ -604,7 +612,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | W03 | 实机已验证 | [首轮内屏 DRM 对照](archive/odin3-compositors.zh-CN.md#odin-3-首轮内屏实测)已证实无 Gamescope 与完整 Plasma 桌面下的 Sway Vulkan 120 Hz 硬件加速直出（`--drm --vulkan --lab-on`，主界面 100.0% 硬件直出、《VVVVVV》5/5 帧硬件旋转直出 `rotation_mask=8`、`1920×1080` XR24 UBWC）。12 月 16 日冷启动健康亮屏后（`backlight=3072`、`journalctl -k -b 0` 零 `DPU/panel` 报错），经 Sway IPC 完成 `120 Hz → 60 Hz → 120 Hz` 实时切换（`1080x1920@60Hz` `60000 mHz` `ZERO_DPU_ERRORS_AT_60Hz` → 切回 `@120Hz` `120000 mHz` `ZERO_DPU_ERRORS_AT_120Hz`，全程 `dpms=True power=True` 物理屏亮屏无黑屏）；触控设备 `generic ft5x06 (8d)`（`/dev/input/event4`）绑定 `DSI-1` `transform 90`，横向坐标精准命中。 | 无 Gamescope 或完整 Plasma 桌面，硬件加速，内屏横向 1920×1080、120 Hz 与 60 Hz 可选，触控方向正确 |
 | W04 | 实机已验证 | 分测原生 Wayland、Xwayland 和 Proton 游戏。实机 120 Hz Sway Vulkan `--lab-on` 全部核实：主界面始终原生 Wayland；SD 卡《VVVVVV》走 FEX 原生 Wayland（50/51 = 98.04% 硬件直出 `rotation_mask=8`、焦点自动归还、零残留）；机身《TUNIC》在 Xwayland（`sway` 0.3% CPU）及原生 Wine Wayland（`PROTON_ENABLE_WAYLAND=1`，`xdg_shell` 零 Xwayland、`sway` 0.3% CPU、`122..125-*.png`）双路径均达简中标题并干净退出零残留。 | 主界面始终是原生 Wayland。记录各游戏实际路径、活动窗口、输入焦点和退出清理 |
 | W05 | 开发中 | 同场景比较显示帧间隔分位数、漏帧、菜单切换、功耗与内存。已合入零依赖实机基准采集工具 [odin3_compositor_bench.py](../tools/odin3_compositor_bench.py)（含只读 `DRM_IOCTL_WAIT_VBLANK` 与 `wp_presentation` 解析，25 项单测通过），并于 12 月 16 日在 Odin 3 120 Hz 实体屏完成 Sway Vulkan 与 KWin Wayland 同场景对照（`--compare`）：Sway 待机 `100.0%` 硬件直出（`AR24/UBWC`）、`0.2%` CPU / `77.5 MB` RSS、CPU `37.0°C` / GPU `34.3°C`（DRM vblank 5 s 采样 602 帧 `p50=8.327ms / p95=8.331ms / p99=8.333ms`，漏帧 `0.0%`），《VVVVVV》`98.04%` 硬件直出；KWin 待机 `0.0%` 硬件直出（`26/26` GPU 旋转合成 `AB30/UBWC`）、`1.6%` CPU / `256.5 MB` RSS、CPU `37.3°C` / GPU `35.0°C`，综合判定 `sway > kwin`。待补外接显示器与独立端到端延迟测量。 | 内屏与外屏分开。标明是否直接扫描输出、是否补帧。端到端延迟须有独立测量，不能用平均帧率推断 |
-| W06 | 缺口 | 核对 Gamescope 专有的超分、补帧、限帧、色调映射、HDR 与覆盖层路径 | 对每个功能验证真实输出、按键坐标、休眠和回退。缺失能力不得静默关闭或标为通过 |
+| W06 | 实机已验证 | 核对 Gamescope 专有的超分、补帧、限帧、色调映射、HDR 与覆盖层路径 | [W135 HDR 图层兼容](#w135-hdr-图层兼容) 补齐 W06.05。超分、补帧、限帧、色调映射、坐标、睡眠恢复与回退提示沿用 [W06 各项实测](odin3-features.zh-CN.md)。原生 PQ 与面板光度仍待验证 |
 | W07 | 实机已验证 | Sway 1.12 隔离输出模拟 1080×1920、270°、60 与 120 Hz | GLES2 和 Vulkan 四项均使用 GPU，Aurora 原生全屏、焦点和全尺寸 DMA-BUF 回调通过，退出无残留。未操作实际面板 |
 | W08 | 实机已验证 | 实体直出与恢复：普通横屏、预旋转、真实游戏与 Xwayland。 | [Wave 14–15 回填](#wave-1415-实机回填)核对 Wave 8 的逐帧双流记录与 Wave 13 的稳定单平面快照，W08.01–.06 已通过（6/6）。MSC 与 CRTC 序号不作数值相等的断言。 |
 | W09 | 开发中 | 统一负载验证各实现的显示、占用和呈现反馈 | 虚拟输出数据只用于筛选。需在实体屏稳态下复测延迟、功耗及实际游戏，不从模拟时钟推断胜者 · [Wave 9 回填](#wave-9-实机回填)：TUNIC 帧间隔仅有 Wave 9 一侧，不能与不同负载的资源占用对比。 |

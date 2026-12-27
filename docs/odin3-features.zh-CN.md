@@ -134,7 +134,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W06.02 | 脱离Gamescope后补帧输出 | 通过 | [Wave 39A/39B QA-v15](odin3-game-mode.zh-CN.md#wave-39a39b-实机回填qa-v15) · `aurora.wave39a` 上真实游戏 `TUNIC (553420)` 实测 `status-553420.json` 实时 `fg_active=true, multiplier=2, actual_gen_frames=184, native_fps=60.06, output_fps=120.13` 且 MangoHud 叠层显示 `119 FPS`（备注：`aurora.wave39b` 待复验 Wine 标题栏无边框） |
 | W06.03 | 独立限帧效果 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` QAM `60 FPS` 锁定 `16.7ms`，关闭恢复 `120 FPS / 8.3ms` 并还原 |
 | W06.04 | 色调映射输出 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 非 Gamescope 夜间模式 `3400K` SDR 暖色滤镜实屏生效且零 DPU 报错并还原 |
-| W06.05 | HDR图层兼容 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `DSI-1` `HDR: incapable` 且未装 `VK_LAYER_HDR_wsi`；隔离 `ENABLE_HDR_WSI=1` 启动无崩溃 |
+| W06.05 | HDR图层兼容 | 通过 | [W135 HDR 图层兼容](odin3-game-mode.zh-CN.md#w135-hdr-图层兼容) · 《Mighty Goose》在 Wayland 下加载只读 ARM64 `VK_LAYER_hdr_wsi`，菜单撤回、回到原窗恢复、退游归还原表。仅签软件兼容 |
 | W06.06 | 覆盖层按键坐标 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` 旋转屏 `1920x1002` Vulkan 覆盖层 4/4 点击坐标精确命中 |
 | W06.07 | 特效睡眠恢复 | 通过 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：本项有 Odin 3 实机通过记录。 |
 | W06.08 | 特效不可用时回退提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 隔离 `ENABLE_HDR_WSI=1` 下显示颜色页明确呈现 HDR 保护回退单位矩阵提示 |
