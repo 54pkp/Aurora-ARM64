@@ -1,15 +1,17 @@
 diff --git a/include/sway/ipc-server.h b/include/sway/ipc-server.h
 --- a/include/sway/ipc-server.h
 +++ b/include/sway/ipc-server.h
-@@ -7,6 +7,11 @@
+@@ -7,6 +7,13 @@
  #include "ipc.h"
  
  struct sway_server;
 +struct sway_output;
++struct timespec;
 +struct wlr_surface;
 +
 +void ipc_odin_focus_changed(void);
-+struct wlr_surface *ipc_odin_game_surface(struct sway_output *out, bool *auto_sdr);
++struct wlr_surface *ipc_odin_game_surface(struct sway_output *out, bool *auto_sdr,
++		struct timespec *g22_apply_after);
  
  void ipc_init(struct sway_server *server);
  
@@ -31,7 +33,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  #include "sway/output.h"
  #include "sway/server.h"
  #include "sway/input/input-manager.h"
-@@ -55,6 +59,398 @@
+@@ -55,6 +59,441 @@
  	enum ipc_command_type pending_type;
  };
  
@@ -42,17 +44,25 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +#include <poll.h>
 +#include <sys/stat.h>
 +#include <sys/syscall.h>
++#include <time.h>
 +#include <wlr/types/wlr_xdg_shell.h>
 +
 +#define ODIN_NATIVE_REQUEST 0x4f44494eu
++#define ODIN_G22_PREVIEW_SECONDS 170
 +
 +struct odin_watch {
 +	int fd;
 +	struct wl_event_source *source;
 +};
 +
++enum odin_g22_policy {
++	ODIN_G22_LEGACY, ODIN_G22_NATIVE, ODIN_G22_PREVIEW,
++};
++
 +static struct {
 +	bool enabled, auto_sdr, used_auto;
++	enum odin_g22_policy g22_policy;
++	struct timespec g22_apply_after;
 +	uint64_t allowed_app;
 +	pid_t supervisor, owner, game;
 +	struct ipc_client *control, *binding;
@@ -68,6 +78,17 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	odin_color.enabled = gate && !strcmp(gate, "1") && nits &&
 +		!strcmp(nits, "650") && !getenv("WLR_ODIN_DSI_HDR") &&
 +		odin_color.supervisor > 1 && geteuid() != 0;
++	if (!odin_color.enabled) {
++		return;
++	}
++	// The supervisor only passes a render preference; the game grant
++	// comes exclusively from the verified OWNER and AUTO_SDR BIND.
++	const char *policy = getenv("WLR_ODIN_DSI_G22_POLICY");
++	if (policy && !strcmp(policy, "native")) {
++		odin_color.g22_policy = ODIN_G22_NATIVE;
++	} else if (policy && !strcmp(policy, "native-preview")) {
++		odin_color.g22_policy = ODIN_G22_PREVIEW;
++	}
 +}
 +
 +static void odin_damage(void) {
@@ -96,6 +117,11 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	if (odin_color.binding) {
 +		odin_color.binding = NULL;
 +		odin_color.auto_sdr = false;
++		odin_color.g22_apply_after = (struct timespec){0};
++		if (root && root->root_scene) {
++			root->root_scene->WLR_PRIVATE.odin_native_g22_content_root = NULL;
++			root->root_scene->WLR_PRIVATE.odin_native_g22_uniform_committed = false;
++		}
 +		wl_list_remove(&odin_color.unmap.link);
 +		odin_unwatch(&odin_color.game_watch);
 +		odin_damage();
@@ -324,10 +350,26 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +		odin_unwatch(&odin_color.game_watch);
 +		return false;
 +	}
++	struct timespec g22_apply_after = {0};
++	if (request_sdr && odin_color.g22_policy != ODIN_G22_LEGACY) {
++		// The AUTO_SDR app, owner and live game have been verified above.
++		// No timer or repaint at expiry: a new game buffer applies the LUT.
++		if (!root->root_scene || clock_gettime(CLOCK_MONOTONIC, &g22_apply_after) ||
++				(odin_color.g22_policy == ODIN_G22_PREVIEW &&
++				__builtin_add_overflow(g22_apply_after.tv_sec, ODIN_G22_PREVIEW_SECONDS,
++					&g22_apply_after.tv_sec)) ||
++				(!g22_apply_after.tv_sec && !g22_apply_after.tv_nsec)) {
++			odin_unwatch(&odin_color.game_watch);
++			return false;
++		}
++		root->root_scene->WLR_PRIVATE.odin_native_g22_content_root = con->view->surface;
++		root->root_scene->WLR_PRIVATE.odin_native_g22_uniform_committed = false;
++	}
 +	odin_color.unmap.notify = odin_unmapped;
 +	wl_signal_add(&con->view->surface->events.unmap, &odin_color.unmap);
 +	odin_color.binding = client;
 +	odin_color.auto_sdr = request_sdr;
++	odin_color.g22_apply_after = g22_apply_after;
 +	if (request_sdr) {
 +		odin_color.used_auto = true;
 +		odin_color.allowed_app = 0;
@@ -375,8 +417,10 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +
 +// Borrow the verified toplevel for this build only. wlroots rechecks the
 +// actual scanout surface and source metadata before any transform.
-+struct wlr_surface *ipc_odin_game_surface(struct sway_output *out, bool *auto_sdr) {
++struct wlr_surface *ipc_odin_game_surface(struct sway_output *out, bool *auto_sdr,
++		struct timespec *g22_apply_after) {
 +	*auto_sdr = false;
++	*g22_apply_after = (struct timespec){0};
 +	if (!odin_color.binding || !odin_color.control || !odin_open(odin_color.control) ||
 +			!odin_open(odin_color.binding) || getppid() != odin_color.supervisor ||
 +			!odin_alive(&odin_color.app_watch) || !odin_alive(&odin_color.game_watch) ||
@@ -418,6 +462,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	// This permission is scoped to one game lifetime. It is never a
 +	// source tag: wlroots must prefer every explicit image description.
 +	*auto_sdr = odin_color.auto_sdr;
++	*g22_apply_after = odin_color.g22_apply_after;
 +	return visible.surface;
 +}
 +
@@ -430,7 +475,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  int ipc_handle_connection(int fd, uint32_t mask, void *data);
  int ipc_client_handle_readable(int client_fd, uint32_t mask, void *data);
  int ipc_client_handle_writable(int client_fd, uint32_t mask, void *data);
-@@ -65,6 +461,7 @@
+@@ -65,6 +504,7 @@
  	const char *payload, uint32_t payload_length);
  
  static void handle_display_destroy(struct wl_listener *listener, void *data) {
@@ -438,7 +483,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	if (ipc_event_source) {
  		wl_event_source_remove(ipc_event_source);
  	}
-@@ -82,6 +479,7 @@
+@@ -82,6 +522,7 @@
  }
  
  void ipc_init(struct sway_server *server) {
@@ -446,7 +491,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	ipc_socket = socket(AF_UNIX, SOCK_STREAM, 0);
  	if (ipc_socket == -1) {
  		sway_abort("Unable to create IPC socket");
-@@ -565,6 +963,7 @@
+@@ -565,6 +1006,7 @@
  		return;
  	}
  
@@ -454,7 +499,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	shutdown(client->fd, SHUT_RDWR);
  
  	sway_log(SWAY_INFO, "IPC Client %d disconnected", client->fd);
-@@ -615,6 +1014,12 @@
+@@ -615,6 +1057,12 @@
  		return;
  	}
  
@@ -467,7 +512,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	char *buf = malloc(payload_length + 1);
  	if (!buf) {
  		sway_log_errno(SWAY_INFO, "Unable to allocate IPC payload");
-@@ -624,7 +1029,7 @@
+@@ -624,7 +1072,7 @@
  	if (payload_length > 0) {
  		// Payload should be fully available
  		ssize_t received = recv(client->fd, buf, payload_length, 0);
@@ -476,7 +521,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  		{
  			sway_log_errno(SWAY_INFO, "Unable to receive payload from IPC client");
  			ipc_client_disconnect(client);
-@@ -634,6 +1039,16 @@
+@@ -634,6 +1082,16 @@
  	}
  	buf[payload_length] = '\0';
  
@@ -539,7 +584,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	};
  
 +	opts.odin_native_game_surface = ipc_odin_game_surface(output,
-+		&opts.odin_native_untagged_sdr);
++		&opts.odin_native_untagged_sdr, &opts.odin_native_g22_apply_after);
 +	bool selected = opts.odin_native_game_surface != NULL;
 +	if (output->odin_game_selected != selected) {
 +		output->odin_game_selected = selected;

@@ -1796,10 +1796,11 @@ diff --git a/include/types/odin_native_source.h b/include/types/odin_native_sour
 new file mode 100644
 --- /dev/null
 +++ b/include/types/odin_native_source.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,40 @@
 +#ifndef ODIN_NATIVE_SOURCE_H
 +#define ODIN_NATIVE_SOURCE_H
 +#include <stdbool.h>
++#include <time.h>
 +enum odin_native_kind {
 +	ODIN_NATIVE_NONE, ODIN_NATIVE_UNIFORM, ODIN_NATIVE_PQ,
 +	ODIN_NATIVE_SRGB, ODIN_NATIVE_G22_709, ODIN_NATIVE_COUNT
@@ -1816,6 +1817,23 @@ new file mode 100644
 +	if (p == ODIN_PRIM_2020 && tf == ODIN_TF_PQ) return ODIN_NATIVE_PQ;
 +	if (p == ODIN_PRIM_709 && tf == ODIN_TF_SRGB) return ODIN_NATIVE_SRGB;
 +	if (p == ODIN_PRIM_709 && tf == ODIN_TF_G22) return ODIN_NATIVE_G22_709;
++	return ODIN_NATIVE_NONE;
++}
++
++/* Select an output LUT without relabeling the source. Zero deadline leaves
++ * the established mapping untouched. A verified preview stays raw until a
++ * new content commit at/after its deadline; redraws do not make it ready. */
++static inline enum odin_native_kind odin_native_select_lut(enum odin_native_kind source,
++		bool auto_sdr, struct timespec apply_after, struct timespec content_commit,
++		bool binding_committed_uniform) {
++	if (source != ODIN_NATIVE_G22_709 || !auto_sdr ||
++			(!apply_after.tv_sec && !apply_after.tv_nsec)) {
++		return source;
++	}
++	if (binding_committed_uniform || content_commit.tv_sec > apply_after.tv_sec ||
++			(content_commit.tv_sec == apply_after.tv_sec && content_commit.tv_nsec >= apply_after.tv_nsec)) {
++		return ODIN_NATIVE_UNIFORM;
++	}
 +	return ODIN_NATIVE_NONE;
 +}
 +#endif
@@ -1841,7 +1859,25 @@ diff --git a/include/types/wlr_output.h b/include/types/wlr_output.h
 diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
 --- a/include/wlr/types/wlr_scene.h
 +++ b/include/wlr/types/wlr_scene.h
-@@ -270,6 +270,8 @@
+@@ -116,6 +116,9 @@
+ 		enum wlr_scene_debug_damage_option debug_damage_option;
+ 		bool direct_scanout;
+ 		bool calculate_visibility;
+ 		bool highlight_transparent_region;
++		// Borrowed for one compositor binding, including temporary focus loss.
++		struct wlr_surface *odin_native_g22_content_root;
++		bool odin_native_g22_uniform_committed;
+ 	} WLR_PRIVATE;
+ };
+@@ -134,6 +137,7 @@
+ 		struct wl_listener output_sample;
+ 		struct wl_listener frame_done;
+ 		struct wl_listener surface_destroy;
+ 		struct wl_listener surface_commit;
++		struct timespec odin_native_content_commit;
+ 	} WLR_PRIVATE;
+ };
+@@ -270,6 +274,8 @@
  		uint64_t in_point;
  		struct wlr_drm_syncobj_timeline *out_timeline;
  		uint64_t out_point;
@@ -1850,7 +1886,7 @@ diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
  	} WLR_PRIVATE;
  };
  
-@@ -597,6 +599,15 @@
+@@ -597,6 +603,17 @@
  
  struct wlr_scene_output_state_options {
  	struct wlr_scene_timer *timer;
@@ -1863,6 +1899,8 @@ diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
 +	// Explicit per-launch user selection only; NULL current description
 +	// is not proof of SDR or HDR. The default (false) never infers a tag.
 +	bool odin_native_untagged_sdr;
++	// Separate render preference, never a source tag. Zero preserves baseline.
++	struct timespec odin_native_g22_apply_after;
  
  	/**
  	 * Color transform to apply before the output's color transform. Cannot be
@@ -1920,7 +1958,7 @@ diff --git a/tests/odin-dsi-hdr-policy.c b/tests/odin-dsi-hdr-policy.c
 new file mode 100644
 --- /dev/null
 +++ b/tests/odin-dsi-hdr-policy.c
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,131 @@
 +/* Standalone C11 test: no wlroots, DRM fd, dependencies or hardware. */
 +#include <assert.h>
 +#include "../backend/drm/odin_hdr_policy.h"
@@ -1955,6 +1993,28 @@ new file mode 100644
 +    }
 +    // Explicit conflicting/unsupported source must not silently take SDR fallback.
 +    assert(odin_native_source(true,true,true,true,true,false,ODIN_PRIM_2020,ODIN_TF_G22)==ODIN_NATIVE_NONE);
++
++    const struct timespec unset = {0}, bound = {12, 500000000}, preview = {182, 500000000};
++    const struct timespec stale = {182, 499999999}, later = {183, 0};
++    const enum odin_native_kind g22 = ODIN_NATIVE_G22_709;
++    assert(odin_native_select_lut(g22, true, unset, later, false) == g22);
++    assert(odin_native_select_lut(g22, false, preview, later, true) == g22);
++    assert(odin_native_select_lut(g22, true, bound, unset, false) == ODIN_NATIVE_NONE);
++    assert(odin_native_select_lut(g22, true, bound, bound, false) == ODIN_NATIVE_UNIFORM);
++    assert(odin_native_select_lut(g22, true, preview, bound, false) == ODIN_NATIVE_NONE);
++    assert(odin_native_select_lut(g22, true, preview, stale, false) == ODIN_NATIVE_NONE);
++    assert(odin_native_select_lut(g22, true, preview, preview, false) == ODIN_NATIVE_UNIFORM);
++    assert(odin_native_select_lut(g22, true, preview, later, false) == ODIN_NATIVE_UNIFORM);
++    // A tested, rejected, or not-yet-committed candidate is not a B latch.
++    assert(odin_native_select_lut(g22, true, preview, unset, false) == ODIN_NATIVE_NONE);
++    // A successful B survives a callback-only repaint or a menu in this bind.
++    assert(odin_native_select_lut(g22, true, preview, unset, true) == ODIN_NATIVE_UNIFORM);
++    const enum odin_native_kind revoked = odin_native_source(false, true, false, true, true,
++        false, ODIN_PRIM_UNKNOWN, ODIN_TF_UNKNOWN);
++    assert(odin_native_select_lut(revoked, true, preview, later, true) == ODIN_NATIVE_NONE);
++    assert(odin_native_select_lut(ODIN_NATIVE_SRGB, true, preview, later, true) == ODIN_NATIVE_SRGB);
++    assert(odin_native_select_lut(ODIN_NATIVE_PQ, true, preview, later, true) == ODIN_NATIVE_PQ);
++
 +    uint64_t data[2]={0}, bypass[2]={1,0};
 +    uint32_t blobs[2]={88,99};
 +    assert(odin_native_unoccupied(0,data,bypass));
@@ -2060,6 +2120,53 @@ diff --git a/types/output/state.c b/types/output/state.c
  		copy.buffer_src_box = src->buffer_src_box;
  		copy.buffer_dst_box = src->buffer_dst_box;
  	}
+diff --git a/types/scene/surface.c b/types/scene/surface.c
+--- a/types/scene/surface.c
++++ b/types/scene/surface.c
+@@ -1,5 +1,6 @@
+ #include <assert.h>
+ #include <stdlib.h>
++#include <time.h>
+ #include <wlr/types/wlr_alpha_modifier_v1.h>
+ #include <wlr/types/wlr_color_management_v1.h>
+ #include <wlr/types/wlr_color_representation_v1.h>
+@@ -160,6 +161,11 @@
+ 	struct wlr_scene_surface *surface =
+ 		wl_container_of(listener, surface, output_sample);
++	// Even a composited sample consumes this content. Closing a menu
++	// must not turn an already-sampled buffer into a fresh game frame.
++	if (surface->odin_native_content_commit.tv_sec || surface->odin_native_content_commit.tv_nsec) {
++		surface->odin_native_content_commit = (struct timespec){0};
++	}
+ 	const struct wlr_scene_output_sample_event *event = data;
+ 	struct wlr_output *output = event->output->output;
+ 	if (get_surface_frame_pacing_output(surface->surface) != output) {
+ 		return;
+@@ -362,7 +368,24 @@
+ 	struct wlr_scene_surface *surface =
+ 		wl_container_of(listener, surface, surface_commit);
+ 	struct wlr_scene_buffer *scene_buffer = surface->buffer;
+ 
+ 	surface_reconfigure(surface);
++
++	// In the enrolled tree, stamp actual content once for the next build.
++	// Callback-only commits neither add nor erase pending content evidence.
++	struct wlr_scene_output *primary = scene_buffer->primary_output;
++	if (primary && primary->scene->odin_native_g22_content_root &&
++			!primary->scene->odin_native_g22_uniform_committed) {
++		struct wlr_surface *actual = surface->surface;
++		const uint32_t committed = actual->current.committed;
++		bool content = (committed & WLR_SURFACE_STATE_BUFFER) ||
++			((committed & (WLR_SURFACE_STATE_SURFACE_DAMAGE | WLR_SURFACE_STATE_BUFFER_DAMAGE)) &&
++			pixman_region32_not_empty(&actual->buffer_damage));
++		if (actual->buffer && content && wlr_surface_get_root_surface(actual) ==
++				primary->scene->odin_native_g22_content_root &&
++				clock_gettime(CLOCK_MONOTONIC, &surface->odin_native_content_commit)) {
++			surface->odin_native_content_commit = (struct timespec){0};
++		}
++	}
+ 
+ 	// If the surface has requested a frame done event, honour that. The
 diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 --- a/types/scene/wlr_scene.c
 +++ b/types/scene/wlr_scene.c
@@ -2083,16 +2190,17 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  
  #if WLR_HAS_XWAYLAND
  #include <wlr/xwayland/xwayland.h>
-@@ -329,6 +336,8 @@
+@@ -329,6 +336,9 @@
  	int trans_width, trans_height;
  
  	struct wlr_scene_output *output;
 +	struct wlr_scene_node *odin_hdr_base; // non-owning within this render pass
-+	uint32_t odin_native_flag; // only for the sole verified direct-scanout entry
++	enum odin_native_kind odin_scanout_source; // real, verified source, independent of the LUT
++	uint32_t odin_native_flag; // output LUT for the sole verified direct-scanout entry
  
  	struct wlr_render_pass *render_pass;
  	pixman_region32_t damage;
-@@ -1443,6 +1452,121 @@
+@@ -1443,6 +1453,129 @@
  	int x, y;
  };
  
@@ -2148,27 +2256,33 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 +
 +// Native path never follows the PQ output shader or changes output signaling.
 +// With no actual compositor authorization or current description, it stays off.
-+static uint32_t odin_native_scanout(const struct render_data *data,
++static enum odin_native_kind odin_native_scanout_source(const struct render_data *data,
 +		struct render_list_entry *list,int count,const struct wlr_output_state *state,
-+		struct wlr_surface *authorized, bool untagged_sdr) {
++		struct wlr_surface *authorized, bool untagged_sdr, struct timespec *content_commit) {
 +#if WLR_HAS_DRM_BACKEND && WLR_HAS_VULKAN_RENDERER
-+	if(!authorized || count!=1 || !drm_output_odin_native_ready(data->output->output,state)) return 0;
++	if(!authorized || count!=1 || !drm_output_odin_native_ready(data->output->output,state)) return ODIN_NATIVE_NONE;
 +	struct render_list_entry *e=&list[0];
-+	if(e->node->type!=WLR_SCENE_NODE_BUFFER || e->x!=data->logical.x || e->y!=data->logical.y) return 0;
++	if(e->node->type!=WLR_SCENE_NODE_BUFFER || e->x!=data->logical.x || e->y!=data->logical.y) return ODIN_NATIVE_NONE;
 +	struct wlr_scene_buffer *b=wlr_scene_buffer_from_node(e->node);
 +	struct wlr_scene_surface *ss=wlr_scene_surface_try_from_buffer(b);
-+	if(!ss || !b->buffer || b->opacity!=1.0f) return 0;
++	if(!ss || !b->buffer || b->opacity!=1.0f) return ODIN_NATIVE_NONE;
 +	struct wlr_surface *actual=ss->surface;
 +	if(wlr_surface_get_root_surface(actual)!=authorized ||
 +		!actual->resource || !authorized->resource ||
-+		wl_resource_get_client(actual->resource)!=wl_resource_get_client(authorized->resource)) return 0;
++		wl_resource_get_client(actual->resource)!=wl_resource_get_client(authorized->resource)) return ODIN_NATIVE_NONE;
++	// Consume pending evidence on the first build of this exact surface, even
++	// if its metadata, direct-scanout test, or eventual submission fails.
++	if (ss->odin_native_content_commit.tv_sec || ss->odin_native_content_commit.tv_nsec) {
++		*content_commit = ss->odin_native_content_commit;
++		ss->odin_native_content_commit = (struct timespec){0};
++	}
 +	int width,height;
 +	scene_node_get_size(e->node,&width,&height);
 +	pixman_box32_t box={0,0,width,height};
 +	if(width!=data->logical.width || height!=data->logical.height ||
-+			(!b->buffer_is_opaque && pixman_region32_contains_rectangle(&b->opaque_region,&box)!=PIXMAN_REGION_IN)) return 0;
++			(!b->buffer_is_opaque && pixman_region32_contains_rectangle(&b->opaque_region,&box)!=PIXMAN_REGION_IN)) return ODIN_NATIVE_NONE;
 +	if(!((b->color_encoding==WLR_COLOR_ENCODING_NONE && b->color_range==WLR_COLOR_RANGE_NONE) ||
-+		(b->color_encoding==WLR_COLOR_ENCODING_IDENTITY && b->color_range==WLR_COLOR_RANGE_FULL))) return 0;
++		(b->color_encoding==WLR_COLOR_ENCODING_IDENTITY && b->color_range==WLR_COLOR_RANGE_FULL))) return ODIN_NATIVE_NONE;
 +	struct wlr_xdg_toplevel *xdg=wlr_xdg_toplevel_try_from_wlr_surface(authorized);
 +	bool full=xdg && xdg->current.fullscreen;
 +#if WLR_HAS_XWAYLAND
@@ -2176,9 +2290,9 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 +	full |= x && x->fullscreen;
 +#endif
 +	struct wlr_dmabuf_attributes fb;
-+	if(!full || !wlr_buffer_get_dmabuf(b->buffer,&fb)) return 0;
++	if(!full || !wlr_buffer_get_dmabuf(b->buffer,&fb)) return ODIN_NATIVE_NONE;
 +	bool ten=fb.format==DRM_FORMAT_XRGB2101010 || fb.format==DRM_FORMAT_ARGB2101010;
-+	if(!ten && fb.format!=DRM_FORMAT_XRGB8888 && fb.format!=DRM_FORMAT_ARGB8888) return 0;
++	if(!ten && fb.format!=DRM_FORMAT_XRGB8888 && fb.format!=DRM_FORMAT_ARGB8888) return ODIN_NATIVE_NONE;
 +	const struct wlr_image_description_v1_data *tag=wlr_surface_get_image_description_v1_data(actual);
 +	enum odin_native_primaries p=ODIN_PRIM_UNKNOWN;
 +	enum odin_native_tf tf=ODIN_TF_UNKNOWN;
@@ -2197,24 +2311,26 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 +		if(ten && tag->tf_named==WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ &&
 +			b->transfer_function==WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ) tf=ODIN_TF_PQ;
 +	}
-+	switch(odin_native_source(true,true,tag!=NULL,untagged_sdr,default_709_g22,contradiction,p,tf)) {
-+	case ODIN_NATIVE_PQ:return OUTPUT_ODIN_NATIVE_PQ;
-+	case ODIN_NATIVE_SRGB:return OUTPUT_ODIN_NATIVE_SRGB;
-+	case ODIN_NATIVE_G22_709:return OUTPUT_ODIN_NATIVE_G22_709;
-+	default:break;
++	enum odin_native_kind source = odin_native_source(true, true, tag != NULL,
++		untagged_sdr, default_709_g22, contradiction, p, tf);
++	switch (source) {
++	case ODIN_NATIVE_G22_709:
++	case ODIN_NATIVE_SRGB:
++	case ODIN_NATIVE_PQ:
++		return source;
++	default:
++		break;
 +	}
-+	// The upstream 0.20.2 color manager does not admit Display P3. Keep this
-+	// precise source branch dormant until a real current tag is supported.
-+	// No P3 wlr enum/matrix exists in 0.20.2, so do not emit even the
-+	// uniform flag until an upstream implementation can represent it.
++	// wlroots 0.20.2 cannot describe a Display P3 source. A separately
++	// selected uniform LUT below is an output choice, never a P3 source.
 +#endif
-+	return 0;
++	return ODIN_NATIVE_NONE;
 +}
 +
  static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum,
  		const struct wlr_color_luminances *dst_lum) {
  	return (dst_lum->reference / src_lum->reference) * (src_lum->max / dst_lum->max);
-@@ -1537,6 +1661,13 @@
+@@ -1537,6 +1670,13 @@
  		wlr_color_transfer_function_get_default_luminance(
  			WLR_COLOR_TRANSFER_FUNCTION_SRGB, &srgb_lum);
  		float luminance_multiplier = get_luminance_multiplier(&src_lum, &srgb_lum);
@@ -2228,7 +2344,7 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  
  		wlr_render_pass_add_texture(data->render_pass, &(struct wlr_render_texture_options) {
  			.texture = texture,
-@@ -1549,7 +1680,7 @@
+@@ -1549,7 +1689,7 @@
  			.blend_mode = !data->output->scene->calculate_visibility ||
  					!pixman_region32_empty(&opaque) ?
  				WLR_RENDER_BLEND_MODE_PREMULTIPLIED : WLR_RENDER_BLEND_MODE_NONE,
@@ -2237,16 +2353,32 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  			.primaries = scene_buffer->primaries != 0 ? &primaries : NULL,
  			.color_encoding = scene_buffer->color_encoding,
  			.color_range = scene_buffer->color_range,
-@@ -2149,7 +2280,7 @@
+@@ -1706,7 +1846,14 @@
+ 	// if the output has been committed with a certain damage, we know that region
+ 	// will be acknowledged by the backend so we don't need to keep track of it
+ 	// anymore
+ 	if (state->committed & WLR_OUTPUT_STATE_BUFFER) {
++		if ((state->committed & OUTPUT_ODIN_NATIVE_UNIFORM) &&
++				scene_output->scene->odin_native_g22_content_root) {
++			// This event is emitted only after the backend commit succeeds.
++			// A scanout candidate or TEST_ONLY does not consume the preview.
++			scene_output->scene->odin_native_g22_uniform_committed = true;
++			scene_output->odin_native_last_flag = OUTPUT_ODIN_NATIVE_UNIFORM;
++		}
+ 		if (state->committed & WLR_OUTPUT_STATE_DAMAGE) {
+ 			pixman_region32_subtract(&scene_output->pending_commit_damage,
+ 				&scene_output->pending_commit_damage, &state->damage);
+@@ -2149,7 +2296,8 @@
  	}
  
  	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
 -	if (!color_management_is_scanout_allowed(img_desc, buffer)) {
-+	if (!data->odin_native_flag && data->odin_hdr_base != node && !color_management_is_scanout_allowed(img_desc, buffer)) {
++	if (data->odin_scanout_source == ODIN_NATIVE_NONE && data->odin_hdr_base != node &&
++			!color_management_is_scanout_allowed(img_desc, buffer)) {
  		return SCANOUT_INELIGIBLE;
  	}
  
-@@ -2200,6 +2331,8 @@
+@@ -2200,6 +2348,8 @@
  	}
  
  	wlr_output_state_set_buffer(&pending, wlr_buffer);
@@ -2255,7 +2387,7 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  	if (odin_rotation) {
  		// transform_output_box already produced the physical KMS rectangle.
  		// Accept native 1:1 and TEST_ONLY-validated hardware-scaled
-@@ -2458,6 +2591,20 @@
+@@ -2458,6 +2608,38 @@
  
  	struct render_list_entry *list_data = list_con.render_list->data;
  	int list_len = list_con.render_list->size / sizeof(*list_data);
@@ -2268,11 +2400,29 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 +	scene_output->odin_hdr_had_base = hdr_base;
 +	if(!hdr_base && !options->color_transform && !scene_output->gamma_lut_color_transform &&
 +		!(state->committed & WLR_OUTPUT_STATE_LAYERS)) {
-+		render_data.odin_native_flag=odin_native_scanout(&render_data,list_data,list_len,state,
-+			options->odin_native_game_surface, options->odin_native_untagged_sdr);
++		struct timespec content_commit = {0};
++		render_data.odin_scanout_source = odin_native_scanout_source(&render_data,
++			list_data, list_len, state, options->odin_native_game_surface,
++			options->odin_native_untagged_sdr, &content_commit);
++		enum odin_native_kind lut = odin_native_select_lut(render_data.odin_scanout_source,
++			options->odin_native_untagged_sdr, options->odin_native_g22_apply_after,
++			content_commit, scene_output->scene->odin_native_g22_uniform_committed);
++		switch (lut) {
++		case ODIN_NATIVE_UNIFORM: render_data.odin_native_flag = OUTPUT_ODIN_NATIVE_UNIFORM; break;
++		case ODIN_NATIVE_G22_709: render_data.odin_native_flag = OUTPUT_ODIN_NATIVE_G22_709; break;
++		case ODIN_NATIVE_SRGB: render_data.odin_native_flag = OUTPUT_ODIN_NATIVE_SRGB; break;
++		case ODIN_NATIVE_PQ: render_data.odin_native_flag = OUTPUT_ODIN_NATIVE_PQ; break;
++		default: break;
++		}
 +	}
-+	if(render_data.odin_native_flag!=scene_output->odin_native_last_flag) scene_output_damage_whole(scene_output);
-+	scene_output->odin_native_last_flag=render_data.odin_native_flag;
++	// Uniform rides the natural game frame; don't queue an extra repaint.
++	// Record it only on a successful commit. Preserve normal damage on exit.
++	if (render_data.odin_native_flag != OUTPUT_ODIN_NATIVE_UNIFORM) {
++		if (render_data.odin_native_flag != scene_output->odin_native_last_flag) {
++			scene_output_damage_whole(scene_output);
++		}
++		scene_output->odin_native_last_flag = render_data.odin_native_flag;
++	}
  
  	if (debug_damage == WLR_SCENE_DEBUG_DAMAGE_RERENDER) {
  		scene_output_damage_whole(scene_output);
