@@ -271,7 +271,7 @@ pub enum PadEvent {
     CancelTouchpads,
     /// Whether the confirm button (A, or B when swapped) is currently held down.
     /// A genuine release carries its physical press time, never a Guide chord or unplug.
-    ConfirmDown(bool, Option<Instant>),
+    ConfirmDown(bool, Option<Instant>, Instant),
     /// How many controllers are connected now.
     Connected(usize),
     /// Whether a controller is holding Guide long enough to display the shortcut chord sheet.
@@ -1115,13 +1115,13 @@ impl ConfirmHold {
             self.wait_neutral = first.is_some();
             let released = original == bit && first.is_none()
                 && pads.iter().any(|p| p.id == id && p.buttons & BTN_GUIDE == 0);
-            return Some(PadEvent::ConfirmDown(false, released.then_some(start)));
+            return Some(PadEvent::ConfirmDown(false, released.then_some(start), now));
         }
         // Require a fresh, non-chorded edge. Releasing Guide first or
         // leaving the second pad held after a collision is not a new A.
         if !self.wait_neutral && let Some(pad) = single && presses.contains(&Press::A) {
             self.owner = Some((pad.id, bit, now));
-            return Some(PadEvent::ConfirmDown(true, None));
+            return Some(PadEvent::ConfirmDown(true, Some(now), now));
         }
         self.wait_neutral = first.is_some();
         presses.retain(|p| *p != Press::A);
@@ -1424,7 +1424,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     send(PadEvent::GuideChordSheet(false));
                 }
                 if confirm.owner.is_some() {
-                    send(PadEvent::ConfirmDown(false, None));
+                    send(PadEvent::ConfirmDown(false, None, Instant::now()));
                 }
                 if touches.owner.is_some() {
                     send(PadEvent::CancelTouchpads);
@@ -1671,10 +1671,10 @@ mod tests {
         ] {
             let mut presses = vec![Press::A];
             assert!(matches!(hold.update(&[sample(1, BTN_A)], BTN_A, &mut presses, now),
-                Some(PadEvent::ConfirmDown(true, None))));
+                Some(PadEvent::ConfirmDown(true, Some(_), _))));
             assert_eq!(presses, [Press::A]);
             let mut overlap = vec![Press::A, Press::B];
-            assert!(matches!(hold.update(&end, BTN_A, &mut overlap, now), Some(PadEvent::ConfirmDown(false, None))));
+            assert!(matches!(hold.update(&end, BTN_A, &mut overlap, now), Some(PadEvent::ConfirmDown(false, None, _))));
             assert_eq!(overlap, [Press::B]);
             assert!(hold.update(&[sample(2, BTN_A)], BTN_A, &mut vec![], now).is_none());
             assert!(hold.update(&[sample(1, 0), sample(2, 0)], BTN_A, &mut vec![], now).is_none());
@@ -1693,7 +1693,7 @@ mod tests {
             assert!(presses.is_empty());
         }
         assert!(hold.update(&[], BTN_A, &mut vec![], now).is_none());
-        assert!(matches!(hold.update(&[a], BTN_A, &mut vec![Press::A], now), Some(PadEvent::ConfirmDown(true, None))));
+        assert!(matches!(hold.update(&[a], BTN_A, &mut vec![Press::A], now), Some(PadEvent::ConfirmDown(true, Some(_), _))));
     }
 
     #[test]
@@ -1706,7 +1706,7 @@ mod tests {
             assert!(hold.update(&[a], BTN_B, &mut vec![Press::A], now).is_some());
             assert!(hold.update(&[b, a], BTN_B, &mut vec![], now).is_none());
             let up = client::LauncherPadSample { buttons: 0, ..a };
-            let Some(PadEvent::ConfirmDown(false, tap)) = hold.update(&[up], bit, &mut vec![], now) else { panic!() };
+            let Some(PadEvent::ConfirmDown(false, tap, _)) = hold.update(&[up], bit, &mut vec![], now) else { panic!() };
             assert_eq!(tap, (bit == BTN_B).then_some(now));
         }
     }

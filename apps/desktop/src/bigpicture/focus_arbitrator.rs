@@ -212,6 +212,25 @@ impl FocusArbitratorState {
         }
     }
 
+    /// Rebuild just the shared dialog layer from the settled view. An OSK
+    /// that actually owns a dialog stays above it; otherwise a higher modal
+    /// fences its input. Existing drawer/game layers remain intact.
+    pub(crate) fn reconcile_modal_owner(&mut self, visible: bool, osk_owns: bool) {
+        let old = self.active_layer();
+        self.stack.retain(|layer| *layer != ForegroundLayer::ModalDialog);
+        if visible {
+            if osk_owns && self.active_layer() == ForegroundLayer::OnScreenKeyboard {
+                self.stack.insert(self.stack.len()-1, ForegroundLayer::ModalDialog);
+            } else {
+                self.stack.push(ForegroundLayer::ModalDialog);
+            }
+        }
+        self.ensure_base();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if visible && old != self.active_layer() { crate::odin_session::game_focus_transition(false); }
+        let _ = old;
+    }
+
     /// Returns the running game `app_id` if an overlay/QAM/Menu/OSK is currently
     /// stacked above it (for emitting `GameOverlayActivated_t`, k_iCallback = 331).
     pub(crate) fn overlay_active_for_game(&self) -> Option<u32> {

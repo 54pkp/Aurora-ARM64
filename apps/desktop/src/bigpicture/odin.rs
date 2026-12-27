@@ -205,8 +205,42 @@ impl GameMenu {
         self.drawer.as_ref().is_some_and(|d| d.accepts_unbridged_pad(self.controller.is_some()))
     }
 
+    /// Native input is owned by one drawer instance. A mapped bridge
+    /// transition and every cancelled/focus-lost edge retire the old hold.
+    pub(super) fn cancel_native_pad(&mut self) {
+        if let Some(drawer) = &mut self.drawer {
+            drawer.cancel_native_pad();
+        }
+    }
+
+    pub(super) fn push_unbridged_pad_edge(&mut self, down: bool, start: Option<Instant>,
+        sampled_at: Instant, owner: u64, app_id: u32, revision: u64) {
+        if !self.has_unbridged_drawer() { self.cancel_native_pad(); return; }
+        let Some(drawer) = self.drawer.as_mut() else { return; };
+        if !drawer.mapped || drawer.keyboard_focus != Some(true) || drawer.native_instance == 0
+            || owner == 0 || app_id == 0 || revision == 0
+            || Instant::now().saturating_duration_since(sampled_at) > Duration::from_millis(250)
+        {
+            drawer.cancel_native_pad();
+            return;
+        }
+        let Some(menu) = drawer.sheet.menu.as_mut() else { return; };
+        if menu.native_pad_edge(down, start, sampled_at, drawer.native_instance, owner, app_id, revision) {
+            // Only the validated dangerous release may enqueue an A.
+            drawer.unbridged_presses.push(Press::A);
+        }
+    }
+
+    pub(super) fn recording_uncovered(&self) -> bool {
+        self.drawer.is_none() && self.toast_layer.is_none() && !self.paused
+    }
+
     pub(super) fn push_unbridged_pad_press(&mut self, press: Press) {
         if self.has_unbridged_drawer() && let Some(drawer) = &mut self.drawer {
+            if press == Press::B { drawer.cancel_native_pad(); }
+            if press == Press::A && drawer.sheet.menu.as_ref().is_some_and(|menu| menu.native_pad_blocks_press()) {
+                return;
+            }
             drawer.unbridged_presses.push(press);
         }
     }
@@ -214,8 +248,19 @@ impl GameMenu {
     fn take_unbridged_pad_presses(&mut self) -> Vec<Press> {
         let eligible = self.has_unbridged_drawer();
         let Some(drawer) = &mut self.drawer else { return Vec::new() };
-        let keys = std::mem::take(&mut drawer.unbridged_presses);
-        if eligible { keys } else { Vec::new() }
+        let mut keys = std::mem::take(&mut drawer.unbridged_presses);
+        if !eligible { drawer.cancel_native_pad(); return Vec::new(); }
+        if keys.contains(&Press::B) {
+            drawer.cancel_native_pad();
+            keys.clear();
+            keys.push(Press::B);
+        } else if keys.iter().any(|k| matches!(k,Press::Move(_)|Press::Guide|Press::QuickAccess|Press::ToggleOsk)) {
+            // No A may target a row or panel selected by the same unresolved
+            // native batch (old physical hold cannot transfer to new focus).
+            drawer.cancel_native_pad();
+            keys.retain(|k| *k != Press::A);
+        }
+        keys
     }
 
     // This is about the actual game/overlay lifetime, not whether InputPlumber
@@ -428,6 +473,12 @@ impl OskHandoff {
 // own Wayland/EGL rollback; expiry is not a compositor acknowledgement.
 const IDLE_DRAWER_DRAIN: Duration = Duration::from_millis(750);
 
+fn next_native_drawer_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).unwrap_or(0)
+}
+
 struct Drawer {
     runtime: Option<WarmLayer>,
     warm: bool,
@@ -450,6 +501,7 @@ struct Drawer {
     keys: Vec<Press>,
     // Owned by this particular drawer, never by a later game, panel or reader.
     unbridged_presses: Vec<Press>,
+    native_instance: u64,
     // The initial QAM key is replayed after Configure. Do not prime it twice.
     levels_primed_on_open: bool,
     pending_since: Option<Instant>,
@@ -593,6 +645,7 @@ impl Drawer {
         // A guard-originated edge already owns capture. A compositor-originated
         // open needs the same explicit acquisition as a Steamworks keyboard.
         if !self.closing && !self.bridge_owned && let Some(bridge) = bridge {
+            self.cancel_native_pad();
             self.bridge_owned = true;
             acquire(bridge, self.mapped);
         }
@@ -610,7 +663,13 @@ impl Drawer {
         self.runtime.take()
     }
 
+    fn cancel_native_pad(&mut self) {
+        if let Some(menu) = self.sheet.menu.as_mut() { menu.cancel_native_pad(); }
+        self.unbridged_presses.retain(|p| *p != Press::A);
+        self.keys.retain(|p| *p != Press::A);
+    }
     fn revoke_input(&mut self) {
+        self.cancel_native_pad();
         drop(self.sheet.quick_access.take());
         self.pending_since = None;
         self.keys.clear();
@@ -933,6 +992,7 @@ impl Drawer {
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
             unbridged_presses: Vec::new(),
+            native_instance: next_native_drawer_id(),
             levels_primed_on_open: false,
             pending_since: None,
             editor: keyboard.as_ref().map(|_| game_keyboard::Editor::for_game_layer()),
@@ -1040,6 +1100,7 @@ impl Drawer {
                     {
                         self.keyboard_focus = focus;
                         if focus == Some(false) {
+                            self.cancel_native_pad();
                             self.qa_qam.clear();
                         }
                         if let Some(qa) = &mut self.sheet.quick_access {
@@ -2440,6 +2501,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
     let mut bridge_instant_action = false;
+    if buttons.iter().any(|(key, _, _)| *key == Press::B) {
+        if let Some(drawer) = layer.drawer.as_mut() { drawer.cancel_native_pad(); }
+        buttons.retain(|(key, _, _)| *key == Press::B);
+        buttons.truncate(1);
+    }
     for (key, from_bridge, capture) in buttons {
         let trigger = overlay_trigger(key);
         if from_bridge && (trigger.is_some() || capture.is_some())
@@ -2448,6 +2514,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             })
         {
             continue;
+        }
+        if trigger.is_some() && !app.demo && !client::store::qa_transfers_active() {
+            super::system::recording::RecordingManager::global().lock()
+                .unwrap_or_else(|e| e.into_inner()).observe_running_scope(None);
         }
         if trigger.is_some_and(|trigger| !layer.overlay_debounce.try_accept(trigger, Instant::now())) {
             bridge_instant_action |= from_bridge;
@@ -2490,6 +2560,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 continue;
             }
             if from_bridge {
+                drawer.cancel_native_pad();
                 drawer.bridge_owned = true;
                 drawer.bridge_capture = capture;
             }
@@ -3321,6 +3392,7 @@ mod tests {
             events: Vec::new(),
             keys: Vec::new(),
             unbridged_presses: Vec::new(),
+            native_instance: next_native_drawer_id(),
             levels_primed_on_open: false,
             pending_since: None,
             sheet: Box::new(BigPicture::game_drawer()),
@@ -3475,7 +3547,7 @@ mod tests {
         menu.drawer = Some(d);
         let presses = [Press::Guide, Press::QuickAccess, Press::Move(super::super::Dir::Down), Press::A, Press::B];
         for p in presses { menu.push_unbridged_pad_press(p); }
-        assert_eq!(menu.take_unbridged_pad_presses(), presses.to_vec());
+        assert_eq!(menu.take_unbridged_pad_presses(), vec![Press::B]);
         assert!(menu.take_unbridged_pad_presses().is_empty());
         menu.push_unbridged_pad_press(Press::A);
         menu.drawer.as_mut().unwrap().bridge_owned = true;

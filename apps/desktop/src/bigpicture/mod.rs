@@ -453,6 +453,7 @@ pub struct BigPicture {
     frame_pacer: frame_pacer::FramePacerState,
     /// Unified foreground layer stack & InputPlumber intercept arbitrator (Hard-6 Topic 4A).
     pub(crate) focus_arbitrator: focus_arbitrator::FocusArbitratorState,
+    recording_receipts_seen: std::collections::HashSet<(u64,u32,u64,u64)>,
     /// Guide + LB screen magnifier toggle state.
     magnifier_active: bool,
     /// Hold-Guide shortcut chord cheat-sheet overlay visibility (event-driven from `input.rs`).
@@ -756,27 +757,27 @@ impl BigPicture {
         eff
     }
 
-    /// Synchronize `cloud_conflict` and `launch_dialog` modal open/close transitions
-    /// with the shared `FocusArbitratorState` stack.
+    /// Reconcile the actual final foreground, not a sequence of noisy
+    /// Open/Close events. In particular Launch -> Cloud in one frame must
+    /// not pop the Cloud dialog or deliver old Launch confirmation.
     pub(crate) fn sync_modal_focus_arbitration(&mut self) {
-        let conflict_open = self.cloud_conflict.is_open();
-        if conflict_open != self.prev_cloud_conflict_open {
-            self.prev_cloud_conflict_open = conflict_open;
-            self.apply_focus_event(if conflict_open {
-                focus_arbitrator::FocusEvent::OpenModal
-            } else {
-                focus_arbitrator::FocusEvent::CloseTopOverlay
-            });
-        }
-        let launch_open = self.launch_dialog;
-        if launch_open != self.prev_launch_dialog_open {
-            self.prev_launch_dialog_open = launch_open;
-            self.apply_focus_event(if launch_open {
-                focus_arbitrator::FocusEvent::OpenModal
-            } else {
-                focus_arbitrator::FocusEvent::CloseTopOverlay
-            });
-        }
+        let cloud = self.cloud_conflict.is_open();
+        let launch = self.launch_dialog;
+        let modal = self.pin_modal_open() || cloud || launch
+            || self.activate_product.is_open() || self.game_gear_menu.is_some()
+            || self.library_filter_drawer.is_some() || self.shortcut_picker.is_some();
+        self.prev_cloud_conflict_open = cloud;
+        self.prev_launch_dialog_open = launch;
+        let osk_owns = self.osk_open() && !self.pin_modal_open() && !cloud && !launch
+            && self.menu.is_none() && self.quick_access.is_none()
+            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none();
+        self.focus_arbitrator.reconcile_modal_owner(modal, osk_owns);
+    }
+
+    /// The root app's launch progress/error renderer must use this final
+    /// owner after observing current Cloud and PIN state, not earlier flags.
+    pub(crate) fn launch_modal_owns_input(&self) -> bool {
+        self.launch_dialog && !self.pin_modal_open() && !self.cloud_conflict.is_open()
     }
 
     pub(crate) fn open_game_gear_menu(&mut self, id: AppId, now: f64) {
@@ -1341,7 +1342,7 @@ impl BigPicture {
         self.handoff_tap = None;
         self.osk.discard_presses();
         self.osk.set_confirm_down(false);
-        (direction, accept, close)
+        if close { (0, false, true) } else { (direction, accept, false) }
     }
 
     pub fn feed_input(&mut self, raw: &mut egui::RawInput) {
@@ -2420,14 +2421,29 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let mut show_window = false;
     let mut save_clip_requested = false;
     let mut had_pad_activity = false;
-    for event in rx.try_iter() {
+    let events: Vec<_> = rx.try_iter().collect();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_back = unbridged && events.iter().any(|e| matches!(e, PadEvent::Press(Press::B)));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if released_unbridged || native_back { bp.odin.cancel_native_pad(); }
+    for event in events {
         if pad_event_counts_as_user_activity(&event) {
             had_pad_activity = true;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         match unbridged_pad_route(unbridged, released_unbridged, &event) {
+            DrawerPadRoute::Edge(down, start, sampled_at) => {
+                if !native_back {
+                    bp.odin.push_unbridged_pad_edge(down, start, sampled_at,
+                        app.state.steam_id, app.state.playing.unwrap_or(0), app.state.playing_revision);
+                }
+                ctx.request_repaint();
+                continue;
+            }
             DrawerPadRoute::Press(press) => {
-                bp.odin.push_unbridged_pad_press(press);
+                if !native_back || press == Press::B {
+                    bp.odin.push_unbridged_pad_press(press);
+                }
                 ctx.request_repaint();
                 continue;
             }
@@ -2452,7 +2468,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 bp.osk.update_touchpads(pads, focused && bp.active && open);
             }
             PadEvent::CancelTouchpads => bp.osk.update_touchpads(Default::default(), false),
-            PadEvent::ConfirmDown(down, tap) => {
+            PadEvent::ConfirmDown(down, tap, _) => {
                 if !down && let Some(menu) = &mut bp.menu
                     && menu.release_pad(tap.map(|start| start.elapsed())) && focused && bp.active
                 {
@@ -2464,7 +2480,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                     bp.handoff_tap = None;
                     bp.osk.cancel_confirm();
                 } else {
-                    bp.handoff_tap = tap;
+                    bp.handoff_tap = if down { None } else { tap };
                     bp.osk.set_confirm_down(down);
                 }
             }
@@ -2507,13 +2523,15 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DrawerPadRoute { Root, Press(Press), Discard }
+enum DrawerPadRoute { Root, Press(Press), Edge(bool, Option<std::time::Instant>, std::time::Instant), Discard }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn unbridged_pad_route(owns: bool, released: bool, event: &PadEvent) -> DrawerPadRoute {
     match event {
         PadEvent::Connected(_) => DrawerPadRoute::Root,
         PadEvent::Press(p) if owns => DrawerPadRoute::Press(*p),
+        PadEvent::ConfirmDown(down, start, sampled_at) if owns =>
+            DrawerPadRoute::Edge(*down, *start, *sampled_at),
         // Never re-arm ROOT from a drawer's hold/touch or from a batch
         // queued before ownership was released (including on game exit).
         _ if owns || released => DrawerPadRoute::Discard,
@@ -2530,42 +2548,145 @@ fn background_drawer_press(playing: bool, focused: bool, drawer_owns_input: bool
 fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
         PadEvent::Press(_) => true,
-        PadEvent::ConfirmDown(true, _) => true,
+        PadEvent::ConfirmDown(true, _, _) => true,
         PadEvent::GuideChordSheet(true) => true,
         PadEvent::Touchpads(pads) => pads.iter().any(|t| t.down || t.click),
-        PadEvent::ConfirmDown(false, _)
+        PadEvent::ConfirmDown(false, _, _)
         | PadEvent::GuideChordSheet(false)
         | PadEvent::Connected(_)
         | PadEvent::CancelTouchpads => false,
     }
 }
 
-/// Save the most recent 30s rolling clip asynchronously via the process-wide
-/// `RecordingManager::global()` and emit a `ToastKind::Feedback` notification.
-pub(crate) fn trigger_save_clip(app: &mut SteamApp, now: f64) {
-    let app_id = app.state.playing.or_else(|| app.overlay.game.map(|(id, _)| id));
-    let res = system::recording::RecordingManager::global()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .save_recent_clip(30, app_id);
-    match res {
-        Ok(path) => {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("clip.mp4")
-                .to_string();
-            app.toast(now, t!("Clip saved locally"), name);
+/// The running owner is independent of the page being browsed. A logical
+/// AppID alone never proves exclusive compositor ownership.
+fn recording_identity(app: &SteamApp) -> Option<(u64, u32, u64)> {
+    if app.demo || app.exiting || app.login.cancelling || app.login.signing_in.is_some()
+        || app.state.phase != client::state::Phase::LoggedIn
+        || app.state.steam_id == 0 || app.state.playing_revision == 0
+        || app.state.launching.is_some()
+        || client::store::qa_transfers_active()
+    { return None; }
+    Some((app.state.steam_id, app.state.playing?, app.state.playing_revision))
+}
+
+pub(crate) fn scoped_recording_running(app: &SteamApp,
+    manager: &system::recording::RecordingManager) -> Option<system::recording::RecordingScope> {
+    let (account, app_id, session) = recording_identity(app)?;
+    manager.running_scope().filter(|s| (s.account,s.app_id,s.session)==(account,app_id,session))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn recording_uncovered(app: &SteamApp, app_id: u32, now: f64) -> bool {
+    let bp = &app.bigpicture;
+    bp.playback == Playback::Steam(app_id)
+        && bp.focus_arbitrator.active_game_for_focus_restore() == Some(app_id)
+        && !bp.in_game() && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.is_lock_screen_active() && !bp.launch_dialog && !bp.osk_open()
+        && !bp.guide_chord_sheet && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+        && bp.shortcut_picker.is_none() && !bp.level_hud.alive(bp.level_hud.presentation_time(now))
+        && bp.odin.recording_uncovered()
+        && app.overlay.ingame.is_none()
+        && !bp.queued.iter().any(|p| matches!(p, Press::Guide|Press::QuickAccess|Press::ToggleOsk))
+}
+
+/// Called exactly once by App root logic, after applying events/game owner,
+/// before any native/private overlay draws. This is the only destructive FIFO
+/// consumer; Media/QAM query indexed scoped receipts without popping them.
+pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
+    if app.demo || client::store::qa_transfers_active() { return; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let observed = {
+        let (owner,id,revision) = recording_identity(app).unwrap_or_default();
+        let uncovered = owner != 0 && recording_uncovered(app,id,now);
+        crate::odin_sway::recording_scope::poll(owner,id,revision,uncovered,&app._rt)
+            .filter(|s| uncovered && (s.account,s.app_id,s.session)==(owner,id,revision))
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let observed = None;
+    let current_owner = (app.state.phase == client::state::Phase::LoggedIn
+        && app.state.steam_id != 0 && !app.login.cancelling && app.login.signing_in.is_none())
+        .then_some(app.state.steam_id);
+    let notices = {
+        let mut manager = system::recording::RecordingManager::global().lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // None immediately revokes the old grant before surfacing a new
+        // owner or an overlay. Merely setting Background is never consent.
+        manager.observe_running_scope(observed);
+        let mut notices = Vec::new();
+        while let Some(receipt) = manager.take_completed_save_receipt() {
+            let Some(scope) = receipt.scope.as_ref() else { continue };
+            if Some(scope.account) != current_owner || scope.app_id == 0 || scope.session == 0
+                || receipt.requested_app_id != Some(scope.app_id) { continue; }
+            if receipt.job_id == 0 || !app.bigpicture.recording_receipts_seen.insert(
+                (scope.account,scope.app_id,scope.session,receipt.job_id)) { continue; }
+            // FIFO admission/terminal result remains non-consumingly indexed
+            // by job_id in the manager. Do not include private recovery paths.
+            match (&receipt.result, receipt.expected_path.as_ref(), receipt.duration_ms) {
+                (Ok(path), Some(expected), Some(ms)) if path == expected && ms > 0 => {
+                    notices.push((t!("Clip saved locally"), format!("{} ms", ms)));
+                }
+                _ => notices.push((t!("Recording"), t!("Unable to save clip").to_owned())),
+            }
         }
-        Err(_) => {
-            app.toast(
-                now,
-                t!("Save 30s clip"),
-                t!("Recording backend unavailable on this device"),
-            );
+        notices
+    };
+    for (title, body) in notices { app.toast(now, title, body); }
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) enum ScopedRecordingAction { StartManual, StartBackground, Stop, SaveRecent }
+
+/// UI callers carry the exact observed scope from the confirmation surface,
+/// then revalidate it under the same manager lock. Ok is dispatch/admission,
+/// never an assertion that capture started or a file was saved.
+pub(crate) fn request_recording_action(app:&SteamApp, expected:&system::recording::RecordingScope,
+    action:ScopedRecordingAction)->Result<(), &'static str> {
+    use system::recording::{RecordingManager, RecordingMode, RecordingState};
+    let mut manager=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
+    if scoped_recording_running(app,&manager).as_ref()!=Some(expected) {
+        return Err("Recording scope changed or expired");
+    }
+    let mode=manager.config().mode;
+    let state=manager.state_for_scope(expected);
+    match action {
+        ScopedRecordingAction::StartManual if mode==RecordingMode::Manual && matches!(&state,RecordingState::Idle) =>
+            manager.start_manual_scoped(expected,system::recording::now_unix_secs()),
+        ScopedRecordingAction::StartBackground if mode==RecordingMode::Background && matches!(&state,RecordingState::Idle) =>
+            manager.start_background_capture_scoped(expected),
+        ScopedRecordingAction::Stop if manager.active_scope().as_ref()==Some(expected) => {
+            if mode==RecordingMode::Background { manager.stop_background_capture(); Ok(()) }
+            else { manager.stop_and_save_scoped(expected).map(|_| ()) }
         }
+        ScopedRecordingAction::SaveRecent if manager.active_scope().as_ref()==Some(expected) =>
+            manager.save_recent_clip_scoped(expected,30).map(|_| ()),
+        _ => Err("Recording state changed"),
     }
 }
+
+/// Wake the root only while an observed, active/saving grant still needs the
+/// manager's lease or terminal receipt poll (no device on unsupported target).
+pub(crate) fn recording_poll_needs_wake(app:&SteamApp)->bool {
+    if app.demo || client::store::qa_transfers_active() { return false; }
+    let manager=system::recording::RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
+    manager.is_saving() || scoped_recording_running(app,&manager).is_some()
+}
+
+/// Save only an admitted 30s segment from the authorized rolling source.
+/// The queue result is not a completed/verified file or toast.
+pub(crate) fn trigger_save_clip(app: &mut SteamApp, now: f64) {
+    if app.demo || client::store::qa_transfers_active() { return; }
+    let res = {
+        let mut mgr = system::recording::RecordingManager::global().lock()
+            .unwrap_or_else(|e| e.into_inner());
+        scoped_recording_running(app, &mgr).filter(|s| mgr.active_scope().as_ref()==Some(s))
+            .ok_or("Recording scope changed or expired")
+            .and_then(|scope| mgr.save_recent_clip_scoped(&scope, 30))
+    };
+    if res.is_err() { app.toast(now, t!("Recording"), t!("Unable to save clip")); }
+}
+
 
 /// Size everything for the screen: 1.0 on a 1080p TV, bigger on 4K, readable on 1280×800 handhelds.
 fn scale(screen: Rect, pixels_per_point: f32, physical_ppi: Option<f32>, user: f32, deck_mode: bool) -> f32 {
@@ -3108,7 +3229,7 @@ impl BigPicture {
     /// The right stick remains a native wheel; the family D-pad belongs exclusively to egui.
     fn embedded_wheel(page: &str, dir: &mut Option<Dir>, stick: &mut f32, scale: f32) -> f32 {
         let mut delta = -std::mem::take(stick);
-        if page != "inventory" && page != "bp-family-management"
+        if page != "inventory" && page != "bp-family-management" && page != "bp-shortcut-detail"
             && let Some(d @ (Dir::Up | Dir::Down)) = *dir
         {
             delta += if d == Dir::Up { 120.0 } else { -120.0 } * scale;
@@ -3406,7 +3527,13 @@ impl BigPicture {
         if settings::input_test(self, ui, &t, s, &presses, app.prefs.bigpicture_swap_ab) {
             return;
         }
-        if self.launch_dialog {
+        // A simultaneous B always belongs to the current top surface. It
+        // cannot also activate an A, move a selection or open a second layer.
+        if let Some(back) = presses.iter().find(|(press, _)| *press == Press::B).copied() {
+            presses.clear();
+            presses.push(back);
+        }
+        if self.launch_modal_owns_input() {
             for (press, _) in presses.drain(..) {
                 let key = match press {
                     Press::A => (egui::Key::Enter, egui::Modifiers::NONE),
@@ -3421,21 +3548,22 @@ impl BigPicture {
                 ctx.request_repaint();
             }
         }
-        if self.in_game() && presses.iter().any(|(p, _)| *p == Press::Guide) {
+        if self.in_game() && !conflict_open && !pin_open && !activate_open && !self.launch_dialog
+            && presses.iter().any(|(p, _)| *p == Press::Guide) {
             self.leave(&ctx);
             return;
         }
-        let conflict_presses = if conflict_open {
+        let conflict_presses = if conflict_open && !pin_open {
             std::mem::take(&mut presses)
         } else {
             Vec::new()
         };
-        let pin_presses = if pin_open && !conflict_open {
+        let pin_presses = if pin_open {
             std::mem::take(&mut presses)
         } else {
             Vec::new()
         };
-        let activate_presses = if activate_open && !conflict_open && !pin_open && !drawer_open && !osk_active {
+        let activate_presses = if activate_open && !conflict_open && !pin_open && !self.launch_dialog && !drawer_open && !osk_active {
             std::mem::take(&mut presses)
         } else {
             Vec::new()
@@ -3625,7 +3753,9 @@ impl BigPicture {
                         break;
                     }
                     Press::B => {
-                        if self.consume_steam_home_back() || settings::consume_active_settings_back(self)
+                        if steam_ui::game_menus::dismiss_properties_dropdown_on_back(
+                            self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id))
+                            || self.consume_steam_home_back() || settings::consume_active_settings_back(self)
                             || screens::close_download_options_on_back(self, &ctx, app.state.steam_id) {
                             // Drop every old-frame action including a duplicate Back.
                             // Do not replay movement or activation on the newly exposed parent.
@@ -4189,10 +4319,11 @@ impl BigPicture {
             self.focus.paint_ring(ui, &t, s, 12.0 * s, ring_clip);
         }
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
-        if self.menu.is_some() {
+        let modal_covers_drawers = self.pin_modal_open() || self.cloud_conflict.is_open() || self.launch_dialog || self.activate_product.is_open();
+        if !modal_covers_drawers && self.menu.is_some() {
             menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
         }
-        if self.quick_access.is_some() {
+        if !modal_covers_drawers && self.quick_access.is_some() {
             // Once per process on the first native launcher QAM admission.
             // The rail is measured separately by the actual Settings renderer.
             static FIRST_QAM_GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4217,7 +4348,7 @@ impl BigPicture {
             }
             quick_access::show(self, ui, &mut f, drawer_screen);
         }
-        if let Some(mut gear) = self.game_gear_menu.take() {
+        if !modal_covers_drawers && let Some(mut gear) = self.game_gear_menu.take() {
             let mut gear_model = screens::build_gear_menu_model(self, &mut f, gear.app_id);
             let keyboard = self.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
             let gap6_page = match self.page() {
@@ -4262,7 +4393,7 @@ impl BigPicture {
                 screens::apply_gear_menu_action(self, ui, &mut f, act);
             }
         }
-        if let Some(mut drawer) = self.library_filter_drawer.take() {
+        if !modal_covers_drawers && let Some(mut drawer) = self.library_filter_drawer.take() {
             let gap16 = !f.app.demo && self.is_steam_skin() && !drawer.is_sort_menu()
                 && !self.settings.ensure_accessibility_loaded().high_contrast;
             let lib_model = screens::build_library_model_impl(self, ui, &mut f, gap16);
@@ -4288,16 +4419,14 @@ impl BigPicture {
                 screens::apply_library_action(self, ui, &mut f, act);
             }
         }
-        if self.cloud_conflict.is_open() {
+        if self.cloud_conflict.is_open() && !self.pin_modal_open() {
             cloud_conflict::show(self, ui, &mut f, drawer_screen, &conflict_presses);
             self.sync_modal_focus_arbitration();
         }
-        if !self.cloud_conflict.is_open() && self.activate_product.is_open() {
+        if !self.cloud_conflict.is_open() && !self.pin_modal_open() && !self.launch_dialog && self.activate_product.is_open() {
             activate_product::show(self, ui, &mut f, drawer_screen, &activate_presses);
         }
-        if !self.cloud_conflict.is_open()
-            && !self.activate_product.is_open()
-            && let Some(mut modal) = self.pin_modal.take()
+        if let Some(mut modal) = self.pin_modal.take()
         {
             let frame_nr = ctx.cumulative_frame_nr();
             modal.feed_presses(&pin_presses, frame_nr);
@@ -4336,6 +4465,7 @@ impl BigPicture {
                 }
             }
         }
+        self.sync_modal_focus_arbitration();
         if let Some(msg) = self.pin_pending_toast.take() {
             f.actions.push(Action::Toast(msg));
         }
@@ -6107,7 +6237,8 @@ mod guide_tests {
             assert_eq!(unbridged_pad_route(false, true, &ev), DrawerPadRoute::Discard);
             assert_eq!(unbridged_pad_route(false, false, &ev), DrawerPadRoute::Root);
         }
-        assert_eq!(unbridged_pad_route(true, false, &PadEvent::ConfirmDown(false, None)), DrawerPadRoute::Discard);
+        let sampled = std::time::Instant::now();
+        assert_eq!(unbridged_pad_route(true, false, &PadEvent::ConfirmDown(false, None, sampled)), DrawerPadRoute::Edge(false, None, sampled));
         assert_eq!(unbridged_pad_route(true, false, &PadEvent::GuideChordSheet(true)), DrawerPadRoute::Discard);
         assert_eq!(unbridged_pad_route(true, false, &PadEvent::Connected(1)), DrawerPadRoute::Root);
     }
@@ -7241,6 +7372,10 @@ mod layout_tests {
         assert_eq!(BigPicture::embedded_wheel("bp-family-management", &mut dir, &mut stick, 1.0), -80.0);
         assert_eq!(dir, Some(Dir::Down));
         assert_eq!(stick, 0.0);
+        let mut shortcut_dir=Some(Dir::Up);
+        let mut shortcut_stick=0.0;
+        assert_eq!(BigPicture::embedded_wheel("bp-shortcut-detail",&mut shortcut_dir,&mut shortcut_stick,1.0),0.0);
+        assert_eq!(shortcut_dir,Some(Dir::Up));
         let mut raw = egui::RawInput::default();
         bp.feed_input(&mut raw);
         assert_eq!(raw.events.len(), 6);
@@ -7605,6 +7740,7 @@ mod layout_tests {
         assert!(super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(
             true,
             Some(std::time::Instant::now()),
+            std::time::Instant::now(),
         )));
         assert!(super::pad_event_counts_as_user_activity(&PadEvent::GuideChordSheet(true)));
         assert!(super::pad_event_counts_as_user_activity(&PadEvent::Touchpads(touched)));
@@ -7615,8 +7751,9 @@ mod layout_tests {
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(
             false,
             Some(std::time::Instant::now()),
+            std::time::Instant::now(),
         )));
-        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(false, None)));
+        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(false, None, std::time::Instant::now())));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::GuideChordSheet(false)));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::Connected(1)));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::CancelTouchpads));
@@ -10159,5 +10296,29 @@ mod w08_voice_navigation_tests {
         assert_eq!(bp.focus.current, Some(header));
         state.voice_session_scope = None;
         assert!(!bp.open_voice(&state, VoiceRoute::Friends(None), 5.0, true));
+    }
+}
+
+#[cfg(test)]
+mod w11_foreground_tests {
+    use super::*;
+    use focus_arbitrator::{FocusArbitratorState,FocusEvent,ForegroundLayer};
+    #[test]
+    fn same_frame_modal_replacement_keeps_exactly_one_owner_and_restores_drawer() {
+        let mut focus=FocusArbitratorState::new();
+        focus.apply_event(FocusEvent::OpenLeftMenu);
+        focus.reconcile_modal_owner(true,false);
+        focus.reconcile_modal_owner(true,false);
+        assert_eq!(focus.active_layer(),ForegroundLayer::ModalDialog);
+        assert_eq!(focus.layer_stack().iter().filter(|l| **l==ForegroundLayer::ModalDialog).count(),1);
+        focus.reconcile_modal_owner(false,false);
+        assert_eq!(focus.active_layer(),ForegroundLayer::LeftSteamMenu);
+    }
+    #[test]
+    fn simultaneous_launch_back_beats_confirm_and_direction() {
+        let mut bp=BigPicture::default();
+        bp.queued.extend([Press::A,Press::Move(Dir::Right),Press::B,Press::A]);
+        assert_eq!(bp.take_launch_progress_pad(),(0,false,true));
+        assert!(bp.queued.is_empty());
     }
 }

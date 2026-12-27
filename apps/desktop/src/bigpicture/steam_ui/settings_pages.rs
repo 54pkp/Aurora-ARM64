@@ -1798,22 +1798,31 @@ mod categories {
         }
 
         fn recording_steam_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Vec<Row> {
-            use recording::{RecordingManager, RecordingMode, RecordingState};
-            let mut base = system::game_recording_rows();
-            let (mode, status, usage, requested, actual, ready) = {
+            use recording::{RecordingManager, RecordingMode};
+            // Keep the Steam layout, but share the authorization-sensitive
+            // mode/status/session rows with the classic settings surface.
+            let mut base = Self::scoped_recording_rows(f);
+            let status = base.iter().find_map(|row| match row {
+                Row::Info { value, .. } => Some(value.clone()),
+                _ => None,
+            }).unwrap_or_else(|| t!("No authorized game recording session").into());
+            let (mode, usage) = {
                 let mut mgr = RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-                let status = mgr.display_status();
-                (mgr.config().mode, status, mgr.recording_usage_snapshot(),
-                    mgr.background_capture_requested(), mgr.state(), mgr.recording_backend_ready())
+                (mgr.config().mode, mgr.recording_usage_snapshot())
             };
             ctx.request_repaint_after(Duration::from_secs(1));
             // Status belongs below the mode cards; retain existing actual parameter effects.
             base.retain(|r| !matches!(r,Row::Info { .. }));
             let mode_row = base.iter().position(|r| matches!(r,Row::Choice {key,..} if key=="rec-mode"));
             let mut out = Vec::new();
+            let mut session_rows = Vec::new();
             if let Some(i) = mode_row { out.push(base.remove(i)); }
             if mode != RecordingMode::Off {
                 for mut row in base {
+                    if matches!(&row, Row::Button { key, .. } if key == "rec-scoped-session") {
+                        session_rows.push(row);
+                        continue;
+                    }
                     match &mut row {
                         Row::Choice { key, .. } if key=="rec-buffer-min" && mode!=RecordingMode::Background => continue,
                         Row::Choice { key,note,.. } if key=="rec-max-storage" => {
@@ -1839,42 +1848,7 @@ mod categories {
                 icon: icons::CAMERA, label: reason.map_or_else(||label.into(), |why|format!("{label} · {why}")),
                 danger:false,checked:false,act:action,
             };
-            if mode == RecordingMode::Background {
-                if requested {
-                    out.push(button("rec-stop-background",t!("Stop background recording"),None,act(|_,_,ctx|{
-                        RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).stop_background_capture();
-                        ctx.request_repaint();
-                    })));
-                } else {
-                    let reason = if f.app.demo {Some(t!("Unavailable"))} else {ready.err()};
-                    out.push(button("rec-start-background",t!("Start background screen recording"),reason,act(|_,f,ctx|{
-                        if f.app.demo {return;}
-                        let mut mgr=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-                        if let Err(err)=mgr.start_background_capture() { f.actions.push(Action::Toast(err.into())); }
-                        ctx.request_repaint();
-                    })));
-                }
-            }
-            if mode == RecordingMode::Manual {
-                if matches!(actual,RecordingState::Recording{..}) {
-                    out.push(button("rec-stop-manual",t!("Stop and save recording"),None,act(|_,f,ctx|{
-                        if f.app.demo {return;}
-                        let mut mgr=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-                        if let Err(err)=mgr.stop_and_save() {f.actions.push(Action::Toast(err.into()));}
-                        ctx.request_repaint();
-                    })));
-                } else {
-                    let reason=if f.app.demo {Some(t!("Unavailable"))} else if f.app.state.playing.is_none() {Some(t!("Start a game first"))}
-                        else if matches!(actual,RecordingState::Saving) {Some(t!("Saving"))} else {ready.err()};
-                    out.push(button("rec-start-manual",t!("Start manual recording"),reason,act(|_,f,ctx|{
-                        let Some(id)=f.app.state.playing.filter(|id|*id!=0) else {return;};
-                        if f.app.demo {return;}
-                        let mut mgr=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-                        if let Err(err)=mgr.start_manual(Some(id),recording::now_unix_secs()) {f.actions.push(Action::Toast(err.into()));}
-                        ctx.request_repaint();
-                    })));
-                }
-            }
+            out.extend(session_rows);
             // Manage uses the same existing Media surface as the launcher menu,
             // which already owns per-file review/confirmation. Never bulk-delete here.
             #[cfg(target_os = "linux")]
@@ -1933,9 +1907,73 @@ mod categories {
                 SECURITY => family_pin_rows(bp, "sec-pin"),
                 KEYBOARD => notifications::keyboard_rows(bp, ctx),
                 GAME_RECORDING if steam_skin => Self::recording_steam_rows(bp, f, ctx),
-                GAME_RECORDING => system::game_recording_rows(),
+                GAME_RECORDING => Self::scoped_recording_rows(f),
                 _ => account::general_rows(bp, f, flags),
             }
+        }
+
+        fn scoped_recording_rows(f: &Frame) -> Vec<Row> {
+            use crate::bigpicture::system::recording::{RecordingManager, RecordingMode, RecordingState};
+            // Keep existing configuration sliders and storage/quality controls,
+            // but do not project an unscoped global last result or start a capture
+            // merely because a preference was changed.
+            let mut rows = system::game_recording_rows();
+            let (scope, mode, state) = {
+                let manager = RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
+                let scope = crate::bigpicture::scoped_recording_running(f.app, &manager);
+                let state = scope.as_ref().map(|s|manager.state_for_scope(s));
+                (scope, manager.config().mode, state)
+            };
+            let status = match &state {
+                Some(RecordingState::Recording {..}) => t!("Recording"),
+                Some(RecordingState::Saving) => t!("Saving"),
+                Some(RecordingState::Idle) => t!("Idle"),
+                Some(RecordingState::Unavailable{reason}) => i18n::tr(*reason),
+                None => t!("No authorized game recording session"),
+            };
+            if let Some(row) = rows.first_mut() {
+                *row = Row::Info { label: t!("Game Recording").into(), value: status.into() };
+            }
+            let modes = [RecordingMode::Off,RecordingMode::Manual,RecordingMode::Background];
+            for row in &mut rows {
+                if let Row::Choice { key, note, step, .. } = row && key == "rec-mode" {
+                    *note = t!("Capture requires authorization for the current game. Clips stay on this device.").into();
+                    let selected = modes.iter().position(|m| *m == mode);
+                    *step = menu_step(modes.map(system::recording_mode_label), selected, move |_, f, _, change| {
+                        let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut config = manager.config().clone();
+                        config.mode = change.item(&modes, config.mode);
+                        if let Err(err)=manager.update_config(config) {
+                            f.actions.push(Action::Toast(err.to_string()));
+                        }
+                    });
+                }
+            }
+            let Some(expected) = scope else { return rows; };
+            if mode == RecordingMode::Off { return rows; }
+            let recording = matches!(&state,Some(RecordingState::Recording{..}));
+            let saving = matches!(&state,Some(RecordingState::Saving));
+            if saving { return rows; }
+            let label = match (mode, recording) {
+                (RecordingMode::Background, true) => t!("Stop background recording"),
+                (RecordingMode::Background, false) => t!("Start background screen recording"),
+                (RecordingMode::Manual, true) => t!("Stop and save recording"),
+                (RecordingMode::Manual, false) => t!("Start manual recording"),
+                _ => return rows,
+            };
+            rows.push(Row::Button {
+                key: "rec-scoped-session".into(), icon: icons::CAMERA, label: label.into(),
+                danger: false, checked: recording,
+                act: act(move |_, f, _| {
+                    use crate::bigpicture::ScopedRecordingAction;
+                    let action = if recording { ScopedRecordingAction::Stop }
+                        else if mode == RecordingMode::Background { ScopedRecordingAction::StartBackground }
+                        else { ScopedRecordingAction::StartManual };
+                    let result=crate::bigpicture::request_recording_action(f.app,&expected,action);
+                    if let Err(reason) = result { f.actions.push(Action::Toast(i18n::tr(reason).into())); }
+                }),
+            });
+            rows
         }
 
         pub(in crate::bigpicture::settings) fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
