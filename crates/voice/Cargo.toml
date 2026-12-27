@@ -1,0 +1,30 @@
+# SteamInRust voice transport/codec port from MIT source revision
+# 0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8. See LICENSE for the original notice.
+[package]
+name = "voice"
+description = "Steam voice chat: audio devices, Opus, mixing and the connection to Valve's voice servers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tracing.workspace = true
+# The official Opus voice codec: native CMake build on each supported target.
+opusic-sys = "=0.7.7"
+
+# Preserve the upstream transport's per-platform crypto choice. Non-Linux
+# audio is explicitly unavailable in this port; the retained Windows PTT
+# helper needs only the keyboard API, not the upstream WASAPI features.
+[target.'cfg(windows)'.dependencies]
+str0m = { version = "=0.25.0", default-features = false, features = ["wincrypto"] }
+windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+str0m = { version = "=0.25.0", default-features = false, features = ["apple-crypto"] }
+
+[target.'cfg(not(any(windows, target_vendor = "apple")))'.dependencies]
+str0m = { version = "=0.25.0", default-features = false, features = ["rust-crypto"] }
+
+# On Linux audio/linux.rs uses the existing PipeWire pw-dump/pw-cat tools and
+# serde_json; there is no libpipewire/libspa linkage or bindgen dependency.
