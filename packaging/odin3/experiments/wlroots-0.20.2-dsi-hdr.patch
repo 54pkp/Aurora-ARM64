@@ -254,16 +254,18 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  
  bool check_drm_features(struct wlr_drm_backend *drm) {
  	if (drmGetCap(drm->fd, DRM_CAP_CURSOR_WIDTH, &drm->cursor_width)) {
-@@ -117,6 +117,8 @@
+@@ -117,6 +117,10 @@
  		wlr_log(WLR_DEBUG, "Using atomic DRM interface");
  		drm->iface = &atomic_iface;
  	}
 +	const char *native = getenv("WLR_ODIN_DSI_NATIVE_HDR");
 +	drm->odin_native_lab = native && strcmp(native, "1") == 0;
++	const char *headroom = getenv("WLR_ODIN_DSI_HEADROOM");
++	drm->odin_native_headroom = drm->odin_native_lab && headroom && strcmp(headroom, "1") == 0;
  	// This opt-in exposes the per-plane COLOR_PIPELINE property. Legacy and
  	// liftoff backends do not implement the takeover below.
  	if (drm->iface == &atomic_iface) {
-@@ -124,6 +126,11 @@
+@@ -124,6 +128,11 @@
  			DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, 1) == 0;
  		wlr_log(WLR_INFO, "Odin DRM odin_color_pipeline_reset_v2: plane color pipeline %s",
  			drm->odin_color_pipeline_cap ? "available" : "unavailable");
@@ -275,7 +277,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	}
  #ifdef DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT
  	if (drm->iface == &atomic_iface && drmSetClientCap(drm->fd, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1) == 0) {
-@@ -205,7 +212,7 @@
+@@ -205,7 +214,7 @@
  	uint32_t id = drm_plane->plane_id;
  
  	struct wlr_drm_plane_props props = {0};
@@ -284,7 +286,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		return false;
  	}
  
-@@ -391,7 +398,7 @@
+@@ -391,7 +400,7 @@
  		crtc->legacy_gamma_size = drm_crtc->gamma_size;
  		drmModeFreeCrtc(drm_crtc);
  
@@ -293,7 +295,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  			goto error_crtcs;
  		}
  
-@@ -462,6 +469,11 @@
+@@ -462,6 +471,11 @@
  
  	for (size_t i = 0; i < drm->num_planes; ++i) {
  		struct wlr_drm_plane *plane = &drm->planes[i];
@@ -305,7 +307,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		drm_plane_finish_surface(plane);
  		wlr_drm_format_set_finish(&plane->formats);
  		free(plane->cursor_sizes);
-@@ -627,7 +639,8 @@
+@@ -627,7 +641,8 @@
  }
  
  static struct wlr_drm_connector *drm_page_flip_pop(
@@ -315,7 +317,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	bool found = false;
  	size_t i;
  	for (i = 0; i < page_flip->connectors_len; i++) {
-@@ -641,6 +654,9 @@
+@@ -641,6 +656,9 @@
  	}
  
  	struct wlr_drm_connector *conn = page_flip->connectors[i].connector;
@@ -325,7 +327,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	if (i != page_flip->connectors_len - 1) {
  		page_flip->connectors[i] = page_flip->connectors[page_flip->connectors_len - 1];
  	}
-@@ -654,6 +670,10 @@
+@@ -654,6 +672,10 @@
  		struct wlr_drm_page_flip *page_flip = conn->pending_page_flip;
  		for (size_t i = 0; i < page_flip->connectors_len; i++) {
  			if (page_flip->connectors[i].connector == conn) {
@@ -336,7 +338,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  				page_flip->connectors[i].connector = NULL;
  			}
  		}
-@@ -704,6 +724,37 @@
+@@ -704,6 +726,37 @@
  	}
  
  	drm_connector_set_pending_page_flip(conn, page_flip);
@@ -374,7 +376,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  
  	if (state->base->committed & WLR_OUTPUT_STATE_MODE) {
  		conn->refresh = calculate_refresh_rate(&state->mode);
-@@ -720,7 +771,7 @@
+@@ -720,7 +773,7 @@
  		// Legacy uAPI doesn't support requesting page-flip events when
  		// turning off a CRTC
  		if (page_flip != NULL && conn->backend->iface == &legacy_iface) {
@@ -383,7 +385,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  			conn->pending_page_flip = NULL;
  			if (page_flip->connectors_len == 0) {
  				drm_page_flip_destroy(page_flip);
-@@ -967,6 +1018,15 @@
+@@ -967,6 +1020,15 @@
  		return false;
  	}
  
@@ -399,7 +401,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	uint32_t unsupported = state->committed & ~SUPPORTED_OUTPUT_STATE;
  	if (unsupported != 0) {
  		wlr_log(WLR_DEBUG, "Unsupported output state fields: 0x%"PRIx32,
-@@ -1050,11 +1110,30 @@
+@@ -1050,11 +1112,30 @@
  	return true;
  }
  
@@ -431,7 +433,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		return false;
  	}
  
-@@ -1066,12 +1145,26 @@
+@@ -1066,12 +1147,26 @@
  	if (output_pending_enabled(&conn->output, state) && !drm_connector_alloc_crtc(conn)) {
  		wlr_drm_conn_log(conn, WLR_DEBUG,
  			"No CRTC available for this connector");
@@ -461,7 +463,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	struct wlr_drm_device_state pending_dev = {
  		.modeset = state->allow_reconfiguration,
  		// The wlr_output API requires non-modeset commits with a new buffer to
-@@ -1131,7 +1224,8 @@
+@@ -1131,7 +1226,8 @@
  	}
  
  	bool preflight_failed = false;
@@ -471,7 +473,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		// Test the same FB/viewport, without borrowing the live event, flags
  		// or connector scratch (blob IDs/fence fd are rolled back by tests).
  		struct wlr_drm_connector_state test_conn = pending;
-@@ -1147,7 +1241,7 @@
+@@ -1147,7 +1243,7 @@
  		ok = drm_commit(drm, &pending_dev, flags, test_only);
  	}
  	int commit_errno = errno;
@@ -480,7 +482,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  			conn->crtc && conn->crtc->primary) {
  		struct wlr_drm_plane *primary = conn->crtc->primary;
  		// Count all failed rotated attempts together. A mixed error stream
-@@ -1171,6 +1265,14 @@
+@@ -1171,6 +1267,14 @@
  	}
  
  out:
@@ -495,7 +497,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	drm_connector_state_finish(&pending);
  	return ok;
  }
-@@ -1408,7 +1510,13 @@
+@@ -1408,7 +1512,13 @@
   */
  static void drm_connector_destroy_output(struct wlr_output *output) {
  	struct wlr_drm_connector *conn = get_drm_connector_from_output(output);
@@ -510,7 +512,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	wlr_output_finish(output);
  
  	dealloc_crtc(conn);
-@@ -1727,7 +1835,7 @@
+@@ -1727,7 +1837,7 @@
  	wlr_conn->status = DRM_MODE_DISCONNECTED;
  	wlr_conn->id = drm_conn->connector_id;
  
@@ -519,7 +521,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		free(wlr_conn);
  		return NULL;
  	}
-@@ -2111,13 +2219,13 @@
+@@ -2111,13 +2221,13 @@
  	for (size_t i = 0; i < output_states_len; i++) {
  		const struct wlr_backend_output_state *output_state = &output_states[i];
  		struct wlr_output *output = output_state->output;
@@ -535,7 +537,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  
  		if (output_pending_enabled(output, &output_state->base) && !drm_connector_alloc_crtc(conn)) {
  			wlr_drm_conn_log(conn, WLR_DEBUG,
-@@ -2175,7 +2283,9 @@
+@@ -2175,7 +2285,9 @@
  		unsigned tv_sec, unsigned tv_usec, unsigned crtc_id, void *data) {
  	struct wlr_drm_page_flip *page_flip = data;
  
@@ -546,7 +548,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	if (conn != NULL) {
  		conn->pending_page_flip = NULL;
  	}
-@@ -2196,6 +2306,7 @@
+@@ -2196,6 +2308,7 @@
  	struct wlr_drm_backend *drm = conn->backend;
  
  	if (conn->status != DRM_MODE_CONNECTED || conn->crtc == NULL) {
@@ -554,18 +556,18 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		wlr_drm_conn_log(conn, WLR_DEBUG,
  			"Ignoring page-flip event for disabled connector");
  		return;
-@@ -2244,6 +2355,10 @@
+@@ -2244,6 +2357,10 @@
  		.refresh = mhz_to_nsec(conn->refresh),
  		.flags = present_flags,
  	};
 +	// Readback must happen before either compositor callback can reconfigure
 +	// the output; neither callback nor logging submits a replacement.
-+	drm_odin_native_complete(conn, &native, seq, crtc_id, current,
-+		present_event.presented, fd);
++	present_event.odin_native_transition = drm_odin_native_complete(conn, &native,
++		seq, crtc_id, current, present_event.presented, fd);
  	// Match the physical completion event to wp_presentation. The KMS
  	// backend alone cannot tell whether the client bypassed composition.
  	if (plane->odin_trace_left && plane->current_fb && present_event.presented) {
-@@ -2326,6 +2441,11 @@
+@@ -2326,6 +2443,11 @@
  	struct wlr_drm_backend *drm =
  			get_drm_backend_from_backend(outputs[0]->backend);
  
@@ -795,7 +797,7 @@ diff --git a/backend/drm/odin_dsi_native.h b/backend/drm/odin_dsi_native.h
 new file mode 100644
 --- /dev/null
 +++ b/backend/drm/odin_dsi_native.h
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,669 @@
 +/* Native encoded internal-panel experiment, independent of standard PQ output.
 + * Included in atomic.c after odin_dsi_hdr.h. No connector signaling or modeset. */
 +#include "odin_native_policy.h"
@@ -1260,10 +1262,24 @@ new file mode 100644
 +	return false;
 +}
 +
-+void drm_odin_native_complete(struct wlr_drm_connector *conn,
++// Only the existing DSI present event carries headroom feedback. A locked
++// experiment reports its fault once, even on an ordinary subsequent flip.
++// Never advertise a successful transition after the backend has failed.
++static uint8_t odin_native_present_transition(struct wlr_drm_connector *conn, uint8_t verified) {
++	struct wlr_drm_backend *drm = conn->backend;
++	if (!drm->odin_native_headroom || strcmp(conn->name, "DSI-1") != 0) return 0;
++	if (drm->odin_native_failed) {
++		if (drm->odin_native_fault_reported) return 0;
++		drm->odin_native_fault_reported = true;
++		return 3;
++	}
++	return verified;
++}
++
++uint8_t drm_odin_native_complete(struct wlr_drm_connector *conn,
 +		const struct odin_native_flip_check *e, unsigned seq, uint32_t crtc_id,
 +		bool current, bool presented, int event_fd) {
-+	if (!e->pending) return;
++	if (!e->pending) return odin_native_present_transition(conn, 0);
 +	struct wlr_drm_backend *drm = conn->backend;
 +	struct wlr_drm_plane *pl = conn->crtc ? conn->crtc->primary : NULL;
 +	uint64_t fb = 0, crtc = 0, head = 0, route = 0, data[2] = {0}, bypass[2] = {0};
@@ -1315,7 +1331,8 @@ new file mode 100644
 +		if (!e->kind && drm->odin_origin.anchor.plane) odin_origin_lost(drm);
 +		drm_odin_native_fail(drm, "transition readback");
 +		if (!e->kind && identity) pl->odin_native_withdraw_spent = true;
-+		return; // keep the independently last verified kind, never claim SDR
++		// Keep the independently last verified kind, never claim SDR.
++		return odin_native_present_transition(conn, 0);
 +	}
 +	pl->odin_native_verified_kind = e->kind;
 +	if (!e->kind) {
@@ -1323,6 +1340,8 @@ new file mode 100644
 +		pl->odin_native_connector = 0;
 +		pl->odin_native_crtc = 0;
 +	}
++	// e was attached to a real changed commit and only this flip verified it.
++	return odin_native_present_transition(conn, e->kind ? 1 : 2);
 +}
 +
 +static void odin_set_native_pipeline(struct atomic *atom,struct wlr_drm_connector_state *s) {
@@ -1694,11 +1713,13 @@ diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
  	struct wlr_backend backend;
  
  	struct wlr_drm_backend *parent;
-@@ -102,6 +125,12 @@
+@@ -102,6 +125,14 @@
  	bool odin_color_pipeline_cap;
  	bool odin_takeover_clean_done;
  	bool odin_stale_color_pipeline;
 +	bool odin_native_lab; // latched for the lifetime of the session FD
++	bool odin_native_headroom; // opt-in presentation feedback only
++	bool odin_native_fault_reported;
 +	bool odin_native_failed; // irreversible for this backend lifetime
 +	bool odin_native_takeover_blocked;
 +	bool odin_origin_frozen, odin_origin_lost;
@@ -1707,7 +1728,7 @@ diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
  
  	int fd;
  	char *name;
-@@ -153,6 +182,11 @@
+@@ -153,6 +184,11 @@
  };
  
  struct wlr_drm_connector_state {
@@ -1719,7 +1740,7 @@ diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
  	struct wlr_drm_connector *connector;
  	const struct wlr_output_state *base;
  	bool active;
-@@ -194,7 +228,18 @@
+@@ -194,7 +230,18 @@
  	bool async;
  };
  
@@ -1738,7 +1759,7 @@ diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
  	uint32_t crtc_id;
  	struct wlr_drm_connector *connector; // may be NULL
  };
-@@ -232,6 +277,13 @@
+@@ -232,6 +279,13 @@
  
  	int32_t refresh;
  };
@@ -1746,7 +1767,7 @@ diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
 +bool drm_odin_native_clean_start(struct wlr_drm_backend *drm, bool capture);
 +void drm_odin_native_fail(struct wlr_drm_backend *drm, const char *reason);
 +void drm_odin_dormant_end_generation(struct wlr_drm_backend *drm);
-+void drm_odin_native_complete(struct wlr_drm_connector *conn,
++uint8_t drm_odin_native_complete(struct wlr_drm_connector *conn,
 +	const struct odin_native_flip_check *check, unsigned seq, uint32_t crtc_id,
 +	bool current, bool presented, int event_fd);
  
@@ -1856,6 +1877,18 @@ diff --git a/include/types/wlr_output.h b/include/types/wlr_output.h
  
  bool drm_output_can_rotate_odin(struct wlr_output *output, uint32_t flag);
  
+diff --git a/include/wlr/types/wlr_output.h b/include/wlr/types/wlr_output.h
+--- a/include/wlr/types/wlr_output.h
++++ b/include/wlr/types/wlr_output.h
+@@ -320,6 +320,8 @@
+ 	// refresh may occur. Zero if unknown.
+ 	int refresh; // nsec
+ 	uint32_t flags; // enum wlr_output_present_flag
++	// Odin native lab: 0 unchanged, 1 verified table, 2 verified restore, 3 fault.
++	uint8_t odin_native_transition;
+ };
+ 
+ struct wlr_output_event_bind {
 diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
 --- a/include/wlr/types/wlr_scene.h
 +++ b/include/wlr/types/wlr_scene.h
