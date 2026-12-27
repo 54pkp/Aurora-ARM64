@@ -864,3 +864,149 @@ pub(super) fn draw(
     }
     (action, false)
 }
+
+/// Same actual modal/facet controls at 100–150%, compact and high contrast.
+/// Native row activation is immediate *in-memory*; B/outside never applies
+/// a staged draft. Reference proportions are visually derived from the local
+/// official filter-open capture; no screenshot asset or private title used.
+pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect,
+    scale:f32,m:&LibraryModel)->(Option<LibraryAction>,bool) {
+    if !primitives::rect_is_finite(screen){return (None,false);}
+    let s=primitives::sanitize_scale(scale);
+    let bounds=Rect::from_min_max(pos2(screen.left(),(screen.top()+chrome::header_height(screen,s)).min(screen.bottom())),screen.max).intersect(ui.clip_rect());
+    if !bounds.is_positive(){return (None,false);}
+    let width=(screen.width()*0.488).max((376.0*s).min(bounds.width()*0.92)).min(bounds.width()*0.94);
+    let top=(screen.top()+screen.height()*0.084).max(bounds.top());
+    let panel=Rect::from_min_max(pos2(bounds.center().x-width*0.5,top),pos2(bounds.center().x+width*0.5,bounds.bottom()));
+    if !panel.is_positive(){return (None,false);}
+    let first=steamos_filter_id(m.steamos_filter);
+    let opening=!state.gap16.started;
+    if opening{state.gap16.started=true;state.focus.current=Some(first);state.scroll=Scroller::default();}
+    let touch=if state.w08_controls { state.w08_touch.read(ui,panel) } else { W08TouchSample::default() };
+    touch.apply(&mut state.scroll);
+    let shell=primitives::sp_modal_shell(ui,bounds,panel,1.0,None,s);
+    if shell.dismissed_outside && !touch.blocks_tap{return (None,true);}
+    let p=ui.painter().with_clip_rect(panel.intersect(bounds));
+    p.rect_filled(panel,CornerRadius::ZERO,Color32::from_rgb(16,22,29));
+    let inset=(width*0.059).max(12.0*s).min(width*0.13);
+    let viewport=Rect::from_min_max(panel.min+vec2(inset,12.0*s),panel.max-vec2(inset,0.0)).intersect(bounds);
+    if !viewport.is_positive(){return (None,false);}
+    let body=menu::clipped_child(ui,viewport,viewport);
+    let paintp=body.painter().with_clip_rect(viewport);
+    let raw_dir=state.dir.take();
+    let dir=raw_dir.filter(|d|matches!(d,Dir::Up|Dir::Down));
+    let press=std::mem::take(&mut state.press);
+    state.focus.begin_drawer(&body,dir,!opening&&raw_dir.is_none()&&press&&!touch.blocks_tap,|_|false,false);
+    let scroll=state.scroll.pos.max(0.0);
+    let start=viewport.top()-scroll;
+    let mut y=start+8.0*s;
+    let row_h=(36.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let gap=6.0*s;
+    let high=is_high_contrast_ctx(ui.ctx());
+    let normal=if high{Color32::WHITE}else{INK};
+    let mut action=None;
+    let title=w::font_bold(25.0*s);
+    paint::line(&paintp,pos2(viewport.left(),y),Align2::LEFT_TOP,t!("Library filters|library-filter"),title,Color32::WHITE,viewport.width());
+    y+=34.0*s;
+    let info=paint::wrapped(&paintp,pos2(viewport.left(),y),
+        t!("Choose which games to show in your library and collections."),w::font(15.0*s),MUTED,viewport.width(),4);
+    y=info.bottom()+18.0*s;
+    let [heading,compatible,untested,all]=steamos_filter_labels(i18n::language());
+    line(&paintp,pos2(viewport.left(),y+12.0*s),viewport.width(),heading,17.0*s,normal,false);
+    y+=26.0*s;
+    for (mode,label) in SteamOsFilter::MODES.into_iter().zip([compatible,untested,all]){
+        let chosen=m.steamos_filter==mode;
+        let desc=match mode{
+            SteamOsFilter::Compatible=>t!("Show only games compatible with SteamOS."),
+            SteamOsFilter::CompatibleOrUntested=>t!("Show compatible and untested games."),
+            SteamOsFilter::All=>t!("Show all games, including those that may not run well on SteamOS."),
+        };
+        let h=if chosen{row_h+24.0*s}else{row_h};
+        let r=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),h));
+        let hit=button(&body,&mut state.focus,steamos_filter_id(mode),r,viewport,label);
+        let focused=hit.focused;
+        paintp.rect_filled(r,CornerRadius::ZERO,if focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});
+        let ink=if focused{SpPalette::FOCUS_INK}else{normal};
+        let c=pos2(r.left()+16.0*s,r.center().y);
+        paintp.circle_filled(c,8.0*s,if chosen{CHECK}else{SpPalette::GREYNEUTRAL_2});
+        if chosen{paintp.circle_filled(c,4.0*s,if focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});}
+        line(&paintp,pos2(r.left()+34.0*s,r.top()+row_h*0.5),r.width()-47.0*s,label,17.0*s,ink,false);
+        if chosen{line(&paintp,pos2(r.left()+34.0*s,r.bottom()-12.0*s),r.width()-44.0*s,desc,13.0*s,if focused{FOCUS}else{MUTED},false);}
+        if !opening&&hit.activated&&!chosen&&action.is_none(){action=Some(LibraryAction::SetSteamOsFilter(mode));}
+        y=r.bottom()+2.0*s;
+    }
+    let deck=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h+22.0*s));
+    let deck_label=t!("Use Steam Deck filters|library-filter");
+    let hit=button(&body,&mut state.focus,Id::unique("bp-filter-deck-options"),deck,viewport,deck_label);
+    paintp.rect_filled(deck,CornerRadius::ZERO,if hit.focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});
+    line(&paintp,deck.left_top()+vec2(12.0*s,16.0*s),deck.width()-20.0*s,deck_label,16.0*s,if hit.focused{FOCUS}else{normal},false);
+    line(&paintp,deck.left_top()+vec2(12.0*s,40.0*s),deck.width()-20.0*s,t!("Steam Deck ratings may not apply to your device."),
+        13.0*s,if hit.focused{FOCUS}else{MUTED},false);
+    if !opening&&!touch.blocks_tap&&hit.activated&&action.is_none(){state.gap16.advanced=!state.gap16.advanced;}
+    y=deck.bottom()+gap;
+    let mut ready_change=None;
+    if state.w08_controls {
+        if let Some(view)=w08_live_view(ui,m) {
+            let ready=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h));
+            if ready_choice(&body,&mut state.focus,ready,viewport,view.ready,s)
+                && !opening && !touch.blocks_tap && action.is_none() {
+                ready_change=Some(W08View{ready:!view.ready,..view});
+            }
+            y=ready.bottom()+gap;
+        }
+        line(&paintp,pos2(viewport.left(),y+10.0*s),viewport.width(),&rating_legend(),13.0*s,MUTED,false);
+        y+=24.0*s;
+    }
+    let mut checkbox=|state:&mut LibraryFilterDrawerState,y:&mut f32,row:Choice| {
+        let r=Rect::from_min_size(pos2(viewport.left()+10.0*s,*y),vec2((viewport.width()-20.0*s).max(1.0),row_h));
+        let hit=row.action.as_ref().map(|_|button(&body,&mut state.focus,row.id,r,viewport,&row.label));
+        let focused=hit.as_ref().is_some_and(|h|h.focused);
+        if focused{paintp.rect_filled(r,CornerRadius::ZERO,Color32::WHITE);}
+        let u=(s*0.72).min(r.height()/32.0);
+        check(&paintp,Rect::from_center_size(pos2(r.left()+15.0*s,r.center().y),vec2(30.0*u,30.0*u)),row.checked,u,focused,row.action.is_some());
+        line(&paintp,pos2(r.left()+34.0*s,r.center().y),r.width()-40.0*s,&row.label,15.0*s,
+            if focused{FOCUS}else{normal},false);
+        if !opening&&hit.is_some_and(|h|h.activated)&&action.is_none(){action=row.action;}
+        *y=r.bottom()+2.0*s;
+    };
+    let installed=scope_hint(m)==Some(InstallScope::InstalledLocal);
+    checkbox(state,&mut y,Choice{id:drawer_scope_id(InstallScope::InstalledLocal),label:InstallScope::InstalledLocal.localized_label().into(),
+        checked:installed,action:if m.active_tab==LibraryTab::Installed&&m.install_scope==InstallScope::All{None}
+        else{Some(LibraryAction::SetInstallScope(if installed{InstallScope::All}else{InstallScope::InstalledLocal}))}});
+    if state.gap16.advanced {
+        for (mode,id,label) in [(DeckFilter::Verified,drawer_deck_verified_id(),t!("Deck Verified")),
+            (DeckFilter::PlayableOrVerified,drawer_deck_playable_id(),t!("Deck Playable"))] {
+            checkbox(state,&mut y,Choice{id,label:label.into(),checked:m.deck_filter==mode,action:Some(LibraryAction::ToggleDeckFilter(mode))});
+        }
+    }
+    for group in Group::ALL {
+        let rows=choices(group,m);
+        let rows:Vec<_>=rows.into_iter().filter(|row|row.id!=drawer_scope_id(InstallScope::InstalledLocal)
+            && !matches!(&row.action,Some(LibraryAction::ToggleCategory(44)))).collect();
+        if rows.is_empty(){continue;}
+        let h=(30.0*s)+rows.len() as f32*(row_h+2.0*s)+12.0*s;
+        let panel_group=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),h));
+        paintp.rect_filled(panel_group,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
+        line(&paintp,pos2(viewport.left()+12.0*s,y+15.0*s),viewport.width()-24.0*s,group.title(),17.0*s,normal,false);
+        y+=32.0*s;
+        for row in rows{checkbox(state,&mut y,row);}
+        y=panel_group.bottom()+gap;
+    }
+    drop(checkbox);
+    let clear=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h));
+    let hit=primitives::sp_row_action(&body,&mut state.focus,drawer_clear_filters_id(),clear,viewport,t!("Clear filters"),None,None,false,s);
+    if !opening&&hit.activated&&action.is_none(){action=Some(LibraryAction::ClearFilters);}
+    y=clear.bottom()+12.0*s;
+    state.focus.end(&[first],drawer_clear_filters_id());
+    menu::scroll_body_with_follow(&body,&state.focus,&mut state.scroll,viewport,(y-start).max(0.0),0.0,true,!touch.blocks_tap);
+    if touch.blocks_tap || opening { return (None,false); }
+    // Scope was validated by the owning overlay before any live control.
+    // Ready remains a single explicit memory-only change for the same W08 view.
+    if action.is_none() {
+        if let Some(view)=ready_change {
+            w08_store_view(ui,view);
+            ui.ctx().request_repaint();
+        }
+    }
+    (action,false)
+}

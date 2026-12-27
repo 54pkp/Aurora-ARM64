@@ -263,6 +263,7 @@ pub struct OskState {
     // Physical edits precede pad dispatch. Keep only the affected frame,
     // never the spelling or the contents of the edited field.
     preedit_edit_frame: Option<u64>,
+    physical_draft_frame: Option<u64>,
     pub shift: bool,
     pub caps: bool,
     pub symbols: bool,
@@ -272,6 +273,8 @@ pub struct OskState {
     steam_emoji_category: usize,
     steam_emoji_page: usize,
     steam_emoji_recent: Vec<EmojiItem>,
+    steam_emoji_recent_owner: Option<Id>,
+    emoji_learning: bool,
     pending_emoji_edit: Option<PendingEmojiEdit>,
     pub theme_preset: OskThemePreset,
     prefs: OskPreferences,
@@ -340,6 +343,7 @@ impl Default for OskState {
             game_layer_back: false,
             pinyin: Default::default(),
             preedit_edit_frame: None,
+            physical_draft_frame: None,
             shift: false,
             caps: false,
             symbols: false,
@@ -349,6 +353,8 @@ impl Default for OskState {
             steam_emoji_category: 0,
             steam_emoji_page: 0,
             steam_emoji_recent: Vec::new(),
+            steam_emoji_recent_owner: None,
+            emoji_learning: false,
             pending_emoji_edit: None,
             theme_preset: OskThemePreset::default(),
             prefs: OskPreferences::default(),
@@ -545,6 +551,24 @@ impl OskState {
         self.pinyin.clear();
     }
 
+    /// Only one editing stream may mutate an external draft in a frame.
+    /// Cancellation still owns the frame when the overlay observes it.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn reserve_physical_draft_frame(&mut self, ctx: &egui::Context) {
+        self.physical_draft_frame = Some(ctx.cumulative_frame_nr());
+    }
+
+    pub(super) fn physical_draft_frame(&self, ctx: &egui::Context) -> bool {
+        self.physical_draft_frame == Some(ctx.cumulative_frame_nr())
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn physical_draft_backspace(&mut self) -> Vec<OverlayAction> {
+        let mut actions = Vec::new();
+        compose(self, OverlayAction::Backspace, &mut actions);
+        actions
+    }
+
     /// Committed physical text is literal; an old OSK word or held cap cannot join it.
     #[cfg(any(test, target_os = "linux"))]
     pub(super) fn retire_for_physical_text(&mut self) {
@@ -604,12 +628,36 @@ impl OskState {
 
     fn emoji_items(&self) -> Vec<EmojiItem> {
         match self.steam_emoji_category {
-            0 | 4 => self.steam_emoji_recent.clone(),
+            0 | 4 if self.emoji_learning
+                && self.active_target.is_some()
+                && self.steam_emoji_recent_owner == self.active_target => self.steam_emoji_recent.clone(),
+            0 | 4 => Vec::new(),
             category => emoji_catalog(category).to_vec(),
         }
     }
 
+    pub(super) fn clear_emoji_recent(&mut self) {
+        self.steam_emoji_recent.clear();
+        self.steam_emoji_recent_owner = None;
+        self.pending_emoji_edit = None;
+    }
+
+    /// Only a positively classified local editor learns. An unclassified,
+    /// protected or externally committed draft never shares this history.
+    pub(super) fn set_emoji_learning(&mut self, allowed: bool) {
+        if self.emoji_learning != allowed {
+            self.clear_emoji_recent();
+            self.discard_presses();
+            self.emoji_learning = allowed;
+        }
+    }
+
     fn remember_emoji(&mut self, item: EmojiItem) {
+        let Some(owner) = self.active_target.filter(|_| self.emoji_learning) else { return; };
+        if self.steam_emoji_recent_owner != Some(owner) {
+            self.steam_emoji_recent.clear();
+            self.steam_emoji_recent_owner = Some(owner);
+        }
         self.steam_emoji_recent.retain(|prior| prior.0 != item.0);
         self.steam_emoji_recent.insert(0, item);
         self.steam_emoji_recent.truncate(EMOJI_RECENT_CAPACITY);
@@ -645,6 +693,7 @@ impl OskState {
         // refocus in one frame also invalidate old key releases.
         let focused = super::handoff::focused(ctx);
         if !focused {
+            self.clear_emoji_recent();
             self.reset_edit_state();
             self.confirm_down = false;
             self.focus.pause_frame();
@@ -813,11 +862,17 @@ impl OskState {
     }
 
     pub(super) fn allow_pinyin(&mut self, allowed: bool) {
+        // Callers such as the login keyboard explicitly disable composition.
+        // Do not carry a prior launcher's learning permission into that field.
+        if !allowed {
+            self.set_emoji_learning(false);
+        }
         self.set_pinyin_policy(allowed, true);
     }
 
     /// The UI language chooses the initial layout, not the languages enabled for Search.
     pub(super) fn configure_launcher_pinyin(&mut self, search: bool, protected: bool, chinese_ui: bool) {
+        self.set_emoji_learning(!protected);
         self.set_pinyin_policy(!protected && (search || chinese_ui), chinese_ui);
     }
 
@@ -903,6 +958,7 @@ impl OskState {
     pub fn sync_target(&mut self, target_id: Id, text: &str) {
         let len = text.chars().count();
         if self.active_target != Some(target_id) {
+            self.clear_emoji_recent();
             self.reset_edit_state();
             self.cancel_confirm();
             self.focus = Focus::default();
@@ -978,6 +1034,8 @@ impl OskState {
 
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
+        self.clear_emoji_recent();
+        self.emoji_learning = false;
         self.reset_edit_state();
         self.emoji_mode = false;
         self.extended_popup = None;
@@ -2514,6 +2572,17 @@ fn launcher_dock_interacting(
         })
 }
 
+/// Retire both input streams after an external editor closes. The currently
+/// captured touch and its queued release must not click the underlying page.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn drain_closed_draft_edges(ctx: &egui::Context) {
+    ctx.input_mut(|input| input.events.retain(|event| !matches!(event,
+        egui::Event::Key { .. } | egui::Event::Ime(_) | egui::Event::Text(_)
+        | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut
+        | egui::Event::PointerButton { .. } | egui::Event::Touch { .. }
+    )));
+}
+
 /// Draw the SteamOS-style translucent bottom overlay keyboard and return any emitted [`OverlayAction`].
 #[allow(clippy::too_many_arguments)]
 pub fn draw_overlay(
@@ -2530,6 +2599,10 @@ pub fn draw_overlay(
     state.pending_emoji_edit = None;
     if !state.accepts_input(ui.ctx()) {
         return Vec::new();
+    }
+    let physical_draft = state.physical_draft_frame(ui.ctx());
+    if physical_draft {
+        input = OskInput { back: input.back, toggle: input.toggle, ..Default::default() };
     }
     // Launcher editors already process keyboard events. External drafts do not:
     // Enter takes the same one-shot path as RT (word first, then submit), and
@@ -2552,7 +2625,7 @@ pub fn draw_overlay(
             state.cancel_confirm();
             return vec![OverlayAction::Hide];
         }
-        input.rt |= enter;
+        input.rt |= enter && !physical_draft;
     }
     state.sync_prefs(ui.ctx());
     let steam_extra_pages = state.steam_extra_pages(ui.ctx());
@@ -3866,7 +3939,8 @@ fn draw_panel(
     // Remember only an actual current, armed Cancel capture, after the
     // stale-pointer fence above. If a drag ends outside the cap, suppress
     // competing actions through that release without inventing a Cancel click.
-    let game_cancel_down = game_layer && pointer_down_cap.is_some_and(|id| {
+    let capture_cancel = game_layer || (state.cancel_owner && physical_draft) || state.game_cancel_pointer_pending;
+    let game_cancel_down = capture_cancel && pointer_down_cap.is_some_and(|id| {
         caps.iter().any(|cap| cap.id == id && matches!(cap.op,
             KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape)))
     });
@@ -3874,9 +3948,9 @@ fn draw_panel(
     // The previous gesture's release remains exclusive even if a new
     // touch also begins in this frame. Carry only the new actual Cancel
     // capture (or a still-held old one) into the next frame.
-    let game_cancel_gesture = game_layer && (game_cancel_down
+    let game_cancel_gesture = capture_cancel && (game_cancel_down
         || (previous_cancel && (released || (!pressed && down))));
-    state.game_cancel_pointer_pending = game_layer && down
+    state.game_cancel_pointer_pending = capture_cancel && down
         && (game_cancel_down || (previous_cancel && !pressed && !released));
 
     // Pointer / touch long-press state machine.
@@ -4257,6 +4331,25 @@ fn draw_panel(
     }
 
     let mut actions = Vec::new();
+    if physical_draft {
+        // Do not compose a touch, Bumper or held-cap edit as well as physical
+        // text. A genuine Cancel gesture still wins, including its release.
+        if let Some(cancel) = operations.iter().find_map(|(_, op)| match op {
+            KeyOp::Action(action @ (OverlayAction::Hide | OverlayAction::Escape)) => Some(*action),
+            _ => None,
+        }) {
+            state.physical_draft_frame = None;
+            compose(state, cancel, &mut actions);
+        } else if game_cancel_gesture {
+            state.physical_draft_frame = None;
+            // Keep a valid captured Cancel armed until its own release.
+            state.cancel_confirm();
+            return actions;
+        }
+        state.discard_presses();
+        state.cancel_confirm();
+        return actions;
+    }
     // Includes the long-press opening frame, RT during an open strip, and
     // the closing frame. Raw popup gestures cannot fall through to a draft.
     if popup_owned_frame {
@@ -8159,6 +8252,7 @@ mod tests {
         let ctx = m5_steam_context();
         let mut state = OskState { instant_menus: true, nav_sounds: false, ..OskState::local_draft() };
         let owner = Id::unique("w09-emoji-owner");
+        state.set_emoji_learning(true);
         let mut text = "甲乙".to_owned();
         state.sync_target(owner, &text);
         state.caret = 1;
@@ -8265,6 +8359,8 @@ mod tests {
     fn w09_emoji_full_cluster_fits_or_refuses_and_caret_does_not_split_it() {
         let mut state = OskState::default();
         let mut value = "xy".to_string();
+        state.set_emoji_learning(true);
+        state.sync_target(Id::unique("w09-emoji-cluster-owner"), &value);
         state.caret = 1;
         for max in [4, 5] {
             state.pending_emoji_edit = Some(PendingEmojiEdit { item: EMOJI_DEV, offset: 0 });
@@ -8285,6 +8381,32 @@ mod tests {
         apply_overlay_action(&mut state, &mut value, OverlayAction::Backspace, None, false);
         assert_eq!(value, "xy");
         assert_eq!(state.caret, 1);
+    }
+
+    #[test]
+    fn w12_emoji_recent_never_crosses_field_owner_or_private_domain() {
+        let mut state = OskState::default();
+        let first = Id::unique("w12-recent-first");
+        let second = Id::unique("w12-recent-second");
+        state.sync_target(first, "");
+        state.remember_emoji(EMOJI_DEV);
+        assert!(state.emoji_items().is_empty());
+
+        state.set_emoji_learning(true);
+        state.remember_emoji(EMOJI_DEV);
+        state.sync_target(first, "local");
+        assert_eq!(state.emoji_items(), [EMOJI_DEV]);
+        state.sync_target(second, "another");
+        assert!(state.steam_emoji_recent.is_empty());
+        state.remember_emoji(EMOJI_DEV);
+        state.set_emoji_learning(false);
+        state.remember_emoji(EMOJI_DEV);
+        assert!(state.steam_emoji_recent.is_empty());
+
+        state.set_emoji_learning(true);
+        state.remember_emoji(EMOJI_DEV);
+        state.reset_focus();
+        assert!(state.steam_emoji_recent.is_empty());
     }
 
     #[test]

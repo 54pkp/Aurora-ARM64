@@ -39,6 +39,7 @@ pub struct Focus {
     last_steppable: Vec<Id>,
     press: bool,
     pointer_moved: bool,
+    drawer_pointer_blocked: bool,
     /// The focus moved by D-pad/keys this frame (scroll it into view).
     pub moved: bool,
     pub last_dir: Option<Dir>,
@@ -84,6 +85,7 @@ impl Default for Focus {
             last_steppable: Vec::new(),
             press: false,
             pointer_moved: false,
+            drawer_pointer_blocked: false,
             moved: false,
             last_dir: None,
             direction_source_id: None,
@@ -168,6 +170,7 @@ impl Focus {
             self.steppable.clear();
         }
         self.press = press;
+        self.drawer_pointer_blocked = false;
         self.moved = false;
         self.last_dir = dir;
         self.enter_first_page_row = false;
@@ -295,6 +298,13 @@ impl Focus {
         None
     }
 
+    /// The owner list alone may suppress pointer hits after a drag. Keep
+    /// row registration and real controller A release independent.
+    pub(super) fn suppress_drawer_pointer(&mut self) {
+        self.drawer_pointer_blocked = true;
+        self.pointer_moved = false;
+    }
+
     /// Register a focusable item. `clip` is the visible area (mouse only
     /// reaches what's visible; the D-pad reaches everything).
     pub fn item(&mut self, ui: &Ui, id: Id, rect: Rect, clip: Rect, place: Place) -> Hit {
@@ -305,7 +315,8 @@ impl Focus {
         self.items.push(Item { id, rect, place });
         let mut activated = false;
         let visible = rect.intersect(clip);
-        let response = visible.is_positive().then(|| ui.interact(visible, id, Sense::click()));
+        let response = (visible.is_positive() && !self.drawer_pointer_blocked)
+            .then(|| ui.interact(visible, id, Sense::click()));
         if let Some(r) = &response {
             if r.hovered() && self.pointer_moved && self.current != Some(id) {
                 self.current = Some(id);
@@ -811,15 +822,128 @@ fn span_gap(a: egui::Rangef, b: egui::Rangef) -> f32 {
     }
 }
 
+// Native Wayland touch projects one primary pointer. Recognize those
+// edges only inside the Steam drawer, not globally (Slider/OSK stay owners).
+#[derive(Clone, Copy, Debug)]
+struct DrawerContact {
+    origin: egui::Pos2,
+    last: egui::Pos2,
+    bounds: Rect,
+    axis: Option<bool>, // true vertical, false horizontal
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct DrawerPointerDrag {
+    contact: Option<DrawerContact>,
+    drain_release: bool,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct DrawerDragSample {
+    blocked: bool,
+    scroll: f32,
+}
+
+impl DrawerPointerDrag {
+    fn update(&mut self, events: &[egui::Event], bounds: Rect, active: bool) -> DrawerDragSample {
+        let mut out = DrawerDragSample::default();
+        if self.contact.is_some_and(|c| !active || c.bounds != bounds) {
+            self.contact = None;
+            self.drain_release = true;
+        }
+        out.blocked = self.drain_release || self.contact.is_some_and(|c| c.axis.is_some());
+        for event in events {
+            use egui::{Event, PointerButton};
+            match *event {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => {
+                    if self.contact.is_some() {
+                        self.contact = None;
+                        self.drain_release = true;
+                        out.blocked = true;
+                    } else {
+                        self.drain_release = false;
+                        if active && bounds.is_positive() && bounds.contains(pos) {
+                            self.contact = Some(DrawerContact { origin: pos, last: pos, bounds, axis: None });
+                        }
+                    }
+                }
+                Event::PointerMoved(pos) => {
+                    if let Some(contact) = &mut self.contact {
+                        Self::motion(contact, pos, &mut out);
+                    }
+                }
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                    if let Some(mut contact) = self.contact.take() {
+                        Self::motion(&mut contact, pos, &mut out);
+                    }
+                    out.blocked |= std::mem::take(&mut self.drain_release);
+                }
+                Event::PointerGone | Event::WindowFocused(false) => {
+                    if self.contact.take().is_some() {
+                        self.drain_release = true;
+                        out.blocked = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn motion(contact: &mut DrawerContact, pos: egui::Pos2, out: &mut DrawerDragSample) {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            contact.axis = Some(false);
+            out.blocked = true;
+            return;
+        }
+        let displacement = pos - contact.origin;
+        let mut last_y = contact.last.y;
+        if contact.axis.is_none() && displacement.x.abs().max(displacement.y.abs()) >= 8.0 {
+            contact.axis = Some(displacement.y.abs() >= displacement.x.abs());
+            last_y = contact.origin.y;
+        }
+        if let Some(vertical) = contact.axis {
+            out.blocked = true;
+            if vertical {
+                out.scroll += last_y - pos.y;
+            }
+        }
+        contact.last = pos;
+    }
+}
+
 /// Smooth scrolling toward a target that follows the focus.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Scroller {
     pub pos: f32,
     pub target: f32,
     drawer_anchor: Option<(Id, bool)>,
+    drawer_drag: DrawerPointerDrag,
 }
 
 impl Scroller {
+    /// Quarantine a contact crossing into a differently owned view.
+    pub(super) fn cancel_drawer_gesture(&mut self) -> bool {
+        let contact = self.drawer_drag.contact.take().is_some();
+        contact || std::mem::take(&mut self.drawer_drag.drain_release)
+    }
+
+    /// Only called by Steam Main Menu and Power lists before row hit tests.
+    /// Return true for the latched drag, including release onto the scrim.
+    pub(super) fn drawer_gesture(&mut self, ui: &Ui, focus: &mut Focus, bounds: Rect, active: bool) -> bool {
+        let sample = ui.input(|i| self.drawer_drag.update(&i.raw.events, bounds, active));
+        if sample.blocked {
+            focus.suppress_drawer_pointer();
+        }
+        if active && sample.scroll.is_finite() && sample.scroll != 0.0 {
+            self.target = self.pos + sample.scroll;
+            self.pos = self.target;
+            self.drawer_anchor = focus.current.map(|id| (id, false));
+            ui.ctx().request_repaint();
+        }
+        sample.blocked
+    }
+
     /// Labels and asynchronous status rows can move the selected button
     /// after a controller press. Follow it until the user scrolls manually.
     /// Remember that choice even after the wheel or stick returns to rest.
@@ -1967,5 +2091,49 @@ mod overlay_press_tests {
         assert!(focus.take_press());
         assert!(!focus.take_press());
         assert_eq!(focus.current, Some(origin));
+    }
+}
+
+#[cfg(test)]
+mod drawer_drag_contract {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+    fn left(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+    #[test]
+    fn w12_vertical_drag_never_clicks_on_return_even_same_frame() {
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 300.0));
+        let p = pos2(20.0, 100.0);
+        let mut drag = DrawerPointerDrag::default();
+        assert!(!drag.update(&[left(p, true)], bounds, true).blocked);
+        let a = drag.update(&[Event::PointerMoved(pos2(20.0, 75.0))], bounds, true);
+        assert!(a.blocked);
+        assert_eq!(a.scroll, 25.0);
+        let b = drag.update(&[Event::PointerMoved(p), left(p, false), Event::PointerGone], bounds, true);
+        assert!(b.blocked);
+        assert_eq!(b.scroll, -25.0);
+        assert!(!drag.update(&[left(p, true), left(p, false)], bounds, true).blocked);
+        assert!(drag.update(&[left(p, true), Event::PointerMoved(pos2(20.0, 70.0)),
+            Event::PointerMoved(p), left(p, false)], bounds, true).blocked);
+    }
+    #[test]
+    fn w12_drawer_drag_scope_focus_loss_and_horizontal_do_not_scroll() {
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 300.0));
+        let p = pos2(20.0, 100.0);
+        let outside = pos2(230.0, 100.0);
+        let mut drag = DrawerPointerDrag::default();
+        let a = drag.update(&[left(outside, true), Event::PointerMoved(p), left(p, false)], bounds, true);
+        assert!(!a.blocked);
+        assert_eq!(a.scroll, 0.0);
+        drag.update(&[left(p, true)], bounds, true);
+        assert!(drag.update(&[], bounds, false).blocked);
+        let b = drag.update(&[left(p, false)], bounds, true);
+        assert!(b.blocked);
+        assert_eq!(b.scroll, 0.0);
+        let c = drag.update(&[left(p, true), Event::PointerMoved(pos2(55.0, 101.0)), left(p, false)], bounds, true);
+        assert!(c.blocked);
+        assert_eq!(c.scroll, 0.0);
+        assert!(!drag.update(&[left(p, true), left(p, false)], bounds, true).blocked);
     }
 }

@@ -1676,15 +1676,135 @@ fn toast_top_inset_key(ctx: &egui::Context) -> egui::Id {
 
 pub(crate) fn set_toast_top_inset(ctx: &egui::Context, inset: Option<f32>) {
     let key = toast_top_inset_key(ctx);
+    let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| match inset {
-        Some(value) => { d.insert_temp(key, value); }
-        None => d.remove::<f32>(key),
+        Some(value) => { d.insert_temp(key, (pass, value)); }
+        None => d.remove::<(u64, f32)>(key),
     });
 }
 
 pub(crate) fn toast_top_inset(ctx: &egui::Context) -> Option<f32> {
     let key = toast_top_inset_key(ctx);
-    ctx.data(|d| d.get_temp::<f32>(key))
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64, f32)>(key))
+        .filter(|(at, value)| *at == pass && value.is_finite())
+        .map(|(_, value)| value)
+}
+
+/// Ownership receipt for the chrome actually painted in this viewport and pass.
+#[derive(Clone, Copy)]
+struct SteamChromeFootprint {
+    pass: u64,
+    rect: egui::Rect,
+    text_factor: f32,
+    focused: Option<egui::Rect>,
+    blocking_editor: bool,
+}
+
+fn steam_chrome_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("w12-steam-chrome-footprint", ctx.viewport_id()))
+}
+
+pub(crate) fn set_steam_chrome_footprint(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    text_factor: f32,
+    focused: Option<egui::Rect>,
+    blocking_editor: bool,
+) {
+    let key = steam_chrome_key(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    let rect = rect.intersect(ctx.content_rect());
+    ctx.data_mut(|d| {
+        if rect.is_finite() && rect.is_positive() {
+            d.insert_temp(key, SteamChromeFootprint {
+                pass,
+                rect,
+                text_factor: text_factor.clamp(1.0, 1.5),
+                focused: focused.filter(|r| r.is_finite() && r.is_positive()),
+                blocking_editor,
+            });
+        } else {
+            d.remove::<SteamChromeFootprint>(key);
+        }
+    });
+}
+
+fn steam_chrome_footprint(ctx: &egui::Context) -> Option<SteamChromeFootprint> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<SteamChromeFootprint>(steam_chrome_key(ctx)))
+        .filter(|stamp| stamp.pass == pass)
+}
+
+pub(crate) fn steam_footer_safe_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    steam_chrome_footprint(ctx).map(|stamp| stamp.rect)
+}
+
+pub(crate) fn steam_notice_text_factor(ctx: &egui::Context) -> f32 {
+    steam_chrome_footprint(ctx).map_or(1.0, |stamp| stamp.text_factor)
+}
+
+/// Same expiry and original age for ROOT and native consumers; expiry never
+/// restarts when a banner is moved, clipped or no longer occluded.
+pub(crate) fn steam_notice_elapsed_deadline(until: f64, now: f64) -> Option<u32> {
+    let duration = crate::app::Toast::DURATION_MS;
+    let start = until - f64::from(duration) / 1000.0;
+    (until.is_finite() && now.is_finite() && start <= now && now < until)
+        .then(|| (((now - start) * 1000.0) as u32).min(duration - 1))
+}
+
+pub(crate) fn steam_notice_elapsed_ms(toast: &crate::app::Toast, now: f64) -> Option<u32> {
+    steam_notice_elapsed_deadline(toast.until, now)
+}
+
+pub(crate) fn coalesce_feedback(toasts: &mut Vec<crate::app::Toast>, now: f64) {
+    // Prefer the first still-current deadline. Do not merge chat, downloads,
+    // or inbox items merely because preview privacy renders the same text.
+    let mut seen = std::collections::HashSet::new();
+    toasts.retain(|toast| toast.until.is_finite() && toast.until > now && (!toast.is_feedback()
+        || seen.insert((toast.title.clone(), toast.body.clone()))));
+}
+
+fn preferred_notice_corner(
+    corner: crate::bigpicture::system::notif_rules::ToastCorner,
+    protect_leading: bool,
+) -> crate::bigpicture::system::notif_rules::ToastCorner {
+    use crate::bigpicture::system::notif_rules::ToastCorner::*;
+    if !protect_leading { return corner; }
+    match corner {
+        TopLeft | BottomLeft => BottomLeft,
+        TopRight | BottomRight => BottomRight,
+    }
+}
+
+fn protected_notice_slot(
+    viewport: egui::Rect,
+    lower: f32,
+    leading_floor: f32,
+    preferred: egui::Rect,
+    blocked: &[egui::Rect],
+    gap: f32,
+) -> Option<egui::Rect> {
+    use egui::{Rect, pos2};
+    let safe = Rect::from_min_max(pos2(viewport.left() + 4.0, leading_floor),
+        pos2(viewport.right() - 4.0, lower));
+    if !safe.is_positive() || preferred.width() > safe.width() || preferred.height() > safe.height() {
+        return None;
+    }
+    let pin = |x: f32, y: f32| Rect::from_min_size(pos2(
+        x.clamp(safe.left(), (safe.right() - preferred.width()).max(safe.left())),
+        y.clamp(safe.top(), (safe.bottom() - preferred.height()).max(safe.top())),
+    ), preferred.size());
+    let first = pin(preferred.left(), preferred.top());
+    let candidates = std::iter::once(first).chain(blocked.iter().copied().flat_map(|r| {
+        [
+            pin(r.left() - gap - preferred.width(), first.top()),
+            pin(r.right() + gap, first.top()),
+            pin(first.left(), r.top() - gap - preferred.height()),
+        ]
+    }));
+    candidates.filter(|r| blocked.iter().all(|b| !r.shrink(0.01).intersects(b.expand(gap))))
+        .min_by(|a, b| a.min.distance_sq(first.min).total_cmp(&b.min.distance_sq(first.min)))
 }
 
 /// ROOT and shell publish/use a same-viewport, same-frame rectangle only.
@@ -1693,18 +1813,19 @@ fn level_hud_key(ctx: &egui::Context) -> egui::Id {
 }
 
 pub(crate) fn set_level_hud_exclusion(ctx: &egui::Context, rect: Option<egui::Rect>) {
-    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
     let key = level_hud_key(ctx);
     ctx.data_mut(|d| match rect {
-        Some(r) => { d.insert_temp(key, (now, r)); }
-        None => d.remove::<(f64, egui::Rect)>(key),
+        Some(r) => { d.insert_temp(key, (pass, r)); }
+        None => d.remove::<(u64, egui::Rect)>(key),
     });
 }
 
-fn level_hud_exclusion(ctx: &egui::Context, now: f64) -> Option<egui::Rect> {
+fn level_hud_exclusion(ctx: &egui::Context) -> Option<egui::Rect> {
     let key = level_hud_key(ctx);
-    ctx.data(|d| d.get_temp::<(f64, egui::Rect)>(key))
-        .filter(|(at, rect)| *at == now && rect.is_finite() && rect.is_positive())
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64, egui::Rect)>(key))
+        .filter(|(at, rect)| *at == pass && rect.is_finite() && rect.is_positive())
         .map(|(_, rect)| rect)
 }
 
@@ -1854,38 +1975,76 @@ fn render_toasts(
     corner: crate::bigpicture::system::notif_rules::ToastCorner,
     now: f64,
 ) {
-    toasts.retain(|t| t.until > now);
-    if toasts.is_empty() {
+    if steam_skin {
+        coalesce_feedback(toasts, now);
+    } else {
+        toasts.retain(|t| t.until.is_finite() && t.until > now);
+    }
+    if toasts.is_empty() { return; }
+    let viewport = ctx.content_rect();
+    let leading = toast_top_inset(ctx).filter(|n| steam_skin && n.is_finite());
+    let chrome = steam_skin.then(|| steam_chrome_footprint(ctx)).flatten();
+    let footer_top = steam_skin.then(|| steam_footer_safe_rect(ctx)).flatten()
+        .map(|footer| footer.top() - 8.0);
+    let limit_bottom = (viewport.bottom() - bottom_inset).min(footer_top.unwrap_or(viewport.bottom()));
+    let corner = preferred_notice_corner(corner, leading.is_some());
+    let mut v = ToastVisuals::compute(
+        t, viewport.width(), bottom_inset.max(viewport.bottom() - limit_bottom),
+        toast_scale, steam_skin, corner, None,
+    );
+    let text_factor = if steam_skin { steam_notice_text_factor(ctx) } else { 1.0 };
+    v.title_size *= text_factor;
+    v.body_size *= text_factor;
+
+    let protected = leading.is_some();
+    // In the protected forms, use the original deadline even if there is no
+    // free location. Never keep a displaced feedback card alive awaiting room.
+    if chrome.is_some_and(|c| c.blocking_editor) {
+        if let Some(delay) = toast_expiry_delay(toasts.iter().map(|toast| toast.until), now) {
+            ctx.request_repaint_after(delay);
+        }
         return;
     }
-    let v = ToastVisuals::compute(
-        t,
-        ctx.content_rect().width(),
-        bottom_inset,
-        toast_scale,
-        steam_skin,
-        corner,
-        toast_top_inset(ctx),
-    );
-    let viewport = ctx.content_rect();
-    let moved = if steam_skin {
-        level_hud_exclusion(ctx, now).and_then(|hud| {
-            let height = ctx.fonts_mut(|fonts| {
-                toasts.iter().rev().take(4).map(|toast| {
-                    let (title, body) = toast.display_parts(hide_chat_previews);
-                    let title_h = fonts.layout(title.to_string(), w::font_semibold(v.title_size), v.text, v.width).size().y;
-                    let body_h = if body.is_empty() { 0.0 } else {
-                        fonts.layout(body.to_string(), w::font(v.body_size), v.text_dim, v.width).size().y + 4.0
-                    };
-                    title_h + body_h + f32::from(v.margin.top) + f32::from(v.margin.bottom) + v.card_gap + 6.0
-                }).sum::<f32>()
-            });
-            let outer_w = v.width + f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
-            let corner = v.anchor.pos_in_rect(&viewport) + v.anchor_offset;
-            let preferred = v.anchor.anchor_size(corner, vec2(outer_w, height));
-            avoid_level_hud(viewport, preferred, hud, v.card_gap)
-        })
-    } else { None };
+    let hud = steam_skin.then(|| level_hud_exclusion(ctx)).flatten();
+    let critical = steam_skin.then(|| crate::bigpicture::system::power::critical_countdown_rect(ctx)).flatten();
+    let scoped_slot = protected || critical.is_some();
+    let count = if scoped_slot { 1 } else { 4 };
+    let needs_geometry = scoped_slot || hud.is_some();
+    let moved = needs_geometry.then(|| {
+        let height = ctx.fonts_mut(|fonts| {
+            toasts.iter().rev().take(count).map(|toast| {
+                let (title, body) = toast.display_parts(hide_chat_previews);
+                let title_h = fonts.layout(title, w::font_semibold(v.title_size), v.text, v.width).size().y;
+                let body_h = if body.is_empty() { 0.0 } else {
+                    fonts.layout(body, w::font(v.body_size), v.text_dim, v.width).size().y + 4.0
+                };
+                title_h + body_h + f32::from(v.margin.top) + f32::from(v.margin.bottom) + v.card_gap + 6.0
+            }).sum::<f32>()
+        });
+        let outer_w = v.width + f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
+        let anchor = v.anchor.pos_in_rect(&viewport) + v.anchor_offset;
+        let preferred = v.anchor.anchor_size(anchor, vec2(outer_w, height));
+        if scoped_slot {
+            // The top chrome alone did not include the title and leading
+            // controls. Keep that portion of the form out of the candidate
+            // space, and also avoid the current measured focus rectangle.
+            let leading_floor = leading.map_or(viewport.top() + 4.0, |header|
+                viewport.top() + (header + 100.0 * text_factor).max(viewport.height() * 0.42));
+            let focused = chrome.filter(|_| protected).and_then(|c| c.focused);
+            let blocked: Vec<_> = hud.into_iter().chain(critical).chain(focused).collect();
+            protected_notice_slot(viewport, limit_bottom, leading_floor, preferred, &blocked, v.card_gap)
+        } else {
+            // HUD relocation must not undercut a real footer or OSK inset.
+            let limit = egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
+            hud.and_then(|hud| avoid_level_hud(limit, preferred, hud, v.card_gap))
+        }
+    }).flatten();
+    if scoped_slot && moved.is_none() {
+        if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(count).map(|toast| toast.until), now) {
+            ctx.request_repaint_after(delay);
+        }
+        return;
+    }
     // Keep foreground rendering passive: put a collided stack in the
     // nearest real clear region, without adding a focus or mouse target.
     let area = egui::Area::new(egui::Id::unique("toasts"))
@@ -1896,7 +2055,7 @@ fn render_toasts(
         else { area.anchor(v.anchor, v.anchor_offset) };
     area.show(ctx, |ui| {
             if let Some(clear) = moved { ui.set_clip_rect(ui.clip_rect().intersect(clear)); }
-            for toast in toasts.iter().rev().take(4) {
+            for toast in toasts.iter().rev().take(count) {
                 if moved.is_some_and(|clear| ui.cursor().top() >= clear.bottom()) { break; }
                 let (title, body) = toast.display_parts(hide_chat_previews);
                 let paint_card = |ui: &mut egui::Ui| {
@@ -1928,8 +2087,8 @@ fn render_toasts(
                 };
                 if steam_skin {
                     use crate::bigpicture::steam_skin_overlay::SteamToastPose;
-                    if let Some(pose) = SteamToastPose::for_frame(ctx, toast.motion_elapsed_ms(now),
-                        crate::app::Toast::DURATION_MS, v.anchor, reduced) {
+                    if let Some(pose) = steam_notice_elapsed_ms(toast, now).and_then(|elapsed|
+                        SteamToastPose::for_frame(ctx, elapsed, crate::app::Toast::DURATION_MS, v.anchor, reduced)) {
                         let tr = egui::emath::TSTransform::from_translation(vec2(pose.dx, 0.0));
                         ui.with_visual_transform(tr, |ui| {
                             ui.multiply_opacity(pose.alpha);
@@ -1942,10 +2101,68 @@ fn render_toasts(
                 ui.add_space(v.card_gap);
             }
         });
-    if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(4).map(|toast| toast.until), now) {
+    if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(count).map(|toast| toast.until), now) {
         crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
         ctx.request_repaint_after(delay);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w12_feedback_duplicate_keeps_original_expiry_and_privacy_categories_separate() {
+    use crate::app::Toast;
+    let mut cards = vec![
+        Toast::feedback_for_test("fixture notice", "same", 5.0),
+        Toast::feedback_for_test("fixture notice", "same", 8.0),
+        Toast::chat_for_test("fixture notice", "same", 8.0),
+        Toast::feedback_for_test("fixture notice", "different", 9.0),
+    ];
+    coalesce_feedback(&mut cards, 3.0);
+    assert_eq!(cards.iter().map(|t| t.until).collect::<Vec<_>>(), [5.0, 8.0, 9.0]);
+    assert_eq!(steam_notice_elapsed_ms(&cards[0], 3.0), Some(3000));
+    assert_eq!(steam_notice_elapsed_ms(&cards[0], 5.0), None);
+    coalesce_feedback(&mut cards, 5.0);
+    assert_eq!(cards.iter().map(|t| t.until).collect::<Vec<_>>(), [8.0, 9.0]);
+}
+
+#[cfg(test)]
+#[test]
+fn w12_steam_chrome_exclusions_expire_even_at_an_identical_ui_time() {
+    let ctx = egui::Context::default();
+    let view = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 500.0));
+    let footer = egui::Rect::from_min_max(egui::pos2(0.0, 450.0), view.max);
+    let raw = || egui::RawInput { screen_rect: Some(view), time: Some(5.0), ..Default::default() };
+    let _ = ctx.run_ui(raw(), |ui| {
+        set_steam_chrome_footprint(ui.ctx(), footer, 1.3, None, false);
+        set_toast_top_inset(ui.ctx(), Some(54.0));
+        set_level_hud_exclusion(ui.ctx(), Some(footer));
+        assert_eq!(steam_footer_safe_rect(ui.ctx()), Some(footer));
+        assert_eq!(steam_notice_text_factor(ui.ctx()), 1.3);
+        assert_eq!(toast_top_inset(ui.ctx()), Some(54.0));
+    });
+    let _ = ctx.run_ui(raw(), |ui| {
+        assert_eq!(steam_footer_safe_rect(ui.ctx()), None);
+        assert_eq!(steam_notice_text_factor(ui.ctx()), 1.0);
+        assert_eq!(toast_top_inset(ui.ctx()), None);
+        assert_eq!(level_hud_exclusion(ui.ctx()), None);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn w12_properties_notice_does_not_cover_leading_rows_footer_or_hud() {
+    use crate::bigpicture::system::notif_rules::ToastCorner::*;
+    use egui::{Rect, pos2, vec2};
+    let viewport = Rect::from_min_size(pos2(34.0, 19.0), vec2(900.0, 550.0));
+    let focus = Rect::from_min_max(pos2(560.0, 393.0), pos2(885.0, 465.0));
+    let preferred = Rect::from_min_size(pos2(600.0, 420.0), vec2(300.0, 80.0));
+    let shown = protected_notice_slot(viewport, 520.0, 250.0, preferred, &[focus], 8.0).unwrap();
+    assert!(shown.top() >= 250.0 && shown.bottom() <= 520.0);
+    assert!(!shown.intersects(focus));
+    assert!(protected_notice_slot(viewport, 290.0, 250.0, preferred, &[], 8.0).is_none());
+    assert_eq!(preferred_notice_corner(TopRight, true), BottomRight);
+    assert_eq!(preferred_notice_corner(TopLeft, true), BottomLeft);
+    assert_eq!(preferred_notice_corner(TopLeft, false), TopLeft);
 }
 
 /// Dialogs opened from a friend's menu.

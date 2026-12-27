@@ -122,6 +122,13 @@ pub(crate) enum HeaderRecording {
 }
 
 impl HeaderRecording {
+    fn from_target_probe(expected: u32, readback: Option<super::super::system::recording::RecordingState>) -> Self {
+        use super::super::system::recording::RecordingState;
+        if expected == 0 { return Self::Stopped; }
+        Self::from_probe(readback.map(|state| matches!(state,
+            RecordingState::Recording { app_id: Some(id), .. } if id == expected)))
+    }
+
     fn from_probe(recording: Option<bool>) -> Self {
         match recording {
             Some(true) => Self::Recording,
@@ -133,6 +140,18 @@ impl HeaderRecording {
     fn is_visible(self) -> bool {
         self != Self::Stopped
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w12_recording_badge_requires_a_current_target_readback() {
+    use super::super::system::recording::RecordingState;
+    let state = |app_id| Some(RecordingState::Recording { started_unix_secs: 1, app_id });
+    assert_eq!(HeaderRecording::from_target_probe(1, state(Some(1))), HeaderRecording::Recording);
+    assert_eq!(HeaderRecording::from_target_probe(1, state(Some(2))), HeaderRecording::Stopped);
+    assert_eq!(HeaderRecording::from_target_probe(1, state(None)), HeaderRecording::Stopped);
+    assert_eq!(HeaderRecording::from_target_probe(0, state(Some(0))), HeaderRecording::Stopped);
+    assert_eq!(HeaderRecording::from_target_probe(1, None), HeaderRecording::Busy);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1721,6 +1740,23 @@ fn paint_footer_chrome_with_material(
     appearance: impl Into<ChromeAppearance>,
     material: Option<fn(&Painter, Rect)>,
 ) -> Vec<(usize, Rect)> {
+    paint_footer_chrome_with_text(p, bar_rect, prompts, family, scale, opaque, home,
+        appearance, material, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_footer_chrome_with_text(
+    p: &Painter,
+    bar_rect: Rect,
+    prompts: &[FooterPrompt<'_>],
+    family: GlyphFamily,
+    scale: f32,
+    opaque: bool,
+    home: bool,
+    appearance: impl Into<ChromeAppearance>,
+    material: Option<fn(&Painter, Rect)>,
+    text_factor: f32,
+) -> Vec<(usize, Rect)> {
     let appearance = appearance.into();
     let odin = appearance.page;
     let unified = appearance.unified_footer();
@@ -1851,35 +1887,61 @@ fn paint_footer_chrome_with_material(
     let ordered: Vec<_> = prompts.iter().filter(|i| i.align_left)
         .chain(prompts.iter().filter(|i| !i.align_left)).collect();
     let left_count = ordered.iter().filter(|i| i.align_left).count();
-    let measures: Vec<_> = ordered.iter().map(|i| {
+    // Paint the exact galley used for the scaled width and height. At 100%
+    // the native measured stock painter and its physical coordinates remain.
+    let scaled_label = |label: &str| {
+        if text_factor <= 1.0 || label.is_empty() { return None; }
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&label.to_uppercase(), 0.0, egui::TextFormat {
+            font_id: w::font_bold(SpTypography::FOOTER_LABEL * s * text_factor),
+            extra_letter_spacing: 0.5 * s * text_factor,
+            color: SpPalette::HIGH_EMPHASIS,
+            ..Default::default()
+        });
+        Some(p.layout_job(job))
+    };
+    let label_galleys: Vec<_> = ordered.iter().map(|i| scaled_label(i.label)).collect();
+    let measures: Vec<_> = ordered.iter().zip(&label_galleys).map(|(i, galley)| {
         let width = |label: &str| glyphs::measure_prompt_item_inset(
             p, glyph_for(i), label, family, s, item_inset);
-        (width(""), width(i.label))
+        let min = width("");
+        let natural = galley.as_ref().map_or_else(|| width(i.label), |g| min + 8.0 * s + g.size().x);
+        (min, natural)
     }).collect();
     let slots = footer_flow::legend(inner.width(), item_gap, &measures, left_count);
-    for ((item, (min, natural)), (a,b)) in ordered.into_iter().zip(measures).zip(slots) {
+    for (((item, (min, natural)), (a,b)), galley) in ordered.into_iter().zip(measures).zip(slots).zip(label_galleys) {
         let slot = Rect::from_min_max(pos2(inner.left()+a,bar_rect.top()),
             pos2(inner.left()+b,bar_rect.bottom()));
         if !slot.is_positive() { continue; }
         let cell = clipped.with_clip_rect(clipped.clip_rect().intersect(slot));
         let style = style_for(item);
         let glyph = glyph_for(item);
-        let visual = if natural <= slot.width()+0.01 {
+        let visual = if galley.is_none() && natural <= slot.width()+0.01 {
             glyphs::paint_prompt_item_inset(&cell,pos2(slot.left(),cy),glyph,item.label,family,style,s,item_inset)
         } else {
-            if item.flashed { cell.rect_filled(slot, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15); }
-            let glyph_height = (SpMetrics::FOOTER_GLYPH_HEIGHT*s).min(slot.height());
-            let width = glyphs::measure_glyph(&cell,glyph,family,glyph_height,s);
-            let fit = (slot.width()/min.max(1.0)).min(1.0);
-            let gr = Rect::from_min_size(pos2(slot.left()+item_inset*s*fit,cy-glyph_height*fit*0.5),
-                vec2(width*fit,glyph_height*fit));
-            glyphs::paint_glyph(&cell,gr,glyph,family,style,s);
-            let tx = gr.right()+8.0*s;
+            let glyph_height = (SpMetrics::FOOTER_GLYPH_HEIGHT * s).min(slot.height());
+            let width = glyphs::measure_glyph(&cell, glyph, family, glyph_height, s);
+            let fit = (slot.width() / min.max(1.0)).min(1.0);
+            let gr = Rect::from_min_size(pos2(slot.left() + item_inset * s * fit, cy - glyph_height * fit * 0.5),
+                vec2(width * fit, glyph_height * fit));
+            let visual = if let Some(g) = &galley {
+                let line_h = glyph_height.max(g.size().y) + 10.0 * s;
+                Rect::from_min_size(pos2(slot.left(), cy - line_h * 0.5),
+                    vec2(natural.min(slot.width()), line_h)).intersect(slot)
+            } else { slot };
+            if item.flashed { cell.rect_filled(visual, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15); }
+            glyphs::paint_glyph(&cell, gr, glyph, family, style, s);
+            let tx = gr.right() + 8.0 * s;
             if tx < slot.right() {
-                paint::line(&cell,pos2(tx,cy),Align2::LEFT_CENTER,&item.label.to_uppercase(),
-                    w::font_bold(SpTypography::FOOTER_LABEL*s),SpPalette::HIGH_EMPHASIS,slot.right()-tx);
+                if let Some(g) = galley {
+                    let left = Align2::LEFT_CENTER.anchor_size(pos2(tx, cy), g.size()).min;
+                    cell.galley(left, g, SpPalette::HIGH_EMPHASIS);
+                } else {
+                    paint::line(&cell,pos2(tx,cy),Align2::LEFT_CENTER,&item.label.to_uppercase(),
+                        w::font_bold(SpTypography::FOOTER_LABEL*s),SpPalette::HIGH_EMPHASIS,slot.right()-tx);
+                }
             }
-            slot
+            visual
         };
         hit_rects.push((item.hint_index, visual.intersect(slot)));
     }
@@ -2044,6 +2106,44 @@ mod footer_flow {
 #[cfg(test)]
 mod chrome_footer_material_tests {
     use super::*;
+
+    #[test]
+    fn w12_footer_galley_uses_six_text_sizes_and_its_measured_slots() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 300.0));
+        let bar = Rect::from_min_size(pos2(0.0, 240.0), vec2(800.0, 60.0));
+        let prompts = [
+            FooterPrompt { glyph: SteamGlyph::Steam, label: "Menu", align_left: true,
+                flashed: false, hint_index: 0 },
+            FooterPrompt { glyph: SteamGlyph::FaceConfirm, label: "Long action label", align_left: false,
+                flashed: false, hint_index: 1 },
+        ];
+        let mut last_w = 0.0;
+        let mut last_font = 0.0;
+        for pct in [100_u8, 110, 120, 130, 140, 150] {
+            let factor = f32::from(pct) / 100.0;
+            let mut slots = Vec::new();
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                slots = paint_footer_chrome_with_text(ui.painter(), bar, &prompts, GlyphFamily::Xbox,
+                    1.0, false, false, None, None, factor);
+            });
+            assert_eq!(slots.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1]);
+            let slot = slots[1].1;
+            assert!(bar.contains_rect(slot));
+            assert!(!slot.intersects(slots[0].1));
+            assert!(slot.width() > last_w);
+            last_w = slot.width();
+            let font = output.shapes.iter().find_map(|s| {
+                let egui::Shape::Text(text) = &s.shape else { return None; };
+                (text.galley.job.text == "LONG ACTION LABEL").then(||
+                    text.galley.job.sections[0].format.font_id.size)
+            }).expect("live footer label uses its measured galley");
+            assert!(font > last_font);
+            last_font = font;
+        }
+    }
+
 
     #[test]
     fn w52ch_settled_footer_repaints_the_supplied_family_and_keeps_protected_ink() {

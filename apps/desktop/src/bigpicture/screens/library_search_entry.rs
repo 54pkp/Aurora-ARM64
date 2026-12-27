@@ -689,6 +689,13 @@ impl Entry {
         let owner = owner(bp, f);
         let mut visit = ui.ctx().data(|d| d.get_temp::<Visit>(key())).unwrap_or_default();
         let mut ext = ui.ctx().data(|d| d.get_temp::<SearchTabExt>(ext_key())).unwrap_or_default();
+        if visit.account_changed(&owner){
+            bp.query.clear();
+            bp.submitted.clear();
+            bp.search_osk_open=false;
+            bp.osk.reset_focus();
+            bp.query_changed=f.now;
+        }
         let (changed, return_from_result) = visit.sync(
             owner.clone(),
             bp.query.trim(),

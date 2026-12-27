@@ -1476,9 +1476,6 @@ fn matches_steam_library_filter(
                 tags.push(label);
             }
         }
-        if !o.name.is_empty() {
-            tags.push(o.name.as_str());
-        }
     }
     let entry = library_search::LibraryFacetEntry {
         deck_compat: app.map(|o| o.deck.min(3)),
@@ -2328,9 +2325,7 @@ fn build_home_model(
     // stand in for either an installed update or a Steam friends recommendation.
     let mut updates = Vec::new();
     let mut popular = Vec::new();
-    if show_whats_new && bp.steam_home_tab == super::steam_ui::home::HomeTab::WhatsNew
-        && !news.is_empty()
-    {
+    if bp.steam_home_tab == super::steam_ui::home::HomeTab::WhatsNew {
         let rows = folder_rows(f.app);
         let mut latest: Vec<_> = installed.into_iter().flat_map(|m| m.iter())
             .filter_map(|(id, i)| {
@@ -2420,6 +2415,15 @@ fn apply_home_action(
         HomeAction::OpenFriend(sid) => bp.open(Page::Friend(sid), f.now),
         HomeAction::OpenStoreApp(id) => bp.open(Page::StoreApp(id), f.now),
         HomeAction::OpenDiscoveryQueue => open_home_discovery_queue(bp, f.now),
+        HomeAction::RefreshFriendActivity(owner, language) => {
+            if f.app.demo || !f.app.state.online() || super::identity::viewer(&f.app.state)!=Some(owner)
+                || i18n::language().steam_name()!=language || f.app.exiting { return; }
+            let key = Id::unique("bp-home-explicit-activity-refresh");
+            let last = ui.ctx().data(|d|d.get_temp::<(model::SteamId,&'static str,f64)>(key));
+            if last.is_some_and(|(a,l,t)|a==owner && l==language && (0.0..5.0).contains(&(f.now-t))) { return; }
+            ui.ctx().data_mut(|d|d.insert_temp(key,(owner,language,f.now)));
+            f.app.client.send(Command::Hub(client::hub::Request::HomeActivity{owner,language:language.into()}));
+        }
     }
 }
 
@@ -3750,7 +3754,8 @@ struct SteamLibraryInputs {
 }
 
 fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibraryInputs {
-    let (view_key, view) = load_library_view(bp, ui, f.app.state.steam_id);
+    let view_owner=super::identity::viewer(&f.app.state).unwrap_or(0);
+    let (view_key, view) = load_library_view(bp, ui, view_owner);
     let steam_filter = view.steam_filter.clone();
     ui.ctx().data_mut(|d| d.insert_temp(view_key, view));
     let draw_deck_badges = f.app.prefs.bp_library_deck_badges || super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
@@ -3777,6 +3782,10 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     }
     for row in &f.app.state.achievements { row.hash(&mut h); }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
+    super::identity::viewer(&f.app.state).hash(&mut h);
+    bp.page_since.to_bits().hash(&mut h);
+    bp.page_focus_epoch.hash(&mut h);
+    f.app.exiting.hash(&mut h);
     h.finish()
 }
 
@@ -3799,6 +3808,42 @@ pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Fra
     -> super::steam_ui::library::LibraryModel {
     let inputs = steam_library_inputs(bp, ui, f);
     build_steam_library_projection(bp, f, collect_languages, inputs)
+}
+
+fn project_collection_cards(
+    cards:&mut Vec<super::steam_ui::library::LibraryCollectionCard>,
+    memberships:&std::collections::HashMap<super::steam_ui::library::CollectionKey,std::collections::BTreeSet<AppId>>,
+    eligible:&std::collections::BTreeSet<AppId>,
+) {
+    cards.retain_mut(|card| {
+        let Some(members)=memberships.get(&card.key) else { return false; };
+        let matching:Vec<_>=members.intersection(eligible).copied().collect();
+        card.count=matching.len();
+        card.collage_apps=matching.into_iter().take(4).collect();
+        card.count>0
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn w12_collection_root_filters_count_collage_and_membership() {
+    use super::steam_ui::library::{CollectionIndex,CollectionKey};
+    let mut idx=CollectionIndex::default();
+    let a=CollectionKey::LocalGroup{owner:41,id:1};
+    let b=CollectionKey::LocalGroup{owner:41,id:2};
+    idx.insert(a.clone(),"A".into(),[1,2,3,4,5].into_iter().collect(),true);
+    idx.insert(b,"B".into(),[100].into_iter().collect(),true);
+    project_collection_cards(&mut idx.cards,&idx.members,&[2,3,5,999].into_iter().collect());
+    assert_eq!(idx.cards.len(),1);
+    assert_eq!(idx.cards[0].count,3);
+    assert_eq!(idx.cards[0].collage_apps,vec![2,3,5]);
+    assert_eq!(idx.members[&a].len(),5);
+}
+
+fn library_filter_scope(bp:&BigPicture,f:&Frame)->Option<super::steam_ui::library::FilterScope> {
+    if bp.page()!=Page::Tab(Tab::Library) || f.app.exiting { return None; }
+    let owner=super::identity::viewer(&f.app.state)?;
+    Some(super::steam_ui::library::FilterScope{owner,visit:bp.page_since.to_bits(),epoch:bp.page_focus_epoch})
 }
 
 fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
@@ -3850,7 +3895,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     }
     let drilled = collection_index.resolve(bp.steam_library_collection.as_ref(), owner);
     bp.steam_library_collection = drilled.clone(); // clear removed rows/account switches; refresh renamed titles
-    let CollectionIndex { cards: collections, members: collection_members } = collection_index;
+    let CollectionIndex { cards: mut collections, members: collection_members } = collection_index;
 
     // Shortcuts & non-Steam count (run before borrowing `f.app.state` for `entries`).
     let remote_apps = super::remote_play::remote_play_active_apps();
@@ -3920,6 +3965,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     }
     let mut languages = BTreeSet::new();
     let mut raw_games = Vec::new();
+    let collection_root = active_tab==LibraryTab::Collections && drilled.is_none();
+    let filtered_collection_root=collection_root && (steam_filter.active_filter_count()>0 || !query.is_empty());
+    let mut eligible_collection_members=BTreeSet::new();
 
     for e in &entries {
         if hidden.contains(&e.app_id) {
@@ -3977,9 +4025,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
             LibraryTab::NonSteam => false,
             LibraryTab::Soundtracks => soundtrack,
         };
-        if !in_tab {
-            continue;
-        }
+        if !in_tab && !filtered_collection_root { continue; }
 
         if !soundtrack
             && !matches_steam_library_filter(
@@ -4015,6 +4061,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
             account.copied(),
         );
         if !soundtrack && !steam_filter.extra.history_matches(played.minutes, played.last, played.never) { continue; }
+        if filtered_collection_root && game { eligible_collection_members.insert(e.app_id); }
+        if !in_tab { continue; }
         let minutes = played.minutes.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
         let size_bytes = valid.map_or(0, |g| g.size_on_disk);
         let deck = e.owned.map_or(0, |o| o.deck);
@@ -4048,6 +4096,10 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
         });
     }
 
+    if filtered_collection_root {
+        project_collection_cards(&mut collections,&collection_members,&eligible_collection_members);
+        counts.collections=collections.len();
+    }
     // Compare real account/PICS keys, with title/AppID ties for absent metadata.
     let sort_mode = super::steam_ui::library::effective_sort(steam_filter.sort_mode);
     raw_games.sort_by(|a, b| sort_mode.cmp_entries(&a.sort_key(), &b.sort_key()));
@@ -4076,6 +4128,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     let can_manage_local_collections = false;
 
     LibraryModel {
+        filter_scope:library_filter_scope(bp,f),
         active_tab,
         counts,
         sort_mode,
@@ -4220,6 +4273,18 @@ pub(crate) fn apply_library_action(
 ) {
     use super::steam_ui::library::{DeckFilter, LibraryAction};
 
+    let action=match action {
+        LibraryAction::ScopedFilter{scope,change}=>{
+            if library_filter_scope(bp,f)!=Some(scope){return;}
+            *change
+        }
+        other=>other,
+    };
+    if matches!(&action,LibraryAction::SetSort(_)|LibraryAction::SetSteamOsFilter(_)
+        |LibraryAction::ToggleDeckFilter(_)|LibraryAction::ToggleCategory(_)|LibraryAction::SetFacetLanguage(_)
+        |LibraryAction::SetPlayed(_)|LibraryAction::ToggleControllerFull|LibraryAction::SetInstallScope(_)
+        |LibraryAction::ToggleTag(_)|LibraryAction::ClearFilters)
+        && library_filter_scope(bp,f).is_none(){return;}
     let owner = f.app.state.steam_id;
     let (view_key, mut view) = load_library_view(bp, ui, owner);
     let mut dirty_view = false;
@@ -4291,14 +4356,19 @@ pub(crate) fn apply_library_action(
             super::shortcuts::open_picker(bp, f);
         }
         LibraryAction::ToggleFilterDrawer => {
+            let Some(scope)=library_filter_scope(bp,f) else{return;};
             bp.toggle_library_filter_drawer(f.now);
+            if let Some(drawer)=bp.library_filter_drawer.as_mut(){drawer.bind_scope(scope);}
         }
         LibraryAction::OpenSort | LibraryAction::LibraryOptions => {
             if bp.page() == Page::Tab(Tab::Library) && bp.should_route_start_to_page(&bp.page()) && !bp.library_search_open {
                 use super::steam_ui::library::LibraryFilterDrawerState;
-                bp.library_filter_drawer = Some(if matches!(action, LibraryAction::OpenSort) {
+                let Some(scope)=library_filter_scope(bp,f) else{return;};
+                let mut drawer=if matches!(action, LibraryAction::OpenSort) {
                     LibraryFilterDrawerState::sort_menu(f.now)
-                } else { LibraryFilterDrawerState::options_menu(f.now) });
+                } else { LibraryFilterDrawerState::options_menu(f.now) };
+                drawer.bind_scope(scope);
+                bp.library_filter_drawer=Some(drawer);
                 bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenModal);
             }
         }
@@ -4376,6 +4446,7 @@ pub(crate) fn apply_library_action(
             view.steam_filter.clear_filters();
             dirty_view = true;
         }
+        LibraryAction::ScopedFilter{..}=>return,
     }
 
     if dirty_view {
@@ -5305,9 +5376,13 @@ pub(crate) fn build_game_detail_model(
             }
         } else {
             match action {
+                MainAction::Play | MainAction::Install | MainAction::Update
+                    if !detail_catalog_license(&f.app.state,id) =>
+                        PrimaryCtaKind::Status{label:t!("License unavailable").into(),icon:icons::LOCK},
                 MainAction::Play => PrimaryCtaKind::Play,
                 MainAction::Update => PrimaryCtaKind::Update,
-                MainAction::Install | MainAction::StorePage => PrimaryCtaKind::Install,
+                MainAction::Install => PrimaryCtaKind::Install,
+                MainAction::StorePage => PrimaryCtaKind::Status{label,icon},
                 MainAction::Queued => PrimaryCtaKind::Queued,
                 MainAction::Preparing => PrimaryCtaKind::Launching { label, cancelable: cancel_launch },
                 _ => match progress {
@@ -5573,6 +5648,10 @@ pub(crate) fn build_game_detail_model(
     }
 }
 
+fn detail_catalog_license(state:&client::State,id:AppId)->bool {
+    super::identity::viewer(state).is_some() && state.apps.as_ref().is_some_and(|apps|apps.contains_key(&id))
+}
+
 pub(crate) fn apply_game_detail_action(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -5609,6 +5688,10 @@ pub(crate) fn apply_game_detail_action(
             .unwrap_or(MainAction::StorePage);
             let main_act = reconcile_detail_download_action(main_act, &f.app.state, id);
             let target = game_button(bp.in_game(), f.app.state.playing, id, main_act);
+            if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
+                && !detail_catalog_license(&f.app.state,id){
+                f.actions.push(Action::Toast(t!("License unavailable").into()));return;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let shared_job = bp.slot.active(id)
                 && matches!(main_act, MainAction::Busy { .. } | MainAction::Finishing);
@@ -5887,7 +5970,7 @@ pub(crate) fn build_gear_menu_model(
 /// A menu entry labelled Play must never fall through to Install, Update, Stop
 /// or Cancel. Resolve with the same live-copy policy used on the detail page.
 pub(crate) fn gap6_can_play(bp: &mut BigPicture, f: &mut Frame, id: AppId) -> bool {
-    if id == 0 || bp.in_game() || f.app.demo || f.app.exiting || f.app.state.playing.is_some()
+    if !detail_catalog_license(&f.app.state,id) || id == 0 || bp.in_game() || f.app.demo || f.app.exiting || f.app.state.playing.is_some()
         || f.app.state.launching.is_some() || is_soundtrack_app(&f.app.state, &f.app.local, id) {
         return false;
     }
@@ -15319,7 +15402,7 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
         for (room, label) in channels {
             let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
             if sp_row_action(ui, &mut bp.focus, Id::unique(("bp-group-room", id, room)), r, clip, &label, None, Some(icons::CARET_RIGHT), false, s).activated {
-                bp.open(Page::Chat(ChatTarget::Group(id, room)), f.now);
+                open_chat_reviewed(bp,f,ChatTarget::Group(id,room));
             }
             y = r.bottom() + 4.0 * s;
         }
@@ -15339,11 +15422,20 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
     for (room, label) in channels {
         let (_, hit) = button(bp, ui, f, Id::unique(("bp-group-room", id, room)), pos2(left, y), 560.0 * s, Some(icons::CHAT), &label, Kind::Secondary, None);
         if hit.activated {
-            bp.open(Page::Chat(ChatTarget::Group(id, room)), f.now);
+            open_chat_reviewed(bp,f,ChatTarget::Group(id,room));
         }
         y += 86.0 * s;
     }
     y - top
+}
+
+fn open_chat_reviewed(bp:&mut BigPicture,f:&mut Frame,target:ChatTarget) {
+    if super::identity::viewer(&f.app.state).is_none(){return;}
+    if bp.drafts.try_select(Some(target)){
+        bp.open(Page::Chat(target),f.now);
+    }else{
+        f.actions.push(Action::Toast(t!("Could not save draft").into()));
+    }
 }
 
 pub(super) fn friend_chat_id() -> Id {
@@ -15457,7 +15549,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
         }
     }
     if next(bp, ui, f, "chat", icons::CHAT, t!("Send a message"), if game.is_some() { Kind::Secondary } else { Kind::Primary }) {
-        bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+        open_chat_reviewed(bp,f,ChatTarget::Friend(id));
         return y + 112.0 * s - top;
     }
     for (i, (invite, label)) in crate::shell::invite_options(&f.app.state).into_iter().enumerate() {

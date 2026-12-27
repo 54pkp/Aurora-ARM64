@@ -645,6 +645,7 @@ impl Editor {
     // A close can precede dispatch of a Steamworks reply. Freeze text but
     // retire all physical/pointer state immediately, not when it is consumed.
     fn release_input(&mut self) {
+        self.osk.clear_emoji_recent();
         self.osk.cancel_confirm();
         self.osk.discard_presses();
         self.osk.shift = false;
@@ -1144,6 +1145,11 @@ impl Editor {
             }
         }
         self.fallback_opened_at = None;
+        // A virtual-keyboard fallback cannot classify the actual game field.
+        // Only an active Wayland text owner or a known Steamworks modal may learn.
+        let learn_emoji = !self.is_password() && self.status != Status::Protected
+            && (self.status == Status::Active || self.is_steamworks_modal());
+        self.osk.set_emoji_learning(learn_emoji);
         self.osk.sync_target(Id::unique("odin-native-draft"), &self.draft);
         if self.exercise.is_some()
             && keys.is_empty()
@@ -1159,6 +1165,7 @@ impl Editor {
             if matches!(press, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
                 self.physical.take_frame(ui.ctx(), false);
                 self.cancel();
+                osk::drain_closed_draft_edges(ui.ctx());
                 return;
             }
             input.handle_press(press, false);
@@ -1167,18 +1174,6 @@ impl Editor {
         let accept_physical = !self.is_password() && !input.back && !escape
             && ui.is_enabled() && ui.is_visible() && self.osk.accepts_input(ui.ctx());
         let (physical_text, mut physical_typing) = self.physical.take_frame(ui.ctx(), accept_physical);
-        if !physical_text.is_empty() {
-            self.osk.retire_for_physical_text();
-            let max_chars = self.effective_max_chars();
-            let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
-            if used + physical_text.chars().count() > max_chars {
-                self.too_long = true;
-            } else if osk::insert_text_at_caret(&mut self.osk, &mut self.draft, &physical_text, Some(max_chars), false) {
-                self.delivery_rejected = false;
-                self.too_long = false;
-            }
-            ui.ctx().request_repaint();
-        }
         let physical_backspace = accept_physical && ui.ctx().input_mut(|i| {
             let hit = i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
             if hit {
@@ -1186,9 +1181,9 @@ impl Editor {
             }
             hit
         });
-        if physical_backspace {
-            input.x = true;
-            physical_typing = true;
+        physical_typing |= physical_backspace;
+        if physical_typing {
+            self.osk.reserve_physical_draft_frame(ui.ctx());
         }
         // A real non-repeating Shift+Enter is a newline intent only for a
         // multiline owner. Consume both edges (including unsupported chords)
@@ -1215,9 +1210,6 @@ impl Editor {
             input.rt = newline;
             ui.ctx().input_mut(|i| i.events.retain(|e|
                 !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. })));
-        }
-        if physical_typing {
-            input.rt = false;
         }
         // This editor can paint in a standalone layer-shell context, outside the
         // Big Picture frame guard. Use the same live skin as draw_overlay.
@@ -1340,7 +1332,25 @@ impl Editor {
         let spelling = self.osk.draft_spelling();
         let mut actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
         if physical_typing {
-            actions.retain(|action| *action != osk::OverlayAction::Submit);
+            if self.osk.physical_draft_frame(ui.ctx()) && actions.is_empty() {
+                if !physical_text.is_empty() {
+                    self.osk.retire_for_physical_text();
+                    let max_chars = self.effective_max_chars();
+                    let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
+                    if used + physical_text.chars().count() > max_chars {
+                        self.too_long = true;
+                    } else if osk::insert_text_at_caret(
+                        &mut self.osk, &mut self.draft, &physical_text, Some(max_chars), false,
+                    ) {
+                        self.delivery_rejected = false;
+                        self.too_long = false;
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if physical_backspace {
+                    actions.extend(self.osk.physical_draft_backspace());
+                }
+            }
         } else if newline {
             // RT and hardware Enter share the overlay arbitration: an open
             // popup or candidate consumes it before this conversion; only a
@@ -1360,6 +1370,9 @@ impl Editor {
         let osk_h_after = osk::overlay_height_for_ctx(ui.ctx(), screen, s, &self.osk);
         if self.finish_frame(spelling, &actions) || (osk_h_after - osk_h).abs() > 0.5 {
             ui.ctx().request_repaint();
+        }
+        if self.closed {
+            osk::drain_closed_draft_edges(ui.ctx());
         }
         if self.osk.game_layer_back_cancels() && self.qa_visible() && self.qa_public_keys()
             && ui.is_enabled() && ui.is_visible() && super::super::handoff::focused(ui.ctx())

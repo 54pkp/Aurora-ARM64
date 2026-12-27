@@ -11,6 +11,41 @@ use std::collections::VecDeque;
 
 use std::path::{Path, PathBuf};
 
+/// The existing ROOT battery banner owns its own cancel target. Reserve the
+/// area which was actually laid out, rather than infer a countdown from a
+/// battery percentage or reroute any of the power-state transitions.
+pub(crate) fn critical_countdown_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    let id = egui::Id::unique("critical-battery-sleep-banner");
+    let layer = egui::LayerId::new(egui::Order::Foreground, id);
+    let rect = ctx.memory(|memory| {
+        memory.areas().is_visible(&layer).then(|| memory.area_rect(id)).flatten()
+    })?;
+    let rect = rect.intersect(ctx.content_rect());
+    (rect.is_finite() && rect.is_positive()).then_some(rect)
+}
+
+#[cfg(test)]
+#[test]
+fn w12_critical_battery_reserves_only_its_rendered_surface() {
+    let ctx = egui::Context::default();
+    let id = egui::Id::unique("critical-battery-sleep-banner");
+    let mut rectangle = None;
+    for _ in 0..2 {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::Area::new(id).order(egui::Order::Foreground).fade_in(false)
+                .fixed_pos(egui::pos2(60.0, 160.0)).show(ui.ctx(), |ui| {
+                    ui.allocate_space(egui::vec2(240.0, 52.0));
+                });
+            rectangle = critical_countdown_rect(ui.ctx());
+        }).textures_delta.clear();
+    }
+    assert_eq!(rectangle.unwrap().size(), egui::vec2(240.0, 52.0));
+    for _ in 0..2 {
+        ctx.run_ui(egui::RawInput::default(), |ui| rectangle = critical_countdown_rect(ui.ctx())).textures_delta.clear();
+    }
+    assert!(rectangle.is_none());
+}
+
 /// Resolve the *running bundle's* launcher, never an arbitrary command from the environment.
 pub(crate) fn managed_desktop_switch_target() -> Option<(PathBuf, PathBuf)> {
     #[cfg(target_os = "linux")]

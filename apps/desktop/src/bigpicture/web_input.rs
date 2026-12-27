@@ -21,12 +21,20 @@ use ui::{Theme, widgets as w};
 
 const MAX_UNITS: usize = 4096;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const DOM_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_WEB_ID: u64 = (1 << 53) - 1;
+
+struct AwaitingDomAck {
+    attempt: u64,
+    deadline: Instant,
+}
 
 /// One per view. Never reuse a focus generation, including after cancellation.
 #[derive(Default)]
 pub(crate) struct WebInput {
     generation: u64,
     last_web_id: u64,
+    last_dom_attempt: u64,
     draft: Option<Box<Draft>>,
 }
 
@@ -36,6 +44,7 @@ pub(crate) struct WebCommit {
     pub(crate) value: String,
     /// Collapsed DOM selection, in UTF-16 code units.
     pub(crate) caret: usize,
+    dom_attempt: Option<u64>,
     secret: bool,
 }
 
@@ -64,6 +73,10 @@ struct Draft {
     secret: bool,
     fresh: bool,
     physical_preedit: bool,
+    dom_ack_capable: bool,
+    needs_dom_ack: bool,
+    awaiting_dom_ack: Option<AwaitingDomAck>,
+    dom_rejected: bool,
     // A selection always ends at osk.caret. Both offsets count Rust chars.
     anchor: Option<usize>,
     limit: usize,
@@ -172,6 +185,10 @@ impl Draft {
             secret,
             fresh: true,
             physical_preedit: false,
+            dom_ack_capable: false,
+            needs_dom_ack: false,
+            awaiting_dom_ack: None,
+            dom_rejected: false,
             anchor: (first != last).then_some(first),
             limit,
             too_long: false,
@@ -191,14 +208,30 @@ impl Draft {
             self.value.replace_range(start..end, insert);
             self.osk.caret = first + insert.chars().count();
             self.anchor = None;
+            self.dom_rejected = false;
         }
+    }
+
+    fn replace_composed(&mut self, insert: &str) {
+        self.replace(insert);
+        if !self.too_long && insert.encode_utf16().count() > 1 {
+            self.needs_dom_ack = true;
+        }
+    }
+
+    fn reject_dom_attempt(&mut self) {
+        self.awaiting_dom_ack = None;
+        self.dom_rejected = true;
+        self.osk.discard_presses();
+        self.osk.cancel_confirm();
+        self.fresh = true;
     }
 
     fn edit(&mut self, action: OverlayAction) {
         use OverlayAction::*;
         match action {
             Char(ch) if !ch.is_control() => {
-                self.replace(ch.encode_utf8(&mut [0; 4]));
+                self.replace_composed(ch.encode_utf8(&mut [0; 4]));
                 self.osk.shift = false;
             }
             SelectAll => {
@@ -247,13 +280,17 @@ impl Draft {
             Align2::LEFT_CENTER,
             if self.too_long {
                 t!("Text too long")
+            } else if self.awaiting_dom_ack.is_some() {
+                t!("Waiting for the active field")
+            } else if self.dom_rejected {
+                t!("Text insertion not confirmed")
             } else if self.secret {
                 t!("Password input")
             } else {
                 t!("Web keyboard")
             },
             w::font_semibold(23.0 * s),
-            if self.too_long { t.accent } else { t.text },
+            if self.too_long || self.dom_rejected { t.accent } else { t.text },
             bar.width() * 0.32,
         );
         let field = Rect::from_min_max(
@@ -302,7 +339,20 @@ impl WebInput {
             return None;
         }
         let id = msg.get("id")?.as_u64()?;
-        if !(1..=(1 << 53) - 1).contains(&id) {
+        if !(1..=MAX_WEB_ID).contains(&id) {
+            return None;
+        }
+        // The verified bridge negotiates this version and is the only source
+        // of a DOM acknowledgement. A packet is never a new focus request,
+        // even if its id or acknowledgement fields are malformed.
+        if msg.get("domAckAttempt").is_some() || msg.get("domAccepted").is_some() {
+            if let (Some(attempt), Some(accepted), None) = (
+                msg.get("domAckAttempt").and_then(Value::as_u64),
+                msg.get("domAccepted").and_then(Value::as_bool),
+                msg.get("cancel"),
+            ) {
+                self.dom_ack(id, attempt, accepted, Instant::now());
+            }
             return None;
         }
         if msg.get("cancel") == Some(&Value::Bool(true)) {
@@ -325,8 +375,25 @@ impl WebInput {
         if !self.open(self.generation.checked_add(1)?, msg) {
             return Some(serde_json::json!({"id": id, "cancel": true}));
         }
-        self.draft.as_mut()?.web_id = Some(id);
+        let draft = self.draft.as_deref_mut()?;
+        draft.web_id = Some(id);
+        draft.dom_ack_capable = msg.get("domAckVersion").and_then(Value::as_u64) == Some(1);
         None
+    }
+
+    fn dom_ack(&mut self, id: u64, attempt: u64, applied: bool, at: Instant) {
+        let Some(draft) = self.draft.as_deref_mut() else { return; };
+        if draft.web_id != Some(id)
+            || draft.awaiting_dom_ack.as_ref().is_none_or(|pending|
+                pending.attempt != attempt || at >= pending.deadline || at >= draft.expires)
+        {
+            return;
+        }
+        if applied {
+            self.cancel();
+        } else {
+            draft.reject_dom_attempt();
+        }
     }
 
     /// Send the returned object once via `action: "input"` on this view.
@@ -347,6 +414,14 @@ impl WebInput {
         if let Some(done) = self.frame(ui, screen, s, t, now, keys, Some(generation), physical) {
             if done.focus != generation {
                 return Some(serde_json::json!({"id": id, "cancel": true}));
+            }
+            if let Some(attempt) = done.dom_attempt {
+                // Do not send Enter while writing or awaiting proof. The
+                // bridge must hold this exact owner until its DOM readback.
+                return Some(serde_json::json!({
+                    "id": id, "value": &done.value, "caret": done.caret,
+                    "domAckAttempt": attempt, "submit": false,
+                }));
             }
             return Some(serde_json::json!({"id": id, "value": &done.value, "caret": done.caret}));
         }
@@ -384,14 +459,23 @@ impl WebInput {
         if focus != Some(self.generation) || at >= self.draft.as_ref()?.expires {
             self.cancel();
         }
-        self.draft.as_deref_mut()
+        let draft = self.draft.as_deref_mut()?;
+        if draft.awaiting_dom_ack.as_ref().is_some_and(|pending| at >= pending.deadline) {
+            draft.reject_dom_attempt();
+        }
+        Some(draft)
     }
 
     fn apply(&mut self, focus: Option<u64>, actions: &[OverlayAction], at: Instant) -> Option<WebCommit> {
         use OverlayAction::*;
+        let generation = self.generation;
+        let next_dom_attempt = self.last_dom_attempt.checked_add(1).filter(|id| *id <= MAX_WEB_ID);
         let draft = self.current(focus, at)?;
         if actions.iter().any(|a| matches!(a, Hide | Escape)) {
             self.cancel();
+            return None;
+        }
+        if draft.awaiting_dom_ack.is_some() {
             return None;
         }
         // A candidate is emitted as a run of Char actions. Keep it intact
@@ -405,7 +489,7 @@ impl WebInput {
                 })
                 .collect();
             if !word.is_empty() {
-                draft.replace(&word);
+                draft.replace_composed(&word);
                 draft.osk.shift = false;
             }
             return None;
@@ -417,14 +501,27 @@ impl WebInput {
                 if draft.too_long || draft.osk.composing() {
                     return None;
                 }
-                let mut draft = self.draft.take()?;
                 let end = osk::char_to_byte(&draft.value, draft.osk.caret);
                 let caret = draft.value[..end].encode_utf16().count();
+                if draft.needs_dom_ack && draft.web_id.is_some() {
+                    // Old bridges have no proof of a successful compound write.
+                    // A failure leaves the exact editable value and selection.
+                    let Some(attempt) = next_dom_attempt.filter(|_| draft.dom_ack_capable && !draft.secret) else {
+                        draft.reject_dom_attempt();
+                        return None;
+                    };
+                    let value = draft.value.clone();
+                    draft.awaiting_dom_ack = Some(AwaitingDomAck { attempt, deadline: at + DOM_ACK_TIMEOUT });
+                    self.last_dom_attempt = attempt;
+                    return Some(WebCommit { focus: generation, value, caret, dom_attempt: Some(attempt), secret: false });
+                }
+                let mut draft = self.draft.take()?;
                 let value = std::mem::take(&mut draft.value);
                 return Some(WebCommit {
-                    focus: self.generation,
+                    focus: generation,
                     caret,
                     value,
+                    dom_attempt: None,
                     secret: draft.secret,
                 });
             }
@@ -460,7 +557,7 @@ impl WebInput {
         let mut active = !keys.is_empty();
         for press in keys.drain(..) {
             if matches!(press, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
-                drain_web_physical_events(ui.ctx());
+                osk::drain_closed_draft_edges(ui.ctx());
                 self.cancel();
                 ui.ctx().request_repaint();
                 return None;
@@ -468,7 +565,7 @@ impl WebInput {
             input.handle_press(press, false);
         }
         if !screen.is_finite() || !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
-            drain_web_physical_events(ui.ctx());
+            osk::drain_closed_draft_edges(ui.ctx());
             self.cancel();
             ui.ctx().request_repaint();
             return None;
@@ -479,49 +576,27 @@ impl WebInput {
         if fresh {
             input = OskInput::default();
         }
+        let waiting_for_dom = draft.awaiting_dom_ack.is_some();
         let raw = collect_raw_web_keys(ui.ctx());
+        let from_ime = raw.iter().any(|event| matches!(event, RawWebKey::ImeCommit(_)));
         let plan = plan_physical_web_frame(
             &raw,
             fresh,
-            physical && !input.back && ui.is_enabled(),
+            physical && !waiting_for_dom && !input.back && ui.is_enabled(),
             draft.secret,
             draft.physical_preedit,
         );
         draft.physical_preedit = plan.preedit_active;
         if plan.cancel {
-            drain_web_physical_events(ui.ctx());
+            osk::drain_closed_draft_edges(ui.ctx());
             self.cancel();
             ui.ctx().request_repaint();
             return None;
         }
         let physical_changed = !plan.edits.is_empty();
-        for edit in plan.edits {
-            match edit {
-                DirectEdit::InsertText(text) => {
-                    draft.osk.retire_for_physical_text();
-                    draft.replace(&text);
-                }
-                DirectEdit::Backspace => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::Backspace);
-                }
-                DirectEdit::ForwardDelete => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::ForwardDelete);
-                }
-                DirectEdit::Home => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::Home);
-                }
-                DirectEdit::End => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::End);
-                }
-                DirectEdit::SelectAll => {
-                    draft.osk.retire_for_physical_text();
-                    draft.edit(OverlayAction::SelectAll);
-                }
-            }
+        let physical_owner = physical_changed || plan.preedit_active || waiting_for_dom;
+        if physical_owner {
+            draft.osk.reserve_physical_draft_frame(ui.ctx());
         }
         let composing_before_draw = draft.osk.composing();
         // Keep physical Key::Enter ONLY when Pinyin composition is active and an
@@ -542,6 +617,42 @@ impl WebInput {
         let input = web_shortcuts(input, composing_before_draw);
         let navigating = input.dir.is_some() || input.lt || input.l3;
         let mut actions = draft.draw(ui, screen, s, t, now, input);
+        // Draw first, so an actual Cancel release can outrank the proposed
+        // physical edit. No other overlay operation may share its frame.
+        if physical_owner && draft.osk.physical_draft_frame(ui.ctx()) && actions.is_empty() {
+            for edit in plan.edits {
+                match edit {
+                    DirectEdit::InsertText(text) => {
+                        draft.osk.retire_for_physical_text();
+                        if from_ime {
+                            draft.replace_composed(&text);
+                        } else {
+                            draft.replace(&text);
+                        }
+                    }
+                    DirectEdit::Backspace => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::Backspace);
+                    }
+                    DirectEdit::ForwardDelete => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::ForwardDelete);
+                    }
+                    DirectEdit::Home => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::Home);
+                    }
+                    DirectEdit::End => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::End);
+                    }
+                    DirectEdit::SelectAll => {
+                        draft.osk.retire_for_physical_text();
+                        draft.edit(OverlayAction::SelectAll);
+                    }
+                }
+            }
+        }
         // A shoulder shortcut and a tap on Done can both emit actions.
         // Deliver only an isolated confirmation, never a mixed edit.
         if plan.inhibit_submit || navigating || actions.len() > 1 {
@@ -555,6 +666,9 @@ impl WebInput {
             draft.expires = at + IDLE_TIMEOUT;
         }
         let result = self.apply(focus, &actions, Instant::now());
+        if !self.is_open() {
+            osk::drain_closed_draft_edges(ui.ctx());
+        }
         if let Some(draft) = &mut self.draft
             && draft.too_long
         {
@@ -563,34 +677,12 @@ impl WebInput {
         if physical_changed || !actions.is_empty() || !self.is_open() {
             ui.ctx().request_repaint();
         } else if let Some(draft) = &self.draft {
-            ui.ctx().request_repaint_after(draft.expires.saturating_duration_since(Instant::now()));
+            let deadline = draft.awaiting_dom_ack.as_ref()
+                .map_or(draft.expires, |pending| draft.expires.min(pending.deadline));
+            ui.ctx().request_repaint_after(deadline.saturating_duration_since(Instant::now()));
         }
         result
     }
-}
-
-fn drain_web_physical_events(ctx: &egui::Context) {
-    ctx.input_mut(|i| {
-        i.events.retain(|e| {
-            !matches!(
-                e,
-                egui::Event::Text(_)
-                    | egui::Event::Ime(_)
-                    | egui::Event::Paste(_)
-                    | egui::Event::Copy
-                    | egui::Event::Cut
-                    | egui::Event::Key {
-                        key: egui::Key::Enter
-                            | egui::Key::Escape
-                            | egui::Key::Backspace
-                            | egui::Key::Delete
-                            | egui::Key::Home
-                            | egui::Key::End,
-                        ..
-                    }
-            )
-        });
-    });
 }
 
 fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
@@ -829,6 +921,62 @@ mod tests {
     }
 
     #[test]
+    fn w12_web_composite_waits_for_correlated_dom_ack_and_preserves_failed_draft() {
+        let mut editor = WebInput::default();
+        let at = Instant::now();
+        let original = json!({"type":"keyboard","id":71,"secret":false,"value":"x"});
+        assert!(editor.message(&original).is_none());
+        assert!(editor.apply(Some(1), &[Char('👩'), Char('\u{200d}'), Char('💻')], at).is_none());
+        assert!(editor.apply(Some(1), &[Submit], at).is_none());
+        assert_eq!(editor.draft.as_ref().unwrap().value, "x👩‍💻");
+        assert!(editor.draft.as_ref().unwrap().dom_rejected);
+
+        let mut capable = original;
+        capable["id"] = json!(72);
+        capable["domAckVersion"] = json!(1);
+        assert!(editor.message(&capable).is_none());
+        assert!(editor.apply(Some(2), &[Char('👩'), Char('\u{200d}'), Char('💻')], at).is_none());
+        let first = editor.apply(Some(2), &[Submit], at).unwrap();
+        assert_eq!((first.value.as_str(), first.caret), ("x👩‍💻", 6));
+        let attempt = first.dom_attempt.unwrap();
+        assert!(editor.is_open());
+        assert!(editor.apply(Some(2), &[Char('!'), Submit], at).is_none());
+        editor.dom_ack(71, attempt, true, at);
+        editor.dom_ack(72, attempt + 1, true, at);
+        assert!(editor.is_open());
+        editor.dom_ack(72, attempt, false, at);
+        assert_eq!(editor.draft.as_ref().unwrap().value, "x👩‍💻");
+        assert!(editor.apply(Some(2), &[Char('!')], at).is_none());
+        let second = editor.apply(Some(2), &[Submit], at).unwrap();
+        let next_attempt = second.dom_attempt.unwrap();
+        assert_ne!(next_attempt, attempt);
+        editor.dom_ack(72, attempt, true, at);
+        assert!(editor.is_open());
+        assert!(editor.message(&json!({
+            "type":"keyboard","id":72,"domAckAttempt":next_attempt,"domAccepted":true
+        })).is_none());
+        assert!(!editor.is_open());
+        assert!(editor.apply(Some(2), &[Submit], at).is_none());
+    }
+
+    #[test]
+    fn w12_web_missing_receipt_timeout_never_replays_or_drops_value() {
+        let mut editor = WebInput::default();
+        assert!(editor.message(&json!({
+            "type":"keyboard","id":73,"secret":false,"value":"","domAckVersion":1
+        })).is_none());
+        let at = Instant::now();
+        assert!(editor.apply(Some(1), &[Char('甲'), Char('乙')], at).is_none());
+        let commit = editor.apply(Some(1), &[Submit], at).unwrap();
+        let late = at + DOM_ACK_TIMEOUT;
+        editor.dom_ack(73, commit.dom_attempt.unwrap(), true, late);
+        assert!(editor.apply(Some(1), &[], late).is_none());
+        let draft = editor.draft.as_ref().unwrap();
+        assert_eq!(draft.value, "甲乙");
+        assert!(draft.dom_rejected && draft.awaiting_dom_ack.is_none());
+    }
+
+    #[test]
     fn utf16_selection_limits_and_explicit_empty_commit() {
         let mut editor = WebInput::default();
         let mut msg = request();
@@ -892,6 +1040,21 @@ mod tests {
             assert!(!editor.open(id, &request()));
             assert!(editor.apply(Some(id), &[Submit], at).is_none());
         }
+    }
+
+    #[test]
+    fn w12_physical_edit_does_not_share_frame_with_overlay_pad_or_done() {
+        let mut pad = Pad::default();
+        assert!(pad.editor.open(1, &json!({"type":"keyboard","secret":false,"value":""})));
+        assert!(pad.frame(&[], true).is_none());
+        assert!(pad.frame_with_events(
+            &[Press::Y, Press::Rt],
+            true,
+            vec![egui::Event::Text("a".into())],
+        ).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().value, "a");
+        let done = pad.frame(&[Press::Rt], true).expect("separate submit");
+        assert_eq!(done.value, "a");
     }
 
     // Drive real OSK hit testing with synthetic D-pad presses, no hardware.
@@ -1316,7 +1479,7 @@ mod tests {
         assert!(!editor.is_open());
 
         // 2. Chinese Pinyin (`ceshi` -> 测试) + Done/RT submit without premature submission.
-        let zh_search = json!({"type":"keyboard","id":42,"secret":false,"inputType":"search","value":"","selectionStart":0,"selectionEnd":0});
+        let zh_search = json!({"type":"keyboard","id":42,"secret":false,"inputType":"search","value":"","selectionStart":0,"selectionEnd":0,"domAckVersion":1});
         assert!(editor.message(&zh_search).is_none() && editor.is_open());
         editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
         assert_eq!(run(&mut editor, &[], vec![]), None);
@@ -1333,8 +1496,12 @@ mod tests {
         // Next Enter/Done commits "测试" cleanly.
         assert_eq!(
             run(&mut editor, &[], vec![enter_edge(), enter_up()]),
-            Some(json!({"id": 42, "value": "测试", "caret": 2}))
+            Some(json!({"id": 42, "value": "测试", "caret": 2, "domAckAttempt":1, "submit":false}))
         );
+        assert!(editor.is_open());
+        assert!(editor.message(&json!({
+            "type":"keyboard","id":42,"domAckAttempt":1,"domAccepted":true
+        })).is_none());
         assert!(!editor.is_open());
 
         // 3. B cancels immediately even during uncommitted Pinyin preedit.

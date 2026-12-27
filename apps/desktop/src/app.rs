@@ -3235,6 +3235,15 @@ impl SteamApp {
                 armada_power::queue_game_power_transition(target_app);
             }
         }
+        // The AppID may stay unchanged across a fresh launch; observe every real State.
+        #[cfg(target_os = "linux")]
+        if !self.demo && client::store::preview_root().is_none()
+            && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
+        {
+            crate::bigpicture::system::armada_power::observe_tuning_context(
+                self.state.steam_id, self.state.playing, self.state.playing_revision,
+            );
+        }
     }
 
     pub(crate) fn on_user_input_activity(&mut self) {
@@ -3469,15 +3478,38 @@ impl SteamApp {
         }
     }
 
+    pub(crate) fn native_critical_battery_remaining(&self) -> Option<u8> {
+        // The existing guard is the sole countdown owner. Do not invent a
+        // second duration from a displayed percent or stale layer memory.
+        self.critical_battery_banner_secs?;
+        self.battery_guard.countdown_remaining_secs(std::time::Instant::now())
+    }
+
+    pub(crate) fn cancel_critical_battery_countdown(&mut self) -> bool {
+        if self.critical_battery_banner_secs.is_some() && self.battery_guard.cancel_countdown() {
+            self.critical_battery_banner_secs = None;
+            true
+        } else {
+            false
+        }
+    }
+
     fn critical_battery_banner(&mut self, ctx: &egui::Context) {
-        let Some(secs) = self.critical_battery_banner_secs else {
-            return;
-        };
-        let t = self.prefs.theme.clone();
+        let Some(secs) = self.critical_battery_banner_secs else { return; };
+        let (cancel, _) = Self::paint_critical_battery_banner(ctx, &self.prefs.theme, secs, true);
+        if cancel { self.cancel_critical_battery_countdown(); }
+    }
+
+    // ROOT and Odin's actual Wayland layer use the same banner. A passive
+    // feedback layer paints only the current guard value, never accepts input.
+    pub(crate) fn paint_critical_battery_banner(
+        ctx: &egui::Context, t: &ui::Theme, secs: u8, interactive: bool,
+    ) -> (bool, Option<egui::Rect>) {
         let mut cancel = false;
-        egui::Area::new(egui::Id::unique("critical-battery-sleep-banner"))
+        let painted = egui::Area::new(egui::Id::unique("critical-battery-sleep-banner"))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 96.0))
             .order(egui::Order::Foreground)
+            .interactable(interactive)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(t.raised)
@@ -3491,35 +3523,25 @@ impl SteamApp {
                                 format!(
                                     "{}  {}",
                                     ui::icons::WARNING,
-                                    i18n::t!(
-                                        "Critical battery — sleeping in {secs}s",
-                                        secs = secs
-                                    )
+                                    i18n::t!("Critical battery — sleeping in {secs}s", secs = secs)
                                 ),
                                 14.0,
                                 t.text,
                             ));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui::widgets::button(
-                                    ui,
-                                    &t,
-                                    None,
-                                    i18n::t!("Cancel"),
-                                    ui::widgets::Kind::Secondary,
-                                    ui::widgets::Size::Sm,
-                                )
-                                .clicked()
-                                {
-                                    cancel = true;
-                                }
-                            });
+                            if interactive {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui::widgets::button(
+                                        ui, t, None, i18n::t!("Cancel"),
+                                        ui::widgets::Kind::Secondary, ui::widgets::Size::Sm,
+                                    ).clicked() { cancel = true; }
+                                });
+                            }
                         });
-                        ui.label(i18n::t!("Press A, B or Esc to cancel sleep"));
+                        if interactive { ui.label(i18n::t!("Press A, B or Esc to cancel sleep")); }
                     });
             });
-        if cancel && self.battery_guard.cancel_countdown() {
-            self.critical_battery_banner_secs = None;
-        }
+        let rect = painted.response.rect.intersect(ctx.content_rect());
+        (cancel && interactive, (rect.is_finite() && rect.is_positive()).then_some(rect))
     }
 
     pub(crate) fn record_web_failure(&mut self, raw: &str, fallback_to_library: bool) {

@@ -127,12 +127,19 @@ fn frame_with_decoder(
     let state = if let Some(state) = state {
         state
     } else {
-        let Ok(permit) = workers.try_acquire() else {
-            if let Some(previous) = previous {
-                c.0.push_back(previous);
-            }
+        let permit = workers.try_acquire();
+        if permit.is_err() {
+            // A saturated playback upgrade is transient, not a cached miss. Keep the exact
+            // same-key poster, retry after capacity returns and never mark it upgraded here.
+            let poster = previous.as_ref().filter(|_| keep_poster_on_failed_upgrade)
+                .map(|e| e.state.clone());
+            if let Some(previous) = previous { c.0.push_back(previous); }
+            drop(c);
+            ctx.request_repaint_after(Duration::from_millis(50));
+            if let Some(state) = poster { return render_state(ctx, &state, elapsed, false); }
             return Err(());
-        };
+        }
+        let permit = permit.map_err(|_| ())?;
         // Carry the last ready texture forward without sharing the old job's
         // result cell. A timed-out job must not publish over its replacement.
         let prior = previous
@@ -178,6 +185,11 @@ fn frame_with_decoder(
         entry
     };
     drop(c);
+    render_state(ctx, &state, elapsed, animate)
+}
+
+fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, elapsed: f64, animate: bool)
+    -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let mut slot = state.lock().map_err(|_| ())?;
     let State::Ready(result) = &mut *slot else {
         return Err(());
@@ -644,6 +656,15 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        // A busy worker pool is not a failed decode. Keep the actual poster
+        // resident, and leave playback eligible for the next frame after release.
+        let lock = POOL.try_acquire_many(POOL.available_permits() as u32).unwrap();
+        let (shown, waiting) = frame_with_decoder(&ctx, key(), 0.15, true, &POOL, spawn, decode_poster)
+            .unwrap().unwrap();
+        assert_eq!(shown, "fixture:poster");
+        assert_eq!(poster.id(), waiting.id());
+        assert!(work.borrow().is_none());
+        drop(lock);
         let fail = |_: &Key, _: bool, _: &dyn Fn() -> bool| None;
         let (_, upgrading) = frame_with_decoder(&ctx, key(), 0.15, true, &POOL, spawn, fail)
             .unwrap()
