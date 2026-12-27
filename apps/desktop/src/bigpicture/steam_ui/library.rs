@@ -4405,6 +4405,46 @@ enum W08ShortcutIntent {
     Cancel,
 }
 
+/// Re-resolve a drawer opener to one current, owner-scoped stable key.
+fn w11_shortcut_cover_target(items: &[LibraryShortcutItem], view: W08View) -> Option<&LibraryShortcutItem> {
+    let opener = view.shortcut_opener?;
+    if view.owner == 0 || view.tab != LibraryTab::NonSteam {
+        return None;
+    }
+    let mut matches = items.iter().filter(|item| item.owner == view.owner && item.focus_id == opener);
+    let item = matches.next()?;
+    if matches.next().is_some() || item.needs_import || item.stop.is_some() {
+        return None;
+    }
+    Some(item)
+}
+
+#[cfg(test)]
+#[test]
+fn w11_drawer_cover_target_rejects_stale_foreign_or_duplicate_key() {
+    let key = Id::unique(("w11-cover-stable", 7_u64));
+    let view = W08View {
+        owner: 7, frame: 1, tab: LibraryTab::NonSteam, ready: true,
+        shortcut_scope: ShortcutScope::All, shortcut_alphabetical: false,
+        shortcut_opener: Some(key),
+    };
+    let row = LibraryShortcutItem {
+        owner: 7, needs_import: false, index: 4, focus_id: key, name: "fixture".into(),
+        cover_path: None, has_custom_cover: false, stop: None,
+    };
+    assert_eq!(w11_shortcut_cover_target(std::slice::from_ref(&row), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
+    let reordered = LibraryShortcutItem { index: 19, ..row.clone() };
+    assert_eq!(w11_shortcut_cover_target(std::slice::from_ref(&reordered), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
+    assert!(w11_shortcut_cover_target(&[row.clone(), reordered], view).is_none());
+    let foreign = LibraryShortcutItem { owner: 8, ..row.clone() };
+    assert!(w11_shortcut_cover_target(&[foreign], view).is_none());
+    let import = LibraryShortcutItem { needs_import: true, ..row.clone() };
+    assert!(w11_shortcut_cover_target(&[import], view).is_none());
+    assert!(w11_shortcut_cover_target(std::slice::from_ref(&row), W08View { owner: 8, ..view }).is_none());
+    assert!(w11_shortcut_cover_target(std::slice::from_ref(&row), W08View { shortcut_opener: None, ..view }).is_none());
+    assert!(w11_shortcut_cover_target(std::slice::from_ref(&row), W08View { tab: LibraryTab::AllGames, ..view }).is_none());
+}
+
 fn draw_w08_nonsteam(
     state: &mut LibraryFilterDrawerState,
     ui: &mut Ui,
@@ -4437,13 +4477,11 @@ fn draw_w08_nonsteam(
             ];
             // Re-resolve the opening shortcut by its current account-scoped ID.
             // Discovery/changed owner/deleted row never borrows someone else's actions.
-            if let Some(item) = model.shortcuts.iter().find(|s| Some(s.focus_id) == view.shortcut_opener)
-                && !item.needs_import && item.stop.is_none()
-            {
+            if let Some(item) = w11_shortcut_cover_target(&model.shortcuts, view) {
                 let label = if item.has_custom_cover { t!("Change cover") } else { t!("Custom cover") };
-                rows.insert(0, (label, false, Host(LibraryAction::SetShortcutCover(item.index))));
+                rows.insert(0, (label, false, Host(LibraryAction::SetShortcutCover { owner: item.owner, key: item.focus_id })));
                 if item.has_custom_cover {
-                    rows.insert(1, (t!("Clear"), false, Host(LibraryAction::ClearShortcutCover(item.index))));
+                    rows.insert(1, (t!("Clear"), false, Host(LibraryAction::ClearShortcutCover { owner: item.owner, key: item.focus_id })));
                 }
             }
             (t!("Options"), rows)

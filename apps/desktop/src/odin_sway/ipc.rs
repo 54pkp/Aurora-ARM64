@@ -260,9 +260,14 @@ pub(super) async fn recording_candidate_connection(path: &str, sway: u32) -> Res
     connect_verified_socket(path, sway, "recording observation").await
 }
 
-pub(super) async fn recording_candidate_snapshot(s: &mut UnixStream) -> Result<(Value, Value, Value)> {
+pub(super) async fn recording_candidate_snapshot(s: &mut UnixStream) -> std::result::Result<(Value, Value, Value), String> {
     const GET_SEATS: u32 = 101;
-    Ok((window_tree(s).await?, outputs(s).await?, request(s, GET_SEATS, "").await?))
+    // Keep each IPC error local to its completed await; the observation is
+    // spawned on a Send task and failure must remain no candidate.
+    let tree = window_tree(s).await.map_err(|e| e.to_string())?;
+    let output = outputs(s).await.map_err(|e| e.to_string())?;
+    let seats = request(s, GET_SEATS, "").await.map_err(|e| e.to_string())?;
+    Ok((tree, output, seats))
 }
 
 /// Runtime-valid Sway IPC command preventing Wine/Proton popups or layer-shell
