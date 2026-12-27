@@ -1145,7 +1145,10 @@ impl Editor {
             }
         }
         self.fallback_opened_at = None;
-        let learn_emoji = !self.is_password() && self.status != Status::Protected;
+        // A virtual-keyboard fallback cannot classify the actual game field.
+        // Only an active Wayland text owner or a known Steamworks modal may learn.
+        let learn_emoji = !self.is_password() && self.status != Status::Protected
+            && (self.status == Status::Active || self.is_steamworks_modal());
         self.osk.set_emoji_learning(learn_emoji);
         self.osk.sync_target(Id::unique("odin-native-draft"), &self.draft);
         if self.exercise.is_some()
