@@ -870,6 +870,10 @@ async fn run_drm_attempt(
         .env_remove("WLR_BACKENDS")
         .env_remove(COMPOSITOR_ENV)
         .env_remove(MENU_CONTROLLER_ENV);
+    // Native HDR apply/restore receipts use INFO, not debug.
+    if settings.native_hdr.is_some() {
+        cmd.arg("-V");
+    }
     apply_native_hdr_env(&mut cmd, settings.native_hdr, false);
     apply_titleless_stacks(&mut cmd, settings);
     // A private Sway extension, never a protocol offered by the desktop.
