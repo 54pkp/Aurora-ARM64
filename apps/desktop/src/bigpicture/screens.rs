@@ -130,6 +130,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Broadcasts(owner, watch) => broadcasts::page(bp, ui, f, top, owner, watch),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::CommunityNews(owner, view) => community_news::page(bp, ui, f, top, owner, view),
+        Page::Embedded(page, arg) if page == super::shortcuts::DETAIL_ROUTE => super::shortcuts::shortcut_detail_page(bp, ui, f, top, arg.as_deref()),
         Page::Embedded(page, arg) => embedded(bp, ui, f, &page, arg.as_deref()),
         Page::Video(id, i) => video_page(bp, ui, f, id, i),
         Page::Install(id) => install_page(bp, ui, f, top, id),
@@ -2185,6 +2186,7 @@ fn build_home_model(
                 HomeNewsCard {
                     app_id,
                     post_index,
+                    gid: e.gid,
                     title: e.title,
                     summary: e.summary,
                     source_meta,
@@ -2392,6 +2394,7 @@ fn build_home_model(
 
 fn apply_home_action(
     bp: &mut BigPicture,
+    ui: &Ui,
     f: &mut Frame,
     action: super::steam_ui::home::HomeAction,
 ) {
@@ -2413,7 +2416,7 @@ fn apply_home_action(
                 super::nav_sound::play_with_policy(super::nav_sound::Cue::TabSwitch, policy);
             }
         }
-        HomeAction::OpenNews(id, idx) => bp.open(Page::News(id, idx), f.now),
+        HomeAction::OpenNews(id, idx) => open_news_from_intent(bp, ui, f, id, idx, news_intent_id()),
         HomeAction::OpenFriend(sid) => bp.open(Page::Friend(sid), f.now),
         HomeAction::OpenStoreApp(id) => bp.open(Page::StoreApp(id), f.now),
         HomeAction::OpenDiscoveryQueue => open_home_discovery_queue(bp, f.now),
@@ -2495,7 +2498,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref());
         if let Some(act) = action {
-            apply_home_action(bp, f, act);
+            apply_home_action(bp, ui, f, act);
         }
         return height;
     }
@@ -2762,13 +2765,117 @@ fn whats_new(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, first
                 bp.bg_want = Some(*id);
             }
             if hit.activated {
-                bp.open(Page::News(*id, *idx), f.now);
+                open_news_bound(bp, ui, f, *id, *idx, &e.gid);
             }
         }
     }
     *y += 90.0 * s;
 }
 
+
+#[derive(Clone, PartialEq, Eq)]
+struct NewsScope {
+    owner: u64,
+    country: String,
+    language: &'static str,
+    online: bool,
+    session: Option<u64>,
+}
+
+fn news_scope(f: &Frame) -> Option<NewsScope> {
+    if f.app.demo { return None; }
+    let state = &f.app.state;
+    Some(NewsScope {
+        owner: super::identity::viewer(state)?,
+        country: state.country.clone(),
+        language: i18n::language().steam_name(),
+        online: state.online(),
+        session: crate::offline_ui::session_owner(state),
+    })
+}
+
+#[derive(Clone)]
+struct NewsVisit {
+    scope: NewsScope,
+    app: AppId,
+    index: usize,
+    gid: String,
+}
+
+#[derive(Clone)]
+struct NewsIntent {
+    frame: u64,
+    app: AppId,
+    entries: Vec<(usize, String)>,
+}
+
+fn news_intent_id() -> Id { Id::unique("bp-news-card-intent") }
+fn detail_news_intent_id() -> Id { Id::unique("bp-detail-news-intent") }
+fn news_visit_id() -> Id { Id::unique("bp-news-visit") }
+
+pub(super) fn record_home_news_intent(ctx: &egui::Context, app: AppId, index: usize, gid: &str) {
+    ctx.data_mut(|d| d.insert_temp(news_intent_id(), NewsIntent {
+        frame: ctx.cumulative_frame_nr(), app, entries: vec![(index, gid.to_owned())],
+    }));
+}
+
+fn unique_news_gid(entries: &[(usize, String)], index: usize) -> Option<&str> {
+    let mut matches = entries.iter().filter(|(i, gid)| *i == index && !gid.trim().is_empty());
+    let (_, gid) = matches.next()?;
+    matches.next().is_none().then_some(gid.as_str())
+}
+
+fn open_news_bound(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, index: usize, gid: &str) {
+    let Some(scope) = news_scope(f) else { return };
+    if !ui.is_enabled() || gid.trim().is_empty() || app == 0 { return; }
+    let visit = NewsVisit { scope, app, index, gid: gid.to_owned() };
+    ui.ctx().data_mut(|d| d.insert_temp(news_visit_id(), visit));
+    bp.open(Page::News(app, index), f.now);
+}
+
+fn open_news_from_intent(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, index: usize, source: Id) {
+    let intent = ui.ctx().data_mut(|d| {
+        let value = d.get_temp::<NewsIntent>(source);
+        d.remove::<NewsIntent>(source);
+        value
+    });
+    if let Some(intent) = intent.filter(|i| i.app == app && i.frame == ui.ctx().cumulative_frame_nr())
+        && let Some(gid) = unique_news_gid(&intent.entries, index)
+    {
+        open_news_bound(bp, ui, f, app, index, gid);
+    }
+}
+
+fn select_news_event(posts: Vec<(AppId, usize, store::events::GameEvent)>, app: AppId, gid: &str)
+    -> Option<store::events::GameEvent>
+{
+    if gid.trim().is_empty() { return None; }
+    let mut matches = posts.into_iter().filter(|(id, _, e)| *id == app && e.gid == gid);
+    let (_, _, event) = matches.next()?;
+    matches.next().is_none().then_some(event)
+}
+
+fn news_image(ui: &Ui, f: &Frame, left: f32, y: f32, width: f32, url: &str, steam_skin: bool) -> f32 {
+    let s = f.s;
+    let img_r = Rect::from_min_size(pos2(left, y), vec2(width, (width * 0.42).min(360.0 * s)));
+    let radius = paint::radius(if steam_skin { 4.0 * s } else { 14.0 * s });
+    if !w::paint_cover(ui, img_r, url, radius) {
+        paint::skeleton(ui, &f.t, img_r, radius);
+    }
+    if steam_skin {
+        ui.painter().rect_stroke(img_r, radius, egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+    }
+    img_r.bottom() + 26.0 * s
+}
+
+#[test]
+fn news_intent_never_accepts_empty_or_ambiguous_ordinal() {
+    let entries = vec![(4, "gid-b".into()), (2, "gid-a".into())];
+    assert_eq!(unique_news_gid(&entries, 2), Some("gid-a"));
+    assert_eq!(unique_news_gid(&entries, 0), None);
+    assert_eq!(unique_news_gid(&[(0, "".into())], 0), None);
+    assert_eq!(unique_news_gid(&[(0, "x".into()), (0, "y".into())], 0), None);
+}
 /// Inline What's New article reader (scrolls with up/down or right stick).
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
@@ -2776,13 +2883,20 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let width = (f.view.width() - 2.0 * f.pad).min(1100.0 * s);
     let mut y = top + 20.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
-    bp.bg_want = Some(id);
-
-    let (posts, _) = with_library(f.app, f.actions, |lib, _| lib.whats_new_posts(&[id])).unwrap_or_default();
-    let Some((_, _, event)) = posts.into_iter().find(|(app, idx, _)| *app == id && *idx == index) else {
+    let visit = ui.ctx().data(|d| d.get_temp::<NewsVisit>(news_visit_id()));
+    let Some(visit) = visit.filter(|visit|
+        visit.app == id && visit.index == index && news_scope(f).as_ref() == Some(&visit.scope))
+    else {
+        ui.ctx().data_mut(|d| d.remove::<NewsVisit>(news_visit_id()));
         empty(bp, ui, f, y, icons::NOTE, t!("Article unavailable"), "", None);
         return 420.0 * s;
     };
+    let (posts, loading) = with_library(f.app, f.actions, |lib, _| lib.detail_news_posts(id)).unwrap_or_default();
+    let Some(event) = select_news_event(posts, id, &visit.gid) else {
+        empty(bp, ui, f, y, icons::NOTE, if loading { t!("Loading…") } else { t!("Article unavailable") }, "", None);
+        return 420.0 * s;
+    };
+    bp.bg_want = Some(id);
 
     let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
     let (r, open_hit) = button(bp, ui, f, Id::unique(("bp-news-open-game", id)), pos2(left, y), 0.0, Some(icons::CONTROLLER), &game_name, Kind::Secondary, None);
@@ -2799,16 +2913,9 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     p.text(pos2(left, y), Align2::LEFT_TOP, ui::date(event.time), w::font_medium(19.0 * s), f.t.text_dim);
     y += 38.0 * s;
 
-    if let Some(url) = event.header.as_deref().or(event.capsule.as_deref()) {
-        let img_h = (width * 0.42).min(360.0 * s);
-        let img_r = Rect::from_min_size(pos2(left, y), vec2(width, img_h));
-        let img_rad = paint::radius(if steam_skin { 4.0 * s } else { 14.0 * s });
-        if w::paint_cover(ui, img_r, url, img_rad) {
-            if steam_skin {
-                p.rect_stroke(img_r, img_rad, egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
-            }
-            y = img_r.bottom() + 26.0 * s;
-        }
+    if let Some(url) = event.header.as_deref().and_then(store::html::valid_http_url)
+        .or_else(|| event.capsule.as_deref().and_then(store::html::valid_http_url)) {
+        y = news_image(ui, f, left, y, width, &url, steam_skin);
     }
 
     if event.body.is_empty() && !event.summary.is_empty() {
@@ -2836,7 +2943,12 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                         y = r.bottom() + 10.0 * s;
                     }
                 }
-                store::html::Block::Image(_) | store::html::Block::Video(_) => {}
+                store::html::Block::Image(url) => {
+                    if let Some(url) = store::html::valid_http_url(url) {
+                        y = news_image(ui, f, left, y, width, &url, steam_skin);
+                    }
+                }
+                store::html::Block::Video(_) => {}
             }
         }
     }
@@ -3753,7 +3865,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     if imported.is_some() && active_tab == LibraryTab::NonSteam {
         let rows = shortcut_rows;
         shortcuts = rows.into_iter().enumerate().map(|(index,row)| LibraryShortcutItem {
-            index, needs_import: false, focus_id: row.key, name: row.name,
+            index, owner: super::identity::viewer(&f.app.state).unwrap_or(0), needs_import: false, focus_id: row.key, name: row.name,
             stop: shortcut_stops.iter().find_map(|&(key, stop)| (key == row.key).then_some(stop)),
             has_custom_cover: row.custom_cover.is_some(), cover_path: row.custom_cover,
         }).collect();
@@ -3761,7 +3873,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
         shortcuts.extend(discovered.iter().cloned().enumerate()
             .filter(|(_,(_,name))| query.matches(name))
             .map(|(index,(id,name))| LibraryShortcutItem {
-                index, needs_import: true, focus_id: Id::unique(("bp-lib-vdf",owner,id,index)),
+                index, owner: super::identity::viewer(&f.app.state).unwrap_or(0), needs_import: true, focus_id: Id::unique(("bp-lib-vdf",owner,id,index)),
                 name, has_custom_cover: false, cover_path: None, stop: None,
             }));
     }
@@ -3985,7 +4097,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
         can_manage_local_collections,
         remote_play_notice: (active_tab == LibraryTab::RemotePlay)
             .then(super::remote_play::filter_notice_text),
-        loading_library: f.app.state.apps.is_none()
+        offline_library_empty: !f.app.state.online() && f.app.state.apps.is_none()
+            && active_tab != LibraryTab::Installed && active_tab != LibraryTab::NonSteam,
+        loading_library: f.app.state.online() && f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed
             && active_tab != LibraryTab::NonSteam,
     }
@@ -4154,11 +4268,8 @@ pub(crate) fn apply_library_action(
                 bp.open(Page::DeviceCollections(owner, None), f.now);
             }
         }
-        LibraryAction::LaunchShortcut(idx) => {
-            let (rows, _) = super::shortcuts::matching_rows(bp, f);
-            if let Some(row) = rows.get(idx) {
-                super::shortcuts::launch_shortcut(bp, ui, f, row);
-            }
+        LibraryAction::OpenShortcut { owner, key } => {
+            super::shortcuts::open_shortcut_detail(bp, ui, f, owner, key);
         }
         LibraryAction::StopShortcut { key, owner, launch_id } => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4166,16 +4277,14 @@ pub(crate) fn apply_library_action(
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let _ = (key, owner, launch_id);
         }
-        LibraryAction::SetShortcutCover(idx) => {
-            let (rows, _) = super::shortcuts::matching_rows(bp, f);
-            if let Some(row) = rows.get(idx) {
-                super::shortcuts::open_cover_browser(bp, ui, f, row);
+        LibraryAction::SetShortcutCover { owner, key } => {
+            if let Some(row) = super::shortcuts::scoped_shortcut_row(f, owner, key) {
+                super::shortcuts::open_cover_browser(bp, ui, f, &row);
             }
         }
-        LibraryAction::ClearShortcutCover(idx) => {
-            let (rows, _) = super::shortcuts::matching_rows(bp, f);
-            if let Some(row) = rows.get(idx) {
-                super::shortcuts::clear_shortcut_cover(bp, ui, f, row.key);
+        LibraryAction::ClearShortcutCover { owner, key } => {
+            if super::shortcuts::scoped_shortcut_row(f, owner, key).is_some() {
+                super::shortcuts::clear_shortcut_cover(bp, ui, f, key);
             }
         }
         LibraryAction::OpenImportShortcuts => {
@@ -5119,7 +5228,7 @@ fn format_developer_publisher(details: &store::Details) -> String {
 
 pub(crate) fn build_game_detail_model(
     bp: &mut BigPicture,
-    _ui: &Ui,
+    ui: &Ui,
     f: &mut Frame,
     id: AppId,
 ) -> super::steam_ui::detail::GameDetailModel {
@@ -5370,6 +5479,11 @@ pub(crate) fn build_game_detail_model(
         Vec::new()
     };
 
+    ui.ctx().data_mut(|d| d.insert_temp(detail_news_intent_id(), NewsIntent {
+        frame: ui.ctx().cumulative_frame_nr(), app: id,
+        entries: news_posts.iter().take(8).filter(|(app, _, _)| *app == id)
+            .map(|(_, index, event)| (*index, event.gid.clone())).collect(),
+    }));
     let mut activities: Vec<DetailActivityItem> = ach_activity_highlights;
     activities.extend(news_posts.into_iter().take(8).map(|(_, post_idx, e)| DetailActivityItem {
         title: e.title,
@@ -5510,7 +5624,7 @@ pub(crate) fn apply_game_detail_action(
                 && !f.app.demo;
 
             if shared_job {
-                bp.switch_tab(Tab::Downloads, f.now, true);
+                bp.open(Page::Tab(Tab::Downloads), f.now);
             } else if cancel_launch {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 f.app.client.send(Command::CancelLaunch { app_id: id });
@@ -5524,7 +5638,7 @@ pub(crate) fn apply_game_detail_action(
                 main_act,
                 MainAction::DownloadIssue { .. } | MainAction::Busy { .. } | MainAction::Queued
             ) {
-                bp.switch_tab(Tab::Downloads, f.now, true);
+                bp.open(Page::Tab(Tab::Downloads), f.now);
             } else if main_act == MainAction::StorePage {
                 bp.open(Page::StoreApp(id), f.now);
             } else if main_act == MainAction::Install {
@@ -5652,7 +5766,7 @@ pub(crate) fn apply_game_detail_action(
             }
         }
         GameDetailAction::OpenNewsPost(idx) => {
-            bp.open(Page::News(id, idx), f.now);
+            open_news_from_intent(bp, ui, f, id, idx, detail_news_intent_id());
         }
         GameDetailAction::OpenCommunityHub => {
             if id != 0 {
@@ -6097,7 +6211,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
     if main.activated && (!preparing || cancel_launch) {
         if shared_job {
-            bp.switch_tab(Tab::Downloads, f.now, true);
+            bp.open(Page::Tab(Tab::Downloads), f.now);
             return y - top + 100.0 * s;
         }
         if cancel_launch {
@@ -6108,7 +6222,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         } else if target == GameButton::CurrentGameMenu {
             bp.open_menu(f.now);
         } else if matches!(action, MainAction::DownloadIssue { .. }) {
-            bp.switch_tab(Tab::Downloads, f.now, true);
+            bp.open(Page::Tab(Tab::Downloads), f.now);
             return y - top + 100.0 * s;
         } else if action == MainAction::StorePage {
             bp.open(Page::StoreApp(id), f.now);

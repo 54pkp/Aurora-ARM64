@@ -311,6 +311,7 @@ pub(crate) enum ShortcutStop {
 /// Read-only `2:3` card for the `Non-Steam` tab.
 #[derive(Clone, Debug)]
 pub(crate) struct LibraryShortcutItem {
+    pub owner: u64,
     pub needs_import: bool,
     pub index: usize,
     pub focus_id: Id,
@@ -393,6 +394,7 @@ pub(crate) struct LibraryModel {
     /// Non-empty read-only notice shown on `RemotePlay` tab (`remote_play::FILTER_NOTICE`).
     pub remote_play_notice: Option<&'static str>,
     pub loading_library: bool,
+    pub offline_library_empty: bool,
 }
 
 /// Pure user intent returned by [`draw`] and [`draw_filter_drawer`].
@@ -404,10 +406,10 @@ pub(crate) enum LibraryAction {
     OpenCollection(CollectionKey, String),
     ExitCollection,
     OpenLocalCollectionsManager,
-    LaunchShortcut(usize),
+    OpenShortcut { owner: u64, key: Id },
     StopShortcut { key: Id, owner: u64, launch_id: u64 },
-    SetShortcutCover(usize),
-    ClearShortcutCover(usize),
+    SetShortcutCover { owner: u64, key: Id },
+    ClearShortcutCover { owner: u64, key: Id },
     OpenImportShortcuts,
     ToggleFilterDrawer,
     OpenSort,
@@ -3478,7 +3480,7 @@ fn draw_non_steam_grid(
         }
         let select_card = hit.activated && action.is_none();
         if select_card && sc.stop.is_none() {
-            action = Some(if sc.needs_import { LibraryAction::OpenImportShortcuts } else { LibraryAction::LaunchShortcut(sc.index) });
+            action = Some(if sc.needs_import { LibraryAction::OpenImportShortcuts } else { LibraryAction::OpenShortcut { owner: sc.owner, key: sc.focus_id } });
         }
 
         if cell_y + row_h > clip.top() && cell_y - row_h < clip.bottom() {
@@ -3550,7 +3552,7 @@ fn draw_non_steam_grid(
             let cover_hit = primitives::sp_button(
                 ui,
                 &mut bp.focus,
-                Id::unique(("bp-steam-lib-shortcut-cover", sc.index)),
+                Id::unique(("bp-steam-lib-shortcut-cover", sc.owner, sc.focus_id)),
                 cover_btn_rect,
                 clip,
                 None,
@@ -3560,7 +3562,7 @@ fn draw_non_steam_grid(
                 s,
             );
             if cover_hit.activated && action.is_none() {
-                action = Some(LibraryAction::SetShortcutCover(sc.index));
+                action = Some(LibraryAction::SetShortcutCover { owner: sc.owner, key: sc.focus_id });
             }
 
             if sc.has_custom_cover {
@@ -3571,7 +3573,7 @@ fn draw_non_steam_grid(
                 let clear_hit = primitives::sp_button(
                     ui,
                     &mut bp.focus,
-                    Id::unique(("bp-steam-lib-shortcut-clear", sc.index)),
+                    Id::unique(("bp-steam-lib-shortcut-clear", sc.owner, sc.focus_id)),
                     clear_rect,
                     clip,
                     None,
@@ -3581,7 +3583,7 @@ fn draw_non_steam_grid(
                     s,
                 );
                 if clear_hit.activated && action.is_none() {
-                    action = Some(LibraryAction::ClearShortcutCover(sc.index));
+                    action = Some(LibraryAction::ClearShortcutCover { owner: sc.owner, key: sc.focus_id });
                 }
             }
         }
@@ -3666,6 +3668,8 @@ fn draw_empty_state(
 
     let (title, subtitle) = if model.loading_library {
         (t!("Loading your library…"), "")
+    } else if model.offline_library_empty {
+        (t!("You're offline"), t!("No games here"))
     } else if !model.search_query.trim().is_empty() {
         (t!("No matching games"), t!("Try clearing the search filter."))
     } else if model.active_filter_count > 0 {
@@ -6899,6 +6903,7 @@ mod tests {
                 },
             ],
             shortcuts: vec![LibraryShortcutItem {
+                owner: 7,
                 needs_import: false,
                 index: 0,
                 focus_id: Id::unique(("bp-shortcut", 0_usize)),
@@ -6910,6 +6915,7 @@ mod tests {
             can_manage_local_collections: true,
             remote_play_notice: None,
             loading_library: false,
+            offline_library_empty: false,
         }
     }
 
@@ -6996,7 +7002,7 @@ mod tests {
         bp.focus.current = Some(key);
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
         model.shortcuts[0].stop = None;
-        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), Some(LibraryAction::LaunchShortcut(0)));
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), Some(LibraryAction::OpenShortcut { owner: 7, key: model.shortcuts[0].focus_id }));
     }
 
     #[test]

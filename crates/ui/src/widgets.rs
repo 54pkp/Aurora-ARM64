@@ -396,6 +396,7 @@ pub fn cover_texture_first_with_uri(
     urls: &[&str],
 ) -> (CoverStatus, Option<(egui::load::SizedTexture, String)>) {
     let ppp = ui.ctx().pixels_per_point();
+    let mut local_pending = false;
     for url in urls {
         if url.is_empty() {
             continue;
@@ -409,12 +410,17 @@ pub fn cover_texture_first_with_uri(
                 return (CoverStatus::Ready, Some((texture, hint)));
             }
             (ImageState::Missing, _) => continue,
+            (ImageState::Loading, _) | (ImageState::Ready, None)
+                if url.starts_with("file:///aurora-local-art/") => {
+                local_pending = true;
+                continue;
+            }
             (ImageState::Loading, _) | (ImageState::Ready, None) => {
                 return (CoverStatus::Loading, None);
             }
         }
     }
-    (CoverStatus::Missing, None)
+    (if local_pending { CoverStatus::Loading } else { CoverStatus::Missing }, None)
 }
 
 /// Resolve the first available cover texture using an invariant `request_size`

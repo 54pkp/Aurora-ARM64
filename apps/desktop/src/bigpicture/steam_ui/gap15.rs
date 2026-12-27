@@ -761,7 +761,9 @@ fn card_art_lookup(
     kind: CachedArtwork, allow_offscreen: bool, lang: &'static str,
 ) -> CardArtLookup {
     let art = art.filter(|(root, ..)| root.is_absolute());
-    let source = card_art_source(art.map(|(root, ..)| root), lang);
+    let source = if let Some((root, _, account)) = art {
+        Id::new((card_art_source(Some(root), lang), account))
+    } else { card_art_source(None, lang) };
     if app == 0 {
         return CardArtLookup::checked(source, Vec::new());
     }
@@ -782,6 +784,15 @@ fn card_art_lookup(
     // The production context has no general file URL loader. Admit only
     // same-app, same-slot bytes for both card shapes, not merely portraits.
     // A valid dimension header can still hide a corrupt image payload.
+    // W10 J0 registered URI: never admit a raw custom-art filesystem URI.
+    // Only capsule is valid for a portrait; Hero/Logo cannot masquerade as Header.
+    let custom = if account != 0 && matches!(kind, CachedArtwork::Portrait) {
+        crate::builtin::library::custom_art(app, "capsule")
+            .filter(|uri| uri.starts_with("file:///aurora-local-art/"))
+    } else { None };
+    let candidates = |local: Option<String>| {
+        custom.iter().cloned().chain(local).chain(std::iter::once(remote.clone())).collect()
+    };
     let loader = local_game_art_loader(ui);
     const MAX_FAILED_CARD_ART: usize = 4;
     #[derive(Clone)]
@@ -789,25 +800,25 @@ fn card_art_lookup(
     type Entry = (Instant, Lookup);
     let key = Id::new(("steam-card-art", kind.slot(), root, account, app, lang, prefer_2x, &remote));
     let mut rejected = match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
-        Some((_, Lookup::Pending)) => return CardArtLookup::waiting(source),
+        Some((_, Lookup::Pending)) => return CardArtLookup { urls: custom.iter().cloned().collect(), pending: CardArtProbe::Pending(source) },
         Some((_, Lookup::Checked(Some(local), mut rejected))) => {
             match egui::Image::new(local.as_str()).load_for_size(ui.ctx(), rect.size()) {
                 // A resident or decoding texture does not need another source
                 // read just because the compressed-source LRU evicted it.
-                Ok(_) => return CardArtLookup::checked(source, vec![local, remote]),
+                Ok(_) => return CardArtLookup::checked(source, candidates(Some(local))),
                 Err(_) if loader.contains(&local) => rejected.push(local),
                 Err(_) => {} // Lost source, not a decoder failure. Re-admit it.
             }
             rejected
         }
         Some((_, Lookup::Checked(None, _))) => {
-            return CardArtLookup::checked(source, vec![remote]);
+            return CardArtLookup::checked(source, candidates(None));
         }
         None => Vec::new(),
     };
     if rejected.len() >= MAX_FAILED_CARD_ART {
         ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(None, rejected))));
-        return CardArtLookup::checked(source, vec![remote]);
+        return CardArtLookup::checked(source, candidates(None));
     }
     let throttle = ui.data_mut(|d| {
         d.get_temp_mut_or_insert_with(Id::new(("steam-card-art-workers", kind.slot())), || {
@@ -836,7 +847,7 @@ fn card_art_lookup(
         drop(permit);
         ctx.request_repaint();
     });
-    CardArtLookup::waiting(source)
+    CardArtLookup { urls: custom.iter().cloned().collect(), pending: CardArtProbe::Pending(source) }
 }
 
 /// Only this game's Hero slot, never another game, a capsule, or account art.

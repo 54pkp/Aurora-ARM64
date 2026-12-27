@@ -190,6 +190,7 @@ pub(crate) struct HomeCarouselCard {
 pub(crate) struct HomeNewsCard {
     pub app_id: AppId,
     pub post_index: usize,
+    pub gid: String,
     pub title: String,
     pub summary: String,
     pub source_meta: String,
@@ -305,9 +306,8 @@ pub(crate) struct HomeModel {
     pub recommended: Vec<HomeRecommendedCard>,
 }
 
-// The existing screens.rs model contains index + loading bool. The current
-// Library read set supplies the real same-frame status and article GID without
-// changing that independently owned model or guessing an article identity.
+// Keep the current library owner/country/language observation bound to
+// the new model GID. A stale/reordered ordinal is not article authority.
 #[derive(Clone)]
 struct HomeNewsLive {
     scope_valid: bool,
@@ -328,14 +328,36 @@ fn home_news_live(ctx: &egui::Context) -> Option<HomeNewsLive> {
     ctx.data(|d| d.get_temp(home_news_live_id()))
 }
 
+fn verified_news_gid<'a>(live: &'a HomeNewsLive, card: &HomeNewsCard) -> Option<&'a str> {
+    if !live.scope_valid || card.gid.trim().is_empty() { return None; }
+    let mut matching = live.articles.iter().filter(|(app, index, _)|
+        *app == card.app_id && *index == card.post_index);
+    let (_, _, gid) = matching.next()?;
+    (matching.next().is_none() && gid == &card.gid).then_some(gid.as_str())
+}
+
 fn news_card_id(live: Option<&HomeNewsLive>, card: &HomeNewsCard) -> Id {
-    if let Some(live) = live.filter(|v| v.scope_valid)
-        && let Some((_, _, gid)) = live.articles.iter().find(|(app, index, _)|
-            *app == card.app_id && *index == card.post_index)
-    {
-        return Id::unique(("bp-news-gid", live.owner, &live.country, live.language, card.app_id, gid));
+    if let Some(live) = live {
+        if let Some(gid) = verified_news_gid(live, card) {
+            return Id::unique(("bp-news-gid", live.owner, &live.country, live.language, card.app_id, gid));
+        }
+    } else if !card.gid.trim().is_empty() {
+        // Local/synthetic presentation identity is stable, not authority to
+        // open an article without a current trusted observation.
+        return Id::unique(("bp-news-gid", card.app_id, &card.gid));
     }
     Id::unique(("bp-news", card.app_id, card.post_index))
+}
+
+#[test]
+fn home_news_focus_uses_gid_not_reordered_index() {
+    let mut card = HomeNewsCard { app_id: 13, post_index: 1, gid: "fixture-a".into(),
+        title: String::new(), summary: String::new(), source_meta: String::new(), image_urls: Vec::new() };
+    let id = news_card_id(None, &card);
+    card.post_index = 4;
+    assert_eq!(news_card_id(None, &card), id);
+    card.gid = "fixture-b".into();
+    assert_ne!(news_card_id(None, &card), id);
 }
 
 fn observed_news_focus(ctx: &egui::Context, model: &HomeModel, id: Id) -> bool {
@@ -433,7 +455,7 @@ const NEWS_POPULAR: &str = "home-news-popular";
 impl HomeModel {
     fn news_feed_focus(&self, id: Id) -> bool {
         id == HomeTab::WhatsNew.id() || id == news_store_id()
-            || self.news.iter().any(|n| id == Id::unique(("bp-news", n.app_id, n.post_index)))
+            || self.news.iter().any(|n| id == news_card_id(None, n))
             || self.updates.iter().any(|c| id == Id::unique((NEWS_UPDATES, c.app_id)))
             || self.popular.iter().any(|c| id == Id::unique((NEWS_POPULAR, c.app_id)))
     }
@@ -740,7 +762,9 @@ pub(crate) fn draw(
                 && 75.0 * u >= paint::MIN_HIT_TARGET_PX)
     } else { None };
     let (mut lb, mut rb) = (ui.is_enabled() && f.lb, ui.is_enabled() && f.rb);
-    if ui.is_enabled() && news_unit.is_some() && !model.news.is_empty()
+    if ui.is_enabled() && bp.is_steam_skin() && !covered && !bp.in_game()
+        && !bp.is_lock_screen_active() && !bp.launch_dialog && bp.shortcut_picker.is_none()
+        && bp.menu.is_none() && bp.quick_access.is_none() && !ui.ctx().egui_wants_keyboard_input()
         && super::super::handoff::focused(ui.ctx()) {
         let left = super::super::input::take_footer_key(ui.ctx(), egui::Key::F6);
         let right = super::super::input::take_footer_key(ui.ctx(), egui::Key::F7);
@@ -3273,6 +3297,9 @@ fn draw_whats_new_panel(
             }
         }
         if ui.is_enabled() && hit.activated && action.is_none() {
+            if let Some(gid) = live.as_ref().and_then(|observation| verified_news_gid(observation, item)) {
+                super::super::screens::record_home_news_intent(ui.ctx(), item.app_id, item.post_index, gid);
+            }
             action = Some(HomeAction::OpenNews(item.app_id, item.post_index));
         }
 
@@ -4381,7 +4408,7 @@ mod tests {
 
     #[test]
     fn w09_news_gid_focus_tracks_reorder_and_distinguishes_scope() {
-        let card = HomeNewsCard { app_id: 42, post_index: 3, title: "Fixture".into(), summary: String::new(),
+        let card = HomeNewsCard { app_id: 42, post_index: 3, gid: "gid-a".into(), title: "Fixture".into(), summary: String::new(),
             source_meta: "Real source".into(), image_urls: Vec::new() };
         let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
             exhausted: false, owner: 1, country: "us".into(), language: "english",
@@ -4391,6 +4418,12 @@ mod tests {
         reordered.post_index = 0;
         live.articles = vec![(42, 0, "gid-a".into())];
         assert_eq!(first, news_card_id(Some(&live), &reordered));
+        assert_eq!(verified_news_gid(&live, &reordered), Some("gid-a"));
+        let mut stale = reordered.clone(); stale.gid = "different".into();
+        assert_eq!(verified_news_gid(&live, &stale), None);
+        live.articles.push((42, 0, "gid-a".into()));
+        assert_eq!(verified_news_gid(&live, &reordered), None);
+        live.articles.pop();
         live.owner = 2;
         assert_ne!(first, news_card_id(Some(&live), &reordered));
         live.scope_valid = false;
@@ -4523,6 +4556,7 @@ mod tests {
             news: vec![HomeNewsCard {
                 app_id: 1091500,
                 post_index: 0,
+                gid: String::new(),
                 title: "Patch 2.2 Notes".into(),
                 summary: "Live event summary".into(),
                 source_meta: "Update Bulletin · Today".into(),

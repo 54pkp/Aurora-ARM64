@@ -2049,6 +2049,192 @@ pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::built
     (disambiguate_and_filter_rows(rows, &bp.library_query), no_games)
 }
 
+/// Native shortcut pages live on the normal Page stack, never under a fake
+/// Steam AppId. The opaque visit token binds the actual owner + Library key.
+pub(super) const DETAIL_ROUTE: &str = "bp-shortcut-detail";
+
+#[derive(Clone)]
+struct ShortcutVisit {
+    owner: u64,
+    key: Id,
+    nonce: u64,
+}
+
+impl ShortcutVisit {
+    fn route(&self, stage: &str) -> Page {
+        Page::Embedded(DETAIL_ROUTE.into(), Some(format!("{}:{:?}:{}:{stage}", self.owner, self.key, self.nonce)))
+    }
+    fn stage(&self, arg: Option<&str>) -> Option<&'static str> {
+        ["detail", "manage", "properties"].into_iter().find(|stage|
+            matches!(self.route(stage), Page::Embedded(_, Some(token)) if Some(token.as_str()) == arg))
+    }
+}
+
+fn shortcut_visit_id() -> Id { Id::unique("bp-shortcut-detail-visit") }
+
+fn unique_shortcut_row(
+    rows: Vec<crate::builtin::library::ShortcutRow>,
+    key: Id,
+) -> Option<crate::builtin::library::ShortcutRow> {
+    let mut matches = rows.into_iter().filter(|row| row.key == key);
+    let row = matches.next()?;
+    matches.next().is_none().then_some(row)
+}
+
+#[test]
+fn shortcut_detail_key_survives_reorder_and_rejects_duplicate_or_removed() {
+    let key = Id::new("fixture-a");
+    let make = |key| crate::builtin::library::ShortcutRow {
+        key, name: "synthetic".into(), running: false, custom_cover: None,
+    };
+    let other = Id::new("fixture-b");
+    assert_eq!(unique_shortcut_row(vec![make(other), make(key)], key).unwrap().key, key);
+    assert_eq!(unique_shortcut_row(vec![make(key), make(other)], key).unwrap().key, key);
+    assert!(unique_shortcut_row(vec![make(key), make(key)], key).is_none());
+    assert!(unique_shortcut_row(vec![make(other)], key).is_none());
+}
+
+fn scoped_detail(f: &mut Frame, owner: u64, key: Id)
+    -> Option<(crate::builtin::library::ShortcutRow, crate::builtin::library::ResolvedShortcutLaunch)>
+{
+    if f.app.demo || owner == 0 || super::identity::viewer(&f.app.state) != Some(owner) { return None; }
+    with_library(f.app, f.actions, |lib, ctx| {
+        active_shortcut_count(lib, ctx.state, owner)?;
+        let row = unique_shortcut_row(lib.shortcut_rows(ctx), key)?;
+        let target = lib.resolve_shortcut_launch_by_key(key)?;
+        (target.key == row.key).then_some((row, target))
+    }).flatten()
+}
+
+pub(super) fn scoped_shortcut_row(f: &mut Frame, owner: u64, key: Id)
+    -> Option<crate::builtin::library::ShortcutRow>
+{
+    scoped_detail(f, owner, key).map(|(row, _)| row)
+}
+
+fn detail_input_allowed(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+    bp.active && !bp.in_game() && !f.app.demo && accepts_input(bp, ui)
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.osk_open()
+        && bp.library_filter_drawer.is_none()
+}
+
+pub(super) fn open_shortcut_detail(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, owner: u64, key: Id) -> bool {
+    if !detail_input_allowed(bp, ui, f) || scoped_detail(f, owner, key).is_none() { return false; }
+    let visit = ShortcutVisit { owner, key, nonce: ui.ctx().cumulative_frame_nr() };
+    let page = visit.route("detail");
+    ui.ctx().data_mut(|d| d.insert_temp(shortcut_visit_id(), visit));
+    bp.focus.current = Some(key);
+    bp.open(page, f.now);
+    true
+}
+
+pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, arg: Option<&str>) -> f32 {
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let mut y = top + 20.0 * s;
+    let visit = ui.ctx().data(|d| d.get_temp::<ShortcutVisit>(shortcut_visit_id()));
+    let live = visit.as_ref().and_then(|visit| {
+        let stage = visit.stage(arg)?;
+        let (row, target) = scoped_detail(f, visit.owner, visit.key)?;
+        Some((visit.clone(), stage, row, target))
+    });
+    let Some((visit, stage, row, target)) = live else {
+        // A detached row, stale route, or account change cannot show old
+        // shortcut metadata or issue any launch/cover command.
+        ui.ctx().data_mut(|d| d.remove::<ShortcutVisit>(shortcut_visit_id()));
+        let (_, back) = button(bp, ui, f, Id::unique("bp-shortcut-unavailable-back"), pos2(left, y),
+            0.0, Some(icons::CARET_LEFT), t!("Back"), Kind::Secondary, None);
+        if back.activated && accepts_input(bp, ui) { bp.back(f.now); }
+        y += 70.0 * s;
+        empty(bp, ui, f, y, icons::CONTROLLER, t!("No matching games"), "", None);
+        return y - top + 320.0 * s;
+    };
+    if bp.shortcut_picker.is_some() {
+        return picker(bp, ui, f, top);
+    }
+    let p = ui.painter().clone();
+    let r = paint::wrapped(&p, pos2(left, y), &row.name,
+        ui::widgets::font_bold(36.0 * s), f.t.text, width, 2);
+    y = r.bottom() + 14.0 * s;
+    let name = match stage { "manage" => t!("Manage"), "properties" => t!("Properties"), _ => t!("Non-Steam") };
+    let r = paint::wrapped(&p, pos2(left, y), name, ui::widgets::font(18.0 * s), f.t.text_dim, width, 1);
+    y = r.bottom() + 24.0 * s;
+    let button_id = |name: &str| Id::unique(("bp-shortcut-detail-control", visit.owner, visit.key, stage, name));
+    let mut x = left;
+    let mut action = None;
+    let mut add = |bp: &mut BigPicture, label: &str, icon: &str, name: &'static str, kind: Kind| {
+        let wanted = paint::pill_width(ui, true, label, s);
+        if x > left && x + wanted > left + width { x = left; y += 76.0 * s; }
+        let (rect, hit) = button(bp, ui, f, button_id(name), pos2(x, y), 0.0, Some(icon), label, kind, None);
+        x = rect.right() + 12.0 * s;
+        if hit.activated && action.is_none() { action = Some(name); }
+    };
+    add(bp, t!("Back"), icons::CARET_LEFT, "back", Kind::Secondary);
+    match stage {
+        "detail" => {
+            if !row.running {
+                add(bp, t!("Play"), icons::PLAY, "play", Kind::Secondary);
+            }
+            add(bp, t!("Manage"), icons::GEAR, "manage", Kind::Secondary);
+        }
+        "manage" => {
+            add(bp, t!("Properties"), icons::GEAR, "properties", Kind::Secondary);
+            if !row.running {
+                add(bp, t!("Custom cover"), icons::CAMERA, "cover", Kind::Secondary);
+                if row.custom_cover.is_some() { add(bp, t!("Clear"), icons::X, "clear", Kind::Secondary); }
+            }
+        }
+        _ => {}
+    }
+    drop(add);
+    if bp.focus.current.is_none() { bp.preferred = Some(button_id("back")); }
+    y += 92.0 * s;
+    if stage == "properties" {
+        // Authoritative readback only. This task has no public key-scoped
+        // property edit API; don't present a text field that falsely saves.
+        for (label, value) in [
+            (t!("Name"), row.name.as_str()),
+            (t!("Target"), target.exe.as_str()),
+            (t!("Start in"), target.start_dir.as_str()),
+            (t!("Launch Options"), target.launch_options.as_str()),
+        ] {
+            let r = paint::wrapped(&p, pos2(left, y), label, ui::widgets::font_semibold(17.0 * s), f.t.text, width, 2);
+            y = r.bottom() + 8.0 * s;
+            let r = paint::wrapped(&p, pos2(left, y), if value.is_empty() { "—" } else { value },
+                ui::widgets::font(17.0 * s), f.t.text_dim, width, usize::MAX);
+            y = r.bottom() + 26.0 * s;
+        }
+    } else {
+        let rect = Rect::from_min_size(pos2(left, y), vec2((220.0 * s).min(width), (330.0 * s).min(width * 1.5)));
+        if !row.custom_cover.as_deref().is_some_and(|uri| ui::widgets::paint_contain(ui, rect, uri, egui::Align2::CENTER_CENTER)) {
+            ui.painter().rect_filled(rect, paint::radius(4.0 * s), SpPalette::GREYNEUTRAL_6);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icons::CONTROLLER,
+                ui::widgets::font(32.0 * s), SpPalette::LABEL_SUBTEXT);
+        }
+        y = rect.bottom() + 22.0 * s;
+        if row.running {
+            let r = paint::wrapped(&p, pos2(left, y), t!("Running"), ui::widgets::font(18.0 * s), f.t.text_dim, width, 1);
+            y = r.bottom() + 16.0 * s;
+        }
+    }
+    if action == Some("back") && accepts_input(bp, ui) {
+        bp.back(f.now);
+    } else if let Some(action) = action && detail_input_allowed(bp, ui, f)
+        && let Some((fresh, _)) = scoped_detail(f, visit.owner, visit.key)
+    {
+        match action {
+            "play" if !fresh.running => launch_shortcut(bp, ui, f, &fresh),
+            "manage" | "properties" => bp.open(visit.route(action), f.now),
+            "cover" if !fresh.running => { open_cover_browser(bp, ui, f, &fresh); }
+            "clear" if !fresh.running && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
+            _ => {}
+        }
+    }
+    y - top + 40.0 * s
+}
+
+
 fn shortcut_error(error: &str) -> String {
     crate::builtin::library::format_shortcut_error(error)
 }
@@ -2204,7 +2390,7 @@ pub(super) fn games(
             (true, true) => (icons::PLAY, t!("Return to game")),
             (true, false) => (icons::LIST, t!("Current game menu")),
             (false, true) => (icons::CONTROLLER, t!("Running")),
-            (false, false) => (icons::PLAY, t!("Play")),
+            (false, false) => (icons::LIST, t!("Details")),
         };
         let clicked = shortcut_game_hit(bp, ui, f, row.key, rect, icon, row.custom_cover.as_deref(), &row.name, status);
         let mut pick_cover = false;
@@ -2244,7 +2430,8 @@ pub(super) fn games(
         } else if clear_cover {
             clear_shortcut_cover(bp, ui, f, row.key);
         } else if clicked {
-            launch_shortcut(bp, ui, f, &row);
+            if bp.in_game() { launch_shortcut(bp, ui, f, &row); }
+            else { open_shortcut_detail(bp, ui, f, viewer, row.key); }
         }
     }
     if pending_for_viewer.is_some() {
