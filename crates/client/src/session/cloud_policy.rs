@@ -800,3 +800,84 @@ mod tests {
         assert!(!policy.finished(66));
     }
 }
+
+// Shared request gate. The actor admits/revokes; the asynchronous worker can
+// cross its I/O boundary only once. Sealing continuation and revocation race
+// through one CAS, never through unrelated booleans.
+const CHOICE_PENDING: u8 = 0;
+const CHOICE_ACCEPTED: u8 = 1;
+const CHOICE_WORKING: u8 = 2;
+const CHOICE_REVOKED: u8 = 3;
+const CHOICE_SEALED: u8 = 4;
+const CHOICE_FINISHED: u8 = 5;
+
+impl crate::CloudChoiceTicket {
+    fn choice_cas(&self, old: u8, next: u8) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        self.0.phase.compare_exchange(old, next, AcqRel, std::sync::atomic::Ordering::Acquire).is_ok()
+    }
+    pub(super) fn accept(&self) -> bool { self.choice_cas(CHOICE_PENDING, CHOICE_ACCEPTED) }
+    pub(super) fn begin_io(&self) -> bool { self.choice_cas(CHOICE_ACCEPTED, CHOICE_WORKING) }
+    pub(super) fn revoke(&self) -> bool {
+        loop {
+            let old = self.0.phase.load(std::sync::atomic::Ordering::Acquire);
+            let allowed = old == CHOICE_ACCEPTED || (old == CHOICE_WORKING && self.origin().is_some());
+            if !allowed { return false; }
+            if self.choice_cas(old, CHOICE_REVOKED) { return true; }
+        }
+    }
+    pub(super) fn revoked(&self) -> bool { self.0.phase.load(std::sync::atomic::Ordering::Acquire) == CHOICE_REVOKED }
+    pub(super) fn seal(&self) -> bool { self.choice_cas(CHOICE_WORKING, CHOICE_SEALED) }
+    pub(super) fn finish(&self) { self.0.phase.store(CHOICE_FINISHED, std::sync::atomic::Ordering::Release); }
+    pub(super) fn exact_report(&self, key: &Arc<()>) -> bool { Arc::ptr_eq(&self.0.report, key) }
+    pub(super) fn report_key(&self) -> Arc<()> { self.0.report.clone() }
+}
+
+#[cfg(test)]
+mod w12_cloud_ticket_regression {
+    use crate::{CloudChoiceTicket, LaunchPhase, LaunchScope};
+    fn fixture(launch: bool) -> CloudChoiceTicket {
+        let report = model::CloudReport {
+            app_id: 42, review: Some(std::sync::Arc::new(())),
+            conflicts: vec![model::CloudConflict { name: "synthetic.sav".into(),
+                local_time: 1, cloud_time: 2, local_size: 3, cloud_size: 4 }],
+            ..Default::default()
+        };
+        let origin = launch.then_some(LaunchScope { owner: 7, login_epoch: 11, app_id: 42, turn: 3, phase: LaunchPhase::Cloud });
+        CloudChoiceTicket::prepare(7, 11, origin, &report).expect("synthetic current report")
+    }
+
+    #[test]
+    fn w12_cancel_before_io_prevents_write_admission() {
+        for launch in [false, true] {
+            let t = fixture(launch);
+            assert!(t.accept());
+            assert!(!t.accept());
+            assert!(t.revoke());
+            assert!(t.revoked());
+            assert!(!t.begin_io());
+            assert!(!t.seal());
+        }
+    }
+    #[test]
+    fn w12_cloud_continuation_and_cancel_share_one_irreversible_gate() {
+        let t = fixture(true);
+        assert!(t.accept() && t.begin_io());
+        assert!(t.revoke()); // I/O may finish but no launch can seal.
+        assert!(!t.seal());
+        let t = fixture(true);
+        assert!(t.accept() && t.begin_io() && t.seal());
+        assert!(!t.revoke()); // launch decision already committed
+        let t = fixture(false);
+        assert!(t.accept() && t.begin_io());
+        assert!(!t.revoke()); // manual writes have crossed their own boundary
+    }
+    #[test]
+    fn w12_ticket_identity_is_not_same_app_or_same_turn() {
+        let a = fixture(true);
+        let b = fixture(true);
+        assert_ne!(a,b);
+        assert!(a.exact_report(&a.report_key()));
+        assert!(!b.exact_report(&a.report_key()));
+    }
+}

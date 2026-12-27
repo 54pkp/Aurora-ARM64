@@ -247,6 +247,8 @@ pub enum Command {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CancelLaunch { app_id: AppId },
     CancelHeldCloudLaunch { scope: LaunchScope },
+    ReviewCloudChoice { ticket: CloudChoiceTicket, install_dir: PathBuf, keep_local: Vec<String>, keep_cloud: Vec<String>, then_launch: Option<LaunchArgs> },
+    CancelCloudChoice { ticket: CloudChoiceTicket },
     /// Explicit Abort Game on the currently displayed local launch stage.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     AbortPendingLaunch(LaunchAbortTicket),
@@ -609,6 +611,8 @@ impl std::fmt::Debug for Command {
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),
             Command::CancelHeldCloudLaunch { .. } => f.write_str("CancelHeldCloudLaunch"),
+            Command::ReviewCloudChoice { ticket, .. } => f.debug_tuple("ReviewCloudChoice").field(ticket).finish(),
+            Command::CancelCloudChoice { ticket } => f.debug_tuple("CancelCloudChoice").field(ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::CancelLaunch { app_id } => f.debug_struct("CancelLaunch").field("app_id", app_id).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -828,6 +832,66 @@ pub enum DownloadSettings {
     Region { cell_id: Option<u32>, host: Option<String> },
 }
 
+/// An immutable capability for precisely one displayed Cloud report. Pointer
+/// identity is local to this process/session and is never copied from disk.
+#[derive(Clone)]
+pub struct CloudChoiceTicket(Arc<CloudChoiceInner>);
+struct CloudChoiceInner {
+    owner: SteamId, epoch: u64, app_id: AppId, request_id: u64,
+    origin: Option<LaunchScope>, report: Arc<()>, names: Vec<String>,
+    phase: std::sync::atomic::AtomicU8,
+}
+impl PartialEq for CloudChoiceTicket {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+impl Eq for CloudChoiceTicket {}
+impl std::fmt::Debug for CloudChoiceTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudChoiceTicket").field("request_id", &self.request_id()).finish_non_exhaustive()
+    }
+}
+impl CloudChoiceTicket {
+    pub fn prepare(owner: SteamId, epoch: u64, origin: Option<LaunchScope>, report: &model::CloudReport) -> Option<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = report.review.clone()?;
+        if owner == 0 || epoch == 0 || report.app_id == 0 || report.conflicts.is_empty()
+            || !report.errors.is_empty() || origin.is_some_and(|s| s.owner != owner || s.login_epoch != epoch
+                || s.app_id != report.app_id || s.phase != LaunchPhase::Cloud) { return None; }
+        Some(Self(Arc::new(CloudChoiceInner { owner, epoch, app_id: report.app_id,
+            request_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), origin, report: key,
+            names: report.conflicts.iter().map(|c| c.name.clone()).collect(),
+            phase: std::sync::atomic::AtomicU8::new(0),
+        })))
+    }
+    pub fn owner(&self) -> SteamId { self.0.owner }
+    pub fn epoch(&self) -> u64 { self.0.epoch }
+    pub fn app_id(&self) -> AppId { self.0.app_id }
+    pub fn request_id(&self) -> u64 { self.0.request_id }
+    pub fn origin(&self) -> Option<LaunchScope> { self.0.origin }
+
+    pub fn resolve_command(&self, install_dir: PathBuf, choice: cloud::ConflictChoice, then_launch: Option<LaunchArgs>) -> Option<Command> {
+        if then_launch.is_some() != self.origin().is_some() { return None; }
+        let (keep_local, keep_cloud) = match choice {
+            cloud::ConflictChoice::Cancel => return None,
+            cloud::ConflictChoice::KeepLocal => (self.0.names.clone(), Vec::new()),
+            cloud::ConflictChoice::KeepCloud => (Vec::new(), self.0.names.clone()),
+            cloud::ConflictChoice::PerFile { keep_local, keep_cloud } => (keep_local, keep_cloud),
+        };
+        Some(Command::ReviewCloudChoice { ticket: self.clone(), install_dir, keep_local, keep_cloud, then_launch })
+    }
+    pub fn cancel_command(&self) -> Command { Command::CancelCloudChoice { ticket: self.clone() } }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudChoiceStatus {
+    Accepted { scope: Option<LaunchScope> },
+    Irrevocable,
+    Cancelled,
+    Completed { continued_launch: bool },
+    Rejected(String),
+    Failed(String),
+    CancelRejected(String),
+}
+
 /// Worker-issued identity of a single Play turn, never inferred from a popup or generic Error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LaunchPhase { Prepare, Cloud, Spawn }
@@ -861,6 +925,9 @@ impl LaunchOutcome {
 #[derive(Debug, Clone)]
 pub enum Event {
     LaunchEpoch { owner: SteamId, epoch: u64 },
+    CloudReviewOrigin { owner: SteamId, epoch: u64, app_id: AppId, report: Arc<()>, origin: Option<LaunchScope> },
+    CloudChoiceReceipt { ticket: CloudChoiceTicket, status: CloudChoiceStatus },
+    CloudHoldCancelRejected { scope: LaunchScope, reason: String },
     OtherDevicePlaying { owner: SteamId, epoch: u64, blocked: Option<bool>, app_id: Option<AppId> },
     LaunchScoped { scope: LaunchScope, outcome: LaunchOutcome },
     ChatAttachmentFailed(String),
@@ -1438,6 +1505,31 @@ impl Client {
             && self.send_with_review(Command::CancelHeldCloudLaunch { scope }, None)
     }
 
+    /// Returns a ticket only if the request entered the real engine channel.
+    /// Await its exact Accepted/Rejected receipt; no choice is acted on here.
+    pub fn try_resolve_cloud_choice_scoped(&self, owner: SteamId, epoch: u64, origin: Option<LaunchScope>,
+        report: &model::CloudReport, install_dir: PathBuf, choice: cloud::ConflictChoice,
+        then_launch: Option<LaunchArgs>) -> Option<CloudChoiceTicket> {
+        if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
+        let ticket = CloudChoiceTicket::prepare(owner, epoch, origin, report)?;
+        let cmd = ticket.resolve_command(install_dir, choice, then_launch)?;
+        self.send_with_review(cmd, None).then_some(ticket)
+    }
+
+    pub fn try_cancel_cloud_choice(&self, ticket: &CloudChoiceTicket) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..)) && self.send_with_review(ticket.cancel_command(), None)
+    }
+
+    /// Login recovery UI may restore its error view when the actual engine channel is closed.
+    pub fn try_login_recovery(&self, command: Command) -> bool {
+        if !matches!(&self.tx, ClientTx::Engine(..)) || !matches!(&command,
+            Command::LoginSaved { .. } | Command::StartOffline { .. } | Command::GoOnline | Command::GoOffline) { return false; }
+        if matches!(&command, Command::LoginSaved { .. } | Command::StartOffline { .. }) {
+            self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner()).observe(0, None);
+        }
+        self.send_with_review(command, None)
+    }
+
     pub fn try_download_settings(&self, owner: SteamId, epoch: u64, request_id: u64, settings: DownloadSettings) -> bool {
         owner != 0 && epoch != 0 && request_id != 0 && matches!(&self.tx, ClientTx::Engine(..))
             && self.send_with_review(Command::ApplyDownloadSettings { owner, epoch, request_id, settings }, None)
@@ -1536,6 +1628,9 @@ impl Client {
             Command::Launch { app_id, args, .. } | Command::LaunchWithoutCloud { app_id, args, .. }
                 | Command::CloudSync { app_id, then_launch: Some(args), .. } => {
                 args.generation = self.generations.lock().unwrap_or_else(|e| e.into_inner()).grant(*app_id);
+            }
+            Command::ReviewCloudChoice { ticket, then_launch: Some(args), .. } => {
+                args.generation = self.generations.lock().unwrap_or_else(|e| e.into_inner()).grant(ticket.app_id());
             }
             _ => {}
         }

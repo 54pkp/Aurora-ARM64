@@ -161,6 +161,9 @@ pub struct State {
     pub group_member_search: HashMap<GroupChatId, Vec<Persona>>,
     pub launching: Option<AppId>,
     pub launch_epoch: u64,
+    pub cloud_review_origins: HashMap<AppId, (std::sync::Arc<()>, Option<crate::LaunchScope>)>,
+    pub cloud_choice_receipts: BTreeMap<u64, (crate::CloudChoiceTicket, crate::CloudChoiceStatus)>,
+    pub cloud_hold_cancel_rejected: Option<crate::LaunchScope>,
     pub other_device_playing: Option<(bool, Option<AppId>, std::time::Instant)>,
     pub steam_collection_rules: Option<Result<model::CollectionRules, String>>,
     pub launch_scope: Option<crate::LaunchScope>,
@@ -331,6 +334,33 @@ impl State {
             && self.launch_scope.is_some_and(|current| current.same_turn(scope) && scope.phase >= current.phase)
     }
 
+    pub fn clear_cloud_hold_cancel_rejected(&mut self, scope: &crate::LaunchScope) {
+        if self.cloud_hold_cancel_rejected.as_ref() == Some(scope) { self.cloud_hold_cancel_rejected = None; }
+    }
+
+    fn retire_cloud_choice_views(&mut self) {
+        self.cloud_review_origins.clear();
+        self.cloud_choice_receipts.clear();
+        self.cloud_hold_cancel_rejected = None;
+    }
+
+    fn receive_cloud_choice(&mut self, ticket: &crate::CloudChoiceTicket, status: &crate::CloudChoiceStatus) {
+        use crate::CloudChoiceStatus::*;
+        if !self.online() || self.steam_id == 0 || self.steam_id != ticket.owner()
+            || self.launch_epoch != ticket.epoch() || ticket.request_id() == 0 { return; }
+        let id = ticket.request_id();
+        if let Some((old, prior)) = self.cloud_choice_receipts.get(&id) {
+            if old != ticket || matches!(prior, Cancelled | Rejected(_) | Failed(_) | Completed { .. }) { return; }
+            if matches!(prior, Irrevocable) && matches!(status, Accepted { .. } | CancelRejected(_) | Cancelled) { return; }
+        }
+        self.cloud_choice_receipts.insert(id, (ticket.clone(), status.clone()));
+        // Bounded session readout, not durable history. Receipts do not outlive the account.
+        while self.cloud_choice_receipts.len() > 64 {
+            let Some(oldest) = self.cloud_choice_receipts.keys().next().copied() else { break };
+            self.cloud_choice_receipts.remove(&oldest);
+        }
+    }
+
     pub fn matches_applied_launch_outcome(&self, scope: &crate::LaunchScope, outcome: &crate::LaunchOutcome) -> bool {
         self.matches_launch_receipt(scope) && self.launch_scope == Some(*scope)
             && self.launch_outcome.as_ref() == Some(outcome)
@@ -342,13 +372,18 @@ impl State {
             || self.launch_epoch != scope.login_epoch || scope.app_id == 0 || scope.turn == 0 { return; }
         if matches!(outcome, Begun) {
             if self.launch_scope.is_some_and(|old| old.turn >= scope.turn) { return; }
+            self.cloud_hold_cancel_rejected = None;
             self.launch_scope = Some(scope);
             self.launch_outcome = Some(Begun);
             self.launching = Some(scope.app_id);
-        } else if self.matches_launch_receipt(&scope) && !self.launch_outcome.as_ref().is_some_and(crate::LaunchOutcome::terminal) {
+        } else if self.matches_launch_receipt(&scope) &&
+            (!self.launch_outcome.as_ref().is_some_and(crate::LaunchOutcome::terminal)
+                || (self.launch_scope == Some(scope) && self.launch_outcome == Some(HeldCloudReview) && matches!(outcome, Cancelled))) {
+            self.cloud_hold_cancel_rejected = None;
             self.launch_scope = Some(scope);
             self.launch_outcome = Some(outcome.clone());
             if outcome.terminal() && self.launching == Some(scope.app_id) { self.launching = None; }
+            if matches!(outcome, Cancelled) { self.cloud_review_origins.remove(&scope.app_id); }
         }
     }
 
@@ -379,6 +414,7 @@ impl State {
                 };
             }
             Event::LoggedIn { steam_id, account } => {
+                self.retire_cloud_choice_views();
                 self.other_device_playing = None;
                 self.steam_collection_rules = None;
                 self.launch_scope = None;
@@ -591,9 +627,14 @@ impl State {
                 }
             },
             Event::CloudSyncing { app_id } => {
+                self.cloud_review_origins.remove(app_id);
                 self.cloud_syncing.insert(*app_id);
             }
             Event::CloudReport { report, held_launch } => {
+                if !self.cloud_review_origins.get(&report.app_id).is_some_and(|(key, _)|
+                    report.review.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(key, r))) {
+                    self.cloud_review_origins.remove(&report.app_id);
+                }
                 self.cloud_syncing.remove(&report.app_id);
                 if held_launch.is_some() && self.launching == Some(report.app_id) {
                     self.launching = None;
@@ -1089,6 +1130,7 @@ impl State {
             Event::LaunchEpoch { owner, epoch } => {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
                     self.launch_epoch = *epoch;
+                    self.retire_cloud_choice_views();
                     self.other_device_playing = None;
                     self.steam_collection_rules = None;
                     self.launch_scope = None;
@@ -1097,6 +1139,20 @@ impl State {
                 }
             }
             Event::LaunchScoped { scope, outcome } => self.apply_launch_receipt(*scope, outcome),
+            Event::CloudReviewOrigin { owner, epoch, app_id, report, origin } => {
+                if self.online() && self.steam_id == *owner && *owner != 0 && self.launch_epoch == *epoch
+                    && *app_id != 0 && origin.is_none_or(|s| s.owner == *owner && s.login_epoch == *epoch && s.app_id == *app_id
+                        && s.phase == crate::LaunchPhase::Cloud && self.matches_launch_receipt(&s)) {
+                    self.cloud_review_origins.insert(*app_id, (report.clone(), *origin));
+                }
+            }
+            Event::CloudChoiceReceipt { ticket, status } => self.receive_cloud_choice(ticket, status),
+            Event::CloudHoldCancelRejected { scope, .. } => {
+                if self.launch_scope == Some(*scope) && self.matches_launch_receipt(scope)
+                    && self.launch_outcome == Some(crate::LaunchOutcome::HeldCloudReview) {
+                    self.cloud_hold_cancel_rejected = Some(*scope);
+                }
+            }
             Event::OtherDevicePlaying { owner, epoch, blocked, app_id } => {
                 if self.online() && self.steam_id != 0 && self.steam_id == *owner && self.launch_epoch == *epoch {
                     self.other_device_playing = blocked.map(|value| (value, *app_id, std::time::Instant::now()));
@@ -1354,6 +1410,7 @@ impl State {
                     self.retire_private_social();
                 }
                 if !self.online() {
+                    self.retire_cloud_choice_views();
                     self.family = None;
                     self.family_running = None;
                     self.family_action = None;
@@ -2851,6 +2908,39 @@ mod group_tests {
         assert!(s.playing.is_none() && s.family.is_none());
         s.apply(&Event::Link(crate::Link::Offline));
         assert_eq!(s.fresh_other_device_playing(), None);
+    }
+
+    #[test]
+    fn w12_held_review_cancel_exactly_once_and_reconnect_retires_review() {
+        use crate::{LaunchScope, LaunchPhase, LaunchOutcome, CloudChoiceTicket, CloudChoiceStatus};
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+        s.apply(&Event::Link(crate::Link::Online));
+        let hold = LaunchScope { owner: 7, login_epoch: 3, app_id: 42, turn: 1, phase: LaunchPhase::Cloud };
+        let report = model::CloudReport { app_id: 42, review: Some(std::sync::Arc::new(())),
+            conflicts: vec![model::CloudConflict { name: "synthetic".into(), local_time: 1, cloud_time: 2, local_size: 3, cloud_size: 4 }], ..Default::default() };
+        s.apply(&Event::LaunchScoped { scope: hold, outcome: LaunchOutcome::Begun });
+        s.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 3, app_id: 42, report: report.review.clone().unwrap(), origin: Some(hold) });
+        s.apply(&Event::LaunchScoped { scope: hold, outcome: LaunchOutcome::HeldCloudReview });
+        let ticket = CloudChoiceTicket::prepare(7, 3, Some(hold), &report).unwrap();
+        s.apply(&Event::CloudChoiceReceipt { ticket: ticket.clone(), status: CloudChoiceStatus::Accepted { scope: Some(hold) } });
+        s.apply(&Event::CloudHoldCancelRejected { scope: hold, reason: "busy".into() });
+        assert_eq!(s.cloud_hold_cancel_rejected, Some(hold));
+        s.clear_cloud_hold_cancel_rejected(&hold);
+        let old = LaunchScope { turn: 0, ..hold };
+        s.apply(&Event::LaunchScoped { scope: old, outcome: LaunchOutcome::Cancelled });
+        assert_eq!(s.launch_outcome, Some(LaunchOutcome::HeldCloudReview));
+        s.apply(&Event::LaunchScoped { scope: hold, outcome: LaunchOutcome::Cancelled });
+        assert_eq!(s.launch_outcome, Some(LaunchOutcome::Cancelled));
+        assert!(!s.cloud_review_origins.contains_key(&42));
+        s.apply(&Event::CloudChoiceReceipt { ticket: ticket.clone(), status: CloudChoiceStatus::Cancelled });
+        s.apply(&Event::CloudChoiceReceipt { ticket: ticket.clone(), status: CloudChoiceStatus::Completed { continued_launch: true } });
+        assert_eq!(s.cloud_choice_receipts.get(&ticket.request_id()).map(|(_, status)| status), Some(&CloudChoiceStatus::Cancelled));
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 4 });
+        s.apply(&Event::CloudChoiceReceipt { ticket, status: CloudChoiceStatus::Completed { continued_launch: true } });
+        assert!(s.cloud_choice_receipts.is_empty() && s.cloud_review_origins.is_empty());
     }
 
     #[test]

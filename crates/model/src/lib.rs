@@ -233,7 +233,9 @@ pub struct CloudReport {
     pub up_to_date: u32,
     /// Files changed both here and in the cloud since the last sync.
     pub conflicts: Vec<CloudConflict>,
-    /// Identity of this presentation only. No hashes or paths in the receipt.
+    /// Opaque live report identity. Cloning a displayed report retains this
+    /// token; a serialized/cached report does not authorize a conflict choice.
+    /// No hashes or paths in the receipt.
     #[serde(skip)]
     pub review: Option<std::sync::Arc<()>>,
     #[serde(skip)]

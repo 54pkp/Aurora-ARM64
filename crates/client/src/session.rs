@@ -1415,7 +1415,7 @@ impl Queued {
             Command::CloudPreferences { account, enabled, disabled, steam_root } =>
                 inbox.issue_at(Some(*account), *enabled, disabled, steam_root.as_deref()),
             Command::CloudSettings { disabled, steam_root } => inbox.issue_at(None, true, disabled, steam_root.as_deref()),
-            Command::CloudSync { .. } | Command::CloudDelete { .. }
+            Command::CloudSync { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. }
             | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
             _ => 0,
         };
@@ -1424,6 +1424,7 @@ impl Queued {
             crate::download::held::ticket()
         } else if matches!(command,
             Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
+                | Command::ReviewCloudChoice { then_launch: Some(_), .. }
             | Command::CancelLaunch { .. } | Command::AbortPendingLaunch(_) | Command::StopGame { .. }
         ) { odin_stop::order() } else { 0 };
         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -3611,6 +3612,7 @@ enum CloudUpdate {
         review: crate::cloud::Review,
         work: CloudWork,
         then_launch: Option<crate::LaunchArgs>,
+        choice: Option<crate::CloudChoiceTicket>,
     },
 }
 
@@ -3755,6 +3757,10 @@ struct Online {
     auto_cloud: cloud_policy::Policy,
     cloud_tx: mpsc::UnboundedSender<CloudUpdate>,
     cloud_active: HashMap<AppId, Option<u64>>,
+    // Actor-issued report identity and exact held launch authority, never inferred from AppID.
+    cloud_review_origins: HashMap<AppId, (std::sync::Arc<()>, Option<crate::LaunchScope>, std::path::PathBuf, Option<crate::LaunchArgs>)>,
+    cloud_choices: HashMap<AppId, (crate::CloudChoiceTicket, Option<crate::LaunchScope>)>,
+    download_settings_seen: [u64; 2],
     cloud_runs: HashMap<AppId, crate::cloud::ownership::Run>,
     cloud_reviews: HashMap<AppId, crate::cloud::Review>,
     cloud_turn: u64,
@@ -6023,6 +6029,9 @@ async fn online(
         auto_cloud: cmds.cloud.login(me),
         cloud_tx,
         cloud_active: HashMap::new(),
+        cloud_review_origins: HashMap::new(),
+        cloud_choices: HashMap::new(),
+        download_settings_seen: [0; 2],
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
         launch_epoch: next_launch_epoch(),
@@ -6939,14 +6948,96 @@ async fn online(
                     launch_now!(app_id, install_dir, args);
                 }
                 Some(Command::CancelHeldCloudLaunch { scope }) => {
-                    if scope.owner == st.me && scope.login_epoch == st.launch_epoch
+                    let current = scope.owner == st.me && scope.login_epoch == st.launch_epoch
                         && scope.turn == st.cloud_turn && scope.phase == crate::LaunchPhase::Cloud
-                        && st.cloud_active.get(&scope.app_id) == Some(&Some(scope.turn))
-                        && !st.running.contains_key(&scope.app_id) {
-                        sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Cancelled });
-                        // Cloud work may finish; the previously confirmed save choices
-                        // are not reversible here, but finish_cloud cannot continue this launch.
+                        && !st.running.contains_key(&scope.app_id);
+                    let idle_holder = st.cloud_review_origins.get(&scope.app_id)
+                        .is_some_and(|(_, origin, _, _)| *origin == Some(scope)) && st.cloud_reviews.contains_key(&scope.app_id);
+                    let active = st.cloud_active.get(&scope.app_id) == Some(&Some(scope.turn))
+                        && !st.cloud_choices.contains_key(&scope.app_id); // Typed receipts have their own revocation path.
+                    if current && (idle_holder || active) {
+                        st.cloud_review_origins.remove(&scope.app_id);
+                        st.cloud_reviews.remove(&scope.app_id);
                         st.cloud_turn = st.cloud_turn.wrapping_add(1);
+                        sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Cancelled });
+                    } else {
+                        sink(Event::CloudHoldCancelRejected { scope, reason: "The held launch changed or can no longer be cancelled.".into() });
+                    }
+                }
+                Some(Command::ReviewCloudChoice { ticket, install_dir, keep_local, keep_cloud, then_launch }) => {
+                    let app_id = ticket.app_id();
+                    let reply = |status| sink(Event::CloudChoiceReceipt { ticket: ticket.clone(), status });
+                    let rejected = |why: &str| reply(crate::CloudChoiceStatus::Rejected(why.into()));
+                    // A duplicate of the already accepted exact ticket cannot poison its status.
+                    if st.cloud_choices.get(&app_id).is_some_and(|(old, _)| old == &ticket) { continue; }
+                    if store::qa_transfers_active() || !st.auto_cloud.belongs(cloud_revision) {
+                        rejected("Save operation unavailable for the current connection or mode."); continue;
+                    }
+                    if !st.accepts_cloud_choice(&ticket, &install_dir, then_launch.is_some()) || st.cloud_files_busy(app_id) {
+                        rejected("The save review, account or launch changed. Check again."); continue;
+                    }
+                    let Some(target) = st.cloud_target_any(app_id, &install_dir) else {
+                        rejected("Installed copy changed. Check saves again."); continue;
+                    };
+                    let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                        rejected("Steam Cloud is already syncing this game."); continue;
+                    };
+                    // Recheck under the same cloud lock which owns the eventual worker and save review.
+                    if !st.accepts_cloud_choice(&ticket, &install_dir, then_launch.is_some()) || st.cloud_files_busy(app_id) {
+                        rejected("The save review changed before it could be accepted."); continue;
+                    }
+                    // The worker holds the exact original launch args and installation.
+                    // The confirmation may renew the generation, not substitute another executable/route.
+                    let then_launch = match then_launch {
+                        Some(submitted) => {
+                            let Some(mut held) = st.cloud_review_origins.get(&app_id).and_then(|(_, _, _, args)| args.clone()) else {
+                                rejected("The held launch is no longer available."); continue;
+                            };
+                            held.generation = submitted.generation;
+                            Some(held)
+                        }
+                        None => None,
+                    };
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Some(args) = &then_launch && args.check_selected_copy(app_id, &install_dir).is_err() {
+                        rejected("Installed copy changed. Check saves again."); continue;
+                    }
+                    if then_launch.as_ref().is_some_and(|args| launch::safe_connect_args(&args.connect).is_err()) {
+                        rejected("Launch options changed. Review the request again."); continue;
+                    }
+                    let permit = if then_launch.is_some() {
+                        st.auto_cloud.preflight(app_id).filter(|_| st.auto_cloud.current(cloud_revision, app_id))
+                    } else { st.auto_cloud.manual_at(cloud_revision) };
+                    let Some(permit) = permit else { rejected("Steam Cloud policy changed. Review again."); continue; };
+                    if !ticket.accept() { rejected("This review has already been submitted."); continue; }
+                    let scope = if then_launch.is_some() {
+                        st.cloud_turn = st.cloud_turn.wrapping_add(1);
+                        let scope = st.launch_scope(app_id, crate::LaunchPhase::Cloud);
+                        sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Begun });
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        preparations.begin(app_id, st.cloud_turn, issued);
+                        sink(Event::GameLaunching { app_id });
+                        Some(scope)
+                    } else { None };
+                    st.cloud_choices.insert(app_id, (ticket.clone(), scope));
+                    reply(crate::CloudChoiceStatus::Accepted { scope });
+                    let key = ticket.report_key();
+                    st.start_cloud(target, permit, guard, CloudWork::Sync(crate::cloud::Mode::Sync, keep_local, keep_cloud, Some(key)), then_launch, sink);
+                }
+                Some(Command::CancelCloudChoice { ticket }) => {
+                    let app_id = ticket.app_id();
+                    let found = st.cloud_choices.get(&app_id).filter(|(current, _)|
+                        current == &ticket && ticket.owner() == st.me && ticket.epoch() == st.launch_epoch);
+                    let scope = found.and_then(|(_, scope)| *scope);
+                    if found.is_some() && ticket.revoke() {
+                        if let Some(scope) = scope {
+                            if scope.turn == st.cloud_turn { st.cloud_turn = st.cloud_turn.wrapping_add(1); }
+                            sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Cancelled });
+                        }
+                        sink(Event::CloudChoiceReceipt { ticket, status: crate::CloudChoiceStatus::Cancelled });
+                    } else {
+                        sink(Event::CloudChoiceReceipt { ticket, status: crate::CloudChoiceStatus::CancelRejected(
+                            "The operation has changed or its irreversible point has passed.".into()) });
                     }
                 }
                 Some(Command::SkipShaderCompile { app_id }) => {
@@ -7844,10 +7935,12 @@ async fn online(
                     sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
                 }
                 Some(Command::ApplyDownloadSettings { owner, epoch, request_id, settings }) => {
+                    let family = match &settings { crate::DownloadSettings::Limits { .. } => 0, crate::DownloadSettings::Region { .. } => 1 };
                     let result = if owner == 0 || owner != st.me || epoch != st.launch_epoch
-                        || st.link != Link::Online || request_id == 0 {
+                        || st.link != Link::Online || request_id == 0 || request_id <= st.download_settings_seen[family] {
                         Err("Download account or connection changed".to_owned())
                     } else {
+                        st.download_settings_seen[family] = request_id;
                         match settings {
                             crate::DownloadSettings::Limits { limit_kbps, concurrency } => {
                                 st.limit_kbps = limit_kbps;
@@ -12075,6 +12168,8 @@ impl Online {
         if self.link != link {
             if link!=Link::Online {
                 self.other_device_playing = None;
+                self.retire_cloud_choices(sink);
+                self.download_settings_seen = [0; 2];
                 self.retire_manual_intent();
                 self.manual_catalog.retire();
                 self.apps_fresh=false;
@@ -12193,6 +12288,8 @@ impl Online {
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
         self.launch_epoch = next_launch_epoch();
         self.other_device_playing = None;
+        self.download_settings_seen = [0; 2];
+        self.cloud_review_origins.clear();
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
         self.connected(sink);
         self.refresh_active_throttle(sink);
@@ -12351,6 +12448,30 @@ impl Online {
             || self.shader_jobs.contains_key(&app_id)
     }
 
+    fn accepts_cloud_choice(&self, ticket: &crate::CloudChoiceTicket, dir: &std::path::Path, then_launch: bool) -> bool {
+        let app_id = ticket.app_id();
+        self.link == Link::Online && ticket.owner() == self.me && ticket.epoch() == self.launch_epoch
+            && !self.cloud_choices.contains_key(&app_id) && !self.cloud_active.contains_key(&app_id)
+            && self.cloud_reviews.contains_key(&app_id)
+            && then_launch == ticket.origin().is_some()
+            && self.cloud_review_origins.get(&app_id).is_some_and(|(key, holder, installed, held_args)|
+                installed.as_path() == dir && then_launch == held_args.is_some()
+                    && ticket.exact_report(key) && *holder == ticket.origin()
+                    && holder.is_none_or(|s| s.turn == self.cloud_turn && s.owner == self.me
+                        && s.login_epoch == self.launch_epoch && s.app_id == app_id && s.phase == crate::LaunchPhase::Cloud))
+    }
+
+    fn retire_cloud_choices(&mut self, sink: &Sink) {
+        self.cloud_review_origins.clear();
+        for (_, (ticket, _)) in self.cloud_choices.drain() {
+            if ticket.revoked() { continue; }
+            let _ = ticket.revoke();
+            ticket.finish();
+            sink(Event::CloudChoiceReceipt { ticket, status: crate::CloudChoiceStatus::Failed(
+                "Connection changed. The sync result may be unknown; no launch will continue.".into()) });
+        }
+    }
+
     fn start_cloud(
         &mut self, target: crate::cloud::Target, permit: cloud_policy::Permit, guard: CloudGuard,
         work: CloudWork, then_launch: Option<crate::LaunchArgs>, sink: &Sink,
@@ -12362,6 +12483,9 @@ impl Online {
             CloudWork::Sync(_, _, _, token) => token.as_ref(),
             _ => None,
         };
+        let choice = self.cloud_choices.get(&app_id)
+            .filter(|(ticket, _)| receipt.is_some_and(|key| ticket.exact_report(key))).map(|(ticket, _)| ticket.clone());
+        self.cloud_review_origins.remove(&app_id);
         let mut review = crate::cloud::Review::new(&target, self.cloud_reviews.remove(&app_id), receipt);
         self.cloud_active.insert(app_id, then_launch.as_ref().map(|_| self.cloud_turn));
         if then_launch.is_some() {
@@ -12369,10 +12493,17 @@ impl Online {
         }
         sink(Event::CloudSyncing { app_id });
         let (conn, tx, generation) = (self.conn.clone(), self.cloud_tx.clone(), self.generation);
+        let progress_sink = sink.clone();
         tokio::spawn(async move {
             use crate::cloud::{Mode, delete_if, sync_reviewed};
             let valid = || permit.valid();
-            let claim = offline::pending_claim(target.steam_id, app_id, &target.install_dir);
+            let started = valid() && choice.as_ref().is_none_or(|ticket| ticket.begin_io());
+            if started && let Some(ticket) = &choice && ticket.origin().is_none() {
+                // Manual cloud writes cannot be cancelled after entering this boundary.
+                progress_sink(Event::CloudChoiceReceipt { ticket: ticket.clone(), status: crate::CloudChoiceStatus::Irrevocable });
+            }
+            let claim = if started { offline::pending_claim(target.steam_id, app_id, &target.install_dir) }
+                else { Err("Cloud operation was cancelled before I/O") };
             let check_copy = || -> Result<(), String> {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(args) = then_launch.as_ref() {
@@ -12380,8 +12511,8 @@ impl Online {
                 }
                 Ok(())
             };
-            let report = if !valid() {
-                model::CloudReport { app_id, ..Default::default() }
+            let report = if !started || !valid() {
+                model::CloudReport { app_id, errors: vec![(String::new(), "Cloud operation not started or interrupted.".into())], ..Default::default() }
             } else if let Err(error) = check_copy() {
                 model::CloudReport {
                     app_id, errors: vec![(String::new(), error)], ..Default::default()
@@ -12405,7 +12536,7 @@ impl Online {
                 }
             };
             let _ = tx.send(CloudUpdate::Finished {
-                generation, permit, guard, dir: target.install_dir, report, claim, review, work, then_launch,
+                generation, permit, guard, dir: target.install_dir, report, claim, review, work, then_launch, choice,
             });
         });
     }
@@ -12428,7 +12559,7 @@ impl Online {
 
     fn finish_cloud(&mut self, update: CloudUpdate, sink: &Sink) -> Option<(AppId, std::path::PathBuf, crate::LaunchArgs)> {
         use crate::cloud::Mode;
-        let CloudUpdate::Finished { generation, permit, guard, dir, mut report, claim, review, work, then_launch } = update else {
+        let CloudUpdate::Finished { generation, permit, guard, dir, mut report, claim, review, work, then_launch, choice } = update else {
             if let CloudUpdate::Ready(target, permit, guard) = update
                 && permit.valid() && self.cache_refresh.can_publish(self.link == Link::Online)
                 && !self.cloud_files_busy(target.app_id) && !self.cloud_reviews.contains_key(&target.app_id)
@@ -12444,12 +12575,21 @@ impl Online {
             return None;
         }
         let app_id = report.app_id;
+        let current_choice = self.cloud_choices.get(&app_id).map(|(ticket, _)| ticket);
+        if current_choice != choice.as_ref() { return None; }
+        let accepted = self.cloud_choices.remove(&app_id);
         let turn = self.cloud_active.remove(&app_id)?;
         if !permit.valid() {
+            if let Some((ticket, _)) = accepted {
+                if !ticket.revoked() { sink(Event::CloudChoiceReceipt { ticket: ticket.clone(),
+                    status: crate::CloudChoiceStatus::Failed("Cloud policy changed; continuation was stopped.".into()) }); }
+                ticket.finish();
+            }
             self.cancel_cloud(app_id, turn, sink);
             return None;
         }
-        let launch = then_launch.filter(|_| turn == Some(self.cloud_turn) && !self.running.contains_key(&app_id));
+        let cancelled = choice.as_ref().is_some_and(|ticket| ticket.revoked());
+        let launch = then_launch.filter(|_| !cancelled && turn == Some(self.cloud_turn) && !self.running.contains_key(&app_id));
         let changed = matches!(work, CloudWork::Upload | CloudWork::Sync(Mode::Sync | Mode::Upload, ..));
         if changed && report.errors.is_empty() && report.conflicts.is_empty() {
             if let Err(reason) = claim.and_then(|expected| offline::complete_cloud_pending(self.me, app_id, &dir, &expected)) {
@@ -12469,16 +12609,43 @@ impl Online {
         }
         let failed = !report.errors.is_empty();
         let conflict = !report.conflicts.is_empty();
+        let changed_review = report.review_changed;
+        let origin = (conflict && !failed && launch.is_some()).then(|| self.launch_scope(app_id, crate::LaunchPhase::Cloud));
+        if let Some(key) = report.review.as_ref() {
+            self.cloud_review_origins.insert(app_id, (key.clone(), origin, dir.clone(),
+                launch.clone().filter(|_| origin.is_some())));
+            sink(Event::CloudReviewOrigin { owner: self.me, epoch: self.launch_epoch, app_id, report: key.clone(), origin });
+        }
         sink(Event::CloudReport { report, held_launch: launch.clone().filter(|_| conflict && !failed) });
-        if conflict && !failed && launch.is_some() {
-            self.launch_receipt(app_id, crate::LaunchPhase::Cloud, crate::LaunchOutcome::HeldCloudReview, sink);
+        if let Some(scope) = origin {
+            sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::HeldCloudReview });
         }
         drop(guard);
+        // Last current-holder check is at the actor continuation boundary, after I/O and lock release.
+        // Successful revocation can never race with a subsequent launch.
+        let mut continue_launch = !failed && !conflict && !changed_review && permit.valid() && launch.is_some();
+        if let Some((ticket, scope)) = accepted {
+            if ticket.revoked() {
+                continue_launch = false;
+            } else {
+                if continue_launch {
+                    continue_launch = scope.is_some_and(|s| s.turn == self.cloud_turn && s.login_epoch == self.launch_epoch)
+                        && ticket.seal();
+                    if continue_launch {
+                        sink(Event::CloudChoiceReceipt { ticket: ticket.clone(), status: crate::CloudChoiceStatus::Irrevocable });
+                    }
+                }
+                let status = if failed || changed_review || conflict || !permit.valid() || (ticket.origin().is_some() && !continue_launch) {
+                    crate::CloudChoiceStatus::Failed("Saves could not be confirmed for continuation. Review the current result.".into())
+                } else { crate::CloudChoiceStatus::Completed { continued_launch: continue_launch } };
+                sink(Event::CloudChoiceReceipt { ticket: ticket.clone(), status });
+            }
+            ticket.finish();
+        }
         if failed || !permit.valid() {
             self.cloud_launch_failed(app_id, turn, sink);
-            return None;
         }
-        launch.filter(|_| !conflict).map(|args| (app_id, dir, args))
+        if continue_launch { launch.map(|args| (app_id, dir, args)) } else { None }
     }
 
     /// The exit edge already published an atomic, account-bound queue record.
