@@ -475,8 +475,8 @@ fn draw_overview_quick(
     let right = left + width;
     // A single actual selection caption/Browse affordance works at narrow
     // widths and never assumes exactly three action sets or a current index.
-    let chosen=quick.active_action_set.and_then(|i|quick.action_sets.get(i));
-    let caption=if let Some(chosen)=chosen {
+    let chosen = quick.active_action_set.and_then(|i| quick.action_sets.get(i).map(|name| (i, name)));
+    let caption = if let Some((_, chosen)) = chosen {
         format!("{}: {}",t!("Saved"),chosen)
     }else if quick.action_sets.is_empty(){t!("Browse Action Sets").into()}
     else {t!("Select Action Set").into()};
@@ -484,7 +484,9 @@ fn draw_overview_quick(
     if quick_control(ui,focus,clip,quick_id(model.app_id,"action-set-pill").with(0),r,&caption,
         Some(t!("Active Action Set")),egui::Color32::from_rgb(50,55,61),true,
         model.can_edit && width>=paint::MIN_HIT_TARGET_PX,s) {
-        intent.get_or_insert(Action::SelectActionSet(quick.active_action_set.unwrap_or(usize::MAX)));
+        // The single visible pill opens Action Sets for the shown saved
+        // owner. A stale index cannot name a hidden/removed action set.
+        intent.get_or_insert(Action::SelectActionSet(chosen.map_or(usize::MAX, |(i, _)| i)));
     }
     y += pill_h + 12.0 * s;
 
@@ -924,7 +926,7 @@ mod tests {
         assert_eq!(layout.settings.size(), vec2(40.0, 40.0));
         assert_eq!(layout.current.width(), 800.0);
         assert_eq!(layout.edit.center().y, layout.inspect.center().y);
-        let fixture = ControllerOverviewModel {
+        let mut fixture = ControllerOverviewModel {
             app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
             virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None, device_preset_label: None, observed: None, layout_name: "Fixture layout",
             can_edit: true, can_view: true, can_open_input: true, can_open_calibration: true, rumble_enabled: true,
@@ -935,27 +937,35 @@ mod tests {
             }),
         };
         for (point, expected) in [
-            (layout.current.center(), Action::ChooseLayout),
-            (layout.edit.center(), Action::EditLayout),
-            (layout.inspect.center(), Action::ViewLayout),
-            (layout.settings.center(), Action::OpenControllerSettings),
-            (overview_help_rect(&layout, 0.0, 1.0).center(), Action::OpenOverviewHelp),
-            (pos2(view.center().x, layout.top_h + 48.0 + 18.0), Action::SelectActionSet(1)),
-            (pos2(view.center().x, layout.top_h + 48.0
-                + quick_geometry(layout.width, 1.0).2 + 12.0 + quick_geometry(layout.width, 1.0).3 / 2.0),
+            (Some(layout.current.center()), Action::ChooseLayout),
+            (Some(layout.edit.center()), Action::EditLayout),
+            (Some(layout.inspect.center()), Action::ViewLayout),
+            (Some(layout.settings.center()), Action::OpenControllerSettings),
+            (Some(overview_help_rect(&layout, 0.0, 1.0).center()), Action::OpenOverviewHelp),
+            (None, Action::SelectActionSet(1)),
+            (None, Action::SelectActionSet(2)),
+            (None, Action::SelectActionSet(usize::MAX)),
+            (Some(pos2(view.center().x, layout.top_h + 48.0
+                + quick_geometry(layout.width, 1.0).2 + 12.0 + quick_geometry(layout.width, 1.0).3 / 2.0)),
                 Action::ToggleExtendedButtons(true)),
         ] {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
             let mut actual = None;
-            let pointer = |pressed| egui::Event::PointerButton {
-                pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            if let Action::SelectActionSet(index) = expected {
+                fixture.quick.as_mut().unwrap().active_action_set =
+                    Some(if index == usize::MAX { 99 } else { index });
+            }
+            let mut target = point;
+            let pointer = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
             };
-            for (time, events) in [
-                (1.0, vec![]),
-                (1.04, vec![egui::Event::PointerMoved(point), pointer(true)]),
-                (1.09, vec![pointer(false)]),
-            ] {
+            for (time, edge) in [(1.0, None), (1.04, Some(true)), (1.09, Some(false))] {
+                let events = if let Some(pressed) = edge {
+                    let target = target.expect("real target after warm frame");
+                    if pressed { vec![egui::Event::PointerMoved(target), pointer(target, true)] }
+                    else { vec![pointer(target, false)] }
+                } else { vec![] };
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(time), events,
                     ..Default::default()
                 }, |ui| {
@@ -970,6 +980,20 @@ mod tests {
                 assert!(labels.iter().any(|s| s.contains("Fixture layout")));
                 assert!(labels.contains(&t!("Quick Settings")));
                 assert!(!labels.contains(&t!("Enable Steam Input")));
+                if target.is_none() {
+                    // There is one real pill, not three coordinate-derived
+                    // buttons. Use its live hit rectangle and visible caption.
+                    let id = quick_id(fixture.app_id, "action-set-pill").with(0);
+                    let hit = ctx.read_response(id).expect("real Action Sets picker");
+                    assert!(hit.interact_rect.is_positive() && view.contains_rect(hit.interact_rect));
+                    let caption = match expected {
+                        Action::SelectActionSet(1) => "Combat",
+                        Action::SelectActionSet(2) => "Menu",
+                        _ => t!("Select Action Set"),
+                    };
+                    assert!(labels.iter().any(|label| label.contains(caption)));
+                    target = Some(hit.interact_rect.center());
+                }
                 if time < 1.09 {
                     assert_eq!(actual, None);
                 }

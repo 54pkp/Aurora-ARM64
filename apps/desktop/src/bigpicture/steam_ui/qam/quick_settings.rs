@@ -234,13 +234,16 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         content_pane.left() + pad_l,
         (content_pane.right() - pad_r).max(content_pane.left() + pad_l),
     );
-    let active = active && ui.is_enabled();
+    let active = active && ui.is_enabled() && ui.is_visible();
     let clip = if active {
         viewport.intersect(ui.clip_rect())
     } else {
         Rect::NOTHING
     };
     let ui_clip = ui.clip_rect();
+    // The row clip policy can deliberately paint a fragment on very short
+    // viewports or during a transition. That is never an input owner.
+    let row_can_interact = |row: Rect| clip.is_positive() && clip.expand(0.5).contains_rect(row);
     let mut y = start_y;
     let mut intent = None;
 
@@ -297,7 +300,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         // Geometry/visibility admits registration, not just painting. A clipped
         // row must not steal A, create navigation geometry, or play a focus cue.
         let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
-        let interactive = active && visible.intersect(clip).is_positive();
+        let interactive = row_can_interact(rect);
         let id = row_id(key);
         // A read-only visible level may remain in the reading order, but must
         // not claim the actionable step geometry of a writable slider.
@@ -381,7 +384,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         );
         *y = rect.bottom();
         let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
-        let interactive = active && disabled_reason.is_none() && visible.intersect(clip).is_positive();
+        let interactive = disabled_reason.is_none() && row_can_interact(rect);
         let hit = interactive.then(|| focus.item(ui, row_id(key), rect, visible.intersect(clip), place));
         let focused = hit.as_ref().is_some_and(|h| h.focused);
         if focused {
@@ -833,12 +836,16 @@ mod tests {
         let header = panel_paint::SECTION_HEADER_HEIGHT_CSS + panel_paint::SECTION_HEADER_GAP_CSS;
         let wifi_top = 3.0 * header + 2.0 * (panel_paint::SLIDER_ROW_HEIGHT_CSS
             + panel_paint::SECTION_GAP_CSS) + panel_paint::TOGGLE_ROW_HEIGHT_CSS;
-        for (key, partial_bottom, disabled, full, expected) in [
-            ("brightness", header + 6.0, false, false, None),
-            ("system-wifi", wifi_top + 6.0, false, false, None),
-            ("system-wifi", wifi_top + 6.0, true, true, None),
-            ("brightness", header + 6.0, false, true, Some(QuickSettingsSectionIntent::SetBrightness(45))),
-            ("system-wifi", wifi_top + 6.0, false, true, Some(QuickSettingsSectionIntent::ToggleWifi(false))),
+        for (key, partial_bottom, disabled, full, allow_partial_bottom, expected) in [
+            ("brightness", header + 6.0, false, false, false, None),
+            ("system-wifi", wifi_top + 6.0, false, false, false, None),
+            ("system-wifi", wifi_top + 6.0, true, true, false, None),
+            ("brightness", header + 6.0, false, true, false, Some(QuickSettingsSectionIntent::SetBrightness(45))),
+            ("system-wifi", wifi_top + 6.0, false, true, false, Some(QuickSettingsSectionIntent::ToggleWifi(false))),
+            // Paint may retain the visible fragment; it must not register,
+            // consume input, change brightness or toggle a real setting.
+            ("brightness", header + 6.0, false, false, true, None),
+            ("system-wifi", wifi_top + 6.0, false, false, true, None),
         ] {
             let viewport = if full { pane } else { Rect::from_min_max(pane.min, Pos2::new(pane.right(), partial_bottom)) };
             let ctx = egui::Context::default();
@@ -848,10 +855,10 @@ mod tests {
                 focus.current = Some(id);
                 focus.begin(ui, None, true);
                 let (_, actual) = draw_quick_settings_sections_with_availability(
-                    ui, &mut focus, Some(id), -1, pane, viewport, 0.0, 1.0, true, false, Place::Page, &model,
+                    ui, &mut focus, Some(id), -1, pane, viewport, 0.0, 1.0, true, allow_partial_bottom, Place::Page, &model,
                     QuickSettingsAvailability { wifi_disabled: disabled.then_some("Unavailable"), ..Default::default() },
                 );
-                assert_eq!(actual, expected, "{key}, full={full}, disabled={disabled}");
+                assert_eq!(actual, expected, "{key}, full={full}, disabled={disabled}, paint_partial={allow_partial_bottom}");
                 assert_eq!(focus.exists(id), full && !disabled);
             }).textures_delta.clear();
         }
