@@ -254,6 +254,17 @@ pub(super) async fn window_tree<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) ->
     request(s, GET_TREE, "").await
 }
 
+/// The current private compositor is authenticated by SO_PEERCRED. These GETs
+/// are read-only observations, not the missing compositor scene authorization.
+pub(super) async fn recording_candidate_connection(path: &str, sway: u32) -> Result<UnixStream> {
+    connect_verified_socket(path, sway, "recording observation").await
+}
+
+pub(super) async fn recording_candidate_snapshot(s: &mut UnixStream) -> Result<(Value, Value, Value)> {
+    const GET_SEATS: u32 = 101;
+    Ok((window_tree(s).await?, outputs(s).await?, request(s, GET_SEATS, "").await?))
+}
+
 /// Runtime-valid Sway IPC command preventing Wine/Proton popups or layer-shell
 /// focus shifts from breaking fullscreen into a side-by-side split layout.
 /// Sway uses "stacking" in commands and "stacked" on the wire.

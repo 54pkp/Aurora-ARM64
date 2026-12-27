@@ -538,7 +538,11 @@ impl RunningRecorder {
             if self.pending.as_ref().is_some_and(|(s, _)| Some(s) != scope.as_ref()) { self.pending = None; }
             if self.notice.as_ref().is_some_and(|(s, _)| Some(s) != scope.as_ref()) { self.notice = None; }
             let Some(scope) = scope else {
-                ui.label(t!("Unavailable")); close = ui.button(t!("Back")).clicked() || press;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                ui.label(crate::odin_sway::recording_scope::unavailable_reason());
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                ui.label(t!("Unavailable"));
+                close = ui.button(t!("Back")).clicked() || press;
                 return;
             };
             if let Some((key, job)) = self.pending.as_ref()
@@ -610,7 +614,19 @@ impl RunningRecorder {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativePadHold {
+    start: std::time::Instant,
+    drawer: u64,
+    owner: u64,
+    app: u32,
+    launch: u64,
+    target: Id,
+}
+
 pub struct Menu {
+    native_pad_hold: Option<NativePadHold>,
+    native_pad_poisoned: bool,
     lifecycle_stamp: Option<(u64, u64, u64)>,
     running_origin: Option<(SteamId, AppId, u64)>,
     running_recorder: RunningRecorder,
@@ -661,6 +677,8 @@ impl Menu {
             running_notes: None,
             running_recorder: RunningRecorder::default(),
             lifecycle_stamp: None,
+            native_pad_hold: None,
+            native_pad_poisoned: false,
             running_origin: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             game_windows: RunningWindowMenu::default(),
@@ -727,6 +745,7 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        self.cancel_native_pad();
         self.lifecycle_stamp = None;
         if !matches!(view, View::RunningGame(_) | View::RunningNotes(_) | View::RunningRecording(_) | View::ConfirmStop(_)) { self.running_origin = None; }
         self.running_recorder.review = None;
@@ -868,6 +887,72 @@ impl Menu {
             self.focus.current = Some(id);
         }
         true
+    }
+
+    // Called by the owning native drawer, not the bridge. The physical
+    // ConfirmHold producer already proves the *same* controller and edge.
+    // Preserve its original Instant and the drawer's generation at intake;
+    // never substitute time spent waiting for a UI render.
+    fn native_confirm_target(&self) -> Option<Id> {
+        if self.closing.is_some() || self.cancelled || self.wait_pointer_up { return None; }
+        if let Some(id) = self.view.confirm_id() {
+            return (self.focus.current == Some(id) && self.reviewed.is_some()).then_some(id);
+        }
+        if matches!(self.view, View::RunningRecording(_)) && self.running_recorder.button == 1 {
+            let (scope, choice, opened, _) = self.running_recorder.review.as_ref()?;
+            return Some(Id::unique(("native-recording-confirm", scope.account, scope.app_id,
+                scope.session, &scope.output, *choice as u8, *opened)));
+        }
+        None
+    }
+
+    pub(super) fn native_pad_blocks_press(&self) -> bool {
+        // Even an unreviewed/redrawn confirmation row is dangerous. Its raw
+        // A press must never be treated as ordinary navigation.
+        self.on_confirm() || (matches!(self.view, View::RunningRecording(_))
+            && self.running_recorder.review.is_some() && self.running_recorder.button == 1)
+            || self.native_pad_hold.is_some() || self.native_pad_poisoned
+    }
+
+    pub(super) fn cancel_native_pad(&mut self) {
+        // Invalidation while held requires neutrality before a new down;
+        // retain no target and clear any already accepted queued activation.
+        self.native_pad_poisoned |= self.native_pad_hold.take().is_some();
+        self.pad_target = None;
+        self.press = false;
+    }
+
+    pub(super) fn native_pad_edge(
+        &mut self, down: bool, producer_start: Option<std::time::Instant>, received_at: std::time::Instant,
+        drawer_instance: u64, owner: u64, app_id: u32, playing_revision: u64,
+    ) -> bool {
+        let identity = |start, target| NativePadHold {
+            start, drawer: drawer_instance, owner, app: app_id, launch: playing_revision, target,
+        };
+        if down {
+            if self.native_pad_hold.take().is_some() || self.native_pad_poisoned {
+                self.native_pad_poisoned = true;
+                return false;
+            }
+            if let Some(target) = self.native_confirm_target() {
+                let Some(start) = producer_start.filter(|&s| s <= received_at) else {
+                    self.native_pad_poisoned = true; return false;
+                };
+                if drawer_instance == 0 || owner == 0 || app_id == 0 {
+                    self.native_pad_poisoned = true; return false;
+                }
+                self.native_pad_hold = Some(identity(start, target));
+                // Never activate on down, even at 0ms. Navigation Press::A
+                // is delivered separately for non-confirmation controls.
+            }
+            return false;
+        }
+        let held = self.native_pad_hold.take();
+        let poisoned = std::mem::take(&mut self.native_pad_poisoned);
+        if poisoned { return false; }
+        let (Some(held), Some(start), Some(target)) = (held, producer_start, self.native_confirm_target()) else { return false };
+        if held != identity(start, target) { return false; }
+        received_at.checked_duration_since(start).is_some_and(|d| d <= std::time::Duration::from_millis(650))
     }
 
     fn on_confirm(&self) -> bool {
@@ -1120,6 +1205,7 @@ impl Menu {
         for (p, keyboard) in presses {
             match p {
                 Press::Move(d) => {
+                    self.cancel_native_pad();
                     self.pad_target = None;
                     self.key_down = None;
                     self.dir = Some(*d);
@@ -1140,6 +1226,7 @@ impl Menu {
                     return Outcome::LeaveBigPicture;
                 }
                 Press::B | Press::Guide | Press::Start => {
+                    self.cancel_native_pad();
                     super::nav_sound::play(super::nav_sound::Cue::Back, self.nav_sounds);
                     if self.leave_to_parent() {
                         self.cancelled = true;
@@ -4729,6 +4816,44 @@ mod power_tests {
             menu.set_view(view);
             assert!(!menu.power_footer_guide_active());
         }
+    }
+
+    #[test]
+    fn w11_native_confirm_binds_physical_edge_drawer_game_and_time() {
+        use std::time::{Duration, Instant};
+        let mut state = client::State::default();
+        state.steam_id = 17; state.playing = Some(42); state.playing_revision = 9;
+        let start = Instant::now();
+        let open = || {
+            let mut m = Menu::new(0.0);
+            m.set_view(View::ConfirmStop(42));
+            let (review, _) = review_snapshot(m.view, &state, &PowerStatus::default());
+            m.review(&review, true);
+            m.focus.current = m.view.confirm_id();
+            m
+        };
+        for (ms, allow) in [(500, true), (650, true), (651, false), (800, false)] {
+            let mut m = open();
+            assert!(m.native_pad_blocks_press());
+            assert!(!m.native_pad_edge(true, Some(start), start, 5, 17, 42, 9));
+            assert_eq!(m.native_pad_edge(false, Some(start), start+Duration::from_millis(ms), 5, 17, 42, 9), allow);
+            assert!(!m.native_pad_edge(false, Some(start), start+Duration::from_millis(ms), 5, 17, 42, 9));
+        }
+        for (drawer, owner, app, rev) in [(6,17,42,9),(5,18,42,9),(5,17,43,9),(5,17,42,10)] {
+            let mut m = open();
+            m.native_pad_edge(true, Some(start), start, 5,17,42,9);
+            assert!(!m.native_pad_edge(false, Some(start), start+Duration::from_millis(50), drawer,owner,app,rev));
+        }
+        let mut m = open();
+        m.native_pad_edge(true, Some(start), start, 5,17,42,9);
+        m.native_pad_edge(true, Some(start), start, 5,17,42,9); // repeated down poisons
+        assert!(!m.native_pad_edge(false, Some(start), start+Duration::from_millis(50),5,17,42,9));
+        m.native_pad_edge(true, Some(start), start, 5,17,42,9);
+        m.cancel_native_pad();
+        assert!(!m.native_pad_edge(false, Some(start), start+Duration::from_millis(50),5,17,42,9));
+        m.native_pad_edge(true, Some(start), start, 5,17,42,9);
+        m.focus.current = Some(menu_id("cancel"));
+        assert!(!m.native_pad_edge(false, Some(start), start+Duration::from_millis(50),5,17,42,9));
     }
 
     #[test]

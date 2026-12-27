@@ -23,6 +23,7 @@ mod client_lifecycle;
 pub(crate) mod color;
 pub(crate) mod drm_probe;
 pub(crate) mod feedback;
+pub(crate) mod recording_scope;
 mod focus;
 mod headroom;
 #[path = "odin_sway/ipc.rs"]

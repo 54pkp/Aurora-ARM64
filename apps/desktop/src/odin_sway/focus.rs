@@ -1305,6 +1305,74 @@ pub(super) fn surface_role(node: &Value) -> Option<SurfaceRole> {
     }
 }
 
+/// A foreground native, fully covering, owned top-level *candidate* for
+/// recording. GET_TREE plus GET_OUTPUTS/GET_SEATS cannot account for layers,
+/// popups outside the tree or the content of a presented framebuffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RecordingCandidate {
+    pub(super) view: View,
+    pub(super) started: u64,
+    pub(super) output: String,
+    pub(super) workspace: u64,
+}
+pub(super) fn recording_candidate(
+    tree: &Value, outputs: &Value, seats: &Value, launcher: u32, app: u32,
+    identify: impl Fn(u32) -> Option<Process>,
+) -> Option<RecordingCandidate> {
+    if launcher < 2 || app == 0 { return None; }
+    let seats = seats.as_array()?;
+    let [seat] = seats.as_slice() else { return None };
+    let seat_focus = seat["focus"].as_u64().filter(|&id| id > 0)?;
+    let mut live = outputs.as_array()?.iter().filter(|o| o["active"] != false);
+    let output = live.next()?;
+    // Unknown/additional active outputs are not an exclusive candidate.
+    if live.next().is_some() || output["active"] != true || output["power"] != true
+        || !output["aurora_before_menu"].is_null() { return None; }
+    let name = output["name"].as_str()?;
+    if name.is_empty() || name.len() > 128 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        || !["DSI-", "eDP-", "DP-", "HDMI-", "DVI-", "VGA-"].iter().any(|p| name.starts_with(p))
+        || output["current_mode"]["width"].as_u64()? == 0 || output["current_mode"]["height"].as_u64()? == 0
+    { return None; }
+    let out_rect = &output["rect"];
+    fn walk<'a>(node: &'a Value, on_output: bool, ws: Option<u64>, name: &str,
+        dst: &mut Vec<(&'a Value, bool, Option<u64>)>) {
+        let on_output = if node["type"] == "output" { node["name"] == name } else { on_output };
+        let ws = if node["type"] == "workspace" { node["id"].as_u64() } else { ws };
+        if node["focused"] == true && node["pid"].is_number() {
+            dst.push((node, on_output, ws));
+        }
+        for key in ["nodes", "floating_nodes"] {
+            for child in node[key].as_array().into_iter().flatten() { walk(child, on_output, ws, name, dst); }
+        }
+    }
+    let mut focused = Vec::new();
+    walk(tree, false, None, name, &mut focused);
+    let [(node, true, Some(workspace))] = focused.as_slice() else { return None; };
+    let view = View::from(node)?;
+    // An explicit competing window (or missing visibility for one) on this
+    // workspace makes even the weaker top-level candidate ambiguous. Layers
+    // remain invisible to this API, hence this still cannot grant capture.
+    fn competing(node: &Value, ws: Option<u64>, wanted: u64, view: u64) -> bool {
+        let ws = if node["type"] == "workspace" { node["id"].as_u64() } else { ws };
+        if ws == Some(wanted) && node["pid"].is_number()
+            && node["id"].as_u64() != Some(view) && node["visible"] != false { return true; }
+        ["nodes","floating_nodes"].into_iter().flat_map(|key| node[key].as_array().into_iter().flatten())
+            .any(|child| competing(child,ws,wanted,view))
+    }
+    if competing(tree,None,*workspace,view.id) { return None; }
+    if view.id != seat_focus || node["shell"] != "xdg_shell" || node["visible"] != true
+        || node["fullscreen_mode"] != 1 || node["rect"] != *out_rect
+        || steam_app_id(node).is_some_and(|label| label != app)
+        || !node["floating_nodes"].as_array().is_some_and(|a| a.is_empty())
+        || !node["nodes"].as_array().is_some_and(|a| a.is_empty())
+    { return None; }
+    let process = identify(view.pid)?;
+    if !in_game_scope(&format!("0::/{}", process.scope), app, launcher)
+        || process.started == 0 || owned_role(node, &process, launcher) != Some(SurfaceRole::Main)
+    { return None; }
+    Some(RecordingCandidate { view, started: process.started, output: name.to_owned(), workspace: *workspace })
+}
+
 fn owned_role(node: &Value, process: &Process, launcher: u32) -> Option<SurfaceRole> {
     let id = launch_unit_id(process.scope.rsplit('/').next()?, launcher)?;
     if process.console || steam_app_id(node).is_some_and(|label| label != id) {
