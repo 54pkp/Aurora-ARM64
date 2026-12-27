@@ -105,7 +105,7 @@ diff --git a/include/sway/odin_menu.h b/include/sway/odin_menu.h
 new file mode 100644
 --- /dev/null
 +++ b/include/sway/odin_menu.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,36 @@
 +#ifndef SWAY_ODIN_MENU_H
 +#define SWAY_ODIN_MENU_H
 +#include <stdbool.h>
@@ -118,12 +118,14 @@ new file mode 100644
 +struct sway_seat;
 +struct sway_seat_device;
 +struct wlr_input_device;
++struct wlr_pointer_axis_event;
 +struct wlr_surface;
 +enum odin_stream_kind { ODIN_BUTTON, ODIN_GESTURE, ODIN_TOUCH };
 +enum odin_edge { ODIN_BEGIN, ODIN_UPDATE, ODIN_END };
 +bool odin_menu_shields(struct sway_seat *seat);
 +bool odin_menu_accepts(struct sway_seat *seat, struct wlr_surface *surface);
 +bool odin_menu_default_op(struct sway_seat *seat);
++bool odin_menu_axis(struct sway_seat *seat, struct wlr_pointer_axis_event *event);
 +bool odin_menu_pointer_drain(struct sway_seat *seat, struct wlr_input_device *device);
 +bool odin_menu_input(struct sway_seat *seat, struct wlr_input_device *device,
 +		enum odin_stream_kind kind, uint32_t code, enum odin_edge edge);
@@ -144,7 +146,7 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/odin_menu.c
-@@ -0,0 +1,728 @@
+@@ -0,0 +1,760 @@
 +// One in-process, surface-bound navigation channel. No text, keycodes or
 +// modifiers on the wire. No grab, new seat, activation or focus transition.
 +#include <limits.h>
@@ -155,6 +157,7 @@ new file mode 100644
 +#include <sys/stat.h>
 +#include <unistd.h>
 +#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_pointer.h>
 +#include <wlr/types/wlr_input_method_v2.h>
 +#include <wlr/types/wlr_keyboard.h>
 +#include <wlr/types/wlr_xdg_shell.h>
@@ -282,7 +285,7 @@ new file mode 100644
 +}
 +
 +static bool quiet(const struct odin_streams *s) {
-+	return !s->count && !s->excess[ODIN_BUTTON] && !s->excess[ODIN_TOUCH] &&
++	return !s->count && !s->finger_axes && !s->excess[ODIN_BUTTON] && !s->excess[ODIN_TOUCH] &&
 +		!s->excess[ODIN_GESTURE];
 +}
 +
@@ -556,6 +559,37 @@ new file mode 100644
 +
 +bool odin_menu_pointer_drain(struct sway_seat *seat, struct wlr_input_device *device) {
 +	return seat->odin_check_drain && withheld_button(streams(seat, device));
++}
++
++bool odin_menu_axis(struct sway_seat *seat, struct wlr_pointer_axis_event *event) {
++	if (!enabled) {
++		return false;
++	}
++	struct wlr_input_device *device = event->pointer ? &event->pointer->base : NULL;
++	bool swallow = odin_menu_shields(seat) || odin_menu_pointer_drain(seat, device);
++	// Only the FINGER source guarantees a stop. Wheel/tilt/continuous
++	// may have no stop: never leave a grant blocked on those sources.
++	if (!device || event->source != WL_POINTER_AXIS_SOURCE_FINGER ||
++			(event->orientation != WL_POINTER_AXIS_VERTICAL_SCROLL &&
++			 event->orientation != WL_POINTER_AXIS_HORIZONTAL_SCROLL)) {
++		return swallow;
++	}
++	struct odin_streams *s = streams(seat, device);
++	uint8_t bit = event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL ? 1 : 2;
++	bool held = (s->finger_axes & bit) != 0;
++	if (held) {
++		swallow = (s->swallowed_axes & bit) != 0;
++	}
++	if (event->delta == 0) {
++		s->finger_axes &= ~bit;
++		s->swallowed_axes &= ~bit;
++	} else if (!held) {
++		s->finger_axes |= bit;
++		if (swallow) {
++			s->swallowed_axes |= bit;
++		}
++	}
++	return swallow;
 +}
 +
 +static void refresh_drain(struct sway_seat *seat) {
@@ -876,7 +910,7 @@ new file mode 100644
 diff --git a/include/sway/input/seat.h b/include/sway/input/seat.h
 --- a/include/sway/input/seat.h
 +++ b/include/sway/input/seat.h
-@@ -55,7 +55,18 @@
+@@ -55,7 +55,19 @@
  	bool allow_set_cursor;
  };
  
@@ -884,6 +918,7 @@ diff --git a/include/sway/input/seat.h b/include/sway/input/seat.h
 +struct odin_streams {
 +	struct { uint32_t kind, code; bool swallowed; } held[32];
 +	size_t count;
++	uint8_t finger_axes, swallowed_axes; // per-orientation until axis_stop
 +	// Non-recorded excess in the same device/family drains to neutral.
 +	size_t excess[3];
 +	bool excess_swallowed[3];
@@ -895,7 +930,7 @@ diff --git a/include/sway/input/seat.h b/include/sway/input/seat.h
  	struct sway_seat *sway_seat;
  	struct sway_input_device *input_device;
  	struct sway_keyboard *keyboard;
-@@ -81,6 +92,8 @@
+@@ -81,6 +93,8 @@
  };
  
  struct sway_seat {
@@ -1033,18 +1068,17 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  
  	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
  		cursor->pressed_button_count++;
-@@ -380,6 +403,10 @@
+@@ -380,6 +403,9 @@
  
  void dispatch_cursor_axis(struct sway_cursor *cursor,
  		struct wlr_pointer_axis_event *event) {
-+	if (odin_menu_shields(cursor->seat) || odin_menu_pointer_drain(cursor->seat,
-+			event->pointer ? &event->pointer->base : NULL)) {
++	if (odin_menu_axis(cursor->seat, event)) {
 +		return;
 +	}
  	seatop_pointer_axis(cursor->seat, event);
  }
  
-@@ -392,12 +419,19 @@
+@@ -392,12 +418,19 @@
  
  static void handle_pointer_frame(struct wl_listener *listener, void *data) {
  	struct sway_cursor *cursor = wl_container_of(listener, cursor, frame);
@@ -1064,7 +1098,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->touch->base);
  	cursor_hide(cursor);
  
-@@ -417,6 +451,10 @@
+@@ -417,6 +450,10 @@
  static void handle_touch_up(struct wl_listener *listener, void *data) {
  	struct sway_cursor *cursor = wl_container_of(listener, cursor, touch_up);
  	struct wlr_touch_up_event *event = data;
@@ -1075,7 +1109,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->touch->base);
  
  	struct sway_seat *seat = cursor->seat;
-@@ -435,6 +473,10 @@
+@@ -435,6 +472,10 @@
  static void handle_touch_cancel(struct wl_listener *listener, void *data) {
  	struct sway_cursor *cursor = wl_container_of(listener, cursor, touch_cancel);
  	struct wlr_touch_cancel_event *event = data;
@@ -1086,7 +1120,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->touch->base);
  
  	struct sway_seat *seat = cursor->seat;
-@@ -454,6 +496,10 @@
+@@ -454,6 +495,10 @@
  	struct sway_cursor *cursor =
  		wl_container_of(listener, cursor, touch_motion);
  	struct wlr_touch_motion_event *event = data;
@@ -1097,7 +1131,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->touch->base);
  
  	struct sway_seat *seat = cursor->seat;
-@@ -897,6 +943,9 @@
+@@ -897,6 +942,9 @@
  	struct sway_cursor *cursor = wl_container_of(
  			listener, cursor, hold_begin);
  	struct wlr_pointer_hold_begin_event *event = data;
@@ -1107,7 +1141,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->pointer->base);
  	seatop_hold_begin(cursor->seat, event);
  }
-@@ -905,6 +954,9 @@
+@@ -905,6 +953,9 @@
  	struct sway_cursor *cursor = wl_container_of(
  			listener, cursor, hold_end);
  	struct wlr_pointer_hold_end_event *event = data;
@@ -1117,7 +1151,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->pointer->base);
  	seatop_hold_end(cursor->seat, event);
  }
-@@ -913,6 +965,9 @@
+@@ -913,6 +964,9 @@
  	struct sway_cursor *cursor = wl_container_of(
  			listener, cursor, pinch_begin);
  	struct wlr_pointer_pinch_begin_event *event = data;
@@ -1127,7 +1161,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->pointer->base);
  	seatop_pinch_begin(cursor->seat, event);
  }
-@@ -921,6 +976,9 @@
+@@ -921,6 +975,9 @@
  	struct sway_cursor *cursor = wl_container_of(
  			listener, cursor, pinch_update);
  	struct wlr_pointer_pinch_update_event *event = data;
@@ -1137,7 +1171,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->pointer->base);
  	seatop_pinch_update(cursor->seat, event);
  }
-@@ -929,6 +987,9 @@
+@@ -929,6 +986,9 @@
  	struct sway_cursor *cursor = wl_container_of(
  			listener, cursor, pinch_end);
  	struct wlr_pointer_pinch_end_event *event = data;
@@ -1147,7 +1181,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->pointer->base);
  	seatop_pinch_end(cursor->seat, event);
  }
-@@ -937,6 +998,9 @@
+@@ -937,6 +997,9 @@
  	struct sway_cursor *cursor = wl_container_of(
  			listener, cursor, swipe_begin);
  	struct wlr_pointer_swipe_begin_event *event = data;
@@ -1157,7 +1191,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->pointer->base);
  	seatop_swipe_begin(cursor->seat, event);
  }
-@@ -945,6 +1009,9 @@
+@@ -945,6 +1008,9 @@
  	struct sway_cursor *cursor = wl_container_of(
  			listener, cursor, swipe_update);
  	struct wlr_pointer_swipe_update_event *event = data;
@@ -1167,7 +1201,7 @@ diff --git a/sway/input/cursor.c b/sway/input/cursor.c
  	cursor_handle_activity_from_device(cursor, &event->pointer->base);
  	seatop_swipe_update(cursor->seat, event);
  }
-@@ -953,6 +1020,9 @@
+@@ -953,6 +1019,9 @@
  	struct sway_cursor *cursor = wl_container_of(
  			listener, cursor, swipe_end);
  	struct wlr_pointer_swipe_end_event *event = data;
