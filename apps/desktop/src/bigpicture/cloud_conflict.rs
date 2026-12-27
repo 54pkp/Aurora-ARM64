@@ -609,8 +609,20 @@ impl ReviewSession {
         }
     }
 
+    /// Report invalidation must retire a staged source even while confirm is
+    /// latched. Otherwise a stale choice can survive repeated A, pointer
+    /// activation or navigation and become armed again without a new review.
+    fn retire_stale_source(&mut self, frame: u64) -> bool {
+        if self.pending_source.is_some() && self.selected_source().is_none() {
+            self.reset_controls(frame);
+            return true;
+        }
+        false
+    }
+
     fn activate_control(&mut self, control: ReviewControl, frame: u64) -> Option<ConflictAction> {
-        if !self.armed(frame) || self.confirm_latched || self.last_confirm_frame == Some(frame) {
+        if self.retire_stale_source(frame)
+            || !self.armed(frame) || self.confirm_latched || self.last_confirm_frame == Some(frame) {
             return None;
         }
         if !self.control_enabled(control) {
@@ -630,7 +642,7 @@ impl ReviewSession {
     }
 
     fn click_control(&mut self, control: ReviewControl, frame: u64) -> Option<ConflictAction> {
-        if !self.armed(frame) || !self.control_enabled(control) {
+        if self.retire_stale_source(frame) || !self.armed(frame) || !self.control_enabled(control) {
             return None;
         }
         self.set_focus(control);
@@ -647,7 +659,7 @@ impl ReviewSession {
                 Some(ConflictAction::Cancel)
             },
             Press::Move(dir) => {
-                if self.armed(frame) { self.move_focus(dir); }
+                if !self.retire_stale_source(frame) && self.armed(frame) { self.move_focus(dir); }
                 None
             }
             Press::A => self.activate_control(self.focused_control(), frame),
@@ -2242,7 +2254,41 @@ mod tests {
         // The stale action cannot apply; focus safely falls back to Cancel.
         assert_eq!(modal.handle_press(Press::A, 3), None);
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
+        assert_eq!(modal.session.as_ref().unwrap().pending_source, None);
+        assert_eq!(modal.handle_press(Press::A, 3), None, "invalidation frame cannot confirm");
         assert_eq!(modal.handle_press(Press::A, 4), Some(ConflictAction::Cancel));
+    }
+
+    #[test]
+    fn w10_st03_stale_source_retires_on_pointer_and_navigation_without_rearming() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        for pointer in [false, true] {
+            let mut modal = inert_launch_review();
+            let session = modal.session.as_mut().unwrap();
+            assert_eq!(session.click_control(Action(UseCloudWithBackup), 11), None);
+            assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+            session.report.errors.push(("x".into(), "failed".into()));
+            let action = if pointer {
+                session.click_control(Continue, 12)
+            } else {
+                session.handle_press(Press::Move(Dir::Down), 12)
+            };
+            assert_eq!(action, None);
+            assert_eq!(session.pending_source, None);
+            assert_eq!(session.focused_control(), Action(Cancel));
+
+            // Visibility/action availability returning does not resurrect the
+            // staged consent. Only a new explicit source choice may stage.
+            session.report.errors.clear();
+            assert_eq!(session.click_control(Continue, 12), None);
+            assert_eq!(session.click_control(Continue, 13), None);
+            assert!(!session.control_enabled(Continue));
+            assert_eq!(session.click_control(Action(KeepLocalUpload), 13), None);
+            assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+            assert_eq!(session.click_control(Continue, 13), None);
+            assert_eq!(session.click_control(Continue, 14), Some(KeepLocalUpload));
+        }
     }
 
     #[test]

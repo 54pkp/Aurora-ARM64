@@ -694,12 +694,27 @@ mod tests {
         assert!(display(Some(42), pulse(std::slice::from_ref(&effect))).is_none());
         effect.app_name = "UI sound".into();
         effect.binary_name = "/usr/bin/pw-play".into();
-        let streams = [effect, stream("44", "Game", Some(42), 35)];
-        assert!(display(None, pulse(&streams)).is_none());
-        assert!(display(Some(0), pulse(&streams)).is_none());
-        assert!(display(Some(7), pulse(&streams)).is_none());
+        let game = stream("44", "Game", Some(42), 35);
+        let contenders = [effect.clone(), game.clone()];
+        assert!(display(None, pulse(&contenders)).is_none());
+        assert!(display(Some(0), pulse(&contenders)).is_none());
+        assert!(display(Some(7), pulse(&contenders)).is_none());
+        // A transient row with the same game property is ambiguous even if
+        // its label is excluded: the game shortcut may not guess ownership.
+        assert!(display(Some(42), pulse(&contenders)).is_none());
+        assert!(select(Some(42), pulse(&contenders)).is_none());
+        assert!(select_stream(None, pulse(&contenders), &contenders[0]).is_none());
+        assert_eq!(select_stream(None, pulse(&contenders), &contenders[1]).unwrap().numeric_id, 44);
+
+        // An unrelated UI stream is not a competing game receipt. Bind both
+        // the displayed app and the exact parsed receipt to that distinction.
+        let mut unrelated = stream("43", "UI sound", None, 100);
+        unrelated.binary_name = "/usr/bin/pw-play".into();
+        let streams = [unrelated, game];
         assert_eq!(display(Some(42), pulse(&streams)).unwrap().stream_id, "44");
         assert_eq!(select(Some(42), pulse(&streams)).unwrap().numeric_id, 44);
+        assert!(select(Some(7), pulse(&streams)).is_none());
+        assert!(select_stream(None, pulse(&streams), &streams[0]).is_none());
     }
 
     #[test]
