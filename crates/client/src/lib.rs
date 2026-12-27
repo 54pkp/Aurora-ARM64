@@ -86,7 +86,7 @@ pub use input_config::{
     TemplateFileName, app_binding, app_bindings, binding_document, controller_key_name,
     inspect_local as inspect_input_config_local,
     managed_bindings_dir, managed_options, parse_vdf_summary, player_config_dir, read_layout, save_custom_layout,
-    set_app_binding, set_app_bindings,
+    select_saved_custom_checked, set_app_binding, set_app_bindings,
 };
 pub use pads::{
     ConnectedPadSummary, ConnectionKind, ControllerFamily, ControllerSettings, DetectedController, DetectionSnapshot,

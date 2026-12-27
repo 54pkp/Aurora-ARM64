@@ -552,6 +552,9 @@ struct Report {
     radios: Option<Radios>,
     mixer: Option<MixerSnapshot>,
     wifi: Option<WifiSnapshot>,
+    // Worker completion of an attempted Wi-Fi read; scheduling throttle,
+    // never authority for the scoped detail payload's own timestamp.
+    wifi_read_finished: Option<Instant>,
     wifi_status: Option<String>,
     health: Health,
     clock: Option<(u64, String)>,
@@ -1379,6 +1382,7 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         let wifi_fresh = || running() && queued.elapsed() < WIFI_JOB_DEADLINE;
         backend.begin(Instant::now() + WIFI_JOB_DEADLINE);
         let (snap, radios, err, msg) = execute_wifi(backend, req, &wifi_fresh);
+        report.wifi_read_finished = snap.as_ref().map(|_| Instant::now());
         report.wifi = snap;
         if let Some(r) = radios {
             report.radios = Some(r);
@@ -1391,6 +1395,7 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         // Already on the slow worker; rescan=false never changes radio state.
         backend.begin(Instant::now() + Duration::from_secs(2));
         report.wifi = Some(backend.wifi_snapshot(false));
+        report.wifi_read_finished = Some(Instant::now());
     }
     if job.read_sysfs && running() {
         // A slow audio query must not consume the telemetry budget.
@@ -1677,7 +1682,12 @@ impl State {
             self.mixer_at = Some(Instant::now());
         }
         if job.wifi.is_some() || job.read_wifi {
-            self.network_details_at = Some(now);
+            // Use the host's exact scoped observation when present, or the
+            // actual worker read completion to throttle an unsuccessful read.
+            // Never extend the lease at publication/UI time.
+            self.network_details_at = report.wifi.as_ref()
+                .and_then(|wifi| wifi.scoped_details.as_ref().map(|(_, at)| *at))
+                .or(report.wifi_read_finished);
             if let Some(wifi) = report.wifi {
                 if matches!(job.wifi, Some(WifiRequest::Scan))
                     || !self.report.wifi.as_ref().is_some_and(|old| old.same_scan(&wifi))
@@ -2911,9 +2921,16 @@ fn s06_net_diag_invalidates_stale_online_snapshot_on_disconnect_and_recovers() {
     let (refresh, _, _) = state.next_slow();
     assert!(refresh.read_wifi && !refresh.read_sysfs && refresh.wifi.is_none());
     let fresh = details("198.51.100.1");
+    let observed = Instant::now() - WIFI_DETAIL_RECHECK;
     state.complete(Report { wifi: Some(WifiSnapshot { detail: Some(fresh.clone()), ..Default::default() }),
-        ..Default::default() });
+        wifi_read_finished: Some(observed), ..Default::default() });
     assert_eq!(state.cached().controls.wifi_detail, Some(fresh));
+    assert_eq!(state.network_details_at, Some(observed),
+        "publishing worker readback cannot extend the throttle timestamp");
+    state.queued.read_wifi = true;
+    state.next_slow();
+    state.complete(Report::default());
+    assert!(state.network_details_at.is_none(), "no actual read provides no new observation time");
     let replaced = "GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\nGENERAL.CON-PATH:/old\nGENERAL.IP4-CONNECTIVITY:4 (full)\nIP4.DNS[1]:192.0.2.1\nGENERAL.CON-PATH:/new\n";
     assert!(matches!(super::net_diag::parse_nmcli_wifi_readback(replaced),
         super::net_diag::WifiLinkReadback::NoDnsReported(d) if d.dns.is_empty()));
