@@ -1035,7 +1035,7 @@ impl Drawer {
     }
 
     fn native_battery_input_owner(&self, owner: KeyboardOwner, playing: Playback) -> bool {
-        self.mapped && !self.closing && self.editor.is_none() && owner.1 && owner.0 != 0
+        self.mapped && !self.closing && self.bridge_owned && self.editor.is_none() && owner.1 && owner.0 != 0
             && self.navigation_owner == Some(owner)
             && self.navigation.as_ref().is_some_and(|ticket| {
                 ticket.live() && ticket.granted() && playing == Playback::Steam(ticket.game.1)
@@ -2624,7 +2624,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             continue;
         }
         if from_bridge && matches!(key, Press::A | Press::B)
-            && game_levels && capture.as_ref().is_some_and(|epoch| {
+            && game_levels && layer.controller.is_some()
+            && capture.as_ref().is_none_or(|epoch| {
                 layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch))
             })
             && layer.drawer.as_ref().is_some_and(|drawer| drawer.native_battery_input_owner(current_owner, playing))
