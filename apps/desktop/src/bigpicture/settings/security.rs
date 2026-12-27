@@ -37,6 +37,7 @@ fn pin_row_action(prefix: &str, key: &str, next: &str, purpose: crate::bigpictur
 pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let now = FamilyReceiptStamp::now();
     if f.app.demo || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
+        bp.settings.family_readout.revoke();
         return vec![Row::Info { label: t!("Family data").into(), value: t!("Unavailable").into() }];
     }
     if bp.in_game() {
@@ -48,13 +49,23 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
     }
     let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, now);
     // Neither navigation nor an explicit refresh is a management mutation.
-    rows.insert(0, action_row("family-manage", icons::USERS, t!("Manage your Steam Family"),
-        act(|bp, f, _| {
-            if !bp.in_game() && !f.app.demo && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
-                remember_family_entry(bp);
-                bp.open(Page::Embedded("bp-family-management".into(), None), f.now);
-            }
-        })));
+    if let Some(owner) = account {
+        // The management page owns its own fresh receipt and mutation/role
+        // checks, including creation and invitation acceptance for non-members.
+        // A stale action from another login cannot navigate into it.
+        rows.insert(0, action_row("family-manage", icons::USERS, t!("Manage your Steam Family"),
+            act(move |bp, f, _| {
+                if !bp.in_game() && !f.app.demo && f.app.state.online()
+                    && client::family::viewer(&f.app.state) == Some(owner)
+                    && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
+                    remember_family_entry(bp);
+                    bp.open(Page::Embedded("bp-family-management".into(), None), f.now);
+                }
+            })));
+    } else {
+        rows.insert(0, Row::Info { label: t!("Manage your Steam Family").into(),
+            value: t!("Connect to Steam to manage your family.").into() });
+    }
     if let Some(owner) = account {
         if let Some(wait) = bp.settings.family_readout.manual_wait(owner, now) {
             ctx.request_repaint_after(wait);
@@ -118,6 +129,81 @@ fn apply_family_change(
         Ok(()) if matches!(change, FamilyChange::Lock) => Some(Action::Toast(t!("Lock Family View").into())),
         Ok(()) => None,
     }
+}
+
+// Policy flags survive PIN removal, but without a configured PIN they do not
+// enforce anything. The root switches show the effective protection, not the
+// dormant preferences. Setting up a PIN stays in the existing authenticated
+// modal; neither opening nor cancelling it writes a policy.
+fn effective_policy(configured: bool, policy: family_pin::LockScreenPolicy, change: FamilyChange) -> bool {
+    configured && match change {
+        FamilyChange::Wake => policy.lock_on_wake,
+        FamilyChange::Login => policy.lock_on_login,
+        // Store/Settings restriction is also enforced by DesktopSwitch.
+        FamilyChange::DesktopSwitch => policy.lock_on_desktop_switch || policy.restrict_store_and_settings,
+        FamilyChange::Restrict => policy.restrict_store_and_settings,
+        FamilyChange::Lock => false,
+    }
+}
+
+fn policy_toggle_enabled(configured: bool, state: family_pin::PinLockState,
+    policy: family_pin::LockScreenPolicy, change: FamilyChange) -> bool {
+    // Turning off the desktop switch alone cannot relax the independent
+    // Store/Settings policy. The visible control explains which policy owns it.
+    if configured && matches!(change, FamilyChange::DesktopSwitch) && policy.restrict_store_and_settings {
+        return false;
+    }
+    !effective_policy(configured, policy, change) || state == family_pin::PinLockState::Unlocked
+}
+
+fn policy_row(prefix: &str, suffix: &str, label: &str, note: &str,
+    configured: bool, state: family_pin::PinLockState, policy: family_pin::LockScreenPolicy,
+    change: FamilyChange) -> Row {
+    let on = effective_policy(configured, policy, change);
+    let enabled = policy_toggle_enabled(configured, state, policy, change);
+    let note = if !configured {
+        t!("Set Family View PIN")
+    } else if matches!(change, FamilyChange::DesktopSwitch) && policy.restrict_store_and_settings {
+        t!("Restrict Store & Settings in Family View")
+    } else if !enabled {
+        t!("Unlock Family View")
+    } else {
+        note
+    };
+    toggle_enabled(format!("{prefix}-{suffix}"), label, note, on, enabled,
+        family_policy_action(prefix, suffix, change))
+}
+
+fn family_policy_action(prefix: &str, suffix: &str, change: FamilyChange) -> Act {
+    let key = format!("{prefix}-{suffix}");
+    act(move |bp, f, _| {
+        let Some(owner) = crate::offline_ui::session_owner(&f.app.state) else { return };
+        if f.app.demo { return; }
+        let ctrl = bp.pin_controller_mut();
+        ctrl.bind_session_owner(Some(owner));
+        let policy = ctrl.policy();
+        if !policy_toggle_enabled(ctrl.is_configured(), ctrl.state(), policy, change) {
+            return;
+        }
+        if !ctrl.is_configured() {
+            // Configure first; do not commit a policy on cancel or claim an
+            // inactive flag is protection. If this preference was disabled
+            // before PIN removal, the user can enable it after setup.
+            let section = bp.settings.section;
+            let opener = Id::unique(("bp-set-row", section, key.as_str()));
+            bp.focus.current = Some(opener);
+            bp.settings.last_focus = Some(opener);
+            bp.open_pin_modal(crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew,
+                net_diag::current_unix_secs().unwrap_or(0));
+            if let Some(modal) = bp.pin_modal.as_mut() {
+                modal.remember_settings_row(owner, section, opener, opener);
+            }
+            return;
+        }
+        if let Some(notice) = apply_family_change(ctrl, change, family_pin::PinLockController::save_to_disk) {
+            f.actions.push(notice);
+        }
+    })
 }
 
 fn family_change(change: FamilyChange) -> Act {
@@ -208,34 +294,18 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
     }
 
     rows.extend([
-        toggle(
-            format!("{key_prefix}-wake"),
-            t!("Lock on wake from sleep"),
+        policy_row(key_prefix, "wake", t!("Lock on wake from sleep"),
             t!("Require your Family View PIN after waking the handheld from sleep."),
-            pin_policy.lock_on_wake,
-            family_change(FamilyChange::Wake),
-        ),
-        toggle(
-            format!("{key_prefix}-login"),
-            t!("Lock on startup / sign-in"),
+            pin_configured, pin_state, pin_policy, FamilyChange::Wake),
+        policy_row(key_prefix, "login", t!("Lock on startup / sign-in"),
             t!("Require PIN before entering Big Picture on startup or sign-in."),
-            pin_policy.lock_on_login,
-            family_change(FamilyChange::Login),
-        ),
-        toggle(
-            format!("{key_prefix}-desktop"),
-            t!("Lock when switching to Desktop Mode"),
+            pin_configured, pin_state, pin_policy, FamilyChange::Login),
+        policy_row(key_prefix, "desktop", t!("Lock when switching to Desktop Mode"),
             t!("Protect switching out of Game Mode with your Lock Screen PIN."),
-            pin_policy.lock_on_desktop_switch,
-            family_change(FamilyChange::DesktopSwitch),
-        ),
-        toggle(
-            format!("{key_prefix}-restrict"),
-            t!("Restrict Store & Settings in Family View"),
+            pin_configured, pin_state, pin_policy, FamilyChange::DesktopSwitch),
+        policy_row(key_prefix, "restrict", t!("Restrict Store & Settings in Family View"),
             t!("Require PIN unlock to access Store purchases and system settings."),
-            pin_policy.restrict_store_and_settings,
-            family_change(FamilyChange::Restrict),
-        ),
+            pin_configured, pin_state, pin_policy, FamilyChange::Restrict),
     ]);
 
     rows
@@ -347,6 +417,33 @@ mod persistence_tests {
     }
 
     #[test]
+    fn pin_switches_show_enforced_state_not_dormant_policy_and_do_not_bypass_restriction() {
+        use family_pin::{LockScreenPolicy, PinLockState};
+        let defaults = LockScreenPolicy::default();
+        for change in [FamilyChange::Wake, FamilyChange::Login, FamilyChange::DesktopSwitch, FamilyChange::Restrict] {
+            assert!(!effective_policy(false, defaults, change));
+            assert!(policy_toggle_enabled(false, PinLockState::Unlocked, defaults, change));
+            let row = policy_row("sec-pin", "fixture", "fixture", "fixture",
+                false, PinLockState::Unlocked, defaults, change);
+            assert!(matches!(row, Row::Toggle { on: false, enabled: true, .. }));
+        }
+        assert!(effective_policy(true, defaults, FamilyChange::Wake));
+        assert!(effective_policy(true, defaults, FamilyChange::Login));
+        assert!(!policy_toggle_enabled(true, PinLockState::Locked, defaults, FamilyChange::Wake));
+        assert!(!policy_toggle_enabled(true, PinLockState::CooldownUntil(42), defaults, FamilyChange::Login));
+        assert!(policy_toggle_enabled(true, PinLockState::Unlocked, defaults, FamilyChange::Wake));
+        let restriction = LockScreenPolicy { lock_on_desktop_switch: false, restrict_store_and_settings: true, ..defaults };
+        assert!(effective_policy(true, restriction, FamilyChange::DesktopSwitch));
+        assert!(!policy_toggle_enabled(true, PinLockState::Unlocked, restriction, FamilyChange::DesktopSwitch));
+        let direct = LockScreenPolicy { restrict_store_and_settings: false, lock_on_desktop_switch: true, ..defaults };
+        assert!(effective_policy(true, direct, FamilyChange::DesktopSwitch));
+        assert!(policy_toggle_enabled(true, PinLockState::Unlocked, direct, FamilyChange::DesktopSwitch));
+        let off = LockScreenPolicy { lock_on_desktop_switch: false, ..direct };
+        assert!(!effective_policy(true, off, FamilyChange::DesktopSwitch));
+        assert!(policy_toggle_enabled(true, PinLockState::Locked, off, FamilyChange::DesktopSwitch));
+    }
+
+    #[test]
     fn successful_writes_keep_the_existing_feedback() {
         let mut ctrl = family_pin::PinLockController::unconfigured();
         ctrl.set_pin(&family_pin::PinCode::from_digits("2468").unwrap());
@@ -426,22 +523,20 @@ fn w201_security_card_uses_real_frame_height_and_grows_when_wrapped() {
 pub(super) fn w201_security_summary(p: &Painter, at: egui::Pos2, width: f32, unit: f32,
     value: &str, open: bool, focused: bool) -> Rect {
     let inset = 23.0 * unit;
-    let gap = 16.0 * unit;
-    let room = (width - 2.0 * inset - gap).max(2.0);
-    let right_room = (room * 0.40).max(1.0);
-    let left_room = (room - right_room).max(1.0);
+    let room = (width - 2.0 * inset).max(1.0);
     let ink = if focused { Color32::WHITE } else { steam_skin_settings::COLOR_SETTING_SECONDARY };
-    let left = layout_wrapped(p, t!("Choose when to show the lock screen."), w::font(23.0 * unit), ink, left_room, usize::MAX);
-    let legend = format!("{} · {}  {}", value, t!("Local PIN settings"),
-        if open { "−" } else { "+" });
-    let right = layout_wrapped(p, &legend, w::font(23.0 * unit), ink, right_room, usize::MAX);
-    let h = summary_height(unit, left.size().y.max(right.size().y));
+    // No HTML or styled remote content: a single wrapping text disclosure.
+    // Keep the current actual PIN state visible in both expanded/collapsed
+    // states, including a genuine lockout.
+    let legend = format!("{}  {} · {} {}", t!("Choose when to show the lock screen."),
+        value, t!("Local PIN settings"), if open { "−" } else { "+" });
+    let text = layout_wrapped(p, &legend, w::font(23.0 * unit), ink, room, usize::MAX);
+    let h = summary_height(unit, text.size().y);
     let r = Rect::from_min_size(at, vec2(width, h));
     let qp = p.with_clip_rect(r.intersect(p.clip_rect()));
     qp.rect_filled(r, paint::radius(3.0 * unit), if focused { Color32::from_rgb(56, 58, 65) }
         else { Color32::from_rgb(35, 38, 46) });
-    qp.galley(pos2(r.left() + inset, r.center().y - left.size().y * 0.5), left, ink);
-    qp.galley(pos2(r.right() - inset - right.size().x, r.center().y - right.size().y * 0.5), right, ink);
+    qp.galley(pos2(r.left() + inset, r.center().y - text.size().y * 0.5), text, ink);
     r
 }
 

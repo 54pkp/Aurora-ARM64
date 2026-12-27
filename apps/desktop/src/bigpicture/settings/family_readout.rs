@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use client::family::{status_matches_viewer, viewer};
 use client::{Event, State};
-use model::{AppId, Family, FamilyRole, FamilyStatus, SharedApp, SteamId};
+use model::{AppId, Family, FamilyRole, FamilyStatus, PersonaState, SharedApp, SteamId};
 
 use i18n::t;
 use super::{Row};
@@ -42,11 +42,42 @@ enum Snapshot {
     Family {
         id: u64,
         name: String,
-        roles: Vec<(bool, FamilyRole)>,
+        roles: Vec<(SteamId, FamilyRole)>,
+        // Names/presence are presentation evidence, never membership authority.
+        // Limit storage to this verified roster and this fresh receipt.
+        personas: BTreeMap<SteamId, MemberPresentation>,
         incoming: usize,
         outgoing: Option<usize>,
         shared: Option<Catalog>,
     },
+}
+
+struct MemberPresentation {
+    name: String,
+    status: PersonaState,
+    received: FamilyReceiptStamp,
+}
+
+impl MemberPresentation {
+    fn observed(persona: &model::Persona, now: FamilyReceiptStamp) -> Self {
+        // display_name() falls back to a raw account ID; never use that fallback.
+        let name = persona.nickname.as_deref().filter(|name| !name.trim().is_empty())
+            .unwrap_or(persona.name.as_str());
+        Self { name: caption(name), status: persona.state, received: now }
+    }
+
+    fn visible_status(&self) -> &'static str {
+        match self.status {
+            // Another member's invisible state is never exposed as invisible.
+            PersonaState::Offline | PersonaState::Invisible => t!("Offline"),
+            PersonaState::Online => t!("Online"),
+            PersonaState::Busy => t!("Busy"),
+            PersonaState::Away => t!("Away"),
+            PersonaState::Snooze => t!("Snooze"),
+            PersonaState::LookingToTrade => t!("Looking to trade"),
+            PersonaState::LookingToPlay => t!("Looking to play"),
+        }
+    }
 }
 
 struct Catalog {
@@ -72,6 +103,11 @@ fn remaining(received: FamilyReceiptStamp, now: FamilyReceiptStamp) -> Option<Du
 }
 
 impl FamilyReadout {
+    pub(super) fn revoke(&mut self) {
+        self.receipt = None;
+        self.last_refresh = None;
+    }
+
     pub(super) fn manual_wait(&self, owner: SteamId, now: FamilyReceiptStamp) -> Option<Duration> {
         let (who, at) = self.last_refresh?;
         if who != owner { return None; }
@@ -104,9 +140,20 @@ impl FamilyReadout {
                 | Event::LoginFailed(_) | Event::ConnectionError { .. } | Event::LoginCancelled
                 | Event::FamilyAction(Ok(_)))
         {
-            self.receipt = None;
-            self.last_refresh = None;
+            self.revoke();
             return;
+        }
+        if let Event::Personas(list) = event {
+            // The existing ordered app queue has already applied the event.
+            // Observe only the members in a current verified receipt; ignore
+            // unrelated personas and never fetch/request identity independently.
+            if self.current(state, now).is_some()
+                && let Some(Receipt { snapshot: Snapshot::Family { roles, personas, .. }, .. }) = &mut self.receipt
+            {
+                for persona in list.iter().filter(|p| roles.iter().any(|(id, _)| *id == p.steam_id)) {
+                    personas.insert(persona.steam_id, MemberPresentation::observed(persona, now));
+                }
+            }
         }
         if let Event::Family { steam_id, result } = event
             && Some(*steam_id) == me
@@ -125,7 +172,7 @@ impl FamilyReadout {
     pub(super) fn rows(&mut self, ctx: &egui::Context, state: &State, now: FamilyReceiptStamp) -> Vec<Row> {
         if let Some((snapshot, until_stale)) = self.current(state, now) {
             ctx.request_repaint_after(until_stale);
-            return snapshot.rows();
+            return snapshot.rows_at(now);
         }
         if let Some((who, at)) = self.last_refresh
             && Some(who) == active_account(state)
@@ -147,7 +194,7 @@ impl FamilyReadout {
             let live = state.family.as_ref()?.as_ref().ok()?;
             (active_account(state) == Some(r.owner)
                 && status_matches_viewer(r.owner, live)
-                && live.family.as_ref().map(|g| g.id) == r.snapshot.group_id())
+                && r.snapshot.matches_roster(r.owner, live))
                 .then(|| remaining(r.received, now))
                 .flatten()
         });
@@ -165,7 +212,8 @@ fn active_account(state: &State) -> Option<SteamId> {
 /// Only these two status forms are emitted by verified roster rows. A lookalike
 /// catalog title does not grant access to any identity or data outside the row.
 pub(super) fn is_role_row(label: &str, value: &str) -> bool {
-    (value == t!("Adult") || value == t!("Child"))
+    let role = value.split(" · ").next().unwrap_or_default();
+    (role == t!("Adult") || role == t!("Child"))
         && (label == t!("You") || label.strip_prefix(t!("Member"))
             .and_then(|tail| tail.strip_prefix(' ')).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0))
 }
@@ -188,14 +236,15 @@ impl Snapshot {
         let incoming = status.invites.len();
         let Some(group) = &status.family else { return Some(Self::NoFamily { incoming }); };
         let seen: BTreeSet<_> = group.members.iter().map(|m| m.steam_id).collect();
-        // The FamilyGroups roster here contains IDs/roles, not names. Do not
-        // expose raw account IDs or pull names from another account's cache.
-        let mut roles: Vec<_> = group.members.iter().map(|m| (m.steam_id == me, m.role)).collect();
-        roles.sort_by_key(|&(is_me, _)| !is_me);
+        // Keep IDs only inside this account-scoped receipt to reject same-group
+        // membership/role changes. Never use them in public row labels or keys.
+        let mut roles: Vec<_> = group.members.iter().map(|m| (m.steam_id, m.role)).collect();
+        roles.sort_by_key(|&(member, _)| member != me);
         Some(Self::Family {
             id: group.id,
             name: caption(&group.name),
             roles,
+            personas: BTreeMap::new(),
             incoming,
             // Steam does not promise a child viewer the adult invitation list.
             outgoing: (status.role == FamilyRole::Adult).then(|| {
@@ -208,16 +257,31 @@ impl Snapshot {
         })
     }
 
-    fn group_id(&self) -> Option<u64> {
-        match self {
-            Self::NoFamily { .. } => None,
-            Self::Family { id, .. } => Some(*id),
+    // A same-group reply can revoke a member or change the viewer's role.
+    // Compare actual member IDs/roles, not names, counts, or the group ID alone.
+    fn matches_roster(&self, me: SteamId, live: &FamilyStatus) -> bool {
+        match (self, &live.family) {
+            (Self::NoFamily { .. }, None) => live.role == FamilyRole::Unknown,
+            (Self::Family { id, roles, .. }, Some(group)) => {
+                *id == group.id
+                    && roles.len() == group.members.len()
+                    && roles.iter().all(|(member, role)| group.members.iter().any(|m| {
+                        m.steam_id == *member && m.role == *role
+                    }))
+                    && roles.iter().any(|(member, role)| *member == me && *role == live.role)
+            }
+            _ => false,
         }
     }
 
+    #[cfg(test)]
     fn rows(&self) -> Vec<Row> {
-        let (name, roles, shared, incoming, outgoing) = match self {
-            Self::Family { name, roles, shared, incoming, outgoing, .. } => (name, roles, shared, incoming, outgoing),
+        self.rows_at(FamilyReceiptStamp::now())
+    }
+
+    fn rows_at(&self, now: FamilyReceiptStamp) -> Vec<Row> {
+        let (name, roles, personas, shared, incoming, outgoing) = match self {
+            Self::Family { name, roles, personas, shared, incoming, outgoing, .. } => (name, roles, personas, shared, incoming, outgoing),
             Self::NoFamily { incoming } => return vec![
                 info(t!("Steam Family"), t!("Not a member")),
                 info(t!("Incoming invitations"), incoming.to_string()),
@@ -232,8 +296,8 @@ impl Snapshot {
         rows.push(info(t!("Child members"), roles.iter().filter(|(_, r)| *r == FamilyRole::Child).count().to_string()));
         rows.push(info(t!("Incoming invitations"), incoming.to_string()));
         rows.push(info(t!("Outgoing invitations"), outgoing.map_or_else(|| t!("Unavailable").to_owned(), |n| n.to_string())));
-        for (i, &(me, role)) in roles.iter().enumerate() {
-            let label = if me {
+        for (i, &(member, role)) in roles.iter().enumerate() {
+            let label = if i == 0 {
                 t!("You").to_owned()
             } else {
                 format!("{} {}", t!("Member"), i + 1)
@@ -243,6 +307,16 @@ impl Snapshot {
                 FamilyRole::Child => t!("Child"),
                 FamilyRole::Unknown => continue,
             };
+            // Keep the stable ordinal label/focus key even when the real
+            // display name/status arrives later. A missing receipt is not
+            // Offline; the role-only readout remains honest.
+            let value = personas.get(&member).filter(|p| remaining(p.received, now).is_some())
+                .map(|p| if p.name.is_empty() {
+                    format!("{value} · {}", p.visible_status())
+                } else {
+                    format!("{value} · {} · {}", p.name, p.visible_status())
+                })
+                .unwrap_or_else(|| value.to_owned());
             rows.push(info(label, value));
         }
         let label = t!("Shared library");
@@ -486,6 +560,79 @@ mod tests {
         assert!(matches!(Snapshot::verified(7, &none), Some(Snapshot::NoFamily { incoming: 1 })));
         none.invites.push(none.invites[0].clone());
         assert!(Snapshot::verified(7, &none).is_none());
+    }
+
+    #[test]
+    fn member_names_and_presence_need_current_roster_and_fresh_persona_event() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        state.apply(&login(7));
+        state.apply(&Event::Link(Link::Online));
+        let persona = |steam_id, name: &str, status| model::Persona {
+            steam_id, name: name.into(), state: status, ..Default::default()
+        };
+        state.apply(&Event::Personas(vec![persona(9, "Stale name", PersonaState::Online)]));
+        apply(&mut page, &mut state, Event::Family { steam_id: 7,
+            result: Ok(fixture("Original", 7)) }, Some(now), now);
+        assert!(english(|| page.rows(&ctx, &state, now)).iter().any(|(l, v)| l == "Member 2" && v == "Child"));
+        apply(&mut page, &mut state, Event::Personas(vec![
+            persona(9, "Fixture \u{202e}name", PersonaState::Away),
+            persona(55, "Unrelated", PersonaState::Online),
+            persona(7, "", PersonaState::Invisible),
+        ]), None, now);
+        let rows = english(|| page.rows(&ctx, &state, now));
+        assert!(rows.contains(&("Member 2".into(), "Child · Fixture name · Away".into())));
+        assert!(rows.contains(&("You".into(), "Adult · Offline".into())));
+        assert!(!rows.iter().any(|(_, value)| value.contains("Stale") || value.contains("Unrelated") || value.contains("Invisible")));
+        assert!(crate::builtin::with_language(i18n::Lang::English,
+            || is_role_row("Member 2", "Child · Fixture name · Away")));
+        assert!(!crate::builtin::with_language(i18n::Lang::English,
+            || is_role_row("Shared library", "Adult · Fixture name · Away")));
+        apply(&mut page, &mut state, login(7), None, now);
+        apply(&mut page, &mut state, Event::Family { steam_id: 7,
+            result: Ok(fixture("Original", 7)) }, Some(now), now);
+        assert!(english(|| page.rows(&ctx, &state, now)).iter().any(|(l, v)| l == "Member 2" && v == "Child"));
+    }
+
+    #[test]
+    fn same_group_membership_or_role_revocation_retires_the_receipt() {
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        state.apply(&login(7));
+        state.apply(&Event::Link(Link::Online));
+        for changed in [
+            {
+                let mut s = fixture("Original", 7);
+                s.family.as_mut().unwrap().members[1].steam_id = 10;
+                s
+            },
+            {
+                let mut s = fixture("Original", 7);
+                s.role = FamilyRole::Child;
+                s.family.as_mut().unwrap().members[0].role = FamilyRole::Child;
+                s
+            },
+            {
+                let mut s = fixture("Original", 7);
+                s.family.as_mut().unwrap().members[1].role = FamilyRole::Unknown;
+                s
+            },
+        ] {
+            apply(&mut page, &mut state, Event::Family { steam_id: 7,
+                result: Ok(fixture("Original", 7)) }, Some(now), now);
+            assert!(page.current(&state, now).is_some());
+            // Even without an ordered receipt for the replacement, the old
+            // member card and role cannot survive the live roster change.
+            state.apply(&Event::Family { steam_id: 7, result: Ok(changed) });
+            assert!(page.current(&state, now).is_none());
+        }
+        apply(&mut page, &mut state, Event::Family { steam_id: 7,
+            result: Ok(fixture("Original", 7)) }, Some(now), now);
+        page.revoke();
+        assert!(page.current(&state, now).is_none());
     }
 
     #[test]
