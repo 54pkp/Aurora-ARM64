@@ -265,21 +265,85 @@ pub(crate) fn http_access_code(text: &str) -> Option<u16> {
     None
 }
 
-/// Void Ctx::send cannot confirm queue admission, worker acceptance or application.
-/// These markers suppress repeat invocations only within one online owner scope.
+/// The local choice suppresses repeat sends. Only a current, exact worker
+/// readback can independently confirm a choice.
 #[derive(Default)]
 struct PreferenceAttempts {
     owner: Option<model::SteamId>,
+    epoch: u64,
     region: Option<String>,
     limits: Option<(u64, u32)>,
+    region_receipt: Option<PreferenceAttempt>,
+    limits_receipt: Option<PreferenceAttempt>,
     retry_at: Option<std::time::Instant>,
 }
 
 impl PreferenceAttempts {
-    fn observe(&mut self, owner: Option<model::SteamId>) -> bool {
-        if self.owner == owner { return false; }
-        *self = Self { owner, ..Self::default() };
+    fn observe(&mut self, owner: Option<model::SteamId>, epoch: u64) -> bool {
+        if (self.owner, self.epoch) == (owner, epoch) { return false; }
+        *self = Self { owner, epoch, ..Self::default() };
         true
+    }
+
+    fn receive(
+        &mut self, owner: model::SteamId, epoch: u64, request_id: u64,
+        result: &Result<client::DownloadSettings, String>, now: std::time::Instant,
+    ) {
+        if owner == 0 || epoch == 0 || request_id == 0
+            || (self.owner, self.epoch) != (Some(owner), epoch)
+        { return; }
+        let attempt = self.region_receipt.iter_mut().chain(self.limits_receipt.iter_mut())
+            .find(|attempt| attempt.request_id == Some(request_id));
+        let Some(attempt) = attempt else { return; };
+        if attempt.status(now) != PreferenceRequest::WorkerPending { return; }
+        attempt.readback = match result {
+            Ok(actual) if actual == &attempt.requested => PreferenceRequest::WorkerReadback,
+            Ok(_) => PreferenceRequest::WorkerDifferent,
+            Err(_) => PreferenceRequest::WorkerRejected,
+        };
+    }
+}
+
+const PREFERENCE_RECEIPT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct PreferenceAttempt {
+    request_id: Option<u64>,
+    requested: client::DownloadSettings,
+    started: std::time::Instant,
+    readback: PreferenceRequest,
+}
+
+impl PreferenceAttempt {
+    fn submit(
+        requested: client::DownloadSettings,
+        send: impl FnOnce(u64, client::DownloadSettings) -> bool,
+    ) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Process-wide and nonreusable across extension reload, owner or wire
+        // reconnect. Treat exhaustion as no delivery rather than wrapping.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let started = std::time::Instant::now();
+        let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).ok();
+        let request_id = id.filter(|&id| send(id, requested.clone()));
+        Self {
+            request_id, requested, started,
+            readback: if request_id.is_some() {
+                PreferenceRequest::WorkerPending
+            } else { PreferenceRequest::DeliveryFailed },
+        }
+    }
+
+    fn status(&self, now: std::time::Instant) -> PreferenceRequest {
+        if self.readback == PreferenceRequest::WorkerPending
+            && now.checked_duration_since(self.started).is_none_or(|age| age >= PREFERENCE_RECEIPT_MAX_AGE)
+        {
+            return PreferenceRequest::ReceiptExpired;
+        }
+        self.readback
+    }
+
+    fn can_retry(&self, now: std::time::Instant) -> bool {
+        !matches!(self.status(now), PreferenceRequest::WorkerPending | PreferenceRequest::WorkerReadback)
     }
 }
 
@@ -289,6 +353,12 @@ pub(crate) enum PreferenceRequest {
     WaitingForCatalog,
     RegionUnavailable,
     AttemptedUnconfirmed,
+    DeliveryFailed,
+    WorkerPending,
+    WorkerReadback,
+    WorkerDifferent,
+    WorkerRejected,
+    ReceiptExpired,
 }
 
 impl PreferenceRequest {
@@ -298,6 +368,12 @@ impl PreferenceRequest {
             Self::WaitingForCatalog => t!("Waiting for current region measurement"),
             Self::RegionUnavailable => t!("Region not in measured list; request withheld"),
             Self::AttemptedUnconfirmed => t!("Requested; queue, acceptance and effect unconfirmed"),
+            Self::DeliveryFailed => t!("Request not queued"),
+            Self::WorkerPending => t!("Queued; waiting for worker readback"),
+            Self::WorkerReadback => t!("Worker readback matches current choice"),
+            Self::WorkerDifferent => t!("Worker readback differs from current choice"),
+            Self::WorkerRejected => t!("Worker rejected request"),
+            Self::ReceiptExpired => t!("Worker readback timed out; effect unconfirmed"),
         }
     }
 }
@@ -908,6 +984,13 @@ impl Extension for Downloads {
                 self.pending_order = None;
                 self.dragging = None;
             }
+            client::Event::DownloadSettingsApplied { owner, epoch, request_id, result } => {
+                if client::STANDALONE_ARM && region_online(ctx.state)
+                    && (ctx.state.steam_id, ctx.state.launch_epoch) == (*owner, *epoch)
+                {
+                    self.preferences.receive(*owner, *epoch, *request_id, result, std::time::Instant::now());
+                }
+            }
             client::Event::Regions(list) => {
                 // Regions is not owner/generation tagged. Accept only during
                 // an outstanding local attempt; game transfers independently
@@ -1009,7 +1092,7 @@ impl Extension for Downloads {
         ui.label(w::text(t!("Limits request"), 12.5, t.text_dim));
         ui.label(w::text(limits.label(), 12.5, t.text_faint));
         ui.label(w::text(t!("Disk save and next-transfer settings are not confirmed here."), 12.5, t.text_faint));
-        ui.label(w::text(if local { t!("Local throttle policy matches current choice; worker unconfirmed") }
+        ui.label(w::text(if local { t!("Local throttle policy matches current choice") }
             else { t!("Local throttle policy not yet published") }, 12.5, t.text_faint));
         ui.add_enabled_ui(region_online(ctx.state), |ui| {
             if w::button(ui, &t, Some(icons::REFRESH), t!("Retry current download settings request"), w::Kind::Ghost, w::Size::Sm).clicked() {
@@ -1139,7 +1222,8 @@ impl Downloads {
 
     fn observe_preference_scope(&mut self, state: &client::State) {
         let owner = region_online(state).then_some(state.steam_id);
-        if self.preferences.observe(owner) {
+        let epoch = owner.filter(|_| client::STANDALONE_ARM).map_or(0, |_| state.launch_epoch);
+        if self.preferences.observe(owner, epoch) {
             self.probing = false;
             self.probe_attempt = None;
             self.regions = None;
@@ -1169,8 +1253,9 @@ impl Downloads {
         self.probe_attempt = Some(std::time::Instant::now());
     }
 
-    /// No queue/worker acknowledgment is available in Ctx, and this is not a
-    /// disk persistence receipt. Publish only the real local throttle snapshot.
+    /// These are three independent observations: region worker readback,
+    /// limits worker readback, and the in-process throttle policy.
+    /// None verifies disk persistence or the next transfer.
     pub(crate) fn tv_preference_readout(&self, state: &client::State)
         -> (PreferenceRequest, PreferenceRequest, bool)
     {
@@ -1179,13 +1264,21 @@ impl Downloads {
         if !region_online(state) || self.preferences.owner != Some(state.steam_id) {
             return (PreferenceRequest::LocalOnly, PreferenceRequest::LocalOnly, local);
         }
+        if client::STANDALONE_ARM && self.preferences.epoch != state.launch_epoch {
+            return (PreferenceRequest::LocalOnly, PreferenceRequest::LocalOnly, local);
+        }
+        let now = std::time::Instant::now();
         let region = self.host_region_status().unwrap_or_else(|| {
             if self.preferences.region.as_deref() == Some(self.settings.region.as_str()) {
-                PreferenceRequest::AttemptedUnconfirmed
+                self.preferences.region_receipt.as_ref().map_or(
+                    PreferenceRequest::AttemptedUnconfirmed, |attempt| attempt.status(now),
+                )
             } else { PreferenceRequest::LocalOnly }
         });
         let limits = if self.preferences.limits == Some(self.settings.effective_limits()) {
-            PreferenceRequest::AttemptedUnconfirmed
+            self.preferences.limits_receipt.as_ref().map_or(
+                PreferenceRequest::AttemptedUnconfirmed, |attempt| attempt.status(now),
+            )
         } else { PreferenceRequest::LocalOnly };
         (region, limits, local)
     }
@@ -1196,9 +1289,16 @@ impl Downloads {
         if self.preferences.owner.is_none()
             || self.preferences.retry_at.is_some_and(|at| at.elapsed().as_secs() < 2)
         { return; }
-        self.preferences.retry_at = Some(std::time::Instant::now());
-        self.preferences.region = None;
-        self.preferences.limits = None;
+        let now = std::time::Instant::now();
+        self.preferences.retry_at = Some(now);
+        if self.preferences.region_receipt.as_ref().is_none_or(|a| a.can_retry(now)) {
+            self.preferences.region = None;
+            self.preferences.region_receipt = None;
+        }
+        if self.preferences.limits_receipt.as_ref().is_none_or(|a| a.can_retry(now)) {
+            self.preferences.limits = None;
+            self.preferences.limits_receipt = None;
+        }
         if self.host_region_status().is_some() { self.request_region_probe(ctx, true); }
         self.sync_limits(ctx);
     }
@@ -1206,16 +1306,35 @@ impl Downloads {
     fn sync_limits(&mut self, ctx: &Ctx) {
         self.sync_policy();
         self.observe_preference_scope(ctx.state);
-        if self.preferences.owner.is_none() { return; }
+        // The authenticated link can publish before the actor's generation.
+        // Wait for that readback rather than report a synthetic send failure.
+        if self.preferences.owner.is_none() || (client::STANDALONE_ARM && self.preferences.epoch == 0) {
+            return;
+        }
         if self.preferences.region.as_deref() != Some(self.settings.region.as_str())
             && self.host_region_status().is_none()
         {
-            ctx.send(region_command(&self.settings.region));
+            if client::STANDALONE_ARM {
+                let (cell_id, host) = region_target(&self.settings.region);
+                self.preferences.region_receipt = Some(PreferenceAttempt::submit(
+                    client::DownloadSettings::Region { cell_id, host },
+                    |id, settings| ctx.try_download_settings(id, settings),
+                ));
+            } else {
+                ctx.send(region_command(&self.settings.region));
+            }
             self.preferences.region = Some(self.settings.region.clone());
         }
         let want = self.settings.effective_limits();
         if self.preferences.limits != Some(want) {
-            ctx.send(client::Command::DownloadLimits { limit_kbps: want.0, concurrency: want.1 });
+            if client::STANDALONE_ARM {
+                self.preferences.limits_receipt = Some(PreferenceAttempt::submit(
+                    client::DownloadSettings::Limits { limit_kbps: want.0, concurrency: want.1 },
+                    |id, settings| ctx.try_download_settings(id, settings),
+                ));
+            } else {
+                ctx.send(client::Command::DownloadLimits { limit_kbps: want.0, concurrency: want.1 });
+            }
             self.preferences.limits = Some(want);
         }
     }
@@ -1760,20 +1879,18 @@ impl Downloads {
 
 /// "auto", a Steam cell id, or "host:<name>" for a partner CDN.
 fn region_command(region: &str) -> client::Command {
+    let (cell_id, host) = region_target(region);
+    client::Command::DownloadRegion { cell_id, host }
+}
+
+fn region_target(region: &str) -> (Option<u32>, Option<String>) {
     let trimmed = region.trim();
     match trimmed.strip_prefix("host:") {
         Some(host) => {
             let host = host.trim();
-            if host.is_empty() {
-                client::Command::DownloadRegion { cell_id: None, host: None }
-            } else {
-                client::Command::DownloadRegion { cell_id: None, host: Some(host.to_string()) }
-            }
+            (None, (!host.is_empty()).then(|| host.to_owned()))
         }
-        None => client::Command::DownloadRegion {
-            cell_id: trimmed.parse::<u32>().ok().filter(|&id| id > 0),
-            host: None,
-        },
+        None => (trimmed.parse::<u32>().ok().filter(|&id| id > 0), None),
     }
 }
 
@@ -2732,17 +2849,83 @@ mod download_policy_tests {
     #[test]
     fn preference_attempts_scope_reconnect_and_owner_replacement() {
         let mut attempts = PreferenceAttempts::default();
-        assert!(attempts.observe(Some(1)));
+        assert!(attempts.observe(Some(1), 1));
         attempts.region = Some("auto".into());
         attempts.limits = Some((512, 8));
-        assert!(!attempts.observe(Some(1)));
+        assert!(!attempts.observe(Some(1), 1));
         assert_eq!(attempts.limits, Some((512, 8)));
-        assert!(attempts.observe(None));
+        assert!(attempts.observe(None, 0));
         assert!(attempts.region.is_none() && attempts.limits.is_none());
-        assert!(attempts.observe(Some(1)));
+        assert!(attempts.observe(Some(1), 2));
         attempts.limits = Some((999, 16));
-        assert!(attempts.observe(Some(2)));
+        assert!(attempts.observe(Some(2), 3));
         assert!(attempts.limits.is_none());
+    }
+
+    #[test]
+    fn worker_settings_exact_readback_is_independent_of_failed_batch_member() {
+        use client::DownloadSettings::{Limits, Region};
+        use PreferenceRequest::*;
+        let mut attempts = PreferenceAttempts::default();
+        assert!(attempts.observe(Some(7), 4));
+        let requested = Limits { limit_kbps: 256, concurrency: 8 };
+        let rejected = Region { cell_id: Some(17), host: None };
+        attempts.limits_receipt = Some(PreferenceAttempt::submit(requested.clone(), |_, _| true));
+        attempts.region_receipt = Some(PreferenceAttempt::submit(rejected.clone(), |_, _| false));
+        let sent = attempts.limits_receipt.as_ref().unwrap();
+        let id = sent.request_id.unwrap();
+        let now = std::time::Instant::now();
+        assert_eq!(sent.status(now), WorkerPending);
+        assert!(!sent.can_retry(now));
+        assert_eq!(attempts.region_receipt.as_ref().unwrap().status(now), DeliveryFailed);
+        assert!(attempts.region_receipt.as_ref().unwrap().can_retry(now));
+        attempts.receive(7, 4, id, &Ok(requested.clone()), now);
+        assert_eq!(attempts.limits_receipt.as_ref().unwrap().status(now), WorkerReadback);
+        assert!(!attempts.limits_receipt.as_ref().unwrap().can_retry(now));
+        attempts.receive(7, 4, id, &Err("duplicate".into()), now);
+        assert_eq!(attempts.limits_receipt.as_ref().unwrap().status(now), WorkerReadback);
+        assert_eq!(attempts.region_receipt.as_ref().unwrap().status(now), DeliveryFailed);
+    }
+
+    #[test]
+    fn worker_settings_expired_reply_wrong_scope_retry_and_failure_do_not_confirm() {
+        use client::DownloadSettings::Limits;
+        use PreferenceRequest::*;
+        let mut attempts = PreferenceAttempts::default();
+        attempts.observe(Some(7), 4);
+        let requested = Limits { limit_kbps: 256, concurrency: 8 };
+        attempts.limits_receipt = Some(PreferenceAttempt::submit(requested.clone(), |_, _| true));
+        let first = attempts.limits_receipt.as_ref().unwrap();
+        let old_id = first.request_id.unwrap();
+        let late = first.started + PREFERENCE_RECEIPT_MAX_AGE;
+        attempts.receive(7, 4, old_id, &Ok(requested.clone()), late);
+        assert_eq!(attempts.limits_receipt.as_ref().unwrap().status(late), ReceiptExpired);
+        assert!(attempts.limits_receipt.as_ref().unwrap().can_retry(late));
+
+        // An explicit retry for the very same value still owns a new ID.
+        attempts.limits_receipt = Some(PreferenceAttempt::submit(requested.clone(), |_, _| true));
+        let second = attempts.limits_receipt.as_ref().unwrap();
+        let second_id = second.request_id.unwrap();
+        assert_ne!(old_id, second_id);
+        let now = std::time::Instant::now();
+        attempts.receive(7, 4, old_id, &Ok(requested.clone()), now);
+        attempts.receive(7, 3, second_id, &Ok(requested.clone()), now);
+        attempts.receive(8, 4, second_id, &Ok(requested.clone()), now);
+        assert_eq!(attempts.limits_receipt.as_ref().unwrap().status(now), WorkerPending);
+        attempts.receive(7, 4, second_id, &Err("rejected".into()), now);
+        assert_eq!(attempts.limits_receipt.as_ref().unwrap().status(now), WorkerRejected);
+
+        // Offline and a same-owner replacement discard both previous slots.
+        assert!(attempts.observe(None, 0));
+        assert!(attempts.observe(Some(7), 5));
+        attempts.receive(7, 4, second_id, &Ok(requested.clone()), now);
+        assert!(attempts.limits_receipt.is_none() && attempts.region_receipt.is_none());
+        attempts.limits_receipt = Some(PreferenceAttempt::submit(requested, |_, _| true));
+        let third = attempts.limits_receipt.as_ref().unwrap().request_id.unwrap();
+        let now = std::time::Instant::now();
+        let other = Limits { limit_kbps: 256, concurrency: 12 };
+        attempts.receive(7, 5, third, &Ok(other), now);
+        assert_eq!(attempts.limits_receipt.as_ref().unwrap().status(now), WorkerDifferent);
     }
 
     #[test]
