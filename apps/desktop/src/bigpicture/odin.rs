@@ -235,6 +235,19 @@ impl GameMenu {
         self.drawer.is_none() && self.toast_layer.is_none() && !self.paused
     }
 
+    pub(super) fn recording_cover_is_menu(&self) -> bool {
+        self.drawer.as_ref().is_some_and(|drawer| drawer.editor.is_none()
+            && drawer.osk_after_close.is_none() && !self.recording_private_cover())
+    }
+
+    pub(super) fn recording_private_cover(&self) -> bool {
+        self.paused || self.drawer.as_ref().is_some_and(|drawer| {
+            drawer.editor.is_some() || drawer.osk_after_close.is_some()
+                || drawer.sheet.pin_modal_open() || drawer.sheet.cloud_conflict.is_open()
+                || drawer.sheet.activate_product.is_open() || drawer.sheet.launch_dialog
+        })
+    }
+
     pub(super) fn push_unbridged_pad_press(&mut self, press: Press) {
         if self.has_unbridged_drawer() && let Some(drawer) = &mut self.drawer {
             if press == Press::B { drawer.cancel_native_pad(); }
@@ -1410,12 +1423,7 @@ impl Drawer {
             }
             if bp.menu.is_some() || bp.quick_access.is_some() {
                 let (pinned, opacity) = app.overlay.active_panel_pin_opacity();
-                let recording_active = app.overlay.is_recording();
-                let recording_elapsed = if recording_active {
-                    app.overlay.recording_elapsed_secs()
-                } else {
-                    0
-                };
+                let (recording_active, recording_elapsed) = super::recording_game_status(app);
                 let overlay_status = (app.overlay.ingame.is_some() || pinned || recording_active)
                     .then(|| {
                         format_overlay_panel_status_with_recording(
@@ -2497,6 +2505,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     {
         return;
     }
+    // The root object is moved below. Snapshot real cover ownership before
+    // temporarily replacing it with BigPicture::default for drawing.
+    let recording_visible = matches!(playing, Playback::Steam(app_id)
+        if super::recording_uncovered(app, app_id, main_now));
     let mut bp = std::mem::take(&mut app.bigpicture);
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
@@ -2515,13 +2527,12 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         {
             continue;
         }
-        if trigger.is_some() && !app.demo && !client::store::qa_transfers_active() {
-            super::system::recording::RecordingManager::global().lock()
-                .unwrap_or_else(|e| e.into_inner()).observe_running_scope(None);
-        }
         if trigger.is_some_and(|trigger| !layer.overlay_debounce.try_accept(trigger, Instant::now())) {
             bridge_instant_action |= from_bridge;
             continue;
+        }
+        if trigger.is_some() {
+            super::fence_recording_cover(app, matches!(key, Press::Guide | Press::QuickAccess));
         }
         if matches!(key, Press::VolumeStep(_) | Press::VolumeMute | Press::BrightnessStep(_)) {
             if active && playing == Playback::Idle && !probe {
@@ -2543,8 +2554,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
             continue;
         }
+        if key == Press::B { app.recording_ui.cancel_unconfirmed(); }
         if key == Press::SaveClip {
-            super::trigger_save_clip(app, main_now);
+            let native_visible = recording_visible && layer.drawer.is_none()
+                && layer.toast_layer.is_none() && !layer.paused;
+            super::trigger_save_clip_after_cover_check(app, main_now, native_visible);
             if from_bridge {
                 bridge_instant_action = true;
             }

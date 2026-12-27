@@ -1700,6 +1700,9 @@ pub struct SteamApp {
     download_queue_restore_pending: bool,
     window_mode: Option<WindowMode>,
     pub(crate) bigpicture: crate::bigpicture::BigPicture,
+    pub(crate) recording_ui: client_lifecycle::RecordingUiLifecycle,
+    #[cfg(target_os = "linux")]
+    pub(crate) recording_trim: crate::bigpicture::RecordingTrimJobs,
     /// Middle-click autoscroll, like a browser.
     autoscroll: crate::autoscroll::AutoScroll,
     /// When the last frame started (for the 60 fps cap).
@@ -2189,6 +2192,9 @@ impl SteamApp {
             download_queue_restore_pending: false,
             window_mode: None,
             bigpicture,
+            recording_ui: Default::default(),
+            #[cfg(target_os = "linux")]
+            recording_trim: Default::default(),
             autoscroll: Default::default(),
             last_frame: None,
             center_window: None,
@@ -2683,6 +2689,10 @@ impl SteamApp {
                 | Event::VoiceScope(_) | Event::VoiceSessionScope(_)) {
                 self.revoke_stale_voice_ptt();
             }
+            #[cfg(target_os = "linux")]
+            if prev_steam_id != self.state.steam_id || matches!(&e, Event::LoggedOut { .. } | Event::LoginCancelled) {
+                self.recording_trim.invalidate();
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if prev_steam_id != self.state.steam_id || !resumed_play && matches!(&e,
                 Event::LaunchMode { .. } | Event::GameLaunching { .. } | Event::GameStarted { .. }
@@ -2692,6 +2702,7 @@ impl SteamApp {
                 crate::odin_sway::nested::invalidate(true);
             }
             if prior_play_revision != self.state.playing_revision || prev_steam_id != self.state.steam_id {
+                if !self.demo { crate::bigpicture::revoke_recording_ui(self); }
                 self.client.observe_playing_revision(self.state.steam_id, self.state.playing_revision);
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3703,6 +3714,8 @@ impl SteamApp {
                     self.client.send(Command::JoinChatGroup { group_id, chat_id, invite_code: code });
                 }
                 Action::ToggleOverlay => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if !self.overlay.open { crate::bigpicture::fence_recording_cover(self, true); }
                     self.overlay.toggle();
                     if self.overlay.open {
                         if let Some((app_id, _)) = self.overlay.game {
@@ -5108,6 +5121,7 @@ impl SteamApp {
         self.bigpicture.invalidate_input(ctx, action.preparing());
         if matches!(action, crate::odin_resume::Action::PrepareForSleep | crate::odin_resume::Action::Resume) {
             self.close_community_broadcast();
+            if !self.demo { crate::bigpicture::revoke_recording_ui(self); }
         }
         self.state.held.leave();
         self.bigpicture.system.invalidate_status();
@@ -5527,6 +5541,23 @@ impl SteamApp {
     }
 }
 
+impl SteamApp {
+    /// Private dialogs are not ordinary covers. Never approve recording on
+    /// the frame that is about to show a private/destructive dialog.
+    pub(crate) fn recording_private_surface(&self) -> bool {
+        self.confirm_exit || !self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty()
+            || self.activate.is_some()
+            || matches!(self.launch_popup.as_ref().map(|popup| &popup.stage),
+                Some(crate::launch_popup::Stage::Failed { .. }))
+            || {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { self.resume.as_ref().is_some_and(|monitor| monitor.preparing()) }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                { false }
+            }
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
@@ -5619,9 +5650,11 @@ impl eframe::App for SteamApp {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.drive_resume_recovery(ctx, frame);
-        // W11-01 e3296a8e: exactly one root consumer after game state
-        // and input update, before odin::logic/overlay draw. No viewport re-poll.
-        if ctx.viewport_id() == egui::ViewportId::ROOT {
+        // Sole recorder consumer after applying runtime events / queued cover.
+        if ctx.viewport_id() == egui::ViewportId::ROOT && !self.demo {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.recording_ui.cancel_unconfirmed();
+            }
             crate::bigpicture::poll_recording_receipts(self, ctx.input(|i| i.time));
             if crate::bigpicture::recording_poll_needs_wake(self) {
                 ctx.request_repaint_after_for(std::time::Duration::from_millis(250), egui::ViewportId::ROOT);
@@ -6314,6 +6347,9 @@ impl eframe::App for SteamApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "linux")]
         self.reset_voice_ptt();
+        if !self.demo { crate::bigpicture::revoke_recording_ui(self); }
+        #[cfg(target_os = "linux")]
+        self.recording_trim.invalidate();
         self.power_backdrop.on_exit(gl);
         self.close_community_broadcast();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

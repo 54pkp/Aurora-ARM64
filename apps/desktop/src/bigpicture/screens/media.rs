@@ -2148,6 +2148,119 @@ impl TrimCompletion {
     }
 }
 
+
+/// One admitted export belongs to the App root, not the transient Media page.
+#[derive(Default)]
+pub(crate) struct RecordingTrimJobs {
+    pending: Option<PendingRecordingTrim>,
+}
+
+struct PendingRecordingTrim {
+    owner: u64,
+    uid: libc::uid_t,
+    steam_root: PathBuf,
+    view_game: AppId,
+    source: PathBuf,
+    before: recording::TrimSourceStamp,
+    cancelled: Arc<AtomicBool>,
+    rx: oneshot::Receiver<Result<TrimCompletion, &'static str>>,
+}
+
+fn recording_trim_uid() -> libc::uid_t {
+    // SAFETY: geteuid has no arguments.
+    unsafe { libc::geteuid() }
+}
+
+impl RecordingTrimJobs {
+    pub(crate) fn is_pending(&self) -> bool { self.pending.is_some() }
+
+    pub(crate) fn invalidate(&mut self) {
+        if let Some(job) = &self.pending {
+            job.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    fn take_terminal(&mut self, owner: Option<u64>, steam_root: &Path)
+        -> Option<(PendingRecordingTrim, Result<TrimCompletion, &'static str>)>
+    {
+        let pending = self.pending.as_mut()?;
+        if Some(pending.owner) != owner || pending.steam_root.as_path() != steam_root
+            || pending.uid != recording_trim_uid()
+        {
+            pending.cancelled.store(true, Ordering::Release);
+        }
+        let result = match pending.rx.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Err(oneshot::error::TryRecvError::Closed) => Err(t!("Clip export worker stopped unexpectedly")),
+            Ok(result) => result,
+        };
+        let pending = self.pending.take()?;
+        (!pending.cancelled.load(Ordering::Acquire)).then_some((pending, result))
+    }
+}
+
+fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, key: TrimReviewKey) -> bool {
+    let owner = app.state.steam_id;
+    if app.demo || app.exiting || app.login.cancelling || app.login.signing_in.is_some()
+        || app.state.phase != client::state::Phase::LoggedIn || owner == 0
+        || app.recording_trim.is_pending() || !key.current()
+        || key.source.file_name().and_then(|name|
+            local::media_manager::recording_in_scope(name, Some(view_game))).is_none()
+    {
+        return false;
+    }
+    let (tx, rx) = oneshot::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let uid = recording_trim_uid();
+    app.recording_trim.pending = Some(PendingRecordingTrim {
+        owner, uid, steam_root: app.local.steam_root.clone(), view_game,
+        source: key.source.clone(), before: key.stamp, cancelled: Arc::clone(&cancelled), rx,
+    });
+    let wake = ctx.clone();
+    app._rt.spawn_blocking(move || {
+        if tx.is_closed() || cancelled.load(Ordering::Acquire) || recording_trim_uid() != uid { return; }
+        let TrimReviewKey { source, stamp: before, range, .. } = key;
+        let result = RecordingManager::trim_clip_local_checked(&source, before, range)
+            .and_then(|output| Ok(TrimCompletion { source, before,
+                published: recording::TrimSourceStamp::read(&output)?, output }));
+        // An encoder already inside the helper is not cancellable by this
+        // API. Never surface its result after a logout/owner/UID boundary.
+        if !cancelled.load(Ordering::Acquire) && recording_trim_uid() == uid { let _ = tx.send(result); }
+        wake.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    true
+}
+
+pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f64) {
+    let Some((job, outcome)) = app.recording_trim.take_terminal(owner, &app.local.steam_root) else { return; };
+    let outcome = outcome.and_then(|done| {
+        if done.source != job.source || done.before != job.before {
+            return Err(t!("Clip source changed before export"));
+        }
+        let path = done.verified_path()?;
+        let tagged_app = path.file_name().and_then(|name|
+            local::media_manager::recording_in_scope(name, Some(job.view_game)))
+            .ok_or(t!("Could not publish clip without overwriting media"))?.0.unwrap_or(0);
+        Ok((path, done.published, tagged_app))
+    });
+    match outcome {
+        Ok((path, stamp, game)) => {
+            app.recording_ui.mark_published(job.owner, game);
+            let same_page = matches!(app.bigpicture.page(), Page::Shots(id, _) if id == job.view_game)
+                && app.bigpicture.media.same_scope(app, job.view_game)
+                && app.bigpicture.media.album.as_ref().and_then(|a| a.entry_path(a.at)).as_ref() == Some(&job.source);
+            if same_page {
+                let media = &mut app.bigpicture.media;
+                media.clip_saved(path.clone(), job.view_game);
+                if media.pending_focus_clip.as_ref() == Some(&path) { media.pending_trim_stamp = Some(stamp); }
+            }
+            app.toast(now, t!("Clip saved locally"), "");
+        }
+        Err(message) => app.toast(now, message, ""),
+    }
+}
+
 type Reply = std::io::Result<Option<(Album, Option<Result<Option<egui::ColorImage>, ShotError>>, bool)>>;
 
 // Match the full path in the filtered, rebuilt album. Basenames can collide
@@ -2378,11 +2491,11 @@ pub(in crate::bigpicture) struct Gallery {
     trim_review: Option<TrimReview>,
     recording_seen: std::collections::HashSet<(u64,u32,u64,u64)>,
     recording_receipts_seeded: bool,
+    recording_revision: u64,
     filter_dropdown_open: bool,
     pending_focus_clip: Option<PathBuf>,
     focus_after_delete: bool,
     pending_trim_stamp: Option<recording::TrimSourceStamp>,
-    pending_clip_op: Option<oneshot::Receiver<Result<TrimCompletion, &'static str>>>,
     pending_playback: Option<PendingPlayback>,
     cloud_asked: Option<String>,
     cloud_fullscreen: Option<CloudShot>,
@@ -3051,7 +3164,9 @@ impl Gallery {
         self.trim_review=None;
         self.pending_focus_clip = None;
         self.pending_trim_stamp = None;
-        self.pending_clip_op = None;
+        self.recording_revision = 0;
+        self.recording_seen.clear();
+        self.recording_receipts_seeded = false;
         // Dropping the playback guard cancels the old scope without focusing its stale row.
         self.pending_playback = None;
         self.select_index = None;
@@ -3318,47 +3433,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         bp.media.apply_pending_focus(&mut bp.focus);
     }
 
-    // Poll any background local recording/clip export without blocking UI frames.
-    if let Some(rx) = &mut bp.media.pending_clip_op {
-        match rx.try_recv() {
-            Err(oneshot::error::TryRecvError::Empty) => {}
-            Ok(Ok(done)) => {
-                bp.media.pending_clip_op = None;
-                // Recheck at delivery, not just when the encoder returned.
-                // A stale/aliased result must not claim success or move focus.
-                match done.verified_path() {
-                    Ok(path) => {
-                        bp.media.clip_saved(path.clone(), id);
-                        if bp.media.pending_focus_clip.as_ref() == Some(&path) {
-                            bp.media.pending_trim_stamp = Some(done.published);
-                        }
-                        f.app.toast(f.now, t!("Clip saved locally"), "");
-                    }
-                    Err(message) => f.app.toast(f.now, message, ""),
-                }
-                ui.ctx().request_repaint();
-            }
-            Ok(Err(err_msg)) => {
-                bp.media.pending_clip_op = None;
-                f.app.toast(f.now, err_msg, "");
-                ui.ctx().request_repaint();
-            }
-            Err(oneshot::error::TryRecvError::Closed) => {
-                bp.media.pending_clip_op = None;
-                f.app.toast(f.now, t!("Clip export worker stopped unexpectedly"), "");
-                ui.ctx().request_repaint();
-            }
-        }
-    }
-
-    // Root owns the global FIFO and terminal toast. Read, never consume, the
-    // current account's job receipts so another page can also observe its own.
+    // The root owns the terminal delivery and gives this owner+game
+    // a refresh revision after the real file has been verified.
     if same && !bp.media.shared {
-        let owner=f.app.state.steam_id;
-        if let Ok(mgr)=RecordingManager::global().try_lock() {
-            let receipts=mgr.completed_save_receipts_for_account(owner);
-            bp.media.observe_recording_receipts(owner,id,&receipts);
-            if mgr.is_saving(){ui.ctx().request_repaint_after(Duration::from_millis(200));}
+        let revision = f.app.recording_ui.media_revision(f.app.state.steam_id, id);
+        if bp.media.recording_revision != revision {
+            bp.media.recording_revision = revision;
+            // This is advisory history only; the root verified the actual
+            // owner's publication. Never consume here or shift focus.
+            if let Ok(manager) = RecordingManager::global().try_lock() {
+                let history = manager.completed_save_receipts_for_account(f.app.state.steam_id);
+                bp.media.observe_recording_receipts(f.app.state.steam_id, id, &history);
+            }
+            bp.media.refresh = true;
         }
     }
 
@@ -3682,7 +3769,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             bp.preferred=Some(trim_cancel_id());
             let cancel=button(bp,trim_cancel_id(),cancel_rect,t!("Cancel"),true,false);
             let export_available=matching&&previews_visible&&reviewed&&source_current&&!adjusted
-                &&bp.media.pending_clip_op.is_none();
+                &&!f.app.recording_trim.is_pending();
             let export=button(bp,trim_export_id(),export_rect,t!("Export trimmed clip"),export_available,true);
             // Only a prior complete review can enable export. Changing range
             // or binding in this pass clears the review even on repeated input.
@@ -3695,19 +3782,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 && let Some(current)=bp.media.trim.as_ref().and_then(TrimModalState::review_key)
                 && key.as_ref()==Some(&current)&&exact_review_ready(bp.media.trim_review.as_ref(),&current)
             {
-                let source=current.source;
-                let before=current.stamp;
-                let range=current.range;
-                let(tx,rx)=oneshot::channel();
-                bp.media.pending_clip_op=Some(rx);
-                let ctx_bg=ui.ctx().clone();
-                f.app._rt.spawn_blocking(move||{
-                    if tx.is_closed(){return;}
-                    let res=RecordingManager::trim_clip_local_checked(&source,before,range)
-                        .and_then(|output|Ok(TrimCompletion{source,before,published:recording::TrimSourceStamp::read(&output)?,output}));
-                    let _=tx.send(res);ctx_bg.request_repaint();
-                });
-                bp.media.cancel_trim(&mut bp.focus);ui.ctx().request_repaint();
+                if start_recording_trim(f.app, ui.ctx(), id, current) {
+                    bp.media.cancel_trim(&mut bp.focus);
+                    ui.ctx().request_repaint();
+                }
             }
             bp.media.update(f.app,ui.ctx(),id,false,false,None);
             return f.view.height();
@@ -6523,6 +6601,35 @@ mod tests {
         assert!(g.pending_focus_clip.is_none());
         g.refresh=false;g.observe_recording_receipts(7,42,&history);assert!(!g.refresh);
         assert_eq!(history.len(),4); // non-consuming, reverse completion order preserved
+    }
+
+    #[test]
+    fn w12_trim_terminal_survives_navigation_but_not_owner_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("aurora_clip_42_100.mp4");
+        std::fs::write(&source, synthetic_movie(9)).unwrap();
+        let before = recording::TrimSourceStamp::read(&source).unwrap();
+        let fixture = || {
+            let (tx, rx) = oneshot::channel();
+            let mut jobs = RecordingTrimJobs::default();
+            jobs.pending = Some(PendingRecordingTrim { owner: 7, uid: recording_trim_uid(),
+                steam_root: dir.path().to_owned(), view_game: 42, source: source.clone(),
+                before, cancelled: Arc::new(AtomicBool::new(false)), rx });
+            (jobs, tx)
+        };
+        let (mut root, tx) = fixture();
+        Gallery::default().reset_for_scope_change(&mut Default::default());
+        assert!(root.is_pending());
+        assert!(tx.send(Err("synthetic terminal")).is_ok());
+        let (job, result) = root.take_terminal(Some(7), dir.path()).unwrap();
+        assert_eq!(job.view_game, 42);
+        assert!(matches!(result, Err("synthetic terminal")));
+        assert!(root.take_terminal(Some(7), dir.path()).is_none());
+        let (mut root, tx) = fixture();
+        assert!(root.take_terminal(Some(8), dir.path()).is_none());
+        assert!(tx.send(Err("old owner")).is_ok());
+        assert!(root.take_terminal(Some(7), dir.path()).is_none());
+        assert!(!root.is_pending());
     }
 
     #[test]

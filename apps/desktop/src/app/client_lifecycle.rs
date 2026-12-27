@@ -439,3 +439,321 @@ mod tests {
         assert!(!m.ready(Some(S)));
     }
 }
+
+mod recording_ui {
+//! Process-lifetime UI state for recording; independent of a page or layer.
+use crate::bigpicture::system::recording::{RecordingMode, RecordingScope};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::{Duration, Instant},
+};
+
+pub(crate) type RecordingIdentity = (u64, u32, u64);
+const REVIEW_WINDOW: Duration = Duration::from_secs(30);
+const RETURN_WINDOW: Duration = Duration::from_secs(20);
+// Under normal operation the engine holds only a handful of concurrent jobs.
+// Allow bounded out-of-order delivery; do not replay arbitrarily old IDs.
+const RECEIPT_WINDOW: u64 = 512;
+
+pub(crate) fn identity(scope: &RecordingScope) -> RecordingIdentity {
+    (scope.account, scope.app_id, scope.session)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordingSurface {
+    Settings,
+    QuickAccess,
+    Hotkey,
+}
+
+struct RecordingReview {
+    scope: RecordingScope,
+    mode: RecordingMode,
+    surface: RecordingSurface,
+    expires: Instant,
+    confirmed_at: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct TerminalCursor {
+    owner: Option<u64>,
+    high: u64,
+    jobs: BTreeSet<u64>,
+}
+
+impl TerminalCursor {
+    fn accept(&mut self, owner: u64, job: u64) -> bool {
+        if owner == 0 || job == 0 {
+            return false;
+        }
+        if self.owner != Some(owner) {
+            *self = Self {
+                owner: Some(owner),
+                ..Self::default()
+            };
+        }
+        self.high = self.high.max(job);
+        let floor = self.high.saturating_sub(RECEIPT_WINDOW - 1);
+        if job < floor {
+            return false;
+        }
+        self.jobs.retain(|id| *id >= floor);
+        self.jobs.insert(job)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecordingUiLifecycle {
+    owner: Option<u64>,
+    launch: Option<RecordingIdentity>,
+    /// Last attested scope, only for pinning a consent target. It is not a grant.
+    target: Option<RecordingScope>,
+    review: Option<RecordingReview>,
+    sealed: Option<(RecordingScope, Instant)>,
+    terminal: TerminalCursor,
+    published: VecDeque<(u32, u64)>,
+    publish_revision: u64,
+}
+
+impl RecordingUiLifecycle {
+    /// Reset history only on an account boundary. A previous game's real
+    /// terminal receipt can still be delivered to the same signed-in owner.
+    pub(crate) fn bind(&mut self, owner: Option<u64>, launch: Option<RecordingIdentity>) -> bool {
+        let owner_changed = self.owner != owner;
+        let changed = owner_changed || self.launch != launch;
+        if owner_changed {
+            self.owner = owner;
+            self.terminal = TerminalCursor::default();
+            self.published.clear();
+        }
+        if changed {
+            self.launch = launch;
+            self.revoke();
+        }
+        changed
+    }
+
+    pub(crate) fn target(&self, launch: Option<RecordingIdentity>) -> Option<&RecordingScope> {
+        self.target.as_ref().filter(|scope| Some(identity(scope)) == launch)
+    }
+
+    pub(crate) fn observe(&mut self, scope: &RecordingScope) {
+        if Some(identity(scope)) == self.launch {
+            self.target = Some(scope.clone());
+        }
+    }
+
+    pub(crate) fn review(
+        &mut self,
+        launch: Option<RecordingIdentity>,
+        mode: RecordingMode,
+        surface: RecordingSurface,
+        now: Instant,
+    ) -> bool {
+        if mode == RecordingMode::Off || self.review.is_some() {
+            return false;
+        }
+        let Some(scope) = self.target(launch).cloned() else {
+            return false;
+        };
+        self.review = Some(RecordingReview {
+            scope,
+            mode,
+            surface,
+            expires: now + REVIEW_WINDOW,
+            confirmed_at: None,
+        });
+        true
+    }
+
+    pub(crate) fn confirm(
+        &mut self,
+        launch: Option<RecordingIdentity>,
+        mode: RecordingMode,
+        surface: RecordingSurface,
+        now: Instant,
+    ) -> bool {
+        // Only the surface that presented the original target can approve.
+        let Some(review) = self.review.as_mut().filter(|r| {
+            r.surface == surface
+                && r.confirmed_at.is_none()
+                && Some(identity(&r.scope)) == launch
+                && r.mode == mode
+                && r.expires > now
+                && now > r.expires - REVIEW_WINDOW
+        }) else {
+            return false;
+        };
+        review.confirmed_at = Some(now);
+        review.expires = now + RETURN_WINDOW;
+        true
+    }
+
+    pub(crate) fn is_reviewing(&self, surface: RecordingSurface) -> bool {
+        self.review.as_ref().is_some_and(|r| r.confirmed_at.is_none() && r.surface == surface)
+    }
+
+    pub(crate) fn awaiting_return(&self) -> bool {
+        self.review.as_ref().is_some_and(|r| r.confirmed_at.is_some())
+    }
+
+    pub(crate) fn has_review(&self) -> bool {
+        self.review.is_some()
+    }
+
+    pub(crate) fn cancel_unconfirmed(&mut self) {
+        if !self.awaiting_return() {
+            self.review = None;
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.review = None;
+    }
+
+    pub(crate) fn revoke(&mut self) {
+        self.cancel();
+        self.target = None;
+        self.sealed = None;
+    }
+
+    pub(crate) fn expire(&mut self, now: Instant, mode: RecordingMode) -> bool {
+        if self.sealed.as_ref().is_some_and(|(_, expiry)| *expiry <= now) {
+            self.sealed = None;
+        }
+        let expired = self.review.as_ref().is_some_and(|r| r.expires <= now || r.mode != mode);
+        if expired {
+            self.cancel();
+        }
+        expired
+    }
+
+    /// Only the root can consume approval. Zero dispatch while a surface is
+    /// still covering the game, or on the very same observation as approval.
+    pub(crate) fn consume_return(
+        &mut self,
+        observed: Option<&RecordingScope>,
+        now: Instant,
+    ) -> Option<(RecordingScope, RecordingMode)> {
+        let observed = observed?;
+        let review = self.review.as_ref()?;
+        let approved = review.confirmed_at?;
+        if now <= approved {
+            return None;
+        }
+        let review = self.review.take()?;
+        (now < review.expires && &review.scope == observed).then_some((review.scope, review.mode))
+    }
+
+    pub(crate) fn remember_seal(&mut self, scope: RecordingScope, now: Instant) {
+        // The manager owns the authoritative expiry; this short UI lease
+        // only prevents offering a stale button and never extends eligibility.
+        self.sealed = Some((scope, now + RETURN_WINDOW));
+    }
+
+    pub(crate) fn sealed(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<&RecordingScope> {
+        self.sealed.as_ref().and_then(|(scope, expiry)| {
+            (now < *expiry && Some(identity(scope)) == launch).then_some(scope)
+        })
+    }
+
+    pub(crate) fn clear_seal(&mut self) {
+        self.sealed = None;
+    }
+
+    pub(crate) fn terminal_once(&mut self, owner: u64, job: u64) -> bool {
+        self.owner == Some(owner) && self.terminal.accept(owner, job)
+    }
+
+    pub(crate) fn mark_published(&mut self, owner: u64, app_id: u32) {
+        if self.owner != Some(owner) {
+            return;
+        }
+        self.publish_revision = self.publish_revision.saturating_add(1);
+        self.published.retain(|(id, _)| *id != app_id);
+        self.published.push_back((app_id, self.publish_revision));
+        if self.published.len() > 96 {
+            self.published.pop_front();
+        }
+    }
+
+    pub(crate) fn media_revision(&self, owner: u64, app_id: u32) -> u64 {
+        if self.owner != Some(owner) {
+            return 0;
+        }
+        if app_id == 0 { return self.published.back().map_or(0, |(_, rev)| *rev); }
+        self.published.iter().find(|(id, _)| *id == app_id).map_or(0, |(_, rev)| *rev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(owner: u64, session: u64, output: &str) -> RecordingScope {
+        RecordingScope { account: owner, app_id: 77, session, output: output.into() }
+    }
+
+    #[test]
+    fn w12_recording_review_does_not_open_or_cross_scope() {
+        let mut ui = RecordingUiLifecycle::default();
+        let now = Instant::now();
+        let first = scope(1, 9, "internal");
+        ui.bind(Some(1), Some(identity(&first)));
+        assert!(!ui.review(Some(identity(&first)), RecordingMode::Manual, RecordingSurface::Settings, now));
+        ui.observe(&first);
+        assert!(ui.review(Some(identity(&first)), RecordingMode::Manual, RecordingSurface::Settings, now));
+        assert!(ui.consume_return(Some(&first), now + Duration::from_millis(1)).is_none());
+        let later = now + Duration::from_millis(2);
+        assert!(!ui.confirm(Some(identity(&first)), RecordingMode::Manual, RecordingSurface::QuickAccess, later));
+        assert!(ui.confirm(Some(identity(&first)), RecordingMode::Manual, RecordingSurface::Settings, later));
+        assert!(ui.consume_return(None, later).is_none());
+        assert!(ui.consume_return(Some(&first), later).is_none());
+        assert!(ui.consume_return(Some(&scope(1, 9, "other")), later + Duration::from_millis(1)).is_none());
+        assert!(!ui.has_review());
+    }
+
+    #[test]
+    fn w12_recording_return_is_exact_and_one_shot() {
+        let mut ui = RecordingUiLifecycle::default();
+        let now = Instant::now();
+        let current = scope(1, 1, "internal");
+        let key = Some(identity(&current));
+        ui.bind(Some(1), key);
+        ui.observe(&current);
+        assert!(ui.review(key, RecordingMode::Background, RecordingSurface::QuickAccess, now));
+        ui.cancel_unconfirmed();
+        assert!(!ui.confirm(key, RecordingMode::Background, RecordingSurface::QuickAccess, now + Duration::from_millis(1)));
+        assert!(ui.review(key, RecordingMode::Background, RecordingSurface::QuickAccess, now));
+        assert!(ui.confirm(key, RecordingMode::Background, RecordingSurface::QuickAccess, now + Duration::from_millis(1)));
+        assert_eq!(ui.consume_return(Some(&current), now + Duration::from_millis(3)), Some((current.clone(), RecordingMode::Background)));
+        assert!(ui.consume_return(Some(&current), now + Duration::from_millis(4)).is_none());
+        ui.remember_seal(current.clone(), now);
+        assert_eq!(ui.sealed(key, now), Some(&current));
+        assert!(ui.sealed(key, now + RETURN_WINDOW).is_none());
+        assert!(ui.bind(Some(1), Some(identity(&scope(1, 2, "internal")))));
+        assert!(ui.sealed(key, now).is_none());
+    }
+
+    #[test]
+    fn w12_recording_cursor_bounds_replay_and_scopes_media() {
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind(Some(1), None);
+        assert!(!ui.terminal_once(2, 10));
+        assert!(ui.terminal_once(1, 10));
+        assert!(ui.terminal_once(1, 9));
+        assert!(!ui.terminal_once(1, 10));
+        assert!(ui.terminal_once(1, 1000));
+        assert!(!ui.terminal_once(1, 10));
+        ui.mark_published(1, 77);
+        assert_ne!(ui.media_revision(1, 77), 0);
+        assert_eq!(ui.media_revision(1, 88), 0);
+        assert_eq!(ui.media_revision(2, 77), 0);
+        ui.bind(Some(2), None);
+        assert_eq!(ui.media_revision(1, 77), 0);
+        assert!(!ui.terminal_once(1, 1001));
+    }
+}
+}
+
+pub(crate) use recording_ui::{RecordingIdentity, RecordingSurface, RecordingUiLifecycle, identity};
