@@ -81,20 +81,14 @@ fn paint_value(p: &Painter, pos: Pos2, value: &str, size: f32, width: f32, color
 }
 
 /// Values already resolved by the host telemetry panel. No sampling here.
-pub(crate) struct BatteryHero<'a> {
+pub(crate) struct BatteryHero {
     pub percent: Option<u8>,
     pub full: bool,
     pub charging: bool,
     pub fault: bool,
-    /// Kept for host compatibility; the host owns the existing detail tooltip.
-    #[allow(dead_code)]
-    pub detail: &'a str,
-    /// Compatibility with the host's previous compact telemetry readback.
-    #[allow(dead_code)]
-    pub compact_detail: Option<&'a str>,
 }
 
-impl BatteryHero<'_> {
+impl BatteryHero {
     fn visual(&self) -> (String, Option<f32>, Color32, bool) {
         let percent = self.percent.map(|p| p.min(100));
         let low = percent.is_some_and(|p| p <= 15);
@@ -134,7 +128,7 @@ pub(crate) fn draw_battery_hero(
     clip: Rect,
     scale: f32,
     focused: bool,
-    model: &BatteryHero<'_>,
+    model: &BatteryHero,
 ) {
     let visible = rect.intersect(clip).intersect(ui.clip_rect());
     if !primitives::rect_is_finite(rect) || !visible.is_positive() {
@@ -453,7 +447,7 @@ mod tests {
             ctx.set_fonts(fonts);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 draw_battery_hero(ui, rect, rect, s, focused, &BatteryHero {
-                    percent: Some(75), full: false, charging: false, fault: false, detail: "75%", compact_detail: None,
+                    percent: Some(75), full: false, charging: false, fault: false,
                 });
             });
             out.textures_delta.clear();
@@ -478,7 +472,7 @@ mod tests {
 
     #[test]
     fn w13_battery_hero_does_not_turn_unknown_or_faults_into_a_full_battery() {
-        let mut model = BatteryHero { percent: None, full: false, charging: false, fault: false, detail: "", compact_detail: None };
+        let mut model = BatteryHero { percent: None, full: false, charging: false, fault: false };
         let (label, fraction, color, lightning) = model.visual();
         assert_eq!(label, t!("Unavailable"));
         assert_eq!(fraction, None);
@@ -506,11 +500,9 @@ mod tests {
             let ctx = egui::Context::default();
             let scale = 1.42;
             let pane = Rect::from_min_size(pos2(1518.0, 141.0), vec2(width, 66.0 * scale));
-            let diagnostic = "100% · 4.2 W · 35 C";
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 draw_battery_hero(ui, pane, pane, scale, false, &BatteryHero {
                     percent: Some(100), full: true, charging: false, fault: false,
-                    detail: diagnostic, compact_detail: Some("4.2 W · 35 C"),
                 });
             });
             out.textures_delta.clear();
@@ -528,6 +520,7 @@ mod tests {
                 if let Shape::Text(text) = &entry.shape {
                     assert!(!text.galley.text().contains("35 C"));
                     assert!(!text.galley.text().contains("4.2 W"));
+                    assert_eq!(text.galley.text(), t!("Fully charged"), "primary has no supplemental diagnostic text");
                 }
             }
             assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
@@ -559,8 +552,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(pane), ..Default::default() }, |ui| {
                 draw_battery_hero(ui, pane, pane, 1.0, false, &BatteryHero {
-                    percent, full: fault, charging: false, fault, detail: "Details",
-                    compact_detail: None,
+                    percent, full: fault, charging: false, fault,
                 });
             });
             out.textures_delta.clear();

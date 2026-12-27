@@ -2374,7 +2374,21 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
 
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
     let viewport = Rect::from_min_max(pos2(1350.0, 197.6), pos2(1920.0, 1020.2));
-    let battery = BatteryTelemetry { percent: Some(100), state: ChargeState::Full, ..Default::default() };
+    let battery = BatteryTelemetry {
+        percent: Some(100), state: ChargeState::Full,
+        power_mw: Some(4200), temp_tenths_c: Some(350), ..Default::default()
+    };
+    let battery_text = format_battery_summary(&battery);
+    let power = "4.2\u{00a0}W";
+    let temperature = "35.0\u{00a0}\u{00b0}C";
+    assert!(battery_text.contains(power) && battery_text.contains(temperature), "real hover diagnostic fixture");
+    fn painted(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text().contains(needle),
+            egui::Shape::Vec(children) => children.iter().any(|child| painted(child, needle)),
+            _ => false,
+        }
+    }
     let thermal = ThermalTelemetry { cpu_tenths_c: Some(483), gpu_tenths_c: Some(524) };
     let labels = [t!("Off"), "1", "2", "3", "4"];
     let title = t!("Performance overlay level");
@@ -2395,7 +2409,7 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
                     span: Rangef::new(1380.4, 1889.6), y: 224.51, s: 1.495, active: true,
                     place: Place::Page, open_style: true,
                 };
-                render_performance_heading(&mut rows, &battery, "100%", None, |rows| {
+                render_performance_heading(&mut rows, &battery, &battery_text, None, |rows| {
                     profile_calls += 1;
                     let _ = super::qa_notch_slider(
                         rows, super::Step { item: None, delta: 0 }, "perf-profile-overlay", icons::EYE,
@@ -2414,6 +2428,10 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
 
         if skin == ActiveSkin::SteamGameMode {
             assert_eq!(profile_calls, draws, "real profile callback appears once per pass");
+            // The actual host receives diagnostic text for its hover response,
+            // but the idle Steam primary painter must never emit it.
+            assert!(out.shapes.iter().any(|s| painted(&s.shape, t!("Fully charged"))));
+            assert!(!out.shapes.iter().any(|s| painted(&s.shape, power) || painted(&s.shape, temperature)));
             let hud_y = y("perf-profile-overlay").expect("existing steppable overlay focus ID");
             assert!(battery_y < hud_y && hud_y < thermal_y);
             assert!((hud_y - (224.51 + 76.0 * 1.495)).abs() < 0.01);
@@ -2434,14 +2452,11 @@ fn render_battery_hero(rows: &mut DrawerRows<'_>, battery: &BatteryTelemetry, de
     if let Some(response) = hit.response {
         let _ = response.on_hover_text(detail);
     }
-    let metrics = battery.detail_readout().text();
     draw_battery_hero(rows.ui, rect, rows.clip, rows.s, hit.focused, &BatteryHero {
         percent: battery.percent,
         full: battery.state == ChargeState::Full,
         charging: battery.state == ChargeState::Charging,
         fault: battery.fault,
-        detail,
-        compact_detail: metrics.as_deref(),
     });
 }
 
