@@ -121,6 +121,30 @@ enum RestoreFlow {
 }
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
+const ODIN_OWNER: u32 = 0x4f44_494e;
+
+// Only the authenticated OWNER stream uses this fixed three-state protocol.
+// An idle stream carries no timer or polling; a started frame must finish.
+pub(super) async fn headroom_transition<S: AsyncRead + Unpin>(s: &mut S) -> Result<bool> {
+    let mut header = [0u8; 14];
+    s.read_exact(&mut header[..1]).await?;
+    if header[0] != MAGIC[0] {
+        return Err("invalid headroom frame".into());
+    }
+    tokio::time::timeout(IPC_READ_TIMEOUT, async {
+        s.read_exact(&mut header[1..]).await?;
+        if &header[..6] != MAGIC || header[6..10] != 1u32.to_ne_bytes()
+            || header[10..14] != ODIN_OWNER.to_ne_bytes() {
+            return Err("invalid headroom frame".into());
+        }
+        match s.read_u8().await? {
+            b'1' => Ok(true),
+            b'0' => Ok(false),
+            b'2' => Err("headroom fault".into()),
+            _ => Err("invalid headroom state".into()),
+        }
+    }).await?
+}
 
 async fn recv_header<S: AsyncRead + Unpin>(s: &mut S) -> Result<(usize, u32)> {
     let mut header = [0; 14];
@@ -606,7 +630,7 @@ pub(super) async fn register_hdr_owner(path: &str, sway: u32, app: u32, selected
         Some(id) => format!("OWNER {app} {id}"),
         None => format!("OWNER {app}"),
     };
-    let reply = request(&mut socket, 0x4f44_494e, &owner).await?;
+    let reply = request(&mut socket, ODIN_OWNER, &owner).await?;
     if reply != serde_json::json!([{"success": true}]) {
         return Err("native HDR owner refused".into());
     }
@@ -2547,6 +2571,29 @@ fn restore_target_ignoring(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn headroom_fragmented_owner_frames_and_fail_closed_errors() {
+        let packet = |v| encode_ipc_request(ODIN_OWNER, v).unwrap();
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let write = async {
+            for bytes in [packet("1"), packet("0"), packet("2")] {
+                writer.write_all(&bytes).await.unwrap();
+            }
+        };
+        let read = async {
+            assert!(headroom_transition(&mut reader).await.unwrap());
+            assert!(!headroom_transition(&mut reader).await.unwrap());
+            assert!(headroom_transition(&mut reader).await.is_err());
+        };
+        tokio::join!(write, read);
+        let mut bad_magic = packet("1");
+        bad_magic[0] = 0;
+        for invalid in [bad_magic, packet("?"), packet("01"), packet("1")[..14].to_vec(),
+            encode_ipc_request(WINDOW, "1").unwrap(), vec![]] {
+            assert!(headroom_transition(&mut invalid.as_slice()).await.is_err());
+        }
+    }
     use serde_json::json;
     #[test]
     fn w34_tree_requires_owned_visible_focused_launcher() {

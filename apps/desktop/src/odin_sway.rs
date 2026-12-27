@@ -23,6 +23,7 @@ pub(crate) mod color;
 pub(crate) mod drm_probe;
 pub(crate) mod feedback;
 mod focus;
+mod headroom;
 #[path = "odin_sway/ipc.rs"]
 mod ipc;
 pub(crate) use ipc::nested;
@@ -149,12 +150,18 @@ fn apply_placeholder_deferral(cmd: &mut Command, headless: bool, value: Option<&
 // flag; never treat its presence as proof of a titleless layout.
 const TITLELESS_STACKS: &str = "AURORA_ODIN_SWAY_TITLELESS_STACKS";
 
+const HEADROOM_TARGET: &str = "AURORA_ODIN_HDR_HEADROOM_TARGET_RAW";
+const HEADROOM_GATE: &str = "WLR_ODIN_DSI_HEADROOM";
 const NATIVE_HDR: &str = "WLR_ODIN_DSI_NATIVE_HDR";
 const UNTAGGED_APP: &str = "WLR_ODIN_DSI_UNTAGGED_SDR_APPID";
 const G22_POLICY: &str = "WLR_ODIN_DSI_G22_POLICY";
 const HDR_REQUEST_APP: &str = "AURORA_ODIN_UNTAGGED_SDR_REQUEST";
 
 fn selected_sdr_app(raw: Option<&OsStr>) -> Option<u32> {
+    positive_decimal(raw)
+}
+
+fn positive_decimal(raw: Option<&OsStr>) -> Option<u32> {
     let text = raw?.to_str()?;
     let app = text.parse::<u32>().ok()?;
     (app != 0 && app.to_string() == text).then_some(app)
@@ -214,6 +221,23 @@ fn native_hdr_lab(
     Ok(Some(NativeHdrLab { selected_sdr_app, g22_policy }))
 }
 
+// The validated lab already requires explicit DSI DRM/lab/120/single-attempt.
+fn authorized_headroom(lab: Option<NativeHdrLab>, raw: Option<&OsStr>) -> Option<u32> {
+    let lab = lab?;
+    lab.selected_sdr_app.filter(|id| *id != 0)?;
+    if lab.g22_policy != Some(G22Policy::Native) {
+        return None;
+    }
+    positive_decimal(raw)
+}
+
+fn apply_headroom_env(cmd: &mut Command, sway_target: Option<u32>) {
+    cmd.env_remove(HEADROOM_TARGET).env_remove(HEADROOM_GATE);
+    if sway_target.is_some_and(|raw| raw != 0) {
+        cmd.env(HEADROOM_GATE, "1");
+    }
+}
+
 // The raw nomination never reaches either child; only the supervised Aurora
 // gets the request hint, which cannot authorize BIND without the parent's OWNER.
 fn apply_native_hdr_env(cmd: &mut Command, lab: Option<NativeHdrLab>, aurora: bool) {
@@ -250,7 +274,16 @@ pub(super) fn entrypoint() -> Option<Result<()>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.first()?.to_str()? {
         "--odin-sway" => Some((|| {
-            let settings = Settings::read(&args[1..])?;
+            let raw = env::var_os(HEADROOM_TARGET);
+            // SAFETY: this dedicated main entry point runs before the runtime or
+            // any worker thread. Helpers (including the journal reader) must
+            // inherit neither input; only the verified Sway command gets a gate.
+            unsafe {
+                env::remove_var(HEADROOM_TARGET);
+                env::remove_var(HEADROOM_GATE);
+            }
+            let mut settings = Settings::read(&args[1..])?;
+            settings.headroom_target = authorized_headroom(settings.native_hdr, raw.as_deref());
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
@@ -287,6 +320,7 @@ struct Settings {
     lab: Option<bool>,
     single_attempt: bool,
     native_hdr: Option<NativeHdrLab>,
+    headroom_target: Option<u32>,
     transform: u16,
     hz: u16,
 }
@@ -306,6 +340,7 @@ impl Settings {
             lab: None,
             single_attempt: false,
             native_hdr: None,
+            headroom_target: None,
             transform: 90,
             hz: 120,
         };
@@ -481,6 +516,75 @@ async fn require_free_seat() -> Result<()> {
 
 // Sway decides both display names. Pass only these names, never the compositor
 // environment, to the parent. This also keeps the private wlroots out of games.
+// All potentially blocking backend reads/writes run on one worker. The
+// compositor event/repaint loop never waits on sysfs or a full queue.
+struct HeadroomActuator {
+    tx: Option<std::sync::mpsc::SyncSender<(u64, bool)>>,
+    revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    drained: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl HeadroomActuator {
+    fn new(target: u32) -> Option<Self> {
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc};
+        let (tx, rx) = mpsc::sync_channel(4);
+        let revision = Arc::new(AtomicU64::new(0));
+        let latest = Arc::clone(&revision);
+        let (done, drained) = tokio::sync::oneshot::channel();
+        let _worker = std::thread::Builder::new().name("odin-headroom".into()).spawn(move || {
+            let mut lease = headroom::Headroom::new(target);
+            while let Ok((revision, on)) = rx.recv() {
+                if !on {
+                    lease.off();
+                } else if revision == latest.load(Ordering::Acquire) {
+                    // Do not replay an earlier ON across QAM/another ON or a fault.
+                    lease.on();
+                }
+            }
+            drop(lease); // Restore before acknowledging shutdown.
+            let _ = done.send(());
+        }).ok()?;
+        Some(Self { tx: Some(tx), revision, drained: Some(drained) })
+    }
+
+    fn update(&self, on: bool) -> bool {
+        let revision = self.revision.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
+        self.tx.as_ref().is_some_and(|tx| tx.try_send((revision, on)).is_ok())
+    }
+
+    fn disable(&mut self) {
+        self.revision.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.tx.take(); // Wake even an idle worker; never replay queued ON.
+    }
+
+    async fn finish(mut self) {
+        self.disable();
+        if let Some(drained) = self.drained.take() {
+            let _ = drained.await;
+        }
+    }
+}
+
+impl Drop for HeadroomActuator {
+    fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+async fn follow_headroom(pair: Option<(&mut UnixStream, &mut HeadroomActuator)>) {
+    if let Some((owner, actuator)) = pair {
+        while let Ok(on) = ipc::headroom_transition(owner).await {
+            if !actuator.update(on) {
+                break;
+            }
+        }
+        // Fault, EOF, malformed/partial frame or overload retires only this
+        // brightness lease; none of these proves that the LUT was withdrawn.
+        actuator.disable();
+    }
+    std::future::pending::<()>().await
+}
+
 fn notify() -> Result<()> {
     let path = env::var_os(HANDSHAKE).ok_or("no supervisor")?;
     let data = (env::var("SWAYSOCK")?, env::var("WAYLAND_DISPLAY")?, env::var("DISPLAY").ok());
@@ -908,6 +1012,7 @@ async fn run_drm_attempt(
         cmd.arg("-V");
     }
     apply_native_hdr_env(&mut cmd, settings.native_hdr, false);
+    apply_headroom_env(&mut cmd, settings.headroom_target);
     apply_titleless_stacks(&mut cmd, settings);
     // A private Sway extension, never a protocol offered by the desktop.
     cmd.env_remove("WLR_ODIN_MENU_NAV");
@@ -1050,6 +1155,7 @@ async fn run_drm_attempt(
             .env_remove("QT_IM_MODULE")
             .env_remove("GTK_IM_MODULE");
         apply_native_hdr_env(&mut client, settings.native_hdr, true);
+        apply_headroom_env(&mut client, None);
         apply_menu_controller(&mut client, settings.headless, env::var_os(MENU_CONTROLLER_ENV).as_deref());
         apply_display_scale_handoff(&mut client, settings.headless, env::var_os(DISPLAY_PPI_ENV).as_deref());
         if let Some(x11) = displays.x11 {
@@ -1068,7 +1174,7 @@ async fn run_drm_attempt(
         eprintln!("aurora-sway: display ownership verified");
         // This stream belongs to exactly this pair of unreaped children.
         // A missing lab extension must not tear down a healthy SDR session.
-        let hdr_owner = if let Some(lab) = settings.native_hdr {
+        let mut hdr_owner = if let Some(lab) = settings.native_hdr {
             match ipc::register_hdr_owner(&displays.ipc, pid, app_pid, lab.selected_sdr_app).await {
                 Ok(socket) => Some(socket),
                 Err(err) => {
@@ -1088,10 +1194,17 @@ async fn run_drm_attempt(
             }
             std::future::pending::<()>().await
         };
+        let mut actuator = settings.headroom_target.filter(|_| hdr_owner.is_some())
+            .and_then(HeadroomActuator::new);
+        // A single reader per verified OWNER. Neither redraws nor unrelated IPC
+        // events restart it or cancel a partial frame. No reconnect on failure.
+        let monitor_headroom = actuator.is_some();
         let outcome = tokio::select! {
+            _ = follow_headroom(hdr_owner.as_mut().zip(actuator.as_mut())), if monitor_headroom => unreachable!(),
             _ = clear_after_uptime => unreachable!(),
-            v = app.wait() => {
-                let status = v?;
+            // Keep wait failures inside the result: cleanup must run on errors, too.
+            v = app.wait() => match v {
+              Ok(status) => {
                 if retry_early_viewport(settings.headless, status.code(), launched.elapsed()) {
                     // The child explicitly exited before acquiring any input or
                     // game resource. Both children are reaped before a retry.
@@ -1099,13 +1212,21 @@ async fn run_drm_attempt(
                     *started_at = None;
                 }
                 finished("Aurora", status)
+              },
+              Err(err) => Err(err.into()),
             },
-            v = sway.wait() => Err(format!("Sway ended before Aurora: {}", v?).into()),
+            v = sway.wait() => match v {
+                Ok(status) => Err(format!("Sway ended before Aurora: {status}").into()),
+                Err(err) => Err(err.into()),
+            },
             _ = events.follow(app_pid, settings.headless) => unreachable!(),
             _ = term.recv() => Ok(()),
             _ = intr.recv() => Ok(()),
             _ = hup.recv() => Ok(()),
         };
+        if let Some(actuator) = actuator {
+            actuator.finish().await;
+        }
         drop(hdr_owner); // Revoke before asking either verified child to exit.
         stop(&mut app, settings.single_attempt).await?;
         outcome
@@ -1388,6 +1509,31 @@ mod tests {
             for raw in ["native", "native-preview", "", "invalid"] {
                 assert_eq!(native_hdr_lab(ordinary, off, None, on, app, Some(OsStr::new(raw))).unwrap(),
                     None);
+            }
+        }
+    }
+
+    #[test]
+    fn headroom_requires_canonical_target_nominated_native_and_sway_only() {
+        let lab = NativeHdrLab { selected_sdr_app: Some(42), g22_policy: Some(G22Policy::Native) };
+        let raw = Some(OsStr::new("73"));
+        assert_eq!(authorized_headroom(Some(lab), raw), Some(73));
+        assert_eq!(authorized_headroom(None, raw), None);
+        for other in [NativeHdrLab { selected_sdr_app: None, ..lab },
+            NativeHdrLab { g22_policy: None, ..lab },
+            NativeHdrLab { g22_policy: Some(G22Policy::NativePreview), ..lab }] {
+            assert_eq!(authorized_headroom(Some(other), raw), None);
+        }
+        for invalid in [None, Some("0"), Some("+5"), Some("4.5"), Some("4294967296")] {
+            assert_eq!(authorized_headroom(Some(lab), invalid.map(OsStr::new)), None);
+        }
+        for target in [Some(73), None] {
+            let mut cmd = Command::new("unused");
+            cmd.env(HEADROOM_TARGET, "999").env(HEADROOM_GATE, "inherited");
+            apply_headroom_env(&mut cmd, target);
+            for (k, want) in [(HEADROOM_TARGET, None), (HEADROOM_GATE, target.map(|_| OsStr::new("1")))] {
+                assert_eq!(cmd.as_std().get_envs().find(|(name, _)| *name == OsStr::new(k))
+                    .map(|(_, value)| value), Some(want));
             }
         }
     }
