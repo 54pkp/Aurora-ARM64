@@ -240,7 +240,11 @@ pub(crate) fn draw_quick_settings_sections(
         );
         *y = rect.bottom();
         let id = row_id(key);
-        focus.mark_steppable(id);
+        // A read-only level still belongs in the drawer's reading order,
+        // but Left must return to the rail rather than trying a dead step.
+        if active && writable {
+            focus.mark_steppable(id);
+        }
         let hit = focus.item(ui, id, rect, clip, place);
         if hit.focused {
             focus.hide_ring();
@@ -501,6 +505,83 @@ mod tests {
         let (disabled, step) = sample(0.34, "brightness", false, 1);
         assert_eq!(disabled, rest);
         assert!(step.is_none());
+    }
+
+    #[test]
+    fn unavailable_quick_settings_levels_leave_left_for_the_rail() {
+        use crate::bigpicture::Dir;
+        use super::super::rail::{RailInput, begin_focus};
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
+        let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(300.0, 700.0));
+        let rail_id = row_id("settings-tab-test");
+        for key in ["brightness", "volume"] {
+            for writable in [false, true] {
+                let ctx = egui::Context::default();
+                let mut focus = Focus::default();
+                let id = row_id(key);
+                let model = QuickSettingsSectionsModel {
+                    brightness_pct: 50,
+                    can_set_brightness: writable,
+                    volume_pct: 50,
+                    volume_muted: false,
+                    can_set_volume: writable,
+                    microphone_pct: None,
+                    airplane_mode: false,
+                    wifi_enabled: false,
+                    bluetooth_enabled: false,
+                    night_mode: false,
+                    auto_scale_ui: false,
+                };
+
+                ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                    |ui| {
+                        focus.current = Some(id);
+                        focus.begin(ui, None, false);
+                        let (_, intent) = draw_quick_settings_sections(
+                            ui, &mut focus, None, 0, pane, screen, 20.0, 1.0, true,
+                            false, Place::Page, &model,
+                        );
+                        assert!(intent.is_none());
+                    },
+                ).textures_delta.clear();
+
+                assert!(focus.exists(id), "{key} keeps its place in reading order");
+                assert_eq!(focus.was_steppable(id), writable, "{key} capability");
+                ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(1.01), ..Default::default() },
+                    |ui| {
+                        let frame = begin_focus(ui, &mut focus, RailInput {
+                            preferred_entry: &[],
+                            visible_tabs: &[rail_id],
+                            active_tab: rail_id,
+                            decky_subpage: false,
+                            dir: Some(Dir::Left),
+                            pressed: false,
+                            active: true,
+                        });
+                        let (_, intent) = draw_quick_settings_sections(
+                            ui, &mut focus, frame.step.0, frame.step.1, pane, screen,
+                            20.0, 1.0, true, false, Place::Page, &model,
+                        );
+                        if writable {
+                            let expected = if key == "brightness" {
+                                QuickSettingsSectionIntent::SetBrightness(45)
+                            } else {
+                                QuickSettingsSectionIntent::SetVolume(45)
+                            };
+                            assert_eq!(focus.current, Some(id), "{key} remains focused");
+                            assert_eq!(intent, Some(expected), "{key} takes a step");
+                        } else {
+                            assert_eq!(focus.current, Some(rail_id), "{key} returns to rail");
+                            assert_eq!(frame.step.1, 0);
+                            assert!(intent.is_none());
+                        }
+                    },
+                ).textures_delta.clear();
+            }
+        }
     }
 
     #[test]
