@@ -2364,26 +2364,23 @@ pub(crate) fn sp_modal_shell(
     } else {
         1.0
     };
-    let p = ui.painter().with_clip_rect(screen);
-
-    if e > 0.001 {
-        let scrim_a = (f32::from(SpPalette::MODAL_SCRIM_40.a()) * e)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        if scrim_a > 0 {
-            p.rect_filled(
-                screen,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(
-                    SpPalette::MODAL_SCRIM_40.r(),
-                    SpPalette::MODAL_SCRIM_40.g(),
-                    SpPalette::MODAL_SCRIM_40.b(),
-                    scrim_a,
-                ),
-            );
-        }
+    let modal_key = title.unwrap_or("modal");
+    let dismissed_outside = sp_modal_outside_clicked(ui, screen, card_rect, |idx| {
+        Id::unique(("sp-modal-outside", modal_key, idx))
+    });
+    let content_rect = paint_sp_modal_shell(ui.painter(), screen, card_rect, e, title, s, 1.0);
+    SpModalChrome {
+        content_rect,
+        dismissed_outside,
     }
+}
 
+fn sp_modal_outside_clicked(
+    ui: &Ui,
+    screen: Rect,
+    card_rect: Rect,
+    id: impl Fn(usize) -> Id,
+) -> bool {
     let clamped_card = card_rect.intersect(screen);
     let outside_strips = [
         Rect::from_min_max(screen.min, pos2(screen.right(), clamped_card.top())),
@@ -2397,39 +2394,53 @@ pub(crate) fn sp_modal_shell(
             pos2(screen.right(), clamped_card.bottom()),
         ),
     ];
-    let modal_key = title.unwrap_or("modal");
-    let mut dismissed_outside = false;
+    let mut clicked = false;
     for (idx, strip) in outside_strips.into_iter().enumerate() {
-        if strip.is_positive()
-            && ui
-                .interact(
-                    strip,
-                    Id::unique(("sp-modal-outside", modal_key, idx)),
-                    Sense::click(),
-                )
-                .clicked()
-        {
-            dismissed_outside = true;
+        if strip.is_positive() {
+            clicked |= ui.interact(strip, id(idx), Sense::click()).clicked();
         }
     }
+    clicked
+}
 
+fn paint_sp_modal_shell(
+    painter: &Painter,
+    screen: Rect,
+    card_rect: Rect,
+    scrim_extent: f32,
+    title: Option<&str>,
+    s: f32,
+    opacity: f32,
+) -> Rect {
+    let p = painter.with_clip_rect(screen);
+    let scrim = SpPalette::MODAL_SCRIM_40.gamma_multiply(scrim_extent);
+    if scrim.a() > 0 {
+        p.rect_filled(screen, CornerRadius::ZERO, scrim);
+    }
     let cr = corner_radius(SpMetrics::RADIUS_SM * s);
     let drop = Shadow {
         offset: [0, (6.0 * s).clamp(0.0, 127.0) as i8],
         blur: (24.0 * s).clamp(1.0, 255.0) as u8,
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140).gamma_multiply(opacity),
     };
     p.add(drop.as_shape(card_rect, cr));
-    p.rect_filled(card_rect, cr, SpPalette::GREYNEUTRAL_6);
+    p.rect_filled(
+        card_rect,
+        cr,
+        SpPalette::GREYNEUTRAL_6.gamma_multiply(opacity),
+    );
     p.rect_stroke(
         card_rect,
         cr,
-        Stroke::new((1.0 * s).max(1.0), SpPalette::GREYNEUTRAL_8),
+        Stroke::new(
+            (1.0 * s).max(1.0),
+            SpPalette::GREYNEUTRAL_8.gamma_multiply(opacity),
+        ),
         StrokeKind::Inside,
     );
 
-    let content_rect = if let Some(t) = title.filter(|t| !t.is_empty()) {
+    if let Some(t) = title.filter(|t| !t.is_empty()) {
         let header_h = (48.0 * s).min(card_rect.height());
         let pad_x = 16.0 * s;
         let title_size = (SpTypography::PAGE_TITLE * s).min((header_h * 0.55).max(12.0));
@@ -2437,29 +2448,33 @@ pub(crate) fn sp_modal_shell(
             &p,
             t,
             w::font_bold(title_size),
-            SpPalette::HIGH_EMPHASIS,
+            SpPalette::HIGH_EMPHASIS.gamma_multiply(opacity),
             (card_rect.width() - pad_x * 2.0).max(1.0),
         ) {
             let header_rect = Rect::from_min_size(card_rect.min, vec2(card_rect.width(), header_h));
             let hp = p.with_clip_rect(header_rect.intersect(p.clip_rect()));
             let t_pos = Align2::LEFT_CENTER
-                .anchor_size(pos2(header_rect.left() + pad_x, header_rect.center().y), tg.size())
+                .anchor_size(
+                    pos2(header_rect.left() + pad_x, header_rect.center().y),
+                    tg.size(),
+                )
                 .min;
-            hp.galley(t_pos, tg, SpPalette::HIGH_EMPHASIS);
+            hp.galley(t_pos, tg, SpPalette::HIGH_EMPHASIS.gamma_multiply(opacity));
         }
         let sep_y = (card_rect.top() + header_h).min(card_rect.bottom());
         p.line_segment(
-            [pos2(card_rect.left(), sep_y), pos2(card_rect.right(), sep_y)],
-            Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+            [
+                pos2(card_rect.left(), sep_y),
+                pos2(card_rect.right(), sep_y),
+            ],
+            Stroke::new(
+                (1.0 * s).max(1.0),
+                SpPalette::FIELD_SEPARATOR.gamma_multiply(opacity),
+            ),
         );
         Rect::from_min_max(pos2(card_rect.left(), sep_y), card_rect.max)
     } else {
         card_rect
-    };
-
-    SpModalChrome {
-        content_rect,
-        dismissed_outside,
     }
 }
 
@@ -2532,10 +2547,83 @@ pub(crate) enum SpDropdownOutcome {
     Cancelled,
 }
 
-/// Gamepad-native SteamOS dropdown picker overlay (`BasicContextMenuModal` with active checkmark,
-/// `#ffffff/#0e141b` focus pill, and outside-click dismissal). Caller passes its dedicated modal `Focus`.
-/// Live caller: `steam_ui::game_menus::draw_properties` (Auto-Update / Background DL / Steam Input / Betas).
+const SP_DROPDOWN_ENTER_SECS: f64 = 0.16;
+const SP_DROPDOWN_EXIT_SECS: f64 = 0.13;
+const SP_DROPDOWN_FOCUS_SECS: f64 = 0.12;
+
+#[derive(Clone, Copy)]
+struct SpDropdownPress {
+    origin: Pos2,
+    scroll_origin: f32,
+    dragged: bool,
+}
+
+#[derive(Clone)]
+struct SpDropdownSession {
+    frame: u64,
+    generation: u64,
+    signature: Id,
+    opened: f64,
+    exit: Option<(f64, f32)>,
+    finished: bool,
+    scroll: f32,
+    pointer: Option<SpDropdownPress>,
+    focused: Option<Id>,
+    focus_changed: f64,
+}
+
+impl SpDropdownSession {
+    fn new(frame: u64, generation: u64, signature: Id, now: f64) -> Self {
+        Self {
+            frame,
+            generation,
+            signature,
+            opened: now,
+            exit: None,
+            finished: false,
+            scroll: 0.0,
+            pointer: None,
+            focused: None,
+            focus_changed: now,
+        }
+    }
+
+    fn pose(&self, now: f64, reduced_motion: bool) -> f32 {
+        if let Some((start, from)) = self.exit {
+            if reduced_motion {
+                0.0
+            } else {
+                from * (1.0 - dropdown_ease(now - start, SP_DROPDOWN_EXIT_SECS))
+            }
+        } else if reduced_motion {
+            1.0
+        } else {
+            0.35 + 0.65 * dropdown_ease(now - self.opened, SP_DROPDOWN_ENTER_SECS)
+        }
+    }
+}
+
+fn dropdown_ease(elapsed: f64, duration: f64) -> f32 {
+    let t = if elapsed.is_finite() {
+        (elapsed / duration).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[derive(Clone, Copy)]
+struct SpDropdownOwner {
+    id: Id,
+    return_to: Id,
+    back: bool,
+}
+
+/// Gamepad-native SteamOS dropdown picker. The compatibility wrapper preserves
+/// the legacy option IDs read by the Properties and Settings input guards.
+/// Its scroll, transition, and pointer presses still have a separate session.
 #[allow(clippy::too_many_arguments)]
+#[track_caller]
 pub(crate) fn sp_dropdown_overlay(
     ui: &Ui,
     focus: &mut Focus,
@@ -2545,8 +2633,106 @@ pub(crate) fn sp_dropdown_overlay(
     selected: usize,
     scale: f32,
 ) -> SpDropdownOutcome {
-    if !rect_is_finite(screen) || options.is_empty() {
-        return SpDropdownOutcome::Cancelled;
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None)
+}
+
+/// Owner-scoped picker. Route Back here and keep drawing while Open, then
+/// remove the overlay on a terminal outcome. Use the launcher's stable logical
+/// ID, not a translated title. The exit pose owns no option interaction.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn sp_dropdown_overlay_owned(
+    ui: &Ui,
+    focus: &mut Focus,
+    screen: Rect,
+    title: &str,
+    options: &[&str],
+    selected: usize,
+    scale: f32,
+    owner: Id,
+    return_to: Id,
+    back: bool,
+) -> SpDropdownOutcome {
+    dropdown_overlay(
+        ui,
+        focus,
+        screen,
+        title,
+        options,
+        selected,
+        scale,
+        Some(SpDropdownOwner {
+            id: owner,
+            return_to,
+            back,
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn dropdown_overlay(
+    ui: &Ui,
+    focus: &mut Focus,
+    screen: Rect,
+    title: &str,
+    options: &[&str],
+    selected: usize,
+    scale: f32,
+    owner: Option<SpDropdownOwner>,
+) -> SpDropdownOutcome {
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    let caller_file = std::panic::Location::caller().file();
+    let key = owner.map_or_else(
+        || ui.id().with(("sp-dropdown-legacy", caller_file, title)),
+        |scope| ui.id().with(("sp-dropdown-owned", scope.id)),
+    );
+    let previous = ctx.data(|data| data.get_temp::<SpDropdownSession>(key));
+    let signature = Id::new((title, options, selected));
+    if previous
+        .as_ref()
+        .is_some_and(|state| state.finished && state.frame == frame)
+    {
+        focus.take_press();
+        return SpDropdownOutcome::Open;
+    }
+    let stale = previous
+        .as_ref()
+        .is_some_and(|state| state.exit.is_none() && state.signature != signature);
+    let fresh = previous
+        .as_ref()
+        .is_none_or(|state| state.finished || stale || frame.saturating_sub(state.frame) > 1);
+    let mut state = if fresh {
+        let generation = previous
+            .as_ref()
+            .map_or(0, |state| state.generation.wrapping_add(1));
+        SpDropdownSession::new(frame, generation, signature, now)
+    } else {
+        previous.expect("a retained session has prior state")
+    };
+    state.frame = frame;
+    let instance = key.with(state.generation);
+    let opt_id = |index: usize| {
+        owner.map_or_else(
+            || Id::unique(("sp-dropdown-opt", title, index)),
+            |_| instance.with(("option", index)),
+        )
+    };
+    let finish = |mut state: SpDropdownSession, focus: &mut Focus, outcome| {
+        state.finished = true;
+        state.pointer = None;
+        focus.take_press();
+        focus.hide_ring();
+        if let Some(scope) = owner {
+            focus.current = Some(scope.return_to);
+            focus.by_pointer = false;
+        }
+        ctx.data_mut(|data| data.insert_temp(key, state));
+        outcome
+    };
+    if !rect_is_finite(screen) || !screen.is_positive() || options.is_empty() || !ui.is_enabled() {
+        return finish(state, focus, SpDropdownOutcome::Cancelled);
     }
     let s = sanitize_scale(scale);
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
@@ -2571,123 +2757,266 @@ pub(crate) fn sp_dropdown_overlay(
     }
     let card_w = max_text_w.clamp(min_card_w, max_card_w.max(min_card_w));
     let ideal_h = header_h + pad_y * 2.0 + row_h * (options.len() as f32);
-    let card_h = ideal_h.min(screen.height() * 0.85).max(row_h);
+    let card_h = ideal_h.min(screen.height() * 0.85);
     let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
-
-    let chrome = sp_modal_shell(
-        ui,
-        screen,
-        card_rect,
-        1.0,
-        (!title.is_empty()).then_some(title),
-        s,
+    let list_rect = Rect::from_min_max(
+        pos2(card_rect.left() + pad_x, card_rect.top() + header_h + pad_y),
+        pos2(card_rect.right() - pad_x, card_rect.bottom() - pad_y),
     );
-
-    let opt_id = |idx: usize| Id::unique(("sp-dropdown-opt", title, idx));
-    let clamped_sel = selected.min(options.len().saturating_sub(1));
-    let valid_current = focus
-        .current
-        .is_some_and(|cur| (0..options.len()).any(|i| opt_id(i) == cur));
-    if !valid_current {
-        focus.current = Some(opt_id(clamped_sel));
+    if !list_rect.is_positive() {
+        return finish(state, focus, SpDropdownOutcome::Cancelled);
     }
 
-    let list_rect = Rect::from_min_max(
-        pos2(chrome.content_rect.left() + pad_x, chrome.content_rect.top() + pad_y),
-        pos2(
-            (chrome.content_rect.right() - pad_x).max(chrome.content_rect.left() + pad_x),
-            (chrome.content_rect.bottom() - pad_y).max(chrome.content_rect.top() + pad_y),
-        ),
-    );
-    let total_list_h = row_h * (options.len() as f32);
-    let focused_idx = focus
+    let reduced_motion = paint::is_reduced_motion_ctx(ctx);
+    let clamped_sel = selected.min(options.len() - 1);
+    let had_valid_focus = focus
         .current
-        .and_then(|cur| (0..options.len()).find(|&i| opt_id(i) == cur))
+        .is_some_and(|cur| (0..options.len()).any(|i| opt_id(i) == cur));
+    if stale || !had_valid_focus || (fresh && owner.is_some()) {
+        focus.current = Some(opt_id(clamped_sel));
+        focus.by_pointer = false;
+    }
+    if stale || (owner.is_some() && (fresh || !had_valid_focus)) {
+        focus.take_press(); // opening A or A aimed at a removed option cannot select
+    }
+    let focused_idx = (0..options.len())
+        .find(|&i| Some(opt_id(i)) == focus.current)
         .unwrap_or(clamped_sel);
+    let total_list_h = row_h * options.len() as f32;
     let max_scroll = (total_list_h - list_rect.height()).max(0.0);
-    let scroll_y = if max_scroll > 0.0 {
-        let focus_center = (focused_idx as f32 + 0.5) * row_h;
-        (focus_center - list_rect.height() * 0.5).clamp(0.0, max_scroll)
-    } else {
-        0.0
+    if fresh || !had_valid_focus {
+        state.scroll =
+            ((focused_idx as f32 + 0.5) * row_h - list_rect.height() * 0.5).clamp(0.0, max_scroll);
+    } else if focus.moved {
+        let row_top = focused_idx as f32 * row_h;
+        state.scroll = if row_top < state.scroll {
+            row_top
+        } else if row_top + row_h > state.scroll + list_rect.height() {
+            row_top + row_h - list_rect.height()
+        } else {
+            state.scroll
+        };
+    }
+    state.scroll = state.scroll.clamp(0.0, max_scroll);
+
+    let (pressed, released, down, pointer, escape) = ui.input(|input| {
+        (
+            input.pointer.primary_pressed(),
+            input.pointer.primary_released(),
+            input.pointer.primary_down(),
+            input.pointer.interact_pos(),
+            input.key_pressed(egui::Key::Escape),
+        )
+    });
+    if !down && !pressed && !released {
+        state.pointer = None;
+    }
+    if state.exit.is_none()
+        && pressed
+        && let Some(origin) = pointer.filter(|p| screen.contains(*p))
+    {
+        state.pointer = Some(SpDropdownPress {
+            origin,
+            scroll_origin: state.scroll,
+            dragged: false,
+        });
+    }
+    if state.exit.is_none()
+        && let Some(press) = state.pointer.as_mut()
+        && let Some(pointer) = pointer
+        && list_rect.contains(press.origin)
+        && max_scroll > 0.0
+    {
+        let dy = pointer.y - press.origin.y;
+        if press.dragged || dy.abs() > 6.0 * s {
+            press.dragged = true;
+            state.scroll = (press.scroll_origin - dy).clamp(0.0, max_scroll);
+        }
+    }
+    if state.exit.is_none()
+        && state.pointer.is_none()
+        && pointer.is_some_and(|p| list_rect.contains(p))
+    {
+        let wheel = ctx.input_mut(|input| {
+            // Use only delivered deltas, not egui's leftover easing from a prior owner.
+            input.smooth_scroll_delta.y = 0.0;
+            std::mem::take(&mut input.raw_scroll_delta.y)
+        });
+        if wheel.is_finite() {
+            state.scroll = (state.scroll - wheel).clamp(0.0, max_scroll);
+        }
+    }
+    let dragged = state.pointer.is_some_and(|press| press.dragged);
+    let owns_pointer_release = released && state.pointer.is_some() && !dragged;
+    let outside = state.exit.is_none()
+        && sp_modal_outside_clicked(ui, screen, card_rect, |i| instance.with(("outside", i)));
+    let wants_cancel =
+        escape || owner.is_some_and(|scope| scope.back) || (outside && owns_pointer_release);
+    if wants_cancel && state.exit.is_none() {
+        if owner.is_none() || reduced_motion {
+            return finish(state, focus, SpDropdownOutcome::Cancelled);
+        }
+        state.exit = Some((now, state.pose(now, false)));
+        state.pointer = None;
+    }
+    let opacity = state.pose(now, reduced_motion);
+    if state.exit.is_some() && opacity <= 0.0 {
+        return finish(state, focus, SpDropdownOutcome::Cancelled);
+    }
+    if !reduced_motion && (state.exit.is_some() || opacity < 1.0) {
+        ctx.request_repaint();
+    }
+    let offset = vec2(0.0, (opacity - 1.0) * 8.0 * s);
+    let focused_top = focused_idx as f32 * row_h;
+    if owner.is_some()
+        && state.exit.is_none()
+        && (focused_top + row_h <= state.scroll || focused_top >= state.scroll + list_rect.height())
+        && focus.take_press()
+    {
+        // A first reveals the logical gamepad target if a pointer scrolled it off-screen.
+        state.scroll = (focused_top + (row_h - list_rect.height()) * 0.5).clamp(0.0, max_scroll);
+    }
+    let scroll_y = state.scroll;
+    let row_rect = |idx: usize| {
+        Rect::from_min_size(
+            pos2(
+                list_rect.left(),
+                list_rect.top() + idx as f32 * row_h - scroll_y,
+            ),
+            vec2(list_rect.width(), row_h),
+        )
     };
+    let mut picked = None;
+    if state.exit.is_none() {
+        if dragged || (released && !owns_pointer_release) {
+            focus.take_press();
+        }
+        let clip = if dragged { Rect::NOTHING } else { list_rect };
+        for idx in 0..options.len() {
+            let hit = focus.item(ui, opt_id(idx), row_rect(idx), clip, Place::Page);
+            let clicked = hit
+                .response
+                .as_ref()
+                .is_some_and(|response| response.clicked());
+            if let Some(response) = hit.response {
+                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+            if hit.activated && (!clicked || owns_pointer_release) {
+                picked = Some(idx);
+            }
+        }
+    } else {
+        focus.take_press();
+    }
+    focus.hide_ring();
+    if released {
+        state.pointer = None;
+    }
+    if state.focused != focus.current {
+        state.focused = focus.current;
+        state.focus_changed = now;
+    }
+    let focus_t = if reduced_motion {
+        1.0
+    } else {
+        dropdown_ease(now - state.focus_changed, SP_DROPDOWN_FOCUS_SECS)
+    };
+    if focus_t < 1.0 && state.exit.is_none() {
+        ctx.request_repaint();
+    }
+    paint_sp_modal_shell(
+        p,
+        screen,
+        card_rect.translate(offset),
+        opacity,
+        (!title.is_empty()).then_some(title),
+        s,
+        opacity,
+    );
 
     let cr = corner_radius(SpMetrics::RADIUS_SM * s);
-    let high_contrast = is_high_contrast_ctx(ui.ctx());
-    let mut picked = None;
+    let high_contrast = is_high_contrast_ctx(ctx);
+    let visual_list = list_rect.translate(offset);
+    let row_p = p.with_clip_rect(visual_list.intersect(p.clip_rect()).intersect(screen));
+    let tint = |color: Color32| color.gamma_multiply(opacity);
 
     for (idx, opt) in options.iter().enumerate() {
-        let row_rect = Rect::from_min_size(
-            pos2(list_rect.left(), list_rect.top() + idx as f32 * row_h - scroll_y),
-            vec2(list_rect.width(), row_h),
-        );
-        let hit = focus.item(ui, opt_id(idx), row_rect, list_rect, Place::Page);
-        if let Some(resp) = hit.response {
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-        if hit.activated {
-            picked = Some(idx);
-        }
-        if !row_rect.intersects(list_rect) {
+        let logical_rect = row_rect(idx);
+        if !logical_rect.intersects(list_rect) {
             continue;
         }
-
-        let row_p = ui.painter().with_clip_rect(list_rect.intersect(ui.painter().clip_rect()));
+        let row_rect = logical_rect.translate(offset);
         let is_selected = idx == selected;
-        if hit.focused {
-            focus.hide_ring();
-            row_p.rect_filled(row_rect, cr, SpPalette::FOCUS_BG);
+        let is_focused = focus.current == Some(opt_id(idx));
+        if is_focused {
+            // A slight inward settle never moves the registered option rect.
+            let pill = row_rect.shrink2(vec2(
+                (4.0 * s * (1.0 - focus_t)).min(row_rect.width() * 0.25),
+                0.0,
+            ));
+            row_p.rect_filled(pill, cr, tint(SpPalette::FOCUS_BG));
             if high_contrast {
                 row_p.rect_stroke(
-                    row_rect,
+                    pill,
                     cr,
-                    Stroke::new((2.0 * s).max(1.5), SpPalette::BLUE_8),
+                    Stroke::new((2.0 * s).max(1.5), tint(SpPalette::BLUE_8)),
                     StrokeKind::Inside,
                 );
             }
         } else if is_selected {
-            row_p.rect_filled(row_rect, cr, SpPalette::SURFACE_TRANSLUCENT_15);
+            row_p.rect_filled(row_rect, cr, tint(SpPalette::SURFACE_TRANSLUCENT_15));
         }
 
-        let ink = if hit.focused {
+        let ink = tint(if is_focused {
             SpPalette::FOCUS_INK
         } else if is_selected {
             SpPalette::HIGH_EMPHASIS
         } else {
             SpPalette::FIELD_LABEL
-        };
+        });
         let item_pad_x = 14.0 * s;
         let check_reserved = if is_selected { 26.0 * s } else { 0.0 };
         let max_w = (row_rect.width() - item_pad_x * 2.0 - check_reserved).max(1.0);
         if let Some(lg) = layout_single_line(&row_p, opt, label_font.clone(), ink, max_w) {
             let l_pos = Align2::LEFT_CENTER
-                .anchor_size(pos2(row_rect.left() + item_pad_x, row_rect.center().y), lg.size())
+                .anchor_size(
+                    pos2(row_rect.left() + item_pad_x, row_rect.center().y),
+                    lg.size(),
+                )
                 .min;
             row_p.galley(l_pos, lg, ink);
         }
         if is_selected {
-            let check_color = if hit.focused {
+            let check_color = tint(if is_focused {
                 SpPalette::FOCUS_INK
             } else {
                 SpPalette::BLUE_8
-            };
+            });
             let cg = row_p.layout_no_wrap(icons::CHECK.to_owned(), w::font(16.0 * s), check_color);
             let c_pos = Align2::RIGHT_CENTER
-                .anchor_size(pos2(row_rect.right() - item_pad_x, row_rect.center().y), cg.size())
+                .anchor_size(
+                    pos2(row_rect.right() - item_pad_x, row_rect.center().y),
+                    cg.size(),
+                )
                 .min;
             row_p.galley(c_pos, cg, check_color);
         }
     }
 
     if max_scroll > 0.0 {
-        sp_scroll_fades(ui.painter(), list_rect, scroll_y, total_list_h, SpPalette::GREYNEUTRAL_6, s);
+        sp_scroll_fades(
+            p,
+            visual_list,
+            scroll_y,
+            total_list_h,
+            tint(SpPalette::GREYNEUTRAL_6),
+            s,
+        );
     }
-
     if let Some(idx) = picked {
-        SpDropdownOutcome::Selected(idx)
-    } else if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        SpDropdownOutcome::Cancelled
+        finish(state, focus, SpDropdownOutcome::Selected(idx))
     } else {
+        ctx.data_mut(|data| data.insert_temp(key, state));
         SpDropdownOutcome::Open
     }
 }
@@ -2695,6 +3024,337 @@ pub(crate) fn sp_dropdown_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct W07PickerInput {
+        dir: Option<super::super::super::focus::Dir>,
+        confirm: bool,
+        back: bool,
+        events: Vec<egui::Event>,
+    }
+
+    struct W07Picker {
+        ctx: egui::Context,
+        focus: Focus,
+        screen: Rect,
+        now: f64,
+        return_to: Id,
+    }
+
+    impl W07Picker {
+        fn new(reduced_motion: bool) -> Self {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, reduced_motion);
+            Self {
+                ctx,
+                focus: Focus::default(),
+                screen: Rect::from_min_size(Pos2::ZERO, vec2(900., 500.)),
+                now: 1.0,
+                return_to: Id::new("w07-return"),
+            }
+        }
+
+        fn frame(
+            &mut self,
+            owner: u8,
+            title: &str,
+            options: &[&str],
+            selected: usize,
+            scale: f32,
+            input: W07PickerInput,
+        ) -> (SpDropdownOutcome, SpDropdownSession) {
+            let mut observed = None;
+            let owner = Id::new(owner);
+            self.now += 0.05;
+            let focus = &mut self.focus;
+            let screen = self.screen;
+            let return_to = self.return_to;
+            self.ctx
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(self.now),
+                        events: input.events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        focus.begin(ui, input.dir, input.confirm);
+                        let outcome = sp_dropdown_overlay_owned(
+                            ui, focus, screen, title, options, selected, scale, owner, return_to,
+                            input.back,
+                        );
+                        let state = ui
+                            .ctx()
+                            .data(|data| {
+                                data.get_temp::<SpDropdownSession>(
+                                    ui.id().with(("sp-dropdown-owned", owner)),
+                                )
+                            })
+                            .expect("the owned picker saves its session");
+                        if outcome != SpDropdownOutcome::Open {
+                            // The same input drawn again in the same frame cannot emit a second terminal event.
+                            focus.begin(ui, None, true);
+                            assert_eq!(
+                                sp_dropdown_overlay_owned(
+                                    ui, focus, screen, title, options, selected, scale, owner,
+                                    return_to, input.back
+                                ),
+                                SpDropdownOutcome::Open
+                            );
+                        }
+                        observed = Some((outcome, state));
+                    },
+                )
+                .textures_delta
+                .clear();
+            observed.expect("picker rendered")
+        }
+    }
+
+    #[test]
+    fn w07_dropdown_owner_generation_and_single_commit() {
+        for title in ["Same title", ""] {
+            let mut picker = W07Picker::new(true);
+            let options = ["A", "B", "C"];
+            let confirm = || W07PickerInput {
+                confirm: true,
+                ..Default::default()
+            };
+            let first = picker.frame(1, title, &options, 1, 1.0, confirm());
+            assert_eq!(first.0, SpDropdownOutcome::Open, "opening A");
+            let first_id = picker.focus.current;
+            let second = picker.frame(2, title, &options, 2, 1.0, confirm());
+            assert_eq!(second.0, SpDropdownOutcome::Open, "no cross-owner A");
+            let second_id = picker.focus.current;
+            assert_ne!(first_id, second_id);
+            assert_eq!(second.1.pose(picker.now, true), 1.0);
+            let removed = picker.frame(2, title, &["A", "B"], 2, 1.0, confirm());
+            assert_eq!(
+                removed.0,
+                SpDropdownOutcome::Open,
+                "stale A after deleting C"
+            );
+            assert_ne!(second_id, picker.focus.current);
+            assert_ne!(removed.1.generation, second.1.generation);
+            assert_eq!(
+                picker.frame(2, title, &["A", "B"], 2, 1.0, confirm()).0,
+                SpDropdownOutcome::Selected(1)
+            );
+            assert_eq!(picker.focus.current, Some(picker.return_to));
+            let reopen = picker.frame(2, title, &["A", "B"], 2, 1.0, confirm());
+            assert_eq!(reopen.0, SpDropdownOutcome::Open);
+            assert_ne!(removed.1.generation, reopen.1.generation);
+        }
+    }
+
+    #[test]
+    fn w07_dropdown_motion_keeps_hit_rect_fixed_and_back_wins() {
+        use super::super::super::focus::Dir;
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let options = ["A", "B", "C"];
+            let mut picker = W07Picker::new(false);
+            let entry = picker
+                .frame(1, "Picker", &options, 0, scale, Default::default())
+                .1;
+            let first_id = picker.focus.current.unwrap();
+            let hit = picker.ctx.read_response(first_id).unwrap().interact_rect;
+            assert!(entry.pose(picker.now, false) < 1.0);
+            picker.frame(1, "Picker", &options, 0, scale, Default::default());
+            assert_eq!(
+                picker.ctx.read_response(first_id).unwrap().interact_rect,
+                hit
+            );
+            picker.frame(
+                1,
+                "Picker",
+                &options,
+                0,
+                scale,
+                W07PickerInput {
+                    dir: Some(Dir::Down),
+                    ..Default::default()
+                },
+            );
+            assert_ne!(picker.focus.current, Some(first_id));
+            let dismiss = picker.frame(
+                1,
+                "Picker",
+                &options,
+                0,
+                scale,
+                W07PickerInput {
+                    confirm: true,
+                    back: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(dismiss.0, SpDropdownOutcome::Open);
+            assert!(dismiss.1.exit.is_some());
+            let during = picker.frame(
+                1,
+                "Picker",
+                &options,
+                0,
+                scale,
+                W07PickerInput {
+                    confirm: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(during.0, SpDropdownOutcome::Open);
+            assert!(during.1.pose(picker.now, false) < dismiss.1.pose(picker.now - 0.05, false));
+            paint::set_reduced_motion_ctx(&picker.ctx, true);
+            assert_eq!(
+                picker
+                    .frame(1, "Picker", &options, 0, scale, Default::default())
+                    .0,
+                SpDropdownOutcome::Cancelled
+            );
+            assert_eq!(picker.focus.current, Some(picker.return_to));
+        }
+    }
+
+    fn w07_pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn w07_dropdown_touch_drag_scroll_and_fresh_tap() {
+        let options = ["Scrollable choice"; 24];
+        let mut picker = W07Picker::new(true);
+        let start = pos2(450.0, 315.0);
+        let end = pos2(450.0, 240.0);
+        picker.frame(1, "", &options, 0, 1.42, Default::default());
+        picker.frame(
+            1,
+            "",
+            &options,
+            0,
+            1.42,
+            W07PickerInput {
+                events: vec![
+                    egui::Event::PointerMoved(start),
+                    w07_pointer_button(start, true),
+                ],
+                ..Default::default()
+            },
+        );
+        let dragging = picker.frame(
+            1,
+            "",
+            &options,
+            0,
+            1.42,
+            W07PickerInput {
+                events: vec![egui::Event::PointerMoved(end)],
+                ..Default::default()
+            },
+        );
+        assert!(dragging.1.scroll > 0.0);
+        let release = picker.frame(
+            1,
+            "",
+            &options,
+            0,
+            1.42,
+            W07PickerInput {
+                events: vec![w07_pointer_button(end, false)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            release.0,
+            SpDropdownOutcome::Open,
+            "drag release never activates"
+        );
+        assert_eq!(release.1.scroll, dragging.1.scroll);
+        let wheel = picker.frame(
+            1,
+            "",
+            &options,
+            0,
+            1.42,
+            W07PickerInput {
+                events: vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -65.0),
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(wheel.1.scroll > release.1.scroll);
+        let next_owner = picker.frame(2, "", &options, 0, 1.42, Default::default());
+        assert_eq!(
+            next_owner.1.scroll, 0.0,
+            "scroll belongs to the current owner"
+        );
+        let id = picker.focus.current.unwrap();
+        let tap = picker.ctx.read_response(id).unwrap().interact_rect.center();
+        picker.frame(
+            2,
+            "",
+            &options,
+            0,
+            1.42,
+            W07PickerInput {
+                events: vec![
+                    egui::Event::PointerMoved(tap),
+                    w07_pointer_button(tap, true),
+                ],
+                ..Default::default()
+            },
+        );
+        let picked = picker.frame(
+            2,
+            "",
+            &options,
+            0,
+            1.42,
+            W07PickerInput {
+                events: vec![w07_pointer_button(tap, false)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(picked.0, SpDropdownOutcome::Selected(0));
+        assert_eq!(picker.focus.current, Some(picker.return_to));
+    }
+
+    #[test]
+    fn w07_dropdown_outside_release_belongs_to_its_owner() {
+        let mut picker = W07Picker::new(true);
+        let options = ["A", "B", "C"];
+        let outside = pos2(15.0, 15.0);
+        let press = || W07PickerInput {
+            events: vec![
+                egui::Event::PointerMoved(outside),
+                w07_pointer_button(outside, true),
+            ],
+            ..Default::default()
+        };
+        let release = || W07PickerInput {
+            confirm: true,
+            events: vec![w07_pointer_button(outside, false)],
+            ..Default::default()
+        };
+        picker.frame(1, "Shared", &options, 0, 1.0, Default::default());
+        picker.frame(1, "Shared", &options, 0, 1.0, press());
+        assert_eq!(
+            picker.frame(2, "Shared", &options, 0, 1.0, release()).0,
+            SpDropdownOutcome::Open
+        );
+        picker.frame(2, "Shared", &options, 0, 1.0, press());
+        assert_eq!(
+            picker.frame(2, "Shared", &options, 0, 1.0, release()).0,
+            SpDropdownOutcome::Cancelled
+        );
+        assert_eq!(picker.focus.current, Some(picker.return_to));
+    }
 
     fn assert_shape_finite(shape: &egui::Shape) {
         match shape {
