@@ -117,6 +117,63 @@ pub(super) fn family_note(state: &State, app: AppId) -> String {
     }
 }
 
+/// This is an alternative navigation target, never an instruction to start a game or set a lender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FamilyRemedy { ReviewCopies, ViewStore }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FamilyDetail {
+    pub source: String,
+    pub occupancy: String,
+    pub remedy: Option<FamilyRemedy>,
+    // Only a negative guard may survive the loss of a report; never retain a lender or a grant.
+    pub needs_family: bool,
+}
+
+fn free_copies_label() -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => "Copies available",
+        i18n::Lang::French => "Copies disponibles",
+        i18n::Lang::Spanish => "Copias disponibles",
+        i18n::Lang::Russian => "Доступно копий",
+        i18n::Lang::SimplifiedChinese => "可用副本",
+    }
+}
+
+pub(super) fn family_detail(state: &State, app: AppId, was_shared: bool) -> Option<FamilyDetail> {
+    use client::family::Availability;
+    let status = family::inspect(state, app);
+    let personal = viewer(state).and_then(|me| state.player_games.get(&me)).is_some_and(
+        |r| r.as_ref().is_ok_and(|games| games.iter().any(|g| g.app_id == app)));
+    let needs_family = status.is_borrowed()
+        || matches!(status.ownership, Ownership::Excluded { owned_by_viewer: false })
+        || was_shared && !personal && !status.is_owned_by_viewer();
+    let source: String = match status.source {
+        CopySource::Sole(id) if status.is_borrowed() => t!("Borrowed from {member}", member = label(state, id)),
+        CopySource::Preferred(id) => t!("Last reported preferred copy: {member}", member = label(state, id)),
+        CopySource::Multiple | CopySource::Sole(_) if status.is_borrowed() =>
+            i18n::steam_loc_or("#FamilyGroup_GameAvailable", "From your Steam Family library"),
+        CopySource::Excluded if needs_family => t!("Steam last listed this game as excluded from family sharing.").into(),
+        _ => t!("Steam Family").into(),
+    };
+    let (occupancy, remedy) = match &status.availability {
+        Availability::Available { free_copies, total_copies } if needs_family || *total_copies > 1 =>
+            (format!("{}: {free_copies}/{total_copies}", free_copies_label()), None),
+        Availability::Conflict(LenderConflict::PreferredLenderBusy { free_copies, total_copies, .. }) =>
+            (format!("{} · {}: {free_copies}/{total_copies}", t!("Preferred copy in use"), free_copies_label()), Some(FamilyRemedy::ReviewCopies)),
+        Availability::Conflict(LenderConflict::AllCopiesInUse { .. }) =>
+            (t!("All family copies in use").into(), Some(FamilyRemedy::ReviewCopies)),
+        Availability::Excluded | Availability::NoFamily if needs_family =>
+            (t!("Unavailable").into(), Some(FamilyRemedy::ViewStore)),
+        Availability::Offline if needs_family =>
+            (t!("Family sharing cannot be checked offline.").into(), Some(FamilyRemedy::ReviewCopies)),
+        Availability::Unknown if needs_family =>
+            (format!("{}: {}", free_copies_label(), t!("Unknown")), Some(FamilyRemedy::ReviewCopies)),
+        _ => return None,
+    };
+    Some(FamilyDetail { source, occupancy, remedy, needs_family })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,4 +331,32 @@ mod tests {
         assert!(borrowed_badge(&s, 10).is_none());
         assert!(conflict_notice(&s, 10).is_none());
     }
+    #[test]
+    fn w10_family_detail_requires_running_receipt_and_current_entitlement() {
+        let mut s = view(|_| {});
+        let snapshot = |who, rows| Event::FamilyRunningApps { steam_id: who, family_id: 1, apps: rows };
+        let ui = |s: &State, old| family_detail(s, 10, old).unwrap();
+        assert_eq!(ui(&s, false).remedy, Some(FamilyRemedy::ReviewCopies));
+        s.apply(&snapshot(99, vec![])); // late different account
+        assert_eq!(ui(&s, true).remedy, Some(FamilyRemedy::ReviewCopies));
+        s.apply(&snapshot(7, vec![]));
+        assert_eq!(ui(&s, true).remedy, None);
+        s.apply(&snapshot(7, vec![FamilyRunningApp { app_id: 10,
+            playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }] }]));
+        assert_eq!(ui(&s, true).remedy, Some(FamilyRemedy::ReviewCopies));
+        s.apply(&Event::Link(Link::Offline));
+        let offline = ui(&s, true);
+        assert_eq!(offline.remedy, Some(FamilyRemedy::ReviewCopies));
+        assert!(!offline.source.contains("#8"));
+        s.apply(&Event::Link(Link::Online));
+        let mut denied = family();
+        denied.family.as_mut().unwrap().shared[0].excluded = true;
+        s.apply(&Event::Family { steam_id: 7, result: Ok(denied) });
+        assert_eq!(ui(&s, true).remedy, Some(FamilyRemedy::ViewStore));
+        s.apply(&Event::Family { steam_id: 7, result: Ok(family()) });
+        assert_eq!(ui(&s, true).remedy, Some(FamilyRemedy::ReviewCopies));
+        s.apply(&snapshot(7, vec![]));
+        assert_eq!(ui(&s, true).remedy, None);
+    }
+
 }

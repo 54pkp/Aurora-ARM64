@@ -591,6 +591,18 @@ pub(super) fn paint_detail_stock_friends_heading(p: &Painter, rect: Rect, label:
     p.with_clip_rect(clipped).galley(pos, galley, SpPalette::HIGH_EMPHASIS);
 }
 
+/// Inert source and occupancy lines. A label must never masquerade as a launch or copy-switch action.
+pub(super) fn paint_detail_family_evidence(p: &Painter, row: Rect, source: &str, occupancy: &str, s: f32) {
+    let clipped = p.clip_rect().intersect(row);
+    if !clipped.is_positive() { return; }
+    let p = p.with_clip_rect(clipped);
+    let line = |y, text: &str, ink| {
+        paint::line(&p, pos2(row.left(), y), Align2::LEFT_CENTER, text, w::font(16.0 * s), ink, row.width());
+    };
+    line(row.center().y - 10.0 * s, source, SpPalette::GREYNEUTRAL_11);
+    line(row.center().y + 10.0 * s, occupancy, SpPalette::HIGH_EMPHASIS);
+}
+
 /// Official SteamOS Detail Activity date/section header (`scrolled1` Node 207:
 /// `14px` `#8b929a` label with a subtle bottom hairline).
 pub(super) fn paint_detail_activity_date_header(p: &Painter, rect: Rect, label: &str, s: f32) {

@@ -33,6 +33,7 @@ use std::{
 use ui::{icons, widgets as w};
 
 use super::super::paint::{self, GlyphFamily};
+use super::super::identity::{FamilyDetail, FamilyRemedy};
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
@@ -608,7 +609,7 @@ struct DetailDrawInput<'a> {
     store_shots: Vec<(usize, String)>,
     social: Option<&'a Re5Social>,
     share: Option<&'a mut bool>,
-    family_shared: bool,
+    family: Option<&'a FamilyDetail>,
 }
 
 #[derive(Clone, Copy)]
@@ -769,7 +770,17 @@ pub(crate) fn draw(
             posts.into_iter().map(|(_,index,event)|(index,(event.title,event.time))).collect()
         }).unwrap_or_default();
     }
-    let family_shared = personal && client::family::inspect(&f.app.state,model.app_id).is_borrowed();
+    // Keep only a negative guard for the last shared detail. A switch, disconnect or
+    // revoked share can never reuse its lender name, availability or launch grant.
+    let guard_key = Id::unique("sp-detail-family-recheck");
+    let was_shared = ui.ctx().data(|d| d.get_temp::<AppId>(guard_key)) == Some(model.app_id);
+    let family = (steam_launcher && !f.app.demo && !model.is_soundtrack && model.app_id != 0)
+        .then(|| super::super::identity::family_detail(&f.app.state, model.app_id, was_shared)).flatten();
+    if family.as_ref().is_some_and(|value| value.needs_family) {
+        ui.ctx().data_mut(|d| d.insert_temp(guard_key, model.app_id));
+    } else if was_shared && !f.app.demo && steam_launcher {
+        ui.ctx().data_mut(|d| d.remove::<AppId>(guard_key));
+    }
     let can_share = personal && f.app.state.online() && f.app.state.steam_id != 0;
     let mut open_share = false;
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
@@ -793,11 +804,19 @@ pub(crate) fn draw(
                 f.app._rt.handle(),
             )),
             store_shots, social: social.as_ref(),
-            share: can_share.then_some(&mut open_share), family_shared,
+            share: can_share.then_some(&mut open_share), family: family.as_ref(),
         },
         model,
         qa_detail.as_mut(),
     );
+    if res.1 == Some(GameDetailAction::OpenProperties)
+        && family.as_ref().is_some_and(|value| value.remedy == Some(FamilyRemedy::ReviewCopies))
+        && let Some(owner) = super::super::identity::viewer(&f.app.state) {
+        // Open the existing review surface. Only its explicit confirm and correlated Steam
+        // receipt may change a preferred copy; viewing or dismissing this panel changes nothing.
+        let key = Id::unique(("sp-props-family-open", owner, model.app_id));
+        ui.ctx().data_mut(|d| d.insert_temp(key, true));
+    }
     if res.1.is_none() && !open_share {
         if let Some(q) = qa_detail { q.finish(ui, bp); }
     }
@@ -812,6 +831,14 @@ pub(crate) fn draw(
         ui.ctx().request_repaint();
     }
     res
+}
+
+fn family_primary_remedy(cta: &PrimaryCtaKind, family: Option<&FamilyDetail>) -> Option<FamilyRemedy> {
+    if matches!(cta, PrimaryCtaKind::Play | PrimaryCtaKind::Install | PrimaryCtaKind::Update) {
+        family.and_then(|evidence| evidence.remedy)
+    } else {
+        None // In particular, do not confiscate Cancel, Stop or an already-running local game.
+    }
 }
 
 fn detail_action_header_height(screen: Rect, view: Rect, frame_scale: f32, calibrated: bool) -> f32 {
@@ -1074,8 +1101,10 @@ fn draw_inner_observed(
     // background extent. Resolve their geometry before any controls are painted.
     let (content_left, content_w) = super::tab_band_paint::detail_tab_content_span(view, s);
     let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
-    let family_note = (input.family_shared && style.native_rail)
-        .then(|| detail_family_note_rect(view, layout.play_btn_rect, s));
+    let family_note = input.family.map(|_| {
+        let anchor = if style.native_rail { layout.play_btn_rect } else { layout.action_row_rect };
+        detail_family_note_rect(view, anchor, s)
+    });
     if let Some(row) = family_note {
         strip_top = strip_top.max(row.bottom() + 16.0 * s);
     }
@@ -1113,10 +1142,21 @@ fn draw_inner_observed(
     // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
     let play_id = detail_play_id(model.app_id);
     bp.preferred = Some(play_id);
-    let play_hit =
-        paint_model_cta(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip, model, style, &prepared.cta);
+    let remedy = family_primary_remedy(&model.primary_cta, input.family);
+    let (play_hit, primary_action) = match remedy {
+        Some(remedy) => {
+            let (label, destination) = match remedy {
+                FamilyRemedy::ReviewCopies => (t!("View copies"), GameDetailAction::OpenProperties),
+                FamilyRemedy::ViewStore => (t!("Store Page"), GameDetailAction::OpenStorePage),
+            };
+            (primitives::sp_button(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip,
+                Some(icons::INFO), label, SpButtonKind::Neutral, None, s), destination)
+        }
+        None => (paint_model_cta(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip,
+            model, style, &prepared.cta), GameDetailAction::PrimaryCta),
+    };
     if play_hit.activated && action.is_none() {
-        action = Some(GameDetailAction::PrimaryCta);
+        action = Some(primary_action);
     }
 
     if let Some(stop_rect) = layout.stop_btn_rect {
@@ -1188,10 +1228,9 @@ fn draw_inner_observed(
     }
 
     // 4. Lower 4 Official Tabs (`Activity`, `Your stuff`, `Community`, `Game Info`) flanked by `[LB]`/`[RB]`.
-    if let Some(row) = family_note.filter(|row| row.intersects(clip)) {
-        let note = i18n::steam_loc_or("#FamilyGroup_GameAvailable", "From your Steam Family library");
-        paint::line(ui.painter(),pos2(row.left(),row.center().y),Align2::LEFT_CENTER,&note,
-            w::font(16.0*s),Color32::from_rgb(137,149,154),row.width());
+    if let (Some(row), Some(evidence)) = (family_note.filter(|r| r.intersects(clip)), input.family) {
+        super::detail_body_paint::paint_detail_family_evidence(ui.painter(), row,
+            &evidence.source, &evidence.occupancy, s);
     }
     if let Some(caption) = caption.filter(|caption| caption.intersect(clip).is_positive()) {
         paint::wrapped(ui.painter(), caption.min, &prepared.title, w::font_bold(20.0 * s),
@@ -4435,7 +4474,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true,
                     standard_text_scale: false, steam_art: None,
-                    store_shots: Vec::new(), social: None, share: None, family_shared: false,
+                    store_shots: Vec::new(), social: None, share: None, family: None,
                 }, &model).1;
                 let rect = ui.ctx().read_response(target.id()).expect("single real pinned tab").interact_rect;
                 assert!(rect.is_positive() && rect.top() >= view.top() && rect.bottom() <= view.bottom());
@@ -4664,7 +4703,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true,
                     standard_text_scale: true, steam_art: None, store_shots: Vec::new(),
-                    social: Some(&social), share: None, family_shared: false,
+                    social: Some(&social), share: None, family: None,
                 }, &model);
                 let page = Page::Game(model.app_id);
                 let g = detail_reveal(ui.ctx(), &page, bp.page_focus_epoch).expect("actual current native Detail paint");
@@ -4755,7 +4794,7 @@ mod tests {
                 view, top: view.top() - 490.0, scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
-                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family_shared: false,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
             }, &model);
             assert_eq!(ui.clip_rect(), screen, "the foreground clip must not leak to the caller");
             let hit = ui.ctx().read_response(detail_play_id(model.app_id)).unwrap();
@@ -4813,7 +4852,7 @@ mod tests {
                 view, top: view.top(), scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
-                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family_shared: false,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
             }, &model);
             let play = ui.ctx().read_response(detail_play_id(model.app_id)).unwrap().interact_rect;
             let ctrl = ui.ctx().read_response(detail_controller_id(model.app_id)).unwrap().interact_rect;
@@ -4841,7 +4880,7 @@ mod tests {
                 view, top: view.top() - 240.0, scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
-                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family_shared: false,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
             }, &model);
         });
         out_scrolled.textures_delta.clear();
@@ -6000,7 +6039,7 @@ mod tests {
                         glyph_family: GlyphFamily::SteamDeck,
                         logo_anchor: None,
                         interface_high_contrast: None,
-                        steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family_shared: false,
+                        steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
                     },
                     model,
                 );
@@ -6287,6 +6326,47 @@ mod tests {
     }
 
     #[test]
+    fn w10_family_cta_routes_recoverable_actions_for_pad_and_pointer() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let mut bp = BigPicture::default();
+        let model = sample_game_model(DetailTab::Activity);
+        let play = detail_play_id(model.app_id);
+        bp.focus.current = Some(play);
+        let mut frame = |remedy, press, events| {
+            let mut action = None;
+            let mut center = Pos2::ZERO;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, press);
+                let evidence = FamilyDetail { source: "Family fixture".into(), occupancy: "Synthetic report".into(),
+                    remedy, needs_family: true };
+                let (_, got) = draw_inner(&mut bp, ui, DetailDrawInput {
+                    view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                    interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
+                    steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence),
+                }, &model);
+                action = got;
+                center = ui.ctx().read_response(play).expect("real primary hit target").interact_rect.center();
+            });
+            out.textures_delta.clear();
+            (action, center)
+        };
+        let review = Some(FamilyRemedy::ReviewCopies);
+        let store = Some(FamilyRemedy::ViewStore);
+        let (_, at) = frame(review, false, vec![]);
+        assert_eq!(frame(review, true, vec![]).0, Some(GameDetailAction::OpenProperties));
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(store, false, vec![egui::Event::PointerMoved(at), pointer(true)]);
+        assert_eq!(frame(store, false, vec![pointer(false)]).0, Some(GameDetailAction::OpenStorePage));
+        assert_eq!(frame(None, true, vec![]).0, Some(GameDetailAction::PrimaryCta));
+    }
+
+    #[test]
     fn action_row_has_one_primary_and_two_icons_with_game_info_on_its_tab() {
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let layout = compute_detail_hero_layout(view, view.top(), 40.0, false, false, 1.0);
@@ -6559,7 +6639,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck,
                     logo_anchor: None,
                     interface_high_contrast: None,
-                    steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family_shared: false,
+                    steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
                 }, &model).1;
             });
             out.textures_delta.clear();
@@ -6831,7 +6911,7 @@ mod tests {
                     interface_high_contrast: Some(false), steam_launcher: true,
                     standard_text_scale: true, steam_art: None,
                     store_shots: Vec::new(), social: Some(&social),
-                    share: Some(&mut open_share), family_shared: true,
+                    share: Some(&mut open_share), family: Some(&FamilyDetail { source: "Fixture source".into(), occupancy: "1/1".into(), remedy: None, needs_family: true }),
                 }, &model);
             });
             out.textures_delta.clear();
