@@ -226,7 +226,33 @@ pub(crate) fn draw_quick_settings_sections(
         *y = r.bottom() + panel_paint::SECTION_HEADER_GAP_CSS * s;
     };
 
-    let draw_slider = |y: &mut f32,
+    // Keep a primary gesture bound to the one real rail where it began.
+    // Remember the frame as well so hiding/reopening the page while held
+    // cannot resume an old gesture.
+    let drag_key = ui.id().with("qam-quick-level-pointer");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (pointer_pressed, pointer_down, pointer_origin, pointer_pos) = ui.input(|i| {
+        (
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.primary_down(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let mut may_continue = if active {
+        ui.ctx().data_mut(|data| {
+            let previous = data.get_temp::<(Id, u64)>(drag_key);
+            data.remove::<(Id, u64)>(drag_key);
+            previous.filter(|(_, last)| {
+                pointer_down && !pointer_pressed && frame.saturating_sub(*last) <= 1
+            })
+        })
+    } else {
+        None
+    };
+    let mut drag_owner = None;
+
+    let mut draw_slider = |y: &mut f32,
                        focus: &mut Focus,
                        key: &'static str,
                        icon: QamRowIcon,
@@ -270,21 +296,27 @@ pub(crate) fn draw_quick_settings_sections(
         if !(active && writable) {
             return None;
         }
-        let pointer_dragging =
-            ui.rect_contains_pointer(visible) && ui.input(|i| i.pointer.primary_down());
-        let pointer = hit
-            .response
-            .as_ref()
-            .filter(|r| r.clicked() || pointer_dragging)
-            .and_then(|r| r.interact_pointer_pos())
-            .or_else(|| {
-                pointer_dragging
-                    .then(|| ui.input(|i| i.pointer.interact_pos()))
-                    .flatten()
-            });
-        if let Some(pos) = pointer
-            && rect.contains(pos)
-        {
+        let target = Rect::from_center_size(
+            track.center(),
+            egui::vec2(track.width(), panel_paint::SLIDER_HANDLE_DIAMETER_CSS * s),
+        )
+        .intersect(visible);
+        let inside = target.is_positive() && ui.rect_contains_pointer(target);
+        let begins_here = inside && pointer_pressed && pointer_down
+            && pointer_origin.is_some_and(|origin| target.contains(origin))
+            && hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+        if begins_here || may_continue.is_some_and(|(owner, _)| owner == id) {
+            drag_owner = Some(id);
+            // A later slider may be under the held cursor, but it is not
+            // the owner. Do not transfer the gesture on a cross-row drag.
+            may_continue = None;
+        }
+        // A fast tap may begin and end in one frame and never become held.
+        let tap = pointer_pressed && !pointer_down
+            && hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        if let Some(pos) = pointer_pos.filter(|pos| {
+            inside && target.contains(*pos) && (drag_owner == Some(id) || tap)
+        }) {
             let thumb_r = (panel_paint::SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
             let travel_min = (track.left() + thumb_r).min(track.center().x);
             let travel_max = (track.right() - thumb_r).max(travel_min);
@@ -382,6 +414,9 @@ pub(crate) fn draw_quick_settings_sections(
         && intent.is_none()
     {
         intent = Some(Intent::SetMicrophone(next));
+    }
+    if let Some(id) = drag_owner {
+        ui.ctx().data_mut(|data| data.insert_temp(drag_key, (id, frame)));
     }
     y += panel_paint::SECTION_GAP_CSS * s;
 
@@ -505,6 +540,68 @@ mod tests {
         let (disabled, step) = sample(0.34, "brightness", false, 1);
         assert_eq!(disabled, rest);
         assert!(step.is_none());
+    }
+
+    #[test]
+    fn w06_quick_settings_pointer_cannot_acquire_a_slider_mid_gesture() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
+        let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(300.0, 700.0));
+        let mut focus = Focus::default();
+        let mut time = 0.0;
+        let mut frame = |events| {
+            let mut intent = None;
+            time += 0.02;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    (_, intent) = draw_quick_settings_sections(
+                        ui, &mut focus, None, 0, pane, screen, 20.0, 1.0, true, false,
+                        Place::Page, &QuickSettingsSectionsModel {
+                            brightness_pct: 50, can_set_brightness: true,
+                            volume_pct: 50, volume_muted: false, can_set_volume: true,
+                            microphone_pct: Some(50), airplane_mode: false, wifi_enabled: false,
+                            bluetooth_enabled: false, night_mode: false, auto_scale_ui: false,
+                        },
+                    );
+                },
+            );
+            intent
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        // The brightness rail lies at y=20+22+8+22, the volume at y=170.
+        let blank = egui::pos2(320.0, 72.0);
+        let brightness = egui::pos2(514.0, 72.0);
+        let brighter = egui::pos2(559.0, 72.0);
+        let volume = egui::pos2(548.0, 170.0);
+        assert_eq!(frame(vec![]), None);
+        assert_eq!(frame(vec![Event::PointerMoved(blank), press(blank, true)]), None);
+        assert_eq!(frame(vec![Event::PointerMoved(brightness)]), None);
+        assert_eq!(frame(vec![press(brightness, false)]), None);
+        assert!(matches!(
+            frame(vec![press(brightness, true)]),
+            Some(QuickSettingsSectionIntent::SetBrightness(_))
+        ));
+        assert!(matches!(
+            frame(vec![Event::PointerMoved(brighter)]),
+            Some(QuickSettingsSectionIntent::SetBrightness(_))
+        ));
+        assert_eq!(frame(vec![Event::PointerMoved(volume)]), None);
+        assert_eq!(frame(vec![press(volume, false)]), None);
+        assert!(matches!(
+            frame(vec![press(volume, true)]),
+            Some(QuickSettingsSectionIntent::SetVolume(_))
+        ));
     }
 
     #[test]
