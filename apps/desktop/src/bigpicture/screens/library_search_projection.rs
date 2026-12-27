@@ -119,6 +119,9 @@ pub(super) struct Visit {
 }
 
 impl Visit {
+    pub(super) fn account_changed(&self,owner:&Owner)->bool{
+        self.owner.as_ref().is_some_and(|prior|prior.account!=owner.account || prior.demo!=owner.demo)
+    }
     /// Returns (invalidated rows, same-view Back). A re-open is not a Back,
     /// even if the retained Search field happens to contain identical text.
     pub(super) fn sync(

@@ -367,9 +367,14 @@ impl LibraryTabCounts {
     }
 }
 
+/// One authenticated Library visit; not a title, AppID, or focus index.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub(crate) struct FilterScope {pub owner:u64,pub visit:u64,pub epoch:u64}
+
 /// Complete read-only presentation model built by `screens::build_library_model`.
 #[derive(Clone, Debug)]
 pub(crate) struct LibraryModel {
+    pub filter_scope:Option<FilterScope>,
     pub active_tab: LibraryTab,
     pub counts: LibraryTabCounts,
     pub sort_mode: LibrarySortMode,
@@ -427,6 +432,7 @@ pub(crate) enum LibraryAction {
     SetInstallScope(InstallScope),
     ToggleTag(Option<String>),
     ClearFilters,
+    ScopedFilter { scope:FilterScope, change:Box<LibraryAction> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,6 +594,7 @@ pub(crate) struct LibraryFilterDrawerState {
     filter_draft: Option<FilterDraft>,
     accepts_filter_batch: bool,
     filter_batch: Vec<LibraryAction>,
+    filter_scope: Option<FilterScope>,
     dir: Option<Dir>,
     press: bool,
 }
@@ -609,6 +616,7 @@ impl LibraryFilterDrawerState {
             filter_draft: None,
             accepts_filter_batch: false,
             filter_batch: Vec::new(),
+            filter_scope: None,
             dir: None,
             press: false,
         }
@@ -673,6 +681,10 @@ impl LibraryFilterDrawerState {
         Self { view: LibraryOverlayView::Options, focus: Focus::default(), ..Self::new(now) }
     }
 
+    pub(crate) fn bind_scope(&mut self,scope:FilterScope){
+        self.filter_scope=Some(scope);self.dir=None;self.press=false;self.focus=Focus::default();
+    }
+
     pub(crate) fn is_sort_menu(&self) -> bool {
         self.view == LibraryOverlayView::Sort
     }
@@ -700,7 +712,7 @@ impl LibraryFilterDrawerState {
             self.gap16.started = true;
             self.scroll = Scroller::default();
             self.focus = Focus::default();
-            self.focus.current = Some(gap16_filter::more_filters_id());
+            self.focus.current = Some(Id::unique("bp-filter-deck-options"));
             self.press = false;
             self.dir = None;
             return false;
@@ -4312,11 +4324,10 @@ fn draw_sort_menu(
         w52_queue_sort_friends_face(ui.ctx());
     }
     // Cancel is an ordinary trailing scroll row, not an overlay stealing
-    // the hit area from the final supported sort. All existing rows keep
-    // their calibrated geometry and can be reached by touch or controller.
+    // the hit area from the final supported sort. Preserve touch/controller reach.
     let list = viewport;
     let rows_height = sort_picker_scroll_height(ui, list, row_h, text);
-    let cancel_h = state.w08_controls.then(|| paint::row_height(44.0, s));
+    let cancel_h = Some(paint::row_height(44.0, s));
     let height = rows_height + cancel_h.unwrap_or_default();
     let touch = if state.w08_controls { state.w08_touch.read(ui, list) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
@@ -4355,9 +4366,9 @@ fn draw_sort_menu(
     state.focus.end(&[active_id], active_id);
     menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, list, height, 0.0, true, !touch.blocks_tap);
     let selected = action.is_some();
-    // The existing host's CloseTopOverlay restores the original card. No
-    // selection action can accompany an explicit cancel or scrim dismissal.
-    if touch.blocks_tap { (None, false) } else if canceled { (None, true) } else { (action, selected) }
+    if touch.blocks_tap || opening { (None, false) }
+    else if canceled { (None, true) }
+    else { (action, selected) }
 }
 
 /// Start on a tab or the empty shelf never borrows an unrelated game's AppId.
@@ -4548,24 +4559,7 @@ fn draw_w08_nonsteam(
 }
 
 
-/// The host must consume the returned batch in this frame, before painting
-/// another Library model. It is ordered, drained once, and never a list of
-/// clicks emitted while editing. Do not apply both an ordinary action and a
-/// nonempty batch: those outcomes are mutually exclusive.
-pub(crate) fn draw_library_overlay_with_filter_batch(
-    state: &mut LibraryFilterDrawerState,
-    ui: &mut Ui,
-    screen: Rect,
-    scale: f32,
-    now: f64,
-    model: &LibraryModel,
-    allow_gap16: bool,
-) -> (Option<LibraryAction>, bool, Vec<LibraryAction>) {
-    state.accepts_filter_batch = true;
-    let (action, close) = draw_library_overlay(state, ui, screen, scale, now, model, allow_gap16);
-    state.accepts_filter_batch = false;
-    (action, close, std::mem::take(&mut state.filter_batch))
-}
+
 
 /// Draw the host's currently active Library overlay and return a pure intent.
 pub(crate) fn draw_library_overlay(
@@ -4575,477 +4569,50 @@ pub(crate) fn draw_library_overlay(
     scale: f32,
     now: f64,
     model: &LibraryModel,
-    allow_gap16: bool,
+    _allow_gap16: bool,
 ) -> (Option<LibraryAction>, bool) {
+    let Some(scope) = model.filter_scope else { return (None, true); };
+    if state.filter_scope.is_some_and(|old| old != scope) {
+        return (None, true);
+    }
+    if state.filter_scope.is_none() {
+        state.bind_scope(scope);
+    }
     state.w08_controls = w08_native_path();
-    if model.active_tab == LibraryTab::NonSteam && state.w08_controls
+    state.stage_filters = false;
+    let (action, close) = if model.active_tab == LibraryTab::NonSteam && state.w08_controls
         && let Some(view) = w08_live_view(ui, model)
     {
-        return draw_w08_nonsteam(state, ui, screen, scale, model, view);
-    }
-    if state.view == LibraryOverlayView::Options {
-        return draw_library_options(state, ui, screen, scale);
-    }
-    if state.is_sort_menu() {
-        // Choosing the checked row is still a deliberate SetSort intent;
-        // the host already avoids mutating the unchanged stored sort.
-        return draw_sort_menu(state, ui, screen, scale, model.sort_mode, true);
-    }
-    state.stage_filters = model.active_tab.has_gap16_filter_sheet();
-    if state.w08_controls && !state.gap16.advanced
-        && let Some(profile) = gap16_filter::reference(ui, screen, scale, allow_gap16, model)
-    {
-        return gap16_filter::draw(state, ui, screen, profile, model);
-    }
-    // Keep the exact reference-scaled sheet when it fits; center the compact
-    // accessible form as well instead of sending narrow/high-contrast users
-    // into a different interaction model. The explicitly chosen advanced
-    // controls and other tabs keep their existing drawer.
-    state.center_fallback = state.w08_controls && state.stage_filters && !state.gap16.advanced;
-    if state.gap16.started && !state.gap16.advanced {
-        state.gap16.started = false;
-        state.gap16.edit = None;
-        state.scroll = Scroller::default();
-        state.focus = Focus::default();
-        state.focus.current = Some(drawer_deck_verified_id());
-    }
-    draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
+        draw_w08_nonsteam(state, ui, screen, scale, model, view)
+    } else if state.view == LibraryOverlayView::Options {
+        draw_library_options(state, ui, screen, scale)
+    } else if state.is_sort_menu() {
+        draw_sort_menu(state, ui, screen, scale, model.sort_mode, true)
+    } else {
+        // Every native scale uses the same live, scoped centered controls.
+        draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
+    };
+    (action.map(|change| LibraryAction::ScopedFilter { scope, change: Box::new(change) }), close)
 }
 
-// ---------- 348px Right Slide-Over Library Filter & Sort Drawer ----------
+/// Compatibility with the W09 F3 split consumer. Each explicit activation
+/// is already one committed memory-only facet, not a hidden batch on close.
+pub(crate) fn draw_library_overlay_with_filter_batch(
+    state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect,scale:f32,now:f64,
+    model:&LibraryModel,allow_gap16:bool,
+)->(Option<LibraryAction>,bool,Vec<LibraryAction>){
+    let (action,close)=draw_library_overlay(state,ui,screen,scale,now,model,allow_gap16);
+    (action,close,Vec::new())
+}
+
+// ---------- Centered Library Filter Sheet ----------
 
 /// Authoritative SteamOS `348px` Right Slide-Over Library Filter & Sort Drawer renderer
 /// (drawn inside `drawer_screen` above Library when `bp.library_filter_drawer.is_some()`).
 /// Returns `(Option<LibraryAction>, close_drawer)`.
-fn draw_filter_drawer(
-    state: &mut LibraryFilterDrawerState,
-    ui: &mut Ui,
-    screen: Rect,
-    scale: f32,
-    now: f64,
-    stick_delta: f32,
-    model: &LibraryModel,
-) -> (Option<LibraryAction>, bool) {
-    if !primitives::rect_is_finite(screen) {
-        return (None, false);
-    }
-    let s = primitives::sanitize_scale(scale);
-    let header_h = chrome::header_height(screen, s);
-    let bounds = Rect::from_min_max(
-        pos2(screen.left(), (screen.top() + header_h).min(screen.bottom())),
-        screen.max,
-    );
-    if !primitives::rect_is_finite(bounds) {
-        return (None, false);
-    }
-
-    let drawer_w = (SpMetrics::LIBRARY_DRAWER_WIDTH * s).min(bounds.width() * 0.92);
-    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
-    let extent = if reduced_motion {
-        1.0
-    } else {
-        let safe_now = if now.is_finite() { now } else { state.opened_at };
-        let elapsed = (safe_now - state.opened_at).max(0.0) as f32;
-        let dur = SpMotion::MAIN_MENU_SLIDE_SECS;
-        if dur > 0.0 && elapsed < dur {
-            ui.ctx().request_repaint();
-            ease(elapsed / dur)
-        } else {
-            1.0
-        }
-    };
-
-    let (panel, dismissed_outside) = if state.center_fallback {
-        let inset = (18.0 * s).min(bounds.height() * 0.05);
-        let panel = Rect::from_center_size(bounds.center(), vec2(
-            (490.0 * s).min(bounds.width() * 0.94), (bounds.height() - 2.0 * inset).max(0.0),
-        ));
-        let dismissed = draw_reference_sort_picker_shell(ui, bounds, panel);
-        ui.painter().with_clip_rect(panel.intersect(ui.clip_rect()))
-            .rect_filled(panel, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
-        (panel, dismissed)
-    } else {
-        primitives::sp_slide_drawer(ui, bounds, true, drawer_w, extent,
-            SpPalette::GREYNEUTRAL_2, "bp-lib-filter-drawer", s)
-    };
-
-    let dir = state.dir.take();
-    let press = std::mem::take(&mut state.press);
-    // Match the sort dialog: navigation and A in the same frame move focus
-    // only, rather than staging a filter on the newly focused row.
-    state.focus.begin_drawer(ui, dir, press && dir.is_none(), |_| false, false);
-
-    // Drawer header (`Library Filters` — zero `×` close button per SteamOS QAM/drawer spec).
-    let drawer_header_h = 54.0 * s;
-    let header_rect = Rect::from_min_size(panel.min, vec2(panel.width(), drawer_header_h));
-    {
-        let hp = ui.painter().with_clip_rect(panel.intersect(bounds));
-        let pad_x = 16.0 * s;
-        let title_str = t!("Library Filters").to_uppercase();
-        paint::line(
-            &hp,
-            pos2(header_rect.left() + pad_x, header_rect.center().y),
-            Align2::LEFT_CENTER,
-            &title_str,
-            w::font_bold(SpTypography::FIELD_LABEL * s),
-            SpPalette::HIGH_EMPHASIS,
-            (header_rect.width() - pad_x * 2.0 - 44.0 * s).max(1.0),
-        );
-        if model.active_filter_count > 0 {
-            let count_txt = model.active_filter_count.to_string();
-            paint::line(
-                &hp,
-                pos2(header_rect.right() - pad_x, header_rect.center().y),
-                Align2::RIGHT_CENTER,
-                &count_txt,
-                w::font_bold(SpTypography::ACTIVITY_META * s),
-                SpPalette::BLUE_8,
-                36.0 * s,
-            );
-        }
-        hp.hline(
-            header_rect.x_range(),
-            header_rect.bottom(),
-            Stroke::new((1.0 * s).max(1.0), SpPalette::GREYNEUTRAL_8),
-        );
-    }
-
-    let viewport = Rect::from_min_max(pos2(panel.left(), header_rect.bottom()), panel.max);
-    let body_clip = viewport.intersect(bounds);
-    let body_ui = menu::clipped_child(ui, viewport, body_clip);
-    let touch = if state.w08_controls { state.w08_touch.read(ui, body_clip) } else { W08TouchSample::default() };
-    touch.apply(&mut state.scroll);
-
-    let scroll_pos = if state.scroll.pos.is_finite() {
-        state.scroll.pos
-    } else {
-        0.0
-    };
-    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
-    let sec_h = 34.0 * s;
-    let sec_gap = 12.0 * s;
-    let start_y = viewport.top() - scroll_pos + 8.0 * s;
-    let mut y = start_y;
-    let mut action: Option<LibraryAction> = None;
-    let mut apply_pending = false;
-    let apply_id = gap16_filter::apply_id();
-    let live_ready = state.w08_controls.then(|| w08_live_view(ui, model)).flatten()
-        .filter(|_| model.active_tab.has_gap16_filter_sheet());
-    let fresh = FilterDraft::fresh(model, live_ready);
-    let selection = if state.stage_filters { state.filter_selection(&fresh) } else { fresh.selected.clone() };
-    let mut stage_ready = None;
-    if let Some(draft) = state.filter_draft.as_ref().filter(|_| state.stage_filters) {
-        let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        let available = state.filter_apply_available(draft);
-        apply_pending = primitives::sp_row_action(&body_ui, &mut state.focus, apply_id, row,
-            body_clip, t!("Apply"), (!available).then(|| t!("Unavailable")), None, !available, s)
-            .activated && available;
-        y = row.bottom() + sec_gap;
-    }
-
-    if let Some(checked) = selection.ready {
-        let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        if gap16_filter::ready_choice(&body_ui, &mut state.focus, row, body_clip, checked, s) {
-            stage_ready = Some(!checked);
-        }
-        y = row.bottom() + sec_gap;
-    }
-
-    // 1. Compatibility & Controller section (`Field.Classic` flat toggles).
-    let compat_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
-    primitives::sp_section_header(body_ui.painter(), compat_hdr, t!("Compatibility"), s);
-    y = compat_hdr.bottom();
-
-    let verified_enabled = matches!(selection.deck, DeckFilter::Verified);
-    let playable_enabled = matches!(selection.deck, DeckFilter::PlayableOrVerified);
-
-    let r_verified = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-    if primitives::sp_row_toggle(
-        &body_ui,
-        &mut state.focus,
-        drawer_deck_verified_id(),
-        r_verified,
-        body_clip,
-        t!("Deck Verified"),
-        None,
-        verified_enabled,
-        s,
-    )
-    .activated
-    {
-        action = Some(LibraryAction::ToggleDeckFilter(DeckFilter::Verified));
-    }
-    y = r_verified.bottom();
-
-    let r_playable = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-    if primitives::sp_row_toggle(
-        &body_ui,
-        &mut state.focus,
-        drawer_deck_playable_id(),
-        r_playable,
-        body_clip,
-        t!("Deck Playable"),
-        None,
-        playable_enabled,
-        s,
-    )
-    .activated
-        && action.is_none()
-    {
-        action = Some(LibraryAction::ToggleDeckFilter(DeckFilter::PlayableOrVerified));
-    }
-    y = r_playable.bottom();
-
-    let r_ctrl = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-    if primitives::sp_row_toggle(
-        &body_ui,
-        &mut state.focus,
-        drawer_controller_full_id(),
-        r_ctrl,
-        body_clip,
-        t!("Full controller support"),
-        None,
-        selection.controller_full,
-        s,
-    )
-    .activated
-        && action.is_none()
-    {
-        action = Some(LibraryAction::ToggleControllerFull);
-    }
-    y = r_ctrl.bottom() + sec_gap;
-
-    let [heading, compatible, untested, all] = steamos_filter_labels(i18n::language());
-    let steamos_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
-    primitives::sp_section_header(body_ui.painter(), steamos_hdr, heading, s);
-    y = steamos_hdr.bottom();
-    let shown_steamos = selection.steamos;
-    for (mode, label) in SteamOsFilter::MODES.into_iter().zip([compatible, untested, all]) {
-        let row = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        let selected = shown_steamos == mode;
-        let hit = primitives::sp_row_toggle(&body_ui, &mut state.focus, steamos_filter_id(mode),
-            row, body_clip, label, None, selected, s);
-        if hit.activated && !selected && action.is_none() {
-            action = Some(LibraryAction::SetSteamOsFilter(mode));
-        }
-        y = row.bottom();
-    }
-    if state.center_fallback {
-        let legend = Rect::from_min_size(pos2(viewport.left() + 16.0 * s, y),
-            vec2((viewport.width() - 32.0 * s).max(1.0), row_h));
-        gap16_filter::paint_legend(body_ui.painter(), legend, s);
-        y = legend.bottom();
-    }
-    y += sec_gap;
-
-    // 2. Install Scope section (`All` / `Installed locally` / `Not installed`).
-    let scope_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
-    primitives::sp_section_header(body_ui.painter(), scope_hdr, t!("Install location"), s);
-    y = scope_hdr.bottom();
-
-    for scope in InstallScope::ALL {
-        if scope == InstallScope::InstalledRemote && selection.install != scope {
-            continue;
-        }
-        let row_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        let implicit = model.active_tab == LibraryTab::Installed && selection.install == InstallScope::All;
-        let selected = if implicit { scope == InstallScope::InstalledLocal } else { selection.install == scope };
-        if implicit && scope == InstallScope::InstalledLocal {
-            primitives::sp_row_info(body_ui.painter(), row_rect, scope.localized_label(), icons::CHECK, s);
-            y = row_rect.bottom();
-            continue;
-        }
-        if primitives::sp_row_action(
-            &body_ui,
-            &mut state.focus,
-            drawer_scope_id(scope),
-            row_rect,
-            body_clip,
-            scope.localized_label(),
-            None,
-            selected.then_some(icons::CHECK),
-            false,
-            s,
-        )
-        .activated
-            && action.is_none()
-        {
-            action = Some(LibraryAction::SetInstallScope(scope));
-        }
-        y = row_rect.bottom();
-    }
-    y += sec_gap;
-
-    if state.stage_filters {
-        // Use the same rows, viewport and focus system in a compact window
-        // as on a handheld. Unknown catalog metadata is never fabricated.
-        let mut group_title = None;
-        let mut facet = |group: &'static str, id: Id, label: &str, checked: bool, event: LibraryAction| {
-            if group_title != Some(group) {
-                let header = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
-                primitives::sp_section_header(body_ui.painter(), header, group, s);
-                y = header.bottom();
-                group_title = Some(group);
-            }
-            let r = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-            let hit = primitives::sp_row_action(&body_ui, &mut state.focus, id, r, body_clip, label,
-                None, checked.then_some(icons::CHECK), false, s);
-            if hit.activated && action.is_none() { action = Some(event); }
-            y = r.bottom();
-        };
-        for (key, label) in [(2u32, t!("Single-player")), (1, t!("Multi-player")),
-            (9, t!("Co-op")), (24, t!("Shared/split screen")), (18, t!("Partial controller support")),
-            (29, t!("Steam Trading Cards")), (30, t!("Workshop")), (22, t!("Achievements")),
-            (44, t!("Remote Play Together")), (23, t!("Steam Cloud"))] {
-            let group = match key {
-                1 | 2 | 9 | 24 => t!("Game Modes"), 18 => t!("Hardware support|library-filter"),
-                _ => t!("Game features|library-filter"),
-            };
-            facet(group, Id::unique(("bp-library-facet-category",key)), label,
-                selection.categories.contains(&key), LibraryAction::ToggleCategory(key));
-        }
-        for (played,label) in [(true,t!("Played")),(false,t!("Never played"))] {
-            let checked = selection.played == Some(played);
-            facet(t!("Game status|library-filter"),Id::unique(("bp-library-played",played)),label,checked,
-                LibraryAction::SetPlayed((!checked).then_some(played)));
-        }
-        if !model.gap16_languages.is_empty() || selection.language.is_some() {
-            facet(t!("Language"),Id::unique("bp-library-all-languages"),t!("All languages"),
-                selection.language.is_none(),LibraryAction::SetFacetLanguage(None));
-            for lang in &model.gap16_languages {
-                let label = i18n::Lang::ALL.into_iter()
-                    .find(|l| l.steam_name().eq_ignore_ascii_case(lang))
-                    .map_or(lang.as_str(), |l| l.native_name());
-                facet(t!("Language"),Id::unique(("bp-library-filter-language",lang)),label,
-                    selection.language.as_ref() == Some(lang),
-                    LibraryAction::SetFacetLanguage(Some(lang.clone())));
-            }
-        }
-        y += sec_gap;
-    }
-    // 3. Sort By section (all 6 `LibrarySortMode` variants).
-    let sort_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
-    primitives::sp_section_header(body_ui.painter(), sort_hdr, t!("Sort by"), s);
-    y = sort_hdr.bottom();
-
-    for mode in LibrarySortMode::ALL {
-        let row_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-        let row = draw_sort_choice(&body_ui, &mut state.focus, drawer_sort_id(mode),
-            row_rect, body_clip, mode.localized_label(), mode, model.sort_mode, s);
-        action = action.or(row);
-        y = row_rect.bottom();
-    }
-    y += sec_gap;
-
-    // 4. Optional Tags section (top available tags).
-    let tags = drawer_tags(&model.available_tags, selection.tag.as_deref());
-    if !tags.is_empty() {
-        let tags_hdr = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), sec_h));
-        primitives::sp_section_header(body_ui.painter(), tags_hdr, t!("Tags"), s);
-        y = tags_hdr.bottom();
-
-        for tag in tags {
-            let row_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-            let selected = selection
-                .tag
-                .as_deref()
-                .is_some_and(|sel| sel.eq_ignore_ascii_case(tag));
-            if primitives::sp_row_action(
-                &body_ui,
-                &mut state.focus,
-                drawer_tag_id(tag),
-                row_rect,
-                body_clip,
-                tag,
-                None,
-                selected.then_some(icons::CHECK),
-                false,
-                s,
-            )
-            .activated
-                && action.is_none()
-            {
-                action = Some(LibraryAction::ToggleTag(if selected {
-                    None
-                } else {
-                    Some(tag.to_owned())
-                }));
-            }
-            y = row_rect.bottom();
-        }
-        y += sec_gap;
-    }
-
-    // 5. Clear Filters action row.
-    let clear_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
-    let clear_badge = (model.active_filter_count > 0).then(|| model.active_filter_count.to_string());
-    if primitives::sp_row_action(
-        &body_ui,
-        &mut state.focus,
-        drawer_clear_filters_id(),
-        clear_rect,
-        body_clip,
-        t!("Clear filters"),
-        None,
-        clear_badge.as_deref(),
-        false,
-        s,
-    )
-    .activated
-        && action.is_none()
-    {
-        action = Some(LibraryAction::ClearFilters);
-    }
-    y = clear_rect.bottom() + 16.0 * s;
-
-    let content_h = (y - start_y).max(0.0);
-    primitives::sp_scroll_fades(
-        body_ui.painter(),
-        viewport,
-        scroll_pos,
-        content_h,
-        SpPalette::GREYNEUTRAL_2,
-        s,
-    );
-
-    let first = if state.filter_draft.is_some() {
-        apply_id
-    } else { drawer_deck_verified_id() };
-    state.focus.end(&[first], first);
-    let safe_stick = if stick_delta.is_finite() {
-        stick_delta
-    } else {
-        0.0
-    };
-    menu::scroll_body_with_follow(
-        &body_ui, &state.focus, &mut state.scroll, viewport, content_h, safe_stick,
-        true, !touch.blocks_tap,
-    );
-    if touch.blocks_tap { return (None, false); }
-
-    if dismissed_outside {
-        state.filter_draft = None;
-        return (None, true);
-    }
-    if apply_pending {
-        return state.filter_apply(ui, live_ready);
-    }
-    if state.stage_filters {
-        if matches!(&action, Some(LibraryAction::SetSort(_))) {
-            state.filter_draft = None;
-            return (action, true);
-        }
-        if action.is_some() || stage_ready.is_some() {
-            state.stage_filter(fresh, action.take(), stage_ready, model.active_filter_count > 0);
-            if state.filter_draft.is_some() {
-                state.focus.current = Some(apply_id);
-                state.scroll.pos = 0.0;
-                state.scroll.target = 0.0;
-            }
-            ui.ctx().request_repaint();
-        }
-    }
-    (action, false)
+fn draw_filter_drawer(state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect,scale:f32,
+    _now:f64,_stick_delta:f32,model:&LibraryModel)->(Option<LibraryAction>,bool){
+    gap16_filter::draw_centered_live(state,ui,screen,scale,model)
 }
 
 #[cfg(test)]
@@ -6902,6 +6469,7 @@ mod tests {
 
     fn sample_model(active_tab: LibraryTab) -> LibraryModel {
         LibraryModel {
+            filter_scope:Some(FilterScope{owner:7,visit:1,epoch:1}),
             active_tab,
             counts: LibraryTabCounts {
                 great_on_deck: 2,
@@ -7591,7 +7159,11 @@ mod tests {
             observe(ui, state);
         });
         out.textures_delta.clear();
-        (result.0, result.1, flatten_clipped_shapes(&out.shapes))
+        let action=result.0.map(|action|match action{
+            LibraryAction::ScopedFilter{scope,change}=>{assert_eq!(Some(scope),model.filter_scope);*change}
+            _=>panic!("unscoped overlay action"),
+        });
+        (action,result.1,flatten_clipped_shapes(&out.shapes))
     }
 
     #[test]
@@ -8745,6 +8317,22 @@ mod tests {
     }
 
     #[test]
+    fn w12_sort_explicit_cancel_at_100_125_150_percent(){
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.,1080.));
+        for scale in [1.,1.25,1.5]{
+            let ctx=egui::Context::default();let model=sample_model(LibraryTab::AllGames);
+            let mut state=LibraryFilterDrawerState::sort_menu(0.);
+            let _=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+            let id=Id::unique("bp-library-sort-cancel");
+            assert!(ctx.read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
+            state.focus.current=Some(id);
+            state.handle_press(Press::A,0.2);
+            let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+            assert_eq!((action,close),(None,true));
+        }
+    }
+
+    #[test]
     fn w177_sort_navigation_preserves_review_on_cancel() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1600.0));
@@ -8877,7 +8465,7 @@ mod tests {
         for (index, mode) in SteamOsFilter::MODES.into_iter().enumerate() {
             let ctx = egui::Context::default();
             let mut drawer = LibraryFilterDrawerState::new(0.0);
-            drawer.stage_filters = mode == SteamOsFilter::All;
+            drawer.gap16.started = true;
             drawer.focus.current = Some(steamos_filter_id(mode));
             let run = |drawer: &mut LibraryFilterDrawerState, now, events| {
                 let mut result = (None, false);
@@ -8905,16 +8493,8 @@ mod tests {
                 assert!(!drawer.handle_press(Press::A, 1.1));
                 run(&mut drawer, 1.1, vec![])
             };
-            let expected = Some(LibraryAction::SetSteamOsFilter(mode));
-            if drawer.stage_filters {
-                assert_eq!(result, (None, false), "native F3 requires Apply");
-                assert_eq!(drawer.filter_draft.as_ref().map(FilterDraft::actions), expected.clone().map(|action| vec![action]));
-                assert_eq!(run(&mut drawer, 2.1, vec![]), (None, false));
-                assert!(!drawer.handle_press(Press::A, 2.2));
-                assert_eq!(run(&mut drawer, 2.2, vec![]), (expected, true));
-            } else {
-                assert_eq!(result.0, expected);
-            }
+            let expected = (model.steamos_filter!=mode).then_some(LibraryAction::SetSteamOsFilter(mode));
+            assert_eq!(result,(expected,false),"explicit row action, no Apply");
             model.steamos_filter = mode;
             assert_eq!(model.deck_filter, DeckFilter::Verified);
         }
@@ -9125,29 +8705,55 @@ mod tests {
         let mut model = sample_model(LibraryTab::AllGames);
         model.games.clear();
         model.loading_library = false;
+        let scope = model.filter_scope.unwrap();
         let mut drawer = LibraryFilterDrawerState::new(0.0);
-        let frame = |drawer: &mut LibraryFilterDrawerState, time| {
+        let frame = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel, time| {
             let mut out = (None, false, vec![]);
             ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(time), ..Default::default()
             }, |ui| {
                 out = draw_library_overlay_with_filter_batch(
-                    drawer, ui, screen, 1.0, time, &model, false,
+                    drawer, ui, screen, 1.0, time, model, false,
                 );
             }).textures_delta.clear();
             out
         };
-        assert_eq!(frame(&mut drawer, 1.0), (None, false, vec![]));
-        let fresh = FilterDraft::fresh(&model, None);
-        drawer.stage_filter(fresh.clone(), Some(LibraryAction::ToggleCategory(2)), None, false);
-        drawer.stage_filter(fresh, Some(LibraryAction::ToggleCategory(30)), None, false);
-        drawer.focus.current = Some(gap16_filter::apply_id());
-        assert_eq!(frame(&mut drawer, 1.1), (None, false, vec![]));
+        assert_eq!(frame(&mut drawer, &model, 1.0), (None, false, vec![]));
+        // W12 replaces native staged Apply with one scoped intent per explicit
+        // activation. Empty grids must still support the real centered controls.
+        drawer.focus.current = Some(steamos_filter_id(SteamOsFilter::Compatible));
+        assert_eq!(frame(&mut drawer, &model, 1.1), (None, false, vec![]));
         assert!(!drawer.handle_press(Press::A, 1.2));
-        assert_eq!(frame(&mut drawer, 1.2), (None, true, vec![
-            LibraryAction::ToggleCategory(2), LibraryAction::ToggleCategory(30),
-        ]));
-        assert_eq!(frame(&mut drawer, 1.3), (None, false, vec![]));
+        assert_eq!(frame(&mut drawer, &model, 1.2), (Some(LibraryAction::ScopedFilter {
+            scope, change: Box::new(LibraryAction::SetSteamOsFilter(SteamOsFilter::Compatible)),
+        }), false, vec![]));
+        model.steamos_filter = SteamOsFilter::Compatible;
+        assert_eq!(frame(&mut drawer, &model, 1.3), (None, false, vec![]));
+        drawer.focus.current = Some(drawer_scope_id(InstallScope::InstalledLocal));
+        assert_eq!(frame(&mut drawer, &model, 1.4), (None, false, vec![]));
+        assert!(!drawer.handle_press(Press::A, 1.5));
+        assert_eq!(frame(&mut drawer, &model, 1.5), (Some(LibraryAction::ScopedFilter {
+            scope, change: Box::new(LibraryAction::SetInstallScope(InstallScope::InstalledLocal)),
+        }), false, vec![]));
+        model.install_scope = InstallScope::InstalledLocal;
+        assert_eq!(frame(&mut drawer, &model, 1.6), (None, false, vec![]));
+        assert!(drawer.filter_draft.is_none());
+        assert!(!drawer.handle_press(Press::A, 1.7));
+        model.filter_scope = Some(FilterScope{owner:8,visit:1,epoch:1});
+        assert_eq!(frame(&mut drawer, &model, 1.7), (None, true, vec![]));
+    }
+
+    #[test]
+    fn w12_filter_scope_change_closes_before_any_activation(){
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.,720.));
+        let mut model=sample_model(LibraryTab::AllGames);
+        let mut drawer=LibraryFilterDrawerState::new(0.);
+        drawer.bind_scope(model.filter_scope.unwrap());
+        drawer.press=true;
+        model.filter_scope=Some(FilterScope{owner:8,visit:1,epoch:1});
+        let (action,closed,_)=w07_sort_frame(&ctx,&mut drawer,screen,1.,&model,vec![]);
+        assert_eq!((action,closed),(None,true));
     }
 
     #[test]
