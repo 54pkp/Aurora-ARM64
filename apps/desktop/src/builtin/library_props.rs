@@ -325,6 +325,7 @@ static CUSTOM_ART_CACHE: std::sync::LazyLock<
 
 fn invalidate_custom_art(app: AppId, kind: &str) {
     if let Some(k) = custom_art_kind_id(kind) {
+        crate::local_art::revoke(app, kind);
         if let Ok(mut map) = CUSTOM_ART_CACHE.lock() {
             map.remove(&(app, k));
         }
@@ -332,12 +333,10 @@ fn invalidate_custom_art(app: AppId, kind: &str) {
 }
 
 fn probe_custom_art(app: AppId, kind: &str) -> Option<String> {
-    let dir = client::store::config_dir().join("custom-art").join(app.to_string());
-    ["png", "jpg", "jpeg", "webp"]
-        .iter()
-        .map(|ext| dir.join(format!("{kind}.{ext}")))
-        .find(|p| p.exists())
-        .map(|p| format!("file://{}", p.display().to_string().replace('\\', "/")))
+    // Aurora MIT rc8 527a93d8: register only the app-owned slot, never raw URLs.
+    let root = client::store::config_dir().join("custom-art");
+    ["png", "jpg", "jpeg", "webp"].iter()
+        .find_map(|ext| crate::local_art::uri(&root, app, kind, ext))
 }
 
 /// Custom art the user picked for a game (capsule, hero, logo).
@@ -345,9 +344,8 @@ fn probe_custom_art(app: AppId, kind: &str) -> Option<String> {
 /// invalidated immediately on Change/Reset to eliminate per-frame `stat()` calls
 /// while still picking up edits made from another Aurora instance.
 pub fn custom_art(app: AppId, kind: &str) -> Option<String> {
-    let Some(k) = custom_art_kind_id(kind) else {
-        return probe_custom_art(app, kind);
-    };
+    let k = custom_art_kind_id(kind)?;
+    if app == 0 { return None; }
     if let Ok(map) = CUSTOM_ART_CACHE.lock() {
         if let Some((cached, at)) = map.get(&(app, k))
             && at.elapsed() < CUSTOM_ART_REVALIDATE_TTL

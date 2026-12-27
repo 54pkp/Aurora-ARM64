@@ -156,6 +156,7 @@ impl BytesLoader for PreviewImages {
 
 impl ImageCache {
     pub fn install(ctx: &egui::Context, rt: tokio::runtime::Handle) {
+        crate::local_art::install(ctx); // Only registered Aurora custom art, including offline preview.
         if client::store::preview_root().is_some() {
             ctx.add_bytes_loader(Arc::new(PreviewImages));
             crate::sized_images::SizedLoader::install(ctx);
