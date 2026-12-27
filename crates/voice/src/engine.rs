@@ -136,6 +136,8 @@ trait Transport: Send {
     fn discard_pending(&mut self) -> Result<(), String>;
     fn close(&mut self);
     fn how_far(&self) -> String;
+    #[cfg(test)]
+    fn after_step(&mut self) {}
 }
 impl Transport for Link {
     fn ssrc(&self) -> u32 { Link::ssrc(self) }
@@ -462,6 +464,10 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
             })
         };
         if let Err(e) = step { failure = Some(e); break; }
+        // The offline fixture drives the real capture callback only after the
+        // gate and PTT lock from the transport step have been released.
+        #[cfg(test)]
+        transport.after_step();
         for e in events.drain(..) {
             match e {
                 LinkEvent::Connected => {
@@ -556,6 +562,7 @@ mod tests {
         events: Mutex<Vec<LinkEvent>>,
         callbacks: Mutex<Vec<OnFrame>>,
         pulls: Mutex<Vec<Pull>>,
+        injection: Mutex<Option<(usize, ControlSender<()>)>>,
     }
     struct FakeAudio(Arc<FakeState>);
     struct FakeStream { state: Arc<FakeState>, input: bool }
@@ -592,8 +599,20 @@ mod tests {
                 let count=self.0.queue.swap(0,Ordering::SeqCst);
                 self.0.wire.fetch_add(count,Ordering::SeqCst);
             }
-            drop(e);
-            std::thread::sleep(Duration::from_millis(1)); Ok(())
+            Ok(())
+        }
+        fn after_step(&mut self) {
+            let injection = self.0.injection.lock().unwrap().take();
+            if let Some((index, ack)) = injection {
+                let frame = synthetic_speech(7);
+                let mut callbacks = self.0.callbacks.lock().unwrap();
+                let cb = callbacks.get_mut(index).expect("fake capture callback");
+                cb(&frame);
+                let _ = ack.send(());
+            }
+            // Never sleep while holding the engine's capture gate. Otherwise a
+            // Windows scheduling quantum can starve its nonblocking callback.
+            std::thread::sleep(Duration::from_millis(1));
         }
         fn discard_pending(&mut self)->Result<(),String>{
             self.0.purges.fetch_add(1,Ordering::SeqCst);
@@ -607,6 +626,7 @@ mod tests {
         fn how_far(&self)->String {"fake timeout".into()}
     }
     static SERIAL: Mutex<()> = Mutex::new(());
+    #[track_caller]
     fn wait_for(mut pred: impl FnMut()->bool) {
         let deadline=Instant::now()+Duration::from_secs(5);
         while Instant::now()<deadline {
@@ -632,13 +652,15 @@ mod tests {
         e.set_transmit(true);
         e.set_muted(false);
     }
-    fn inject(f:&FakeState,index:usize) {
-        let frame=synthetic_speech(7);
-        if let Some(cb)=f.callbacks.lock().unwrap().get_mut(index) { cb(&frame); }
+    fn inject(f: &FakeState, index: usize) {
+        let (ack, delivered) = mpsc::channel();
+        assert!(f.injection.lock().unwrap().replace((index, ack)).is_none());
+        delivered.recv_timeout(Duration::from_secs(5)).expect("fake capture callback delivered");
     }
     fn pending_frame(f:&FakeState,index:usize) {
         f.hold.store(true,Ordering::SeqCst);
-        wait_for(|| {inject(f,index);f.queue.load(Ordering::SeqCst)>0});
+        inject(f, index);
+        wait_for(|| f.queue.load(Ordering::SeqCst)>0);
     }
 
     #[test]
