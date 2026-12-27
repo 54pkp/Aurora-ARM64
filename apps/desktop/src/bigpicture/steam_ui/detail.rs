@@ -757,11 +757,17 @@ pub(crate) fn draw(
         .and_then(|app| app.logo_anchor);
     let personal = !f.app.demo && !model.is_soundtrack && model.app_id != 0
         && f.app.state.online() && crate::offline_ui::session_owner(&f.app.state).is_some();
-    if personal && steam_launcher {
-        for command in f.app.state.request_detail_social(model.app_id,detail_language()) {
+    let activity_enabled = steam_launcher && model.active_tab == DetailTab::Activity
+        && !f.app.demo && !model.is_soundtrack && model.app_id != 0;
+    if personal && activity_enabled && ui.is_enabled() && bp.game_gear_menu.is_none() {
+        for command in f.app.state.request_detail_social(model.app_id, detail_language()) {
             f.app.client.send(command);
         }
     }
+    let activity_read = activity_enabled.then(|| {
+        if !personal { return DetailRead::NotRequested; }
+        activity_read_state(&f.app.state, model.app_id, detail_language())
+    });
     let mut social = (personal && steam_launcher && model.active_tab == DetailTab::Activity)
         .then(|| re5_social(&f.app.state,model.app_id));
     if let Some(social)=social.as_mut(){
@@ -784,7 +790,7 @@ pub(crate) fn draw(
     let can_share = personal && f.app.state.online() && f.app.state.steam_id != 0;
     let mut open_share = false;
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
-    let res = draw_inner_observed(
+    let (height, action, auxiliary) = draw_inner_observed(
         bp,
         ui,
         DetailDrawInput {
@@ -808,8 +814,9 @@ pub(crate) fn draw(
         },
         model,
         qa_detail.as_mut(),
+        activity_read,
     );
-    if res.1 == Some(GameDetailAction::OpenProperties)
+    if action == Some(GameDetailAction::OpenProperties)
         && family.as_ref().is_some_and(|value| value.remedy == Some(FamilyRemedy::ReviewCopies))
         && let Some(owner) = super::super::identity::viewer(&f.app.state) {
         // Open the existing review surface. Only its explicit confirm and correlated Steam
@@ -817,7 +824,7 @@ pub(crate) fn draw(
         let key = Id::unique(("sp-props-family-open", owner, model.app_id));
         ui.ctx().data_mut(|d| d.insert_temp(key, true));
     }
-    if res.1.is_none() && !open_share {
+    if action.is_none() && !open_share && auxiliary.is_none() {
         if let Some(q) = qa_detail { q.finish(ui, bp); }
     }
     if open_share && can_share {
@@ -830,7 +837,65 @@ pub(crate) fn draw(
         bp.osk.reset_focus();
         ui.ctx().request_repaint();
     }
-    res
+    if action.is_none() && !open_share {
+        match auxiliary {
+            Some(DetailAuxiliary::RetryActivity) if personal && activity_enabled => {
+                // Reset only this failed, selected AppID/language, not successful
+                // friends/news caches or another account's visit.
+                let language = detail_language().to_owned();
+                let key = (model.app_id, language.clone());
+                if matches!(f.app.state.app_user_news.get(&key), Some(Some(Err(_)))) {
+                    f.app.state.app_user_news.insert(key, None);
+                    f.app.client.send(client::Command::LoadAppUserNews { app_id: model.app_id, language });
+                    ui.ctx().request_repaint();
+                }
+            }
+            _ => {}
+        }
+    }
+    (height, action)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailAuxiliary { RetryActivity }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailRead { NotRequested, InFlight, Empty, Ready, Failed }
+
+fn activity_read_state(state: &client::State, app_id: AppId, language: &str) -> DetailRead {
+    match state.app_user_news.get(&(app_id, language.to_owned())) {
+        None => DetailRead::NotRequested,
+        Some(None) => DetailRead::InFlight,
+        Some(Some(Err(_))) => DetailRead::Failed,
+        Some(Some(Ok(rows))) if rows.is_empty() => DetailRead::Empty,
+        Some(Some(Ok(_))) => DetailRead::Ready,
+    }
+}
+
+fn draw_detail_activity_receipt(
+    bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect,
+    app_id: AppId, state: Option<DetailRead>, s: f32,
+) -> (f32, bool) {
+    let label = match state {
+        Some(DetailRead::NotRequested) => t!("Activity has not been loaded."),
+        Some(DetailRead::InFlight) => t!("Loading activity…"),
+        Some(DetailRead::Empty) => t!("No activity yet"),
+        Some(DetailRead::Failed) => t!("Could not load activity."),
+        None | Some(DetailRead::Ready) => return (0.0, false),
+    };
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    let rect = Rect::from_min_size(area.min, vec2(area.width(), row_h));
+    let retry = if state == Some(DetailRead::Failed) {
+        primitives::sp_row_action(ui, &mut bp.focus,
+            Id::unique(("bp-detail-retry-activity", app_id)), rect, clip, label,
+            None, Some(t!("Retry")), false, s).activated
+    } else {
+        let p = ui.painter().with_clip_rect(clip.intersect(rect));
+        paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, label,
+            w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_11, rect.width());
+        false
+    };
+    (row_h + 8.0 * s, retry)
 }
 
 fn family_primary_remedy(cta: &PrimaryCtaKind, family: Option<&FamilyDetail>) -> Option<FamilyRemedy> {
@@ -996,7 +1061,8 @@ fn draw_inner(
     input: DetailDrawInput<'_>,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
-    draw_inner_observed(bp, ui, input, model, None)
+    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None);
+    (height, action)
 }
 
 fn draw_inner_observed(
@@ -1005,7 +1071,8 @@ fn draw_inner_observed(
     input: DetailDrawInput<'_>,
     model: &GameDetailModel,
     mut qa_detail: Option<&mut qa_tool_detail::Draw>,
-) -> (f32, Option<GameDetailAction>) {
+    activity_read: Option<DetailRead>,
+) -> (f32, Option<GameDetailAction>, Option<DetailAuxiliary>) {
     // A disabled background still draws egui controls. Keep its logical opener
     // for Back, but never paint or consume the detail focus behind the Gear drawer.
     let gear_owns_input = bp.game_gear_menu.as_ref().is_some_and(|g| g.app_id == model.app_id);
@@ -1034,6 +1101,8 @@ fn draw_inner_observed(
 
     // 1. Dynamic scroll-fading transparent Top Bar (`0.0` at top -> `0.90` at `>= 140px * s`).
     bp.set_header_bg_opacity(detail_header_bg_opacity(view.top() - top, s));
+
+    let mut auxiliary = None;
 
     // Native gamepad shortcuts: `☰` (`start`) opens Gear Menu; `LB`/`RB` steps lower 4 tabs.
     let mut action = if input.start {
@@ -1313,10 +1382,20 @@ fn draw_inner_observed(
     });
     let content_ui = body_ui.as_ref().unwrap_or(ui);
     let (panel_h, panel_action) = match model.active_tab {
-        DetailTab::Activity => draw_activity_tab(
-            bp, content_ui, panel_area, body_clip, model, s, gap2,
-            style.native_rail && !style.high_contrast, input.social, input.share,
-        ),
+        DetailTab::Activity => {
+            let (receipt_h, retry) = draw_detail_activity_receipt(
+                bp, content_ui, panel_area, body_clip, model.app_id, activity_read, s,
+            );
+            if retry && action.is_none() && auxiliary.is_none() {
+                auxiliary = Some(DetailAuxiliary::RetryActivity);
+            }
+            let allow_generic_empty = activity_read.is_none_or(|state| state == DetailRead::Ready);
+            let (body_h, event) = draw_activity_tab(
+                bp, content_ui, panel_area.translate(vec2(0.0, receipt_h)), body_clip, model, s, gap2,
+                style.native_rail && !style.high_contrast, input.social, input.share, allow_generic_empty,
+            );
+            (receipt_h + body_h, event)
+        },
         DetailTab::YourStuff => draw_your_stuff_tab(
             bp, content_ui, panel_area, body_clip, model, s,
             style.native_rail && !style.high_contrast,
@@ -1339,9 +1418,11 @@ fn draw_inner_observed(
     if gear_owns_input {
         bp.focus.current = opener;
         bp.focus.hide_ring();
-        (total_height, None)
+        (total_height, None, None)
+    } else if auxiliary.is_some() && !gear_owns_input {
+        (total_height, None, auxiliary)
     } else {
-        (total_height, action)
+        (total_height, action, None)
     }
 }
 
@@ -2806,6 +2887,7 @@ fn draw_activity_tab(
     gap2: bool,
     stock_friends_heading: bool,
     social: Option<&Re5Social>, share: Option<&mut bool>,
+    allow_generic_empty: bool,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -3131,7 +3213,8 @@ fn draw_activity_tab(
         y += row_h;
     }
 
-    if model.activities.is_empty() && social.is_none_or(|s|s.activity.is_empty()) && !model.has_community_news_page {
+    if allow_generic_empty && model.activities.is_empty()
+        && social.is_none_or(|s| s.activity.is_empty()) && !model.has_community_news_page {
         if !model.play_time.is_empty() {
             primitives::sp_row_info(
                 ui.painter(),
@@ -3821,6 +3904,20 @@ mod tests {
     }
 
     #[test]
+    fn w12_activity_unrequested_pending_empty_and_failed_are_distinct_per_app_and_language() {
+        let mut s = client::State::default();
+        let keys = [(1_u32, "english"), (1, "schinese"), (2, "english")];
+        let current = |state: &client::State, index: usize| activity_read_state(state, keys[index].0, keys[index].1);
+        assert_eq!(current(&s, 0), DetailRead::NotRequested);
+        s.app_user_news.insert((keys[0].0, keys[0].1.into()), None);
+        s.app_user_news.insert((keys[1].0, keys[1].1.into()), Some(Ok(Vec::new())));
+        s.app_user_news.insert((keys[2].0, keys[2].1.into()), Some(Err("fixture only".into())));
+        assert_eq!(current(&s, 0), DetailRead::InFlight);
+        assert_eq!(current(&s, 1), DetailRead::Empty);
+        assert_eq!(current(&s, 2), DetailRead::Failed);
+    }
+
+    #[test]
     fn re5_detail_social_uses_only_real_viewer_scoped_friend_data() {
         use model::detail_social::{AppUserNewsEvent,AppUserNewsKind,FriendGameplay,FriendsGameplayInfo};
         let mut state=client::State::default();
@@ -4202,7 +4299,7 @@ mod tests {
             let mut actual = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(view), ..Default::default() }, |ui| {
                 bp.focus.current=Some(id);bp.focus.begin(ui,None,true);
-                actual=draw_activity_tab(&mut bp,ui,area,Rect::NOTHING,&model,1.8,true,false, None, None).1;
+                actual=draw_activity_tab(&mut bp,ui,area,Rect::NOTHING,&model,1.8,true,false, None, None, true).1;
             });
             out.textures_delta.clear();
             assert_eq!(actual,Some(action));
@@ -4224,7 +4321,7 @@ mod tests {
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect:Some(view), ..Default::default() },|ui|{
             bp.focus.current = Some(id);
             bp.focus.begin(ui,None,true);
-            let (_,action) = draw_activity_tab(&mut bp,ui,view.translate(vec2(0.,900.)),view,&model,1.,true,false, None, None);
+            let (_,action) = draw_activity_tab(&mut bp,ui,view.translate(vec2(0.,900.)),view,&model,1.,true,false, None, None, true);
             assert_eq!(action,Some(GameDetailAction::OpenNewsPost(13)));
             assert!(bp.focus.focused().is_some_and(|(r,_)| !r.intersects(view)));
         });
@@ -4252,7 +4349,7 @@ mod tests {
                 let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     bp.focus.current = Some(id);
                     bp.focus.begin(ui, None, true);
-                    let (_, action) = draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, group_demo_posts, false, None, None);
+                    let (_, action) = draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, group_demo_posts, false, None, None, true);
                     assert_eq!(action.as_ref(), Some(&expected));
                     position = bp.focus.focused().map(|(rect, _)| rect);
                 });
@@ -4308,7 +4405,7 @@ mod tests {
                 bp.focus.current = Some(source);
                 bp.focus.begin(ui, None, true);
                 result = if community { draw_community_tab(&mut bp, ui, area, view, &model, 1.8, true, &[], false).1 }
-                    else { draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, true, false, None, None).1 };
+                    else { draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, true, false, None, None, true).1 };
             });
             out.textures_delta.clear();
             assert_eq!(result, Some(wanted));
@@ -4514,7 +4611,7 @@ mod tests {
             let mut result = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, true);
-                result = draw_activity_tab(&mut bp, ui, area, screen, &model, s, true, true, None, None).1;
+                result = draw_activity_tab(&mut bp, ui, area, screen, &model, s, true, true, None, None, true).1;
             });
             out.textures_delta.clear();
             assert_eq!(result, None);
