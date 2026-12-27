@@ -9,7 +9,87 @@ use std::sync::{Arc, Mutex};
 use store::events::{EventKind, GameEvent};
 use ui::{Theme, icons, widgets as w};
 
-pub type EventsSlot = Arc<Mutex<Option<Arc<Vec<GameEvent>>>>>;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const MAX_NEWS_IN_FLIGHT: usize = 4;
+const MAX_NEWS_ATTEMPTS: u8 = 4;
+const NEWS_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+pub enum EventState {
+    Queued(u8),
+    InFlight(u8),
+    Ready(Arc<Vec<GameEvent>>),
+    Failed { attempt: u8, retry_at: Option<Instant> },
+}
+
+impl Default for EventState {
+    fn default() -> Self { Self::Queued(1) }
+}
+
+impl EventState {
+    fn begin(&mut self) -> Option<u8> {
+        let Self::Queued(attempt) = self else { return None };
+        let attempt = *attempt;
+        *self = Self::InFlight(attempt);
+        Some(attempt)
+    }
+
+    fn finish(&mut self, attempt: u8, result: Option<Vec<GameEvent>>, now: Instant) {
+        if !matches!(self, Self::InFlight(active) if *active == attempt) { return; }
+        *self = match result {
+            Some(events) => Self::Ready(Arc::new(events)),
+            None => Self::Failed {
+                attempt,
+                retry_at: (attempt < MAX_NEWS_ATTEMPTS).then(|| {
+                    now + Duration::from_secs(match attempt { 1 => 2, 2 => 5, _ => 15 })
+                }),
+            },
+        };
+    }
+
+    fn due_retry(&mut self, now: Instant) -> bool {
+        if let Self::Failed { attempt, retry_at: Some(at) } = self
+            && now >= *at && *attempt < MAX_NEWS_ATTEMPTS
+        {
+            *self = Self::Queued(*attempt + 1);
+            return true;
+        }
+        false
+    }
+
+    fn failed(&self) -> bool { matches!(self, Self::Failed { .. }) }
+
+    fn retryable(&self) -> bool { matches!(self, Self::Failed { retry_at: None, .. }) }
+}
+
+#[derive(Clone, Default)]
+struct NewsLimit(Arc<AtomicUsize>);
+struct NewsPermit(Arc<AtomicUsize>);
+
+impl NewsLimit {
+    fn acquire(&self) -> Option<NewsPermit> {
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |n| (n < MAX_NEWS_IN_FLIGHT).then_some(n + 1)).ok()?;
+        Some(NewsPermit(self.0.clone()))
+    }
+}
+impl Drop for NewsPermit {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
+
+pub type EventsSlot = Arc<Mutex<EventState>>;
+
+#[derive(Clone, Default)]
+struct NewsFrameReads {
+    frame: u64,
+    scope: Option<(u64, String)>,
+    language: &'static str,
+    rows: Vec<(AppId, EventState)>,
+}
+fn news_reads_id() -> egui::Id { egui::Id::unique("aurora.library.news.frame-reads") }
+fn news_limit_id() -> egui::Id { egui::Id::unique("aurora.library.news.in-flight-limit") }
 /// People playing a game right now, once Steam has answered.
 pub type PlayersSlot = Arc<Mutex<Option<u32>>>;
 
@@ -93,28 +173,159 @@ impl Library {
         if !self.events.is_empty() {
             self.events.clear();
             if let Some(ctx) = &self.egui {
+                ctx.data_mut(|d| d.get_temp_mut_or_default::<NewsRequests>(news_requests_id()).events.clear());
                 ctx.request_repaint();
             }
         }
     }
 
-    /// A game's news (shared, not copied: the page asks every frame).
+    /// A game's news, shared by existing callers. Only a successful API
+    /// response may expose Ready(empty). Failures remain distinct for the
+    /// typed UI projection; the old Option API cannot claim an empty result.
     pub(super) fn events(&mut self, id: AppId) -> Option<Arc<Vec<GameEvent>>> {
+        let observed = self.observe_news(id);
+        match observed {
+            EventState::Ready(events) => Some(events),
+            _ => None,
+        }
+    }
+
+    fn queue_news(&self, id: AppId, slot: &EventsSlot) {
+        if let Some(ctx) = &self.egui {
+            ctx.data_mut(|d| {
+                let jobs = d.get_temp_mut_or_default::<NewsRequests>(news_requests_id());
+                if !jobs.events.iter().any(|(app, out)| *app == id && Arc::ptr_eq(out, slot)) {
+                    jobs.events.push((id, slot.clone()));
+                }
+            });
+            ctx.request_repaint();
+        }
+    }
+
+    fn observe_news(&mut self, id: AppId) -> EventState {
         let language = i18n::language().steam_name();
         self.bind_news_language(language);
         if let Some(old) = self.recent.touch(id) {
             self.events.remove(&old);
             self.players.remove(&old);
-        }
-        if !self.events.contains_key(&id) {
-            let slot: EventsSlot = Arc::new(Mutex::new(None));
             if let Some(ctx) = &self.egui {
-                ctx.data_mut(|d| d.get_temp_mut_or_default::<NewsRequests>(news_requests_id()).events.push((id, slot.clone())));
-                ctx.request_repaint();
+                ctx.data_mut(|d| {
+                    let jobs = d.get_temp_mut_or_default::<NewsRequests>(news_requests_id());
+                    jobs.events.retain(|(app, _)| *app != old);
+                    jobs.players.retain(|(app, _)| *app != old);
+                });
             }
-            self.events.insert(id, slot);
         }
-        self.events[&id].lock().unwrap().clone()
+        let slot = self.events.entry(id).or_default().clone();
+
+        let now = Instant::now();
+        // No renderer wait on a worker: the worker never holds this lock
+        // across I/O, and a contended snapshot remains pending for one frame.
+        let snapshot = if let Ok(mut current) = slot.try_lock() {
+            current.due_retry(now);
+            // Also queues an initially detached slot once an egui context
+            // becomes available; enqueue is identity-deduplicated.
+            if matches!(*current, EventState::Queued(_)) { self.queue_news(id, &slot); }
+            if let EventState::Failed { retry_at: Some(at), .. } = &*current
+                && let Some(ctx) = &self.egui
+            {
+                ctx.request_repaint_after(at.saturating_duration_since(now));
+            }
+            current.clone()
+        } else {
+            if let Some(ctx) = &self.egui { ctx.request_repaint_after(Duration::from_millis(16)); }
+            EventState::InFlight(0)
+        };
+        if let Some(ctx) = &self.egui {
+            let frame = ctx.cumulative_frame_nr();
+            ctx.data_mut(|d| {
+                let scope = d.get_temp::<(u64, String)>(news_scope_id());
+                let reads = d.get_temp_mut_or_default::<NewsFrameReads>(news_reads_id());
+                if reads.frame != frame || reads.language != language || reads.scope != scope {
+                    *reads = NewsFrameReads { frame, scope, language, rows: Vec::new() };
+                }
+                if let Some(row) = reads.rows.iter_mut().find(|(app, _)| *app == id) {
+                    row.1 = snapshot.clone();
+                } else {
+                    reads.rows.push((id, snapshot.clone()));
+                }
+            });
+        }
+        snapshot
+    }
+
+    fn live_news_scope(&self, state: &client::State) -> bool {
+        crate::offline_ui::session_owner(state).is_some()
+            && self.news_language == i18n::language().steam_name()
+            && self.egui.as_ref().is_some_and(|ctx| ctx.data(|d| {
+                d.get_temp::<(u64, String)>(news_scope_id()).is_some_and(|(owner, cc)|
+                    owner == state.steam_id && cc.eq_ignore_ascii_case(news_country(&state.country)))
+            }))
+    }
+
+    // Steam Home currently has a legacy Vec + loading bool model. Obtain the
+    // exact same-frame read set (not every cached game's error) without
+    // assigning a false empty feed or leaking a previous account's projection.
+    // Return (scope_valid, pending, failed, exhausted, (app, index, gid)).
+    pub(crate) fn home_news_observation(&self, state: &client::State) -> (bool, bool, bool, bool, Vec<(AppId, usize, String)>) {
+        if !self.live_news_scope(state) { return (false, false, false, false, Vec::new()); }
+        let Some(ctx) = &self.egui else { return (false, false, false, false, Vec::new()); };
+        let reads = ctx.data(|d| d.get_temp::<NewsFrameReads>(news_reads_id()));
+        let Some(reads) = reads.filter(|reads| reads.frame == ctx.cumulative_frame_nr()
+            && reads.language == self.news_language
+            && reads.scope.as_ref().is_some_and(|(owner, cc)|
+                *owner == state.steam_id && cc.eq_ignore_ascii_case(news_country(&state.country)))) else {
+            return (true, false, false, false, Vec::new());
+        };
+        let mut pending = false;
+        let mut failed = false;
+        let mut exhausted = false;
+        let mut articles = Vec::new();
+        for (app, read) in reads.rows {
+            match read {
+                EventState::Ready(events) => {
+                    for (index, event) in events.iter().enumerate() {
+                        // A server that repeats GIDs must not create a shared focus target.
+                        if !event.gid.is_empty() && events.iter().filter(|e| e.gid == event.gid).count() == 1 {
+                            articles.push((app, index, event.gid.clone()));
+                        }
+                    }
+                }
+                EventState::Failed { retry_at, .. } => {
+                    failed = true;
+                    exhausted |= retry_at.is_none();
+                }
+                _ => pending = true,
+            }
+        }
+        (true, pending, failed, exhausted, articles)
+    }
+
+    /// Explicit retry is bound to this current Home read set and owner.
+    /// Backoff and automatic retry budgets are not bypassed by repeated clicks.
+    pub(crate) fn retry_home_news(&mut self, state: &client::State) -> bool {
+        if !state.online() || !self.live_news_scope(state) { return false; }
+        let Some(ctx) = &self.egui else { return false; };
+        let reads = ctx.data(|d| d.get_temp::<NewsFrameReads>(news_reads_id()));
+        let Some(reads) = reads.filter(|r| r.frame == ctx.cumulative_frame_nr()
+            && r.language == self.news_language
+            && r.scope.as_ref().is_some_and(|(owner, cc)|
+                *owner == state.steam_id && cc.eq_ignore_ascii_case(news_country(&state.country)))) else { return false; };
+        let mut retried = false;
+        for (app, observed) in reads.rows {
+            if observed.retryable() { retried |= self.retry_news_slot(app); }
+        }
+        retried
+    }
+
+    fn retry_news_slot(&mut self, app: AppId) -> bool {
+        let Some(slot) = self.events.get(&app).cloned() else { return false };
+        let Ok(mut state) = slot.try_lock() else { return false };
+        if !state.retryable() { return false; }
+        *state = EventState::Queued(1);
+        drop(state);
+        self.queue_news(app, &slot);
+        true
     }
 
     /// People in the game right now (Steam's count), asked again every
@@ -124,12 +335,17 @@ impl Library {
         let Some(ctx) = self.egui.clone() else { return None };
         if self.players.get(&id).is_none_or(|(asked, _)| asked.elapsed() >= EVERY) {
             let slot = self.players.get(&id).map(|(_, s)| s.clone()).unwrap_or_default();
-            ctx.data_mut(|d| d.get_temp_mut_or_default::<NewsRequests>(news_requests_id()).players.push((id, slot.clone())));
+            ctx.data_mut(|d| {
+                let jobs = d.get_temp_mut_or_default::<NewsRequests>(news_requests_id());
+                if !jobs.players.iter().any(|(app, out)| *app == id && Arc::ptr_eq(out, &slot)) {
+                    jobs.players.push((id, slot.clone()));
+                }
+            });
             ctx.request_repaint();
             self.players.insert(id, (std::time::Instant::now(), slot));
         }
         ctx.request_repaint_after(EVERY);
-        *self.players[&id].1.lock().unwrap()
+        self.players[&id].1.try_lock().ok().and_then(|out| *out)
     }
 
     pub(super) fn flush_news_requests(&mut self, account: u64, account_country: &str) {
@@ -158,6 +374,7 @@ impl Library {
         if live_events.is_empty() && live_players.is_empty() { return; }
         #[cfg(test)]
         if let Some(sink) = ctx.data(|d| d.get_temp::<TestNewsFlushSink>(test_news_flush_sink_id())) {
+            let live_events = live_events.into_iter().filter(|(_, out)| out.lock().unwrap().begin().is_some()).collect();
             sink.lock().unwrap().push(TestNewsFlushBatch {
                 account,
                 country: country.to_owned(),
@@ -167,27 +384,69 @@ impl Library {
             });
             return;
         }
-        let api = store::StoreClient::new(country, self.news_language);
+        let limit = ctx.data_mut(|d| d.get_temp_mut_or_default::<NewsLimit>(news_limit_id()).clone());
+        let mut deferred = NewsRequests::default();
+        let language = self.news_language;
         for (id, out) in live_events {
-            let (api, repaint) = (api.clone(), ctx.clone());
+            let Some(permit) = limit.acquire() else {
+                deferred.events.push((id, out));
+                continue;
+            };
+            let attempt = match out.try_lock() {
+                Ok(mut current) => current.begin(),
+                Err(_) => {
+                    deferred.events.push((id, out.clone()));
+                    continue;
+                }
+            };
+            let Some(attempt) = attempt else { continue };
+            let (country, repaint) = (country.to_owned(), ctx.clone());
             rt.spawn(async move {
-                let items = api.events(id, 12).await.unwrap_or_else(|e| {
-                    tracing::warn!("events for {id}: {e}");
-                    Vec::new()
-                });
-                *out.lock().unwrap() = Some(Arc::new(items));
+                let api = store::StoreClient::new(&country, language);
+                let result = tokio::time::timeout(NEWS_TIMEOUT, api.events(id, 12)).await;
+                let items = match result {
+                    Ok(Ok(items)) => Some(items),
+                    _ => {
+                        tracing::warn!(app_id = id, "news request failed or timed out");
+                        None
+                    }
+                };
+                out.lock().unwrap_or_else(|e| e.into_inner()).finish(attempt, items, Instant::now());
+                drop(permit);
                 repaint.request_repaint();
             });
         }
         for (id, out) in live_players {
-            let (api, repaint) = (api.clone(), ctx.clone());
+            let Some(permit) = limit.acquire() else {
+                deferred.players.push((id, out));
+                continue;
+            };
+            let (country, repaint) = (country.to_owned(), ctx.clone());
             rt.spawn(async move {
-                match api.current_players(id).await {
-                    Ok(n) => *out.lock().unwrap() = n,
-                    Err(e) => tracing::debug!("players in {id}: {e}"),
+                let api = store::StoreClient::new(&country, language);
+                match tokio::time::timeout(NEWS_TIMEOUT, api.current_players(id)).await {
+                    Ok(Ok(n)) => *out.lock().unwrap_or_else(|e| e.into_inner()) = n,
+                    _ => tracing::debug!(app_id = id, "player count request failed or timed out"),
                 }
+                drop(permit);
                 repaint.request_repaint();
             });
+        }
+        if !deferred.events.is_empty() || !deferred.players.is_empty() {
+            ctx.data_mut(|d| {
+                let jobs = d.get_temp_mut_or_default::<NewsRequests>(news_requests_id());
+                for (id, out) in deferred.events {
+                    if !jobs.events.iter().any(|(app, slot)| *app == id && Arc::ptr_eq(slot, &out)) {
+                        jobs.events.push((id, out));
+                    }
+                }
+                for (id, out) in deferred.players {
+                    if !jobs.players.iter().any(|(app, slot)| *app == id && Arc::ptr_eq(slot, &out)) {
+                        jobs.players.push((id, out));
+                    }
+                }
+            });
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -195,13 +454,23 @@ impl Library {
     pub(super) fn updates_feed(&mut self, ui: &mut Ui, t: &Theme, id: AppId) {
         ui.label(w::caption_text(&t, t!("UPDATES AND NEWS")));
         ui.add_space(6.0);
-        let Some(events) = self.events(id) else {
+        let events = match self.observe_news(id) {
+            EventState::Ready(events) => events,
+            EventState::Failed { retry_at, .. } => {
+                ui.label(w::text(t!("Unavailable"), 13.5, t.text_faint));
+                if retry_at.is_none() && ui.button(t!("Retry")).clicked() {
+                    self.retry_news_slot(id);
+                }
+                return;
+            }
+            _ => {
             for _ in 0..3 {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::hover());
                 w::skeleton(ui, t, r, t.corner());
                 ui.add_space(10.0);
             }
             return;
+            }
         };
         if events.is_empty() {
             ui.label(w::text(t!("No news for this game yet."), 13.5, t.text_faint));
@@ -241,9 +510,22 @@ impl Library {
     pub(super) fn reader(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         self.sync_reader_selection();
         self.bind_news_language(i18n::language().steam_name());
-        self.flush_news_requests(ctx.state.steam_id, &ctx.state.country);
+        if crate::offline_ui::session_owner(ctx.state).is_some() && ctx.state.online() {
+            self.flush_news_requests(ctx.state.steam_id, &ctx.state.country);
+        }
+        if !self.live_news_scope(ctx.state) {
+            self.reader = None;
+            return;
+        }
         let Some((app, wanted)) = self.reader.as_ref().map(|r| (r.app, r.index)) else { return };
-        let Some(events) = self.events(app) else { return };
+        let events = match self.observe_news(app) {
+            EventState::Ready(events) => events,
+            EventState::Failed { .. } => { self.reader = None; return; }
+            _ => {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.reader = None; }
+                return;
+            }
+        };
         if events.is_empty() {
             self.reader = None;
             return;
@@ -339,6 +621,80 @@ impl Library {
 }
 
 #[test]
+fn news_retry_budget_distinguishes_successful_empty_and_exhausted_errors() {
+    let now = Instant::now();
+    let mut state = EventState::default();
+    for (attempt, wait) in [(1, 2), (2, 5), (3, 15), (4, 0)] {
+        assert_eq!(state.begin(), Some(attempt));
+        state.finish(attempt, None, now);
+        assert!(state.failed());
+        if wait == 0 {
+            assert!(state.retryable());
+            assert!(!state.due_retry(now + Duration::from_secs(3600)));
+        } else {
+            assert!(!state.retryable());
+            assert!(!state.due_retry(now + Duration::from_secs(wait - 1)));
+            assert!(state.due_retry(now + Duration::from_secs(wait)));
+        }
+    }
+    state = EventState::Queued(1);
+    assert_eq!(state.begin(), Some(1));
+    state.finish(2, Some(vec![]), now); // stale completion may not publish
+    assert!(matches!(state, EventState::InFlight(1)));
+    state.finish(1, Some(vec![]), now);
+    assert!(matches!(state, EventState::Ready(ref events) if events.is_empty()));
+    assert!(!state.due_retry(now + Duration::from_secs(3600)));
+}
+
+#[test]
+fn news_limit_is_shared_and_releases_on_drop() {
+    let limit = NewsLimit::default();
+    let another_scope = limit.clone();
+    let mut permits: Vec<_> = (0..MAX_NEWS_IN_FLIGHT).map(|_| limit.acquire().unwrap()).collect();
+    assert!(another_scope.acquire().is_none());
+    permits.pop();
+    let permit = another_scope.acquire().unwrap();
+    assert!(limit.acquire().is_none());
+    drop(permit);
+    drop(permits);
+    assert_eq!(limit.0.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn news_home_observation_separates_empty_failed_and_scope_changes() {
+    let ctx = egui::Context::default();
+    let language = i18n::language().steam_name();
+    let mut lib = Library { egui: Some(ctx.clone()), ..Default::default() };
+    lib.bind_news_language(language);
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.account = "fixture".into();
+    state.steam_id = 76561198000000001;
+    state.country = "FR".into();
+    state.link = client::Link::Online;
+    ctx.data_mut(|d| d.insert_temp(news_scope_id(), (state.steam_id, "FR".to_owned())));
+    lib.events.insert(11, Arc::new(Mutex::new(EventState::Ready(Arc::new(vec![])))));
+    lib.events.insert(12, Arc::new(Mutex::new(EventState::Failed { attempt: MAX_NEWS_ATTEMPTS, retry_at: None })));
+    // Not in the current Home query: a failed unrelated Detail must not leak.
+    lib.events.insert(13, Arc::new(Mutex::new(EventState::Failed { attempt: MAX_NEWS_ATTEMPTS, retry_at: None })));
+    assert!(lib.events(11).unwrap().is_empty());
+    assert_eq!(lib.home_news_observation(&state), (true, false, false, false, vec![]));
+    assert!(lib.events(12).is_none());
+    assert_eq!(lib.home_news_observation(&state), (true, false, true, true, vec![]));
+    state.steam_id += 1;
+    assert!(!lib.home_news_observation(&state).0);
+    assert!(!lib.retry_home_news(&state));
+    state.steam_id -= 1;
+    state.country = "US".into();
+    assert!(!lib.retry_home_news(&state));
+    state.country = "fr".into();
+    assert!(lib.retry_home_news(&state));
+    assert!(matches!(*lib.events[&12].lock().unwrap(), EventState::Queued(1)));
+    assert!(matches!(*lib.events[&13].lock().unwrap(), EventState::Failed { .. }));
+    assert!(!lib.retry_home_news(&state)); // a double click cannot queue again
+}
+
+#[test]
 fn news_prefers_live_account_country_over_us() {
     assert_eq!(news_country(" FR "), "FR");
     assert_eq!(news_country("cn"), "cn");
@@ -359,12 +715,12 @@ fn news_locale_switch_retires_pending_slots_and_reader() {
     assert!(lib.reader.is_none() && lib.events.is_empty());
     let zh = EventsSlot::default();
     lib.events.insert(3, zh.clone());
-    *old.lock().unwrap() = Some(Arc::new(vec![]));
-    assert!(lib.events[&3].lock().unwrap().is_none());
+    *old.lock().unwrap() = EventState::Ready(Arc::new(vec![]));
+    assert!(matches!(*lib.events[&3].lock().unwrap(), EventState::Queued(1)));
     lib.bind_news_language("french");
     lib.events.insert(3, EventsSlot::default());
-    *zh.lock().unwrap() = Some(Arc::new(vec![]));
-    assert!(lib.events[&3].lock().unwrap().is_none());
+    *zh.lock().unwrap() = EventState::Ready(Arc::new(vec![]));
+    assert!(matches!(*lib.events[&3].lock().unwrap(), EventState::Queued(1)));
 }
 
 #[test]
@@ -542,7 +898,7 @@ fn library_news_detail_lifts_age_cutoff_while_home_whats_new_preserves_it() {
                 sample_news_event("gid-tf2-old", "Legacy Update", old_time),
             ]
         };
-        *slot.lock().unwrap() = Some(Arc::new(items));
+        *slot.lock().unwrap() = EventState::Ready(Arc::new(items));
     }
     drop(batches);
 

@@ -305,6 +305,128 @@ pub(crate) struct HomeModel {
     pub recommended: Vec<HomeRecommendedCard>,
 }
 
+// The existing screens.rs model contains index + loading bool. The current
+// Library read set supplies the real same-frame status and article GID without
+// changing that independently owned model or guessing an article identity.
+#[derive(Clone)]
+struct HomeNewsLive {
+    scope_valid: bool,
+    online: bool,
+    pending: bool,
+    failed: bool,
+    exhausted: bool,
+    owner: SteamId,
+    country: String,
+    language: &'static str,
+    articles: Vec<(AppId, usize, String)>,
+}
+
+fn home_news_live_id() -> Id { Id::unique("bp-home-live-news-observation") }
+fn home_news_retry_id() -> Id { Id::unique("bp-home-news-retry") }
+fn home_news_retry_request_id() -> Id { Id::unique("bp-home-news-retry-request") }
+fn home_news_live(ctx: &egui::Context) -> Option<HomeNewsLive> {
+    ctx.data(|d| d.get_temp(home_news_live_id()))
+}
+
+fn news_card_id(live: Option<&HomeNewsLive>, card: &HomeNewsCard) -> Id {
+    if let Some(live) = live.filter(|v| v.scope_valid)
+        && let Some((_, _, gid)) = live.articles.iter().find(|(app, index, _)|
+            *app == card.app_id && *index == card.post_index)
+    {
+        return Id::unique(("bp-news-gid", live.owner, &live.country, live.language, card.app_id, gid));
+    }
+    Id::unique(("bp-news", card.app_id, card.post_index))
+}
+
+fn observed_news_focus(ctx: &egui::Context, model: &HomeModel, id: Id) -> bool {
+    let live = home_news_live(ctx);
+    id == home_news_retry_id() || model.news.iter().any(|card| news_card_id(live.as_ref(), card) == id)
+}
+
+fn sync_news_focus(bp: &mut BigPicture, ctx: &egui::Context, model: &HomeModel, live: Option<&HomeNewsLive>) {
+    let key = Id::unique("bp-home-news-visible-ids");
+    let mut ids = if model.show_whats_new {
+        model.news.iter().map(|card| news_card_id(live, card)).collect::<Vec<_>>()
+    } else { Vec::new() };
+    if live.is_some_and(|v| v.scope_valid && v.online && v.exhausted) { ids.push(home_news_retry_id()); }
+    let old = ctx.data_mut(|d| {
+        let old = d.get_temp::<Vec<Id>>(key).unwrap_or_default();
+        d.insert_temp(key, ids.clone());
+        old
+    });
+    if model.active_tab == HomeTab::WhatsNew && bp.focus.current.is_some_and(|id| old.contains(&id) && !ids.contains(&id)) {
+        bp.focus.current = Some(HomeTab::WhatsNew.id());
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+    }
+}
+
+#[derive(Clone, Default)]
+struct NewsGesture {
+    start: Option<Pos2>,
+    last: Option<Pos2>,
+    dragged: bool,
+}
+
+// A touch or pointer gesture is owned by the rail where it started. Once it
+// has moved beyond the slop, even its release is not a card activation.
+fn news_gesture(ui: &Ui, key: &str, clip: Rect, scale: f32) -> (bool, f32) {
+    let id = Id::unique(("bp-home-news-gesture", key));
+    let (pressed, down, released, pos, wheel) = ui.input(|i| (
+        i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
+        i.pointer.interact_pos(), i.smooth_scroll_delta,
+    ));
+    ui.ctx().data_mut(|d| {
+        let g = d.get_temp_mut_or_default::<NewsGesture>(id);
+        if !ui.is_enabled() { *g = Default::default(); return (false, 0.0); }
+        if pressed {
+            let origin = pos.filter(|p| clip.is_positive() && clip.contains(*p));
+            *g = NewsGesture { start: origin, last: origin, dragged: false };
+        }
+        let mut delta = 0.0;
+        if let (Some(start), Some(current)) = (g.start, pos) {
+            if down || released {
+                let travel = current - start;
+                if travel.length_sq() >= (8.0 * scale.max(0.5)).powi(2) { g.dragged = true; }
+                if g.dragged && travel.x.abs() >= travel.y.abs() {
+                    delta = g.last.map_or(0.0, |last| last.x - current.x);
+                }
+                g.last = Some(current);
+            }
+        }
+        let suppress = g.dragged || (wheel.length_sq() > 0.0 && pos.is_some_and(|p| clip.contains(p)));
+        if released || !down { *g = Default::default(); }
+        (suppress, delta)
+    })
+}
+
+fn paint_news_status(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32,
+    clip: Rect, live: &HomeNewsLive, scale: f32) -> f32
+{
+    let s = scale.max(0.5);
+    let label = if !live.online { t!("Offline") } else { t!("Unavailable") };
+    let rect = Rect::from_min_size(pos2(left, top), vec2(width, 48.0 * s));
+    let p = ui.painter().with_clip_rect(clip);
+    paint::line(&p, pos2(left, top + 24.0 * s), Align2::LEFT_CENTER, label,
+        w::font(16.0 * s), SpPalette::LABEL_SUBTEXT, width * 0.6);
+    if live.scope_valid && live.online && live.exhausted {
+        let button = Rect::from_min_size(pos2(left + width * 0.65, top), vec2((width * 0.35).min(150.0 * s), rect.height()));
+        let (dragged, _) = news_gesture(ui, "retry", button.intersect(clip), s);
+        let hit = bp.focus.item(ui, home_news_retry_id(), button, if dragged { Rect::NOTHING } else { clip }, Place::Page);
+        p.rect_filled(button, primitives::corner_radius(SpMetrics::RADIUS_SM * s),
+            if hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
+        paint::line(&p, button.center(), Align2::CENTER_CENTER, t!("Retry"),
+            w::font(16.0 * s), SpPalette::FIELD_LABEL, button.width());
+        if ui.is_enabled() && hit.activated {
+            ui.ctx().data_mut(|d| d.insert_temp(home_news_retry_request_id(), true));
+        }
+    } else if live.online && (live.pending || live.failed && !live.exhausted) {
+        paint::line(&p, pos2(rect.right(), rect.center().y), Align2::RIGHT_CENTER, t!("Loading…"),
+            w::font(14.0 * s), SpPalette::LABEL_SUBTEXT, width * 0.35);
+    }
+    rect.height()
+}
+
 const NEWS_UPDATES: &str = "home-news-updates";
 const NEWS_POPULAR: &str = "home-news-popular";
 
@@ -651,8 +773,39 @@ pub(crate) fn draw(
             .and_then(|apps| apps.get(&card.app_id))
             .map_or((false, false), |app| (app.categories.contains(&28), app.deck == 3))
     }).collect();
+    let live = if model.show_whats_new && !f.app.demo {
+        let online = f.app.state.online();
+        let owner = f.app.state.steam_id;
+        let allowed = crate::offline_ui::session_owner(&f.app.state).is_some();
+        let country = match f.app.state.country.trim() {
+            "" => "us".to_owned(),
+            cc => cc.to_ascii_lowercase(),
+        };
+        let language = i18n::language().steam_name();
+        let observation = super::super::screens::with_library(f.app, f.actions, |lib, ctx|
+            lib.home_news_observation(ctx.state));
+        let available = observation.is_some();
+        let (scope_valid, pending, failed, exhausted, articles) =
+            observation.unwrap_or((false, false, false, false, Vec::new()));
+        Some(HomeNewsLive { scope_valid, online, pending: pending || (!scope_valid && online && allowed && available),
+            failed, exhausted, owner, country, language, articles })
+    } else { None };
+    // The old upstream model can contain the previous slot until the end-of-
+    // frame flush. No old-owner or unbound cards may be painted or activated.
+    let masked = live.as_ref().filter(|v| !v.scope_valid && (!model.news.is_empty() || model.news_loading != v.pending)).map(|v| {
+        let mut model = model.clone();
+        model.news.clear();
+        model.news_loading = v.pending;
+        model
+    });
+    let model = masked.as_ref().unwrap_or(model);
+    ui.ctx().data_mut(|d| {
+        d.remove::<bool>(home_news_retry_request_id());
+        if let Some(live) = &live { d.insert_temp(home_news_live_id(), live.clone()); }
+    });
+    sync_news_focus(bp, ui.ctx(), model, live.as_ref());
     let start = ui.is_enabled() && f.start;
-    draw_inner_calibrated(
+    let result = draw_inner_calibrated(
         bp,
         ui,
         HomeDrawInput {
@@ -677,7 +830,16 @@ pub(crate) fn draw(
         )),
         calibrated_css,
         &card_compat,
-    )
+    );
+    let retry = ui.ctx().data_mut(|d| {
+        d.remove::<HomeNewsLive>(home_news_live_id());
+        d.remove_temp::<bool>(home_news_retry_request_id()).unwrap_or(false)
+    });
+    if retry {
+        super::super::screens::with_library(f.app, f.actions, |lib, ctx| lib.retry_home_news(ctx.state));
+        ui.ctx().request_repaint();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1780,9 +1942,9 @@ fn draw_lower_tabs(
     let scrolled_to_lower = view.top() - top > 1.0;
     let lower_pane_active = cal_css.is_some()
         && odin_tabs
-        && (scrolled_to_lower || bp.focus.current.is_some_and(|id| model.lower_pane_focus(id)));
+        && (scrolled_to_lower || bp.focus.current.is_some_and(|id| model.lower_pane_focus(id) || observed_news_focus(ui.ctx(), model, id)));
     let news_focus = lower_pane_active
-        || (bands.is_some() && bp.focus.current.is_some_and(|id| model.news_feed_focus(id)));
+        || (bands.is_some() && bp.focus.current.is_some_and(|id| model.news_feed_focus(id) || observed_news_focus(ui.ctx(), model, id)));
 
     // Official `home.topbar.default.layout.json` centers the resting 3-tab
     // legend at `cy = 695.5 CSS` (`tab_bar_top + 19.5 CSS`), while all 3
@@ -2824,7 +2986,8 @@ fn paint_news_entry_border(p: &Painter, rect: Rect, clip: Rect, u: f32, focused:
 /// store surface rather than claiming a sale or borrowing a game's event artwork.
 fn paint_news_store_entry(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, u: f32, scale: f32) -> bool {
     let id = news_store_id();
-    let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+    let (dragged, _) = news_gesture(ui, "store", rect.intersect(clip), scale);
+    let hit = bp.focus.item(ui, id, rect, if dragged { Rect::NOTHING } else { clip }, Place::Page);
     if let Some(resp) = &hit.response {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), t!("Store")));
     }
@@ -2842,7 +3005,7 @@ fn paint_news_store_entry(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, 
             w::font_semibold(40.0*u), ink, rect.width()-40.0*u);
         if paint_news_entry_border(&p, rect, clip, u, hit.focused) { bp.focus.hide_ring(); }
     }
-    hit.activated
+    ui.is_enabled() && hit.activated
 }
 
 // One geometry source for painting, hit testing and reveal. A fitted gap16
@@ -2941,19 +3104,22 @@ fn news_continuation(
     } else {
         (rail.card_w, 138.0 * s, rail.gap)
     };
+    let row_clip = Rect::from_min_size(pos2(rail.left, top + heading_h), vec2(rail.width, ch)).intersect(clip);
+    let (dragged, delta) = news_gesture(ui, key, row_clip, s);
+    bp.scroller(key).target += delta;
     let scroll = bp.scroller(key).pos;
     let mut action = None;
     for (i, card) in cards.iter().enumerate() {
         let offset = i as f32 * (cw + card_gap);
         let rect = Rect::from_min_size(pos2(rail.left + offset - scroll, top + heading_h), vec2(cw, ch));
-        let hit = bp.focus.item(ui, Id::unique((key, card.app_id)), rect, clip, Place::Page);
+        let hit = bp.focus.item(ui, Id::unique((key, card.app_id)), rect, if dragged { Rect::NOTHING } else { clip }, Place::Page);
         if let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &card.title));
         }
         if hit.focused && bp.focus.moved {
             bp.scroller(key).reveal(offset, offset + cw, rail.width, 16.0 * s);
         }
-        if hit.activated && action.is_none() {
+        if ui.is_enabled() && hit.activated && action.is_none() {
             action = Some(if card.owned_play_next { HomeAction::OpenGame(card.app_id) }
                 else { HomeAction::OpenStoreApp(card.app_id) });
         }
@@ -3052,8 +3218,14 @@ fn draw_whats_new_panel(
     let card_h = img_h + meta_h;
     let cr = if odin { CornerRadius::ZERO } else { primitives::corner_radius(SpMetrics::RADIUS_SM * s) };
 
+    let live = home_news_live(ui.ctx());
     if model.news.is_empty() {
-        if model.news_loading {
+        if let Some(live) = live.as_ref()
+            && (live.failed || !live.scope_valid && !live.pending || !live.online && model.news_loading)
+        {
+            return (paint_news_status(bp, ui, left, top, width, clip, live, s), None);
+        }
+        if model.news_loading || live.as_ref().is_some_and(|v| v.pending) {
             for i in 0..4 {
                 let x = left + i as f32 * (card_w + gap);
                 if x > left + width {
@@ -3081,13 +3253,16 @@ fn draw_whats_new_panel(
     } else {
         None
     };
+    let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
+    let (dragged, delta) = news_gesture(ui, "articles", row_rect.intersect(clip), s);
+    bp.scroller("steam-home-news").target += delta;
     let scroll_x = bp.scroller("steam-home-news").pos;
     let mut action = None;
     for (i, item) in model.news.iter().enumerate() {
         let local_x = i as f32 * (card_w + gap);
         let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
-        let id = Id::unique(("bp-news", item.app_id, item.post_index));
-        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        let id = news_card_id(live.as_ref(), item);
+        let hit = bp.focus.item(ui, id, rect, if dragged { Rect::NOTHING } else { clip }, Place::Page);
         if odin && let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title));
         }
@@ -3097,7 +3272,7 @@ fn draw_whats_new_panel(
                     .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
             }
         }
-        if hit.activated && action.is_none() {
+        if ui.is_enabled() && hit.activated && action.is_none() {
             action = Some(HomeAction::OpenNews(item.app_id, item.post_index));
         }
 
@@ -3252,9 +3427,10 @@ fn draw_whats_new_panel(
     }
 
     let content_w = (model.news.len() as f32 * (card_w + gap) - gap).max(0.0);
-    let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
     advance_horizontal_scroller(bp.scroller("steam-home-news"), ui, row_rect.intersect(clip), content_w, width);
-    (card_h + date_h, action)
+    let error_h = live.as_ref().filter(|v| v.failed || !v.online && model.news_loading).map_or(0.0, |v|
+        paint_news_status(bp, ui, left, top + card_h + 8.0 * s, width, clip, v, s) + 8.0 * s);
+    (card_h + date_h + error_h, action)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4176,6 +4352,49 @@ mod tests {
         sync_home_backdrop(&ctx, &mut current, None);
         assert!(current.is_none());
         assert!(ctx.data(|d| d.get_temp::<HomeBackdropLru>(id)).is_none());
+    }
+
+    #[test]
+    fn w09_news_drag_suppresses_the_release_and_moves_horizontal_rail() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 350.0));
+        let run = |events| {
+            let mut out = (false, 0.0);
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                out = news_gesture(ui, "fixture", clip, 1.0);
+            });
+            out
+        };
+        let start = pos2(100.0, 100.0);
+        let finish = pos2(60.0, 102.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let first = run(vec![egui::Event::PointerMoved(start), button(start, true)]);
+        assert!(!first.0);
+        let moved = run(vec![egui::Event::PointerMoved(finish)]);
+        assert!(moved.0 && moved.1 > 0.0);
+        assert!(run(vec![button(finish, false)]).0);
+        assert!(!run(vec![button(finish, true)]).0);
+        assert!(!run(vec![button(finish, false)]).0);
+    }
+
+    #[test]
+    fn w09_news_gid_focus_tracks_reorder_and_distinguishes_scope() {
+        let card = HomeNewsCard { app_id: 42, post_index: 3, title: "Fixture".into(), summary: String::new(),
+            source_meta: "Real source".into(), image_urls: Vec::new() };
+        let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
+            exhausted: false, owner: 1, country: "us".into(), language: "english",
+            articles: vec![(42, 3, "gid-a".into())] };
+        let first = news_card_id(Some(&live), &card);
+        let mut reordered = card.clone();
+        reordered.post_index = 0;
+        live.articles = vec![(42, 0, "gid-a".into())];
+        assert_eq!(first, news_card_id(Some(&live), &reordered));
+        live.owner = 2;
+        assert_ne!(first, news_card_id(Some(&live), &reordered));
+        live.scope_valid = false;
+        assert_eq!(news_card_id(Some(&live), &reordered), Id::unique(("bp-news", 42_u32, 0_usize)));
     }
 
     #[test]
