@@ -8252,6 +8252,25 @@ mod tests {
         let mut bp = BigPicture::default();
 
         for scale in [1.0, 1.25, 1.42, 1.5] {
+            // The same egui context retains widget responses from the previous
+            // frame. After a scale change, register the new geometry in a real
+            // neutral frame before reading its response in the active frame.
+            // Do not mistake the previous scale's hit bounds for current paint.
+            let mut neutral_action = None;
+            let mut neutral = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    bp.focus.current = Some(id);
+                    bp.focus.begin(ui, None, false);
+                    (_, neutral_action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                        view: screen, top: 40.0, scale, now: 0.0,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
+                        reduced_motion: true, odin_recents: false,
+                    }, &model);
+                },
+            );
+            neutral.textures_delta.clear();
+            assert_eq!(neutral_action, None);
             for (lb, rb, expected) in [
                 (false, false, HomeAction::OpenDiscoveryQueue),
                 (true, false, HomeAction::SelectTab(HomeTab::Friends)),
