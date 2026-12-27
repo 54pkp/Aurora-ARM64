@@ -25,6 +25,52 @@ impl Menu {
     }
 }
 
+/// The shared sheet is fitted to the actual logical clip, not to the
+/// reference resolution. Keep a full-width hit target and leave the font
+/// independent of the card's compact width.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PickerMetrics {
+    pub width: f32,
+    pub max_height: f32,
+    pub font_size: f32,
+    pub padding: f32,
+    pub compact: bool,
+}
+
+pub(super) fn picker_metrics(
+    menu: Menu, width: f32, height: f32, unit: f32, text_pct: u8, min_hit: f32,
+) -> Option<PickerMetrics> {
+    if ![width, height, unit, min_hit].into_iter().all(|v| v.is_finite() && v > 0.0)
+        || width < 2.0 * min_hit || height < min_hit
+    {
+        return None;
+    }
+    let gutter = (8.0 * unit).clamp(4.0, 24.0);
+    let room_w = width - 2.0 * gutter.min((width - 2.0 * min_hit) * 0.5);
+    let room_h = height - 2.0 * gutter.min((height - min_hit) * 0.5);
+    let desired_w = menu.width() * unit;
+    let card_w = desired_w.max(3.0 * min_hit).min(room_w);
+    let font_size = (30.0 * unit).max(16.0) * f32::from(text_pct.clamp(100, 150)) / 100.0;
+    if !font_size.is_finite() {
+        return None;
+    }
+    Some(PickerMetrics {
+        width: card_w,
+        max_height: room_h.max(min_hit),
+        font_size,
+        padding: (28.0 * unit).clamp(8.0, card_w * 0.12),
+        compact: card_w < desired_w || room_h < 300.0 * unit,
+    })
+}
+
+/// One row can wrap, but never be taller than the scroll viewport. Its text
+/// budget is chosen before measuring so the option can always be revealed.
+pub(super) fn picker_row_height(
+    natural: f32, label: f32, padding: f32, min_hit: f32, viewport: f32,
+) -> f32 {
+    natural.max(label + 2.0 * padding).max(min_hit).min(viewport)
+}
+
 /// Two rear-paddle pairs in physical order, in the available binding pane.
 /// Returns (left, width, optional gear-left) relative to the row, in UI points.
 pub(crate) fn gap4_paddle_span(width: f32, u: f32, slot: usize) -> Option<(f32, f32, Option<f32>)> {
@@ -48,6 +94,29 @@ pub(crate) fn scroll(last: Option<(usize, f32)>, index: usize, a: f32, b: f32, v
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w07_picker_compact_metrics_keep_text_size_and_hit_floor() {
+        let target = 44.0;
+        for menu in [Menu::Gyro, Menu::Proton, Menu::Language, Menu::Resolution] {
+            for (w, h, u) in [(1920.0, 1080.0, 1.0), (1352.0, 760.0, 1.0 / 1.42), (255.0, 172.0, 0.9)] {
+                let regular = picker_metrics(menu, w, h, u, 100, target).unwrap();
+                let medium = picker_metrics(menu, w, h, u, 125, target).unwrap();
+                let large = picker_metrics(menu, w, h, u, 150, target).unwrap();
+                assert!((medium.font_size - regular.font_size * 1.25).abs() < 0.001);
+                assert!(large.width <= w && large.max_height <= h);
+                assert_eq!(large.width, regular.width);
+                assert!((large.font_size - regular.font_size * 1.5).abs() < 0.001);
+                assert!(large.width - 2.0 * large.padding >= target);
+                assert!(picker_row_height(menu.height(0, 5) * u, large.font_size * 2.0, 7.0, target, large.max_height) >= target);
+                assert!(picker_row_height(30.0, 600.0, 7.0, target, large.max_height) <= large.max_height);
+            }
+        }
+        assert!(picker_metrics(Menu::Language, 255.0, 172.0, 0.9, 150, target).unwrap().compact);
+        assert!(picker_metrics(Menu::Language, 87.0, 200.0, 1.0, 150, target).is_none());
+        assert!(picker_metrics(Menu::Language, 300.0, 43.0, 1.0, 100, target).is_none());
+        assert!(picker_metrics(Menu::Language, f32::NAN, 200.0, 1.0, 100, target).is_none());
+    }
+
     #[test]
     fn w195_gap4_sheet_width_rows_and_paired_control_clearance() {
         assert_eq!(Menu::Language.width(),728.0);
