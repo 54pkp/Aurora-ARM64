@@ -4177,6 +4177,53 @@ fn draw(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Optio
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn assert_system_readouts(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, now: f64) {
+    assert_eq!(bp.settings.section, SYSTEM);
+    let steam = current_active_skin(ctx, &mut bp.settings).is_steam_game_mode();
+    assert_eq!(steam, bp.is_steam_skin());
+    let mut actions = Vec::new();
+    let mut frame = Frame { app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+        view: ctx.content_rect(), pad: 24.0, now, x: false, y: false, lt: false, rt: false,
+        lb: false, rb: false, start: false, stick_scroll: 0.0 };
+    let rows = SettingsPageLayout::rows(bp, &mut frame, ctx, steam, false);
+    let readouts = |wanted: &str| rows.iter().filter_map(|row| match row {
+        Row::Info { label, value } if label == wanted => Some(value.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(readouts(t!("Aurora version")), [env!("CARGO_PKG_VERSION")]);
+    let npu = readouts(t!("NPU power status (read-only)"));
+    if steam {
+        assert!(npu.is_empty(), "the compact launcher does not expose the diagnostic NPU row");
+    } else {
+        let hw = &bp.settings.hw_probe.as_ref().expect("offline hardware snapshot").1;
+        assert!(hw.npu.is_read_only() && !hw.npu.writable());
+        assert_eq!(npu, [hw.npu.format_summary(hardware_info::DisplayLocale::current()).as_str()]);
+    }
+    assert!(actions.is_empty());
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn reach_steam_system_version(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, now: &mut f64) -> Id {
+    assert_eq!(bp.settings.section, SYSTEM);
+    assert!(bp.is_steam_skin() && !bp.in_game());
+    let language = Id::unique(("bp-set-row", SYSTEM, "gen-lang"));
+    assert_eq!(bp.settings.root_row_ids.first(), Some(&language));
+    assert_eq!(bp.focus.current, Some(language), "Right must enter the real first control");
+    let version = Id::unique(("bp-status", SYSTEM, t!("Aurora version")));
+    let ids = &bp.settings.root_row_ids;
+    assert_eq!(ids.iter().filter(|&&id| id == version).count(), 1, "unique read-only build row");
+    let count = ids.len();
+    let mut down = 0;
+    while down < count && bp.focus.current != Some(version) {
+        draw(ctx, app, bp, Some(Dir::Down), now);
+        down += 1;
+    }
+    assert!(down > 0 && bp.focus.current == Some(version), "D-pad must reach the rendered build row");
+    assert_system_readouts(ctx, app, bp, *now);
+    version
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn check_readouts(ctx: &egui::Context) {
     use hardware_info::{BatteryHealthTelemetry, DisplayLocale, OdinSystemSummary, ReadOnlyNpuSummary};
     i18n::set_language(i18n::Lang::SimplifiedChinese);
@@ -4247,22 +4294,14 @@ pub(super) fn run_root_controller_multiframe(registered_module: &str) {
     assert_eq!(bp.focus.current, Some(rail));
     draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
     assert_eq!(bp.focus.current, bp.settings.root_row_ids.first().copied());
-    let npu = Id::unique(("bp-status", SYSTEM, t!("NPU power status (read-only)")));
-    assert!(bp.settings.root_row_ids.contains(&npu), "real read-only System row must be registered");
-    let mut down = 0;
-    for _ in 0..bp.settings.root_row_ids.len() + 2 {
-        if bp.focus.current == Some(npu) { break; }
-        draw(&ctx, &mut app, &mut bp, Some(Dir::Down), &mut now);
-        down += 1;
-    }
-    assert!(down > 0 && bp.focus.current == Some(npu), "D-pad must reach the rendered bottom NPU row");
+    reach_steam_system_version(&ctx, &mut app, &mut bp, &mut now);
     bp.settings.root_row_ids.clear(); // a stale row cache must not trap the live focus
     draw(&ctx, &mut app, &mut bp, Some(Dir::Left), &mut now);
     assert_eq!(bp.focus.current, Some(rail));
     assert_eq!(bp.settings.last_row_index, None);
     draw(&ctx, &mut app, &mut bp, Some(Dir::Down), &mut now);
-    assert_ne!(bp.settings.section, SYSTEM);
-    assert_eq!(bp.focus.current, Some(nav_id(bp.settings.section)), "Down must stay in the rail");
+    assert_eq!(bp.settings.section, INTERNET);
+    assert_eq!(bp.focus.current, Some(nav_id(INTERNET)), "Down must stay in the real launcher rail");
     draw(&ctx, &mut app, &mut bp, Some(Dir::Up), &mut now);
     assert_eq!(bp.focus.current, Some(rail));
 
@@ -4453,28 +4492,28 @@ fn settings_slim_zero_focus_loss_on_skin_switch_and_section_reentry() {
         bp.open_settings_at(SYSTEM, now);
         draw(ctx, app, &mut bp, None, &mut now);
         draw(ctx, app, &mut bp, Some(Dir::Right), &mut now);
-        let npu = Id::unique(("bp-status", SYSTEM, t!("NPU power status (read-only)")));
-        let count = bp.settings.root_row_ids.len();
-        for _ in 0..=count {
-            if bp.focus.current == Some(npu) { break; }
-            draw(ctx, app, &mut bp, Some(Dir::Down), &mut now);
-        }
-        assert_eq!(bp.focus.current, Some(npu));
+        let version = reach_steam_system_version(ctx, app, &mut bp, &mut now);
+        // The full diagnostics page may request a clock probe: keep it pending, never run it.
+        let (_clock_sender, clock_receiver) = std::sync::mpsc::channel();
+        bp.settings.clock_rx = Some(clock_receiver);
         for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
-            bp.skin.set_skin(skin);
+            apply_live_skin_with_path(ctx, &mut bp.settings, skin, None);
             bp.sync_skin_with_ctx(ctx);
             draw(ctx, app, &mut bp, None, &mut now);
-            assert_eq!(bp.focus.current, Some(npu), "both skins must keep the same real status row");
+            assert_eq!(current_active_skin(ctx, &mut bp.settings), skin);
+            assert_eq!(bp.focus.current, Some(version), "both skins must keep the same real status row");
+            assert_system_readouts(ctx, app, &mut bp, now);
         }
         draw(ctx, app, &mut bp, Some(Dir::Left), &mut now);
         assert_eq!(bp.focus.current, Some(nav_id(SYSTEM)));
         draw(ctx, app, &mut bp, Some(Dir::Down), &mut now);
-        assert_ne!(bp.settings.section, SYSTEM);
-        assert_eq!(bp.focus.current, Some(nav_id(bp.settings.section)));
+        assert_eq!(bp.settings.section, INTERNET);
+        assert_eq!(bp.focus.current, Some(nav_id(INTERNET)));
         draw(ctx, app, &mut bp, Some(Dir::Up), &mut now);
+        assert_eq!(bp.settings.section, SYSTEM);
         assert_eq!(bp.focus.current, Some(nav_id(SYSTEM)));
         draw(ctx, app, &mut bp, Some(Dir::Right), &mut now);
-        assert!(!bp.settings.root_row_ids.is_empty());
+        assert_eq!(bp.settings.root_row_ids.first(), Some(&Id::unique(("bp-set-row", SYSTEM, "gen-lang"))));
         assert_eq!(bp.focus.current, bp.settings.root_row_ids.first().copied());
     });
 }
