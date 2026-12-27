@@ -70,8 +70,8 @@ jobs:
             find . -type d -printf 'D %p\n' | sort
           )
 
-          curl -fsSL --retry 3 --proto "=https" --proto-redir "=https" -w "HTTP %{response_code} type=%{content_type} bytes=%{size_download} redirects=%{num_redirects}\n" \
-            'https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.20.2/wlroots-0.20.2.tar.gz' -o wlr.tar.gz
+          # Original pinned upstream archive, vendored byte-for-byte for this Lab only.
+          cp -- "$repo/packaging/odin3/experiments/vendor/wlroots-0.20.2.tar.gz" wlr.tar.gz
           sha256sum wlr.tar.gz
           echo "$WLR_SHA  wlr.tar.gz" | sha256sum -c -
           tar -xzf wlr.tar.gz
