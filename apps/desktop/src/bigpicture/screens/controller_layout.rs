@@ -241,6 +241,7 @@ impl VirtualMenuConfig {
 #[serde(default)]
 struct GameControllerConfig {
     active_action_set: usize,
+    extended_buttons_enabled: bool,
     gyro_behavior: GyroBehaviorMode,
     stick_deadzone_pct: u8,
     trigger_curve: TriggerCurvePreset,
@@ -254,6 +255,7 @@ impl Default for GameControllerConfig {
     fn default() -> Self {
         Self {
             active_action_set: 0,
+            extended_buttons_enabled: true,
             gyro_behavior: GyroBehaviorMode::Off,
             stick_deadzone_pct: 10,
             trigger_curve: TriggerCurvePreset::Linear,
@@ -3099,7 +3101,7 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
         cfg.back_paddles.l4.as_str(), cfg.back_paddles.r4.as_str(), cfg.back_paddles.l5.as_str(),
         cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str()),
     ].map(|binding| preset_action_label(binding).to_owned());
-    ControllerQuickSummary { rear_bindings, gyro_mode: cfg.gyro_behavior.label(),
+    ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: cfg.gyro_behavior.label(),
         action_sets: ACTION_SET_NAMES.map(preset_action_label), active_action_set: cfg.active_action_set,
     }
 }
@@ -3109,7 +3111,7 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
 const OVERVIEW_PADDLE_ACTIONS: [&str; 7] = ["Unbound", "A", "B", "X", "Y", "L3", "R3"];
 
 #[derive(Clone, Copy)]
-enum OverviewEdit { ActionSet(usize), Paddle(usize, usize) }
+enum OverviewEdit { ActionSet(usize), Paddle(usize, usize), ToggleExtendedButtons(bool) }
 
 fn save_overview_choice(
     store: &mut GameControllerConfigStore, id: AppId, edit: OverviewEdit,
@@ -3120,7 +3122,9 @@ fn save_overview_choice(
     let mut cfg = old.clone();
     match edit {
         OverviewEdit::ActionSet(index) if index < ACTION_SET_NAMES.len() => cfg.active_action_set = index,
-        OverviewEdit::Paddle(slot, index) if slot < 3 && index < OVERVIEW_PADDLE_ACTIONS.len() => {
+        OverviewEdit::ToggleExtendedButtons(expected) if cfg.extended_buttons_enabled == expected =>
+            cfg.extended_buttons_enabled = !expected,
+        OverviewEdit::Paddle(slot, index) if cfg.extended_buttons_enabled && slot < 3 && index < OVERVIEW_PADDLE_ACTIONS.len() => {
             let binding = match slot {
                 0 => &mut cfg.back_paddles.l4,
                 1 => &mut cfg.back_paddles.r4,
@@ -3160,17 +3164,32 @@ pub(super) fn overview_control(
         f.actions.push(extensions::Action::Toast(t!("Game is busy").into()));
         return;
     }
-    if let Action::SelectActionSet(i) = action {
-        let save = || update_overview_choice(id, OverviewEdit::ActionSet(i));
+    let edit = match action {
+        Action::SelectActionSet(i) => Some(OverviewEdit::ActionSet(i)),
+        Action::ToggleExtendedButtons(expected) => Some(OverviewEdit::ToggleExtendedButtons(expected)),
+        _ => None,
+    };
+    if let Some(edit) = edit {
+        let save = || update_overview_choice(id, edit);
         let ok = match (input.as_ref(), wake) {
             (Some(source), Some(stamp)) => source.if_current(stamp, save).unwrap_or(false),
             (None, None) => save(),
             _ => false,
         };
-        if !ok { f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into())); }
+        if !ok {
+            f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
+        } else if matches!(edit, OverviewEdit::ToggleExtendedButtons(_)) {
+            f.actions.push(extensions::Action::Toast(t!("Saved. Applies the next time this game starts.").into()));
+        }
+        if matches!(edit, OverviewEdit::ToggleExtendedButtons(_)) {
+            bp.focus.current = Some(controller::overview_extended_buttons_id(id));
+            bp.preferred = bp.focus.current;
+            bp.focus.moved = true;
+        }
         ui.ctx().request_repaint();
         return;
     }
+    if matches!(action, Action::OpenPaddle(..)) && !controller_config(id).extended_buttons_enabled { return; }
     let (view, opener, r5) = match action {
         Action::OpenOverviewHelp => (View::OverviewHelp, controller::overview_help_id(id), false),
         Action::OpenOverviewGyro => (View::OverviewGyro, controller::overview_gyro_id(id), false),
@@ -3211,7 +3230,13 @@ fn restore_template_focus(bp: &mut BigPicture, card: Id) {
 pub(super) fn prepare_overview_return(bp: &mut BigPicture, ui: &Ui, id: AppId) {
     use super::super::steam_ui::controller::choose_layout_id;
     if interactive(bp, ui) && std::mem::take(&mut bp.settings.layout.return_to_entry) {
-        let opener = bp.settings.layout.overview_opener.take().unwrap_or_else(|| choose_layout_id(id));
+        let mut opener = bp.settings.layout.overview_opener.take().unwrap_or_else(|| choose_layout_id(id));
+        use super::super::steam_ui::controller::{overview_paddle_id, overview_extended_buttons_id};
+        if !controller_config(id).extended_buttons_enabled
+            && (0..4).any(|slot| [false,true].into_iter().any(|gear| opener == overview_paddle_id(id,slot,gear)))
+        {
+            opener = overview_extended_buttons_id(id);
+        }
         bp.focus.current = None;
         bp.focus.moved = true;
         bp.preferred = Some(opener);
@@ -4816,6 +4841,38 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rear15_legacy_default_true_reopen_and_rollback_keep_all_game_bindings() {
+        let mut store: GameControllerConfigStore = serde_json::from_str(
+            r#"{"games":{"42":{"back_paddles":{"l4":"X","r4":"Y","l5":"B","r5":"A"}}}}"#).unwrap();
+        let mut cfg = store.get(42);
+        assert!(cfg.extended_buttons_enabled);
+        let mut program = r5_effective(&cfg);
+        R5Edit::Sub(R5Button::X).apply(&mut program);
+        cfg.r5_program = Some(program);
+        cfg.gyro_behavior = GyroBehaviorMode::AsMouse;
+        assert!(store.set(42, cfg.clone()));
+        assert!(store.set(43, GameControllerConfig::default()));
+        let other = store.get(43);
+        assert!(!save_overview_choice(&mut store,42,OverviewEdit::ToggleExtendedButtons(true), |_| Err(std::io::Error::other("fixture"))));
+        assert_eq!(store.get(42),cfg);
+        assert!(!save_overview_choice(&mut store,0,OverviewEdit::ToggleExtendedButtons(true), |_| panic!("invalid game")));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game_controller_config.json");
+        assert!(save_overview_choice(&mut store,42,OverviewEdit::ToggleExtendedButtons(true), |s| save_controller_config_to_path(&path,s)));
+        let mut reopened = load_controller_config_from_path(&path);
+        let mut disabled = cfg.clone();
+        disabled.extended_buttons_enabled = false;
+        assert_eq!(reopened.get(42),disabled);
+        assert_eq!(reopened.get(43), other);
+        assert!(!save_overview_choice(&mut reopened,42,OverviewEdit::Paddle(0,0), |_| panic!("disabled")));
+        assert!(!save_overview_choice(&mut reopened,42,OverviewEdit::ToggleExtendedButtons(true), |_| panic!("stale intent")));
+        assert!(save_overview_choice(&mut reopened,42,OverviewEdit::ToggleExtendedButtons(false), |s| save_controller_config_to_path(&path,s)));
+        let again = load_controller_config_from_path(&path);
+        assert_eq!(again.get(42),cfg);
+        assert_eq!(again.get(43),other);
+    }
+
     #[test]
     fn ui_w06_quick_binding_and_action_set_persist_only_the_exact_app_and_slot() {
         let mut store = GameControllerConfigStore::default();

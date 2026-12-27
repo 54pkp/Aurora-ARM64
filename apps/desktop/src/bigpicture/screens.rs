@@ -7007,7 +7007,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             controller_layout::overview_control(bp, ui, f, id, Intent::OpenOverviewGyro);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        Some(intent @ (Intent::OpenOverviewHelp | Intent::SelectActionSet(_) | Intent::OpenPaddle(..))) if can_edit => {
+        Some(intent @ (Intent::OpenOverviewHelp | Intent::SelectActionSet(_) | Intent::ToggleExtendedButtons(_) | Intent::OpenPaddle(..))) if can_edit => {
             controller_layout::overview_control(bp, ui, f, id, intent);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
