@@ -4427,7 +4427,8 @@ mod categories {
             out.push(info(if mode == RecordingMode::Off { t!("Background recording is off") } else { t!("Recording status") },
                 format!("{status}\n{}",t!("Existing recordings remain on this device."))));
             out.push(info(t!("Current total usage"), usage_text));
-            let lease = ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(super::recording_settings_visit_id(ctx)))
+            let visit_key = super::recording_settings_visit_id(ctx);
+            let lease = ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(visit_key))
                 .map_or_else(super::next_recording_lease, |visit| visit.lease);
             let button = |kind: super::RecordingSettingsButton,label:&str,reason:Option<&str>,action:Act| Row::Button {
                 key: if reason.is_some() {format!("{}.disabled", kind.scoped_key(lease))} else {kind.scoped_key(lease)},
@@ -4512,8 +4513,9 @@ mod categories {
         }
 
         fn recording_navigation_current(bp: &BigPicture, ctx: &egui::Context, lease: u64) -> bool {
+            let visit_key = super::recording_settings_visit_id(ctx);
             bp.page() == Page::Settings && bp.settings.section == GAME_RECORDING && !ctx.will_discard()
-                && ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(super::recording_settings_visit_id(ctx)))
+                && ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(visit_key))
                     .is_some_and(|visit| visit.lease == lease && visit.frame == ctx.cumulative_frame_nr()
                         && visit.page_epoch == bp.page_focus_epoch)
         }
