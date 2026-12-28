@@ -8,6 +8,8 @@ use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::{Duration, Instant};
+use crate::odin_sway::game_scaling;
+use client::perf_profile::{NativePerfContext, NativePerfFeedback, NativePerfPhase, NativePerfTicket, ScalingMode};
 mod bridge;
 use bridge::CaptureEpoch;
 use quick_access::chord_bridge::{ChordDebouncer, ChordTrigger};
@@ -201,6 +203,18 @@ pub(super) struct GameMenu {
     managed_hud_owner: Option<(u64, u64, u32, u64)>,
     managed_probe_failed: bool,
     gyro_observer: bool,
+    game_scaling: game_scaling::Controller,
+    native_scaling_context: Option<(u64, u64, u32, u64)>,
+    native_scaling_drawer: Option<(u64, Context)>,
+    native_scaling_intent: Option<ScalingMode>,
+    native_scaling_root_selection: Option<ScalingMode>,
+    native_scaling_profile_started: bool,
+    native_scaling_profile:
+        Option<mpsc::Receiver<Option<client::perf_profile::PerformanceProfile>>>,
+    native_scaling_canonical: Option<client::perf_profile::PerformanceProfile>,
+    native_render_selected: Option<client::perf_profile::PerformanceProfile>,
+    native_render_root_selection: Option<(bool, client::perf_profile::FpsLimit)>,
+    native_scaling_last: Option<game_scaling::Status>,
     warm: Option<WarmLayer>,
     retry: BridgeRetry,
     // InputPlumber and the authenticated compositor can report the same edge.
@@ -239,6 +253,199 @@ impl GameMenu {
     pub(super) fn managed_game_hud_context(&self)->Option<(u64,bool)> {
         self.managed_hud_context
     }
+    /// Validated compositor geometry for the current native scaling scope.
+    pub(super) fn managed_game_scaling_status(&self, scope: game_scaling::Scope) -> game_scaling::Status {
+        self.game_scaling.status(scope)
+    }
+
+    fn fence_managed_game_scaling(&mut self, ctx: &Context) {
+        crate::overlay::sync_managed_render(ctx, None);
+        self.game_scaling.revoke();
+        self.native_render_selected = None;
+        self.native_render_root_selection = None;
+        let panel = self.native_scaling_drawer.take();
+        if let Some((owner, _, app, playing_revision)) = self.native_scaling_context.take() {
+            let context = NativePerfContext { owner, app, playing_revision };
+            super::quick_access::perf_profile::publish_native_scaling(ctx, context, None);
+            if let Some((_, panel)) = panel {
+                super::quick_access::perf_profile::publish_native_scaling(&panel, context, None);
+            }
+        }
+        self.native_scaling_intent = None;
+        self.native_scaling_root_selection = None;
+        self.native_scaling_profile_started = false;
+        self.native_scaling_profile = None;
+        self.native_scaling_canonical = None;
+        self.native_scaling_last = None;
+    }
+
+    fn sync_managed_game_scaling(
+        &mut self, ctx: &Context, rt: &tokio::runtime::Runtime, owned: Option<(u64, u64, u32, u64)>,
+    ) {
+        use super::quick_access::perf_profile::{native_perf_selection, publish_native_scaling};
+        use client::perf_profile::{LoadStatus, default_profiles_path, load_from_path};
+        let Some((owner, login, app, playing_revision)) = owned else {
+            self.fence_managed_game_scaling(ctx);
+            return;
+        };
+        let Some(scope) = game_scaling::Scope::new(owner, login, app, playing_revision) else {
+            self.fence_managed_game_scaling(ctx);
+            return;
+        };
+        let key = (owner, login, app, playing_revision);
+        let context = NativePerfContext { owner, app, playing_revision };
+        if self.native_scaling_context != Some(key) {
+            self.fence_managed_game_scaling(ctx);
+            self.native_scaling_context = Some(key);
+        }
+
+        // The native drawer owns a different egui Context. Capture only its
+        // same-launch intent; retire its receipt on a drawer replacement.
+        let panel = self.drawer.as_ref().filter(|d| d.mapped && !d.closing)
+            .and_then(|d| d.runtime.as_ref().map(|rt| (d.native_instance, rt.ctx.clone())));
+        let changed_panel = panel.as_ref().map(|(id, _)| *id)
+            != self.native_scaling_drawer.as_ref().map(|(id, _)| *id);
+        let departing_intent = if changed_panel {
+            let previous = self.native_scaling_drawer.take().and_then(|(_, old)| {
+                let saved = native_perf_selection(&old, context);
+                publish_native_scaling(&old, context, None);
+                saved
+            });
+            self.native_scaling_drawer = panel;
+            previous
+        } else {
+            None
+        };
+        let panel_profile = self
+            .native_scaling_drawer
+            .as_ref()
+            .and_then(|(_, panel)| native_perf_selection(panel, context));
+        let root_profile = native_perf_selection(ctx, context);
+        let from_panel = panel_profile.as_ref().map(|p| p.scaling_mode);
+        let from_launcher = root_profile.as_ref().map(|p| p.scaling_mode);
+        let new_root = from_launcher.filter(|mode| self.native_scaling_root_selection != Some(*mode));
+        self.native_scaling_root_selection = from_launcher;
+        let chosen = from_panel
+            .or(departing_intent.as_ref().map(|p| p.scaling_mode))
+            .or(new_root)
+            .or(self.native_scaling_intent)
+            .or(from_launcher);
+        let selection = root_profile
+            .as_ref()
+            .map(|p| (p.half_rate_shading, p.fps_limit));
+        let changed_root = selection != self.native_render_root_selection;
+        self.native_render_root_selection = selection;
+        // Full profile selection, not a projection that loses independent VRS
+        // and FPS intent when scaling controls or the drawer change.
+        self.native_render_selected = panel_profile
+            .or(departing_intent)
+            .or_else(|| changed_root.then(|| root_profile.clone()).flatten())
+            .or(self.native_render_selected.take())
+            .or(root_profile);
+        if self.native_render_selected.is_none() && !self.native_scaling_profile_started {
+            self.native_scaling_profile_started = true;
+            let (send, recv) = mpsc::sync_channel(1);
+            self.native_scaling_profile = Some(recv);
+            let wake = ctx.clone();
+            let _ = rt.spawn_blocking(move || {
+                // Canonical launch policy is only intent. Never use
+                // an unread/corrupt snapshot or an environment hint as proof.
+                let (store, status) = load_from_path(&default_profiles_path());
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let saved = client::launch::odin_display::saved_scaling_for_managed_launch(app);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let saved = None;
+                let profile = (!matches!(status, LoadStatus::CorruptFallback))
+                    .then(|| store.launch_profile(Some(app), saved));
+                let _ = send.try_send(profile);
+                wake.request_repaint();
+            });
+        }
+        if let Some(recv) = &self.native_scaling_profile {
+            match recv.try_recv() {
+                Ok(value) => {
+                    self.native_scaling_canonical = value;
+                    self.native_scaling_profile = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.native_scaling_profile = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // The read-only native foreground observation is active even before a
+        // scale preference resolves. The render owner does not depend on an
+        // Apply/result for scaling. No stale cached geometry on failed proof.
+        self.game_scaling
+            .sync_foreground(Some(scope), Instant::now());
+        let profile = self
+            .native_render_selected
+            .as_ref()
+            .or(self.native_scaling_canonical.as_ref());
+        let selected = chosen.or(self
+            .native_scaling_canonical
+            .as_ref()
+            .map(|p| p.scaling_mode));
+        let scale_change =
+            selected.is_some_and(|mode| self.native_scaling_intent.is_some_and(|old| old != mode));
+        let intent = if scale_change {
+            // Existing scaling lifecycle retires its exclusive compositor
+            // object on a new selection. Withdraw until new Ready is sealed.
+            None
+        } else {
+            profile.and_then(|profile| self.game_scaling.managed_render_intent(scope, profile))
+        };
+        crate::overlay::sync_managed_render(ctx, intent);
+        let Some(selected) = selected else { return; };
+        if self.native_scaling_intent.replace(selected).is_some_and(|old| old != selected) {
+            // Do not reuse a reply from A when selection changes A->B->A
+            // before the outstanding request has actually received a result.
+            self.game_scaling.revoke();
+            self.native_scaling_last = None;
+            publish_native_scaling(ctx, context, None);
+            if let Some((_, panel)) = &self.native_scaling_drawer {
+                publish_native_scaling(panel, context, None);
+            }
+        }
+        let desired = match selected {
+            ScalingMode::Auto => game_scaling::Mode::Auto,
+            ScalingMode::Integer => game_scaling::Mode::Integer,
+            ScalingMode::Fit => game_scaling::Mode::Fit,
+            ScalingMode::Stretch => game_scaling::Mode::Stretch,
+            ScalingMode::Fill => game_scaling::Mode::Fill,
+        };
+        self.game_scaling.sync_foreground(Some(scope), Instant::now());
+        if matches!(self.managed_game_scaling_status(scope), game_scaling::Status::Ready(_)) {
+            let _ = self.game_scaling.request(scope, desired);
+        }
+        let status = self.managed_game_scaling_status(scope);
+        let receipt = match status {
+            game_scaling::Status::Ready(ticket) => Some((ticket, NativePerfPhase::Ready)),
+            game_scaling::Status::Pending { ticket, mode } if mode == desired =>
+                Some((ticket, NativePerfPhase::Pending)),
+            game_scaling::Status::Applied(r) if r.mode == desired && r.commit != 0 =>
+                Some((r.ticket, NativePerfPhase::Applied { sequence: u64::from(r.commit) })),
+            // A lock-busy/checking snapshot is not a revoke and must not
+            // retire the current request just before its lawful receipt arrives.
+            game_scaling::Status::Checking => return,
+            _ => None,
+        };
+        let feedback = receipt.map(|(t, phase)| NativePerfFeedback {
+            ticket: NativePerfTicket { context, connection_generation: t.connection_generation,
+                output_generation: u64::from(t.output_generation),
+                resource_generation: u64::from(t.resource_generation),
+                request_id: u64::from(t.seq) },
+            desired: selected,
+            phase,
+        });
+        publish_native_scaling(ctx, context, feedback);
+        if let Some((_, panel)) = &self.native_scaling_drawer {
+            let accepted = publish_native_scaling(panel, context, feedback);
+            if accepted && (changed_panel || self.native_scaling_last != Some(status)) {
+                panel.request_repaint();
+            }
+        }
+        self.native_scaling_last = Some(status);
+    }
+
     pub(super) fn has_unbridged_drawer(&self) -> bool {
         self.drawer.as_ref().is_some_and(|d| d.accepts_unbridged_pad(self.controller.is_some()))
     }
@@ -370,6 +577,7 @@ impl GameMenu {
     }
 
     pub(super) fn close_for_account_change(&mut self) {
+        self.game_scaling.revoke();
         self.clear_recovery();
         self.overlay_debounce = ChordDebouncer::default();
         self.handoff_login.retire();
@@ -394,6 +602,7 @@ impl GameMenu {
     }
 
     pub(super) fn invalidate_input(&mut self, preparing: bool) {
+        self.game_scaling.revoke();
         self.clear_recovery();
         self.overlay_debounce = ChordDebouncer::default();
         self.paused = preparing;
@@ -2585,6 +2794,24 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let observed=app.bigpicture.odin.managed_game_hud_context();
     let foreground=owned.zip(observed).map(|((_,_,id,revision),(output,_))|(id,revision,output));
     super::sync_managed_game_hud(app,main,foreground,observed.is_some_and(|(_,permit)|permit));
+    // This only proposes an owner/launch. The private scaler must prove live
+    // native foreground/target independently of gyro and passive HUD output.
+    // A visible QAM is not itself an input grant or a bare-game requirement.
+    // It supplies intent while the scaler server independently rechecks the
+    // actual game foreground at observe, request, and geometry commit.
+    let scaling_candidate = odin_session_active() && !app.demo && !app.exiting
+        && app.bigpicture.active && app.state.online() && !app.bigpicture.odin.paused
+        && !app.bigpicture.osk_open() && !app.bigpicture.pin_modal_open()
+        && !app.recording_private_surface() && !app.overlay.recording_covers_game()
+        && !app.resume.as_ref().is_some_and(|m| m.has_pending())
+        && app.bigpicture.odin.drawer.as_ref().is_none_or(|d| d.editor.is_none()
+            && !d.sheet.osk_open() && !d.sheet.pin_modal_open());
+    let scaling_game = game.filter(|id| scaling_candidate && app.bigpicture.playback == Playback::Steam(*id))
+        .map(|id| (owner, login_epoch, id, playing_revision));
+    app.bigpicture.odin.sync_managed_game_scaling(main, &app._rt, scaling_game);
+    if scaling_game.is_some() {
+        crate::ingame::wake(main, Duration::from_millis(25));
+    }
     // Requested native level is resolved from C10/C08's actual read-only
     // ProfileStore even before the output surface maps. Only a known, visible
     // level and a live socket permit a bounded transparent output probe.

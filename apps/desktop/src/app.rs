@@ -2687,6 +2687,8 @@ impl SteamApp {
             let prior_play_revision = self.state.playing_revision;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let prior_playing = self.state.playing;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let prior_launch_epoch = self.state.launch_epoch;
             if matches!(&e, Event::GameLaunching { .. }) {
                 self.overlay.forget_ended_screenshot_launch();
             }
@@ -2707,7 +2709,24 @@ impl SteamApp {
             let voice_before=(self.state.voice_session_scope,self.state.voice_call_scope,
                 self.state.voice_settings.push_to_talk,self.state.voice_settings.push_to_talk_key.clone(),
                 self.state.voice.call.as_ref().map(|c|(c.phase,c.muted,c.mic_problem.is_some())));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let confirmed_render_start = match &e {
+                Event::GameStarted { app_id } => {
+                    window_start == crate::launch_popup::StartReceipt::VerifiedGameWindow
+                        || self.state.launch_scope.as_ref().is_some_and(|scope| {
+                            scope.phase == client::LaunchPhase::Spawn && scope.app_id == *app_id && scope.owner == prev_steam_id
+                                && scope.login_epoch == prior_launch_epoch
+                                && self.state.matches_applied_launch_outcome(scope, &client::LaunchOutcome::Started)
+                        })
+                }
+                _ => false,
+            };
             self.state.apply(&e);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            client::launch::observe_managed_render_launch(
+                (prev_steam_id, prior_launch_epoch, prior_playing, prior_play_revision),
+                &self.state, &e, confirmed_render_start, resumed_play,
+            );
             // Even an account/reconnect round-trip within one event-drain
             // invalidates a queued or accepted request from an older epoch.
             if prev_steam_id != self.state.steam_id || prior_play_revision != self.state.playing_revision
@@ -2770,6 +2789,14 @@ impl SteamApp {
             }
             if prior_play_revision != self.state.playing_revision || prev_steam_id != self.state.steam_id {
                 if !self.demo { crate::bigpicture::revoke_recording_ui(self); }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let render_scope_changed = prior_launch_epoch != self.state.launch_epoch
+                || resumed_play || matches!(&e, Event::Link(_) | Event::ConnectionError { .. }
+                    | Event::LoginFailed(_) | Event::LoginCancelled | Event::LoggedOut { .. });
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let render_scope_changed = false;
+            if render_scope_changed || prior_play_revision != self.state.playing_revision || prev_steam_id != self.state.steam_id {
                 self.client.observe_playing_revision(self.state.steam_id, self.state.playing_revision);
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

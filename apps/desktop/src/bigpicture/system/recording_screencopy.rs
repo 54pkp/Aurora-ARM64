@@ -45,7 +45,10 @@ pub(super) fn probe_encoder(path: &Path) -> Option<VideoEncoder> {
     encoders(path)?.into_iter().next()
 }
 pub(super) fn probe_software_encoder(path:&Path)->Option<VideoEncoder>{
-    encoders(path)?.into_iter().find(|e|*e!=VideoEncoder::V4l2)
+    software_replay_candidate(encoders(path)?)
+}
+fn software_replay_candidate(candidates: impl IntoIterator<Item = VideoEncoder>) -> Option<VideoEncoder> {
+    candidates.into_iter().find(|e| *e != VideoEncoder::V4l2)
 }
 fn finish_child(child: &mut Child, wait: Duration) -> bool {
     drop(child.stdin.take());
@@ -200,73 +203,288 @@ fn input_current(game:&GameStream,grant:&CaptureGrant,stop:&AtomicBool,pts:u64)-
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct VerifiedCodec { encode:VideoEncoder, hardware_decode:bool }
-fn target_roundtrip(path:&Path,spec:Spec,dir:&Path,grant:&CaptureGrant,stop:&AtomicBool,until:Instant)->Result<VerifiedCodec>{
-    let available=encoders(path).ok_or_else(||io::Error::other("FFmpeg video encoders unavailable"))?;
-    let attempt=|encoder:VideoEncoder, hard:bool|->Result<bool>{
-        check(stop,until)?;
-        if !grant.valid(){return Err(cancelled());}
-        let (w,h)=(spec.width.next_multiple_of(2),spec.height.next_multiple_of(2));
-        let bytes=spec.row()?.checked_mul(spec.height as usize).filter(|v|*v<=MAX_FRAME).ok_or(io::ErrorKind::InvalidData)?;
-        let _=(w,h);
-        let temp=tempfile::Builder::new().prefix(".codec-").tempdir_in(dir)?;
-        let output=temp.path().join("roundtrip.mkv");
-        let mut cmd=media_command(path);
-        cmd.args(["-hide_banner","-v","error","-xerror","-nostdin","-n","-copyts","-f","matroska",
-            "-i","pipe:0","-frames:v","3","-an","-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2",
-            "-c:v",encoder.name(),"-pix_fmt","yuv420p","-fps_mode","vfr","-enc_time_base","1:1000","-bf","0"]);
-        match encoder {
-            VideoEncoder::X264=>{cmd.args(["-preset","ultrafast"]);},
-            _=>{cmd.args(["-b:v","8000k"]);},
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VerifiedCodec {
+    encode: VideoEncoder,
+    hardware_decode: bool,
+}
+
+const PROBE_PTS_MS: [u64; 3] = [0, 37, 112];
+const MAX_PROBE_REPORT: u64 = 64 * 1024;
+
+fn video_encoding_args(encoder: VideoEncoder, quality: RecordingQuality) -> Vec<std::ffi::OsString> {
+    // Iris accepts linear NV12. Q08C is an opaque tiled format, not a variant
+    // of our BGRA snapshots or a raw NV12 frame. Use the same conversion and
+    // encoder options for preflight, manual capture, and the replay ring.
+    let (filter, pix_fmt) = if encoder == VideoEncoder::V4l2 {
+        ("pad=ceil(iw/2)*2:ceil(ih/2)*2,format=nv12", "nv12")
+    } else {
+        ("pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p", "yuv420p")
+    };
+    let mut args = Vec::new();
+    let mut add = |v: &[&str]| args.extend(v.iter().map(std::ffi::OsString::from));
+    add(&["-vf", filter, "-c:v", encoder.name(), "-pix_fmt", pix_fmt,
+        "-fps_mode", "vfr", "-enc_time_base", "1:1000", "-bf", "0"]);
+    match encoder {
+        VideoEncoder::X264 => add(&["-preset", "ultrafast", "-tune", "zerolatency", "-crf", quality.crf()]),
+        _ => add(&["-b:v", &format!("{}k", quality.bitrate_kbps())]),
+    }
+    args
+}
+
+struct ProbeGate<'a> {
+    stop: &'a AtomicBool,
+    allowed: &'a dyn Fn() -> bool,
+    until: Instant,
+}
+
+impl ProbeGate<'_> {
+    fn check(&self) -> Result<()> {
+        if self.stop.load(Ordering::Acquire) || !(self.allowed)() {
+            return Err(cancelled());
         }
-        let mut child=cmd.arg(&output).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-        let mut input=child.stdin.take().ok_or_else(||io::Error::other("codec probe input unavailable"))?;
-        let fd=input.as_raw_fd();
-        let sample=vec![128u8;bytes]; // bounded synthetic pixels; never game or desktop bytes
-        let written=set_nonblock(fd).and_then(|_|{
-            let mut send=|data:&[u8]|write_frame(data,data.len(),data.len(),stop,|b|input.write(b),||poll(fd,libc::POLLOUT).map(|_|()));
-            send(&packet_header(Some(spec))?)?;
-            for ms in [0,37,112] {check(stop,until)?;if !grant.valid(){return Err(cancelled());}
-                send(&packet_prefix(ms,bytes))?;send(&sample)?;
+        check(self.stop, self.until)
+    }
+
+    fn stage_deadline(&self) -> Instant {
+        (Instant::now() + TIMEOUT).min(self.until)
+    }
+}
+
+fn wait_probe_child(child: &mut Child, gate: &ProbeGate<'_>, deadline: Instant) -> Result<bool> {
+    drop(child.stdin.take());
+    loop {
+        if let Err(e) = gate.check() {
+            super::terminate_and_reap(child);
+            return Err(e);
+        }
+        if Instant::now() >= deadline {
+            super::terminate_and_reap(child);
+            return Ok(false);
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                gate.check()?;
+                return Ok(s.success());
+            }
+            Ok(None) => thread::sleep(TICK.min(deadline.saturating_duration_since(Instant::now()))),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                super::terminate_and_reap(child);
+                return Ok(false);
+            }
+        }
+    }
+}
+
+fn probe_report(cmd: &mut std::process::Command, gate: &ProbeGate<'_>) -> Result<Option<String>> {
+    gate.check()?;
+    let report = tempfile::tempfile()?;
+    let deadline = gate.stage_deadline();
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stderr(Stdio::null())
+        .stdout(report.try_clone()?).spawn() else {
+        gate.check()?;
+        return Ok(None);
+    };
+    if !wait_probe_child(&mut child, gate, deadline)? {
+        return Ok(None);
+    }
+    let size = report.metadata()?.len();
+    if size == 0 || size > MAX_PROBE_REPORT {
+        return Ok(None);
+    }
+    let mut bytes = vec![0; size as usize];
+    report.read_exact_at(&mut bytes, 0)?;
+    gate.check()?;
+    Ok(String::from_utf8(bytes).ok())
+}
+
+fn encode_probe(path: &Path, spec: Spec, quality: RecordingQuality, encoder: VideoEncoder,
+    output: &Path, grant: &CaptureGrant, gate: &ProbeGate<'_>) -> Result<bool> {
+    gate.check()?;
+    let size = spec.row()?.checked_mul(spec.height as usize)
+        .filter(|&n| n <= MAX_FRAME).ok_or(io::ErrorKind::InvalidData)?;
+    let header = packet_header(Some(spec))?;
+    let sample = vec![128u8; size]; // synthetic, never game or desktop pixels
+    let deadline = gate.stage_deadline();
+    let mut cmd = media_command(path);
+    cmd.args(["-hide_banner", "-v", "error", "-xerror", "-nostdin", "-n", "-copyts",
+        "-protocol_whitelist", "pipe", "-f", "matroska", "-i", "pipe:0", "-map", "0:v:0",
+        "-frames:v", "3", "-an"]);
+    cmd.args(video_encoding_args(encoder, quality)).args(["-f", "matroska"]).arg(output);
+    gate.check()?;
+    let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        gate.check()?;
+        return Ok(false);
+    };
+    let sent = (|| -> Result<()> {
+        let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let fd = input.as_raw_fd();
+        set_nonblock(fd)?;
+        let mut send = |mut bytes: &[u8]| -> Result<()> {
+            while !bytes.is_empty() {
+                gate.check()?;
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                // Scope checked under the existing lease fence for one
+                // nonblocking write, never held across polling or child wait.
+                match grant.submit_if_current(|| input.write(bytes)) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        poll(fd, libc::POLLOUT)?;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             Ok(())
-        });
-        drop(input);
-        if written.is_err() || !grant.valid() || Instant::now()>=until {
-            super::terminate_and_reap(&mut child); return Ok(false);
+        };
+        send(&header)?;
+        for ms in PROBE_PTS_MS {
+            send(&packet_prefix(ms, size))?;
+            send(&sample)?;
         }
-        if !finish_child(&mut child, until.saturating_duration_since(Instant::now()).min(TIMEOUT)){return Ok(false);}
-        let mut decode=media_command(path);
-        decode.args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-f","matroska"]);
-        if hard{decode.args(["-c:v","h264_v4l2m2m"]);}
-        decode.arg("-i").arg(&output).args(["-map","0:v:0","-an","-frames:v","3",
-            "-f","framehash","-hash","sha256","pipe:1"]);
-        let result=super::bounded_media_output(&mut decode,until.saturating_duration_since(Instant::now()).min(TIMEOUT));
-        let decoded=result.is_some_and(|text|text.lines().filter(|line|
-            !line.starts_with('#')&&line.rsplit(',').next().is_some_and(|hex|hex.trim().len()==64)
-        ).count()==3);
-        let Some(probe)=super::find_executable_in_path("ffprobe") else{return Ok(false)};
-        let mut probe=media_command(&probe);
-        probe.args(["-v","error","-protocol_whitelist","file","-f","matroska","-select_streams","v:0",
-            "-show_entries","packet=pts_time","-of","csv=p=0"]).arg(&output);
-        let times=super::bounded_media_output(&mut probe,until.saturating_duration_since(Instant::now()).min(TIMEOUT));
-        Ok(decoded&&times.is_some_and(|text|{
-            let pts:Vec<_>=text.lines().filter_map(|line|line.trim().parse::<f64>().ok()).map(|v|(v*1000.0).round() as i64).collect();
-            pts.len()==3&&pts[1]-pts[0]==37&&pts[2]-pts[0]==112
-        }))
-    };
-    for codec in available {
-        check(stop,until)?;
-        if codec==VideoEncoder::V4l2 {
-            if attempt(codec,true)? {return Ok(VerifiedCodec{encode:codec,hardware_decode:true});}
-            // A compiled encoder is not a usable hardware route. Keep capture
-            // honestly on a codec which round-tripped at the same actual size.
+        Ok(())
+    })();
+    if sent.is_err() {
+        super::terminate_and_reap(&mut child);
+        gate.check()?;
+        return Ok(false);
+    }
+    wait_probe_child(&mut child, gate, deadline)
+}
+
+fn probe_pts_match(pts: &[i64]) -> bool {
+    pts.len() == PROBE_PTS_MS.len() && pts.iter().zip(PROBE_PTS_MS)
+        .all(|(&time, offset)| time.checked_sub(pts[0]) == Some(offset as i64))
+}
+
+fn probe_mux_evidence(report: &str, width: u32, height: u32) -> bool {
+    let mut geometry_ok = false;
+    let mut pts = Vec::new();
+    for line in report.lines().filter(|line| !line.is_empty()) {
+        let mut parts = line.split('|');
+        match parts.next() {
+            Some("packet") => {
+                let Some(time) = parts.next().and_then(|v| v.strip_prefix("pts="))
+                    .and_then(|v| v.parse().ok()) else { return false };
+                if pts.len() == PROBE_PTS_MS.len() { return false }
+                pts.push(time);
+            }
+            Some("stream") if !geometry_ok => {
+                let (mut w, mut h, mut tb) = (None, None, None);
+                for field in parts {
+                    if let Some(v) = field.strip_prefix("width=") { w = v.parse().ok(); }
+                    if let Some(v) = field.strip_prefix("height=") { h = v.parse().ok(); }
+                    if let Some(v) = field.strip_prefix("time_base=") { tb = Some(v); }
+                }
+                if (w, h, tb) != (Some(width), Some(height), Some("1/1000")) { return false }
+                geometry_ok = true;
+            }
+            _ => return false,
+        }
+    }
+    geometry_ok && probe_pts_match(&pts)
+}
+
+fn probe_decode_evidence(report: &str, width: u32, height: u32) -> bool {
+    let dims = format!("#dimensions 0: {width}x{height}");
+    let pixel_bytes = u64::from(width) * u64::from(height) * 3 / 2; // forced yuv420p hash input
+    let mut pts = Vec::new();
+    let (mut geometry_ok, mut tb_ok) = (false, false);
+    for line in report.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line.starts_with('#') {
+            geometry_ok |= line == dims;
+            tb_ok |= line == "#tb 0: 1/1000";
             continue;
         }
-        if attempt(codec,false)? {return Ok(VerifiedCodec{encode:codec,hardware_decode:false});}
+        let fields: Vec<_> = line.split(',').map(str::trim).collect();
+        if fields.len() != 6 || fields[0] != "0" || pts.len() == PROBE_PTS_MS.len()
+            || fields[4].parse::<u64>() != Ok(pixel_bytes)
+            || fields[5].len() != 64 || !fields[5].bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Ok(time) = fields[2].parse::<i64>() else { return false };
+        pts.push(time);
+    }
+    geometry_ok && tb_ok && probe_pts_match(&pts)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeDecoder { V4l2, Software }
+
+fn verify_probe_decoding(encoder: VideoEncoder, gate: &ProbeGate<'_>,
+    mut verify: impl FnMut(ProbeDecoder) -> Result<bool>) -> Result<Option<VerifiedCodec>> {
+    // One encode, one confined artifact. A failed hardware decoder does not
+    // invalidate a hardware encode if an independently selected software
+    // decoder proves those same bytes.
+    gate.check()?;
+    if encoder == VideoEncoder::V4l2 && verify(ProbeDecoder::V4l2)? {
+        gate.check()?;
+        return Ok(Some(VerifiedCodec { encode: encoder, hardware_decode: true }));
+    }
+    gate.check()?;
+    let verified = verify(ProbeDecoder::Software)?;
+    gate.check()?;
+    Ok(verified.then_some(VerifiedCodec { encode: encoder, hardware_decode: false }))
+}
+
+fn select_probe_codec(available: impl IntoIterator<Item = VideoEncoder>, gate: &ProbeGate<'_>,
+    mut attempt: impl FnMut(VideoEncoder) -> Result<Option<VerifiedCodec>>) -> Result<VerifiedCodec> {
+    for codec in available {
+        gate.check()?;
+        let verified = attempt(codec)?;
+        gate.check()?;
+        if let Some(verified) = verified { return Ok(verified); }
     }
     Err(io::Error::other("no encoder/decoder roundtrip at approved game geometry"))
+}
+
+fn target_roundtrip(path: &Path, spec: Spec, quality: RecordingQuality, dir: &Path,
+    grant: &CaptureGrant, stop: &AtomicBool, until: Instant) -> Result<VerifiedCodec> {
+    let allowed = || grant.valid();
+    let gate = ProbeGate { stop, allowed: &allowed, until };
+    gate.check()?;
+    let mut inventory = media_command(path);
+    inventory.args(["-hide_banner", "-encoders"]);
+    let listing = probe_report(&mut inventory, &gate)?
+        .ok_or_else(||io::Error::other("FFmpeg video encoders unavailable"))?;
+    let probe = super::find_executable_in_path("ffprobe")
+        .ok_or_else(||io::Error::other("FFprobe unavailable"))?;
+    spec.size()?;
+    let (width, height) = (spec.width.next_multiple_of(2), spec.height.next_multiple_of(2));
+    select_probe_codec(VideoEncoder::candidates(&listing), &gate, |encoder| {
+        let temp = tempfile::Builder::new().prefix(".codec-").tempdir_in(dir)?;
+        let output = temp.path().join("roundtrip.mkv");
+        if !encode_probe(path, spec, quality, encoder, &output, grant, &gate)? {
+            return Ok(None);
+        }
+        let mut inspect = media_command(&probe);
+        inspect.args(["-v", "error", "-protocol_whitelist", "file", "-f", "matroska",
+            "-select_streams", "v:0", "-show_entries", "packet=pts:stream=width,height,time_base",
+            "-of", "compact=p=1:nk=0"]).arg(&output);
+        if !probe_report(&mut inspect, &gate)?.is_some_and(|text| probe_mux_evidence(&text, width, height)) {
+            return Ok(None);
+        }
+        verify_probe_decoding(encoder, &gate, |decoder| {
+            let mut decode = media_command(path);
+            decode.args(["-nostdin", "-v", "error", "-xerror", "-copyts",
+                "-protocol_whitelist", "file", "-f", "matroska"]);
+            match decoder {
+                ProbeDecoder::V4l2 => decode.args(["-c:v", "h264_v4l2m2m"]),
+                ProbeDecoder::Software => {
+                    let codec = if encoder == VideoEncoder::Mpeg4 { "mpeg4" } else { "h264" };
+                    decode.args(["-hwaccel", "none", "-c:v", codec])
+                }
+            };
+            decode.arg("-i").arg(&output).args(["-map", "0:v:0", "-an", "-pix_fmt", "yuv420p",
+                "-fps_mode", "passthrough", "-enc_time_base", "1:1000", "-f", "framehash",
+                "-hash", "sha256", "pipe:1"]);
+            Ok(probe_report(&mut decode, &gate)?.is_some_and(|text| probe_decode_evidence(&text, width, height)))
+        })
+    })
 }
 
 // Single-track streaming Matroska: timestamps are the source monotonic clock,
@@ -334,12 +552,8 @@ fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,quality:RecordingQuality,target:&T
             "-c:a","aac","-b:a","160k"]);
     }else{add(&["-map","0:v:0","-an"]);}
     // Snapshot rows already describe game presentation, not wl_output transform.
-    add(&["-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v",encoder.name(),"-pix_fmt","yuv420p",
-        "-fps_mode","vfr","-enc_time_base","1:1000","-bf","0"]);
-    match encoder{
-        VideoEncoder::X264=>add(&["-preset","ultrafast","-tune","zerolatency","-crf",quality.crf()]),
-        _=>add(&["-b:v",&format!("{}k",quality.bitrate_kbps())]),
-    }
+    args.extend(video_encoding_args(encoder,quality));
+    let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
     let out=match target{
         Target::Manual(out)=>{add(&["-f","matroska"]);out},
         Target::Ring(out,_)=>{
@@ -557,7 +771,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 drop(frame);
                 admitted=Some(spec);
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
-                codec=Some(target_roundtrip(path,spec,dir,grant,&stop,startup)?);
+                codec=Some(target_roundtrip(path,spec,quality,dir,grant,&stop,startup)?);
                 continue;
             }
             if encoder.is_none(){
@@ -570,12 +784,16 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 }else{grant.audio.clone()};
                 let audio_src=receipt.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose()?;
                 let checked=codec.as_ref().ok_or_else(cancelled)?;
+                if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
                 let (enc,pcm)=Encoder::start(path,spec,checked.encode,quality,&target,audio_src.is_some())?;
+                // Register the child for the common finalize/reap path before
+                // rechecking permission, and never feed a stale first packet.
+                encoder=Some(enc);
+                if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
                 if let Some(source)=audio_src {
                     let fd=pcm.ok_or_else(||io::Error::other("PCM transport unavailable"))?;
                     audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,latest.clone(),origin.clone())?);
                 }
-                encoder=Some(enc);
             }
             pixels.resize(size,0);
             match input_current(&game,grant,&stop,frame.pts_ns){
@@ -742,5 +960,107 @@ mod tests{
         let mut stuck=media_command(sh).args(["-c","exec sleep 30"]).spawn().unwrap();
         assert!(!finish_child(&mut stuck,Duration::from_millis(1)));
         assert!(stuck.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn ui_w19_iris_live_and_preflight_share_linear_nv12_and_even_geometry() {
+        let odd = Spec { format: XR24, width: 641, height: 479, stride: 641*4+4 };
+        assert_eq!(odd.row().unwrap(), 641*4);
+        let manual = Target::Manual("manual.mkv".into());
+        let ring = Target::Ring("ring_%06d.ts".into(), Arc::new(ReplayLedger::new(PathBuf::new(),"ring_1_".into())));
+        for (codec, fmt) in [(VideoEncoder::V4l2, "nv12"), (VideoEncoder::X264, "yuv420p"),
+                             (VideoEncoder::OpenH264, "yuv420p"), (VideoEncoder::Mpeg4, "yuv420p")] {
+            let policy = video_encoding_args(codec, RecordingQuality::Medium);
+            let strings: Vec<_> = policy.iter().map(|s| s.to_str().unwrap()).collect();
+            assert!(strings.windows(2).any(|p| p == ["-pix_fmt",fmt]));
+            assert_eq!(strings[1], format!("pad=ceil(iw/2)*2:ceil(ih/2)*2,format={fmt}"));
+            assert!(!strings.iter().any(|s| s.contains("Q08C")));
+            for target in [&manual, &ring] {
+                for audio in [true, false] {
+                    let stream = ffmpeg_args(odd, codec, RecordingQuality::Medium, target, audio).unwrap();
+                    assert!(stream.windows(policy.len()).any(|args| args == policy.as_slice()));
+                }
+            }
+        }
+        let (w,h) = (odd.width.next_multiple_of(2), odd.height.next_multiple_of(2));
+        assert_eq!((w,h),(642,480));
+        let mux = "packet|pts=0\npacket|pts=37\npacket|pts=112\nstream|width=642|height=480|time_base=1/1000\n";
+        assert!(probe_mux_evidence(mux,w,h));
+        assert!(!probe_mux_evidence(mux,641,479));
+        assert!(!probe_mux_evidence(&mux.replace("pts=112","pts=111"),w,h));
+    }
+
+    #[test]
+    fn ui_w19_iris_verified_software_decode_keeps_hardware_encode_and_no_false_receipt() {
+        let gate = ProbeGate { stop: &AtomicBool::new(false), allowed: &|| true,
+            until: Instant::now() + TIMEOUT };
+        let mut calls = Vec::new();
+        let got = verify_probe_decoding(VideoEncoder::V4l2, &gate, |decoder| {
+            calls.push(decoder);
+            Ok(decoder == ProbeDecoder::Software)
+        }).unwrap();
+        assert_eq!(calls, [ProbeDecoder::V4l2, ProbeDecoder::Software]);
+        assert_eq!(got, Some(VerifiedCodec { encode:VideoEncoder::V4l2, hardware_decode:false }));
+        assert_eq!(verify_probe_decoding(VideoEncoder::V4l2, &gate, |d| {
+            assert_eq!(d, ProbeDecoder::V4l2);
+            Ok(true)
+        }).unwrap(), Some(VerifiedCodec { encode:VideoEncoder::V4l2, hardware_decode:true }));
+        let mut candidates = Vec::new();
+        let selected = select_probe_codec([VideoEncoder::V4l2, VideoEncoder::X264], &gate, |codec| {
+            candidates.push(codec);
+            verify_probe_decoding(codec, &gate, |d| {
+                Ok(codec == VideoEncoder::X264 && d == ProbeDecoder::Software)
+            })
+        }).unwrap();
+        assert_eq!(candidates, [VideoEncoder::V4l2, VideoEncoder::X264]);
+        assert_eq!(selected, VerifiedCodec { encode: VideoEncoder::X264, hardware_decode:false });
+    }
+
+    #[test]
+    fn ui_w19_iris_rejects_empty_or_wrong_geometry_decode_and_pts() {
+        let prefix = "#tb 0: 1/1000\n#dimensions 0: 642x480\n";
+        let hash = "a".repeat(64);
+        let row = |pts: u64| format!("0, {pts}, {pts}, 1, 462240, {hash}\n");
+        let reports = |last| format!("{prefix}{}{}{}",row(0),row(37),row(last));
+        assert!(probe_decode_evidence(&reports(112),642,480));
+        assert!(!probe_decode_evidence(prefix,642,480));
+        assert!(!probe_decode_evidence(&reports(111),642,480));
+        assert!(!probe_decode_evidence(&reports(112),640,480));
+        assert!(!probe_decode_evidence(&format!("{}{}",reports(112),row(150)),642,480));
+        assert!(!probe_decode_evidence(&reports(112).replace(&hash,&"!".repeat(64)),642,480));
+        assert!(!probe_mux_evidence("stream|width=642|height=480|time_base=1/1000\n",642,480));
+    }
+
+    #[test]
+    fn ui_w19_iris_revocation_cancels_without_decoder_or_encoder_fallback() {
+        let grant = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let allowed = || grant.load(Ordering::Acquire);
+        let gate = ProbeGate { stop: &stop, allowed: &allowed, until: Instant::now()+TIMEOUT };
+        let mut decoders = Vec::new();
+        let mut attempts = Vec::new();
+        let err = select_probe_codec([VideoEncoder::V4l2,VideoEncoder::X264],&gate,|codec| {
+            attempts.push(codec);
+            verify_probe_decoding(codec,&gate,|decoder| {
+                decoders.push(decoder);
+                grant.store(false,Ordering::Release);
+                Ok(false)
+            })
+        }).unwrap_err();
+        assert_eq!(err.kind(),io::ErrorKind::Interrupted);
+        assert_eq!(attempts,[VideoEncoder::V4l2]);
+        assert_eq!(decoders,[ProbeDecoder::V4l2]);
+        grant.store(true,Ordering::Release);
+        let expired = ProbeGate { until:Instant::now(), ..gate };
+        let err = select_probe_codec([VideoEncoder::V4l2],&expired,|_| panic!("expired probe started"))
+            .unwrap_err();
+        assert_eq!(err.kind(),io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn ui_w19_iris_replay_export_candidate_is_software_only() {
+        let listing = " V..... h264_v4l2m2m\n V..... libx264\n V..... libopenh264\n";
+        assert_eq!(software_replay_candidate(VideoEncoder::candidates(listing)),Some(VideoEncoder::X264));
+        assert_eq!(software_replay_candidate([VideoEncoder::V4l2]),None);
     }
 }
