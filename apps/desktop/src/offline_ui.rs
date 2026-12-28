@@ -4,6 +4,7 @@
 //! Steam. The engine side lives in `client` (session.rs, offline.rs).
 
 use crate::app::SteamApp;
+use crate::login::{LoginForm, RecoveryIntent, RecoveryNotice};
 use client::{Command, Event, Link};
 use egui::{Align2, Color32, CornerRadius, Margin, Sense, Stroke, Ui, vec2};
 use i18n::t;
@@ -281,81 +282,176 @@ pub(crate) enum ConnectionChoice {
 }
 
 fn resolve_connection(
-    login: &mut crate::login::LoginForm,
+    login: &mut LoginForm,
     shown: &ConnectionError,
+    visit: u64,
     choice: ConnectionChoice,
-) -> Option<Command> {
-    let current = login.connection_error.as_ref()?;
-    if !current.account.eq_ignore_ascii_case(&shown.account)
+    owner: Option<u64>,
+    cache_ready: impl FnOnce(u64, &str) -> bool,
+    admit: impl FnOnce(Command) -> bool,
+) -> bool {
+    let Some(current) = login.connection_error.as_ref() else { return false };
+    if !login.owns_connection_visit(visit)
+        || !current.account.eq_ignore_ascii_case(&shown.account)
         || current.offline_ready != shown.offline_ready || current.message != shown.message
         || login.cancelling || login.signing_in.is_some()
         || (choice == ConnectionChoice::Offline && !current.offline_ready)
     {
-        return None;
+        return false;
     }
-    let account = login.connection_error.take()?.account;
-    let command = match choice {
-        ConnectionChoice::Offline => Command::StartOffline { account: account.clone() },
-        ConnectionChoice::Retry => Command::LoginSaved { account: account.clone() },
-        ConnectionChoice::Back => {
-            login.submitted = false;
-            login.manual_connection_retry = false;
-            login.loading_offline = false;
-            login.splash_offline_ready = false;
-            login.password_error = None;
-            crate::login::wipe_secret(&mut login.password);
-            crate::login::wipe_secret(&mut login.code);
-            return None;
-        }
+    if choice == ConnectionChoice::Back {
+        login.back_from_recovery();
+        return true;
+    }
+    let Some(owner) = owner.filter(|id| *id != 0) else {
+        login.recovery_notice = Some(RecoveryNotice::AccountChanged);
+        return false;
     };
-    login.manual_connection_retry = choice == ConnectionChoice::Retry;
-    login.loading_offline = choice == ConnectionChoice::Offline;
-    login.signing_in = Some(account);
-    Some(command)
+    let account = current.account.clone();
+    let intent = if choice == ConnectionChoice::Offline {
+        if !cache_ready(owner, &account) {
+            if let Some(card) = login.connection_error.as_mut() {
+                card.offline_ready = false;
+            }
+            login.recovery_notice = Some(RecoveryNotice::CacheUnavailable);
+            return false;
+        }
+        RecoveryIntent::Offline
+    } else {
+        RecoveryIntent::Retry
+    };
+    let accepted = login.enqueue_recovery(account, owner, intent, admit);
+    if accepted && choice == ConnectionChoice::Retry {
+        login.set_splash_offline_ready(shown.offline_ready);
+    }
+    accepted
 }
 
-pub(crate) fn choose_connection(app: &mut SteamApp, shown: &ConnectionError, choice: ConnectionChoice) {
-    // A button drawn for a removed/replaced saved account must never start it.
-    // Back remains available even if removal happened while the dialog was open.
-    if choice != ConnectionChoice::Back && (session_owner(&app.state).is_some()
-        || app.login.saved_focus.is_some_and(|expected| !app.saved.iter().any(|a|
-            a.steam_id == expected && a.account_name.eq_ignore_ascii_case(&shown.account))))
-    {
-        return;
+fn recovery_owner(app: &SteamApp, account: &str) -> Option<u64> {
+    if app.demo || app.state.phase == client::state::Phase::LoggedIn {
+        return None;
     }
-    if let Some(cmd) = resolve_connection(&mut app.login, shown, choice) {
-        app.client.send(cmd);
-    }
-    if app.login.connection_error.is_none() {
+    let mut matches = app.saved.iter().filter(|a| {
+        a.steam_id != 0 && a.account_name.eq_ignore_ascii_case(account)
+    });
+    let owner = matches.next()?.steam_id;
+    (matches.next().is_none() && app.login.saved_focus.is_none_or(|expected| expected == owner))
+        .then_some(owner)
+}
+
+fn offline_cache_ready(owner: u64, account: &str) -> bool {
+    client::offline::inspect_account_for(owner, account).is_ok()
+}
+
+pub(crate) fn choose_connection(app: &mut SteamApp, shown: &ConnectionError, visit: u64, choice: ConnectionChoice) -> bool {
+    let owner = recovery_owner(app, &shown.account);
+    let client = &app.client;
+    let accepted = resolve_connection(&mut app.login, shown, visit, choice, owner, offline_cache_ready,
+        |cmd| client.try_login_recovery(cmd));
+    if accepted {
         app.state.last_error = None;
+    }
+    accepted
+}
+
+pub(crate) fn dismiss_connection(app: &mut SteamApp) {
+    if let (Some(err), Some(visit)) = (app.login.connection_error.clone(), app.login.connection_visit()) {
+        choose_connection(app, &err, visit, ConnectionChoice::Back);
+    }
+}
+
+pub(crate) fn choose_splash_offline(app: &mut SteamApp) -> bool {
+    if !app.login.can_start_offline_now() { return false }
+    let Some(account) = app.login.signing_in.clone() else { return false };
+    let Some(owner) = recovery_owner(app, &account) else {
+        app.login.splash_offline_ready = false;
+        app.login.recovery_notice = Some(RecoveryNotice::AccountChanged);
+        return false;
+    };
+    if !offline_cache_ready(owner, &account) {
+        app.login.splash_offline_ready = false;
+        app.login.recovery_notice = Some(RecoveryNotice::CacheUnavailable);
+        return false;
+    }
+    let client = &app.client;
+    if app.login.start_offline_now(|cmd| client.try_login_recovery(cmd)) {
+        app.state.last_error = None;
+        return true;
+    }
+    // A closed engine will not resolve the old splash either. Return to the
+    // same saved account's recovery card instead of leaving a fake spinner.
+    app.login.finish_failed_recovery(ConnectionError {
+        account,
+        message: String::new(),
+        offline_ready: true,
+    });
+    app.login.recovery_notice = Some(RecoveryNotice::QueueRejected);
+    if app.state.phase == client::state::Phase::Connecting {
+        app.state.phase = client::state::Phase::LoggedOut;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn w32_login_recovery_card_waits_for_queue_preserves_rejection_and_retires_visits() {
+    let card = ConnectionError { account: "fixture".into(), message: "network".into(), offline_ready: true };
+    for choice in [ConnectionChoice::Retry, ConnectionChoice::Offline] {
+        let mut login = LoginForm::default();
+        login.saved_focus = Some(7);
+        login.account = "local draft".into();
+        login.finish_failed_recovery(card.clone());
+        let first = login.connection_visit().unwrap();
+        let mut calls = 0;
+        assert!(!resolve_connection(&mut login, &card, first, choice, Some(7), |owner, account| {
+            owner == 7 && account == "fixture"
+        }, |cmd| {
+            calls += 1;
+            assert!(match (choice, cmd) {
+                (ConnectionChoice::Retry, Command::LoginSaved { account })
+                | (ConnectionChoice::Offline, Command::StartOffline { account }) => account == "fixture",
+                _ => false,
+            });
+            false
+        }));
+        assert_eq!(calls, 1);
+        assert_eq!(login.connection_visit(), Some(first));
+        assert_eq!(login.saved_focus, Some(7));
+        assert_eq!(login.account, "local draft");
+        assert!(login.signing_in.is_none() && !login.loading_offline);
+        assert_eq!(login.recovery_notice, Some(RecoveryNotice::QueueRejected));
+        login.finish_failed_recovery(card.clone());
+        let fresh = login.connection_visit().unwrap();
+        assert_ne!(fresh, first);
+        assert!(!resolve_connection(&mut login, &card, first, choice, Some(7), |_, _| true,
+            |_| panic!("stale visit must not send")));
+        assert!(resolve_connection(&mut login, &card, fresh, choice, Some(7), |_, _| true, |_| true));
+        assert!(login.connection_error.is_none());
+        assert!(login.awaiting_saved("FIXTURE"));
+        assert_eq!(login.loading_offline, choice == ConnectionChoice::Offline);
+        assert!(!resolve_connection(&mut login, &card, fresh, choice, Some(7), |_, _| true,
+            |_| panic!("duplicate must not send")));
     }
 }
 
 #[cfg(test)]
 #[test]
-fn connection_choice_is_local_single_use_and_never_falls_back_online() {
-    let first = ConnectionError { account: "first".into(), message: String::new(), offline_ready: true };
-    let second = ConnectionError { account: "second".into(), message: String::new(), offline_ready: false };
-    let mut login = crate::login::LoginForm::default();
-    login.connection_error = Some(second.clone());
-    assert!(resolve_connection(&mut login, &first, ConnectionChoice::Retry).is_none());
-    let changed = ConnectionError { message: "new attempt".into(), ..second.clone() };
-    assert!(resolve_connection(&mut login, &changed, ConnectionChoice::Retry).is_none());
-    assert!(resolve_connection(&mut login, &second, ConnectionChoice::Offline).is_none());
-    assert!(login.signing_in.is_none() && login.connection_error.is_some());
-    assert!(matches!(resolve_connection(&mut login, &second, ConnectionChoice::Retry),
-        Some(Command::LoginSaved { account }) if account == "second"));
-    assert!(resolve_connection(&mut login, &second, ConnectionChoice::Retry).is_none());
-    login.signing_in = None;
-    login.connection_error = Some(first.clone());
-    login.code = "ABCDE".into();
-    assert!(resolve_connection(&mut login, &first, ConnectionChoice::Back).is_none());
-    assert!(login.code.is_empty() && !login.manual_connection_retry);
+fn w32_login_recovery_invalid_cache_and_back_never_send() {
+    let mut login = LoginForm::default();
+    let card = ConnectionError { account: "fixture".into(), message: "network".into(), offline_ready: true };
+    login.finish_failed_recovery(card.clone());
+    let visit = login.connection_visit().unwrap();
+    assert!(!resolve_connection(&mut login, &card, visit, ConnectionChoice::Retry, None, |_, _| true,
+        |_| panic!("a replaced account must not send")));
+    assert!(!resolve_connection(&mut login, &card, visit, ConnectionChoice::Offline, Some(7), |_, _| false,
+        |_| panic!("invalid cache must not send or fall back online")));
+    assert_eq!(login.recovery_notice, Some(RecoveryNotice::CacheUnavailable));
+    let current = login.connection_error.clone().unwrap();
+    assert!(!current.offline_ready);
+    assert!(resolve_connection(&mut login, &current, visit, ConnectionChoice::Back, None, |_, _| false,
+        |_| panic!("Back is local")));
     assert!(login.connection_error.is_none() && login.signing_in.is_none());
-    login.connection_error = Some(first.clone());
-    assert!(matches!(resolve_connection(&mut login, &first, ConnectionChoice::Offline),
-        Some(Command::StartOffline { account }) if account == "first"));
-    assert!(login.loading_offline);
+    assert!(!login.admit_event(&Event::LoggedIn { steam_id: 7, account: card.account }));
 }
 
 /// Pages that only work with a connection to Steam.
@@ -439,29 +535,39 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
         }
         Event::LaunchScoped { scope, outcome } => crate::launch_popup::observe_scoped_outcome(app, *scope, outcome, now),
         Event::ConnectionError { account, message, offline_ready } => {
-            // The client has already admitted the account-tagged error. Reuse the existing
-            // one-time offline flow and its owner/cache checks; leave the user's defaults alone.
-            if let Some(cmd) = app.login.boot_offline_command(client::STANDALONE_ARM,
-                account, app.prefs.auto_login.as_deref(), *offline_ready) {
-                app.client.send(cmd);
-                app.toast(now, t!("Offline"), t!("Your library and installed games still work."));
-                return;
-            }
-            app.login.signing_in = None;
+            let one_time = app.login.can_boot_offline(client::STANDALONE_ARM,
+                account, app.prefs.auto_login.as_deref(), *offline_ready);
+            let auto_pref = *offline_ready && app.prefs.auto_offline
+                && !(client::STANDALONE_ARM && app.login.manual_connection_retry);
+            let card = ConnectionError {
+                account: account.clone(), message: message.clone(), offline_ready: *offline_ready,
+            };
+            app.login.finish_failed_recovery(card.clone());
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !app.login.manual_connection_retry && app.defer_resume_connection_error(account, message, *offline_ready) {
+            if !one_time && !app.login.manual_connection_retry
+                && app.defer_resume_connection_error(account, message, *offline_ready)
+            {
+                app.login.retire_recovery_card();
                 return;
             }
-            if *offline_ready && app.prefs.auto_offline && !(client::STANDALONE_ARM && app.login.manual_connection_retry) {
-                tracing::info!("Steam unreachable, starting {account} offline as chosen before");
-                app.login.loading_offline = true;
-                app.login.signing_in = Some(account.clone());
-                app.client.send(Command::StartOffline { account: account.clone() });
-            } else {
-                app.login.connection_error = Some(ConnectionError { account: account.clone(), message: message.clone(), offline_ready: *offline_ready });
+            if one_time {
+                let owner = recovery_owner(app, account);
+                if let Some(owner) = owner.filter(|id| offline_cache_ready(*id, account)) {
+                    let client = &app.client;
+                    app.login.enqueue_recovery(account.clone(), owner, RecoveryIntent::OneTimeOffline,
+                        |cmd| client.try_login_recovery(cmd));
+                } else {
+                    app.login.recovery_notice = Some(if owner.is_none() { RecoveryNotice::AccountChanged }
+                        else { RecoveryNotice::CacheUnavailable });
+                    if let Some(card) = app.login.connection_error.as_mut() { card.offline_ready = false; }
+                }
+            } else if auto_pref && let Some(visit) = app.login.connection_visit() {
+                choose_connection(app, &card, visit, ConnectionChoice::Offline);
             }
+            // Queue admission is not an offline session or a usable library.
+            // The actor's real link/login events remain the only receipts.
         }
-        Event::LoggedIn { .. } => app.login.connection_error = None,
+        Event::LoggedIn { .. } => app.login.retire_recovery_card(),
         Event::LoggedOut { .. } if !app.login.offline_once.protected() => app.prefs.wants_offline = false,
         Event::Link(link) => {
             let before = app.state.link;
@@ -576,7 +682,8 @@ pub(crate) fn offline_playtime_tooltip(
 pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &ConnectionError) {
     // The desktop dialog has only 472 logical points for the translated
     // controls. Wrap the actions and keep raw diagnostics below them.
-    let id = ("connection-recovery", app.login.saved_focus, err.offline_ready);
+    let Some(visit) = app.login.connection_visit() else { return };
+    let id = ("connection-recovery", visit, app.login.saved_focus, err.offline_ready);
     let mut choice = (!ui.ctx().egui_wants_keyboard_input()
         && ui.input(|i| i.key_pressed(egui::Key::Escape)))
     .then(default_connection_choice);
@@ -584,7 +691,9 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
         ui.vertical_centered(|ui| {
             ui.label(w::text(icons::PLUGS, 32.0, t.away));
             ui.label(w::text_bold(t!("Connection error"), 22.0, t.text));
-            ui.add(egui::Label::new(w::text(t!("Aurora can't reach the Steam servers right now."), 13.5, t.text_dim)).wrap());
+            let subtitle = app.login.recovery_notice.map_or_else(
+                || t!("Aurora can't reach the Steam servers right now."), RecoveryNotice::label);
+            ui.add(egui::Label::new(w::text(subtitle, 13.5, t.text_dim)).wrap());
             // Avoid asking the image loader for a remote avatar while disconnected.
             let who = app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(&err.account));
             let name = who.map(|a| a.persona_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&err.account);
@@ -621,7 +730,8 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
         });
     });
     if let Some(choice) = choice {
-        choose_connection(app, err, choice);
+        choose_connection(app, err, visit, choice);
+        ui.ctx().request_repaint();
     }
 }
 

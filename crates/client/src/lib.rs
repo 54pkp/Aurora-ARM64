@@ -21,6 +21,9 @@ pub mod text_request;
 pub use launch::STANDALONE_ARM;
 pub use launch::armada_session;
 pub use launch::odin_sway_direct_resolution;
+pub use launch::{managed_render_policy, managed_resolution_status, managed_resolution_request, ManagedResolutionStatus, ManagedResolutionLimit};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use launch::{observe_managed_render_launch, begin_managed_resolution_observation, ManagedResolutionObserver};
 pub use launch::device_emulation;
 pub use launch::managed_render_policy;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
