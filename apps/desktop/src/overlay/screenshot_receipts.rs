@@ -1485,7 +1485,8 @@ mod tests {
             len: 32,
             // Same displayed time and length, distinct creation identity.
             modified: UNIX_EPOCH + Duration::from_secs(123),
-            created: Some(UNIX_EPOCH + Duration::from_nanos(generation)),
+            // Windows SystemTime has 100 ns ticks; 1 ns and 2 ns alias there.
+            created: Some(UNIX_EPOCH + Duration::from_micros(generation)),
             #[cfg(unix)]
             native: (1, generation, 123, generation as i64),
         };
@@ -1497,6 +1498,8 @@ mod tests {
         };
         let first = stamp(1);
         let second = stamp(2);
+        assert_eq!((first.len, first.modified), (second.len, second.modified));
+        assert_ne!(first.created, second.created, "creation witness must differ on this OS");
         let receipt = saved(7, 11);
         let failure = ScreenshotReceipt {
             app_id: 7,

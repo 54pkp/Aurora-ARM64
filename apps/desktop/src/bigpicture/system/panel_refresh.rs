@@ -2044,29 +2044,47 @@ mod w94_p02b05_refresh_tests {
         assert_eq!(store.baseline(), OdinRefreshRate::Hz120);
         assert_eq!(read_config_from_path(&path).unwrap().baseline, OdinRefreshRate::Hz120);
 
-        // 3. Live DSI-1 readback mismatch (stays 120 Hz or returns None) propagates ReadbackMismatch.
+        // 3. Keep both pre-write samples stable; only the post-command
+        // readback stays at 120 Hz or becomes unavailable.
         for bad_readback in [Some(OdinRefreshRate::Hz120), None] {
-            let mut probe_step = 0u8;
+            let wrote_mode = Cell::new(false);
+            let mut writes = Vec::new();
             let err = store
                 .apply_and_persist_with(
                     PanelRefreshScope::Global,
                     PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
                     true,
-                    |_| Ok(()),
+                    |rate| {
+                        writes.push(rate);
+                        wrote_mode.set(true);
+                        Ok(())
+                    },
                     || {
-                        probe_step += 1;
-                        if probe_step == 1 {
-                            Some(OdinRefreshRate::Hz120)
-                        } else {
+                        if wrote_mode.get() {
                             bad_readback
+                        } else {
+                            Some(OdinRefreshRate::Hz120)
                         }
                     },
                 )
                 .unwrap_err();
             if bad_readback.is_none() {
-                assert_eq!(err, PanelRefreshError::ApplyFailed("refresh change failed; previous mode could not be verified"));
+                assert_eq!(
+                    err,
+                    PanelRefreshError::ApplyFailed(
+                        "refresh change failed; previous mode could not be verified"
+                    )
+                );
+                assert_eq!(writes, [OdinRefreshRate::Hz60, OdinRefreshRate::Hz120]);
             } else {
-                assert_eq!(err, PanelRefreshError::ReadbackMismatch { requested: OdinRefreshRate::Hz60, observed: bad_readback });
+                assert_eq!(
+                    err,
+                    PanelRefreshError::ReadbackMismatch {
+                        requested: OdinRefreshRate::Hz60,
+                        observed: bad_readback,
+                    }
+                );
+                assert_eq!(writes, [OdinRefreshRate::Hz60], "old mode already verified");
             }
             assert_eq!(store.baseline(), OdinRefreshRate::Hz120);
             assert_eq!(read_config_from_path(&path).unwrap().baseline, OdinRefreshRate::Hz120);
