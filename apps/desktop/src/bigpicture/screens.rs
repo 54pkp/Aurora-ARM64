@@ -20598,6 +20598,16 @@ pub(super) fn qa_social_page_action_label(page: &Page, id: Id) -> Option<String>
     }
 }
 
+fn friend_action_button_hit_rect(at: egui::Pos2, width: f32, scale: f32, steam: bool) -> Rect {
+    let slot_h = 72.0 * scale;
+    let height = if steam {
+        (50.0 * scale).max(paint::MIN_HIT_TARGET_PX).min(slot_h)
+    } else {
+        slot_h
+    };
+    Rect::from_min_size(pos2(at.x, at.y + (slot_h - height) * 0.5), vec2(width, height))
+}
+
 #[test]
 fn w40_friend_invite_ids_and_input_do_not_follow_ordinals() {
     use crate::shell::Invite;
@@ -20621,6 +20631,15 @@ fn w40_friend_invite_ids_and_input_do_not_follow_ordinals() {
     ] {
         assert_ne!(a.action(&game), scope.action(&game));
         assert!(!witness.continues(&FriendInvitePresentation { scope, ..presentation.clone() }, 21));
+    }
+    for at in [pos2(0.2, 56.5), pos2(130.8, 577.29), pos2(1200.7, 938.42)] {
+        for scale in [0.75, 1.0, 1.25, 1.42, 1.5, 2.07] {
+            let slot_h = 72.0_f32 * scale;
+            let h = (50.0 * scale).max(paint::MIN_HIT_TARGET_PX).min(slot_h);
+            let expected = Rect::from_min_size(pos2(at.x, at.y + (slot_h - h) * 0.5), vec2(165.2, h));
+            assert_eq!(friend_action_button_hit_rect(at, 165.2, scale, true), expected);
+            assert_eq!(friend_action_button_hit_rect(at, 165.2, scale, false), Rect::from_min_size(at, vec2(165.2, slot_h)));
+        }
     }
     assert!(witness.continues(&presentation, 21));
     assert!(!witness.continues(&presentation, 20));
@@ -20695,21 +20714,17 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
         if width > available {
             // An invite may contain an arbitrary game title. Elide it in a bounded row.
             let rect = Rect::from_min_size(at, vec2(available, 72.0 * s));
-            let height = if steam_skin { rect.height().max(paint::MIN_HIT_TARGET_PX) } else { rect.height() };
-            let hit_rect = Rect::from_min_size(rect.min, vec2(rect.width(), height));
+            let hit_rect = if steam_skin && rect.height() < paint::MIN_HIT_TARGET_PX {
+                Rect::from_min_size(rect.min, vec2(rect.width(), paint::MIN_HIT_TARGET_PX))
+            } else {
+                rect
+            };
             (hit_rect, compact_row(bp, ui, f, id, rect, icon, label, ""))
         } else {
-            let (slot, hit) = button(bp, ui, f, id, at, width, Some(icon), label, kind, None);
-            let height = if steam_skin {
-                (50.0 * s).max(paint::MIN_HIT_TARGET_PX).min(slot.height())
-            } else {
-                slot.height()
-            };
-            let rect = Rect::from_min_size(
-                pos2(slot.left(), slot.top() + (slot.height() - height) * 0.5),
-                vec2(slot.width(), height),
-            );
-            (rect, hit)
+            let (_, hit) = button(bp, ui, f, id, at, width, Some(icon), label, kind, None);
+            // Use the actual painter's input geometry rather than subtracting
+            // and re-adding a placed slot; that rounds differently at zoom.
+            (friend_action_button_hit_rect(at, width, s, steam_skin), hit)
         }
     };
     let static_action = |key: &'static str| Id::unique(("bp-friend-act", key));
