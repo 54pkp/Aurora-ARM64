@@ -1403,6 +1403,7 @@ mod tests {
     fn empty_decode_cannot_loop_or_report_success() {
         let sh = test_shared();
         let mut player = Player {
+            webm: false,
             sh: sh.clone(), download: None, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0, local_sequence: 0, pos: 0.0,
             status: Status::Loading, ended_flag: false, fullscreen: false, ui: Default::default(),
         };
