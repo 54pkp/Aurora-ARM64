@@ -2000,6 +2000,9 @@ pub(crate) fn draw(
     let create_program = std::cell::Cell::new(false);
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
+    // Exact live filter scope and device hints, including the covered Library
+    // paint under its own drawer; no input or main-grid layout is changed.
+    gap16_filter::publish_filter_hint(ui, model, bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints), glyph_family);
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
     let other_overlay = bp.in_game() || bp.menu.is_some() || bp.quick_access.is_some()
