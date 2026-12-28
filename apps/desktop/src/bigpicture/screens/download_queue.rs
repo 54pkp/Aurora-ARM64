@@ -1400,7 +1400,8 @@ mod tests {
             app_id: 42, phase: Phase::Downloading, downloaded: 1_049_999, download_total: 1_050_000,
             speed: 1_024, disk_speed: 256, disk_done: 20, disk_total: 100, ..Default::default()
         };
-        let status = |raw, online, pause| client::download::transfer_readback(raw, online, pause);
+        // Keep each fixture sample borrow independent across the mutations below.
+        let status = client::download::transfer_readback;
         let active = reviewed_transfer_metrics(status(&raw, true, None), QueueVisualState::Active, Some("fixture-bits/s"));
         assert!(active.bytes_line.starts_with(t!("Network")) && active.bytes_line.contains("99%"));
         assert!(!active.bytes_line.contains("100%"));
