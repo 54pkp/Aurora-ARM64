@@ -134,20 +134,12 @@ pub(crate) enum HeaderDownload<'a> {
 pub(crate) enum HeaderRecording {
     Stopped,
     Recording,
-    Busy,
 }
 
 impl HeaderRecording {
-    fn from_probe(recording: Option<bool>) -> Self {
-        match recording {
-            Some(true) => Self::Recording,
-            Some(false) => Self::Stopped,
-            None => Self::Busy,
-        }
-    }
 
     fn is_visible(self) -> bool {
-        self != Self::Stopped
+        self == Self::Recording
     }
 }
 
@@ -938,19 +930,10 @@ fn paint_top_bar_with_home_marks(
     }
 
     // 5. Optional Game Recording indicator.
-    if let Some(rec_rect) = layout.recording_rect.filter(|r| r.is_positive()) {
-        let clipped = p.with_clip_rect(rec_rect);
-        match state.recording {
-            HeaderRecording::Recording => paint_recording_indicator(&clipped, rec_rect, s),
-            HeaderRecording::Busy => {
-                clipped.circle_stroke(
-                    rec_rect.center(),
-                    (4.0 * s).min(rec_rect.width().min(rec_rect.height()) * 0.25),
-                    Stroke::new(s.max(1.0), SpPalette::FIELD_LABEL),
-                );
-            }
-            HeaderRecording::Stopped => {}
-        }
+    if state.recording.is_visible()
+        && let Some(rec_rect) = layout.recording_rect.filter(|r| r.is_positive())
+    {
+        paint_recording_indicator(&p.with_clip_rect(rec_rect), rec_rect, s);
     }
 
     // 6. Optional Bluetooth indicator.

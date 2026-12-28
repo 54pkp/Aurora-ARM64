@@ -3166,9 +3166,14 @@ mod tests {
         let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: LaunchPhase::Cloud };
         let ticket = CloudChoiceTicket::prepare(7, 9, Some(scope), &old).unwrap();
         let mut watch = ChoiceWatch::new(ticket.clone());
-        let mut state = client::State { steam_id: 7, account: "fixture".into(), launch_epoch: 9,
-            phase: client::state::Phase::LoggedIn, link: client::Link::Online,
-            launch_scope: Some(scope), launch_outcome: Some(LaunchOutcome::HeldCloudReview), ..Default::default() };
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_scope = Some(scope);
+        state.launch_outcome = Some(LaunchOutcome::HeldCloudReview);
         state.cloud.insert(440, fresh.clone());
         state.cloud_review_origins.insert(440, (fresh.review.clone().unwrap(), Some(scope)));
         assert!(replacement_for_terminal_choice(&state, &old, scope, &watch).is_none());
@@ -3194,7 +3199,12 @@ mod tests {
         let ticket = CloudChoiceTicket::prepare(7, 9, Some(scope), &report).unwrap();
         let reopened = CloudChoiceTicket::prepare(7, 9, Some(LaunchScope { turn: 12, ..scope }), &sample_report(true)).unwrap();
         let mut watch = ChoiceWatch::new(reopened.clone());
-        let mut state=client::State{steam_id:7,account:"fixture".into(),launch_epoch:9,phase:client::state::Phase::LoggedIn,link:client::Link::Online,..Default::default()};
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
         // Deliberately reuse the new request key with the wrong capability.
         state.cloud_choice_receipts.insert(reopened.request_id(), (ticket, S::Completed { continued_launch: true }));
         watch.observe(&state);
@@ -3224,7 +3234,12 @@ mod tests {
         let report=sample_report(true);let scope=LaunchScope{owner:7,login_epoch:9,app_id:440,turn:11,phase:LaunchPhase::Cloud};
         let ticket=CloudChoiceTicket::prepare(7,9,Some(scope),&report).unwrap();
         let other=CloudChoiceTicket::prepare(7,9,Some(scope),&report).unwrap();
-        let mut state=client::State{steam_id:7,account:"fixture".into(),launch_epoch:9,phase:client::state::Phase::LoggedIn,link:client::Link::Online,..Default::default()};
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
         let mut watch=ChoiceWatch::new_bypass(ticket.clone());
         state.cloud_choice_receipts.insert(ticket.request_id(),(other,S::Completed{continued_launch:true}));
         watch.observe(&state);assert!(!watch.admitted());
@@ -3246,7 +3261,12 @@ mod tests {
         use client::{CloudChoiceStatus as S,CloudChoiceTicket};
         let old=sample_report(true);let fresh=sample_report(true);
         let ticket=CloudChoiceTicket::prepare(7,9,None,&old).unwrap();
-        let mut state=client::State{steam_id:7,account:"fixture".into(),launch_epoch:9,phase:client::state::Phase::LoggedIn,link:client::Link::Online,..Default::default()};
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
         state.cloud.insert(old.app_id,fresh.clone());state.cloud_review_origins.insert(old.app_id,(fresh.review.clone().unwrap(),None));
         let mut watch=ChoiceWatch::new(ticket.clone());
         assert!(replacement_for_choice(&state,&old,None,&watch).is_none());
@@ -3261,7 +3281,12 @@ mod tests {
     fn w12_cloud_backup_failure_is_not_request_rejection_or_cancel_success() {
         use client::{CloudChoiceStatus as S, CloudChoiceTicket};
         let report = sample_report(true);
-        let mut state=client::State{steam_id:7,account:"fixture".into(),launch_epoch:9,phase:client::state::Phase::LoggedIn,link:client::Link::Online,..Default::default()};
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
         let ticket = CloudChoiceTicket::prepare(7, 9, None, &report).unwrap();
         let mut watch = ChoiceWatch::new(ticket.clone());
         watch.requested_cancel(false);

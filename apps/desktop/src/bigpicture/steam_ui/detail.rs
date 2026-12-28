@@ -6677,6 +6677,197 @@ mod tests {
         assert_eq!(frame(no_action, true, true, vec![], None, None).0, (Some(GameDetailAction::OpenGearMenu), None));
     }
 
+    // Real reducer publications, not a FamilyDetail constructed to grant a copy.
+    fn w16_owned_detail_login(s: &mut client::State, app: AppId, epoch: u64) {
+        use client::{Event, Link};
+        use model::{Family, FamilyMember, FamilyRole, FamilyStatus, SharedApp};
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "w16-synthetic-owner".into() });
+        s.apply(&Event::Link(Link::Online));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch });
+        s.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        s.apply(&Event::Family { steam_id: 7, result: Ok(FamilyStatus {
+            role: FamilyRole::Adult,
+            family: Some(Family {
+                id: 1, shared_available: true,
+                members: [7, 8].map(|steam_id| FamilyMember {
+                    steam_id, role: FamilyRole::Adult, ..Default::default()
+                }).to_vec(),
+                shared: vec![SharedApp { app_id: app, owners: vec![7], ..Default::default() }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }) });
+        s.apply(&Event::Apps(vec![model::OwnedApp { app_id: app, ..Default::default() }]));
+    }
+
+    fn w16_detail_catalog(owner: u64, epoch: u64, turn: u64, apps: Option<&[AppId]>) -> client::Event {
+        client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+            owner, epoch, turn,
+            apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())),
+        })
+    }
+
+    #[test]
+    fn w16_owned_detail_missing_row_keeps_original_primary_kind_and_button_focus() {
+        use super::super::super::focus::{Focus, Place};
+        use client::family::{self, Availability, Ownership};
+        let mut model = sample_game_model(DetailTab::GameInfo);
+        model.app_id = 10;
+        let app = model.app_id;
+        let mut s = client::State::default();
+        w16_owned_detail_login(&mut s, app, 41);
+        s.apply(&w16_detail_catalog(7, 41, 1, None));
+        s.apply(&w16_detail_catalog(7, 41, 1, Some(&[app])));
+        assert_eq!(family::viewer(&s), Some(7));
+        assert!(s.has_current_catalog_license(app));
+        assert!(family::owned_app_missing_running_row(&s, app));
+        let status = family::inspect(&s, app);
+        assert!(matches!(&status.ownership, Ownership::Owned { .. }));
+        assert_eq!(status.availability, Availability::Unknown);
+        assert_eq!(status.copy_counts(), None, "missing occupancy is not a free copy");
+        let mut recheck = FamilyRecheck::default();
+        let detail = super::super::super::identity::family_detail(&s, app, &mut recheck)
+            .expect("the unknown occupancy remains visible");
+        assert_eq!(detail.occupancy, t!("Copy availability unknown"));
+        assert!(!detail.review_available);
+
+        for (mode, glyph, label) in [
+            (PrimaryCtaKind::Play, icons::PLAY, t!("Play").to_string()),
+            (PrimaryCtaKind::Install, icons::DOWNLOAD, t!("Install").to_uppercase()),
+            (PrimaryCtaKind::Update, icons::REFRESH, t!("Update").to_uppercase()),
+        ] {
+            model.primary_cta = mode;
+            assert_eq!(family_primary_remedy(&model.primary_cta, Some(&detail)), None);
+            let cta = resolve_primary_cta(&model);
+            assert_eq!(cta.0, Some(glyph));
+            assert_eq!(cta.1, label);
+            assert!(cta.3.is_none());
+            // Exercise the real button painter and real focus container, not
+            // the unscoped draw_inner test bypass. This checks the control
+            // only; screen scope/dispatch still require the real app Frame.
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 210.0));
+            let button = Rect::from_min_size(pos2(30.0, 62.0), vec2(218.0, 48.0));
+            let gear = Rect::from_min_size(pos2(602.0, 62.0), vec2(48.0, 48.0));
+            let play_id = detail_play_id(app);
+            let gear_id = detail_gear_id(app);
+            let mut focus = Focus::default();
+            for (focused, press) in [(false, false), (true, false), (true, true)] {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, press);
+                    let hit = paint_model_cta(ui, &mut focus, play_id, button, screen, &model,
+                        DetailPaintStyle::for_frame(ui, 1.0, None), &cta);
+                    assert_eq!(hit.focused, focused);
+                    assert_eq!(hit.activated, press);
+                    assert_eq!(take_primary_release(ui), None, "button hit is not a dispatch receipt");
+                    assert!(hit.response.is_some());
+                    assert!(focus.exists(play_id));
+                    focus.item(ui, gear_id, gear, screen, Place::Page);
+                    focus.end(&[play_id], gear_id);
+                    assert_eq!(focus.current, Some(play_id));
+                });
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w16_owned_detail_stale_revoked_or_busy_publication_retires_original_cta() {
+        use client::family::{self, Availability};
+        use client::{Event, Link};
+        use model::{FamilyPlayingMember, FamilyRunningApp};
+        let app = 10;
+        let ctas = [PrimaryCtaKind::Play, PrimaryCtaKind::Install, PrimaryCtaKind::Update];
+        let mut s = client::State::default();
+        w16_owned_detail_login(&mut s, app, 41);
+        let mut recheck = FamilyRecheck::default();
+        // A wrong generation's completion cannot turn display-list ownership
+        // into a live licence. In each negative phase the actual projection
+        // must retire all three original CTA semantics.
+        let mut blocked = |s: &client::State| {
+            let detail = super::super::super::identity::family_detail(s, app, &mut recheck)
+                .expect("the unavailable copy needs a reason");
+            assert!(!detail.review_available);
+            for cta in &ctas {
+                assert_eq!(family_primary_remedy(cta, Some(&detail)), Some(FamilyRemedy::NoAction));
+            }
+        };
+        s.apply(&w16_detail_catalog(7, 40, 1, None));
+        s.apply(&w16_detail_catalog(7, 40, 1, Some(&[app])));
+        assert!(!s.has_current_catalog_license(app));
+        blocked(&s);
+        s.apply(&w16_detail_catalog(7, 41, 2, None));
+        s.apply(&w16_detail_catalog(7, 41, 2, Some(&[app])));
+        assert!(s.has_current_catalog_license(app));
+
+        // A new catalogue turn withdraws the old completion immediately.
+        s.apply(&w16_detail_catalog(7, 41, 3, None));
+        assert!(!s.has_current_catalog_license(app));
+        blocked(&s);
+        s.apply(&w16_detail_catalog(7, 41, 2, Some(&[app])));
+        s.apply(&w16_detail_catalog(8, 41, 3, Some(&[app])));
+        assert!(!s.has_current_catalog_license(app));
+        blocked(&s);
+        s.apply(&w16_detail_catalog(7, 41, 3, Some(&[])));
+        assert!(!s.has_current_catalog_license(app));
+        blocked(&s);
+        s.apply(&w16_detail_catalog(7, 41, 4, None));
+        s.apply(&w16_detail_catalog(7, 41, 4, Some(&[app])));
+        assert!(s.has_current_catalog_license(app));
+
+        // A same-turn error explicitly retires a once accepted publication;
+        // the original worker cannot revive its old completion.
+        s.apply(&w16_detail_catalog(7, 41, 4, None));
+        assert!(!s.has_current_catalog_license(app));
+        blocked(&s);
+        s.apply(&w16_detail_catalog(7, 41, 4, Some(&[app])));
+        assert!(!s.has_current_catalog_license(app));
+        blocked(&s);
+        s.apply(&w16_detail_catalog(7, 41, 5, None));
+        s.apply(&w16_detail_catalog(7, 41, 5, Some(&[app])));
+        assert!(s.has_current_catalog_license(app));
+
+        // Even an accepted licence cannot make an actually occupied copy free.
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![
+            FamilyRunningApp { app_id: app, playing_members: vec![
+                FamilyPlayingMember { member: 8, owner: 7 }
+            ] }
+        ] });
+        assert!(s.has_current_catalog_license(app));
+        assert!(matches!(family::inspect(&s, app).availability, Availability::Conflict(_)));
+        blocked(&s);
+        s.apply(&Event::Link(Link::Offline));
+        assert!(!s.has_current_catalog_license(app));
+        blocked(&s);
+
+        // A fresh login with the same numeric owner also cannot inherit the
+        // previous generation's licence, even on the very same reducer.
+        w16_owned_detail_login(&mut s, app, 42);
+        s.apply(&w16_detail_catalog(7, 41, 6, None));
+        s.apply(&w16_detail_catalog(7, 41, 6, Some(&[app])));
+        assert!(!s.has_current_catalog_license(app));
+        blocked(&s);
+
+        // Separate real gesture-state unit, deliberately no fabricated
+        // screens::DetailPrimaryScope or release receipt. A retired visible
+        // binding cannot accept a held pointer release or a stale controller A,
+        // and the returning binding requires a newly observed stable frame.
+        let binding = Id::new("w16-isolated-prior-primary-gesture");
+        let mut g = DetailPrimaryGesture::default();
+        assert!(!g.observe(1, Some(binding), false, false, false, false, false, false));
+        assert!(!g.observe(2, Some(binding), true, true, true, false, false, false));
+        assert!(!g.observe(3, None, false, true, true, false, false, false));
+        assert!(!g.observe(4, None, false, true, false, true, true, true));
+        assert!(!g.observe(5, None, false, false, false, false, false, true));
+        assert!(!g.observe(6, Some(binding), false, false, false, false, false, true));
+        assert!(g.observe(7, Some(binding), false, false, false, false, false, true));
+    }
+
     #[test]
     fn action_row_has_one_primary_and_two_icons_with_game_info_on_its_tab() {
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));

@@ -415,6 +415,27 @@ impl Catalog {
 pub(super) struct Checkpoint(Cache);
 
 impl Checkpoint {
+    /// Map only the actor's exact current eligible personal package set using
+    /// this accepted complete account checkpoint. Never read a saved checkpoint
+    /// here or grant an AppID from mixed family/package membership.
+    pub(super) fn personal_license_apps(
+        &self, owner: model::SteamId, eligible: &BTreeSet<u32>, resolved: &[OwnedApp],
+    ) -> Option<BTreeSet<AppId>> {
+        if owner == 0 || self.0.owner != owner || self.0.change_number == 0 { return None; }
+        let resolved: BTreeSet<_> = resolved.iter().map(|a| a.app_id).collect();
+        let checkpoint_apps: BTreeSet<_> = self.0.apps.iter().map(|a| a.app_id).collect();
+        let mut apps = BTreeSet::new();
+        for package in eligible {
+            if self.0.terminal_rejections.contains_package(package) { continue; }
+            let ids = self.0.packages.get(package)?;
+            apps.extend(ids.iter().copied().filter(|id| *id != 0 && resolved.contains(id)
+                && checkpoint_apps.contains(id)
+                && !self.0.terminal_rejections.contains(id)
+                && !self.0.terminal_rejections.has_public_stub(id)));
+        }
+        Some(apps)
+    }
+
     #[cfg(test)]
     pub(super) fn persist_to(&self, path: &std::path::Path) -> std::io::Result<bool> {
         let bytes = serde_json::to_vec(&self.0).expect("serialize pics checkpoint");
@@ -448,6 +469,27 @@ impl Checkpoint {
             });
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w16_personal_license_checkpoint_maps_only_current_owner_eligible_positive_apps() {
+    let apps: Vec<_> = [101, 102, 103, 104, 105].into_iter()
+        .map(|app_id| OwnedApp { app_id, ..Default::default() }).collect();
+    let mut cache = Cache {
+        owner: 7, change_number: 1, apps: apps.clone(),
+        packages: BTreeMap::from([(1, vec![101, 103, 104]), (2, vec![102]), (3, vec![105])]),
+        ..Default::default()
+    };
+    cache.terminal_rejections.insert_denied_missing_token(103);
+    cache.terminal_rejections.public_stub_observed.insert(104);
+    cache.terminal_rejections.insert_denied_or_unknown_package(3);
+    let checkpoint = Checkpoint(cache);
+    let eligible = BTreeSet::from([1, 3]);
+    assert_eq!(checkpoint.personal_license_apps(7, &eligible, &apps), Some(BTreeSet::from([101])));
+    assert_eq!(checkpoint.personal_license_apps(8, &eligible, &apps), None);
+    assert_eq!(checkpoint.personal_license_apps(7, &BTreeSet::from([1, 9]), &apps), None);
+    assert_eq!(checkpoint.personal_license_apps(7, &eligible, &apps[1..]), Some(BTreeSet::new()));
 }
 
 #[derive(Deserialize)]

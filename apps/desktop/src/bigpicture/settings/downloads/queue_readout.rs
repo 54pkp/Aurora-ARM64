@@ -510,7 +510,10 @@ fn project_with_queue(
 mod tests {
     use super::*;
     fn session() -> client::State {
-        client::State { phase: client::state::Phase::LoggedIn, steam_id: 5, ..Default::default() }
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 5;
+        state
     }
 
     // The production readout requires both State and the Downloads extension

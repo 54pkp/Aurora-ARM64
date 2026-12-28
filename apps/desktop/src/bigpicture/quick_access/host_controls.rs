@@ -1,12 +1,13 @@
 use super::super::nav_sound::Cue;
 use super::super::steam_skin_panels::SteamSkinPalette;
-use super::super::system::{Backlight, Output, RadioError};
+use super::super::system::{Backlight, Output, RadioError, SystemStatus};
 use super::{
     BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_button, qa_caption, qa_id,
     qa_tile, qa_toggle, t,
 };
 use super::{app_volume_target::AudioScope, paint, w};
 use egui::{Align2, pos2};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 // A malformed snapshot must never drive a slider or a write past 100%.
 fn host_snapshot_needs_settle(output: bool, light: bool, mute: bool, bluetooth: bool) -> bool {
@@ -403,6 +404,27 @@ impl FrontLevelRhythm {
     }
 }
 
+// The production system facade exports Output, but names Target only in tests.
+// Carry its exact endpoint inside Output without using the label as identity.
+type MicMuteObservation = (u64, Output, String, bool);
+
+fn observe_mic_mute(
+    last: &mut Option<MicMuteObservation>,
+    frame: u64,
+    endpoint: Output,
+    source: &str,
+    muted: bool,
+) -> bool {
+    let settled = last.as_ref().is_some_and(|(prior_frame, prior, id, was_muted)| {
+        prior_frame.checked_add(1) == Some(frame)
+            && prior.target == endpoint.target
+            && id == source
+            && *was_muted == muted
+    });
+    *last = Some((frame, endpoint, source.to_owned(), muted));
+    settled
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -414,7 +436,11 @@ pub(super) struct Panel {
     last_output: Option<Output>,
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
-    last_mic_mute: Option<(u64, String, bool)>,
+    audio_visit: Option<Arc<AtomicBool>>,
+    last_mic_mute: Option<MicMuteObservation>,
+    game_mixer_request: Option<u64>,
+    per_app_mixer_request: Option<u64>,
+    mic_mute_request: Option<u64>,
     last_bluetooth: Option<(Option<bool>, bool)>,
     last_airplane: Option<bool>,
     last_brightness: Option<u8>,
@@ -456,7 +482,7 @@ impl Panel {
         true
     }
 
-    fn sync_audio_scope(&mut self, bp: &mut BigPicture, f: &Frame<'_>, eligible: bool) -> Option<AudioScope> {
+    pub(super) fn sync_audio_scope(&mut self, bp: &mut BigPicture, f: &Frame<'_>, eligible: bool) -> Option<AudioScope> {
         let s = &f.app.state;
         let owner = (eligible && !f.app.demo && !f.app.exiting
             && s.steam_id != 0 && s.launch_epoch != 0
@@ -470,10 +496,36 @@ impl Panel {
         if self.audio_owner != owner {
             self.app_volume.reset();
             self.mixer.reset();
+            self.last_mic_mute = None;
+            self.game_mixer_request = None;
+            self.per_app_mixer_request = None;
+            self.mic_mute_request = None;
+            self.revoke_audio_visit();
             self.audio_owner = owner;
         }
-        bp.system.publish_qam_audio_scope(owner);
+        if let Some(scope) = owner {
+            let visit = self.audio_visit.get_or_insert_with(|| Arc::new(AtomicBool::new(true)));
+            bp.system.publish_qam_audio_invocation(scope, Arc::clone(visit));
+        } else {
+            bp.system.publish_qam_audio_scope(None);
+        }
         owner
+    }
+
+    fn note_mixer_receipt(rows: &mut DrawerRows<'_>, sys: &SystemStatus, id: Option<u64>) {
+        let Some(receipt) = sys.controls.qam_mixer_receipt()
+            .filter(|receipt| Some(receipt.request_id()) == id) else { return };
+        if receipt.is_pending() {
+            rows.note(t!("Audio change pending."));
+        } else if receipt.is_timed_out() {
+            rows.note(t!("Audio change timed out."));
+        } else if receipt.is_rejected_stale() {
+            rows.note(t!("Audio source changed."));
+        } else if receipt.is_unconfirmed() {
+            rows.note(t!("Audio change not confirmed."));
+        }
+        // A success is already shown by the actual level and mute columns;
+        // never replace it with the requested percentage or optimistic mute.
     }
 
     /// The Steam Game Mode route uses the same owner/receipt-bound mixer
@@ -504,11 +556,16 @@ impl Panel {
         let ctx = rows.ui.ctx().clone();
         let intent = self.app_volume.draw_live_game(rows, step, game, publication, owner.is_some() && action_free, pending);
         if let Some(intent) = intent {
-            if bp.system.set_qam_stream_volume(intent, &ctx) {
+            let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
+            if let Some(request_id) = result.accepted_request_id() {
+                self.game_mixer_request = Some(request_id);
                 play_sound(bp, f, Cue::FocusMove);
                 ctx.request_repaint();
+                return true;
             }
-            return true;
+            rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
+        } else {
+            Self::note_mixer_receipt(rows, &bp.sys_status, self.game_mixer_request);
         }
         false
     }
@@ -568,11 +625,16 @@ impl Panel {
             rows, step, publication, owner.is_some() && action_free, control.pending_mixer,
         );
         if let Some(intent) = intent {
-            if bp.system.set_qam_stream_volume(intent, &ctx) {
+            let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
+            if let Some(request_id) = result.accepted_request_id() {
+                self.per_app_mixer_request = Some(request_id);
                 play_sound(bp, f, Cue::FocusMove);
                 ctx.request_repaint();
+                return true;
             }
-            return true;
+            rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
+        } else {
+            Self::note_mixer_receipt(rows, &bp.sys_status, self.per_app_mixer_request);
         }
         false
     }
@@ -584,14 +646,24 @@ impl Panel {
     pub(super) fn dismiss_mixer(&mut self) -> bool {
         // Drop row leases synchronously before returning to the parent row.
         self.mixer.reset();
+        self.per_app_mixer_request = None;
         std::mem::take(&mut self.mixer_open)
     }
 
+    fn revoke_audio_visit(&mut self) {
+        if let Some(visit) = self.audio_visit.take() {
+            visit.store(false, Ordering::Release);
+        }
+    }
+
     pub(super) fn reset_app_volume(&mut self) {
+        self.revoke_audio_visit();
         self.app_volume.reset();
         self.dismiss_mixer();
         self.audio_owner = None;
         self.last_mic_mute = None;
+        self.game_mixer_request = None;
+        self.mic_mute_request = None;
     }
 
     pub(super) fn show_mic_mute(
@@ -602,34 +674,42 @@ impl Panel {
         step: Step,
         action_free: bool,
     ) -> bool {
+        let ctx = rows.ui.ctx().clone();
+        let eligible = rows.active && !ctx.will_discard() && super::super::handoff::focused(&ctx);
+        let owner = self.sync_audio_scope(bp, f, eligible);
         let control = &bp.sys_status.controls;
-        let Some((source, muted)) = super::observed_mic_mute(
-            control.mic_source_id.as_deref(), control.mic_muted,
-        ).filter(|_| !control.unavailable && !control.loading && !control.switching
-                && !control.pending_mixer && !f.app.demo && !f.app.exiting && rows.active)
-        else {
+        let Some((target, source, _, Some(muted))) = control.qam_microphone_readback()
+            .filter(|_| owner.is_some()) else {
             self.last_mic_mute = None;
+            Self::note_mixer_receipt(rows, &bp.sys_status, self.mic_mute_request);
             return false;
         };
-        let frame = rows.ui.ctx().cumulative_frame_nr();
-        let settled = self.last_mic_mute.as_ref().is_some_and(|(last, id, is_muted)| {
-            last.checked_add(1) == Some(frame) && id == source && *is_muted == muted
-        });
-        self.last_mic_mute = Some((frame, source.to_owned(), muted));
+        let frame = ctx.cumulative_frame_nr();
+        let settled = observe_mic_mute(
+            &mut self.last_mic_mute,
+            frame,
+            Output { target: target.clone(), label: String::new() },
+            source,
+            muted,
+        );
         let key = format!("mic-mute:{source}:{muted}");
         if let Some(next) = qa_toggle(
             rows, step, qa_id(&key),
             if muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH },
             t!("Microphone mute"), muted,
-        ) && action_free && settled
+        ) && action_free && settled && !control.pending_mixer
           && Self::directed_at(rows, step, &key)
-          && super::super::handoff::focused(rows.ui.ctx())
         {
-            let ctx = rows.ui.ctx().clone();
-            bp.system.set_mic_mute(source, next, &ctx);
-            play_sound(bp, f, Cue::Confirm);
-            ctx.request_repaint();
-            return true;
+            let result = bp.system.set_qam_mic_mute_receipted(target, source, next, &ctx);
+            if let Some(request_id) = result.accepted_request_id() {
+                self.mic_mute_request = Some(request_id);
+                play_sound(bp, f, Cue::Confirm);
+                ctx.request_repaint();
+                return true;
+            }
+            rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
+        } else {
+            Self::note_mixer_receipt(rows, &bp.sys_status, self.mic_mute_request);
         }
         false
     }
@@ -779,12 +859,13 @@ impl Panel {
                 t!("Brightness"),
                 brightness,
                 5,
-                sys.can_set_brightness,
-                special_level_readout(is_steam_skin, false, brightness,
-                    controls.light_raw.filter(|_| !controls.pending_light)),
+                sys.can_set_brightness && !controls.pending_light,
+                special_level_readout(is_steam_skin, false, brightness, controls.light_raw),
             ).filter(|_| same_light && brightness_ready && Self::directed_at(rows, step, "brightness"))
                 .and_then(|value| key.level_target(brightness, value, pointer_active));
-            if !sys.can_set_brightness {
+            if controls.pending_light {
+                rows.note(t!("Brightness change pending."));
+            } else if !sys.can_set_brightness {
                 rows.note(t!("Brightness is read-only."));
             }
             intent
@@ -1049,32 +1130,56 @@ impl Panel {
                 owner,
                 streams: &controls.app_streams,
             });
+            let mut action_claimed = false;
             if let Some(intent) = self.app_volume.draw(
                 rows, step, f.app.state.playing, publication,
                 owner.is_some() && !controls.loading && !controls.unavailable && !controls.switching,
                 controls.pending_mixer,
-            ) && bp.system.set_qam_stream_volume(intent, &ctx) {
-                play_sound(bp, f, Cue::FocusMove);
-                ctx.request_repaint();
-            }
-            if let Some((source_id, mic_muted)) =
-                super::observed_mic_mute(controls.mic_source_id.as_deref(), controls.mic_muted)
-            {
-                let mic_icon = if mic_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
-                let key = format!("mic-mute:{source_id}");
-                if let Some(next_muted) = qa_toggle(
-                    rows,
-                    step,
-                    qa_id(&key),
-                    mic_icon,
-                    t!("Microphone mute"),
-                    mic_muted,
-                ) && !controls.pending_mixer && Self::directed_at(rows, step, &key)
-                {
-                    play_sound(bp, f, Cue::Confirm);
-                    bp.system.set_mic_mute(source_id, next_muted, &ctx);
+            ) {
+                let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
+                if let Some(request_id) = result.accepted_request_id() {
+                    self.game_mixer_request = Some(request_id);
+                    action_claimed = true;
+                    play_sound(bp, f, Cue::FocusMove);
                     ctx.request_repaint();
+                } else {
+                    rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
                 }
+            } else {
+                Self::note_mixer_receipt(rows, sys, self.game_mixer_request);
+            }
+            if let Some((target, source, _, Some(muted))) = controls.qam_microphone_readback()
+                .filter(|_| owner.is_some()) {
+                let frame = ctx.cumulative_frame_nr();
+                let settled = observe_mic_mute(
+                    &mut self.last_mic_mute,
+                    frame,
+                    Output { target: target.clone(), label: String::new() },
+                    source,
+                    muted,
+                );
+                let key = format!("mic-mute:{source}:{muted}");
+                if let Some(next) = qa_toggle(
+                    rows, step, qa_id(&key),
+                    if muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH },
+                    t!("Microphone mute"), muted,
+                ) && !action_claimed && settled && !controls.pending_mixer
+                  && Self::directed_at(rows, step, &key)
+                {
+                    let result = bp.system.set_qam_mic_mute_receipted(target, source, next, &ctx);
+                    if let Some(request_id) = result.accepted_request_id() {
+                        self.mic_mute_request = Some(request_id);
+                        play_sound(bp, f, Cue::Confirm);
+                        ctx.request_repaint();
+                    } else {
+                        rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
+                    }
+                } else {
+                    Self::note_mixer_receipt(rows, sys, self.mic_mute_request);
+                }
+            } else {
+                self.last_mic_mute = None;
+                Self::note_mixer_receipt(rows, sys, self.mic_mute_request);
             }
         } else {
             self.cancel();
@@ -1116,6 +1221,22 @@ mod tests {
     fn output(index: u32) -> Output {
         Output { target: Target::Pulse { name: format!("sink_{index}"), index }, label: "Headphones".into() }
     }
+    #[test]
+    fn w16_mic_mute_observation_retains_exact_endpoint_identity() {
+        let endpoint = |serial, label: &str| Output {
+            target: Target::Wire { id: 17, serial, name: "capture".into() },
+            label: label.into(),
+        };
+        let mut last = None;
+        assert!(!observe_mic_mute(&mut last, 1, endpoint(82, "before"), "source", false));
+        assert!(observe_mic_mute(&mut last, 2, endpoint(82, "after"), "source", false));
+        assert!(!observe_mic_mute(&mut last, 3, endpoint(83, "after"), "source", false));
+        assert!(!observe_mic_mute(&mut last, 4, endpoint(83, "after"), "other", false));
+        assert!(!observe_mic_mute(&mut last, 5, endpoint(83, "after"), "other", true));
+        assert!(!observe_mic_mute(&mut last, 7, endpoint(83, "after"), "other", true));
+        assert!(observe_mic_mute(&mut last, 8, endpoint(83, "after"), "other", true));
+    }
+
     struct W29AudioProbe {
         before: f32,
         volume: egui::Rect,

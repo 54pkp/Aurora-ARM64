@@ -831,8 +831,10 @@ mod tests {
         assert!(!ticket.identifies(VoiceSessionScope { epoch: 2, ..session }));
         assert!(!(VoiceRoomTicket { lease: 0, ..ticket }).identifies(session));
 
-        let mut state = State { link: client::Link::Online, steam_id: session.account,
-            voice_session_scope: Some(session), ..Default::default() };
+        let mut state = State::default();
+        state.link = client::Link::Online;
+        state.steam_id = session.account;
+        state.voice_session_scope = Some(session);
         state.chat_groups.insert(9, model::ChatGroup { id: 9,
             rooms: vec![model::ChatRoomChannel { id: 8, voice_allowed: true, ..Default::default() }],
             ..Default::default() });
@@ -863,8 +865,11 @@ mod tests {
     fn ui_w15_microphone_dialog_cannot_survive_same_call_media_revision() {
         let scope = scope(7, 4, 2);
         let session = scope.session;
-        let mut state = State { link: client::Link::Online, steam_id: 7, voice_session_scope: Some(session),
-            voice_call_scope: Some(scope), ..Default::default() };
+        let mut state = State::default();
+        state.link = client::Link::Online;
+        state.steam_id = 7;
+        state.voice_session_scope = Some(session);
+        state.voice_call_scope = Some(scope);
         state.friends.insert(9, Relationship::Friend);
         state.voice.call = Some(Call { target: scope.target, phase: CallPhase::InCall, people: Vec::new(),
             muted: true, deaf: false, mic_problem: None, speaker_problem: None });
@@ -897,8 +902,10 @@ mod tests {
     #[test]
     fn ui_w15_voice_settings_refuse_unbound_member_devices_and_nan() {
         let session = scope(7, 3, 1).session;
-        let mut state = State { link: client::Link::Online, steam_id: 7, voice_session_scope: Some(session),
-            ..Default::default() };
+        let mut state = State::default();
+        state.link = client::Link::Online;
+        state.steam_id = 7;
+        state.voice_session_scope = Some(session);
         state.voice_settings.readback.session = Some(session);
         state.voice_settings.readback.revision = 4;
         let gain = VoiceSettingsChange::InputGain(0.5);

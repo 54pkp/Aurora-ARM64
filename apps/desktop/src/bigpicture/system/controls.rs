@@ -1,9 +1,9 @@
 //! Odin system controls. Only the worker is allowed to touch an audio or
 //! backlight backend. Cached requests are explicitly marked as unconfirmed.
-use super::super::quick_access::app_volume_target::{AudioScope, Intent, Publication, StreamBackend};
+use super::super::quick_access::app_volume_target::{AudioScope, Intent, Publication, StreamBackend, TrackChange};
 use super::audio_mixer::{
     self, AppAudioStream, AudioDeviceKind, AudioOutputDevice, AudioPrefsCache, AudioUiPrefs,
-    BluetoothAudioCardInfo, HeadphoneUnplugGuard,
+    BluetoothAudioCardInfo, HeadphoneUnplugGuard, PulseStreamReceipt,
 };
 use super::display_ergonomics::{BacklightCurve, ODIN3_MAX_BRIGHTNESS};
 use super::net_diag::{
@@ -30,6 +30,10 @@ impl super::super::BigPicture {
         }
     }
 }
+
+const MIXER_SAMPLE_VALID: Duration = Duration::from_secs(6);
+const MIXER_WRITE_WINDOW: Duration = Duration::from_secs(2);
+const MIXER_PROBE_BUDGET: Duration = Duration::from_millis(900);
 
 const RADIO_JOB_DEADLINE: Duration = Duration::from_secs(5);
 const WIFI_JOB_DEADLINE: Duration = Duration::from_secs(20);
@@ -97,6 +101,7 @@ impl Backlight {
             .clamp(1, u64::from(self.max)) as u32
     }
 
+    #[cfg(test)]
     fn quantized_percent(&self, percent: u8) -> u8 {
         if self.max == 0 {
             return percent.clamp(5, 100);
@@ -209,6 +214,135 @@ impl RadioRequest {
     }
 }
 
+/// Admission is not hardware success. A busy/stale submission never replaces
+/// the outstanding request or its receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum QamMixerSubmit {
+    Accepted { request_id: u64 },
+    Busy,
+    RejectedStale,
+}
+
+impl QamMixerSubmit {
+    pub(in crate::bigpicture) fn accepted_request_id(self) -> Option<u64> {
+        match self {
+            Self::Accepted { request_id } => Some(request_id),
+            _ => None,
+        }
+    }
+
+    pub(in crate::bigpicture) fn is_busy(self) -> bool {
+        self == Self::Busy
+    }
+}
+
+type ObservedMixerLevels = (Option<u8>, Option<bool>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QamMixerEndpoint {
+    Track { id: String, original: PulseStreamReceipt },
+    Microphone { target: Target, source_id: String },
+}
+
+impl QamMixerEndpoint {
+    fn observe(&self, snap: &MixerSnapshot) -> Option<ObservedMixerLevels> {
+        match self {
+            Self::Track { id, original } if snap.stream_backend == Some(StreamBackend::ObservedPulseSinkInput) => {
+                let mut matches = snap.streams.iter().filter(|stream| stream.stream_id == *id);
+                let stream = matches.next()?;
+                if matches.next().is_some()
+                    || original.track_owner.is_none()
+                    || !stream.pulse_receipt.is_some_and(|now| original.same_track(now))
+                    || snap.streams.iter().filter(|s| s.pulse_receipt.is_some_and(
+                        |r| r.serial == original.serial
+                    )).count() != 1
+                {
+                    return None;
+                }
+                Some((stream.observed_pulse_volume(), stream.observed_pulse_mute()))
+            }
+            Self::Microphone { target, source_id }
+                if snap.mic_target.as_ref() == Some(target)
+                    && snap.mic_source_id.as_deref() == Some(source_id.as_str()) =>
+            {
+                Some((snap.mic_volume_pct, snap.mic_muted))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QamMixerOutcome {
+    Accepted,
+    Confirmed(ObservedMixerLevels),
+    RejectedStale,
+    TimedOut,
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct QamMixerReceipt {
+    request_id: u64,
+    invocation_generation: u64,
+    endpoint: QamMixerEndpoint,
+    outcome: QamMixerOutcome,
+}
+
+impl QamMixerReceipt {
+    pub(in crate::bigpicture) fn request_id(&self) -> u64 { self.request_id }
+    pub(in crate::bigpicture) fn is_pending(&self) -> bool { self.outcome == QamMixerOutcome::Accepted }
+    pub(in crate::bigpicture) fn is_timed_out(&self) -> bool { self.outcome == QamMixerOutcome::TimedOut }
+    pub(in crate::bigpicture) fn is_rejected_stale(&self) -> bool { self.outcome == QamMixerOutcome::RejectedStale }
+    pub(in crate::bigpicture) fn is_unconfirmed(&self) -> bool { self.outcome == QamMixerOutcome::Unconfirmed }
+    pub(in crate::bigpicture) fn confirmed_levels(&self) -> Option<(Option<u8>, Option<bool>)> {
+        match self.outcome {
+            QamMixerOutcome::Confirmed(levels) => Some(levels),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QamMixerTicket {
+    receipt: QamMixerReceipt,
+    lease: Arc<std::sync::atomic::AtomicBool>,
+    admitted: Instant,
+    sample: Instant,
+    before: ObservedMixerLevels,
+    change: TrackChange,
+}
+
+impl QamMixerTicket {
+    fn deadline(&self) -> Instant {
+        (self.admitted + MIXER_WRITE_WINDOW).min(self.sample + MIXER_SAMPLE_VALID)
+    }
+
+    fn report(&self, now: Instant, wrote_and_checked: bool, sample: Option<&MixerSnapshot>) -> QamMixerReceipt {
+        let mut receipt = self.receipt.clone();
+        receipt.outcome = if !self.lease.load(Ordering::Acquire) {
+            QamMixerOutcome::RejectedStale
+        } else if now >= self.deadline() {
+            QamMixerOutcome::TimedOut
+        } else if let Some(snapshot) = sample {
+            match receipt.endpoint.observe(snapshot) {
+                Some((gain, muted)) if wrote_and_checked && match self.change {
+                    TrackChange::Volume(want) =>
+                        gain.is_some_and(|actual| if want == 0 { actual == 0 } else { actual.abs_diff(want) <= 1 })
+                            && muted == self.before.1,
+                    TrackChange::Mute { set, .. } =>
+                        muted == Some(set) && gain == self.before.0,
+                } => QamMixerOutcome::Confirmed((gain, muted)),
+                Some(_) => QamMixerOutcome::Unconfirmed,
+                None => QamMixerOutcome::RejectedStale,
+            }
+        } else {
+            QamMixerOutcome::Unconfirmed
+        };
+        receipt
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Controls {
     pub current: Option<Output>,
@@ -233,6 +367,7 @@ pub struct Controls {
     pub mic_volume_pct: Option<u8>,
     pub mic_muted: Option<bool>,
     pub pending_mixer: bool,
+    qam_mixer_receipt: Option<QamMixerReceipt>,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
     pub wifi_networks: Vec<WifiNetwork>,
     pub wifi_scan_epoch: u64,
@@ -261,6 +396,19 @@ impl Controls {
             return None;
         }
         self.mic_endpoint.as_ref()
+    }
+
+    /// Gain, mute and a physical endpoint are independent observations.
+    /// Never furnish the cached default alias as a writable/readback pair.
+    pub(in crate::bigpicture) fn qam_microphone_readback(
+        &self,
+    ) -> Option<(&Target, &str, Option<u8>, Option<bool>)> {
+        Some((self.qam_microphone_target()?, self.mic_source_id.as_deref()?,
+            self.mic_volume_pct, self.mic_muted))
+    }
+
+    pub(in crate::bigpicture) fn qam_mixer_receipt(&self) -> Option<&QamMixerReceipt> {
+        self.qam_mixer_receipt.as_ref()
     }
 
     /// This is distinct from the legacy AP picker/detail cache. A current
@@ -441,6 +589,7 @@ struct Job {
     light: Option<(Backlight, u8)>,
     radio: Option<RadioRequest>,
     mixer: Option<MixerRequest>,
+    qam_mixer_ticket: Option<QamMixerTicket>,
     wifi: Option<WifiRequest>,
     read_levels: bool,
     read_audio: bool,
@@ -578,6 +727,8 @@ struct Report {
     health: Health,
     clock: Option<(u64, String)>,
     mixer_error: Option<bool>,
+    mixer_sampled_at: Option<Instant>,
+    qam_mixer_receipt: Option<QamMixerReceipt>,
     audio_error: bool,
     light_error: bool,
     radio_error: RadioError,
@@ -1347,22 +1498,25 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         report.radios = Some(backend.radios());
     }
     if let Some(req) = &job.mixer {
+        let ticket = job.qam_mixer_ticket.as_ref();
         let queued = job.mixer_queued_at.or(job.queued_at).unwrap_or(started);
-        let deadline = queued + Duration::from_secs(2);
-        let fresh = || running() && Instant::now() < deadline;
-        report.mixer_error = Some(true); // expired jobs cannot masquerade as success
+        let deadline = ticket.map_or(queued + MIXER_WRITE_WINDOW, QamMixerTicket::deadline);
+        let fresh = || running() && Instant::now() < deadline
+            && ticket.is_none_or(|t| t.lease.load(Ordering::Acquire));
+        let mut ok = false;
         if fresh() {
-            let ok = match req {
+            ok = match req {
                 MixerRequest::QamStreamVolume { intent, max_safe_volume_pct } => {
-                    backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
-                    backend.set_qam_stream_volume(intent, *max_safe_volume_pct, &fresh)
+                    // A QAM track request must have passed exact admission.
+                    backend.begin(deadline.min(Instant::now() + MIXER_PROBE_BUDGET));
+                    ticket.is_some() && backend.set_qam_stream_volume(intent, *max_safe_volume_pct, &fresh)
                 }
                 MixerRequest::MicMute { target, muted } => {
-                    backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
+                    backend.begin(deadline.min(Instant::now() + MIXER_PROBE_BUDGET));
                     backend.set_mic_mute(target, *muted, &fresh)
                 }
                 MixerRequest::MicGain { target, volume_pct } => {
-                    backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
+                    backend.begin(deadline.min(Instant::now() + MIXER_PROBE_BUDGET));
                     backend.set_mic_gain(target, *volume_pct, &fresh)
                 }
                 MixerRequest::DefaultSource { source_id } => {
@@ -1373,25 +1527,29 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
                     profile_name,
                 } => backend.set_bt_card_profile(card_name, profile_name),
             };
-            report.mixer_error = Some(!ok);
-            if running() {
-                if matches!(
-                    req,
-                    MixerRequest::QamStreamVolume { .. }
-                        | MixerRequest::MicMute { .. }
-                        | MixerRequest::MicGain { .. }
-                ) {
-                    // Give the already-existing published refresh its own budget.
-                    // A timed-out write/identity read must not clear Mic/cards by
-                    // reusing its exhausted deadline.
-                    backend.begin(Instant::now() + Duration::from_millis(900));
+            if running() && (ticket.is_none() || fresh()) {
+                let sample_at = Instant::now();
+                let probe_deadline = sample_at + MIXER_PROBE_BUDGET;
+                backend.begin(if ticket.is_some() { deadline.min(probe_deadline) } else { probe_deadline });
+                let actual = backend.mixer_snapshot();
+                // In a signed QAM request, a late readback isn't even usable
+                // as a passive publication: its original request is no longer live.
+                if running() && (ticket.is_none() || fresh()) {
+                    report.mixer = Some(actual);
+                    report.mixer_sampled_at = Some(sample_at);
                 }
-                report.mixer = Some(backend.mixer_snapshot());
             }
         }
+        if let Some(ticket) = ticket {
+            report.qam_mixer_receipt = Some(ticket.report(Instant::now(), ok, report.mixer.as_ref()));
+        } else {
+            report.mixer_error = Some(!ok);
+        }
     } else if job.read_mixer && running() {
-        backend.begin(Instant::now() + Duration::from_millis(900));
+        let sample_at = Instant::now();
+        backend.begin(sample_at + MIXER_PROBE_BUDGET);
         report.mixer = Some(backend.mixer_snapshot());
+        report.mixer_sampled_at = Some(sample_at);
     }
     if let Some(req) = &job.wifi {
         let queued = job.wifi_queued_at.or(job.queued_at).unwrap_or(started);
@@ -1442,6 +1600,10 @@ struct State {
     eager_light_at: Option<Instant>,
     radios_at: Option<Instant>,
     mixer_at: Option<Instant>,
+    mixer_publish_floor: Option<Instant>,
+    qam_invocation_generation: u64,
+    qam_next_request: u64,
+    qam_mixer_receipt: Option<QamMixerReceipt>,
     qam_audio_owner: Option<(AudioScope, Arc<std::sync::atomic::AtomicBool>)>,
     network_details_at: Option<Instant>,
     unplug_guard: HeadphoneUnplugGuard,
@@ -1550,6 +1712,7 @@ impl State {
                 audio: self.queued.audio.take(),
                 light: self.queued.light.take(),
                 mixer: self.queued.mixer.take(),
+                qam_mixer_ticket: self.queued.qam_mixer_ticket.take(),
                 require_muted: std::mem::take(&mut self.queued.require_muted),
                 audio_queued_at: self.queued.audio_queued_at.take(),
                 light_queued_at: self.queued.light_queued_at.take(),
@@ -1692,11 +1855,7 @@ impl State {
             }
         }
         if job.read_mixer || job.mixer.is_some() {
-            if let Some(error) = report.mixer_error { self.report.mixer_error = Some(error); }
-            if let Some(mixer) = report.mixer {
-                self.report.mixer = Some(mixer);
-            }
-            self.mixer_at = Some(Instant::now());
+            self.complete_mixer(&job, report.qam_mixer_receipt, report.mixer, report.mixer_sampled_at, report.mixer_error);
         }
         if job.wifi.is_some() || job.read_wifi {
             // Use the host's exact scoped observation when present, or the
@@ -1744,7 +1903,9 @@ impl State {
                 self.queued.light = None;
                 self.queued.light_queued_at = None;
             }
-            self.report.light_error = report.light_error || invalid_light || revoked;
+            if job.light.is_some() || report.light_error || invalid_light || revoked {
+                self.report.light_error = report.light_error || invalid_light || revoked;
+            }
             self.light_retry = if self.report.light.is_none() && had_light {
                 Some(Instant::now() + Duration::from_millis(350))
             } else {
@@ -1820,6 +1981,131 @@ impl State {
         }
     }
 
+    fn replace_qam_audio_invocation(
+        &mut self, scope: Option<(AudioScope, Arc<std::sync::atomic::AtomicBool>)>,
+    ) {
+        if let Some((_, lease)) = self.qam_audio_owner.take() {
+            lease.store(false, Ordering::Release);
+        }
+        self.qam_invocation_generation = self.qam_invocation_generation.wrapping_add(1);
+        self.qam_mixer_receipt = None;
+        self.qam_audio_owner = scope;
+    }
+
+    fn complete_mixer(
+        &mut self,
+        job: &Job,
+        receipt: Option<QamMixerReceipt>,
+        mixer: Option<MixerSnapshot>,
+        sampled_at: Option<Instant>,
+        legacy_error: Option<bool>,
+    ) {
+        if let Some(ticket) = &job.qam_mixer_ticket {
+            let original = &ticket.receipt;
+            if original.invocation_generation != self.qam_invocation_generation
+                || self.qam_mixer_receipt.as_ref().is_none_or(|current| {
+                    current.request_id != original.request_id || current.endpoint != original.endpoint
+                })
+            {
+                return;
+            }
+            let now = Instant::now();
+            let mut receipt = receipt.filter(|reply| {
+                reply.request_id == original.request_id
+                    && reply.invocation_generation == original.invocation_generation
+                    && reply.endpoint == original.endpoint
+            }).unwrap_or_else(|| ticket.report(now, false, None));
+            let invalid = if !ticket.lease.load(Ordering::Acquire) {
+                receipt.outcome = QamMixerOutcome::RejectedStale;
+                true
+            } else if now >= ticket.deadline() {
+                receipt.outcome = QamMixerOutcome::TimedOut;
+                true
+            } else {
+                false
+            };
+            let same_request_read = mixer.is_some()
+                && sampled_at.is_some_and(|at| at >= ticket.admitted && at < ticket.deadline());
+            if !same_request_read && matches!(receipt.outcome, QamMixerOutcome::Confirmed(_)) {
+                receipt.outcome = QamMixerOutcome::Unconfirmed;
+            }
+            self.qam_mixer_receipt = Some(receipt);
+            if invalid || !same_request_read {
+                // Unknown after a missing proof. A later, independent
+                // observation can reestablish the route, but never this receipt.
+                self.mixer_publish_floor = Some(now);
+                self.report.mixer = None;
+                self.mixer_at = None;
+                return;
+            }
+        } else if let Some(error) = legacy_error {
+            self.report.mixer_error = Some(error);
+        }
+        if let (Some(mixer), Some(at)) = (mixer, sampled_at)
+            && self.mixer_publish_floor.is_none_or(|floor| at >= floor)
+            && self.mixer_at.is_none_or(|prev| at >= prev)
+        {
+            self.report.mixer = Some(mixer);
+            self.mixer_at = Some(at);
+        }
+    }
+
+    fn mixer_busy(&self) -> bool {
+        self.active.mixer.is_some() || self.active_fast.mixer.is_some() || self.queued.mixer.is_some()
+    }
+
+    fn fresh_mixer_sample(&self, now: Instant) -> Option<(&MixerSnapshot, Instant)> {
+        let at = self.mixer_at?;
+        if self.unavailable || self.switching()
+            || now.saturating_duration_since(at) >= MIXER_SAMPLE_VALID
+        {
+            return None;
+        }
+        Some((self.report.mixer.as_ref()?, at))
+    }
+
+    fn admit_qam_mixer(
+        &mut self,
+        request: MixerRequest,
+        endpoint: QamMixerEndpoint,
+        change: TrackChange,
+        before: ObservedMixerLevels,
+        sample: Instant,
+        now: Instant,
+    ) -> QamMixerSubmit {
+        if self.mixer_busy() {
+            return QamMixerSubmit::Busy;
+        }
+        let (Some((_, lease)), Some(request_id)) = (
+            self.qam_audio_owner.as_ref(),
+            self.qam_next_request.checked_add(1),
+        ) else {
+            return QamMixerSubmit::RejectedStale;
+        };
+        if !lease.load(Ordering::Acquire) {
+            return QamMixerSubmit::RejectedStale;
+        }
+        let receipt = QamMixerReceipt {
+            request_id,
+            invocation_generation: self.qam_invocation_generation,
+            endpoint,
+            outcome: QamMixerOutcome::Accepted,
+        };
+        self.qam_next_request = request_id;
+        self.mixer_publish_floor = Some(now);
+        self.qam_mixer_receipt = Some(receipt.clone());
+        self.queued.mixer = Some(request);
+        self.queued.qam_mixer_ticket = Some(QamMixerTicket {
+            receipt,
+            lease: Arc::clone(lease),
+            admitted: now,
+            sample,
+            before,
+            change,
+        });
+        QamMixerSubmit::Accepted { request_id }
+    }
+
     fn switching(&self) -> bool {
         [&self.queued, &self.active, &self.active_fast]
             .iter()
@@ -1884,17 +2170,46 @@ impl State {
             status.volume_muted = a.muted;
             status.can_set_volume = !state.switching && !self.unavailable;
         }
-        if let Some(m) = &self.report.mixer {
+        let now = Instant::now();
+        if !state.loading && let Some((m, _)) = self.fresh_mixer_sample(now) {
             state.app_streams = m.streams.clone();
             state.app_stream_backend = m.stream_backend;
-            state.mic_source_id = m.mic_source_id.clone();
-            state.mic_endpoint = m.mic_target.clone();
-            state.mic_volume_pct = m.mic_volume_pct;
-            state.mic_muted = m.mic_muted;
             state.bt_audio_cards = m.bt_audio_cards.clone();
-            status.mic_volume_percent = m.mic_volume_pct.map(|v| v.min(100));
-            status.mic_muted = m.mic_muted.unwrap_or(false);
-            status.can_set_mic = m.mic_target.is_some() && !self.unavailable;
+            if matches!(&m.mic_target, Some(Target::Wire { .. })) && m.mic_source_id.is_some() {
+                state.mic_source_id = m.mic_source_id.clone();
+                state.mic_endpoint = m.mic_target.clone();
+                state.mic_volume_pct = m.mic_volume_pct;
+                state.mic_muted = m.mic_muted;
+                status.mic_volume_percent = m.mic_volume_pct.map(|v| v.min(100));
+                status.mic_muted = m.mic_muted.unwrap_or(false);
+                status.can_set_mic = m.mic_volume_pct.is_some();
+            }
+        }
+        state.qam_mixer_receipt = self.qam_mixer_receipt.clone();
+        if let Some(receipt) = &mut state.qam_mixer_receipt {
+            if let Some(ticket) = self.queued.qam_mixer_ticket.as_ref()
+                .or(self.active_fast.qam_mixer_ticket.as_ref())
+                .or(self.active.qam_mixer_ticket.as_ref())
+                && ticket.receipt.request_id == receipt.request_id
+                && receipt.is_pending() && now >= ticket.deadline()
+            {
+                receipt.outcome = QamMixerOutcome::TimedOut;
+                if matches!(&receipt.endpoint, QamMixerEndpoint::Microphone { .. }) {
+                    state.mic_source_id = None;
+                    state.mic_endpoint = None;
+                    state.mic_volume_pct = None;
+                    state.mic_muted = None;
+                    status.mic_volume_percent = None;
+                    status.mic_muted = false;
+                    status.can_set_mic = false;
+                }
+            } else if matches!(receipt.outcome, QamMixerOutcome::Confirmed(_))
+                && self.fresh_mixer_sample(now)
+                    .and_then(|(m, _)| receipt.endpoint.observe(m)).is_none()
+            {
+                // Historical proof is not a current source after a route loss.
+                receipt.outcome = QamMixerOutcome::RejectedStale;
+            }
         }
         if let Some(w) = &self.report.wifi {
             state.wifi_networks = w.networks.clone();
@@ -1914,7 +2229,10 @@ impl State {
         }
         state.wifi_status = self.report.wifi_status.clone();
         state.wifi_receipt_epoch = self.wifi_receipt_epoch;
-        state.pending_mixer = self.active_fast.mixer.is_some() || self.queued.mixer.is_some();
+        state.pending_mixer = self.mixer_busy();
+        if state.pending_mixer {
+            status.can_set_mic = false;
+        }
         if let Some(l) = &self.report.light {
             state.light = Some(l.id.clone());
             state.light_raw = Some(l.raw);
@@ -1935,25 +2253,11 @@ impl State {
                 status.volume_muted |= *mute;
                 state.pending_audio = true;
             }
-            if let Some((key, pct)) = &job.light
-                && state.light.as_ref() == Some(key)
-            {
-                // Project the reachable quantized level so coarse panels do not bounce on readback.
-                status.brightness_percent = Some(key.quantized_percent(*pct));
+            if job.light.is_some() {
+                // The displayed value is always the latest observed raw light.
+                // A pending intent never projects its requested quantized level.
                 state.pending_light = true;
-            }
-            if let Some(MixerRequest::MicGain { target, volume_pct }) = &job.mixer
-                && self.report.mixer.as_ref().and_then(|m| m.mic_target.as_ref()) == Some(target)
-            {
-                state.mic_volume_pct = Some(*volume_pct);
-                status.mic_volume_percent = Some((*volume_pct).min(100));
-            }
-            // Do not publish an unmute before its authenticated source readback.
-            if let Some(MixerRequest::MicMute { target, muted: true }) = &job.mixer
-                && self.report.mixer.as_ref().and_then(|m| m.mic_target.as_ref()) == Some(target)
-            {
-                state.mic_muted = Some(true);
-                status.mic_muted = true;
+                status.can_set_brightness = false;
             }
         }
         status
@@ -2268,7 +2572,17 @@ impl SystemMonitor {
                 .then(|| state.audio_retry.and_then(|at| at.checked_duration_since(now)))
                 .flatten();
             let light_wait = state.light_retry.and_then(|at| at.checked_duration_since(now));
-            let retry = [state.refresh.retry_after(now), audio_wait, light_wait]
+            let mixer_expiry = want_audio.then(|| {
+                let sample_expiry = state.mixer_at.map(|at| at + MIXER_SAMPLE_VALID);
+                let request_expiry = state.queued.qam_mixer_ticket.as_ref()
+                    .or(state.active_fast.qam_mixer_ticket.as_ref())
+                    .or(state.active.qam_mixer_ticket.as_ref())
+                    .map(QamMixerTicket::deadline);
+                [sample_expiry, request_expiry].into_iter().flatten()
+                    .filter_map(|at| at.checked_duration_since(now).filter(|wait| !wait.is_zero()))
+                    .min()
+            }).flatten();
+            let retry = [state.refresh.retry_after(now), audio_wait, light_wait, mixer_expiry]
                 .into_iter()
                 .flatten()
                 .min();
@@ -2305,6 +2619,8 @@ impl SystemMonitor {
         state.eager_light_at = None;
         state.radios_at = None;
         state.mixer_at = None;
+        state.mixer_publish_floor = Some(Instant::now());
+        state.replace_qam_audio_invocation(None);
         state.network_details_at = None;
         state.unplug_guard.reset();
         state.refresh = Refresh::after_gap();
@@ -2362,45 +2678,75 @@ impl SystemMonitor {
     }
 
     pub(in crate::bigpicture) fn publish_qam_audio_scope(&mut self, owner: Option<AudioScope>) {
-        let mut shared = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        if owner == shared.qam_audio_owner.as_ref().map(|(scope, _)| *scope) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if owner == state.qam_audio_owner.as_ref().filter(|(_, lease)| lease.load(Ordering::Acquire))
+            .map(|(scope, _)| *scope)
+            && (owner.is_some() || state.qam_audio_owner.is_none())
+        {
             return;
         }
-        if let Some((_, lease)) = shared.qam_audio_owner.take() {
-            lease.store(false, std::sync::atomic::Ordering::Release);
-        }
-        shared.qam_audio_owner = owner.map(|scope| {
+        state.replace_qam_audio_invocation(owner.map(|scope| {
             (scope, Arc::new(std::sync::atomic::AtomicBool::new(true)))
-        });
+        }));
+    }
+
+    // The view can revoke this generation without waiting for another render
+    // or acquiring the worker mutex when the pane/route is torn down.
+    pub(in crate::bigpicture) fn publish_qam_audio_invocation(
+        &mut self, scope: AudioScope, visit: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.qam_audio_owner.as_ref().is_some_and(|(old, lease)| {
+            *old == scope && Arc::ptr_eq(lease, &visit)
+        }) {
+            return;
+        }
+        state.replace_qam_audio_invocation(Some((scope, visit)));
     }
 
     // Both gain and mute reach the same identity-bound worker. A numeric ID
     // alone cannot enqueue either operation.
-    pub(in crate::bigpicture) fn set_qam_stream_volume(&mut self, mut intent: Intent, ctx: &egui::Context) -> bool {
-        let mut accepted = false;
+    pub(in crate::bigpicture) fn set_qam_stream_volume_receipted(
+        &mut self, mut intent: Intent, ctx: &egui::Context,
+    ) -> QamMixerSubmit {
+        let mut result = QamMixerSubmit::RejectedStale;
         self.update(Some(ctx), |s| {
-            if s.unavailable || s.switching() || s.active_fast.mixer.is_some() || s.queued.mixer.is_some()
-                || s.mixer_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(6))
-            {
+            if s.mixer_busy() {
+                result = QamMixerSubmit::Busy;
                 return;
             }
-            let Some(mixer) = s.report.mixer.as_ref() else { return };
+            let now = Instant::now();
+            let Some((mixer, sample)) = s.fresh_mixer_sample(now) else { return };
             let Some(backend) = mixer.stream_backend else { return };
             let Some((owner, lease)) = s.qam_audio_owner.as_ref() else { return };
-            if intent.authorize(Publication { backend, owner: Some(*owner), streams: &mixer.streams }).is_none() {
-                return;
-            }
+            let Some((id, change)) = intent.authorize(Publication {
+                backend, owner: Some(*owner), streams: &mixer.streams,
+            }) else { return };
+            let Some(original) = mixer.streams.iter().find(|stream| stream.stream_id == id)
+                .and_then(|stream| stream.pulse_receipt)
+                else { return };
+            let endpoint = QamMixerEndpoint::Track { id: id.to_owned(), original };
+            let Some(before) = endpoint.observe(mixer) else { return };
             intent.bind_owner_lease(Arc::clone(lease));
             let max_safe_volume_pct = s.live_audio_prefs().max_safe_volume_pct;
-            s.queued.mixer = Some(MixerRequest::QamStreamVolume { intent, max_safe_volume_pct });
-            accepted = true;
+            let receipt_change = match change {
+                TrackChange::Volume(want) => TrackChange::Volume(
+                    want.min(audio_mixer::clamp_safe_volume_ceiling(max_safe_volume_pct)),
+                ),
+                change => change,
+            };
+            result = s.admit_qam_mixer(
+                MixerRequest::QamStreamVolume { intent, max_safe_volume_pct },
+                endpoint, receipt_change, before, sample, now,
+            );
         });
-        accepted
+        result
     }
 
     pub fn set_mic_mute(&mut self, source_id: &str, muted: bool, ctx: &egui::Context) {
         let source_id = source_id.to_owned();
         self.update(Some(ctx), |s| {
+            if s.mixer_busy() { return; }
             if let Some(mixer) = s.report.mixer.as_ref()
                 && mixer.mic_source_id.as_deref() == Some(source_id.as_str())
                 && let Some(target) = mixer.mic_target.clone()
@@ -2413,30 +2759,61 @@ impl SystemMonitor {
     pub(in crate::bigpicture) fn set_qam_mic_gain(
         &mut self, expected: &Target, source_id: &str, volume_pct: u8, ctx: &egui::Context,
     ) -> bool {
-        let mut accepted = false;
+        self.set_qam_mic_gain_receipted(expected, source_id, volume_pct, ctx)
+            .accepted_request_id().is_some()
+    }
+
+    pub(in crate::bigpicture) fn set_qam_mic_gain_receipted(
+        &mut self, expected: &Target, source_id: &str, volume_pct: u8, ctx: &egui::Context,
+    ) -> QamMixerSubmit {
+        self.set_qam_mic_operation(expected, source_id, Some(volume_pct), None, ctx)
+    }
+
+    pub(in crate::bigpicture) fn set_qam_mic_mute_receipted(
+        &mut self, expected: &Target, source_id: &str, muted: bool, ctx: &egui::Context,
+    ) -> QamMixerSubmit {
+        self.set_qam_mic_operation(expected, source_id, None, Some(muted), ctx)
+    }
+
+    fn set_qam_mic_operation(
+        &mut self, expected: &Target, source_id: &str,
+        gain: Option<u8>, mute: Option<bool>, ctx: &egui::Context,
+    ) -> QamMixerSubmit {
+        let mut result = QamMixerSubmit::RejectedStale;
         self.update(Some(ctx), |s| {
-            if s.switching() || s.active_fast.mixer.is_some() || s.queued.mixer.is_some()
-                || s.mixer_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(6)) {
+            if s.mixer_busy() {
+                result = QamMixerSubmit::Busy;
                 return;
             }
-            if let Some(mixer) = s.report.mixer.as_ref()
-                && mixer.mic_source_id.as_deref() == Some(source_id)
-                && mixer.mic_target.as_ref() == Some(expected)
-            {
-                s.queued.mixer = Some(MixerRequest::MicGain {
-                    target: expected.clone(),
-                    volume_pct: volume_pct.min(super::audio_mixer::MAX_VOLUME_PCT),
-                });
-                accepted = true;
-            }
+            let now = Instant::now();
+            let Some((mixer, sample)) = s.fresh_mixer_sample(now) else { return };
+            if !matches!(expected, Target::Wire { .. }) { return; }
+            let endpoint = QamMixerEndpoint::Microphone {
+                target: expected.clone(), source_id: source_id.to_owned(),
+            };
+            let Some(before) = endpoint.observe(mixer) else { return };
+            let (request, change) = match (gain, mute, before) {
+                (Some(pct), None, (Some(_), _)) => {
+                    let volume_pct = pct.min(audio_mixer::MAX_VOLUME_PCT);
+                    (MixerRequest::MicGain { target: expected.clone(), volume_pct },
+                     TrackChange::Volume(volume_pct))
+                }
+                (None, Some(next), (_, Some(was))) if next != was => {
+                    (MixerRequest::MicMute { target: expected.clone(), muted: next },
+                     TrackChange::Mute { was, set: next })
+                }
+                _ => return,
+            };
+            result = s.admit_qam_mixer(request, endpoint, change, before, sample, now);
         });
-        accepted
+        result
     }
 
     pub fn set_mic_gain(&mut self, source_id: &str, volume_pct: u8, ctx: &egui::Context) {
         let source_id = source_id.to_owned();
         let clamped = volume_pct.min(super::audio_mixer::MAX_VOLUME_PCT);
         self.update(Some(ctx), |s| {
+            if s.mixer_busy() { return; }
             if let Some(mixer) = s.report.mixer.as_ref()
                 && mixer.mic_source_id.as_deref() == Some(source_id.as_str())
                 && let Some(target) = mixer.mic_target.clone()
@@ -2449,10 +2826,14 @@ impl SystemMonitor {
     pub fn set_default_source(&mut self, source_id: &str, ctx: &egui::Context) {
         let source_id = source_id.to_owned();
         self.update(Some(ctx), |s| {
+            if s.mixer_busy() { return; }
+            // A passive probe started before the route change cannot resurrect it.
+            s.mixer_publish_floor = Some(Instant::now());
             if let Some(mixer) = s.report.mixer.as_mut() {
-                // Keep the observed source until readback; invalidate queued writes
-                // at the route boundary instead of attaching an old generation to a new id.
                 mixer.mic_target = None;
+                mixer.mic_source_id = None;
+                mixer.mic_volume_pct = None;
+                mixer.mic_muted = None;
             }
             s.queued.mixer = Some(MixerRequest::DefaultSource { source_id });
         });
@@ -2467,6 +2848,14 @@ impl SystemMonitor {
         let card_name = card_name.to_owned();
         let profile_name = profile_name.to_owned();
         self.update(Some(ctx), |s| {
+            if s.mixer_busy() { return; }
+            s.mixer_publish_floor = Some(Instant::now());
+            if let Some(mixer) = s.report.mixer.as_mut() {
+                mixer.mic_target = None;
+                mixer.mic_source_id = None;
+                mixer.mic_volume_pct = None;
+                mixer.mic_muted = None;
+            }
             s.queued.mixer = Some(MixerRequest::SetCardProfile {
                 card_name,
                 profile_name,
@@ -2725,6 +3114,9 @@ impl SystemMonitor {
     pub fn set_light(&mut self, key: &Backlight, percent: u8, ctx: &egui::Context) {
         let shown = self.shown_brightness;
         self.update(Some(ctx), |s| {
+            if s.queued.light.is_some() || s.active.light.is_some() || s.active_fast.light.is_some() {
+                return; // wait for actual readback; never replay a held step
+            }
             if s.report.light.as_ref().is_some_and(|l| l.writable && l.id.max > 0 && l.id == *key) {
                 if shown.is_some() && s.cached().brightness_percent != shown {
                     s.report.light_error = true;
@@ -3149,7 +3541,7 @@ fn backlight_hotplug_drop_and_zero_max_panel_never_panic_or_write_invalid_raw() 
     state.complete(Report { light: None, ..Default::default() });
     assert!(state.light_retry.is_none());
 
-    // Valid panel restoration clears error and restores writable brightness control.
+    // Valid panel restoration restores writable brightness, but does not certify the revoked step.
     state.queued.read_sysfs = true;
     state.next();
     state.complete(Report {
@@ -3157,7 +3549,7 @@ fn backlight_hotplug_drop_and_zero_max_panel_never_panic_or_write_invalid_raw() 
         ..Default::default()
     });
     let status = state.cached();
-    assert!(!status.controls.light_error);
+    assert!(status.controls.light_error);
     assert!(status.can_set_brightness);
     assert_eq!(status.brightness_percent, Some(50));
 }

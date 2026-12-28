@@ -1140,7 +1140,8 @@ mod tests {
         ui::install_fonts(&egui);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = client::Client::from_sender(tx);
-        let state = client::State { steam_id: 76561198000000000, ..Default::default() };
+        let mut state = client::State::default();
+        state.steam_id = 76561198000000000;
         let local = local::LocalState::default();
         let theme = ui::Theme::default();
         let mut registry = extensions::Registry::default();
