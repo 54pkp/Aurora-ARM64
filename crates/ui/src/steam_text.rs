@@ -125,6 +125,7 @@ impl State {
 }
 
 struct Out {
+    literal_stickers: bool,
     pieces: Vec<Piece>,
     html: bool,
     mode: Mode,
@@ -223,8 +224,18 @@ impl Out {
 
 /// Parse Steam text into pieces.
 pub fn parse(src: &str, mode: Mode) -> Vec<Piece> {
+    parse_inner(src, mode, false)
+}
+
+/// The protocol parser already classified incoming media. A literal display
+/// string (including previously escaped tags) has no sticker capability.
+pub fn parse_received_text(src: &str) -> Vec<Piece> {
+    parse_inner(src, Mode::Chat, true)
+}
+
+fn parse_inner(src: &str, mode: Mode, literal_stickers: bool) -> Vec<Piece> {
     let html = mode == Mode::Markup && looks_like_html(src);
-    let mut out = Out { pieces: Vec::new(), html, mode };
+    let mut out = Out { pieces: Vec::new(), html, mode, literal_stickers };
     let mut st = State::default();
     let mut text_start = 0usize;
     let mut i = 0usize;
@@ -315,7 +326,7 @@ fn bbcode(out: &mut Out, st: &mut State, tag: &str, src: &str, at: usize, end: u
     if mode == Mode::Chat {
         // Chat supports stickers, raw emoticons, and safe BBCode ([spoiler], [code], [quote], [url], [img]).
         return match (name.as_str(), closing) {
-            ("sticker", false) => {
+            ("sticker", false) if !out.literal_stickers => {
                 let kind = attr(body, "type").filter(|kind| valid_media_name(kind))?;
                 out.text(&src[text_start..at], st);
                 out.pieces.push(Piece::Sticker(kind));
@@ -1266,6 +1277,18 @@ enum PictureFallback {
     MediaBadge,
 }
 
+/// Cache-only receipt surface. The caller owns the current conversation and
+/// its typed row ticket. Never ask a raw HTTP loader, including on a miss.
+pub fn paint_received_sticker(ui: &Ui, rect: egui::Rect, key: &str, size: f32, color: Color32) -> bool {
+    if !valid_media_name(key) || !rect.is_positive() || !rect.intersect(ui.clip_rect()).is_positive()
+        || !ui.is_rect_visible(rect) || ui.opacity() < 0.99 { return false; }
+    let uri = format!("aurora-cached-art:{STICKER}{key}");
+    if w::paint_contain_animated(ui, rect, &uri, Align2::CENTER_CENTER, 24.0) { return true; }
+    let short = if key.len() <= 18 { format!("[{key}]") } else { format!("[{}…]", &key[..17]) };
+    paint_picture_fallback(ui, rect, &short, size, color, PictureFallback::MediaBadge);
+    false
+}
+
 /// An inline picture, or its fallback glyph / `:name:` badge while loading or offline.
 fn picture(
     ui: &mut Ui,
@@ -1344,6 +1367,85 @@ mod tests {
             let input = format!("&{}{character} &amp;", "x".repeat(10));
             assert_eq!(super::decode_entities(&input), format!("&{}{character} &", "x".repeat(10)));
         }
+    }
+
+    #[test]
+    fn received_literal_sticker_syntax_and_urls_stay_text() {
+        let literal = r#"[sticker type="Fixture_A"][/sticker]"#;
+        assert_eq!(texts(&parse_received_text(literal)), literal);
+        assert!(!has_inline_media(&parse_received_text("[Fixture_A] https://example.invalid/sticker/Fixture_A")));
+        assert!(has_inline_media(&parse(literal, Mode::Chat)), "draft grammar remains unchanged");
+    }
+
+    #[test]
+    fn received_sticker_offscreen_makes_no_probe_and_cache_miss_draws_short_fallback() {
+        use egui::load::{BytesLoader, BytesLoadResult, LoadError};
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Miss(Mutex<Vec<String>>);
+        impl BytesLoader for Miss {
+            fn id(&self) -> &str { "w36.synthetic.sticker-miss" }
+            fn load(&self, _: &egui::Context, uri: &str) -> BytesLoadResult {
+                self.0.lock().unwrap().push(uri.to_owned());
+                Err(LoadError::Loading("private offline fixture".into()))
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        let ctx = egui::Context::default();
+        let loader = Arc::new(Miss::default());
+        ctx.add_bytes_loader(loader.clone());
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let rect = egui::Rect::from_min_size(ui.clip_rect().min + vec2(3.0, 3.0), vec2(36.0, 36.0));
+            let hidden = rect.translate(vec2(0.0, ui.clip_rect().height() + 100.0));
+            assert!(!paint_received_sticker(ui, hidden, "Fixture", 16.0, Color32::WHITE));
+            assert!(!paint_received_sticker(ui, rect, "../Fixture", 16.0, Color32::WHITE));
+            assert!(loader.0.lock().unwrap().is_empty());
+            assert!(!paint_received_sticker(ui, rect, "Synthetic_Missing_Long_Name", 16.0, Color32::WHITE));
+        });
+        let seen = loader.0.lock().unwrap();
+        assert!(seen.iter().any(|s| s == "aurora-cached-art:https://community.fastly.steamstatic.com/economy/sticker/Synthetic_Missing_Long_Name"));
+        assert!(!seen.iter().any(|s| s.starts_with("http:") || s.starts_with("https:")));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text().contains('…'))), "offline short-name fallback remains readable");
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn received_sticker_synthetic_two_frame_gif_uses_the_widgets_animation_clock() {
+        use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+        let mut gif = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut gif);
+            for rgba in [[255, 0, 0, 255], [0, 48, 255, 255]] {
+                encoder.encode_frame(Frame::from_parts(RgbaImage::from_pixel(2, 2, Rgba(rgba)), 0, 0,
+                    Delay::from_numer_denom_ms(100, 1))).unwrap();
+            }
+        }
+        let key = "W36PrivateTwoFrames06";
+        let ctx = egui::Context::default();
+        ctx.include_bytes(format!("aurora-cached-art:{STICKER}{key}"), gif);
+        let frame = |time: f64| {
+            let mut painted = false;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                let rect = egui::Rect::from_min_size(ui.clip_rect().min + vec2(2.0, 2.0), vec2(20.0, 20.0));
+                painted = paint_received_sticker(ui, rect, key, 14.0, Color32::WHITE);
+            });
+            let texture = painted.then(|| out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) => Some(m.texture_id), _ => None,
+            })).flatten();
+            out.textures_delta.clear();
+            texture
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let first = loop {
+            if let Some(first) = frame(0.0) { break first; }
+            assert!(std::time::Instant::now() < until, "synthetic decoder did not provide the first frame");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let second = frame(0.125).expect("ready second frame");
+        assert_ne!(first, second, "animation advanced beyond its initial texture");
     }
 
     #[test]

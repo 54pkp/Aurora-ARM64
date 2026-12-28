@@ -83,8 +83,11 @@ pub(crate) fn chat_token_len(s: &str) -> Option<usize> {
 /// Steam's explicit U+02D0 delimiter is unambiguous even when a sender puts
 /// it directly after an ASCII word. Never reinterpret a code span or a link.
 pub(crate) fn chat_pieces(text: &str) -> Vec<ui::steam_text::Piece> {
+    chat_token_pieces(text, ui::steam_text::parse(text, ui::steam_text::Mode::Chat))
+}
+
+fn chat_token_pieces(text: &str, parsed: Vec<ui::steam_text::Piece>) -> Vec<ui::steam_text::Piece> {
     use ui::steam_text::Piece;
-    let parsed = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
     if !text.contains('ː') { return parsed; }
     let mut out = Vec::with_capacity(parsed.len());
     for piece in parsed {
@@ -136,7 +139,9 @@ pub fn copy_text(text: &str, media: &[ChatMedia]) -> String {
     } else {
         media
             .iter()
-            .map(|m| m.url.as_str())
+            .map(|m| if m.kind == ChatMediaKind::Sticker {
+                format!("[{}]", model::chat::received_sticker_key(m).unwrap_or("sticker"))
+            } else { m.url.clone() })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -249,7 +254,7 @@ pub fn render_message_text(
     _media: &[ChatMedia],
     text_color: Color32,
 ) -> egui::Response {
-    let pieces = chat_pieces(text);
+    let pieces = chat_token_pieces(text, ui::steam_text::parse_received_text(text));
     if ui::steam_text::has_inline_media(&pieces) {
         let mut clicked = None;
         let inner = ui.scope(|ui| {
