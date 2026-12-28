@@ -1950,6 +1950,11 @@ impl Drawer {
                     if self.submitted && !self.mapped {
                         self.mapped = true;
                         eprintln!("aurora-layer: drawer mapped");
+                        // The first buffer is intentionally ungraded. Redraw
+                        // on the first genuine map even with instant menus.
+                        self.dirty |= self.navigation.as_ref().is_some_and(|route| {
+                            route.live() && route.granted()
+                        });
                     }
                     // Configure supplies an initial Ready with no pending QAM frame.
                     self.qa_qam.ready(qa_state::LayerEpoch::of(&app.state));
@@ -2408,6 +2413,36 @@ impl Drawer {
                 }
             }
             let s = bp.compute_scale(ui.ctx(), screen, view_multiplier);
+            use super::color_pass::native_drawer::{PaintStart, Side};
+            let color_side = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
+            let color_wake = crate::odin_resume::recovery::global_wake_epoch();
+            let color_peer = |app: &SteamApp| {
+                // A grant was made on this real layer only after its Wayland
+                // fd and current game were verified against managed Sway.
+                // Keyboard/bridge focus and the warm pool alone prove neither.
+                self.navigation.as_ref().is_some_and(|route| {
+                    route.live() && route.granted()
+                        && (route.game.0, Some(route.game.1), route.game.2)
+                            == (app.state.steam_id, app.state.playing, app.state.playing_revision)
+                })
+            };
+            let color_uncovered = |bp: &BigPicture| {
+                bp.active && bp.playback != Playback::Idle && bp.surface == PictureSurface::Drawer
+                    && !bp.chat_input_blocked && !bp.osk_open() && !bp.pin_modal_open()
+                    && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
+                    && !bp.activate_product.is_open() && !bp.launch_dialog && !bp.guide_chord_sheet
+                    && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none()
+            };
+            let mut color_start = if !probe && !app.demo && !app.exiting && self.mapped
+                && self.input_epoch != 0 && bp.is_steam_skin() && color_uncovered(bp)
+                && crate::odin_session::is_drm_session() && color_peer(app)
+            {
+                color_side.and_then(|side| PaintStart::begin(ui, match side {
+                    NativeDrawerSide::Guide => Side::Guide,
+                    NativeDrawerSide::Qam => Side::Qam,
+                }))
+            } else { None };
+            let mut color_panel = None;
             let view = root.settings.cached_view_scale_preference(app.prefs.bigpicture_scale);
             let t = app.prefs.theme.clone();
             let mut frame = Frame {
@@ -2430,6 +2465,12 @@ impl Drawer {
             if bp.menu.is_some() {
                 let qa_labels = qa_front.then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
                 menu::show(bp, ui, &mut frame, screen);
+                if color_side == Some(NativeDrawerSide::Guide)
+                    && let Some(start) = color_start.take()
+                {
+                    let band = super::steam_ui::main_menu::compute_main_menu_layout(screen, s, true).bounds;
+                    color_panel = start.finish(ui, band);
+                }
                 if let Some(revision) = bp.menu.as_ref().and_then(menu::Menu::switched_window_revision) {
                     self.switched_window_revision = Some(revision);
                 }
@@ -2448,6 +2489,14 @@ impl Drawer {
                     self.native_decky_input.arm(shield_now);
                 }
                 qam_footer = paint.and_then(|paint| paint.footer_for(ui.ctx()));
+                if color_side == Some(NativeDrawerSide::Qam)
+                    && let Some(start) = color_start.take()
+                    && paint.is_some_and(|paint| paint.can_publish(ui.ctx(), bp))
+                    && let Some((footer, _)) = qam_footer
+                {
+                    let band = Rect::from_min_max(screen.min, egui::pos2(screen.right(), footer.top()));
+                    color_panel = start.finish(ui, band);
+                }
                 if sound_front && drawer_focus
                     && let Some(window) = qam_window
                     && let Some(tab) = paint.and_then(|paint| paint.visible_tab(ui.ctx(), bp))
@@ -2465,6 +2514,17 @@ impl Drawer {
                     qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Qam, bp, &frame.app.state, ui.ctx());
                 }
                 drop(qa_labels);
+            }
+            if let Some(panel) = color_panel
+                && native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some()) == color_side
+                && color_uncovered(bp) && !app.exiting && color_peer(app)
+            {
+                // Both sides read the canonical confirmed ROOT settings and
+                // the same wake-scoped SDR plan, after the real panel paint.
+                // The broker only certifies a single powered physical output
+                // of this authenticated compositor, never a multi-output guess.
+                let plan = root.active_color_pass_plan(ui.ctx());
+                panel.paint(ui, &plan, color_wake, color_peer(app));
             }
             if let Some(wait) = self.native_decky_input.finish_paint(shield_now, saw_input) {
                 ui.ctx().request_repaint_after(wait);
