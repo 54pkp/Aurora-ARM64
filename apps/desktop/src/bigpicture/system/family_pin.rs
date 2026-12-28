@@ -230,6 +230,8 @@ pub(crate) enum PinVerifyOutcome {
     WrongPinCooldown { cooldown_secs: u64 },
     /// Verification was rejected because an active cooldown has not expired yet.
     CooldownActive { remaining_secs: u64 },
+    /// A mandatory prompt requires the exact current session/generation.
+    ChallengeRequired,
 }
 
 /// Owner-specific history supplements (never replaces) the shared credential throttle.
@@ -403,6 +405,37 @@ impl PinLockRecord {
     }
 }
 
+/// Authenticated application session only. No identity may be invented from
+/// a PIN modal, a previous login or a persisted device credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PinSessionScope {
+    pub(crate) owner: model::SteamId,
+    pub(crate) session: u64,
+}
+
+impl PinSessionScope {
+    pub(crate) fn new(owner: Option<model::SteamId>, session: u64) -> Option<Self> {
+        let owner = owner.filter(|id| *id != 0)?;
+        (session != 0).then_some(Self { owner, session })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MandatoryPinTrigger { Login, Wake }
+
+/// A runtime-only challenge, never persisted or reused across session/wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MandatoryPinChallenge {
+    pub(crate) scope: PinSessionScope,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MandatoryPinRequest {
+    generation: u64,
+    scope: Option<PinSessionScope>,
+}
+
 /// Controller managing Lock Screen / Family View lock state, exponential cooldown
 /// backoff, and surface gating.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,6 +445,8 @@ pub(crate) struct PinLockController {
     session_owner: Option<model::SteamId>,
     state: PinLockState,
     failed_attempts: u32,
+    mandatory_generation: u64,
+    mandatory: Option<MandatoryPinRequest>,
 }
 
 impl PinLockController {
@@ -431,6 +466,8 @@ impl PinLockController {
                 session_owner: None,
                 state: PinLockState::Unlocked,
                 failed_attempts: 0,
+                mandatory_generation: 0,
+                mandatory: None,
             };
         }
 
@@ -447,6 +484,8 @@ impl PinLockController {
             session_owner: None,
             state,
             failed_attempts,
+            mandatory_generation: 0,
+            mandatory: None,
         }
     }
 
@@ -634,6 +673,7 @@ impl PinLockController {
 
     /// Configure or rotate the PIN, resetting failure counters.
     pub(crate) fn set_pin(&mut self, pin: &PinCode) {
+        if self.mandatory_required() { return; }
         self.record.set_pin(pin);
         self.failed_attempts = 0;
         if matches!(self.state, PinLockState::CooldownUntil(_)) {
@@ -643,6 +683,7 @@ impl PinLockController {
 
     /// Remove the configured PIN and unlock the session.
     pub(crate) fn clear_pin(&mut self) {
+        if self.mandatory_required() { return; }
         self.record.clear_pin();
         self.failed_attempts = 0;
         self.state = PinLockState::Unlocked;
@@ -692,8 +733,73 @@ impl PinLockController {
         }
     }
 
-    /// Attempt to unlock using `attempt` at timestamp `now_secs`.
+    /// Engage only a currently configured product policy. A repeated wake
+    /// gets a new challenge even when a different PIN popup is already open.
+    pub(crate) fn engage_mandatory(
+        &mut self, trigger: MandatoryPinTrigger, scope: Option<PinSessionScope>,
+    ) -> bool {
+        let enabled = match trigger {
+            MandatoryPinTrigger::Login => self.record.policy.lock_on_login,
+            MandatoryPinTrigger::Wake => self.record.policy.lock_on_wake,
+        };
+        if !self.is_configured() || !enabled { return false; }
+        self.mandatory_generation = self.mandatory_generation.saturating_add(1);
+        // Exhaustion fails closed rather than ever recycling a challenge.
+        let scope = scope.filter(|_| self.mandatory_generation != u64::MAX);
+        if let Some(scope) = scope { self.bind_session_owner(Some(scope.owner)); }
+        self.lock();
+        self.mandatory = Some(MandatoryPinRequest { generation: self.mandatory_generation, scope });
+        true
+    }
+
+    pub(crate) fn mandatory_required(&self) -> bool { self.mandatory.is_some() }
+
+    pub(crate) fn mandatory_challenge(&self) -> Option<MandatoryPinChallenge> {
+        let req = self.mandatory?;
+        Some(MandatoryPinChallenge { scope: req.scope?, generation: req.generation })
+    }
+
+    /// A policy request before the authenticated session is observed may bind
+    /// once, but a challenge for one session can never be rebound to another.
+    pub(crate) fn bind_pending_mandatory(&mut self, scope: PinSessionScope) {
+        if self.mandatory.is_some_and(|req| req.scope.is_none() && req.generation != u64::MAX) {
+            self.bind_session_owner(Some(scope.owner));
+            if let Some(req) = &mut self.mandatory { req.scope = Some(scope); }
+            self.lock();
+        }
+    }
+
+    pub(crate) fn retire_mandatory(&mut self) {
+        if self.mandatory.take().is_some() { self.lock(); }
+    }
+
+    fn matches_mandatory(&self, challenge: MandatoryPinChallenge) -> bool {
+        self.mandatory_challenge() == Some(challenge)
+            && self.session_owner == Some(challenge.scope.owner)
+    }
+
+    /// Verification and consumption are separate: a failed persistence write
+    /// restores the old locked record and the same required challenge.
+    pub(crate) fn verify_mandatory(
+        &mut self, challenge: MandatoryPinChallenge, attempt: &PinCode, now_secs: u64,
+    ) -> PinVerifyOutcome {
+        if !self.matches_mandatory(challenge) { return PinVerifyOutcome::ChallengeRequired; }
+        self.verify_current_pin(attempt, now_secs)
+    }
+
+    pub(crate) fn finish_mandatory(&mut self, challenge: MandatoryPinChallenge) -> bool {
+        if !self.matches_mandatory(challenge) || self.state != PinLockState::Unlocked { return false; }
+        self.mandatory = None;
+        true
+    }
+
+    /// Ordinary Family View verification cannot satisfy a mandatory prompt.
     pub(crate) fn verify_pin(&mut self, attempt: &PinCode, now_secs: u64) -> PinVerifyOutcome {
+        if self.mandatory_required() { return PinVerifyOutcome::ChallengeRequired; }
+        self.verify_current_pin(attempt, now_secs)
+    }
+
+    fn verify_current_pin(&mut self, attempt: &PinCode, now_secs: u64) -> PinVerifyOutcome {
         if !self.record.has_pin() {
             self.state = PinLockState::Unlocked;
             self.failed_attempts = 0;
@@ -744,6 +850,7 @@ impl PinLockController {
 
     /// Check whether `surface` can be accessed under the current lock state and policy.
     pub(crate) fn can_access_surface(&self, surface: RestrictedSurface) -> bool {
+        if self.mandatory_required() { return false; }
         if !self.record.has_pin() || self.state == PinLockState::Unlocked {
             return true;
         }
@@ -940,6 +1047,39 @@ mod tests {
         assert_eq!(ctrl.verify_pin(&other, 108), PinVerifyOutcome::WrongPinCooldown { cooldown_secs: 15 });
         ctrl.bind_session_owner(Some(19));
         assert_eq!(ctrl.verify_pin(&pin, 110), PinVerifyOutcome::CooldownActive { remaining_secs: 13 });
+    }
+
+    #[test]
+    fn w23_mandatory_challenge_preserves_cooldown_and_accepts_only_its_current_generation() {
+        let pin = PinCode::from_digits("1234").unwrap(); // anonymous synthetic fixture
+        let wrong = PinCode::from_digits("4321").unwrap();
+        let mut ctrl = PinLockController::from_record(PinLockRecord::with_salt(
+            &pin, "0011223344556677", LockScreenPolicy::default()));
+        let scope = PinSessionScope::new(Some(7), 42).unwrap();
+        assert!(ctrl.engage_mandatory(MandatoryPinTrigger::Wake, Some(scope)));
+        let old = ctrl.mandatory_challenge().unwrap();
+        for n in [100, 101, 102] { ctrl.verify_mandatory(old, &wrong, n); }
+        assert_eq!(ctrl.failed_attempts(), 3);
+        assert_eq!(ctrl.remaining_cooldown_secs(103), 4);
+        assert!(ctrl.engage_mandatory(MandatoryPinTrigger::Wake, Some(scope)));
+        let current = ctrl.mandatory_challenge().unwrap();
+        assert_ne!(old, current);
+        assert_eq!(ctrl.verify_mandatory(old, &pin, 103), PinVerifyOutcome::ChallengeRequired);
+        assert!(!ctrl.finish_mandatory(old));
+        assert_eq!(ctrl.verify_pin(&pin, 103), PinVerifyOutcome::ChallengeRequired);
+        assert_eq!(ctrl.verify_mandatory(current, &pin, 103), PinVerifyOutcome::CooldownActive { remaining_secs: 4 });
+        assert_eq!(ctrl.failed_attempts(), 3);
+        assert_eq!(ctrl.verify_mandatory(current, &pin, 107), PinVerifyOutcome::Unlocked);
+        assert!(!ctrl.can_access_surface(RestrictedSurface::Library));
+        assert!(ctrl.finish_mandatory(current));
+        assert!(ctrl.can_access_surface(RestrictedSurface::Library));
+        let mut policy = ctrl.policy();
+        policy.lock_on_login = false;
+        policy.lock_on_wake = false;
+        ctrl.set_policy(policy);
+        assert!(!ctrl.engage_mandatory(MandatoryPinTrigger::Login, Some(scope)));
+        assert!(!ctrl.engage_mandatory(MandatoryPinTrigger::Wake, Some(scope)));
+        assert!(!ctrl.mandatory_required());
     }
 
     #[test]

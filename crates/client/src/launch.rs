@@ -1007,7 +1007,7 @@ fn spawn_tracked_render_child(
         Ok(child) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let (Some(grant), Some(policy)) = (claimed, policy) {
-                managed_render_launch::record_spawn(grant, child.id(), policy);
+                managed_render_launch::record_spawn(grant, child.id(), policy, origin.resolution());
             }
             Ok(child)
         }
@@ -1019,6 +1019,35 @@ fn spawn_tracked_render_child(
         }
     }
 }
+
+/// Actual compositor receipt, not the configured game value or output mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedResolutionStatus { Pending, Applied { width: u32, height: u32 }, Rejected }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagedResolutionLimit {
+    pub width: u32, pub height: u32, pub allow_internal: bool,
+}
+
+pub fn managed_resolution_status(owner: u64, login: u64, app: AppId, revision: u64) -> Option<ManagedResolutionStatus> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_render_launch::resolution_status(owner, login, app, revision) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (owner, login, app, revision); None }
+}
+
+/// Launch-frozen finite request only, not a receipt and never a saved-config read.
+pub fn managed_resolution_request(owner: u64, login: u64, app: AppId, revision: u64)
+    -> Option<ManagedResolutionLimit>
+{
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_render_launch::resolution_request(owner, login, app, revision) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (owner, login, app, revision); None }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use managed_render_launch::{begin_managed_resolution_observation, ManagedResolutionObserver};
 
 /// Runtime eligibility for the compositor-authenticated foreground peer.
 /// The result is (no frame generation, no external frame limiter), not an
@@ -1050,7 +1079,8 @@ pub fn observe_managed_render_launch(
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod managed_render_launch {
-    use super::{AppId, Command, LaunchGeneration, Path, is_env_name};
+    use super::{AppId, Command, LaunchGeneration, Path, is_env_name, ManagedResolutionLimit, ManagedResolutionStatus};
+    use std::time::{Duration, Instant};
     use std::ffi::{OsStr, OsString};
 
     type Policy = (bool, bool);
@@ -1060,6 +1090,7 @@ mod managed_render_launch {
         uses_proton: bool,
         program: OsString,
         arg_count: usize,
+        resolution: Option<ManagedResolutionLimit>,
     }
 
     const POLICY_ENV: &[&str] = &[
@@ -1073,8 +1104,11 @@ mod managed_render_launch {
 
     impl CommandOrigin {
         pub(super) fn of(cmd: &Command, uses_proton: bool) -> Self {
-            Self { uses_proton, program: cmd.get_program().to_owned(), arg_count: cmd.get_args().len() }
+            Self { uses_proton, program: cmd.get_program().to_owned(), arg_count: cmd.get_args().len(), resolution: None }
         }
+
+        pub(super) fn freeze_resolution(&mut self, limit: Option<ManagedResolutionLimit>) { self.resolution = limit; }
+        pub(super) fn resolution(&self) -> Option<ManagedResolutionLimit> { self.resolution }
 
         pub(super) fn classify(
             &self, cmd: &Command, inherited: impl Fn(&str) -> Option<OsString>,
@@ -1264,7 +1298,15 @@ mod managed_render_launch {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Ticket { expected: View, base: u64, root: Process, policy: Policy }
+    struct Ticket { expected: View, base: u64, root: Process, policy: Policy, resolution: Option<ManagedResolutionLimit> }
+
+    const RESOLUTION_TTL: Duration = Duration::from_millis(250);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ResolutionWatch {
+        serial: u64, ticket: Ticket, wire: Option<(u32, u32, u32)>,
+        phase: Option<ManagedResolutionStatus>, updated: Instant,
+    }
 
     struct Book {
         view: Option<View>,
@@ -1272,11 +1314,14 @@ mod managed_render_launch {
         issued: Option<LaunchGeneration>,
         pending: Option<Ticket>,
         active: Option<Ticket>,
+        resolution_serial: u64,
+        resolution_watch: Option<ResolutionWatch>,
     }
 
     impl Book {
         const fn new() -> Self {
-            Self { view: None, retired_session: None, issued: None, pending: None, active: None }
+            Self { view: None, retired_session: None, issued: None, pending: None, active: None,
+                resolution_serial: 0, resolution_watch: None }
         }
         fn forget_grant(&mut self) {
             if let Some(grant) = self.issued.take() {
@@ -1295,7 +1340,13 @@ mod managed_render_launch {
                 self.issued = Some(grant.clone());
             }
         }
+        #[cfg(test)]
         fn register(&mut self, grant: &LaunchGeneration, root: Process, policy: Policy) {
+            self.register_with_resolution(grant, root, policy, None);
+        }
+
+        fn register_with_resolution(&mut self, grant: &LaunchGeneration, root: Process, policy: Policy,
+            resolution: Option<ManagedResolutionLimit>) {
             let Some(view) = self.view else { return; };
             if self.issued.as_ref() != Some(grant) || grant.login == 0
                 || view.owner != grant.owner || view.login != grant.login
@@ -1304,7 +1355,7 @@ mod managed_render_launch {
             }
             self.pending = Some(Ticket {
                 expected: View { playing: Some(grant.app), revision: grant.revision, ..view },
-                base: grant.base_revision, root, policy,
+                base: grant.base_revision, root, policy, resolution,
             });
         }
         fn advance(&mut self, before: View, after: Option<View>, started: Option<AppId>, cancelled: Option<AppId>, reset: bool) {
@@ -1330,6 +1381,7 @@ mod managed_render_launch {
                 self.forget_grant();
             }
             self.active = self.active.filter(|ticket| after == Some(ticket.expected));
+            self.clear_stale_resolution();
             self.view = after;
         }
         fn retire(&mut self, root: Process) {
@@ -1339,7 +1391,119 @@ mod managed_render_launch {
                 self.forget_grant();
             }
             self.active = self.active.filter(not_same);
+            self.clear_stale_resolution();
         }
+
+        fn clear_stale_resolution(&mut self) {
+            if self.resolution_watch.is_some_and(|w| self.active != Some(w.ticket)) {
+                self.resolution_watch = None;
+            }
+        }
+
+        fn claim_resolution(&mut self, ticket: Ticket, now: Instant) -> Option<(u64, ManagedResolutionLimit)> {
+            let limit = ticket.resolution?;
+            if self.active != Some(ticket) || self.view != Some(ticket.expected) { return None; }
+            self.resolution_serial = self.resolution_serial.checked_add(1)?;
+            self.resolution_watch = Some(ResolutionWatch { serial: self.resolution_serial, ticket,
+                wire: None, phase: None, updated: now });
+            Some((self.resolution_serial, limit))
+        }
+
+        fn watch_mut(&mut self, serial: u64) -> Option<&mut ResolutionWatch> {
+            let w = self.resolution_watch.as_mut()?;
+            (serial == w.serial && self.active == Some(w.ticket) && self.view == Some(w.ticket.expected)).then_some(w)
+        }
+
+        fn begin_resolution(&mut self, serial: u64, wire: (u32, u32, u32), now: Instant) -> bool {
+            let Some(w) = self.watch_mut(serial) else { return false; };
+            if w.wire.is_some() || wire.0 == 0 || wire.1 == 0 || wire.2 == 0 { return false; }
+            w.wire = Some(wire);
+            w.phase = Some(ManagedResolutionStatus::Pending);
+            w.updated = now;
+            true
+        }
+
+        fn confirm_resolution(&mut self, serial: u64, wire: (u32, u32, u32),
+            status: u32, width: u32, height: u32, commit: u32, now: Instant) -> bool
+        {
+            let Some(w) = self.watch_mut(serial) else { return false; };
+            if w.wire != Some(wire) || w.phase != Some(ManagedResolutionStatus::Pending) { return false; }
+            let Some(limit) = w.ticket.resolution else { return false; };
+            let result = match status {
+                0 if commit != 0 && width > 0 && height > 0 && width <= limit.width && height <= limit.height =>
+                    ManagedResolutionStatus::Applied { width, height },
+                1 if width == 0 && height == 0 && commit == 0 => ManagedResolutionStatus::Rejected,
+                _ => return false,
+            };
+            w.phase = Some(result);
+            w.updated = now;
+            true
+        }
+
+        fn read_resolution(&self, view: View, now: Instant) -> Option<ManagedResolutionStatus> {
+            let w = self.resolution_watch?;
+            (self.active == Some(w.ticket) && self.view == Some(view) && w.ticket.expected == view
+                && now.saturating_duration_since(w.updated) < RESOLUTION_TTL).then_some(w.phase).flatten()
+        }
+
+        fn release_resolution(&mut self, serial: u64) {
+            if self.resolution_watch.is_some_and(|w| w.serial == serial) { self.resolution_watch = None; }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub struct ManagedResolutionObserver { serial: u64, limit: ManagedResolutionLimit }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    impl ManagedResolutionObserver {
+        pub fn limit(&self) -> ManagedResolutionLimit { self.limit }
+        pub fn begin(&self, epoch: u32, output: u32, seq: u32) -> bool {
+            book().begin_resolution(self.serial, (epoch, output, seq), Instant::now())
+        }
+        /// Caller validates actual refreshed target and commit ordering, after the dispatch batch.
+        pub fn result(&self, epoch: u32, output: u32, seq: u32,
+            status: u32, width: u32, height: u32, commit: u32) -> bool
+        {
+            book().confirm_resolution(self.serial, (epoch, output, seq), status, width, height, commit, Instant::now())
+        }
+        pub fn touch(&self) -> bool {
+            let mut b = book();
+            let Some(w) = b.watch_mut(self.serial) else { return false; };
+            w.updated = Instant::now();
+            true
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    impl Drop for ManagedResolutionObserver {
+        fn drop(&mut self) { book().release_resolution(self.serial); }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn begin_managed_resolution_observation(owner: u64, login: u64, app: AppId, revision: u64,
+        pid: u32, birth: u64) -> Option<ManagedResolutionObserver>
+    {
+        let scope = View { owner, login, playing: Some(app), revision };
+        let ticket = book().active.filter(|t| t.expected == scope && t.resolution.is_some())?;
+        if !in_lineage(ticket.root, pid, birth, process) { return None; }
+        let (serial, limit) = book().claim_resolution(ticket, Instant::now())?;
+        Some(ManagedResolutionObserver { serial, limit })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn resolution_request(owner: u64, login: u64, app: AppId, revision: u64)
+        -> Option<ManagedResolutionLimit>
+    {
+        let scope = View { owner, login, playing: Some(app), revision };
+        let b = book();
+        b.active.filter(|t| t.expected == scope && b.view == Some(scope))?.resolution
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn resolution_status(owner: u64, login: u64, app: AppId, revision: u64)
+        -> Option<ManagedResolutionStatus>
+    {
+        book().read_resolution(View { owner, login, playing: Some(app), revision }, Instant::now())
     }
 
     #[cfg(test)]
@@ -1442,6 +1606,60 @@ mod managed_render_launch {
         }
 
         #[test]
+        fn w23_managed_resolution_freezes_permission_and_retires_old_receipts() {
+            use super::super::game_resolution::{managed_limit, select_policy};
+            let inherited = select_policy(None, false, || Some(("1280x800".into(), true))).unwrap();
+            let limit = managed_limit(Some(&inherited.0), false).unwrap();
+            assert_eq!(limit, ManagedResolutionLimit { width: 1280, height: 800, allow_internal: false });
+            assert!(managed_limit(Some(&inherited.0), true).unwrap().allow_internal);
+            let explicit = select_policy(Some("1920x1080"), true, || panic!("global must not override title")).unwrap();
+            assert_eq!(managed_limit(Some(&explicit.0), true).unwrap().width, 1920);
+            assert!(managed_limit(Some("Native"), true).is_none());
+            assert!(managed_limit(None, true).is_none());
+            assert!(managed_limit(Some("bad"), true).is_none());
+            let mut origin = CommandOrigin::of(&Command::new("/fixture/game"), false);
+            origin.freeze_resolution(Some(limit));
+            assert_eq!(origin.resolution(), Some(limit));
+
+            let now = Instant::now();
+            let before = view(1, 2, None, 3);
+            let running = view(1, 2, Some(7), 4);
+            let root = identity(10, 2, 30, 12);
+            let mut b = Book::new();
+            b.advance(before, Some(before), None, None, false);
+            let g = grant(before, 7);
+            b.issue(&g);
+            b.register_with_resolution(&g, root, (true, true), Some(limit));
+            assert!(b.active.is_none());
+            b.advance(before, Some(running), Some(7), None, false);
+            let t = b.active.unwrap();
+            let (first, frozen) = b.claim_resolution(t, now).unwrap();
+            assert_eq!(frozen, limit);
+            assert!(b.begin_resolution(first, (4, 8, 1), now));
+            assert_eq!(b.read_resolution(running, now), Some(ManagedResolutionStatus::Pending));
+            assert!(!b.confirm_resolution(first, (4, 9, 1), 0, 800, 600, 1, now));
+            assert!(!b.confirm_resolution(first, (4, 8, 1), 0, 1920, 1080, 1, now));
+            assert!(b.confirm_resolution(first, (4, 8, 1), 0, 800, 600, 1, now));
+            assert_eq!(b.read_resolution(running, now), Some(ManagedResolutionStatus::Applied { width: 800, height: 600 }));
+            assert_eq!(b.read_resolution(running, now + RESOLUTION_TTL), None);
+            let (second, _) = b.claim_resolution(t, now).unwrap();
+            b.release_resolution(first);
+            assert!(b.begin_resolution(second, (4, 8, 1), now));
+            assert!(!b.confirm_resolution(first, (4, 8, 1), 0, 800, 600, 2, now));
+            assert!(b.confirm_resolution(second, (4, 8, 1), 1, 0, 0, 0, now));
+            assert_eq!(b.read_resolution(running, now), Some(ManagedResolutionStatus::Rejected));
+            let exit = view(1, 2, None, 5);
+            b.advance(running, Some(exit), None, None, false);
+            assert!(b.read_resolution(running, now).is_none());
+            let same_app_generation = grant(exit, 7);
+            b.issue(&same_app_generation);
+            b.register_with_resolution(&same_app_generation, identity(10, 2, 41, 12), (true, true), Some(limit));
+            b.advance(exit, Some(view(1, 2, Some(7), 6)), Some(7), None, false);
+            assert!(b.watch_mut(second).is_none());
+            assert!(b.read_resolution(view(1, 2, Some(7), 6), now).is_none());
+        }
+
+        #[test]
         fn w19_render_launch_requires_live_same_uid_birth_and_strict_lineage() {
             let root = identity(10, 3, 7, 100);
             let middle = identity(11, 10, 8, 100);
@@ -1489,10 +1707,11 @@ mod managed_render_launch {
     pub(super) fn note_issued(grant: &LaunchGeneration) { book().issue(grant); }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(super) fn record_spawn(grant: &LaunchGeneration, child: u32, policy: Policy) {
+    pub(super) fn record_spawn(grant: &LaunchGeneration, child: u32, policy: Policy,
+        resolution: Option<ManagedResolutionLimit>) {
         let Some(root) = process(child) else { return; };
         if grant.claim.load(std::sync::atomic::Ordering::Acquire) == super::LAUNCH_CLAIMED {
-            book().register(grant, root, policy);
+            book().register_with_resolution(grant, root, policy, resolution);
         }
     }
 
@@ -1911,7 +2130,7 @@ pub fn spawn(
     #[allow(unused_mut)]
     let (mut cmd, _uses_proton) = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let origin = managed_render_launch::CommandOrigin::of(&cmd, _uses_proton);
+    let mut origin = managed_render_launch::CommandOrigin::of(&cmd, _uses_proton);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         cmd.env_remove("AURORA_ODIN_SESSION");
@@ -1919,7 +2138,10 @@ pub fn spawn(
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     apply_vela_npusr(&mut cmd, &opts, vela_npusr);
-    let mut cmd = finish(app, install_dir, &opts, &args.user, cmd);
+    let mut cmd = finish(app, install_dir, &opts, &args.user, cmd,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        &mut origin,
+    );
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2350,7 +2572,7 @@ pub fn spawn_with_steamclient(
     #[allow(unused_mut)]
     let (mut cmd, uses_proton) = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let origin = managed_render_launch::CommandOrigin::of(&cmd, uses_proton);
+    let mut origin = managed_render_launch::CommandOrigin::of(&cmd, uses_proton);
     #[cfg(windows)]
     let _ = uses_proton;
     let id = app.app_id.to_string();
@@ -2426,7 +2648,10 @@ pub fn spawn_with_steamclient(
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     apply_vela_npusr(&mut cmd, &opts, vela_npusr);
-    let mut cmd = finish(app, install_dir, &opts, &args.user, cmd);
+    let mut cmd = finish(app, install_dir, &opts, &args.user, cmd,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        &mut origin,
+    );
     #[cfg(not(windows))]
     if disable_lsteamclient {
         let merged = append_winedlloverrides(
@@ -2883,6 +3108,17 @@ mod game_resolution {
         }
     }
 
+    // Native/unset means no finite cap. On managed Odin Sway the game's
+    // own panel permission accompanies even an inherited mode.
+    pub(super) fn managed_limit(selection: Option<&str>, app_internal: bool)
+        -> Option<super::ManagedResolutionLimit>
+    {
+        let (width, height) = dimensions(selection?)?;
+        Some(super::ManagedResolutionLimit {
+            width: u32::from(width), height: u32::from(height), allow_internal: app_internal,
+        })
+    }
+
     pub(super) fn global_policy_at(path: &Path) -> Option<(String, bool)> {
         #[derive(serde::Deserialize)]
         struct DisplayPolicy {
@@ -2975,7 +3211,7 @@ mod game_resolution {
                     "Odin Sway direct launch: use existing application presentation");
             } else {
                 tracing::warn!(resolution = mode, apply_to_internal = internal,
-                    "per-game limit requested but not applied: no scoped Sway buffer-size provider; physical mode unchanged");
+                    "per-game limit requested; awaits authenticated scoped compositor receipt, physical mode unchanged");
             }
             return cmd;
         }
@@ -3373,17 +3609,27 @@ fn apply_default_sdl_focus_loss_env(
 /// (`UserOptions::wrap`), then, for a native game under a path with a colon,
 /// the private mount that lets it start (see `colon`), which must come last:
 /// rebuilding the command for a wrapper would drop it.
-fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_options: &str, cmd: Command) -> Command {
+fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_options: &str, cmd: Command,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    origin: &mut managed_render_launch::CommandOrigin,
+) -> Command {
     #[cfg(target_os = "linux")]
     let cmd = {
         let cfg = runtime_config::get(app.app_id);
+        let direct = odin_sway_direct_resolution();
+        let selected = cfg.resolution_override.as_deref();
+        // Historical Default is the managed direct path's inherited option.
+        let selected = if direct && selected == Some("Default") { None } else { selected };
         let policy = game_resolution::select_policy(
-            cfg.resolution_override.as_deref(), cfg.apply_resolution_to_internal,
+            selected, cfg.apply_resolution_to_internal,
             || game_resolution::global_policy_at(&crate::store::config_dir().join("display_max_resolution.json")),
         );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        origin.freeze_resolution(direct.then(|| game_resolution::managed_limit(
+            policy.as_ref().map(|(v, _)| v.as_str()), cfg.apply_resolution_to_internal)).flatten());
         game_resolution::prepare(cmd, policy.as_ref().map(|(v, _)| v.as_str()),
             policy.as_ref().is_some_and(|(_, internal)| *internal), &opts.wrapper,
-            odin_sway_direct_resolution(), game_resolution::active_outputs, || {
+            direct, game_resolution::active_outputs, || {
                 let exe = Path::new("/usr/bin/gamescope");
                 use std::os::unix::fs::PermissionsExt;
                 if exe.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) { Some(exe.to_owned()) } else {
@@ -5306,14 +5552,17 @@ fn spawn_for_host(
     let opts = UserOptions::parse(user_args);
     let (mut cmd, _uses_proton) = command(app, install_dir, &opts, connect, 0, user_args)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let origin = managed_render_launch::CommandOrigin::of(&cmd, _uses_proton);
+    let mut origin = managed_render_launch::CommandOrigin::of(&cmd, _uses_proton);
     let id = app.app_id.to_string();
     cmd.env("SteamOverlayGameId", &id)
         .env("SteamClientLaunch", "1")
         .env("SteamEnv", "1")
         .env("SteamAppUser", account)
         .env("SteamUser", account);
-    let mut cmd = finish(app, install_dir, &opts, user_args, cmd);
+    let mut cmd = finish(app, install_dir, &opts, user_args, cmd,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        &mut origin,
+    );
     apply_sdl_controller_env(&mut cmd, ignore_physical_pads);
     #[cfg(target_os = "linux")]
     {
