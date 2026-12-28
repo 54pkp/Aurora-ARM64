@@ -399,6 +399,8 @@ pub(crate) struct PinLockModal {
     opened_at_secs: u64,
     opened_frame: Option<u64>,
     pending_presses: Vec<(Press, bool)>,
+    // The discarded batch is still evidence of input on this presentation.
+    observed_press_frame: Option<u64>,
     clear_batch: PinClearBatch,
     cooldown_reentry: PinCooldownReentry,
     feedback: Option<PinFeedback>,
@@ -459,6 +461,7 @@ impl PinLockModal {
             opened_at_secs: now_secs,
             opened_frame: None,
             pending_presses: Vec::new(),
+            observed_press_frame: None,
             clear_batch: PinClearBatch::default(),
             cooldown_reentry: PinCooldownReentry::default(),
             feedback: None,
@@ -474,7 +477,7 @@ impl PinLockModal {
             bound_owner: None,
             presented_login: None,
             mandatory: None,
-            mandatory_input_fenced: false,
+            mandatory_input_fenced: true,
             mandatory_release_frame: None,
         }
     }
@@ -627,6 +630,9 @@ impl PinLockModal {
     /// Queue controller/keyboard [`Press`] events captured by `BigPicture::frame`.
     pub(crate) fn feed_presses(&mut self, presses: &[(Press, bool)], frame: u64) {
         let opened = *self.opened_frame.get_or_insert(frame);
+        // Record before the quarantine drops entries; an empty queue is not
+        // proof that the controller was neutral on the current frame.
+        if !presses.is_empty() { self.observed_press_frame = Some(frame); }
         let armed = frame > opened;
         if (self.mandatory.is_some() && !armed) || self.mandatory_input_fenced
             || self.mandatory_release_frame == Some(frame) {
@@ -639,6 +645,11 @@ impl PinLockModal {
             }
             self.pending_presses.push((press, from_keys));
         }
+    }
+
+    fn entry_neutral(&self, frame: u64, keyboard_pointer_neutral: bool) -> bool {
+        keyboard_pointer_neutral && self.observed_press_frame != Some(frame)
+            && self.pending_presses.is_empty()
     }
 
     #[cfg(test)]
@@ -1386,11 +1397,11 @@ impl PinLockModal {
             ctx.request_repaint();
         }
         let mut armed = visible && !retired && frame_nr > opened_frame && ctx.current_pass_index() == 0;
-        let neutral = self.pending_presses.is_empty()
-            && ctx.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
+        let neutral = self.entry_neutral(frame_nr,
+            ctx.input(|i| i.keys_down.is_empty() && !i.pointer.any_down()));
         let (current_armed, released) = self.mandatory_frame_armed(frame_nr, armed, neutral);
         armed = current_armed;
-        if released { ctx.request_repaint(); }
+        if released || frame_nr == opened_frame { ctx.request_repaint(); }
 
         // The controller remains the only authority for the countdown. Repaint
         // it independently from the UI-only fresh-input boundary on expiry.
@@ -3050,6 +3061,31 @@ mod tests {
             PinReturnOrigin { focus: Some(Id::new("unrelated-row")), ..origin },
         ] {
             assert!(!origin.still_covers(other));
+        }
+    }
+
+    #[test]
+    fn w47_pin_discarded_controller_batch_is_not_a_neutral_open_or_resume_frame() {
+        for purpose in [PinModalPurpose::Unlock, PinModalPurpose::ConfigureNew, PinModalPurpose::VerifyToDisable] {
+            let mut modal = PinLockModal::open(purpose, 0);
+            modal.feed_presses(&[(Press::A, false)], 10);
+            assert!(modal.pending_presses.is_empty());
+            assert!(!modal.entry_neutral(10, true));
+            modal.feed_presses(&[(Press::B, false)], 11);
+            assert!(modal.pending_presses.is_empty());
+            assert_eq!(modal.mandatory_frame_armed(11, true, modal.entry_neutral(11, true)), (false, false));
+            assert!(!modal.entry_neutral(12, false));
+            assert_eq!(modal.mandatory_frame_armed(12, true, modal.entry_neutral(12, true)), (false, true));
+            modal.feed_presses(&[(Press::A, false)], 12);
+            assert!(modal.pending_presses.is_empty());
+            modal.feed_presses(&[(Press::A, false)], 13);
+            assert_eq!(modal.pending_presses, vec![(Press::A, false)]);
+            modal.retire_entry();
+            assert!(!modal.entry_neutral(13, true));
+            modal.feed_presses(&[(Press::A, false)], 14);
+            assert!(modal.pending_presses.is_empty());
+            assert_eq!(modal.mandatory_frame_armed(14, true, modal.entry_neutral(14, true)), (false, false));
+            assert_eq!(modal.mandatory_frame_armed(15, true, modal.entry_neutral(15, true)), (false, true));
         }
     }
 

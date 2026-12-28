@@ -2015,6 +2015,116 @@ mod row_renderer {
     use super::{host::*, settings_paint::{self, RowColumn}};
     use crate::bigpicture::steam_skin::SpPalette;
 
+    // Isolate Bluetooth text geometry from the common row renderer. The
+    // action/status and measured battery cannot be swallowed by a long
+    // device name; the same semantic button still owns every action.
+    struct BtTextLayout {
+        parts: Vec<(std::sync::Arc<egui::Galley>, egui::Vec2, Color32)>,
+        height: f32,
+    }
+
+    fn bluetooth_button_text(p: &egui::Painter, room: f32, font: egui::FontId,
+        scale: f32, name: &str, action: &str, battery: Option<u8>, ink: Color32,
+        low_ink: Color32) -> BtTextLayout
+    {
+        let room = room.max(1.0);
+        let gap = (8.0 * scale).min(room * 0.08).max(1.0);
+        let layout = |text: &str, width: f32, max_rows: usize, color| {
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), color, width.max(1.0));
+            job.wrap.break_anywhere = true;
+            job.wrap.max_rows = max_rows;
+            job.wrap.overflow_character = Some('…');
+            p.layout_job(job)
+        };
+        let battery_ink = if battery.is_some_and(|pct| pct <= 15) { low_ink } else { ink };
+        let battery = battery.filter(|pct| *pct <= 100).and_then(|pct| {
+            let text = format!("{pct}%");
+            let mut value_font = font.clone();
+            let full = p.layout_no_wrap(text.clone(), value_font.clone(), battery_ink);
+            if full.size().x > room {
+                value_font.size = (value_font.size * room / full.size().x).max(5.0).min(font.size);
+            }
+            let g = p.layout_no_wrap(text, value_font, battery_ink);
+            (g.size().x <= room).then_some(g)
+        });
+        let battery_w = battery.as_ref().map_or(0.0, |g| g.size().x + gap);
+        let action_full = p.layout_no_wrap(action.to_owned(), font.clone(), ink);
+        let status_w = action_full.size().x + battery_w;
+        let side = !action.is_empty() && status_w + gap + (font.size * 7.0).min(room * 0.45) <= room;
+        let mut parts = Vec::new();
+        let mut add = |g: std::sync::Arc<egui::Galley>, x, y, color| {
+            if !g.text().is_empty() { parts.push((g, egui::vec2(x, y), color)); }
+        };
+        let height;
+        if side {
+            let name_width = (room - status_w - gap).max(1.0);
+            let name_g = layout(name, name_width, 3, ink);
+            let battery_h = battery.as_ref().map_or(0.0, |g| g.size().y);
+            height = name_g.size().y.max(action_full.size().y).max(battery_h);
+            add(name_g.clone(), 0.0, (height - name_g.size().y) * 0.5, ink);
+            add(action_full.clone(), room - status_w, (height - action_full.size().y) * 0.5, ink);
+            if let Some(g) = battery {
+                add(g.clone(), room - g.size().x, (height - g.size().y) * 0.5, battery_ink);
+            }
+        } else {
+            let name_g = layout(name, room, 3, ink);
+            let name_h = name_g.size().y;
+            add(name_g, 0.0, 0.0, ink);
+            let y = name_h + if action.is_empty() && battery.is_none() { 0.0 } else { gap };
+            let beside = battery.is_some() && room - battery_w >= font.size * 3.0;
+            let action_g = layout(action, if beside { room - battery_w } else { room }, usize::MAX, ink);
+            let action_h = if action.is_empty() { 0.0 } else { action_g.size().y };
+            let battery_h = battery.as_ref().map_or(0.0, |g| g.size().y);
+            if beside {
+                let line = action_h.max(battery_h);
+                add(action_g, 0.0, y + (line - action_h) * 0.5, ink);
+                if let Some(g) = battery {
+                    add(g.clone(), room - g.size().x, y + (line - battery_h) * 0.5, battery_ink);
+                }
+                height = y + line;
+            } else {
+                add(action_g, 0.0, y, ink);
+                let value_y = y + action_h + if battery.is_some() && action_h > 0.0 { gap } else { 0.0 };
+                if let Some(g) = battery {
+                    add(g.clone(), room - g.size().x, value_y, battery_ink);
+                }
+                height = value_y + battery_h;
+            }
+        }
+        BtTextLayout { parts, height }
+    }
+
+    #[test]
+    fn w48_bluetooth_long_name_keeps_action_and_low_battery_in_own_cells() {
+        let ctx = egui::Context::default();
+        let low = Color32::from_rgb(232, 96, 70);
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for width in [340.0 / scale, 680.0] {
+                let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let name = "合成设备 BluetoothControllerVeryLongSingleWord Фиктивное устройство ".repeat(5);
+                    let action = "Connected · Disconnect";
+                    let result = bluetooth_button_text(ui.painter(), width, egui::FontId::proportional(20.0 * scale),
+                        scale, &name, action, Some(5), Color32::WHITE, low);
+                    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, result.height));
+                    let mut seen = Vec::new();
+                    for (g, offset, _) in &result.parts {
+                        let rect = Rect::from_min_size(egui::Pos2::ZERO + *offset, g.size());
+                        assert!(bounds.expand(0.5).contains_rect(rect));
+                        assert!(!seen.iter().any(|old: &Rect| {
+                            let overlap = old.intersect(rect);
+                            overlap.width() > 0.5 && overlap.height() > 0.5
+                        }));
+                        seen.push(rect);
+                    }
+                    assert!(result.parts.iter().any(|(g, _, _)| g.text() == action && !g.elided));
+                    assert!(result.parts.iter().any(|(g, _, color)| g.text() == "5%" && !g.elided && *color == low));
+                });
+                frame.textures_delta.clear();
+            }
+        }
+    }
+
+
     fn native_wrapped_info(
         q: &egui::Painter, label: &str, value: &str,
         label_font: egui::FontId, val_font: egui::FontId, inner_w: f32,
@@ -2320,6 +2430,9 @@ mod row_renderer {
             let mut first_row = None;
             let mut reveal = None;
             let mut rendered_rows: Vec<(Id, f32, f32)> = Vec::new();
+            let storage_cards = if steam_skin && steam_launcher && section == STORAGE {
+                downloads::storage_copy_cards(bp, f, ui.ctx())
+            } else { Default::default() };
             // When Family's heading scrolls, it contributes to the same extent and
             // focus reveal coordinates as the real rows. No synthetic page offsets.
             let row_top = if header_scrolls { area.top() - pos } else { y };
@@ -2398,7 +2511,9 @@ mod row_renderer {
                 rendered_rows.push(bounds);
                 first_row.get_or_insert(bounds);
                 let hit = body_input.focus_item(&mut bp.focus, child, id, r, row_clip);
-                if steam_skin && !gap_group.is_some_and(|group| group.key() == key) {
+                if steam_skin && !gap_group.is_some_and(|group| group.key() == key)
+                    && (!storage_cards.contains_key(&id) || hit.focused)
+                {
                     steam_skin_settings::paint_settings_field_card(&q, r, hit.focused, row_scale);
                 }
                 if hit.focused {
@@ -2454,6 +2569,27 @@ mod row_renderer {
             let can_pair = steam_skin && section == NOTIFICATIONS
                 && settings_paint::notification_matrix_geometry(column.row(0.0,1.0),control_scale).is_some();
             let (list_rows, matrix_paired) = notifications::notification_matrix_layout(list_rows, can_pair);
+            let account_scope=notification_provider::matrix_scope(bp,f,child.ctx());
+            let can_account=steam_skin && section==NOTIFICATIONS && account_scope.is_some()
+                && settings_paint::account_notification_geometry(column.row(0.0,1.0),control_scale).is_some();
+            let list_rows=notifications::account_notification_layout(list_rows,can_account);
+            let account_key=account_matrix_receipt_key(child.ctx().viewport_id());
+            let bookmark_key=account_matrix_bookmark_key(child.ctx().viewport_id());
+            let account_frame=child.ctx().cumulative_frame_nr();
+            let previous_account=child.ctx().data(|d|d.get_temp::<AccountMatrixReceipt>(account_key));
+            let mut account_rows=Vec::new();
+            let mut account_visible=Vec::new();
+            let mut account_header:Option<(Rect,[std::sync::Arc<egui::Galley>;3])>=None;
+            let mut sticky_header:Option<(Rect,[std::sync::Arc<egui::Galley>;3])>=None;
+            let draw_account_header=|rect:Rect, headings:&[std::sync::Arc<egui::Galley>;3], sticky:bool|{
+                let Some(geometry)=settings_paint::account_notification_geometry(rect,control_scale) else{return;};
+                let painter=q.with_clip_rect(row_clip.intersect(rect));
+                if sticky {painter.rect_filled(rect,0.0,SpPalette::GREYNEUTRAL_5);}
+                for (cell,galley) in geometry.cells.into_iter().zip(headings) {
+                    let pos=cell.center()-galley.size()*0.5;
+                    painter.with_clip_rect(cell.intersect(row_clip)).galley(pos,galley.clone(),SpPalette::HIGH_EMPHASIS);
+                }
+            };
             let mut matrix_complete = matrix_paired;
             for (index, layout_row) in list_rows.into_iter().enumerate() {
                 let row = match layout_row {
@@ -2482,6 +2618,113 @@ mod row_renderer {
                                 let gpos = cell.center()-galley.size()*0.5;
                                 q.with_clip_rect(cell.intersect(row_clip)).galley(gpos,galley,SpPalette::HIGH_EMPHASIS);
                             }
+                        }
+                        continue;
+                    }
+                    NoticeLayout::AccountHeading { label } => {
+                        // The official groups are static, with a separate
+                        // column-heading band. No fabricated email checkbox.
+                        y+=18.0*control_scale;
+                        let Some(geometry)=settings_paint::account_notification_geometry(
+                            column.row(0.0,1.0),control_scale) else {continue;};
+                        let ink=steam_skin_settings::COLOR_SETTING_LABEL;
+                        let title=layout_wrapped(&q,&label,field_label_font.clone(),ink,width,usize::MAX);
+                        let title_row=column.next(&mut y,title.size().y+6.0*control_scale,row_gap);
+                        q.with_clip_rect(title_row.intersect(row_clip)).galley(
+                            pos2(title_row.left(),title_row.center().y-title.size().y*0.5),title,ink);
+                        let headings=notification_provider::matrix_columns().map(|label|
+                            layout_wrapped(&q,label,field_note_font.clone(),SpPalette::HIGH_EMPHASIS,
+                                geometry.cells[0].width(),usize::MAX));
+                        let h=headings.iter().map(|g|g.size().y).fold(0.0,f32::max)+8.0*control_scale;
+                        let rect=column.next(&mut y,h,row_gap);
+                        draw_account_header(rect,&headings,false);
+                        account_header=Some((rect,headings));
+                        continue;
+                    }
+                    NoticeLayout::Account { label, cells } => {
+                        let Some(geometry)=settings_paint::account_notification_geometry(
+                            column.row(0.0,1.0),control_scale) else{continue;};
+                        let ink=steam_skin_settings::COLOR_SETTING_LABEL;
+                        let label_g=layout_wrapped(&q,label,field_label_font.clone(),ink,geometry.label.width(),usize::MAX);
+                        // Pending/linked state is shown on the checkbox and
+                        // its short reason, not N duplicate paragraphs that
+                        // change row height and move the control mid-contact.
+                        let h=field_height(label_g.size().y,0.0,false).max((44.0*control_scale).max(44.0));
+                        let row=column.next(&mut y,h,row_gap);
+                        let Some(geometry)=settings_paint::account_notification_geometry(row,control_scale)
+                            else{continue;};
+                        let mut cell_clip=row_clip;
+                        let mut reserve=0.0;
+                        if let Some((heading,headings))=account_header.as_ref()
+                            && heading.top()<row_clip.top()
+                            && heading.height()<row_clip.height()*0.5
+                        {
+                            let rect=heading.translate(vec2(0.0,row_clip.top()-heading.top()));
+                            reserve=rect.height();
+                            cell_clip=cell_clip.intersect(Rect::from_min_max(
+                                pos2(cell_clip.left(),rect.bottom()),cell_clip.max));
+                            if row.intersect(row_clip).is_positive(){
+                                sticky_header=Some((rect,headings.clone()));
+                            }
+                        }
+                        steam_skin_settings::paint_settings_field_card(&q,row,false,row_scale);
+                        q.with_clip_rect(geometry.label.intersect(row_clip)).galley(
+                            pos2(geometry.label.left(),geometry.label.center().y-label_g.size().y*0.5),label_g,ink);
+                        let account_body=dropdowns::W21BodyInput{
+                            native:body_input.native,
+                            active:body_input.active && account_scope.is_some(),
+                            scrolling:body_input.scrolling,
+                            direction:body_input.direction,
+                            clip:cell_clip,
+                            reveal:std::cell::Cell::new(None),
+                        };
+                        for (cell,rect) in cells.into_iter().zip(geometry.cells) {
+                            let id=Id::unique(("bp-set-row",section,cell.key.as_str()));
+                            let bounds=(id,row.top()-row_top-reserve,row.bottom()-row_top);
+                            let index=rendered_rows.len();
+                            rendered_rows.push(bounds);
+                            account_rows.push(id);
+                            first_row.get_or_insert(bounds);
+                            paint::qa_record_control(&q,rect.intersect(cell_clip),&cell.label);
+                            let hit=account_body.focus_item(&mut bp.focus,&child,id,rect,cell_clip);
+                            if hit.focused {
+                                bp.settings.last_row_index=Some(index);
+                                reveal=Some(bounds);
+                                steam_skin_settings::paint_settings_field_card(&q,rect,true,row_scale);
+                                if let Some(scope)=account_scope && account_body.active && !child.ctx().will_discard(){
+                                    let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
+                                    child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                                }
+                            }
+                            settings_paint::paint_account_notification_checkbox(&q,rect,cell.on,cell.enabled,control_scale);
+                            if !cell.note.is_empty() && let Some(response)=hit.response.as_ref(){
+                                response.clone().on_hover_text(&cell.note);
+                            }
+                            // A long label can exceed a viewport; keep an
+                            // independent >=44px control-height hit lane.
+                            let control=Rect::from_center_size(rect.center(),vec2(rect.width(),
+                                rect.height().min((44.0*control_scale).max(44.0))));
+                            let visible=account_body.active && !account_body.scrolling && child.is_enabled()
+                                && !child.ctx().will_discard() && child.ctx().current_pass_index()==0
+                                && account_body.visible(rect,Some(control));
+                            let witness=(id,rect,cell.on,cell.enabled);
+                            let stable=visible && account_scope.is_some_and(|scope|previous_account.as_ref()
+                                .is_some_and(|prior|prior.presented(scope,account_frame,witness)));
+                            if visible {account_visible.push(witness);}
+                            let activation=account_body.activate(&child,id,&hit,rect,Some(control));
+                            if stable && activation!=Activation::None {
+                                // No optimistic success cue. The original CM
+                                // Act revalidates identity/readback and only
+                                // its actual receipt announces verified save.
+                                route_settings_action(&mut picked,f.actions,true,
+                                    (!cell.enabled).then_some(cell.note.as_str()),cell.act);
+                            } else if visible && hit.focused && !stable {
+                                child.ctx().request_repaint();
+                            }
+                        }
+                        if let Some((id,target))=account_body.reveal.get(){
+                            body_input.reveal.set(Some((id,Rect::from_min_max(
+                                pos2(target.left(),target.top()-reserve),target.max))));
                         }
                         continue;
                     }
@@ -3078,6 +3321,8 @@ mod row_renderer {
                         crate::bigpicture::color_pass::paint_color_preview_swatches(&mut child, swatch_rect, &params, hdr_bypass);
                     }
                     Row::Toggle { key, label, note, on, enabled, act } => {
+                        let account_fallback=steam_skin && section==NOTIFICATIONS
+                            && notification_provider::matrix_position(&key).is_some();
                         let toggle_id = Id::unique(("bp-set-row", section, key.as_str()));
                         let pre_focused = steam_skin && bp.focus.current == Some(toggle_id);
                         let toggle_label_col = |focused: bool| {
@@ -3131,7 +3376,9 @@ mod row_renderer {
                                 &child, id.with("sp-switch"), geom.track, q.clip_rect(),
                                 on, switch_secs <= 0.0,
                             );
-                            if enabled {
+                            if account_fallback {
+                                settings_paint::paint_account_notification_checkbox(&q,geom.track,on,enabled,control_scale);
+                            } else if enabled {
                                 primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, control_scale);
                             } else {
                                 steam_skin_settings::paint_locked_settings_toggle(&q, geom.track, on);
@@ -3176,8 +3423,31 @@ mod row_renderer {
                             // whole wrapped row cannot fit in a short aperture.
                             reveal = Some((id, a, b));
                         }
-                        dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true,
-                            (!enabled).then_some(note.as_str()), act);
+                        if account_fallback {
+                            // Tiny panes retain all labeled controls and the
+                            // same exact-state gate, without pretending they
+                            // have three navigable visual columns.
+                            let visible=account_scope.is_some() && body_input.active && !body_input.scrolling
+                                && child.is_enabled() && !child.ctx().will_discard()
+                                && child.ctx().current_pass_index()==0 && body_input.visible(r,primary);
+                            let witness=(id,r,on,enabled);
+                            let stable=visible && account_scope.is_some_and(|scope|previous_account.as_ref()
+                                .is_some_and(|prior|prior.presented(scope,account_frame,witness)));
+                            if visible{account_visible.push(witness);}
+                            if let Some(scope)=account_scope && body_input.active && hit.focused && !child.ctx().will_discard(){
+                                let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
+                                child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                            }
+                            let activation=body_input.activate(&child,id,&hit,r,primary);
+                            if stable && activation!=Activation::None{
+                                route_settings_action(&mut picked,f.actions,true,(!enabled).then_some(note.as_str()),act);
+                            }else if visible && hit.focused && !stable{
+                                child.ctx().request_repaint();
+                            }
+                        } else {
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true,
+                                (!enabled).then_some(note.as_str()), act);
+                        }
                     }
                     Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
 
@@ -3673,6 +3943,84 @@ mod row_renderer {
                                 peer.is_some(), None, act);
                             continue;
                         }
+                        if steam_skin && section == BLUETOOTH
+                            && (key.starts_with("bt-dev-") || key.starts_with("bt-forget-"))
+                        {
+                            // Only this Bluetooth row's exact current ticket
+                            // supplies its separate title/status/value fields.
+                            let current = system::bluetooth_button_presentation(bp, &key, std::time::Instant::now());
+                            let (name, action, battery) = current.as_ref().map_or(
+                                (t!("Bluetooth unavailable"), "", None),
+                                |fields| (fields.name.as_str(), fields.action.as_str(), fields.battery));
+                            let btn_s = row_scale;
+                            let pad = steam_skin_settings::settings_field_inset(width, btn_s).min(width * 0.10);
+                            let icon_slot = (32.0 * btn_s).min(width * 0.16);
+                            let check_slot = if checked { (32.0 * btn_s).min(width * 0.16) } else { 0.0 };
+                            let room = (width - 2.0 * pad - icon_slot - check_slot).max(1.0);
+                            let low = steam_skin_settings::COLOR_SETTING_DANGER;
+                            let mut text_layout = bluetooth_button_text(&q, room, field_label_font.clone(),
+                                btn_s, name, action, battery, c, low);
+                            let h = field_height(text_layout.height, 0.0, false);
+                            let r = column.next(&mut y, h, row_gap);
+                            let caption = if current.is_some() { label.as_str() } else { t!("Bluetooth unavailable") };
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row,
+                                &mut reveal, &key, r, caption);
+                            let row_ink = if !danger && hit.focused { SpPalette::HIGH_EMPHASIS } else { c };
+                            if row_ink != c {
+                                text_layout = bluetooth_button_text(&q, room, field_label_font.clone(),
+                                    btn_s, name, action, battery, row_ink, low);
+                            }
+                            let p = q.with_clip_rect(shown.intersect(row_clip));
+                            let icon_cx = shown.left() + pad + icon_slot * 0.42;
+                            let primary = p.text(pos2(icon_cx, shown.center().y), Align2::CENTER_CENTER,
+                                icon, w::font((20.0 * btn_s).min(icon_slot).max(1.0)), row_ink);
+                            let text_base = pos2(shown.left() + pad + icon_slot,
+                                shown.center().y - text_layout.height * 0.5);
+                            let text_clip = Rect::from_min_size(text_base, vec2(room, text_layout.height));
+                            let text_p = p.with_clip_rect(text_clip);
+                            for (galley, offset, color) in text_layout.parts {
+                                let pos = text_base + offset - galley.rect.min.to_vec2();
+                                text_p.galley(pos, galley, color);
+                            }
+                            if checked && current.is_some() {
+                                let check_col = if hit.focused { SpPalette::HIGH_EMPHASIS }
+                                    else { steam_skin_settings::COLOR_SETTING_VALUE };
+                                p.text(pos2(shown.right() - pad - check_slot * 0.5, shown.center().y),
+                                    Align2::CENTER_CENTER, icons::CHECK,
+                                    w::font((20.0 * btn_s).min(check_slot).max(1.0)), check_col);
+                            }
+                            // No new focus ID or second gesture. Unproven or
+                            // not fully revealed rows cannot dispatch at all.
+                            if current.is_some() {
+                                dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
+                                    !skin_overlay && child.is_enabled() && row_clip.contains_rect(r)
+                                        && !child.ctx().will_discard(), None, act);
+                            }
+                            continue;
+                        }
+                        let (r, id, hit, primary) = if steam_skin && steam_launcher && section == STORAGE
+                            && let Act::InspectStorageCopy(copy) = &act
+                            && let Some(card) = storage_cards.get(&copy.row_id()).filter(|card| &card.copy == copy)
+                        {
+                            let layout = storage_details::StorageCopyLayout::new(&q, width, control_scale,
+                                &card.title, &card.details, &card.total, field_label_font.clone(), field_note_font.clone());
+                            let r = column.next(&mut y, layout.height, row_gap);
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                &mut first_row, &mut reveal, &key, r, &label);
+                            if shown.intersect(row_clip).is_positive() {
+                                let p = q.with_clip_rect(shown.intersect(row_clip));
+                                let art = layout.art_rect(shown);
+                                if art.intersect(row_clip).is_positive() {
+                                    // Public, exact AppID header through the same cached artwork
+                                    // pipeline as Library/Search; no fixture image or borrowed art.
+                                    p.rect_filled(art, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                                    let uri = model::art::header_for_locale(copy.app_id, i18n::language().steam_name(), true);
+                                    w::paint_cover_state(&child, art, &uri, egui::CornerRadius::ZERO);
+                                }
+                                layout.paint_text(&p, shown, hit.focused);
+                            }
+                            (r, id, hit, None)
+                        } else {
                         let btn_s = row_scale;
                         let icon_slot = if steam_skin { 32.0 * btn_s } else { 48.0 * s };
                         let pad_est = if steam_skin {
@@ -3714,6 +4062,8 @@ mod row_renderer {
                             };
                             q.text(pos2(right - 14.0 * btn_s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(20.0 * btn_s), check_col);
                         }
+                            (r, id, hit, Some(primary))
+                        };
                         // Publish only the current fully visible exact copy. A
                         // later picked action, focus/mount/scroll change or
                         // another egui pass cannot borrow this proof.
@@ -3738,11 +4088,16 @@ mod row_renderer {
                         }
                         let storage_reveal = matches!(&act, Act::InspectStorageCopy(_) | Act::EnterStorageDetails(_))
                             || (section == STORAGE && key.contains("-storage-media-"));
-                        dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
+                        dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary,
                             !storage_reveal || (!skin_overlay && child.is_enabled() && row_clip.contains_rect(r)),
                             None, act);
                     }
                 }
+            }
+            if let Some((rect,headings))=sticky_header.as_ref(){
+                // Sticky, paint-only band. Actual account cell clips above
+                // exclude precisely this area, so labels cannot be hit.
+                draw_account_header(*rect,headings,true);
             }
             if let Some(nav) = alias_keyboard {
                 // Local keyboard owns this frame. Never let its confirm or
@@ -3751,6 +4106,14 @@ mod row_renderer {
                 picked = None;
                 picked_step = None;
                 volume_pick = None;
+            }
+            if let Some(scope)=account_scope
+                && (!account_rows.is_empty() || !account_visible.is_empty()) && body_input.active && child.is_enabled()
+                && !child.ctx().will_discard() && child.ctx().current_pass_index()==0
+                && !skin_overlay && !settings_dropdown_open(bp)
+            {
+                let receipt=AccountMatrixReceipt{scope,frame:account_frame,rows:account_rows,visible:account_visible};
+                child.ctx().data_mut(|d|d.insert_temp(account_key,receipt));
             }
             if matrix_complete && body_input.active && child.is_enabled() && !child.ctx().will_discard()
                 && !skin_overlay && !settings_dropdown_open(bp)
@@ -5134,11 +5497,48 @@ mod columns {
             }
             // Leading info rows can fill the entire viewport. Reveal the first
             // actionable row before stepping the scroller, including on A / Right.
-            let entry = first_row.filter(|_| (enter_rows || into_rows) && !controller_retargeted);
+            let mut entry = first_row.filter(|_| (enter_rows || into_rows) && !controller_retargeted);
+            // User explicitly entered Notifications' body. A previously
+            // focused real account cell is restored only for this login and
+            // when current rows actually contain it; never submit on return.
+            let restore_key=account_matrix_restore_key(ctx.viewport_id());
+            let bookmark_key=account_matrix_bookmark_key(ctx.viewport_id());
+            let scope=notification_provider::matrix_scope(bp,f,ctx);
+            let pending=ctx.data(|d|d.get_temp::<AccountNoticeRestore>(restore_key));
+            if let Some(scope)=scope {
+                if let Some((first,_,_))=entry {
+                    ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));
+                    if let Some(bookmark)=ctx.data(|d|d.get_temp::<AccountNoticeBookmark>(bookmark_key))
+                        .filter(|bookmark|bookmark.matches(scope))
+                    {
+                        if let Some(found)=rendered_rows.iter().find(|(id,_,_)|*id==bookmark.cell).copied() {
+                            entry=Some(found);
+                            bp.focus.take_press();
+                        } else {
+                            // Real account GET may not be ready yet. Keep the
+                            // previous axis while the default row is stable;
+                            // deliberate user input cancels the pending move.
+                            let pending=AccountNoticeRestore{scope,cell:bookmark.cell,waiting_at:first};
+                            ctx.data_mut(|d|d.insert_temp(restore_key,pending));
+                        }
+                    }
+                } else if let Some(pending)=pending {
+                    let deliberate=dir.is_some() || bp.focus.moved || wheel!=0.0 || f.stick_scroll!=0.0
+                        || f.lt || f.rt || picked.is_some() || picked_step.is_some()
+                        || ui.input(|i|i.pointer.primary_pressed()||i.pointer.primary_down()||i.pointer.primary_released());
+                    if pending.scope!=scope || deliberate || bp.focus.current!=Some(pending.waiting_at){
+                        ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));
+                    } else if let Some(found)=rendered_rows.iter().find(|(id,_,_)|*id==pending.cell).copied(){
+                        entry=Some(found);
+                        bp.focus.take_press();
+                        ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));
+                    }
+                }
+            } else {ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));}
             if let Some((id, _, _)) = entry {
                 bp.focus.current = Some(id);
                 bp.settings.last_focus = Some(id);
-                bp.settings.last_row_index = Some(0);
+                bp.settings.last_row_index = rendered_rows.iter().position(|(row,_,_)|*row==id);
             }
             let activated_row = picked.is_some() || picked_step.is_some();
             let manual = wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer;

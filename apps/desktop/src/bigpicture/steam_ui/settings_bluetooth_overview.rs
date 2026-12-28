@@ -85,11 +85,16 @@ pub(super) fn project(
         .and_then(|sample| now.checked_duration_since(sample));
     let remaining = |ttl: Duration| sampled_age
         .and_then(|age| ttl.checked_sub(age)).filter(|delay| !delay.is_zero());
-    let cache_remaining = remaining(CACHE_TTL);
+    // The publication clock cannot certify older or missing underlying
+    // evidence. Revoke *all* counts on loss of the actual sample lease,
+    // not just the radio and dynamic connected/signal fields.
+    let Some(cache_remaining) = remaining(CACHE_TTL) else {
+        return DeviceOverview::default();
+    };
     if !cached.available {
         return DeviceOverview {
-            radio: if cache_remaining.is_some() { CachedRadio::Unavailable } else { CachedRadio::Unknown },
-            repaint_in: cache_remaining,
+            radio: CachedRadio::Unavailable,
+            repaint_in: Some(cache_remaining),
             ..Default::default()
         };
     }
@@ -99,9 +104,7 @@ pub(super) fn project(
             .is_some_and(|e| e.soft_blocked || e.hard_blocked);
     #[cfg(any(test, target_os = "linux"))]
     let blocked = blocked || cached.adapter.soft_blocked;
-    let radio = if cache_remaining.is_none() {
-        CachedRadio::Unknown
-    } else if blocked {
+    let radio = if blocked {
         CachedRadio::Blocked
     } else if !cached.adapter.powered {
         CachedRadio::Off
@@ -111,7 +114,16 @@ pub(super) fn project(
     let signal_remaining = if radio == CachedRadio::On { remaining(SIGNAL_TTL) } else { None };
     let signal_recent = signal_remaining.is_some();
     let (mut paired, mut nearby, mut unknown, mut connected) = (0, 0, 0, 0);
+    // One normalized identity can describe only one count. Duplicate
+    // addresses are the same ambiguity which denies an action ticket in
+    // the parent. Keep that identity unclassified, never sum positives.
+    let mut devices = std::collections::BTreeMap::new();
     for device in &cached.devices {
+        let Ok(mac) = crate::bigpicture::system::bluez_manager::normalize_mac(&device.mac) else { continue };
+        devices.entry(mac).and_modify(|seen| *seen = None).or_insert(Some(device));
+    }
+    for device in devices.into_values() {
+        let Some(device) = device else { unknown += 1; continue; };
         // BlueZ list-only rows default to paired=false. That alone is not a
         // confirmed "unpaired" or "nearby" classification.
         #[cfg(any(test, target_os = "linux"))]
@@ -142,7 +154,7 @@ pub(super) fn project(
         unknown: (unknown > 0).then_some(unknown),
         radio,
         connected: (connected > 0).then_some(connected),
-        repaint_in: signal_remaining.or(cache_remaining),
+        repaint_in: signal_remaining.or(Some(cache_remaining)),
     }
 }
 
@@ -370,6 +382,34 @@ mod tests {
         assert_eq!(project(Some(&cache), now).radio, CachedRadio::Unknown);
         cache.1.sampled_at = None;
         assert_eq!(project(Some(&cache), now).connected, None);
+    }
+
+    #[test]
+    fn w48_cached_bluetooth_counts_require_actual_sample_and_unique_identity() {
+        let now = Instant::now();
+        let original = publication(now);
+        for sampled_at in [None, Some(now + Duration::from_millis(1)),
+            Some(now - CACHE_TTL), Some(now - CACHE_TTL - Duration::from_millis(1))]
+        {
+            let mut cache = original.clone();
+            cache.1.sampled_at = sampled_at;
+            assert_eq!(project(Some(&cache), now), DeviceOverview::default());
+        }
+        let mut duplicate = original.clone();
+        let mut same = duplicate.1.devices[0].clone();
+        same.mac = same.mac.to_ascii_lowercase();
+        same.connected = true;
+        duplicate.1.devices.push(same);
+        let readout = project(Some(&duplicate), now);
+        assert_eq!(readout.paired, None);
+        assert_eq!(readout.connected, None);
+        assert_eq!(readout.nearby, Some(1));
+        assert_eq!(readout.unknown, Some(2));
+        assert_eq!(readout.radio, CachedRadio::On);
+        // The same actual sample loses all anonymous counts if publication
+        // itself was delayed beyond the sample lease.
+        duplicate.0 = now + CACHE_TTL;
+        assert_eq!(project(Some(&duplicate), duplicate.0), DeviceOverview::default());
     }
 
     #[test]

@@ -1,6 +1,5 @@
 {
     use crate::bigpicture::settings::property_input::PropertyInputPolicy;
-    use super::controller::controller_calibration_paint::controller_deep_bridge::stacked_property_controller;
     use super::controller::property_readback::{
         property_connection_status, property_family_readout_policy,
     };

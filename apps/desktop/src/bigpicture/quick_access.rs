@@ -11365,6 +11365,8 @@ fn steam_notification_rows(
         }
     }
     let model = NotificationsModel {
+        owner_epoch: (actor != 0 && state.launch_epoch != 0).then_some((actor, state.launch_epoch)),
+        refresh: state.notification_refresh,
         unread,
         can_mark_all: activity::mark_all_allowed(read_scope.current(state), state.notification_live(), f.app.demo, unread)
             && qam_notification_read_ready(state, None),
@@ -11383,6 +11385,7 @@ fn steam_notification_rows(
                 NotificationRowItem {
                     id: notice.id,
                     index,
+                    time: notice.time,
                     is_chat: notice.kind == 13,
                     preview_text,
                     age_label: match qam_notification_read_note(state, Some(notice.id)) {
@@ -11413,6 +11416,12 @@ fn steam_notification_rows(
         },
     );
     rows.y = next_y;
+    // A newly received snapshot or a changed login scope may paint immediately,
+    // but may not inherit an earlier card/mark-all action.
+    if model.owner_epoch != ((f.app.state.steam_id != 0 && f.app.state.launch_epoch != 0)
+        .then_some((f.app.state.steam_id, f.app.state.launch_epoch)))
+        || model.refresh != f.app.state.notification_refresh
+    { return false; }
     let Some(effect) = action.and_then(|action| qam_notice_effect(actor, &f.app.state, f.app.demo, action)) else {
         return false;
     };
@@ -11472,7 +11481,8 @@ fn steam_notification_rows(
                 f.actions.remove(queued);
                 bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
             }
-            if mark_one && qam_request_notification_read(f, rows.ui.ctx(), read_scope, Some(id)) {
+            if activity::read_after_open(navigated, mark_one, model.refresh == f.app.state.notification_refresh)
+                && qam_request_notification_read(f, rows.ui.ctx(), read_scope, Some(id)) {
                 rows.ui.ctx().request_repaint();
             }
             navigated

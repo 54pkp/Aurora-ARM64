@@ -2666,6 +2666,7 @@ struct TrimModalState {
     selected_recheck: Option<u64>,
     rail_pointer: TimelinePointer<TrimRailView>,
     review_frame: Option<u64>,
+    draft_instance: u64,
     input_instance: u64,
     control_gestures: std::collections::HashMap<Id, TrimGesture>,
 }
@@ -2696,6 +2697,7 @@ impl TrimModalState {
             selected_recheck: None,
             rail_pointer: TimelinePointer::default(),
             review_frame: None,
+            draft_instance: next_media_d01_instance(),
             input_instance: next_media_d01_instance(),
             control_gestures: Default::default(),
         })
@@ -3375,24 +3377,25 @@ fn source_trim_receipt(job: &TrimJob, owner: u64, view_game: AppId, cancelled: &
 }
 
 fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, page_epoch: u64,
-    draft: TrimModalState, key: TrimReviewKey) -> bool
+    draft: TrimModalState, key: TrimReviewKey) -> Option<u64>
 {
-    let Some(origin) = trim_visit(app, view_game, page_epoch) else { return false; };
+    let origin = trim_visit(app, view_game, page_epoch)?;
     if app.recording_trim.is_pending() || !draft.reviewed || draft.review_key().as_ref() != Some(&key)
         || app.recording_trim.unconfirmed_for(origin.owner, &key).is_some()
         || key.source.file_name().and_then(|name|
             local::media_manager::recording_in_scope(name, Some(view_game))).is_none()
     {
-        return false;
+        return None;
     }
-    let Some(root) = recording::default_recordings_dir() else { return false; };
-    let Ok(admitted_quota)=RecordingManager::try_trim_quota(&root) else {return false;};
+    let root = recording::default_recordings_dir()?;
+    let admitted_quota = RecordingManager::try_trim_quota(&root).ok()?;
     let owner = origin.owner;
     let uid = origin.uid;
     let (tx, rx) = oneshot::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let permit = recording::new_trim_publication_permit();
-    let job = TrimJob { key, root, job_id: recording::new_trim_job(), trace: Arc::default() };
+    let job_id = recording::new_trim_job();
+    let job = TrimJob { key, root, job_id, trace: Arc::default() };
     app.recording_trim.pending = Some(PendingRecordingTrim {
         origin, draft, job: job.clone(), permit: Some(permit.clone()),
         cancelled: Arc::clone(&cancelled), reconciling: false, rx, wake: ctx.clone(),
@@ -3439,7 +3442,7 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
         if current() { reply.send(result); }
     });
     ctx.request_repaint_of(egui::ViewportId::ROOT);
-    true
+    Some(job_id)
 }
 
 fn reconcile_recording_trim(app: &mut SteamApp, mut pending: PendingRecordingTrim, worker_closed: bool)
@@ -3516,22 +3519,21 @@ fn take_trim_recheck_draft(mut draft: TrimModalState, job: &TrimJob) -> Option<T
 }
 
 fn recheck_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, page_epoch: u64,
-    page: &Page, visible_source: Option<&Path>, draft: TrimModalState, selected_job_id: u64) -> bool
+    page: &Page, visible_source: Option<&Path>, draft: TrimModalState, selected_job_id: u64) -> Option<u64>
 {
-    let Some(origin) = trim_visit(app, view_game, page_epoch) else { return false; };
-    if app.recording_trim.is_pending() { return false; }
-    let Some(visible) = draft.review_key() else { return false; };
-    if !origin.shows_source(page, page_epoch, visible_source, &visible) { return false; }
-    let Some(root) = recording::default_recordings_dir() else { return false; };
-    let Some(job) = app.recording_trim.recheckable(&origin, &visible, &root)
-        .find(|entry| entry.job.job_id == selected_job_id).map(|entry| entry.job.clone())
-    else { return false; };
-    let Some(draft) = take_trim_recheck_draft(draft, &job) else { return false; };
+    let origin = trim_visit(app, view_game, page_epoch)?;
+    if app.recording_trim.is_pending() { return None; }
+    let visible = draft.review_key()?;
+    if !origin.shows_source(page, page_epoch, visible_source, &visible) { return None; }
+    let root = recording::default_recordings_dir()?;
+    let job = app.recording_trim.recheckable(&origin, &visible, &root)
+        .find(|entry| entry.job.job_id == selected_job_id)?.job.clone();
+    let draft = take_trim_recheck_draft(draft, &job)?;
     let (_, rx) = oneshot::channel();
     let pending = PendingRecordingTrim { origin, draft, job, permit: None,
         cancelled: Arc::new(AtomicBool::new(false)), reconciling: true, rx, wake: ctx.clone() };
     reconcile_recording_trim(app, pending, false);
-    true
+    Some(selected_job_id)
 }
 
 fn trim_draft_for_retry(mut draft: TrimModalState, key: &TrimReviewKey) -> Option<TrimModalState> {
@@ -3559,9 +3561,7 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
         let media = &bp.media;
         let selected = media.album.as_ref().and_then(|album| album.entry_path(album.at));
         bp.active && !media.shared && !media.fullscreen
-            && media.selection_ready(media.same_scope(app, view.view_game))
-            && media.select_index.is_none()
-            && media.step == 0 && media.page_step == 0
+            && media.trim_terminal_focus_ready(media.same_scope(app, view.view_game))
             && view.shows_source(&bp.page(), bp.page_focus_epoch, selected.as_deref(), key)
     };
     match outcome {
@@ -4444,6 +4444,17 @@ impl Gallery {
         same_scope && !self.asset_return_pending && self.pending.is_none() && !self.media_modal_open()
     }
 
+    // An unrelated passive scan does not retire an admitted trim. The terminal
+    // must still prove the same visit, current source and one-shot job.
+    fn trim_terminal_focus_ready(&self, same_scope: bool) -> bool {
+        same_scope
+            && !self.asset_return_pending
+            && !self.media_modal_open()
+            && self.select_index.is_none()
+            && self.step == 0
+            && self.page_step == 0
+    }
+
     pub(in crate::bigpicture) fn can_switch_tabs(&self) -> bool {
         self.storage_visit.is_none() && !self.asset_return_pending && !self.fullscreen && !self.media_modal_open()
     }
@@ -4537,6 +4548,7 @@ impl Gallery {
         self.trim_focus_job = None;
         // Confirmed failed export may reopen an older cloned draft. Only its
         // exact range/source is retained, never input or endpoint presentation.
+        state.draft_instance = next_media_d01_instance();
         state.prepare_motion_preview();
         self.trim = Some(state);
         self.trim_review=None;
@@ -4548,15 +4560,32 @@ impl Gallery {
         restore_focus(focus, trim_cancel_id());
     }
 
-    fn cancel_trim(&mut self, focus: &mut super::super::focus::Focus) {
+    fn retire_trim_modal(&mut self, focus: &mut super::super::focus::Focus) -> Id {
         self.trim_focus_job = None;
         self.trim_child_return_edge = true;
         focus.take_press();
         self.step = 0;
         self.page_step = 0;
         self.select_index = None;
-        self.trim_review=None;
-        let target = self.trim.take().map_or_else(shot_focus_id, |t| t.return_focus);
+        self.trim_review = None;
+        self.trim.take().map_or_else(shot_focus_id, |t| t.return_focus)
+    }
+
+    fn finish_trim_submission(&mut self, focus: &mut super::super::focus::Focus, job_id: u64) {
+        let target = self.retire_trim_modal(focus);
+        // Submission is not Back. Keep the still-selected source instead of
+        // asking a return scan to hide it from a fast failure receipt. A
+        // verified publication schedules its own output refresh.
+        self.asset_return = None;
+        self.asset_return_pending = false;
+        self.asset_return_reveal = false;
+        self.trim_focus_job = Some(job_id);
+        self.pending_focus = Some(target);
+        restore_focus(focus, target);
+    }
+
+    fn cancel_trim(&mut self, focus: &mut super::super::focus::Focus) {
+        let target = self.retire_trim_modal(focus);
         if self.schedule_asset_return(){
             restore_focus(focus,shot_focus_id());
         }else{
@@ -5761,11 +5790,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 ui.ctx().request_repaint();
             } else if let Some(job_id) = recheck {
                 if let Some(draft) = bp.media.trim.clone()
-                    && recheck_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch,
+                    && let Some(admitted) = recheck_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch,
                         &page, visible_source.as_deref(), draft, job_id)
                 {
-                    bp.media.cancel_trim(&mut bp.focus);
-                    bp.media.trim_focus_job = f.app.recording_trim.pending.as_ref().map(|p| p.job.job_id);
+                    bp.media.finish_trim_submission(&mut bp.focus, admitted);
                     ui.ctx().request_repaint();
                     return f.view.height();
                 }
@@ -5774,10 +5802,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 && draft_key.as_ref() == Some(&current) && exact_review_ready(bp.media.trim_review.as_ref(), &current)
             {
                 if let Some(draft) = bp.media.trim.clone()
-                    && start_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch, draft, current)
+                    && let Some(admitted) = start_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch,
+                        draft, current)
                 {
-                    bp.media.cancel_trim(&mut bp.focus);
-                    bp.media.trim_focus_job = f.app.recording_trim.pending.as_ref().map(|p| p.job.job_id);
+                    bp.media.finish_trim_submission(&mut bp.focus, admitted);
                     ui.ctx().request_repaint();
                 }
             } else if let Some(t) = bp.media.trim.as_mut() {
@@ -10159,6 +10187,50 @@ mod tests {
         assert_eq!(format_trim_ms(500),"00:00.500");
         assert_eq!(format_trim_ms(9400),"00:09.400");
         assert_eq!(trim_coarse_step_ms(500),100);
+    }
+
+    #[test]
+    fn w47_trim_submission_keeps_fast_failure_eligible_without_a_return_rescan() {
+        let source = PathBuf::from("synthetic.mp4");
+        let tile = Id::new("synthetic-trim-tile");
+        let draft = TrimModalState::open(source.clone(), "fixture".into(), 0, 537, tile).unwrap();
+        let mut focus = Default::default();
+        let mut gallery = Gallery::default();
+        gallery.begin_trim(&mut focus, draft.clone());
+        gallery.asset_return = Some(MediaAssetReturn {
+            scope: (7, 42, PathBuf::from("synthetic-root")),
+            login: 3,
+            visit: 4,
+            path: source,
+            stamp: FileStamp(1, 2, 3, 4, 5),
+            index: 0,
+            offset: 17.0,
+        });
+
+        // Manual Back still rescans with the original asset/tile identity.
+        let mut back = Gallery { asset_return: gallery.asset_return.clone(), ..Default::default() };
+        let mut back_focus = Default::default();
+        back.begin_trim(&mut back_focus, draft);
+        back.cancel_trim(&mut back_focus);
+        assert!(back.asset_return_pending && back.refresh && back.trim_child_return_edge);
+        assert!(!back.trim_terminal_focus_ready(true));
+
+        gallery.finish_trim_submission(&mut focus, 17);
+        assert!(gallery.trim.is_none() && gallery.trim_child_return_edge);
+        assert!(!gallery.asset_return_pending && !gallery.refresh);
+        assert_eq!(gallery.pending_focus, Some(tile));
+        assert_eq!(focus.current, Some(tile));
+        assert!(gallery.trim_terminal_focus_ready(true));
+        let (_tx, rx) = oneshot::channel::<Reply>();
+        gallery.pending = Some(rx);
+        assert!(!gallery.selection_ready(true));
+        assert!(gallery.trim_terminal_focus_ready(true), "a passive scan cannot discard the draft");
+        assert!(!gallery.trim_terminal_focus_ready(false));
+        gallery.select_index = Some(1);
+        assert!(!gallery.trim_terminal_focus_ready(true));
+        assert!(!gallery.take_trim_focus_job(16));
+        assert!(gallery.take_trim_focus_job(17));
+        assert!(!gallery.take_trim_focus_job(17));
     }
 
     #[test]

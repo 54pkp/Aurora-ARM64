@@ -2961,8 +2961,8 @@ impl Extension for Library {
         }
         if let Some(p) = &mut self.props {
             match event {
-                client::Event::CloudSyncing { app_id } => p.browser.started(*app_id, std::time::Instant::now()),
-                client::Event::CloudReport { report, .. } => p.browser.finished(report),
+                client::Event::CloudSyncing { app_id } => p.browser.started_scoped(ctx.state,*app_id,std::time::Instant::now()),
+                client::Event::CloudReport { report, .. } => p.browser.finished_scoped(ctx.state,report),
                 client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::LoginFailed(_)
                 | client::Event::ConnectionError { .. } | client::Event::Link(_) => p.browser = Default::default(),
                 client::Event::GameLaunching { app_id } | client::Event::GameStarted { app_id }

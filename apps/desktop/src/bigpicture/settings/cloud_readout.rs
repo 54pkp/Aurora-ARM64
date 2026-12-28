@@ -60,7 +60,8 @@ impl Receipts {
                 if !state.cloud_readout_stamp(id).is_some_and(|stamp| stamp.turn == turn) {
                     return;
                 }
-                let Some(applied) = state.cloud.get(&id) else { return };
+                let Some(applied) = state.cloud.get(&id).filter(|r|
+                    crate::builtin::library::Library::cloud_reports_match(r,report)) else { return };
                 self.working.remove(&id);
                 let result = if !applied.errors.is_empty() {
                     CloudRunResult::Failed
@@ -189,6 +190,9 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
         game_action(&visit, id, GameAction::Check(key))
     });
     if let Some(pending_count) = pending_count { rows.push(pending_count); }
+    let wall_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let known_time = |stamp| crate::builtin::library::Library::cloud_time_is_known(stamp, wall_now);
     let last = receipts.last.map(|(id, stamp, result)| {
         let outcome = match result {
             CloudRunResult::Checked => t!("Checked; no transfer"),
@@ -197,14 +201,14 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
             CloudRunResult::Failed => t!("Check or sync failed"),
             CloudRunResult::Changed => t!("Files changed; review again"),
         };
-        if stamp == 0 {
+        if !known_time(stamp) {
             format!("{outcome} · {}", t!("App {id}", id = id))
         } else {
             t!("{result} · App {id} · {when}", result = outcome, id = id, when = ui::ago(stamp))
         }
     }).unwrap_or_else(|| t!("No result in this session").into());
     rows.push(info(t!("Last cloud operation"), last));
-    let transferred = receipts.last_transfer.map(|(id, stamp)| if stamp == 0 { t!("App {id}", id = id) }
+    let transferred = receipts.last_transfer.map(|(id, stamp)| if !known_time(stamp) { t!("App {id}", id = id) }
         else { t!("App {id} · {when}", id = id, when = ui::ago(stamp)) })
         .unwrap_or_else(|| t!("No verified transfer in this session").into());
     rows.push(info(t!("Last successful file transfer"), transferred));
@@ -523,6 +527,22 @@ mod tests {
         apply(&mut page, &mut state, result(41, 103, 0));
         assert_eq!(page.last, Some((41, 103, CloudRunResult::Checked)));
         assert_eq!(page.last_transfer, Some((41, 102)));
+    }
+
+    #[test]
+    fn w48_overview_late_payload_cannot_consume_current_turn() {
+        let mut page=Receipts::default();
+        let mut state=online_state(7,8);
+        let good=model::CloudReport { app_id:41,finished:100,cloud_bytes:30,..Default::default() };
+        let begin=Event::CloudSyncing { app_id:41 };
+        apply(&mut page,&mut state,begin);
+        state.apply(&Event::CloudReport { report:good.clone(),held_launch:None });
+        let mut old=good.clone(); old.uploaded=8;
+        page.observe(&state,&Event::CloudReport {report:old,held_launch:None});
+        assert!(page.working.contains_key(&41) && page.last.is_none());
+        page.observe(&state,&Event::CloudReport {report:good,held_launch:None});
+        assert_eq!(page.last,Some((41,100,CloudRunResult::Checked)));
+        assert!(!page.working.contains_key(&41));
     }
 
     #[test]

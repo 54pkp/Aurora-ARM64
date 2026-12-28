@@ -320,6 +320,9 @@ pub struct LoginForm {
     splash_recovery_visit: u64,
     recovery_phase: Option<RecoveryPhase>,
     recovery_retired: bool,
+    // UI presentation identity only; never a credential or an actor nonce.
+    // A replacement form cannot inherit the previous form's focus/input.
+    input_visit: u64,
     /// A manually selected retry must surface its next failure, not silently undo the choice.
     pub(crate) manual_connection_retry: bool,
     /// Which field receives desktop OSK / Big Picture login text input.
@@ -355,6 +358,24 @@ pub(crate) enum RememberAction {
 }
 
 impl LoginForm {
+    pub(crate) fn ui_input_visit(&mut self) -> u64 {
+        if self.input_visit == 0 { self.input_visit = next_recovery_visit(); }
+        self.input_visit
+    }
+
+    pub(crate) fn retire_ui_input(&mut self) {
+        self.input_visit = 0;
+    }
+
+    /// UI-side single-flight admission; the Connecting event is asynchronous
+    /// and can arrive after the form already surrendered its password.
+    /// QR polling still permits deliberate password entry and switching.
+    pub(crate) fn password_form_editable(&self) -> bool {
+        !self.submitted && !self.cancelling && !self.loading_offline
+            && self.signing_in.is_none() && self.connection_error.is_none()
+            && self.offline_once == OfflineOnce::Normal
+    }
+
     pub(crate) fn remember_me(&self) -> bool {
         !self.forget_after_login
     }
@@ -407,6 +428,7 @@ impl LoginForm {
         ) {
             wipe_secret(&mut self.password);
             wipe_secret(&mut self.code);
+            self.retire_ui_input();
         }
         if clean_logout {
             let retired = self.last_qr_hash.take().or(self.retired_qr_hash);
@@ -565,6 +587,7 @@ impl LoginForm {
         }
         self.bp_forget_confirm = None;
         self.recovery_notice = None;
+        self.retire_ui_input();
         self.offline_once = if self.offline_picker() { OfflineOnce::Normal } else { OfflineOnce::Picker };
     }
 
@@ -584,6 +607,12 @@ impl LoginForm {
     fn commit_saved(&mut self, account: String, owner: u64, loading_offline: bool) {
         wipe_secret(&mut self.password);
         wipe_secret(&mut self.code);
+        self.retire_ui_input();
+        self.password_error = None;
+        self.show_password = false;
+        self.bp_osk_open = false;
+        self.osk_field = None;
+        self.osk = Default::default();
         self.forget_after_login = false;
         self.manual_connection_retry = false;
         self.recovery_retired = false;
@@ -665,6 +694,7 @@ impl LoginForm {
     }
 
     pub(crate) fn retire_recovery_card(&mut self) {
+        self.retire_ui_input();
         self.recovery_visit = 0;
         self.splash_recovery_visit = 0;
         self.connection_error = None;
@@ -786,6 +816,9 @@ impl LoginForm {
             | (LoginQr::Unreadable, Phase::Qr(_) | Phase::LoggedOut, true) => {
                 self.recovery_retired = false;
                 self.recovery_notice = None;
+                // A deliberate QR refresh replaces the currently painted
+                // action. Ordinary background first entry does not steal focus.
+                if retry { self.retire_ui_input(); }
                 self.qr = LoginQr::Waiting;
                 Some(Command::LoginQr)
             }
@@ -837,6 +870,8 @@ impl LoginForm {
         self.loading_offline = false;
         self.splash_offline_ready = false;
         self.show_password = false;
+        self.bp_osk_open = false;
+        self.osk = Default::default();
     }
 
     pub(crate) fn open_add_account(&mut self) {
@@ -854,6 +889,9 @@ impl LoginForm {
     }
 
     pub(crate) fn submit_password(&mut self) -> Command {
+        self.retire_ui_input();
+        self.bp_osk_open = false;
+        self.osk = Default::default();
         if let Some(hash) = self.last_qr_hash.take() {
             self.retired_qr_hash = Some(hash);
         }
@@ -1360,8 +1398,8 @@ fn keyboard_toggle(app: &mut SteamApp, ui: &mut Ui, t: &Theme, open: bool) {
 }
 
 fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
-    let busy = app.login.submitted && *phase == Phase::Connecting;
-    let osk_open = desktop_osk_visible(app);
+    let busy = !app.login.password_form_editable();
+    let osk_open = desktop_osk_visible(app) && !busy;
     if !matches!(app.login.osk_field, Some(LoginField::Account | LoginField::Password)) {
         app.login.osk_field = Some(if app.login.account.is_empty() { LoginField::Account } else { LoginField::Password });
     }
@@ -1405,7 +1443,10 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                         app.login.osk_field = Some(LoginField::Password);
                     }
                     pass_focus = pass.has_focus();
-                    pass_lost_enter = pass.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    pass_lost_enter = pass.lost_focus() && ui.input(|i|
+                        i.key_pressed(Key::Enter) && !i.key_pressed(Key::Tab)
+                            && !i.events.iter().any(|e| matches!(e,
+                                egui::Event::PointerButton { .. } | egui::Event::Touch { .. })));
                     let eye_icon = if app.login.show_password { icons::EYE_SLASH } else { icons::EYE };
                     let eye_tip = if app.login.show_password { t!("Hide") } else { t!("Show") };
                     if w::icon_button_sized(ui, t, eye_icon, eye_tip, app.login.show_password, 0, 32.0).clicked() {
@@ -1438,7 +1479,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                     })
                     .inner
                     .clicked();
-                if ready && (clicked || pass_lost_enter) {
+                if ready && app.login.password_form_editable() && (clicked || pass_lost_enter) {
                     app.client.send(Command::SetRememberLogin(app.login.remember_me()));
                     let cmd = app.login.submit_password();
                     app.client.send(cmd);
@@ -1522,6 +1563,7 @@ pub(crate) fn apply_form_osk_key(
     key: crate::bigpicture::login::OskKey,
     busy: bool,
 ) -> Option<Command> {
+    if busy || !form.password_form_editable() { return None; }
     let field = match form.osk_field {
         Some(LoginField::Password) => LoginField::Password,
         _ => LoginField::Account,
@@ -2004,6 +2046,38 @@ mod tests {
         assert!(!wants_tall_window_parts(false, true, false, true, false, true));
         assert!(!wants_tall_window_parts(false, false, true, true, false, true));
         assert!(!wants_tall_window_parts(false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn w47_password_input_is_single_flight_before_connecting_and_new_form_visit() {
+        use crate::bigpicture::login::OskKey;
+        let mut form = LoginForm::default();
+        let old = form.ui_input_visit();
+        form.account = "fixture-account".into();
+        form.password = "fixture-password".into();
+        form.osk_field = Some(LoginField::Password);
+        assert!(form.request_qr(&Phase::LoggedOut, false).is_some());
+        assert_eq!(form.ui_input_visit(), old, "background QR does not steal the field");
+        assert!(form.password_form_editable());
+        assert!(matches!(apply_form_osk_key(&mut form, OskKey::Go, false),
+            Some(Command::LoginPassword { .. })));
+        let pending = form.ui_input_visit();
+        assert_ne!(pending, old);
+        assert!(!form.password_form_editable(), "no Connecting event yet");
+        assert!(apply_form_osk_key(&mut form, OskKey::Char('x'), false).is_none());
+        assert!(form.password.is_empty());
+        assert!(apply_form_osk_key(&mut form, OskKey::Go, false).is_none());
+        assert!(form.request_qr(&Phase::LoggedOut, true).is_none());
+        form.on_failed("fixture error", true);
+        assert_ne!(form.ui_input_visit(), pending);
+        assert!(form.password_form_editable());
+        assert!(form.password.is_empty() && !form.bp_osk_open);
+        assert!(form.password_error.is_some());
+        let failed = form.ui_input_visit();
+        form.open_add_account();
+        assert_ne!(form.ui_input_visit(), failed);
+        assert!(form.password_error.is_none());
+        assert_eq!(form.osk_field, Some(LoginField::Account));
     }
 
     #[test]

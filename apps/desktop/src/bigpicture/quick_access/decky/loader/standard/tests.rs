@@ -216,6 +216,51 @@ async fn pair_until(plugin: Identity, revoked: impl Future<Output = ()> + Send +
     (session.unwrap(), peer)
 }
 
+#[tokio::test]
+async fn current_disk_and_loader_confirmation_are_both_required_to_open() {
+    run(async {
+        for local in [Ok(()), Err(Failure::Unavailable)] {
+            let lease = CONNECTION.lock().await;
+            let (socket, mut peer) = sockets(inventory()).await;
+            let (result, ()) = tokio::join!(
+                start_with_local_check(identity(), socket, lease, allow,
+                    std::future::pending(), Some(std::future::ready(local))),
+                peer.verify(json!([])),
+            );
+            if local.is_ok() {
+                result.unwrap().close().await;
+            } else {
+                assert!(matches!(result, Err(Failure::Unavailable)));
+            }
+            peer.closed().await;
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn unload_during_final_disk_observation_retires_opening_without_a_session() {
+    run(async {
+        let lease = CONNECTION.lock().await;
+        let (socket, mut peer) = sockets(inventory()).await;
+        let (read_started, start_rx) = oneshot::channel();
+        let local = async {
+            let _ = read_started.send(());
+            std::future::pending::<Result<(), Failure>>().await
+        };
+        let (result, ()) = tokio::join!(
+            start_with_local_check(identity(), socket, lease, allow,
+                std::future::pending(), Some(local)),
+            async {
+                peer.verify(json!([])).await;
+                start_rx.await.unwrap();
+                peer.send(json!({"type":5,"event":"loader/unload_plugin","args":[identity().name]})).await;
+                peer.closed().await;
+            },
+        );
+        assert!(matches!(result, Err(Failure::Unavailable)));
+    }).await;
+}
+
 async fn run(test: impl Future<Output = ()>) {
     timeout(Duration::from_secs(5), test).await.expect("mock stalled");
 }
