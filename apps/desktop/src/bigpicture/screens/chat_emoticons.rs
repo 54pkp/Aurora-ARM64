@@ -715,6 +715,23 @@ fn chosen_cell(focused: Option<Id>, cell: Id, activated: bool, accept: bool) -> 
     (selected, selected && activated && accept)
 }
 
+// Native candidate selection can deliver Enter before its Commit, or in
+// the same input batch. Hold the previous preedit through the entire batch.
+fn query_ime_owns_enter(
+    state: &mut super::super::chat_drafts::EmoticonSearch, events: &[egui::Event],
+) -> bool {
+    let mut owns_enter = state.native_preedit_active();
+    for event in events {
+        if let egui::Event::Ime(ime) = event {
+            owns_enter |= matches!(ime, egui::ImeEvent::Preedit { .. }
+                | egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled
+                | egui::ImeEvent::DeleteSurrounding { .. });
+            state.observe_native_ime(ime);
+        }
+    }
+    owns_enter
+}
+
 /// A real local text editor for the query plus the existing Steam OSK for
 /// touch/controller. No action here has a ChatTarget or a sending client.
 fn edit_tray_query(
@@ -750,13 +767,17 @@ fn edit_tray_query(
     let frame = ui.ctx().cumulative_frame_nr();
     let back_fenced = BigPicture::chat_back_frame(ui.ctx());
     let ime_cancelled = state.native_cancel_fenced(frame);
+    let mut ime_owns_enter = ime_cancelled || state.native_preedit_active() || state.keyboard.composing();
     if !back_fenced && !ime_cancelled && ui.ctx().memory(|m| m.has_focus(editor)) {
-        ui.ctx().input(|i| {
-            for event in &i.events {
-                if let egui::Event::Ime(ime) = event {
-                    state.observe_native_ime(ime);
-                }
+        ime_owns_enter |= ui.ctx().input_mut(|i| {
+            let owned = query_ime_owns_enter(state, &i.events);
+            if owned {
+                // Preserve the actual IME events for TextEdit, but its
+                // ordinary single-line Return must not surrender focus.
+                i.events.retain(|event| !matches!(event,
+                    egui::Event::Key { key: egui::Key::Enter, .. }));
             }
+            owned
         });
     }
     let margin = (12.0 * s).min(screen.width() * 0.04);
@@ -766,7 +787,7 @@ fn edit_tray_query(
         pos2(screen.right() - margin, screen.top() + margin + row_h),
     );
     let keyboard_screen = Rect::from_min_max(pos2(screen.left(), bar.bottom() + margin), screen.max);
-    let mut close = press && !pad && !back_fenced;
+    let mut close = press && !pad && !back_fenced && !ime_owns_enter;
 
     egui::Area::new(search_id.with("overlay"))
         .order(egui::Order::Foreground)
@@ -881,6 +902,9 @@ pub(super) fn draw_tray(
         && !bp.chat_keys && !bp.osk.composing() && bp.chat_visible(target, ui.ctx())
         && (f.app.demo || bp.drafts.accepts_picker_owner(&f.app.state))
         && super::super::handoff::focused(ui.ctx());
+    if first_pass && active {
+        bp.drafts.observe_emoticon_input(ui.ctx());
+    }
     let outer_bottom = bottom;
     let bounds = Rect::from_min_max(pos2(left, head_bottom), pos2(right, bottom))
         .intersect(ui.clip_rect()).intersect(f.view);
@@ -890,8 +914,12 @@ pub(super) fn draw_tray(
         // focus we know belongs to this scoped picker.
         if first_pass {
             ui.ctx().data_mut(|d| { d.remove::<TrayCursor>(cache_key); });
+            let search = scope.with("emoticon-search");
+            let editor = search.with("query");
+            ui.ctx().memory_mut(|m| m.surrender_focus(editor));
             bp.drafts.emoticon_search = Default::default();
             let owned_focus = bp.focus.current == Some(first_item_id())
+                || bp.focus.current == Some(search)
                 || cached.as_ref().is_some_and(|c| c.scope == scope
                     && frame.checked_sub(c.frame).is_some_and(|gap| gap <= 1)
                     && bp.focus.current.is_some_and(|id| tray_owns_focus(c, id)));
@@ -914,9 +942,12 @@ pub(super) fn draw_tray(
         if active && layout.search {
             let reopened = bp.focus.current == Some(first_item_id());
             bp.drafts.emoticon_search.observe(scope, frame, reopened);
-            let editing = bp.drafts.emoticon_search.editing;
-            bp.drafts.observe_emoticon_input(ui.ctx(), editing);
         } else {
+            if active {
+                // The tray can remain visible when its search row stops
+                // fitting. Retire only this exact vanished query widget.
+                ui.ctx().memory_mut(|m| m.surrender_focus(search_id.with("query")));
+            }
             bp.drafts.emoticon_search = Default::default();
         }
     }
@@ -1149,7 +1180,8 @@ pub(super) fn draw_tray(
     // the global geometry fallback walk from this open tray to the composer.
     // This is restoration only; the old press/tap cannot act on the new row.
     let reflowed = if can_input && first_pass && !restored && !shoulder
-        && stable.is_none() && !bp.focus.by_pointer
+        && stable.is_none()
+        && (!bp.focus.by_pointer || prior.as_ref().is_some_and(|prev| bp.focus.current == prev.focus))
     {
         prior.as_ref().and_then(|prev| tray_reflow_focus(
             prev, bp.focus.current, &controls,
@@ -1313,7 +1345,6 @@ pub(super) fn draw_tray(
     }
     if first_pass && open_search {
         bp.drafts.emoticon_search.begin_edit();
-        bp.drafts.observe_emoticon_input(ui.ctx(), true);
         ui.ctx().request_repaint();
     }
     if first_pass && (editing || open_search) {
@@ -1326,6 +1357,27 @@ pub(super) fn draw_tray(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w43_candidate_enter_does_not_close_the_private_query() {
+        let mut search = super::super::super::chat_drafts::EmoticonSearch::default();
+        search.query = "合成前缀 ".into();
+        search.begin_edit();
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let preedit = egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "nihao".into(), active_range_chars: None,
+        });
+        let commit = egui::Event::Ime(egui::ImeEvent::Commit("你好".into()));
+        assert!(query_ime_owns_enter(&mut search, &[preedit, enter.clone()]));
+        assert!(query_ime_owns_enter(&mut search, std::slice::from_ref(&enter)));
+        assert!(query_ime_owns_enter(&mut search, &[enter.clone(), commit.clone()]));
+        assert!(!search.native_preedit_active());
+        assert!(query_ime_owns_enter(&mut search, &[commit, enter.clone()]));
+        assert!(!query_ime_owns_enter(&mut search, &[enter]));
+    }
 
     #[test]
     fn wave3_picker_visits_every_item_and_wraps_partial_columns() {
