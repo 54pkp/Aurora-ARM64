@@ -2,7 +2,8 @@ use super::*;
 use crate::builtin::library::install_storage;
 use crate::builtin::{is_soundtrack_app, is_soundtrack_entry};
 use crate::odin_resume::{Input, InputStamp};
-use client::odin_storage::Selection;
+use client::odin_storage::{MoveSnapshot, MoveTicket, Selection};
+use local::manage::MovePhase;
 use local::odin_storage::{LibraryId, StorageError};
 use local::storage_breakdown::{self, MovePreflightError, MovePreflightReport};
 #[cfg(test)]
@@ -427,7 +428,7 @@ impl ReviewedCopy {
     }
 }
 
-pub(super) struct Review {
+pub(super) struct StartMoveReview {
     visit: Visit,
     copy: ReviewedCopy,
     destination: PathBuf,
@@ -436,6 +437,306 @@ pub(super) struct Review {
     space: SpaceProbe,
     shader_cache: ShaderSlot,
     confirming: Option<u64>,
+}
+
+/// A Stop review is separate from the preflight review and cannot dispatch MoveGame.
+pub(super) struct StopMoveReview {
+    ticket: MoveTicket,
+    phase: MovePhase,
+    visit: Visit,
+    opened_frame: u64,
+}
+
+pub(super) enum Review {
+    Start(StartMoveReview),
+    Stop(StopMoveReview),
+}
+
+impl Review {
+    fn as_start(&self) -> Option<&StartMoveReview> {
+        if let Self::Start(review) = self { Some(review) } else { None }
+    }
+
+    fn into_start(self) -> Option<StartMoveReview> {
+        if let Self::Start(review) = self { Some(review) } else { None }
+    }
+}
+
+pub(super) fn stop_row_id(ticket: &MoveTicket) -> Id {
+    Id::unique(("bp-manage-stop-move", ticket.owner(), ticket.login_epoch(), ticket.app(), ticket.job()))
+}
+
+fn stop_sent_key(ctx: &egui::Context, ticket: &MoveTicket) -> Id {
+    Id::unique(("bp-manage-stop-sent", ctx.viewport_id(), ticket.owner(), ticket.app()))
+}
+
+fn stop_already_sent(ctx: &egui::Context, ticket: &MoveTicket, phase: MovePhase) -> bool {
+    // viewport_id also locks Context. Resolve it before every data access.
+    let key = stop_sent_key(ctx, ticket);
+    ctx.data(|d| {
+        d.get_temp::<(MoveTicket, MovePhase)>(key)
+            .is_some_and(|(sent_ticket, sent_phase)| &sent_ticket == ticket && sent_phase == phase)
+    })
+}
+
+/// Called only after the current authorization, review and input gates pass.
+/// Keep the external send outside egui's memory lock, and record only success.
+fn send_stop_once(ctx: &egui::Context, ticket: &MoveTicket, phase: MovePhase, send: impl FnOnce() -> bool) -> bool {
+    let key = stop_sent_key(ctx, ticket);
+    if stop_already_sent(ctx, ticket, phase) || !send() {
+        return false;
+    }
+    let receipt = (ticket.clone(), phase);
+    ctx.data_mut(|d| d.insert_temp(key, receipt));
+    true
+}
+
+fn stop_visit(bp: &BigPicture, f: &Frame, ctx: &egui::Context, input: Option<&Input>) -> Visit {
+    Visit {
+        account: f.app.state.steam_id,
+        page: bp.page_since,
+        epoch: bp.page_focus_epoch,
+        frame: ctx.cumulative_frame_nr(),
+        wake: input.map(Input::stamp),
+    }
+}
+
+fn stop_scope(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, snapshot: &MoveSnapshot) -> bool {
+    let ticket = &snapshot.ticket;
+    let volumes = ticket.selection();
+    let incomplete = &f.app.local.incomplete_scans;
+    ui.is_enabled()
+        && f.is_steam_skin()
+        && authenticated_move(f)
+        && bp.page() == Page::GameManage(id)
+        && !bp.manage.confirm_uninstall
+        && !bp.launch_dialog
+        && bp.menu.is_none()
+        && bp.quick_access.is_none()
+        && bp.game_gear_menu.is_none()
+        && !bp.osk_open()
+        && super::super::handoff::focused(ui.ctx())
+        && snapshot.phase.can_cancel()
+        && ticket.app() == id
+        && ticket.matches_session(f.app.state.steam_id, f.app.state.launch_epoch)
+        && ticket.mounts_current()
+        && complete_pair(incomplete, ticket.source_library(), volumes.destination_requested())
+        && complete_pair(incomplete, ticket.source_library(), volumes.destination())
+        && bp.installation(f.app, id).is_some_and(|game| ticket.matches_source(game))
+        && f.app.local.installations.iter().filter(|game| game.install_dir.as_path() == ticket.source_path()).count() == 1
+        && !stop_already_sent(ui.ctx(), ticket, snapshot.phase)
+}
+
+pub(super) fn stoppable_move<'a>(
+    bp: &BigPicture,
+    ui: &Ui,
+    f: &'a Frame,
+    id: AppId,
+) -> Option<&'a MoveSnapshot> {
+    f.app.state.move_status(id).filter(|snapshot| stop_scope(bp, ui, f, id, snapshot))
+}
+
+pub(super) fn open_stop_review(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId) -> bool {
+    if bp.manage.review.is_some() || ui.ctx().current_pass_index() != 0 {
+        return false;
+    }
+    let Some(snapshot) = stoppable_move(bp, ui, f, id) else { return false };
+    let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
+    let visit = stop_visit(bp, f, ui.ctx(), input.as_ref());
+    let keep = stop_row_id(&snapshot.ticket).with("keep-moving");
+    bp.manage.review = Some(Review::Stop(StopMoveReview {
+        ticket: snapshot.ticket.clone(),
+        phase: snapshot.phase,
+        visit,
+        opened_frame: visit.frame,
+    }));
+    super::enter_move_cancel(bp, keep);
+    ui.ctx().request_repaint();
+    true
+}
+
+fn close_stop_review(bp: &mut BigPicture, ticket: &MoveTicket) {
+    bp.focus.current = Some(stop_row_id(ticket));
+    bp.focus.pause_frame();
+}
+
+fn stop_confirmed(activated: bool, moved: bool, frame: u64, opened: u64, phase: MovePhase, observed: MovePhase) -> bool {
+    observed == phase && observed.can_cancel() && fresh_confirmation(activated, moved, frame, opened)
+}
+
+fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, mut review: StopMoveReview) -> f32 {
+    use super::super::steam_skin::SpPalette;
+    use super::super::steam_ui::modals::zoo;
+
+    let ctx = ui.ctx().clone();
+    let input = ctx.data(|d| d.get_temp::<Input>(Id::NULL));
+    let visit = stop_visit(bp, f, &ctx, input.as_ref());
+    let observed = stoppable_move(bp, ui, f, id)
+        .filter(|snapshot| snapshot.ticket == review.ticket)
+        .map(|snapshot| snapshot.phase);
+    let viewport = f.view.intersect(ui.clip_rect());
+    if !visit.follows(review.visit) || observed != Some(review.phase) || !viewport.is_positive() {
+        close_stop_review(bp, &review.ticket);
+        ctx.request_repaint();
+        // Do not replay this frame's A/tap on an action behind the closed review.
+        return f.view.height();
+    }
+
+    let anchor = stop_row_id(&review.ticket);
+    let keep_id = anchor.with("keep-moving");
+    let stop_id = anchor.with("confirm-stop");
+    let fresh = visit.frame == review.opened_frame;
+    if fresh || !matches!(bp.focus.current, Some(row) if row == keep_id || row == stop_id) {
+        super::enter_move_cancel(bp, keep_id);
+    }
+    bp.preferred = Some(keep_id);
+
+    let s = f.s;
+    let keep = t!("Keep moving");
+    let stop = t!("Stop move");
+    let measure = move_confirm_modal_layout(viewport, s, [0.0; 2], 0.0).1.width().max(1.0);
+    let mut rows = Vec::new();
+    let body = if review.phase == MovePhase::CopiedSourceRetained {
+        t!("The copy has been published. If stopped, check both libraries before trying again.")
+    } else {
+        t!("The original files stay in place. The move will clean up its own temporary files when it is safe.")
+    };
+    for (text, font, color) in [
+        (t!("Stop moving this game?"), w::font_semibold(23.0 * s), SpPalette::HIGH_EMPHASIS),
+        (body, w::font(18.0 * s), SpPalette::GREYNEUTRAL_12),
+    ] {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, measure);
+        job.wrap.break_anywhere = true;
+        rows.push((ui.painter().layout_job(job), color));
+    }
+    let gap = 8.0 * s;
+    let text_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>() + gap;
+    let wanted = [paint::pill_width(ui, true, keep, s), paint::pill_width(ui, true, stop, s)];
+    let (card, body, [keep_rect, stop_rect]) = move_confirm_modal_layout(viewport, s, wanted, text_h);
+    let chrome = zoo::paint_d01_modal_shell(ui, viewport, card, 1.0, s, !fresh);
+    let painter = ui.painter().with_clip_rect(body);
+    let mut y = body.top();
+    for (galley, color) in rows {
+        let h = galley.size().y;
+        painter.galley(pos2(body.left(), y), galley, color);
+        y += h + gap;
+    }
+
+    let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(viewport));
+    if fresh || ctx.current_pass_index() != 0 { buttons.disable(); }
+    let back = zoo::zoo_focus_button(
+        &buttons, &mut bp.focus, keep_id, keep_rect, viewport,
+        Some(icons::X), keep, zoo::ZooButtonState::Idle, false, true, s,
+    );
+    let confirm = zoo::zoo_focus_button(
+        &buttons, &mut bp.focus, stop_id, stop_rect, viewport,
+        Some(icons::DRIVES), stop, zoo::ZooButtonState::Idle, false, true, s,
+    );
+    if !fresh && ctx.current_pass_index() == 0 && (chrome.dismissed_outside || back.activated) {
+        close_stop_review(bp, &review.ticket);
+        ctx.request_repaint();
+    } else if ctx.current_pass_index() == 0 && confirm.response.is_some()
+        && observed.is_some_and(|phase| stop_confirmed(confirm.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase))
+    {
+        send_stop_once(&ctx, &review.ticket, review.phase, || {
+            let send = || f.app.client.send(Command::CancelMoveScoped { ticket: review.ticket.clone() });
+            match (input, visit.wake) {
+                (Some(input), Some(stamp)) => input.if_current(stamp, send).is_some(),
+                (None, None) => { send(); true }
+                _ => false,
+            }
+        });
+        close_stop_review(bp, &review.ticket);
+        ctx.request_repaint();
+    } else {
+        review.visit = visit;
+        bp.manage.review = Some(Review::Stop(review));
+    }
+    f.view.height()
+}
+
+#[cfg(test)]
+#[test]
+fn stop_confirmation_requires_a_fresh_activation_in_the_reviewed_cancellable_phase() {
+    use MovePhase::*;
+    assert!(!stop_confirmed(true, false, 10, 10, Copying, Copying));
+    assert!(!stop_confirmed(true, true, 11, 10, Copying, Copying));
+    assert!(!stop_confirmed(false, false, 11, 10, Copying, Copying));
+    assert!(!stop_confirmed(true, false, 11, 10, Copying, CopiedSourceRetained));
+    assert!(!stop_confirmed(true, false, 11, 10, Committing, Committing));
+    assert!(!stop_confirmed(true, false, 11, 10, Cancelled, Cancelled));
+    assert!(stop_confirmed(true, false, 11, 10, CopiedSourceRetained, CopiedSourceRetained));
+}
+
+#[cfg(test)]
+#[test]
+fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_phase() {
+    use MovePhase::{CopiedSourceRetained, Copying};
+
+    // Only synthetic in-memory identities; no capture/discovery/mount probes.
+    fn volume(root: &str, mount: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": root, "canonical": root, "boot": "fixture-boot",
+            "mount": mount, "unique_mount": mount, "mount_point": "/fixture",
+            "device": mount, "root_inode": 1, "apps_inode": 2, "apps_device": mount
+        })).unwrap()
+    }
+    let source = model::InstalledGame {
+        app_id: 42, name: "Fixture".into(),
+        install_dir: "/fixture/source/steamapps/common/fixture".into(),
+        library: "/fixture/source".into(), size_on_disk: 32, last_updated: Some(1),
+        last_update_bytes: None, last_played: None, playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    let selection = Selection::selected(volume("/fixture/source", 10), volume("/fixture/target", 20)).unwrap();
+    let ticket = MoveTicket::new(10, 3, 42, 9, selection.clone(), &source);
+    let replacement = MoveTicket::new(10, 3, 42, 10, selection.clone(), &source);
+    let relogin = MoveTicket::new(10, 4, 42, 9, selection, &source);
+
+    fn frame(ctx: &egui::Context, viewport: egui::ViewportId, draw: impl FnOnce(&egui::Context)) {
+        let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
+        if viewport != egui::ViewportId::ROOT {
+            raw.viewports.insert(viewport, egui::ViewportInfo {
+                parent: Some(egui::ViewportId::ROOT), ..Default::default()
+            });
+        }
+        let mut draw = Some(draw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            assert_eq!(ui.ctx().viewport_id(), viewport);
+            if let Some(draw) = draw.take() { draw(ui.ctx()); }
+        });
+        out.textures_delta.clear();
+    }
+
+    let ctx = egui::Context::default();
+    let root = egui::ViewportId::ROOT;
+    let other = egui::ViewportId::from_hash_of("stop-receipt-second-viewport");
+    let mut requests = Vec::new();
+    frame(&ctx, root, |ctx| {
+        assert!(!stop_already_sent(ctx, &ticket, Copying));
+        assert!(!send_stop_once(ctx, &ticket, Copying, || false));
+        assert!(!stop_already_sent(ctx, &ticket, Copying), "rejected input is not a sent receipt");
+        assert!(send_stop_once(ctx, &ticket, Copying, || {
+            requests.push(Command::CancelMoveScoped { ticket: ticket.clone() });
+            true
+        }));
+        assert!(stop_already_sent(ctx, &ticket, Copying));
+        assert!(!send_stop_once(ctx, &ticket, Copying, || panic!("duplicate cancel")));
+        assert!(!stop_already_sent(ctx, &replacement, Copying));
+        assert!(!stop_already_sent(ctx, &relogin, Copying));
+        assert!(!stop_already_sent(ctx, &ticket, CopiedSourceRetained));
+    });
+    // A different real egui viewport in the same Context has its own key.
+    frame(&ctx, other, |ctx| {
+        assert!(!stop_already_sent(ctx, &ticket, Copying));
+    });
+    // A subsequent frame in the original viewport still suppresses that ticket.
+    frame(&ctx, root, |ctx| {
+        assert!(stop_already_sent(ctx, &ticket, Copying));
+        assert!(!send_stop_once(ctx, &ticket, Copying, || panic!("replayed cancel")));
+    });
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(&requests[0], Command::CancelMoveScoped { ticket: sent } if sent == &ticket));
 }
 
 impl BigPicture {
@@ -451,13 +752,25 @@ impl BigPicture {
     pub(in crate::bigpicture) fn cancel_move_review(&mut self) -> bool {
         let Page::GameManage(id) = self.page() else { return false };
         let Some(review) = self.manage.review.take() else { return false };
-        if self.manage.app_id != Some(id) || review.copy.app != id || self.page_since != review.visit.page
-            || self.page_focus_epoch != review.visit.epoch {
-            return false;
+        match review {
+            Review::Start(review) => {
+                if self.manage.app_id != Some(id) || review.copy.app != id || self.page_since != review.visit.page
+                    || self.page_focus_epoch != review.visit.epoch
+                {
+                    return false;
+                }
+                self.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &review.destination)));
+                self.focus.current = None;
+                true
+            }
+            Review::Stop(review) => {
+                if review.ticket.app() != id || self.page_since != review.visit.page || self.page_focus_epoch != review.visit.epoch {
+                    return false;
+                }
+                close_stop_review(self, &review.ticket);
+                true
+            }
         }
-        self.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &review.destination)));
-        self.focus.current = None;
-        true
     }
 }
 
@@ -906,7 +1219,7 @@ fn render_d01_move_modal(
     ui: &mut Ui,
     f: &mut Frame,
     g: &model::InstalledGame,
-    mut r: Review,
+    mut r: StartMoveReview,
     next: Option<Id>,
     visit: Visit,
     input: Option<Input>,
@@ -918,7 +1231,7 @@ fn render_d01_move_modal(
     let s = f.s;
     let view = f.view.intersect(ui.clip_rect());
     if !view.is_positive() {
-        bp.manage.review = Some(r);
+        bp.manage.review = Some(Review::Start(r));
         return;
     }
     let Some(folder) = g.install_dir.file_name() else {
@@ -1056,7 +1369,7 @@ fn render_d01_move_modal(
         _ => None,
     };
     if step == ReviewStep::Cancel {
-        bp.manage.review = Some(r);
+        bp.manage.review = Some(Review::Start(r));
         bp.cancel_move_review();
         ui.ctx().request_repaint();
     } else if let Some(message) = rejected {
@@ -1129,7 +1442,7 @@ fn render_d01_move_modal(
             ui.ctx().request_repaint();
         }
         r.visit = visit;
-        bp.manage.review = Some(r);
+        bp.manage.review = Some(Review::Start(r));
     }
 }
 
@@ -1142,6 +1455,11 @@ pub(super) fn show_modal(
     f: &mut Frame,
     id: AppId,
 ) -> Option<f32> {
+    if matches!(bp.manage.review.as_ref(), Some(Review::Stop(_))) {
+        if let Some(Review::Stop(review)) = bp.manage.review.take() {
+            return Some(show_stop_modal(bp, ui, f, id, review));
+        }
+    }
     let Some(g) = bp.installation(f.app, id).cloned() else {
         bp.manage.review = None;
         // A closed modal must not replay Confirm onto an install or retry row.
@@ -1201,10 +1519,11 @@ pub(super) fn show_modal(
         .manage
         .review
         .as_ref()
+        .and_then(Review::as_start)
         .is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let next = bp.manage.next_focus.take();
-    let previous_target = bp.manage.review.as_ref().map(|r| r.destination.clone());
-    let review = bp.manage.review.take().filter(|r| {
+    let previous_target = bp.manage.review.as_ref().and_then(Review::as_start).map(|r| r.destination.clone());
+    let review = bp.manage.review.take().and_then(Review::into_start).filter(|r| {
         enabled
             && !scan_failed
             && !same_drive(
@@ -1295,15 +1614,15 @@ pub(super) fn show(
         complete_pair(incomplete, &g.library, dest) && complete_pair(incomplete, &g.library, root)
     };
     let source_lib = local::odin_storage::scanned_library(&g.library).ok();
-    let scan_failed = bp.manage.review.as_ref().is_some_and(|r| !complete(&r.destination, r.selection.destination()));
+    let scan_failed = bp.manage.review.as_ref().and_then(Review::as_start).is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     // Preserve only a path hint, not a review or permission to move.
     // Scope it to this owner, game and page visit.
     let remembered = Id::unique(("move-picked-destination", visit.account, id, bp.page_focus_epoch));
     let picked = ui.ctx().data(|d| d.get_temp::<PathBuf>(remembered));
     let had_review = bp.manage.review.is_some();
     let mut next = bp.manage.next_focus.take();
-    let previous_target = bp.manage.review.as_ref().map(|r| r.destination.clone());
-    let mut review = bp.manage.review.take().filter(|r| {
+    let previous_target = bp.manage.review.as_ref().and_then(Review::as_start).map(|r| r.destination.clone());
+    let mut review = bp.manage.review.take().and_then(Review::into_start).filter(|r| {
         enabled
             && !scan_failed
             && !same_drive(
@@ -1441,7 +1760,7 @@ pub(super) fn show(
             _ => None,
         };
         if step == ReviewStep::Cancel {
-            bp.manage.review = Some(r);
+            bp.manage.review = Some(Review::Start(r));
             bp.cancel_move_review();
             ui.ctx().request_repaint();
         } else if let Some(message) = rejected {
@@ -1517,7 +1836,7 @@ pub(super) fn show(
                 ui.ctx().request_repaint();
             }
             r.visit = visit;
-            bp.manage.review = Some(r);
+            bp.manage.review = Some(Review::Start(r));
         }
         return;
     }
@@ -1647,7 +1966,7 @@ pub(super) fn show(
                     Some(shader_cache.clone()),
                     ui.ctx(),
                 );
-                bp.manage.review = Some(Review {
+                bp.manage.review = Some(Review::Start(StartMoveReview {
                     space,
                     shader_cache,
                     confirming: None,
@@ -1656,7 +1975,7 @@ pub(super) fn show(
                     destination: dest,
                     selection,
                     same_mount,
-                });
+                }));
                 bp.manage.next_focus = Some(Id::unique(("move-cancel", id)));
                 ui.ctx().request_repaint();
             }

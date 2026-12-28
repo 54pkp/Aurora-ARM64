@@ -572,6 +572,9 @@ pub struct BigPicture {
     saw_prepare_for_sleep: bool,
     /// When the screenshot viewer last changed picture, and which way.
     shot_since: (f64, f32),
+    store_shot_view: Option<screens::StoreShotView>,
+    shot_step: Option<i32>,
+    shot_input_open: bool,
     #[cfg(target_os = "linux")]
     media: screens::media::Gallery,
     /// The on-screen key pressed last, and when (it pops).
@@ -1735,6 +1738,11 @@ impl BigPicture {
         self.library_search_open = false;
         self.support_pending = None;
         self.store_handoff = None;
+        self.store_shot_view = None;
+        self.shot_since = (now, 0.0);
+        self.shot_step = None;
+        self.shot_wheel = 0.0;
+        self.shot_input_open = false;
         self.search_osk_open = matches!(self.page(), Page::Search);
         self.osk.reset_focus();
         self.focus.current = self.memory.get(&self.page().key()).copied();
@@ -1892,6 +1900,7 @@ impl BigPicture {
             Page::Settings | Page::ControllerCalibration(..) => Some(system::family_pin::RestrictedSurface::Settings),
             Page::Embedded(name, _) if name == "bp-family-management" => Some(system::family_pin::RestrictedSurface::Settings),
             Page::StoreApp(_)
+            | Page::Shots(..)
             | Page::Cart
             | Page::Wishlist
             | Page::DiscoveryQueue(_)
@@ -5433,22 +5442,24 @@ impl BigPicture {
                 dir = None;
             }
         }
-        // The screenshot viewer pages with left/right.
-        if let (Page::Shots(app_id, i), Some(d @ (Dir::Left | Dir::Right))) = (self.page(), dir) {
-            let n = screens::shot_count(app, actions, app_id);
-            if n > 0 {
-                let step = if d == Dir::Left { n - 1 } else { 1 };
-                *self.stack.last_mut().unwrap() = Page::Shots(app_id, (i + step) % n);
-                self.shot_since = (now, if d == Dir::Left { -1.0 } else { 1.0 });
-            }
-            dir = None;
-        }
         let drawer_open = self.menu.is_some()
             || self.quick_access.is_some()
             || self.game_gear_menu.is_some()
             || self.library_filter_drawer.is_some();
         let mut overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open
             || settings_dropdown_frame.blocks_background;
+        // A single viewer consumer arbitrates controller, pointer and wheel.
+        // Never mutate the page index here or let old-page input open a shot.
+        self.shot_step = None;
+        self.shot_input_open = matches!(page, Page::Shots(..)) && self.page() == page
+            && self.page_focus_epoch == input_page_epoch && !overlay_blocks_bg
+            && !self.launch_dialog && self.shortcut_picker.is_none() && !top_input.pointer;
+        if self.shot_input_open && !self.focus.current.is_some_and(is_bar_id)
+            && let Some(d @ (Dir::Left | Dir::Right)) = dir
+        {
+            self.shot_step = Some(if d == Dir::Left { -1 } else { 1 });
+            dir = None;
+        }
         let before = self.focus.current;
         self.recording_fresh_a = raw_recording_a && press && dir.is_none()
             && !overlay_blocks_bg && !top_input.pointer && self.page_focus_epoch == input_page_epoch

@@ -199,6 +199,43 @@ impl LaunchAbortTicket {
 #[derive(Clone, Copy, Debug)]
 pub enum LaunchAbortStatus { Waiting, Unavailable, Stopped }
 
+/// Server-confirmed notification status. A pending request never changes the unread count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationReadStatus { Unknown, Unread, Pending, Read, Failed }
+
+/// Volatile authorization from a particular authenticated inbox refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationReadRequest {
+    pub owner: SteamId,
+    pub login_epoch: u64,
+    pub request: u64,
+    pub refresh: u64,
+    /// Empty only for an explicitly selected mark-all command.
+    pub ids: Vec<u64>,
+}
+
+impl NotificationReadRequest {
+    pub(crate) fn identifies(&self, owner: SteamId, login_epoch: u64) -> bool {
+        owner != 0 && self.owner == owner && login_epoch != 0 && self.login_epoch == login_epoch
+            && self.request != 0 && self.refresh != 0
+            && self.ids.iter().all(|id| *id != 0)
+    }
+    pub(crate) fn covers(&self, id: Option<u64>) -> bool {
+        self.ids.is_empty() || id.is_some_and(|id| self.ids.contains(&id))
+    }
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.ids.is_empty() || other.ids.is_empty() || self.ids.iter().any(|id| other.ids.contains(id))
+    }
+    pub(crate) fn confirmed_by(&self, data: &model::Notifications) -> bool {
+        if self.ids.is_empty() {
+            data.unread == 0 && data.items.iter().all(|item| item.read)
+        } else {
+            self.ids.iter().all(|id| data.items.iter().any(|item| item.id == *id && item.read)
+                && !data.items.iter().any(|item| item.id == *id && !item.read))
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -416,7 +453,7 @@ pub enum Command {
     LoadCardSet { steam_id: SteamId, app_id: AppId, foil: bool },
     LoadNotifications,
     /// Mark notifications as read (empty = all).
-    MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64> },
+    MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64>, read: NotificationReadRequest },
     /// Your Steam Support requests.
     LoadSupportTickets,
     /// The messages in one support request.
@@ -518,6 +555,8 @@ pub enum Command {
         selection: Result<odin_storage::Selection, local::odin_storage::StorageError>,
     },
     CancelMove { app_id: AppId },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    CancelMoveScoped { ticket: odin_storage::MoveTicket },
     /// Back up an installed game's manifest and files into `dest_dir`.
     BackupGame {
         game: model::InstalledGame, dest_dir: PathBuf,
@@ -798,6 +837,8 @@ impl std::fmt::Debug for Command {
             Command::CancelVerify { app_id } => f.debug_struct("CancelVerify").field("app_id", app_id).finish(),
             Command::MoveGame { game, dest_library, .. } => f.debug_struct("MoveGame").field("app_id", &game.app_id).field("dest_library", dest_library).finish(),
             Command::CancelMove { app_id } => f.debug_struct("CancelMove").field("app_id", app_id).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::CancelMoveScoped { ticket } => f.debug_struct("CancelMoveScoped").field("app_id", &ticket.app()).field("job", &ticket.job()).finish(),
             Command::BackupGame { game, dest_dir, .. } => f.debug_struct("BackupGame").field("app_id", &game.app_id).field("dest_dir", dest_dir).finish(),
             Command::CancelBackup { app_id } => f.debug_struct("CancelBackup").field("app_id", app_id).finish(),
             Command::RestoreGame { backup_dir, dest_library, .. } => f.debug_struct("RestoreGame").field("backup_dir", backup_dir).field("dest_library", dest_library).finish(),
@@ -1369,6 +1410,11 @@ pub enum Event {
     Notifications(model::Notifications),
     /// Follows a fresh online inbox. Old snapshots are view-only.
     NotificationAccess { owner: SteamId, ticket: std::sync::Weak<()> },
+    /// One authoritative actor refresh with its revocable capability.
+    NotificationSnapshot { owner: SteamId, login_epoch: u64, refresh: u64,
+        ticket: std::sync::Weak<()>, data: model::Notifications },
+    NotificationReadPending(NotificationReadRequest),
+    NotificationReadReceipt { request: NotificationReadRequest, confirmed: bool },
     /// New notifications just arrived (for a toast).
     NotificationsArrived(Vec<model::Notification>),
     SupportTickets(Result<Vec<model::SupportTicket>, String>),
@@ -1419,6 +1465,12 @@ pub enum Event {
         qa_request: Option<VerifyQaRequest>,
     },
     MoveProgress { app_id: AppId, done_bytes: u64, total_bytes: u64 },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    MoveAccepted(odin_storage::MoveSnapshot),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    MoveProgressScoped(odin_storage::MoveSnapshot),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    MoveTerminal { snapshot: odin_storage::MoveSnapshot, result: Result<local::manage::MoveReport, String> },
     MoveFinished { app_id: AppId, result: Result<local::manage::MoveReport, String> },
     BackupProgress { app_id: AppId, done_bytes: u64, total_bytes: u64 },
     BackupFinished { app_id: AppId, result: Result<local::manage::BackupReport, String> },
@@ -1847,6 +1899,20 @@ impl Client {
     pub fn try_join_voice_room(&self, ticket: model::voice::VoiceRoomTicket) -> bool {
         matches!(&self.tx, ClientTx::Engine(..)) && self.voice_rooms.matches(ticket)
             && self.send_with_review(Command::VoiceRoomJoinScoped(ticket), None)
+    }
+
+    /// Queue an explicitly selected notification read without changing the badge.
+    pub fn request_notification_read(&self, state: &mut State, id: Option<u64>) -> bool {
+        let Some(cmd) = state.notification_read(id) else { return false; };
+        let Command::MarkNotificationsRead { read, .. } = &cmd else { return false; };
+        let read = read.clone();
+        if matches!(&self.tx, ClientTx::Engine(..)) && self.send_with_review(cmd, None) {
+            state.note_notification_queued(read);
+            true
+        } else {
+            state.note_notification_receipt(read, false);
+            false
+        }
     }
 
     pub fn send(&self, cmd: Command) {

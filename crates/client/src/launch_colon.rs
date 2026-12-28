@@ -56,9 +56,20 @@ pub(super) fn redirect(cmd: Command, install_dir: &Path) -> Command {
     out
 }
 
+fn alias_base() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        Some(crate::store::test_profile_root().join("mnt"))
+    }
+    #[cfg(not(test))]
+    {
+        Some(directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")?.data_dir().join("mnt"))
+    }
+}
+
 /// A stable, colon-free mount point for `folder` in Aurora's data folder.
 fn alias_for(folder: &Path) -> Option<PathBuf> {
-    let base = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")?.data_dir().join("mnt");
+    let base = alias_base()?;
     let hash = folder.as_os_str().as_bytes().iter().fold(0x811c_9dc5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193));
     let alias = base.join(format!("{hash:08x}"));
     if alias.as_os_str().as_bytes().contains(&b':') {
@@ -175,6 +186,26 @@ mod tests {
         ] {
             assert_eq!(swap(OsStr::new(before), mount, alias), OsStr::new(after));
         }
+    }
+
+    #[test]
+    fn w33_m1204_colon_alias_stays_in_private_test_profile() {
+        let root = crate::store::test_profile_root();
+        let base = root.join("mnt");
+        // Verify the selected root before asking alias_for to create a directory.
+        assert_eq!(alias_base().as_deref(), Some(base.as_path()));
+
+        let first = root.join("m1204-fixture/drive:1");
+        let second = root.join("m1204-fixture/drive:2");
+        let alias = alias_for(&first).unwrap();
+        let other = alias_for(&second).unwrap();
+        assert_eq!(alias.parent(), Some(base.as_path()));
+        assert_eq!(other.parent(), Some(base.as_path()));
+        assert_ne!(alias, other);
+        assert!(!alias.as_os_str().as_bytes().contains(&b':'));
+        assert!(std::fs::symlink_metadata(&alias).unwrap().is_dir());
+        assert!(std::fs::symlink_metadata(&other).unwrap().is_dir());
+        assert_eq!(alias_for(&first).as_deref(), Some(alias.as_path()));
     }
 
     /// A program under a colon path runs, from the colon-free path.
