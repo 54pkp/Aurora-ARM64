@@ -674,6 +674,17 @@ struct FilterSession {
     consumed: bool,
 }
 
+/// Scope and original (un-normalized) draft captured before the host opens
+/// its naming/review page. The host holds this only for its verified return.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+pub(crate) struct DynamicFilterReturn {
+    scope: FilterScope,
+    tab: LibraryTab,
+    expected: FilterDraft,
+    draft: FilterDraft,
+}
+
 /// Pure user intent returned by [`draw`] and [`draw_filter_drawer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryAction {
@@ -709,6 +720,8 @@ pub(crate) enum LibraryAction {
     ToggleTag(Option<String>),
     ClearFilters,
     ApplyFilters(FilterDraft),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    SaveDynamic { draft: FilterDraft },
     ScopedFilter { scope:FilterScope, change:Box<LibraryAction> },
 }
 
@@ -1051,6 +1064,68 @@ impl LibraryFilterDrawerState {
 
     fn draft_dirty(&self) -> bool {
         self.filter_draft.as_ref().is_some_and(|s| !s.consumed && s.draft != s.expected)
+    }
+
+    /// Return a copy for the host's explicit name/review flow. Unlike Apply,
+    /// Save never changes the Library's live filters or consumes this editor.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn dynamic_save_draft(&self, model: &LibraryModel, view: Option<W08View>, frame: u64) -> Option<FilterDraft> {
+        let scope = model.filter_scope.filter(|scope| scope.owner != 0)?;
+        let session = self.filter_draft.as_ref()?;
+        let view = view?;
+        if self.view != LibraryOverlayView::Filters || !model.can_manage_local_collections
+            || !model.active_tab.has_gap16_filter_sheet() || model.search_open
+            || !model.search_query.is_empty() || model.drilled_collection.is_some()
+            || self.filter_scope != Some(scope) || session.scope != Some(scope)
+            || session.tab != model.active_tab || session.consumed
+            || session.expected != FilterDraft::from_model(model)
+            || view.owner != scope.owner || view.tab != session.tab || view.frame != frame
+            || view.ready != session.expected.ready_only
+        {
+            return None;
+        }
+        let mut draft = session.draft.clone();
+        // Installed is a real implicit filter in this drawer. Persisting
+        // "All" here would widen the user's explicitly visible selection.
+        if model.active_tab == LibraryTab::Installed && draft.install_scope == InstallScope::All {
+            draft.install_scope = InstallScope::InstalledLocal;
+        }
+        Some(draft)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn dynamic_filter_return(&self, source: FilterScope) -> Option<DynamicFilterReturn> {
+        let session = self.filter_draft.as_ref()?;
+        if source.owner == 0 || self.view != LibraryOverlayView::Filters
+            || self.filter_scope != Some(source) || session.scope != Some(source)
+            || session.consumed || !session.tab.has_gap16_filter_sheet()
+        {
+            return None;
+        }
+        Some(DynamicFilterReturn { scope: source, tab: session.tab,
+            expected: session.expected.clone(), draft: session.draft.clone() })
+    }
+
+    /// Only the host can authorize the intended return to a new Library
+    /// visit. A different account/epoch/tab or committed filter retires it.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn restore_dynamic_filter(now: f64, model: &LibraryModel, saved: &DynamicFilterReturn) -> Option<Self> {
+        let scope = model.filter_scope?;
+        let returned_scope = scope == saved.scope || (scope.visit != saved.scope.visit
+            && scope.epoch == saved.scope.epoch.wrapping_add(2));
+        if scope.owner == 0 || scope.owner != saved.scope.owner || !returned_scope
+            || model.active_tab != saved.tab || !model.can_manage_local_collections
+            || model.search_open || !model.search_query.is_empty() || model.drilled_collection.is_some()
+            || saved.expected != FilterDraft::from_model(model)
+        {
+            return None;
+        }
+        let mut state = Self::new(now);
+        state.bind_scope(scope);
+        state.filter_draft = Some(FilterSession { tab: saved.tab, scope: Some(scope),
+            expected: saved.expected.clone(), draft: saved.draft.clone(),
+            ready: Some((saved.expected.ready_only, saved.draft.ready_only)), consumed: false });
+        Some(state)
     }
 
     fn stage_ready(&mut self, ready: bool) {
@@ -7913,6 +7988,45 @@ mod tests {
         let (returned, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
         assert_eq!(returned, target);
         assert_eq!(bp.focus.current, Some(page_target));
+    }
+
+    #[test]
+    fn w35_dynamic_save_snapshot_keeps_draft_and_rejects_stale_scope_or_view() {
+        let mut model = sample_model(LibraryTab::Installed);
+        let scope = FilterScope { owner: 7, visit: 3, epoch: 2 };
+        model.filter_scope = Some(scope);
+        model.can_manage_local_collections = true;
+        model.install_scope = InstallScope::All;
+        let view = W08View { owner: 7, frame: 9, tab: LibraryTab::Installed, ready: model.ready_only,
+            shortcut_scope: ShortcutScope::All, shortcut_alphabetical: false, shortcut_opener: None };
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(scope);
+        let before = drawer.draft_for_live(&model, Some(view)).unwrap();
+        drawer.stage_filter(LibraryAction::ToggleCategory(2));
+        drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("french".into())));
+        drawer.stage_filter(LibraryAction::SetPlayed(Some(false)));
+        let pending = drawer.draft_for_live(&model, Some(view)).unwrap();
+        let save = drawer.dynamic_save_draft(&model, Some(view), 9).unwrap();
+        assert_eq!(save.install_scope, InstallScope::InstalledLocal);
+        assert_eq!(save.gap16_facets, pending.gap16_facets, "unsupported choices go to host intact");
+        assert_eq!(drawer.draft_for_live(&model, Some(view)), Some(pending));
+        assert_eq!(FilterDraft::from_model(&model), before);
+        assert!(drawer.dynamic_save_draft(&model, Some(view), 10).is_none());
+        assert!(drawer.dynamic_save_draft(&model, Some(W08View { owner: 8, ..view }), 9).is_none());
+        let saved = drawer.dynamic_filter_return(scope).unwrap();
+        model.filter_scope = Some(FilterScope { visit: 4, epoch: 4, ..scope });
+        let mut restored = LibraryFilterDrawerState::restore_dynamic_filter(2.0, &model, &saved).unwrap();
+        assert_eq!(restored.draft_for_live(&model, Some(view)).unwrap().install_scope, InstallScope::All);
+        assert!(drawer.dynamic_filter_return(FilterScope { owner: 9, ..scope }).is_none());
+        model.filter_scope = Some(FilterScope { visit: 5, epoch: 6, ..scope });
+        assert!(LibraryFilterDrawerState::restore_dynamic_filter(2.0, &model, &saved).is_none());
+        assert!(drawer.dynamic_save_draft(&model, Some(view), 9).is_none());
+        model.filter_scope = Some(scope);
+        model.search_query = "filter title".into();
+        assert!(drawer.dynamic_save_draft(&model, Some(view), 9).is_none());
+        model.search_query.clear();
+        drawer.finish_filter(false);
+        assert!(drawer.dynamic_save_draft(&model, Some(view), 9).is_none());
     }
 
     #[test]
