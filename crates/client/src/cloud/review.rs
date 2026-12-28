@@ -1421,6 +1421,7 @@ mod cloud_policy {
             sha: remote.repeat(40),
             time: 2,
             size: 8,
+            size_reported: true,
         };
         assert!(review.observe(&row, Path::new(path), &local.repeat(40), &file, None, &[]));
         row
@@ -1507,7 +1508,7 @@ mod cloud_policy {
             name: "save/slot".into(), local_time: 1, cloud_time: 2, local_size: 8, cloud_size: 8,
         };
         let scan = |review: &mut Review, slots: &[Tombstone], indexes: &[Tombstone]| {
-            let remote = RemoteFile { raw: row.name.clone(), sha: "b".repeat(40), time: 2, size: 8 };
+            let remote = RemoteFile { raw: row.name.clone(), sha: "b".repeat(40), time: 2, size: 8, size_reported: true };
             assert!(review.observe(&row, Path::new("save/slot"), &"a".repeat(40), &remote, None, slots));
             let companion = RemoteFile { raw: "save/index".into(), ..remote };
             review.track_transfer(Plan::Download, "save/index", Path::new("save/index"), None, Some(&companion), indexes);
@@ -1538,7 +1539,7 @@ mod cloud_policy {
         use super::super::Plan;
         for (time, size, expected) in [(9, 4, Decision::Apply), (10, 4, Decision::Refresh), (9, 5, Decision::Refresh)] {
             let companion = |review: &mut Review, time, size| {
-                let f = RemoteFile { raw: "index".into(), sha: "a".repeat(40), time, size };
+                let f = RemoteFile { raw: "index".into(), sha: "a".repeat(40), time, size, size_reported: true };
                 review.track_transfer(Plan::Download, "index", Path::new("index"), None, Some(&f), &[]);
             };
             let (mut old, report) = first();
@@ -1554,7 +1555,7 @@ mod cloud_policy {
     fn changed_uncontested_slot_cannot_ride_an_earlier_answer() {
         use super::super::Plan;
         let transfer = |review: &mut Review, version: &str| {
-            let file = RemoteFile { raw: "index".into(), sha: version.repeat(40), time: 9, size: 4 };
+            let file = RemoteFile { raw: "index".into(), sha: version.repeat(40), time: 9, size: 4, size_reported: true };
             review.track_transfer(Plan::Download, "index", Path::new("index"), None, Some(&file), &[]);
         };
         for (before, after, expected) in [
@@ -1729,10 +1730,34 @@ mod cloud_policy {
             sha: String::new(),
             time: 2,
             size: 8,
+            size_reported: true, // Digest missing, size explicitly reported.
         };
         assert!(!now.observe(&row, Path::new("save"), &"a".repeat(40), &missing, None, &[]));
         report.errors.clear();
         assert!(now.publish(&mut report).is_none() && report.review.is_none());
+    }
+
+    #[test]
+    fn w50_review_missing_digest_never_authenticates_reported_zero_or_absent_size() {
+        for raw_file_size in [None, Some(0), Some(8)] {
+            // Decode real optional-field semantics from an in-memory wire
+            // fixture: zero reported bytes and missing size are not synonyms.
+            let wire = proto::CCloudAppFileInfo { raw_file_size, ..Default::default() };
+            let remote = RemoteFile::from_changelist("slot".into(), &wire);
+            assert!(remote.sha.is_empty());
+            assert_eq!(remote.size, u64::from(raw_file_size.unwrap_or(0)));
+            assert_eq!(remote.size_reported, raw_file_size.is_some());
+            assert_eq!(remote.report_file("slot").reported_size(), raw_file_size.map(u64::from));
+
+            let row = CloudConflict {
+                name: "slot".into(), local_time: 1, cloud_time: remote.time,
+                local_size: 8, cloud_size: remote.size,
+            };
+            let mut review = Review::new(&target(), None, None);
+            assert!(!review.observe(&row, Path::new("save"), &"a".repeat(40), &remote, None, &[]));
+            let mut report = CloudReport { app_id: 7, conflicts: vec![row], ..Default::default() };
+            assert!(review.publish(&mut report).is_none() && report.review.is_none());
+        }
     }
 
     #[test]
@@ -1749,6 +1774,7 @@ mod cloud_policy {
                 sha: "b".repeat(40),
                 time: 2,
                 size: 8,
+                size_reported: true,
             };
             let base = "c".repeat(40);
             assert!(now.observe(
@@ -1819,6 +1845,7 @@ mod cloud_policy {
             sha: sha_cloud1.clone(),
             time: 1_767_225_600,
             size: 42,
+            size_reported: true,
         };
         let row2 = CloudConflict {
             name: "slots/slot2.sav".into(),
@@ -1832,6 +1859,7 @@ mod cloud_policy {
             sha: sha_cloud2.clone(),
             time: 1_767_225_800,
             size: 88,
+            size_reported: true,
         };
         assert!(initial.observe(&row1, &slot1, &sha_local1, &remote1, None, &[]));
         assert!(initial.observe(&row2, &slot2, &sha_local2, &remote2, None, &[]));
