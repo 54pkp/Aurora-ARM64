@@ -57,6 +57,22 @@ fn recovery_focus(current: Option<Id>, retry: Id, safe: Id) -> Option<Id> {
     (current.is_none() || current == Some(retry)).then_some(safe)
 }
 
+fn focus_storage_recovery(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, retry_key: Id) {
+    let retry = ui.ctx().data(|data| data.get_temp::<Id>(retry_key)).unwrap_or(retry_key);
+    let safe = Id::unique(("manage-recovery-storage", f.app.state.steam_id, id));
+    if let Some(safe) = recovery_focus(bp.focus.current, retry, safe)
+        && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
+        && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+    {
+        bp.preferred = Some(safe);
+        bp.focus.current = Some(safe);
+        bp.focus.by_pointer = false;
+        bp.focus.take_press();
+        bp.focus.pause_frame();
+        ui.ctx().request_repaint();
+    }
+}
+
 fn classify_failure(error: Option<&str>) -> FailureKind {
     if is_cancelled_error(error) {
         return FailureKind::Cancelled;
@@ -310,6 +326,23 @@ fn retry_row_id(
     Id::unique(("manage-reselect", scope, choice, old_target, displayed_target))
 }
 
+#[derive(Clone)]
+struct RetryInput<V> {
+    row: Id,
+    rect: Rect,
+    volume: V,
+    frame: u64,
+    first: u64,
+}
+
+fn retry_input_first<V: PartialEq>(
+    previous: Option<&RetryInput<V>>, row: Id, rect: Rect, volume: &V, frame: u64,
+) -> u64 {
+    previous.filter(|prior| prior.row == row && prior.rect == rect && &prior.volume == volume
+        && (prior.frame..=prior.frame.saturating_add(1)).contains(&frame))
+        .map_or(frame, |prior| prior.first)
+}
+
 fn choose(
     id: AppId,
     games: &[InstalledGame],
@@ -410,17 +443,7 @@ pub(super) fn show(
         *y = paint::wrapped(ui.painter(), pos2(f.view.left() + f.pad, *y), reason.hint(),
             w::font(18.0 * f.s), c_away, width, usize::MAX).bottom() + 10.0 * f.s;
 
-        let retry = ui.ctx().data(|data| data.get_temp::<Id>(focus_key)).unwrap_or(focus_key);
-        let safe = Id::unique(("manage-recovery-storage", st.steam_id, id));
-        if let Some(safe) = recovery_focus(bp.focus.current, retry, safe)
-            && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
-            && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
-        {
-            bp.preferred = Some(safe);
-            bp.focus.current = Some(safe);
-            bp.focus.pause_frame(); // never replay A from a vanished Retry row
-            ui.ctx().request_repaint();
-        }
+        focus_storage_recovery(bp, ui, f, id, focus_key);
         return super::progress::storage_row(bp, ui, f, id, y, width);
     }
     if !busy && st.phase == client::state::Phase::LoggedIn && st.steam_id != 0
@@ -480,6 +503,14 @@ pub(super) fn show(
             if fresh_capacity_review && action == Choice::InstallOptions { None } else { failure_kind },
         )
     };
+    // The retry path is not a mount identity. An Update row must be
+    // associated with the exact scanned volume before it can accept input.
+    let volume = path.and_then(|game| local::odin_storage::scanned_library(&game.library).ok());
+    let action = if action == Choice::Update && volume.is_none() {
+        Choice::CheckLocation
+    } else {
+        action
+    };
     let label = match action {
         Choice::InstallOptions => t!("Choose installation options again"),
         Choice::CheckLocation => {
@@ -494,6 +525,7 @@ pub(super) fn show(
             )
             .bottom()
                 + 10.0 * s;
+            focus_storage_recovery(bp, ui, f, id, focus_key);
             return super::progress::storage_row(bp, ui, f, id, y, width);
         }
         Choice::Update => {
@@ -540,13 +572,30 @@ pub(super) fn show(
     };
     let row_h = (58.0 * s).max(44.0);
     let rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
-    let key = retry_row_id(
+    let row = retry_row_id(
         (st.steam_id, st.launch_epoch, bp.page_focus_epoch, st.download_consent_revision(), id),
         action, old_target, path.map(|g| g.install_dir.as_path()),
     );
-    if ui.ctx().current_pass_index() == 0 {
-        ui.ctx().data_mut(|data| data.insert_temp(focus_key, key));
-    }
+    let ctx = ui.ctx();
+    let stamp_key = focus_key.with(("readback", ctx.viewport_id()));
+    let frame = ctx.cumulative_frame_nr();
+    let visible = rect.is_positive() && ui.clip_rect().intersect(f.view).contains_rect(rect);
+    let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let (key, shown) = ctx.data_mut(|data| {
+        type Readback = RetryInput<Option<local::odin_storage::LibraryId>>;
+        let previous = data.get_temp::<Readback>(stamp_key);
+        let first = retry_input_first(previous.as_ref(), row, rect, &volume, frame);
+        // A held pointer/touch release cannot migrate across a new ID after
+        // a frame gap, storage replacement or geometry change.
+        let key = row.with(first);
+        if primary && visible {
+            data.insert_temp(stamp_key, RetryInput { row, rect, volume: volume.clone(), frame, first });
+            data.insert_temp(focus_key, key);
+        } else if primary {
+            data.remove::<Readback>(stamp_key);
+        }
+        (key, frame > first)
+    });
     let hit = super::steam_or_aurora_row(
         bp,
         ui,
@@ -562,11 +611,9 @@ pub(super) fn show(
     *y += row_h + (8.0 * s).max(6.0);
     if !hit.activated
         || !ui.is_enabled()
-        || ui.ctx().current_pass_index() != 0
+        || !primary || !visible || !shown
         || bp.focus.moved
         || bp.page() != Page::GameManage(id)
-        || !rect.is_positive()
-        || !ui.clip_rect().intersect(f.view).contains_rect(rect)
         || !super::super::handoff::focused(ui.ctx())
         || bp.launch_dialog
         || bp.menu.is_some()
@@ -583,7 +630,9 @@ pub(super) fn show(
         Choice::Update => {
             let Some(game) = path else { return false };
             // Match the detail page's last live check before queuing an update.
-            if !bp.slot.valid_now(f.app, id) {
+            if volume.as_ref().is_none_or(|expected|
+                local::odin_storage::scanned_library(&game.library).as_ref() != Ok(expected)
+            ) || !bp.slot.valid_now(f.app, id) {
                 bp.slot.retire();
                 f.actions.push(extensions::Action::Toast(t!("Install folder unavailable").into()));
                 ui.ctx().request_repaint();
@@ -706,6 +755,19 @@ mod tests {
         assert_ne!(key, retry_row_id((1, 4, 4, 5, 17), Choice::Update, dest, dest));
         assert_ne!(key, retry_row_id((1, 3, 5, 5, 17), Choice::Update, dest, dest));
         assert_ne!(key, retry_row_id((1, 3, 4, 6, 17), Choice::Update, dest, dest));
+    }
+
+    #[test]
+    fn w47_retry_requires_continuous_volume_and_visible_action_after_reconnect() {
+        let row = Id::unique("retry");
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 48.0));
+        let old = RetryInput { row, rect, volume: Some(5_u64), frame: 10, first: 8 };
+        assert_eq!(retry_input_first(Some(&old), row, rect, &Some(5), 11), 8);
+        assert_eq!(retry_input_first(Some(&old), row, rect, &Some(6), 11), 11);
+        assert_eq!(retry_input_first(Some(&old), row, rect, &None, 11), 11);
+        assert_eq!(retry_input_first(Some(&old), row, rect, &Some(5), 12), 12);
+        assert_eq!(retry_input_first(Some(&old), row, rect.translate(vec2(0.0, 16.0)), &Some(5), 11), 11);
+        assert_eq!(retry_input_first(None, row, rect, &Some(5), 11), 11);
     }
 
     #[test]
