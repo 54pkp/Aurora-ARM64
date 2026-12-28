@@ -1691,11 +1691,41 @@ fn render_call_safety(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel
     }
 }
 
-fn participant_label(call: &Call, person: &model::voice::Participant, own: bool) -> &'static str {
+// State and Settings are separate actor events. A member activity sample
+// must not turn into an audible/capture indication while that direction's
+// exact call proof is missing, cleared or belongs to the previous room.
+// The verified route is actor-owned, not dependent on opening the device
+// picker or on the availability of an inventory row.
+fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> bool {
+    let settings = &state.voice_settings;
+    let readback = &settings.readback;
+    if call_scope(state) != Some(scope) || readback.session != Some(scope.session) {
+        return false;
+    }
+    let selected = if input { &settings.input } else { &settings.output };
+    readback.device(input).verified_route.as_ref().is_some_and(|(owner, id)| {
+        *owner == scope && !id.is_empty()
+            && selected.as_deref().is_none_or(|id_selected| id_selected == id.as_str())
+            && (!input || readback.capture.is_some_and(|(call, revision)|
+                call == scope && revision != 0))
+    })
+}
+
+fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
+    person: &model::voice::Participant) -> &'static str {
+    let own = person.steam_id == state.steam_id;
+    // A remote speaker's own mute/deafen signal and the local preference
+    // are different facts; the per-person setting row continues to display
+    // local playback mute separately, never as their remote mic status.
     if if own { call.deaf } else { person.deaf } { t!("Sound off") }
     else if if own { call.muted } else { person.muted || person.no_mic } { t!("Muted") }
     else if call.phase == CallPhase::InCall && person.talking
-        && if own { call.mic_problem.is_none() } else { person.stream_revision != 0 } { t!("Talking") }
+        && if own { call.mic_problem.is_none() && activity_route_current(state, scope, true) }
+        else { person.stream_revision != 0 && !call.deaf && call.speaker_problem.is_none()
+            && !state.voice_settings.muted_for_me(person.steam_id)
+            && sane_volume(state.voice_settings.output_volume) > 0.0
+            && sane_volume(state.voice_settings.volume_of(person.steam_id)) > 0.0
+            && activity_route_current(state, scope, false) } { t!("Talking") }
     else { t!("In voice chat") }
 }
 
@@ -1724,7 +1754,13 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
     } else if call.muted {
         panel.text(ui, t!("Microphone off"), false);
     } else {
+        // A grant is not an open microphone (e.g. PTT released). Keep the
+        // permission wording but distinguish a missing current route; never
+        // infer capture from the saved input or a previous call's receipt.
         panel.text(ui, t!("Microphone allowed for this call"), false);
+        if call.mic_problem.is_none() && !activity_route_current(state, scope, true) {
+            panel.text(ui, t!("Selected, not yet verified"), false);
+        }
     }
     if live && panel.row(bp, ui, voice_id((scope, "deaf")),
         if call.deaf { t!("Turn sound back on") } else { t!("Deafen") }, None, None, false, enabled) {
@@ -1743,7 +1779,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
         if id == 0 || ambiguous.contains(&id) { continue; }
         let own = id == state.steam_id;
         let name = if own { t!("You").to_string() } else { state.persona(id).display_name() };
-        let status = participant_label(call, person, own);
+        let status = participant_label(state, scope, call, person);
         panel.card(bp, ui, voice_id((scope, id, "participant-readout")), &name, Some(status), None,
             false, false);
         if own || !live { continue; }
@@ -2441,12 +2477,14 @@ mod tests {
         let target = w36_room();
         let (mut state, session, old) = w17_state(target);
         let mut remote = model::voice::Participant { steam_id: 9, talking: true, ..Default::default() };
-        let call = state.voice.call.as_mut().unwrap();
-        assert_eq!(participant_label(call, &remote, false), t!("In voice chat"));
+        state.voice_settings.readback.output_device.verified_route = Some((old, "a".into()));
+        let label = |state: &State, remote: &model::voice::Participant|
+            participant_label(state, old, state.voice.call.as_ref().unwrap(), remote);
+        assert_eq!(label(&state, &remote), t!("In voice chat"));
         remote.stream_revision = 4;
-        assert_eq!(participant_label(call, &remote, false), t!("Talking"));
-        call.phase = CallPhase::Reconnecting;
-        assert_eq!(participant_label(call, &remote, false), t!("In voice chat"));
+        assert_eq!(label(&state, &remote), t!("Talking"));
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert_eq!(label(&state, &remote), t!("In voice chat"));
 
         let view = View::Group(22);
         assert!(call_in_view(&state, View::Group(23)).is_none());
@@ -2467,6 +2505,76 @@ mod tests {
         assert!(route(&state, session, Intent::Scoped(old, VoiceOp::SetMuted(true)), |_| false).is_none());
         assert!(matches!(route(&state, session, Intent::Scoped(next, VoiceOp::Leave), |_| false),
             Some(Command::VoiceScoped(scope, VoiceOp::Leave)) if scope == next));
+    }
+
+    #[test]
+    fn w46_voice_activity_requires_the_current_direction_and_room_receipt() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, old) = w17_state(target);
+            let own = model::voice::Participant { steam_id: session.account, talking: true,
+                ..Default::default() };
+            let remote = model::voice::Participant { steam_id: 9, stream_revision: 4,
+                talking: true, ..Default::default() };
+            let label = |s: &State, scope, person: &model::voice::Participant|
+                participant_label(s, scope, s.voice.call.as_ref().unwrap(), person);
+            state.voice.call.as_mut().unwrap().muted = false;
+            state.voice_settings.readback.capture = Some((old, 8));
+            // A grant alone or a saved device is not physical media.
+            assert_eq!(label(&state, old, &own), t!("In voice chat"));
+            assert_eq!(label(&state, old, &remote), t!("In voice chat"));
+            state.voice_settings.readback.input_device.verified_route = Some((old, "a".into()));
+            state.voice_settings.readback.output_device.verified_route = Some((old, "a".into()));
+            assert_eq!(label(&state, old, &own), t!("Talking"));
+            assert_eq!(label(&state, old, &remote), t!("Talking"));
+
+            // Independent input route close can precede State/Muted; old PCM
+            // or remote playback must not claim this local mic is speaking.
+            state.voice_settings.readback.input_device.verified_route = None;
+            assert_eq!(label(&state, old, &own), t!("In voice chat"));
+            assert_eq!(label(&state, old, &remote), t!("Talking"));
+            state.voice_call_scope = Some(VoiceCallScope { generation: old.generation + 1, ..old });
+            let next = state.voice_call_scope.unwrap();
+            assert_eq!(label(&state, next, &own), t!("In voice chat"));
+            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
+            state.voice_settings.readback.input_device.verified_route = Some((next, "a".into()));
+            state.voice_settings.readback.output_device.verified_route = Some((next, "a".into()));
+            assert_eq!(label(&state, next, &own), t!("In voice chat"), "old capture revision");
+            state.voice_settings.readback.capture = Some((next, 9));
+            assert_eq!(label(&state, next, &own), t!("Talking"));
+            assert_eq!(label(&state, next, &remote), t!("Talking"));
+
+            // Keep explicit local listening preference separate from remote
+            // microphone status. A stale active sample cannot defeat it.
+            state.voice_settings.people_muted.insert(remote.steam_id);
+            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
+            assert_eq!(label(&state, next, &own), t!("Talking"));
+            state.voice_settings.people_muted.clear();
+            state.voice_settings.set_volume(remote.steam_id, 0.0);
+            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
+            state.voice_settings.set_volume(remote.steam_id, 1.0);
+            state.voice_settings.output_volume = 0.0;
+            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
+            state.voice_settings.output_volume = 1.0;
+            state.voice.call.as_mut().unwrap().deaf = true;
+            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
+            assert_eq!(label(&state, next, &own), t!("Sound off"));
+            state.voice.call.as_mut().unwrap().deaf = false;
+            state.voice.call.as_mut().unwrap().speaker_problem = Some("fixture".into());
+            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
+            state.voice.call.as_mut().unwrap().speaker_problem = None;
+            state.voice_settings.output = Some("b".into());
+            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
+            state.voice_settings.output = Some("a".into());
+            state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
+            assert_eq!(label(&state, next, &own), t!("In voice chat"));
+            state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+            state.voice_settings.readback.session = Some(VoiceSessionScope {
+                epoch: session.epoch + 1, ..session
+            });
+            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
+            assert_eq!(label(&state, next, &own), t!("In voice chat"));
+        }
     }
 
     #[test]
