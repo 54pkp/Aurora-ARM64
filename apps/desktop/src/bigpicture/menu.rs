@@ -1500,11 +1500,25 @@ impl Menu {
         target
     }
 
+    #[allow(dead_code)] // Only the not-yet-migrated Odin consumer may use the silent fallback.
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) -> Outcome {
-        self.input_with_guide_exit(presses, now, true)
+        self.input_for_frame(presses, now, super::nav_sound::PlaybackPolicy::SILENT)
     }
 
-    pub(super) fn input_steam_launcher(&mut self, presses: &[(Press, bool)], now: f64) {
+    pub(super) fn input_for_frame(
+        &mut self, presses: &[(Press, bool)], now: f64, policy: super::nav_sound::PlaybackPolicy,
+    ) -> Outcome {
+        self.input_with_guide_exit(presses, now, true, policy)
+    }
+
+    #[cfg(test)]
+    fn input_steam_launcher(&mut self, presses: &[(Press, bool)], now: f64) {
+        self.input_steam_launcher_for_frame(presses, now, super::nav_sound::PlaybackPolicy::SILENT);
+    }
+
+    pub(super) fn input_steam_launcher_for_frame(
+        &mut self, presses: &[(Press, bool)], now: f64, policy: super::nav_sound::PlaybackPolicy,
+    ) {
         // STEAM is Back on this launcher drawer. Steam+X is a different
         // event (ToggleOsk) and this menu owns no text target.
         if presses.iter().any(|(p, _)| *p == Press::ToggleOsk) {
@@ -1512,13 +1526,17 @@ impl Menu {
             // chord in one batch. A chord without a text target is not drawer Back.
             let filtered: Vec<_> = presses.iter().copied()
                 .filter(|(p, _)| !matches!(p, Press::ToggleOsk | Press::Guide)).collect();
-            let _ = self.input_with_guide_exit(&filtered, now, false);
+            let _ = self.input_with_guide_exit(&filtered, now, false, policy);
         } else {
-            let _ = self.input_with_guide_exit(presses, now, false);
+            let _ = self.input_with_guide_exit(presses, now, false, policy);
         }
     }
 
-    fn input_with_guide_exit(&mut self, presses: &[(Press, bool)], now: f64, guide_exit: bool) -> Outcome {
+    fn input_with_guide_exit(
+        &mut self, presses: &[(Press, bool)], now: f64, guide_exit: bool,
+        policy: super::nav_sound::PlaybackPolicy,
+    ) -> Outcome {
+        let policy = policy.with_local_enabled(self.nav_sounds);
         if self.closing.is_some() {
             return Outcome::None;
         }
@@ -1533,6 +1551,7 @@ impl Menu {
             self.key_requested = false;
             self.leave_to_parent();
             self.cancelled = true;
+            super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, policy);
             return Outcome::None;
         }
         for (p, keyboard) in presses {
@@ -1542,25 +1561,22 @@ impl Menu {
                     self.pad_target = None;
                     self.key_down = None;
                     self.dir = Some(*d);
-                    super::nav_sound::play(super::nav_sound::Cue::FocusMove, self.nav_sounds);
                 }
                 Press::A if *keyboard && self.on_confirm() => {
                     self.key_requested = true;
-                    super::nav_sound::play(super::nav_sound::Cue::Confirm, self.nav_sounds);
                 }
                 Press::A => {
                     self.press = true;
-                    super::nav_sound::play(super::nav_sound::Cue::Confirm, self.nav_sounds);
                 }
                 Press::Scroll(delta) => self.stick += f32::from(*delta),
                 Press::Guide if guide_exit && self.view == View::Main && !self.cancelled
                     && !presses.iter().any(|(key, _)| matches!(key, Press::B | Press::Start)) => {
-                    super::nav_sound::play(super::nav_sound::Cue::Back, self.nav_sounds);
+                    super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, policy);
                     return Outcome::LeaveBigPicture;
                 }
                 Press::B | Press::Guide | Press::Start => {
                     self.cancel_native_pad();
-                    super::nav_sound::play(super::nav_sound::Cue::Back, self.nav_sounds);
+                    super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, policy);
                     if self.leave_to_parent() {
                         self.cancelled = true;
                     } else {
@@ -1617,7 +1633,6 @@ pub(super) fn show_with_picture_scale(
         });
         if first { crate::odin_session::sample_controller_handoff(&f.app._rt, "first-menu"); }
     }
-    menu.nav_sounds = f.app.prefs.ui_nav_sounds;
     let from_settings=bp.page()==Page::Settings&&!bp.in_game()&&bp.surface==super::PictureSurface::Launcher;
     let settings_source=ui.ctx().data_mut(|d|{
         let key=Id::unique("w16-power-menu-from-settings");
@@ -1802,6 +1817,9 @@ pub(super) fn show_with_picture_scale(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = active && !switched_window && !switch_failed && menu.game_windows.switching.is_none();
 
+    let cue_before = menu.focus.current;
+    let cue_direction = menu.dir.is_some();
+    let _owned_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     let action = if steam_skin {
         let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
         let standard_launcher = bp.surface == super::PictureSurface::Launcher && {
@@ -2020,6 +2038,18 @@ pub(super) fn show_with_picture_scale(
         if !valid { ui.ctx().request_repaint(); }
         valid
     });
+    if active {
+        use super::nav_sound::{Cue, play_input_cue};
+        let cue = match &action {
+            Some(MenuAction::Cancel) => Some(Cue::Back),
+            Some(_) => Some(Cue::Confirm),
+            None if cue_direction && menu.focus.moved && menu.focus.current != cue_before => Some(Cue::FocusMove),
+            None => None,
+        };
+        if let Some(cue) = cue {
+            play_input_cue(ui.ctx(), cue, menu.nav_sounds && ui.is_enabled() && ui.is_visible());
+        }
+    }
     match action {
         Some(MenuAction::View(view)) => {
             if matches!(view, View::ConfirmLeave { .. } | View::ConfirmDesktop)
@@ -5671,4 +5701,24 @@ mod w16_menu_contract_tests{
         assert_eq!(drawer_position(1.0,0.9,None,OPEN_SECS,menu_motion_immediate(&ctx,false)),Some((1.0,false)));
         assert_eq!(drawer_position(1.0,0.9,Some(1.0),OPEN_SECS,menu_motion_immediate(&ctx,false)),None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w19_nav_policy_menu_cancel_owns_mixed_input_without_early_confirm() {
+    use super::nav_sound::{self, Cue, PlaybackPolicy};
+    let allowed = PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
+        system_muted: false, volume_percent: Some(60) };
+    let (_, cues) = nav_sound::record_test_cues(|| {
+        let mut menu = Menu::new(1.0);
+        let _ = menu.input_for_frame(&[(Press::A, false), (Press::Move(Dir::Down), false)], 1.2, allowed);
+        let _ = menu.input_for_frame(&[(Press::B, false), (Press::B, false)], 1.3, allowed);
+        assert!(menu.closing.is_some());
+        let _ = menu.input_for_frame(&[(Press::B, false)], 1.31, allowed);
+        let mut muted = Menu::new(1.0);
+        muted.nav_sounds = false;
+        let _ = muted.input_for_frame(&[(Press::B, false)], 1.3, allowed);
+        assert!(muted.closing.is_some());
+    });
+    assert_eq!(cues, vec![Cue::Back]);
 }

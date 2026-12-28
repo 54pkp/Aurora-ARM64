@@ -209,7 +209,7 @@
             paint_properties_card_dropdown(
                 ui, &mut bp.focus, Id::unique(("properties-controller-face", id)), r, clip,
                 t!("Controller button labels"),
-                override_face.then(|| t!("Overridden in Compatibility")),
+                override_face.then(|| t!("Per-game override")),
                 game_input::effective_game_face_label(id), s,
             )
         } else {
@@ -217,12 +217,11 @@
             y += row_h;
             primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("properties-controller-face", id)),
                 r, clip, t!("Controller button labels"),
-                override_face.then(|| t!("Overridden in Compatibility")), Some(game_input::effective_game_face_label(id)), false, s).activated
+                override_face.then(|| t!("Per-game override")), Some(game_input::effective_game_face_label(id)), false, s).activated
         };
         if face_act && !busy {
             if override_face {
-                bp.manage.property_tab = GamePropertiesTab::Compatibility;
-                ui.ctx().request_repaint();
+                open_device_preferences(bp, ui, f.app.state.steam_id, id, DeviceTarget::Face, f.now);
             } else {
                 let next = match face { FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
                     FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY };

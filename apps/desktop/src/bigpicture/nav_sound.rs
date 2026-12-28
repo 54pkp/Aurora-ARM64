@@ -56,6 +56,19 @@ pub struct PlaybackPolicy {
 }
 
 impl PlaybackPolicy {
+    /// Missing authorization is silent, not an enabled-but-unprobed policy.
+    pub const SILENT: Self = Self {
+        ui_nav_sounds: false,
+        do_not_disturb: false,
+        system_muted: false,
+        volume_percent: None,
+    };
+
+    pub const fn with_local_enabled(mut self, enabled: bool) -> Self {
+        self.ui_nav_sounds = self.ui_nav_sounds && enabled;
+        self
+    }
+
     /// Whether navigation audio is permitted under current user and system audio gates.
     pub const fn allows_playback(self) -> bool {
         self.ui_nav_sounds
@@ -74,6 +87,159 @@ impl PlaybackPolicy {
             None => 1.0,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct InputPolicy {
+    viewport: egui::ViewportId,
+    pass: u64,
+    policy: PlaybackPolicy,
+}
+
+fn input_policy_id() -> egui::Id { egui::Id::unique("w19-nav-policy-input-pass") }
+
+// The existing focus and overlay readers still use this typed compatibility key.
+fn generic_focus_policy_id() -> egui::Id { egui::Id::unique("aurora_nav_sound_policy") }
+fn input_mute_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("w19-nav-suppress-owner", ctx.viewport_id()))
+}
+fn input_muted(ctx: &egui::Context) -> bool {
+    let id = input_mute_id(ctx);
+    ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false)
+}
+
+/// Scoped denial for native delegation without a verified input owner. A
+/// nested ROOT publisher cannot grant permission over this stronger gate.
+pub(super) struct InputScopeMute { ctx: egui::Context, id: egui::Id, nested: bool }
+
+impl Drop for InputScopeMute {
+    fn drop(&mut self) {
+        if !self.nested { self.ctx.data_mut(|d| d.remove::<bool>(self.id)); }
+        clear_input_policy(&self.ctx);
+    }
+}
+
+#[allow(dead_code)] // Serial W19-17 native-viewport consumer.
+pub(super) fn mute_input_scope(ctx: &egui::Context) -> InputScopeMute {
+    let id = input_mute_id(ctx);
+    let nested = input_muted(ctx);
+    ctx.data_mut(|d| d.insert_temp(id, true));
+    clear_input_policy(ctx);
+    InputScopeMute { ctx: ctx.clone(), id, nested }
+}
+
+/// Publish the decision for this actual input pass, never for a later repaint.
+pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> PlaybackPolicy {
+    if ctx.current_pass_index() != 0 || input_muted(ctx) {
+        clear_input_policy(ctx);
+        return PlaybackPolicy::SILENT;
+    }
+    let stamp = InputPolicy { viewport: ctx.viewport_id(), pass: ctx.cumulative_pass_nr(), policy };
+    ctx.data_mut(|d| {
+        d.insert_temp(input_policy_id(), stamp);
+        d.insert_temp(generic_focus_policy_id(), policy);
+    });
+    policy
+}
+
+pub(super) fn clear_input_policy(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<InputPolicy>(input_policy_id());
+        d.remove::<PlaybackPolicy>(generic_focus_policy_id());
+    });
+}
+
+pub(super) fn input_policy(ctx: &egui::Context) -> PlaybackPolicy {
+    if ctx.current_pass_index() != 0 || input_muted(ctx) { return PlaybackPolicy::SILENT; }
+    let pass = ctx.cumulative_pass_nr();
+    let viewport = ctx.viewport_id();
+    ctx.data(|d| d.get_temp::<InputPolicy>(input_policy_id()))
+        .filter(|s| s.pass == pass && s.viewport == viewport)
+        .map_or(PlaybackPolicy::SILENT, |s| s.policy)
+}
+
+pub(super) struct InputFrame(egui::Context);
+
+impl Drop for InputFrame {
+    fn drop(&mut self) { clear_input_policy(&self.0); }
+}
+
+pub(super) fn input_frame(ctx: &egui::Context) -> InputFrame {
+    clear_input_policy(ctx);
+    InputFrame(ctx.clone())
+}
+
+/// Owned widgets admit their own final action. Do not let the generic focus
+/// click preempt it, play twice, or leak a locally-silent/private key press.
+pub(super) struct GenericFocusMute {
+    ctx: egui::Context,
+    previous: Option<PlaybackPolicy>,
+}
+
+impl Drop for GenericFocusMute {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous {
+            self.ctx.data_mut(|d| d.insert_temp(generic_focus_policy_id(), previous));
+        }
+    }
+}
+
+pub(super) fn mute_generic_focus_cues(ctx: &egui::Context) -> GenericFocusMute {
+    let previous = ctx.data_mut(|d| {
+        let id = generic_focus_policy_id();
+        let previous = d.get_temp::<PlaybackPolicy>(id);
+        d.remove::<PlaybackPolicy>(id);
+        previous
+    });
+    GenericFocusMute { ctx: ctx.clone(), previous }
+}
+
+/// Exactly one accepted cue of each kind in an owned input pass. Distinct
+/// actions and later input passes still use the backend's normal rate limit.
+pub(super) fn play_input_cue(ctx: &egui::Context, cue: Cue, local_enabled: bool) -> bool {
+    let policy = input_policy(ctx).with_local_enabled(local_enabled);
+    if !policy.allows_playback() { return false; }
+    let id = egui::Id::new(("w19-nav-cue-mask", ctx.viewport_id()));
+    let pass = ctx.cumulative_pass_nr();
+    let fresh = ctx.data_mut(|d| {
+        let mut bits = d.get_temp::<(u64, u8)>(id)
+            .filter(|(seen, _)| *seen == pass)
+            .map_or(0, |(_, bits)| bits);
+        let bit = 1u8 << cue.index();
+        if bits & bit != 0 { return false; }
+        bits |= bit;
+        d.insert_temp(id, (pass, bits));
+        true
+    });
+    fresh && play_with_policy(cue, policy)
+}
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURED_CUES: std::cell::RefCell<Option<Vec<Cue>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Synthetic enqueue server: tests see admitted production calls without
+/// creating cue files, initializing Player, starting a worker, or emitting sound.
+#[cfg(test)]
+pub(super) fn record_test_cues<T>(run: impl FnOnce() -> T) -> (T, Vec<Cue>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { CAPTURED_CUES.with(|slot| { slot.borrow_mut().take(); }); }
+    }
+    CAPTURED_CUES.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(Vec::new());
+    });
+    let _reset = Reset;
+    let result = run();
+    let cues = CAPTURED_CUES.with(|slot| slot.borrow_mut().take().unwrap());
+    (result, cues)
+}
+
+/// Gate before obtaining a backend or touching its queue, including test sinks.
+fn route_cue(cue: Cue, policy: PlaybackPolicy, submit: impl FnOnce(Cue) -> bool) -> bool {
+    policy.allows_playback() && submit(cue)
 }
 
 /// Exponential cooldown applied when the audio server (e.g. PipeWire) is
@@ -600,36 +766,103 @@ fn worker_loop(mailbox: &'static Mailbox) {
 /// volume; non-blocking, debounced/coalesced, and silently backs off if
 /// PipeWire is temporarily unavailable.
 pub fn play_with_policy(cue: Cue, policy: PlaybackPolicy) -> bool {
-    // pw-play/paplay/aplay already mix through the master sink. Use the
-    // effective level as the gate; scaling the samples would apply it twice.
-    if policy.effective_volume().is_none() {
-        return false;
-    }
-    let Some(player) = Player::global() else {
-        return false;
-    };
-    player.enqueue(cue, Instant::now())
+    // The playback subprocess already mixes through the master sink.
+    route_cue(cue, policy, |cue| {
+        #[cfg(test)]
+        if CAPTURED_CUES.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(cues) = slot.as_mut() {
+                cues.push(cue);
+                true
+            } else {
+                false
+            }
+        }) { return true; }
+        let Some(player) = Player::global() else { return false; };
+        player.enqueue(cue, Instant::now())
+    })
 }
 
-/// Play a UI navigation cue asynchronously if `enabled` is true.
-///
-/// Non-blocking, debounced, and silently no-ops when disabled or when no audio
-/// playback backend (`pw-play`, `paplay`, `aplay`) is available.
-pub fn play(cue: Cue, enabled: bool) -> bool {
-    play_with_policy(
-        cue,
-        PlaybackPolicy {
-            ui_nav_sounds: enabled,
-            do_not_disturb: false,
-            system_muted: false,
-            volume_percent: None,
-        },
-    )
+/// Temporary compatibility for the separate Odin migration: a bool alone
+/// authorizes no playback. A caller must supply the current full policy.
+pub fn play(cue: Cue, _enabled: bool) -> bool {
+    play_with_policy(cue, PlaybackPolicy::SILENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn audible() -> PlaybackPolicy {
+        PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
+            system_muted: false, volume_percent: Some(60) }
+    }
+
+    #[test]
+    fn w19_nav_policy_each_gate_prevents_any_enqueue() {
+        let live = audible();
+        let denied = [
+            live.with_local_enabled(false),
+            PlaybackPolicy { ui_nav_sounds: false, ..live },
+            PlaybackPolicy { do_not_disturb: true, ..live },
+            PlaybackPolicy { system_muted: true, ..live },
+            PlaybackPolicy { volume_percent: Some(0), ..live },
+        ];
+        let (_, cues) = record_test_cues(|| {
+            for policy in denied {
+                for cue in Cue::ALL { assert!(!play_with_policy(cue, policy)); }
+            }
+            assert!(!play(Cue::Confirm, true));
+            for cue in Cue::ALL { assert!(play_with_policy(cue, live)); }
+        });
+        assert_eq!(cues, Cue::ALL);
+    }
+
+    #[test]
+    fn w19_nav_policy_scope_and_owned_actions_without_duplicate() {
+        let ctx = egui::Context::default();
+        let drawer = egui::Context::default();
+        let (_, cues) = record_test_cues(|| {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                let _frame = input_frame(ctx);
+                assert_eq!(input_policy(ctx), PlaybackPolicy::SILENT);
+                {
+                    let _mute = mute_input_scope(ctx);
+                    let _inner_frame = input_frame(ctx);
+                    assert_eq!(set_input_policy(ctx, audible()), PlaybackPolicy::SILENT);
+                    assert!(!play_input_cue(ctx, Cue::Confirm, true));
+                }
+                assert_eq!(input_policy(ctx), PlaybackPolicy::SILENT);
+                assert_eq!(set_input_policy(ctx, audible()), audible());
+                assert_eq!(input_policy(&drawer), PlaybackPolicy::SILENT);
+                assert!(!play_input_cue(ctx, Cue::Confirm, false));
+                assert!(play_input_cue(ctx, Cue::Confirm, true));
+                assert!(!play_input_cue(ctx, Cue::Confirm, true));
+                assert!(play_input_cue(ctx, Cue::FocusMove, true));
+                assert!(play_input_cue(ctx, Cue::Back, true));
+                assert!(play_input_cue(ctx, Cue::TabSwitch, true));
+                {
+                    let _mute_generic = mute_generic_focus_cues(ctx);
+                    assert_eq!(ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())), None);
+                    assert_eq!(input_policy(ctx), audible());
+                }
+                assert_eq!(ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())), Some(audible()));
+            });
+            assert_eq!(input_policy(&ctx), PlaybackPolicy::SILENT);
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                assert!(!play_input_cue(ctx, Cue::Confirm, true));
+                set_input_policy(ctx, audible());
+                assert!(play_input_cue(ctx, Cue::Confirm, true));
+            });
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                assert_eq!(input_policy(ctx), PlaybackPolicy::SILENT);
+            });
+        });
+        assert_eq!(cues, [Cue::Confirm, Cue::FocusMove, Cue::Back, Cue::TabSwitch, Cue::Confirm]);
+    }
 
     #[test]
     fn wav_headers_and_pcm_payloads_are_valid_for_all_cues() {
