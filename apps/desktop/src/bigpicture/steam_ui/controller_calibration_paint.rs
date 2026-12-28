@@ -97,10 +97,10 @@ impl StickDeadzoneGaugeLayout {
             StickCalibrationSide::Left => CALIBRATION_LEFT_CENTER_OFFSET_CSS,
             StickCalibrationSide::Right => CALIBRATION_RIGHT_CENTER_OFFSET_CSS,
         };
-        let fit = (stage.width() / CALIBRATION_STAGE_W_CSS)
-            .min(stage.height() / CALIBRATION_STAGE_H_CSS)
-            .min(s)
-            .max(0.1);
+        let fit = if stage.is_finite() && stage.is_positive() {
+            (stage.width() / CALIBRATION_STAGE_W_CSS)
+                .min(stage.height() / CALIBRATION_STAGE_H_CSS).min(s).max(0.0)
+        } else { 0.0 };
         let center = pos2(stage.left() + ox * fit, stage.top() + oy * fit);
         Self {
             stage,
@@ -237,12 +237,40 @@ pub(crate) fn paint_calibration_footer_prompts(
         p.layout_job(job)
     };
 
+    let guide = match family {
+        paint::GlyphFamily::Keyboard => glyphs::SteamGlyph::KeyCap("Tab"),
+        paint::GlyphFamily::PlayStation | paint::GlyphFamily::Nintendo => glyphs::SteamGlyph::Steam,
+        paint::GlyphFamily::SteamDeck | paint::GlyphFamily::Xbox => glyphs::SteamGlyph::XboxGuide,
+    };
+    let entries=[(guide,menu_label),(glyphs::SteamGlyph::FaceConfirm,select_label),
+        (glyphs::SteamGlyph::FaceBack,back_label)];
+    let count=entries.iter().filter(|(_,label)|!label.is_empty()).count();
+    let required=entries.iter().filter(|(_,label)|!label.is_empty())
+        .map(|(_,label)|g_size+8.0*s+label_job(label).size().x).sum::<f32>()
+        +16.0*s*count.saturating_sub(1) as f32+62.0*s;
+    if required>bar.width() && count>0 {
+        // Each glyph and its translated text stay inside one nonoverlapping
+        // footer slot, rather than left and right groups crossing at 150%.
+        let pad=(8.0*s).min(bar.width()*0.04);
+        let width=((bar.width()-2.0*pad)/count as f32).max(0.0);
+        let mut index=0;
+        for (glyph,label) in entries {
+            if label.is_empty(){continue;}
+            let slot=Rect::from_min_size(pos2(bar.left()+pad+width*index as f32,bar.top()),vec2(width,bar.height()));
+            index+=1;
+            let g=g_size.min(slot.width()*0.26).min(slot.height());
+            if g<=0.0{continue;}
+            let rect=Rect::from_center_size(pos2(slot.left()+g*0.5,slot.center().y),vec2(g,g));
+            let bounded=p.with_clip_rect(p.clip_rect().intersect(slot));
+            paint_cal_footer_glyph(&bounded,rect,glyph,family,s);
+            let label_rect=Rect::from_min_max(pos2(rect.right()+3.0*s,slot.top()+2.0*s),
+                pos2(slot.right()-3.0*s,slot.bottom()-2.0*s));
+            paint_cal_text_box(&bounded,label_rect,Align2::LEFT_CENTER,&label.to_uppercase(),
+                w::font_bold(12.0*s),SpPalette::HIGH_EMPHASIS);
+        }
+        return;
+    }
     if !menu_label.is_empty() {
-        let guide = match family {
-            paint::GlyphFamily::Keyboard => glyphs::SteamGlyph::KeyCap("Tab"),
-            paint::GlyphFamily::PlayStation | paint::GlyphFamily::Nintendo => glyphs::SteamGlyph::Steam,
-            paint::GlyphFamily::SteamDeck | paint::GlyphFamily::Xbox => glyphs::SteamGlyph::XboxGuide,
-        };
         let g_rect = Rect::from_center_size(pos2(view.left() + 31.0 * s + g_size * 0.5, cy), vec2(g_size, g_size));
         paint_cal_footer_glyph(p, g_rect, guide, family, s);
         let gal = label_job(menu_label);
@@ -279,7 +307,8 @@ pub(crate) fn paint_stick_deadzone_gauge(
     deadzone_raw: u16,
     stick_xy: (f32, f32),
 ) {
-    if !primitives::rect_is_finite(gauge.stage) {
+    if !primitives::rect_is_finite(gauge.stage) || !gauge.stage.is_positive()
+        || gauge.scale<=0.0 {
         return;
     }
     let s = gauge.scale;
@@ -456,8 +485,9 @@ pub(crate) fn paint_stick_deadzone_gauge(
 
     // Live stick bull's-eye dot (`10 CSS` diameter = `5.0 CSS` radius, `#E0E6EA` outer/core + `#B6C4CC` mid ring)
     let (mut sx, mut sy) = stick_xy;
-    if !sx.is_finite() { sx = 0.0; }
-    if !sy.is_finite() { sy = 0.0; }
+    // A partial/nonfinite sample has no valid position. Keep measured
+    // deadzone rings, not a manufactured centered stick.
+    if !sx.is_finite() || !sy.is_finite() { return; }
     let mag = sx.hypot(sy);
     if mag > 1.0 {
         sx /= mag;
@@ -468,6 +498,39 @@ pub(crate) fn paint_stick_deadzone_gauge(
     p.circle_filled(dot_pos, gauge.dot_radius, CALIBRATION_DOT_FILL);
     p.circle_filled(dot_pos, gauge.dot_radius * 0.70, CALIBRATION_DOT_HALO);
     p.circle_filled(dot_pos, gauge.dot_radius * 0.42, CALIBRATION_DOT_FILL);
+}
+
+// Shape localized text into its allotted slot rather than silently cutting
+// the only instruction/readback to one line. Typography stays unchanged
+// when it fits; narrow boxes may wrap and only then reduce the font.
+fn paint_cal_text_box(p:&Painter, rect:Rect, align:Align2, text:&str, font:egui::FontId, ink:Color32) {
+    if !rect.is_finite() || !rect.is_positive() || text.is_empty(){return;}
+    let shape=|size| {
+        let mut job=LayoutJob::simple(text.to_owned(),egui::FontId::new(size,font.family.clone()),ink,rect.width());
+        job.halign=align.x();
+        job.wrap.break_anywhere=true;
+        p.layout_job(job)
+    };
+    let mut size=font.size;
+    let mut galley=shape(size);
+    for _ in 0..4 {
+        if galley.size().y<=rect.height() && galley.size().x<=rect.width()+0.5 {break;}
+        let ratio=(rect.height()/galley.size().y.max(1.0)).min(rect.width()/galley.size().x.max(1.0));
+        size=(size*ratio.sqrt()*0.96).max(font.size*0.65);
+        galley=shape(size);
+    }
+    // Anchor explicitly to each side of the same measured box.
+    let at=pos2(match align.x(){egui::Align::Min=>rect.left(),egui::Align::Center=>rect.center().x,egui::Align::Max=>rect.right()},
+        match align.y(){egui::Align::Min=>rect.top(),egui::Align::Center=>rect.center().y,egui::Align::Max=>rect.bottom()});
+    paint::line_galley(&p.with_clip_rect(rect.intersect(p.clip_rect())),at,align,text,galley,ink);
+}
+
+fn slider_adaptive_css(width:f32,s:f32)->(f32,f32) {
+    let css=width/s;
+    if css<300.0 { (20.0,72.0) }
+    else if css<550.0 { (12.0,48.0) }
+    else if css<720.0 { (0.0,24.0) }
+    else { (0.0,0.0) }
 }
 
 /// Paint the official `1007 × 100 CSS` Calibration deadzone slider card
@@ -486,6 +549,10 @@ pub(crate) fn paint_calibration_slider_card(
     focused: bool,
 ) -> Rect {
     let s = primitives::sanitize_scale(scale);
+    if !card.is_finite() || !card.is_positive(){return Rect::NOTHING;}
+    let (extra_track,_) = slider_adaptive_css(card.width(),s);
+    let p=p.with_clip_rect(p.clip_rect().intersect(card));
+    let p=&p;
     let bg = if focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
     p.rect_filled(card, primitives::corner_radius(2.0 * s), bg);
 
@@ -497,15 +564,14 @@ pub(crate) fn paint_calibration_slider_card(
 
     // Top header row: label left, numeric readout right (`y = card.top + 12 CSS`)
     let readout = deadzone_raw.to_string();
-    paint::line(
-        p,
-        pos2(inner_left, card.top() + pad - 1.2 * s),
-        Align2::LEFT_TOP,
-        title,
-        w::font(16.0 * s),
-        label_ink,
-        (inner_w - 72.0 * s).max(1.0),
-    );
+    if extra_track>0.0 {
+        let slot=Rect::from_min_max(pos2(inner_left,card.top()+pad-1.2*s),
+            pos2((inner_right-72.0*s).max(inner_left+1.0),card.top()+(35.0+extra_track)*s));
+        paint_cal_text_box(p,slot,Align2::LEFT_TOP,title,w::font(16.0*s),label_ink);
+    } else {
+        paint::line(p,pos2(inner_left,card.top()+pad-1.2*s),Align2::LEFT_TOP,title,
+            w::font(16.0*s),label_ink,(inner_w-72.0*s).max(1.0));
+    }
     paint::line(
         p,
         pos2(inner_right, card.top() + pad + 0.5 * s),
@@ -519,7 +585,7 @@ pub(crate) fn paint_calibration_slider_card(
     // Full-width slider track (`983 × 6 CSS`, `r = 3 CSS`, `y = card.top + 51 CSS`)
     let track_h = CALIBRATION_SLIDER_TRACK_H_CSS * s;
     let track_w = (CALIBRATION_SLIDER_TRACK_W_CSS * s).min(inner_w);
-    let track_y = card.top() + 51.0 * s;
+    let track_y = card.top() + (51.0 + extra_track) * s;
     let track = Rect::from_min_size(pos2(inner_left, track_y), vec2(track_w, track_h));
     let track_cr = primitives::corner_radius(CALIBRATION_SLIDER_TRACK_R_CSS * s);
     let max_raw = f32::from(max_slider_raw.max(1));
@@ -552,15 +618,9 @@ pub(crate) fn paint_calibration_slider_card(
 
     // Description text (`12/16 CSS #B8BCBF` at `y = card.top + 71.25 CSS`, lands on exact golden y=547..563px)
     if !description.is_empty() {
-        paint::line(
-            p,
-            pos2(inner_left, card.top() + 71.25 * s),
-            Align2::LEFT_TOP,
-            description,
-            w::font(12.0 * s),
-            SpPalette::GREYNEUTRAL_12,
-            inner_w,
-        );
+        let slot=Rect::from_min_max(pos2(inner_left,card.top()+(71.25+extra_track)*s),
+            pos2(inner_right,card.bottom()-5.0*s));
+        paint_cal_text_box(p,slot,Align2::LEFT_TOP,description,w::font(12.0*s),SpPalette::GREYNEUTRAL_12);
     }
     track
 }
@@ -583,6 +643,10 @@ impl CalibrationPageLayout {
 
     pub(crate) fn compute_for_side(view: Rect, side: StickCalibrationSide, scale: f32) -> Self {
         let s = primitives::sanitize_scale(scale);
+        if !view.is_finite() || !view.is_positive() {
+            return Self{view,scale:s,header:Rect::ZERO,rail:Rect::ZERO,pane:Rect::ZERO,
+                stage:Rect::ZERO,slider_card:Rect::ZERO};
+        }
         let rail_w = (view.width() * 0.20)
             .max(240.0 * s)
             .min(270.5 * s)
@@ -598,19 +662,20 @@ impl CalibrationPageLayout {
             StickCalibrationSide::Left => CALIBRATION_LEFT_STAGE_X_CSS,
             StickCalibrationSide::Right => CALIBRATION_RIGHT_STAGE_X_CSS,
         };
-        let stage = Rect::from_min_size(
-            pos2(
-                view.left() + stage_x_css * s,
-                view.top() + CALIBRATION_STAGE_Y_CSS * s,
-            ),
-            vec2(
-                (CALIBRATION_STAGE_W_CSS * s).min((pane.width() - 24.0 * s).max(1.0)),
-                CALIBRATION_STAGE_H_CSS * s,
-            ),
-        );
+        // Constrain the *origin and extent*, not just the extent. At 150%
+        // with a narrow pane, fixed reference x can otherwise put the entire
+        // right stick circle outside the viewport despite its own clip.
+        let stage_pad=(12.0*s).min(pane.width()*0.12);
+        let stage_w=(CALIBRATION_STAGE_W_CSS*s).min((pane.width()-2.0*stage_pad).max(0.0));
+        let min_x=pane.left()+stage_pad;
+        let max_x=(pane.right()-stage_pad-stage_w).max(min_x);
+        let stage_x=(view.left()+stage_x_css*s).clamp(min_x,max_x);
+        let stage=Rect::from_min_size(pos2(stage_x,view.top()+CALIBRATION_STAGE_Y_CSS*s),
+            vec2(stage_w,CALIBRATION_STAGE_H_CSS*s));
+        let (_,extra_card)=slider_adaptive_css(card_w,s);
         let slider_card = Rect::from_min_size(
             pos2(content_x, view.top() + CALIBRATION_SLIDER_CARD_Y_CSS * s),
-            vec2(card_w, CALIBRATION_SLIDER_CARD_H_CSS * s),
+            vec2(card_w, (CALIBRATION_SLIDER_CARD_H_CSS+extra_card)*s),
         );
         Self {
             view,
@@ -752,7 +817,7 @@ impl CalibrationReadbackLayout {
                 (40.0 * scale).max(paint::MIN_HIT_TARGET_PX),
             ),
         );
-        let compact = width < 300.0 * scale;
+        let compact = width < 450.0 * scale;
         Self {
             back,
             view,
@@ -761,7 +826,7 @@ impl CalibrationReadbackLayout {
             top,
             scale,
             rows_top: back.bottom() + 10.0 * scale,
-            row_h: if compact { 50.0 } else { 42.0 } * scale,
+            row_h: if compact { 72.0 } else { 42.0 } * scale,
             compact,
         }
     }
@@ -769,7 +834,7 @@ impl CalibrationReadbackLayout {
     /// Passive row-only section positioned inside an existing Steam controller page,
     /// sharing the exact same row geometry, separator stroke, and compact breakpoint.
     pub(crate) fn for_section(view: Rect, left: f32, width: f32, rows_top: f32, scale: f32) -> Self {
-        let compact = width < 300.0 * scale;
+        let compact = width < 450.0 * scale;
         Self {
             back: Rect::NOTHING,
             view,
@@ -778,7 +843,7 @@ impl CalibrationReadbackLayout {
             top: rows_top,
             scale,
             rows_top,
-            row_h: if compact { 50.0 } else { 42.0 } * scale,
+            row_h: if compact { 72.0 } else { 42.0 } * scale,
             compact,
         }
     }
@@ -876,30 +941,19 @@ impl CalibrationReadbackLayout {
                 [rect.left_bottom(), rect.right_bottom()],
                 Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
             );
-            let (name_y, value_y, name_width, value_width) = if self.compact {
-                (4.0, 28.0, self.width, self.width)
-            } else {
-                (12.0, 12.0, self.width * 0.60, self.width * 0.37)
+            let inner=rect.shrink2(vec2((12.0*s).min(rect.width()*0.06),3.0*s));
+            let (name_rect,value_rect,name_align,value_align)=if self.compact {
+                (Rect::from_min_max(inner.min,pos2(inner.right(),inner.center().y)),
+                 Rect::from_min_max(pos2(inner.left(),inner.center().y),inner.max),
+                 Align2::LEFT_CENTER,Align2::RIGHT_CENTER)
+            }else{
+                let split=inner.left()+inner.width()*0.6;
+                (Rect::from_min_max(inner.min,pos2(split-2.0*s,inner.bottom())),
+                 Rect::from_min_max(pos2(split+2.0*s,inner.top()),inner.max),
+                 Align2::LEFT_CENTER,Align2::RIGHT_CENTER)
             };
-            let pad_x = if self.compact { 0.0 } else { 12.0 * s };
-            paint::line(
-                &row,
-                pos2(rect.left() + pad_x, rect.top() + name_y * s),
-                Align2::LEFT_TOP,
-                name,
-                w::font(16.0 * s),
-                SpPalette::FIELD_LABEL,
-                (name_width - pad_x).max(1.0),
-            );
-            paint::line(
-                &row,
-                pos2(rect.right() - pad_x, rect.top() + value_y * s),
-                Align2::RIGHT_TOP,
-                value.as_ref(),
-                w::font(16.0 * s),
-                SpPalette::GREYNEUTRAL_12,
-                (value_width - pad_x).max(1.0),
-            );
+            paint_cal_text_box(&row,name_rect,name_align,name,w::font(16.0*s),SpPalette::FIELD_LABEL);
+            paint_cal_text_box(&row,value_rect,value_align,value.as_ref(),w::font(16.0*s),SpPalette::GREYNEUTRAL_12);
         }
 
         self.rows_top + rows.len() as f32 * self.row_h - self.top + 18.0 * s
@@ -1097,6 +1151,59 @@ mod tests {
     }
 
     #[test]
+    fn w44_stick_calibration_stage_and_action_card_fit_150_percent_narrow_view() {
+        let view=Rect::from_min_size(pos2(25.0,10.0),vec2(720.0,480.0));
+        for side in [StickCalibrationSide::Left,StickCalibrationSide::Right] {
+            let layout=CalibrationPageLayout::compute_for_side(view,side,1.5);
+            assert!(layout.stage.left()>=layout.pane.left());
+            assert!(layout.stage.right()<=layout.pane.right()+0.05);
+            assert!(layout.slider_card.left()>=layout.pane.left());
+            assert!(layout.slider_card.right()<=layout.pane.right()+0.05);
+            assert!(layout.slider_card.height()>CALIBRATION_SLIDER_CARD_H_CSS*1.5);
+            let gauge=StickDeadzoneGaugeLayout::compute(layout.stage,side,layout.scale);
+            assert!(gauge.stage.contains_rect(Rect::from_center_size(gauge.center,
+                vec2(gauge.outer_radius*2.0,gauge.outer_radius*2.0))));
+        }
+    }
+
+    #[test]
+    fn w44_nonfinite_axis_has_rings_but_no_fabricated_center_dot() {
+        let ctx=egui::Context::default();
+        let stage=Rect::from_min_size(pos2(0.0,0.0),vec2(428.0,309.0));
+        let gauge=StickDeadzoneGaugeLayout::compute(stage,StickCalibrationSide::Left,1.0);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(stage),..Default::default()},|ui|{
+            paint_stick_deadzone_gauge(ui.painter(),&gauge,StickCalibrationSide::Left,10000,(f32::NAN,0.25));
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|sh|matches!(&sh.shape,Shape::Circle(c) if c.fill==CALIBRATION_OUTER_FILL)));
+        assert!(!out.shapes.iter().any(|sh|matches!(&sh.shape,Shape::Circle(c) if c.fill==CALIBRATION_DOT_FILL)));
+    }
+
+    #[test]
+    fn w44_localized_slider_instruction_and_readback_have_nonoverlapping_slots() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(720.0,960.0));
+        let layout=CalibrationPageLayout::compute(screen,1.5);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let track=paint_calibration_slider_card(ui.painter(),layout.slider_card,1.5,
+                "Synthetic long translated deadzone heading",
+                "Adjust the deadzone, then save. Back discards unsaved changes.",
+                10000,10000,20000,true);
+            assert!(layout.slider_card.contains_rect(track));
+            let read=CalibrationReadbackLayout::for_section(screen,layout.pane.left(),layout.pane.width(),
+                100.0,1.5);
+            let height=read.paint_rows(ui.painter(),&[("Long translated calibration status","previous verified bias retained"),
+                ("Another long translated action label","unavailable")]);
+            assert!(height>2.0*42.0*1.5);
+            assert_eq!(read.after_rows(2).row_rect(0).top(),read.row_rect(1).bottom());
+            paint_calibration_footer_prompts(ui.painter(),screen,1.5,paint::GlyphFamily::SteamDeck,
+                "Localised menu action title","Long translated action for selection","Long translated back action");
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
     fn compact_calibration_rows_do_not_change_back_hit_or_overlap() {
         let view = Rect::from_min_size(pos2(25.0, 10.0), vec2(250.0, 500.0));
         let narrow = CalibrationReadbackLayout::new(view, 20.0, 1.0);
@@ -1104,9 +1211,10 @@ mod tests {
         assert_eq!(narrow.back.top(), 98.0);
         assert_eq!(narrow.back.height(), 44.0);
         assert_eq!(narrow.row_rect(0).top(), narrow.back.bottom() + 10.0);
-        assert_eq!(narrow.row_rect(0).height(), 50.0);
+        assert_eq!(narrow.row_rect(0).height(), 72.0);
         assert_eq!(narrow.row_rect(0).bottom(), narrow.row_rect(1).top());
-        assert!(view.contains_rect(narrow.row_rect(6)));
+        assert!(view.contains_rect(narrow.row_rect(3)));
+        assert_eq!(narrow.after_rows(7).row_rect(0).top(),narrow.row_rect(6).bottom());
 
         let wide = CalibrationReadbackLayout::new(
             Rect::from_min_size(view.min, vec2(900.0, 700.0)),

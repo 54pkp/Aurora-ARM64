@@ -1657,7 +1657,7 @@ impl LayoutGyroCalibration {
         ) {
             reason
         } else if !view.motion_capture.is_live_at(now) {
-            LayoutGyroState::TimedOut
+            layout_motion_failure(view.motion_capture.failure_at(now))
         } else if let Some(bias) = finish_gyro_sample(&mut self.cal, view.motion_capture.take(now), false) {
             let mut attempted=false;
             let mut verified=false;
@@ -1707,6 +1707,23 @@ impl LayoutGyroCalibration {
     pub(in crate::bigpicture) fn sampling(&self) -> bool {
         self.status == LayoutGyroState::Sampling
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn layout_motion_failure(failure: Option<MotionFailure>) -> LayoutGyroState {
+    match failure {
+        Some(MotionFailure::Lost) => LayoutGyroState::Lost,
+        Some(MotionFailure::Rejected) => LayoutGyroState::Rejected,
+        _ => LayoutGyroState::TimedOut,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w44_layout_gyro_preserves_actual_motion_failure() {
+    assert!(matches!(layout_motion_failure(Some(MotionFailure::Lost)),LayoutGyroState::Lost));
+    assert!(matches!(layout_motion_failure(Some(MotionFailure::Rejected)),LayoutGyroState::Rejected));
+    assert!(matches!(layout_motion_failure(Some(MotionFailure::TimedOut)),LayoutGyroState::TimedOut));
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]

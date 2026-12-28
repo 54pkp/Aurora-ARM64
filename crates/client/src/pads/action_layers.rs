@@ -460,6 +460,240 @@ impl R5Runtime {
     }
 }
 
+/// Advanced virtual-pad programs in physical SDL order R4, L4, R5, L5.
+/// A missing entry does not own its input; legacy/reorder mappings may use it.
+/// An explicitly configured program owns the source even while it emits zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RearPrograms {
+    pub r4: Option<R5Program>,
+    pub l4: Option<R5Program>,
+    pub r5: Option<R5Program>,
+    pub l5: Option<R5Program>,
+}
+
+impl RearPrograms {
+    /// Old profiles keep their original `r5_program` authoritative.
+    pub fn with_legacy_r5(mut self, legacy: Option<R5Program>) -> Self {
+        self.r5 = legacy.or(self.r5);
+        self
+    }
+
+    pub const fn in_sdl_order(self) -> [Option<R5Program>; 4] {
+        [self.r4, self.l4, self.r5, self.l5]
+    }
+
+    /// Only filter physical sources. Never clear another physical button's output.
+    pub fn unowned(self, physical: [bool; 4]) -> [bool; 4] {
+        let programs = self.in_sdl_order();
+        std::array::from_fn(|i| physical[i] && programs[i].is_none())
+    }
+}
+
+/// Suppress a program-owned source at the legacy/reorder projection. On
+/// revocation or a bank switch, a held source cannot become a new legacy
+/// press until an actual valid neutral sample. Missing capability is not neutral.
+#[derive(Default)]
+pub(crate) struct RearLegacyGate {
+    owned: [bool; 4],
+    waiting_release: [bool; 4],
+}
+impl RearLegacyGate {
+    pub(crate) fn sample(&mut self, programs: RearPrograms, physical: [bool;4],
+        effective: [bool;4], valid: bool) -> [bool;4] {
+        if !valid {
+            for i in 0..4 { self.waiting_release[i] |= self.owned[i]; }
+            return std::array::from_fn(|i| effective[i] && !self.owned[i] && !self.waiting_release[i]);
+        }
+        let owned = programs.in_sdl_order().map(|entry| entry.is_some());
+        let output = std::array::from_fn(|i| {
+            self.waiting_release[i] = (self.waiting_release[i] || (self.owned[i] && !owned[i])) && physical[i];
+            effective[i] && !owned[i] && !self.waiting_release[i]
+        });
+        self.owned = owned;
+        output
+    }
+}
+
+/// Keep each producer separate until the final mask is emitted so another
+/// rear key cannot provide a legacy R5-only receipt, including same-bit collisions.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RearFrame {
+    outputs: [u16; 4],
+}
+
+impl RearFrame {
+    pub(crate) fn mask(self) -> u16 {
+        self.outputs.into_iter().fold(0, |all, p| all | p)
+    }
+
+    pub(crate) fn exclusive_r5(self) -> u16 {
+        let [r4, l4, r5, l5] = self.outputs;
+        r5 & !(r4 | l4 | l5)
+    }
+}
+
+/// Per connected device. Discard this bank on identity, focus or sink loss.
+/// Each program has its own neutral barrier, activator, main and child clocks.
+#[derive(Default)]
+pub(crate) struct RearRuntime {
+    keys: [R5Runtime; 4],
+    identity: Option<String>,
+}
+
+impl RearRuntime {
+    /// A changed physical connection never inherits pending actions or armed keys.
+    pub(crate) fn bind(&mut self, identity: &str) {
+        if self.identity.as_deref() != Some(identity) {
+            *self = Self { identity: Some(identity.to_owned()), ..Self::default() };
+        }
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        app: u32,
+        set: usize,
+        programs: RearPrograms,
+        sampled: [bool; 4],
+        buttons: u16,
+        now_ms: u64,
+    ) -> RearFrame {
+        let programs = programs.in_sdl_order();
+        RearFrame { outputs: std::array::from_fn(|i| {
+            self.keys[i].tick(app, set, programs[i], sampled[i], buttons, now_ms)
+        }) }
+    }
+}
+
+#[cfg(test)]
+mod w42_independent_rear_tests {
+    use super::{RearLegacyGate, RearPrograms, RearRuntime, R5Button, R5Press, R5Program};
+
+    #[test]
+    fn w43_rear_revocation_needs_valid_neutral_before_legacy_remap() {
+        let mut gate = RearLegacyGate::default();
+        let bank = RearPrograms { r4:Some(program(R5Button::A,R5Button::X)),
+            l5:Some(program(R5Button::B,R5Button::Y)), ..Default::default() };
+        let all=[true;4];
+        assert_eq!(gate.sample(bank,all,all,true),[false,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),all,all,false),[false,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),all,all,true),[false,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),[false,true,true,true],[false,true,true,true],true),
+            [false,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),all,all,true),[true,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),[true,true,true,false],[true,true,true,false],true),
+            [true,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),all,all,true),all);
+    }
+
+    fn program(main: R5Button, sub: R5Button) -> R5Program {
+        R5Program { main, sub, delay_ms: 70, duration_ms: 80, ..R5Program::default() }
+    }
+
+    #[test]
+    fn slots_own_only_their_physical_source_and_have_independent_timing() {
+        use R5Button::*;
+        let cfg = RearPrograms {
+            r4: Some(program(A, B)),
+            l4: Some(program(X, Y)),
+            l5: Some(program(Start, Back)),
+            ..RearPrograms::default()
+        };
+        assert_eq!(cfg.unowned([true; 4]), [false, false, true, false]);
+        let mut rt = RearRuntime::default();
+        let mut tick = |down, now| rt.tick(12, 0, cfg, down, 0, now);
+        assert_eq!(tick([false; 4], 0).mask(), 0);
+        assert_eq!(tick([true, false, false, false], 1).outputs, [0x1000, 0, 0, 0]);
+        assert_eq!(tick([true, true, false, false], 31).outputs, [0x1000, 0x4000, 0, 0]);
+        assert_eq!(tick([true, true, false, true], 71).outputs, [0x3000, 0x4000, 0, 0x10]);
+        assert_eq!(tick([false, true, false, true], 101).outputs, [0, 0xc000, 0, 0x10]);
+        assert_eq!(tick([false, false, false, true], 141).outputs, [0, 0, 0, 0x30]);
+        assert_eq!(tick([false; 4], 142).mask(), 0);
+    }
+
+    #[test]
+    fn legacy_r5_receipt_never_comes_from_another_paddle_or_same_bit_collision() {
+        use R5Button::*;
+        let legacy = program(A, Unbound);
+        let cfg = RearPrograms {
+            l4: Some(program(A, Unbound)),
+            r5: Some(program(B, Unbound)),
+            ..RearPrograms::default()
+        }.with_legacy_r5(Some(legacy));
+        assert_eq!(cfg.r5, Some(legacy));
+        let mut rt = RearRuntime::default();
+        let mut tick = |down, now| rt.tick(12, 1, cfg, down, 0, now);
+        assert_eq!(tick([false; 4], 0).mask(), 0);
+        assert_eq!(tick([false,true,false,false], 10).exclusive_r5(), 0);
+        let collision = tick([false,true,true,false], 11);
+        assert_eq!(collision.mask(), 0x1000);
+        assert_eq!(collision.exclusive_r5(), 0);
+        assert_eq!(tick([false,false,true,false], 12).exclusive_r5(), 0x1000);
+        assert_eq!(tick([false; 4], 13).mask(), 0);
+    }
+
+    #[test]
+    fn cancellation_discards_pending_children_and_requires_a_fresh_physical_release() {
+        use R5Button::*;
+        let mut cfg = RearPrograms {
+            l5: Some(R5Program { press: R5Press::Release, ..program(X, Y) }),
+            ..RearPrograms::default()
+        };
+        let mut rt = RearRuntime::default();
+        let held=[false,false,false,true]; let up=[false; 4];
+        assert_eq!(rt.tick(1,0,cfg,up,0,0).mask(),0);
+        assert_eq!(rt.tick(1,0,cfg,held,0,1).mask(),0);
+        assert_eq!(rt.tick(1,0,cfg,up,0,2).mask(),0x4000);
+        assert_eq!(rt.tick(1,1,cfg,held,0,72).mask(),0);
+        assert_eq!(rt.tick(1,1,cfg,up,0,73).mask(),0);
+        assert_eq!(rt.tick(2,1,cfg,held,0,200).mask(),0);
+        assert_eq!(rt.tick(2,1,cfg,up,0,201).mask(),0);
+        assert_eq!(rt.tick(2,1,cfg,held,0,202).mask(),0);
+        assert_eq!(rt.tick(2,1,cfg,up,0,203).mask(),0x4000);
+        cfg.l5=None;
+        assert_eq!(rt.tick(2,1,cfg,up,0,273).mask(),0);
+        assert_eq!(rt.tick(2,1,cfg,up,0,2000).mask(),0);
+    }
+
+    #[test]
+    fn identity_change_and_sink_reset_never_synthesize_a_release() {
+        use R5Button::*;
+        let cfg = RearPrograms {
+            l4: Some(R5Program { press: R5Press::Release, ..program(A, B) }),
+            ..RearPrograms::default()
+        };
+        let held=[false,true,false,false]; let up=[false;4];
+        let mut rt=RearRuntime::default();
+        rt.bind("device-a");
+        assert_eq!(rt.tick(1,0,cfg,up,0,0).mask(),0);
+        assert_eq!(rt.tick(1,0,cfg,held,0,1).mask(),0);
+        rt.bind("device-b");
+        assert_eq!(rt.tick(1,0,cfg,held,0,2).mask(),0);
+        assert_eq!(rt.tick(1,0,cfg,up,0,3).mask(),0);
+        assert_eq!(rt.tick(1,0,cfg,held,0,4).mask(),0);
+        assert_eq!(rt.tick(1,0,cfg,up,0,5).mask(),0x1000);
+        rt=RearRuntime::default(); // output lease/focus lost, pending helper discarded
+        rt.bind("device-b");
+        assert_eq!(rt.tick(1,0,cfg,up,0,75).mask(),0);
+    }
+
+    #[test]
+    fn never_sampled_missing_paddles_cannot_run_a_configured_command() {
+        use R5Button::*;
+        let cfg = RearPrograms {
+            r4: Some(program(A, B)), l4: Some(program(X, Y)),
+            r5: Some(program(L3, R3)), l5: Some(program(LB, RB)),
+        };
+        let mut rt = RearRuntime::default();
+        for now in [0, 1, 71, 500, 2_000] {
+            assert_eq!(rt.tick(12, 0, cfg, [false; 4], 0, now).mask(), 0);
+        }
+        let stock_two=[true,true,false,false];
+        assert_eq!(rt.tick(12,0,cfg,stock_two,0,2_001).outputs,[0x1000,0x4000,0,0]);
+        assert_eq!(rt.tick(12,0,cfg,stock_two,0,2_071).outputs,[0x3000,0xc000,0,0]);
+    }
+}
+
 /// Binding of a physical input to a logical action with an [`ActivatorKind`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ActionBinding {
