@@ -1151,23 +1151,26 @@ fn member_list(
         }
         if remote && ui_state.last_search.as_deref() == Some(q.as_str()) {
             let results = state.group_member_search.get(&g.id).cloned().unwrap_or_default();
-            for p in results {
+            let mut seen = HashSet::new();
+            for p in results.into_iter().filter(|p| p.steam_id != 0 && seen.insert(p.steam_id)) {
                 member_row(ui, t, state, g, None, &p, perms, ui_state, actions);
             }
             return;
         }
+        let mut seen = HashSet::new();
         let mut entries: Vec<(&ChatGroupMember, Persona)> = g
             .members
             .iter()
+            .filter(|m| m.steam_id != 0 && seen.insert(m.steam_id))
             .map(|m| (m, state.persona(m.steam_id)))
             .filter(|(_, p)| matches_local_name(p, &q))
             .collect();
-        entries.sort_by_cached_key(|(m, p)| (std::cmp::Reverse(m.rank), p.state == PersonaState::Offline, !p.in_game(), p.display_name().to_lowercase()));
+        entries.sort_by_cached_key(|(m, p)| (std::cmp::Reverse(m.rank), p.state == PersonaState::Offline, !p.in_game(), p.display_name().to_lowercase(), m.steam_id));
 
         let staff: Vec<_> = entries.iter().filter(|(m, _)| m.rank >= 30).cloned().collect();
         let in_game: Vec<_> = entries.iter().filter(|(m, p)| m.rank < 30 && p.in_game()).cloned().collect();
         let online: Vec<_> = entries.iter().filter(|(m, p)| m.rank < 30 && !p.in_game() && p.state != PersonaState::Offline).cloned().collect();
-        let offline: Vec<_> = entries.iter().filter(|(m, p)| m.rank < 30 && p.state == PersonaState::Offline).cloned().collect();
+        let offline: Vec<_> = entries.iter().filter(|(m, p)| m.rank < 30 && !p.in_game() && p.state == PersonaState::Offline).cloned().collect();
 
         for (title, list) in [(t!("Staff"), &staff), (t!("In game"), &in_game), (t!("Online"), &online), (t!("Offline"), &offline)] {
             if list.is_empty() {
@@ -1185,6 +1188,10 @@ fn member_list(
     });
 }
 
+fn member_row_id(parent: egui::Id, owner: SteamId, epoch: u64, group: GroupChatId, member: SteamId) -> egui::Id {
+    parent.with(("gc-member-row", owner, epoch, group, member))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn member_row(
     ui: &mut Ui,
@@ -1197,7 +1204,10 @@ fn member_row(
     ui_state: &mut GroupUiState,
     actions: &mut Vec<Action>,
 ) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 34.0));
+    // Keep focus/context menus with the member rather than the rank/name-sorted slot.
+    let id = member_row_id(ui.id(), state.steam_id, state.launch_epoch, g.id, p.steam_id);
+    let resp = ui.interact(rect, id, Sense::click());
     if resp.hovered() || resp.context_menu_opened() {
         ui.painter().rect_filled(rect, t.corner_small(), t.surface_hover);
     }
@@ -1815,6 +1825,20 @@ mod tests {
         assert!(!invite_expired(200, 199));
         assert!(invite_expired(200, 200));
         assert!(invite_expired(200, 201));
+    }
+
+    #[test]
+    fn w43_group_member_widget_tracks_identity_not_position_or_name() {
+        let panel = egui::Id::new("fixture-members");
+        let old_order = [12, 40].map(|member| member_row_id(panel, 1, 2, 3, member));
+        let new_order = [40, 10, 12].map(|member| member_row_id(panel, 1, 2, 3, member));
+        assert_eq!(old_order[0], new_order[2]);
+        assert_eq!(old_order[1], new_order[0]);
+        assert_ne!(new_order[0], new_order[1]);
+        assert_ne!(new_order[1], new_order[2]);
+        assert_ne!(old_order[0], member_row_id(panel, 2, 2, 3, 12));
+        assert_ne!(old_order[0], member_row_id(panel, 1, 3, 3, 12));
+        assert_ne!(old_order[0], member_row_id(panel, 1, 2, 4, 12));
     }
 
     #[test]
