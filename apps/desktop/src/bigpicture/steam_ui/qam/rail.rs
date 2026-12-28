@@ -26,12 +26,23 @@ pub(super) fn visible_row(row: Rect, viewport: Rect, ui_clip: Rect) -> Option<Re
 
 /// Activity cards and controls use the same *complete* rect for painting and
 /// input. A clipped row remains registered for D-pad reveal, not activation.
-pub(super) fn complete_activity_row(row: Rect, viewport: Rect) -> Option<Rect> {
+pub(crate) fn complete_activity_row(row: Rect, viewport: Rect) -> Option<Rect> {
     (primitives::rect_is_finite(row)
         && primitives::rect_is_finite(viewport)
         && row.is_positive()
         && viewport.contains_rect(row))
         .then_some(row)
+}
+
+/// Fit a complete row only when the aperture itself is too shallow for
+/// its normal pitch. A partially scrolled card keeps exactly the same pitch.
+pub(crate) fn adaptive_activity_height(nominal: f32, view: f32) -> f32 {
+    let floor = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
+    if view.is_finite() && view >= floor && view < nominal {
+        (view - 0.5).max(floor)
+    } else {
+        nominal
+    }
 }
 
 /// Whole-row bottom-clipping guard shared across QAM panes: prevents half-line

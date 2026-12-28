@@ -14,7 +14,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use store::browse::BrowseInfo;
-use store::{Details, Item, Section, StoreClient, html::Block};
+use store::{Details, Item, Section, html::Block};
+use self::{platform_filter::PlatformCatalog, platforms::{LABELS as PLATFORM_LABELS, PlatformSelection}};
 use ui::{Theme, icons, widgets as w};
 
 #[path = "store_more.rs"]
@@ -27,6 +28,8 @@ mod suggest;
 mod micro;
 #[path = "store_points.rs"]
 mod points;
+mod platform_filter;
+mod platforms;
 
 struct WishItemsProgress {
     items: Vec<store::query::QueryItem>,
@@ -261,7 +264,7 @@ pub struct Store {
     tag_query: String,
     rt: tokio::runtime::Handle,
     egui: egui::Context,
-    api: StoreClient,
+    api: PlatformCatalog,
     front: Option<Shared<Arc<StoreFront>>>,
     details: HashMap<AppId, Shared<Arc<Details>>>,
     details_generations: HashMap<AppId, u64>,
@@ -369,8 +372,16 @@ pub struct Store {
 #[serde(default)]
 struct Saved {
     hidden: Vec<u32>,
+    #[serde(deserialize_with = "load_platform_mask")]
+    platform_mask: u8,
     itad_key: String,
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
+}
+
+fn load_platform_mask<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u8, D::Error> {
+    // Invalid optional new data cannot discard the other saved preferences.
+    let raw = <serde_json::Value as serde::Deserialize>::deserialize(de)?;
+    Ok(raw.as_u64().and_then(|value| u8::try_from(value).ok()).unwrap_or(0))
 }
 
 impl Store {
@@ -381,7 +392,7 @@ impl Store {
             recs: None,
             rt,
             egui,
-            api: StoreClient::default(),
+            api: PlatformCatalog::default(),
             front: None,
             details: HashMap::new(),
             details_generations: HashMap::new(),
@@ -468,6 +479,33 @@ impl Store {
 
     fn bump_fetch_epoch(&self) -> u64 {
         self.fetch_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn set_platform_selection(&mut self, selection: PlatformSelection) {
+        if self.api.selection == selection {
+            return;
+        }
+        self.api.selection = selection;
+        // Replace only affected slots. Old workers keep immutable old settings
+        // and weak output slots, so A -> B -> A cannot revive the original A.
+        self.front = None;
+        self.recs = None;
+        self.shelf_page.clear();
+        self.hero = 0;
+        self.section_page.clear();
+        self.query = None;
+        self.query_view = None;
+        self.browse_page = 0;
+        self.page_starts = vec![0];
+        self.page_filters = None;
+        self.search = None;
+        self.tv_search = None;
+        let open = self.suggest.open;
+        self.suggest.close(&mut self.bar_query);
+        self.suggest = Default::default();
+        self.suggest.open = open;
+        self.micro = Default::default();
+        self.egui.request_repaint();
     }
 
     pub(super) fn bump_cart_titles(&self) {
@@ -1546,6 +1584,12 @@ impl Extension for Store {
                 view => {
                     ui.add_space(8.0);
                     w::centered(ui, 1200.0, 28.0, |ui| {
+                        if self.api.selection.active()
+                            && matches!(&view, View::Home | View::Section(_) | View::Search(_) | View::Creator(_, _) | View::Browse)
+                        {
+                            ui.add(egui::Label::new(w::text(t!("Only games with confirmed platform support are shown."), 13.5, t.text_dim)).wrap());
+                            ui.add_space(8.0);
+                        }
                         match view {
                             View::Home => self.home(ui, &t, ctx),
                             View::Section(id) => self.section(ui, &t, &id),
@@ -1611,18 +1655,21 @@ impl Extension for Store {
     }
 
     fn save(&self) -> Option<String> {
-        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(), itad_key: self.itad_key.clone(), price_log: self.price_log.clone() }).ok()
+        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(),
+            platform_mask: self.api.selection.mask(), itad_key: self.itad_key.clone(), price_log: self.price_log.clone() }).ok()
     }
 
     fn load(&mut self, data: &str) {
         if let Ok(saved) = serde_json::from_str::<Saved>(data) {
             self.hidden = saved.hidden.into_iter().collect();
+            self.set_platform_selection(PlatformSelection::from_mask(saved.platform_mask));
             self.itad_key = saved.itad_key;
             self.price_log = saved.price_log;
             self.bump_cart_titles();
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
             self.hidden = h;
+            self.set_platform_selection(PlatformSelection::default());
             self.bump_cart_titles();
         }
     }
@@ -1886,19 +1933,19 @@ impl Store {
                 if ids.is_empty() {
                     Some(Vec::new())
                 } else {
-                    tokio::time::timeout(RECS_CARDS_DEADLINE, api.items(&ids))
+                    tokio::time::timeout(RECS_CARDS_DEADLINE, api.recommendation_cards(&ids))
                         .await.ok().and_then(Result::ok)
                 }
             };
-            let tag_items = |api: StoreClient, entry: Option<(u32, String)>| async move {
+            let tag_items = |api: PlatformCatalog, entry: Option<(u32, String)>| async move {
                 let Some((tag, name)) = entry else { return (None, false) };
                 let filters = store::query::Filters {
                     tags: vec![tag], sort: store::query::Sort::TopSellers, ..Default::default()
                 };
-                match tokio::time::timeout(RECS_CARDS_DEADLINE, api.query(&filters, 0, 24))
+                match tokio::time::timeout(RECS_CARDS_DEADLINE, api.query_page(&filters, 0, 24))
                     .await.ok().and_then(Result::ok)
                 {
-                    Some((items, _)) => (Some((tag, name, items)), false),
+                    Some(page) => (Some((tag, name, page.items)), false),
                     None => (None, true),
                 }
             };
@@ -3210,6 +3257,18 @@ const DESCRIPTORS: &[(u32, &str)] = &[
 ];
 
 impl Store {
+    /// Local OS preferences, independent of the descriptor/PIN gate.
+    pub(crate) fn bp_platform_rows(&self) -> Vec<(u8, &'static str, bool)> {
+        PLATFORM_LABELS.iter().enumerate().map(|(index, &label)| {
+            let id = index as u8;
+            (id, label, self.api.selection.selected(id))
+        }).collect()
+    }
+
+    pub(crate) fn bp_toggle_platform(&mut self, id: u8) {
+        self.set_platform_selection(self.api.selection.toggle(id));
+    }
+
     /// Big Picture shares the very same descriptor set used to filter store items.
     pub(crate) fn bp_descriptor_rows(&self) -> Vec<(u32, &'static str, bool)> {
         DESCRIPTORS.iter().map(|&(id, name)| (id, name, !self.hidden.contains(&id))).collect()
@@ -3390,6 +3449,55 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let store = super::Store::new(rt.handle().clone(), egui::Context::default());
         (rt, store)
+    }
+
+    #[test]
+    fn store_platform_preference_roundtrips_without_replacing_descriptors() {
+        use extensions::Extension;
+        let (_rt, mut store) = offline_store();
+        store.load(r#"{"hidden":[4],"platform_mask":"unrecognized"}"#);
+        assert!(store.hidden.contains(&4));
+        assert_eq!(store.bp_platform_rows(), [(0, "Windows", false), (1, "macOS", false), (2, "Linux", false)]);
+        store.bp_toggle_platform(0);
+        store.bp_toggle_platform(2);
+        store.bp_toggle_platform(255);
+        let saved = store.save().unwrap();
+        let (_rt_restore, mut restored) = offline_store();
+        restored.load(&saved);
+        assert!(restored.hidden.contains(&4));
+        assert_eq!(restored.bp_platform_rows(), [(0, "Windows", true), (1, "macOS", false), (2, "Linux", true)]);
+        restored.load("[3]");
+        assert!(restored.hidden.contains(&3));
+        assert!(restored.bp_platform_rows().iter().all(|row| !row.2));
+    }
+
+    #[test]
+    fn store_platform_toggle_replaces_old_search_and_browse_scopes_even_after_rollback() {
+        let (_rt, mut store) = offline_store();
+        let prior_catalog = store.api.clone();
+        let prior = super::Shared::new(std::sync::Mutex::new(super::Load::Ready(
+            store::query::SearchPage { store_total: Some(81), ..Default::default() })));
+        store.tv_search = Some(("same".into(), vec![4], prior.clone()));
+        store.browse_page = 3;
+        store.page_starts = vec![0, 48, 96, 144];
+        store.query = Some((store.filters.clone(), 3, super::Shared::new(
+            std::sync::Mutex::new(super::Load::Loading))));
+        store.query_view = Some(View::Browse);
+        store.bp_toggle_platform(1);
+        assert!(store.api.selection.active() && !prior_catalog.selection.active());
+        assert!(store.query.is_none() && store.query_view.is_none() && store.tv_search.is_none());
+        assert_eq!(store.browse_page, 0);
+        assert_eq!(store.page_starts, [0]);
+        assert!(store.search_page_for("same", vec![4], false).is_none());
+        let filtered = store.tv_search.as_ref().unwrap().2.clone();
+        store.bp_toggle_platform(1);
+        assert!(!store.api.selection.active());
+        *prior.lock().unwrap() = super::Load::Ready(store::query::SearchPage {
+            store_total: Some(999), ..Default::default()
+        });
+        assert!(store.search_page_for("same", vec![4], false).is_none());
+        let back = &store.tv_search.as_ref().unwrap().2;
+        assert!(!std::sync::Arc::ptr_eq(back, &prior) && !std::sync::Arc::ptr_eq(back, &filtered));
     }
 
     #[test]

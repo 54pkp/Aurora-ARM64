@@ -1020,6 +1020,12 @@ pub struct Prefs {
     pub ext_data: HashMap<String, String>,
     pub page: String,
     pub friends_open: bool,
+    /// Local layout and label options shared by the native friends surfaces.
+    pub friends_compact: bool,
+    pub friends_sort_status: bool,
+    pub friends_group_by_game: bool,
+    pub friends_nickname_parens: bool,
+    pub qam_friends_compact: bool,
     pub overlay_enabled: bool,
     #[serde(default)]
     pub fps_counter: crate::builtin::settings::FpsCorner,
@@ -1127,6 +1133,11 @@ pub struct Prefs {
     /// older release saved `bigpicture_start: false`.
     #[serde(default)]
     pub bigpicture_start_explicit: bool,
+    /// Locally saved startup movie selection, bound to the account that chose it.
+    pub bp_startup_movie_owner: u64,
+    pub bp_startup_movie_id: u64,
+    pub bp_startup_movie_shuffle: bool,
+    pub bp_startup_movie_resume: bool,
     /// Big Picture interface scale relative to its screen size.
     pub bigpicture_scale: f32,
     pub bigpicture_library: u8,
@@ -1268,6 +1279,11 @@ impl Default for Prefs {
             ext_data: HashMap::new(),
             page: "library".into(),
             friends_open: true,
+            friends_compact: false,
+            friends_sort_status: true,
+            friends_group_by_game: false,
+            friends_nickname_parens: false,
+            qam_friends_compact: false,
             overlay_enabled: true,
             fps_counter: crate::builtin::settings::FpsCorner::Off,
             fps_high_contrast: false,
@@ -1311,6 +1327,10 @@ impl Default for Prefs {
             small_mode: false,
             bigpicture_start: false,
             bigpicture_start_explicit: false,
+            bp_startup_movie_owner: 0,
+            bp_startup_movie_id: 0,
+            bp_startup_movie_shuffle: false,
+            bp_startup_movie_resume: false,
             bigpicture_scale: 1.0,
             bigpicture_library: 0,
             bp_home_store_recommendations: true,

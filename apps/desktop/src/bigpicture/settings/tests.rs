@@ -2486,6 +2486,68 @@ fn w198_gap7_launcher_home_focus_order_and_toggle_values_survive_fallback_geomet
 }
 
 #[test]
+fn w49_startup_movie_preferences_are_local_and_backward_compatible() {
+    use crate::app::Prefs;
+    let mut local: Prefs = serde_json::from_str("{}").unwrap();
+    let movie = |p: &Prefs| (
+        p.bp_startup_movie_owner, p.bp_startup_movie_id,
+        p.bp_startup_movie_shuffle, p.bp_startup_movie_resume,
+    );
+    assert_eq!(movie(&local), (0, 0, false, false));
+    local.bp_startup_movie_owner = u64::MAX - 3;
+    local.bp_startup_movie_id = u64::MAX - 4;
+    local.bp_startup_movie_shuffle = true;
+    local.bp_startup_movie_resume = false;
+    let restored: Prefs = serde_json::from_str(&serde_json::to_string(&local).unwrap()).unwrap();
+    assert_eq!(movie(&restored), (u64::MAX - 3, u64::MAX - 4, true, false));
+    assert_eq!(restored.friends_sort_status, local.friends_sort_status);
+    assert_eq!(restored.qam_friends_compact, local.qam_friends_compact);
+}
+
+#[test]
+fn w49_friends_preferences_keep_legacy_defaults_and_roundtrip_independently() {
+    use crate::app::Prefs;
+    let legacy: Prefs = serde_json::from_str("{}").unwrap();
+    let values = |p: &Prefs| [
+        p.friends_compact, p.friends_sort_status, p.friends_group_by_game,
+        p.friends_nickname_parens, p.qam_friends_compact,
+    ];
+    assert_eq!(values(&legacy), [false, true, false, false, false]);
+    let mut changed = legacy;
+    changed.friends_compact = true;
+    changed.friends_sort_status = false;
+    changed.friends_group_by_game = true;
+    changed.friends_nickname_parens = true;
+    let restored: Prefs = serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
+    assert_eq!(values(&restored), [true, false, true, true, false]);
+}
+
+#[test]
+fn w49_friends_settings_rows_project_distinct_controls_and_a_synthetic_name() {
+    use crate::app::Prefs;
+    let initial = Prefs::default();
+    let mut changed = Prefs::default();
+    changed.friends_nickname_parens = true;
+    changed.qam_friends_compact = true;
+    let first = account::friends_preference_rows(&initial);
+    let second = account::friends_preference_rows(&changed);
+    let shape = |rows: &[Row]| rows.iter().map(|row| match row {
+        Row::Toggle { key, on, enabled: true, .. } => (key.clone(), *on),
+        _ => panic!("the five preferences must remain independently interactive"),
+    }).collect::<Vec<_>>();
+    assert_eq!(shape(&first), [
+        ("friends-nickname-parens".to_owned(), false), ("friends-group-by-game".to_owned(), false),
+        ("friends-sort-status".to_owned(), true), ("friends-compact".to_owned(), false),
+        ("friends-qam-compact".to_owned(), false),
+    ]);
+    assert_eq!(shape(&second)[3..], [
+        ("friends-compact".to_owned(), false), ("friends-qam-compact".to_owned(), true),
+    ]);
+    assert!(matches!((&first[0], &second[0]),
+        (Row::Toggle { note: a, .. }, Row::Toggle { note: b, .. }) if !a.is_empty() && a != b));
+}
+
+#[test]
 fn w20_local_home_and_chat_rows_reuse_real_keys_without_access_settings() {
     let no_op = || act(|_, _, _| {});
     let [popup, preview] = local_chat_notification_rows(false, true, no_op(), no_op());
