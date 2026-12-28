@@ -2,6 +2,8 @@
 //! compositor can deliver a complete swipe between two egui frames.
 use egui::{Event, InputState, PointerButton, Pos2, Rect, TouchPhase};
 
+use super::super::renderer::presentation::TextureHitMap;
+
 type Point = [i32; 2];
 // Match touchSlop in packaging/odin3/decky/ui/focus.js, in CSS pixels.
 const SLOP: i32 = 8;
@@ -13,17 +15,35 @@ pub(super) struct Contact {
     origin: Point,
     pub(super) last: Point,
     rect: Rect,
+    size: [u32; 2],
+    origin_pos: Pos2,
+    last_pos: Pos2,
     dragged: bool,
 }
 
 impl Contact {
+    #[cfg(test)]
     pub(super) fn new(origin: Point, rect: Rect) -> Self {
+        Self::capture(origin, rect.min, rect, [1, 1])
+    }
+
+    fn capture(origin: Point, pos: Pos2, rect: Rect, size: [u32; 2]) -> Self {
         Self {
             origin,
             last: origin,
             rect,
+            size,
+            origin_pos: pos,
+            last_pos: pos,
             dragged: false,
         }
+    }
+
+    fn still_visible(self, hit: TextureHitMap, rect: Rect, size: [u32; 2]) -> bool {
+        self.rect == rect
+            && self.size == size
+            && hit.contains(self.origin_pos)
+            && hit.contains(self.last_pos)
     }
 
     fn beyond_slop(&self, [x, y]: Point) -> bool {
@@ -57,30 +77,19 @@ pub(super) fn collect(
     scale: f32,
 ) -> Batch {
     let mut out = Batch::default();
-    let visible = rect.intersect(clip);
-    if !input.focused
-        || !rect.is_finite()
-        || !visible.is_positive()
-        || input.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
-    {
+    let Some(hit) = TextureHitMap::new(rect, clip, size).filter(|_| {
+        input.focused && !input.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
+    }) else {
         out.cancel(contact);
         out.tap = Some(false);
         return out;
-    }
-    // A warning, header resize, or moving drawer can retarget a stationary finger.
-    if contact.is_some_and(|c| c.rect != rect) {
+    };
+    // A moving viewport can clip the held point without moving the texture
+    // or producing a pointer event. Don't resurrect it when scrolling back.
+    if contact.is_some_and(|c| !c.still_visible(hit, rect, size)) {
         out.cancel(contact);
     }
-    let pixel = |pos: Pos2| {
-        if !visible.contains(pos) {
-            return None;
-        }
-        let p = (pos - rect.min) / rect.size();
-        Some([
-            (p.x * size[0].saturating_sub(1) as f32).round() as i32,
-            (p.y * size[1].saturating_sub(1) as f32).round() as i32,
-        ])
-    };
+    let pixel = |pos| hit.page_pixel(pos);
     let mut starts = 0;
     let mut trailing: Option<usize> = None;
     for event in &input.events {
@@ -99,7 +108,7 @@ pub(super) fn collect(
                     break;
                 }
                 starts += 1;
-                *contact = Some(Contact::new(p, rect));
+                *contact = Some(Contact::capture(p, pos, rect, size));
                 out.events.push(("down", p));
             }
             Event::PointerMoved(pos) => {
@@ -108,6 +117,7 @@ pub(super) fn collect(
                     out.cancel(contact);
                     continue;
                 };
+                c.last_pos = pos;
                 if c.last == p {
                     continue;
                 }
@@ -179,7 +189,21 @@ mod tests {
     }
 
     fn pass(ctx: &Context, contact: &mut Option<Contact>, events: Vec<Event>) -> Batch {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 500.));
+        let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
+        let clip = Rect::from_min_max(pos2(20., 20.), pos2(400., 320.));
+        pass_at(ctx, contact, events, rect, clip, [401, 321], 1.)
+    }
+
+    fn pass_at(
+        ctx: &Context,
+        contact: &mut Option<Contact>,
+        events: Vec<Event>,
+        rect: Rect,
+        clip: Rect,
+        size: [u32; 2],
+        scale: f32,
+    ) -> Batch {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 800.));
         let raw = RawInput {
             events,
             screen_rect: Some(screen),
@@ -187,13 +211,77 @@ mod tests {
         };
         let mut batch = Batch::default();
         ctx.run_ui(raw, |ui| {
-            let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
-            let clip = Rect::from_min_max(pos2(20., 20.), pos2(400., 320.));
-            batch = ui.input(|i| collect(contact, i, rect, clip, [401, 321], 1.));
+            batch = ui.input(|i| collect(contact, i, rect, clip, size, scale));
         })
         .textures_delta
         .clear();
         batch
+    }
+
+    #[test]
+    fn scrolled_texture_maps_visible_rows_and_dropdown_edges_at_all_scales() {
+        for scale in [1.0, 1.25, 1.5] {
+            let ctx = Context::default();
+            let mut contact = None;
+            let rect = Rect::from_min_size(pos2(28., -35. * scale), vec2(400., 320.) * scale);
+            let screen = |x, y| rect.min + vec2(x, y) * scale;
+            let clip = Rect::from_min_max(screen(12., 76.), screen(388., 282.));
+            for (pos, expected) in [
+                (screen(300.25, 250.25), Some([300, 250])),
+                (screen(299.75, 250.25), Some([299, 250])),
+                (screen(300.25, 249.75), Some([300, 249])),
+                (screen(14.25, 76.25), Some([14, 76])),
+                (screen(14.25, 75.75), None), // beneath the sticky header
+                (screen(388., 250.25), None), // non-visible right edge
+                (screen(300.25, 282.), None), // non-visible bottom edge
+            ] {
+                let out = pass_at(
+                    &ctx, &mut contact,
+                    vec![button(pos.x, pos.y, true), button(pos.x, pos.y, false), Event::PointerGone],
+                    rect, clip, [400, 320], scale,
+                );
+                if let Some(pixel) = expected {
+                    assert_eq!(out.events, [("down", pixel), ("up", pixel)], "scale={scale}");
+                    assert_eq!(out.tap, Some(true));
+                } else {
+                    assert!(out.events.is_empty(), "scale={scale}");
+                    assert_eq!(out.tap, Some(false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_a_stationary_or_subpixel_moved_finger_cannot_rearm_it() {
+        for scale in [1.0, 1.25, 1.5] {
+            let ctx = Context::default();
+            let mut contact = None;
+            let rect = Rect::from_min_size(pos2(28., 44.), vec2(400., 320.) * scale);
+            let screen = |x, y| rect.min + vec2(x, y) * scale;
+            let clip = Rect::from_min_max(screen(12., 76.), screen(388., 282.));
+            let start = screen(308.25, 250.25);
+            let moved = screen(308.75, 250.25);
+            let drag_to = screen(330.25, 250.25);
+            let mut clipped = clip;
+            clipped.max.x = screen(308.5, 250.25).x;
+            let mut run = |clip, events| pass_at(&ctx, &mut contact, events, rect, clip, [400, 320], scale);
+            assert_eq!(run(clip, vec![button(start.x, start.y, true)]).events, [("down", [308, 250])]);
+            // The last native coordinate changed even though it quantized to
+            // the same CSS pixel. The next clip excludes only that last point.
+            assert!(run(clip, vec![Event::PointerMoved(moved)]).events.is_empty());
+            let canceled = run(clipped, vec![]);
+            assert_eq!(canceled.events, [("cancel", [308, 250])], "scale={scale}");
+            assert_eq!(canceled.tap, Some(false));
+            assert!(run(clip, vec![button(start.x, start.y, false)]).events.is_empty());
+
+            // A fresh horizontal slider stroke remains a drag, not a tap.
+            let drag = run(
+                clip,
+                vec![button(start.x, start.y, true), Event::PointerMoved(drag_to), button(drag_to.x, drag_to.y, false)],
+            );
+            assert_eq!(drag.events, [("down", [308, 250]), ("move", [330, 250]), ("up", [330, 250])]);
+            assert_eq!(drag.tap, Some(false));
+        }
     }
 
     #[test]
