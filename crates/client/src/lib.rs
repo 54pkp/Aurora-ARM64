@@ -2192,8 +2192,23 @@ pub struct RegionProbeReceipt {
     pub regions: Vec<model::DownloadRegion>,
 }
 
+/// Validated, bounded, account-private CM publication; never persisted.
+#[derive(Debug, Clone)]
+pub struct OwnedOskAssets {
+    emoticons: Vec<String>,
+    stickers: Vec<String>,
+}
+
+/// Reducer-owned scope. A transport coming back online alone cannot rearm an old read.
+#[derive(Debug, Clone, Default)]
+pub struct OskInventory {
+    scope: Option<(SteamId, u64)>,
+    ready: Option<Arc<OwnedOskAssets>>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
+    OwnedOskAssets { owner: SteamId, epoch: u64, assets: Arc<OwnedOskAssets> },
     LaunchEpoch { owner: SteamId, epoch: u64 },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LaunchCopyReceipt(LaunchCopyReceipt),
