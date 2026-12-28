@@ -2239,6 +2239,27 @@ mod row_renderer {
             let can_pair = steam_skin && section == NOTIFICATIONS
                 && settings_paint::notification_matrix_geometry(column.row(0.0,1.0),control_scale).is_some();
             let (list_rows, matrix_paired) = notifications::notification_matrix_layout(list_rows, can_pair);
+            let account_scope=notification_provider::matrix_scope(bp,f,child.ctx());
+            let can_account=steam_skin && section==NOTIFICATIONS && account_scope.is_some()
+                && settings_paint::account_notification_geometry(column.row(0.0,1.0),control_scale).is_some();
+            let list_rows=notifications::account_notification_layout(list_rows,can_account);
+            let account_key=account_matrix_receipt_key(child.ctx().viewport_id());
+            let bookmark_key=account_matrix_bookmark_key(child.ctx().viewport_id());
+            let account_frame=child.ctx().cumulative_frame_nr();
+            let previous_account=child.ctx().data(|d|d.get_temp::<AccountMatrixReceipt>(account_key));
+            let mut account_rows=Vec::new();
+            let mut account_visible=Vec::new();
+            let mut account_header:Option<(Rect,[std::sync::Arc<egui::Galley>;3])>=None;
+            let mut sticky_header:Option<(Rect,[std::sync::Arc<egui::Galley>;3])>=None;
+            let draw_account_header=|rect:Rect, headings:&[std::sync::Arc<egui::Galley>;3], sticky:bool|{
+                let Some(geometry)=settings_paint::account_notification_geometry(rect,control_scale) else{return;};
+                let painter=q.with_clip_rect(row_clip.intersect(rect));
+                if sticky {painter.rect_filled(rect,0.0,SpPalette::GREYNEUTRAL_5);}
+                for (cell,galley) in geometry.cells.into_iter().zip(headings) {
+                    let pos=cell.center()-galley.size()*0.5;
+                    painter.with_clip_rect(cell.intersect(row_clip)).galley(pos,galley.clone(),SpPalette::HIGH_EMPHASIS);
+                }
+            };
             let mut matrix_complete = matrix_paired;
             for (index, layout_row) in list_rows.into_iter().enumerate() {
                 let row = match layout_row {
@@ -2267,6 +2288,113 @@ mod row_renderer {
                                 let gpos = cell.center()-galley.size()*0.5;
                                 q.with_clip_rect(cell.intersect(row_clip)).galley(gpos,galley,SpPalette::HIGH_EMPHASIS);
                             }
+                        }
+                        continue;
+                    }
+                    NoticeLayout::AccountHeading { label } => {
+                        // The official groups are static, with a separate
+                        // column-heading band. No fabricated email checkbox.
+                        y+=18.0*control_scale;
+                        let Some(geometry)=settings_paint::account_notification_geometry(
+                            column.row(0.0,1.0),control_scale) else {continue;};
+                        let ink=steam_skin_settings::COLOR_SETTING_LABEL;
+                        let title=layout_wrapped(&q,&label,field_label_font.clone(),ink,width,usize::MAX);
+                        let title_row=column.next(&mut y,title.size().y+6.0*control_scale,row_gap);
+                        q.with_clip_rect(title_row.intersect(row_clip)).galley(
+                            pos2(title_row.left(),title_row.center().y-title.size().y*0.5),title,ink);
+                        let headings=notification_provider::matrix_columns().map(|label|
+                            layout_wrapped(&q,label,field_note_font.clone(),SpPalette::HIGH_EMPHASIS,
+                                geometry.cells[0].width(),usize::MAX));
+                        let h=headings.iter().map(|g|g.size().y).fold(0.0,f32::max)+8.0*control_scale;
+                        let rect=column.next(&mut y,h,row_gap);
+                        draw_account_header(rect,&headings,false);
+                        account_header=Some((rect,headings));
+                        continue;
+                    }
+                    NoticeLayout::Account { label, cells } => {
+                        let Some(geometry)=settings_paint::account_notification_geometry(
+                            column.row(0.0,1.0),control_scale) else{continue;};
+                        let ink=steam_skin_settings::COLOR_SETTING_LABEL;
+                        let label_g=layout_wrapped(&q,label,field_label_font.clone(),ink,geometry.label.width(),usize::MAX);
+                        // Pending/linked state is shown on the checkbox and
+                        // its short reason, not N duplicate paragraphs that
+                        // change row height and move the control mid-contact.
+                        let h=field_height(label_g.size().y,0.0,false).max((44.0*control_scale).max(44.0));
+                        let row=column.next(&mut y,h,row_gap);
+                        let Some(geometry)=settings_paint::account_notification_geometry(row,control_scale)
+                            else{continue;};
+                        let mut cell_clip=row_clip;
+                        let mut reserve=0.0;
+                        if let Some((heading,headings))=account_header.as_ref()
+                            && heading.top()<row_clip.top()
+                            && heading.height()<row_clip.height()*0.5
+                        {
+                            let rect=heading.translate(vec2(0.0,row_clip.top()-heading.top()));
+                            reserve=rect.height();
+                            cell_clip=cell_clip.intersect(Rect::from_min_max(
+                                pos2(cell_clip.left(),rect.bottom()),cell_clip.max));
+                            if row.intersect(row_clip).is_positive(){
+                                sticky_header=Some((rect,headings.clone()));
+                            }
+                        }
+                        steam_skin_settings::paint_settings_field_card(&q,row,false,row_scale);
+                        q.with_clip_rect(geometry.label.intersect(row_clip)).galley(
+                            pos2(geometry.label.left(),geometry.label.center().y-label_g.size().y*0.5),label_g,ink);
+                        let account_body=dropdowns::W21BodyInput{
+                            native:body_input.native,
+                            active:body_input.active && account_scope.is_some(),
+                            scrolling:body_input.scrolling,
+                            direction:body_input.direction,
+                            clip:cell_clip,
+                            reveal:std::cell::Cell::new(None),
+                        };
+                        for (cell,rect) in cells.into_iter().zip(geometry.cells) {
+                            let id=Id::unique(("bp-set-row",section,cell.key.as_str()));
+                            let bounds=(id,row.top()-row_top-reserve,row.bottom()-row_top);
+                            let index=rendered_rows.len();
+                            rendered_rows.push(bounds);
+                            account_rows.push(id);
+                            first_row.get_or_insert(bounds);
+                            paint::qa_record_control(&q,rect.intersect(cell_clip),&cell.label);
+                            let hit=account_body.focus_item(&mut bp.focus,&child,id,rect,cell_clip);
+                            if hit.focused {
+                                bp.settings.last_row_index=Some(index);
+                                reveal=Some(bounds);
+                                steam_skin_settings::paint_settings_field_card(&q,rect,true,row_scale);
+                                if let Some(scope)=account_scope && account_body.active && !child.ctx().will_discard(){
+                                    let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
+                                    child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                                }
+                            }
+                            settings_paint::paint_account_notification_checkbox(&q,rect,cell.on,cell.enabled,control_scale);
+                            if !cell.note.is_empty() && let Some(response)=hit.response.as_ref(){
+                                response.clone().on_hover_text(&cell.note);
+                            }
+                            // A long label can exceed a viewport; keep an
+                            // independent >=44px control-height hit lane.
+                            let control=Rect::from_center_size(rect.center(),vec2(rect.width(),
+                                rect.height().min((44.0*control_scale).max(44.0))));
+                            let visible=account_body.active && !account_body.scrolling && child.is_enabled()
+                                && !child.ctx().will_discard() && child.ctx().current_pass_index()==0
+                                && account_body.visible(rect,Some(control));
+                            let witness=(id,rect,cell.on,cell.enabled);
+                            let stable=visible && account_scope.is_some_and(|scope|previous_account.as_ref()
+                                .is_some_and(|prior|prior.presented(scope,account_frame,witness)));
+                            if visible {account_visible.push(witness);}
+                            let activation=account_body.activate(&child,id,&hit,rect,Some(control));
+                            if stable && activation!=Activation::None {
+                                // No optimistic success cue. The original CM
+                                // Act revalidates identity/readback and only
+                                // its actual receipt announces verified save.
+                                route_settings_action(&mut picked,f.actions,true,
+                                    (!cell.enabled).then_some(cell.note.as_str()),cell.act);
+                            } else if visible && hit.focused && !stable {
+                                child.ctx().request_repaint();
+                            }
+                        }
+                        if let Some((id,target))=account_body.reveal.get(){
+                            body_input.reveal.set(Some((id,Rect::from_min_max(
+                                pos2(target.left(),target.top()-reserve),target.max))));
                         }
                         continue;
                     }
@@ -2863,6 +2991,8 @@ mod row_renderer {
                         crate::bigpicture::color_pass::paint_color_preview_swatches(&mut child, swatch_rect, &params, hdr_bypass);
                     }
                     Row::Toggle { key, label, note, on, enabled, act } => {
+                        let account_fallback=steam_skin && section==NOTIFICATIONS
+                            && notification_provider::matrix_position(&key).is_some();
                         let toggle_id = Id::unique(("bp-set-row", section, key.as_str()));
                         let pre_focused = steam_skin && bp.focus.current == Some(toggle_id);
                         let toggle_label_col = |focused: bool| {
@@ -2916,7 +3046,9 @@ mod row_renderer {
                                 &child, id.with("sp-switch"), geom.track, q.clip_rect(),
                                 on, switch_secs <= 0.0,
                             );
-                            if enabled {
+                            if account_fallback {
+                                settings_paint::paint_account_notification_checkbox(&q,geom.track,on,enabled,control_scale);
+                            } else if enabled {
                                 primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, control_scale);
                             } else {
                                 steam_skin_settings::paint_locked_settings_toggle(&q, geom.track, on);
@@ -2952,8 +3084,31 @@ mod row_renderer {
                         }
                         let primary = steam_skin.then(|| steam_skin_settings::settings_toggle_geometry(
                             shown, control_scale, note_geometry).track);
-                        dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true,
-                            (!enabled).then_some(note.as_str()), act);
+                        if account_fallback {
+                            // Tiny panes retain all labeled controls and the
+                            // same exact-state gate, without pretending they
+                            // have three navigable visual columns.
+                            let visible=account_scope.is_some() && body_input.active && !body_input.scrolling
+                                && child.is_enabled() && !child.ctx().will_discard()
+                                && child.ctx().current_pass_index()==0 && body_input.visible(r,primary);
+                            let witness=(id,r,on,enabled);
+                            let stable=visible && account_scope.is_some_and(|scope|previous_account.as_ref()
+                                .is_some_and(|prior|prior.presented(scope,account_frame,witness)));
+                            if visible{account_visible.push(witness);}
+                            if let Some(scope)=account_scope && body_input.active && hit.focused && !child.ctx().will_discard(){
+                                let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
+                                child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                            }
+                            let activation=body_input.activate(&child,id,&hit,r,primary);
+                            if stable && activation!=Activation::None{
+                                route_settings_action(&mut picked,f.actions,true,(!enabled).then_some(note.as_str()),act);
+                            }else if visible && hit.focused && !stable{
+                                child.ctx().request_repaint();
+                            }
+                        } else {
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true,
+                                (!enabled).then_some(note.as_str()), act);
+                        }
                     }
                     Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
 
@@ -3466,6 +3621,11 @@ mod row_renderer {
                     }
                 }
             }
+            if let Some((rect,headings))=sticky_header.as_ref(){
+                // Sticky, paint-only band. Actual account cell clips above
+                // exclude precisely this area, so labels cannot be hit.
+                draw_account_header(*rect,headings,true);
+            }
             if let Some(nav) = alias_keyboard {
                 // Local keyboard owns this frame. Never let its confirm or
                 // pointer release reach Save, Cancel, or another settings row.
@@ -3473,6 +3633,14 @@ mod row_renderer {
                 picked = None;
                 picked_step = None;
                 volume_pick = None;
+            }
+            if let Some(scope)=account_scope
+                && (!account_rows.is_empty() || !account_visible.is_empty()) && body_input.active && child.is_enabled()
+                && !child.ctx().will_discard() && child.ctx().current_pass_index()==0
+                && !skin_overlay && !settings_dropdown_open(bp)
+            {
+                let receipt=AccountMatrixReceipt{scope,frame:account_frame,rows:account_rows,visible:account_visible};
+                child.ctx().data_mut(|d|d.insert_temp(account_key,receipt));
             }
             if matrix_complete && body_input.active && child.is_enabled() && !child.ctx().will_discard()
                 && !skin_overlay && !settings_dropdown_open(bp)
@@ -4850,11 +5018,48 @@ mod columns {
             }
             // Leading info rows can fill the entire viewport. Reveal the first
             // actionable row before stepping the scroller, including on A / Right.
-            let entry = first_row.filter(|_| (enter_rows || into_rows) && !controller_retargeted);
+            let mut entry = first_row.filter(|_| (enter_rows || into_rows) && !controller_retargeted);
+            // User explicitly entered Notifications' body. A previously
+            // focused real account cell is restored only for this login and
+            // when current rows actually contain it; never submit on return.
+            let restore_key=account_matrix_restore_key(ctx.viewport_id());
+            let bookmark_key=account_matrix_bookmark_key(ctx.viewport_id());
+            let scope=notification_provider::matrix_scope(bp,f,ctx);
+            let pending=ctx.data(|d|d.get_temp::<AccountNoticeRestore>(restore_key));
+            if let Some(scope)=scope {
+                if let Some((first,_,_))=entry {
+                    ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));
+                    if let Some(bookmark)=ctx.data(|d|d.get_temp::<AccountNoticeBookmark>(bookmark_key))
+                        .filter(|bookmark|bookmark.matches(scope))
+                    {
+                        if let Some(found)=rendered_rows.iter().find(|(id,_,_)|*id==bookmark.cell).copied() {
+                            entry=Some(found);
+                            bp.focus.take_press();
+                        } else {
+                            // Real account GET may not be ready yet. Keep the
+                            // previous axis while the default row is stable;
+                            // deliberate user input cancels the pending move.
+                            let pending=AccountNoticeRestore{scope,cell:bookmark.cell,waiting_at:first};
+                            ctx.data_mut(|d|d.insert_temp(restore_key,pending));
+                        }
+                    }
+                } else if let Some(pending)=pending {
+                    let deliberate=dir.is_some() || bp.focus.moved || wheel!=0.0 || f.stick_scroll!=0.0
+                        || f.lt || f.rt || picked.is_some() || picked_step.is_some()
+                        || ui.input(|i|i.pointer.primary_pressed()||i.pointer.primary_down()||i.pointer.primary_released());
+                    if pending.scope!=scope || deliberate || bp.focus.current!=Some(pending.waiting_at){
+                        ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));
+                    } else if let Some(found)=rendered_rows.iter().find(|(id,_,_)|*id==pending.cell).copied(){
+                        entry=Some(found);
+                        bp.focus.take_press();
+                        ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));
+                    }
+                }
+            } else {ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));}
             if let Some((id, _, _)) = entry {
                 bp.focus.current = Some(id);
                 bp.settings.last_focus = Some(id);
-                bp.settings.last_row_index = Some(0);
+                bp.settings.last_row_index = rendered_rows.iter().position(|(row,_,_)|*row==id);
             }
             let activated_row = picked.is_some() || picked_step.is_some();
             let manual = wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer;
