@@ -8317,6 +8317,17 @@ impl BigPicture {
         let s = self.launcher_page_scale(picture_scale);
         // ---- draw ----
         let steam_skin = self.is_steam_skin();
+        let chrome_mode = if steam_skin && !self.in_game() {
+            let acc = self.settings.ensure_accessibility_loaded();
+            if !acc.high_contrast && acc.ui_text_scale_pct == 100 {
+                root_view_scale.committed
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        steam_ui::chrome::publish_root_launcher_geometry(&ctx, screen, chrome_mode, picture_scale);
         let top_h = if steam_skin {
             steam_ui::chrome::reserved_header_height(self, ui, screen, s, view_layout_frame)
         } else {
@@ -8778,13 +8789,16 @@ impl BigPicture {
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
         let modal_covers_drawers = self.pin_modal_open() || self.cloud_conflict.is_open() || self.launch_dialog || self.activate_product.is_open();
         if !modal_covers_drawers && self.menu.is_some() {
+            // Use the aperture reserved for the painted ROOT bars, not a
+            // second header calculation on the already shortened drawer rect.
+            let chrome_body = steam_ui::chrome::root_launcher_geometry_scale(&ctx).map(|_| view);
             if launch_menu_input.blocks_activation() {
                 ui.scope(|ui| {
                     disable_top_level_ui(ui);
-                    menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
+                    menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale, chrome_body);
                 });
             } else {
-                menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
+                menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale, chrome_body);
             }
         }
         if !modal_covers_drawers && self.quick_access.is_some() {
