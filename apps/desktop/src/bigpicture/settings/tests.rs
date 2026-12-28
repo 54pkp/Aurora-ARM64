@@ -3303,6 +3303,7 @@ fn scale_and_scroll_speed_bounds_clamp_cleanly_and_keep_desktop_scale_independen
     // Out-of-bounds and non-finite scale values clamp cleanly to [0.85, 1.5] (fallback 1.0).
     assert_eq!(clamp_bp_scale(0.1), 0.85);
     assert_eq!(clamp_bp_scale(0.85), 0.85);
+    assert_eq!(clamp_bp_scale(1.25), 1.25);
     assert_eq!(clamp_bp_scale(1.5), 1.5);
     assert_eq!(clamp_bp_scale(3.0), 1.5);
     assert_eq!(clamp_bp_scale(0.0), 1.0);
@@ -3327,11 +3328,13 @@ fn scale_and_scroll_speed_bounds_clamp_cleanly_and_keep_desktop_scale_independen
     prefs.bigpicture_scale = step_bp_scale(prefs.bigpicture_scale, -1);
     assert_eq!(prefs.bigpicture_scale, 0.85);
     assert_eq!(prefs.zoom, 1.25);
-    for expected in [1.0, 1.15, 1.3, 1.5, 1.5] {
+    for expected in [1.0, 1.15, 1.25, 1.3, 1.5, 1.5] {
         prefs.bigpicture_scale = step_bp_scale(prefs.bigpicture_scale, 1);
         assert_eq!(prefs.bigpicture_scale, expected);
         assert_eq!(prefs.zoom, 1.25);
     }
+    assert_eq!(step_bp_scale(1.3, -1), 1.25);
+    assert_eq!(step_bp_scale(1.25, -1), 1.15);
     prefs.bigpicture_scale = step_bp_scale(prefs.bigpicture_scale, 2);
     assert_eq!(prefs.bigpicture_scale, 0.85);
     assert_eq!(prefs.zoom, 1.25);
