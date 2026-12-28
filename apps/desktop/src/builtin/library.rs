@@ -360,6 +360,168 @@ impl DlcDraft {
         else {!self.disabled.contains(&dlc)}
     }
 }
+
+type DlcDepotRow = (u32, u64, u64, Option<AppId>);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DlcReviewError {
+    Unavailable,
+    Ineligible(AppId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DlcChoiceSource {
+    Target(Vec<DlcDepotRow>),
+    Installed(Vec<DlcDepotRow>),
+    Shared(Vec<DlcDepotRow>),
+    EntitlementOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct VerifiedDlcChoice {
+    enable: bool,
+    source: DlcChoiceSource,
+    file_change: bool,
+}
+
+fn dlc_depot_key(row: &DlcDepotRow) -> (u32, u64) { (row.0, row.1) }
+
+fn dlc_choice_delta(draft: &DlcDraft) -> Option<BTreeMap<AppId, bool>> {
+    let ids = draft.enabled.symmetric_difference(&draft.baseline_enabled)
+        .chain(draft.disabled.symmetric_difference(&draft.baseline_disabled))
+        .copied().collect::<BTreeSet<_>>();
+    ids.into_iter().map(|id| {
+        let enable = draft.enabled.contains(&id);
+        (id != 0 && id != draft.scope.app && enable != draft.disabled.contains(&id))
+            .then_some((id, enable))
+    }).collect()
+}
+
+fn verify_dlc_choices<'a>(
+    app: &model::OwnedApp,
+    owned: &HashSet<AppId>,
+    child_for: impl Fn(AppId) -> Option<&'a model::OwnedApp>,
+    draft: &DlcDraft,
+    request: &client::download::InstallRequest,
+    installed: &[DlcDepotRow],
+    target: &[DlcDepotRow],
+) -> Result<BTreeMap<AppId, VerifiedDlcChoice>, DlcReviewError> {
+    use DlcReviewError::{Ineligible, Unavailable};
+    let delta = dlc_choice_delta(draft).ok_or(Unavailable)?;
+    let old_ids = installed.iter().map(|row| row.0).collect::<HashSet<_>>();
+    let physical_old = installed.iter().map(dlc_depot_key).collect::<HashSet<_>>();
+    let physical_target = target.iter().map(dlc_depot_key).collect::<HashSet<_>>();
+    let mut choices = BTreeMap::new();
+    let mut shared_ids: HashSet<_> = app.depots.iter().filter(|d| d.shared_install)
+        .map(|d| d.id).collect();
+
+    for (id, enable) in delta {
+        let child = child_for(id).filter(|d| owned.contains(&id) && d.app_id == id
+            && d.is_dlc() && d.parent == Some(app.app_id)).ok_or(Ineligible(id))?;
+        // Unknown child content must not masquerade as an entitlement-only pack.
+        let declared = app.depots.iter().filter(|d| d.dlc_app == Some(id)).chain(child.depots.iter());
+        shared_ids.extend(declared.clone().filter(|d| d.shared_install).map(|d| d.id));
+        let old_rows = installed.iter().filter(|d| d.3 == Some(id)).copied().collect::<Vec<_>>();
+        let target_rows = target.iter().filter(|d| d.3 == Some(id)).copied().collect::<Vec<_>>();
+        let adds = target_rows.iter().any(|d| !physical_old.contains(&dlc_depot_key(d)));
+        let removes = old_rows.iter().any(|d| !physical_target.contains(&dlc_depot_key(d)));
+        let file_change = adds || removes;
+        let exact_target = |depot: &model::DepotInfo, manifest: u64| {
+            depot.id != 0 && manifest != 0
+                && (depot.os.is_empty() || depot.os.split(',').any(|os| os.trim() == request.platform.as_str()))
+                && depot.manifests.iter().any(|(branch, gid, _)| branch == &request.branch && *gid == manifest)
+        };
+        let verified_target = |rows: &[DlcDepotRow]| {
+            !rows.is_empty() && rows.iter().all(|row| app.depots.iter().any(|dep|
+                dep.dlc_app == Some(id) && dep.id == row.0 && exact_target(dep, row.1)))
+        };
+
+        let source = if !enable && removes {
+            // Removal authority comes from the selected installed copy, not a
+            // hypothetical download on the current branch. Shared files stay.
+            if target_rows.iter().any(|row| !shared_ids.contains(&row.0)) {
+                return Err(Ineligible(id));
+            }
+            DlcChoiceSource::Installed(old_rows)
+        } else if enable && verified_target(&target_rows)
+            && target_rows.iter().any(|row| !shared_ids.contains(&row.0)) {
+            DlcChoiceSource::Target(target_rows)
+        } else if declared.clone().next().is_none() && old_rows.is_empty() && target_rows.is_empty() {
+            DlcChoiceSource::EntitlementOnly
+        } else if !declared.clone().any(|dep| !dep.shared_install) {
+            // A shared-only pack isn't a download plan. Require an explicit
+            // reference to the same eligible manifest on both sides.
+            let shared = installed.iter().filter(|row| physical_target.contains(&dlc_depot_key(row))
+                && declared.clone().any(|dep| dep.shared_install && dep.id == row.0 && exact_target(dep, row.1)))
+                .copied().collect::<Vec<_>>();
+            if shared.is_empty() || file_change { return Err(Ineligible(id)); }
+            DlcChoiceSource::Shared(shared)
+        } else if !enable && old_rows.is_empty() && target_rows.is_empty() {
+            // Disabling a not-yet-installed pack can be preference-only, but
+            // prove it has an eligible source with the same worker picker.
+            let mut enabled_request = request.clone();
+            enabled_request.skip_dlc.retain(|dlc| *dlc != id);
+            if !enabled_request.add_dlc.contains(&id) {
+                enabled_request.add_dlc = enabled_request.add_dlc.iter().copied().chain(std::iter::once(id)).collect();
+            }
+            let mut rows = client::download::pick_depots(app, owned, &enabled_request, &old_ids)
+                .into_iter().filter(|d| d.dlc_app == Some(id))
+                .map(|d| d.manifest(&request.branch).map(|(gid, bytes)| (d.id, gid, bytes, d.dlc_app)))
+                .collect::<Option<Vec<_>>>().ok_or(Ineligible(id))?;
+            rows.sort_unstable();
+            if !verified_target(&rows) || rows.windows(2).any(|p| p[0].0 == p[1].0) {
+                return Err(Ineligible(id));
+            }
+            DlcChoiceSource::Target(rows)
+        } else {
+            return Err(Ineligible(id));
+        };
+        choices.insert(id, VerifiedDlcChoice { enable, source, file_change });
+    }
+    // Both directions matter: every reviewed choice needs independent evidence,
+    // and every file change must belong to a reviewed choice on this exact copy.
+    for (from, against, adding) in [(target, &physical_old, true), (installed, &physical_target, false)] {
+        for row in from.iter().filter(|row| !against.contains(&dlc_depot_key(row))) {
+            if shared_ids.contains(&row.0) || !row.3.is_some_and(|id|
+                choices.get(&id).is_some_and(|change| change.enable == adding && change.file_change)) {
+                return Err(row.3.map_or(Unavailable, Ineligible));
+            }
+        }
+    }
+    // Even a same-manifest pick must not change what counts as a base depot.
+    let base = |rows: &[DlcDepotRow]| rows.iter().filter(|row| row.3.is_none())
+        .map(dlc_depot_key).collect::<Vec<_>>();
+    if base(installed) != base(target) { return Err(Unavailable); }
+    Ok(choices)
+}
+
+fn resolve_dlc_catalog(
+    state: &client::State,
+    draft: &DlcDraft,
+    request: &mut client::download::InstallRequest,
+    installed: &[DlcDepotRow],
+) -> Result<(Vec<DlcDepotRow>, (u64, u64), BTreeMap<AppId, VerifiedDlcChoice>), DlcReviewError> {
+    use DlcReviewError::Unavailable;
+    let apps = state.apps.as_ref().ok_or(Unavailable)?;
+    let app = apps.get(&draft.scope.app).filter(|app| !app.is_dlc()
+        && app.app_id == draft.scope.app && app.app_id == request.app_id).ok_or(Unavailable)?;
+    let mut releases = app.branches.iter().filter(|b| b.name == request.branch && b.build_id != 0);
+    let release = releases.next().map(|b| (b.build_id, b.updated)).ok_or(Unavailable)?;
+    if releases.next().is_some() { return Err(Unavailable); }
+    let owned = apps.keys().copied().collect::<HashSet<_>>();
+    let old = installed.iter().map(|d| d.0).collect::<HashSet<_>>();
+    request.platform.clear();
+    request.platform = client::download::platform_for(app, request, &old).to_owned();
+    let mut target = client::download::pick_depots(app, &owned, request, &old).into_iter()
+        .map(|d| d.manifest(&request.branch).filter(|(gid, _)| *gid != 0 && d.id != 0)
+            .map(|(gid, size)| (d.id, gid, size, d.dlc_app)))
+        .collect::<Option<Vec<_>>>().ok_or(Unavailable)?;
+    target.sort_unstable();
+    if target.is_empty() || target.windows(2).any(|p| p[0].0 == p[1].0) { return Err(Unavailable); }
+    let choices = verify_dlc_choices(app, &owned, |id| apps.get(&id), draft, request, installed, &target)?;
+    Ok((target, release, choices))
+}
+
 /// Exact worker-facing frozen payload. No request is reconstructed at confirmation.
 #[derive(Clone)]
 pub(crate) struct FrozenDlcReview {
@@ -370,14 +532,53 @@ pub(crate) struct FrozenDlcReview {
     pub installed_depots:Vec<(u32,u64,u64,Option<AppId>)>,
     pub target_depots:Vec<(u32,u64,u64,Option<AppId>)>,
     pub release:(u64,u64),
+    pub(crate) choices: BTreeMap<AppId, VerifiedDlcChoice>,
 }
 impl FrozenDlcReview {
+    pub(crate) fn has_choices(&self) -> bool { !self.choices.is_empty() }
+
+    pub(crate) fn has_file_changes(&self) -> bool {
+        self.choices.values().any(|change| change.file_change)
+    }
+
+    pub(crate) fn preference_only_count(&self) -> usize {
+        self.choices.values().filter(|change| !change.file_change).count()
+    }
+
+    fn catalog_matches(&self, state: &client::State) -> bool {
+        let mut request = self.request.clone();
+        resolve_dlc_catalog(state, &self.draft, &mut request, &self.installed_depots)
+            .is_ok_and(|(target, release, choices)| request.platform == self.request.platform
+                && target == self.target_depots && release == self.release && choices == self.choices)
+    }
+
+    fn verified_preferences(&self, snap: &GameManageSnapshot) -> Option<(BTreeSet<AppId>, BTreeSet<AppId>)> {
+        if self.choices.is_empty() || !self.draft.current_preferences(snap)
+            || !dlc_choice_delta(&self.draft).is_some_and(|delta| delta.len() == self.choices.len()
+                && delta.iter().all(|(id, enable)| self.choices.get(id).is_some_and(|choice| choice.enable == *enable))) {
+            return None;
+        }
+        let mut enabled = snap.enabled_dlc.clone();
+        let mut disabled = snap.disabled_dlc.clone();
+        for (&id, choice) in &self.choices {
+            if choice.enable {
+                enabled.insert(id);
+                disabled.remove(&id);
+            } else {
+                disabled.insert(id);
+                enabled.remove(&id);
+            }
+        }
+        Some((enabled, disabled))
+    }
+
     pub(crate) fn same_as(&self,other:&Self)->bool{
         self.draft.scope==other.draft.scope&&self.draft.enabled==other.draft.enabled&&self.draft.disabled==other.draft.disabled
             &&self.draft.baseline_enabled==other.draft.baseline_enabled&&self.draft.baseline_disabled==other.draft.baseline_disabled
             &&self.draft.branch==other.draft.branch&&self.draft.language==other.draft.language
             &&self.installed_build==other.installed_build&&self.installed_language==other.installed_language
             &&self.installed_depots==other.installed_depots&&self.target_depots==other.target_depots&&self.release==other.release
+            &&self.choices==other.choices
             &&serde_json::to_value(&self.request).ok().zip(serde_json::to_value(&other.request).ok()).is_some_and(|(a,b)|a==b)
     }
 }
@@ -2203,7 +2404,7 @@ mod w124_verify_lifetime {
 
 #[derive(Default)]
 pub struct Library {
-    pending_dlc: std::collections::BTreeMap<u64,DlcDraft>,
+    pending_dlc: BTreeMap<u64,FrozenDlcReview>,
     /// Declarative library layout tree from the active theme (empty = default Aurora library).
     layout: Option<SharedLibraryLayout>,
     /// This frame's downloads (paused?) and queue, for the right-click menu.
@@ -2477,16 +2678,16 @@ impl Extension for Library {
                 }
             }
         }
-        self.pending_dlc.retain(|_,d|d.scope.owner==ctx.state.steam_id&&d.scope.epoch==ctx.state.launch_epoch);
+        self.pending_dlc.retain(|_,frozen|frozen.draft.scope.owner==ctx.state.steam_id
+            &&frozen.draft.scope.epoch==ctx.state.launch_epoch);
         if let client::Event::DlcPlanReceipt{owner,login_epoch,app_id,ticket,accepted}=event {
-            let exact=self.pending_dlc.get(ticket).is_some_and(|d|d.scope.owner==*owner
-                &&d.scope.epoch==*login_epoch&&d.scope.app==*app_id
+            let exact=self.pending_dlc.get(ticket).is_some_and(|frozen|frozen.draft.scope.owner==*owner
+                &&frozen.draft.scope.epoch==*login_epoch&&frozen.draft.scope.app==*app_id
                 &&*owner==ctx.state.steam_id&&*login_epoch==ctx.state.launch_epoch);
-            if exact && let Some(draft)=self.pending_dlc.remove(ticket) {
-                if *accepted && draft.current_preferences(&self.game_manage_snapshot(*app_id)) {
-                    let saved=self.games.entry(*app_id).or_default();
-                    saved.enabled_dlc=draft.enabled;
-                    saved.disabled_dlc=draft.disabled;
+            if exact && let Some(frozen)=self.pending_dlc.remove(ticket) {
+                // Admission proves the actor accepted the frozen work, not
+                // that every preference in an unchecked draft was eligible.
+                if *accepted && frozen.catalog_matches(ctx.state) && self.save_verified_dlc_preferences(&frozen) {
                     ctx.toast(t!("Added to downloads"));
                 } else if *accepted {
                     ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));
@@ -12291,7 +12492,7 @@ impl Library {
             language: s.map(|g| g.language.clone()).unwrap_or_default(),
             disabled_dlc: s.map(|g| g.disabled_dlc.clone()).unwrap_or_default(),
             enabled_dlc: s.map(|g| g.enabled_dlc.clone()).unwrap_or_default(),
-            dlc_pending:self.pending_dlc.values().any(|d|d.scope.app==id),
+            dlc_pending:self.pending_dlc.values().any(|frozen|frozen.draft.scope.app==id),
             uninstalling: self.uninstalling.contains_key(&id),
             verify_report,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -12650,34 +12851,32 @@ impl Library {
     }
 
     pub(crate) fn freeze_dlc_review(&self,ctx:&Ctx,draft:&DlcDraft,g:&InstalledGame)
-        ->Option<FrozenDlcReview> {
+        ->Result<FrozenDlcReview,DlcReviewError> {
+        use DlcReviewError::Unavailable;
         let id=draft.scope.app;
         if id==0||draft.scope.owner!=ctx.state.steam_id||draft.scope.epoch!=ctx.state.launch_epoch
             || !ctx.state.online()||!draft.scope.matches_game(g)
             || !draft.current_preferences(&self.game_manage_snapshot(id))
             ||self.is_app_busy(ctx,id)||ctx.state.playing==Some(id)||ctx.state.launching==Some(id)
-            ||self.pending_dlc.values().any(|d|d.scope.app==id) {return None;}
+            ||self.pending_dlc.values().any(|frozen|frozen.draft.scope.app==id) {return Err(Unavailable);}
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         let copies=if ctx.local.installations.iter().any(|x|x.app_id==id){&ctx.local.installations}else{&ctx.local.games};
         #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
         let copies=&ctx.local.games;
         let mut matching=copies.iter().filter(|x|x.app_id==id&&x.library==g.library);
-        if !matching.next().is_some_and(|x|draft.scope.matches_game(x))||matching.next().is_some(){return None;}
-        let apps=ctx.state.apps.as_ref()?;
-        let app=apps.get(&id)?;
-        if app.is_dlc()||app.app_id!=id{return None;}
+        if !matching.next().is_some_and(|x|draft.scope.matches_game(x))||matching.next().is_some(){return Err(Unavailable);}
+        let apps=ctx.state.apps.as_ref().ok_or(Unavailable)?;
+        let app=apps.get(&id).ok_or(Unavailable)?;
+        if app.is_dlc()||app.app_id!=id{return Err(Unavailable);}
         let (language,branch)=game_download_preferences(&draft.language,&draft.branch,Some(g),Some(app));
         let installed_build=local::manage::installed_build(g);
         let installed_language=client::ipc::manifest_info(id,&g.install_dir).0;
         let mut installed_depots:Vec<_>=local::manage::installed_depots(g).into_iter().map(|d|(d.depot,d.manifest,d.size,d.dlc_app)).collect();
         installed_depots.sort_unstable();
         if installed_build.0==0||installed_depots.is_empty()||installed_depots.iter().any(|d|d.0==0||d.1==0)
-            ||installed_depots.windows(2).any(|p|p[0].0==p[1].0){return None;}
-        let mut releases=app.branches.iter().filter(|b|b.name==branch&&b.build_id!=0);
-        let release=releases.next().map(|b|(b.build_id,b.updated))?;
-        if releases.next().is_some(){return None;}
+            ||installed_depots.windows(2).any(|p|p[0].0==p[1].0){return Err(Unavailable);}
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
-        let target=client::download::odin::Target::update(g).ok()?;
+        let target=client::download::odin::Target::update(g).map_err(|_|Unavailable)?;
         let steam_root=if ctx.local.steam_root.as_os_str().is_empty(){g.library.clone()}else{ctx.local.steam_root.clone()};
         let mut request=client::download::InstallRequest{
             app_id:id,library:g.library.clone(),steam_root,branch,language,
@@ -12685,42 +12884,50 @@ impl Library {
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
             target:Some(target),
         };
-        let owned=apps.keys().copied().collect::<std::collections::HashSet<_>>();
-        let old=installed_depots.iter().map(|d|d.0).collect::<std::collections::HashSet<_>>();
-        request.platform=client::download::platform_for(app,&request,&old).to_owned();
-        let mut target_depots=client::download::pick_depots(app,&owned,&request,&old).into_iter().map(|d|{
-            d.manifest(&request.branch).filter(|(gid,_)|*gid!=0).map(|(gid,size)|(d.id,gid,size,d.dlc_app))
-        }).collect::<Option<Vec<_>>>()?;
-        target_depots.sort_unstable();
-        if target_depots.is_empty()||target_depots.windows(2).any(|p|p[0].0==p[1].0){return None;}
-        // The DLC review must not silently download unrelated base-game changes
-        // or auto-remove an unselected/unknown DLC. Those belong to a new review.
-        let base=|rows:&[(u32,u64,u64,Option<AppId>)]|rows.iter().filter(|d|d.3.is_none()).map(|d|(d.0,d.1)).collect::<Vec<_>>();
-        if base(&installed_depots)!=base(&target_depots){return None;}
-        for d in &installed_depots {
-            if !target_depots.iter().any(|t|(t.0,t.1)==(d.0,d.1))
-                && !d.3.is_some_and(|dlc|draft.disabled.contains(&dlc)){return None;}
-        }
-        for d in &target_depots{
-            if !installed_depots.iter().any(|t|(t.0,t.1)==(d.0,d.1))
-                && !d.3.is_some_and(|dlc|draft.enabled.contains(&dlc)){return None;}
-        }
+        let (target_depots,release,choices)=resolve_dlc_catalog(ctx.state,draft,&mut request,&installed_depots)?;
         // Re-read the actual baseline after planning rather than mix two file generations.
         let mut rechecked:Vec<_>=local::manage::installed_depots(g).into_iter().map(|d|(d.depot,d.manifest,d.size,d.dlc_app)).collect();
         rechecked.sort_unstable();
         if rechecked!=installed_depots||local::manage::installed_build(g)!=installed_build
-            ||client::ipc::manifest_info(id,&g.install_dir).0!=installed_language{return None;}
-        Some(FrozenDlcReview{draft:draft.clone(),request,installed_build,installed_language,
-            installed_depots,target_depots,release})
+            ||client::ipc::manifest_info(id,&g.install_dir).0!=installed_language{return Err(Unavailable);}
+        Ok(FrozenDlcReview{draft:draft.clone(),request,installed_build,installed_language,
+            installed_depots,target_depots,release,choices})
+    }
+
+    fn save_verified_dlc_preferences(&mut self,frozen:&FrozenDlcReview)->bool {
+        let id=frozen.draft.scope.app;
+        let Some((enabled,disabled))=frozen.verified_preferences(&self.game_manage_snapshot(id)) else {return false;};
+        let saved=self.games.entry(id).or_default();
+        saved.enabled_dlc=enabled;
+        saved.disabled_dlc=disabled;
+        true
     }
 
     pub(crate) fn submit_frozen_dlc(&mut self,ctx:&mut Ctx,client:&client::Client,
         frozen:&FrozenDlcReview,g:&InstalledGame)->bool {
-        let Some(current)=self.freeze_dlc_review(ctx,&frozen.draft,g) else {
-            ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));return false;
+        let current=match self.freeze_dlc_review(ctx,&frozen.draft,g) {
+            Ok(current)=>current,
+            Err(DlcReviewError::Ineligible(id))=>{
+                ctx.toast(format!("{} {}: {}",t!("DLC"),id,t!("The reviewed content is unavailable. Return to the game and try again.")));
+                return false;
+            }
+            Err(DlcReviewError::Unavailable)=>{
+                ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));return false;
+            }
         };
         if !frozen.same_as(&current) {
             ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));return false;
+        }
+        if !frozen.has_choices() { return false; }
+        if !frozen.has_file_changes() {
+            // Already-installed, shared, and entitlement-only changes need no
+            // download request. Save only the revalidated preference delta.
+            if self.save_verified_dlc_preferences(frozen) {
+                ctx.toast(t!("Saved"));
+                return true;
+            }
+            ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));
+            return false;
         }
         static TICKETS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let Ok(ticket)=TICKETS.fetch_update(std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire,|n|n.checked_add(1)) else {return false;};
@@ -12735,7 +12942,7 @@ impl Library {
         if !client.try_submit_frozen_dlc(plan){
             ctx.toast(t!("The request could not be sent. Review the changes and try again."));return false;
         }
-        self.pending_dlc.insert(ticket,frozen.draft.clone());
+        self.pending_dlc.insert(ticket,frozen.clone());
         ctx.toast(t!("Download requested"));
         true
     }
@@ -14399,4 +14606,129 @@ mod w14_dlc_transaction_tests {
         snapshot.disabled_dlc.insert(8);
         assert!(!draft.current_preferences(&snapshot));
     }
+
+    fn w35_depot(id:u32, dlc:Option<AppId>, branch:&str, gid:u64, os:&str) -> model::DepotInfo {
+        model::DepotInfo { id, dlc_app:dlc, os:os.into(),
+            manifests:vec![(branch.into(),gid,1024)], ..Default::default() }
+    }
+
+    fn w35_dlc(id:AppId) -> model::OwnedApp {
+        model::OwnedApp { app_id:id, kind:"dlc".into(), parent:Some(100), ..Default::default() }
+    }
+
+    fn w35_draft() -> DlcDraft {
+        DlcDraft {
+            scope:DlcDraftScope { owner:10, epoch:20, app:100, visit:30, native:true,
+                source:Some((PathBuf::from("/fixture/library"),PathBuf::from("/fixture/game"),456,Some(1))) },
+            last_frame:1, baseline_enabled:BTreeSet::new(), baseline_disabled:BTreeSet::new(),
+            enabled:BTreeSet::new(), disabled:BTreeSet::new(), branch:"beta".into(), language:String::new(),
+        }
+    }
+
+    fn w35_request(draft:&DlcDraft) -> client::download::InstallRequest {
+        client::download::InstallRequest {
+            app_id:100, library:PathBuf::from("/fixture/library"),steam_root:PathBuf::from("/fixture/library"),
+            branch:draft.branch.clone(),language:"english".into(),platform:"linux".into(),
+            skip_dlc:draft.disabled.iter().copied().collect(),add_dlc:draft.enabled.iter().copied().collect(),
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            target:None,
+        }
+    }
+
+    #[test]
+    fn w35_dlc_rejects_entire_mixed_platform_or_branch_review() {
+        let mut app=model::OwnedApp { app_id:100, depots:vec![
+            w35_depot(1,None,"beta",11,"linux"),
+            w35_depot(2,Some(201),"beta",22,"linux"),
+            w35_depot(3,Some(202),"beta",33,"windows"),
+        ], ..Default::default() };
+        let (a,b)=(w35_dlc(201),w35_dlc(202));
+        let owned=HashSet::from([100,201,202]);
+        let lookup=|id| match id {201=>Some(&a),202=>Some(&b),_=>None};
+        let base=[(1,11,1024,None)];
+        let target_a=[base[0],(2,22,1024,Some(201))];
+        let mut draft=w35_draft();
+        draft.set(201,true);
+        assert!(verify_dlc_choices(&app,&owned,lookup,&draft,&w35_request(&draft),&base,&target_a)
+            .unwrap().get(&201).unwrap().file_change);
+        draft.set(202,true);
+        assert!(matches!(verify_dlc_choices(&app,&owned,lookup,&draft,&w35_request(&draft),&base,&target_a),
+            Err(DlcReviewError::Ineligible(202))));
+        assert_eq!(draft.enabled,BTreeSet::from([201,202]));
+        draft.enabled.remove(&201);
+        assert!(matches!(verify_dlc_choices(&app,&owned,lookup,&draft,&w35_request(&draft),&base,&base),
+            Err(DlcReviewError::Ineligible(202))));
+        // A public fallback, even if returned by an upstream picker, is not
+        // proof of the explicitly selected branch.
+        app.depots[2]=w35_depot(3,Some(202),"public",33,"linux");
+        let alleged_target=[base[0],(3,33,1024,Some(202))];
+        assert!(matches!(verify_dlc_choices(&app,&owned,lookup,&draft,&w35_request(&draft),&base,&alleged_target),
+            Err(DlcReviewError::Ineligible(202))));
+    }
+
+    #[test]
+    fn w35_dlc_verified_no_file_choices_and_shared_identity() {
+        let mut shared=w35_depot(2,None,"beta",22,"linux");
+        shared.shared_install=true;
+        let (a,mut b,c)=(w35_dlc(201),w35_dlc(202),w35_dlc(203));
+        b.depots.push(shared);
+        let app=model::OwnedApp {app_id:100,depots:vec![
+            w35_depot(1,None,"beta",11,"linux"),
+            w35_depot(2,None,"beta",22,"linux"),
+            w35_depot(3,Some(203),"beta",33,"linux"),
+        ],..Default::default()};
+        let lookup=|id| match id {201=>Some(&a),202=>Some(&b),203=>Some(&c),_=>None};
+        let owned=HashSet::from([100,201,202,203]);
+        let installed=[(1,11,1024,None),(2,22,1024,None),(3,33,1024,Some(203))];
+        let mut draft=w35_draft();
+        draft.set(201,false);
+        draft.set(202,true);
+        draft.set(203,true);
+        let choices=verify_dlc_choices(&app,&owned,lookup,&draft,&w35_request(&draft),&installed,&installed).unwrap();
+        assert_eq!(choices[&201].source,DlcChoiceSource::EntitlementOnly);
+        assert!(matches!(&choices[&202].source,DlcChoiceSource::Shared(rows) if rows==&vec![installed[1]]));
+        assert!(matches!(&choices[&203].source,DlcChoiceSource::Target(rows) if rows==&vec![installed[2]]));
+        assert!(choices.values().all(|change| !change.file_change));
+        let lost_shared=[installed[0],installed[2]];
+        assert!(matches!(verify_dlc_choices(&app,&owned,lookup,&draft,&w35_request(&draft),&lost_shared,&lost_shared),
+            Err(DlcReviewError::Ineligible(202))));
+        let borrowed=HashSet::from([100,202,203]);
+        assert!(matches!(verify_dlc_choices(&app,&borrowed,lookup,&draft,&w35_request(&draft),&installed,&installed),
+            Err(DlcReviewError::Ineligible(201))));
+        draft.set(203,false);
+        let target=[installed[0],installed[1]];
+        let choices=verify_dlc_choices(&app,&owned,lookup,&draft,&w35_request(&draft),&installed,&target).unwrap();
+        assert!(matches!(&choices[&203].source,DlcChoiceSource::Installed(rows) if rows==&vec![installed[2]]));
+        assert!(choices[&203].file_change);
+    }
+
+    #[test]
+    fn w35_dlc_freeze_rechecks_identity_and_saves_only_fully_reviewed_delta() {
+        let mut draft=w35_draft();
+        draft.baseline_enabled.insert(300);
+        draft.enabled.insert(300);
+        draft.set(201,true);
+        let row=(1,11,1024,None);
+        let frozen=FrozenDlcReview { request:w35_request(&draft),draft,
+            installed_build:(51,"beta".into()),installed_language:Some("english".into()),
+            installed_depots:vec![row],target_depots:vec![row],release:(51,90),
+            choices:BTreeMap::from([(201,VerifiedDlcChoice { enable:true,source:DlcChoiceSource::EntitlementOnly,file_change:false })]),
+        };
+        let mut lib=Library::default();
+        lib.games.insert(100,GameSettings { enabled_dlc:BTreeSet::from([300]),branch:"beta".into(),..Default::default() });
+        let mut stale=frozen.clone();
+        stale.draft.scope.source.as_mut().unwrap().1=PathBuf::from("/fixture/replacement");
+        assert!(!frozen.same_as(&stale));
+        stale=frozen.clone();
+        stale.choices.get_mut(&201).unwrap().source=DlcChoiceSource::Target(vec![(2,22,1024,Some(201))]);
+        assert!(!frozen.same_as(&stale));
+        stale=frozen.clone();
+        stale.draft.set(202,true);
+        assert!(!lib.save_verified_dlc_preferences(&stale));
+        assert_eq!(lib.game_manage_snapshot(100).enabled_dlc,BTreeSet::from([300]));
+        assert!(lib.save_verified_dlc_preferences(&frozen));
+        assert_eq!(lib.game_manage_snapshot(100).enabled_dlc,BTreeSet::from([201,300]));
+        assert!(!lib.save_verified_dlc_preferences(&frozen),"late/replayed review fails the saved-preference CAS");
+    }
+
 }

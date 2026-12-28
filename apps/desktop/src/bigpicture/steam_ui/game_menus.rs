@@ -8411,10 +8411,14 @@ fn draw_properties_inner(
 
                 if let Some(g) = &installed {
                     let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
+                    let can_confirm=bp.manage.frozen_dlc.as_ref().is_some_and(|r|r.has_choices());
+                    let local_only=can_confirm && bp.manage.frozen_dlc.as_ref().is_some_and(|r|!r.has_file_changes());
                     let dlc_label = if snap.dlc_pending {t!("Download requested")} else if bp.manage.dlc_plan.is_some()&&bp.manage.frozen_dlc.is_none() {t!("Unavailable")} else if defer_copy {
                         t!("Busy")
                     } else if offline_apply {
                         t!("Go online to apply changes")
+                    } else if local_only {
+                        t!("Save")
                     } else {
                         t!("Apply DLC changes")
                     };
@@ -8435,25 +8439,19 @@ fn draw_properties_inner(
                         } else {
                             t!("Confirm DLC change plan")
                         };
-                        let requested_count = plan.to_install.len() + plan.to_remove.len();
                         let detail = if freeze_failed && !snap.dlc_pending {
-                            // Counts describe attempted items, not accepted
-                            // actions. A failed freeze authorizes zero changes.
-                            let no_queue = match i18n::language() {
-                                i18n::Lang::English => "Could not verify the DLC list. Nothing was queued.",
-                                i18n::Lang::SimplifiedChinese => "无法核验 DLC 清单，未提交任何下载。",
-                                i18n::Lang::Russian => "Не удалось проверить список DLC. Загрузки не поставлены в очередь.",
-                                i18n::Lang::French => "Impossible de vérifier la liste des DLC. Aucun téléchargement n’a été mis en file d’attente.",
-                                i18n::Lang::Spanish => "No se pudo verificar la lista de DLC. No se puso ninguna descarga en cola.",
-                            };
-                            format!("{} · {} ({} {} · {} {}) · {}",
-                                title, requested_count, t!("Install"), plan.to_install.len(),
-                                t!("Remove"), plan.to_remove.len(), no_queue)
+                            // No subset of a rejected review can be confirmed.
+                            format!("{title} · {}",manage::dlc_review_failed_note())
                         } else {
-                            format!("{} · {} {} ({}) · {} {} ({}) · {}",
+                            let mut detail=format!("{} · {} {} ({}) · {} {} ({})",
                                 title, t!("Install"), plan.to_install.len(), ui::bytes(plan.add_bytes),
-                                t!("Remove"), plan.to_remove.len(), ui::bytes(plan.remove_bytes),
-                                t!("Cancel touches zero files. Only selected DLC changes; saves, shared runtimes, and other games are untouched."))
+                                t!("Remove"), plan.to_remove.len(), ui::bytes(plan.remove_bytes));
+                            if let Some(frozen)=bp.manage.frozen_dlc.as_ref() {
+                                let count=frozen.preference_only_count();
+                                if count!=0 { detail.push_str(&format!(" · {}",manage::dlc_preference_only_note(count))); }
+                            }
+                            detail.push_str(&format!(" · {}",t!("Cancel touches zero files. Only selected DLC changes; saves, shared runtimes, and other games are untouched.")));
+                            detail
                         };
                         let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
                         primitives::sp_warning_callout(ui.painter(), callout, &detail, false, s);
@@ -8489,13 +8487,14 @@ fn draw_properties_inner(
                         let confirm_id=Id::unique(("bp-manage-dlc-confirm",id));
                         let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!snap.dlc_pending&&!defer_copy&&!offline_apply
                             &&property_view_clear(bp,ui,id,false)).map(|frozen|Id::new((frozen.draft.scope.owner,frozen.draft.scope.epoch,
-                            frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots)));
-                        let confirm_active = if review_scope.is_some() && plan.has_changes() {
+                            frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots,&frozen.choices,
+                            &frozen.request.branch,&frozen.request.language,&frozen.request.platform,frozen.release)));
+                        let confirm_active = if review_scope.is_some() && can_confirm {
                             guarded_complete_property_row(ui,&mut bp.focus,confirm_id,confirm_rect,clip,review_scope,|ui,focus|primitives::sp_button(
                                 ui,focus,confirm_id,confirm_rect,clip,Some(icons::DOWNLOAD),dlc_label,
                                 SpButtonKind::InstallBlue,None,s).activated)
                         } else {
-                            let reason = if !plan.has_changes() && !freeze_failed && !snap.dlc_pending {
+                            let reason = if !can_confirm && !freeze_failed && !snap.dlc_pending {
                                 t!("No DLC changes to apply.")
                             } else {
                                 dlc_label
@@ -8512,7 +8511,7 @@ fn draw_properties_inner(
                                 manage::notify_locked(bp, f, manage::busy_message());
                             } else if offline_apply {
                                 manage::notify_locked(bp, f, t!("Go online to apply changes"));
-                            } else if !plan.has_changes() {
+                            } else if !can_confirm {
                                 manage::notify_locked(bp, f, t!("No DLC changes to apply."));
                             } else {
                                 manage::confirm_frozen_dlc(bp,f,g);
