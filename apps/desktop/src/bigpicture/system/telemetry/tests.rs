@@ -665,8 +665,13 @@ fn busy_wifi_operation_retires_old_name_and_strength_until_settled() {
     sys.health.wifi_details.ssid = Some("previous-association".into());
     sys.health.wifi_details.signal = Some(72);
     sys.controls.wifi_busy = true;
+    // A picker scan alone is not a connection operation.
+    assert!(sys.wifi_detail().contains("previous-association"));
+    assert!(sys.wifi_detail().contains("72%"));
+    sys.controls.wifi_change_pending = true;
     assert!(!sys.wifi_detail().contains("previous-association"));
     assert!(!sys.wifi_detail().contains("72%"));
+    sys.controls.wifi_change_pending = false;
     sys.controls.wifi_busy = false;
     assert!(sys.wifi_detail().contains("previous-association"));
 }
