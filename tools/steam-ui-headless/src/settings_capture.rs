@@ -8,9 +8,7 @@ use egui::{Align2, Color32, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 
-#[allow(dead_code)]
-#[path = "../../../crates/ui/src/icons.rs"]
-mod icons;
+use super::icons;
 
 #[path = "settings_peer_capture.rs"]
 pub(crate) mod peer;

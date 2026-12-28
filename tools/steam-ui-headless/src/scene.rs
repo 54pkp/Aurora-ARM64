@@ -62,7 +62,7 @@ fn paint_controller_layout_shell_diagnostic(p: &Painter, screen: Rect, scale: f3
     let layout = shared::overview_layout(screen, top, scale);
     shared::paint_overview_shell(
         p, screen, top, &layout, 0.0, scale,
-        tr_for_language(language, "Controller Layout"), "Paint-only diagnostic",
+        tr_for_language(language, "Current Button Layout"),
     );
     shared::paint_passive_layout_plate(p, layout.current, scale);
     shared::paint_current_layout_labels(
@@ -1541,28 +1541,10 @@ mod w {
     }
 }
 
-mod icons {
-    pub const QUESTION: &str = "\u{E3E8}";
-    pub const CHECK: &str = "\u{E182}";
-    // Same Phosphor codepoints as crates/ui/src/icons.rs.
-    pub const SEARCH: &str = "\u{E30C}";
-    pub const DOWNLOAD: &str = "\u{E20C}";
-    pub const CLOCK: &str = "\u{E19A}";
-    pub const DRIVES: &str = "\u{E2A0}";
-    pub const WARNING: &str = "\u{E4E0}";
-    pub const REFRESH: &str = "\u{E036}";
-    pub const PLUGS: &str = "\u{EB56}";
-    pub const BELL: &str = "\u{E0CE}";
-    pub const USER: &str = "\u{E4C2}";
-    pub const CONTROLLER: &str = "\u{E26E}";
-    pub const BOOKS: &str = "\u{E758}";
-    pub const HOUSE: &str = "\u{E2C2}";
-    pub const STORE: &str = "\u{E470}";
-    pub const USERS: &str = "\u{E4D6}";
-    pub const IMAGE: &str = "\u{E2CA}";
-    pub const GEAR: &str = "\u{E270}";
-    pub const POWER: &str = "\u{E3DA}";
-}
+// All shared brushes and Settings use the desktop glyph catalog, not a second mapping.
+#[allow(dead_code)]
+#[path = "../../../crates/ui/src/icons.rs"]
+mod icons;
 
 #[cfg(test)]
 mod controller_bridge_tests {
@@ -1582,6 +1564,27 @@ mod controller_bridge_tests {
         assert_eq!(px(8, 8), &[0x0a, 0x0e, 0x13, 255]);
         assert_eq!(px(8, crate::HEIGHT - 8), &SpPalette::GREYNEUTRAL_2.to_array());
         assert_eq!(px(crate::WIDTH / 2, 145), &SpPalette::GREYNEUTRAL_5.to_array());
+    }
+
+    #[test]
+    fn w46_headless_layout_uses_content_heading_without_inventing_device_or_action() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fixture_fonts(false, None));
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(view), ..Default::default()
+        }, |ui| {
+            paint_controller_layout_shell_diagnostic(ui.painter(), view, 1.0, Lang::English);
+        });
+        out.textures_delta.clear();
+        let labels: Vec<_> = out.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.contains(&"Current Button Layout"));
+        assert!(labels.contains(&"Current Layout"));
+        assert!(labels.contains(&"Unavailable"));
+        assert!(!labels.contains(&icons::CARET_RIGHT));
     }
 
     #[test]
