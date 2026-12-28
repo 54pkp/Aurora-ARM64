@@ -1543,7 +1543,14 @@ pub enum Event {
     StoreRecommendations(model::StoreRecommendations),
     TradeOfferSent { partner: SteamId, result: Result<model::TradeOfferSent, String> },
     Groups { steam_id: SteamId, result: Result<Vec<model::UserGroup>, String> },
+    /// Local demo fixture only. Live network reads must publish a viewer-bound snapshot.
     CardSet { steam_id: SteamId, app_id: AppId, foil: bool, result: Result<model::CardSet, String> },
+    /// One network reply, including failures, bound to the viewer and login
+    /// generation at dispatch (not the profile being viewed or the later session).
+    CardSetSnapshot {
+        viewer: SteamId, login_epoch: u64, steam_id: SteamId, app_id: AppId, foil: bool,
+        result: Result<model::CardSet, String>,
+    },
     /// The full notification list (replaces the old one).
     Notifications(model::Notifications),
     /// Follows a fresh online inbox. Old snapshots are view-only.

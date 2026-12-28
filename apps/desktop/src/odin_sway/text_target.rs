@@ -491,6 +491,142 @@ fn owned_window_start(pid: u32, app_id: u32) -> Option<u64> {
     (in_game_scope(&group, app_id, std::process::id()) && process_start(pid) == Some(before)).then_some(before)
 }
 
+/// Identity of the one real local non-Steam child tracked by Library. This
+/// is not an AppID and conveys no right to use the Steam navigation protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShortcutBatteryScope {
+    pub owner: u64,
+    pub login: u64,
+    pub account_generation: u64,
+    pub serial: u64,
+    pub pid: u32,
+    pub birth: u64,
+}
+
+impl ShortcutBatteryScope {
+    pub(crate) fn valid(self) -> bool {
+        self.owner != 0 && self.login != 0 && self.account_generation != 0
+            && self.serial != 0 && self.pid > 1 && self.birth != 0
+    }
+}
+
+/// Refuse arbitrary same-UID windows or a profile-derived AppID. Only a
+/// still-live, direct child with the actual PID returned by Library is
+/// supported here; an unproved wrapper/descendant is intentionally OPEN.
+pub(crate) fn shortcut_battery_birth(pid: u32) -> Option<u64> {
+    if !same_uid_non_launcher(pid) { return None; }
+    let started = process_start(pid)?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let tail = stat.rsplit_once(") ")?.1;
+    let parent = tail.split_ascii_whitespace().nth(1)?.parse::<u32>().ok()?;
+    (parent == std::process::id() && process_start(pid) == Some(started)).then_some(started)
+}
+
+// The existing exclusive native menu can hide explicit focus while keeping
+// the remembered focus path. Only use that path when the worker separately
+// owns an actual, unrevoked keyboard Enter on its mapped surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortcutBatteryView { view: View, workspace: u64, output: u8 }
+
+fn shortcut_battery_view(tree: &Value, pid: u32, exclusive: bool) -> Option<ShortcutBatteryView> {
+    let target = if exclusive { switch_focus_id(tree)? } else { focused_app(tree, false, None)?.con };
+    let workspace = ipc::active_workspace_one(tree)?;
+    let workspace_id = workspace["id"].as_u64().filter(|&id| id != 0)?;
+    let output = match workspace["output"].as_str()? { "DSI-1" => 1, "HEADLESS-1" => 2, _ => return None };
+    let mut stack = vec![workspace];
+    let mut result = None;
+    while let Some(node) = stack.pop() {
+        for name in ["nodes", "floating_nodes"] {
+            stack.extend(node[name].as_array().into_iter().flatten());
+        }
+        if !node["shell"].is_string() || node["visible"] != true { continue; }
+        // Reject mixed visible targets, even if they share the same process.
+        let view = keyboard_view(node, false, None)?;
+        if node["type"] != "con" || view.shell != TargetShell::Wayland
+            || view.pid != pid || view.con != target || result.replace(view).is_some()
+        { return None; }
+    }
+    result.map(|view| ShortcutBatteryView { view, workspace: workspace_id, output })
+}
+
+/// Read-only proof held by the same Wayland worker. Both acquisition and
+/// use require the actual compositor peer, one seat, two identical snapshots,
+/// and the original exact native window plus direct child birth.
+pub(crate) struct ShortcutBatteryWindow {
+    scope: ShortcutBatteryScope,
+    session: Session,
+    compositor_birth: u64,
+    rt: Runtime,
+    view: ShortcutBatteryView,
+}
+
+impl ShortcutBatteryWindow {
+    pub(crate) fn begin(scope: ShortcutBatteryScope, fd: std::os::fd::RawFd) -> Option<Self> {
+        if !scope.valid() { return None; }
+        let session = Session::current(Owner::Shortcut).ok()?;
+        let peer = u32::try_from(session.compositor).ok()?;
+        let compositor_birth = process_start(peer)?;
+        crate::odin_session::verify_sway_fd(fd, peer).ok()?;
+        let rt = Builder::new_current_thread().enable_io().enable_time().build().ok()?;
+        let view = Self::observe(&rt, &session, scope, false)?;
+        (process_start(peer) == Some(compositor_birth)).then_some(Self {
+            scope, session, compositor_birth, rt, view,
+        })
+    }
+
+    fn observe(rt: &Runtime, session: &Session, scope: ShortcutBatteryScope, exclusive: bool) -> Option<ShortcutBatteryView> {
+        if shortcut_battery_birth(scope.pid) != Some(scope.birth) { return None; }
+        let result = rt.block_on(async {
+            timeout(Duration::from_millis(150), async {
+                let mut s = session.connect(&session.path).await.ok()?;
+                if !ipc::one_seat(&mut s).await.ok()? { return None; }
+                let first = shortcut_battery_view(&ipc::window_tree(&mut s).await.ok()?, scope.pid, exclusive)?;
+                let second = shortcut_battery_view(&ipc::window_tree(&mut s).await.ok()?, scope.pid, exclusive)?;
+                (first == second).then_some(first)
+            }).await.ok().flatten()
+        })?;
+        (shortcut_battery_birth(scope.pid) == Some(scope.birth)).then_some(result)
+    }
+
+    pub(crate) fn recheck(&self, scope: ShortcutBatteryScope, fd: std::os::fd::RawFd) -> bool {
+        let Ok(session) = Session::current(Owner::Shortcut) else { return false; };
+        let Ok(peer) = u32::try_from(session.compositor) else { return false; };
+        scope == self.scope && session.path == self.session.path
+            && session.compositor == self.session.compositor
+            && process_start(peer) == Some(self.compositor_birth)
+            && crate::odin_session::verify_sway_fd(fd, peer).is_ok()
+            && Self::observe(&self.rt, &self.session, scope, true) == Some(self.view)
+            && process_start(peer) == Some(self.compositor_birth)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w26_shortcut_battery_window_requires_unique_exact_native_target() {
+    use serde_json::json;
+    let game = json!({"id":41,"pid":500,"type":"con","shell":"xdg_shell","app_id":"fixture",
+                      "visible":true,"focused":true,"fullscreen_mode":1,"nodes":[],"floating_nodes":[]});
+    let scene = |children: Vec<Value>| json!({"type":"root","focus":[2],"nodes":[{
+        "id":2,"type":"output","name":"DSI-1","active":true,"current_workspace":"1","focus":[3],
+        "nodes":[{"id":3,"type":"workspace","name":"1","output":"DSI-1","focus":[41],
+                  "rect":{"x":0,"y":0,"width":1920,"height":1080},
+                  "nodes":children,"floating_nodes":[]}]
+    }]});
+    let first = shortcut_battery_view(&scene(vec![game.clone()]), 500, false).unwrap();
+    assert_eq!(first.view.con, 41);
+    assert!(shortcut_battery_view(&scene(vec![game.clone()]), 501, false).is_none());
+    let mut hidden_focus = game.clone();
+    hidden_focus["focused"] = json!(false);
+    assert!(shortcut_battery_view(&scene(vec![hidden_focus.clone()]), 500, false).is_none());
+    assert_eq!(shortcut_battery_view(&scene(vec![hidden_focus]), 500, true), Some(first));
+    let mut other = game.clone(); other["id"] = json!(42); other["focused"] = json!(false);
+    assert!(shortcut_battery_view(&scene(vec![game.clone(), other]), 500, true).is_none());
+    let mut changed = game.clone(); changed["id"] = json!(42);
+    assert_ne!(shortcut_battery_view(&scene(vec![changed]), 500, true), Some(first));
+    let mut x11 = game; x11["shell"] = json!("xwayland");
+    assert!(shortcut_battery_view(&scene(vec![x11]), 500, true).is_none());
+}
+
 /// Run only on the menu's worker; caller shows the row only for a proven pair.
 pub(crate) fn probe_game_window_switch(app_id: u32) -> Option<GameWindowSwitch> {
     let session = Session::current(Owner::Game(app_id)).ok()?;

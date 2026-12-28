@@ -17,7 +17,56 @@ mod shm;
 
 pub use crate::input_config::active_game_app_id;
 pub use crate::input_config::paddle_binding_readback;
-pub use crate::input_config::{NativeBindingGroup,NativeSource,NativeTarget,native_binding_written};
+pub use crate::input_config::{NativeBindingGroup,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning};
+/// Exact single connection, supplied by the native SDL producer. A slot/name
+/// alone is not an address; a new hot-plug generation must be selected again.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct NativeEndpoint { id:String,generation:u32,vendor:u16,product:u16,epoch:String }
+impl NativeEndpoint {
+    pub fn id(&self)->&str{&self.id}
+    pub fn generation(&self)->u32{self.generation}
+    fn identity(&self)->serde_json::Value{
+        serde_json::json!({"id":&self.id,"backend":"SDL3","vendor":self.vendor,"product":self.product,"generation":self.generation,"epoch":&self.epoch})
+    }
+}
+type NativeEndpointSnapshot=(ActionDeviceInstant,Vec<NativeEndpoint>);
+static NATIVE_ENDPOINTS:OnceLock<Mutex<NativeEndpointSnapshot>>=OnceLock::new();
+/// Do not revive a stored connection ticket if the SDL reader's process is
+/// restarted and the native numeric IDs happen to be reused.
+fn native_endpoint_epoch()->Option<&'static str>{
+    static EPOCH:OnceLock<Option<String>>=OnceLock::new();
+    EPOCH.get_or_init(||std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
+        .map(|t|format!("{}-{}",std::process::id(),t.as_nanos()))).as_deref()
+}
+fn unique_native_endpoint<'a>(devices:&'a [NativeEndpoint],id:&str,generation:Option<u32>)->Option<&'a NativeEndpoint>{
+    let mut matches=devices.iter().filter(|e|e.id==id);
+    let one=matches.next()?;
+    if one.id.is_empty() || one.generation==0 || one.epoch.is_empty() || matches.next().is_some()
+        || generation.is_some_and(|g|g!=one.generation)
+        || devices.iter().filter(|e|e.generation==one.generation).count()!=1 {return None;}
+    Some(one)
+}
+fn publish_native_endpoints(devices:Vec<NativeEndpoint>){
+    let now=ActionDeviceInstant::now();
+    *NATIVE_ENDPOINTS.get_or_init(||Mutex::new((now,vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,devices);
+}
+/// Read only the latest producer roster, not a model-key or synthetic probe.
+pub fn native_edit_endpoint(pad:&DetectedController)->Option<NativeEndpoint>{
+    if pad.backend!="SDL3"{return None;}
+    let guard=NATIVE_ENDPOINTS.get()?.try_lock().ok()?;
+    if guard.0.elapsed()>ActionDeviceDuration::from_millis(250){return None;}
+    let one=unique_native_endpoint(&guard.1,&pad.id,None)?;
+    (one.vendor==pad.vendor_id && one.product==pad.product_id).then(||one.clone())
+}
+/// Build a persisted route identity only against the same fresh exact endpoint.
+/// The editor additionally verifies current authenticated owner/copy/document.
+pub fn scoped_native_editor_scope(owner:u64,login:u64,app:AppId,choice:&crate::BindingChoice,
+    digest:&str,install:&std::path::Path,device:&NativeEndpoint)->Option<serde_json::Value>{
+    let guard=NATIVE_ENDPOINTS.get()?.try_lock().ok()?;
+    if guard.0.elapsed()>ActionDeviceDuration::from_millis(250)
+        || unique_native_endpoint(&guard.1,&device.id,Some(device.generation))!=Some(device){return None;}
+    crate::input_config::scoped_native_base(owner,login,app,choice,digest,install,&device.identity())
+}
 pub fn set_active_game_app_id(app:model::AppId){
     let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
     if active_game_app_id()!=app { state.clear(); state.endpoint=None; }
@@ -1801,6 +1850,65 @@ fn gyro_trigger(
         paddles: paddles.physical,
         ..Default::default()
     }, touch, activation_button_mask)
+}
+
+/// Scoped axis output is gated by the same route generation. A replacement
+/// or revoked route emits neutral on affected axes once, and reacquisition
+/// awaits a genuine centered stick/released pad, not an idle timeout.
+#[derive(Default)]
+struct NativeAxisGate { lease:Option<(u64,u64,u64,u64)>,armed:bool }
+impl NativeAxisGate {
+    fn project(&mut self,route:Option<((u64,u64,u64,u64),ScopedAxisTuning)>,
+        state:&mut crate::vpad::VirtualPadState,pads:&mut [TouchpadFinger;2]){
+        let Some((lease,tuning))=route.filter(|(_,t)|t.valid()) else{
+            if self.lease.take().is_some(){state.rx=0;state.ry=0;pads[1]=TouchpadFinger::default();}
+            self.armed=false;return;
+        };
+        if self.lease!=Some(lease){self.lease=Some(lease);self.armed=false;}
+        if !self.armed{
+            self.armed=state.rx==0 && state.ry==0 && !pads[1].down && !pads[1].click;
+            state.rx=0;state.ry=0;pads[1]=TouchpadFinger::default();return;
+        }
+        let gain=|v:i16,pct:u16,invert:bool|{
+            let v=i32::from(v)*i32::from(pct)*(if invert{-1}else{1})/100;
+            v.clamp(-32767,32767) as i16
+        };
+        state.rx=gain(state.rx,tuning.right_stick_gain_pct,false);
+        state.ry=gain(state.ry,tuning.right_stick_gain_pct,tuning.right_stick_invert_y);
+        // Apply only to the real paired right touch contact used by the
+        // existing directional native sources. No invented analog/mouse mode.
+        let p=&mut pads[1];
+        if p.down && p.x.is_finite() && p.y.is_finite() && (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y){
+            let gain=f32::from(tuning.right_pad_gain_pct)/100.0;
+            p.x=(0.5+(p.x-0.5)*gain).clamp(0.0,1.0);
+            p.y=(0.5+(p.y-0.5)*gain*(if tuning.right_pad_invert_y{-1.0}else{1.0})).clamp(0.0,1.0);
+        }
+    }
+}
+#[test]
+fn w26_native_endpoint_selection_not_slot_or_model_and_axis_neutral(){
+    let endpoint=|id:&str,generation|NativeEndpoint{id:id.into(),generation,vendor:7,product:8,epoch:"fixture".into()};
+    let a=endpoint("sdl-a",1);let b=endpoint("sdl-b",2);
+    assert_eq!(unique_native_endpoint(&[b.clone(),a.clone()],a.id(),Some(1)),Some(&a));
+    assert!(unique_native_endpoint(&[a.clone(),a.clone()],a.id(),Some(1)).is_none());
+    assert!(unique_native_endpoint(&[endpoint("sdl-a",3),b.clone()],a.id(),Some(1)).is_none());
+    assert!(unique_native_endpoint(&[a.clone(),endpoint("other",1)],a.id(),Some(1)).is_none());
+    let mut gate=NativeAxisGate::default();
+    let tuning=ScopedAxisTuning{right_stick_gain_pct:150,right_pad_gain_pct:50,right_stick_invert_y:true,right_pad_invert_y:true};
+    let lease=((1,2,3,4),tuning);
+    let mut state=crate::vpad::VirtualPadState{lx:4000,rx:10000,ry:5000,..Default::default()};
+    let mut pads=[TouchpadFinger::default();2];
+    gate.project(Some(lease),&mut state,&mut pads);
+    assert_eq!((state.lx,state.rx,state.ry),(4000,0,0));
+    gate.project(Some(lease),&mut state,&mut pads);
+    state.rx=10000;state.ry=5000;
+    pads[0]=TouchpadFinger{down:true,x:1.0,y:0.0,..Default::default()};
+    pads[1]=TouchpadFinger{down:true,x:1.0,y:1.0,..Default::default()};
+    gate.project(Some(lease),&mut state,&mut pads);
+    assert_eq!((state.lx,state.rx,state.ry),(4000,15000,-7500));
+    assert_eq!((pads[0].x,pads[0].y,pads[1].x,pads[1].y),(1.0,0.0,0.75,0.25));
+    gate.project(None,&mut state,&mut pads);
+    assert_eq!((state.rx,state.ry),(0,0));assert!(!pads[1].down && pads[0].down);
 }
 
 #[derive(Default)]
@@ -5153,6 +5261,7 @@ mod platform {
         launcher_id: u32,
         last_action_vpad_buttons: Option<u16>,
         native_source_gate: super::NativeSourceGate,
+        native_axis_gate: super::NativeAxisGate,
         gp: Gp,
         name: String,
         cal_key: String,
@@ -5791,6 +5900,7 @@ mod platform {
                         launcher_id,
                         last_action_vpad_buttons: None,
                         native_source_gate: Default::default(),
+                        native_axis_gate: Default::default(),
                         gp,
                         name,
                         cal_key,
@@ -5858,6 +5968,15 @@ mod platform {
             let mut haptic_targets = Vec::new();
             let mut slot_idx = 0usize;
             let mut vpad_idx = 0usize;
+            // Same connected native handles as the existing poll, independent
+            // of list/slot order. Only eligible, non-companion sources.
+            let native_candidates:Vec<_>=pads.iter().filter(|p|unsafe{(sdl.connected)(p.gp)}
+                && !pair.defer_input(p.kernel_input.as_deref())
+                && !(pair.verified && pair.is_primary(p.kernel_input.as_deref()))
+                && cfg.families.is_enabled(p.family))
+                .filter_map(|p|Some(super::NativeEndpoint{id:p.scoped_id(&pair).into_owned(),generation:p.launcher_id,
+                    vendor:p.vendor,product:p.product,epoch:super::native_endpoint_epoch()?.to_owned()})).collect();
+            let mut native_devices=Vec::new();
             let mut action_devices = Vec::new();
             gyro_events.clear();
             let gyro_stream_ok = timed_gyro && sdl_dyn::gyro_events(sdl,&mut gyro_events);
@@ -5912,6 +6031,7 @@ mod platform {
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
                     o.native_source_gate=Default::default();
+                    o.native_axis_gate=Default::default();
                     return true; // Keep the verified output handle for rumble, not input.
                 }
                 let deck_generation = deck_uhid.proof.generation(o.id, o.launcher_id, Instant::now());
@@ -5956,12 +6076,15 @@ mod platform {
                     sdl_dyn::connection_and_battery(sdl,o.gp)
                 } else { (super::ConnectionKind::Unknown,None) };
                 let device_id = o.scoped_id(&pair).into_owned();
+                let native_endpoint=super::unique_native_endpoint(&native_candidates,&device_id,Some(o.launcher_id));
+                if let Some(endpoint)=native_endpoint{native_devices.push(endpoint.clone());}
                 let device = sole_input.then(|| serde_json::json!({
                     "id": &device_id,
                     "backend": "SDL3", "vendor": o.vendor, "product": o.product,
                     "slot": slot, "transport": format!("{:?}",conn),
                 }));
-                let scoped = crate::input_config::runtime_action_set_for_device(game_id,device.as_ref());
+                let sole_endpoint=sole_input.then(||native_endpoint.map(|e|e.identity())).flatten();
+                let scoped=crate::input_config::runtime_action_set_for_device(game_id,device.as_ref(),sole_endpoint.as_ref());
                 let r5_cfg = match &scoped {
                     crate::input_config::ScopedActionSet::Legacy => game_cfg.as_ref(),
                     crate::input_config::ScopedActionSet::Unavailable => None,
@@ -6145,24 +6268,35 @@ mod platform {
                     }
                     let mut recreate_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
-                        let native_route = (sole_input && !flush_neutral && !super::inspection::active()
-                            && (!o.deck_proof_required || deck_ready)).then(||
-                                crate::input_config::native_route(game_id,device.as_ref(),&scoped)).flatten();
+                        let allowed=!flush_neutral && !super::inspection::active() && (!o.deck_proof_required || deck_ready);
+                        let v2=allowed.then(||native_endpoint.and_then(|e|
+                            crate::input_config::scoped_native_route(game_id,&e.identity()))).flatten().filter(|r|r.still_current());
+                        // A tuning-only write must not discard an existing
+                        // exact legacy sole-device button route. It retains
+                        // its original separate mapping receipt and gate.
+                        let legacy=(allowed && sole_input && v2.as_ref().is_none_or(|r|r.entries.is_empty())).then(||
+                            crate::input_config::native_route(game_id,device.as_ref(),&scoped)).flatten().filter(|r|r.still_current());
+                        let mut native_route=v2.as_ref().filter(|r|!r.entries.is_empty()).or(legacy.as_ref());
+                        let tune_route=v2.as_ref().filter(|r|r.tuning.is_some());
+                        // Only this independently matched vpad receives the
+                        // new route. Legacy/paddle/gyro still use the old sole gate.
+                        let mut native_pads=if native_route.is_some() || tune_route.is_some(){sdl_dyn::paired_native_touchpads(sdl,o.gp,touchpad,
+                            o.vendor==0x28de && matches!(o.product,0x1205|0x12f0),touchpads)}else{[super::TouchpadFinger::default();2]};
+                        let untuned_physical_base=build_virtual_pad_state(buttons,paddles,sticks,triggers,&pad_cal,&ergo,
+                            game_cfg.as_ref(),paddle_mapping,None);
+                        let mut physical_base=untuned_physical_base;
+                        o.native_axis_gate.project(tune_route.and_then(|r|r.tuning.map(|t|(r.generation,t))),
+                            &mut physical_base,&mut native_pads);
                         // SDL3 standard controls carry no independent stick-capacitive channels.
-                        let raw = native_route.as_ref().map_or(0, |_| super::native_source_sample(buttons,triggers,
+                        let raw=native_route.as_ref().map_or(0,|_|super::native_source_sample(buttons,triggers,
                             [ergo.left_trigger.clamped(),ergo.right_trigger.clamped()].map(|t|(t.soft_pull_threshold,t.full_pull_threshold)),
-                            pad_cal.trigger_threshold,sdl_dyn::paired_native_touchpads(sdl,o.gp,touchpad,
-                                o.vendor==0x28de && matches!(o.product,0x1205|0x12f0),touchpads),[None,None]));
-                        let native_route=native_route.filter(|route|route.still_current());
+                            pad_cal.trigger_threshold,native_pads,[None,None]));
                         let native=o.native_source_gate.project(native_route.as_ref().map(|r|(r.generation,&r.entries)),raw);
-                        let physical_base = build_virtual_pad_state(
-                            buttons, paddles, sticks, triggers, &pad_cal, &ergo,
-                            game_cfg.as_ref(), paddle_mapping, None,
-                        );
                         let mut base=if native.consumed_buttons!=0 {
                             build_virtual_pad_state(buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
                                 game_cfg.as_ref(),paddle_mapping,None)
                         }else{physical_base};
+                        base.rx=physical_base.rx;base.ry=physical_base.ry;
                         native.apply(&mut base);
                         let new_r5_buttons = r5_mask & !base.buttons;
                         base.buttons |= r5_mask;
@@ -6182,10 +6316,20 @@ mod platform {
                         {
                             super::apply_gyro_projection(output, &mut vstate);
                         }
-                        let projected = vstate != base;
+                        // Recheck at the actual write boundary; a revoked
+                        // route cannot leak already projected synthetic input.
+                        let revoked=native_route.into_iter().chain(tune_route).any(|r|!r.still_current()
+                            || !unsafe{(sdl.connected)(o.gp)} || super::inspection::active());
+                        if revoked{
+                            let tuned=tune_route.is_some();
+                            native_route=None;o.native_source_gate=Default::default();o.native_axis_gate=Default::default();
+                            vstate=if unsafe{(sdl.connected)(o.gp)}{untuned_physical_base}else{Default::default()};
+                            if tuned{vstate.rx=0;vstate.ry=0;}
+                        }
+                        let projected = !revoked && vstate != base;
                         // Kernel write receipt is distinct from native game consumption.
                         let introduced = o.last_action_vpad_buttons
-                            .filter(|_| !flush_neutral && !super::inspection::active())
+                            .filter(|_| !revoked && !flush_neutral && !super::inspection::active())
                             .is_some_and(|previous| (vstate.buttons & new_r5_buttons & !previous) != 0);
                         let written = vp.update_written(vstate);
                         o.last_action_vpad_buttons = written.as_ref().ok().map(|_| vstate.buttons);
@@ -6207,9 +6351,12 @@ mod platform {
                             if let Err(err) = &written {
                                 tracing::warn!("controllers: virtual pad write failed for {} ({err}); recreating uinput device", o.name);
                             }
-                            // A replacement device receives only the physical base report.
+                            // A replacement has not earned the scoped lease.
+                            let mut replacement_base=untuned_physical_base;
+                            if o.native_axis_gate.lease.is_some(){replacement_base.rx=0;replacement_base.ry=0;}
+                            o.native_axis_gate=Default::default();
                             match crate::vpad::VirtualXboxPad::create(&o.name) {
-                                Ok(mut fresh) => match fresh.update(physical_base) {
+                                Ok(mut fresh) => match fresh.update(replacement_base) {
                                     Ok(()) => *vp = fresh,
                                     Err(err) => {
                                         tracing::warn!("controllers: recreated virtual pad write failed for {}: {err}", o.name);
@@ -6254,6 +6401,7 @@ mod platform {
                         action_devices.push((o.launcher_id, device_id.clone(), None));
                     } else {
                         o.native_source_gate=Default::default();
+                        o.native_axis_gate=Default::default();
                         o.last_action_vpad_buttons = None;
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
@@ -6261,6 +6409,7 @@ mod platform {
                     }
                 } else {
                     o.native_source_gate=Default::default();
+                    o.native_axis_gate=Default::default();
                     o.last_action_vpad_buttons = None;
                     if let Some(mut vp) = o.vpad.take() {
                         let _ = vp.flush_neutral();
@@ -6347,6 +6496,7 @@ mod platform {
                 true
             });
             super::publish_action_input_devices(action_devices);
+            super::publish_native_endpoints(native_devices);
             // Dispatch after retiring disconnected handles. Never send to a same-model
             // replacement or a purported companion that wasn't verified with this composite.
             let rumble_dispatched = !motor_requests.is_empty();

@@ -266,12 +266,95 @@ impl EditState {
     }
 }
 
+type CardReadKey = (SteamId, AppId, bool);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CardReadScope {
+    owner: SteamId,
+    epoch: u64,
+    key: CardReadKey,
+}
+
+impl CardReadScope {
+    fn current(state: &client::State, key: CardReadKey) -> Option<Self> {
+        let owner = crate::offline_ui::session_owner(state)?;
+        (can_fetch(state) && state.launch_epoch != 0 && key.0 != 0 && key.1 != 0)
+            .then_some(Self { owner, epoch: state.launch_epoch, key })
+    }
+    fn binding(self) -> (SteamId, u64) { (self.owner, self.epoch) }
+
+    fn projected(self, state: &client::State) -> Option<&Result<model::CardSet, String>> {
+        if Self::current(state, self.key) != Some(self) { return None; }
+        state.card_sets.get(&self.key)
+    }
+}
+
+const CARD_RETRY_COOLDOWN_SECS: f64 = 12.0;
+
+enum CardAttempt {
+    Requested,
+    Retrying { previous_error: String, until: f64 },
+}
+
+#[derive(Default)]
+struct CardReads {
+    owner_epoch: Option<(SteamId, u64)>,
+    attempts: HashMap<CardReadKey, CardAttempt>,
+}
+
+impl CardReads {
+    fn bind(&mut self, binding: Option<(SteamId, u64)>) {
+        if self.owner_epoch != binding {
+            self.attempts.clear();
+            self.owner_epoch = binding;
+        }
+    }
+
+    fn initial(&mut self, scope: CardReadScope, cached: bool) -> bool {
+        if self.owner_epoch != Some(scope.binding()) || cached || self.attempts.contains_key(&scope.key) {
+            return false;
+        }
+        self.attempts.insert(scope.key, CardAttempt::Requested);
+        true
+    }
+
+    fn retry_wait(&self, scope: CardReadScope, error: &str, now: f64) -> Option<bool> {
+        if self.owner_epoch != Some(scope.binding()) { return None; }
+        match self.attempts.get(&scope.key)? {
+            CardAttempt::Retrying { previous_error, until } if previous_error == error => Some(now < *until),
+            _ => None,
+        }
+    }
+
+    fn retry(&mut self, scope: CardReadScope, error: &str, now: f64) -> bool {
+        if self.owner_epoch != Some(scope.binding()) || error == "private" || !now.is_finite()
+            || self.retry_wait(scope, error, now) == Some(true)
+        {
+            return false;
+        }
+        self.attempts.insert(scope.key, CardAttempt::Retrying {
+            previous_error: error.to_owned(), until: now + CARD_RETRY_COOLDOWN_SECS,
+        });
+        true
+    }
+
+    fn result_changed(&mut self, scope: CardReadScope, result: &Result<model::CardSet, String>) {
+        if self.owner_epoch == Some(scope.binding())
+            && let Some(CardAttempt::Retrying { previous_error, .. }) = self.attempts.get(&scope.key)
+            && !matches!(result, Err(current) if current == previous_error)
+        {
+            self.attempts.insert(scope.key, CardAttempt::Requested);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ProfileState {
     requested: HashSet<SteamId>,
     games_requested: HashSet<SteamId>,
-    /// (steam_id, list_tag, key): tag 1=Badges, 2=Reviews, 3=Groups, 4=Cards.
+    /// (steam_id, list_tag, key): tag 1=Badges, 2=Reviews, 3=Groups.
     lists_requested: HashSet<(SteamId, u8, u32)>,
+    card_reads: CardReads,
     showcase_requested: HashSet<SteamId>,
     social_requested: HashSet<SteamId>,
     pub games_search: String,
@@ -389,6 +472,15 @@ impl ProfileState {
     }
 
     pub(crate) fn on_event(&mut self, event: &Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
+        match event {
+            Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_)
+            | Event::LoginCancelled | Event::ConnectionError { .. }
+            | Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.card_reads.bind(None),
+            Event::LaunchEpoch { owner, epoch }
+                if self.card_reads.owner_epoch.is_some_and(|binding| binding != (*owner, *epoch)) =>
+                    self.card_reads.bind(None),
+            _ => {}
+        }
         match event {
             Event::Profile(p) => {
                 self.requested.remove(&p.steam_id);
@@ -2363,7 +2455,9 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 
 pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId, app: AppId, foil: bool) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
-    let online = can_fetch(&f.app.state);
+    let key = (id, app, foil);
+    let scope = (!f.app.demo).then(|| CardReadScope::current(&f.app.state, key)).flatten();
+    bp.profile.card_reads.bind(scope.map(CardReadScope::binding));
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
@@ -2371,7 +2465,7 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
     let mut y = top + 24.0 * s;
 
-    if id == 0 {
+    if id == 0 || app == 0 {
         heading(ui, f, &mut y, t!("Card collection"));
         if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
             bp.back(f.now);
@@ -2379,18 +2473,29 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         return y - top + 340.0 * s;
     }
 
-    if online && bp.profile.lists_requested.insert((id, 4, app * 2 + u32::from(foil))) {
+    let Some(scope) = scope else {
+        heading(ui, f, &mut y, t!("Card collection"));
+        let title = if can_fetch(&f.app.state) { t!("Couldn't open this profile") }
+            else { offline_status_label(&f.app.state) };
+        if back_empty(bp, ui, f, y, icons::PLUGS, title, t!("This page needs a connection to Steam.")) {
+            bp.back(f.now);
+        }
+        return y - top + 370.0 * s;
+    };
+
+    let active_page = Page::ProfileCards(raw_id, app, foil);
+    let interact = ui.is_enabled() && ui.is_visible() && !f.app.exiting && bp.page() == active_page;
+    // The backend owns invalidation at the login boundary. A value in the
+    // matching public projection can be displayed, but is not a fresh retry
+    // receipt; an unchanged error doesn't prove the retry completed.
+    let cached = scope.projected(&f.app.state).cloned();
+    if interact && bp.profile.card_reads.initial(scope, cached.is_some()) {
         f.app.client.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
     }
-
-    let set = match f.app.state.card_sets.get(&(id, app, foil)).cloned() {
-        None if !online => {
-            heading(ui, f, &mut y, t!("Card collection"));
-            if back_empty(bp, ui, f, y, icons::PLUGS, offline_status_label(&f.app.state), t!("This page needs a connection to Steam.")) {
-                bp.back(f.now);
-            }
-            return y - top + 340.0 * s;
-        }
+    if let Some(result) = &cached {
+        bp.profile.card_reads.result_changed(scope, result);
+    }
+    let set = match cached {
         None => {
             heading(ui, f, &mut y, t!("Card collection"));
             let pt = skin_t.as_ref().unwrap_or(&f.t);
@@ -2402,11 +2507,39 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             return y - top + 32.0 * s;
         }
         Some(Err(e)) => {
-            let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            if back_empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("This card collection is hidden"), &body) {
+            let private = e == "private";
+            let retry_wait = bp.profile.card_reads.retry_wait(scope, &e, f.now);
+            let (icon, title, body) = if private {
+                (icons::LOCK_SIMPLE, t!("This card collection is hidden"), t!("Its owner has chosen to keep it private."))
+            } else {
+                let body = match retry_wait {
+                    Some(true) => t!("Retry requested. Waiting for Steam."),
+                    Some(false) => t!("No updated result from Steam yet."),
+                    None => e.as_str(),
+                };
+                (icons::PLUGS, t!("Couldn't load the card collection"), body)
+            };
+            heading(ui, f, &mut y, t!("Card collection"));
+            if back_empty(bp, ui, f, y, icon, title, body) {
                 bp.back(f.now);
+                return y - top + 430.0 * s;
             }
-            return y - top + 340.0 * s;
+            if retry_wait == Some(true) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            } else if !private && interact {
+                let retry_id = Id::unique(("bp-cards-retry", scope.owner, scope.epoch, key));
+                let (rect, hit) = profile_button(bp, ui, f, retry_id, pos2(left, y + 336.0 * s),
+                    150.0 * s, None, t!("Try again"), Kind::Primary);
+                bp.preferred = Some(retry_id);
+                if hit.activated && ui.clip_rect().contains_rect(rect) && bp.page() == active_page
+                    && matches!(scope.projected(&f.app.state), Some(Err(current)) if current == &e)
+                    && bp.profile.card_reads.retry(scope, &e, f.now)
+                {
+                    f.app.client.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
+                    ui.ctx().request_repaint();
+                }
+            }
+            return y - top + 430.0 * s;
         }
         Some(Ok(s)) => s,
     };
@@ -4036,6 +4169,71 @@ fn paint_profile_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w26_card_reads_throttle_exact_subject_app_foil_and_do_not_fetch_on_cache_hit() {
+        let mut book = CardReads::default();
+        let normal = CardReadScope { owner: 100, epoch: 5, key: (9, u32::MAX, false) };
+        let foil = CardReadScope { key: (9, u32::MAX, true), ..normal };
+        let other_app = CardReadScope { key: (9, 21, false), ..normal };
+        let other_subject = CardReadScope { key: (13, u32::MAX, false), ..normal };
+        assert!(!book.initial(normal, false));
+        book.bind(Some(normal.binding()));
+        assert!(!book.initial(normal, true));
+        assert!(book.initial(normal, false));
+        assert!(!book.initial(normal, false));
+        assert!(book.initial(foil, false));
+        assert!(book.initial(other_app, false));
+        assert!(book.initial(other_subject, false));
+        assert!(!book.initial(CardReadScope { owner: 101, ..normal }, false));
+        assert!(!book.initial(CardReadScope { epoch: 6, ..normal }, false));
+    }
+
+    #[test]
+    fn w26_card_projection_does_not_display_wrong_foil_or_a_retired_viewer() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture-owner".into();
+        state.steam_id = 100;
+        state.link = client::Link::Online;
+        state.launch_epoch = 5;
+        let normal = (100, 12, false);
+        let scope = CardReadScope::current(&state, normal).unwrap();
+        state.card_sets.insert((100, 12, true), Ok(model::CardSet { title: "foil".into(), ..Default::default() }));
+        assert!(scope.projected(&state).is_none());
+        state.card_sets.insert(normal, Ok(model::CardSet { title: "normal".into(), ..Default::default() }));
+        assert!(matches!(scope.projected(&state), Some(Ok(set)) if set.title == "normal"));
+        state.link = client::Link::Offline;
+        assert!(scope.projected(&state).is_none());
+        state.link = client::Link::Online;
+        state.launch_epoch = 6;
+        assert!(scope.projected(&state).is_none());
+        state.launch_epoch = 5;
+        state.steam_id = 101;
+        assert!(scope.projected(&state).is_none());
+    }
+
+    #[test]
+    fn w26_card_reads_offline_retirement_and_unchanged_failure_do_not_confirm_retry() {
+        let mut book = CardReads::default();
+        let scope = CardReadScope { owner: 100, epoch: 5, key: (100, 12, false) };
+        book.bind(Some(scope.binding()));
+        assert!(book.initial(scope, false));
+        book.bind(None);
+        assert!(!book.initial(scope, false));
+        assert!(!book.retry(scope, "transient", 10.0));
+        book.bind(Some(scope.binding()));
+        assert!(book.initial(scope, false));
+        assert!(book.retry(scope, "transient", 10.0));
+        assert!(!book.retry(scope, "transient", 10.0));
+        book.result_changed(scope, &Err("transient".into()));
+        assert_eq!(book.retry_wait(scope, "transient", 11.0), Some(true));
+        assert_eq!(book.retry_wait(scope, "transient", 23.0), Some(false));
+        assert!(book.retry(scope, "transient", 23.0));
+        book.result_changed(scope, &Ok(Default::default()));
+        assert_eq!(book.retry_wait(scope, "transient", 24.0), None);
+        assert!(!book.retry(scope, "private", 25.0));
+    }
 
     #[test]
     fn controller_profile_header_grid_round_trip_has_semantic_egui_focus() {

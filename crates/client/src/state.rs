@@ -109,8 +109,12 @@ pub struct State {
     /// The store's personal picks for this account (after sign-in).
     pub store_recs: Option<model::StoreRecommendations>,
     pub groups: HashMap<SteamId, Result<Vec<model::UserGroup>, String>>,
-    /// Card collections by (profile, game, foil).
+    /// Card collections by (profile, game, foil), for the current viewer.
     pub card_sets: HashMap<(SteamId, AppId, bool), Result<model::CardSet, String>>,
+    /// Active card read authority, zero during a login or transport transition.
+    /// Separate from launch_epoch because LoggedIn precedes the new epoch.
+    #[doc(hidden)]
+    pub card_set_epoch: u64,
     pub notifications: Option<model::Notifications>,
     pub notification_access: Option<std::sync::Weak<()>>,
     #[doc(hidden)] pub notification_refresh: u64,
@@ -670,6 +674,16 @@ impl State {
     }
 
     pub fn apply(&mut self, e: &Event) {
+        // A same-account authentication invalidates its old reads immediately,
+        // even before the actor publishes the new numeric LaunchEpoch. A
+        // transport coming back Online alone does not re-arm the old epoch.
+        if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
+            || matches!(e, Event::Link(link) if *link != crate::Link::Online)
+        {
+            self.card_set_epoch = 0;
+            self.card_sets.clear();
+        }
         if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginCancelled | Event::LoginFailed(_))
             || matches!(e, Event::Link(link) if *link != crate::Link::Online)
@@ -915,7 +929,20 @@ impl State {
                 self.groups.insert(*steam_id, result.clone());
             }
             Event::CardSet { steam_id, app_id, foil, result } => {
-                self.card_sets.insert((*steam_id, *app_id, *foil), result.clone());
+                // The unstamped path is a local demo fixture, never an
+                // authenticated network read or a fallback for a stale reply.
+                if self.phase == Phase::LoggedIn && self.account == "demo"
+                    && self.steam_id != 0 && *steam_id != 0 && *app_id != 0 {
+                    self.card_sets.insert((*steam_id, *app_id, *foil), result.clone());
+                }
+            }
+            Event::CardSetSnapshot { viewer, login_epoch, steam_id, app_id, foil, result } => {
+                if self.phase == Phase::LoggedIn && self.online() && self.account != "demo"
+                    && *viewer != 0 && *viewer == self.steam_id
+                    && *login_epoch != 0 && *login_epoch == self.launch_epoch
+                    && *login_epoch == self.card_set_epoch && *steam_id != 0 && *app_id != 0 {
+                    self.card_sets.insert((*steam_id, *app_id, *foil), result.clone());
+                }
             }
             Event::CommentPosted { .. } => {}
             Event::ServerInfo { addr, result } => {
@@ -1517,6 +1544,10 @@ impl State {
             Event::LaunchEpoch { owner, epoch } => {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
                     self.launch_epoch = *epoch;
+                    self.card_sets.clear();
+                    self.card_set_epoch = if *owner != 0 && self.online() && self.account != "demo" {
+                        *epoch
+                    } else { 0 };
                     self.retire_cloud_choice_views();
                     self.family = None;
                     self.family_running = None;
@@ -2645,6 +2676,145 @@ mod direct_arrival_tests {
         }
         assert_eq!(s.chats.get(&12).unwrap().len(), 2);
         assert_eq!(s.unread.get(&12), Some(&2));
+    }
+}
+
+#[cfg(test)]
+mod w26_card_set_scope_tests {
+    use super::*;
+
+    fn login(state: &mut State, viewer: SteamId, epoch: u64) {
+        state.apply(&Event::LoggedIn { steam_id: viewer, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: viewer, epoch });
+        assert_eq!(state.card_set_epoch, epoch);
+    }
+
+    fn cards(title: &str) -> model::CardSet {
+        model::CardSet {
+            title: title.into(), drops: "synthetic drop detail".into(),
+            badge: Some(model::CardBadge { name: "fixture badge".into(), ..Default::default() }),
+            cards: vec![model::Card { name: "fixture card".into(), count: 2, ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
+    fn snapshot(viewer: SteamId, epoch: u64, subject: SteamId, app: AppId, foil: bool,
+                result: Result<model::CardSet, String>) -> Event {
+        Event::CardSetSnapshot { viewer, login_epoch: epoch, steam_id: subject,
+            app_id: app, foil, result }
+    }
+
+    #[test]
+    fn w26_cardset_same_account_relogin_retires_results_even_before_epoch_arrives() {
+        let mut state = State::default();
+        login(&mut state, 7, 11);
+        state.apply(&snapshot(7, 11, 7, 42, false, Ok(cards("self"))));
+        state.apply(&snapshot(7, 11, 8, 42, false, Ok(cards("other"))));
+        state.apply(&snapshot(7, 11, 8, 42, true, Ok(cards("foil"))));
+        state.apply(&snapshot(7, 11, 8, 43, false, Ok(cards("different app"))));
+        assert_eq!(state.card_sets.len(), 4);
+        // A duplicate/foreign lifecycle receipt is not a new login.
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 12 });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        assert_eq!(state.card_set_epoch, 11);
+        assert_eq!(state.card_sets.get(&(8, 42, true)), Some(&Ok(cards("foil"))));
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        assert_eq!(state.launch_epoch, 11);
+        assert_eq!(state.card_set_epoch, 0);
+        assert!(state.card_sets.is_empty());
+        state.apply(&snapshot(7, 11, 8, 42, true, Ok(cards("late gap"))));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        state.apply(&snapshot(7, 11, 7, 42, false, Err("stale denial".into())));
+        assert!(state.card_sets.is_empty());
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 12 });
+        state.apply(&snapshot(7, 11, 7, 42, false, Ok(cards("predecessor"))));
+        state.apply(&snapshot(8, 12, 7, 42, false, Ok(cards("foreign viewer"))));
+        assert!(state.card_sets.is_empty());
+        state.apply(&snapshot(7, 12, 7, 42, false, Ok(cards("current retry"))));
+        state.apply(&snapshot(7, 11, 7, 42, false, Err("late old error".into())));
+        assert_eq!(state.card_sets.get(&(7, 42, false)), Some(&Ok(cards("current retry"))));
+    }
+
+    #[test]
+    fn w26_cardset_viewer_switch_and_current_denial_retry_keep_subject_partitions() {
+        let mut state = State::default();
+        login(&mut state, 7, 21);
+        state.apply(&snapshot(7, 21, 8, 42, false, Ok(cards("old viewer"))));
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "fixture2".into() });
+        state.apply(&snapshot(7, 21, 8, 42, false, Ok(cards("late self-to-other"))));
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 22 });
+        state.apply(&snapshot(7, 21, 8, 42, false, Err("old error".into())));
+        assert!(state.card_sets.is_empty());
+        state.apply(&snapshot(8, 22, 8, 42, false, Err("private".into())));
+        assert_eq!(state.card_sets.get(&(8, 42, false)), Some(&Err("private".into())));
+        state.apply(&snapshot(8, 22, 8, 42, false, Ok(cards("current own"))));
+        state.apply(&snapshot(8, 22, 7, 42, false, Ok(cards("current other"))));
+        state.apply(&snapshot(8, 22, 8, 42, true, Ok(cards("current foil"))));
+        state.apply(&snapshot(8, 22, 8, 43, false, Err("another app".into())));
+        for (viewer, epoch, subject, app) in [(0,22,8,42),(8,0,8,42),(8,22,0,42),(8,22,8,0)] {
+            state.apply(&snapshot(viewer, epoch, subject, app, false, Err("invalid".into())));
+        }
+        assert_eq!(state.card_sets.len(), 4);
+        assert_eq!(state.card_sets.get(&(8, 42, false)), Some(&Ok(cards("current own"))));
+        assert_eq!(state.card_sets.get(&(7, 42, false)), Some(&Ok(cards("current other"))));
+        assert_eq!(state.card_sets.get(&(8, 42, true)), Some(&Ok(cards("current foil"))));
+        assert_eq!(state.card_sets.get(&(8, 43, false)), Some(&Err("another app".into())));
+    }
+
+    #[test]
+    fn w26_cardset_transport_loss_and_login_epoch_only_restore_current_authority() {
+        let mut state = State::default();
+        login(&mut state, 7, 31);
+        state.apply(&snapshot(7, 31, 7, 42, false, Ok(cards("online"))));
+        state.apply(&Event::Link(crate::Link::Reconnecting { attempt: 1, retry_in: 0 }));
+        assert_eq!(state.card_set_epoch, 0);
+        assert!(state.card_sets.is_empty());
+        state.apply(&snapshot(7, 31, 7, 42, false, Ok(cards("late while offline"))));
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&snapshot(7, 31, 7, 42, false, Ok(cards("late before relogin"))));
+        assert!(state.card_sets.is_empty());
+        login(&mut state, 7, 32);
+        state.apply(&snapshot(7, 32, 7, 42, false, Ok(cards("fresh"))));
+        assert!(state.card_sets.contains_key(&(7, 42, false)));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 33 });
+        assert!(state.card_sets.is_empty());
+        state.apply(&snapshot(7, 32, 7, 42, false, Err("old receipt".into())));
+        assert!(state.card_sets.is_empty());
+        state.apply(&snapshot(7, 33, 7, 42, false, Ok(cards("new epoch"))));
+        state.apply(&Event::Connecting);
+        assert_eq!(state.card_set_epoch, 0);
+        assert!(state.card_sets.is_empty());
+        state.apply(&snapshot(7, 33, 7, 42, false, Ok(cards("late connecting"))));
+        assert!(state.card_sets.is_empty());
+        state.apply(&Event::LoggedOut { reason: "fixture logout".into() });
+        state.apply(&snapshot(7, 33, 7, 42, false, Ok(cards("late logout"))));
+        assert!(state.card_sets.is_empty());
+    }
+
+    #[test]
+    fn w26_cardset_legacy_fixture_only_demo_and_offline_start_does_not_arm() {
+        let mut state = State::default();
+        let fixture = Event::CardSet { steam_id: 7, app_id: 42, foil: false, result: Ok(cards("demo")) };
+        state.apply(&fixture);
+        assert!(state.card_sets.is_empty());
+        login(&mut state, 7, 41);
+        state.apply(&fixture);
+        assert!(state.card_sets.is_empty());
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "demo".into() });
+        state.apply(&fixture);
+        state.apply(&snapshot(7, 41, 7, 42, false, Ok(cards("not demo"))));
+        assert_eq!(state.card_sets.get(&(7, 42, false)), Some(&Ok(cards("demo"))));
+        state.apply(&Event::Link(crate::Link::Offline));
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 42 });
+        assert!(state.card_sets.is_empty());
+        assert_eq!(state.card_set_epoch, 0);
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&snapshot(7, 42, 7, 42, false, Ok(cards("offline generation"))));
+        assert!(state.card_sets.is_empty());
+        login(&mut state, 7, 43);
+        state.apply(&snapshot(7, 43, 7, 42, false, Ok(cards("fresh online"))));
+        assert_eq!(state.card_sets.get(&(7, 42, false)), Some(&Ok(cards("fresh online"))));
     }
 }
 

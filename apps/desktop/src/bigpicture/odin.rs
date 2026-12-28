@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::odin_sway::game_scaling;
 use client::perf_profile::{NativePerfContext, NativePerfFeedback, NativePerfPhase, NativePerfTicket, ScalingMode};
 mod bridge;
-use bridge::CaptureEpoch;
+use bridge::{Bridge, CaptureEpoch};
 use quick_access::chord_bridge::{ChordDebouncer, ChordTrigger};
 pub(crate) use bridge::guard;
 pub(crate) mod controller_target;
@@ -147,6 +147,97 @@ fn should_apply_game_virtual_target(
     baseline: controller_target::ArmadaControllerTarget,
 ) -> bool {
     desired != baseline
+}
+
+// Scope comes from the current actual Library launch list, never profile/AppID.
+// A private or ambiguous root cannot request this cancel-only proof.
+fn current_shortcut_battery_scope(app: &mut SteamApp) -> Option<odin_layer::ShortcutBatteryScope> {
+    let Playback::Shortcut { serial, .. } = app.bigpicture.playback else { return None; };
+    let owner = app.state.steam_id;
+    let login = app.state.launch_epoch;
+    let (account_generation, _) = app.qam_identity_epochs();
+    if app.demo || app.exiting || !app.bigpicture.active || !app.state.online()
+        || app.state.phase != client::state::Phase::LoggedIn || app.login.cancelling || app.login.signing_in.is_some()
+        || app.state.playing.is_some() || app.state.launching.is_some()
+        || app.bigpicture.shortcut_snapshot_owner != Some(owner)
+        || owner == 0 || login == 0 || account_generation == 0 || serial == 0
+        || app.bigpicture.odin.paused || app.bigpicture.osk_open() || app.bigpicture.pin_modal_open()
+        || app.bigpicture.is_lock_screen_active() || app.recording_private_surface()
+        || app.resume.as_ref().is_some_and(|m| m.has_pending())
+    { return None; }
+    let running = super::screens::with_library(app, &mut vec![], |library, _| library.running_shortcuts())?;
+    let [one] = running.as_slice() else { return None; };
+    if one.launch_id != serial || one.pid <= 1 { return None; }
+    let birth = crate::odin_sway::text_target::shortcut_battery_birth(one.pid)?;
+    let scope = odin_layer::ShortcutBatteryScope {
+        owner, login, account_generation, serial, pid: one.pid, birth,
+    };
+    scope.valid().then_some(scope)
+}
+
+fn shortcut_battery_binding_matches(scope: Option<odin_layer::ShortcutBatteryScope>,
+    expected: odin_layer::ShortcutBatteryScope, input: u64, expected_input: u64,
+    original_capture: bool, current_capture: bool) -> bool {
+    scope == Some(expected) && input != 0 && input == expected_input
+        && original_capture && current_capture
+}
+
+struct ShortcutBatteryVisit {
+    ticket: odin_layer::ShortcutBatteryTicket,
+    capture: CaptureEpoch,
+    pending_secs: Option<u8>,
+}
+
+impl ShortcutBatteryVisit {
+    // Bridge capture has exactly one live Arc per guard: TAKING/RELEASED/
+    // INVALIDATED revoke the preceding Arc, and socket exit revokes it too.
+    // Keep the original clone; a replacement live epoch cannot resurrect it.
+    fn current(&self, scope: Option<odin_layer::ShortcutBatteryScope>, input: u64,
+        bridge: Option<&Bridge>, current_capture: Option<&CaptureEpoch>) -> bool {
+        shortcut_battery_binding_matches(scope, self.ticket.scope, input, self.ticket.input,
+            bridge.is_some_and(|b| b.accepts_capture(&self.capture)),
+            bridge.is_some_and(|b| current_capture.is_some_and(|c| b.accepts_capture(c))))
+    }
+
+    fn request(&mut self, host: &mut Host, secs: u8, now: Instant) -> bool {
+        let pending = self.ticket.pending(now);
+        if !host.check_shortcut_battery(&self.ticket, now) { return false; }
+        if !pending { self.pending_secs = Some(secs); }
+        true
+    }
+
+    fn confirmed(&mut self, secs: Option<u8>, now: Instant) -> bool {
+        if self.pending_secs.is_some_and(|old| secs.is_none_or(|new| new > old)) {
+            self.ticket.revoke(); self.pending_secs = None; return false;
+        }
+        if self.ticket.take_verified(now) {
+            return self.pending_secs.take().is_some() && secs.is_some();
+        }
+        if !self.ticket.pending(now) { self.pending_secs = None; }
+        false
+    }
+}
+
+impl Drop for ShortcutBatteryVisit {
+    fn drop(&mut self) { self.ticket.revoke(); }
+}
+
+#[cfg(test)]
+#[test]
+fn w26_shortcut_battery_scope_never_accepts_a_replaced_launch_or_capture() {
+    use odin_layer::ShortcutBatteryScope as S;
+    let s = S { owner:1, login:2, account_generation:3, serial:4, pid:50, birth:6 };
+    let check = |observed, epoch, old, new| shortcut_battery_binding_matches(observed, s, epoch, 7, old, new);
+    assert!(check(Some(s), 7, true, true));
+    for changed in [S{owner:9,..s}, S{login:9,..s}, S{account_generation:9,..s},
+        S{serial:9,..s}, S{pid:90,..s}, S{birth:9,..s}] {
+        assert!(!check(Some(changed), 7, true, true));
+    }
+    // Mixed/no launch has no scope; a recapture does not repair the original Arc.
+    assert!(!check(None, 7, true, true));
+    assert!(!check(Some(s), 8, true, true));
+    assert!(!check(Some(s), 7, false, true));
+    assert!(!check(Some(s), 7, true, false));
 }
 
 type KeyboardOwner = (model::SteamId, bool, u64);
@@ -837,6 +928,7 @@ struct Drawer {
     keyboard_focus: Option<bool>,
     navigation: Option<odin_layer::Navigation>,
     navigation_owner: Option<KeyboardOwner>,
+    shortcut_battery: Option<ShortcutBatteryVisit>,
     switched_window_revision: Option<u64>,
     // Fence text drafts to the same account *and* game launch, even on a
     // rapid restart with the same AppID and window title.
@@ -1006,6 +1098,7 @@ impl Drawer {
             clear_qam_configure_generation(&rt.ctx);
             nav_sound::clear_input_policy(&rt.ctx);
         }
+        self.shortcut_battery = None;
         self.sound_owner = None;
         self.keyboard_open_sound = false;
         self.input_epoch=0;
@@ -1328,6 +1421,7 @@ impl Drawer {
             bridge_owned,
             navigation: None,
             navigation_owner: None,
+            shortcut_battery: None,
             bridge_capture: None,
             replacement_capture: None,
             switched_window_revision: None,
@@ -1388,6 +1482,43 @@ impl Drawer {
             && self.navigation.as_ref().is_some_and(|ticket| {
                 ticket.live() && ticket.granted() && playing == Playback::Steam(ticket.game.1)
             })
+    }
+
+    fn reconcile_shortcut_battery(&mut self, scope: Option<odin_layer::ShortcutBatteryScope>, bridge: Option<&Bridge>) {
+        let eligible = !self.closing && self.bridge_owned && self.editor.is_none()
+            && self.navigation.is_none() && self.sheet.surface == PictureSurface::Drawer
+            && !self.sheet.osk_open() && !self.sheet.pin_modal_open() && !self.sheet.is_lock_screen_active();
+        if let Some(visit) = self.shortcut_battery.as_ref()
+            && (!eligible || !visit.current(scope, self.input_epoch, bridge, self.bridge_capture.as_ref()))
+        { self.shortcut_battery = None; }
+        if eligible && !self.submitted && self.shortcut_battery.is_none()
+            && let (Some(scope), Some(bridge), Some(capture)) = (scope, bridge, &self.bridge_capture)
+            && bridge.accepts_capture(capture)
+            && let Some(ticket) = odin_layer::ShortcutBatteryTicket::new(scope, self.input_epoch)
+        {
+            self.shortcut_battery = Some(ShortcutBatteryVisit {
+                ticket, capture: capture.clone(), pending_secs: None,
+            });
+        }
+    }
+
+    fn shortcut_battery_input_owner(&self, scope: Option<odin_layer::ShortcutBatteryScope>, bridge: Option<&Bridge>) -> bool {
+        self.mapped && !self.closing && self.bridge_owned && self.editor.is_none()
+            && self.navigation.is_none() && self.keyboard_focus == Some(true)
+            && self.sheet.surface == PictureSurface::Drawer
+            && !self.sheet.osk_open() && !self.sheet.pin_modal_open() && !self.sheet.is_lock_screen_active()
+            && self.shortcut_battery.as_ref().is_some_and(|visit| visit.ticket.ready()
+                && visit.current(scope, self.input_epoch, bridge, self.bridge_capture.as_ref()))
+    }
+
+    fn request_shortcut_battery(&mut self, scope: Option<odin_layer::ShortcutBatteryScope>,
+        bridge: Option<&Bridge>, secs: Option<u8>, main: &Context) -> bool {
+        if !self.shortcut_battery_input_owner(scope, bridge) { return false; }
+        let (Some(visit), Some(rt), Some(secs)) = (&mut self.shortcut_battery, &mut self.runtime, secs)
+            else { return false; };
+        let accepted = visit.request(&mut rt.host, secs, Instant::now());
+        if accepted { self.dirty = true; main.request_repaint_after(Duration::from_millis(600)); }
+        accepted
     }
 
     fn has_open_text_request(&self, key: &TextRequestKey) -> bool {
@@ -1551,6 +1682,8 @@ impl Drawer {
         probe: bool,
         notice_now: f64,
         game_levels: bool,
+        shortcut_scope: Option<odin_layer::ShortcutBatteryScope>,
+        bridge: Option<&Bridge>,
     ) -> bool {
         // An account change invalidates a game keyboard even while awaiting
         // EGL or a text commit. Ordinary menus retain their own focus.
@@ -1566,8 +1699,17 @@ impl Drawer {
         let was_mapped = self.mapped;
         if !self.receive(main, app) {
             self.qa_qam.clear();
+            self.shortcut_battery = None;
             return false;
         }
+        self.reconcile_shortcut_battery(shortcut_scope, bridge);
+        // Worker only attests the same window. The one existing app guard
+        // performs the action, after checking the current identity/capture again.
+        if self.shortcut_battery_input_owner(shortcut_scope, bridge)
+            && self.shortcut_battery.as_mut().is_some_and(|visit|
+                visit.confirmed(app.native_critical_battery_remaining(), Instant::now()))
+            && app.cancel_critical_battery_countdown()
+        { self.dirty = true; main.request_repaint(); }
         if self.closing {
             if let Some(deadline) = self.idle_close_deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1616,6 +1758,7 @@ impl Drawer {
         let corner = super::system::notif_rules::live_policy().corner;
         let critical = game_levels.then(|| app.native_critical_battery_remaining()).flatten();
         let battery_owner = critical.is_some() && self.native_battery_input_owner(owner, root.playback);
+        let shortcut_battery_owner = critical.is_some() && self.shortcut_battery_input_owner(shortcut_scope, bridge);
         let (notice_sig, notice_wait) = if self.editor.is_none() && self.sheet.surface != PictureSurface::Pages
             && app.overlay.ingame.is_none() {
             let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
@@ -1712,8 +1855,13 @@ impl Drawer {
             // Paint the level HUD only after the real active child below.
             // Only its visible, target-matching slider can replace it.
             let critical_rect = critical.and_then(|secs| {
-                let (cancel, rect) = SteamApp::paint_critical_battery_banner(ui.ctx(), &app.prefs.theme, secs, battery_owner);
-                if cancel && app.cancel_critical_battery_countdown() { ui.ctx().request_repaint(); }
+                let (cancel, rect) = SteamApp::paint_critical_battery_banner(ui.ctx(), &app.prefs.theme, secs,
+                    battery_owner || shortcut_battery_owner);
+                if cancel && battery_owner && app.cancel_critical_battery_countdown() { ui.ctx().request_repaint(); }
+                else if cancel && shortcut_battery_owner
+                    && let (Some(visit), Some(rt)) = (&mut self.shortcut_battery, &mut self.runtime)
+                    && visit.request(&mut rt.host, secs, Instant::now())
+                { main.request_repaint_after(Duration::from_millis(600)); }
                 rect
             });
             let qa_front = bp.active && bp.playback != Playback::Idle && self.keyboard_focus != Some(false);
@@ -2101,6 +2249,7 @@ impl Drawer {
         let submitted = self.runtime.as_mut().is_some_and(|rt| {
             rt.host.submit(odin_layer::Frame {
                 navigation: self.navigation.clone(),
+                shortcut_battery: self.shortcut_battery.as_ref().map(|v| v.ticket.clone()),
                 input_epoch:self.input_epoch,
                 managed_hud:None,
                 layout_size: [w, h],
@@ -2736,6 +2885,7 @@ impl ToastOverlay {
         let candidate_sequence = managed_draw.as_ref().map(|draw| draw.sequence);
         let submitted = self.host.submit(odin_layer::Frame {
             navigation: None,
+            shortcut_battery: None,
             input_epoch: self.input_epoch,
             managed_hud: managed_draw,
             layout_size: [w, h],
@@ -3288,8 +3438,13 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     // The root object is moved below. Snapshot real cover ownership before
     // temporarily replacing it with BigPicture::default for drawing.
+    // End the mutable layer borrow before the read-only app/library snapshots.
+    // A bare game frame never needs to poll the shortcut child.
+    let check_shortcut = game_levels && (state.drawer.is_some()
+        || buttons.iter().any(|(key, _, _)| overlay_trigger(*key).is_some()));
     let recording_visible = matches!(playing, Playback::Steam(app_id)
         if super::recording_uncovered(app, app_id, main_now));
+    let shortcut_scope = if check_shortcut { current_shortcut_battery_scope(app) } else { None };
     let mut bp = std::mem::take(&mut app.bigpicture);
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
@@ -3314,6 +3469,17 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch))
             })
         {
+            continue;
+        }
+        if from_bridge && matches!(key, Press::A | Press::B) && game_levels
+            && let Some(bridge) = layer.controller.as_ref()
+            && capture.as_ref().is_some_and(|epoch| bridge.accepts_capture(epoch))
+            && let Some(drawer) = layer.drawer.as_mut()
+            && drawer.request_shortcut_battery(shortcut_scope, Some(bridge), app.native_critical_battery_remaining(), main)
+        {
+            // The edge is consumed by a cancel-only proof request, not a
+            // successful cancellation. No generic input is enqueued.
+            bridge_instant_action = true;
             continue;
         }
         if from_bridge && matches!(key, Press::A | Press::B)
@@ -3512,7 +3678,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         // ticket only once on the first actual in-game menu submission.
         let missing_ticket = !probe && !drawer.submitted && !drawer.closing && drawer.editor.is_none()
             && drawer.navigation.is_none() && matches!(playing, Playback::Steam(id) if app.state.playing == Some(id));
-        let live = wait_for_capture || drawer.draw(main, &mut bp, app, &mut actions, probe, notice_now, game_levels);
+        let live = wait_for_capture || drawer.draw(main, &mut bp, app, &mut actions, probe, notice_now, game_levels,
+            shortcut_scope, layer.controller.as_ref());
         if missing_ticket && drawer.submitted {
             eprintln!("aurora-layer: native menu navigation unavailable reason=ticket");
         }
@@ -3976,6 +4143,43 @@ fn paint_ingame_toasts_refs(
     paint_ingame_toasts_scoped(ui, screen, toasts, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced);
 }
 
+#[derive(Clone, Copy)]
+struct NativeNoticeVisuals {
+    fill: egui::Color32,
+    border: egui::Color32,
+    title: egui::Color32,
+    body: egui::Color32,
+    accent: egui::Color32,
+    radius: egui::CornerRadius,
+}
+
+/// Native drawer and passive notification layer share the launcher toast
+/// palette (shell::ToastVisuals), not the desktop theme or generic HUD surface.
+/// Native cards use fixed logical metrics, so the canonical radius is 4
+/// logical pixels here; the existing viewport DPR and pose supply scaling.
+fn native_notice_visuals(t: &ui::Theme, steam: bool) -> NativeNoticeVisuals {
+    if steam {
+        use super::steam_skin::SpPalette;
+        NativeNoticeVisuals {
+            fill: SpPalette::GREYNEUTRAL_6,
+            border: SpPalette::GREYNEUTRAL_8,
+            title: SpPalette::HIGH_EMPHASIS,
+            body: SpPalette::GREYNEUTRAL_12,
+            accent: SpPalette::BLUE_8,
+            radius: egui::CornerRadius::same(4),
+        }
+    } else {
+        NativeNoticeVisuals {
+            fill: egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242),
+            border: t.border,
+            title: t.text,
+            body: t.text_dim,
+            accent: t.accent,
+            radius: t.corner(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_ingame_toasts_scoped(
     ui: &egui::Ui, screen: Rect, toasts: &[(&crate::app::Toast,u32)], t: &ui::Theme,
@@ -4008,7 +4212,7 @@ fn paint_ingame_toasts_scoped(
     let inner_w = (card_w - pad_left - pad_right).max(80.0);
     let title_font = ui::widgets::font_semibold(15.0);
     let body_font = ui::widgets::font(13.5);
-    let bg = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
+    let visuals = native_notice_visuals(t, steam);
     let from_top = matches!(corner, ToastCorner::TopRight | ToastCorner::TopLeft);
     let mut cursor_y = if from_top { lo } else { hi };
     let painter = ui.painter();
@@ -4017,10 +4221,10 @@ fn paint_ingame_toasts_scoped(
         let (title, body) = notice_copy(toast, hide_chat_previews);
         IngameNoticeLayout {
             title: std::array::from_fn(|n| bounded_ingame_notice_text(
-                painter, &title, title_font.clone(), t.text, inner_w, n + 1,
+                painter, &title, title_font.clone(), visuals.title, inner_w, n + 1,
             )),
             body: (!body.is_empty()).then(|| std::array::from_fn(|n| bounded_ingame_notice_text(
-                painter, &body, body_font.clone(), t.text_dim, inner_w, n + 1,
+                painter, &body, body_font.clone(), visuals.body, inner_w, n + 1,
             ))),
         }
     }).collect();
@@ -4054,27 +4258,27 @@ fn paint_ingame_toasts_scoped(
             egui::pos2(right_x, bottom_y),
         ).translate(egui::vec2(dx, 0.0));
         if !card_rect.intersect(clip).is_positive() { continue; }
-        p.rect_filled(card_rect, t.corner(), bg);
+        p.rect_filled(card_rect, visuals.radius, visuals.fill);
         p.rect_stroke(
             card_rect,
-            t.corner(),
-            egui::Stroke::new(1.0, t.border),
+            visuals.radius,
+            egui::Stroke::new(1.0, visuals.border),
             egui::StrokeKind::Inside,
         );
         let bar_rect = Rect::from_min_max(
             egui::pos2(card_rect.left() + 9.0, card_rect.top() + 10.0),
             egui::pos2(card_rect.left() + 12.0, card_rect.bottom() - 10.0),
         );
-        p.rect_filled(bar_rect, egui::CornerRadius::same(2), t.accent);
+        p.rect_filled(bar_rect, egui::CornerRadius::same(2), visuals.accent);
         let title_pos = egui::pos2(card_rect.left() + pad_left, card_rect.top() + pad_y);
         let title_h = title_galley.size().y;
         let text_clip = Rect::from_min_max(title_pos,
             egui::pos2(card_rect.right() - pad_right, card_rect.bottom() - pad_y));
         let text_painter = p.with_clip_rect(text_clip);
-        text_painter.galley(title_pos, title_galley.clone(), t.text);
+        text_painter.galley(title_pos, title_galley.clone(), visuals.title);
         if let Some(body_galley) = body_galley {
             let body_pos = egui::pos2(card_rect.left() + pad_left, title_pos.y + title_h + 4.0);
-            text_painter.galley(body_pos, body_galley.clone(), t.text_dim);
+            text_painter.galley(body_pos, body_galley.clone(), visuals.body);
         }
     }
 }
@@ -4099,7 +4303,7 @@ mod tests {
             paint_ingame_toasts(ui, screen, &toasts, &t, false, 95.0, ToastCorner::TopLeft, 7.0, None, false);
         });
         output.textures_delta.clear();
-        let fill = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
+        let fill = native_notice_visuals(&t, menu::is_steam_skin(&ctx)).fill;
         let cards: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
             _ => None,
@@ -4131,7 +4335,7 @@ mod tests {
                 paint_ingame_toasts_refs(ui, screen, &[(&toast, 500), (&toast, 500)], &theme, true, 0.0, corner, Some(hud), false);
             });
             out.textures_delta.clear();
-            let bg = egui::Color32::from_rgba_unmultiplied(theme.raised.r(), theme.raised.g(), theme.raised.b(), 242);
+            let bg = native_notice_visuals(&theme, menu::is_steam_skin(&ctx)).fill;
             let cards: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.fill == bg => Some(r.rect), _ => None
             }).collect();
@@ -4149,7 +4353,6 @@ mod tests {
         let screen = Rect::from_min_size(egui::pos2(30.0, 40.0), egui::vec2(460.0, 365.0));
         let hud = Rect::from_min_size(egui::pos2(48.0, 58.0), egui::vec2(425.0, 29.0));
         let dock = Rect::from_min_max(egui::pos2(30.0, 345.0), screen.max);
-        let fill = egui::Color32::from_rgba_unmultiplied(theme.raised.r(), theme.raised.g(), theme.raised.b(), 242);
         let tall = Toast::feedback_for_test(
             format!("Source: {}", "verylongunbrokenword".repeat(200)),
             "\n".repeat(80) + &"正文正文正文".repeat(100), 10.0,
@@ -4180,6 +4383,7 @@ mod tests {
                 let out = out.unwrap();
                 let countdown = countdown.expect("synthetic countdown already painted");
                 assert_eq!(out.pixels_per_point, scale);
+                let fill = native_notice_visuals(&theme, menu::is_steam_skin(&ctx)).fill;
                 let cards: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
                     _ => None,
@@ -4204,6 +4408,46 @@ mod tests {
                 assert_eq!(titles[1].galley.job.text, "Short A");
                 assert_eq!(titles[2].galley.job.text, "Short B");
                 assert!(!titles[1].galley.elided && !titles[2].galley.elided);
+            }
+        }
+    }
+
+    #[test]
+    fn w26_native_notice_steam_palette_and_rounding_ignore_base_theme_in_shapes_and_mesh() {
+        use super::super::{steam_skin::SpPalette, system::notif_rules::ToastCorner};
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 420.0));
+        let toast = crate::app::Toast::feedback_for_test("Fixture title", "Fixture body", 10.0);
+        for theme in [ui::Theme::default(), ui::Theme::daylight()] {
+            for steam in [true, false] {
+                let ctx = Context::default();
+                ui::install_fonts(&ctx);
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    paint_ingame_toasts_scoped(ui, screen, &[(&toast, 500)], &theme,
+                        false, 0.0, ToastCorner::TopLeft, None, None, steam, true);
+                });
+                let (fill, border, title, body, accent, radius) = if steam {
+                    (SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_8,
+                     SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_12, SpPalette::BLUE_8,
+                     egui::CornerRadius::same(4))
+                } else {
+                    (egui::Color32::from_rgba_unmultiplied(theme.raised.r(), theme.raised.g(), theme.raised.b(), 242),
+                     theme.border, theme.text, theme.text_dim, theme.accent, theme.corner())
+                };
+                let cards: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == fill && r.rect.width() > 100.0 => Some(r),
+                    _ => None,
+                }).collect();
+                assert_eq!(cards.len(), 1);
+                assert_eq!(cards[0].corner_radius, radius);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.stroke.color == border && r.rect.width() > 100.0 && r.corner_radius == radius)));
+                let mesh = ctx.tessellate(out.shapes, out.pixels_per_point);
+                for color in [fill, border, title, body, accent] {
+                    assert!(mesh.iter().any(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(m) => m.vertices.iter().any(|v| v.color == color),
+                        _ => false,
+                    }), "missing native notice mesh color {color:?}, steam={steam}");
+                }
             }
         }
     }
@@ -4609,6 +4853,7 @@ mod tests {
             bridge_owned: false,
             navigation: None,
             navigation_owner: None,
+            shortcut_battery: None,
             bridge_capture: None,
             replacement_capture: None,
             switched_window_revision: None,
