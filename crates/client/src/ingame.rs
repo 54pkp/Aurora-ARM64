@@ -28,11 +28,304 @@ use wire::{FromGame, ToGame};
 const MAX_RELIABLE_QUEUE: usize = 64;
 const MAX_OUTBOUND_BYTES: usize = 64 * 1024 * 1024;
 
+
+const PUBLIC_SHOT_RGB_CAP: usize = 3840 * 2160 * 3;
+const PUBLIC_SHOT_MAX_PACKETS: usize = 1024;
+const PUBLIC_SHOT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const PUBLIC_SHOT_CAPABILITY_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PublicShotTicket {
+    connection: u64,
+    chain: u64,
+    request: u64,
+}
+
+struct PendingPublicShot {
+    ticket: PublicShotTicket,
+    expires: std::time::Instant,
+    dispatched: bool,
+    expected: Option<usize>,
+    received: usize,
+    packets: Vec<FromGame>,
+    complete: bool,
+}
+
+/// Separate from ordinary screenshots/frames; no partial stream ever reaches
+/// the app. The immutable ticket belongs to just this verified connection.
+#[derive(Default)]
+struct PublicShotState {
+    connection: u64,
+    chain: u64,
+    last_request: u64,
+    offer_at: Option<std::time::Instant>,
+    offer_had_lane: bool,
+    ready_at: Option<std::time::Instant>,
+    ready_pending: bool,
+    pending: Option<PendingPublicShot>,
+}
+
+impl PublicShotState {
+    fn revoke(&mut self) {
+        self.offer_at = None;
+        self.offer_had_lane = false;
+        self.ready_at = None;
+        self.ready_pending = false;
+        self.pending = None;
+        // Keep the per-chain high-water marks until a newer authenticated
+        // chain/connection arrives; a late replay cannot reissue its ticket.
+    }
+
+    fn expire(&mut self, allowed: bool, generation: u64, now: std::time::Instant) {
+        if !allowed || generation == 0 || self.connection != generation
+            || self.offer_at.is_some_and(|at| now.saturating_duration_since(at) >= PUBLIC_SHOT_CAPABILITY_TTL)
+        {
+            self.revoke();
+            return;
+        }
+        if self.ready_at.is_some_and(|at| now.saturating_duration_since(at) >= PUBLIC_SHOT_CAPABILITY_TTL) {
+            self.ready_at = None;
+            self.ready_pending = false;
+            self.pending = None;
+        }
+        if self.pending.as_ref().is_some_and(|p| now >= p.expires) {
+            self.pending = None;
+        }
+    }
+
+    fn observe_offer(&mut self, allowed: bool, generation: u64, connection: u64,
+        chain: u64, any_lane: bool, now: std::time::Instant)
+    {
+        self.expire(allowed, generation, now);
+        if !allowed || connection == 0 || connection != generation || chain == 0 {
+            return;
+        }
+        if self.connection != connection {
+            *self = Self { connection, ..Self::default() };
+        }
+        if chain < self.chain { return; }
+        if chain > self.chain {
+            self.revoke();
+            self.chain = chain;
+            self.last_request = 0;
+        } else if self.offer_had_lane && !any_lane {
+            // The existing renderer may publish a final all-false offer for
+            // an ended chain; require fresh explicit public capability again.
+            self.revoke();
+        }
+        self.offer_at = Some(now);
+        self.offer_had_lane = any_lane;
+    }
+
+    fn ready(&self, generation: u64, connection: u64, chain: u64) -> bool {
+        generation != 0 && generation == connection && connection == self.connection
+            && chain != 0 && chain == self.chain && self.offer_at.is_some() && self.ready_at.is_some()
+    }
+
+    fn begin(&mut self, ticket: PublicShotTicket, generation: u64, now: std::time::Instant) -> bool {
+        if !self.ready(generation, ticket.connection, ticket.chain)
+            || ticket.request == 0 || ticket.request <= self.last_request || self.pending.is_some()
+        { return false; }
+        self.last_request = ticket.request;
+        self.pending = Some(PendingPublicShot {
+            ticket, expires: now + PUBLIC_SHOT_TTL, dispatched: false,
+            expected: None, received: 0, packets: Vec::new(), complete: false,
+        });
+        true
+    }
+
+    fn dispatch(&mut self, ticket: PublicShotTicket) -> bool {
+        let Some(p) = self.pending.as_mut() else { return false };
+        if p.ticket != ticket || p.dispatched || p.complete { return false; }
+        p.dispatched = true;
+        true
+    }
+
+    fn cancel(&mut self, ticket: PublicShotTicket) -> bool {
+        if self.pending.as_ref().is_some_and(|p| p.ticket == ticket) {
+            self.pending = None;
+            true
+        } else { false }
+    }
+
+    fn receive(&mut self, generation: u64, body_len: usize, m: FromGame, now: std::time::Instant) -> bool {
+        // Framing prefix included: even a full RGB chunk is under 64 KiB.
+        let fits = body_len != 0 && body_len.checked_add(4).is_some_and(|n| n < MAX_FROM_GAME_BYTES);
+        if let FromGame::PublicShotReady { connection, chain } = &m {
+            if !fits || *connection != generation || generation == 0 || self.connection != *connection
+                || *chain == 0 || self.chain != *chain || self.offer_at.is_none()
+            { return false; }
+            let first = self.ready_at.is_none();
+            self.ready_at = Some(now);
+            self.ready_pending |= first;
+            return first;
+        }
+        let ticket = match &m {
+            FromGame::PublicShotStart { connection, chain, request, .. }
+            | FromGame::PublicShotChunk { connection, chain, request, .. }
+            | FromGame::PublicShotEnd { connection, chain, request, .. } =>
+                PublicShotTicket { connection: *connection, chain: *chain, request: *request },
+            _ => return false,
+        };
+        if !self.ready(generation, ticket.connection, ticket.chain) { return false; }
+        let Some(p) = self.pending.as_mut() else { return false };
+        if p.ticket != ticket || !p.dispatched || p.complete { return false; }
+        let valid = fits && p.packets.len() < PUBLIC_SHOT_MAX_PACKETS && match &m {
+            FromGame::PublicShotStart { width, height, .. } => {
+                if p.expected.is_some() || *width == 0 || *height == 0 || *width > 3840 || *height > 2160 {
+                    false
+                } else {
+                    let expected = (*width as usize).checked_mul(*height as usize).and_then(|n| n.checked_mul(3));
+                    p.expected = expected.filter(|n| *n <= PUBLIC_SHOT_RGB_CAP);
+                    p.expected.is_some()
+                }
+            }
+            FromGame::PublicShotChunk { offset, bytes, .. } => {
+                if bytes.is_empty() || *offset as usize != p.received {
+                    false
+                } else if let Some(end) = p.received.checked_add(bytes.len()).filter(|end| p.expected.is_some_and(|total| *end <= total)) {
+                    p.received = end;
+                    true
+                } else { false }
+            }
+            FromGame::PublicShotEnd { ok, .. } => {
+                if !*ok {
+                    // An actual failure receipt carries no partial private
+                    // pixels and may arrive before Start.
+                    p.packets.clear();
+                    p.complete = true;
+                    true
+                } else if p.expected == Some(p.received) {
+                    p.complete = true;
+                    true
+                } else { false }
+            }
+            _ => false,
+        };
+        if !valid {
+            // A malformed matching stream is never repaired or made into a
+            // legacy receipt. Preserve the ticket high-water mark.
+            self.pending = None;
+            return false;
+        }
+        p.packets.push(m);
+        p.complete
+    }
+
+    fn take_packets(&mut self, generation: u64) -> Vec<FromGame> {
+        if !self.ready(generation, self.connection, self.chain) { return Vec::new(); }
+        let mut packets = Vec::new();
+        if std::mem::take(&mut self.ready_pending) {
+            packets.push(FromGame::PublicShotReady { connection: self.connection, chain: self.chain });
+        }
+        if self.pending.as_ref().is_some_and(|p| p.complete) {
+            if let Some(mut p) = self.pending.take() {
+                packets.append(&mut p.packets);
+            }
+        }
+        packets
+    }
+
+    fn deadline(&self) -> Option<std::time::Instant> {
+        [self.offer_at.map(|v| v + PUBLIC_SHOT_CAPABILITY_TTL),
+            self.ready_at.map(|v| v + PUBLIC_SHOT_CAPABILITY_TTL),
+            self.pending.as_ref().map(|p| p.expires)].into_iter().flatten().min()
+    }
+}
+
+struct QueuedOverlay {
+    body: Vec<u8>,
+    public: Option<PublicShotTicket>,
+}
+
+/// Transport defends the separate public-only frame format: every used
+/// texture must be self-contained, complete and unambiguous. Rendering still
+/// has to prove a real draw on the authorized game image.
+fn valid_public_shot_frame(m: &ToGame) -> bool {
+    let ToGame::PublicShotFrame { pixels_per_point, cursor, set, free, meshes, .. } = m else { return false };
+    if !pixels_per_point.is_finite() || *pixels_per_point <= 0.0 || *cursor > wire::cursor::NOT_ALLOWED
+        || set.is_empty() || meshes.is_empty()
+    { return false; }
+    let mut ids = std::collections::HashSet::new();
+    let mut nontransparent = std::collections::HashSet::new();
+    let mut used = std::collections::HashSet::new();
+    let mut freed = std::collections::HashSet::new();
+    // Bound encoding before allocation, with conservative per-item headers.
+    let Some(mut total) = free.len().checked_mul(8).and_then(|n| n.checked_add(64)) else { return false };
+    for t in set {
+        let expected = (t.size[0] as usize).checked_mul(t.size[1] as usize).and_then(|n| n.checked_mul(4));
+        if t.pos.is_some() || t.size[0] == 0 || t.size[1] == 0 || expected != Some(t.rgba.len()) || !ids.insert(t.id) {
+            return false;
+        }
+        let Some(n) = total.checked_add(t.rgba.len()).and_then(|n| n.checked_add(32)).filter(|n| *n <= MAX_OUTBOUND_BYTES) else { return false };
+        total = n;
+        if t.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0) { nontransparent.insert(t.id); }
+    }
+    let mut drawable = false;
+    for mesh in meshes {
+        if !ids.contains(&mesh.texture) || mesh.vertices.is_empty() || mesh.vertices.len() % wire::VERTEX_SIZE != 0
+            || mesh.indices.is_empty() || mesh.indices.len() % 3 != 0
+            || !mesh.clip.iter().all(|v| v.is_finite()) || mesh.clip[0] >= mesh.clip[2] || mesh.clip[1] >= mesh.clip[3]
+        { return false; }
+        used.insert(mesh.texture);
+        let Some(n) = mesh.indices.len().checked_mul(4).and_then(|n| n.checked_add(mesh.vertices.len()))
+            .and_then(|n| n.checked_add(32)).and_then(|n| total.checked_add(n)).filter(|n| *n <= MAX_OUTBOUND_BYTES)
+        else { return false };
+        total = n;
+        let count = mesh.vertices.len() / wire::VERTEX_SIZE;
+        for vertex in mesh.vertices.chunks_exact(wire::VERTEX_SIZE) {
+            if !vertex[..16].chunks_exact(4).all(|v| f32::from_le_bytes(v.try_into().unwrap()).is_finite()) {
+                return false;
+            }
+        }
+        if mesh.indices.iter().any(|i| *i as usize >= count) { return false; }
+        // A valid index list alone may still be an empty/degenerate HUD.
+        for tri in mesh.indices.chunks_exact(3) {
+            let vertices = [tri[0], tri[1], tri[2]].map(|i| {
+                let start = i as usize * wire::VERTEX_SIZE;
+                let v = &mesh.vertices[start..start + wire::VERTEX_SIZE];
+                (f32::from_le_bytes(v[..4].try_into().unwrap()) as f64,
+                 f32::from_le_bytes(v[4..8].try_into().unwrap()) as f64, v[19])
+            });
+            let [(x0,y0,a0),(x1,y1,a1),(x2,y2,a2)] = vertices;
+            let area = (x1-x0)*(y2-y0)-(y1-y0)*(x2-x0);
+            if nontransparent.contains(&mesh.texture) && area != 0.0 && (a0 != 0 || a1 != 0 || a2 != 0)
+                && x0.max(x1).max(x2) > mesh.clip[0] as f64 && x0.min(x1).min(x2) < mesh.clip[2] as f64
+                && y0.max(y1).max(y2) > mesh.clip[1] as f64 && y0.min(y1).min(y2) < mesh.clip[3] as f64
+            { drawable = true; }
+        }
+    }
+    drawable && free.iter().all(|id| ids.contains(id) && !used.contains(id) && freed.insert(*id))
+}
+
 struct OutboundState {
-    reliable: VecDeque<Vec<u8>>,
+    reliable: VecDeque<QueuedOverlay>,
     reliable_bytes: usize,
     latest_frame: Option<Vec<u8>>,
     closed: bool,
+    public_shot: PublicShotState,
+}
+
+impl OutboundState {
+    fn expire_public(&mut self, allowed: bool, generation: u64, now: std::time::Instant) {
+        self.public_shot.expire(allowed && !self.closed, generation, now);
+        self.purge_public_queue();
+    }
+
+    fn purge_public_queue(&mut self) {
+        let active = self.public_shot.pending.as_ref().map(|p| p.ticket);
+        self.reliable.retain(|m| m.public.is_none() || m.public == active);
+        self.reliable_bytes = self.reliable.iter().map(|m| m.body.len()).sum();
+    }
+
+    fn pop_outbound(&mut self) -> Option<QueuedOverlay> {
+        if let Some(msg) = self.reliable.pop_front() {
+            self.reliable_bytes = self.reliable_bytes.saturating_sub(msg.body.len());
+            Some(msg)
+        } else {
+            self.latest_frame.take().map(|body| QueuedOverlay { body, public: None })
+        }
+    }
 }
 
 struct Outbound {
@@ -44,6 +337,7 @@ struct Outbound {
     state: Mutex<OutboundState>,
     notify: tokio::sync::Notify,
     closed_notify: tokio::sync::Notify,
+    public_notify: tokio::sync::Notify,
 }
 
 impl Outbound {
@@ -57,9 +351,11 @@ impl Outbound {
                 reliable_bytes: 0,
                 latest_frame: None,
                 closed: false,
+                public_shot: PublicShotState::default(),
             }),
             notify: tokio::sync::Notify::new(),
             closed_notify: tokio::sync::Notify::new(),
+            public_notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -76,6 +372,7 @@ impl Outbound {
 
     fn push_reliable(&self, body: Vec<u8>, supersedes_frame: bool) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.expire_public(parent_screenshot_allowed(), self.generation(), std::time::Instant::now());
         if s.closed {
             return false;
         }
@@ -90,16 +387,18 @@ impl Outbound {
             s.reliable.clear();
             s.reliable_bytes = 0;
             s.latest_frame = None;
+            s.public_shot.revoke();
             drop(s);
             self.notify.notify_waiters();
             self.closed_notify.notify_waiters();
+            self.public_notify.notify_one();
             return false;
         }
         if supersedes_frame {
             s.latest_frame = None;
         }
         s.reliable_bytes = next_bytes;
-        s.reliable.push_back(body);
+        s.reliable.push_back(QueuedOverlay { body, public: None });
         drop(s);
         self.notify.notify_one();
         true
@@ -111,9 +410,11 @@ impl Outbound {
         s.reliable.clear();
         s.reliable_bytes = 0;
         s.latest_frame = None;
+        s.public_shot.revoke();
         drop(s);
         self.notify.notify_waiters();
         self.closed_notify.notify_waiters();
+        self.public_notify.notify_one();
     }
 
     fn is_closed(&self) -> bool {
@@ -130,24 +431,123 @@ impl Outbound {
         }
     }
 
-    async fn recv(&self) -> Option<Vec<u8>> {
+    fn generation(&self) -> u64 {
+        self.render_generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn public_offer(&self, allowed: bool, connection: u64, chain: u64, any_lane: bool, now: std::time::Instant) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let allowed = allowed && !s.closed;
+        s.public_shot.observe_offer(allowed, self.generation(), connection, chain, any_lane, now);
+        s.purge_public_queue();
+        drop(s);
+        self.public_notify.notify_one();
+    }
+
+    fn revoke_public(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.public_shot.revoke();
+        s.purge_public_queue();
+        drop(s);
+        self.public_notify.notify_one();
+    }
+
+    fn push_public(&self, allowed: bool, ticket: PublicShotTicket, body: Vec<u8>, now: std::time::Instant) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.generation();
+        s.expire_public(allowed, g, now);
+        let next_bytes = s.reliable_bytes.saturating_add(body.len());
+        if s.closed || !allowed || body.is_empty() || next_bytes > MAX_OUTBOUND_BYTES
+            || s.reliable.len() >= MAX_RELIABLE_QUEUE || !s.public_shot.begin(ticket, g, now)
+        { return false; }
+        // Neither coalesce into nor supersede the ordinary frame/texture lane.
+        s.reliable_bytes = next_bytes;
+        s.reliable.push_back(QueuedOverlay { body, public: Some(ticket) });
+        drop(s);
+        self.notify.notify_one();
+        self.public_notify.notify_one();
+        true
+    }
+
+    fn begin_public_write(&self, allowed: bool, ticket: PublicShotTicket, now: std::time::Instant) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.expire_public(allowed, self.generation(), now);
+        s.public_shot.dispatch(ticket)
+    }
+
+    fn public_receive(&self, allowed: bool, body_len: usize, m: FromGame, now: std::time::Instant) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.generation();
+        s.expire_public(allowed, g, now);
+        let changed = s.public_shot.receive(g, body_len, m, now);
+        s.purge_public_queue();
+        drop(s);
+        self.public_notify.notify_one();
+        changed
+    }
+
+    fn public_ready(&self, allowed: bool, connection: u64, chain: u64, now: std::time::Instant) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.generation();
+        s.expire_public(allowed, g, now);
+        s.public_shot.ready(g, connection, chain)
+    }
+
+    fn take_public_packets(&self, allowed: bool, now: std::time::Instant) -> Vec<FromGame> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.generation();
+        s.expire_public(allowed, g, now);
+        s.public_shot.take_packets(g)
+    }
+
+    fn cancel_public(&self, ticket: PublicShotTicket) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cancelled = s.public_shot.cancel(ticket);
+        s.purge_public_queue();
+        drop(s);
+        self.public_notify.notify_one();
+        cancelled
+    }
+
+    /// Expire even when ordinary traffic stops. No lock across an await.
+    async fn expire_public_shots(&self) {
+        loop {
+            let changed = self.public_notify.notified();
+            let deadline = {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if s.closed { return; }
+                s.expire_public(parent_screenshot_allowed(), self.generation(), std::time::Instant::now());
+                s.public_shot.deadline()
+            };
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    _ = changed => {},
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {},
+                }
+            } else {
+                changed.await;
+            }
+        }
+    }
+
+    async fn recv_queued(&self) -> Option<QueuedOverlay> {
         loop {
             let notified = self.notify.notified();
             {
                 let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(body) = s.reliable.pop_front() {
-                    s.reliable_bytes = s.reliable_bytes.saturating_sub(body.len());
-                    return Some(body);
-                }
-                if let Some(body) = s.latest_frame.take() {
-                    return Some(body);
-                }
+                s.expire_public(parent_screenshot_allowed(), self.generation(), std::time::Instant::now());
+                if let Some(msg) = s.pop_outbound() { return Some(msg); }
                 if s.closed {
                     return None;
                 }
             }
             notified.await;
         }
+    }
+
+    #[cfg(test)]
+    async fn recv(&self) -> Option<Vec<u8>> {
+        self.recv_queued().await.map(|msg| msg.body)
     }
 }
 
@@ -199,12 +599,28 @@ impl Conn {
     /// Mesh-only frames coalesce into a single latest-frame slot so a stalled
     /// game never causes unbounded memory growth.
     pub fn send(&self, m: &ToGame) -> bool {
+        self.send_with_permission(parent_screenshot_allowed(), m)
+    }
+
+    fn send_with_permission(&self, allowed: bool, m: &ToGame) -> bool {
+        if !allowed { self.to_game.revoke_public(); }
         if self.is_closed() { return false }
+        if let ToGame::PublicShotFrame { connection, chain, request, .. } = m {
+            if !allowed || self.app_id == 0
+                || self.managed_layer_generation(self.pid) != Some(*connection)
+                || self.to_game.render_peer_birth.load(std::sync::atomic::Ordering::Acquire) == 0
+                || !valid_public_shot_frame(m)
+            { return false; }
+            let body = m.encode();
+            if self.managed_layer_generation(self.pid) != Some(*connection) { return false; }
+            return self.to_game.push_public(allowed, PublicShotTicket { connection: *connection, chain: *chain, request: *request },
+                body, std::time::Instant::now());
+        }
         if let ToGame::RenderRequest{ticket,..} = m {
             if self.managed_layer_generation(self.pid) != Some(ticket.connection_generation){return false;}
         }
         if matches!(m,ToGame::RenderChallenge{..}|ToGame::RenderWelcome(_)){return false;} // transport handshake only
-        let Some(body)=encode_parent_overlay_message(parent_screenshot_allowed(),m) else {return false;};
+        let Some(body)=encode_parent_overlay_message(allowed,m) else {return false;};
         match m {
             ToGame::Frame { set, free, .. } if set.is_empty() && free.is_empty() => {
                 self.to_game.push_frame_only(body)
@@ -219,13 +635,37 @@ impl Conn {
     /// Queue an already encoded message.
     pub fn send_encoded(&self, body: Vec<u8>) -> bool {
         if body.first().is_some_and(|v| wire::is_managed_to_game(*v)) {
-            return ToGame::decode(&body).is_ok_and(|m| self.send(&m));
+            return ToGame::decode(&body).is_ok_and(|m| !matches!(&m, ToGame::PublicShotFrame { .. }) && self.send(&m));
         }
         if !parent_screenshot_allowed() {
             // Encoded callers cannot bypass the same typed QA gate.
-            return ToGame::decode(&body).is_ok_and(|m|self.send(&m));
+            return ToGame::decode(&body).is_ok_and(|m| !matches!(&m, ToGame::PublicShotFrame { .. }) && self.send(&m));
         }
         !self.is_closed() && self.to_game.push_reliable(body, false)
+    }
+
+    /// The application still checks its current foreground game's owned
+    /// scope and explicit user action. This is only live transport capability.
+    pub fn public_shot_ready(&self, connection: u64, chain: u64) -> bool {
+        let allowed = parent_screenshot_allowed() && self.app_id != 0
+            && self.managed_layer_generation(self.pid).is_some()
+            && self.to_game.render_peer_birth.load(std::sync::atomic::Ordering::Acquire) != 0;
+        // Querying a stale ticket/chain cannot revoke the actual live scope.
+        self.to_game.public_ready(allowed, connection, chain, std::time::Instant::now())
+    }
+
+    /// Dedicated bounded receipt queue; never enters the legacy F12 assembler.
+    pub fn take_public_shot_packets(&self) -> Vec<FromGame> {
+        let allowed = parent_screenshot_allowed() && self.app_id != 0
+            && self.managed_layer_generation(self.pid).is_some()
+            && self.to_game.render_peer_birth.load(std::sync::atomic::Ordering::Acquire) != 0;
+        self.to_game.take_public_packets(allowed, std::time::Instant::now())
+    }
+
+    /// Application-side scope/focus loss withdraws exactly its own pending
+    /// ticket, not another request, game, or connection. Late responses drop.
+    pub fn cancel_public_shot(&self, connection: u64, chain: u64, request: u64) -> bool {
+        self.to_game.cancel_public(PublicShotTicket { connection, chain, request })
     }
 
     pub fn is_closed(&self) -> bool {
@@ -566,8 +1006,12 @@ where
         tokio::select! {
             biased;
             _ = writer_lifetime.changed() => {},
+            _ = writer_out.expire_public_shots() => {},
             _ = async {
-                while let Some(body) = writer_out.recv().await {
+                while let Some(QueuedOverlay { body, public }) = writer_out.recv_queued().await {
+                    if let Some(ticket) = public
+                        && !writer_out.begin_public_write(parent_screenshot_allowed(), ticket, std::time::Instant::now())
+                    { continue; }
                     let mut buf = Vec::with_capacity(body.len() + 4);
                     buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
                     buf.extend_from_slice(&body);
@@ -603,6 +1047,10 @@ where
                 continue;
             }
             Ok(m @ (FromGame::RenderOffer { .. } | FromGame::RenderReply(..))) => {
+                if let FromGame::RenderOffer { connection, chain, half_rate, pacing, tearing } = &m {
+                    outbound.public_offer(parent_screenshot_allowed(), *connection, *chain,
+                        *half_rate || *pacing || *tearing, std::time::Instant::now());
+                }
                 // Timestamp on ingress, never when a stalled UI eventually polls.
                 // Overflow invalidates the connection (and its permits) rather
                 // than silently dropping an ordered revoke/chain transition.
@@ -618,7 +1066,19 @@ where
                 }
                 wake();
             }
+            Ok(m @ (FromGame::PublicShotReady { .. } | FromGame::PublicShotStart { .. }
+                | FromGame::PublicShotChunk { .. } | FromGame::PublicShotEnd { .. })) => {
+                let allowed = parent_overlay_receipt_allowed(parent_screenshot_allowed(), &m)
+                    && app_id != 0 && generation != 0 && lifetime.has_changed().is_ok()
+                    && outbound.render_peer_birth.load(std::sync::atomic::Ordering::Acquire) != 0;
+                // Only the complete, bounded, exact ticket enters the dedicated
+                // app queue. No fallback to the untagged legacy screenshot.
+                if outbound.public_receive(allowed, body.len(), m, std::time::Instant::now()) {
+                    wake();
+                }
+            }
             Ok(m) => {
+                if matches!(&m, FromGame::Resize { .. }) { outbound.revoke_public(); }
                 // Drop the entire capture family at the transport boundary,
                 // including unsolicited/late ACKs and partial RGB streams.
                 // Continue normal overlay input, rendering and EOF handling.
@@ -661,7 +1121,7 @@ pub const QA_DISABLED_SCREENSHOT_VK: u32 = u32::MAX;
 fn encode_parent_overlay_message(allowed: bool, m:&ToGame) -> Option<Vec<u8>> {
     if !allowed {
         match m {
-            ToGame::TakeScreenshot=>return None,
+            ToGame::TakeScreenshot | ToGame::PublicShotFrame { .. }=>return None,
             ToGame::Config{overlay_mods,overlay_vk,..}=>return Some(ToGame::Config {
                 overlay_mods:*overlay_mods,overlay_vk:*overlay_vk,shot_mods:0,shot_vk:QA_DISABLED_SCREENSHOT_VK,
             }.encode()),
@@ -673,7 +1133,9 @@ fn encode_parent_overlay_message(allowed: bool, m:&ToGame) -> Option<Vec<u8>> {
 
 fn parent_overlay_receipt_allowed(allowed: bool, m:&FromGame)->bool {
     allowed || !matches!(m,FromGame::Screenshot(_) | FromGame::ScreenshotStart{..}
-        | FromGame::ScreenshotChunk(_) | FromGame::ScreenshotEnd)
+        | FromGame::ScreenshotChunk(_) | FromGame::ScreenshotEnd
+        | FromGame::PublicShotReady { .. } | FromGame::PublicShotStart { .. }
+        | FromGame::PublicShotChunk { .. } | FromGame::PublicShotEnd { .. })
 }
 
 const QA_SCREENSHOT_DENIED: &str = "Screenshots are unavailable in private QA mode.";
@@ -1348,6 +1810,262 @@ mod tests {
             assert!(out.is_closed());
             assert!(out.recv().await.is_none());
         });
+    }
+
+
+    fn public_frame(connection: u64, chain: u64, request: u64) -> ToGame {
+        let mut vertices = Vec::new();
+        for (x, y) in [(0.0f32, 0.0f32), (4.0, 0.0), (0.0, 4.0)] {
+            for value in [x, y, 0.0, 0.0] { vertices.extend_from_slice(&value.to_le_bytes()); }
+            vertices.extend_from_slice(&[255; 4]);
+        }
+        ToGame::PublicShotFrame {
+            connection, chain, request, pixels_per_point: 1.0, cursor: wire::cursor::ARROW,
+            set: vec![wire::TexSet { id: 7, pos: None, size: [1,1], linear: false, rgba: vec![255;4] }],
+            free: vec![],
+            meshes: vec![wire::Mesh { clip: [0.0,0.0,4.0,4.0], texture: 7, vertices, indices: vec![0,1,2] }],
+        }
+    }
+
+    fn shot_ready(g: u64, chain: u64) -> FromGame {
+        FromGame::PublicShotReady { connection: g, chain }
+    }
+    fn shot_token(g: u64, chain: u64, request: u64) -> PublicShotTicket {
+        PublicShotTicket { connection: g, chain, request }
+    }
+    fn shot_start(t: PublicShotTicket, width: u32, height: u32) -> FromGame {
+        FromGame::PublicShotStart { connection: t.connection, chain: t.chain, request: t.request, width, height }
+    }
+    fn shot_chunk(t: PublicShotTicket, offset: u32, bytes: Vec<u8>) -> FromGame {
+        FromGame::PublicShotChunk { connection: t.connection, chain: t.chain, request: t.request, offset, bytes }
+    }
+    fn shot_end(t: PublicShotTicket, ok: bool) -> FromGame {
+        FromGame::PublicShotEnd { connection: t.connection, chain: t.chain, request: t.request, ok }
+    }
+    fn setup_shot(now: std::time::Instant) -> PublicShotState {
+        let mut s = PublicShotState::default();
+        s.observe_offer(true, 19, 19, 3, true, now);
+        assert!(s.receive(19, 17, shot_ready(19,3), now));
+        assert_eq!(s.take_packets(19), vec![shot_ready(19,3)]);
+        s
+    }
+
+    #[test]
+    fn w50_public_shot_frame_requires_private_atlas_independent_full_texture_and_real_geometry() {
+        let frame = public_frame(19,3,1);
+        assert!(valid_public_shot_frame(&frame));
+        let mut patched = frame.clone();
+        if let ToGame::PublicShotFrame { set, .. } = &mut patched { set[0].pos = Some([0,0]); }
+        assert!(!valid_public_shot_frame(&patched));
+        let mut duplicate = frame.clone();
+        if let ToGame::PublicShotFrame { set, .. } = &mut duplicate { set.push(set[0].clone()); }
+        assert!(!valid_public_shot_frame(&duplicate));
+        let mut missing = frame.clone();
+        if let ToGame::PublicShotFrame { meshes, .. } = &mut missing { meshes[0].texture = 8; }
+        assert!(!valid_public_shot_frame(&missing));
+        let mut incomplete = frame.clone();
+        if let ToGame::PublicShotFrame { set, .. } = &mut incomplete { set[0].rgba.pop(); }
+        assert!(!valid_public_shot_frame(&incomplete));
+        let mut premature = frame.clone();
+        if let ToGame::PublicShotFrame { free, .. } = &mut premature { free.push(7); }
+        assert!(!valid_public_shot_frame(&premature));
+        let mut empty = frame.clone();
+        if let ToGame::PublicShotFrame { meshes, .. } = &mut empty { meshes[0].indices = vec![0,0,0]; }
+        assert!(!valid_public_shot_frame(&empty));
+        let mut invalid_index = frame.clone();
+        if let ToGame::PublicShotFrame { meshes, .. } = &mut invalid_index { meshes[0].indices[2] = 3; }
+        assert!(!valid_public_shot_frame(&invalid_index));
+        let mut alpha_zero = frame.clone();
+        if let ToGame::PublicShotFrame { meshes, .. } = &mut alpha_zero {
+            for v in meshes[0].vertices.chunks_exact_mut(wire::VERTEX_SIZE) { v[19] = 0; }
+        }
+        assert!(!valid_public_shot_frame(&alpha_zero));
+        let mut transparent_atlas = frame.clone();
+        if let ToGame::PublicShotFrame { set, .. } = &mut transparent_atlas { set[0].rgba.fill(0); }
+        assert!(!valid_public_shot_frame(&transparent_atlas));
+        let mut nan = frame.clone();
+        if let ToGame::PublicShotFrame { pixels_per_point, .. } = &mut nan { *pixels_per_point = f32::NAN; }
+        assert!(!valid_public_shot_frame(&nan));
+        assert!(encode_parent_overlay_message(true, &frame).is_some_and(|body| !body.is_empty()));
+        assert!(encode_parent_overlay_message(false, &frame).is_none());
+        for m in [shot_ready(19,3),shot_start(shot_token(19,3,1),1,1),
+            shot_chunk(shot_token(19,3,1),0,vec![1,2,3]),shot_end(shot_token(19,3,1),true)] {
+            assert!(!parent_overlay_receipt_allowed(false, &m));
+            assert!(parent_overlay_receipt_allowed(true, &m));
+        }
+    }
+
+    #[test]
+    fn w50_public_shot_typed_only_reliable_once_and_ordinary_frame_still_coalesces() {
+        let live = tokio::sync::watch::channel(());
+        let conn = Conn { app_id: 7, pid: 73, size: (8,8), from_game: std::sync::mpsc::channel().1,
+            to_game: Outbound::new(), lifetime: live.1 };
+        let now = std::time::Instant::now();
+        let frame = public_frame(19,3,1);
+        assert!(!conn.send_with_permission(true, &frame)); // ordinary/unmanaged
+        conn.to_game.render_generation.store(19, std::sync::atomic::Ordering::Release);
+        conn.to_game.render_peer_birth.store(4317, std::sync::atomic::Ordering::Release);
+        conn.to_game.public_offer(true, 19, 3, true, now);
+        assert!(!conn.send_with_permission(true, &frame)); // offer is not explicit Ready
+        assert!(!conn.to_game.public_receive(true, 17, shot_ready(18,3), now));
+        assert!(conn.to_game.public_receive(true, 17, shot_ready(19,3), now));
+        assert!(!conn.to_game.public_ready(true,18,3,now));
+        assert!(!conn.to_game.public_ready(true,19,2,now));
+        assert!(conn.to_game.public_ready(true,19,3,now));
+        assert!(!conn.send_with_permission(false, &frame)); // QA deny also revokes ready
+        assert!(!conn.to_game.public_ready(true,19,3,now));
+        conn.to_game.public_offer(true,19,3,true,now);
+        assert!(conn.to_game.public_receive(true,17,shot_ready(19,3),now));
+        assert!(!conn.send_with_permission(true, &public_frame(18,3,1)));
+        assert!(!conn.send_with_permission(true, &public_frame(19,4,1)));
+        assert!(!conn.send_with_permission(true, &public_frame(19,3,0)));
+        let encoded = frame.encode();
+        assert!(wire::is_managed_to_game(encoded[0])); // codec must classify the tag even in malformed raw messages
+        assert!(!conn.send_encoded(encoded.clone()));
+        assert!(!conn.send_encoded(vec![encoded[0]]));
+        let ordinary = |cursor| ToGame::Frame { pixels_per_point: 1.0, cursor, set: vec![], free: vec![], meshes: vec![] };
+        assert!(conn.send_with_permission(true, &ordinary(0)));
+        assert!(conn.send_with_permission(true, &frame));
+        assert!(!conn.send_with_permission(true, &frame)); // duplicate
+        assert!(!conn.send_with_permission(true, &public_frame(19,3,2))); // one live ticket
+        assert!(conn.send_with_permission(true, &ordinary(1))); // latest ordinary, never replaces public
+        let (public, normal) = {
+            let mut q = conn.to_game.state.lock().unwrap();
+            (q.pop_outbound().unwrap(), q.pop_outbound().unwrap())
+        };
+        assert_eq!(public.body, encoded);
+        assert_eq!(public.public, Some(shot_token(19,3,1)));
+        assert_eq!(normal.body, ordinary(1).encode());
+        assert!(normal.public.is_none());
+        assert!(conn.to_game.begin_public_write(true, shot_token(19,3,1), now));
+        assert!(!conn.to_game.begin_public_write(true, shot_token(19,3,1), now));
+        assert!(!conn.cancel_public_shot(19,3,2));
+        assert!(conn.cancel_public_shot(19,3,1));
+        assert!(!conn.send_with_permission(true, &frame)); // never reuse cancelled ticket
+        assert!(conn.send_with_permission(true, &public_frame(19,3,2)));
+        conn.to_game.revoke_public(); // resize/withdrawal purges only public
+        assert!(conn.to_game.state.lock().unwrap().reliable.is_empty());
+        assert!(!conn.to_game.begin_public_write(true, shot_token(19,3,2), now));
+        drop(live.0);
+        assert!(!conn.send_with_permission(true, &public_frame(19,3,3)));
+        assert!(conn.take_public_shot_packets().is_empty());
+    }
+
+    #[test]
+    fn w50_public_shot_exact_stream_no_partial_wrong_ticket_or_legacy_fallback() {
+        let now = std::time::Instant::now();
+        let mut s = setup_shot(now);
+        let first = shot_token(19,3,1);
+        let other = shot_token(19,3,2);
+        assert!(!s.receive(19, 32, shot_start(first,2,1), now));
+        assert!(s.begin(first,19,now));
+        assert!(!s.receive(19, 32, shot_start(first,2,1), now));
+        assert!(s.dispatch(first));
+        assert!(!s.receive(19, 32, shot_start(other,2,1), now));
+        assert!(!s.receive(19, 32, shot_start(first,2,1), now));
+        assert!(!s.receive(19, 36, shot_chunk(first,0,vec![1,2,3]), now));
+        assert!(s.take_packets(19).is_empty());
+        assert!(!s.receive(19, 36, shot_chunk(first,3,vec![4,5,6]), now));
+        assert!(s.take_packets(19).is_empty());
+        assert!(s.receive(19, 26, shot_end(first,true), now));
+        assert!(!s.begin(other,19,now)); // completed unread ticket still owns budget
+        assert_eq!(s.take_packets(19), vec![shot_start(first,2,1),
+            shot_chunk(first,0,vec![1,2,3]),shot_chunk(first,3,vec![4,5,6]),shot_end(first,true)]);
+        assert!(!s.begin(first,19,now));
+        assert!(s.begin(other,19,now));
+        assert!(s.dispatch(other));
+        assert!(!s.receive(19,32,shot_start(other,2,1),now));
+        assert!(!s.receive(19,36,shot_chunk(other,0,vec![9,8,7]),now));
+        assert!(s.receive(19,26,shot_end(other,false),now));
+        assert_eq!(s.take_packets(19),vec![shot_end(other,false)]);
+        assert!(s.take_packets(19).is_empty());
+    }
+
+    #[test]
+    fn w50_public_shot_invalid_rgb_offset_packet_limit_and_true_recovery() {
+        let now = std::time::Instant::now();
+        let mut s = setup_shot(now);
+        for (request, bad_width, bad_height) in [(1,0,1),(2,3841,1),(3,3840,2161)] {
+            let t=shot_token(19,3,request);
+            assert!(s.begin(t,19,now) && s.dispatch(t));
+            assert!(!s.receive(19,32,shot_start(t,bad_width,bad_height),now));
+            assert!(s.pending.is_none());
+            assert!(s.take_packets(19).is_empty());
+        }
+        let t=shot_token(19,3,4);
+        assert!(s.begin(t,19,now) && s.dispatch(t));
+        assert!(!s.receive(19,32,shot_start(t,1,1),now));
+        assert!(!s.receive(19,36,shot_chunk(t,1,vec![1,2,3]),now)); // gap
+        assert!(s.pending.is_none());
+        let t=shot_token(19,3,5);
+        assert!(s.begin(t,19,now) && s.dispatch(t));
+        assert!(!s.receive(19,32,shot_start(t,1,1),now));
+        assert!(!s.receive(19,MAX_FROM_GAME_BYTES-4,shot_chunk(t,0,vec![1,2,3]),now));
+        assert!(s.pending.is_none()); // strict framed cap
+        let t=shot_token(19,3,6);
+        assert!(s.begin(t,19,now) && s.dispatch(t));
+        assert!(!s.receive(19,32,shot_start(t,1024,1),now));
+        for i in 0..PUBLIC_SHOT_MAX_PACKETS {
+            assert!(!s.receive(19,34,shot_chunk(t,i as u32,vec![1]),now));
+        }
+        assert!(s.pending.is_none());
+        let t=shot_token(19,3,7);
+        assert!(s.begin(t,19,now) && s.dispatch(t));
+        assert!(!s.receive(19,32,shot_start(t,1,1),now));
+        assert!(!s.receive(19,26,shot_end(t,true),now)); // truncated
+        assert!(s.pending.is_none());
+        let t=shot_token(19,3,8);
+        assert!(s.begin(t,19,now) && s.dispatch(t));
+        assert!(s.receive(19,26,shot_end(t,false),now));
+        assert_eq!(s.take_packets(19),vec![shot_end(t,false)]);
+    }
+
+    #[test]
+    fn w50_public_shot_scope_refresh_revoke_timeout_and_qa_drop_old_receipts() {
+        let now = std::time::Instant::now();
+        let mut s = setup_shot(now);
+        let t=shot_token(19,3,1);
+        assert!(s.begin(t,19,now) && s.dispatch(t));
+        assert!(!s.receive(19,32,shot_start(t,1,1),now));
+        assert!(!s.receive(19,36,shot_chunk(t,0,vec![1,2,3]),now));
+        assert!(s.receive(19,26,shot_end(t,true),now));
+        s.expire(false,19,now);
+        assert!(s.take_packets(19).is_empty());
+        assert!(!s.ready(19,19,3));
+        let later=now+PUBLIC_SHOT_TTL;
+        s.observe_offer(true,19,19,3,true,later);
+        assert!(s.receive(19,17,shot_ready(19,3),later));
+        assert!(!s.begin(t,19,later)); // no replay after revoke
+        let t2=shot_token(19,3,2);
+        assert!(s.begin(t2,19,later));
+        s.expire(true,19,later+PUBLIC_SHOT_CAPABILITY_TTL);
+        assert!(s.pending.is_none()); // capability lost even before ticket timeout
+        assert!(!s.ready(19,19,3));
+        let later=later+PUBLIC_SHOT_TTL;
+        s.observe_offer(true,19,19,4,true,later);
+        assert!(!s.receive(19,17,shot_ready(19,3),later));
+        assert!(s.receive(19,17,shot_ready(19,4),later));
+        s.observe_offer(true,19,19,3,true,later); // no rewind
+        let t=shot_token(19,4,1);
+        assert!(s.begin(t,19,later));
+        s.expire(true,20,later); // replaced connection
+        assert!(!s.dispatch(t));
+        assert!(s.take_packets(20).is_empty());
+        s.observe_offer(true,20,20,1,true,later);
+        assert!(s.receive(20,17,shot_ready(20,1),later));
+        assert!(s.begin(shot_token(20,1,1),20,later)); // new binding recovers
+
+        // Fresh capability heartbeats cannot extend an explicit ticket's
+        // fixed deadline. A later distinct request remains available.
+        for tick in 1..=10 {
+            let at = later + std::time::Duration::from_millis(tick * 500);
+            s.observe_offer(true,20,20,1,true,at);
+            let _ = s.receive(20,17,shot_ready(20,1),at);
+        }
+        assert!(s.pending.is_none());
+        assert!(s.ready(20,20,1));
+        assert!(!s.begin(shot_token(20,1,1),20,later+PUBLIC_SHOT_TTL));
+        assert!(s.begin(shot_token(20,1,2),20,later+PUBLIC_SHOT_TTL));
     }
 
     #[test]
