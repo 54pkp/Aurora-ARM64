@@ -2939,11 +2939,20 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         if !matches!(p.stage, Stage::Failed { .. }) { p.recheck_offer = None; p.family_recheck = None; }
         p.cancel_request.expire(ctx.input(|i| i.time));
         p.shader_detail = popup_shader_detail(&app.state, &app.launch_progress, p);
-        p.preparation_detail = if crate::bigpicture::is_steam_skin_ctx(ctx) {
-            scoped_launch_preparation_detail(&app.state, &app.launch_progress, p, &app.local.installations)
-        } else {
-            preparation_detail(&app.state, p.app_id)
-        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            p.preparation_detail = if crate::bigpicture::is_steam_skin_ctx(ctx) {
+                scoped_launch_preparation_detail(&app.state, &app.launch_progress, p, &app.local.installations)
+            } else {
+                preparation_detail(&app.state, p.app_id)
+            };
+        }
+        // Other targets have no all-copy installation authority. Preserve
+        // their original local preparation readout; do not invent a copy.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            p.preparation_detail = preparation_detail(&app.state, p.app_id);
+        }
     }
     let Some(p) = &app.launch_popup else { return };
     if matches!(p.stage, Stage::Failed { .. }) {
@@ -5802,21 +5811,32 @@ mod tests {
             );
             out.textures_delta.clear();
             let mut rects = Vec::new();
-            let mut text_colors = Vec::new();
-            let mut stack: Vec<&egui::Shape> = out.shapes.iter().map(|c| &c.shape).collect();
-            while let Some(shape) = stack.pop() {
+            // The layout uses Color32::PLACEHOLDER deliberately; Painter::galley
+            // supplies the semantic ink as TextShape.fallback_color. Measure the
+            // real tessellated Close glyphs, not the placeholder layout sections
+            // (nor unrelated text). This also detects wrong effective overrides.
+            let mut label_shapes = Vec::new();
+            let mut stack: Vec<_> = out.shapes.iter().map(|c| (c.clip_rect, &c.shape)).collect();
+            while let Some((clip_rect, shape)) = stack.pop() {
                 match shape {
                     egui::Shape::Rect(r) => rects.push(r.clone()),
-                    egui::Shape::Text(t) => {
-                        if let Some(c) = t.override_text_color {
-                            text_colors.push(c);
-                        }
-                        for sec in &t.galley.job.sections {
-                            text_colors.push(sec.format.color);
-                        }
+                    egui::Shape::Text(t) if t.galley.job.text == "Close" => {
+                        assert!(t.galley.rows.iter().any(|r| !r.visuals.glyph_vertex_range.is_empty()),
+                            "the focused button must actually lay out visible label glyphs");
+                        label_shapes.push(egui::epaint::ClippedShape {
+                            clip_rect,
+                            shape: shape.clone(),
+                        });
                     }
-                    egui::Shape::Vec(v) => stack.extend(v.iter()),
+                    egui::Shape::Vec(v) => stack.extend(v.iter().map(|s| (clip_rect, s))),
                     _ => {}
+                }
+            }
+            assert_eq!(label_shapes.len(), 1, "one focused button label (danger={danger})");
+            let mut text_colors = Vec::new();
+            for clipped in ctx.tessellate(label_shapes, out.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive {
+                    text_colors.extend(mesh.vertices.iter().map(|v| v.color));
                 }
             }
             assert!(
@@ -5828,8 +5848,8 @@ mod tests {
                 "focused SteamGameMode button must emit zero blue/outer focus ring strokes (danger={danger}): {rects:?}"
             );
             assert!(
-                text_colors.contains(&Color32::from_rgb(0x0e, 0x14, 0x1b)),
-                "focused SteamGameMode button text must use #0E141B dark ink (danger={danger}): {text_colors:?}"
+                !text_colors.is_empty() && text_colors.iter().all(|c| *c == Color32::from_rgb(0x0e, 0x14, 0x1b)),
+                "focused SteamGameMode button's actual tessellated label must use #0E141B dark ink (danger={danger}): {text_colors:?}"
             );
         }
     }
