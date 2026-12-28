@@ -32,6 +32,7 @@
             assert_eq!(installed_return_target(Some(manage_id),move_id,verify_id,manage_id,true,false,false),move_id);
             assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,false,false),GamePropertiesTab::InstalledFiles.id());
         }
+        let clip = clip.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
         let back_key = installed_back_key(ui.ctx());
         let panel_key = Id::unique(("bp-installed-files-panel",ui.ctx().viewport_id()));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -63,7 +64,7 @@
                 if let Some(row) = scoped.as_ref().filter(|row| row.has_job) {
                     let p = ui.painter().with_clip_rect(clip);
                     *y = paint::wrapped(&p, pos2(left, *y + 4.0*s), &row.status,
-                        w::font(SpTypography::FIELD_LABEL*s), SpPalette::HIGH_EMPHASIS, width, 5).bottom() + 8.0*s;
+                        w::font(SpTypography::FIELD_LABEL*s), SpPalette::HIGH_EMPHASIS, width, usize::MAX).bottom() + 8.0*s;
                     if let Some(fraction) = row.fraction {
                         let track = Rect::from_min_size(pos2(left, *y), vec2(width, 6.0*s));
                         p.rect_filled(track, paint::radius(2.0*s), SpPalette::GREYNEUTRAL_6);
@@ -156,8 +157,7 @@
             let frame = ui.ctx().cumulative_frame_nr();
             let base_enabled = property_view_clear(bp, ui, id, false)
                 && !f.app.demo && !f.app.exiting;
-            let fresh = base_enabled && !bp.focus.moved && ui.ctx().current_pass_index() == 0
-                && !ui.ctx().will_discard();
+
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let current_copies = &f.app.local.installations;
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -174,6 +174,21 @@
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let busy = busy || scoped_blocking;
             let old = ui.ctx().data(|d| d.get_temp::<PanelVisit>(panel_key));
+            let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy);
+            if panel_scope_changed {
+                // A same-account relog, changed installation or replacement
+                // drive can preserve widget IDs. Do not transfer focus/input
+                // or the previous child's Back receipt to the replacement.
+                bp.focus.take_press();
+                pending_focus = None;
+                ui.ctx().data_mut(|d| {
+                    d.remove::<InstalledBackReceipt>(back_key);
+                    d.remove::<InstalledBackReceipt>(back_key.with("retired"));
+                });
+                ui.ctx().request_repaint();
+            }
+            let fresh = base_enabled && !panel_scope_changed && !bp.focus.moved
+                && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
             let move_id = Id::unique(("bp-installed-move-picker", id));
             let manage_id = Id::unique(("bp-installed-manage-picker", id));
             let manage_back = manage_id.with("back");
@@ -230,24 +245,27 @@
                 let p = ui.painter().with_clip_rect(clip);
                 let lbl = format!("{}: ", t!("Size of installation"));
                 let font = w::font(SpTypography::ACTIVITY_META * s);
+                let value_font = w::font_medium(SpTypography::ACTIVITY_META * s);
                 let lbl_w = paint::text_width(&p, &lbl, font.clone());
+                let value_w = (width - lbl_w - 5.0 * s).max(1.0);
                 let h = 24.0 * s;
-                let storage_w=paint::text_width(&p,&storage,w::font_medium(SpTypography::ACTIVITY_META*s));
-                if lbl_w <= width * 0.45 && storage_w <= (width-lbl_w-5.0*s).max(1.0) {
+                if lbl_w <= width * 0.45
+                    && paint::text_width(&p, &storage, value_font.clone()) <= value_w
+                {
                     paint::line(&p, pos2(left, y + h * 0.5), Align2::LEFT_CENTER,
                         &lbl, font, SpPalette::GREYNEUTRAL_11, width * 0.45);
                     paint::line(&p, pos2(left + lbl_w + 5.0 * s, y + h * 0.5), Align2::LEFT_CENTER,
-                        &storage, w::font_medium(SpTypography::ACTIVITY_META * s), SpPalette::BLUE_8,
-                        (width - lbl_w - 5.0 * s).max(1.0));
+                        &storage, value_font, SpPalette::BLUE_8, value_w);
                     y += h + 18.0 * s;
                 } else {
-                    let mut job=egui::text::LayoutJob::simple(format!("{lbl}{storage}"),font,
-                        SpPalette::GREYNEUTRAL_12,width.max(1.0));
-                    job.wrap.break_anywhere=true;
-                    let galley=p.layout_job(job);
-                    let height=galley.size().y;
-                    p.galley(pos2(left,y),galley,SpPalette::GREYNEUTRAL_12);
-                    y+=height+18.0*s;
+                    y = paint::wrapped(&p, pos2(left, y), &lbl, font,
+                        SpPalette::GREYNEUTRAL_11, width, usize::MAX).bottom() + 2.0 * s;
+                    let mut job = egui::text::LayoutJob::simple(
+                        storage.clone(), value_font, Color32::PLACEHOLDER, width.max(1.0));
+                    job.wrap.break_anywhere = true;
+                    let galley = p.layout_job(job);
+                    y = paint::line_galley(&p, pos2(left, y), Align2::LEFT_TOP,
+                        &storage, galley, SpPalette::BLUE_8).bottom() + 18.0 * s;
                 }
             } else {
                 primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
@@ -255,29 +273,151 @@
                 y += row_h;
             }
 
+            let action_target = |rect: Rect| {
+                if odin_body {
+                    rect
+                } else {
+                    Rect::from_center_size(rect.center(), vec2(
+                        rect.width().max(paint::MIN_HIT_TARGET_PX),
+                        rect.height().max(paint::MIN_HIT_TARGET_PX),
+                    ))
+                }
+            };
+            let fully_visible = |target: Rect| {
+                target.is_finite() && target.is_positive()
+                    && clip.is_finite() && clip.contains_rect(target)
+            };
+
+            // Keep the official side-by-side card whenever all three text
+            // lanes fit. At a narrow viewport or larger type, measure a
+            // stacked fallback instead of clipping the action or its reason.
+            let draw_action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
+                               title: &str, caption: &str, disabled: Option<&str>| {
+                let base_h = if odin_body { card_detail_h } else { row_h };
+                let font = w::font(SpTypography::FIELD_LABEL * s);
+                let desc = w::font(SpTypography::FIELD_DESC * s);
+                let p = ui.painter();
+                let pad = if odin_body { (12.0 * s).min(width * 0.08) }
+                    else { (14.0 * s).min(width * 0.20) };
+                let inner = (width - 2.0 * pad).max(0.0);
+                let caption_font = if odin_body { font.clone() }
+                    else { w::font(SpTypography::ACTIVITY_META * s) };
+                let caption_w = paint::text_width(p, caption, caption_font);
+                let button = if odin_body {
+                    (caption_w + 32.0 * s).clamp(140.0 * s, 260.0 * s).min(inner * 0.48)
+                } else {
+                    caption_w.min(inner * 0.45)
+                };
+                let title_w = inner - button - 12.0 * s;
+                let stacked = caption_w > button - if odin_body { 16.0 * s } else { 0.0 }
+                    || paint::text_width(p, title, font.clone()) > title_w
+                    || disabled.is_some_and(|r| paint::text_width(p, r, desc.clone()) > title_w);
+                let gap = if odin_body { card_gap } else { 0.0 };
+                if !stacked || inner <= 0.0 || !inner.is_finite() {
+                    let rect = Rect::from_min_size(pos2(left, *y), vec2(width, base_h));
+                    *y += base_h + gap;
+                    let target = action_target(rect);
+                    if inner <= 0.0 || !target.is_finite() || !target.is_positive() {
+                        return (false, target);
+                    }
+                    if let Some(reason) = disabled {
+                        paint_locked_property_button(ui, focus, row, rect, clip,
+                            title, caption, reason, odin_body, s);
+                        return (false, target);
+                    }
+                    let hit = if odin_body {
+                        paint_properties_card_action(ui, focus, row, rect, clip, title,
+                            None, Some(caption), false, s)
+                    } else {
+                        primitives::sp_row_action(ui, focus, row, rect, clip, title,
+                            None, Some(caption), false, s).activated
+                    };
+                    return (hit && fully_visible(target), target);
+                }
+
+                let layout = |text: &str, font: egui::FontId, lane: f32| {
+                    let mut job = egui::text::LayoutJob::simple(
+                        text.to_owned(), font, Color32::PLACEHOLDER, lane.max(1.0),
+                    );
+                    job.wrap.break_anywhere = true;
+                    p.layout_job(job)
+                };
+                let title_g = layout(title, font.clone(), inner);
+                let reason_g = disabled.map(|reason| layout(reason, desc, inner));
+                let button_pad_x = (8.0 * s).min(inner * 0.12);
+                let caption_g = layout(caption, font, inner - 2.0 * button_pad_x);
+                let inset_y = 8.0 * s;
+                let line_gap = 4.0 * s;
+                let reason_h = reason_g.as_ref().map_or(0.0, |g| line_gap + g.size().y);
+                let btn_w = (caption_g.size().x + 2.0 * button_pad_x).min(inner);
+                let btn_h = (caption_g.size().y + 2.0 * inset_y).max(40.0 * s);
+                let h = (2.0 * inset_y + title_g.size().y + reason_h + line_gap + btn_h).max(base_h);
+                let rect = Rect::from_min_size(pos2(left, *y), vec2(width, h));
+                let button_rect = Rect::from_min_size(
+                    pos2(rect.right() - pad - btn_w, rect.bottom() - inset_y - btn_h),
+                    vec2(btn_w, btn_h),
+                );
+                // The wrapped description may be taller than the viewport.
+                // Reveal and confirm the actual well, not the entire card.
+                let target = action_target(button_rect);
+                *y += h + gap;
+                let shown = rect.intersect(clip);
+                if !target.is_finite() || !target.is_positive() {
+                    return (false, target);
+                }
+                let (focus_here, pressed) = if disabled.is_none() {
+                    let hit = focus.item(ui, row, target, clip, Place::Page);
+                    record_qa_focus_label(row, target, clip, hit.focused, title);
+                    if let Some(resp) = hit.response {
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    }
+                    (hit.focused, hit.activated && fully_visible(target))
+                } else {
+                    if focus.current == Some(row) {
+                        focus.take_press();
+                        focus.current = None;
+                    }
+                    let shown_button = target.intersect(clip);
+                    if shown_button.is_positive() {
+                        let response = ui.interact(shown_button, row, egui::Sense::hover());
+                        response.widget_info(|| egui::WidgetInfo::labeled(
+                            egui::Role::Button, false,
+                            format!("{caption} · {}", disabled.unwrap_or_default())));
+                    }
+                    (false, false)
+                };
+                if focus_here { focus.hide_ring(); }
+                if shown.is_positive() {
+                    let p = p.with_clip_rect(shown);
+                    let radius = primitives::corner_radius(2.0 * s);
+                    p.rect_filled(rect, radius, if focus_here {
+                        SpPalette::SETTINGS_FOCUS_END
+                    } else { SpPalette::GREYNEUTRAL_6 });
+                    let x = rect.left() + pad;
+                    let y0 = rect.top() + inset_y;
+                    let ink = if focus_here { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+                    let title_h = title_g.size().y;
+                    paint::line_galley(&p, pos2(x, y0), Align2::LEFT_TOP, title, title_g, ink);
+                    if let (Some(reason), Some(g)) = (disabled, reason_g) {
+                        paint::line_galley(&p, pos2(x, y0 + title_h + line_gap), Align2::LEFT_TOP,
+                            reason, g, SpPalette::GREYNEUTRAL_12);
+                    }
+                    let (fill, ink) = if focus_here {
+                        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+                    } else if disabled.is_none() {
+                        (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::FIELD_LABEL)
+                    } else {
+                        (Color32::from_rgb(0x3b, 0x3e, 0x43), SpPalette::GREYNEUTRAL_12)
+                    };
+                    p.rect_filled(button_rect, radius, fill);
+                    paint::line_galley(&p, button_rect.center(), Align2::CENTER_CENTER,
+                        caption, caption_g, ink);
+                }
+                (pressed, target)
+            };
             let action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id, title: &str,
                           caption: &str, disabled: Option<&str>| {
-                let h = if odin_body { card_detail_h } else { row_h };
-                let r = Rect::from_min_size(pos2(left, *y), vec2(width, h));
-                *y += h + if odin_body { card_gap } else { 0.0 };
-                if let Some(reason) = disabled {
-                    if row == move_id {
-                        paint_locked_property_button(ui, focus, row, r, clip, title, caption, reason, odin_body, s);
-                    } else {
-                        paint_locked_property(ui, focus, row, r, clip, title, reason, odin_body, s);
-                    }
-                    return false;
-                }
-                let target=if odin_body {r}else{
-                    Rect::from_center_size(r.center(),vec2(r.width().max(paint::MIN_HIT_TARGET_PX),
-                        r.height().max(paint::MIN_HIT_TARGET_PX)))
-                };
-                let activated=if odin_body {
-                    paint_properties_card_action(ui, focus, row, r, clip, title, None, Some(caption), false, s)
-                } else {
-                    primitives::sp_row_action(ui, focus, row, r, clip, title, None, Some(caption), false, s).activated
-                };
-                activated&&complete_row_clip(target,clip)&&complete_row_clip(target,ui.clip_rect())
+                draw_action(ui, focus, y, row, title, caption, disabled).0
             };
 
             let live_target = f.app.local.libraries.iter().any(|p| p != &g.library)
@@ -330,35 +470,6 @@
                 restore_installed_root(bp,&mut pending_focus,return_to(original));
                 ui.ctx().request_repaint();
             }
-            // W32 Storage Y is an explicit one-use source handoff, not a
-            // synthetic A or a preselected destination. Only the real fully
-            // painted opener in this exact new InstalledFiles visit can
-            // consume it. An unavailable/covered source retires it instead.
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let storage_handoff = {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width,
-                    if odin_body { card_detail_h } else { row_h }));
-                let target = if odin_body { r } else {
-                    Rect::from_center_size(r.center(), vec2(r.width().max(paint::MIN_HIT_TARGET_PX),
-                        r.height().max(paint::MIN_HIT_TARGET_PX)))
-                };
-                let whole = target.is_finite() && target.is_positive()
-                    && clip.is_finite() && clip.intersect(ui.clip_rect()).contains_rect(target);
-                bp.take_storage_move_picker(f, ui.ctx(), g,
-                    panel.is_none() && !closing && base_enabled && copy_live && allow_scoped_panel
-                    && !busy && fresh && whole && move_block.is_none()
-                    && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
-                    && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet)
-            };
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let storage_handoff = false;
-            if storage_handoff {
-                // Do not borrow stale pending focus, a held A or an old
-                // Properties panel; the existing chooser opens on Cancel.
-                pending_focus = None;
-                bp.focus.take_press();
-                bp.focus.set_first_page_entry(false);
-            }
             let switching = if panel.is_none() {
                 if !closing&&pending_focus.is_none(){
                     bp.preferred=Some(return_to(None));
@@ -367,9 +478,25 @@
                     manage::apply_uninstall_focus(&mut pending_focus, move_id,
                         &mut bp.preferred, &mut bp.focus.current);
                 }
-                let request = action(ui, &mut bp.focus, &mut y, move_id,
+                let (request, move_target) = draw_action(ui, &mut bp.focus, &mut y, move_id,
                     t!("Move this game's content to another folder or drive"),
                     t!("Move install folder"), move_block);
+                // Storage Y authorizes only opening the current source's
+                // picker. Use this frame's measured action rectangle, not
+                // the old single-line row, and never preselect a destination.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let storage_handoff = bp.take_storage_move_picker(f, ui.ctx(), g,
+                    !retired && base_enabled && copy_live && allow_scoped_panel
+                    && !busy && fresh && fully_visible(move_target) && move_block.is_none()
+                    && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
+                    && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let storage_handoff = { let _ = move_target; false };
+                if storage_handoff {
+                    pending_focus = None;
+                    bp.focus.take_press();
+                    bp.focus.set_first_page_entry(false);
+                }
                 if storage_handoff || request && fresh {
                     next_panel = Some(FilePanel::Move);
                     bp.focus.pause_frame();
@@ -381,6 +508,8 @@
                     false
                 }
             } else {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let _ = bp.take_storage_move_picker(f, ui.ctx(), g, false);
                 false
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -397,31 +526,16 @@
                     available && !busy && !running && !op_busy, available));
                 let cancelling = matches!(intent.as_ref(), Some(PropertiesIntegrityIntent::Cancel(..)));
                 let caption = if cancelling { t!("Cancel verification") } else { t!("Verify integrity of game files") };
-                let h = if odin_body { card_detail_h } else { row_h };
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-                y += h + if odin_body { card_gap } else { 0.0 };
                 let controller_before = bp.focus.controller_press_on(verify_id);
-                let activated = if intent.is_none() {
-                    let reason = if !copy_live { t!("Drive unavailable") }
-                        else if running { t!("Available when no game is running") }
-                        else if scoped_blocking || op_busy { t!("Busy") }
-                        else if copy.account == 0 { t!("Sign in") }
-                        else { t!("Unavailable") };
-                    paint_locked_property_button(ui, &mut bp.focus, verify_id, r, clip,
-                        t!("Verify this game's files are installed correctly"), caption, reason, odin_body, s);
-                    false
-                } else if odin_body {
-                    paint_properties_card_action(ui, &mut bp.focus, verify_id, r, clip,
-                        t!("Verify this game's files are installed correctly"), None, Some(caption), false, s)
-                } else {
-                    primitives::sp_row_action(ui, &mut bp.focus, verify_id, r, clip, caption,
-                        None, None, false, s).activated
-                };
-                // Compact rows use the primitive's real minimum hit rectangle.
-                let target = if odin_body { r } else {
-                    Rect::from_center_size(r.center(), vec2(r.width().max(paint::MIN_HIT_TARGET_PX),
-                        r.height().max(paint::MIN_HIT_TARGET_PX)))
-                };
+                let reason = intent.is_none().then(|| {
+                    if !copy_live { t!("Drive unavailable") }
+                    else if running { t!("Available when no game is running") }
+                    else if scoped_blocking || op_busy { t!("Busy") }
+                    else if copy.account == 0 { t!("Sign in") }
+                    else { t!("Unavailable") }
+                });
+                let (activated, target) = draw_action(ui, &mut bp.focus, &mut y, verify_id,
+                    t!("Verify this game's files are installed correctly"), caption, reason);
                 if manage::install::properties_integrity_permitted(bp, ui, intent.as_ref(), verify_id,
                     target, clip, activated, controller_before, live)
                     && let Some(ref request) = intent
@@ -440,42 +554,16 @@
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(verify_id));
                 let verify_locked = !has_manage_snapshot || busy || running || !copy_live || !base_enabled;
-                let verify_act = if verify_locked {
-                    let h = if odin_body { card_detail_h } else { row_h };
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-                    y += h + if odin_body { card_gap } else { 0.0 };
-                    let reason = if !copy_live {
-                        t!("Drive unavailable")
-                    } else if running {
-                        t!("Available when no game is running")
-                    } else if busy {
-                        t!("Busy")
-                    } else if copy.account == 0 {
-                        t!("Sign in")
-                    } else {
-                        t!("Unavailable")
-                    };
-                    paint_locked_property_button(ui, &mut bp.focus, verify_id, r, clip,
-                        t!("Verify this game's files are installed correctly"),
-                        t!("Verify integrity of game files"), reason, odin_body, s);
-                    false
-                } else if odin_body {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                    y += card_detail_h + card_gap;
-                    paint_properties_card_action(
-                        ui, &mut bp.focus, verify_id, r, clip,
-                        t!("Verify this game's files are installed correctly"), None,
-                        Some(t!("Verify integrity of game files")), false, s,
-                    )
-                } else {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                    y += row_h;
-                    primitives::sp_row_action(
-                        ui, &mut bp.focus, verify_id, r, clip,
-                        t!("Verify integrity of game files"), None,
-                        if op_busy { Some(t!("Busy")) } else { None }, false, s,
-                    ).activated
-                };
+                let reason = verify_locked.then(|| {
+                    if !copy_live { t!("Drive unavailable") }
+                    else if running { t!("Available when no game is running") }
+                    else if busy { t!("Busy") }
+                    else if copy.account == 0 { t!("Sign in") }
+                    else { t!("Unavailable") }
+                });
+                let verify_act = action(ui, &mut bp.focus, &mut y, verify_id,
+                    t!("Verify this game's files are installed correctly"),
+                    t!("Verify integrity of game files"), reason);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(start) = tool_ink && !verify_act && bp.focus.current == Some(verify_id)
                     && let Some((rect, Place::Page)) = bp.focus.focused() {

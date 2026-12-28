@@ -194,12 +194,8 @@ impl Extension for Workshop {
             Event::WorkshopTags { app_id, request_id, result } if self.accepts_tags_for_language(*app_id, *request_id, current_language) => {
                 self.categories = Some(result.clone());
             }
-            Event::WorkshopSubscribed { result, .. } if super::hub::active_workshop_owner(self.owner, ctx.state).is_some() => match result {
-                Ok(()) => {
-                    ctx.toast(t!("Subscribed. Downloading it if the game is installed…"));
-                }
-                Err(e) => ctx.toast(e.clone()),
-            },
+            // The hub's shared, exact-ticket receiver handles mutation feedback
+            // once. A bare legacy broadcast must never toast for another attempt.
             _ => {}
         }
     }
@@ -307,7 +303,7 @@ impl Extension for Workshop {
                 let card_w = 220.0;
                 let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
                 let cw = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-                let items: Vec<WorkshopEntry> = self.items.iter().filter(|i| !self.hide_subscribed || super::hub::subscribed_for(ctx.state.steam_id, i.id) != Some(true)).cloned().collect();
+                let items: Vec<WorkshopEntry> = self.items.iter().filter(|i| !self.hide_subscribed || super::hub::scoped_subscription(ctx.state.steam_id, app, i.id) != Some(true)).cloned().collect();
                 for row in items.chunks(cols) {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
@@ -371,13 +367,18 @@ impl Workshop {
             ui.horizontal(|ui| {
                 ui.label(w::text(ui::bytes(it.size), 11.5, t.text_faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if super::hub::subscribed_for(ctx.state.steam_id, it.id) == Some(true) {
+                    if super::hub::workshop_change_pending(ctx.state.steam_id, app, it.id) {
+                        w::pill(ui, t!("Checking subscription…"), t.text_dim, t.border);
+                    } else if super::hub::scoped_subscription(ctx.state.steam_id, app, it.id) == Some(true) {
                         w::pill(ui, t!("Subscribed"), t.play, t.play.gamma_multiply(0.15));
-                    } else if it.id != 0 && !self.disconnected
+                    } else if it.id != 0 && it.app_id == app && !self.disconnected
                         && super::hub::active_workshop_owner(self.owner, ctx.state).is_some()
                         && super::hub::workshop_ready(ctx.state, app)
-                        && w::button(ui, t, Some(icons::PLUS), t!("Subscribe"), w::Kind::Primary, w::Size::Sm).clicked() {
-                        ctx.send(Command::WorkshopSubscribe { app_id: app, file_id: it.id });
+                        && w::button(ui, t, Some(icons::PLUS), t!("Subscribe"), w::Kind::Primary, w::Size::Sm).clicked()
+                        && !ui.ctx().will_discard()
+                        && let Some(command) = super::hub::begin_workshop_change(ctx.state.steam_id, app, it.id, true)
+                    {
+                        ctx.send(command);
                     }
                 });
             });

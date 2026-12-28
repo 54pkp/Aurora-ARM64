@@ -21,7 +21,8 @@ mod yuv;
 mod native_file;
 pub mod local_playback;
 pub mod local_codec;
-pub use native_file::{LocalFile, LocalPlayback, LocalDecodedFrame, LOCAL_MAX_BYTES, local_decode_available};
+pub use native_file::{LocalFile, LocalPlayback, LocalDecodedFrame, LOCAL_MAX_BYTES,
+    LOCAL_MANAGED_MAX_FILE_BYTES, local_decode_available};
 
 mod engine;
 #[cfg(not(windows))]
@@ -408,6 +409,7 @@ impl Player {
                 return;
             }
         }
+        let selection = self.sh.local.as_ref().and_then(|c| c.selection_bounds());
         let now = Instant::now();
         let mut st = self.sh.lock();
         // Never restart a looping preview that produced no frame from the beginning.
@@ -458,12 +460,22 @@ impl Player {
         if st.duration > 0.0 {
             clock = clock.min(st.duration);
         }
+        if let Some(bounds) = selection {
+            clock = clock.min(bounds.end_us as f64 / 1e6);
+        }
 
         // The frame for this moment: the newest one that is due. Right after a
         // restart show the first one at once (a preview while paused/buffering).
         let mut pick: Option<Frame> = None;
         let fresh = self.shown_epoch != st.epoch;
         while let Some(f) = st.frames.front() {
+            // A seek key can precede the exact authorized range. Decoder
+            // preroll/fallback is not permission to upload that picture.
+            if selection.is_some_and(|bounds| !bounds.contains_seconds(f.pts)) {
+                let _ = st.frames.pop_front();
+                self.sh.notify();
+                continue;
+            }
             if fresh && pick.is_none() || f.pts <= clock + 0.004 {
                 if let Some(prev) = pick.take() {
                     if st.free_px.len() < 4 {
@@ -481,19 +493,33 @@ impl Player {
         if pick.is_some() {
             self.sh.notify();
         }
+        if selection.is_some() && fresh && pick.is_none() && st.video_eos && st.frames.is_empty() {
+            st.error = Some("No picture inside authorized selection".into());
+            self.status = Status::Failed;
+            self.tex = None;
+            self.ended_flag = false;
+            self.sh.stop.store(true, Ordering::Release);
+            drop(st);
+            self.sh.notify();
+            return;
+        }
         let epoch = st.epoch;
         let next_due = st.frames.front().map(|f| f.pts - clock);
 
         let ended = st.ready && st.audio != Audio::Pending && st.video_eos && st.frames.is_empty() && (st.audio == Audio::Off || st.audio_eos);
         if ended && st.looping {
-            st.restart(0.0);
+            let start = selection.map_or(0.0, |b| b.start_us as f64 / 1e6);
+            st.restart(start);
+            if selection.is_some() { st.target = start; st.clock = start; }
             self.sh.epoch.store(st.epoch, Ordering::Relaxed);
             self.sh.notify();
         } else if ended && !self.ended_flag && self.status != Status::Ended {
             tracing::debug!("video: ended at {clock:.2}");
             self.ended_flag = true;
         }
-        self.pos = if ended { st.duration.max(clock) } else { clock };
+        self.pos = if ended {
+            selection.map_or(st.duration.max(clock), |b| b.end_us as f64 / 1e6)
+        } else { clock };
         self.status = if ended && !st.looping {
             Status::Ended
         } else if self.tex.is_none() {
@@ -540,8 +566,11 @@ impl Player {
     pub fn texture(&self) -> Option<(egui::TextureId, egui::Vec2)> {
         // A local seek, cancellation or revocation must never expose a texture
         // minted under the previous authorization/decode epoch.
-        if self.sh.local.is_some() && (self.sh.stopped() || self.shown_epoch != self.sh.epoch()) {
-            return None;
+        if let Some(control) = &self.sh.local {
+            if self.sh.stopped() || self.shown_epoch != self.sh.epoch()
+                || control.selection_bounds().is_some_and(|bounds| !bounds.contains_seconds(self.shown_pts)) {
+                return None;
+            }
         }
         self.tex.as_ref().map(|t| (t.id(), t.size_vec2()))
     }
@@ -601,7 +630,10 @@ impl Player {
         tracing::debug!("video: play ({:?})", self.status);
         let mut st = self.sh.lock();
         if self.status == Status::Ended {
-            st.restart(0.0);
+            let selection = self.sh.local.as_ref().and_then(|c| c.selection_bounds());
+            let start = selection.map_or(0.0, |b| b.start_us as f64 / 1e6);
+            st.restart(start);
+            if selection.is_some() { st.target = start; st.clock = start; }
             self.sh.epoch.store(st.epoch, Ordering::Relaxed);
         }
         st.paused = false;
@@ -619,9 +651,15 @@ impl Player {
         if self.status == Status::Ended || self.is_paused() { self.play() } else { self.pause() }
     }
     pub fn seek(&mut self, t: f64) {
+        let selection = self.sh.local.as_ref().and_then(|c| c.selection_bounds());
+        let t = if let Some(bounds) = selection {
+            let Some(target) = bounds.target_seconds(t) else { return; };
+            target
+        } else { t };
         tracing::debug!("video: seek to {t:.2}");
         let mut st = self.sh.lock();
         st.restart(t);
+        if selection.is_some() { st.target = t; st.clock = t; }
         self.sh.epoch.store(st.epoch, Ordering::Relaxed);
         drop(st);
         self.ended_flag = false;

@@ -8,11 +8,31 @@ const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
 const CHARGE_LIMIT_STEPS_PCT: [u8; 9] = [60, 65, 70, 75, 80, 85, 90, 95, 100];
 
 pub(crate) fn step_charge_limit_pct(current: u8, delta: i32) -> u8 {
-    step_nearest_u8(
+    step_power_preset(
         &CHARGE_LIMIT_STEPS_PCT,
         armada_power::clamp_charge_limit_pct(current),
         delta,
     )
+}
+
+// Persisted policy values need not be on a UI tick. Find the next tick
+// in the requested direction rather than rounding first and skipping it.
+fn step_power_preset<T: Copy + Ord>(presets: &[T], current: T, delta: i32) -> T {
+    if delta < 0 {
+        presets.iter().rev().copied().find(|&value| value < current)
+    } else if delta > 0 {
+        presets
+            .iter()
+            .copied()
+            .find(|&value| value > current)
+            .or_else(|| {
+                // The compact choice passes 2 for the existing A/Enter cycle.
+                if delta > 1 { presets.first().copied() } else { None }
+            })
+    } else {
+        None
+    }
+    .unwrap_or(current)
 }
 
 const BATTERY_TEXT_SAVE_ERROR: &str = "aurora_battery_percentage_display_save_error";
@@ -658,14 +678,54 @@ mod a04_idle_preference_tests {
 }
 
 pub(super) fn step_power_sleep_preset(current: u16, delta: i32) -> u16 {
-    let idx = POWER_SLEEP_PRESETS_MINS
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &v)| v.abs_diff(current))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let next_idx = step_index(POWER_SLEEP_PRESETS_MINS.len(), idx, delta, delta > 1);
-    POWER_SLEEP_PRESETS_MINS[next_idx]
+    step_power_preset(
+        &POWER_SLEEP_PRESETS_MINS,
+        current.min(POWER_SLEEP_MAX_MINS),
+        delta,
+    )
+}
+
+#[cfg(test)]
+mod w39_power_step_tests {
+    use super::*;
+
+    #[test]
+    fn w39_charge_steps_use_neighbor_of_saved_non_tick_value() {
+        let saved = armada_power::ChargeLimitPolicy {
+            enabled: true,
+            threshold_pct: 63,
+        }.sanitized();
+        assert_eq!(saved.threshold_pct, 63);
+        assert_eq!(step_charge_limit_pct(saved.threshold_pct, 1), 65);
+        assert_eq!(step_charge_limit_pct(saved.threshold_pct, -1), 60);
+        assert_eq!(step_charge_limit_pct(62, -1), 60);
+        assert_eq!(step_charge_limit_pct(99, 1), 100);
+        assert_eq!(step_charge_limit_pct(100, 1), 100);
+        assert_eq!(step_charge_limit_pct(100, 2), 60);
+        assert_eq!(step_charge_limit_pct(63, 0), 63);
+    }
+
+    #[test]
+    fn w39_sleep_step_keeps_legitimate_saved_minutes_and_only_moves_the_chosen_field() {
+        let mut saved = PowerSleepPolicy {
+            ac_sleep_mins: 20,
+            battery_sleep_mins: 90,
+            ..PowerSleepPolicy::default()
+        }.sanitized();
+        let original = saved;
+        let ac = IdleTimer::Sleep.mins(IdlePowerSource::Ac, saved);
+        assert_eq!(step_power_sleep_preset(ac, -1), 15);
+        assert_eq!(step_power_sleep_preset(ac, 1), 30);
+        assert_eq!(step_power_sleep_preset(29, 1), 30);
+        assert_eq!(step_power_sleep_preset(1, -1), 0);
+        assert_eq!(step_power_sleep_preset(90, -1), 60);
+        assert_eq!(step_power_sleep_preset(90, 1), 90);
+        assert_eq!(step_power_sleep_preset(60, 2), 0);
+        assert_eq!(step_power_sleep_preset(0, -1), 0);
+        assert_eq!(step_power_sleep_preset(20, 0), 20);
+        *IdleTimer::Sleep.field(IdlePowerSource::Ac, &mut saved) = step_power_sleep_preset(ac, -1);
+        assert_eq!(saved, PowerSleepPolicy { ac_sleep_mins: 15, ..original });
+    }
 }
 
 pub(super) fn format_power_sleep_mins(mins: u16, is_dim: bool) -> String {

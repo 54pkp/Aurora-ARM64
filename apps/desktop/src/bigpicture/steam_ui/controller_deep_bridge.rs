@@ -2,6 +2,30 @@
 //! and each snapshot is bound to its actual owner/context. No input, settings
 //! mutation, calibration start/save, or provider discovery lives here.
 
+use crate::bigpicture::settings::property_input::{self, PropertyInputPolicy};
+
+/// A hotplug scan in flight cannot confirm either the old positive rows or a
+/// new disconnection. The ordinary bounded scan provides the settle witness.
+pub(in crate::bigpicture) fn property_connection_status(
+    sample: Option<(&client::DetectionSnapshot, bool)>,
+) -> [Option<usize>; 4] {
+    property_input::property_input_connections(
+        sample.and_then(|(snapshot, settled)| settled.then_some(snapshot)),
+    )
+}
+
+/// For the family readout only, distinguish the stored dropdown choice from
+/// its actual source. Modes 0 and 1 both honor global families at launch.
+/// Only the per-game Disable overrides those toggles outright.
+pub(in crate::bigpicture) fn property_family_readout_policy(
+    policy: PropertyInputPolicy,
+) -> PropertyInputPolicy {
+    match policy {
+        PropertyInputPolicy::EnabledForGame => PropertyInputPolicy::Inherited,
+        other => other,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfiguratorPage {
     Summary,
@@ -465,6 +489,50 @@ mod tests {
             unknown: "Unknown",
             unsupported: "Unsupported",
         }
+    }
+
+    #[test]
+    fn w39_c50_hotplug_never_projects_the_old_positive_or_unverified_empty() {
+        use client::{ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot};
+        let empty = DetectionSnapshot { backend: "fixture", ..Default::default() };
+        let one = DetectionSnapshot { controllers: vec![DetectedController {
+            id: "fixture-pad".into(), name: "Synthetic".into(), family: ControllerFamily::Xbox,
+            vendor_id: 0, product_id: 0, connection: ConnectionKind::Unknown, slot: None,
+            battery_percent: None, backend: "fixture", has_rumble: false, has_gyro: false,
+            live: Default::default(),
+        }], ..empty.clone() };
+        let failed = DetectionSnapshot { note: Some("fixture unavailable".into()), ..empty.clone() };
+        assert_eq!(property_connection_status(None), [None; 4]);
+        assert_eq!(property_connection_status(Some((&one, true))), [Some(1), Some(0), Some(0), Some(0)]);
+        assert_eq!(property_connection_status(Some((&one, false))), [None; 4]);
+        assert_eq!(property_connection_status(Some((&empty, false))), [None; 4]);
+        assert_eq!(property_connection_status(Some((&empty, true))), [Some(0); 4]);
+        assert_eq!(property_connection_status(Some((&failed, true))), [None; 4]);
+        assert_eq!(property_connection_status(Some((&one, true)))[0], Some(1));
+    }
+
+    #[test]
+    fn w39_c50_game_choice_does_not_fabricate_device_or_global_override_state() {
+        use client::{ControllerFamily as F, FamilyToggles};
+        let globals = FamilyToggles { xbox: false, playstation: true, switch_pro: false, generic: false };
+        for requested in [0, 1] {
+            let policy = PropertyInputPolicy::from_raw(Some(requested));
+            let projection = property_family_readout_policy(policy);
+            assert_eq!(projection, PropertyInputPolicy::Inherited);
+            assert_eq!(projection.family_enabled(F::Xbox, Some(&globals)), Some(false));
+            assert_eq!(projection.family_enabled(F::PlayStation, Some(&globals)), Some(true));
+            assert_eq!(projection.family_enabled(F::PlayStation, None), None);
+            assert_eq!(policy, if requested == 0 {
+                PropertyInputPolicy::Inherited
+            } else {
+                PropertyInputPolicy::EnabledForGame
+            });
+        }
+        let off = property_family_readout_policy(PropertyInputPolicy::from_raw(Some(2)));
+        assert_eq!(off, PropertyInputPolicy::DisabledForGame);
+        assert_eq!(off.family_enabled(F::PlayStation, Some(&globals)), Some(false));
+        let unknown = property_family_readout_policy(PropertyInputPolicy::Unknown);
+        assert_eq!(unknown.family_enabled(F::Xbox, Some(&globals)), None);
     }
 
     #[test]
