@@ -1485,7 +1485,8 @@ fn native_scaling_text(status: crate::odin_sway::game_scaling::Status) -> Option
     use crate::odin_sway::game_scaling::{FailureKind, Mode, Status};
     let note = match status {
         Status::NoManagedForeground => return None,
-        Status::ProviderUnavailable => t!("No verified provider for this game"),
+        Status::ProviderUnavailable =>
+            super::perf_profile::native_phase_caption(client::perf_profile::NativePerfPhase::Unavailable),
         Status::Checking => t!("Not confirmed"),
         Status::ResolutionPending | Status::Pending { .. } => t!("Waiting for a runtime receipt"),
         Status::Ready(_) => t!("Available for this game"),

@@ -182,6 +182,68 @@ fn display(playing: Option<AppId>, latest: Publication<'_>) -> Option<&AppAudioS
     candidates.next().filter(|s| has_label(s) && !transient_source(s) && candidates.next().is_none())
 }
 
+/// Multiple dedicated rows are only possible for one observed secure process
+/// incarnation. Keep malformed competitors in the candidate set; neither a
+/// label nor a client-reported PID grants another track authority.
+fn secure_cohort<'a>(
+    mut candidates: Vec<&'a AppAudioStream>,
+    latest: Publication<'a>,
+    required_birth: Option<(u32, u64)>,
+) -> Option<Vec<&'a AppAudioStream>> {
+    if latest.backend != StreamBackend::ObservedPulseSinkInput || candidates.len() < 2 {
+        return None;
+    }
+    let mut common = None;
+    for stream in &candidates {
+        let receipt = stream.pulse_receipt?;
+        let proof = receipt.track_owner?;
+        let pid = stream.secure_pid.filter(|pid| *pid > 1)?;
+        let id = numeric_id(&stream.stream_id)?;
+        if receipt.secure_pid != Some(pid) || receipt.process_pid != Some(pid)
+            || proof.process_start == 0 || proof.daemon_cookie == 0 || proof.sink_serial == 0
+            || receipt.serial == 0 || stream.stream_id != id.to_string()
+            || required_birth.is_some_and(|birth| birth != (pid, proof.process_start))
+            || !has_label(stream) || transient_source(stream)
+            || stream.observed_pulse_volume().is_none()
+            || latest.streams.iter().filter(|s| numeric_id(&s.stream_id) == Some(id)).count() != 1
+            || latest.streams.iter().filter(|s| s.pulse_receipt.is_some_and(|r| r.serial == receipt.serial)).count() != 1
+        {
+            return None;
+        }
+        let identity = (pid, proof.process_start, proof.daemon_cookie);
+        if common.replace(identity).is_some_and(|prior| prior != identity) {
+            return None;
+        }
+    }
+    candidates.sort_by_key(|stream| numeric_id(&stream.stream_id));
+    Some(candidates)
+}
+
+fn steam_cohort(game: AppId, latest: Publication<'_>) -> Option<Vec<&AppAudioStream>> {
+    if game == 0 || !latest.owner.is_some_and(|scope| scope.account != 0
+        && scope.login != 0 && scope.playing == Some(game))
+    {
+        return None;
+    }
+    let candidates: Vec<_> = latest.streams.iter().filter(|s| s.app_id == Some(game)).collect();
+    if candidates.iter().any(|s| !s.pulse_receipt.is_some_and(|r| r.game == Some(game))) {
+        return None;
+    }
+    secure_cohort(candidates, latest, None)
+}
+
+fn shortcut_cohort(identity: ShortcutIdentity, latest: Publication<'_>) -> Option<Vec<&AppAudioStream>> {
+    if latest.streams.iter().any(|stream| stream.secure_pid == Some(0)) {
+        return None;
+    }
+    let candidates = latest.streams.iter().filter(|stream| {
+        stream.secure_pid == Some(identity.pid)
+            || (stream.secure_pid.is_none()
+                && stream.pulse_receipt.is_some_and(|r| r.process_pid == Some(identity.pid)))
+    }).collect();
+    secure_cohort(candidates, latest, Some((identity.pid, identity.start_ticks)))
+}
+
 /// Preserve all competing rows and never interpret an unproven legacy
 /// default as a value. The same shared parser now vouches per stream, so an
 /// unrelated unreadable stream cannot block a known, exact mixer target.
@@ -241,7 +303,9 @@ impl Binding {
             || transient_source(stream)
             || self.kind.steam_game().is_some_and(|game| {
                 self.receipt.game != Some(game)
-                    || !display(Some(game), latest).is_some_and(|selected| std::ptr::eq(selected, stream))
+                    || !(display(Some(game), latest).is_some_and(|selected| std::ptr::eq(selected, stream))
+                        || steam_cohort(game, latest).is_some_and(|tracks|
+                            tracks.iter().any(|selected| std::ptr::eq(*selected, stream))))
             })
             || latest.streams.iter().filter(|s| {
                 s.pulse_receipt.is_some_and(|r| r.serial == self.receipt.serial)
@@ -251,8 +315,10 @@ impl Binding {
         }
         if let BindingKind::Shortcut(authority) = &self.kind {
             if !authority.is_live() || !authority.matches_scope(latest.owner)
-                || !shortcut_stream(authority.identity, latest)
+                || !(shortcut_stream(authority.identity, latest)
                     .is_some_and(|selected| std::ptr::eq(selected, stream))
+                    || shortcut_cohort(authority.identity, latest).is_some_and(|tracks|
+                        tracks.iter().any(|selected| std::ptr::eq(*selected, stream))))
             {
                 return None;
             }
@@ -652,6 +718,11 @@ pub(super) struct Gate {
     mute_rect: Option<egui::Rect>,
     last_frame: Option<u64>,
     visit: Option<Arc<AtomicBool>>,
+    // A proved same-process group has one independently revocable gate per
+    // exact track, never an aggregate write or an ordinal/label-based target.
+    group_rows: BTreeMap<u32, Gate>,
+    group_current: Option<Id>,
+    group_member: bool,
 }
 
 impl Drop for Gate {
@@ -662,6 +733,16 @@ impl Drop for Gate {
 
 impl Gate {
     pub(super) fn reset(&mut self) {
+        self.reset_single();
+        self.clear_group();
+    }
+
+    fn clear_group(&mut self) {
+        self.group_rows.clear();
+        self.group_current = None;
+    }
+
+    fn reset_single(&mut self) {
         if let Some(visit) = self.visit.take() {
             visit.store(false, Ordering::Release);
         }
@@ -677,6 +758,11 @@ impl Gate {
     /// A receipt belongs to the exact observed row and the uninterrupted
     /// lease for its particular control, not the reusable slider/stream ID.
     pub(super) fn owns_receipt(&self, intent: &Intent) -> bool {
+        self.owns_row_receipt(intent) || self.group_rows.get(&intent.binding.numeric_id)
+            .is_some_and(|row| row.owns_row_receipt(intent))
+    }
+
+    fn owns_row_receipt(&self, intent: &Intent) -> bool {
         let visible = match intent.change {
             TrackChange::Volume(_) => self.gain_visible.as_ref(),
             TrackChange::Mute { .. } => self.mute_visible.as_ref(),
@@ -691,15 +777,70 @@ impl Gate {
     /// A refused, stale, or timed-out write requires a new explicit gesture.
     /// Keep the current row's readback and error available for recovery.
     pub(super) fn cancel_receipt_gesture(&mut self, intent: &Intent) {
-        if self.owns_receipt(intent) {
+        if self.owns_row_receipt(intent) {
             self.pointer_owner = false;
             self.mute_pointer_owner = false;
+        } else if let Some(row) = self.group_rows.get_mut(&intent.binding.numeric_id)
+            && row.owns_row_receipt(intent)
+        {
+            row.pointer_owner = false;
+            row.mute_pointer_owner = false;
         }
     }
 
-    #[cfg(test)]
     pub(super) fn current_track(&self) -> Option<Id> {
-        self.displayed.as_ref().map(Binding::row_id)
+        self.group_current.or_else(|| self.displayed.as_ref().map(Binding::row_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cohort(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        step: Step,
+        latest: Publication<'_>,
+        tracks: Vec<&AppAudioStream>,
+        kind: BindingKind,
+        usable: bool,
+        pending: bool,
+    ) -> Option<Intent> {
+        self.reset_single();
+        self.track_births.observe(latest);
+        let bindings: Option<Vec<_>> = tracks.iter().map(|stream|
+            select_bound(kind.clone(), latest, stream)).collect();
+        let Some(bindings) = bindings.filter(|bindings| bindings.iter().all(|binding|
+            self.track_births.permits(binding)
+                && (!matches!(&kind, BindingKind::Steam(_))
+                    || self.game_processes.permits(binding, latest))))
+        else {
+            self.clear_group();
+            level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
+                super::t!("Per-app volume"), None, 0, false);
+            rows.note(super::t!("Unavailable"));
+            return None;
+        };
+        let active_ids: BTreeSet<_> = bindings.iter().map(|binding| binding.numeric_id).collect();
+        self.group_rows.retain(|id, _| active_ids.contains(id));
+        let mut intent = None;
+        let total = bindings.len();
+        for (index, (stream, binding)) in tracks.into_iter().zip(bindings).enumerate() {
+            let name = format!("{} · {} ({}/{total})", super::t!("Per-app volume"),
+                stream.app_name, index + 1);
+            let gate = self.group_rows.entry(binding.numeric_id).or_default();
+            gate.group_member = true;
+            let bound = (usable && rows.active).then_some(binding);
+            let next = gate.draw_stream(rows, step, stream, latest.backend, &name, bound,
+                pending || intent.is_some(), false);
+            if intent.is_none() {
+                intent = next;
+            }
+        }
+        // Preserve the previous receipt only while that exact row still has
+        // a live visible visit. Controller focus retains the exact same row
+        // ID even if inventory order or another member changes.
+        self.group_current = intent.as_ref().map(Intent::track_id).or_else(||
+            self.group_current.filter(|id| self.group_rows.values()
+                .any(|gate| gate.current_track() == Some(*id))));
+        intent
     }
 
     fn reduce(
@@ -784,7 +925,8 @@ impl Gate {
     ) -> Option<Intent> {
         let scope = Some(game);
         let latest = latest.filter(|p| p.backend.is_pulse());
-        if latest.and_then(|p| display(scope, p)).is_none() {
+        let grouped = latest.and_then(|p| steam_cohort(game, p)).is_some();
+        if !grouped && latest.and_then(|p| display(scope, p)).is_none() {
             if let Some(latest) = latest {
                 self.track_births.observe(latest);
             }
@@ -795,7 +937,9 @@ impl Gate {
             return None;
         }
         let result = self.draw(rows, step, scope, latest, usable, pending);
-        if latest.and_then(|p| select(scope, p))
+        if pending {
+            rows.note(super::t!("Applying the confirmed change…"));
+        } else if !grouped && latest.and_then(|p| select(scope, p))
             .is_none_or(|binding| !self.track_births.permits(&binding))
         {
             rows.note(super::t!("Unavailable"));
@@ -817,6 +961,19 @@ impl Gate {
         if let Some(latest) = latest {
             self.track_births.observe(latest);
         }
+        if let Some((authority, latest)) = authority.zip(latest) {
+            if authority.matches_scope(latest.owner) && authority.is_live()
+                && let Some(tracks) = shortcut_cohort(authority.identity, latest)
+            {
+                let result = self.draw_cohort(rows, step, latest, tracks,
+                    BindingKind::Shortcut(authority.clone()), usable, pending);
+                if pending {
+                    rows.note(super::t!("Applying the confirmed change…"));
+                }
+                return result;
+            }
+        }
+        self.clear_group();
         let selected = authority.zip(latest)
             .and_then(|(authority, latest)| select_shortcut(authority, latest).map(|binding| (binding, latest)));
         let Some((binding, latest)) = selected else {
@@ -858,6 +1015,13 @@ impl Gate {
             return None;
         };
         self.track_births.observe(latest);
+        if let Some(game) = playing
+            && let Some(tracks) = steam_cohort(game, latest)
+        {
+            return self.draw_cohort(rows, step, latest, tracks, BindingKind::Steam(game),
+                usable, pending);
+        }
+        self.clear_group();
         let Some(stream) = display(playing, latest) else {
             self.reset();
             return None;
@@ -920,7 +1084,7 @@ impl Gate {
         };
         let steam_skin = super::is_steam_skin(&ctx);
         let gain_geometry = control_geometry(rows, if steam_skin { 64.0 } else { 80.0 });
-        let dedicated_shortcut = binding.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)));
+        let dedicated_shortcut = binding.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)) || self.group_member);
         let shortcut_visible = !dedicated_shortcut || gain_geometry.is_some();
         // Both independent facts are necessary: an observed current gain
         // and the complete dedicated shortcut control in this frame.
@@ -2267,6 +2431,126 @@ mod tests {
             });
             assert_eq!((result, reads, writes), (success, expected_reads, usize::from(expected_native.is_some())));
         }
+    }
+
+    fn w37_secure_game_track(id: u32, serial: u64, pid: u32, gain: u8) -> String {
+        format!("{}\t\tpipewire.sec.pid = \"{pid}\"\n", w15_stream(id, serial, pid, Some(gain), "no"))
+    }
+
+    fn w37_live_game(streams: &[AppAudioStream]) -> Publication<'_> {
+        Publication { owner: Some(w15_owner()), streams, backend: StreamBackend::ObservedPulseSinkInput }
+    }
+
+    #[test]
+    fn w37_same_secure_game_birth_multiple_tracks_are_independent_and_focus_is_stable() {
+        let one = w37_secure_game_track(41, 74, 19, 38);
+        let two = w37_secure_game_track(42, 75, 19, 21);
+        let streams = w33_observed(&format!("{two}{one}"));
+        let latest = w37_live_game(&streams);
+        let tracks = steam_cohort(42, latest).expect("same proved process, distinct nodes");
+        assert_eq!(tracks.iter().map(|s| s.stream_id.as_str()).collect::<Vec<_>>(), ["41", "42"]);
+        let second = select_bound(BindingKind::Steam(42), latest, tracks[1]).unwrap();
+        let first = select_bound(BindingKind::Steam(42), latest, tracks[0]).unwrap();
+        assert_ne!(first.row_id(), second.row_id());
+
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        focus.current = Some(second.row_id());
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
+        let reordered = w33_observed(&format!("{one}{two}"));
+        let reordered_latest = w37_live_game(&reordered);
+        let issued = draw(&ctx, &mut focus, &mut gate, Some(42), reordered_latest, 1, vec![])
+            .expect("same exact focused row after enumeration reorders");
+        assert_eq!(issued.authorize(reordered_latest), Some(("42", TrackChange::Volume(26))));
+        assert_eq!(focus.current, Some(second.row_id()));
+        assert_eq!(gate.current_track(), Some(second.row_id()));
+        assert!(issued.active());
+
+        let mut current = format!("{one}{two}");
+        let mut writes = 0;
+        assert!(execute_pulse(&issued, 100, || true, |tool,args| match (tool,args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+            ("pactl", ["list", "sink-inputs"]) => Some(current.clone()),
+            ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+            ("pactl", ["set-sink-input-volume", "42", gain]) => {
+                writes += 1;
+                current = format!("{one}{}", w37_secure_game_track(42, 75, 19, 26));
+                assert_eq!(*gain, "17039");
+                Some(String::new())
+            }
+            _ => panic!("unexpected synthetic command {tool} {args:?}"),
+        }));
+        assert_eq!(writes, 1);
+
+        // Replaced numeric node cannot inherit the old target, even though
+        // both the current Steam app and secure process have not changed.
+        let replacement = w37_secure_game_track(42, 99, 19, 60);
+        let changed = w33_observed(&format!("{one}{replacement}"));
+        let new_latest = w37_live_game(&changed);
+        assert!(issued.authorize(new_latest).is_none());
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), new_latest, 1, vec![]).is_none());
+        assert!(!issued.active());
+
+        let fresh = steam_cohort(42, new_latest).unwrap();
+        let new_binding = select_bound(BindingKind::Steam(42), new_latest, fresh[1]).unwrap();
+        assert_ne!(new_binding.row_id(), second.row_id());
+        focus.current = Some(new_binding.row_id());
+        let fresh_intent = draw(&ctx, &mut focus, &mut gate, Some(42), new_latest, 1, vec![])
+            .unwrap();
+        assert_eq!(fresh_intent.authorize(new_latest), Some(("42", TrackChange::Volume(65))));
+        // No background/closed view can preserve this group's old worker lease.
+        gate.reset();
+        assert!(!fresh_intent.active());
+        assert!(!execute_pulse(&fresh_intent, 100, || true, |_,_| panic!("revoked group accessed provider")));
+    }
+
+    #[test]
+    fn w37_cohort_requires_same_secure_birth_and_never_ignores_ambiguous_competitor() {
+        let one = w37_secure_game_track(41, 74, 19, 38);
+        let two = w37_secure_game_track(42, 75, 19, 21);
+        let good = w33_observed(&format!("{one}{two}"));
+        let latest = w37_live_game(&good);
+        let binding = select_bound(BindingKind::Steam(42), latest, &good[0]).unwrap();
+        let intent = Intent { binding, visit: Arc::new(AtomicBool::new(true)),
+            owner_lease: None, visible_lease: None, change: TrackChange::Volume(45) };
+        for bad in [
+            w37_secure_game_track(42, 75, 20, 21), // different process
+            w15_stream(42, 75, 19, Some(21), "no"), // self report alone
+            w37_secure_game_track(42, 74, 19, 21), // serial collision
+            w37_secure_game_track(41, 75, 19, 21), // numeric ID collision
+            w37_secure_game_track(42, 75, 19, 21).replace("Twin", "pw-play"),
+        ] {
+            let rows = w33_observed(&format!("{one}{bad}"));
+            assert!(steam_cohort(42, w37_live_game(&rows)).is_none());
+            assert!(intent.authorize(w37_live_game(&rows)).is_none());
+        }
+        let mut recycled = good.clone();
+        recycled[1].pulse_receipt.as_mut().unwrap().track_owner.as_mut().unwrap().process_start = 900;
+        assert!(steam_cohort(42, w37_live_game(&recycled)).is_none());
+        assert!(intent.authorize(w37_live_game(&recycled)).is_none());
+        for owner in [None, Some(AudioScope { account: 18, ..w15_owner() }),
+            Some(AudioScope { playing_revision: 9, ..w15_owner() }),
+            Some(AudioScope { playing: Some(77), ..w15_owner() })] {
+            assert!(intent.authorize(Publication { owner, ..latest }).is_none());
+        }
+
+        // A local shortcut must use its exact existing direct-child lease,
+        // not a synthetic Steam profile or another process's claimed PID.
+        let live = Arc::new(AtomicBool::new(true));
+        let authority = w33_lease(7, &live);
+        let a = w33_track(41, Some(74), 20, Some(19), 38);
+        let b = w33_track(42, Some(75), 20, Some(19), 21);
+        let shortcut = w33_observed(&format!("{a}{b}"));
+        let scope = w33_publication(&shortcut);
+        let members = shortcut_cohort(authority.identity, scope).unwrap();
+        let binding = select_bound(BindingKind::Shortcut(authority.clone()), scope, members[1]).unwrap();
+        let intent = Intent { binding, visit: Arc::new(AtomicBool::new(true)),
+            owner_lease: None, visible_lease: None, change: TrackChange::Volume(26) };
+        assert_eq!(intent.authorize(scope), Some(("42", TrackChange::Volume(26))));
+        live.store(false, Ordering::Release);
+        assert!(intent.authorize(scope).is_none());
     }
 
     #[test]

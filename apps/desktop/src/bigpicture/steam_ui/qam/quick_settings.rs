@@ -403,13 +403,101 @@ struct QamLevelDrag {
     row: Id,
     endpoint: u64,
     scope: QuickSettingsDragScope,
-    target: Rect,
+    geometry: panel_paint::QuickSliderGeometry,
     contact: QamContact,
     frame: u64,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct LevelStepTarget {
+    scope: QuickSettingsDragScope,
+    endpoint: u64,
+    geometry: panel_paint::QuickSliderGeometry,
+}
+
+#[derive(Clone, Copy)]
+struct LevelStepFrame {
+    frame: u64,
+    painted: Option<LevelStepTarget>,
+    prior: Option<Option<LevelStepTarget>>,
+}
+
+// D-pad stepping is routed using the previous draw's logical focus ID.
+// Refresh that ID for traversal, but never apply its step to a replacement
+// endpoint or newly displaced rail in this paint. Keep the check stable
+// across multiple passes of the same egui frame.
+fn observe_level_step(ui: &Ui, id: Id, frame: u64, painted: Option<LevelStepTarget>) -> bool {
+    let key = ui.id().with("qam-quick-level-step").with(id);
+    ui.ctx().data_mut(|data| {
+        let prior = data.get_temp::<LevelStepFrame>(key).and_then(|old| {
+            if old.frame == frame {
+                old.prior
+            } else {
+                (old.frame.checked_add(1) == Some(frame)).then_some(old.painted)
+            }
+        });
+        data.insert_temp(key, LevelStepFrame { frame, painted, prior });
+        prior.is_none_or(|previous| previous == painted)
+    })
+}
+
+#[derive(Clone, Copy)]
+struct QuickTogglePress {
+    scope: Option<QuickSettingsDragScope>,
+    rect: Rect,
+    readback: bool,
+    contact: QamContact,
+    frame: u64,
+}
+
+// A click can be attributed by egui to the previous pass's widget rect.
+// Check the current release coordinates and the same physical contact.
+fn toggle_release_matches(
+    events: &[egui::Event],
+    contact: QamContact,
+    rect: Rect,
+) -> bool {
+    use egui::{Event, TouchPhase};
+    let mut primary_release = 0;
+    let mut touch_end = 0;
+    for event in events {
+        match *event {
+            Event::WindowFocused(false) => return false,
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                if !rect.contains(pos) { return false; }
+                primary_release += 1;
+            }
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                if contact != QamContact::Touch(device_id, id) || !rect.contains(pos) {
+                    return false;
+                }
+                match phase {
+                    TouchPhase::End => touch_end += 1,
+                    TouchPhase::Cancel => return false,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    primary_release == 1 && match contact {
+        QamContact::Mouse => touch_end == 0,
+        QamContact::Touch(..) => touch_end == 1,
+    }
+}
+
+// A pending backlight readback can temporarily hide the observed value.
+// This anchor never grants an input lease and stores no value to replay.
+#[derive(Clone, Copy)]
+struct BacklightTouchFocus {
+    scope: QuickSettingsDragScope,
+    endpoint: u64,
+    frame: u64,
+}
+
 fn drag_contact(
-    events: &[egui::Event], prior: Option<QamContact>, pressed: bool, target: Rect,
+    events: &[egui::Event], prior: Option<QamContact>, pressed: bool,
+    contains: impl Fn(egui::Pos2) -> bool,
 ) -> Option<QamContact> {
     use egui::{Event, TouchPhase};
     let mut touched = false;
@@ -426,9 +514,9 @@ fn drag_contact(
                 if contact.is_some_and(|value| value != actual) || ended { return None; }
                 contact = Some(actual);
                 match phase {
-                    TouchPhase::Start if !started && pressed && prior.is_none() && target.contains(pos) => { started = true; }
-                    TouchPhase::Move if prior == Some(actual) || pressed && target.contains(pos) => {}
-                    TouchPhase::End if pressed && prior.is_none() && target.contains(pos) => { ended = true; }
+                    TouchPhase::Start if !started && pressed && prior.is_none() && contains(pos) => { started = true; }
+                    TouchPhase::Move if prior == Some(actual) || pressed && contains(pos) => {}
+                    TouchPhase::End if pressed && prior.is_none() && contains(pos) => { ended = true; }
                     _ => return None,
                 }
             }
@@ -441,7 +529,7 @@ fn drag_contact(
     if touched {
         return contact.filter(|actual| started || prior == Some(*actual));
     }
-    if pressed { mouse_start.filter(|pos| target.contains(*pos)).map(|_| QamContact::Mouse) } else { prior }
+    if pressed { mouse_start.filter(|pos| contains(*pos)).map(|_| QamContact::Mouse) } else { prior }
 }
 
 
@@ -855,15 +943,30 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     // Remember the frame as well so hiding/reopening the page while held
     // cannot resume an old gesture.
     let drag_key = ui.id().with("qam-quick-level-pointer");
+    let touch_focus_key = ui.id().with("qam-quick-backlight-touch-focus");
     let frame = ui.ctx().cumulative_frame_nr();
-    let (pointer_pressed, pointer_down, pointer_origin, pointer_pos) = ui.input(|i| {
+    let (pointer_pressed, pointer_released, pointer_down, pointer_origin, pointer_pos, new_or_canceled_touch) = ui.input(|i| {
         (
             i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.button_released(egui::PointerButton::Primary),
             i.pointer.primary_down(),
             i.pointer.press_origin(),
             i.pointer.interact_pos(),
+            i.events.iter().any(|event| matches!(event, egui::Event::Touch {
+                phase: egui::TouchPhase::Start | egui::TouchPhase::Cancel, ..
+            })),
         )
     });
+    let backlight_touch = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<BacklightTouchFocus>(touch_focus_key);
+        data.remove::<BacklightTouchFocus>(touch_focus_key);
+        previous.filter(|hold| {
+            Some(hold.scope) == drag_scope && hold.frame.checked_add(1) == Some(frame)
+                && !pointer_pressed && !new_or_canceled_touch
+        })
+    });
+    let keep_backlight_focus = super::super::super::handoff::focused(ui.ctx());
+    let mut backlight_touch_next = None;
     let mut may_continue = ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<QamLevelDrag>(drag_key);
         data.remove::<QamLevelDrag>(drag_key);
@@ -887,15 +990,30 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         // Partial paint is still permitted during scrolling; it is never an
         // input surface. This is the same real rect used to choose a neighbor.
         let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
-        let interactive = active && enabled && pct.is_some()
-            && visible.contains_rect(rect) && clip.contains_rect(rect);
+        let whole = active && visible.contains_rect(rect) && clip.contains_rect(rect);
+        let interactive = whole && enabled && pct.is_some();
+        let pending_touch_focus = backlight_touch.filter(|hold| {
+            key == "brightness" && whole && keep_backlight_focus && pct.is_none()
+                && availability.brightness_disabled == Some(t!("Busy"))
+                && Some(hold.endpoint) == endpoint
+                && focus.current == Some(id) && focus.by_pointer
+        });
         if interactive && landing == Some(id) { focus.redirect_direction(id); }
         // Known read-only levels retain their reading location, not step/write.
         // Unknown levels register neither focus nor a fabricated value.
         if interactive && writable {
             focus.mark_steppable(id);
         }
-        let hit = interactive.then(|| focus.item(ui, id, rect, visible.intersect(clip), place));
+        let hit = if interactive {
+            Some(focus.item(ui, id, rect, visible.intersect(clip), place))
+        } else if let Some(hold) = pending_touch_focus {
+            // Keep the focused reading location across a touch release while
+            // Busy, but do not register a pointer response or steppable rail.
+            backlight_touch_next = Some(BacklightTouchFocus { frame, ..hold });
+            Some(focus.item(ui, id, rect, Rect::NOTHING, place))
+        } else {
+            None
+        };
         let focused = hit.as_ref().is_some_and(|h| h.focused);
         if focused {
             focus.hide_ring();
@@ -906,7 +1024,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let painter = ui.painter().with_clip_rect(border_clip);
         let knob_scale = primitives::slider_handle_scale(&painter, rect, focused,
             interactive.then_some(primitives::SpSliderFocus { id, animate: writable }));
-        let track = panel_paint::paint_qam_slider_row_at_scale(
+        let geometry = panel_paint::paint_qam_slider_row_at_scale(
             &painter,
             rect,
             span,
@@ -917,13 +1035,16 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             s,
             knob_scale,
         );
+        let step_target = if interactive && writable {
+            drag_scope.zip(endpoint).map(|(scope, endpoint)| LevelStepTarget {
+                scope, endpoint, geometry,
+            })
+        } else {
+            None
+        };
+        let step_matches = observe_level_step(ui, id, frame, step_target);
         if !interactive { return None; }
         let pct = measured?;
-        let target = Rect::from_center_size(
-            track.center(),
-            egui::vec2(track.width(), panel_paint::SLIDER_HANDLE_DIAMETER_CSS * s),
-        );
-        let whole = visible.contains_rect(rect) && clip.contains_rect(rect) && target.is_positive();
         // Publish only after the real rail was drawn; a partially painted
         // row, muted/value mismatch, or unknown identity cannot replace HUD.
         if whole && focused && matches!(key, "brightness" | "volume")
@@ -938,35 +1059,38 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             };
             ctx.data_mut(|d| d.insert_temp(id, proof));
         }
-        let inside = whole && ui.rect_contains_pointer(target);
-        let prior = may_continue.take_if(|p| p.row == id).filter(|ticket| {
-            Some(ticket.endpoint) == endpoint && ticket.target == target && whole && writable
-        });
-        let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, target));
+        let contains = |pos| rect.contains(pos) && geometry.contains(pos, frac, knob_scale);
+        let inside = ui.rect_contains_pointer(rect) && pointer_pos.is_some_and(contains);
         let response = hit.as_ref().and_then(|h| h.response.as_ref());
+        let prior = may_continue.take_if(|p| p.row == id).filter(|ticket| {
+            Some(ticket.endpoint) == endpoint && ticket.geometry == geometry && writable && response.is_some()
+        });
+        let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, contains));
         let began = inside && writable && pointer_pressed
-            && pointer_origin.is_none_or(|origin| target.contains(origin))
+            && pointer_origin.is_none_or(contains)
             && response.is_some_and(|r| r.is_pointer_button_down_on() || (!pointer_down && r.clicked_by(egui::PointerButton::Primary)));
         let dragging = if let (Some(scope), Some(endpoint), Some(contact)) = (drag_scope, endpoint, contact) {
             if began || prior.is_some_and(|p| p.contact == contact) {
                 if pointer_down {
-                    drag_owner = Some(QamLevelDrag { row: id, endpoint, scope, target, contact, frame });
+                    drag_owner = Some(QamLevelDrag { row: id, endpoint, scope, geometry, contact, frame });
                 }
                 true
             } else { false }
         } else { false };
         if !writable { return None; }
-        if let Some(pos) = pointer_pos.filter(|pos| inside && target.contains(*pos) && dragging) {
-            let thumb_r = (panel_paint::SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
-            let travel_min = (track.left() + thumb_r).min(track.center().x);
-            let travel_max = (track.right() - thumb_r).max(travel_min);
-            let f = ((pos.x - travel_min) / (travel_max - travel_min).max(1.0)).clamp(0.0, 1.0);
-            let next = (f * 100.0).round() as u8;
+        if let Some(pos) = pointer_pos.filter(|_| inside && dragging) {
+            let next = ((geometry.fraction_at(pos.x) * 100.0).round() as u8).clamp(min_pct, 100);
             focus.current = Some(id);
             focus.by_pointer = true;
-            return Some(next.clamp(min_pct, 100)).filter(|&v| v != pct);
+            if key == "brightness" && next != pct && keep_backlight_focus
+                && matches!(contact, Some(QamContact::Touch(..)))
+                && let (Some(scope), Some(endpoint)) = (drag_scope, endpoint)
+            {
+                backlight_touch_next = Some(BacklightTouchFocus { scope, endpoint, frame });
+            }
+            return (next != pct).then_some(next);
         }
-        let delta = if step_item == Some(id) { step_delta } else { 0 };
+        let delta = if step_matches && step_item == Some(id) { step_delta } else { 0 };
         if delta == 0 {
             return None;
         }
@@ -984,6 +1108,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         // Stable logical row/surface identity, independent of scroll Y and label.
         let motion_id = ui.id().with(row_id(QUICK_ROWS[index]));
         let motion_lease = motion_id.with("qam-toggle-observed-owner");
+        let press_key = motion_id.with("qam-quick-toggle-press");
+        let previous = ui.ctx().data_mut(|data| data.remove_temp::<QuickTogglePress>(press_key));
         let Some(QuickRow { id, rect, enabled }) = layout.rows[index] else {
             ui.ctx().data_mut(|data| data.remove::<u64>(motion_lease));
             return None;
@@ -996,7 +1122,42 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let interactive = active && enabled && reason.is_none() && on.is_some()
             && visible.contains_rect(rect) && clip.contains_rect(rect);
         if interactive && landing == Some(id) { focus.redirect_direction(id); }
-        let hit = interactive.then(|| focus.item(ui, id, rect, visible.intersect(clip), place));
+        let previous = previous.filter(|press| interactive
+            && (press.frame == frame || press.frame.checked_add(1) == Some(frame))
+            && press.scope == drag_scope && press.rect == rect && Some(press.readback) == on);
+        let contains = |pos| rect.contains(pos);
+        let (contact, release_matches) = ui.input(|i| {
+            let contact = if !interactive {
+                None
+            } else if pointer_pressed {
+                // Touch End may carry PointerGone after its final button-up
+                // in the same batch. Validate the actual End below.
+                let events: Vec<_> = i.events.iter().filter(|event|
+                    !pointer_released || !matches!(event, egui::Event::PointerGone)
+                ).cloned().collect();
+                drag_contact(&events, None, true, contains)
+            } else if pointer_released {
+                previous.map(|press| press.contact)
+            } else {
+                drag_contact(&i.events, previous.map(|press| press.contact), false, contains)
+            };
+            let ok = pointer_released
+                && contact.is_some_and(|contact| toggle_release_matches(&i.events, contact, rect));
+            (contact, ok)
+        });
+        let hit_clip = if pointer_released && !release_matches { Rect::NOTHING }
+            else { visible.intersect(clip) };
+        let hit = interactive.then(|| focus.item(ui, id, rect, hit_clip, place));
+        if pointer_down && pointer_pos.is_some_and(contains)
+            && let (Some(readback), Some(contact)) = (on, contact)
+            && (previous.is_some() && !pointer_pressed
+                || hit.as_ref().and_then(|hit| hit.response.as_ref())
+                    .is_some_and(|response| response.is_pointer_button_down_on()))
+        {
+            ui.ctx().data_mut(|data| data.insert_temp(press_key, QuickTogglePress {
+                scope: drag_scope, rect, readback, contact, frame,
+            }));
+        }
         let focused = hit.as_ref().is_some_and(|h| h.focused);
         if focused {
             focus.hide_ring();
@@ -1098,6 +1259,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     }
     if let Some(ticket) = drag_owner {
         ui.ctx().data_mut(|data| data.insert_temp(drag_key, ticket));
+    }
+    if let Some(hold) = backlight_touch_next {
+        ui.ctx().data_mut(|data| data.insert_temp(touch_focus_key, hold));
     }
 
     // 3. 其他 (飞行模式 / Wi-Fi / 蓝牙 / 夜间模式)
@@ -1254,6 +1418,7 @@ mod tests {
         visit: u64,
         now: f64,
         tab: Id,
+        volume_endpoint: Option<u64>,
     }
 
     impl RevealHarness {
@@ -1275,6 +1440,7 @@ mod tests {
                     ..Default::default()
                 },
                 scale, visit: 1, now: 2.0, tab: Id::new("w21-quick-settings-test-tab"),
+                volume_endpoint: None,
             }
         }
 
@@ -1315,7 +1481,9 @@ mod tests {
                 let (_, intent) = draw_scoped_quick_settings_sections(
                     ui, &mut self.focus, frame.step.0, frame.step.1, view, view, view.top() - pos,
                     self.scale, true, pos > 0.5, Place::Page, &self.model, self.availability,
-                    QuickSettingsDragTargets { scope: Some(scope), ..Default::default() },
+                    QuickSettingsDragTargets {
+                        scope: Some(scope), volume: self.volume_endpoint, ..Default::default()
+                    },
                 );
                 // A later native Mixer row appears in the old registration
                 // list. The logical Quick Settings neighbor must win instead.
@@ -1515,6 +1683,95 @@ mod tests {
             Some(QuickSettingsSectionIntent::ToggleNightMode));
         assert_eq!(h.focus.current, Some(night));
         assert_eq!(h.frame(0.0, None, false, false).2, None);
+    }
+
+    #[test]
+    fn w41_qam_night_release_after_scroll_needs_a_fresh_pointer_or_touch() {
+        let night = row_id("night-mode");
+        for scale in [1.42_f32, 1.42 * 1.25, 1.42 * 1.50] {
+            for touch in [false, true] {
+                let mut h = RevealHarness::new(true, 500.0, 440.0);
+                h.scale = scale;
+                h.viewport.max.y = h.viewport.top() + 500.0 * scale;
+                h.focus.current = Some(night);
+                assert_eq!(h.frame(0.0, None, false, false).2, None);
+                let old_row = h.focus.focused().unwrap().0;
+                let tap = |id, pos, pressed| {
+                    let mut events = Vec::new();
+                    if touch {
+                        events.push(egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1), id: egui::TouchId(id),
+                            phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                            pos, force: None,
+                        });
+                    }
+                    events.push(egui::Event::PointerMoved(pos));
+                    events.push(egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    events
+                };
+                assert_eq!(h.frame_with_events(0.0, None, false, false, tap(1, old_row.center(), true)).2, None);
+                for scrolled_css in [2.0, 5.0, 9.0, 12.0] {
+                    assert_eq!(h.frame(scrolled_css, None, false, true).2, None);
+                }
+                let current_row = h.focus.focused().unwrap().0;
+                assert_ne!(old_row, current_row);
+                assert!(h.viewport.contains_rect(current_row));
+                assert!(current_row.contains(old_row.center()), "an end-point containment check alone would still authorize this stale tap");
+                assert_eq!(h.frame_with_events(12.0, None, false, false, tap(1, old_row.center(), false)).2, None);
+                assert_eq!(h.frame(12.0, None, false, false).2, None);
+                assert_eq!(h.frame_with_events(12.0, None, false, false, tap(2, current_row.center(), true)).2, None);
+                assert_eq!(h.frame_with_events(12.0, None, false, false, tap(2, current_row.center(), false)).2,
+                    Some(QuickSettingsSectionIntent::ToggleNightMode));
+            }
+        }
+    }
+
+    #[test]
+    fn w41_qam_pad_volume_does_not_step_a_replacement_endpoint() {
+        let mut h = RevealHarness::new(true, 280.0, 420.0);
+        let volume = row_id("volume");
+        let name = "Long synthetic USB-C audio output with the same name after reconnect";
+        h.volume_endpoint = observe_qam_endpoint(&h.ctx, "output", Some(&(1_u64, name)));
+        h.focus.current = Some(volume);
+        assert_eq!(h.frame(0.0, None, false, false).2, None);
+        assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(QuickSettingsSectionIntent::SetVolume(57)));
+        let old = h.volume_endpoint;
+        h.volume_endpoint = observe_qam_endpoint(&h.ctx, "output", Some(&(2_u64, name)));
+        assert_ne!(h.volume_endpoint, old);
+        assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+        assert_eq!(h.focus.current, Some(volume));
+        assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(QuickSettingsSectionIntent::SetVolume(57)));
+    }
+
+    #[test]
+    fn w41_qam_auto_scale_reaches_bottom_after_full_visible_landing() {
+        for scale in [1.42_f32, 1.42 * 1.25, 1.42 * 1.50] {
+            let mut h = RevealHarness::new(true, 261.05, 440.0);
+            h.scale = scale;
+            h.viewport.max.y = h.viewport.top() + 261.05 * scale;
+            h.availability.auto_scale_disabled = None;
+            let night = row_id("night-mode");
+            let auto = row_id("auto-scale-ui");
+            h.focus.current = Some(night);
+            assert_eq!(h.frame(185.0, None, false, false).2, None);
+            assert!(h.focus.exists(night));
+            assert!(!h.focus.exists(auto));
+
+            let (offer, settled, intent) = h.frame(185.0, Some(Dir::Down), true, false);
+            let (id, last_row) = offer.expect("last logical row is offered rather than skipped");
+            assert_eq!((id, settled, intent), (auto, false, None));
+            let bottom_css = last_row.bottom() / scale - 261.05;
+            assert_eq!(h.frame(bottom_css - 6.0, None, true, false).0.map(|(id, _)| id), Some(auto));
+            assert!(!h.focus.exists(auto));
+            assert_eq!(h.frame(bottom_css + 2.0, None, true, false), (None, true, None));
+            assert_eq!(h.focus.current, Some(auto));
+            assert!(h.viewport.contains_rect(h.focus.focused().unwrap().0));
+            assert_eq!(h.frame(bottom_css + 2.0, None, true, false).2,
+                Some(QuickSettingsSectionIntent::ToggleAutoScaleUi));
+        }
     }
 
     #[test]
@@ -1718,6 +1975,73 @@ mod tests {
             frame(vec![press(volume, true)]),
             Some(QuickSettingsSectionIntent::SetVolume(_))
         ));
+    }
+
+    #[test]
+    fn w37_touch_release_retains_only_same_visible_busy_backlight_focus() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let brightness = row_id("brightness");
+        let rail = Id::new("w37-synthetic-settings-tab");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 800.0));
+        let pane = Rect::from_min_size(egui::pos2(420.0, 30.0), vec2(440.0, 760.0));
+
+        for s in [1.42 * 1.25, 1.42 * 1.50] {
+            for scenario in ["same", "endpoint", "visit", "unavailable", "clip"] {
+                let ctx = egui::Context::default();
+                let mut focus = Focus::default();
+                let scope = QuickSettingsDragScope {
+                    account: 1, login: 1, launch_epoch: 1, game: None,
+                    launch_revision: 0, drawer: 1, visit: 1, page_visit: 1,
+                    configure: Some(1), viewport: ctx.viewport_id(),
+                    pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: pane,
+                };
+                // Seed only the presentation anchor for the immediately
+                // previous admitted touch. There is no write/drag ticket.
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let hold_key = ui.id().with("qam-quick-backlight-touch-focus");
+                    ui.ctx().data_mut(|data| data.insert_temp(
+                        hold_key, BacklightTouchFocus { scope, endpoint: 1, frame },
+                    ));
+                }).textures_delta.clear();
+                let mut input_scope = scope;
+                if scenario == "visit" { input_scope.visit += 1; }
+                let model = QuickSettingsSectionsModel {
+                    brightness_pct: None, can_set_brightness: false,
+                    volume_pct: Some(50), volume_muted: false, can_set_volume: true,
+                    microphone_pct: None, airplane_mode: Some(false), wifi_enabled: Some(false),
+                    bluetooth_enabled: Some(false), night_mode: false, auto_scale_ui: Some(false),
+                };
+                let reason = if scenario == "unavailable" { t!("Backlight unavailable") } else { t!("Busy") };
+                let avail = QuickSettingsAvailability { brightness_disabled: Some(reason), ..Default::default() };
+                let viewport = if scenario == "clip" {
+                    Rect::from_min_max(pane.min, egui::pos2(pane.right(), pane.top() + 48.0 * s))
+                } else { pane };
+                let pos = egui::pos2(700.0, pane.top() + 52.0 * s);
+                let events = vec![
+                    Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), phase: TouchPhase::End, pos, force: None },
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+                    Event::PointerGone,
+                ];
+                let raw = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
+                ctx.run_ui(raw, |ui| {
+                    focus.begin(ui, None, false);
+                    focus.current = Some(brightness);
+                    focus.by_pointer = true;
+                    let (_, intent) = draw_scoped_quick_settings_sections(
+                        ui, &mut focus, Some(brightness), 1, pane, viewport, pane.top(), s, true, true,
+                        Place::Page, &model, avail, QuickSettingsDragTargets {
+                            scope: Some(input_scope), brightness: Some(if scenario == "endpoint" { 2 } else { 1 }),
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(intent, None, "{scenario}: release has no write lease");
+                    focus.end(&[rail], rail);
+                    assert_eq!(focus.current == Some(brightness), scenario == "same", "{scenario}");
+                }).textures_delta.clear();
+            }
+        }
     }
 
     #[test]
