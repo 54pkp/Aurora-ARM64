@@ -1827,6 +1827,18 @@ fn detail_secondary_hit_clip(ui: &Ui, rect: Rect, clip: Rect) -> Rect {
         && ui.clip_rect().contains_rect(hit_rect) { clip } else { Rect::NOTHING }
 }
 
+// The compact layout can paint individual slots narrower than the minimum
+// touch target on an exceptionally small viewport. Do not let the focus
+// system expand those slots into a neighboring action's hit region.
+fn detail_action_slot_clip(ui: &Ui, rect: Rect, clip: Rect) -> Rect {
+    let hit = detail_secondary_hit_rect(rect);
+    if rect.expand(0.01).contains_rect(hit) {
+        detail_secondary_hit_clip(ui, rect, clip)
+    } else {
+        Rect::NOTHING
+    }
+}
+
 fn detail_secondary_scope_key(primary: Id, bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Id {
     private_ui_id((primary, f.app.state.steam_id, f.app.state.launch_epoch,
         model.app_id, bp.page_focus_epoch, model.active_tab.index()))
@@ -1849,9 +1861,14 @@ fn observe_detail_secondary(ui: &Ui, id: Id, scope: Option<Id>, action: DetailSe
     controller_eligible: bool, navigation_batch: bool) -> bool {
     let hit_rect = detail_secondary_hit_rect(rect);
     let geometry = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
+    let action_clip = if matches!(action, DetailSecondaryAction::Workshop) {
+        detail_secondary_hit_clip(ui, rect, clip)
+    } else {
+        detail_action_slot_clip(ui, rect, clip)
+    };
     let visible = if eligible && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
-        && super::super::handoff::focused(ui.ctx()) && detail_secondary_hit_clip(ui, rect, clip).is_positive()
+        && super::super::handoff::focused(ui.ctx()) && action_clip.is_positive()
     {
         scope.map(|scope| private_ui_id((scope, id, action, geometry(hit_rect),
             geometry(clip.intersect(ui.clip_rect())))))
@@ -2246,7 +2263,7 @@ fn draw_inner_observed(
     let enabled = family_available && match remedy {
         Some(_) => scope.is_some() || fixture,
         None => scope.is_some_and(|scope| scope.actionable) || fixture,
-    } && !gear_owns_input && ui.is_enabled();
+    } && !gear_owns_input && ui.is_enabled() && (fixture || input.secondary_scope.is_some());
     let binding = scope.zip(input.secondary_scope).map(|(scope, view_scope)| private_ui_id((
         scope.key, view_scope, match remedy {
             Some(FamilyRemedy::ReviewCopies) => 1u8,
@@ -2258,6 +2275,7 @@ fn draw_inner_observed(
     let primary_navigation = input.start || input.lb || input.rb
         || bp.focus.last_dir.is_some() || bp.focus.moved;
     let primary_clip = clip.intersect(view);
+    let primary_hit_clip = detail_action_slot_clip(ui, layout.play_btn_rect, primary_clip);
     // A visually disabled CTA is not a focus candidate. Recover to Manage,
     // but consume A belonging to the retired Play target before changing
     // focus; otherwise the same edge becomes an unintended Gear invocation.
@@ -2284,10 +2302,10 @@ fn draw_inner_observed(
                 FamilyRemedy::ViewStore => t!("Store Page"),
                 FamilyRemedy::NoAction => input.family.map_or(t!("Unavailable"), |family| family.occupancy.as_str()),
             };
-            primitives::sp_button(ui, focus, play_id, layout.play_btn_rect, clip,
+            primitives::sp_button(ui, focus, play_id, layout.play_btn_rect, primary_hit_clip,
                 Some(icons::INFO), label, SpButtonKind::Neutral, None, s)
         } else {
-            paint_model_cta(ui, focus, play_id, layout.play_btn_rect, clip, model, style, &prepared.cta)
+            paint_model_cta(ui, focus, play_id, layout.play_btn_rect, primary_clip, model, style, &prepared.cta)
         }
     }).inner;
     let _ = take_primary_release(ui);
@@ -2324,7 +2342,7 @@ fn draw_inner_observed(
             &mut bp.focus,
             id,
             stop_rect,
-            detail_secondary_hit_clip(ui, stop_rect, secondary_clip),
+            detail_action_slot_clip(ui, stop_rect, secondary_clip),
             Some(icons::STOP),
             "",
             SpButtonKind::Danger,
@@ -2851,15 +2869,129 @@ fn paint_model_cta(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
     model: &GameDetailModel, style: DetailPaintStyle, (icon, label, kind, progress): &CtaPaint,
 ) -> super::super::focus::Hit {
+    let hit_clip = detail_action_slot_clip(ui, rect, clip);
     if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Play) {
-        detail_installed_play_button(ui, focus, id, rect, clip, label, style)
+        detail_installed_play_button(ui, focus, id, rect, hit_clip, label, style)
     } else if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Install)
         && style.native_ambient && !style.high_contrast
     {
-        detail_native_install_button(ui, focus, id, rect, clip, label, style.scale)
+        detail_native_install_button(ui, focus, id, rect, hit_clip, clip, label, style.scale)
+    } else if let Some((command, phase)) = detail_transfer_copy(model) {
+        paint_detail_transfer_cta(ui, focus, id, rect, hit_clip, command, phase, label, *progress, style)
     } else {
-        primitives::sp_button(ui, focus, id, rect, clip, *icon, label, *kind, *progress, style.scale)
+        primitives::sp_button(ui, focus, id, rect, hit_clip, *icon, label, *kind, *progress, style.scale)
     }
+}
+
+/// Split the explicitly composed Detail transfer label into its two paint
+/// roles. This is presentation-only: state/authorization still come from the
+/// exact copy, phase and job sealed by DetailPrimaryScope.
+fn detail_transfer_copy(model: &GameDetailModel) -> Option<(&str, &str)> {
+    if model.is_soundtrack {
+        return None;
+    }
+    let command = t!("View Downloads");
+    let tail = |label: &str| label.starts_with(command) && label[command.len()..].starts_with(" · ");
+    let phase = match &model.primary_cta {
+        // Busy uses the formatted action/phase pair. Moving and backup
+        // also use Downloading for the determinate face, but never this copy.
+        PrimaryCtaKind::Downloading { label, .. } if tail(label) => &label[command.len() + " · ".len()..],
+        // Busy without a denominator has the pair but no gauge. Held or
+        // failed downloads retain their real reason without inventing one.
+        PrimaryCtaKind::Status { label, icon } if *icon == icons::DOWNLOAD => {
+            if tail(label) { &label[command.len() + " · ".len()..] } else { label.as_str() }
+        }
+        _ => return None,
+    };
+    (!phase.is_empty()).then_some((command, phase))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_detail_transfer_cta(
+    ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
+    command: &str, phase: &str, qa_label: &str, progress: Option<f32>, style: DetailPaintStyle,
+) -> super::super::focus::Hit {
+    use super::super::focus::{Hit, Place};
+    if !primitives::rect_is_finite(rect) || !rect.is_positive() {
+        return Hit { focused: false, activated: false, glow: 0.0, response: None };
+    }
+    let s = primitives::sanitize_scale(style.scale);
+    let mut hit = focus.item(ui, id, detail_secondary_hit_rect(rect), clip, Place::Page);
+    let mut pressed = false;
+    if let Some(response) = hit.response.take() {
+        pressed = response.is_pointer_button_down_on();
+        hit.response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("{command} · {phase}")));
+    }
+    if hit.focused {
+        focus.hide_ring();
+    }
+    let painter = ui.painter();
+    paint::qa_record_control(painter, rect, qa_label);
+    let radius = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    let has_progress = progress.filter(|frac| frac.is_finite());
+    let neutral_focus = hit.focused && has_progress.is_none();
+    let bg = if neutral_focus {
+        SpPalette::FOCUS_BG
+    } else if pressed {
+        SpPalette::GREYNEUTRAL_7
+    } else if has_progress.is_some() {
+        SpPalette::GREYNEUTRAL_6
+    } else {
+        SpPalette::GREYNEUTRAL_7
+    };
+    painter.rect_filled(rect, radius, bg);
+    if let Some(frac) = has_progress.filter(|frac| *frac > 0.001) {
+        let fill = Rect::from_min_size(rect.min, vec2(rect.width() * frac.clamp(0.0, 1.0), rect.height()));
+        painter.with_clip_rect(fill.intersect(painter.clip_rect()))
+            .rect_filled(rect, radius, SpPalette::BLUE_8);
+    }
+    if hit.focused && (!neutral_focus || style.high_contrast) {
+        let outline = if neutral_focus { SpPalette::BLUE_8 } else { SpPalette::FOCUS_BG };
+        painter.rect_stroke(rect.expand(1.5 * s), radius,
+            Stroke::new((2.0 * s).max(1.5), outline), StrokeKind::Outside);
+    }
+    let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let ink = if neutral_focus { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+    let inset = (12.0 * s).min(rect.width() * 0.12);
+    let width = (rect.width() - 2.0 * inset).max(1.0);
+    let text_scale = s.min(rect.height() / 42.0);
+    let command_font = w::font_bold(16.0 * text_scale);
+    let phase_font = w::font_medium(14.0 * text_scale);
+    let glyph_width = 26.0 * text_scale;
+    let fits_glyph = width - glyph_width >= paint::text_width(&p, command, command_font.clone())
+        .max(paint::text_width(&p, phase, phase_font.clone()));
+    let used_glyph = if fits_glyph { glyph_width } else { 0.0 };
+    if fits_glyph {
+        paint::line(&p, pos2(rect.left() + inset + 0.38 * glyph_width, rect.center().y),
+            Align2::CENTER_CENTER, icons::DOWNLOAD, w::font(18.0 * text_scale), ink, glyph_width);
+    }
+    let x = rect.center().x + used_glyph * 0.5;
+    paint::line(&p, pos2(x, rect.top() + rect.height() * 0.29),
+        Align2::CENTER_CENTER, command, command_font, ink, width - used_glyph);
+    // Reserve the producer's measured number before ellipsizing a long
+    // localized phase. Held/indeterminate states never get a number here.
+    let lower = rect.top() + rect.height() * 0.71;
+    let lower_width = width - used_glyph;
+    let split = has_progress.and_then(|frac| {
+        let (phase, number) = phase.rsplit_once(' ')?;
+        let expected = (100.0 * frac.clamp(0.0, 1.0)).round() as u32;
+        let measured = number.strip_suffix('%')?.parse::<u32>().ok()?;
+        (!phase.is_empty() && measured == expected).then_some((phase, number))
+    });
+    if let Some((phase, number)) = split {
+        let number_w = paint::text_width(&p, number, phase_font.clone()) + 2.0 * text_scale;
+        let gap = 6.0 * text_scale;
+        if lower_width >= number_w + gap + 18.0 * text_scale {
+            paint::line(&p, pos2(x - lower_width * 0.5, lower), Align2::LEFT_CENTER,
+                phase, phase_font.clone(), ink, lower_width - number_w - gap);
+            paint::line(&p, pos2(x + lower_width * 0.5, lower), Align2::RIGHT_CENTER,
+                number, phase_font, ink, number_w);
+            return hit;
+        }
+    }
+    paint::line(&p, pos2(x, lower), Align2::CENTER_CENTER, phase, phase_font, ink, lower_width);
+    hit
 }
 
 
@@ -2867,7 +2999,7 @@ fn paint_model_cta(
 /// shell is flat blue with the glyph and label in the leading action slots.
 fn detail_native_install_button(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
-    label: &str, scale: f32,
+    paint_clip: Rect, label: &str, scale: f32,
 ) -> super::super::focus::Hit {
     use super::super::focus::{Hit, Place};
     if !primitives::rect_is_finite(rect) {
@@ -2891,7 +3023,7 @@ fn detail_native_install_button(
             SpPalette::INSTALL_GRADIENT_END);
     }
 
-    let p = p.with_clip_rect(rect.intersect(clip).intersect(p.clip_rect()));
+    let p = p.with_clip_rect(rect.intersect(paint_clip).intersect(p.clip_rect()));
     let pad = (18.0 * s).min(rect.width() * 0.14);
     let ico_w = (23.0 * s).min(rect.width() * 0.20);
     let ico_h = (22.0 * s).min(rect.height() * 0.52);
@@ -2961,7 +3093,7 @@ fn detail_icon_button(
         rect.width().max(paint::MIN_HIT_TARGET_PX),
         rect.height().max(paint::MIN_HIT_TARGET_PX),
     ));
-    let mut hit = focus.item(ui, id, hit_rect, detail_secondary_hit_clip(ui, rect, clip), Place::Page);
+    let mut hit = focus.item(ui, id, hit_rect, detail_action_slot_clip(ui, rect, clip), Place::Page);
     if hit.focused {
         focus.hide_ring();
     }
@@ -7859,6 +7991,57 @@ mod tests {
     fn detail_category_badges_only_include_known_present_metadata() {
         assert!(detail_category_badges(&[0, 9999]).is_empty());
         assert_eq!(detail_category_badges(&[30, 2, 2, 9999]), vec![t!("Single-player"), t!("Workshop")]);
+    }
+
+    #[test]
+    fn w44_detail_transfer_keeps_command_phase_and_measurement_separate() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 360.0));
+        let mut model = sample_game_model(DetailTab::Activity);
+        let id = detail_play_id(model.app_id);
+        let command = t!("View Downloads");
+        for (scale, phase, progress) in [(1.0, "Paused 63%", Some(0.63)), (1.5, "校验中 27%", Some(0.27)),
+            (1.5, "Preparing", None)] {
+            let label = format!("{command} · {phase}");
+            model.primary_cta = match progress {
+                Some(progress) => PrimaryCtaKind::Downloading { progress, label },
+                None => PrimaryCtaKind::Status { label, icon: icons::DOWNLOAD },
+            };
+            assert_eq!(detail_transfer_copy(&model), Some((command, phase)));
+            let rect = Rect::from_min_size(pos2(20.0, 90.0), vec2(170.0, 48.0 * scale));
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let mut focus = super::super::super::focus::Focus::default();
+                let style = DetailPaintStyle::for_frame(ui, scale, None);
+                assert!(!detail_primary_cta_button(ui, &mut focus, id, rect, view, &model, style).activated);
+                let too_narrow = Rect::from_min_size(rect.min, vec2(26.0, rect.height()));
+                assert!(!detail_action_slot_clip(ui, too_narrow, view).is_positive());
+            });
+            let (phase_text, measured) = if progress.is_some() {
+                let (state, percent) = phase.rsplit_once(' ').expect("measured test label");
+                (state, Some(percent))
+            } else { (phase, None) };
+            let text: Vec<_> = out.shapes.iter().filter_map(|paint| match &paint.shape {
+                egui::Shape::Text(text) if [Some(command), Some(phase_text), measured]
+                    .into_iter().flatten().any(|label| text.galley.job.text == label) => {
+                    assert!(rect.contains_rect(paint.clip_rect));
+                    Some((text.galley.job.text.as_str(), text.pos.y))
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(text.len(), if measured.is_some() { 3 } else { 2 });
+            assert_eq!(text[0].0, command);
+            assert_eq!(text[1].0, phase_text);
+            assert!(text[0].1 < text[1].1, "command may not occupy phase line");
+            if let Some(percent) = measured { assert_eq!(text[2].0, percent); }
+
+        }
+        model.primary_cta = PrimaryCtaKind::Status { label: "Paused".into(), icon: icons::DOWNLOAD };
+        assert_eq!(detail_transfer_copy(&model), Some((command, "Paused")));
+        assert!(resolve_primary_cta(&model).3.is_none(), "held pause has no measured gauge");
+        model.primary_cta = PrimaryCtaKind::Status { label: "—".into(), icon: icons::CLOUD_CHECK };
+        assert!(detail_transfer_copy(&model).is_none());
+        assert!(resolve_primary_cta(&model).3.is_none(), "unknown Cloud is not progress");
     }
 
     #[test]
