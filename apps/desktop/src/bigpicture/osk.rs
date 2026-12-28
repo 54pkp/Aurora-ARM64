@@ -767,6 +767,9 @@ pub struct OskState {
     launcher_x_down: bool,
     launcher_x_fresh: bool,
     backspace_repeat: Option<BackspaceRepeat>,
+    // Physical Backspace is independent of the painted X/cap hold. Its
+    // repeat tail may only edit the domain and modifier mode of a fresh edge.
+    physical_backspace: Option<(bool, bool)>, // (preedit, word)
     // A deletion pointer press already edited once: its eventual click must
     // never delete again, even after the repeat itself was retired.
     backspace_pointer_release: bool,
@@ -862,6 +865,7 @@ impl Default for OskState {
             launcher_x_down: false,
             launcher_x_fresh: false,
             backspace_repeat: None,
+            physical_backspace: None,
             backspace_pointer_release: false,
             extended_popup: None,
             extended_release_fence: false,
@@ -1027,11 +1031,13 @@ impl OskState {
     fn erase_preedit(&mut self) {
         self.pinyin.backspace();
         if self.pinyin.is_empty() {
+            self.physical_backspace = None;
             self.retire_word_focus();
         }
     }
 
     fn cancel_preedit(&mut self) {
+        self.physical_backspace = None;
         self.reset_preedit_keys();
         if self.composing() {
             self.retire_word_focus();
@@ -1419,6 +1425,7 @@ impl OskState {
     }
 
     fn switch_layout(&mut self) {
+        self.physical_backspace = None;
         self.set_steam_extra_page(SteamExtraPage::Keyboard);
         self.emoji_mode = false;
         if self.composing() {
@@ -1891,7 +1898,8 @@ enum PhysicalEdit {
     // A Key+Text pair already claimed by the frame's visible candidate
     // page remains a candidate (or a retired event), never literal text.
     Candidate { slot: usize, repeat: bool },
-    Backspace(bool),
+    Backspace { word: bool, repeat: bool },
+    BackspaceRelease,
     Action(OverlayAction),
 }
 
@@ -2030,7 +2038,11 @@ fn edit_physical_with_policy(
             Event::Copy | Event::Cut if composition_allowed && !copy_allowed => return false,
             Event::Copy => PhysicalEdit::Action(OverlayAction::Copy),
             Event::Cut => PhysicalEdit::Action(OverlayAction::Cut),
-            Event::Key { key, pressed: true, modifiers, .. } => {
+            Event::Key { key: Key::Backspace, pressed: false, .. } => {
+                edits.push(PhysicalEdit::BackspaceRelease);
+                return false;
+            }
+            Event::Key { key, pressed: true, modifiers, repeat, .. } => {
                 let action = match key {
                     Key::PageUp | Key::PageDown | Key::Tab | Key::Escape => {
                         navigating = true;
@@ -2047,7 +2059,10 @@ fn edit_physical_with_policy(
                         return false;
                     }
                     Key::Backspace => {
-                        edits.push(PhysicalEdit::Backspace(modifiers.ctrl || modifiers.mac_cmd || modifiers.alt));
+                        edits.push(PhysicalEdit::Backspace {
+                            word: modifiers.ctrl || modifiers.mac_cmd || modifiers.alt,
+                            repeat: *repeat,
+                        });
                         return false;
                     }
                     Key::Delete => OverlayAction::ForwardDelete,
@@ -2075,14 +2090,34 @@ fn edit_physical_with_policy(
     // Secret/guard owners deliberately do not enter the composition path.
     // Keep their physical Enter for the owning form's existing navigation.
     // For the template draft this only owns a frame with active preedit.
-    if composition_allowed && (copy_allowed || composing) && (!edits.is_empty() || tab != 0) {
+    let has_edit = edits.iter().any(|edit| !matches!(edit, PhysicalEdit::BackspaceRelease));
+    if composition_allowed && (copy_allowed || composing) && (has_edit || tab != 0) {
         state.preedit_edit_frame = Some(ctx.cumulative_frame_nr());
         ctx.input_mut(|input| input.events.retain(|e|
             !matches!(e, Event::Key { key: Key::Enter, .. })));
     }
     let max_chars = guard_code.then_some(5);
     let mut handled = false;
-    for (index, edit) in edits.into_iter().enumerate() {
+    let mut edit_index = 0;
+    for edit in edits {
+        if matches!(edit, PhysicalEdit::BackspaceRelease) {
+            state.physical_backspace = None;
+            continue;
+        }
+        let index = edit_index;
+        edit_index += 1;
+        if let PhysicalEdit::Backspace { word, repeat } = &edit {
+            let domain = (state.composing(), *word);
+            if *repeat && state.physical_backspace != Some(domain) {
+                // The last syllable, modifier mode or owner changed. A held
+                // key is not a new request to erase committed Han/emoji text.
+                state.physical_backspace = None;
+                continue;
+            }
+            state.physical_backspace = Some(domain);
+        } else {
+            state.physical_backspace = None;
+        }
         if let PhysicalEdit::Candidate { slot, repeat } = &edit {
             // Candidate identity belongs to the visible preedit at capture,
             // not the current string length. A prior candidate/correction
@@ -2118,7 +2153,7 @@ fn edit_physical_with_policy(
                 continue;
             }
             // Backspace first edits the preedit, just like X on the controller.
-            if let PhysicalEdit::Backspace(word) = &edit {
+            if let PhysicalEdit::Backspace { word, .. } = &edit {
                 if *word {
                     state.cancel_preedit();
                 } else {
@@ -2152,9 +2187,10 @@ fn edit_physical_with_policy(
             // Fail closed even if this match is later moved or reused:
             // a candidate has no literal payload and is consumed above.
             PhysicalEdit::Candidate { .. } => continue,
-            PhysicalEdit::Backspace(word) => {
+            PhysicalEdit::Backspace { word, .. } => {
                 delete_before_caret(state, text, word);
             }
+            PhysicalEdit::BackspaceRelease => continue,
             PhysicalEdit::Action(OverlayAction::Cut) if !copy_allowed => {}
             PhysicalEdit::Action(action) => {
                 let outcome = apply_overlay_action(state, text, action, max_chars, guard_code);
@@ -3472,6 +3508,9 @@ fn submit_key_id() -> Id {
 }
 
 fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAction>) {
+    // Direct pointer candidate selection bypasses compose, including when
+    // it commits only a prefix and leaves a different spelling suffix.
+    state.physical_backspace = None;
     if let Some(word) = state.pinyin.commit(index) {
         // The same slot may now show a different word for the remaining syllables.
         state.discard_presses();
@@ -3502,6 +3541,9 @@ pub(super) fn draft_escape_edge(event: &egui::Event) -> bool {
 /// Only committed text goes to the edit field, search service or chat.
 fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAction>) {
     use OverlayAction::*;
+    // A soft-key or pad action is a different edit stream. It may reopen or
+    // replace the spelling without granting the old physical repeat a lease.
+    state.physical_backspace = None;
     if state.cancel_owner && matches!(action, Escape | Hide) {
         state.reset_focus();
         state.cancel_confirm();
@@ -7531,6 +7573,59 @@ mod tests {
             key(Key::Space,false),Event::Text(" ".into())],1.016);
         assert!(next.0 && next.1 == "旧2 " && !next.2);
         assert_ne!(first.3, next.3, "fresh next-frame literal is not fenced by retired candidate");
+    }
+
+
+    #[test]
+    fn w47_physical_backspace_repeat_stays_in_its_preedit_and_owner_domain() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = "甲A👩‍💻乙".to_owned();
+        state.sync_target(Id::unique("w47-edit-first"), &text);
+        state.caret = 5; // after the complete joined emoji, before 乙.
+        preedit(&mut state, "sh");
+        let key = |pressed, repeat| Event::Key {
+            key: Key::Backspace, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+        };
+        let run = |state: &mut OskState, text: &mut String, events: Vec<Event>, time| {
+            let mut pending = Some(events);
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                if let Some(events) = pending.take() {
+                    ui.ctx().input_mut(|i| i.events = events);
+                    result = Some(edit_physical(state, text, ui.ctx(), true, false, true));
+                }
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        // Same down: sh -> s -> empty. Extra repeats in this and later frames
+        // cannot delete the committed emoji or neighboring Latin/Han symbols.
+        assert!(!run(&mut state, &mut text, vec![key(true, false), key(true, true), key(true, true)], 1.0));
+        assert!(!state.composing());
+        assert_eq!((text.as_str(), state.caret), ("甲A👩‍💻乙", 5));
+        assert!(!run(&mut state, &mut text, vec![key(true, true)], 1.1));
+        assert_eq!(text, "甲A👩‍💻乙");
+        // Reopening the same spelling domain is not the original down.
+        preedit(&mut state, "n");
+        assert!(!run(&mut state, &mut text, vec![key(true, true)], 1.15));
+        assert_eq!(state.pinyin.preedit(), "n");
+        state.cancel_preedit();
+        // A fresh down after release may delete; same-domain repeat remains
+        // useful and removes only the intended preceding cluster.
+        assert!(!run(&mut state, &mut text, vec![key(false, false)], 1.2));
+        assert!(run(&mut state, &mut text, vec![key(true, false)], 1.3));
+        assert_eq!((text.as_str(), state.caret), ("甲A乙", 2));
+        assert!(run(&mut state, &mut text, vec![key(true, true)], 1.4));
+        assert_eq!((text.as_str(), state.caret), ("甲乙", 1));
+
+        let mut next = "新👩‍💻B".to_owned();
+        state.sync_target(Id::unique("w47-edit-next"), &next);
+        assert!(!run(&mut state, &mut next, vec![key(true, true)], 1.5));
+        assert_eq!(next, "新👩‍💻B");
+        assert!(run(&mut state, &mut next, vec![key(false, false), key(true, false)], 1.6));
+        assert_eq!(next, "新👩‍💻");
     }
 
     #[test]

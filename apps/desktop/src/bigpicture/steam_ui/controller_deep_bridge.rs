@@ -4,7 +4,7 @@
 
 /// When the existing one-line columns would clip content, measure one stacked
 /// card. Its height is also the scroll extent and the complete-row hit target.
-pub(in crate::bigpicture) struct StackedPropertyController {
+pub(crate) struct StackedPropertyController {
     pub height: f32,
     pub x: f32,
     pub title_y: f32,
@@ -15,7 +15,7 @@ pub(in crate::bigpicture) struct StackedPropertyController {
     pub text: [std::sync::Arc<egui::Galley>; 3],
 }
 
-pub(in crate::bigpicture) fn stacked_property_controller(
+pub(crate) fn stacked_property_controller(
     painter: &egui::Painter,
     labels: [&str; 3],
     fonts: [egui::FontId; 3],
@@ -129,6 +129,7 @@ mod w45_property_controller_layout_tests {
         });
     }
 }
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfiguratorPage {
