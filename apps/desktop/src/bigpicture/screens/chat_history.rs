@@ -1220,13 +1220,13 @@ mod tests {
         let target = super::super::ChatTarget::Group(3, 4);
         let reader = reader_scope(1, 2, 3, target);
         let mut history = History::default();
-        history.bind_scope(super::Id::unique((reader, 20)));
+        history.bind_scope(super::super::Id::unique((reader, 20)));
         history.older = Some(((20, 5), now));
         for cursor in [None, Some((20, 6)), Some((21, 0))] {
             assert_eq!(history.earlier(now, &Step::Ready, cursor, false), Earlier::Pending(RETRY_AFTER));
             assert!(!hold_prepend_head(false, true, true, history.older, cursor));
         }
-        assert!(history.bind_scope(super::Id::unique((reader, 21))));
+        assert!(history.bind_scope(super::super::Id::unique((reader, 21))));
         assert!(history.older.is_none());
         assert_eq!(history.earlier(now, &Step::Ready, Some((20, 4)), false), Earlier::Hidden);
         assert!(!hold_prepend_head(false, true, true, history.older, Some((20, 4))));
