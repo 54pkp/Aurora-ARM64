@@ -321,6 +321,27 @@ pub(crate) struct LibraryShortcutItem {
     pub stop: Option<ShortcutStop>,
 }
 
+/// Shortcut filters never consume Steam facets or source ordinals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ShortcutScope { #[default] All, Added, Importable }
+impl ShortcutScope {
+    fn label(self) -> String {
+        match self { Self::All => t!("All").into(), Self::Added => t!("Added").into(), Self::Importable => t!("Available to import").into() }
+    }
+    fn includes(self, needs_import: bool) -> bool {
+        match self { Self::All => true, Self::Added => !needs_import, Self::Importable => needs_import }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ShortcutView { pub scope: ShortcutScope, pub alphabetical: bool }
+impl ShortcutView {
+    pub(crate) fn project(self, items: &mut Vec<LibraryShortcutItem>) {
+        items.retain(|item| self.scope.includes(item.needs_import));
+        if self.alphabetical { items.sort_by_cached_key(|item| item.name.to_lowercase()); }
+    }
+    pub(crate) fn active_count(self) -> usize { usize::from(self.scope != ShortcutScope::All) }
+}
+
 /// Per-tab counts used to compute visible tabs (`Favorites`/`RemotePlay`/`Collections`/`Soundtracks`
 /// appear only when `count > 0 || active`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -375,6 +396,9 @@ pub(crate) struct FilterScope {pub owner:u64,pub visit:u64,pub epoch:u64}
 #[derive(Clone, Debug)]
 pub(crate) struct LibraryModel {
     pub filter_scope:Option<FilterScope>,
+    pub ready_only: bool,
+    pub shortcut_view: ShortcutView,
+    pub shortcut_revision: u64,
     pub active_tab: LibraryTab,
     pub counts: LibraryTabCounts,
     pub sort_mode: LibrarySortMode,
@@ -406,6 +430,7 @@ pub(crate) struct LibraryModel {
 /// vectors, artwork, search, sort and all unrelated host view preferences.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FilterDraft {
+    pub ready_only: bool,
     pub deck_filter: DeckFilter,
     pub steamos_filter: SteamOsFilter,
     pub controller_full_only: bool,
@@ -417,6 +442,7 @@ pub(crate) struct FilterDraft {
 impl FilterDraft {
     fn from_model(model: &LibraryModel) -> Self {
         let mut draft = Self {
+            ready_only: model.ready_only,
             deck_filter: model.deck_filter, steamos_filter: model.steamos_filter,
             controller_full_only: model.controller_full_only, install_scope: model.install_scope,
             selected_tag: model.selected_tag.clone(), gap16_facets: model.gap16_facets.clone(),
@@ -432,6 +458,7 @@ impl FilterDraft {
 
     fn stage(&mut self, action: LibraryAction) {
         match action {
+            LibraryAction::ToggleReady => self.ready_only = !self.ready_only,
             LibraryAction::SetSteamOsFilter(mode) => self.steamos_filter = mode,
             LibraryAction::ToggleDeckFilter(mode) => {
                 self.deck_filter = if self.deck_filter == mode { DeckFilter::Any } else { mode };
@@ -484,6 +511,8 @@ pub(crate) enum LibraryAction {
     ToggleDeckFilter(DeckFilter),
     SetSteamOsFilter(SteamOsFilter),
     ToggleControllerFull,
+    ToggleReady,
+    SetShortcutView { expected: ShortcutView, revision: u64, next: ShortcutView },
     ToggleCategory(u32),
     SetPlayed(Option<bool>),
     SetFacetLanguage(Option<String>),
@@ -528,7 +557,7 @@ impl FilterValues {
             played: model.gap16_facets.played,
             language: model.gap16_facets.language.clone(),
             tag: model.selected_tag.clone(),
-            ready: live.map(|view| view.ready),
+            ready: live.map(|_| model.ready_only),
         }
     }
 
@@ -562,6 +591,10 @@ impl FilterValues {
             LibraryAction::SetPlayed(value) => self.played = value,
             LibraryAction::SetFacetLanguage(value) => self.language = value,
             LibraryAction::ToggleTag(value) => self.tag = value,
+            LibraryAction::ToggleReady => {
+                let Some(ready) = self.ready.as_mut() else { return false; };
+                *ready = !*ready;
+            }
             _ => return false,
         }
         true
@@ -657,6 +690,7 @@ pub(crate) struct LibraryFilterDrawerState {
     filter_batch: Vec<LibraryAction>,
     filter_scope: Option<FilterScope>,
     filter_draft: Option<FilterSession>,
+    shortcut_draft: Option<(FilterScope,u64,ShortcutView,ShortcutView)>,
     dir: Option<Dir>,
     press: bool,
 }
@@ -682,6 +716,7 @@ impl LibraryFilterDrawerState {
             filter_batch: Vec::new(),
             filter_scope: None,
             filter_draft: None,
+            shortcut_draft: None,
             dir: None,
             press: false,
         }
@@ -715,20 +750,39 @@ impl LibraryFilterDrawerState {
     }
 
     fn filter_apply_available(&self, draft: &BatchFilterDraft) -> bool {
+        if draft.selected.ready != draft.base.ready {
+            return self.filter_scope.is_some();
+        }
         self.accepts_filter_batch || draft.actions().len() <= 1
     }
 
     fn filter_apply(&mut self, ui: &Ui, live: Option<W08View>) -> (Option<LibraryAction>, bool) {
         let Some(draft) = self.batch_filter_draft.as_ref() else { return (None, false) };
-        // The legacy host accepts one action only. Never apply the first of
-        // several changes or commit Ready before the whole batch is accepted.
-        if !self.filter_apply_available(draft) {
-            return (None, false);
+        if !self.filter_apply_available(draft) { return (None, false); }
+        if draft.selected.ready != draft.base.ready {
+            let Some(scope) = self.filter_scope else { return (None, false); };
+            if !live.is_some_and(|view| view.owner == scope.owner && view.tab == draft.tab
+                && view.frame == ui.ctx().cumulative_frame_nr() && Some(view.ready) == draft.base.ready)
+            {
+                return self.finish_filter(false);
+            }
+            let selected = &draft.selected;
+            let mut facets = super::super::screens::library_search::Gap16Facets::default();
+            facets.categories = selected.categories.iter().copied().collect();
+            facets.played = selected.played;
+            facets.language = selected.language.clone();
+            let exact = FilterDraft {
+                ready_only: selected.ready.unwrap_or(false), deck_filter: selected.deck,
+                steamos_filter: selected.steamos, controller_full_only: selected.controller_full,
+                install_scope: selected.install, selected_tag: selected.tag.clone(), gap16_facets: facets,
+            };
+            self.batch_filter_draft = None;
+            self.filter_batch.clear();
+            return (Some(LibraryAction::ApplyFilters(exact)), true);
         }
+        // Preserve the old fixture's explicit non-Ready action contract. The
+        // production centered overlay exclusively uses finish_filter_live.
         let mut actions = draft.actions();
-        if let (Some(view), Some(ready)) = (live, draft.selected.ready) {
-            w08_store_view(ui, W08View { ready, ..view });
-        }
         self.batch_filter_draft = None;
         if actions.len() > 1 {
             self.filter_batch = actions;
@@ -751,6 +805,7 @@ impl LibraryFilterDrawerState {
         self.sort_cancel_pointer = None;
         self.sort_cancel_painted = None;
         self.gap16=Default::default();self.scroll=Scroller::default();self.filter_draft=None;
+        self.shortcut_draft=None;
         self.batch_filter_draft=None; self.filter_batch.clear(); self.w08_touch=W08Touch::default();
     }
 
@@ -758,7 +813,9 @@ impl LibraryFilterDrawerState {
         let live = FilterDraft::from_model(model);
         let session = self.filter_draft.get_or_insert_with(|| FilterSession {
             tab: model.active_tab, scope: model.filter_scope, expected: live.clone(),
-            draft: live.clone(), ready: None, consumed: false,
+            draft: live.clone(),
+            ready: model.active_tab.has_gap16_filter_sheet().then_some((model.ready_only, model.ready_only)),
+            consumed: false,
         });
         // Tab/account/visit changes or an independent committed update retire
         // the old transaction. Ordinary catalog refreshes preserve it.
@@ -772,31 +829,28 @@ impl LibraryFilterDrawerState {
         Some(session.draft.clone())
     }
 
-    // Ready is part of the same native transaction, but belongs to the
-    // account-scoped W08 view rather than the host's ApplyFilters payload.
+    // Ready lives in the same exact FilterDraft as every other host facet.
+    // W08 supplies an owner/frame mirror, never an independent write target.
     fn draft_for_live(&mut self, model: &LibraryModel, live: Option<W08View>) -> Option<FilterDraft> {
         let draft = self.draft_for(model)?;
         let session = self.filter_draft.as_mut()?;
-        let observed = live.filter(|view| view.tab == session.tab
-            && session.scope.is_some_and(|scope| scope.owner == view.owner));
-        if session.ready.is_some_and(|(expected, _)| Some(expected) != observed.map(|view| view.ready)) {
+        if live.is_some_and(|view| view.tab != session.tab
+            || session.scope.is_none_or(|scope| scope.owner != view.owner)
+            || session.ready.is_some_and(|(expected, _)| expected != view.ready))
+        {
             session.consumed = true;
             return None;
-        }
-        if session.ready.is_none() {
-            session.ready = observed.map(|view| (view.ready, view.ready));
         }
         Some(draft)
     }
 
     fn draft_ready(&self) -> Option<bool> {
         self.filter_draft.as_ref().filter(|s| !s.consumed)
-            .and_then(|s| s.ready.map(|(_, selected)| selected))
+            .and_then(|s| s.ready.map(|_| s.draft.ready_only))
     }
 
     fn draft_dirty(&self) -> bool {
-        self.filter_draft.as_ref().is_some_and(|s| !s.consumed
-            && (s.draft != s.expected || s.ready.is_some_and(|(expected, selected)| expected != selected)))
+        self.filter_draft.as_ref().is_some_and(|s| !s.consumed && s.draft != s.expected)
     }
 
     fn stage_ready(&mut self, ready: bool) {
@@ -804,17 +858,16 @@ impl LibraryFilterDrawerState {
             && let Some((_, selected)) = &mut session.ready
         {
             *selected = ready;
+            session.draft.ready_only = ready;
         }
     }
 
     fn stage_filter(&mut self, action: LibraryAction) {
         if let Some(session) = &mut self.filter_draft && !session.consumed {
-            if matches!(&action, LibraryAction::ClearFilters)
-                && let Some((_, selected)) = &mut session.ready
-            {
-                *selected = false;
-            }
             session.draft.stage(action);
+            if let Some((_, selected)) = &mut session.ready {
+                *selected = session.draft.ready_only;
+            }
         }
     }
 
@@ -823,13 +876,13 @@ impl LibraryFilterDrawerState {
         if !apply {
             self.batch_filter_draft = None;
             self.filter_batch.clear();
+            self.shortcut_draft = None;
+            self.sort_cancel_pointer = None;
+            self.sort_cancel_painted = None;
         }
         let action = self.filter_draft.as_mut().and_then(|session| {
             if std::mem::replace(&mut session.consumed, true) || !apply
                 || session.draft == session.expected { return None; }
-            // draft_for compared the full filter snapshot in this draw.
-            // The native host additionally checks the enclosing FilterScope
-            // before applying this single action to the same frame's view.
             Some(LibraryAction::ApplyFilters(session.draft.clone()))
         });
         (action, true)
@@ -838,22 +891,18 @@ impl LibraryFilterDrawerState {
     fn finish_filter_live(&mut self, ui: &Ui, live: Option<W08View>, apply: bool) -> (Option<LibraryAction>, bool) {
         if !apply { return self.finish_filter(false); }
         let Some(session) = self.filter_draft.as_ref() else { return self.finish_filter(false); };
-        if session.consumed || self.filter_scope.is_some_and(|scope| Some(scope) != session.scope) {
+        if session.consumed || session.scope.is_none()
+            || self.filter_scope.is_some_and(|scope| Some(scope) != session.scope)
+            || live.is_some_and(|view| view.tab != session.tab
+                || view.frame != ui.ctx().cumulative_frame_nr()
+                || session.scope.is_none_or(|scope| scope.owner != view.owner)
+                || session.ready.is_some_and(|(expected, _)| expected != view.ready))
+        {
             return self.finish_filter(false);
         }
-        let observed = live.filter(|view| view.tab == session.tab
-            && view.frame == ui.ctx().cumulative_frame_nr()
-            && session.scope.is_some_and(|scope| scope.owner == view.owner));
-        if session.ready.is_some_and(|(expected, _)| Some(expected) != observed.map(|view| view.ready)) {
-            return self.finish_filter(false);
-        }
-        let ready = session.ready.filter(|(expected, selected)| expected != selected)
-            .map(|(_, selected)| selected);
-        let output = self.finish_filter(true);
-        if let (Some(view), Some(ready)) = (observed, ready) {
-            w08_store_view(ui, W08View { ready, ..view });
-        }
-        output
+        // The caller revalidates the actual model this frame and the host
+        // rechecks the enclosing FilterScope. Emit one intent; no optimistic temp write.
+        self.finish_filter(true)
     }
 
     pub(crate) fn is_sort_menu(&self) -> bool {
@@ -1209,34 +1258,10 @@ pub(super) fn gap6_footer_card(ui: &Ui, focus: Option<Id>) -> Option<Option<AppI
         .map(|(_, _, card)| card)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ShortcutScope {
-    #[default]
-    All,
-    Added,
-    Importable,
-}
 
-impl ShortcutScope {
-    fn includes(self, needs_import: bool) -> bool {
-        match self {
-            Self::All => true,
-            Self::Added => !needs_import,
-            Self::Importable => needs_import,
-        }
-    }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => t!("All"),
-            Self::Added => t!("In Library"),
-            Self::Importable => t!("Import from Steam"),
-        }
-    }
-}
-
-/// View-only facets for which the host has no persisted command. The same
-/// account and current Library paint must authorize reading or changing them.
+/// Current owner/frame presentation mirror and stable cover opener; the
+/// actual Ready and shortcut selections belong to the scoped host model.
 #[derive(Clone, Copy)]
 struct W08View {
     owner: model::SteamId,
@@ -1327,29 +1352,31 @@ fn w08_view_id() -> Id {
     Id::unique("bp-w08-library-view")
 }
 
-fn w08_sync_view(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, tab: LibraryTab) -> Option<W08View> {
+fn w08_sync_view(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, model: &LibraryModel) -> Option<W08View> {
     let owner = crate::offline_ui::session_owner(&f.app.state)
-        .filter(|_| bp.is_steam_skin() && !f.app.demo && w08_native_path());
+        .filter(|owner| bp.is_steam_skin() && !f.app.demo && w08_native_path()
+            && model.filter_scope.is_some_and(|scope| scope.owner == *owner));
+    let scope_key = w08_view_id().with("scope");
     let Some(owner) = owner else {
-        ui.data_mut(|d| d.remove::<W08View>(w08_view_id()));
+        ui.data_mut(|d| { d.remove::<W08View>(w08_view_id()); d.remove::<FilterScope>(scope_key); });
         return None;
     };
     let frame = ui.ctx().cumulative_frame_nr();
+    let tab = model.active_tab;
+    let previous_scope = ui.data(|d| d.get_temp::<FilterScope>(scope_key));
     let previous = ui.data(|d| d.get_temp::<W08View>(w08_view_id()));
-    let mut view = previous.filter(|v| v.owner == owner).unwrap_or(W08View {
-        owner,
-        frame,
-        tab,
-        ready: false,
-        shortcut_scope: ShortcutScope::All,
-        shortcut_alphabetical: false,
-        shortcut_opener: None,
-    });
-    if view.tab != tab || frame.saturating_sub(view.frame) > 1 {
-        view.shortcut_opener = None;
-    }
+    let mut view = previous.filter(|v| v.owner == owner && previous_scope == model.filter_scope)
+        .unwrap_or(W08View { owner, frame, tab, ready: model.ready_only,
+            shortcut_scope: model.shortcut_view.scope, shortcut_alphabetical: model.shortcut_view.alphabetical,
+            shortcut_opener: None });
+    if view.tab != tab || frame.saturating_sub(view.frame) > 1 { view.shortcut_opener = None; }
     view.tab = tab;
     view.frame = frame;
+    // Mirror the authoritative session view for this exact paint.
+    view.ready = model.ready_only;
+    view.shortcut_scope = model.shortcut_view.scope;
+    view.shortcut_alphabetical = model.shortcut_view.alphabetical;
+    if let Some(scope) = model.filter_scope { ui.data_mut(|d| d.insert_temp(scope_key, scope)); }
     w08_store_view(ui, view);
     Some(view)
 }
@@ -1361,57 +1388,27 @@ fn w08_store_view(ui: &Ui, view: W08View) {
 fn w08_live_view(ui: &Ui, m: &LibraryModel) -> Option<W08View> {
     ui.data(|d| d.get_temp::<W08View>(w08_view_id()))
         .filter(|view| view.frame == ui.ctx().cumulative_frame_nr() && view.tab == m.active_tab)
+        .map(|mut view| {
+            if m.filter_scope.is_some_and(|scope| scope.owner == view.owner) {
+                view.ready = m.ready_only;
+                view.shortcut_scope = m.shortcut_view.scope;
+                view.shortcut_alphabetical = m.shortcut_view.alphabetical;
+            }
+            view
+        })
 }
 
 fn w08_ready_action(reachable_game: bool, action: crate::builtin::library::MainAction) -> bool {
     reachable_game && action == crate::builtin::library::MainAction::Play
 }
 
-fn w08_filtered_model(
-    bp: &BigPicture,
-    f: &mut Frame<'_>,
-    model: &LibraryModel,
-    view: &W08View,
-) -> Option<LibraryModel> {
-    if model.active_tab == LibraryTab::NonSteam {
-        if view.shortcut_scope == ShortcutScope::All && !view.shortcut_alphabetical && model.active_filter_count == 0 {
-            return None;
-        }
-        let mut result = model.clone();
-        w08_project_shortcuts(&mut result.shortcuts, view.shortcut_scope, view.shortcut_alphabetical);
-        result.active_filter_count = usize::from(view.shortcut_scope != ShortcutScope::All);
-        return Some(result);
-    }
-    if !view.ready || !model.active_tab.has_gap16_filter_sheet() {
-        return None;
-    }
-    let mut result = model.clone();
-    result.active_filter_count += 1;
-    let installs: std::collections::HashMap<_, _> = model.games.iter()
-        .filter(|item| item.installed && !item.soundtrack)
-        .filter_map(|item| bp.installation(f.app, item.app_id).map(|g| (item.app_id, g.clone())))
-        .collect();
-    // Reuse the actual detail-page Play resolver: a library badge, folder
-    // receipt or running/queued/preparing row is not another launch offer.
-    let resolved = super::super::screens::with_library(f.app, f.actions, |lib, cx| {
-        result.games.retain(|item| installs.get(&item.app_id).is_some_and(|copy| {
-            w08_ready_action(true, lib.action_for_copy(cx, item.app_id, Some(copy)))
-        }));
-    });
-    if resolved.is_none() {
-        result.games.clear();
-    }
-    Some(result)
-}
+
 
 
 fn w08_project_shortcuts(items: &mut Vec<LibraryShortcutItem>, scope: ShortcutScope, alphabetical: bool) {
-    items.retain(|item| scope.includes(item.needs_import));
-    if alphabetical {
-        // Reorder rows, not source indices; host dispatch resolves stable keys
-        // in the original namespace (import discovery is a separate list).
-        items.sort_by_cached_key(|item| item.name.to_lowercase());
-    }
+    // The existing W08 stable-source regression now exercises the actual
+    // host projection, never a parallel implementation.
+    ShortcutView { scope, alphabetical }.project(items);
 }
 
 /// Authoritative SteamOS Game Mode Library renderer invoked from `screens::library_tab()`.
@@ -1439,9 +1436,9 @@ pub(crate) fn draw(
     // A disappearing host inventory withdraws the selection before painting.
     let remote_count = super::super::remote_play::remote_play_active_count();
     let model = ranked.as_ref().unwrap_or(model);
-    let w08 = w08_sync_view(bp, ui, f, model.active_tab);
-    let w08_filtered = w08.as_ref().and_then(|view| w08_filtered_model(bp, f, model, view));
-    let model = w08_filtered.as_ref().unwrap_or(model);
+    // screens.rs already committed and projected the exact owner-scoped
+    // Ready/shortcut view. Keep only the W08 stable cover-opener mirror.
+    let w08 = w08_sync_view(bp, ui, f, model);
     if model.active_tab == LibraryTab::RemotePlay && remote_count == 0 {
         return (0.0, Some(LibraryAction::SelectTab(LibraryTab::AllGames)));
     }
@@ -1583,27 +1580,23 @@ pub(crate) fn draw(
             .or_else(|| page_options.then_some(LibraryAction::LibraryOptions))
     } else { None };
     let mut action = options.or(action);
-    if let Some(mut view) = w08 {
-        match &action {
-            Some(LibraryAction::ClearFilters) => {
-                if model.active_tab == LibraryTab::NonSteam {
-                    view.shortcut_scope = ShortcutScope::All;
-                    action = None; // Non-Steam cannot reset the Steam account's facets.
-                    ui.ctx().request_repaint();
-                } else if model.active_tab.has_gap16_filter_sheet() {
-                    view.ready = false;
-                }
-                w08_store_view(ui, view);
-            }
-            Some(LibraryAction::LibraryOptions) if model.active_tab == LibraryTab::NonSteam => {
-                view.shortcut_opener = bp.focus.current.filter(|id| {
-                    bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(ui.clip_rect()).is_positive())
-                        && model.shortcuts.iter().any(|shortcut| shortcut.focus_id == *id)
-                });
-                w08_store_view(ui, view);
-            }
-            _ => {}
-        }
+    if matches!(&action, Some(LibraryAction::ClearFilters)) && model.active_tab == LibraryTab::NonSteam {
+        // Clear only the committed shortcut scope, not the Steam facets or sort.
+        action = model.filter_scope.and_then(|scope| {
+            let expected = model.shortcut_view;
+            let next = ShortcutView { scope: ShortcutScope::All, ..expected };
+            (next != expected).then_some(LibraryAction::ScopedFilter { scope,
+                change: Box::new(LibraryAction::SetShortcutView { expected, revision: model.shortcut_revision, next }) })
+        });
+    }
+    if let Some(mut view) = w08
+        && matches!(&action, Some(LibraryAction::LibraryOptions)) && model.active_tab == LibraryTab::NonSteam
+    {
+        view.shortcut_opener = bp.focus.current.filter(|id| {
+            bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(ui.clip_rect()).is_positive())
+                && model.shortcuts.iter().any(|shortcut| shortcut.focus_id == *id && shortcut.owner == view.owner)
+        });
+        w08_store_view(ui, view);
     }
     (height, action)
 }
@@ -1654,9 +1647,9 @@ fn draw_inner(
             if next != model.active_tab {
                 action = Some(LibraryAction::SelectTab(next));
             }
-        } else if input.x && uses_steam_facets(model.active_tab) {
+        } else if input.x {
             action = Some(LibraryAction::ToggleFilterDrawer);
-        } else if input.y && uses_steam_facets(model.active_tab) {
+        } else if input.y {
             action = Some(LibraryAction::OpenSort);
         }
     }
@@ -1786,15 +1779,11 @@ fn draw_inner(
     // ordinary grid. Keep the space and any non-default status; toggling a facet
     // should not move the cards or silently hide an active filter.
     let sort = effective_sort(model.sort_mode);
-    let local_filter = w08_live_view(ui, model).and_then(|view| {
-        if model.active_tab == LibraryTab::NonSteam && view.shortcut_scope != ShortcutScope::All {
-            Some(view.shortcut_scope.label().to_owned())
-        } else if model.active_tab.has_gap16_filter_sheet() && view.ready && model.active_filter_count == 1 {
-            Some(t!("Ready to play").to_owned())
-        } else {
-            None
-        }
-    });
+    let local_filter = if model.active_tab == LibraryTab::NonSteam && model.shortcut_view.scope != ShortcutScope::All {
+        Some(model.shortcut_view.scope.label())
+    } else if model.active_tab.has_gap16_filter_sheet() && model.ready_only && model.active_filter_count == 1 {
+        Some(t!("Ready to play").to_owned())
+    } else { None };
     if let Some(label) = local_filter.or_else(|| applied_filter_label(model)) {
         // Only committed, explicit filter state creates a chip. Visiting a
         // drawer, canceling with Esc or browsing Installed is not a change.
@@ -1819,6 +1808,10 @@ fn draw_inner(
         // Same-machine Steam's recent sort uses a leading group label.
         let entry = gap16_installed_entry(bp, ui, &input, model);
         paint_recent_section_header(ui.painter(), filter_header_rect, high_contrast, s, entry);
+    } else if model.active_tab == LibraryTab::NonSteam {
+        let order=if model.shortcut_view.alphabetical {t!("Alphabetical")} else {t!("Library order")};
+        let status=if model.shortcut_view.active_count()>0 {format!("{order} · {}",model.shortcut_view.scope.label())} else {order.to_string()};
+        paint_filter_header(ui.painter(),filter_header_rect,&status,model.shortcut_view.active_count()>0,s);
     } else if collection_reference.is_none() && uses_steam_facets(model.active_tab)
         && (!ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title) {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
@@ -4730,13 +4723,6 @@ fn draw_library_options(
     (selected, close)
 }
 
-enum W08ShortcutIntent {
-    Host(LibraryAction),
-    Scope(ShortcutScope),
-    Sort(bool),
-    Cancel,
-}
-
 /// Re-resolve a drawer opener to one current, owner-scoped stable key.
 fn w11_shortcut_cover_target(items: &[LibraryShortcutItem], view: W08View) -> Option<&LibraryShortcutItem> {
     let opener = view.shortcut_opener?;
@@ -4778,48 +4764,26 @@ fn w11_drawer_cover_target_rejects_stale_foreign_or_duplicate_key() {
 }
 
 fn draw_w08_nonsteam(
-    state: &mut LibraryFilterDrawerState,
-    ui: &mut Ui,
-    screen: Rect,
-    scale: f32,
-    model: &LibraryModel,
-    mut view: W08View,
+    state: &mut LibraryFilterDrawerState, ui: &mut Ui, screen: Rect, scale: f32,
+    model: &LibraryModel, view: W08View,
 ) -> (Option<LibraryAction>, bool) {
-    use W08ShortcutIntent::{Cancel, Host, Scope, Sort};
-    if !primitives::rect_is_finite(screen) || !screen.is_positive() {
-        return (None, false);
-    }
-    let (title, mut entries) = match state.view {
-        LibraryOverlayView::Filters => (
-            t!("Filters"),
-            [ShortcutScope::All, ShortcutScope::Added, ShortcutScope::Importable].into_iter()
-                .map(|scope| (scope.label(), view.shortcut_scope == scope, Scope(scope))).collect::<Vec<_>>(),
-        ),
-        LibraryOverlayView::Sort => (
-            t!("Sort by"),
-            vec![(t!("Library order"), !view.shortcut_alphabetical, Sort(false)),
-                 (t!("Alphabetical"), view.shortcut_alphabetical, Sort(true))],
-        ),
-        LibraryOverlayView::Options => {
-            let mut rows = vec![
-                (t!("Search"), false, Host(LibraryAction::OpenSearch)),
-                (t!("Filters"), false, Host(LibraryAction::ToggleFilterDrawer)),
-                (t!("Sort by"), false, Host(LibraryAction::OpenSort)),
-                (t!("Import from Steam"), false, Host(LibraryAction::OpenImportShortcuts)),
-            ];
-            // Re-resolve the opening shortcut by its current account-scoped ID.
-            // Discovery/changed owner/deleted row never borrows someone else's actions.
-            if let Some(item) = w11_shortcut_cover_target(&model.shortcuts, view) {
-                let label = if item.has_custom_cover { t!("Change cover") } else { t!("Custom cover") };
-                rows.insert(0, (label, false, Host(LibraryAction::SetShortcutCover { owner: item.owner, key: item.focus_id })));
-                if item.has_custom_cover {
-                    rows.insert(1, (t!("Clear"), false, Host(LibraryAction::ClearShortcutCover { owner: item.owner, key: item.focus_id })));
-                }
-            }
-            (t!("Options"), rows)
+    if state.view != LibraryOverlayView::Options || !primitives::rect_is_finite(screen)
+        || !screen.is_positive() { return (None, true); }
+    let mut entries = vec![
+        (t!("Search"), Some(LibraryAction::OpenSearch)),
+        (t!("Filters"), Some(LibraryAction::ToggleFilterDrawer)),
+        (t!("Sort by"), Some(LibraryAction::OpenSort)),
+        (t!("Import from Steam"), Some(LibraryAction::OpenImportShortcuts)),
+    ];
+    if let Some(item) = w11_shortcut_cover_target(&model.shortcuts, view) {
+        let label = if item.has_custom_cover { t!("Change cover") } else { t!("Custom cover") };
+        entries.insert(0, (label, Some(LibraryAction::SetShortcutCover { owner: item.owner, key: item.focus_id })));
+        if item.has_custom_cover {
+            entries.insert(1, (t!("Clear"), Some(LibraryAction::ClearShortcutCover { owner: item.owner, key: item.focus_id })));
         }
-    };
-    entries.push((t!("Cancel"), false, Cancel));
+    }
+    entries.push((t!("Cancel"), None));
+    let title = t!("Options");
     let s = primitives::sanitize_scale(scale);
     let row_h = paint::row_height(46.0, s);
     let card = Rect::from_center_size(screen.center(), vec2(
@@ -4827,61 +4791,130 @@ fn draw_w08_nonsteam(
         (row_h * entries.len() as f32 + 70.0 * s).min(screen.height() * 0.96),
     ));
     let shell = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(title), s);
-    if shell.dismissed_outside {
-        return (None, true);
-    }
     let clip = shell.content_rect.intersect(ui.clip_rect());
-    if !clip.is_positive() {
-        return (None, false);
-    }
-    let modal = Id::unique(("bp-w08-shortcut-modal", title));
-    let initial = modal.with(entries.iter().position(|(_, selected, _)| *selected).unwrap_or(0));
-    let opening = state.focus.current.is_none() || state.view == LibraryOverlayView::Filters && !state.gap16.started;
-    if opening {
-        state.focus.current = Some(initial);
-        state.gap16.started = true;
-    }
-    let dir = state.dir.take().filter(|d| matches!(d, Dir::Up | Dir::Down));
-    let activate = std::mem::take(&mut state.press) && dir.is_none() && !opening;
-    let body = menu::clipped_child(ui, clip, clip);
-    state.focus.begin_drawer(&body, dir, activate, |_| false, true);
-    let content = row_h * entries.len() as f32;
+    if !clip.is_positive() { return (None, false); }
     let touch = state.w08_touch.read(ui, clip);
+    if shell.dismissed_outside && !touch.blocks_tap { return (None, true); }
+    let modal = Id::unique(("bp-w08-shortcut-modal", title));
+    let initial = modal.with(0usize);
+    let opening = !state.gap16.started;
+    if opening { state.focus.current = Some(initial); state.gap16.started = true; }
+    let dir = state.dir.take().filter(|d| matches!(d, Dir::Up | Dir::Down));
+    let activate = std::mem::take(&mut state.press) && dir.is_none() && !opening && !touch.blocks_tap;
+    let body = menu::clipped_child(ui, clip, clip);
+    let content = row_h * entries.len() as f32;
     touch.apply(&mut state.scroll);
     state.scroll.clamp(content, clip.height());
-    let mut intent = None;
-    for (i, (label, checked, kind)) in entries.into_iter().enumerate() {
-        let r = Rect::from_min_size(clip.min + vec2(0.0, i as f32 * row_h - state.scroll.pos),
-            vec2(clip.width(), row_h));
-        let hit = primitives::sp_button(&body, &mut state.focus, modal.with(i), r, clip,
-            checked.then_some(icons::CHECK), label, SpButtonKind::Neutral, None, s);
-        if hit.activated && r.intersect(clip).is_positive() && intent.is_none() && !state.focus.moved {
-            intent = Some(kind);
-        }
+    state.focus.begin_drawer(&body, dir, activate, |_| false, true);
+    let ids: Vec<_> = (0..entries.len()).map(|i| modal.with(i)).collect();
+    let mut chosen = None;
+    for (i, (label, action)) in entries.into_iter().enumerate() {
+        let r = Rect::from_min_size(clip.min + vec2(0.0, i as f32 * row_h - state.scroll.pos), vec2(clip.width(), row_h));
+        let hit = primitives::sp_button(&body, &mut state.focus, ids[i], r, clip,
+            None, label, SpButtonKind::Neutral, None, s);
+        if hit.activated && clip.contains_rect(r) && !opening && !touch.blocks_tap
+            && chosen.is_none() && !state.focus.moved { chosen = Some(action); }
     }
-    state.focus.end(&[initial], initial);
+    state.focus.end(&ids, initial);
     menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, clip, content, 0.0, true, !touch.blocks_tap);
-    if touch.blocks_tap { return (None, false); }
-    match intent {
-        None => (None, false),
-        Some(Cancel) => (None, true),
-        Some(Host(action)) => (Some(action), true),
-        Some(Scope(scope)) => {
-            view.shortcut_scope = scope;
-            w08_store_view(ui, view);
-            (None, true)
-        }
-        Some(Sort(alphabetical)) => {
-            view.shortcut_alphabetical = alphabetical;
-            w08_store_view(ui, view);
-            (None, true)
-        }
-    }
+    match chosen { Some(action) => (action, true), None => (None, false) }
 }
 
-
-
-
+/// One exact host-owned shortcut transaction. Browse only stages an
+/// owner/visit/revision-bound draft; no local W08 presentation write.
+fn draw_shortcut_options(state: &mut LibraryFilterDrawerState, ui: &mut Ui, screen: Rect, scale: f32,
+    model: &LibraryModel) -> (Option<LibraryAction>, bool) {
+    let Some(scope) = model.filter_scope else { return state.finish_filter(false); };
+    if state.filter_draft.is_some() || model.active_tab != LibraryTab::NonSteam {
+        return state.finish_filter(false);
+    }
+    let live = model.shortcut_view;
+    let session = state.shortcut_draft.get_or_insert((scope, model.shortcut_revision, live, live));
+    if (session.0, session.1, session.2) != (scope, model.shortcut_revision, live) {
+        return state.finish_filter(false);
+    }
+    let mut draft = session.3;
+    let sorting = state.view == LibraryOverlayView::Sort;
+    let title = if sorting { t!("Sort by") } else { t!("Filters") };
+    let mut rows: Vec<(String, Option<ShortcutView>)> = if sorting {
+        vec![(t!("Library order").into(), Some(ShortcutView { alphabetical: false, ..draft })),
+             (t!("Alphabetical").into(), Some(ShortcutView { alphabetical: true, ..draft }))]
+    } else {
+        [ShortcutScope::All, ShortcutScope::Added, ShortcutScope::Importable].into_iter()
+            .map(|scope| (scope.label(), Some(ShortcutView { scope, ..draft }))).collect()
+    };
+    let apply_idx = rows.len();
+    rows.push((t!("Apply").into(), None));
+    rows.push((t!("Cancel").into(), None));
+    if !primitives::rect_is_finite(screen) || !screen.is_positive() { return (None, false); }
+    let s = primitives::sanitize_scale(scale);
+    let row_h = paint::row_height(46.0, s);
+    let card = Rect::from_center_size(screen.center(), vec2((420.0*s).min(screen.width()*0.96),
+        (row_h * rows.len() as f32 + 74.0*s).min(screen.height()*0.96)));
+    let shell = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(title), s);
+    let clip = shell.content_rect.intersect(ui.clip_rect());
+    if !clip.is_positive() { return (None, false); }
+    let touch = state.w08_touch.read(ui, clip);
+    if shell.dismissed_outside && !touch.blocks_tap { return state.finish_filter(false); }
+    let key = Id::unique(("bp-shortcut-filter", sorting));
+    let ids: Vec<_> = (0..rows.len()).map(|i| key.with(i)).collect();
+    let initial = ids[rows.iter().position(|(_, choice)| *choice == Some(draft)).unwrap_or(0)];
+    let opening = !state.gap16.started;
+    if opening { state.focus.current = Some(initial); state.gap16.started = true; }
+    let dir = state.dir.take().filter(|d| matches!(d, Dir::Up | Dir::Down));
+    let activate = std::mem::take(&mut state.press) && dir.is_none() && !opening && !touch.blocks_tap;
+    let body = menu::clipped_child(ui, clip, clip);
+    let content = row_h * rows.len() as f32;
+    touch.apply(&mut state.scroll);
+    state.scroll.clamp(content, clip.height());
+    let painted_pos = state.scroll.pos;
+    let was_painted = state.sort_cancel_painted.take();
+    let mut pointer = state.sort_cancel_pointer.take();
+    let events = ui.ctx().input(|i| i.events.clone());
+    state.focus.begin_drawer(&body, dir, activate, |_| false, true);
+    let mut selected = None;
+    let mut cancel_rect = None;
+    for (i, (label, choice)) in rows.iter().enumerate() {
+        let checked = *choice == Some(draft);
+        let rect = Rect::from_min_size(clip.min + vec2(0.0, i as f32 * row_h - painted_pos), vec2(clip.width(), row_h));
+        let hit = primitives::sp_button(&body, &mut state.focus, ids[i], rect, clip,
+            checked.then_some(icons::CHECK), label, SpButtonKind::Neutral, None, s);
+        let whole = clip.contains_rect(rect);
+        let accepted = if sorting && i == apply_idx + 1 {
+            let settled = !opening && !touch.blocks_tap && sort_cancel_is_settled(rect, clip, painted_pos, &state.scroll);
+            cancel_rect = Some(rect);
+            let ready = settled && was_painted == Some((rect, clip));
+            let released = sort_cancel_pointer_release(&mut pointer, rect, ready, &events);
+            ready && (released || (activate && state.focus.current == Some(ids[i]) && hit.activated))
+        } else {
+            hit.activated && whole && !opening && !touch.blocks_tap
+        };
+        if accepted && !state.focus.moved && selected.is_none() { selected = Some(i); }
+    }
+    state.focus.end(&ids, initial);
+    menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, clip, content, 0.0, true, !touch.blocks_tap);
+    if let Some(rect) = cancel_rect.filter(|rect| !touch.blocks_tap
+        && sort_cancel_is_settled(*rect, clip, painted_pos, &state.scroll)) {
+        state.sort_cancel_painted = Some((rect, clip));
+        state.sort_cancel_pointer = pointer;
+    } else if sorting && selected == Some(apply_idx + 1) { selected = None; }
+    if touch.blocks_tap { return (None, false); }
+    match selected {
+        Some(i) if i == apply_idx => {
+            state.shortcut_draft = None;
+            ((draft != live).then_some(LibraryAction::SetShortcutView {
+                expected: live, revision: model.shortcut_revision, next: draft,
+            }), true)
+        }
+        Some(i) if i == apply_idx + 1 => state.finish_filter(false),
+        Some(i) => {
+            if let Some(next) = rows[i].1 { draft = next; }
+            if let Some(session) = state.shortcut_draft.as_mut() { session.3 = draft; }
+            (None, false)
+        }
+        None => (None, false),
+    }
+}
 /// Draw the host's currently active Library overlay and return a pure intent.
 pub(crate) fn draw_library_overlay(
     state: &mut LibraryFilterDrawerState,
@@ -4902,19 +4935,25 @@ pub(crate) fn draw_library_overlay(
     state.w08_controls = w08_native_path();
     state.stage_filters = false;
     let steam_facets = uses_steam_facets(model.active_tab);
-    let (action, close) = if model.active_tab == LibraryTab::NonSteam && state.w08_controls
-        && let Some(view) = w08_live_view(ui, model).filter(|view| view.owner == scope.owner)
-    {
-        draw_w08_nonsteam(state, ui, screen, scale, model, view)
+    if steam_facets && state.shortcut_draft.is_some() { return state.finish_filter(false); }
+    let (action, close) = if model.active_tab == LibraryTab::NonSteam {
+        if state.view == LibraryOverlayView::Options {
+            let view = w08_live_view(ui, model).filter(|view| view.owner == scope.owner)
+                .unwrap_or(W08View { owner: scope.owner, frame: ui.ctx().cumulative_frame_nr(),
+                    tab: model.active_tab, ready: false, shortcut_scope: model.shortcut_view.scope,
+                    shortcut_alphabetical: model.shortcut_view.alphabetical, shortcut_opener: None });
+            draw_w08_nonsteam(state, ui, screen, scale, model, view)
+        } else {
+            draw_shortcut_options(state, ui, screen, scale, model)
+        }
     } else if state.view == LibraryOverlayView::Options {
         draw_library_options(state, ui, screen, scale, steam_facets)
     } else if !steam_facets {
-        // A stale shortcut drawer cannot fall through to Steam filters or sort.
-        return (None, true);
+        return state.finish_filter(false);
     } else if state.is_sort_menu() {
         draw_sort_menu(state, ui, screen, scale, model.sort_mode, true)
     } else {
-        // At every scale the wrapper uses the immediate centered Steam filter sheet.
+        // Single centered host-owned editor; touch/cancel/focus stay on the same shared route.
         draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
     };
     (action.map(|change| LibraryAction::ScopedFilter { scope, change: Box::new(change) }), close)
@@ -6405,6 +6444,113 @@ mod tests {
     }
 
     #[test]
+    fn w19_nonsteam_projection_preserves_owner_key_and_source_index() {
+        let item=|index,key,name:&str,needs_import|LibraryShortcutItem{
+            owner:7,index,focus_id:Id::new(key),name:name.into(),needs_import,
+            cover_path:None,has_custom_cover:false,stop:None
+        };
+        let base=vec![item(9,19,"Zulu",false),item(2,12,"Alpha",false),item(7,17,"Alpha",true)];
+        let mut all=base.clone();
+        ShortcutView{scope:ShortcutScope::All,alphabetical:true}.project(&mut all);
+        assert_eq!(all.iter().map(|r|(r.owner,r.focus_id,r.index)).collect::<Vec<_>>(),
+            [(7,Id::new(12),2),(7,Id::new(17),7),(7,Id::new(19),9)]);
+        let mut added=base.clone();
+        ShortcutView{scope:ShortcutScope::Added,alphabetical:false}.project(&mut added);
+        assert_eq!(added.iter().map(|r|r.focus_id).collect::<Vec<_>>(),[Id::new(19),Id::new(12)]);
+        let mut available=base;
+        ShortcutView{scope:ShortcutScope::Importable,alphabetical:true}.project(&mut available);
+        assert_eq!(available.len(),1);assert_eq!(available[0].focus_id,Id::new(17));
+        assert!(available[0].needs_import);
+    }
+
+    #[test]
+    fn w19_nonsteam_shortcut_draft_applies_one_scoped_revision_and_retires_stale() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut model = sample_model(LibraryTab::NonSteam);
+        let scope = model.filter_scope.unwrap();
+        let key = Id::unique(("bp-shortcut-filter", false));
+        let frame = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                result = draw_library_overlay(drawer, ui, screen, 1.0, 0.0, model, true);
+            }).textures_delta.clear();
+            result
+        };
+        let stage_added = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
+            assert_eq!(frame(drawer, model), (None, false));
+            drawer.focus.current = Some(key.with(1usize));
+            assert!(!drawer.handle_press(Press::A, 1.0));
+            assert_eq!(frame(drawer, model), (None, false));
+            assert_eq!(drawer.shortcut_draft.as_ref().unwrap().3.scope, ShortcutScope::Added);
+        };
+        let mut cancelled = LibraryFilterDrawerState::new(0.0);
+        stage_added(&mut cancelled, &model);
+        assert!(cancelled.handle_press(Press::B, 2.0));
+        assert!(cancelled.shortcut_draft.is_none());
+        assert_eq!(model.shortcut_view.scope, ShortcutScope::All);
+
+        let mut apply = LibraryFilterDrawerState::new(0.0);
+        stage_added(&mut apply, &model);
+        apply.focus.current = Some(key.with(3usize));
+        assert!(!apply.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut apply, &model), (Some(LibraryAction::ScopedFilter {
+            scope, change: Box::new(LibraryAction::SetShortcutView {
+                expected: model.shortcut_view, revision: model.shortcut_revision,
+                next: ShortcutView { scope: ShortcutScope::Added, ..model.shortcut_view },
+            }),
+        }), true));
+        assert_eq!(model.shortcut_view.scope, ShortcutScope::All, "the host must apply the intent");
+
+        let mut stale = LibraryFilterDrawerState::new(0.0);
+        stage_added(&mut stale, &model);
+        model.shortcut_revision += 1;
+        stale.focus.current = Some(key.with(3usize));
+        assert!(!stale.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut stale, &model), (None, true));
+        assert!(stale.shortcut_draft.is_none());
+    }
+
+    #[test]
+    fn w19_ready_group_uses_pending_selection_without_resetting_other_facets() {
+        let model = sample_model(LibraryTab::AllGames);
+        let mut selection = FilterValues::from_model(&model, None);
+        assert_eq!(gap16_filter::ready_group_state(&model, &selection), None);
+        assert!(!selection.stage(LibraryAction::ToggleReady));
+        selection.ready = Some(false);
+        assert!(selection.stage(LibraryAction::ToggleCategory(2)));
+        let (checked, action) = gap16_filter::ready_group_state(&model, &selection).unwrap();
+        assert!(!checked);
+        assert!(selection.stage(action));
+        assert_eq!(gap16_filter::ready_group_state(&model, &selection), Some((true, LibraryAction::ToggleReady)));
+        assert!(selection.categories.contains(&2));
+        assert!(!model.ready_only);
+    }
+
+    #[test]
+    fn w19_ready_draft_cancel_and_apply_are_independent() {
+        let mut model=sample_model(LibraryTab::AllGames);
+        model.install_scope=InstallScope::InstalledLocal;
+        let mut drawer=LibraryFilterDrawerState::new(0.0);
+        drawer.bind_scope(model.filter_scope.unwrap());
+        let _=drawer.draft_for(&model).unwrap();
+        drawer.stage_filter(LibraryAction::ToggleReady);
+        assert!(drawer.draft_for(&model).unwrap().ready_only);
+        assert!(!model.ready_only);
+        assert_eq!(drawer.finish_filter(false),(None,true));
+        let mut drawer=LibraryFilterDrawerState::new(0.0);
+        drawer.bind_scope(model.filter_scope.unwrap());
+        let _=drawer.draft_for(&model).unwrap();
+        drawer.stage_filter(LibraryAction::ToggleReady);
+        let (action,closed)=drawer.finish_filter(true);
+        assert!(closed);
+        let Some(LibraryAction::ApplyFilters(draft))=action else{panic!("one exact apply")};
+        assert!(draft.ready_only);
+        assert_eq!(draft.install_scope,InstallScope::InstalledLocal);
+        assert_eq!(drawer.finish_filter(true),(None,true));
+    }
+
+    #[test]
     fn ui_w14_nonsteam_hides_steam_filter_without_discarding_it() {
         let mut model = sample_model(LibraryTab::AllGames);
         model.active_filter_count = 2;
@@ -6816,6 +6962,7 @@ mod tests {
     fn sample_model(active_tab: LibraryTab) -> LibraryModel {
         LibraryModel {
             filter_scope:Some(FilterScope{owner:7,visit:1,epoch:1}),
+            ready_only:false, shortcut_view:ShortcutView::default(), shortcut_revision:1,
             active_tab,
             counts: LibraryTabCounts {
                 great_on_deck: 2,
@@ -8926,7 +9073,7 @@ mod tests {
     #[test]
     fn w15b_centered_ready_obeys_same_owner_apply_and_cancel() {
         let ctx = egui::Context::default();
-        let model = sample_model(LibraryTab::AllGames);
+        let mut model = sample_model(LibraryTab::AllGames);
         let scope = model.filter_scope.unwrap();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let view = W08View {
@@ -8957,9 +9104,15 @@ mod tests {
                 panic!("one committed draft alongside Ready");
             };
             assert_eq!(draft.gap16_facets.categories.as_slice(), &[2]);
-            assert!(w08_live_view(ui, &model).unwrap().ready);
+            assert!(draft.ready_only);
+            assert!(!w08_live_view(ui, &model).unwrap().ready,
+                "eligibility cannot publish the candidate before the actual host applies");
             assert!(model.gap16_facets.categories.is_empty());
             assert_eq!(drawer.finish_filter_live(ui, w08_live_view(ui, &model), true), (None, true));
+            // Simulate the host's observed committed snapshot, not a temp W08 write.
+            model.ready_only = draft.ready_only;
+            model.gap16_facets = draft.gap16_facets;
+            assert!(w08_live_view(ui, &model).unwrap().ready);
 
             let mut drawer = LibraryFilterDrawerState::new(0.0);
             drawer.bind_scope(scope);
