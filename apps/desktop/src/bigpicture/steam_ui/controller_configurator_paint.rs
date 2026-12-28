@@ -2314,25 +2314,44 @@ impl ChooseConfigLayout {
         let s = primitives::sanitize_scale(scale);
         let pill_h = CHOOSE_PILL_H_CSS * s;
         let pill_y = view.top() + CHOOSE_PILL_Y_CSS * s;
-        let gap = CHOOSE_PILL_GAP_CSS * s;
-        let total_pills_w: f32 = pill_widths_css.iter().map(|w| w * s).sum::<f32>()
-            + gap * pill_widths_css.len().saturating_sub(1) as f32;
+        // Keep the same measured rectangles for paint and the caller's focus
+        // probe. Reserve both shoulder hints before fitting translated tabs.
+        let view_w = view.width().max(0.0);
+        let bumper_side = (CHOOSE_BUMPER_SIZE_CSS * s).min(view_w * 0.12);
+        let bumper_gap = (12.0 * s).min(view_w * 0.04);
+        let edge = (8.0 * s).min(view_w * 0.02);
+        let strip_w = (view_w - 2.0 * (bumper_side + bumper_gap + edge)).max(0.0);
+        let n = pill_widths_css.len().max(1) as f32;
+        let gap = (CHOOSE_PILL_GAP_CSS * s).min(strip_w / (2.0 * n));
+        let available = (strip_w - gap * pill_widths_css.len().saturating_sub(1) as f32).max(0.0);
+        let desired: Vec<f32> = pill_widths_css.iter().map(|w| (w * s).max(pill_h)).collect();
+        let desired_total: f32 = desired.iter().sum();
+        let floor = pill_h.min(available / n);
+        let excess: f32 = desired.iter().map(|w| (w - floor).max(0.0)).sum();
+        let widths: Vec<f32> = if desired_total <= available {
+            desired
+        } else {
+            let fraction = if excess > 0.0 { ((available - floor * n).max(0.0) / excess).min(1.0) } else { 0.0 };
+            desired.iter().map(|w| floor + (w - floor).max(0.0) * fraction).collect()
+        };
+        let total_pills_w: f32 = widths.iter().sum::<f32>()
+            + gap * widths.len().saturating_sub(1) as f32;
         let mut cursor_x = view.center().x - total_pills_w * 0.5;
-        let mut pill_rects = Vec::with_capacity(pill_widths_css.len());
-        for &w_css in pill_widths_css {
-            let w = (w_css * s).max(pill_h);
+        let mut pill_rects = Vec::with_capacity(widths.len());
+        for w in widths {
             pill_rects.push(Rect::from_min_size(pos2(cursor_x, pill_y), vec2(w, pill_h)));
             cursor_x += w + gap;
         }
-        let bumper_side = CHOOSE_BUMPER_SIZE_CSS * s;
         let bumper_y = view.top() + CHOOSE_BUMPER_Y_CSS * s;
         let span_half = (view.width() * 0.5).min(512.0 * s);
         let lb_x = (view.left() + CHOOSE_LB_X_CSS * s)
             .max(view.center().x - span_half)
-            .min(pill_rects.first().map_or(view.center().x, |r| r.left() - bumper_side - 12.0 * s));
+            .min(pill_rects.first().map_or(view.center().x, |r| r.left() - bumper_side - bumper_gap))
+            .max(view.left() + edge);
         let rb_x = (view.left() + CHOOSE_RB_X_CSS * s)
             .min(view.center().x + span_half - bumper_side)
-            .max(pill_rects.last().map_or(view.center().x, |r| r.right() + 12.0 * s));
+            .max(pill_rects.last().map_or(view.center().x, |r| r.right() + bumper_gap))
+            .min(view.right() - edge - bumper_side);
         let content_w = (view.width() - 64.0 * s).clamp(1.0, CHOOSE_CONTENT_MAX_W_CSS * s);
         let content_x = view.center().x - content_w * 0.5;
 
@@ -2447,17 +2466,24 @@ pub(crate) fn paint_choose_config_pill_bar(
     let widths_css: Vec<f32> = tabs
         .iter()
         .map(|label| {
-            let text_w = paint::text_width(p, &label.to_uppercase(), font.clone()) / s;
+            let mut job = LayoutJob::default();
+            job.append(&label.to_uppercase(), 0.0, TextFormat {
+                font_id: font.clone(), extra_letter_spacing: 0.5 * s,
+                color: Color32::WHITE, ..Default::default()
+            });
+            let text_w = p.layout_job(job).size().x / s;
             (pad_x + icon_space + text_w + pad_x).max(89.0)
         })
         .collect();
     let layout = ChooseConfigLayout::compute(view, s, &widths_css);
 
     // Dynamic shoulder glyphs (respects SteamDeck / Xbox / PlayStation / Nintendo / Keyboard)
-    let lb_box = Rect::from_center_size(layout.lb_rect.center(), vec2(32.0 * s, 32.0 * s));
-    let rb_box = Rect::from_center_size(layout.rb_rect.center(), vec2(32.0 * s, 32.0 * s));
-    paint_controller_glyph(p, lb_box, glyphs::SteamGlyph::Lb, family, false, s);
-    paint_controller_glyph(p, rb_box, glyphs::SteamGlyph::Rb, family, false, s);
+    let lb_box = layout.lb_rect;
+    let rb_box = layout.rb_rect;
+    paint_controller_glyph(&p.with_clip_rect(lb_box.intersect(p.clip_rect())), lb_box,
+        glyphs::SteamGlyph::Lb, family, false, s);
+    paint_controller_glyph(&p.with_clip_rect(rb_box.intersect(p.clip_rect())), rb_box,
+        glyphs::SteamGlyph::Rb, family, false, s);
 
     // Full-capsule radius `r = 64 CSS` (clamped by CornerRadius to full semicircular caps)
     let pill_cr = primitives::corner_radius(CHOOSE_PILL_RADIUS_CSS * s);
@@ -2474,8 +2500,16 @@ pub(crate) fn paint_choose_config_pill_bar(
         if fill.a() > 0 {
             p.rect_filled(rect, pill_cr, fill);
         }
-        let icon_center = pos2(rect.left() + (pad_x + 11.0) * s, rect.center().y);
-        paint_choose_pill_icon(p, icon_center, idx, ink, icon_cut_bg, s);
+        // In a constrained strip keep icon and title inside this pill's
+        // actual hit bounds rather than painting into an adjacent tab.
+        let lane = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        let pad = (pad_x * s).min(rect.width() * 0.22);
+        let icon_lane = (icon_space * s).min(rect.width() * 0.40);
+        let icon_scale = (icon_lane / icon_space).min(s);
+        let icon_center = pos2(rect.left() + pad + 11.0 * icon_scale, rect.center().y);
+        if icon_scale > 0.0 {
+            paint_choose_pill_icon(&lane, icon_center, idx, ink, icon_cut_bg, icon_scale);
+        }
 
         let mut job = LayoutJob::default();
         job.append(
@@ -2489,10 +2523,17 @@ pub(crate) fn paint_choose_config_pill_bar(
             },
         );
         job.wrap.max_rows = 1;
-        let galley = p.layout_job(job);
-        let text_x = rect.left() + (pad_x + icon_space) * s;
-        let pos = Align2::LEFT_CENTER.anchor_size(pos2(text_x, rect.center().y), galley.size()).min;
-        p.galley(pos, galley, ink);
+        let text_x = rect.left() + pad + icon_lane;
+        let text_width = (rect.right() - pad - text_x).max(0.0);
+        if text_width > 0.0 {
+            job.wrap.max_width = text_width;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let galley = lane.layout_job(job);
+            let pos = Align2::LEFT_CENTER.anchor_size(pos2(text_x, rect.center().y), galley.size()).min;
+            let text_rect = Rect::from_min_max(pos2(text_x, rect.top()), pos2(rect.right() - pad, rect.bottom()));
+            lane.with_clip_rect(text_rect.intersect(lane.clip_rect())).galley(pos, galley, ink);
+        }
     }
 
     layout
@@ -2571,10 +2612,16 @@ pub(crate) fn paint_choose_config_page(
                 let bar = Rect::from_min_size(rect.min, vec2((3.0 * s).max(2.0), rect.height()));
                 p.rect_filled(bar, CornerRadius::ZERO, SpPalette::BLUE_8);
             }
-            let text_w = (rect.width() - 2.0 * pad).max(1.0);
+            let text_pad = pad.min(rect.width() * 0.24);
+            let title_rect = Rect::from_min_max(pos2(rect.left() + text_pad, rect.top() + pad),
+                pos2(rect.right() - text_pad, rect.top() + pad + 24.0 * s));
+            let subtitle_rect = Rect::from_min_max(pos2(title_rect.left(), title_rect.bottom()),
+                pos2(title_rect.right(), rect.bottom() - 4.0 * s));
+            let text_w = title_rect.width().max(1.0);
+            let title_p = p.with_clip_rect(title_rect.intersect(p.clip_rect()));
             paint::line(
-                &p,
-                pos2(rect.left() + pad, rect.top() + pad),
+                &title_p,
+                title_rect.min,
                 Align2::LEFT_TOP,
                 card.title,
                 w::font_semibold(16.0 * s),
@@ -2586,9 +2633,10 @@ pub(crate) fn paint_choose_config_page(
             } else {
                 card.subtitle.to_owned()
             };
+            let subtitle_p = p.with_clip_rect(subtitle_rect.intersect(p.clip_rect()));
             paint::line(
-                &p,
-                pos2(rect.left() + pad, rect.top() + pad + 24.0 * s),
+                &subtitle_p,
+                subtitle_rect.min,
                 Align2::LEFT_TOP,
                 &meta,
                 w::font(12.0 * s),
@@ -2668,6 +2716,40 @@ mod tests {
                 assert!(clip.right() <= rect.right() - 36.0);
             } else {
                 assert_eq!(text.galley.rows.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn w50_choose_pills_keep_translated_titles_and_touch_slots_between_bumpers() {
+        let ctx = egui::Context::default();
+        let long = "Disposition communautaire — раскладки контроллера 布局";
+        let tabs = [long, "Configuraciones locales", "Текущая раскладка", "社区布局"];
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let view = Rect::from_min_size(pos2(20.0, 0.0), vec2(620.0, 540.0));
+            let mut captured = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                captured = Some(paint_choose_config_pill_bar(
+                    ui.painter(), view, scale, &tabs, 0, Some(2), paint::GlyphFamily::Xbox,
+                ));
+            });
+            out.textures_delta.clear();
+            let layout = captured.unwrap();
+            assert_eq!(layout.pill_rects.len(), tabs.len());
+            assert!(view.contains_rect(layout.lb_rect) && view.contains_rect(layout.rb_rect));
+            assert!(layout.lb_rect.right() < layout.pill_rects[0].left());
+            assert!(layout.pill_rects.last().unwrap().right() < layout.rb_rect.left());
+            for (i, rect) in layout.pill_rects.iter().enumerate() {
+                assert!(view.contains_rect(*rect) && rect.is_positive());
+                if i > 0 { assert!(layout.pill_rects[i - 1].right() <= rect.left()); }
+                let label = tabs[i].to_uppercase();
+                let (clip, text) = out.shapes.iter().find_map(|sh| match &sh.shape {
+                    Shape::Text(t) if t.galley.job.text == label => Some((sh.clip_rect, t)),
+                    _ => None,
+                }).expect("painted tab title");
+                assert!(rect.contains_rect(clip), "title clip must match its own hit slot");
+                assert_eq!(text.galley.rows.len(), 1);
+                assert!(text.galley.job.wrap.max_width <= rect.width());
             }
         }
     }
