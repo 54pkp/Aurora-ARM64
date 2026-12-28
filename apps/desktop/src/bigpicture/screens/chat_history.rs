@@ -875,6 +875,7 @@ pub(super) fn header(
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some((attempt, enabled)) = restore_offer {
+        let enabled = enabled && !bp.chat_emoticon_picker;
         let label = t!("Restore draft");
         let min = 60.0 * s;
         let width = (paint::text_width(ui.painter(), label, super::w::font(16.0 * s)) + 30.0 * s)
@@ -994,7 +995,7 @@ pub(super) fn header(
             };
             right = at.x - 16.0 * s;
             if hit.activated && !fresh_view && ui.ctx().current_pass_index() == 0
-                && !bp.focus.moved && !bp.chat_keys && !bp.osk.composing()
+                && !bp.focus.moved && !bp.chat_keys && !bp.chat_emoticon_picker && !bp.osk.composing()
                 && bp.chat_visible(target, ui.ctx()) && super::super::handoff::focused(ui.ctx())
             {
                 if older {

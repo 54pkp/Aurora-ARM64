@@ -2,6 +2,135 @@
 //! and each snapshot is bound to its actual owner/context. No input, settings
 //! mutation, calibration start/save, or provider discovery lives here.
 
+/// When the existing one-line columns would clip content, measure one stacked
+/// card. Its height is also the scroll extent and the complete-row hit target.
+pub(crate) struct StackedPropertyController {
+    pub height: f32,
+    pub x: f32,
+    pub title_y: f32,
+    pub note_y: f32,
+    pub well: egui::Rect,
+    pub well_pad: f32,
+    pub chevron: f32,
+    pub text: [std::sync::Arc<egui::Galley>; 3],
+}
+
+pub(crate) fn stacked_property_controller(
+    painter: &egui::Painter,
+    labels: [&str; 3],
+    fonts: [egui::FontId; 3],
+    width: f32,
+    scale: f32,
+    odin: bool,
+) -> Option<StackedPropertyController> {
+    use egui::{Color32, Rect, pos2, vec2};
+    if !width.is_finite() || width <= 1.0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let pad = ((if odin { 12.0 } else { 14.0 }) * scale).min(width * 0.08);
+    let inner = (width - 2.0 * pad).max(1.0);
+    let full: [std::sync::Arc<egui::Galley>; 3] = std::array::from_fn(|i| {
+        painter.layout_no_wrap(labels[i].to_owned(), fonts[i].clone(), Color32::PLACEHOLDER)
+    });
+    let full_value = full[2].size().x;
+    let desired_well = (full_value + 48.0 * scale).clamp(250.0 * scale, 290.0 * scale);
+    let (title_budget, value_budget) = if odin {
+        let well = desired_well.min(inner * 0.5);
+        (
+            inner - well - 12.0 * scale,
+            well - 2.0 * (14.0 * scale).min(well * 0.12) - 3.0 * (5.5 * scale).min(well * 0.08),
+        )
+    } else {
+        let inline = (width - 28.0 * scale).max(1.0);
+        (inline - full_value - 12.0 * scale, inline * 0.45)
+    };
+    if full.iter().all(|g| g.rows.len() == 1)
+        && full[0].size().x.max(full[1].size().x) <= title_budget
+        && full_value <= value_budget
+    {
+        return None;
+    }
+
+    let well_width = desired_well.min(inner);
+    let well_pad = (14.0 * scale).min(well_width * 0.12);
+    let chevron = (5.5 * scale).min(well_width * 0.08);
+    let value_wrap = (well_width - 2.0 * well_pad - 3.0 * chevron).max(1.0);
+    let text: [std::sync::Arc<egui::Galley>; 3] = std::array::from_fn(|i| {
+        let wrap = if i == 2 { value_wrap } else { inner };
+        painter.layout(labels[i].to_owned(), fonts[i].clone(), Color32::PLACEHOLDER, wrap)
+    });
+    let title_y = 8.0 * scale;
+    let note_y = title_y + text[0].size().y + 3.0 * scale;
+    let well_y = note_y + text[1].size().y + 8.0 * scale;
+    let well_height = (40.0 * scale).max(text[2].size().y + 12.0 * scale);
+    let well = Rect::from_min_size(pos2(width - pad - well_width, well_y), vec2(well_width, well_height));
+    Some(StackedPropertyController {
+        height: well.bottom() + 8.0 * scale,
+        x: pad,
+        title_y,
+        note_y,
+        well,
+        well_pad,
+        chevron,
+        text,
+    })
+}
+
+#[cfg(test)]
+mod w45_property_controller_layout_tests {
+    use super::*;
+    use egui::{Context, FontId, LayerId, Painter, RawInput, Rect, pos2, vec2};
+
+    #[test]
+    fn compact_150_percent_keeps_long_title_note_and_value_in_same_card() {
+        let ctx = Context::default();
+        ctx.run_ui(RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 800.0));
+            let painter = Painter::new(ui.ctx().clone(), LayerId::background(), rect);
+            let words = [
+                "A very long game title for a narrow handheld display · Steam Input",
+                "Изменения вступают в силу после перезапуска игры.",
+                "Использовать настройки по умолчанию",
+            ];
+            for odin in [false, true] {
+                let layout = stacked_property_controller(
+                    &painter, words, [FontId::proportional(24.0), FontId::proportional(20.0), FontId::proportional(24.0)],
+                    rect.width(), 1.5, odin,
+                ).expect("long text needs the measured fallback");
+                let card = Rect::from_min_size(rect.min, vec2(rect.width(), layout.height));
+                assert!(layout.text[0].rows.len() > 1);
+                let title = Rect::from_min_size(pos2(layout.x, layout.title_y), layout.text[0].size());
+                let note = Rect::from_min_size(pos2(layout.x, layout.note_y), layout.text[1].size());
+                let value = Rect::from_min_size(
+                    pos2(layout.well.left() + layout.well_pad, layout.well.center().y - layout.text[2].size().y * 0.5),
+                    layout.text[2].size(),
+                );
+                assert!(card.contains_rect(title) && card.contains_rect(note) && card.contains_rect(layout.well));
+                assert!(title.bottom() < note.top() && note.bottom() < layout.well.top());
+                assert!(layout.well.contains_rect(value));
+                assert!(value.right() <= layout.well.right() - layout.well_pad - 2.0 * layout.chevron + 1.0);
+                assert!(layout.text.iter().all(|galley| !galley.elided));
+            }
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn ordinary_wide_card_retains_the_existing_presentation() {
+        let ctx = Context::default();
+        ctx.run_ui(RawInput::default(), |ui| {
+            let painter = Painter::new(ui.ctx().clone(), LayerId::background(), Rect::EVERYTHING);
+            for odin in [false, true] {
+                assert!(stacked_property_controller(
+                    &painter, ["Game · Steam Input", "Changes apply on restart.", "Use default"],
+                    [FontId::proportional(16.0), FontId::proportional(14.0), FontId::proportional(16.0)],
+                    820.0, 1.0, odin,
+                ).is_none());
+            }
+        }).textures_delta.clear();
+    }
+}
+
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfiguratorPage {
     Summary,

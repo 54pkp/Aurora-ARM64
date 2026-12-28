@@ -19,6 +19,18 @@ const PENDING_TOAST_TTL: Duration = Duration::from_secs(20);
 const MAX_TOAST_TITLE_CHARS: usize = 96;
 const MAX_TOAST_BODY_CHARS: usize = 160;
 
+fn unix_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn dated_unlock_age(unlock_time: u64, received_unix: u64) -> Duration {
+    // Immediate IPC notices can legitimately carry no timestamp. Do not guess
+    // one from the session or change their existing launch/identity checks.
+    if unlock_time == 0 { Duration::ZERO } else {
+        Duration::from_secs(received_unix.saturating_sub(unlock_time))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Notifications {
     session: Option<(AppId, u64)>,
@@ -37,6 +49,7 @@ pub(super) struct Notifications {
 }
 
 struct PendingAchievement {
+    // Source age if dated; otherwise the first qualified receipt time.
     admitted: Instant,
     achievement: Achievement,
 }
@@ -153,13 +166,86 @@ fn achievement_dedup_key(achievement: &Achievement) -> Option<AchievementDedupKe
     (!title.is_empty()||!icon.is_empty()).then_some(AchievementDedupKey{title,icon})
 }
 
+fn steam_achievement_text_lane(card: Rect) -> (f32, f32) {
+    // Match the existing Steam card's badge and text columns. At and above
+    // its nominal height these stay fixed, so a taller title never moves X.
+    let pad = 12.0_f32.min(card.height() * 0.16);
+    let icon_side = (card.height() - 2.0 * pad).clamp(0.0, 48.0).min(card.width() * 0.25);
+    let left = card.left() + pad + icon_side + 12.0_f32.min(card.width() * 0.04);
+    (left, (card.right() - left - pad).max(1.0))
+}
+
+fn steam_achievement_galley(
+    painter: &egui::Painter, text: &str, font: egui::FontId, width: f32, rows: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, egui::Color32::PLACEHOLDER, width);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
+}
+
+/// Keep the ordinary Steam card unchanged for a title that fits. If it does
+/// not, extend only this card on the stack's free side, using the actual two
+/// title rows and the shared painter for the badge, tag, description and pose.
+fn paint_expanded_steam_achievement(
+    painter: &egui::Painter, placement: ToastPlacement,
+    spec: &crate::bigpicture::steam_skin_overlay::SteamToastSpec, reduced_motion: bool,
+) -> Option<Rect> {
+    use crate::bigpicture::steam_skin_overlay as skin;
+    let viewport = placement.bounds;
+    let nominal = skin::compute_toast_rect_in_corner(viewport, placement.anchor, 0.0);
+    let room = viewport.height() - 2.0 * skin::TOAST_MARGIN.min(viewport.height() * 0.10);
+    if nominal.height() < skin::TOAST_HEIGHT || room <= nominal.height() {
+        return None;
+    }
+    let (tag, title, subtitle) = spec.resolved_copy();
+    let (left, width) = steam_achievement_text_lane(nominal);
+    let font = w::font_bold(15.0);
+    let single = steam_achievement_galley(painter, &title, font.clone(), width, 1);
+    if !single.elided {
+        return None;
+    }
+    let title = steam_achievement_galley(painter, &title, font, width, 2);
+    if title.rows.len() != 2 {
+        return None;
+    }
+    let tag = steam_achievement_galley(painter, tag, w::font_semibold(11.0), width, 1);
+    let subtitle = steam_achievement_galley(painter, &subtitle, w::font(12.0), width, 1);
+    // Shared bands are centered at 22%, 50%, 78%. Reserve enough measured
+    // height to separate both neighbors without reducing title size.
+    let adjacent_h = tag.size().y.max(subtitle.size().y);
+    let needed_h = ((title.size().y + adjacent_h) * 0.5 + 3.0) / 0.28;
+    let height = needed_h.ceil().max(nominal.height());
+    if height > room {
+        return None;
+    }
+    let top = if placement.anchor.y() == Align::Min { nominal.top() } else { nominal.bottom() - height };
+    let resting = Rect::from_min_size(egui::pos2(nominal.left(), top), vec2(nominal.width(), height));
+    let pose = skin::SteamToastPose::for_frame(painter.ctx(), spec.elapsed_ms, spec.duration_ms, placement.anchor, reduced_motion)?;
+    let mut base = spec.clone();
+    if let skin::SteamToastKind::AchievementUnlock { title, .. } = &mut base.kind {
+        title.clear(); // The shared card paints every element except our measured title.
+    }
+    if let Some(visible) = skin::paint_steam_toast_at(
+        painter, viewport, &base, placement.anchor, reduced_motion, resting,
+    ) {
+        let y = resting.center().y - title.size().y * 0.5;
+        let origin = egui::pos2(left + pose.dx, y) - title.rect.min.to_vec2();
+        painter.with_clip_rect(visible).galley(origin, title, skin::COLOR_TEXT_PRIMARY.gamma_multiply(pose.alpha));
+    }
+    // Reserve this same resting footprint throughout the entry/exit, including
+    // a clipped first frame, so neighboring ordinary HUD cards cannot overlap.
+    Some(resting)
+}
+
 impl Notifications {
     pub(super) fn start(&mut self, app_id: AppId) {
         *self = Self { quiet: self.quiet, private: self.private, last_since: self.last_since, ..Self::default() };
         if app_id == 0 {
             return;
         }
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let since = unix_seconds();
         // The IPC poll reply echoes seconds, not a request ID. Do not accept a
         // previous generation's reply if two starts land in the same second.
         self.stored_since = since;
@@ -183,7 +269,7 @@ impl Notifications {
         if !quiet && let Some((_, since)) = &mut self.session {
             // CheckAchievementUnlocks compares inclusive, whole-second timestamps.
             // Skip the muted interval, including the ambiguous transition second.
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let now = unix_seconds();
             self.stored_since = self.stored_since.max(now.saturating_add(1));
             // A second quiet cycle in the same second must still retire
             // the first cycle's in-flight polling generation.
@@ -243,7 +329,14 @@ impl Notifications {
         }
     }
 
-    fn queue_completion(&mut self, achievement: &Achievement, now: Instant) {
+    fn queue_completion(&mut self, achievement: &Achievement, now: Instant, event_age: Duration) {
+        // Poll replies may arrive late. Keep a dated completion's known age
+        // when translating once into the monotonic presentation clock; a poll
+        // response or later promotion is not a fresh unlock.
+        if event_age >= PENDING_TOAST_TTL {
+            return;
+        }
+        let Some(admitted) = now.checked_sub(event_age) else { return };
         self.promote_waiting(now);
         let ready = self.ready_len() < MAX_QUEUED_TOASTS;
         if !ready && self.waiting.len() >= MAX_WAITING_TOASTS {
@@ -253,7 +346,7 @@ impl Notifications {
         if self.private {
             redact_achievement(&mut achievement);
         }
-        let toast = PendingAchievement { admitted: now, achievement };
+        let toast = PendingAchievement { admitted, achievement };
         if ready {
             self.queue.push_back(toast);
         } else {
@@ -262,6 +355,13 @@ impl Notifications {
     }
 
     pub(super) fn enqueue(&mut self, app_id: AppId, since: u64, achievements: &[(u32, Achievement)]) {
+        self.enqueue_at(app_id, since, achievements, Instant::now(), unix_seconds());
+    }
+
+    fn enqueue_at(
+        &mut self, app_id: AppId, since: u64, achievements: &[(u32, Achievement)],
+        now: Instant, received_unix: u64,
+    ) {
         if self.quiet || self.session != Some((app_id, since)) {
             return;
         }
@@ -278,11 +378,17 @@ impl Notifications {
                 delivery.polled=true;
                 if already_stored {continue;}
             }
-            self.queue_completion(a,Instant::now());
+            self.queue_completion(a, now, dated_unlock_age(a.unlock_time, received_unix));
         }
     }
 
     pub(super) fn enqueue_stored(&mut self, app_id: AppId, achievements: &[Achievement]) {
+        self.enqueue_stored_at(app_id, achievements, Instant::now(), unix_seconds());
+    }
+
+    fn enqueue_stored_at(
+        &mut self, app_id: AppId, achievements: &[Achievement], now: Instant, received_unix: u64,
+    ) {
         if self.quiet || !self.session.is_some_and(|(id, _)| id == app_id) {
             return;
         }
@@ -302,7 +408,7 @@ impl Notifications {
                     self.seen_unnamed_stored = true;
                 }
             }
-            self.queue_completion(a,Instant::now());
+            self.queue_completion(a, now, dated_unlock_age(a.unlock_time, received_unix));
         }
     }
 
@@ -403,6 +509,9 @@ impl Notifications {
                 egui::Id::unique("overlay-achievement-notification-steam"),
             ));
             use crate::bigpicture::steam_skin_overlay as skin;
+            if let Some(resting) = paint_expanded_steam_achievement(&painter, placement, &spec, reduced_motion) {
+                return Some(resting);
+            }
             if placement.anchor == Align2::RIGHT_BOTTOM && !reduced_motion {
                 let _ = skin::paint_steam_toast(&painter, content, &spec);
             } else {
@@ -548,13 +657,14 @@ mod tests {
         notices.start(440);
         notices.stored_since = 20;
         let row = |at| Achievement { name: "Unlocked".into(), unlock_time: at, ..Achievement::default() };
-        notices.enqueue_stored(440, &[row(19)]);
-        notices.enqueue_stored(730, &[row(20)]);
+        let now = Instant::now();
+        notices.enqueue_stored_at(440, &[row(19)], now, 20);
+        notices.enqueue_stored_at(730, &[row(20)], now, 20);
         assert!(notices.queue.is_empty());
-        notices.enqueue_stored(440, &[row(20)]);
+        notices.enqueue_stored_at(440, &[row(20)], now, 20);
         assert_eq!(notices.queue.len(), 1);
         notices.start(0);
-        notices.enqueue_stored(440, &[row(21)]);
+        notices.enqueue_stored_at(440, &[row(21)], now, 21);
         assert!(notices.queue.is_empty());
     }
 
@@ -587,7 +697,7 @@ mod tests {
         for (name, icon) in [("First unlock", "first.png"), ("Next unlock", "next.png")] {
             n.queue_completion(&Achievement {
                 name: name.into(), icon: icon.into(), ..Achievement::default()
-            }, admitted);
+            }, admitted, Duration::ZERO);
         }
         assert_eq!(n.advance(admitted, true), Some(admitted + TOAST_DURATION));
         assert_eq!(n.active.as_ref().unwrap().achievement.name, "First unlock");
@@ -614,7 +724,7 @@ mod tests {
         for i in 0..=MAX_QUEUED_TOASTS {
             n.queue_completion(&Achievement {
                 name: format!("Old {i}"), icon: format!("old-{i}.png"), ..Achievement::default()
-            }, admitted);
+            }, admitted, Duration::ZERO);
         }
         assert_eq!(n.waiting.len(), 1);
         let _ = n.advance(admitted, true);
@@ -626,7 +736,7 @@ mod tests {
         let reentered = admitted + PENDING_TOAST_TTL;
         n.queue_completion(&Achievement {
             name: "Fresh unlock".into(), icon: "fresh.png".into(), ..Achievement::default()
-        }, reentered - Duration::from_secs(1));
+        }, reentered - Duration::from_secs(1), Duration::ZERO);
         assert_eq!(n.waiting.len(), 1);
         assert_eq!(n.advance(reentered, true), Some(reentered + TOAST_DURATION));
         let active = n.active.as_ref().unwrap();
@@ -850,6 +960,99 @@ mod tests {
         notices.enqueue(440, generation, &[(5, new)]);
         assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
         assert_eq!(notices.displayed_title(&notices.queue.back().unwrap().achievement).as_deref(), Some("Public new unlock"));
+    }
+
+    #[test]
+    fn w45_dated_poll_keeps_its_age_across_wait_and_app_switch() {
+        let mut n = Notifications::default();
+        n.start(7);
+        n.session = Some((7, 70));
+        n.stored_since = 70;
+        let now = Instant::now() + Duration::from_secs(30);
+        let row = |name: &str, unlock_time| Achievement {
+            name: name.into(), unlock_time, unlocked: true, ..Default::default()
+        };
+        let expired = row("Late dated unlock", 80);
+        let waiting = row("Expires while hidden", 94);
+        let immediate = row("Fresh immediate unlock", 0);
+        n.enqueue_at(7, 70, &[(1, expired.clone()), (2, waiting)], now, 100);
+        assert_eq!(n.queue.len(), 1);
+        assert_eq!(n.queue[0].admitted, now - Duration::from_secs(6));
+        // A repeated immediate receipt for the already-consumed dated ID cannot
+        // resurrect it. A different undated, correctly scoped receipt can.
+        n.enqueue_stored_at(7, &[Achievement { unlock_time: 0, ..expired }, immediate.clone()], now, 100);
+        assert_eq!(n.queue.len(), 2);
+        assert_eq!(n.advance(now + Duration::from_secs(13), false), None);
+        let reenter = now + Duration::from_secs(14);
+        assert_eq!(n.advance(reenter, true), Some(reenter + TOAST_DURATION));
+        assert_eq!(n.active.as_ref().unwrap().achievement.name, immediate.name);
+        assert!(n.queue.is_empty() && n.waiting.is_empty());
+
+        n.start(0);
+        n.enqueue_stored_at(7, &[immediate.clone()], reenter, 114);
+        n.start(8);
+        n.enqueue_at(7, 70, &[(3, immediate)], reenter, 114);
+        assert!(n.active.is_none() && n.queue.is_empty());
+        let (_, epoch) = n.session.unwrap();
+        n.enqueue_at(8, epoch, &[(1, row("Current game unlock", 114))], reenter, 114);
+        assert_eq!(n.queue[0].achievement.name, "Current game unlock");
+    }
+
+    #[test]
+    fn w45_steam_achievement_keeps_two_measured_title_rows_inside_top_safe_area() {
+        use crate::bigpicture::steam_skin_overlay as skin;
+        use egui::{FontDefinitions, FontFamily, Shape};
+
+        let name = "Une réussite inattendue au-delà des montagnes et des anciennes forteresses";
+        for scale in [1.0_f32, 1.5] {
+            let ctx = egui::Context::default();
+            let mut fonts = FontDefinitions::default();
+            let mut fallback = fonts.families[&FontFamily::Proportional].clone();
+            let icon_font = "w45-notification-icons";
+            fonts.font_data.insert(icon_font.into(), std::sync::Arc::new(egui::FontData::from_static(
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/Phosphor.ttf")),
+            )));
+            fallback.push(icon_font.into());
+            for family in ["semibold", "bold"] {
+                fonts.families.insert(FontFamily::Name(family.into()), fallback.clone());
+            }
+            ctx.set_fonts(fonts);
+            super::super::sync_overlay_active_skin_ctx(&ctx, true);
+            let theme = Theme::aurora();
+            let mut notices = Notifications::default();
+            notices.start(7);
+            notices.enqueue_stored(7, &[Achievement { name: name.into(), description: "Jeu terminé".into(), ..Default::default() }]);
+            let _ = notices.advance(Instant::now(), true);
+            notices.active.as_mut().unwrap().until = Instant::now() + Duration::from_secs(3);
+            // The same physical aperture at two logical scales; use real fonts
+            // and the production painter, not an estimated character count.
+            let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(400.0, 400.0) / scale);
+            let placement = ToastPlacement::new(screen, Align2::LEFT_TOP, true);
+            let mut occupied = None;
+            let mut result = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                occupied = notices.show_at(ui.ctx(), &theme, placement, true);
+            });
+            result.textures_delta.clear();
+            let reserved = occupied.expect("visible achievement footprint");
+            assert!(reserved.height() > skin::TOAST_HEIGHT);
+            assert!(placement.bounds.contains_rect(reserved));
+            assert!(placement.after(Some(reserved)).bounds.top() >= reserved.bottom() + 8.0);
+            let (ink, clip, rows) = result.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.job.text == name => Some((
+                    shape.shape.visual_bounding_rect(), shape.clip_rect, t.galley.rows.len(),
+                )),
+                _ => None,
+            }).expect("actual title galleys");
+            assert_eq!(rows, 2);
+            assert!(ink.is_positive() && clip.expand(0.5).contains_rect(ink));
+            assert!(ink.top() >= placement.bounds.top());
+            assert!(result.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::Text(t) if t.galley.job.text == icons::TROPHY
+                    && reserved.contains_rect(shape.shape.visual_bounding_rect()))),
+                "the fallback badge is painted inside the card without an icon source");
+        }
     }
 
     #[test]

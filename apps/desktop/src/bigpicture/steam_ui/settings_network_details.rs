@@ -303,6 +303,155 @@ impl ReadoutLayout {
     }
 }
 
+/// Cache leaves share one back-row widget: paint, pointer and controller
+/// action all use the actual scroll body, not the outer Settings window.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_cached_back(
+    ui: &Ui,
+    focus: &mut Focus,
+    id: Id,
+    clip: Rect,
+    span: Rangef,
+    top: f32,
+    s: f32,
+    active: bool,
+    place: Place,
+    title: &str,
+) -> (Rect, bool) {
+    let p = ui.painter().with_clip_rect(clip);
+    let width = (span.max - span.min).max(0.0);
+    let pad = (14.0 * s).min(width * 0.16);
+    let t_scale = settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(p.ctx()));
+    let caret = p.layout_no_wrap(
+        icons::CARET_LEFT.to_owned(),
+        w::font(SpTypography::ACTIVITY_META * s),
+        egui::Color32::PLACEHOLDER,
+    );
+    let inner = (width - 2.0 * pad).max(1.0);
+    let caret = (inner >= caret.size().x + 44.0 * s).then_some(caret);
+    let available = inner - caret.as_ref().map_or(0.0, |g| g.size().x + 8.0 * s);
+    let mut title_job = LayoutJob::simple(
+        title.to_owned(),
+        settings_paint::with_text_scale(w::font(SpTypography::FIELD_LABEL * s), t_scale),
+        egui::Color32::PLACEHOLDER,
+        available.max(1.0),
+    );
+    title_job.wrap.break_anywhere = true;
+    let title = p.layout_job(title_job);
+    let text_h = caret.as_ref().map_or(title.size().y, |g| title.size().y.max(g.size().y));
+    let rect = super::settings_detail_row(span, top, 48.0_f32.max(text_h.ceil() / s + 14.0), s);
+    let shown = rect.is_positive() && clip.contains_rect(rect);
+    let hit = focus.item(ui, id, rect, if active && shown { clip } else { Rect::NOTHING }, place);
+    if let Some(response) = hit.response {
+        let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if hit.focused {
+        focus.hide_ring();
+    }
+    if active && hit.activated && !shown {
+        // Register the true logical row even offscreen so the host can reveal it.
+        // The press which revealed it must not simultaneously pop the page.
+        focus.moved = true;
+    }
+    let visible = rect.intersect(clip);
+    if visible.is_positive() {
+        let p = p.with_clip_rect(visible);
+        let radius = primitives::corner_radius(super::super::steam_skin::SpMetrics::RADIUS_SM * s);
+        if hit.focused {
+            p.rect_filled(rect, radius, SpPalette::GREYNEUTRAL_8);
+            if ui.ctx().data(|data| data.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)) {
+                p.rect_stroke(
+                    rect,
+                    radius,
+                    egui::Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        p.line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            egui::Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+        let color = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+        let draw = |g: Arc<Galley>, x, align: Align2| {
+            let point = pos2(x, rect.center().y);
+            p.galley(align.anchor_size(point, g.size()).min, g, color);
+        };
+        draw(title, rect.left() + pad, Align2::LEFT_CENTER);
+        if let Some(g) = caret {
+            draw(g, rect.right() - pad, Align2::RIGHT_CENTER);
+        }
+    }
+    (rect, active && shown && hit.activated)
+}
+
+#[derive(Clone, Copy)]
+struct ReadoutGeometry {
+    id: Id,
+    frame: u64,
+    content_top: f32,
+    height: f32,
+    view: egui::Vec2,
+    reached: bool,
+}
+
+fn reached_row(rect: Rect, clip: Rect) -> bool {
+    let visible = rect.intersect(clip);
+    visible.is_positive()
+        && (rect.height() > clip.height() + 0.5 || visible.height() >= rect.height() - 0.5)
+}
+
+impl ReadoutGeometry {
+    fn needs_reveal(self, current: Self) -> bool {
+        current.frame.checked_sub(self.frame) == Some(1)
+            && self.id == current.id
+            && self.reached
+            && !current.reached
+            && ((self.content_top - current.content_top).abs() > 0.5
+                || (self.height - current.height).abs() > 0.5
+                || (self.view - current.view).length_sq() > 0.25)
+    }
+}
+
+/// Tell the existing owner scroller about a focused row that moved out of view
+/// after wrapping or a cache transition. Pure scrolling never changes content
+/// coordinates. Do not save observations or replace the semantic focus ID.
+pub(super) fn reveal_reflow(
+    ui: &Ui,
+    focus: &mut Focus,
+    page: Id,
+    clip: Rect,
+    origin: f32,
+    focused_readout: Option<(Id, Rect)>,
+) {
+    let ctx = ui.ctx();
+    let key = page.with((ctx.viewport_id(), "cached-readout-geometry"));
+    let current = focused_readout.filter(|(id, _)| focus.current == Some(*id))
+        .map(|(id, rect)| ReadoutGeometry {
+            id,
+            frame: ctx.cumulative_frame_nr(),
+            content_top: rect.top() - origin,
+            height: rect.height(),
+            view: clip.size(),
+            reached: reached_row(rect, clip),
+        });
+    let previous = ctx.data_mut(|data| {
+        let previous = data.get_temp::<ReadoutGeometry>(key);
+        if let Some(current) = current {
+            data.insert_temp(key, current);
+        } else {
+            data.remove::<ReadoutGeometry>(key);
+        }
+        previous
+    });
+    let manual = ui.rect_contains_pointer(clip) && ui.input(|i| i.smooth_scroll_delta.y != 0.0);
+    if !focus.by_pointer && !manual
+        && previous.zip(current).is_some_and(|(old, new)| old.needs_reveal(new))
+    {
+        focus.moved = true;
+    }
+}
+
 fn info_id(key: &'static str) -> Id {
     Id::unique(("bp-settings-network-details", key))
 }
@@ -356,22 +505,12 @@ pub(super) fn draw_with_ipv6(
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
     let row = |y, height| super::settings_detail_row(span, y, height, s);
-    let title = t!("Cached network details");
-    let first = row(start_y, 48.0);
-    let back = primitives::sp_row_action(
-        ui,
-        focus,
-        back_id(),
-        first,
-        hit_clip,
-        title,
-        None,
-        Some(icons::CARET_LEFT),
-        false,
-        s,
+    let (first, back) = draw_cached_back(
+        ui, focus, back_id(), clip, span, start_y, s, active, place, t!("Cached network details"),
     );
-    let action = (active && back.activated).then_some(DetailsAction::Back);
+    let action = back.then_some(DetailsAction::Back);
     let mut y = first.bottom();
+    let mut focused_readout = None;
     let [status, ssid, ipv4, gateway, dns, clock] = project(snapshot);
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
     for readout in [status, ssid, ipv4, gateway].into_iter()
@@ -381,7 +520,11 @@ pub(super) fn draw_with_ipv6(
         let min_h = if matches!(readout.key, "dns" | "clock") { 76.0 } else { 60.0 };
         let rect = row(y, layout.row_height(min_h, s));
         y = rect.bottom();
-        let hit = focus.item(ui, info_id(readout.key), rect, hit_clip, place);
+        let id = info_id(readout.key);
+        let hit = focus.item(ui, id, rect, hit_clip, place);
+        if active && hit.focused {
+            focused_readout = Some((id, rect));
+        }
         let visible = rect.intersect(clip);
         if !visible.is_positive() {
             continue;
@@ -397,7 +540,40 @@ pub(super) fn draw_with_ipv6(
         }
         layout.paint(&painter, rect);
     }
+    reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
     BodyResult { next_y: y, action }
+}
+
+#[cfg(test)]
+pub(super) fn check_cached_back_reveal(
+    id: Id,
+    mut draw: impl FnMut(&Ui, &mut Focus, Rect, f32, f32, bool) -> bool,
+) {
+    let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(720.0, 440.0));
+    let pane = Rect::from_min_max(pos2(240.0, 80.0), pos2(500.0, 232.0));
+    for scale in [1.0_f32, 1.25, 1.5] {
+        for pct in [100_u8, 125, 150] {
+            let ctx = egui::Context::default();
+            settings_paint::publish_native_text_scale(&ctx, pct);
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            for (origin, active, press, action, reveal) in [
+                (pane.top() - 400.0, true, true, false, true),
+                (pane.top() - 6.0, true, true, false, true),
+                (pane.top(), false, true, false, false),
+                (pane.top(), true, false, false, false),
+                (pane.top(), true, true, true, false),
+            ] {
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, press);
+                    assert_eq!(draw(ui, &mut focus, pane, origin, scale, active), action);
+                    assert_eq!(focus.current, Some(id));
+                    assert_eq!(focus.exists(id), active);
+                    assert_eq!(focus.moved, reveal);
+                }).textures_delta.clear();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -518,6 +694,34 @@ mod tests {
             }),
             clock_status: Some("NTP fixture status"),
         }
+    }
+
+    #[test]
+    fn w44_network_back_reveals_before_acting_at_large_text_scale() {
+        let dns = Vec::new();
+        let cached = fixture(&dns);
+        check_cached_back_reveal(back_id(), |ui, focus, clip, y, s, active| {
+            draw(ui, focus, clip, clip.x_range(), y, s, active, Place::Page, &cached).action
+                == Some(DetailsAction::Back)
+        });
+    }
+
+    #[test]
+    fn w44_readout_reflow_preserves_stable_identity_without_fighting_scroll() {
+        let row = info_id("clock");
+        let clip = Rect::from_min_max(pos2(240.0, 80.0), pos2(500.0, 220.0));
+        let old = ReadoutGeometry {
+            id: row, frame: 17, content_top: 400.0, height: 90.0, view: clip.size(), reached: true,
+        };
+        let unchanged = ReadoutGeometry { frame: 18, reached: false, ..old };
+        assert!(!old.needs_reveal(unchanged), "ordinary scrolling is not reflow");
+        assert!(old.needs_reveal(ReadoutGeometry { content_top: 490.0, ..unchanged }));
+        assert!(!old.needs_reveal(ReadoutGeometry { id: info_id("dns"), content_top: 490.0, ..unchanged }));
+        assert!(!old.needs_reveal(ReadoutGeometry { frame: 20, content_top: 490.0, ..unchanged }));
+        assert!(!old.needs_reveal(ReadoutGeometry { reached: true, content_top: 401.0, ..unchanged }));
+        assert!(reached_row(Rect::from_min_max(pos2(240.0, 85.0), pos2(500.0, 180.0)), clip));
+        assert!(!reached_row(Rect::from_min_max(pos2(240.0, 138.0), pos2(500.0, 230.0)), clip));
+        assert!(reached_row(Rect::from_min_max(pos2(240.0, 75.0), pos2(500.0, 335.0)), clip));
     }
 
     #[test]

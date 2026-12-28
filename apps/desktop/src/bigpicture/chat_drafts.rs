@@ -339,6 +339,10 @@ impl EmoticonSearch {
         }
     }
 
+    pub(super) fn native_preedit_active(&self) -> bool {
+        self.native_baseline.is_some()
+    }
+
     pub(super) fn cancel_native_preedit(&mut self) -> bool {
         if let Some(committed) = self.native_baseline.take() {
             self.query = committed;
@@ -382,7 +386,7 @@ pub(super) struct Drafts {
     pub(super) emoticon_search: EmoticonSearch,
     // Last visible picker pass; retain a one-frame tail to swallow the
     // release or IME batch when an overlay closes before it can repaint.
-    emoticon_input: Option<(egui::Context, u64, bool)>,
+    emoticon_input: Option<(egui::Context, u64)>,
     owner: SteamId,
     disk: Option<DraftDisk>,
     // If a private recovery directory is locked/unwritable during sign-out,
@@ -570,7 +574,7 @@ impl Drafts {
             && has_visible_content(&entry.original)).map(|entry| (
             entry.id,
             self.text.is_empty() && self.suspended.is_none() && !self.system_preedit
-                && !self.navigation_blocked && !self.reader_edge_retired(),
+                && !self.navigation_blocked && !self.reader_edge_retired() && !self.emoticon_input_recent(),
         ))
     }
 
@@ -581,8 +585,8 @@ impl Drafts {
         let key = self.key(target);
         let Some(index) = self.tracked.iter().position(|entry| entry.key == key && entry.id == id
             && entry.status == SendStatus::Unconfirmed) else { return false };
-        // This is a local edit only; old Enter/release events cannot confirm it.
-        self.cancel_confirmation();
+        // The Restore press is an edit, never confirmation of its new text.
+        self.retire_action_frame();
         self.text = self.tracked.remove(index).original;
         self.rejected = false;
         self.checkpoint(true);
@@ -623,31 +627,36 @@ impl Drafts {
         self.rendered = None;
     }
 
-    /// Physical edit/IME routes are evaluated before the picker paints.
-    fn emoticon_input_recent(&self) -> Option<bool> {
-        let (ctx, seen, editing) = self.emoticon_input.as_ref()?;
-        (ctx.cumulative_frame_nr().checked_sub(*seen)? <= 1).then_some(*editing)
-    }
-
-    pub(super) fn observe_emoticon_input(&mut self, ctx: &egui::Context, editing: bool) {
-        let frame = ctx.cumulative_frame_nr();
-        let editing = editing || self.emoticon_input.as_ref()
-            .is_some_and(|(_, seen, was_editing)| *seen == frame && *was_editing);
-        self.emoticon_input = Some((ctx.clone(), frame, editing));
-        self.system_preedit = false;
-        if editing {
-            self.pending = None;
+    fn retire_action_frame(&mut self) {
+        self.cancel_confirmation();
+        if let Some(ctx) = &self.wake {
+            self.retired_reader_frame = Some(ctx.cumulative_frame_nr());
         }
     }
 
+    /// Physical edit/IME routes are evaluated before the picker paints.
+    fn emoticon_input_recent(&self) -> bool {
+        self.emoticon_input.as_ref().is_some_and(|(ctx, seen)| {
+            ctx.cumulative_frame_nr().checked_sub(*seen).is_some_and(|gap| gap <= 1)
+        })
+    }
+
+    pub(super) fn observe_emoticon_input(&mut self, ctx: &egui::Context) {
+        // The tray owns the complete input batch even without a search field.
+        // A Send edge may already be pending from the composer under it.
+        self.emoticon_input = Some((ctx.clone(), ctx.cumulative_frame_nr()));
+        self.system_preedit = false;
+        self.cancel_confirmation();
+    }
+
     pub(super) fn system_preedit(&mut self, active: bool) {
-        self.system_preedit = active && self.emoticon_input_recent().is_none();
+        self.system_preedit = active && !self.emoticon_input_recent();
     }
 
     // Physical edits run before painting. The first unavailable frame must
     // not modify or copy the draft that belonged to the previous view.
     pub(super) fn accepts_editor_input(&self, state: &client::State) -> bool {
-        self.emoticon_input_recent().is_none() && self.accepts_picker_owner(state)
+        !self.emoticon_input_recent() && self.accepts_picker_owner(state)
     }
 
     // The picker may own text input without making its authenticated draft
@@ -836,7 +845,7 @@ impl Drafts {
     }
 
     pub(super) fn request(&mut self, target: ChatTarget) {
-        if self.emoticon_input_recent() != Some(true)
+        if !self.emoticon_input_recent()
             && !self.offline && self.owner != 0 && self.target == Some(target)
             && self.suspended.is_none() && self.pending.is_none() && !self.navigation_blocked
             && !self.system_preedit && !self.reader_edge_retired()
@@ -888,7 +897,7 @@ impl Drafts {
     ) -> Option<(client::Command, String)> {
         let (confirmed_target, confirmed_text) = self.pending.take()?;
         let scope = DraftKey { owner, target };
-        if self.emoticon_input_recent() == Some(true)
+        if self.emoticon_input_recent()
             || self.offline || self.navigation_blocked || self.reader_edge_retired() || confirmed_target != scope
             || confirmed_text != self.text
             || self.system_preedit
@@ -923,6 +932,9 @@ impl Drafts {
                 text,
             },
         };
+        // A repaint/pass in this frame cannot mint a second attempt, even
+        // if the local queue rejects this one and immediately restores text.
+        self.retire_action_frame();
         Some((command, original))
     }
 }
@@ -1105,7 +1117,7 @@ mod tests {
         assert!(d.pending.is_some());
 
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            d.observe_emoticon_input(ui.ctx(), true);
+            d.observe_emoticon_input(ui.ctx());
             d.emoticon_search.query = "机甲 CAT".into();
             d.system_preedit(true);
             d.request(Friend(2));
@@ -1122,6 +1134,80 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |_| {
             assert!(d.accepts_editor_input(&state));
             assert_eq!(d.text, original);
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w43_picker_browse_owns_send_edge_and_its_close_tail() {
+        for target in [Friend(2), Group(3, 4)] {
+            let ctx = egui::Context::default();
+            let original = "长草稿：你好🎮\n第二行 ".repeat(48);
+            let mut d = Drafts { owner: 1, target: Some(target), text: original.clone(),
+                ..Default::default() };
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                d.rendered(target);
+                d.request(target);
+                assert!(d.pending.is_some());
+                // Even the narrow browse-only tray that registers no Search
+                // control must revoke an already-captured underlying send.
+                d.observe_emoticon_input(ui.ctx());
+                assert!(!d.emoticon_search.editing);
+                d.request(target);
+                assert!(d.take_send(1, target, true, false).is_none());
+            }).textures_delta.clear();
+            ctx.run_ui(egui::RawInput::default(), |_| {
+                d.rendered(target);
+                d.request(target);
+                assert!(d.take_send(1, target, true, false).is_none());
+                assert_eq!(d.text, original);
+            }).textures_delta.clear();
+            ctx.run_ui(egui::RawInput::default(), |_| {
+                d.rendered(target);
+                d.request(target);
+                assert!(d.take_send(1, target, true, false).is_some());
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w43_restore_and_rejected_send_require_a_new_confirm_frame() {
+        let ctx = egui::Context::default();
+        let target = Friend(2);
+        let original = "未确认：你好🌙\n下一行 ".repeat(48);
+        let mut d = Drafts { owner: 1, target: Some(target), ..Default::default() };
+        d.tracked.push(TrackedSend { key: d.key(target), id: 9, original: original.clone(),
+            status: SendStatus::Unconfirmed, receipt: None });
+        let mut model = client::State::default();
+        model.steam_id = 1;
+        model.phase = client::state::Phase::LoggedIn;
+        model.launch_epoch = 7;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let closed = client::Client::from_sender(tx);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.observe_reader(ui.ctx(), &model, 1, 1, target, true);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(d.restore_unconfirmed(1, target, 9));
+            d.rendered(target);
+            d.request(target);
+            assert!(d.take_send(1, target, true, false).is_none());
+            assert_eq!(d.text, original);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            d.rendered(target);
+            d.request(target);
+            assert!(!d.queue_send(1, target, true, false, &closed));
+            assert_eq!(d.text, original);
+            assert!(d.not_sent(target));
+            d.rendered(target);
+            d.request(target);
+            assert!(d.pending.is_none());
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            d.rendered(target);
+            d.request(target);
+            assert!(d.take_send(1, target, true, false).is_some());
         }).textures_delta.clear();
     }
 
@@ -1726,6 +1812,43 @@ mod tests {
         std::fs::write(disk.dir.join("generation-v1"), "broken").unwrap();
         assert!(DraftDisk::at(temp.path(), 9).is_err());
     }
+
+    #[test]
+    fn w44_multiline_picker_switch_never_reuses_the_previous_conversation_confirmation() {
+        let owner = 71;
+        let friend = Friend(20);
+        let group = Group(3, 9);
+        for (before, after) in [(friend, group), (group, friend)] {
+            // No account binding, recovery directory, client or transport.
+            let mut d = Drafts { owner, ..Default::default() };
+            let old_text = "第一行\n第二行 😀";
+            let new_text = "另一个会话\n多行草稿";
+            d.select(Some(before));
+            d.text = old_text.into();
+            d.rendered(before);
+            d.request(before);
+            assert!(d.pending.is_some());
+
+            let ctx = egui::Context::default();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                d.select(Some(after));
+                d.text = new_text.into();
+                d.rendered(after);
+                assert!(d.pending.is_none());
+                d.observe_emoticon_input(ui.ctx()); // Signed C45's whole-tray witness.
+                d.request(before); // Late old A release.
+                d.request(after); // Same input is still owned by the picker.
+                assert!(d.take_send(owner, before, true, false).is_none());
+                assert!(d.take_send(owner, after, true, false).is_none());
+                assert_eq!(d.text, new_text);
+            });
+            d.select(Some(before));
+            d.rendered(before);
+            assert!(d.take_send(owner, before, true, false).is_none());
+            assert_eq!(d.text, old_text);
+        }
+    }
+
 
     #[test]
     fn w11_seventeenth_draft_refuses_eviction_and_existing_room_can_be_revisited() {
