@@ -247,12 +247,96 @@ struct ActionProof {
     steam_root: PathBuf,
     install_dir: PathBuf,
 }
-// Inspection UI snapshot; never creates runtime launch proof.
-struct InspectedDocument {
-    app: AppId, account: u32, revision: u64, choice: BindingChoice, document: LayoutDocument,
-    owner: u64, preferences: u64, steam_root: PathBuf, install_dir: PathBuf, digest: String,
+/// An inspection is authorized synchronously by the current actor before a
+/// worker starts. Login is the actor's published LaunchEpoch, not the UI QAM
+/// counter. Paths are the actual root and explicitly selected copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectionTicket {
+    owner: u64, login: u64, request: u64, app: AppId,
+    steam_root: PathBuf, install_dir: PathBuf,
+    revision: u64, choice: BindingChoice, preferences: u64,
 }
-static INSPECTED_DOCUMENT: OnceLock<Mutex<Option<InspectedDocument>>> = OnceLock::new();
+impl InspectionTicket {
+    fn valid(&self) -> bool {
+        self.owner != 0 && model::account_id(self.owner) != 0 && self.login != 0
+            && self.request != 0 && self.app != 0 && !self.steam_root.as_os_str().is_empty()
+    }
+    fn selection_current(&self) -> bool {
+        selection(self.app) == (self.revision,self.choice.clone())
+            && crate::preferences_revision() == self.preferences
+    }
+}
+// Inspection UI snapshot; never creates runtime launch proof.
+struct InspectedDocument { ticket: InspectionTicket, document: LayoutDocument, digest: String }
+#[derive(Default)]
+struct InspectionBook {
+    latest: Option<InspectionTicket>,
+    document: Option<InspectedDocument>,
+    completed: bool,
+    retired_through: u64,
+}
+impl InspectionBook {
+    fn register(&mut self, ticket: InspectionTicket) -> bool {
+        if !ticket.valid() || ticket.login <= self.retired_through
+            || self.latest.as_ref().is_some_and(|old|
+                old.login > ticket.login || (old.login == ticket.login
+                    && (old.owner != ticket.owner || old.request >= ticket.request)))
+        { return false; }
+        self.document = None;
+        self.completed = false;
+        self.latest = Some(ticket);
+        true
+    }
+    fn current(&self, ticket: &InspectionTicket) -> bool {
+        ticket.valid() && ticket.login > self.retired_through && self.latest.as_ref() == Some(ticket)
+    }
+    fn retire(&mut self, owner: u64, login: u64) {
+        if owner == 0 || login == 0 || self.latest.as_ref().is_some_and(|old|
+            old.login == login && old.owner != owner) { return; }
+        self.retired_through = self.retired_through.max(login);
+        if self.latest.as_ref().is_some_and(|old| old.owner == owner && old.login == login) {
+            self.latest = None;
+            self.document = None;
+            self.completed = false;
+        }
+    }
+    fn finish(&mut self, ticket: &InspectionTicket, document: Option<LayoutDocument>) -> bool {
+        if !self.current(ticket) || self.completed { return false; }
+        self.completed = true;
+        self.document = document.map(|document| InspectedDocument {
+            ticket: ticket.clone(), digest: layout_sha256(&document), document,
+        });
+        true
+    }
+    fn read(&self, choice: &BindingChoice, root: &Path, owner: u64, login: u64,
+        app: AppId, install: &Path, revision: u64, preferences: u64) -> Option<LayoutDocument> {
+        let snapshot = self.document.as_ref()?;
+        let t = &snapshot.ticket;
+        (self.current(t) && t.owner == owner && t.login == login && t.app == app
+            && t.revision == revision && &t.choice == choice && t.preferences == preferences
+            && t.steam_root == root && t.install_dir == install
+            && snapshot.digest == layout_sha256(&snapshot.document)).then(|| snapshot.document.clone())
+    }
+}
+static INSPECTED_DOCUMENT: OnceLock<Mutex<InspectionBook>> = OnceLock::new();
+fn inspection_book() -> &'static Mutex<InspectionBook> {
+    INSPECTED_DOCUMENT.get_or_init(|| Mutex::new(InspectionBook::default()))
+}
+pub fn begin_inspect(owner: u64, login: u64, request: u64, app_id: AppId,
+    steam_root: &Path, install_dir: &Path) -> Option<InspectionTicket> {
+    let (revision,choice) = selection(app_id);
+    let ticket = InspectionTicket { owner, login, request, app: app_id, revision, choice,
+        preferences: crate::preferences_revision(), steam_root: steam_root.to_owned(), install_dir: install_dir.to_owned() };
+    if !ticket.valid() || !ticket.selection_current() { return None; }
+    inspection_book().lock().unwrap_or_else(|e| e.into_inner()).register(ticket.clone()).then_some(ticket)
+}
+pub fn inspection_is_current(ticket: &InspectionTicket) -> bool {
+    inspection_book().lock().unwrap_or_else(|e| e.into_inner()).current(ticket)
+        && ticket.selection_current()
+}
+pub fn retire_inspections(owner: u64, login: u64) {
+    inspection_book().lock().unwrap_or_else(|e| e.into_inner()).retire(owner,login);
+}
 // Resolution is only a candidate. A real, current launch must bind it and
 // a independently observed compositor foreground must explicitly publish it.
 // The IPC token itself is never put into UI state, logs or persistent config.
@@ -331,9 +415,6 @@ fn foreground_current(runtime:&ActionRuntime,app:AppId,now:Instant)->Option<Curr
 fn current_action_publication(app:AppId)->Option<CurrentAction>{
     let runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
     foreground_current(&runtime,app,Instant::now())
-}
-fn current_action_proof(app: AppId) -> Option<Arc<ActionProof>> {
-    current_action_publication(app).map(|current|current.proof)
 }
 fn same_publication(a:&CurrentAction,b:&CurrentAction)->bool{
     a.active_epoch==b.active_epoch && Arc::ptr_eq(&a.launch,&b.launch) && Arc::ptr_eq(&a.proof,&b.proof)
@@ -432,34 +513,43 @@ impl ActionSetSummary {
             && current.launch.layout_ack.load(Acquire))
     }
     pub fn selection_revision(app_id: AppId) -> u64 { selection(app_id).0 }
-    /// Expose the actual document, not the stored desired identity. A resolved
-    /// active launch may prove Auto or Workshop. A local built-in/user layout
-    /// can be inspected offline without starting a game.
+    /// Legacy, cold-only read: never consumes an authenticated inspection or
+    /// runtime launch proof without the full actor owner/login scope.
     pub fn selected_document(choice: &BindingChoice, steam_root: &Path, account: u32,
+        app_id: AppId, install_dir: &Path) -> Option<LayoutDocument> {
+        Self::selected_document_inner(choice, steam_root, account, None, app_id, install_dir)
+    }
+
+    /// Real current actor scope. A zero/unknown login may still read local
+    /// configuration, but cannot consume any authenticated cached document.
+    pub fn selected_document_scoped(choice: &BindingChoice, steam_root: &Path, owner: u64, login: u64,
+        app_id: AppId, install_dir: &Path) -> Option<LayoutDocument> {
+        if owner == 0 { return None; }
+        Self::selected_document_inner(choice, steam_root, model::account_id(owner),
+            (login != 0).then_some((owner,login)), app_id, install_dir)
+    }
+
+    fn selected_document_inner(choice: &BindingChoice, steam_root: &Path, account: u32, scope: Option<(u64,u64)>,
         app_id: AppId, install_dir: &Path) -> Option<LayoutDocument> {
         if account == 0 || app_id == 0 || app_binding(app_id) != *choice { return None; }
         let revision = selection(app_id).0;
-        if let Some(proof) = current_action_proof(app_id)
-            && proof.account == account && proof.choice == *choice && proof.revision == revision
-            && proof.steam_root == steam_root && proof.install_dir == install_dir
-            && proof.digest == layout_sha256(&proof.document) {
-            return Some(proof.document.clone());
-        }
+        let preferences = crate::preferences_revision();
+        if let Some((owner,login)) = scope
+            && let Some(current) = current_action_publication(app_id)
+            && current.launch.key.owner == owner && current.launch.key.login_epoch == login
+            && current.proof.account == account && current.proof.choice == *choice && current.proof.revision == revision
+            && current.proof.steam_root == steam_root && current.proof.install_dir == install_dir
+            && current.proof.digest == layout_sha256(&current.proof.document)
+            && current_action_publication(app_id).is_some_and(|next| same_publication(&current,&next))
+        { return Some(current.proof.document.clone()); }
         if let Some(doc) = binding_document(choice, steam_root, account, app_id) {
             return (selection(app_id) == (revision, choice.clone())).then_some(doc);
         }
-        if let Some(cache) = INSPECTED_DOCUMENT.get() {
-            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(inspected) = guard.as_ref()
-                && inspected.app == app_id && inspected.account == account
-                && inspected.revision == revision && inspected.choice == *choice
-                && model::account_id(inspected.owner) == account
-                && inspected.preferences == crate::preferences_revision()
-                && inspected.steam_root == steam_root && inspected.install_dir == install_dir
-                && inspected.digest == layout_sha256(&inspected.document)
-            {
-                return Some(inspected.document.clone());
-            }
+        if let Some((owner,login)) = scope {
+            let guard = inspection_book().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(doc) = guard.read(choice,steam_root,owner,login,app_id,install_dir,revision,preferences)
+                && selection(app_id) == (revision, choice.clone()) && crate::preferences_revision() == preferences
+            { return Some(doc); }
         }
         if steam_root.as_os_str().is_empty() { return None; }
         if *choice != BindingChoice::Auto { return None; }
@@ -1507,10 +1597,13 @@ fn populate(report: &mut InputConfigReport, resolved: ResolvedLayout) {
 }
 
 /// Inspect local and online (Workshop + official PICS) Steam Input configurations.
+/// Legacy caller may receive its own raw report but never publish or clear
+/// the scoped inspection cache. Only an actor-issued ticket can do that.
 pub async fn inspect(conn: &Connection, app_id: AppId, me: u64, steam_root: &Path, install_dir: &Path) -> InputConfigReport {
-    let account = (me & 0xFFFF_FFFF) as u32;
-    let start = selection(app_id);
-    let preferences = crate::preferences_revision();
+    inspect_core(conn, app_id, me, steam_root, install_dir).await
+}
+async fn inspect_core(conn: &Connection, app_id: AppId, me: u64, steam_root: &Path, install_dir: &Path) -> InputConfigReport {
+    let account = model::account_id(me);
     let mut report = inspect_local(steam_root, account, app_id, install_dir);
     let officials = official_list(conn, app_id).await;
     for (_, id, kind) in &officials {
@@ -1525,25 +1618,27 @@ pub async fn inspect(conn: &Connection, app_id: AppId, me: u64, steam_root: &Pat
             });
         }
     }
-
     let resolved = resolve_layout_inner(Some(conn), app_id, account, steam_root, install_dir, &report.active_choice, Some(&officials)).await;
     populate(&mut report, resolved);
-    if let Some(cache) = INSPECTED_DOCUMENT.get() {
-        let mut guard = cache.lock().unwrap_or_else(|e|e.into_inner());
-        if guard.as_ref().is_some_and(|old|old.app == app_id && old.account == account && old.revision == start.0) {
-            *guard = None;
-        }
+    report
+}
+
+pub async fn inspect_scoped(conn: &Connection, ticket: InspectionTicket) -> InputConfigReport {
+    if !inspection_is_current(&ticket) || conn.is_closed() || conn.steam_id() != ticket.owner {
+        return InputConfigReport { app_id: ticket.app, ..Default::default() };
     }
-    if account != 0 && app_id != 0 && selection(app_id) == start
-        && crate::preferences_revision() == preferences
-        && report.active_choice == start.1
+    let report = inspect_core(conn, ticket.app, ticket.owner, &ticket.steam_root, &ticket.install_dir).await;
+    let mut book = inspection_book().lock().unwrap_or_else(|e| e.into_inner());
+    // Only the same live ticket may clear/publish current evidence. A failed
+    // or delayed worker cannot evict a later check or relabel its document.
+    if !book.current(&ticket) || !ticket.selection_current() || conn.is_closed() || conn.steam_id() != ticket.owner {
+        return InputConfigReport { app_id: ticket.app, ..Default::default() };
+    }
+    let document = if report.active_choice == ticket.choice
         && matches!(&report.active_choice, BindingChoice::Workshop(id) if Some(*id) == report.active_workshop_id)
-        && let Some(document) = report.document.clone()
-    {
-        *INSPECTED_DOCUMENT.get_or_init(||Mutex::new(None)).lock().unwrap_or_else(|e|e.into_inner()) =
-            Some(InspectedDocument { app: app_id, account, revision: start.0, choice: start.1,
-                owner: me, preferences, steam_root: steam_root.to_path_buf(), install_dir: install_dir.to_path_buf(),
-                digest: layout_sha256(&document), document });
+    { report.document.clone() } else { None };
+    if !book.finish(&ticket,document) {
+        return InputConfigReport { app_id: ticket.app, ..Default::default() };
     }
     report
 }
@@ -2017,6 +2112,64 @@ mod tests {
         let duplicate = proof.sets[0].clone();
         proof.sets.push(duplicate);
         assert!(independently_scoped_identity(&proof, &device, 0).is_none());
+    }
+
+    fn inspect_ticket_fixture(login:u64, request:u64) -> InspectionTicket {
+        InspectionTicket { owner: 76561197960265738, login, request, app:42,
+            steam_root: PathBuf::from("fixture-steam"), install_dir:PathBuf::from("fixture-volume-a"),
+            revision:5, choice:BindingChoice::Workshop(77), preferences:9 }
+    }
+    fn inspect_doc_for(book:&InspectionBook, ticket:&InspectionTicket) -> Option<LayoutDocument> {
+        book.read(&ticket.choice,&ticket.steam_root,ticket.owner,ticket.login,ticket.app,
+            &ticket.install_dir,ticket.revision,ticket.preferences)
+    }
+    #[test]
+    fn w18_inspection_ticket_same_owner_relogin_and_late_worker() {
+        let mut book=InspectionBook::default();
+        let old=inspect_ticket_fixture(10,1);
+        let doc=LayoutDocument::parse(SAMPLE_VDF).unwrap();
+        assert!(book.register(old.clone()));
+        assert!(book.finish(&old,Some(doc.clone())));
+        assert_eq!(inspect_doc_for(&book,&old),Some(doc.clone()));
+        let new_scope=inspect_ticket_fixture(11,1);
+        assert!(inspect_doc_for(&book,&new_scope).is_none());
+        book.retire(old.owner,old.login);
+        assert!(inspect_doc_for(&book,&old).is_none() && !book.current(&old));
+        assert!(book.register(new_scope.clone()) && !book.register(old.clone()));
+        assert!(book.finish(&new_scope,Some(doc.clone())));
+        assert!(!book.finish(&old,None)); // old failure must not clear successor
+        book.retire(old.owner,old.login);
+        assert!(book.current(&new_scope));
+        assert_eq!(inspect_doc_for(&book,&new_scope),Some(doc.clone()));
+        assert!(!book.finish(&new_scope,None)); // duplicate terminal
+        book.retire(old.owner+1,new_scope.login); // wrong owner at current epoch
+        assert_eq!(inspect_doc_for(&book,&new_scope),Some(doc));
+    }
+    #[test]
+    fn w18_inspection_ticket_exact_root_copy_selection_and_digest() {
+        let mut book=InspectionBook::default();
+        let a=inspect_ticket_fixture(10,1);
+        let doc=LayoutDocument::parse(SAMPLE_VDF).unwrap();
+        assert!(book.register(a.clone()));
+        assert!(book.finish(&a,Some(doc.clone())));
+        for wrong in [
+            InspectionTicket { owner:a.owner+1,..a.clone() },
+            InspectionTicket {login:0,..a.clone()},
+            InspectionTicket {app:43,..a.clone()},
+            InspectionTicket {steam_root:"fixture-other-root".into(),..a.clone()},
+            InspectionTicket {install_dir:"fixture-volume-b".into(),..a.clone()},
+            InspectionTicket {revision:6,..a.clone()},
+            InspectionTicket {preferences:10,..a.clone()},
+            InspectionTicket {choice:BindingChoice::Auto,..a.clone()},
+        ] { assert!(inspect_doc_for(&book,&wrong).is_none()); }
+        let b=InspectionTicket { request:2, install_dir:"fixture-volume-b".into(), ..a.clone() };
+        assert!(book.register(b.clone()));
+        assert!(inspect_doc_for(&book,&a).is_none() && inspect_doc_for(&book,&b).is_none());
+        assert!(!book.finish(&a,Some(doc.clone())) && !book.register(a.clone()));
+        assert!(book.finish(&b,Some(doc.clone())));
+        assert_eq!(inspect_doc_for(&book,&b),Some(doc));
+        book.document.as_mut().unwrap().digest="wrong".into();
+        assert!(inspect_doc_for(&book,&b).is_none());
     }
 
     #[test]

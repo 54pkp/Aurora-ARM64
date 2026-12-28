@@ -6,7 +6,7 @@ use super::{BigPicture, Frame, Page, paint};
 use super::compact_row;
 use crate::bigpicture::{Dir, Press, focus::Place, handoff, steam_ui::primitives};
 use crate::odin_resume::{Input, InputStamp};
-use client::pads::templates::ControllerTemplateId;
+use client::pads::templates::{ControllerTemplateId, InputBinding, InputSource};
 use egui::{Context, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, SteamId};
@@ -16,6 +16,7 @@ use ui::{icons, widgets as w};
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Origin {
     owner: SteamId,
+    ui_login: u64,
     game: AppId,
     opened: u64,
     root: PathBuf,
@@ -38,7 +39,8 @@ fn live_origin(bp: &BigPicture, ui: &Ui, f: &Frame, game: AppId) -> Option<Origi
         return None;
     }
     Some(Origin {
-        owner, game, opened: bp.page_since.to_bits(), root: f.app.local.steam_root.clone(),
+        owner, ui_login: f.app.qam_identity_epochs().0, game,
+        opened: bp.page_since.to_bits(), root: f.app.local.steam_root.clone(),
         wake, online: f.app.state.online(),
     })
 }
@@ -249,6 +251,45 @@ pub(super) fn preview_column(left: f32, width: f32, clip: Rect) -> Option<(f32, 
     (w.is_finite() && w > 0.0).then_some((x, w))
 }
 
+fn source_label(source: InputSource) -> &'static str {
+    match source {
+        InputSource::LeftStick => t!("Left Stick"),
+        InputSource::RightStick => t!("Right Stick"),
+        InputSource::LeftTrackpad => t!("Left Trackpad"),
+        InputSource::RightTrackpad => t!("Right Trackpad"),
+        InputSource::Dpad => t!("D-Pad"),
+        InputSource::FaceButtons => t!("Face Buttons"),
+        InputSource::Bumpers => t!("Bumpers (L1/R1)"),
+        InputSource::Triggers => t!("Triggers (L2/R2)"),
+        InputSource::BackGrip => t!("Back Grip Buttons"),
+        InputSource::Gyro => t!("Gyroscope"),
+        InputSource::MenuButtons => t!("Menu & View Buttons"),
+    }
+}
+fn click_action_label(action: &str) -> &str {
+    match action {
+        "right_stick_click" => t!("Right Stick Click"),
+        "mouse_left" => t!("Left mouse button"),
+        "mouse_right" => t!("Right mouse button"),
+        "camera_reset" => t!("Camera reset"),
+        "left_shift" => t!("Left Shift"),
+        "space_enter_esc_tab" => t!("Space / Enter / Esc / Tab"),
+        "enter_back_tab_refresh" => t!("Enter / Back / Tab / Refresh"),
+        _ => action, // preserve a new source value, never infer an assignment
+    }
+}
+fn binding_detail(binding: &InputBinding) -> String {
+    let mut fields = vec![source_label(binding.source).to_owned(),
+        super::controller_layout::template_mode_label(binding.mode).to_owned()];
+    if let Some(action) = binding.click_action.as_deref().filter(|action| !action.trim().is_empty()) {
+        fields.push(t!("Click action: {action}", action = click_action_label(action)));
+    }
+    if let Some(percent) = binding.sensitivity_percent {
+        fields.push(t!("Sensitivity: {percent}%", percent = percent));
+    }
+    fields.join(" · ")
+}
+
 fn draw(
     bp: &mut BigPicture, ui: &Ui, origin: Option<&Origin>, view: Rect,
     left: f32, top: f32, width: f32, scale: f32, text_color: egui::Color32,
@@ -306,7 +347,7 @@ fn draw(
             ];
             for binding in &data.bindings {
                 // Show the exact published built-in mapping, not this game's actual or effective layout.
-                lines.push(format!("{} · {:?}", binding.source.label(locale), binding.mode));
+                lines.push(binding_detail(binding));
             }
             for (index, line) in lines.iter().enumerate() {
                 let rect = paint::wrapped(&p, pos2(left, y), line,
@@ -347,7 +388,7 @@ mod tests {
     }
 
     fn origin(game: AppId) -> Origin {
-        Origin { owner: 76561197960265789, game, opened: 11, root: "fixture-library".into(),
+        Origin { owner: 76561197960265789, ui_login: 1, game, opened: 11, root: "fixture-library".into(),
             wake: None, online: true }
     }
 
@@ -381,6 +422,33 @@ mod tests {
     }
 
     #[test]
+    fn w18_template_binding_details_preserve_real_click_sensitivity_and_absence() {
+        use client::pads::templates::BindingMode;
+        let detail = |id: ControllerTemplateId, source| {
+            let data=id.template();
+            let binding=data.bindings.iter().find(|b| b.source==source).unwrap();
+            (binding_detail(binding),binding.click_action.clone(),binding.sensitivity_percent)
+        };
+        let (line,click,percent)=detail(ControllerTemplateId::GamepadWithMouseTrackpad,InputSource::RightTrackpad);
+        assert_eq!((click.as_deref(),percent),(Some("mouse_left"),Some(120)));
+        assert!(line.contains(t!("Left mouse button")) && line.contains("120"));
+        for (source,pct) in [(InputSource::RightStick,110),(InputSource::RightTrackpad,115)] {
+            let (line,click,percent)=detail(ControllerTemplateId::GamepadWithCameraControls,source);
+            assert_eq!((click.as_deref(),percent),(Some("camera_reset"),Some(pct)));
+            assert!(line.contains(t!("Camera reset")) && line.contains(&pct.to_string()));
+        }
+        let (line,click,percent)=detail(ControllerTemplateId::GamepadWithCameraControls,InputSource::Gyro);
+        assert_eq!((click,percent),(None,Some(90)));
+        assert!(line.contains(t!("Gyro as joystick")) && line.contains("90"));
+        let (line,click,percent)=detail(ControllerTemplateId::NintendoFaceLayout,InputSource::RightTrackpad);
+        assert_eq!((click.as_deref(),percent),(Some("right_stick_click"),Some(100)));
+        assert!(line.contains(t!("Right Stick Click")) && line.contains("100"));
+        let simple=InputBinding::simple(InputSource::Dpad,BindingMode::DirectionalPad);
+        assert_eq!(binding_detail(&simple),format!("{} · {}",source_label(InputSource::Dpad),
+            super::super::controller_layout::template_mode_label(BindingMode::DirectionalPad)));
+    }
+
+    #[test]
     fn m5_templates_readonly_real_builtin_preview_back_preserves_exact_return_focus() {
         let ctx = Context::default();
         let mut bp = virtual_controller(&ctx, 54321);
@@ -410,6 +478,15 @@ mod tests {
         assert!(has_text(&shapes, option.name("en")) && has_text(&shapes, "#54321"));
         assert!(has_text(&shapes, "Preview only"));
         assert!(!has_text(&shapes, "Apply template") && !has_text(&shapes, "Undo"));
+        // A constrained 150% viewport must report the full wrapped content
+        // extent to the existing page scroller; it is still a read-only view.
+        frame(&ctx, |ui| {
+            let compact = Rect::from_min_size(Pos2::ZERO, vec2(680., 420.));
+            bp.focus.begin(ui, None, false);
+            let extent = draw(&mut bp, ui, Some(&current), compact, 30., 0., 620., 1.5, egui::Color32::WHITE).unwrap();
+            assert!(extent > compact.height(), "expanded template must be scrollable");
+            assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen,Screen::Preview(option));
+        });
 
         frame(&ctx, |ui| {
             let mut input = vec![(Press::A, false), (Press::B, false), (Press::A, false)];
@@ -438,6 +515,7 @@ mod tests {
         let (source, wake) = Input::test_pair();
         for changed in [
             Origin { owner: first.owner + 1, ..first.clone() },
+            Origin { ui_login: first.ui_login + 1, ..first.clone() },
             Origin { game: first.game + 1, ..first.clone() },
             { wake(crate::odin_resume::Action::Resume); Origin { wake: Some(source.stamp()), ..first.clone() } },
         ] {

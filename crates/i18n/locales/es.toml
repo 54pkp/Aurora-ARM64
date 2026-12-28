@@ -6468,3 +6468,16 @@
 "Audio device" = "Dispositivo de audio"
 "Confirmed device" = "Dispositivo confirmado"
 "Select device" = "Elegir dispositivo"
+
+
+# W18 read-only controller template binding details
+"Xbox (ABXY)" = "Xbox (ABXY)"
+"Nintendo (BAYX)" = "Nintendo (BAYX)"
+"Left mouse button" = "Botón izquierdo del ratón"
+"Right mouse button" = "Botón derecho del ratón"
+"Camera reset" = "Restablecer cámara"
+"Left Shift" = "Mayús izquierda"
+"Space / Enter / Esc / Tab" = "Espacio / Intro / Esc / Tab"
+"Enter / Back / Tab / Refresh" = "Intro / Atrás / Tab / Actualizar"
+"Click action: {action}" = "Acción al pulsar: {action}"
+"Sensitivity: {percent}%" = "Sensibilidad: {percent}%"
