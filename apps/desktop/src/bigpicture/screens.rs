@@ -90,6 +90,8 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     chat_invites::retire_group_surfaces(bp, ui, f);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    dynamic_filter_editor::retire_elsewhere(bp, ui, f);
     let top = f.view.top() - pos;
     if !matches!(bp.page(), Page::Game(..)) {
         clear_game_notes(ui.ctx());
@@ -125,7 +127,11 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(owner, id) => super::collections::page(bp, ui, f, top, owner, id),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        Page::DeviceCollections(owner, group) => super::collections::device_page(bp, ui, f, top, owner, group),
+        Page::DeviceCollections(owner, group) => {
+            if group.is_none() && let Some(height) = dynamic_filter_editor::draw(bp,ui,f,owner) {
+                height
+            } else { super::collections::device_page(bp,ui,f,top,owner,group) }
+        },
         Page::LanguageUpdate(update) => super::game_language::confirm(bp, ui, f, top, update),
         Page::Controller(id) => controller_page(bp, ui, f, top, id),
         Page::ControllerCalibration(owner, id) => controller_calibration_readback(bp, ui, f, top, owner, id),
@@ -5541,6 +5547,7 @@ struct SteamLibrarySources {
     discovered: std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>,
     shortcut_rows: Vec<crate::builtin::library::ShortcutRow>,
     shortcut_stops: Vec<(Id, super::steam_ui::library::ShortcutStop)>,
+    shortcut_history: std::collections::HashMap<Id,super::shortcuts::NonSteamLaunchHistory>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     collection_catalog: Option<Vec<super::collections::CollectionCatalogRow>>,
 }
@@ -5833,7 +5840,7 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
     } else { Vec::new() };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let collection_catalog = (bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections)
-        .then(|| super::collections::collection_catalog(f, owner)).flatten();
+        .then(|| dynamic_filter_editor::catalog(ui,f,owner)).flatten();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let shortcut_stops = if !bp.in_game() && shortcut_rows.iter().any(|row| row.running) {
         use super::steam_ui::library::ShortcutStop;
@@ -5851,7 +5858,11 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
     } else { Vec::new() };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shortcut_stops = Vec::new();
-    SteamLibrarySources { favorites, hidden, collections, collection_rev, imported, discovered, shortcut_rows, shortcut_stops,
+    // One account/session-scoped snapshot for the whole model; no per-row reads.
+    let shortcut_history = if shortcut_rows.is_empty() { Default::default() } else {
+        super::shortcuts::nonsteam_launch_history(f,ui.ctx(),&shortcut_rows)
+    };
+    SteamLibrarySources { favorites, hidden, collections, collection_rev, imported, discovered, shortcut_rows, shortcut_stops,shortcut_history,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog }
 }
@@ -6045,6 +6056,23 @@ fn hash_library_search_sort(
     (login, mode.as_ref().map(std::mem::discriminant)).hash(h);
 }
 
+fn w35_history_stamp(value: Option<&super::shortcuts::NonSteamLaunchHistory>) -> (u8,u64) {
+    match value {
+        None => (0,0),
+        Some(super::shortcuts::NonSteamLaunchHistory::Unrecorded) => (1,0),
+        Some(super::shortcuts::NonSteamLaunchHistory::LastLaunch(time)) => (2,*time),
+    }
+}
+
+#[test]
+fn w35_shortcut_history_cache_distinguishes_unknown_unrecorded_and_epoch() {
+    use super::shortcuts::NonSteamLaunchHistory::*;
+    let stamp=|h|w35_history_stamp(h);
+    assert_ne!(stamp(None),stamp(Some(&Unrecorded)));
+    assert_ne!(stamp(Some(&Unrecorded)),stamp(Some(&LastLaunch(0))));
+    assert_ne!(stamp(Some(&LastLaunch(7))),stamp(Some(&LastLaunch(9))));
+}
+
 fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -6057,7 +6085,9 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     let sources = &inputs.sources;
     (sources.collection_rev, &sources.favorites, &sources.hidden, &sources.collections,
         sources.imported, sources.discovered.as_ref()).hash(&mut h);
-    for row in &sources.shortcut_rows { (row.key, &row.name, &row.custom_cover).hash(&mut h); }
+    for row in &sources.shortcut_rows {
+        (row.key, &row.name, &row.custom_cover, w35_history_stamp(sources.shortcut_history.get(&row.key))).hash(&mut h);
+    }
     sources.shortcut_stops.hash(&mut h);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] {
         (client::collections::local::revision(), bp.local_groups.revision(),
@@ -6227,7 +6257,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, explicit_search_sort, sources,ready_apps,shortcut_view,shortcut_revision } = inputs;
     let installed_map = folders.ready.get();
     let SteamLibrarySources { favorites, hidden, collections: steam_collections, imported,
-        discovered, shortcut_rows, shortcut_stops, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
+        discovered, shortcut_rows, shortcut_stops, shortcut_history, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog,
         collection_rev: _ } = sources;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6283,7 +6313,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     if imported.is_some() && active_tab == LibraryTab::NonSteam {
         shortcuts = shortcut_rows.iter().enumerate().map(|(index,row)| LibraryShortcutItem {
             index, owner: super::identity::viewer(&f.app.state).unwrap_or(0), needs_import: false,
-            import_source: None, focus_id: row.key, name: row.name.clone(),
+            import_source: None, focus_id: row.key, name: row.name.clone(), history:shortcut_history.get(&row.key).copied(),
             stop: shortcut_stops.iter().find_map(|&(key, stop)| (key == row.key).then_some(stop)),
             has_custom_cover: row.custom_cover.is_some(), cover_path: row.custom_cover.clone(),
         }).collect();
@@ -6292,7 +6322,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         shortcuts.extend(discovered.iter().enumerate()
             .filter(|(_, row)| query.matches(&row.name))
             .map(|(index, row)| LibraryShortcutItem {
-                index, owner, needs_import: true, import_source: Some(row.key),
+                index, owner, needs_import: true, import_source: Some(row.key), history:None,
                 focus_id: super::shortcuts::ImportOrigin::Card(row.key).opener(owner),
                 name: row.name.clone(), has_custom_cover: false, cover_path: None, stop: None,
             }));
@@ -6519,7 +6549,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                             shortcuts.push(LibraryShortcutItem {
                                 index: shortcuts.len(), owner, needs_import:false, import_source:None,
                                 focus_id:id, name:row.title.clone(), has_custom_cover:cover.is_some(),
-                                cover_path:cover, stop:None,
+                                cover_path:cover, stop:None, history:shortcut_history.get(&id).copied(),
                             });
                         }
                         _ => (),
@@ -6695,6 +6725,348 @@ fn collection_return_restores_exact_card_and_scroll_once() {
     assert_eq!(bp.focus.current, None);
 }
 
+/// A new facet collection is a child of the *actual* filter drawer. An
+/// ordinary DeviceCollections visit must continue to render the stock manager.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod dynamic_filter_editor {
+    use super::*;
+    use crate::bigpicture::{collections as groups, focus_arbitrator::FocusEvent, osk,
+        steam_skin::SpPalette, steam_ui::{library::{DeckFilter, DynamicFilterReturn,
+        FilterDraft, FilterScope, LibraryFilterDrawerState, LibraryTab}, modals::zoo}};
+    use client::collections::local::Error;
+    use std::sync::Arc;
+
+    // No data is stored in the user's Steam profile, egui persisted data or a
+    // new writer. Only the audited C11 commit path can create an Aurora shelf.
+    #[derive(Clone)]
+    struct Reviewed {
+        ticket: groups::DynamicReview,
+        rows: Arc<Vec<groups::CollectionCatalogRow>>,
+        stamp: (u64, u64, u64),
+        frame: u64,
+    }
+
+    #[derive(Clone)]
+    struct Editor {
+        source: FilterScope,
+        login: u64,
+        tab: LibraryTab,
+        root: Tab,
+        parent: Vec<Page>,
+        child_visit: u64,
+        saved: DynamicFilterReturn,
+        filter: library_search::LibraryFilterState,
+        name: String,
+        review: Option<Reviewed>,
+        error: Option<&'static str>,
+        keyboard: bool,
+        last_frame: u64,
+        armed: bool,
+    }
+
+    fn key(ui: &Ui) -> Id { Id::unique(("w35-library-dynamic-editor", ui.ctx().viewport_id())) }
+    fn read(ui: &Ui) -> Option<Editor> { let k=key(ui); ui.ctx().data(|d| d.get_temp(k)) }
+    fn store(ui: &Ui, e: Editor) { let k=key(ui); ui.ctx().data_mut(|d| d.insert_temp(k,e)); }
+    fn clear(ui: &Ui) { let k=key(ui); ui.ctx().data_mut(|d| d.remove::<Editor>(k)); }
+
+    fn filter(d: FilterDraft) -> library_search::LibraryFilterState {
+        // Exhaustive intentionally: a future facet must be mapped or rejected,
+        // not silently omitted when the user saves their current filter.
+        let FilterDraft { ready_only, deck_filter, steamos_filter, controller_full_only,
+            install_scope, selected_tag, gap16_facets } = d;
+        library_search::LibraryFilterState {
+            extra: gap16_facets, deck_verified_only: deck_filter == DeckFilter::Verified,
+            deck_playable_or_verified: deck_filter == DeckFilter::PlayableOrVerified,
+            steamos: steamos_filter, controller_full: controller_full_only, ready_only,
+            install_scope, genre_tag: selected_tag, sort_mode: Default::default(),
+        }
+    }
+
+    fn unsupported() -> &'static str {
+        match i18n::language() {
+            i18n::Lang::SimplifiedChinese => "不能保存这组筛选条件。请更改筛选后再试。",
+            i18n::Lang::French => "Ces filtres ne peuvent pas être enregistrés ensemble.",
+            i18n::Lang::Spanish => "No se puede guardar esta combinación de filtros.",
+            i18n::Lang::Russian => "Эту комбинацию фильтров сохранить нельзя.",
+            i18n::Lang::English => "This combination of filters cannot be saved.",
+        }
+    }
+    fn message(err: Error) -> &'static str {
+        match err {
+            Error::Name => t!("Enter a collection name of 1 to 128 characters."),
+            Error::Duplicate => t!("A local collection already has this name."),
+            Error::Limit => t!("You can have up to 256 local collections."),
+            Error::Busy => t!("Local collections are busy. Try again."),
+            Error::Stale => t!("Local collections changed. Review them and try again."),
+            Error::Account | Error::Storage => t!("Local collections unavailable. Reopen to retry."),
+        }
+    }
+
+    /// Use the same owner/login and reachable manifest rows as the real
+    /// Installed grid. A failed folder worker never sets all_ready. No remote
+    /// installation provider exists here: unknown is not proof of absence.
+    pub(super) fn catalog(ui: &Ui, f: &mut Frame, owner: u64)
+        -> Option<Vec<groups::CollectionCatalogRow>> {
+        let mut rows = groups::collection_catalog(f, owner)?;
+        let folders = check_folders(ui, f.app);
+        let ready = (!f.app.local.steam_root.as_os_str().is_empty()
+            && folders.all_ready.get().is_some()).then(|| folders.ready.get()).flatten();
+        let complete = !f.app.local.libraries.is_empty() && f.app.local.incomplete_scans.is_empty();
+        groups::bind_dynamic_install(&mut rows, owner, |id|
+            (local_observation(ready.map(|m| m.contains_key(&id)), complete), None));
+        Some(rows)
+    }
+
+    fn local_observation(found: Option<bool>, complete: bool) -> Option<bool> {
+        match found { Some(true) => Some(true), Some(false) if complete => Some(false), _ => None }
+    }
+
+    fn positive_context(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+        groups::preview_ui_active(ui) && ui.is_visible() && ui.opacity() >= 0.99
+            && ui.is_rect_visible(f.view) && !bp.in_game() && bp.is_steam_skin() && !f.app.demo
+            && !f.app.exiting && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+            && !bp.cloud_conflict.is_open() && !bp.pin_modal_open() && !bp.activate_product.is_open()
+            && bp.game_gear_menu.is_none()
+    }
+
+    fn exact_visit(source: FilterScope, owner: Option<u64>, login: u64, current_login: u64,
+        child_visit: u64, visit: u64, epoch: u64, returning: bool) -> bool {
+        owner == Some(source.owner) && source.owner != 0 && login != 0 && login == current_login
+            && epoch == source.epoch.wrapping_add(if returning { 2 } else { 1 })
+            && if returning { visit != source.visit && visit != child_visit } else { visit == child_visit }
+    }
+
+    fn matches(bp: &BigPicture, f: &Frame, e: &Editor, returning: bool) -> bool {
+        if !exact_visit(e.source, crate::bigpicture::identity::viewer(&f.app.state), e.login,
+            f.app.state.launch_epoch, e.child_visit, bp.page_since.to_bits(), bp.page_focus_epoch, returning)
+            || bp.tab != e.root || bp.steam_library_tab != e.tab || bp.steam_library_collection.is_some()
+            || !bp.library_query.trim().is_empty() || f.app.demo || f.app.exiting { return false; }
+        if returning {
+            bp.page() == Page::Tab(Tab::Library) && bp.stack == e.parent
+        } else {
+            bp.stack.len() == e.parent.len() + 1 && bp.stack.starts_with(&e.parent)
+                && bp.page() == Page::DeviceCollections(e.source.owner, None)
+        }
+    }
+
+    pub(super) fn open(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, source: FilterScope, draft: FilterDraft) {
+        if library_filter_scope(bp,f) != Some(source) || !positive_context(bp,ui,f)
+            || ui.ctx().current_pass_index() != 0 || !bp.steam_library_tab.has_gap16_filter_sheet()
+            || bp.steam_library_collection.is_some() || !bp.library_query.trim().is_empty()
+            || bp.library_search_open || f.app.state.launch_epoch == 0 || bp.shortcut_picker.is_some() { return; }
+        let Some(saved) = bp.library_filter_drawer.as_ref().and_then(|d| d.dynamic_filter_return(source)) else { return; };
+        let filter = filter(draft);
+        if groups::dynamic_rule(&filter).is_err() {
+            f.actions.push(Action::Toast(unsupported().into())); return;
+        }
+        let mut editor = Editor { source, login:f.app.state.launch_epoch, root:bp.tab,
+            parent:bp.stack.clone(), tab:bp.steam_library_tab, child_visit:0, saved, filter,
+            name:String::new(), review:None, error:None, keyboard:false,
+            last_frame:ui.ctx().cumulative_frame_nr(), armed:false };
+        bp.open(Page::DeviceCollections(source.owner, None), f.now);
+        editor.child_visit = bp.page_since.to_bits();
+        if !matches(bp,f,&editor,false) { return; }
+        bp.library_filter_drawer = None;
+        bp.sync_modal_focus_arbitration();
+        bp.focus.pause_frame();
+        store(ui, editor);
+        ui.ctx().request_repaint();
+    }
+
+    // Hardware Back travels through the existing page stack. Restore only its
+    // exact child->parent transition, never revisit a draft from another login.
+    pub(super) fn restore(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> bool {
+        let Some(e) = read(ui) else { return false; };
+        if !matches(bp,f,&e,true) { clear(ui); return false; }
+        if !positive_context(bp,ui,f) || ui.ctx().current_pass_index() != 0 { return false; }
+        clear(ui);
+        if bp.library_filter_drawer.is_some() { return false; }
+        let model = cached_library_model(bp,ui,f,true);
+        let Some(drawer) = LibraryFilterDrawerState::restore_dynamic_filter(f.now,&model,&e.saved) else { return false; };
+        bp.library_filter_drawer = Some(drawer);
+        bp.apply_focus_event(FocusEvent::OpenModal);
+        bp.focus.pause_frame();
+        ui.ctx().request_repaint();
+        true
+    }
+
+    // Remove even the transient name when a different page/owner takes over.
+    pub(super) fn retire_elsewhere(bp: &BigPicture, ui: &Ui, f: &Frame) {
+        if let Some(e) = read(ui) {
+            if !matches(bp,f,&e,false) && !matches(bp,f,&e,true) { clear(ui); }
+        }
+    }
+
+    fn stamp(ui: &Ui, f: &Frame) -> (u64,u64,u64) {
+        (f.app.apps_rev, f.app.local_rev, check_folders(ui,f.app).fingerprint)
+    }
+
+    fn next_edge(frame: u64, last: &mut u64, armed: &mut bool, pass: usize, active: bool, neutral: bool) -> bool {
+        if !active { *armed=false; *last=frame; return false; }
+        if frame == *last || pass != 0 { return false; }
+        *last=frame;
+        let ready=*armed;
+        if neutral { *armed=true; }
+        ready
+    }
+
+    pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner: u64) -> Option<f32> {
+        let mut e=read(ui)?;
+        if owner != e.source.owner || !matches(bp,f,&e,false) { clear(ui); return None; }
+        let screen=f.view;
+        let frame=ui.ctx().cumulative_frame_nr();
+        let active=positive_context(bp,ui,f) && bp.library_filter_drawer.is_none();
+        let neutral=!bp.focus.moved && !ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed()
+            || i.pointer.any_released() || i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
+        let allow=next_edge(frame,&mut e.last_frame,&mut e.armed,ui.ctx().current_pass_index(),active,neutral);
+        if !active && e.review.take().is_some() { e.error = Some(message(Error::Stale)); }
+        let s=f.s.clamp(0.5,3.0);
+        let card=Rect::from_center_size(screen.center(),vec2((650.0*s).min((screen.width()-14.0).max(1.0)),
+            (360.0*s).min((screen.height()-14.0).max(1.0))));
+        let clip=card.intersect(ui.clip_rect()).intersect(screen);
+        let complete=clip.contains_rect(card);
+        let chrome=zoo::paint_d01_modal_shell(ui,screen,card,1.0,s,active && allow && !e.keyboard);
+        let mut child=ui.new_child(egui::UiBuilder::new().max_rect(card));
+        child.set_clip_rect(clip);
+        let p=child.painter().with_clip_rect(clip);
+        let pad=(24.0*s).min(card.width()*0.07);
+        let left=card.left()+pad;
+        let width=(card.width()-2.0*pad).max(1.0);
+        let h=(46.0*s).min((card.height()-2.0*pad).max(1.0)/5.0);
+        let row=|y|Rect::from_min_size(pos2(left,y),vec2(width,h));
+        let name=if e.name.is_empty(){t!("Collection name").to_owned()}else{format!("{}: {}",t!("Collection name"),e.name)};
+        let status=e.error.map(str::to_owned).unwrap_or_else(|| if let Some(r)=&e.review {
+            format!("{}: {} · {}", t!("Games"),r.ticket.count(),t!("Local"))
+        } else { t!("Local").to_owned() });
+        paint::line(&p,row(card.top()+pad).left_center(),Align2::LEFT_CENTER,t!("New collection"),
+            w::font_semibold(23.0*s),SpPalette::HIGH_EMPHASIS,width);
+        paint::line(&p,row(card.center().y).left_center(),Align2::LEFT_CENTER,&status,
+            w::font_semibold(17.0*s),SpPalette::HIGH_EMPHASIS,width);
+        let id=|tag:u8|Id::unique(("w35-new-dynamic",owner,e.login,e.child_visit,tag));
+        let name_id=id(1); let cancel_id=id(2);
+        let mut passive=crate::bigpicture::focus::Focus::default();
+        let can=allow && complete && !e.keyboard;
+        if active && !allow && !e.keyboard && ui.ctx().current_pass_index() == 0 {
+            bp.focus.pause_frame();
+            if bp.focus.current.is_none() || !e.armed { bp.focus.current=Some(cancel_id); bp.focus.by_pointer=false; }
+        }
+        let focus=if active && !e.keyboard {&mut bp.focus} else {&mut passive};
+        let button=|focus:&mut crate::bigpicture::focus::Focus,key:Id,r:Rect,label:&str,on:bool,primary:bool| {
+            if !on || !clip.contains_rect(r) { zoo::paint_zoo_button(&p,r,label,zoo::ZooButtonState::Disabled,s);return false; }
+            let hit=zoo::zoo_focus_button(&child,focus,key,r,clip,None,label,
+                if primary {zoo::ZooButtonState::PrimaryBlue}else{zoo::ZooButtonState::Idle},false,can,s);
+            can && !focus.moved && hit.activated
+        };
+        let edit=button(focus,name_id,row(card.top()+pad+h*1.15),&name,true,false);
+        let actions=row(card.bottom()-pad-h);
+        let gap=10.0*s;
+        let half=((actions.width()-gap)*0.5).max(1.0);
+        let cancel=button(focus,cancel_id,Rect::from_min_size(actions.min,vec2(half,h)),t!("Cancel"),true,false);
+        let submit=button(focus,id(3),Rect::from_min_size(pos2(left+half+gap,actions.top()),vec2(half,h)),
+            if e.review.is_some(){t!("Create")}else{t!("Review")},!e.name.trim().is_empty(),true);
+        if e.keyboard && active {
+            let nav=osk::OskInput{dir:bp.focus.last_dir,confirm:allow && bp.focus.take_press(),x:f.x,y:f.y,
+                lt:f.lt,rt:f.rt,lb:f.lb,rb:f.rb,..Default::default()};
+            bp.focus.pause_frame();
+            bp.osk.sync_target(name_id,&e.name);
+            if allow {
+                osk::edit_physical_segment(&mut bp.osk,&mut e.name,ui.ctx(),true,false,true,false);
+                let actions=osk::draw_overlay(&mut bp.osk,ui,&f.t,f.s,screen,f.now,t!("Done"),nav);
+                for action in actions {
+                    let result=osk::apply_overlay_action(&mut bp.osk,&mut e.name,action,Some(128),false);
+                    if result.hide || result.submitted {
+                        e.keyboard=false;e.armed=false;bp.osk.reset_focus();bp.focus.current=Some(name_id);break;
+                    }
+                }
+                if e.name.chars().count()>128 { e.name=e.name.chars().take(128).collect(); }
+            }
+        } else if can && (cancel || chrome.dismissed_outside) {
+            e.review=None;
+            store(ui,e);bp.focus.pause_frame();bp.osk.reset_focus();bp.back(f.now);
+            ui.ctx().request_repaint();return Some(screen.height());
+        } else if edit {
+            e.keyboard=true;e.armed=false;e.review=None;e.error=None;
+            bp.osk.reset_focus();bp.focus.pause_frame();
+        } else if submit && matches(bp,f,&e,false) {
+            // Take, never restage, the exact previous review. Every new click
+            // obtains fresh identity, catalog, reachability and Shelf witness.
+            let previous=e.review.take();
+            let outcome=(|| {
+                let rows=catalog(ui,f,owner).ok_or(Error::Stale)?;
+                let current=stamp(ui,f);
+                if let Some(prior)=previous {
+                    if !later_review(frame,prior.frame) || current!=prior.stamp || *prior.rows!=rows {
+                        return Err(Error::Stale);
+                    }
+                    groups::commit_dynamic(f,&prior.ticket,&rows).map(Some)
+                } else {
+                    let ticket=groups::prepare_dynamic(f,owner,e.name.trim(),&e.filter,&rows)?;
+                    e.review=Some(Reviewed{ticket,rows:Arc::new(rows),stamp:current,frame});
+                    Ok(None)
+                }
+            })();
+            e.armed=false;
+            match outcome {
+                Ok(Some(receipt))=>{
+                    // Only an atomic creation plus readback reaches here.
+                    clear(ui);bp.library_cache=None;bp.focus.pause_frame();bp.back(f.now);
+                    f.actions.push(Action::Toast(format!("{} · {} ({}: {})",
+                        t!("Local"),e.name.trim(),t!("Games"),receipt.members)));
+                    ui.ctx().request_repaint();return Some(screen.height());
+                }
+                Ok(None)=>e.error=None,
+                Err(error)=>e.error=Some(message(error)),
+            }
+        }
+        let repaint=active && (e.keyboard || !allow || edit || submit);
+        store(ui,e); if repaint { ui.ctx().request_repaint(); }
+        Some(screen.height())
+    }
+
+    fn later_review(frame:u64, reviewed:u64) -> bool { frame>reviewed }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn w35_dynamic_incomplete_scan_is_not_a_negative_install_observation() {
+            assert_eq!(local_observation(None,true),None);
+            assert_eq!(local_observation(Some(false),false),None);
+            assert_eq!(local_observation(Some(true),false),Some(true));
+            assert_eq!(local_observation(Some(false),true),Some(false));
+        }
+        #[test]
+        fn w35_dynamic_return_only_to_same_login_and_exact_parent_visit() {
+            let s=FilterScope{owner:52,visit:100,epoch:u64::MAX};
+            assert!(exact_visit(s,Some(52),8,8,125,125,0,false));
+            assert!(exact_visit(s,Some(52),8,8,125,140,1,true));
+            for (owner,login,visit,epoch) in [(53,8,140,1),(52,9,140,1),(52,8,125,1),(52,8,100,1),(52,8,140,3)] {
+                assert!(!exact_visit(s,Some(owner),8,login,125,visit,epoch,true));
+            }
+        }
+        #[test]
+        fn w35_dynamic_missing_facet_support_rejects_the_whole_draft() {
+            let mut d=FilterDraft::default();
+            d.gap16_facets.categories=vec![1];d.controller_full_only=true;
+            let actual=filter(d);
+            assert_eq!(actual.extra.categories,vec![1]);assert!(actual.controller_full);
+            assert!(groups::dynamic_rule(&actual).is_err());
+        }
+        #[test]
+        fn w35_dynamic_confirm_requires_a_later_neutral_foreground_edge() {
+            let (mut last,mut armed)=(30,false);
+            assert!(!next_edge(30,&mut last,&mut armed,0,true,true));
+            assert!(!next_edge(31,&mut last,&mut armed,0,true,false));
+            assert!(!next_edge(32,&mut last,&mut armed,0,true,true));
+            assert!(next_edge(33,&mut last,&mut armed,0,true,false));
+            assert!(!next_edge(33,&mut last,&mut armed,0,true,false));
+            assert!(!next_edge(34,&mut last,&mut armed,0,false,true));
+            assert!(!next_edge(35,&mut last,&mut armed,0,true,true));
+            assert!(!later_review(31,31));assert!(later_review(32,31));
+        }
+    }
+}
+
 pub(crate) fn apply_library_action(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -6706,7 +7078,13 @@ pub(crate) fn apply_library_action(
     let action=match action {
         LibraryAction::ScopedFilter{scope,change}=>{
             if library_filter_scope(bp,f)!=Some(scope){return;}
-            *change
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { match *change {
+                LibraryAction::SaveDynamic { draft } => { dynamic_filter_editor::open(bp,ui,f,scope,draft);return; }
+                other => other,
+            } }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { *change }
         }
         // Whole drafts must carry their actual opener's scope, not merely
         // be sent while some other account/visit happens to have a Library.
@@ -6748,12 +7126,12 @@ pub(crate) fn apply_library_action(
         LibraryAction::GameOptions(id) => bp.open_game_gear_menu(id, f.now),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         LibraryAction::OpenCollectionMember { collection, member } => {
-            use super::collections::{collection_catalog, resolve_collection_member, CollectionMemberRoute};
+            use super::collections::{resolve_collection_member, CollectionMemberRoute};
             use super::steam_ui::library::CollectionKey;
             let CollectionKey::LocalGroup { owner: expected, id: group } = &collection else { return; };
             if owner == 0 || *expected != owner || bp.steam_library_tab != LibraryTab::Collections
                 || bp.steam_library_collection.as_ref().map(|(key, _)| key) != Some(&collection) { return; }
-            let Some(catalog) = collection_catalog(f, owner) else { return; };
+            let Some(catalog) = dynamic_filter_editor::catalog(ui,f,owner) else { return; };
             let Some(group) = bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{group}",char::from(0u8)), &catalog) else { return; };
             let Some(row) = resolve_collection_member(owner, &member, &catalog) else { return; };
             if !group.rows.iter().any(|current| current.member == row.member && current.route == row.route) { return; }
@@ -6775,7 +7153,7 @@ pub(crate) fn apply_library_action(
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let super::steam_ui::library::CollectionKey::LocalGroup { id, .. } = &key {
-                let Some(catalog) = super::collections::collection_catalog(f, owner) else { return; };
+                let Some(catalog) = dynamic_filter_editor::catalog(ui,f,owner) else { return; };
                 if bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}",char::from(0u8)), &catalog).is_none() { return; }
             }
             remember_collection_return(bp, ui.ctx(), &key);
@@ -6950,6 +7328,8 @@ pub(crate) fn apply_library_action(
             view.steam_filter.clear_filters();
             dirty_view = true;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        LibraryAction::SaveDynamic { .. } => return, // An unscoped request cannot write.
         LibraryAction::ScopedFilter{..}=>return,
     }
 
@@ -6960,6 +7340,8 @@ pub(crate) fn apply_library_action(
 }
 
 fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if dynamic_filter_editor::restore(bp,ui,f) { return f.view.height(); }
     if bp.shortcut_picker.is_some() {
         return super::shortcuts::picker(bp, ui, f, top);
     }
@@ -16135,6 +16517,100 @@ fn re5_downloads_sample(owner: model::SteamId, worker: Option<(AppId, u64)>, top
         rows.iter().filter(|d| re5_download_is_active(d)).count(), remote, top.transfer(), rates, paint)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn w35_move_ids(queue: &[AppId], from: usize, to: usize) -> Option<(AppId, AppId)> {
+    let (&moved, &target) = (queue.get(from)?, queue.get(to)?);
+    (moved != 0 && target != 0 && moved != target).then_some((moved,target))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod native_reorder {
+    use super::*;
+    use client::{DownloadReorderOutcome as Outcome, DownloadReorderWitness as Witness};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot::{Receiver, error::TryRecvError};
+
+    #[derive(Clone)]
+    pub(super) struct Seen {
+        pub scope: Id, pub frame: u64, pub witness: Option<Witness>,
+    }
+    impl Seen {
+        pub(super) fn matches(&self, scope: Id, now: &Option<Witness>) -> bool {
+            self.scope == scope && self.witness.is_some() && self.witness == *now
+        }
+    }
+    #[derive(Clone)]
+    struct Pending {
+        owner: Id, rx: Arc<Mutex<Receiver<Outcome>>>,
+    }
+    pub(super) fn poll(ui: &Ui, f: &mut Frame, slot: Id, owner: Id) -> bool {
+        let Some(pending) = ui.data(|d| d.get_temp::<Pending>(slot)) else {return false};
+        if pending.owner != owner {
+            ui.data_mut(|d| d.remove::<Pending>(slot));
+            return false; // No receipt, toast or authority crosses a page visit/login.
+        }
+        match pending.rx.lock().map(|mut rx| rx.try_recv()).unwrap_or(Err(TryRecvError::Closed)) {
+            Err(TryRecvError::Empty) => {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(70));
+                true
+            }
+            result => {
+                ui.data_mut(|d| d.remove::<Pending>(slot));
+                // New order is painted from the actor's published queue, never optimistic.
+                if !matches!(result, Ok(Outcome::Applied)) {
+                    f.actions.push(Action::Toast(match result {
+                        Ok(Outcome::Stale) => format!("{} · {}",t!("Unavailable"),t!("Try again")),
+                        _ => t!("Unavailable").to_owned(),
+                    }));
+                }
+                ui.ctx().request_repaint();
+                false
+            }
+        }
+    }
+    pub(super) fn submit(ui: &Ui, f: &mut Frame, slot: Id, owner: Id,
+        witness: Option<Witness>, ids: Option<(AppId,AppId)>, busy: bool) {
+        let rx = (!busy).then_some(()).and_then(|_| witness.zip(ids))
+            .and_then(|(w,(id,target))| f.app.client.try_reorder_downloads(w,id,target));
+        if let Some(rx) = rx {
+            ui.data_mut(|d| d.insert_temp(slot,Pending {owner,rx:Arc::new(Mutex::new(rx))}));
+            ui.ctx().request_repaint();
+        } else { f.actions.push(Action::Toast(t!("Unavailable").into())); }
+    }
+
+    #[derive(Clone)]
+    struct Drag { seen: Seen, app: AppId, pos: egui::Pos2, last: u64, rows: Vec<(AppId,Rect,Rect)> }
+    // Only a press on the painted artwork begins a queue drag. The separate
+    // action plate and ordinary scrolling/clicks retain their original semantics.
+    pub(super) fn drag(ui: &Ui, slot: Id, seen: &Seen, rows: &[(AppId,Rect,Rect)],
+        enabled: bool) -> Option<Result<(AppId,AppId), ()>> {
+        if ui.ctx().current_pass_index()!=0 { return None; }
+        let prior = ui.data_mut(|d|d.remove_temp::<Option<Drag>>(slot).flatten());
+        let (press, release, pos, held, touch_cancel) = ui.input(|i|(
+            i.pointer.primary_pressed(),i.pointer.primary_released(),i.pointer.interact_pos(),
+            i.pointer.primary_down(), i.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Cancel,..}))
+                || i.multi_touch().is_some()
+        ));
+        if !enabled || touch_cancel {return None}
+        let pos=pos?;
+        if let Some(mut drag)=prior {
+            let valid = drag.last.checked_add(1)==Some(seen.frame) && drag.seen.matches(seen.scope,&seen.witness)
+                && drag.rows == rows;
+            if !valid {return Some(Err(()))}
+            if release {
+                if drag.pos.distance(pos)<8.0 {return None}
+                return rows.iter().find(|(app,_,rect)|*app!=drag.app && rect.contains(pos))
+                    .map(|(app,..)|Ok((drag.app,*app)));
+            }
+            if held {drag.last=seen.frame;ui.data_mut(|d|d.insert_temp(slot,Some(drag)));}
+        } else if press && held && seen.witness.is_some()
+            && let Some((app,_,_))=rows.iter().find(|(_,handle,_)|handle.contains(pos)) {
+            ui.data_mut(|d|d.insert_temp(slot,Some(Drag{ seen:seen.clone(), app:*app,pos,last:seen.frame,rows:rows.to_vec() })));
+        }
+        None
+    }
+}
+
 fn steam_downloads(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, active: &[model::DownloadStatus],
     queue: &[AppId], updates: &[Re5DownloadUpdate], completed: &[model::DownloadStatus],
@@ -16199,7 +16675,12 @@ fn steam_downloads(
     // Freeze the exact current page/owner/worker/queue together. A change
     // between pointer down and up retires the contact, even for the same AppID.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_witness = native.as_ref().and_then(|n| client::DownloadReorderWitness::capture(
+        &f.app.state, n.queue_published && n.catalog_ready, &n.upcoming, n.worker));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let worker_scope = native.as_ref().map(|n| (n.worker, n.queue_published, n.catalog_ready,
+        f.app.state.held.queued_target().and_then(|t| match t {
+            client::download::held::CancelTarget::Queued{revision} => Some(revision), _=>None }),
         n.current.as_ref().map(|j| (j.owner, j.login_epoch, j.app, j.job))));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let worker_scope: Option<()> = None;
@@ -16210,6 +16691,23 @@ fn steam_downloads(
     let action_scope = Id::new(((owner, f.app.qam_identity_epochs().0, f.app.state.launch_epoch,
         &f.app.state.account, bp.page_focus_epoch, bp.in_game(), f.app.local_rev, f.app.apps_rev),
         (queue, worker_scope, active_keys, finished_keys)));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (reorder_slot, reorder_owner, reorder_busy, seen, original, mut drag_rows) = {
+        let slot=Id::unique(("bp-checked-download-reorder",ui.ctx().viewport_id(),bp.in_game()));
+        let lease=Id::new((owner,f.app.state.launch_epoch,bp.page_focus_epoch,bp.in_game(),&f.app.state.account));
+        let busy=native_reorder::poll(ui,f,slot,lease);
+        let seen=native_reorder::Seen {scope:action_scope,frame,witness:native_witness.clone()};
+        let prior=if menu.is_some() {
+            ui.data(|d|d.get_temp::<native_reorder::Seen>(slot.with("menu")))
+        } else {
+            ui.data(|d|d.get_temp::<native_reorder::Seen>(slot.with("previous")))
+                .filter(|p|p.frame.checked_add(1)==Some(frame))
+        };
+        if ui.ctx().current_pass_index()==0 {
+            ui.data_mut(|d|d.insert_temp(slot.with("previous"),seen.clone()));
+        }
+        (slot,lease,busy,seen,prior,Vec::<(AppId,Rect,Rect)>::new())
+    };
     let scrolling = f.stick_scroll != 0.0 || ui.input(re5_download_scroll_active);
     let settled = { let scroll = bp.scroller("page"); (scroll.pos - scroll.target).abs() < 0.5 };
     let action_frame = Re5DownloadActionFrame { frame, scope: action_scope,
@@ -16367,6 +16865,8 @@ fn steam_downloads(
         bp.bg_want = bp.bg_want.or(Some(id));
     } else if let Some(Re5DownloadHero::Pending(id)) = hero_top {
         let row = re5_download_pending_row(f, id, 0, queue.len(), true);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { let visible=top_rect.intersect(ui.clip_rect()); if visible.is_positive(){drag_rows.push((id,Rect::NOTHING,visible));} }
         re5_download_top_input(bp, ui, top_rect, &row, browse, request_options, frame, &mut menu, &mut chosen);
         let layout = ssv::layout_downloads_active_top_section(top_rect, false, false, false, false, s);
         paint_re5_active_hero_and_logo(ui, f, &layout, id, &row.title, show_remote_pill, s);
@@ -16718,6 +17218,11 @@ fn steam_downloads(
         }
         for row in rows {
             let layout = re5_download_row_layout(left, width, y, s);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if i==0 && let Some(id)=row.app {
+                let target=layout.row.intersect(ui.clip_rect());
+                if target.is_positive() {drag_rows.push((id,layout.art.intersect(target),target));}
+            }
             let row_browse = browse && chosen.is_none() && menu.is_none();
             let (activate, options) = re5_download_row(bp, ui, layout, row, s, row_browse, request_options);
             if row_browse && !preferred && bp.preferred.is_none() {
@@ -16740,6 +17245,15 @@ fn steam_downloads(
             y = layout.row.bottom();
         }
         y += (if i == 0 && rows.is_empty() { 9.0 } else { 17.0 }) * s;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if menu.is_some_and(|m|m.opened==frame) && ui.ctx().current_pass_index()==0 {
+        ui.data_mut(|d|d.insert_temp(reorder_slot.with("menu"),seen.clone()));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(result)=native_reorder::drag(ui,reorder_slot.with("drag"),&seen,&drag_rows,
+        action_frame.settled && browse && chosen.is_none() && menu.is_none() && !reorder_busy) {
+        native_reorder::submit(ui,f,reorder_slot,reorder_owner,native_witness.clone(),result.ok(),reorder_busy);
     }
     if let (Some(row), Some(open)) = (menu_row, menu) {
         let (outcome, action) = re5_download_menu(bp, ui, f, s, row, open);
@@ -16849,10 +17363,17 @@ fn steam_downloads(
             Re5DownloadAction::Pause(id) => f.app.client.send(Command::PauseDownload { app_id: id }),
             Re5DownloadAction::Resume(id) => f.app.client.send(Command::ResumeDownload { app_id: id }),
             Re5DownloadAction::Move(from, to) if from < queue.len() && to < queue.len() && from != to => {
-                let mut next = queue.to_vec();
-                let id = next.remove(from);
-                next.insert(to, id);
-                f.app.client.send(Command::ReorderDownloads(next));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                native_reorder::submit(ui,f,reorder_slot,reorder_owner,
+                    original.as_ref().filter(|s|s.matches(action_scope,&native_witness)).and_then(|s|s.witness.clone()),
+                    w35_move_ids(queue,from,to),reorder_busy);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                {
+                    let mut next = queue.to_vec();
+                    let id = next.remove(from);
+                    next.insert(to, id);
+                    f.app.client.send(Command::ReorderDownloads(next));
+                }
             }
             Re5DownloadAction::Stop(id, false, verifying) => cancel_transfer(bp, ui, f, id, verifying),
             Re5DownloadAction::Stop(id, true, _) => {
@@ -16891,6 +17412,15 @@ fn steam_downloads(
 #[cfg(test)]
 mod re5_download_tests {
     use super::*;
+
+    #[test]
+    fn w35_checked_move_preserves_painted_target_not_index_after_change() {
+        let queue = [51,17,42];
+        assert_eq!(w35_move_ids(&queue,0,1),Some((51,17)));
+        assert_eq!(w35_move_ids(&queue,2,0),Some((42,51)));
+        for (from,to) in [(1,1),(0,3),(usize::MAX,0)] {assert_eq!(w35_move_ids(&queue,from,to),None);}
+        assert_eq!(w35_move_ids(&[0,3],0,1),None);
+    }
 
     #[test]
     fn w122_downloads_producer_uses_popped_worker_not_first_pending_id() {
@@ -18320,7 +18850,8 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let mut y = top + DOWNLOADS_INSET * s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
-    let steam_skin = is_steam_skin(ui.ctx());
+    // Native uses the published queue and checked reorder, never legacy raw controls.
+    let steam_skin = cfg!(all(target_os="linux",target_arch="aarch64")) || is_steam_skin(ui.ctx());
     let reduced_motion = f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
     let online = f.app.state.online();
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
@@ -18537,6 +19068,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             if let Some((x, w)) = up_x {
                 let (_, up_hit) = downloads_button(bp, ui, f, Id::unique(("bp-q-up", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_UP), "", Kind::Secondary, None);
+                #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
                 if up_hit.activated {
                     let mut next = queue.clone();
                     next.swap(n - 1, n);
@@ -18545,6 +19077,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             if let Some((x, w)) = dn_x {
                 let (_, dn_hit) = downloads_button(bp, ui, f, Id::unique(("bp-q-down", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_DOWN), "", Kind::Secondary, None);
+                #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
                 if dn_hit.activated {
                     let mut next = queue.clone();
                     next.swap(n, n + 1);

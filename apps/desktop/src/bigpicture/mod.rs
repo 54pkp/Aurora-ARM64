@@ -5940,6 +5940,15 @@ fn picture_scale(screen: Rect, ppp: f32, zoom: f32, ppi: Option<f32>, user: f32,
     scale(native, ppp / zoom, ppi, user, deck) / zoom
 }
 
+// A value from the actual launcher layout, not a second read of live settings.
+struct RootViewScalePaint {
+    committed: Option<system::display_ergonomics::ViewScalePreference>,
+    picture: f32,
+    page: f32,
+    pixels_per_point: f32,
+    valid_screen: bool,
+}
+
 fn layout_zoom(ctx: &egui::Context) -> f32 {
     let zoom = ctx.zoom_factor();
     if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
@@ -6200,6 +6209,27 @@ impl BigPicture {
 
     pub(crate) fn compute_scale(&self, ctx: &egui::Context, screen: Rect, user: f32) -> f32 {
         picture_scale(screen, ctx.pixels_per_point(), layout_zoom(ctx), self.system.display_ppi(), user, self.deck_mode())
+    }
+
+    fn root_view_scale_paint(
+        &mut self, screen: Rect, pixels_per_point: f32, zoom: f32,
+        ppi: Option<f32>, legacy: f32,
+    ) -> RootViewScalePaint {
+        use system::display_ergonomics::{ViewScalePreference, view_scale_preference};
+
+        let committed = view_scale_preference(self.settings.ensure_accessibility_loaded(), legacy);
+        // As in loaded_view_scale_multiplier, Auto's 1.0 is a neutral input
+        // to the DPI pipeline, not the effective page scale.
+        let multiplier = committed.map_or(legacy, ViewScalePreference::effective_multiplier);
+        let picture = picture_scale(screen, pixels_per_point, zoom, ppi, multiplier, self.deck_mode());
+        RootViewScalePaint {
+            committed,
+            picture,
+            page: self.launcher_page_scale(picture),
+            pixels_per_point,
+            valid_screen: screen.width().is_finite() && screen.width() > 0.0
+                && screen.height().is_finite() && screen.height() > 0.0,
+        }
     }
 
     // Diagnostic eligibility snapshot at a real launcher drawing callsite.
@@ -6792,11 +6822,12 @@ impl BigPicture {
         let pin_open = self.pin_modal.is_some();
         let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.skin.active_skin());
         let screen = ui.max_rect();
-        // 12 cb31c833: load the actual persisted view preference before
-        // the DPI/viewport calculation. Auto's 1.0 is neutral INPUT only.
-        let view_multiplier = self.settings.loaded_view_scale_multiplier(app.prefs.bigpicture_scale);
-        let picture_scale = self.compute_scale(&ctx, screen, view_multiplier);
-        let s = self.launcher_page_scale(picture_scale);
+        let ppi = self.system.display_ppi();
+        let root_view_scale = self.root_view_scale_paint(
+            screen, ctx.pixels_per_point(), layout_zoom(&ctx), ppi, app.prefs.bigpicture_scale,
+        );
+        let picture_scale = root_view_scale.picture;
+        let s = root_view_scale.page;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         osk::set_launcher_caret_scope(&ctx, None, screen, s);
         self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
@@ -8569,9 +8600,10 @@ impl BigPicture {
         let intro_reduced_motion=paint::is_reduced_motion_ctx(ui.ctx());
         self.intro(ui, &t, screen, s, now, f.app.demo, intro_reduced_motion);
         if qa_state::ui_enabled(&ctx) && !ctx.will_discard() {
-            let view = self.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+            // A successful save may already have replaced the cache and queued
+            // a repaint. This pass still used the geometry captured above.
             let text = self.settings.ensure_accessibility_loaded().ui_text_scale_pct;
-            qa_state::record_render_readback(&ctx, text, view, picture_scale, s);
+            qa_state::record_root_render_readback(&ctx, text, root_view_scale);
         }
 
         if !self.in_game() {
@@ -13773,19 +13805,63 @@ mod qa_state {
     pub(super) fn record_render_readback(ctx: &egui::Context, text: u8,
         view: Option<super::system::display_ergonomics::ViewScalePreference>,
         picture: f32, page: f32) {
-        let Some(view) = view.filter(|_| ui_enabled(ctx) && !ctx.will_discard()
-            && picture.is_finite() && picture > 0.0 && page.is_finite() && page > 0.0
-            && ctx.pixels_per_point().is_finite() && ctx.pixels_per_point() > 0.0
-            && TARGET.get().is_some_and(Option::is_some))
-        else { return; };
-        let actual_physical = page * ctx.pixels_per_point();
-        if !actual_physical.is_finite() { return; }
+        record_scale_readback(ctx, |settings| {
+            render_readback_sample(text, view, picture, page, ctx.pixels_per_point(), settings)
+        });
+    }
+
+    pub(super) fn record_root_render_readback(
+        ctx: &egui::Context, text: u8, paint: super::RootViewScalePaint,
+    ) {
+        record_scale_readback(ctx, |settings| {
+            root_render_readback_sample(ctx.viewport_id(), text, paint, settings)
+        });
+    }
+
+    type SettingsScaleReadback = (u8, f32, f32, bool);
+
+    fn record_scale_readback(
+        ctx: &egui::Context,
+        sample: impl FnOnce(Option<SettingsScaleReadback>) -> Option<RenderReadback>,
+    ) {
+        if !ui_enabled(ctx) || ctx.will_discard() || !TARGET.get().is_some_and(Option::is_some) {
+            return;
+        }
         // Independent of ROOT's loaded preferences. Only Settings' own live
         // painter can report the actual CSS scale and unsaved-preview bit.
-        let settings = super::steam_ui::settings_paint::settings_scale_readback(ctx)
-            .filter(|(_, page, physical, _)| page.is_finite() && *page > 0.0
-                && physical.is_finite() && *physical > 0.0);
-        let sample = RenderReadback { text_scale_pct: text,
+        let settings = super::steam_ui::settings_paint::settings_scale_readback(ctx);
+        if let Some(sample) = sample(settings) {
+            store_render_readback(ctx, sample);
+        }
+    }
+
+    fn root_render_readback_sample(
+        viewport: egui::ViewportId, text: u8, paint: super::RootViewScalePaint,
+        settings: Option<SettingsScaleReadback>,
+    ) -> Option<RenderReadback> {
+        if viewport != egui::ViewportId::ROOT || !paint.valid_screen {
+            return None;
+        }
+        render_readback_sample(
+            text, paint.committed, paint.picture, paint.page, paint.pixels_per_point, settings,
+        )
+    }
+
+    fn render_readback_sample(
+        text: u8, view: Option<super::system::display_ergonomics::ViewScalePreference>,
+        picture: f32, page: f32, pixels_per_point: f32, settings: Option<SettingsScaleReadback>,
+    ) -> Option<RenderReadback> {
+        let view = view?;
+        if !(picture.is_finite() && picture > 0.0 && page.is_finite() && page > 0.0
+            && pixels_per_point.is_finite() && pixels_per_point > 0.0)
+        {
+            return None;
+        }
+        let actual_physical = page * pixels_per_point;
+        if !actual_physical.is_finite() { return None; }
+        let settings = settings.filter(|(_, page, physical, _)| page.is_finite() && *page > 0.0
+            && physical.is_finite() && *physical > 0.0);
+        Some(RenderReadback { text_scale_pct: text,
             view_auto: view.is_auto(), view_manual_restore: view.manual_restore_value(),
             actual_picture_scale: picture, actual_page_scale: page,
             physical_page_scale: actual_physical, root_policy_validated: true,
@@ -13793,8 +13869,7 @@ mod qa_state {
             settings_actual_page_scale: settings.map(|(_, page, _, _)| page),
             settings_physical_page_scale: settings.map(|(_, _, physical, _)| physical),
             settings_scale_preview: settings.map(|(_, _, _, preview)| preview),
-        };
-        store_render_readback(ctx, sample);
+        })
     }
 
     fn store_render_readback(ctx: &egui::Context, sample: RenderReadback) {
@@ -13802,6 +13877,83 @@ mod qa_state {
         // Context metadata access must finish before the data store's write lock.
         let receipt = (ctx.cumulative_pass_nr(), ctx.viewport_id(), sample);
         ctx.data_mut(|d| d.insert_temp(key, receipt));
+    }
+
+    #[test]
+    fn w35_root_render_readback_tracks_the_painted_view_through_a_save() {
+        use super::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference as V};
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let (ppp, zoom, ppi) = (1.40, 1.10, Some(172.0));
+        let mut bp = super::BigPicture::default();
+        let cfg = |view| AccessibilityConfig { ui_view_scale: Some(view), ..Default::default() };
+        let preview = Some((130, 1.8, 2.52, true));
+        let root = egui::ViewportId::ROOT;
+
+        for restore in [1.0, 1.25, 1.5] {
+            let manual = V::Manual(restore);
+            let auto = V::Auto { restore };
+            for (old, new) in [(manual, auto), (auto, manual)] {
+                bp.settings.publish_view_scale_config(cfg(old));
+                let before = bp.root_view_scale_paint(screen, ppp, zoom, ppi, old.effective_multiplier());
+
+                // Same cache publication as the successful Settings/QAM save,
+                // after the preceding geometry was already calculated.
+                bp.settings.publish_view_scale_config(cfg(new));
+                assert_eq!(bp.settings.cached_view_scale_preference(new.effective_multiplier()), Some(new));
+                let painted = root_render_readback_sample(root, 110, before, preview).unwrap();
+                assert_eq!(painted.view_auto, old.is_auto());
+                assert_eq!(painted.view_manual_restore, restore);
+                let old_picture = super::picture_scale(
+                    screen, ppp, zoom, ppi, old.effective_multiplier(), bp.deck_mode(),
+                );
+                assert_eq!(painted.actual_picture_scale, old_picture);
+                assert_eq!(painted.actual_page_scale, bp.launcher_page_scale(old_picture));
+                assert_eq!(painted.physical_page_scale, painted.actual_page_scale * ppp);
+                assert_eq!(painted.text_scale_pct, 110);
+                assert_eq!(painted.settings_text_scale_pct, Some(130));
+                assert_eq!(painted.settings_actual_page_scale, Some(1.8));
+                assert_eq!(painted.settings_physical_page_scale, Some(2.52));
+                assert_eq!(painted.settings_scale_preview, Some(true));
+
+                let after = bp.root_view_scale_paint(screen, ppp, zoom, ppi, new.effective_multiplier());
+                let repainted = root_render_readback_sample(root, 110, after, None).unwrap();
+                assert_eq!(repainted.view_auto, new.is_auto());
+                assert_eq!(repainted.view_manual_restore, restore);
+                let new_picture = super::picture_scale(
+                    screen, ppp, zoom, ppi, new.effective_multiplier(), bp.deck_mode(),
+                );
+                assert_eq!(repainted.actual_picture_scale, new_picture);
+                assert_eq!(repainted.actual_page_scale, bp.launcher_page_scale(new_picture));
+                assert_eq!(repainted.physical_page_scale, repainted.actual_page_scale * ppp);
+                assert_eq!(old_picture == new_picture, restore == 1.0);
+                assert!(repainted.settings_scale_preview.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w35_root_render_readback_rejects_secondary_or_invalid_scale() {
+        use super::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference as V};
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut bp = super::BigPicture::default();
+        let cfg = |view| AccessibilityConfig { ui_view_scale: Some(view), ..Default::default() };
+        let root = egui::ViewportId::ROOT;
+        let secondary = egui::ViewportId::from_hash_of("w35-root-readback-secondary");
+        bp.settings.publish_view_scale_config(cfg(V::Manual(1.25)));
+
+        let paint = bp.root_view_scale_paint(screen, 1.4, 1.0, None, 1.0);
+        assert!(root_render_readback_sample(secondary, 100, paint, None).is_none());
+        let paint = bp.root_view_scale_paint(egui::Rect::NOTHING, 1.4, 1.0, None, 1.0);
+        assert!(root_render_readback_sample(root, 100, paint, None).is_none());
+        let paint = bp.root_view_scale_paint(screen, f32::NAN, 1.0, None, 1.0);
+        assert!(root_render_readback_sample(root, 100, paint, None).is_none());
+
+        bp.settings.publish_view_scale_config(cfg(V::Auto { restore: f32::NAN }));
+        let fallback = bp.root_view_scale_paint(screen, 1.4, 1.0, None, 1.25);
+        assert!(fallback.picture > 0.0); // keep the legacy layout fallback, not a claimed mode
+        assert!(root_render_readback_sample(root, 100, fallback, None).is_none());
     }
 
     #[test]
