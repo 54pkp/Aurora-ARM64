@@ -81,16 +81,30 @@ struct DownloadScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DownloadPolicyOrigin {
     worker: Option<(model::AppId, u64)>,
-    queue: Option<client::download::held::CancelTarget>,
+    queue_revision: Option<u64>,
     catalog_ready: bool,
 }
 
 impl DownloadPolicyOrigin {
-    fn read(state: &client::State) -> Self {
-        Self {
-            worker: state.held.worker(),
-            queue: state.held.queued_target(),
-            catalog_ready: state.held.catalog_ready,
+    fn read(state: &client::State) -> Option<Self> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use client::download::held::CancelTarget;
+            let queue_revision = match state.held.queued_target() {
+                Some(CancelTarget::Queued { revision }) => Some(revision),
+                _ => None,
+            };
+            Some(Self {
+                worker: state.held.worker(),
+                queue_revision,
+                catalog_ready: state.held.catalog_ready,
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = state;
+            // No published native queue on this target; not an empty/ready queue.
+            None
         }
     }
 }
@@ -137,7 +151,7 @@ impl DownloadScope {
                 && state.account != "demo" && !f.app.demo;
             let origin = (client::STANDALONE_ARM && state.steam_id != 0
                 && state.phase == client::state::Phase::LoggedIn && state.account != "demo" && !f.app.demo)
-                .then(|| DownloadPolicyOrigin::read(state));
+                .then(|| DownloadPolicyOrigin::read(state)).flatten();
             let scope = Self::next(view.get(), state.steam_id, online, state.launch_epoch)
                 .with_queue_origin(origin);
             view.set(Some(scope));
@@ -740,9 +754,8 @@ mod extension_availability_tests {
 
     #[test]
     fn w41_policy_choice_retires_on_exact_queue_or_job_replacement_without_changing_saved_settings() {
-        use client::download::held::CancelTarget::Queued;
         let pending = DownloadPolicyOrigin {
-            worker: Some((41, 12)), queue: Some(Queued { revision: 8 }), catalog_ready: true,
+            worker: Some((41, 12)), queue_revision: Some(8), catalog_ready: true,
         };
         let a = DownloadScope::next(None, 17, true, 9).with_queue_origin(Some(pending));
         assert!(a.accepts_policy_origin(a.with_queue_origin(Some(pending))));
@@ -750,10 +763,10 @@ mod extension_availability_tests {
             worker: Some((41, 13)), ..pending
         }));
         let next_app = replacement.with_queue_origin(Some(DownloadPolicyOrigin {
-            worker: Some((42, 14)), queue: Some(Queued { revision: 9 }), ..pending
+            worker: Some((42, 14)), queue_revision: Some(9), ..pending
         }));
         let same_rows_reissued = next_app.with_queue_origin(Some(DownloadPolicyOrigin {
-            worker: Some((42, 14)), queue: Some(Queued { revision: 10 }), ..pending
+            worker: Some((42, 14)), queue_revision: Some(10), ..pending
         }));
         let catalog_pending = a.with_queue_origin(Some(DownloadPolicyOrigin {
             catalog_ready: false, ..pending
@@ -779,6 +792,17 @@ mod extension_availability_tests {
             assert_eq!(a.key("region"), stale.key("region"));
         }
         assert_eq!((old.limit_kbps, old.schedule_from, old.schedule_to), (500, 23, 7));
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w43_non_native_download_policy_has_no_native_queue_origin() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 17;
+        state.launch_epoch = 9;
+        state.download_queue = vec![41, 42];
+        assert_eq!(DownloadPolicyOrigin::read(&state), None);
     }
 
     #[test]
