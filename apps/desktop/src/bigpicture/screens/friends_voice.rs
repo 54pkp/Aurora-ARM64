@@ -218,6 +218,60 @@ fn may_grant(expected: VoiceSessionScope, live: Option<VoiceSessionScope>,
     fresh_snapshot(expected, live, selected, current) && phase == CallPhase::InCall && muted
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MicrophoneReadiness {
+    UnsupportedKey,
+    WaitingForCapture,
+    Ready(u64),
+}
+
+impl MicrophoneReadiness {
+    fn revision(self) -> Option<u64> {
+        match self {
+            Self::Ready(revision) => Some(revision),
+            _ => None,
+        }
+    }
+
+    fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::UnsupportedKey => Some(t!("Choose a supported push-to-talk key before unmuting")),
+            Self::WaitingForCapture => Some(match i18n::language() {
+                i18n::Lang::English => "Microphone not ready yet",
+                i18n::Lang::French => "Micro pas encore prêt",
+                i18n::Lang::Spanish => "Micrófono aún no listo",
+                i18n::Lang::Russian => "Микрофон ещё не готов",
+                i18n::Lang::SimplifiedChinese => "麦克风尚未就绪",
+            }),
+            Self::Ready(_) => None,
+        }
+    }
+}
+
+fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<MicrophoneReadiness> {
+    let call = state.voice.call.as_ref()?;
+    if !may_grant(selected.session, session_scope(state), selected, call_scope(state), call.phase, call.muted)
+        || !target_allowed(state, selected.target) {
+        return None;
+    }
+    let settings = &state.voice_settings;
+    if !client::voice::ptt_config_valid(settings) {
+        return Some(MicrophoneReadiness::UnsupportedKey);
+    }
+    // State/Scope may arrive before the independent Settings event. This is
+    // the actor's revision, not evidence of a device opening or failing.
+    Some(match settings.readback.capture {
+        Some((scope, revision)) if scope == selected && settings.readback.session == Some(selected.session) =>
+            MicrophoneReadiness::Ready(revision),
+        _ => MicrophoneReadiness::WaitingForCapture,
+    })
+}
+
+fn microphone_row_id(scope: VoiceCallScope, revision: Option<u64>) -> Id {
+    // A just-enabled row cannot borrow the old row's input witness.
+    voice_id((scope, "mic", revision))
+}
+
 // Invoked only for one activated row. Re-read the authoritative owner, call,
 // friend/channel membership and participant rather than trusting old row text.
 fn current_room_ticket(state: &State, client: &client::Client, ticket: VoiceRoomTicket) -> bool {
@@ -367,11 +421,9 @@ fn route(state: &State, expected: VoiceSessionScope, intent: Intent,
         Intent::Decline(ticket) if current_invite(state, ticket) =>
             Command::VoiceSessionScoped(session, VoiceOp::Decline(ticket)),
         Intent::Confirmed(Confirm::Microphone(scope, capture_revision)) => {
-            let call = state.voice.call.as_ref()?;
-            if !client::voice::ptt_config_valid(&state.voice_settings)
-                || !may_grant(expected, Some(session), scope, call_scope(state), call.phase, call.muted)
-                || !target_allowed(state, scope.target)
-                || state.voice_settings.readback.capture != Some((scope, capture_revision)) { return None; }
+            if microphone_readiness(state, scope) != Some(MicrophoneReadiness::Ready(capture_revision)) {
+                return None;
+            }
             // Only the ticket observed before showing the confirmation may grant.
             Command::VoiceScoped(scope, VoiceOp::GrantMicrophone { capture_revision })
         }
@@ -895,11 +947,8 @@ fn confirm_allowed(state: &State, action: Confirm, live_room: impl Fn(VoiceRoomT
         Confirm::Start(CallTarget::Room { .. }) => false,
         Confirm::JoinRoom(ticket) => can_start(state, ticket.target()) && live_room(ticket),
         Confirm::Accept(ticket) => state.voice.call.is_none() && current_invite(state, ticket),
-        Confirm::Microphone(scope, revision) => client::voice::ptt_config_valid(&state.voice_settings)
-            && state.voice.call.as_ref().is_some_and(|c|
-                call_scope(state) == Some(scope) && target_allowed(state, scope.target)
-                    && state.voice_settings.readback.capture == Some((scope, revision))
-                    && c.phase == CallPhase::InCall && c.muted),
+        Confirm::Microphone(scope, revision) =>
+            microphone_readiness(state, scope) == Some(MicrophoneReadiness::Ready(revision)),
     }
 }
 
@@ -1276,17 +1325,15 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
     let live = call.phase == CallPhase::InCall;
     let enabled = controls.session == Some(scope.session) && controls.pending.is_none()
         && controls.intent.is_none();
-    if call.muted && live {
-        let revision = state.voice_settings.readback.capture.filter(|(c, _)| *c == scope).map(|(_, r)| r);
-        let mic_id = voice_id((scope, "mic", revision));
-        let ptt_ready = client::voice::ptt_config_valid(&state.voice_settings);
+    if let Some(readiness) = microphone_readiness(state, scope) {
+        let revision = readiness.revision();
+        let mic_id = microphone_row_id(scope, revision);
         if panel.row(bp, ui, mic_id, t!("Microphone off"), None, Some(t!("Allow microphone")),
-            false, enabled && target_allowed(state, call.target) && revision.is_some() && ptt_ready)
-            && let Some(revision) = revision {
+            false, enabled && revision.is_some()) && let Some(revision) = revision {
             controls.activate(bp, mic_id, Confirm::Microphone(scope, revision));
         }
-        if !ptt_ready {
-            panel.text(ui, t!("Choose a supported push-to-talk key before unmuting"), false);
+        if let Some(notice) = readiness.notice() {
+            panel.text(ui, notice, false);
         }
     } else if call.muted {
         panel.text(ui, t!("Microphone off"), false);
@@ -2369,6 +2416,121 @@ mod tests {
         assert!(!may_grant(original.session, Some(original.session), original, Some(original), CallPhase::Reconnecting, true));
         assert!(!may_grant(original.session, Some(original.session), original, Some(original), CallPhase::InCall, false));
     }
+    fn w40_mic_state(target: CallTarget) -> (State, VoiceSessionScope, VoiceCallScope, View) {
+        let (mut state, session, scope) = w17_state(target);
+        state.voice_settings.push_to_talk = true;
+        state.voice_settings.push_to_talk_key = "V".into();
+        let view = match target {
+            CallTarget::Friend(id) => {
+                state.friends.insert(id, Relationship::Friend);
+                View::Friend(Some(id))
+            }
+            CallTarget::Room { group, room } => {
+                state.chat_groups.insert(group, model::ChatGroup {
+                    id: group, rooms: vec![model::ChatRoomChannel {
+                        id: room, voice_allowed: true, ..Default::default()
+                    }], ..Default::default()
+                });
+                View::Group(group)
+            }
+        };
+        (state, session, scope, view)
+    }
+
+    #[test]
+    fn ui_w40_microphone_waits_for_matching_capture_for_friend_and_group() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope, view) = w40_mic_state(target);
+            assert_eq!(call_in_view(&state, view).unwrap().1, scope);
+            let stale = VoiceCallScope { generation: scope.generation - 1, ..scope };
+            let stale_session = VoiceSessionScope { epoch: session.epoch - 1, ..session };
+            for (settings_session, capture) in [
+                (Some(session), None),
+                (Some(session), Some((stale, 0))),
+                (Some(stale_session), Some((scope, 0))),
+            ] {
+                state.voice_settings.readback.session = settings_session;
+                state.voice_settings.readback.capture = capture;
+                let readiness = microphone_readiness(&state, scope).unwrap();
+                assert_eq!(readiness, MicrophoneReadiness::WaitingForCapture);
+                assert!(readiness.notice().is_some());
+                assert_eq!(readiness.revision(), None);
+                assert!(state.voice.call.as_ref().unwrap().mic_problem.is_none());
+                let attempted = Confirm::Microphone(scope, 0);
+                assert!(!confirm_allowed(&state, attempted, |_| false));
+                assert!(route(&state, session, Intent::Confirmed(attempted), |_| false).is_none());
+            }
+
+            state.voice_settings.readback.session = Some(session);
+            state.voice_settings.readback.capture = Some((scope, 0));
+            state.voice_settings.push_to_talk_key = "unsupported-fixture-key".into();
+            assert_eq!(microphone_readiness(&state, scope), Some(MicrophoneReadiness::UnsupportedKey));
+            state.voice_settings.push_to_talk_key = "V".into();
+            let readiness = microphone_readiness(&state, scope).unwrap();
+            assert_eq!(readiness.revision(), Some(0)); // The actor can start at revision zero.
+            assert!(readiness.notice().is_none());
+            assert!(state.voice.call.as_ref().unwrap().muted); // Readback is not consent.
+
+            let review = Confirm::Microphone(scope, 0);
+            assert!(confirm_allowed(&state, review, |_| false));
+            assert!(matches!(route(&state, session, Intent::Confirmed(review), |_| false),
+                Some(Command::VoiceScoped(sent, VoiceOp::GrantMicrophone { capture_revision: 0 })) if sent == scope));
+
+            // A new route, missing readback, or an ended/replaced call retires a review.
+            for capture in [Some((scope, 1)), None] {
+                state.voice_settings.readback.capture = capture;
+                assert!(!confirm_allowed(&state, review, |_| false));
+                assert!(route(&state, session, Intent::Confirmed(review), |_| false).is_none());
+            }
+            state.voice_settings.readback.capture = Some((scope, 0));
+            let replacement = VoiceCallScope { generation: scope.generation + 1, ..scope };
+            state.voice_call_scope = Some(replacement);
+            assert_eq!(microphone_readiness(&state, replacement), Some(MicrophoneReadiness::WaitingForCapture));
+            assert!(route(&state, session, Intent::Confirmed(review), |_| false).is_none());
+            state.voice_call_scope = None;
+            state.voice.call = None;
+            assert!(call_in_view(&state, view).is_none());
+            assert!(microphone_readiness(&state, scope).is_none());
+            assert!(route(&state, session, Intent::Confirmed(review), |_| false).is_none());
+        }
+    }
+
+    #[test]
+    fn ui_w40_microphone_refresh_needs_a_new_gesture_after_paint() {
+        use egui::TouchPhase::{End, Start};
+        let (mut state, session, scope, view) = w40_mic_state(w36_room());
+        let surface = VoiceSurface { view, visit: 5, session: Some(session), call: Some(scope), review: None };
+        let paint = w26_paint();
+        let pos = paint.rect.center();
+        let waiting = VoiceGate::new(None, surface, 10, true, false);
+        // A disabled row never registers an action or remembers a touch-down.
+        assert_eq!(microphone_readiness(&state, scope).unwrap().revision(), None);
+        assert!(waiting.next.rows.is_empty());
+
+        state.voice_settings.readback.capture = Some((scope, 7));
+        let revision = microphone_readiness(&state, scope).unwrap().revision();
+        let row = microphone_row_id(scope, revision).with((t!("Microphone off"), Some(t!("Allow microphone"))));
+        let mut refreshed = VoiceGate::new(Some(waiting.next), surface, 11, true, false);
+        let stale = refreshed.observe(row, paint, &[w26_touch(1, End, pos)], false);
+        assert!(!stale.accepts(true, false) && !stale.accepts(false, false));
+        let mut down = VoiceGate::new(Some(refreshed.next), surface, 12, true, false);
+        assert!(down.observe(row, paint, &[w26_touch(2, Start, pos)], false).held);
+        let mut up = VoiceGate::new(Some(down.next), surface, 13, true, false);
+        let fresh = up.observe(row, paint, &[w26_touch(2, End, pos)], false);
+        assert!(up.permit(&fresh, true, false));
+        assert!(!up.permit(&fresh, true, false));
+        // This is only the opening gesture. The next action is a separate review.
+        let review = Pending { view, session, action: Confirm::Microphone(scope, 7), visit: 5,
+            armed_frame: 13, seen_frame: 13, origin: microphone_row_id(scope, revision) };
+        assert!(!review.accept(13));
+        assert!(review.accept(14));
+
+        // A newer receipt during review cannot retarget even a later press.
+        state.voice_settings.readback.capture = Some((scope, 8));
+        assert!(!confirm_allowed(&state, review.action, |_| false));
+        assert!(route(&state, session, Intent::Confirmed(review.action), |_| false).is_none());
+    }
+
     #[test]
     fn ui_w15_microphone_dialog_cannot_survive_same_call_media_revision() {
         let scope = scope(7, 4, 2);
