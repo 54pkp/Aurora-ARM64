@@ -648,7 +648,7 @@ mod tests {
             assert_eq!(isolated.canonicalize().unwrap(), isolated);
             assert_eq!(std::env::temp_dir(), isolated);
             crate::compat::register_private_selection_fixtures(
-                &isolated.join("fixture-steam"), &["GE-Proton11-7-aarch64"]);
+                &isolated.join("fixture-steam"), &["GE-Proton11-7-aarch64", "other-tool"]);
 
             // The real QA queue gate requires literal top-level /tmp/agy-qa-*
             // siblings. These remain independently generated 0700 private
