@@ -318,9 +318,9 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
         let other = matched[idx];
         let key = detail_key(a, other, &counts);
-        let button_id = key.map(|key| ui.make_persistent_id((
+        let button_id = key.map(|key| ui.make_persistent_id(AchievementRowSalt((
             "achievement-row", detail_scope, key, a.icon_gray.as_str(), a.description.as_str(),
-        )));
+        ))));
         if row(ui, t, a, other, friend.is_some(), button_id, expanded) {
             if let Some((name, icon)) = key {
                 ui.ctx().data_mut(|d| {
@@ -417,6 +417,17 @@ fn friend_achievement_read(
 }
 
 type AchievementKey<'a> = (&'a str, &'a str);
+
+// Keep the exact row identity in its hash without displaying account or hidden
+// achievement data if egui formats the salt for diagnostics.
+#[derive(Hash)]
+struct AchievementRowSalt<T>(T);
+
+impl<T> std::fmt::Debug for AchievementRowSalt<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AchievementRowSalt([redacted])")
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct DetailScope {
@@ -948,6 +959,35 @@ mod tests {
         assert_eq!(filtered_achievements(&rows, &[], 2, 2).len(), 2);
         let done = rows.iter().filter(|a| a.unlocked).count();
         assert_eq!(completion_stats(done, rows.len()), (2, 4, 50, 0.5));
+    }
+
+    #[test]
+    fn w43_achievement_row_salt_preserves_identity_and_redacts_debug() {
+        let scope = DetailScope {
+            owner: 1001,
+            epoch: 2002,
+            app: 3003,
+            friend: Some(4004),
+        };
+        let original = (
+            "achievement-row",
+            scope,
+            ("synthetic-locked-title", "synthetic-icon"),
+            "synthetic-gray-icon",
+            "synthetic-private-description",
+        );
+        let salt = AchievementRowSalt(original);
+        let id = egui::Id::new(&salt);
+        assert_eq!(id, egui::Id::new(original));
+        let changed_scope = DetailScope { friend: None, ..scope };
+        assert_ne!(
+            id,
+            egui::Id::new(AchievementRowSalt((
+                original.0, changed_scope, original.2, original.3, original.4,
+            ))),
+        );
+        assert_eq!(format!("{salt:?}"), "AchievementRowSalt([redacted])");
+        assert_eq!(format!("{salt:#?}"), "AchievementRowSalt([redacted])");
     }
 
     #[test]

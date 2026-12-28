@@ -241,6 +241,7 @@
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum PublicBetaHold {
+        Unsupported,
         Offline,
         Busy,
         Metadata,
@@ -287,6 +288,7 @@
 
     fn public_beta_hold_label(hold: PublicBetaHold) -> &'static str {
         match hold {
+            PublicBetaHold::Unsupported => t!("Unavailable"),
             PublicBetaHold::Offline => t!("Go online to apply changes"),
             PublicBetaHold::Busy => t!("Busy"),
             PublicBetaHold::Metadata => local("Branch details unavailable.", "分支信息暂不可用。"),
@@ -441,6 +443,15 @@
         })
     }
 
+    // Match the platform of Library's real preference and install-plan handlers.
+    const PUBLIC_BETA_MUTATION_AVAILABLE: bool =
+        cfg!(all(target_os = "linux", target_arch = "aarch64"));
+
+    fn public_beta_action_owner(owner: Option<model::SteamId>) -> Option<model::SteamId> {
+        owner.filter(|_| PUBLIC_BETA_MUTATION_AVAILABLE)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn public_beta_can_send(current: bool, confirmed: bool, cancelled: bool, fresh: bool) -> bool {
         current && confirmed && !cancelled && fresh
     }
@@ -559,6 +570,13 @@
             assert!(!public_beta_still_current(&first, ticket, None)); // Offline, missing branch, gone copy.
             owned.branches[0].password = true;
             assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::Metadata)));
+            // A valid synthetic owner grants no public row/review on a build
+            // without the real preference and install-plan handlers.
+            assert_eq!(public_beta_action_owner(None), None);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            assert_eq!(public_beta_action_owner(Some(77)), Some(77));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            assert_eq!(public_beta_action_owner(Some(77)), None);
             assert!(!public_beta_can_send(true, true, true, true)); // Touch Cancel wins.
             assert!(!public_beta_can_send(false, true, false, true)); // B has retired the receipt.
             assert!(!public_beta_can_send(true, true, false, false)); // Opener edge is not new consent.
@@ -779,18 +797,18 @@
 
     let review_key = Id::new(("w18-public-beta-review", viewport_id, id));
     let visit = (bp.page_since.to_bits(), bp.page_focus_epoch);
-    let live_owner = super::super::identity::viewer(state).filter(|owner| *owner == state.steam_id
+    let live_owner = public_beta_action_owner(super::super::identity::viewer(state).filter(|owner| *owner == state.steam_id
         && state.launch_epoch != 0 && state.online() && !state.account.is_empty() && !f.app.demo
-        && has_manage_snapshot && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc()));
+        && has_manage_snapshot && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc())));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let live_owner = live_owner.filter(|_| state.held.catalog_ready);
     let note_scope = (live_owner, state.launch_epoch, visit);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let volume_key = review_key.with("volume");
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let frozen_volume = ui.ctx().data(|d| d.get_temp::<Option<local::odin_storage::LibraryId>>(volume_key)).flatten();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let live_volume = installed.as_ref().and_then(|g| local::odin_storage::scanned_library(&g.library).ok());
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let live_volume: Option<local::odin_storage::LibraryId> = None;
     let note_key = review_key.with("changed");
     let branch_failure_key = review_key.with("preference-unavailable");
     let fence_key = review_key.with("fence");
@@ -809,6 +827,7 @@
     let login_epoch = state.launch_epoch;
     let exiting = f.app.exiting;
     let current_review = |bp: &BigPicture| {
+        if !PUBLIC_BETA_MUTATION_AVAILABLE { return Err(PublicBetaHold::Unsupported); }
         if offline_apply || !online { return Err(PublicBetaHold::Offline); }
         if defer_copy || blocked_by_game || !public_review_available || !visibility_ok
             || bp.in_game() || exiting
@@ -855,8 +874,11 @@
         same_branch, GamePropertiesTab::Betas.id());
     let frozen = bp.manage.beta_preview.clone();
     let review_current = frozen.as_ref().is_some_and(|preview| {
-        frozen_volume == live_volume
-            && public_beta_still_current(preview, receipt, live.map(|(preview, scope)| (preview, *scope)))
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if frozen_volume != live_volume {
+            return false;
+        }
+        public_beta_still_current(preview, receipt, live.map(|(preview, scope)| (preview, *scope)))
     });
     let invalid = frozen.is_some() && !review_current;
     let retire_preview = (frozen.is_some() && (invalid || touch_cancel))
@@ -872,6 +894,7 @@
         pending_focus = (focus_return != GamePropertiesTab::Betas.id()).then_some(focus_return);
         ui.ctx().data_mut(|d| {
             d.remove::<PublicBetaReview>(review_key);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             d.remove::<Option<local::odin_storage::LibraryId>>(volume_key);
             d.insert_temp(fence_key, frame);
             if invalid { d.insert_temp(note_key, note_scope); }
@@ -944,7 +967,10 @@
         wide_version_header(ui, clip, left, width, fields);
         y = fields.versions_start();
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut picked = false;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let picked = false;
     let branch_view = (visibility_ok && !blocked_by_game && !exiting && !bp.in_game()
         && !private_beta_input_fenced(ui.ctx()) && !no_reuse
         && public_review_available && !private_blocks_mutation && frozen.is_none()
@@ -966,7 +992,8 @@
         let signature=pick_signature(branch);
         let enabled=signature.is_some();
         let reason=(!enabled).then(||{
-            if !online {public_beta_hold_label(PublicBetaHold::Offline)}
+            if !PUBLIC_BETA_MUTATION_AVAILABLE {public_beta_hold_label(PublicBetaHold::Unsupported)}
+            else if !online {public_beta_hold_label(PublicBetaHold::Offline)}
             else if selection_scope.is_none(){public_beta_hold_label(PublicBetaHold::Busy)}
             else {owned.as_ref().and_then(|o|public_beta_manifest(o,id,&branch.name).err())
                 .map(public_beta_hold_label).unwrap_or(t!("Unavailable"))}
@@ -1018,6 +1045,9 @@
         let permit=signature.filter(|_|!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard())
             .zip(branch_view).map(|(sig,view)|sig.with(beta_branch_input_scope(view,branch)));
         let activated=guarded_complete_property_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = activated;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if activated && enabled && !picked && !selected{
             picked=true;
             let target_name=branch.name.clone();
@@ -1045,7 +1075,7 @@
     }
 
     if !public_branches.is_empty() && live_owner.is_none() {
-        let reason = if !online { t!("Go online to apply changes") } else { t!("Unavailable") };
+        let reason = if PUBLIC_BETA_MUTATION_AVAILABLE && !online { t!("Go online to apply changes") } else { t!("Unavailable") };
         y = paint::wrapped(&ui.painter().with_clip_rect(clip), pos2(left, y),
             reason, w::font(14.0 * s), SpPalette::FIELD_LABEL,
             width, usize::MAX).bottom() + 8.0 * s;
@@ -1103,7 +1133,9 @@
                 // Rebuild from live public metadata at the confirmation edge, even
                 // when the rendered review appeared current. No private grant is
                 // a source for this transaction.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let latest = confirmed.then(|| current_review(bp)).and_then(Result::ok);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let matches = public_beta_still_current(
                     preview, Some(receipt), latest.as_ref().map(|(p, scope)| (p, *scope)),
                 );
@@ -1113,7 +1145,11 @@
                 bp.focus.current = Some(focus_return);
                 bp.preferred = Some(focus_return);
                 pending_focus = (focus_return != GamePropertiesTab::Betas.id()).then_some(focus_return);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let dispatched = false;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut dispatched = false;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if public_beta_can_send(matches && frozen_volume == live_volume, confirmed, cancel || picked, fresh)
                     && let (Some(g), Some(owner), Some(o)) = (&installed, live_owner, owned.as_ref())
                     && let Ok((target, manifests)) = public_beta_manifest(o, id, &chosen)
@@ -1129,6 +1165,7 @@
                 }
                 ui.ctx().data_mut(|d| {
                     d.remove::<PublicBetaReview>(review_key);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     d.remove::<Option<local::odin_storage::LibraryId>>(volume_key);
                     d.insert_temp(fence_key, frame);
                     if confirmed && !dispatched && !cancel {
@@ -1159,6 +1196,7 @@
                     ui.ctx().data_mut(|d| {
                         d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(note_key);
                         d.insert_temp(review_key, PublicBetaReview { signature, opened_frame: frame, opener: switch });
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         d.insert_temp(volume_key, live_volume.clone());
                         d.insert_temp(fence_key, frame);
                     });

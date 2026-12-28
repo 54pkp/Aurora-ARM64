@@ -4992,7 +4992,7 @@ fn draw_steam_choose_config(
 
 // Summary captions come from the already verified local document.
 // Explicit unassignment and absent/unparsed bindings remain distinct.
-fn summary_caption(s: &str) -> String {
+pub(super) fn summary_caption(s: &str) -> String {
     s.chars().filter(|c| (*c == '\n' || !c.is_control())
         && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect()
 }
