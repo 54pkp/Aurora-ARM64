@@ -663,6 +663,60 @@ pub(crate) struct ResolvingState {
 // address. A process-local visit distinguishes it without storing save data.
 static REVIEW_VISITS: AtomicU64 = AtomicU64::new(1);
 
+/// Reading position belongs to the displayed comparison, not to an action or a
+/// write receipt. Only a same-session, independently admitted refresh feeds it.
+#[derive(Clone, Default)]
+struct ReviewReading {
+    first_visible: Option<String>,
+    reveal: Option<String>,
+    changed: BTreeSet<String>,
+    layout: Option<(bool, u32, u32, u32)>,
+}
+
+impl ReviewReading {
+    fn reflow(&mut self, compact: bool, width: f32, scale: f32, prefix_h: f32) {
+        let geometry = (compact, width.to_bits(), scale.to_bits(), prefix_h.to_bits());
+        if self.layout.replace(geometry).is_some_and(|old| old != geometry) && self.reveal.is_none() {
+            self.reveal = self.first_visible.clone();
+        }
+    }
+
+    fn replace_rows(&mut self, old: &CloudReport, next: &CloudReport) {
+        let previous: BTreeMap<_, _> = old.conflicts.iter().map(|c| (c.name.as_str(), c)).collect();
+        let current: BTreeSet<_> = next.conflicts.iter().map(|c| c.name.as_str()).collect();
+        let old_cloud: BTreeMap<_, _> = old.files.iter().map(|f| (f.name.as_str(), f.raw.as_str())).collect();
+        let new_cloud: BTreeMap<_, _> = next.files.iter().map(|f| (f.name.as_str(), f.raw.as_str())).collect();
+        let changed: BTreeSet<_> = next.conflicts.iter().filter(|c| {
+            let key = c.name.as_str();
+            previous.get(key).is_none_or(|old| {
+                (old.local_time, old.local_size, old.cloud_time, old.cloud_size)
+                    != (c.local_time, c.local_size, c.cloud_time, c.cloud_size)
+            }) || old_cloud.get(key) != new_cloud.get(key)
+        }).map(|c| c.name.clone()).collect();
+
+        let visible = self.reveal.as_deref().or(self.first_visible.as_deref());
+        let retained = visible.filter(|name| current.contains(*name));
+        let nearby = || {
+            let removed = old.conflicts.iter().position(|c| Some(c.name.as_str()) == visible)?;
+            old.conflicts[removed + 1..].iter().chain(old.conflicts[..removed].iter().rev())
+                .find(|c| current.contains(c.name.as_str()))
+                .map(|c| c.name.as_str())
+        };
+        // A changed row is a read-only emphasis, never the controller's
+        // affirmative focus. For a reorder retain the same file, not its index.
+        let reveal = retained.filter(|name| changed.contains(*name))
+            .or_else(|| next.conflicts.iter().find(|c| changed.contains(c.name.as_str()))
+                .map(|c| c.name.as_str()))
+            .or(retained)
+            .or_else(nearby);
+        self.reveal = reveal.map(str::to_owned);
+        if self.first_visible.as_deref().is_some_and(|name| !current.contains(name)) {
+            self.first_visible = None;
+        }
+        self.changed = changed;
+    }
+}
+
 /// Active conflict review state for a single observed cloud receipt.
 #[derive(Clone)]
 pub(crate) struct ReviewSession {
@@ -681,7 +735,9 @@ pub(crate) struct ReviewSession {
     hold_cancel_failed: bool,
     hold_cancel_rejected: bool,
     opened_frame: u64,
+    last_presented_frame: Option<u64>,
     presentation_visit: u64,
+    reading: ReviewReading,
     confirm_latched: bool,
     last_confirm_frame: Option<u64>,
     continue_focused: bool,
@@ -716,7 +772,9 @@ impl ReviewSession {
             login_epoch: 0, origin: None, watch: None,
             hold_cancel: None, hold_cancel_failed: false, hold_cancel_rejected: false,
             opened_frame: frame,
+            last_presented_frame: None,
             presentation_visit: REVIEW_VISITS.fetch_add(1, Ordering::Relaxed),
+            reading: ReviewReading::default(),
             confirm_latched: false,
             last_confirm_frame: None,
             continue_focused: false,
@@ -858,6 +916,18 @@ impl ReviewSession {
                 card.height().to_bits(), scale.to_bits()))
     }
 
+    fn reading_id(&self) -> Id {
+        // This state can survive a receipt renewal or action-arming reset.
+        // A new visit/account/copy/holder still gets a new ReviewSession.
+        Id::new(("cloud-review-comparison", self.presentation_visit, self.owner, self.login_epoch, self.app_id))
+    }
+
+    fn replace_presented_report(&mut self, report: CloudReport, frame: u64) {
+        self.reading.replace_rows(&self.report, &report);
+        self.report = report;
+        self.reset_controls(frame);
+    }
+
     fn pointer_control_id(&self, presentation: Id, control: ReviewControl, rect: Rect) -> Id {
         // Continue cannot reuse a down gesture after a different (or
         // re-staged) source choice, even if every control stays put.
@@ -916,6 +986,18 @@ impl ReviewSession {
     fn reset_focus(&mut self) {
         self.set_focus(ReviewControl::Action(ConflictAction::Cancel));
         self.confirm_latched = false;
+    }
+
+    /// A covering blocker may omit this renderer entirely. Do not carry a
+    /// staged overwrite or focus into a resumed presentation after that gap.
+    fn observe_presentation(&mut self, frame: u64, visible: bool) -> bool {
+        let interrupted = !visible || match self.last_presented_frame {
+            Some(previous) => frame < previous || frame > previous.saturating_add(1),
+            None => frame != self.opened_frame,
+        };
+        self.last_presented_frame = visible.then_some(frame);
+        if interrupted { self.reset_controls(frame); }
+        interrupted
     }
 
     fn reset_controls(&mut self, frame: u64) {
@@ -1185,6 +1267,10 @@ impl ReviewModal {
                 s.manual_copy = copy;
                 s.manual_retry = None;
                 s.manual_retry_unsent = false;
+                // A scoped retry replaces only the read generation in-place.
+                // A fresh manual opener gets no previous visit's view state.
+                s.reading = ReviewReading::default();
+                s.presentation_visit = REVIEW_VISITS.fetch_add(1, Ordering::Relaxed);
                 s.reset_controls(frame);
             }
             s.login_epoch = state.launch_epoch;
@@ -1284,10 +1370,9 @@ impl ReviewModal {
                 }
                 if report_ready(rep) {
                     // Concurrent external mutation (`review_changed`): refresh diff with Cancel focused.
-                    session.report = rep.clone();
                     session.resolving = None;
                     session.manual_retry_unsent = false;
-                    session.reset_controls(frame);
+                    session.replace_presented_report(rep.clone(), frame);
                     return;
                 }
             }
@@ -1489,12 +1574,11 @@ pub(crate) fn sync_state(
                     *current = read;
                     session.manual_retry_unsent = false;
                 }
-                session.report = report;
                 session.watch = None;
                 session.resolving = None;
                 session.hold_cancel = None;
                 session.hold_cancel_rejected = false;
-                session.reset_controls(frame);
+                session.replace_presented_report(report, frame);
             }
         }
     }
@@ -1559,9 +1643,8 @@ pub(crate) fn sync_state(
                 s.manual_retry = None;
                 if report_ready(report) && verified_origin(&app.state, report) == Some(None) {
                     *read = next;
-                    s.report = report.clone();
                     s.resolving = None;
-                    s.reset_controls(frame);
+                    s.replace_presented_report(report.clone(), frame);
                 } else if report.errors.is_empty() && report.conflicts.is_empty() && !report.review_changed {
                     close_manual = true;
                 } else {
@@ -1587,19 +1670,17 @@ pub(crate) fn sync_state(
         if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s| s.watch.is_none()) {
             if let Some(report) = session.held_retry.as_ref().and_then(|retry|
                 retry.replacement(&app.state, &session.report, session.origin?)).cloned() {
-                session.report = report;
                 session.held_retry = None;
                 session.resolving = None;
                 session.manual_retry_unsent = false;
-                session.reset_controls(frame);
+                session.replace_presented_report(report, frame);
             } else if session.origin.is_none() && session.manual_copy.is_none()
                 && session.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain) {
                 // Preserve the non-held legacy manual reader on its own route.
                 if let Some(rep) = app.state.cloud.get(&session.app_id).filter(|r|
                     !same_live_report(&session.report, r) && verified_origin(&app.state, r) == Some(None)) {
-                    session.report = rep.clone();
                     session.resolving = None;
-                    session.reset_controls(frame);
+                    session.replace_presented_report(rep.clone(), frame);
                 }
             }
         }
@@ -1726,6 +1807,13 @@ fn review_scroller(ui: &mut Ui, viewport: Rect, id: Id, scroll: i32, scale: f32,
         });
 }
 
+/// The overwrite consequences share the footer's fixed layer, not the
+/// scrollable comparison, so they are visible when a choice can be submitted.
+fn review_warning_rect(inner: Rect, buttons_top: f32, text: &egui::Galley, s: f32) -> Rect {
+    let height = text.size().y.max(20.0 * s) + 10.0 * s;
+    Rect::from_min_size(pos2(inner.left(), buttons_top - height), vec2(inner.width(), height))
+}
+
 fn paint_review_note(p: &egui::Painter, at: egui::Pos2, s: f32, icon: &str, text: Arc<egui::Galley>, color: Color32) {
     p.text(at + vec2(0.0, 10.0 * s), Align2::LEFT_CENTER, icon, w::font(18.0 * s), color);
     p.galley(at + vec2(26.0 * s, 0.0), text, color);
@@ -1757,9 +1845,7 @@ pub(crate) fn show(
     let page_visit = bp.page_focus_epoch;
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
-    if !input_visible {
-        session.reset_controls(frame);
-    }
+    session.observe_presentation(frame, input_visible);
     session.retire_stale_source(frame);
     let armed = session.armed(frame);
     if session.manual_retry.is_some() || session.active_held_retry().is_some_and(|r| !r.rejected) {
@@ -1850,9 +1936,20 @@ pub(crate) fn show(
 
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
     let header_h = 66.0 * s;
-    let guide_text = t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud.");
-    let guide = p.layout(guide_text.to_owned(), w::font(17.5 * s), t.text_dim, inner_w);
-    let subtitle_h = guide.size().y + 14.0 * s;
+    let upload_warning = t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud.");
+    let warning_text = if summary.can_use_cloud {
+        let backup = if summary.cloud_file_count < summary.local_file_count {
+            t!("Cloud restore backs up files it replaces. Files found only on this device stay here and are not uploaded.")
+        } else {
+            t!("Before overwriting local saves, Aurora copies conflicting files to a timestamped rollback backup.")
+        };
+        format!("{upload_warning}\n{backup}")
+    } else {
+        upload_warning.to_owned()
+    };
+    let warning = p.layout(warning_text, w::font(15.5 * s), t.text,
+        (inner_w - 26.0 * s).max(1.0));
+    let warning_h = warning.size().y.max(20.0 * s) + 10.0 * s;
     let gap = if steam_skin { zoo::MODAL_DUAL_COLUMN_GAP_CSS * s } else { 16.0 * s };
     let col_w = ((inner_w - gap) / 2.0).max(1.0);
     let cloud_files = if summary.cloud_file_count == 0 { t!("No cloud copy").to_string() }
@@ -1919,22 +2016,8 @@ pub(crate) fn show(
                 };
                 (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.accent)
             }
-        } else if summary.can_use_cloud && summary.cloud_file_count < summary.local_file_count {
-            (
-                icons::SHIELD,
-                std::borrow::Cow::Borrowed(t!(
-                    "Cloud restore backs up files it replaces. Files found only on this device stay here and are not uploaded."
-                )),
-                t.text_dim,
-            )
         } else if summary.can_use_cloud {
-            (
-                icons::SHIELD,
-                std::borrow::Cow::Borrowed(t!(
-                    "Before overwriting local saves, Aurora copies conflicting files to a timestamped rollback backup."
-                )),
-                t.text_dim,
-            )
+            (icons::SHIELD, std::borrow::Cow::Borrowed(""), t.text_dim)
         } else {
             (
                 icons::WARNING,
@@ -1945,15 +2028,16 @@ pub(crate) fn show(
             )
         };
     let note_text = if session.held_launch.is_some() && session.watch.is_none() && session.hold_cancel.is_none() {
-        format!("{}\n{}", note_text, scoped_bypass_reason())
+        if note_text.is_empty() { scoped_bypass_reason().to_owned() }
+        else { format!("{}\n{}", note_text, scoped_bypass_reason()) }
     } else { note_text.into_owned() };
     let note_galley = p.layout(note_text.clone(), w::font(15.5 * s), note_color,
         (inner_w - 26.0 * s).max(1.0));
-    let backup_note_h = note_galley.size().y.max(20.0 * s) + 6.0 * s;
+    let backup_note_h = if note_text.is_empty() { 0.0 } else { note_galley.size().y.max(20.0 * s) + 6.0 * s };
     let file_gap = if ideal_files > 0 { 6.0 * s } else { 0.0 };
-    let fixed_read_h = subtitle_h + compare_h + 14.0 * s + backup_note_h;
+    let fixed_read_h = compare_h + 14.0 * s + backup_note_h;
     let total_h = (inner_pad * 2.0 + header_h + fixed_read_h + files_block_h + file_gap
-        + 16.0 * s + needed_btn_h).min((screen.height() - 64.0 * s).max(400.0 * s));
+        + 16.0 * s + warning_h + needed_btn_h).min((screen.height() - 64.0 * s).max(400.0 * s));
 
     let mut card = Rect::from_center_size(
         pos2(screen.center().x, screen.center().y - 16.0 * s),
@@ -1992,11 +2076,15 @@ pub(crate) fn show(
     let ready = input_visible && input_pass && armed && ready && !ui.ctx().will_discard();
     let inner = card.shrink(inner_pad);
     let buttons_top = (inner.bottom() - needed_btn_h).max(inner.top());
-    let body = review_body(inner, inner.top() + header_h, buttons_top, 16.0 * s,
+    let warning_rect = review_warning_rect(inner, buttons_top, &warning, s);
+    let body = review_body(inner, inner.top() + header_h, warning_rect.top(), 16.0 * s,
         fixed_read_h + if ideal_files > 0 { file_row_h + file_gap } else { 0.0 }, compact_source_h);
+    let reading_id = session.reading_id();
     let control_identity = identity.with(body.source_strip.is_some());
     let modal_clip = card.intersect(screen).intersect(ui.clip_rect());
+    let warning_visible = review_fully_visible(warning_rect, inner.intersect(modal_clip));
     let reading_visible = body.reading.height() >= 24.0 * s && review_fully_visible(body.reading, modal_clip);
+    let can_show_choice = warning_visible && reading_visible;
     let scroll = if ready {
         presses.iter().filter_map(|&(press, _)| match press {
             Press::Scroll(n) => Some(i32::from(n)),
@@ -2063,30 +2151,28 @@ pub(crate) fn show(
         // One reading surface, with no buttons or nested scrolling. Reflow to
         // the width actually offered by egui (including a reserved scrollbar).
         files_ui.set_clip_rect(modal_clip);
-        review_scroller(&mut files_ui, body.reading, identity.with("overflow"), scroll, s, |ui| {
+        review_scroller(&mut files_ui, body.reading, reading_id, scroll, s, |ui| {
             let width = ui.available_width().max(1.0);
             let columns = ((width - gap) / 2.0).max(1.0);
-            let guide = ui.painter().layout(guide_text.to_owned(), w::font(17.5 * s), t.text_dim, width);
             let note = ui.painter().layout(note_text.clone(), w::font(15.5 * s), note_color,
                 (width - 26.0 * s).max(1.0));
             let cloud = layout_meta_rows(ui.painter(), t, s, columns, &cloud_metadata);
             let local = layout_meta_rows(ui.painter(), t, s, columns, &local_metadata);
             let compare = meta_card_height(s, &cloud).max(meta_card_height(s, &local));
-            let note_y = guide.size().y + 10.0 * s;
-            let compare_y = note_y + note.size().y.max(20.0 * s) + 14.0 * s;
-            let (_, rect) = ui.allocate_space(vec2(width, compare_y + compare + 8.0 * s));
+            let compare_y = if note_text.is_empty() { 0.0 } else { note.size().y.max(20.0 * s) + 14.0 * s };
+            let prefix_h = compare_y + compare + 8.0 * s;
+            let (_, rect) = ui.allocate_space(vec2(width, prefix_h));
             let p = ui.painter();
-            p.galley(rect.min, guide, t.text_dim);
-            paint_review_note(p, rect.min + vec2(0.0, note_y), s, note_icon, note, note_color);
+            if !note_text.is_empty() {
+                paint_review_note(p, rect.min, s, note_icon, note, note_color);
+            }
             let left = Rect::from_min_size(rect.min + vec2(0.0, compare_y), vec2(columns, compare));
             paint_meta_card(p, t, s, steam_skin, left, icons::CLOUD_CHECK, cloud_title, &cloud, cloud_accent);
             paint_meta_card(p, t, s, steam_skin, left.translate(vec2(columns + gap, 0.0)),
                 icons::DESKTOP, local_title, &local, local_accent);
-            paint_conflict_content(ui, &session.report, s, t.text, t.text_dim);
+            session.reading.reflow(true, width, s, prefix_h);
+            paint_conflict_content(ui, &session.report, &mut session.reading, s, t.text, t.text_dim, t.accent);
         });
-    } else {
-        ui.painter().with_clip_rect(body.reading.intersect(modal_clip))
-            .galley(body.reading.min, guide, t.text_dim);
     }
 
     // Compact reading mode keeps source selectors separate from scrollable
@@ -2094,7 +2180,7 @@ pub(crate) fn show(
     let (source_top, source_h, source_bounds) = if let Some(strip) = body.source_strip {
         (strip.top(), compact_source_h, strip)
     } else {
-        (body.reading.top() + subtitle_h, compare_h, body.reading)
+        (body.reading.top(), compare_h, body.reading)
     };
     let source_clip = source_bounds.intersect(modal_clip);
     let p = &ui.painter().with_clip_rect(source_clip);
@@ -2119,7 +2205,7 @@ pub(crate) fn show(
         } else {
             paint_meta_card(p, t, s, steam_skin, rect, icon, title, rows, accent);
         }
-        let visible = reading_visible && review_fully_visible(rect, source_clip);
+        let visible = can_show_choice && review_fully_visible(rect, source_clip);
         if enabled && visible { visible_controls.push(control); }
         if ready && enabled && visible {
             let response = ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click());
@@ -2149,19 +2235,27 @@ pub(crate) fn show(
             let list_h = ideal.max(file_row_h).min(avail_files_h);
             let clip = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), list_h));
             files_ui.set_clip_rect(body.reading.intersect(modal_clip));
-            paint_conflict_rows(&mut files_ui, clip, &session.report, session.owner,
-                session.opened_frame, scroll, s, t.text, t.text_dim);
+            review_scroller(&mut files_ui, clip, reading_id, scroll, s, |ui| {
+                session.reading.reflow(false, ui.available_width(), s, 0.0);
+                paint_conflict_content(ui, &session.report, &mut session.reading, s, t.text, t.text_dim, t.accent);
+            });
             y += list_h + file_gap;
         }
-        let note_p = ui.painter().with_clip_rect(body.reading.intersect(modal_clip));
-        paint_review_note(&note_p, pos2(inner.left(), y), s, note_icon, note_galley, note_color);
+        if !note_text.is_empty() {
+            let note_p = ui.painter().with_clip_rect(body.reading.intersect(modal_clip));
+            paint_review_note(&note_p, pos2(inner.left(), y), s, note_icon, note_galley, note_color);
+        }
+    }
+    if warning_visible {
+        let warning_p = ui.painter().with_clip_rect(warning_rect.intersect(modal_clip));
+        paint_review_note(&warning_p, warning_rect.min, s, icons::WARNING, warning, t.text);
     }
 
     // ---- Independent Continue / Cancel footer (Cancel focused by default) ----
     for ((control, bw), offset) in footer.into_iter().zip(widths).zip(footer_origins) {
         let cancel = control == ReviewControl::Action(ConflictAction::Cancel);
         let label = if cancel { session.cancel_label() } else { control.label() };
-        let enabled = session.control_enabled(control) && (cancel || reading_visible);
+        let enabled = session.control_enabled(control) && (cancel || can_show_choice);
         let rect = Rect::from_min_size(pos2(inner.left(), buttons_top) + offset, vec2(bw, btn_h));
         if !review_fully_visible(rect, modal_clip) { continue; }
         if enabled { visible_controls.push(control); }
@@ -2412,13 +2506,6 @@ pub(crate) fn show(
 }
 
 
-#[allow(clippy::too_many_arguments)]
-fn paint_conflict_rows(ui: &mut Ui, list_clip: Rect, report: &CloudReport,
-    owner: SteamId, opening_frame: u64, scroll: i32, s: f32, text: Color32, dim: Color32) {
-    review_scroller(ui, list_clip, Id::new(("cloud-review-files", owner, report.app_id, opening_frame)),
-        scroll, s, |ui| paint_conflict_content(ui, report, s, text, dim));
-}
-
 fn review_cloud_file_label(c: &model::CloudConflict, remote: Option<&model::CloudFile>) -> String {
     let Some(remote) = remote else { return t!("No cloud copy").to_string(); };
     let size = if remote.size == c.cloud_size && remote.time == c.cloud_time {
@@ -2429,28 +2516,46 @@ fn review_cloud_file_label(c: &model::CloudConflict, remote: Option<&model::Clou
     format!("{} \u{00b7} {}", timestamp_label(c.cloud_time), review_size_label(size))
 }
 
-fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, s: f32, text: Color32, dim: Color32) {
+fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, reading: &mut ReviewReading,
+    s: f32, text: Color32, dim: Color32, accent: Color32) {
     let remote: BTreeMap<_, _> = report.files.iter().map(|f| (f.name.as_str(), f)).collect();
+    let reveal = reading.reveal.take();
+    let mut first_visible = None;
     for c in &report.conflicts {
-        // The file path owns the full row width. Keep the two labelled
-        // versions in the same left-cloud/right-local order as the cards,
-        // even when the cards and this row are in different scroll positions.
-        let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
-        ui.add(egui::Label::new(egui::RichText::new(name)
-            .font(w::font(14.5 * s)).color(text)).wrap().selectable(false));
-        let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
-        let cloud = review_cloud_file_label(c, remote.get(c.name.as_str()).copied());
-        ui.columns(2, |columns| {
-            let versions = [(t!("Cloud saves"), cloud), (t!("Local saves"), local)];
-            for (column, (label, value)) in columns.iter_mut().zip(versions) {
-                column.add(egui::Label::new(egui::RichText::new(label)
-                    .font(w::font_semibold(14.5 * s)).color(text)).wrap().selectable(false));
-                column.add(egui::Label::new(egui::RichText::new(value)
-                    .font(w::font(14.5 * s)).color(dim)).wrap().selectable(false));
+        let row = ui.vertical(|ui| {
+            if reading.changed.contains(c.name.as_str()) {
+                ui.add(egui::Label::new(egui::RichText::new(t!("Updated"))
+                    .font(w::font_semibold(14.5 * s)).color(accent)).wrap().selectable(false));
             }
-        });
+            // The display-safe path owns the full width. The backend's raw
+            // object key is never painted; the labelled version values wrap.
+            let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
+            ui.add(egui::Label::new(egui::RichText::new(name)
+                .font(w::font(14.5 * s)).color(text)).wrap().selectable(false));
+            let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
+            // The exact current remote row distinguishes known zero from
+            // unavailable size; keep this signed readback inside C54's anchor.
+            let cloud = review_cloud_file_label(c, remote.get(c.name.as_str()).copied());
+            ui.columns(2, |columns| {
+                let versions = [(t!("Cloud saves"), cloud), (t!("Local saves"), local)];
+                for (column, (label, value)) in columns.iter_mut().zip(versions) {
+                    column.add(egui::Label::new(egui::RichText::new(label)
+                        .font(w::font_semibold(14.5 * s)).color(text)).wrap().selectable(false));
+                    column.add(egui::Label::new(egui::RichText::new(value)
+                        .font(w::font(14.5 * s)).color(dim)).wrap().selectable(false));
+                }
+            });
+        }).response.rect;
+        if first_visible.is_none() && row.intersect(ui.clip_rect()).is_positive() {
+            first_visible = Some(c.name.clone());
+        }
+        if reveal.as_deref() == Some(c.name.as_str()) {
+            ui.scroll_to_rect(row, Some(egui::Align::Min));
+        }
         ui.separator();
     }
+    // No file is the anchor while the viewport is reading only metadata.
+    reading.first_visible = first_visible;
 }
 
 fn cloud_review_width(view_width: f32, pad: f32, scale: f32) -> f32 {
@@ -2854,10 +2959,12 @@ mod tests {
         let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 115.0));
         let mut first_y = None;
         let mut moved = false;
+        let mut reading = ReviewReading::default();
         for frame in 0..40 {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), time: Some(frame as f64 / 60.0),
-                ..Default::default() }, |ui| paint_conflict_rows(ui, area, &report, 17, 1,
-                    if frame > 0 { 2 } else { 0 }, 1.0, Color32::WHITE, Color32::GRAY));
+                ..Default::default() }, |ui| review_scroller(ui, area, Id::new("w46-scroll"),
+                    if frame > 0 { 2 } else { 0 }, 1.0, |ui| paint_conflict_content(ui, &report,
+                        &mut reading, 1.0, Color32::WHITE, Color32::GRAY, Color32::BLUE)));
             for shape in &out.shapes {
                 if let egui::Shape::Text(t) = &shape.shape {
                     if t.galley.job.text.starts_with("subfolder/") {
@@ -2907,7 +3014,8 @@ mod tests {
                     row.files.clear();
                 }
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() },
-                    |ui| paint_conflict_content(ui, &row, s, Color32::WHITE, Color32::GRAY));
+                    |ui| paint_conflict_content(ui, &row, &mut ReviewReading::default(),
+                        s, Color32::WHITE, Color32::GRAY, Color32::BLUE));
                 let pos_for = |wanted: &str| {
                     out.shapes.iter().find_map(|shape| match &shape.shape {
                         egui::Shape::Text(t) if t.galley.job.text.as_str() == wanted => {
@@ -2932,6 +3040,138 @@ mod tests {
         }
     }
 
+
+    fn w46_compare_fixture() -> CloudReport {
+        let mut report = CloudReport { app_id: 440, review: Some(Arc::new(())), ..Default::default() };
+        for i in 0..12 {
+            let name = format!("fixture/{}/保存-{i:02}.sav",
+                "这是很长的合成用户路径-SyntheticUserWithLongDirectory/".repeat(3));
+            let time = 1_716_400_000 + i;
+            report.files.push(CloudFile { raw: format!("%WinMyDocuments%{name}"),
+                name: name.clone(), time, size: 8192 });
+            report.conflicts.push(CloudConflict { name, local_time: time + 60,
+                local_size: 17, cloud_time: time, cloud_size: 8192 });
+        }
+        report
+    }
+
+    #[test]
+    fn w46_cloud_new_receipt_reveals_changed_path_without_carrying_choice() {
+        use ConflictAction::{Cancel, KeepLocalUpload};
+        use ReviewControl::{Action, Continue};
+        let old = w46_compare_fixture();
+        assert!(report_ready(&old));
+        let mut session = ReviewSession::open(7, old.app_id, PathBuf::from("fixture/install"),
+            old.clone(), None, DriveLocation::Internal, 10);
+        session.login_epoch = 11;
+        session.reading.first_visible = Some(old.conflicts[4].name.clone());
+        session.click_control(Action(KeepLocalUpload), 11);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        session.set_focus(Continue);
+        let card = Rect::from_min_size(pos2(20.0, 30.0), vec2(700.0, 570.0));
+        let old_action = session.presentation_identity(1, 7, 11, card, 1.42, true);
+        let old_view = session.reading_id();
+
+        let mut next = old.clone();
+        next.review = Some(Arc::new(()));
+        next.conflicts[10].local_time += 10;
+        let target = next.conflicts[10].name.clone();
+        next.conflicts.rotate_left(6);
+        next.files.reverse();
+        assert!(report_ready(&next));
+        session.replace_presented_report(next, 12);
+
+        assert_eq!(old_view, session.reading_id());
+        assert_ne!(old_action, session.presentation_identity(1, 7, 11, card, 1.42, true));
+        assert_eq!(session.reading.reveal.as_deref(), Some(target.as_str()));
+        assert_eq!(session.reading.changed.iter().collect::<Vec<_>>(), vec![&target]);
+        assert_eq!(session.focused_control(), Action(Cancel));
+        assert_eq!(session.selected_source(), None);
+        assert_eq!(session.click_control(Continue, 12), None);
+        assert_eq!(session.click_control(Continue, 13), None);
+        assert!(!session.admits_dispatch(KeepLocalUpload, 7, true, Some(&old)));
+
+        let other = ReviewSession::open(8, old.app_id, PathBuf::from("fixture/other-copy"),
+            old, None, DriveLocation::Internal, 12);
+        assert_ne!(other.reading_id(), old_view);
+        assert!(other.reading.reveal.is_none() && other.reading.changed.is_empty());
+    }
+
+    #[test]
+    fn w46_cloud_reorder_and_removed_row_keep_a_path_not_a_numeric_index() {
+        let old = w46_compare_fixture();
+        let anchor = old.conflicts[4].name.clone();
+        let mut reading = ReviewReading { first_visible: Some(anchor.clone()), ..Default::default() };
+        let mut next = old.clone();
+        next.conflicts.reverse();
+        next.files.reverse();
+        reading.replace_rows(&old, &next);
+        assert!(reading.changed.is_empty());
+        assert_eq!(reading.reveal.take().as_deref(), Some(anchor.as_str()));
+        reading.reflow(false, 640.0, 1.0, 0.0);
+        reading.reflow(true, 580.0, 1.5, 246.0);
+        assert_eq!(reading.reveal.take().as_deref(), Some(anchor.as_str()));
+
+        next.conflicts.retain(|c| c.name != anchor);
+        next.files.retain(|f| f.name != anchor);
+        reading.replace_rows(&old, &next);
+        assert_eq!(reading.reveal.as_deref(), Some(old.conflicts[5].name.as_str()));
+        assert!(reading.changed.is_empty() && reading.first_visible.is_none());
+    }
+
+    #[test]
+    fn w46_cloud_revealed_row_does_not_scroll_overwrite_warning_or_footer() {
+        let mut next = w46_compare_fixture();
+        let old = next.clone();
+        next.conflicts[10].local_size += 5;
+        let target = next.conflicts[10].name.clone();
+        let warning = "上传可覆盖云端存档；下载可覆盖本地存档。 Review which copy can be replaced before continuing.";
+        for s in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 640.0));
+            let inner = screen.shrink(28.0 * s);
+            let footer_top = inner.bottom() - 44.0 * s;
+            let mut reading = ReviewReading::default();
+            reading.replace_rows(&old, &next);
+            let mut found = false;
+            let mut warning_y = None;
+            for frame in 0..40 {
+                let output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(frame as f64 / 60.0), ..Default::default()
+                }, |ui| {
+                    let galley = ui.painter().layout(warning.into(), w::font(15.5 * s),
+                        Color32::WHITE, inner.width() - 26.0 * s);
+                    let pinned = review_warning_rect(inner, footer_top, &galley, s);
+                    let body = review_body(inner, inner.top() + 60.0 * s, pinned.top(),
+                        16.0 * s, 600.0 * s, 44.0 * s);
+                    let strip = body.source_strip.expect("compact sources remain outside the scroll clip");
+                    assert!(body.reading.bottom() < strip.top() && strip.bottom() < pinned.top());
+                    assert!(review_fully_visible(pinned, inner));
+                    assert!((pinned.bottom() - footer_top).abs() < 0.01 && footer_top < inner.bottom());
+                    let painter = ui.painter().with_clip_rect(pinned);
+                    paint_review_note(&painter, pinned.min, s, "!", galley, Color32::WHITE);
+                    review_scroller(ui, body.reading, Id::new("w46-fixture-reading"), 0, s, |ui| {
+                        reading.reflow(true, ui.available_width(), s, 0.0);
+                        paint_conflict_content(ui, &next, &mut reading, s, Color32::WHITE, Color32::GRAY, Color32::BLUE);
+                    });
+                });
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        if text.galley.job.text == warning {
+                            assert!(!text.galley.elided);
+                            assert_eq!(*warning_y.get_or_insert(text.pos.y), text.pos.y);
+                        }
+                        if text.galley.job.text == target {
+                            let area = Rect::from_min_size(text.pos, text.galley.size());
+                            found |= area.intersect(shape.clip_rect).is_positive();
+                        }
+                    }
+                }
+            }
+            assert!(warning_y.is_some() && found, "changed row must be revealed without moving the warning at scale {s}");
+        }
+    }
 
     #[test]
     fn w36_cloud_overflow_scrolls_full_note_without_moving_source_or_footer() {
@@ -3213,6 +3453,33 @@ mod tests {
         assert_eq!(requests, [KeepLocalUpload]);
         assert!(session.selected_source().is_none());
         assert!(session.resolving.is_none() && session.held_launch.is_some());
+    }
+
+    #[test]
+    fn w47_cloud_review_cover_gap_retires_staged_choice_and_return_batch() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        assert!(!session.observe_presentation(10, true));
+        assert!(!session.observe_presentation(11, true));
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        assert!(!session.observe_presentation(11, true)); // same-frame discarded/repaint pass
+        assert!(session.observe_presentation(14, true)); // intervening PIN cover skipped renderer
+        assert!(session.selected_source().is_none());
+        assert_eq!(session.focused_control(), Action(Cancel));
+        assert_eq!(session.click_control(Continue, 14), None);
+        assert_eq!(session.click_control(Action(Cancel), 14), None);
+        assert!(!session.observe_presentation(15, true));
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 15), None);
+        assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+        assert!(session.observe_presentation(16, false));
+        assert!(session.selected_source().is_none() && session.held_launch.is_some());
+        assert!(session.observe_presentation(17, true));
+        assert_eq!(session.click_control(Action(Cancel), 17), None);
+        assert!(!session.observe_presentation(18, true));
+        assert_eq!(session.click_control(Action(Cancel), 18), Some(Cancel));
     }
 
     #[test]
