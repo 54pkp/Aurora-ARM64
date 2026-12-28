@@ -8,9 +8,16 @@ use std::sync::Mutex;
 /// Evaluate the complete current snapshot under a single nonblocking read of
 /// the existing Global mutex. No other locks are acquired (and no callback is
 /// invoked) while it is held. Do not recover a poisoned privacy snapshot.
-pub(super) fn permits_direct_peer_in(state: &Mutex<Global>, me: u64, peer: u64) -> bool {
-    let Ok(g) = state.try_lock() else { return false; };
+pub(super) fn direct_peer_scope_in(state: &Mutex<Global>, me: u64, peer: u64) -> Option<(u32, u64, u64)> {
+    let g = state.try_lock().ok()?;
+    // Both the policy and the exact existing scope are from this one guard.
     permits_session_peer(g.session.as_ref(), g.stats.session_epoch, me, peer)
+        .then(|| g.stats_scope()).flatten()
+}
+
+#[cfg(test)]
+fn permits_direct_peer_in(state: &Mutex<Global>, me: u64, peer: u64) -> bool {
+    direct_peer_scope_in(state, me, peer).is_some()
 }
 
 fn permits_session_peer(session: Option<&Session>, generation: u64, me: u64, peer: u64) -> bool {
@@ -144,6 +151,27 @@ mod tests {
         }
         assert!(!permits_direct_peer_in(&state, ME, PEER));
         assert!(!permits_direct_peer_in(&state, OTHER, ME));
+    }
+
+    #[test]
+    fn w50_network_privacy_direct_scope_distinguishes_same_owner_relaunch_and_policy_revocation() {
+        let state = Mutex::new(fixture(2, vec![friend(PEER, 3, 1)]));
+        let old = direct_peer_scope_in(&state, ME, PEER).unwrap();
+        assert_eq!(old, (480, ME, 5));
+        {
+            let mut g = state.lock().unwrap();
+            g.session = fixture(2, vec![friend(PEER, 3, 1)]).session;
+            g.stats.session_epoch = 6;
+        }
+        let current = direct_peer_scope_in(&state, ME, PEER).unwrap();
+        assert_eq!(current, (480, ME, 6));
+        assert_ne!(old, current);
+        {
+            let mut g = state.lock().unwrap();
+            g.session.as_mut().unwrap().steam_networking_share_ip = 1;
+        }
+        assert_eq!(direct_peer_scope_in(&state, ME, PEER), None);
+        assert!(!permits_direct_peer_in(&state, ME, PEER));
     }
 
     #[test]
