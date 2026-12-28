@@ -101,6 +101,15 @@ enum PendingChange {
     Keep,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DependencyCoverage {
+    #[default]
+    Unchecked,
+    Complete,
+    Empty,
+    Incomplete,
+}
+
 #[derive(Default)]
 struct Record {
     app: AppId,
@@ -108,6 +117,7 @@ struct Record {
     description: String,
     size: u64,
     related: Vec<(u64, String)>,
+    dependencies: DependencyCoverage,
     // A missing time_subscribed is not proof of an unsubscribe.
     detail_subscribed: bool,
     detail_cached: bool,
@@ -889,7 +899,7 @@ impl History {
     }
 
     fn catalog_entry(&self, app: AppId, id: u64) -> Option<&WorkshopEntry> {
-        if self.catalog_app != app || id == 0 {
+        if self.catalog_app != app || id == 0 || self.blocked.contains_key(&(app, id)) {
             return None;
         }
         self.sub_items
@@ -902,7 +912,8 @@ impl History {
         if let Some(sub) = self.detail(app, id).and_then(Record::subscription) {
             return Some(sub);
         }
-        if self.catalog_app == app && self.sub_items.iter().any(|e| e.id == id) {
+        if self.catalog_app == app && !self.blocked.contains_key(&(app, id))
+            && self.sub_items.iter().any(|e| e.id == id) {
             return Some(true);
         }
         None
@@ -935,6 +946,10 @@ impl History {
 
     fn hide(&mut self, app: AppId, file: u64) {
         self.blocked.insert((app, file), ());
+        if self.catalog_app == app {
+            self.browse_items.retain(|row| row.id != file);
+            self.sub_items.retain(|row| row.id != file);
+        }
         self.items.retain(|id, row| *id != file || (row.app != 0 && row.app != app));
         // Remove the actual cached text. A later eviction from the bounded
         // visibility cache must not unmask an old parent's title.
@@ -1062,17 +1077,57 @@ impl History {
         };
         // A duplicate flagged later in this response must hide every copy,
         // even if the bounded visibility cache evicts the first one.
-        let hidden: BTreeSet<_> = item.required.iter().filter(same_app)
+        let mut hidden: BTreeSet<_> = item.required.iter().filter(same_app)
             .filter(|c| c.mature || c.spoiler).map(|c| c.id).collect();
-        for &id in &hidden { self.hide(e.app_id, id); }
+        if let Some(coverage) = &item.workshop_dependencies {
+            hidden.extend(coverage.hidden.iter().copied().filter(|&id| id != 0 && id != file_id));
+        }
+        for &id in &hidden { self.hide(app, id); }
+        let visible = |id| id != 0 && id != file_id && !hidden.contains(&id)
+            && !self.blocked.contains_key(&(app, id))
+            && !self.items.get(&id).is_some_and(|r| r.app != 0 && r.app != app);
         let mut related = Vec::<(u64, String)>::new();
         for child in item.required.iter().filter(same_app) {
-            if hidden.contains(&child.id) || self.blocked.contains_key(&(e.app_id, child.id))
-                || self.items.get(&child.id).is_some_and(|r| r.app != 0 && r.app != e.app_id) { continue; }
+            if !visible(child.id) { continue; }
             if let Some((_, name)) = related.iter_mut().find(|(id, _)| *id == child.id) {
                 if name.is_empty() { *name = title(&child.title); }
             } else if related.len() < client::workshop::MAX_DEPENDENCY_ITEMS {
                 related.push((child.id, title(&child.title)));
+            }
+        }
+        // The exact active reply is applied only after owner, account epoch,
+        // language, app, parent and attempt checks. Never source a fallback
+        // relation from another parent's cached row or the catalog.
+        let previous = self.items.get(&file_id)
+            .filter(|row| row.app == app && row.detail_cached)
+            .map_or(&[][..], |row| row.related.as_slice());
+        let dependencies = if let Some(coverage) = &item.workshop_dependencies {
+            let mut merged = Vec::new();
+            let mut seen = BTreeSet::new();
+            for id in coverage.order.iter().copied().take(client::workshop::MAX_DEPENDENCY_ITEMS) {
+                if !visible(id) || !seen.insert(id) { continue; }
+                if let Some((_, name)) = related.iter().find(|(child, _)| *child == id) {
+                    merged.push((id, name.clone()));
+                } else if coverage.unresolved.contains(&id)
+                    && let Some((_, name)) = previous.iter().find(|(child, _)| *child == id)
+                {
+                    merged.push((id, name.clone()));
+                }
+            }
+            related = merged;
+            if coverage.incomplete {
+                DependencyCoverage::Incomplete
+            } else if coverage.order.is_empty() && coverage.hidden.is_empty() {
+                DependencyCoverage::Empty
+            } else {
+                DependencyCoverage::Complete
+            }
+        } else {
+            DependencyCoverage::Unchecked
+        };
+        for (cid, name) in &mut related {
+            if name.is_empty() && let Some((_, prev)) = previous.iter().find(|(id, _)| *id == *cid) {
+                *name = prev.clone();
             }
         }
         let row = self.items.get_or_default(file_id);
@@ -1090,12 +1145,8 @@ impl History {
         }
         row.detail_cached = true;
         row.detail_subscribed = item.subscribed;
-        for (cid, name) in &mut related {
-            if name.is_empty() && let Some((_, prev)) = row.related.iter().find(|(id, _)| *id == *cid) {
-                *name = prev.clone();
-            }
-        }
         row.related = related;
+        row.dependencies = dependencies;
         Ok(())
     }
 
@@ -1172,10 +1223,14 @@ impl History {
             Event::WorkshopResults { request_id, total, items } if *request_id != 0 => {
                 if self.browse_receipt.finish(*request_id, true) {
                     self.browse_total = *total;
-                    self.browse_items = items.clone();
+                    self.browse_items = items.iter()
+                        .filter(|row| !self.blocked.contains_key(&(self.catalog_app, row.id)))
+                        .cloned().collect();
                 } else if self.sub_receipt.finish(*request_id, true) {
                     self.sub_total = *total;
-                    self.sub_items = items.clone();
+                    self.sub_items = items.iter()
+                        .filter(|row| !self.blocked.contains_key(&(self.catalog_app, row.id)))
+                        .cloned().collect();
                 }
             }
             Event::WorkshopQueryFailed { request_id, .. } => {
@@ -1929,9 +1984,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         toolbar.push((
             refresh_id,
             Some(icons::REFRESH),
-            if detail_visit.and_then(|v| bp.workshop.detail_failure(v))
-                .is_some_and(|reason| reason != WorkshopItemFailure::Hidden)
-            { t!("Retry") } else { t!("Refresh") },
+            if detail_visit.is_some_and(|visit| {
+                bp.workshop.detail_failure(visit).map_or_else(
+                    || bp.workshop.detail(visit.app, visit.item)
+                        .is_some_and(|row| row.dependencies == DependencyCoverage::Incomplete),
+                    |reason| reason != WorkshopItemFailure::Hidden,
+                )
+            }) { t!("Retry") } else { t!("Refresh") },
             if online || selected.is_some() { paint::Kind::Secondary } else { paint::Kind::Muted },
             QaAction::Refresh,
         ));
@@ -2000,19 +2059,29 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 f.app.client.send(Command::Hub(hub::Request::WorkshopItem { ticket }));
             }
             let previous_failure = bp.workshop.detail_failure(visit);
+            let previous_coverage = bp.workshop.detail(visit.app, visit.item).map(|row| row.dependencies);
             if let Some(remaining) = bp.workshop.poll_detail_read(visit, now) {
                 ui.ctx().request_repaint_after(remaining);
             }
             read_failure = bp.workshop.detail_failure(visit).or_else(|| {
                 bp.workshop.blocked.contains_key(&(visit.app, visit.item)).then_some(WorkshopItemFailure::Hidden)
             });
-            if bp.workshop.detail_failure(visit) != previous_failure {
+            if bp.workshop.detail_failure(visit) != previous_failure
+                || bp.workshop.detail(visit.app, visit.item).map(|row| row.dependencies) != previous_coverage
+            {
                 // Update the toolbar label after its current frame already rendered.
                 ui.ctx().request_repaint();
             }
             if let Some(reason) = read_failure {
                 caption(ui, f, &mut y, detail_failure_label(reason));
             }
+        }
+
+        if bp.workshop.blocked.contains_key(&(app, id)) {
+            if read_failure != Some(WorkshopItemFailure::Hidden) {
+                caption(ui, f, &mut y, detail_failure_label(WorkshopItemFailure::Hidden));
+            }
+            return y - top + 24.0 * s;
         }
 
         let dependency = bp
@@ -2138,14 +2207,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             if let Some(ok) = download {
                 caption(ui, f, &mut y, if ok { t!("Last download succeeded") } else { t!("Last download failed") });
             }
+            let dependencies_incomplete = item.dependencies == DependencyCoverage::Incomplete;
+            if dependencies_incomplete {
+                caption(ui, f, &mut y, t!("Some required items could not be verified."));
+            } else if item.dependencies == DependencyCoverage::Empty {
+                caption(ui, f, &mut y, t!("No required items."));
+            }
             if !related.is_empty() {
-                if missing_deps > 0 || unconfirmed > 0 {
-                    caption(
-                        ui,
-                        f,
-                        &mut y,
-                        &t!("Required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed),
-                    );
+                if dependencies_incomplete || missing_deps > 0 || unconfirmed > 0 {
+                    let summary = if dependencies_incomplete {
+                        t!("Known required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed)
+                    } else {
+                        t!("Required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed)
+                    };
+                    caption(ui, f, &mut y, &summary);
                     // Keep every bounded dependency ID accessible, without
                     // feeding an entire long list into one three-line caption.
                     let missing: Vec<_> = missing_ids.iter().map(u64::to_string).collect();
@@ -3051,6 +3126,79 @@ mod tests {
         h.set_language(visit.language);
         h.observe_detail_epoch(visit.owner, visit.launch_epoch);
         h
+    }
+
+    fn w34_apply_signed_dependencies(
+        h: &mut History, visit: DetailVisit, required: Vec<FileEntry>, coverage: hub::WorkshopDependencies,
+        now: Instant,
+    ) {
+        // Retry retires the exact attempt without clearing same-generation evidence.
+        h.detail_read = None;
+        let ticket = h.start_detail_read(visit, now).unwrap();
+        let parent = Item {
+            entry: file(visit.item, visit.app), subscribed: true, required,
+            workshop_dependencies: Some(coverage), ..Default::default()
+        };
+        h.queue_detail_reply(&ticket, &Ok(parent), now);
+        assert!(h.poll_detail_read(visit, now).is_none());
+        assert!(matches!(h.detail_read.as_ref().map(|read| &read.state), Some(DetailReadState::Ready)));
+        assert_eq!(h.detail_failure(visit), None);
+    }
+
+    #[test]
+    fn w34_workshop_partial_child_read_keeps_parent_ready_and_same_parent_evidence() {
+        let visit = DetailVisit { parent: None, ..detail_visit(7) };
+        let now = Instant::now();
+        let mut h = detail_history(visit);
+        let complete = |order| hub::WorkshopDependencies { order, ..Default::default() };
+        let partial = |order, unresolved| hub::WorkshopDependencies {
+            order, unresolved, incomplete: true, ..Default::default()
+        };
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(8, 11)], complete(vec![8]), now);
+        let ids = |h: &History, app, parent| h.visible_dependencies(app, parent).map(|(id, _)| id).collect::<Vec<_>>();
+
+        // Empty/error from child lookup with two declared IDs has no new
+        // authority. The provider fixture tests both replies separately.
+        for _ in 0..2 {
+            w34_apply_signed_dependencies(&mut h, visit, vec![], partial(vec![8, 9], vec![8, 9]), now);
+            assert_eq!(ids(&h, 11, 7), [8]);
+            assert_eq!(h.detail(11, 7).unwrap().dependencies, DependencyCoverage::Incomplete);
+            assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(true));
+        }
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(9, 11)], partial(vec![8, 9], vec![8]), now);
+        assert_eq!(ids(&h, 11, 7), [8, 9]);
+
+        let other_parent = DetailVisit { item: 6, ..visit };
+        w34_apply_signed_dependencies(&mut h, other_parent, vec![], partial(vec![8, 9], vec![8, 9]), now);
+        assert!(ids(&h, 11, 6).is_empty());
+        let other_app = DetailVisit { app: 12, item: 16, ..visit };
+        w34_apply_signed_dependencies(&mut h, other_app, vec![], partial(vec![8, 9], vec![8, 9]), now);
+        assert!(ids(&h, 12, 16).is_empty());
+
+        h.catalog_app = 11;
+        let cached = WorkshopEntry { id: 8, title: "old title".into(), ..Default::default() };
+        h.browse_items.push(cached.clone());
+        h.sub_items.push(cached);
+        let redacted = hub::WorkshopDependencies { hidden: vec![8], ..partial(vec![8, 9], vec![8, 9]) };
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(8, 11)], redacted, now);
+        assert_eq!(ids(&h, 11, 7), [9]);
+        assert!(h.catalog_entry(11, 8).is_none() && h.browse_items.is_empty() && h.sub_items.is_empty());
+        w34_apply_signed_dependencies(&mut h, visit, vec![], partial(vec![8, 9], vec![8, 9]), now);
+        assert_eq!(ids(&h, 11, 7), [9]);
+        w34_apply_signed_dependencies(&mut h, visit, vec![], complete(vec![]), now);
+        assert!(ids(&h, 11, 7).is_empty());
+        assert_eq!(h.detail(11, 7).unwrap().dependencies, DependencyCoverage::Empty);
+
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(9, 11)], complete(vec![9]), now);
+        h.observe_detail_epoch(visit.owner, visit.launch_epoch + 1);
+        let next_epoch = DetailVisit { launch_epoch: visit.launch_epoch + 1, ..visit };
+        w34_apply_signed_dependencies(&mut h, next_epoch, vec![], partial(vec![9], vec![9]), now);
+        assert!(ids(&h, 11, 7).is_empty());
+        h.bind(42);
+        h.observe_detail_epoch(42, 1);
+        let next_owner = DetailVisit { owner: 42, launch_epoch: 1, ..visit };
+        w34_apply_signed_dependencies(&mut h, next_owner, vec![], partial(vec![9], vec![9]), now);
+        assert!(ids(&h, 11, 7).is_empty());
     }
 
     #[test]
