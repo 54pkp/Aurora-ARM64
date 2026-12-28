@@ -1263,10 +1263,78 @@ struct ReadyTarget<T> {
     contact: Option<super::super::RecordingContactDown>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TargetListStamp {
+    displayed: Vec<PathBuf>,
+    scanned: Vec<PathBuf>,
+}
 struct TargetReadiness<T = Selection> {
     copy: ReviewedCopy,
     visit: Visit,
+    list: TargetListStamp,
     ready: Vec<ReadyTarget<T>>,
+}
+fn readiness_for_list<'a, T>(old: Option<&'a TargetReadiness<T>>,
+    list: &TargetListStamp) -> Option<&'a TargetReadiness<T>> {
+    old.filter(|old| &old.list == list)
+}
+
+// Keep the original single-row style when it fits. A long, disambiguated
+// destination and its actual short reason need separate measured lines;
+// using a taller hit rectangle alone would still elide both in zoo_action_row.
+fn move_row_needs_stack(width: f32, s: f32, label_width: f32, status_width: f32) -> bool {
+    use super::super::steam_ui::modals::zoo;
+    let inner = (width - 2.0 * zoo::CONTEXT_MENU_PAD_CSS * s).max(1.0);
+    let gap = if status_width > 0.0 { 12.0*s } else { 0.0 };
+    status_width > inner * 0.42 || label_width + status_width + 28.0*s + gap > inner
+}
+fn move_row_galley(p: &egui::Painter, text: &str, font: egui::FontId,
+    width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font,
+        egui::Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_move_target_row(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, id: Id,
+    left: f32, y: f32, width: f32, min_h: f32, label: &str, status: &str)
+    -> (super::super::focus::Hit, Rect)
+{
+    use super::super::steam_skin::SpPalette;
+    use super::super::steam_ui::modals::zoo;
+    let s = f.s;
+    let label_font = w::font_medium(16.0*s);
+    let status_font = w::font(15.0*s);
+    let painter = ui.painter();
+    let label_width = painter.layout_no_wrap(label.to_owned(), label_font.clone(),
+        egui::Color32::PLACEHOLDER).size().x;
+    let status_width = painter.layout_no_wrap(status.to_owned(), status_font.clone(),
+        egui::Color32::PLACEHOLDER).size().x;
+    if !f.is_steam_skin() || !move_row_needs_stack(width, s, label_width, status_width) {
+        let rect = Rect::from_min_size(pos2(left,y),vec2(width,min_h));
+        return (super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
+            label, status, false, false), rect);
+    }
+    let text_left = zoo::CONTEXT_MENU_PAD_CSS*s + 28.0*s;
+    let text_width = (width - text_left - zoo::CONTEXT_MENU_PAD_CSS*s).max(1.0);
+    let title = move_row_galley(painter, label, label_font, text_width);
+    let reason = move_row_galley(painter, status, status_font, text_width);
+    let pad_y = 8.0*s;
+    let gap = 4.0*s;
+    let content_h = title.size().y + gap + reason.size().y;
+    let rect = Rect::from_min_size(pos2(left,y),vec2(width,min_h.max(content_h+2.0*pad_y)));
+    // Same stable ID, original Steam card/icon/focus inversion, one hit
+    // covers the *whole* measured row, never a second overlapping control.
+    let hit = super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
+        "", "", false, false);
+    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(f.view).intersect(rect));
+    let ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+    let sub = if hit.focused { SpPalette::FOCUS_INK } else { zoo::CONTEXT_MENU_IDLE_INK };
+    let top = rect.top() + (rect.height() - content_h)*0.5;
+    let reason_y = top + title.size().y + gap;
+    paint::line_galley(&p,pos2(rect.left()+text_left,top),egui::Align2::LEFT_TOP,label,title,ink);
+    paint::line_galley(&p,pos2(rect.left()+text_left,reason_y),egui::Align2::LEFT_TOP,status,reason,sub);
+    (hit, rect)
 }
 
 fn ready_key(ctx: &egui::Context) -> Id {
@@ -1396,10 +1464,9 @@ fn missing_source_row(
     let labels = move_drive_labels(paths.iter().map(PathBuf::as_path));
     let (h, gap) = move_row_metrics(f.is_steam_skin(), s);
     for (path, caption) in paths.iter().zip(labels) {
-        let rect = Rect::from_min_size(pos2(left, *y), vec2(width, h));
-        let _ = super::steam_or_aurora_row(bp, ui, f, Id::unique(("bp-manage-move", game, path)),
-            rect, icons::DRIVES, &t!("Move to {path}", path = caption),
-            t!("Original game library unavailable"), false, false);
+        let (_, rect) = draw_move_target_row(bp, ui, f, Id::unique(("bp-manage-move", game, path)),
+            left, *y, width, h, &t!("Move to {path}", path = caption),
+            t!("Original game library unavailable"));
         *y = rect.bottom() + gap;
     }
     // Readiness from before removal cannot authorize a row after remount.
@@ -2085,8 +2152,19 @@ pub(super) fn show(
     let mut focused_note: Option<String> = None;
     let scope = TargetScope::new(bp, f, id, &g.library);
     let targets = move_targets(ui.ctx(), &scope, f, None);
+    let current_list = TargetListStamp { displayed: targets.clone(),
+        scanned: f.app.local.libraries.iter().cloned().collect() };
     let ready_id = ready_key(ui.ctx());
-    let old_ready = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<TargetReadiness>>(ready_id));
+    let previous_ready = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<TargetReadiness>>(ready_id));
+    // Keep retained/missing drive rows truthful, but no old contact or
+    // readiness survives a changed visible or actually scanned list.
+    let old_ready = readiness_for_list(previous_ready.as_deref(), &current_list);
+    let list_changed = previous_ready.is_some() && old_ready.is_none();
+    if list_changed {
+        bp.focus.take_press();
+        bp.focus.pause_frame();
+        ui.ctx().request_repaint();
+    }
     let failure_key = move_failure_key(ui.ctx());
     let failure = ui.ctx().data(|d| d.get_temp::<MoveFailure>(failure_key))
         .filter(|notice| notice.wake == visit.wake);
@@ -2163,20 +2241,9 @@ pub(super) fn show(
             bp.focus.by_pointer = false;
             bp.focus.pause_frame();
         }
-        let row_rect = Rect::from_min_size(pos2(left, *y), vec2(width, move_h));
-        let hit = super::steam_or_aurora_row(
-            bp,
-            ui,
-            f,
-            action_row,
-            row_rect,
-            icons::DRIVES,
-            &t!("Move to {path}", path = caption),
-            &status,
-            false,
-            false,
-        );
-        *y += move_h + move_gap;
+        let (hit, row_rect) = draw_move_target_row(bp, ui, f, action_row,
+            left, *y, width, move_h, &t!("Move to {path}", path = caption), &status);
+        *y = row_rect.bottom() + move_gap;
         if hit.focused {
             focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
         }
@@ -2195,8 +2262,11 @@ pub(super) fn show(
         }
         // A clipped row can hold controller focus for scroll reveal. It can't
         // open a review until this exact copy/mount has been fully shown.
-        let visible = hit.response.is_some() && ui.clip_rect().intersect(f.view).contains_rect(row_rect);
-        let input_allowed = !had_review && next.is_none() && bp.manage.review.is_none()
+        let row_clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+        let visible = row_rect.is_finite() && row_rect.is_positive() && row_clip.is_finite()
+            && row_clip.contains_rect(row_rect) && hit.response.as_ref().is_some_and(|r|
+                r.enabled() && r.rect == row_rect && r.interact_rect == row_rect);
+        let input_allowed = !list_changed && !had_review && next.is_none() && bp.manage.review.is_none()
             && interactable && !ui.ctx().will_discard() && authenticated_move(f);
         let activated = target_interaction(hit.activated, visible, bp.focus.moved,
             ui.ctx().current_pass_index(), input_allowed);
@@ -2255,7 +2325,7 @@ pub(super) fn show(
     // volatile interaction evidence, not an authorization or worker receipt.
     if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
         ui.ctx().data_mut(|d| d.insert_temp(ready_id, std::sync::Arc::new(TargetReadiness {
-            copy, visit, ready,
+            copy, visit, list: current_list, ready,
         })));
     }
     if missing_destination {
@@ -2377,6 +2447,34 @@ fn ui_w09_move_missing_unselected_and_configured_paths_remain_stable() {
 
 #[cfg(test)]
 #[test]
+fn w44_move_long_destination_and_reason_measure_without_second_hit() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let p = ui.painter();
+        for scale in [1.0, 1.5] {
+            let width = 300.0;
+            let label = "Move to ExtremelyLongStorageVolumeNameWithoutWhitespace1234567890";
+            let status = "Not enough disk space on the destination";
+            let font = egui::FontId::proportional(16.0*scale);
+            let reason_font = egui::FontId::proportional(15.0*scale);
+            let label_w = p.layout_no_wrap(label.into(),font.clone(),egui::Color32::WHITE).size().x;
+            let status_w = p.layout_no_wrap(status.into(),reason_font.clone(),egui::Color32::WHITE).size().x;
+            assert!(move_row_needs_stack(width,scale,label_w,status_w));
+            assert!(!move_row_needs_stack(800.0,scale,90.0,80.0));
+            let text_width = width - (2.0*super::super::steam_ui::modals::zoo::CONTEXT_MENU_PAD_CSS+28.0)*scale;
+            let title = move_row_galley(p,label,font,text_width);
+            let reason = move_row_galley(p,status,reason_font,text_width);
+            assert!(title.rows.len() > 1);
+            assert!(title.size().x <= text_width+1.0 && reason.size().x <= text_width+1.0);
+            let content_h = title.size().y + 4.0*scale + reason.size().y + 16.0*scale;
+            let min_h = move_row_metrics(true,scale).0;
+            assert!(content_h > min_h);
+        }
+    });
+    out.textures_delta.clear();
+}
+#[cfg(test)]
+#[test]
 fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
     let card = Path::new("card");
     let copy = w39_example_copy();
@@ -2389,11 +2487,21 @@ fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
     };
     let (down, _) = super::super::recording_contact_edges(&[pointer(true)], rect, None, true);
     assert!(down.is_some());
-    let old = TargetReadiness { copy: copy.clone(), visit: before, ready: vec![
+    let list = TargetListStamp { displayed: vec![card.to_owned()], scanned: vec![card.to_owned()] };
+    let old = TargetReadiness { copy: copy.clone(), visit: before, list: list.clone(), ready: vec![
         ReadyTarget { destination: card.to_owned(), selection: 41u8, rect, fully_visible: true, contact: down },
     ] };
-    let same = continuous_target(Some(&old), &copy, after, card, &41);
+    let same = continuous_target(readiness_for_list(Some(&old), &list), &copy, after, card, &41);
     assert!(same.is_some());
+    let missing = TargetListStamp { scanned: vec![], ..list.clone() };
+    assert!(continuous_target(readiness_for_list(Some(&old), &missing), &copy, after, card, &41).is_none());
+    let added = TargetListStamp { displayed: vec![card.to_owned(), PathBuf::from("new")], ..list.clone() };
+    assert!(continuous_target(readiness_for_list(Some(&old), &added), &copy, after, card, &41).is_none());
+    let reordered = TargetListStamp { displayed: vec![PathBuf::from("new"), card.to_owned()], ..added.clone() };
+    let with_added = TargetReadiness { copy: copy.clone(), visit: before, list: added, ready: vec![
+        ReadyTarget { destination: card.to_owned(), selection: 41u8, rect, fully_visible: true, contact: down },
+    ] };
+    assert!(readiness_for_list(Some(&with_added), &reordered).is_none());
     let release = |prior: Option<&ReadyTarget<u8>>| super::super::recording_contact_edges(
         &[pointer(false)], rect, prior.and_then(|target| target.contact), prior.is_some()
     ).1;
