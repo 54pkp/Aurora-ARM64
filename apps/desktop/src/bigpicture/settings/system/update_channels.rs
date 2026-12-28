@@ -14,6 +14,7 @@ use providers::NativePort;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_MAX_AGE: Duration = Duration::from_secs(300);
 const PREVIEW_MAX_AGE: Duration = Duration::from_secs(30);
+const NOTICE_MAX_AGE: Duration = Duration::from_secs(8);
 const OS_ROW: &str = "sys-os-update-channel";
 const CLIENT_ROW: &str = "sys-client-update-channel";
 
@@ -46,7 +47,11 @@ impl Target {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Os => t!("System update channel"),
+            Self::Os => steam_system_text(
+                "Armada system update channel", "Canal de mise à jour du système Armada",
+                "Canal de actualización del sistema Armada", "Канал обновлений системы Armada",
+                "Armada 系统更新通道",
+            ),
             Self::Client => t!("Aurora client update channel"),
         }
     }
@@ -97,6 +102,10 @@ impl ManagedStatus {
 
     fn live(&self, now: Instant) -> bool { now < self.expires }
 
+    fn same_catalog(&self, previous: &Self) -> bool {
+        self.peer == previous.peer && self.revision == previous.revision && self.same_facts(previous)
+    }
+
     fn valid_receipt(&self, target: Target, peer: &managed::Peer, issued: Instant, now: Instant) -> bool {
         self.belongs_to(target) && &self.peer == peer && now >= issued
             && self.live(now) && issued.checked_add(CACHE_MAX_AGE).is_some_and(|limit| self.expires <= limit)
@@ -132,7 +141,7 @@ impl ManagedStatus {
     }
 
     fn candidate(&self, now: Instant) -> Option<&str> {
-        if !self.live(now) { return None; }
+        self.current(now)?; // a candidate must still have a current channel
         self.candidate.read(now).and_then(Option::as_deref).filter(|value| valid_version(value))
     }
 
@@ -209,6 +218,47 @@ enum Resolution {
     ReadBack,
 }
 
+#[derive(Clone)]
+struct ResolutionNotice {
+    target: Target,
+    channel: Channel,
+    switching_channel: bool,
+    kind: Resolution,
+    at: Instant,
+}
+
+impl ResolutionNotice {
+    fn from_preview(preview: &Preview, kind: Resolution, at: Instant) -> Self {
+        Self {
+            target: preview.target,
+            channel: preview.snapshot.current.value.unwrap_or_default(),
+            switching_channel: matches!(&preview.proposed, Operation::Switch(_)),
+            kind,
+            at,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PresentedCatalog {
+    epoch: u64,
+    snapshot: Option<ManagedStatus>,
+}
+
+impl PresentedCatalog {
+    fn observe(&mut self, status: Option<&ManagedStatus>) {
+        let unchanged = match (self.snapshot.as_ref(), status) {
+            (Some(before), Some(after)) => after.same_catalog(before),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.snapshot = status.cloned();
+        }
+    }
+}
+
 type CacheResult = Result<CachedComparison, CheckFailure>;
 
 struct CacheRequest {
@@ -225,7 +275,8 @@ struct UpdateState {
     native: NativePort,
     preview: Option<Preview>,
     next_request: u64,
-    resolution: Option<Resolution>,
+    resolution: Option<ResolutionNotice>,
+    catalogs: [PresentedCatalog; 2],
     cache: Option<(Instant, CacheResult)>,
     pending: Option<CacheRequest>,
     last_cache_request: u64,
@@ -237,15 +288,40 @@ impl UpdateState {
         self.managed.status(target)
     }
 
+    fn lookup(&self, target: Target) -> Lookup {
+        if self.native.discovery_pending(target) { Lookup::Checking } else { self.managed.lookup(target) }
+    }
+
+    fn catalog_epoch(&self, target: Target) -> u64 { self.catalogs[target.index()].epoch }
+
+    fn sync_catalogs(&mut self) {
+        for target in [Target::Os, Target::Client] {
+            self.catalogs[target.index()].observe(self.managed.status(target));
+        }
+    }
+
     fn refresh_managed(&mut self, now: Instant) {
         self.managed.drive_native(&mut self.native, now);
+        self.sync_catalogs();
         self.poll(now); // revoke superseded reviews before drawing or accepting actions
     }
 
-    fn suspend_managed(&mut self) { self.managed.suspend_native(&mut self.native); }
+    fn suspend_managed(&mut self) {
+        self.preview = None;
+        self.resolution = None;
+        self.pending = None;
+        self.cache = None;
+        self.managed.suspend_native(&mut self.native);
+        self.sync_catalogs();
+    }
 
-    fn retry_managed(&mut self, target: Target, now: Instant) {
-        self.managed.retry_native(&mut self.native, target, now);
+    fn recheck_managed(&mut self, target: Target, now: Instant) {
+        if !self.managed.can_recheck(&self.native, target) { return; }
+        if self.resolution.as_ref().is_some_and(|notice| notice.target == target) {
+            self.resolution = None;
+        }
+        self.managed.recheck_native(&mut self.native, target, now);
+        self.sync_catalogs();
         self.poll(now);
     }
 
@@ -262,9 +338,13 @@ impl UpdateState {
     }
 
     fn poll(&mut self, now: Instant) {
-        if self.preview.as_ref().is_some_and(|p| !p.still_valid(self.status(p.target), now)) {
-            self.preview = None;
-            self.resolution = Some(Resolution::Invalidated);
+        if self.resolution.as_ref().is_some_and(|note| !fresh(now, note.at, NOTICE_MAX_AGE)) {
+            self.resolution = None;
+        }
+        if self.preview.as_ref().is_some_and(|p| !p.still_valid(self.status(p.target), now))
+            && let Some(preview) = self.preview.take()
+        {
+            self.resolution = Some(ResolutionNotice::from_preview(&preview, Resolution::Invalidated, now));
         }
         let Some(pending) = &self.pending else { return };
         let result = if !fresh(now, pending.started, TIMEOUT) {
@@ -292,11 +372,12 @@ impl UpdateState {
         let Some(preview) = self.preview.take() else { return };
         // Consume first; only the review's same owner, revision and facts can
         // proceed. Only the provider's real readback could mark success.
-        self.resolution = Some(if preview.still_valid(self.status(preview.target), now) {
+        let kind = if preview.still_valid(self.status(preview.target), now) {
             submit(&preview)
         } else {
             Resolution::Invalidated
-        });
+        };
+        self.resolution = Some(ResolutionNotice::from_preview(&preview, kind, now));
     }
 
     fn cancel(&mut self, request: u64) {
@@ -347,7 +428,8 @@ fn lock(state: &Shared) -> std::sync::MutexGuard<'_, UpdateState> {
 }
 
 fn can_act(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
-    !f.app.demo && !bp.in_game() && bp.settings.section == SYSTEM
+    !f.app.demo && !f.app.exiting && !bp.in_game() && bp.settings.section == SYSTEM
+        && ctx.viewport_id() == egui::ViewportId::ROOT
         && listed_dropdown_root(bp) && crate::bigpicture::handoff::focused(ctx)
 }
 
@@ -406,19 +488,21 @@ fn lookup_note(lookup: Lookup) -> &'static str {
     }
 }
 
-fn channel_row(shared: &Shared, target: Target, status: Option<ManagedStatus>, lookup: Lookup, now: Instant) -> Row {
+fn channel_row(
+    shared: &Shared, target: Target, epoch: u64, status: Option<ManagedStatus>, lookup: Lookup, now: Instant,
+) -> Row {
     let current = status.as_ref().and_then(|s| s.current(now)).unwrap_or_default();
     let choices = status.as_ref().map(|s| s.allowed_choices(now)).unwrap_or_default();
     let selected = choices.iter().position(|value| *value == current);
     let locked = current == Channel::Unknown || choices.is_empty();
     let note = match &status {
+        _ if lookup == Lookup::Checking => lookup_note(lookup),
         None => lookup_note(lookup),
         Some(_) if locked => steam_system_text(
             "Channel status or choices unavailable", "État ou choix du canal indisponibles",
             "Estado u opciones del canal no disponibles", "Канал или список недоступен",
             "当前通道或选项不可用",
         ),
-        Some(_) if lookup == Lookup::Checking => lookup_note(lookup),
         Some(_) => "",
     };
     let value = channel_label(current).to_owned();
@@ -427,7 +511,9 @@ fn channel_row(shared: &Shared, target: Target, status: Option<ManagedStatus>, l
         // shared disabled combobox presentation is a separate owner boundary.
         step_act(|_, _, _, _| {})
     } else {
-        let entries = choices.iter().map(|channel| (format!("{channel:?}"), channel_label(*channel).to_owned())).collect::<Vec<_>>();
+        // The generic dropdown reuses a menu only for identical option keys.
+        // Unchanged names/order are not proof of the same catalog or peer.
+        let entries = choices.iter().map(|channel| (format!("{epoch}:{channel:?}"), channel_label(*channel).to_owned())).collect::<Vec<_>>();
         let state = shared.clone();
         keyed_menu_step(entries, selected, move |bp, f, ctx, change| {
             if !can_act(bp, f, ctx) { return; }
@@ -437,12 +523,31 @@ fn channel_row(shared: &Shared, target: Target, status: Option<ManagedStatus>, l
                 let mut model = lock(&state);
                 let now = Instant::now();
                 model.refresh_managed(now);
-                model.preview(target, &reviewed, Operation::Switch(channel), now);
+                if model.catalog_epoch(target) == epoch {
+                    model.preview(target, &reviewed, Operation::Switch(channel), now);
+                }
                 ctx.request_repaint();
             }
         })
     };
     choice(target.key(), target.label(), note, value, locked, locked, step)
+}
+
+fn steam_client_channel_row() -> Row {
+    // Neither the signed Aurora release feed nor the Armada system reader
+    // can speak for Steam. Keep a separate inactive choice row with a reason,
+    // rather than inventing a channel or executable options.
+    let label = steam_system_text(
+        "Steam client update channel", "Canal de mise à jour du client Steam",
+        "Canal de actualización del cliente de Steam", "Канал обновлений клиента Steam",
+        "Steam 客户端更新通道",
+    );
+    let reason = steam_system_text(
+        "No Steam client update reader connected", "Aucun lecteur de mises à jour Steam connecté",
+        "No hay lector de actualizaciones de Steam conectado", "Нет подключённого источника обновлений Steam",
+        "未接通 Steam 客户端更新读取端",
+    );
+    choice("sys-steam-update-channel", label, reason, t!("Unknown").into(), true, true, step_act(|_, _, _, _| {}))
 }
 
 fn cache_value(state: &UpdateState, now: Instant) -> String {
@@ -559,38 +664,42 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
         })
     });
     let now = Instant::now();
-    let (os, client, os_lookup, client_lookup, retry_os, retry_client, managed_wake, cache, running, seen_request, preview, resolution) = {
+    let (os, client, os_epoch, client_epoch, os_lookup, client_lookup,
+        retry_os, retry_client, managed_wake, cache, running, seen_request, preview, resolution) = {
         let mut value = lock(&state);
         let frame = ctx.cumulative_frame_nr();
-        let focused = crate::bigpicture::handoff::focused(ctx);
+        let focused = ctx.viewport_id() == egui::ViewportId::ROOT
+            && crate::bigpicture::handoff::focused(ctx);
         if value.last_frame.is_some_and(|previous| frame.saturating_sub(previous) > 1) || !focused {
-            value.preview = None;
-            value.pending = None;
             value.suspend_managed();
         }
         value.last_frame = Some(frame);
-        if focused {
-            value.refresh_managed(now);
-        } else {
-            value.suspend_managed();
-            value.poll(now);
-        }
+        if focused { value.refresh_managed(now); }
         (
             value.status(Target::Os).cloned(),
             value.status(Target::Client).cloned(),
-            value.managed.lookup(Target::Os),
-            value.managed.lookup(Target::Client),
-            value.managed.can_retry(Target::Os),
-            value.managed.can_retry(Target::Client),
-            value.managed.next_wake(now).into_iter().chain(value.native.next_wake(now)).min(),
+            value.catalog_epoch(Target::Os),
+            value.catalog_epoch(Target::Client),
+            value.lookup(Target::Os),
+            value.lookup(Target::Client),
+            value.managed.can_recheck(&value.native, Target::Os),
+            value.managed.can_recheck(&value.native, Target::Client),
+            if focused {
+                value.managed.next_wake(now).into_iter().chain(value.native.next_wake(now)).min()
+            } else { None },
             cache_value(&value, now),
             value.pending.as_ref().map(|pending| pending.id),
             value.last_cache_request,
             value.preview.clone(),
-            value.resolution,
+            value.resolution.clone(),
         )
     };
     if let Some(wake) = managed_wake { ctx.request_repaint_after(wake); }
+    if let Some(note) = &resolution
+        && let Some(left) = NOTICE_MAX_AGE.checked_sub(now.saturating_duration_since(note.at))
+    {
+        ctx.request_repaint_after(left);
+    }
     if running.is_some() || preview.is_some() {
         ctx.request_repaint_after(Duration::from_millis(200));
     } else {
@@ -608,24 +717,36 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
     }
     let mut out = vec![
         info(t!("Software Updates"), t!("Managed separately by the OS; Aurora never installs or reboots")),
-        channel_row(&state, Target::Os, os.clone(), os_lookup, now),
-        channel_row(&state, Target::Client, client.clone(), client_lookup, now),
+        channel_row(&state, Target::Os, os_epoch, os.clone(), os_lookup, now),
+        steam_client_channel_row(),
+        channel_row(&state, Target::Client, client_epoch, client.clone(), client_lookup, now),
     ];
-    for (target, retry) in [(Target::Os, retry_os), (Target::Client, retry_client)] {
+    for (target, epoch, lookup, retry) in [
+        (Target::Os, os_epoch, os_lookup, retry_os),
+        (Target::Client, client_epoch, client_lookup, retry_client),
+    ] {
         if !retry { continue; }
         let key = match target { Target::Os => "sys-os-update-read-retry", Target::Client => "sys-client-update-read-retry" };
         let state = state.clone();
-        let label = format!("{} · {}", target.label(), t!("Retry"));
+        let action = if lookup == Lookup::Ready {
+            steam_system_text(
+                "Recheck status", "Revérifier l’état", "Volver a comprobar el estado",
+                "Проверить состояние снова", "重新检查状态",
+            )
+        } else { t!("Retry") };
+        let label = format!("{} · {action}", target.label());
         out.push(action_row(key, icons::REFRESH, &label, act(move |bp, f, ctx| {
             if !can_act(bp, f, ctx) { return; }
             let mut model = lock(&state);
             let now = Instant::now();
             model.refresh_managed(now);
-            model.retry_managed(target, now);
+            if model.catalog_epoch(target) == epoch && model.lookup(target) == lookup {
+                model.recheck_managed(target, now);
+            }
             ctx.request_repaint();
         })));
     }
-    for (target, snapshot) in [(Target::Os, os), (Target::Client, client)] {
+    for (target, epoch, snapshot) in [(Target::Os, os_epoch, os), (Target::Client, client_epoch, client)] {
         if let Some(status) = snapshot.as_ref().filter(|value| value.live(now)) {
             if let Some(deployment) = &status.deployment {
                 out.push(info(&format!("{} · {}", target.label(), t!("Version")), deployment));
@@ -644,13 +765,16 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
             out.push(info(&format!("{} · {candidate}", target.label()), version.clone()));
             let preview = state.clone();
             let key = match target { Target::Os => "sys-os-review-release", Target::Client => "sys-client-review-release" };
-            out.push(action_row(key, icons::REFRESH, t!("Preview|update channel"),
+            let label = format!("{} · {}", target.label(), t!("Preview|update channel"));
+            out.push(action_row(key, icons::REFRESH, &label,
                 act(move |bp, f, ctx| {
                     if !can_act(bp, f, ctx) { return; }
                     let mut model = lock(&preview);
                     let now = Instant::now();
                     model.refresh_managed(now);
-                    model.preview(target, &reviewed, Operation::Apply(version), now);
+                    if model.catalog_epoch(target) == epoch {
+                        model.preview(target, &reviewed, Operation::Apply(version), now);
+                    }
                     ctx.request_repaint();
                 })));
         }
@@ -666,11 +790,19 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
     if let Some(preview) = preview {
         preview_rows(&mut out, &state, preview);
     }
-    if matches!(resolution, Some(Resolution::Invalidated | Resolution::Refused)) {
-        out.push(info(t!("Software Updates"), steam_system_text(
-            "Update not applied", "Mise à jour non appliquée", "Actualización no aplicada",
-            "Обновление не применено", "未应用更新",
-        )));
+    if let Some(note) = resolution.filter(|note| matches!(note.kind, Resolution::Invalidated | Resolution::Refused)) {
+        let status = if note.switching_channel {
+            steam_system_text(
+                "Channel not changed", "Canal inchangé", "No se cambió el canal",
+                "Канал не изменён", "未切换通道",
+            )
+        } else {
+            steam_system_text(
+                "Update not applied", "Mise à jour non appliquée", "Actualización no aplicada",
+                "Обновление не применено", "未应用更新",
+            )
+        };
+        out.push(info(&format!("{} · {}", note.target.label(), channel_label(note.channel)), status));
     }
     out
 }
@@ -716,6 +848,9 @@ mod tests {
         assert_eq!(changed.current(later), Some(Channel::Beta));
         assert_eq!(changed.candidate(later), Some("0.8.1-rc1"));
         assert!(changed.allowed_choices(later).is_empty());
+        let mut no_channel = changed.clone();
+        no_channel.current.seen = now;
+        assert_eq!(no_channel.candidate(later), None);
         model.managed.seed_fixture(Target::Os, changed.clone());
         model.preview(Target::Os, &changed, Operation::Switch(Channel::Preview), later);
         assert!(model.preview.is_none());
@@ -724,7 +859,7 @@ mod tests {
         let request = model.preview.as_ref().unwrap().request;
         model.managed.fixture_mut(Target::Os).unwrap().revision += 1;
         model.confirm(request, now, |_| panic!("stale request dispatched"));
-        assert_eq!(model.resolution, Some(Resolution::Invalidated));
+        assert_eq!(model.resolution.as_ref().map(|notice| notice.kind), Some(Resolution::Invalidated));
         assert!(model.preview.is_none());
     }
 
@@ -752,7 +887,7 @@ mod tests {
             assert_eq!(review.proposed, Operation::Switch(Channel::Preview));
             Resolution::ReadBack
         });
-        assert_eq!(model.resolution, Some(Resolution::ReadBack));
+        assert_eq!(model.resolution.as_ref().map(|notice| notice.kind), Some(Resolution::ReadBack));
         model.confirm(request, refreshed_again, |_| panic!("consumed review replayed"));
     }
 
@@ -784,7 +919,7 @@ mod tests {
         let request = model.preview.as_ref().unwrap().request;
         model.managed.seed_fixture(Target::Os, different);
         model.confirm(request, later, |_| panic!("superseded facts dispatched"));
-        assert_eq!(model.resolution, Some(Resolution::Invalidated));
+        assert_eq!(model.resolution.as_ref().map(|notice| notice.kind), Some(Resolution::Invalidated));
     }
 
     #[test]
@@ -809,7 +944,7 @@ mod tests {
         });
         model.confirm(request, now, |_| panic!("replayed"));
         assert_eq!((observed, attempts), (Channel::Preview, 1));
-        assert_eq!(model.resolution, Some(Resolution::ReadBack));
+        assert_eq!(model.resolution.as_ref().map(|notice| notice.kind), Some(Resolution::ReadBack));
         assert_eq!(model.status(Target::Client).unwrap().current.value, Some(Channel::Beta));
 
         model.preview(Target::Client, &client, Operation::Apply("0.8.1-rc1".into()), now);
@@ -819,7 +954,7 @@ mod tests {
             assert_eq!(preview.proposed, Operation::Apply("0.8.1-rc1".into()));
             Resolution::Refused
         });
-        assert_eq!(model.resolution, Some(Resolution::Refused));
+        assert_eq!(model.resolution.as_ref().map(|notice| notice.kind), Some(Resolution::Refused));
         assert!(model.preview.is_none());
         assert_eq!(model.status(Target::Client).unwrap(), &client);
     }
@@ -840,7 +975,7 @@ mod tests {
         model.confirm(first, now, |_| panic!("superseded confirmation dispatched"));
         assert_eq!(model.preview.as_ref().unwrap().request, second);
         model.confirm(second, now + PREVIEW_MAX_AGE, |_| panic!("expired review dispatched"));
-        assert_eq!(model.resolution, Some(Resolution::Invalidated));
+        assert_eq!(model.resolution.as_ref().map(|notice| notice.kind), Some(Resolution::Invalidated));
     }
 
     #[test]
@@ -860,11 +995,54 @@ mod tests {
     #[test]
     fn w13_update_channels_unavailable_control_keeps_shape_row_without_fake_entries() {
         let shared = Shared::default();
-        let row = channel_row(&shared, Target::Os, None, Lookup::NoOsAdapter, Instant::now());
+        let row = channel_row(&shared, Target::Os, 0, None, Lookup::NoOsAdapter, Instant::now());
         assert!(matches!(row, Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == OS_ROW && step.menu.is_none()));
-        let row = channel_row(&shared, Target::Client, None, Lookup::ManualArchive, Instant::now());
+        let row = channel_row(&shared, Target::Client, 0, None, Lookup::ManualArchive, Instant::now());
         assert!(matches!(row, Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == CLIENT_ROW && step.menu.is_none()));
+        assert!(matches!(steam_client_channel_row(), Row::Choice { key, at_start: true, at_end: true, step, .. }
+            if key == "sys-steam-update-channel" && step.menu.is_none()));
+    }
+
+    #[test]
+    fn w48_update_channel_menu_keeps_equivalent_reread_but_retires_replaced_catalog() {
+        let now = Instant::now();
+        let original = status(Target::Os, now);
+        let mut presented = PresentedCatalog::default();
+        presented.observe(Some(&original));
+        let epoch = presented.epoch;
+        let mut changed = original.clone();
+        changed.current.seen += Duration::from_secs(1);
+        presented.observe(Some(&changed));
+        assert_eq!(presented.epoch, epoch);
+        changed.revision += 1;
+        presented.observe(Some(&changed)); // same menu labels and selected option
+        assert_ne!(presented.epoch, epoch);
+        let replacement = presented.epoch;
+        presented.observe(None);
+        presented.observe(Some(&changed)); // recovery cannot revive the old menu
+        assert_ne!(presented.epoch, replacement);
+    }
+
+    #[test]
+    fn w48_update_notice_is_target_channel_scoped_and_retires_on_leave() {
+        let now = Instant::now();
+        let status = status(Target::Os, now);
+        let mut model = UpdateState::default();
+        model.managed.seed_fixture(Target::Os, status.clone());
+        model.preview(Target::Os, &status, Operation::Switch(Channel::Preview), now);
+        let request = model.preview.as_ref().unwrap().request;
+        model.confirm(request, now, |_| Resolution::Refused);
+        let note = model.resolution.as_ref().unwrap();
+        assert_eq!((note.target, note.channel), (Target::Os, Channel::Beta));
+        assert!(note.switching_channel);
+        model.poll(now + NOTICE_MAX_AGE);
+        assert!(model.resolution.is_none());
+        model.preview(Target::Os, &status, Operation::Switch(Channel::Preview), now);
+        let request = model.preview.as_ref().unwrap().request;
+        model.confirm(request, now, |_| Resolution::Refused);
+        model.suspend_managed();
+        assert!(model.resolution.is_none() && model.preview.is_none() && model.cache.is_none());
     }
 }
