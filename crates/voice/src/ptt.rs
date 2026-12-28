@@ -38,8 +38,26 @@ pub const KEYS: &[&str] = &[
 ];
 
 pub const PAD_KEYS: &[&str] = &["PadL3", "PadR3"];
+/// Legacy enumeration of saved root key names. Use `root_assignable` for
+/// active bindings and new settings; old names remain known for migration.
 pub fn root_keys() -> impl Iterator<Item = &'static str> {
     KEYS.iter().copied().filter(|key| !PAD_KEYS.contains(key))
+}
+
+/// Root navigation/editing wins over PTT for these canonical key names.
+pub fn root_reserved_key(key: &str) -> bool {
+    matches!(
+        key,
+        "Tab" | "Space" | "F1" | "F2" | "Escape" | "Home"
+            | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
+            | "Enter" | "PageUp" | "PageDown" | "Q" | "E" | "X" | "Y" | "M"
+            | "OpenBracket" | "CloseBracket" | "W" | "A" | "S" | "D"
+    )
+}
+
+/// The one policy for assigning keyboard/mouse PTT. PadL3/R3 never enter it.
+pub fn root_assignable(key: &str) -> bool {
+    known(key) && !PAD_KEYS.contains(&key) && !root_reserved_key(key)
 }
 
 /// Plain identity only; never a grant or a transport handle.
@@ -63,9 +81,13 @@ const UP: KeyState = KeyState { down: false, epoch: 0, pad_call:None };
 struct Held {
     keys: [KeyState; KEYS.len()],
     pad_generation: u64,
+    root_generation: u64,
+    root_binding: Option<&'static str>,
 }
 impl Held {
-    const fn new() -> Self { Self { keys: [UP; KEYS.len()], pad_generation: 1 } }
+    const fn new() -> Self {
+        Self { keys: [UP; KEYS.len()], pad_generation: 1, root_generation: 1, root_binding: None }
+    }
     fn set(&mut self, key: &str, down: bool) {
         if let Some(i) = KEYS.iter().position(|name| *name == key) {
             let v = &mut self.keys[i];
@@ -75,8 +97,52 @@ impl Held {
             }
         }
     }
+    // A UI-root scope change never invalidates the independent pad lease.
+    fn retire_root(&mut self) {
+        self.root_generation = self.root_generation.wrapping_add(1);
+        self.root_binding = None;
+        for (name, state) in KEYS.iter().zip(self.keys.iter_mut()) {
+            if !PAD_KEYS.contains(name) {
+                state.epoch = state.epoch.wrapping_add(1);
+                state.down = false;
+                state.pad_call = None;
+            }
+        }
+    }
+
+    fn replace_root_binding(&mut self, generation: u64, key: Option<&str>) -> Option<u64> {
+        if self.root_generation != generation {
+            return None;
+        }
+        let binding = match key {
+            Some(key) if root_assignable(key) => {
+                Some(KEYS.iter().copied().find(|candidate| *candidate == key)?)
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        self.retire_root();
+        self.root_binding = binding;
+        Some(self.root_generation)
+    }
+
+    fn publish_root(&mut self, generation: u64, key: &str, down: bool) -> bool {
+        if self.root_generation != generation || self.root_binding != Some(key) || !root_assignable(key) {
+            return false;
+        }
+        self.set(key, down);
+        true
+    }
+
+    fn retire_pad(&mut self) {
+        self.pad_generation = self.pad_generation.wrapping_add(1);
+        for key in PAD_KEYS { self.set(key, false); }
+    }
+
     fn reset(&mut self) {
         self.pad_generation = self.pad_generation.wrapping_add(1);
+        self.root_generation = self.root_generation.wrapping_add(1);
+        self.root_binding = None;
         for v in &mut self.keys {
             v.epoch = v.epoch.wrapping_add(1);
             v.down = false; v.pad_call=None;
@@ -90,8 +156,30 @@ static HELD: std::sync::Mutex<Held> = std::sync::Mutex::new(Held::new());
 
 pub fn known(key: &str) -> bool { KEYS.contains(&key) }
 
-/// Only the already authorized focused root input consumer may call this.
-/// Repeat press events must be filtered upstream; never synthesize a press on focus gain.
+/// Only the native focused ROOT input adapter replaces this binding. It must
+/// check its current call/focus/consent projection before presenting a key.
+pub fn replace_root_binding(generation: u64, key: Option<&str>) -> Option<u64> {
+    HELD.lock().unwrap_or_else(|p| p.into_inner()).replace_root_binding(generation, key)
+}
+
+pub fn root_generation() -> u64 {
+    HELD.lock().unwrap_or_else(|p| p.into_inner()).root_generation
+}
+
+/// Root-only revocation; true call/consent changes still use `reset` for both.
+pub fn retire_root() {
+    HELD.lock().unwrap_or_else(|p| p.into_inner()).retire_root();
+}
+
+/// Generation and currently authorized binding are checked under the same
+/// lock as the key edge and the engine's final send/step admission.
+pub fn publish_root(generation: u64, key: &str, down: bool) -> bool {
+    HELD.lock().unwrap_or_else(|p| p.into_inner()).publish_root(generation, key, down)
+}
+
+// The fake-engine regressions inject synthetic input without a UI. Production
+// has no unscoped setter; it must pass through publish_root or publish_pad.
+#[cfg(test)]
 pub fn set_key(key: &str, down: bool) {
     if !PAD_KEYS.contains(&key) { HELD.lock().unwrap_or_else(|p| p.into_inner()).set(key, down); }
 }
@@ -104,9 +192,7 @@ pub fn reset() { HELD.lock().unwrap_or_else(|p| p.into_inner()).reset(); }
 /// physical adapter's sample epoch. A raw pad event cannot grant consent.
 pub fn pad_generation() -> u64 { HELD.lock().unwrap_or_else(|p| p.into_inner()).pad_generation }
 pub fn retire_pad() {
-    let mut h=HELD.lock().unwrap_or_else(|p| p.into_inner());
-    h.pad_generation=h.pad_generation.wrapping_add(1);
-    for key in PAD_KEYS { h.set(key,false); }
+    HELD.lock().unwrap_or_else(|p| p.into_inner()).retire_pad();
 }
 pub fn publish_pad(generation:u64, call:PadCall, key:&str, down:bool) -> bool {
     let mut h=HELD.lock().unwrap_or_else(|p| p.into_inner());
@@ -132,6 +218,65 @@ pub(crate) fn with_key<R>(key: Option<&str>, f: impl FnOnce(KeyState) -> R) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w22_root_publication_requires_current_epoch_and_binding() {
+        let mut h = Held::new();
+        let before = h.root_generation;
+        assert!(!h.publish_root(before, "Mouse4", true));
+        let active = h.replace_root_binding(before, Some("Mouse4")).unwrap();
+        assert!(!h.publish_root(before, "Mouse4", true));
+        assert!(!h.publish_root(active, "V", true));
+        assert!(!h.publish_root(active, "PadL3", true));
+        assert!(h.publish_root(active, "Mouse4", true));
+        h.reset();
+        assert_eq!(h.root_binding, None);
+        assert!(!h.state("Mouse4").down);
+        assert!(!h.publish_root(active, "Mouse4", true));
+        assert!(h.replace_root_binding(active, Some("Mouse4")).is_none());
+        assert!(!h.publish_root(h.root_generation, "Mouse4", true));
+    }
+
+    #[test]
+    fn w22_root_retire_does_not_cut_the_pad_epoch() {
+        let mut h = Held::new();
+        let root = h.replace_root_binding(h.root_generation, Some("Mouse4")).unwrap();
+        assert!(h.publish_root(root, "Mouse4", true));
+        let pad = h.pad_generation;
+        let call = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Friend(42) };
+        let idx = KEYS.iter().position(|name| *name == "PadR3").unwrap();
+        h.keys[idx] = KeyState { down: true, epoch: 3, pad_call: Some(call) };
+        let pad_state = h.state("PadR3");
+        h.retire_root();
+        assert!(!h.state("Mouse4").down);
+        assert_eq!(h.pad_generation, pad);
+        assert_eq!(h.state("PadR3"), pad_state);
+        assert!(!h.publish_root(root, "Mouse4", true));
+        let current = h.replace_root_binding(h.root_generation, Some("Mouse4")).unwrap();
+        assert!(h.publish_root(current, "Mouse4", true));
+        let root_state = h.state("Mouse4");
+        h.retire_pad();
+        assert_eq!(h.root_generation, current);
+        assert_eq!(h.state("Mouse4"), root_state);
+        assert!(!h.state("PadR3").down);
+        h.reset();
+        assert!(!h.state("PadR3").down && h.state("PadR3").pad_call.is_none());
+    }
+
+    #[test]
+    fn w22_root_assignability_preserves_legacy_key_recognition() {
+        for key in ["Tab", "Space", "F1", "W", "Q", "PadL3", "PadR3"] {
+            assert!(known(key));
+            assert!(!root_assignable(key));
+        }
+        assert!(root_reserved_key("Escape"));
+        assert!(root_keys().any(|key| key == "Tab"));
+        assert!(root_keys().all(|key| !PAD_KEYS.contains(&key)));
+        for key in ["V", "F20", "Backquote", "Mouse4"] {
+            assert!(root_assignable(key));
+        }
+        assert!(!root_assignable("mouse4"));
+    }
     #[test]
     fn voice_ptt_held_is_edge_and_epoch_scoped() {
         let mut h = Held::new();
