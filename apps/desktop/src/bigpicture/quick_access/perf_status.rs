@@ -15,10 +15,11 @@
 #[cfg(test)]
 use super::super::perf_hud_layout::PerfHudSnapshot;
 use super::super::perf_hud_layout::{HudLocale, PackReadout, PerfOverlayLevel};
+use super::super::Playback;
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::framegen_status::{
     FrameGenSnapshot, detect_framegen_live, format_framegen_summary, game_pipeline_intent, layer_readouts, observed_framegen,
-    format_inventory, format_scanout_hint, framegen_row_label,
+    format_inventory, format_scanout_hint, framegen_request_row_label, framegen_row_label,
 };
 use super::{BigPicture, DrawerRows, Frame, paint, qa_button, qa_caption, qa_id, qa_tile};
 use egui::{Align2, pos2, vec2};
@@ -1466,6 +1467,51 @@ pub(super) fn format_scanout_summary_for_lang(scanout: DirectScanoutStatus, lang
     }
 }
 
+/// Only the sole confirmed Steam launch has an app/revision key for this
+/// producer. Shortcut profile IDs select settings, not frame-generation data.
+fn framegen_steam_launch(
+    playback: Playback,
+    playing: Option<model::AppId>,
+    revision: u64,
+) -> Option<(model::AppId, u64)> {
+    match playback {
+        Playback::Steam(app) if app != 0 && playing == Some(app) => Some((app, revision)),
+        _ => None,
+    }
+}
+
+fn session_framegen_readout(
+    snapshot: Option<&FrameGenSnapshot>,
+    scanout: DirectScanoutStatus,
+) -> String {
+    let Some(snapshot) = snapshot else {
+        return t!("Frame generation status unavailable").to_owned();
+    };
+    format!(
+        "{} · {}",
+        format_framegen_summary(snapshot),
+        format_scanout_hint(snapshot, scanout.is_hardware_direct(), scanout.is_virtual()),
+    )
+}
+
+fn playback_framegen_readout(
+    playback: Playback,
+    diagnostic_allowed: bool,
+    report: Option<super::framegen_status::LayerReport>,
+    scanout: DirectScanoutStatus,
+    steam_skin: bool,
+) -> std::borrow::Cow<'static, str> {
+    if !diagnostic_allowed {
+        return t!("Frame generation status unavailable").into();
+    }
+    match playback {
+        Playback::Idle => t!("No active game").into(),
+        Playback::Shortcut { .. } => t!("Running shortcut; frame generation not measured").into(),
+        Playback::Multiple => t!("No single game confirmed").into(),
+        Playback::Steam(_) => effective_framegen_readout(report, scanout, steam_skin),
+    }
+}
+
 /// The same accepted read feeds the QAM rows and in-game HUD. A missing,
 /// replaced, or expired launch cannot borrow either an FPS or a count.
 fn current_layer_report(
@@ -2145,8 +2191,10 @@ impl Panel {
             self.start_refresh(f, rows.ui.ctx().clone(), isolated, false);
         }
 
-        let current = f.app.state.playing.filter(|id| *id != 0).map(|id| (id, f.app.state.playing_revision));
-        let live_launch = current.filter(|_| !demo && !isolated);
+        let playback = bp.playback;
+        let diagnostic_allowed = !demo && !isolated;
+        let live_launch = framegen_steam_launch(playback, f.app.state.playing, f.app.state.playing_revision)
+            .filter(|_| diagnostic_allowed);
         let report = current_layer_report(self.snapshot.as_mut(), live_launch, std::time::SystemTime::now());
         let mut view = self.snapshot.clone().unwrap_or_else(|| TelemetrySnapshot {
             compositor: detect_compositor_from_env(),
@@ -2209,17 +2257,6 @@ impl Panel {
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
         let scanout_text = format_scanout_summary(view.scanout);
-        let framegen_text = if demo || isolated {
-            t!("Frame generation status unavailable").to_owned()
-        } else if current.is_none() {
-            t!("No active game").to_owned()
-        } else if self.snapshot.is_none() {
-            t!("Frame generation status unavailable").to_owned()
-        } else {
-            format!("{} · {}", format_framegen_summary(&view.framegen), format_scanout_hint(
-                &view.framegen, view.scanout.is_hardware_direct(), view.scanout.is_virtual(),
-            ))
-        };
         let measured_mhz = match &view.display.topology {
             DisplayTopology::Internal { refresh_mhz } | DisplayTopology::DockedExternal { refresh_mhz, .. }
                 | DisplayTopology::Dual { refresh_mhz } => *refresh_mhz,
@@ -2279,8 +2316,15 @@ impl Panel {
         status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), compositor_text, false);
         status_row(rows, "perf-scanout", icons::EYE, t!("Direct scanout"), &scanout_text, false);
         status_row(rows, "perf-pacing", icons::CHART_BAR, t!("Frame pacing & telemetry"), &pacing_text, false);
-        status_row(rows, "perf-framegen", icons::SPARKLE, framegen_row_label(), &framegen_text, false);
+        let session_status = session_framegen_readout(
+            self.snapshot.as_ref().filter(|_| diagnostic_allowed).map(|snap| &snap.framegen),
+            view.scanout,
+        );
+        status_row(rows, "perf-framegen", icons::SPARKLE, framegen_request_row_label(), &session_status, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
+        let measured = playback_framegen_readout(
+            playback, diagnostic_allowed, report, view.scanout, super::is_steam_skin(rows.ui.ctx()),
+        );
         if let Some((app, _)) = live_launch.filter(|_| self.snapshot.is_some()) {
             #[cfg(target_os = "linux")]
             let saved = rows.ui.ctx().data(|d| d.get_temp::<(Option<model::AppId>, Option<String>)>(
@@ -2292,8 +2336,7 @@ impl Panel {
             let intent = game_pipeline_intent(raw.unwrap_or(""));
             let request = if raw.is_some() { intent.label() } else { t!("Not confirmed").to_owned() };
             status_row(rows, "perf-game-pipeline", icons::SLIDERS, t!("Per-game pipeline request"), &request, false);
-            let effective = effective_framegen_readout(report, view.scanout, super::is_steam_skin(rows.ui.ctx()));
-            status_row(rows, "perf-fg-effective", icons::SPARKLE, framegen_row_label(), effective.as_ref(), false);
+            status_row(rows, "perf-fg-effective", icons::SPARKLE, framegen_row_label(), measured.as_ref(), false);
             if intent.rejected_conflict {
                 rows.note(t!("The launcher rejected conflicting frame-generation or upscaling requests. Check the per-game launch options."));
             } else if intent.overlap() {
@@ -2328,6 +2371,8 @@ impl Panel {
             if matches!(view.framegen.state, super::framegen_status::FrameGenState::Unavailable) {
                 rows.note(t!("LSFG layer unavailable. Auto-HDR settings have not been changed."));
             }
+        } else {
+            status_row(rows, "perf-fg-effective", icons::SPARKLE, framegen_row_label(), measured.as_ref(), false);
         }
 
         let refresh_badge = if self.lifecycle == Lifecycle::Refreshing {
@@ -2577,7 +2622,7 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
         for (key, icon, label, value, alert) in [
             ("perf-battery", icons::LIGHTNING, t!("Battery"), "12%", true),
             ("perf-battery", icons::LIGHTNING, t!("Battery"), "↑7.4\u{00a0}W · 32.1\u{00a0}°C", false),
-            ("perf-framegen", icons::SPARKLE, framegen_row_label(), "2x", false),
+            ("perf-framegen", icons::SPARKLE, framegen_request_row_label(), "2x", false),
             ("perf-fg-effective", icons::SPARKLE, framegen_row_label(), "Observed", false),
             ("perf-native-fps", icons::CHART_BAR, t!("Native FPS"), "41.3", false),
             ("perf-output-fps", icons::CHART_BAR, t!("Output FPS"), "81.7", false),
@@ -2666,7 +2711,7 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
         "perf-applied-source" => Some(super::ReadoutKind::AppliedProfile),
         "perf-system-draw" => Some(super::ReadoutKind::SystemDraw),
         "perf-battery" => Some(super::ReadoutKind::Battery),
-        "perf-framegen" | "perf-fg-effective" => Some(super::ReadoutKind::FrameGeneration),
+        "perf-fg-effective" => Some(super::ReadoutKind::FrameGeneration),
         "perf-native-fps" => Some(super::ReadoutKind::NativeFps),
         "perf-output-fps" => Some(super::ReadoutKind::OutputFps),
         "perf-compositor" => Some(super::ReadoutKind::Compositor),
@@ -2681,6 +2726,9 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
     let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
     if !rect.intersects(rows.clip) {
         return;
+    }
+    if key == "perf-framegen" && let Some(response) = hit.response.clone() {
+        let _ = response.on_hover_text(value);
     }
     let s = rows.s;
     let p = rows.ui.painter();
@@ -3814,6 +3862,100 @@ POWER_SUPPLY_POWER_NOW=72433729";
         let only_native = parse_layer_report(br#"{"app_id":"9","launch_revision":12,"fg_active":false,"native_fps":41.3,"output_fps":81.7}"#, key);
         assert_eq!(layer_readouts(only_native), ["41.3", t!("Not measured"), t!("Not measured")]);
         assert!(!observed_framegen(only_native));
+    }
+
+    #[test]
+    fn w34_qam_framegen_uses_confirmed_playback_and_separates_request_from_evidence() {
+        use super::super::framegen_status::{FrameGenState, parse_layer_report};
+        use std::time::SystemTime;
+
+        let launch = (42, 8);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            assert_ne!(
+                i18n::tr_for_language(lang, "Frame generation request"),
+                i18n::tr_for_language(lang, "Measured frame generation"),
+            );
+        }
+        assert_ne!(framegen_request_row_label(), framegen_row_label());
+        assert_ne!(qa_id("perf-framegen"), qa_id("perf-fg-effective"));
+
+        let feedback = DirectScanoutStatus::VirtualOutput;
+        let not_measured = t!("Not measured");
+        let unconfirmed = t!("Not confirmed");
+        let observed = t!("Frame generation observed in this launch");
+        for (playback, raw_playing, scoped, silent) in [
+            (Playback::Idle, None, false, t!("No active game")),
+            (
+                Playback::Shortcut { serial: 7, profile: Some(42) },
+                None,
+                false,
+                t!("Running shortcut; frame generation not measured"),
+            ),
+            (
+                Playback::Shortcut { serial: 8, profile: None },
+                None,
+                false,
+                t!("Running shortcut; frame generation not measured"),
+            ),
+            (
+                Playback::Multiple,
+                Some(42),
+                false,
+                t!("No single game confirmed"),
+            ),
+            (Playback::Steam(42), Some(42), true, unconfirmed),
+            (Playback::Steam(42), Some(43), false, unconfirmed),
+        ] {
+            let key = framegen_steam_launch(playback, raw_playing, launch.1);
+            assert_eq!(key, scoped.then_some(launch));
+            for requested in [false, true] {
+                for (count, age) in [(9, 0), (0, 0), (9, 60)] {
+                    let mut snapshot = TelemetrySnapshot::default();
+                    snapshot.framegen.launch = Some(launch);
+                    if requested {
+                        snapshot.framegen.state = FrameGenState::Requested {
+                            multiplier: 2,
+                            present_mode: None,
+                        };
+                    }
+                    let request = session_framegen_readout(Some(&snapshot.framegen), feedback);
+                    assert_eq!(request.contains("2x"), requested);
+                    assert!(request.contains(t!("Virtual output; no physical scanout")));
+
+                    let raw = format!(
+                        r#"{{"app_id":"42","launch_revision":8,"fg_active":true,"native_fps":40.0,"output_fps":80.0,"actual_gen_frames":{count}}}"#,
+                    );
+                    snapshot.framegen.report = parse_layer_report(raw.as_bytes(), launch)
+                        .map(|r| (now - Duration::from_secs(age), r));
+                    assert!(snapshot.framegen.report.is_some());
+                    let measured = current_layer_report(Some(&mut snapshot), key, now);
+                    let accepted = scoped && age == 0;
+                    assert_eq!(measured.is_some(), accepted);
+                    assert_eq!(snapshot.framegen.report.is_some(), accepted);
+                    assert_eq!(observed_framegen(measured), accepted && count > 0);
+                    assert_eq!(
+                        playback_framegen_readout(playback, true, measured, feedback, true),
+                        if accepted && count > 0 { observed } else { silent },
+                    );
+                    let [native, output, generated] = layer_readouts(measured);
+                    if accepted {
+                        assert_eq!((native.as_str(), output.as_str()), ("40.0", "80.0"));
+                        assert_eq!(generated, count.to_string());
+                    } else {
+                        assert_eq!([native, output, generated], [not_measured; 3]);
+                    }
+                    assert_eq!(
+                        playback_framegen_readout(playback, false, measured, feedback, true),
+                        t!("Frame generation status unavailable"),
+                    );
+                    assert_eq!(
+                        session_framegen_readout(Some(&snapshot.framegen), feedback),
+                        request,
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -834,7 +834,11 @@ mod standalone_tests {
 // ---- Localized summary & status detail formatters ----
 
 pub(crate) fn framegen_row_label() -> &'static str {
-    t!("Frame generation")
+    t!("Measured frame generation")
+}
+
+pub(super) fn framegen_request_row_label() -> &'static str {
+    t!("Frame generation request")
 }
 
 pub(crate) fn format_framegen_summary(snapshot: &FrameGenSnapshot) -> String {
