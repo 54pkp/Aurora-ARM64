@@ -77,6 +77,8 @@ pub struct State {
     pub cloud_syncing: std::collections::HashSet<AppId>,
     pub cloud_readout_turn: u64,
     pub cloud_readouts: HashMap<AppId, CloudReadoutStamp>,
+    cloud_source_reads: HashMap<AppId, (crate::CloudReportSource, u64, Option<u64>, model::CloudReport)>,
+    cloud_source_rejected: HashMap<AppId, (u64, bool)>,
     /// Games whose shaders are compiling before launch: (done, total).
     pub shader_compiling: HashMap<AppId, (u32, u32)>,
     launch_preparation: Option<crate::LaunchPreparationReceipt>,
@@ -394,6 +396,50 @@ impl State {
             && self.launch_scope.is_some_and(|current| current.same_turn(scope) && scope.phase >= current.phase)
     }
 
+    /// Render/arm with the actor-issued scope, never with just the visible AppId.
+    pub fn pending_launch_cancel_scope(&self, app_id: AppId) -> Option<crate::LaunchScope> {
+        let scope = self.launch_scope?;
+        (self.phase == Phase::LoggedIn
+            && self.steam_id != 0 && self.steam_id == scope.owner
+            && self.launch_epoch != 0 && self.launch_epoch == scope.login_epoch
+            && app_id != 0 && app_id == scope.app_id && scope.turn != 0
+            && self.launching == Some(app_id) && self.playing != Some(app_id)
+            && matches!(self.launch_outcome, Some(crate::LaunchOutcome::Begun | crate::LaunchOutcome::Advanced)))
+            .then_some(scope)
+    }
+
+    pub fn accepts_pending_launch_cancel(&self, original: &crate::LaunchScope) -> bool {
+        self.pending_launch_cancel_scope(original.app_id)
+            .is_some_and(|current| current.same_turn(original))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn pending_cancel_copy_ticket(&self, scope: &crate::LaunchScope) -> Option<&crate::LaunchCopyTicket> {
+        if !self.accepts_pending_launch_cancel(scope) { return None; }
+        let receipt = self.launch_copy_receipt.as_ref()?;
+        matches!(receipt.status, crate::LaunchCopyStatus::Accepted(accepted) if scope.same_turn(&accepted))
+            .then_some(&receipt.ticket)
+    }
+
+    /// Installed-copy views cannot cancel another volume's currently preparing title.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn pending_launch_cancel_for_copy(&self, game: &model::InstalledGame) -> Option<crate::LaunchScope> {
+        let scope = self.pending_launch_cancel_scope(game.app_id)?;
+        self.pending_cancel_copy_ticket(&scope)?.matches_row(game).then_some(scope)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn accepts_pending_launch_cancel_for_copy(&self, scope: &crate::LaunchScope, game: &model::InstalledGame) -> bool {
+        self.pending_cancel_copy_ticket(scope)
+            .is_some_and(|ticket| ticket.matches_row(game) && ticket.current_copy())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn accepts_pending_launch_cancel_from_ticket(&self, scope: &crate::LaunchScope, original: &crate::LaunchCopyTicket) -> bool {
+        self.pending_cancel_copy_ticket(scope)
+            .is_some_and(|ticket| ticket.same_attempt(original) && ticket.current_copy())
+    }
+
     pub fn clear_cloud_hold_cancel_rejected(&mut self, scope: &crate::LaunchScope) {
         if self.cloud_hold_cancel_rejected.as_ref() == Some(scope) { self.cloud_hold_cancel_rejected = None; }
     }
@@ -402,6 +448,8 @@ impl State {
         self.cloud_syncing.clear();
         self.cloud.clear();
         self.cloud_readouts.clear();
+        self.cloud_source_reads.clear();
+        self.cloud_source_rejected.clear();
         self.cloud_review_origins.clear();
         self.cloud_choice_receipts.clear();
         self.cloud_terminal_inbox.clear();
@@ -924,6 +972,7 @@ impl State {
                 if *app_id == 0 || self.steam_id == 0 || (!self.online() && self.account != "demo") || self.phase != Phase::LoggedIn { return; }
                 self.cloud_review_origins.remove(app_id);
                 self.cloud.remove(app_id);
+                self.cloud_source_reads.remove(app_id);
                 self.cloud_syncing.insert(*app_id);
                 self.cloud_readout_turn = self.cloud_readout_turn.wrapping_add(1).max(1);
                 self.cloud_readouts.insert(*app_id, CloudReadoutStamp { owner: self.steam_id,
@@ -946,6 +995,25 @@ impl State {
                 {
                     stamp.quota_finished = true;
                     stamp.quota_limit = *limit;
+                }
+            }
+            Event::CloudSourceRead { source, read, request, report } => {
+                let app = source.app_id();
+                if app == report.app_id && *read != 0
+                    && source.is_owner(self.steam_id, self.launch_epoch)
+                    && self.cloud_readout_stamp(app).is_some_and(|stamp| stamp.quota_read == *read)
+                    && !self.cloud_syncing.contains(&app)
+                    && !self.cloud_source_reads.contains_key(&app)
+                {
+                    self.cloud_source_reads.insert(app, (source.clone(), *read, *request, report.clone()));
+                }
+            }
+            Event::CloudSourceReadRejected { source, request, busy } => {
+                if *request != 0 && source.is_owner(self.steam_id, self.launch_epoch)
+                    && self.online() && self.phase == Phase::LoggedIn
+                {
+                    let rejected = self.cloud_source_rejected.entry(source.app_id()).or_default();
+                    if rejected.0 < *request { *rejected = (*request, *busy); }
                 }
             }
             Event::CloudReport { report, held_launch } => {
@@ -1882,6 +1950,52 @@ impl State {
     /// Exact current display readout. No cache or a disconnected generation is not zero.
     pub fn cloud_readout_stamp(&self, app: AppId) -> Option<CloudReadoutStamp> {
         self.cloud_readouts.get(&app).filter(|s| self.cloud_stamp_current(s) && s.finished).copied()
+    }
+
+    /// The exact actor read for the requesting view, independent of account
+    /// quota and launch state. A later start retires only that app's receipt.
+    pub fn cloud_read_for_request(&self, source: &crate::CloudReportSource, request: u64) -> Option<u64> {
+        let (issued, read, asked, _) = self.cloud_source_reads.get(&source.app_id())?;
+        (issued == source && *asked == Some(request) && self.cloud_report_for(source, *read).is_some()).then_some(*read)
+    }
+
+    pub fn cloud_report_for(&self, source: &crate::CloudReportSource, read: u64) -> Option<&model::CloudReport> {
+        let (issued, current, _, report) = self.cloud_source_reads.get(&source.app_id())?;
+        (read != 0 && *current == read && issued == source
+            && source.is_owner(self.steam_id, self.launch_epoch)
+            && !self.cloud_syncing.contains(&source.app_id())
+            && self.cloud_readout_stamp(source.app_id()).is_some_and(|stamp| stamp.quota_read == read))
+            .then_some(report)
+    }
+
+    pub fn cloud_last_source_read(&self, source: &crate::CloudReportSource) -> Option<u64> {
+        let (_, read, _, _) = self.cloud_source_reads.get(&source.app_id())?;
+        self.cloud_report_for(source, *read).map(|_| *read)
+    }
+
+    pub fn cloud_unrequested_read_after(&self, source: &crate::CloudReportSource, after: u64) -> Option<u64> {
+        let (_, read, request, _) = self.cloud_source_reads.get(&source.app_id())?;
+        (request.is_none() && *read > after && self.cloud_report_for(source, *read).is_some()).then_some(*read)
+    }
+
+    pub fn cloud_check_rejected(&self, source: &crate::CloudReportSource, request: u64) -> bool {
+        source.is_owner(self.steam_id, self.launch_epoch)
+            && self.cloud_source_rejected.get(&source.app_id()).is_some_and(|(seq, _)| *seq == request)
+    }
+
+    pub fn cloud_check_busy(&self, source: &crate::CloudReportSource, request: u64) -> bool {
+        source.is_owner(self.steam_id, self.launch_epoch)
+            && self.cloud_source_rejected.get(&source.app_id()) == Some(&(request, true))
+    }
+
+    pub fn cloud_source_for_manual_review(
+        &self, app: AppId, dir: &std::path::Path, report: &model::CloudReport,
+    ) -> Option<(crate::CloudReportSource, u64)> {
+        let (source, read, _, _) = self.cloud_source_reads.get(&app)?;
+        let issued = self.cloud_report_for(source, *read)?;
+        (source.install_dir() == dir && report.app_id == app
+            && issued.review.as_ref().zip(report.review.as_ref()).is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b)))
+            .then(|| (source.clone(), *read))
     }
 
     pub fn cloud_capacity(&self, app: AppId) -> crate::cloud::CloudCapacity {
@@ -3480,7 +3594,42 @@ mod group_tests {
         state.apply(&Event::GameLaunching { app_id: 3 });
         state.apply(&Event::LaunchCancelled { app_id: 2 });
         assert_eq!(state.launching, Some(3));
-        assert!(matches!(crate::Command::cancel_launch(2), crate::Command::CancelLaunch { app_id: 2 }));
+        let scope = crate::LaunchScope {
+            owner: 7, login_epoch: 1, app_id: 2, turn: 1, phase: crate::LaunchPhase::Prepare,
+        };
+        assert!(matches!(crate::Command::cancel_launch(scope), crate::Command::CancelLaunch { scope: armed } if armed == scope));
+    }
+
+    #[test]
+    fn w20_cancel_scope_rejects_retries_relogin_and_terminal_launches() {
+        use crate::{LaunchOutcome as O, LaunchPhase as P, LaunchScope};
+        let a = LaunchScope { owner: 7, login_epoch: 4, app_id: 42, turn: 8, phase: P::Prepare };
+        let b = LaunchScope { turn: 9, ..a };
+        let mut s = State { phase: Phase::LoggedIn, steam_id: 7, launch_epoch: 4, ..State::default() };
+        let event = |scope, outcome| Event::LaunchScoped { scope, outcome };
+        s.apply(&event(a, O::Begun));
+        s.apply(&event(LaunchScope { phase: P::Cloud, ..a }, O::Advanced));
+        assert!(s.accepts_pending_launch_cancel(&a));
+        s.apply(&event(b, O::Begun));
+        assert!(!s.accepts_pending_launch_cancel(&a));
+        s.apply(&event(LaunchScope { phase: P::Spawn, ..a }, O::Cancelled));
+        assert_eq!(s.pending_launch_cancel_scope(42), Some(b));
+        for other in [
+            LaunchScope { owner: 9, ..b },
+            LaunchScope { login_epoch: 3, ..b },
+            LaunchScope { app_id: 43, ..b },
+            LaunchScope { turn: 0, ..b },
+        ] {
+            assert!(!s.accepts_pending_launch_cancel(&other));
+        }
+        s.playing = Some(b.app_id);
+        assert!(!s.accepts_pending_launch_cancel(&b));
+        s.playing = None;
+        s.apply(&event(LaunchScope { phase: P::Spawn, ..b }, O::Cancelled));
+        assert!(!s.accepts_pending_launch_cancel(&b));
+        assert_eq!(s.launch_outcome, Some(O::Cancelled));
+        s.apply(&event(LaunchScope { phase: P::Spawn, ..b }, O::Started));
+        assert_eq!(s.launch_outcome, Some(O::Cancelled));
     }
 
     #[test]
@@ -4035,4 +4184,91 @@ fn ui_w18_move_snapshots_ignore_old_tick_terminal_and_login_after_successor() {
     assert!(state.move_status(42).is_none());
     state.apply(&Event::MoveAccepted(make(next.clone(), MovePhase::Preparing, 0)));
     assert_eq!(state.move_status(42).unwrap().ticket, next);
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+mod w20_cloud_source_tests {
+    use super::*;
+    use crate::CloudReportSource;
+
+    fn fixture(dir: &str, file_id: u64, epoch: u64) -> CloudReportSource {
+        let dir = std::path::Path::new(if cfg!(windows) { "X:/fixture" } else { "/fixture" }).join(dir);
+        CloudReportSource {
+            owner: 7, login_epoch: epoch, app_id: 42, dir: dir.clone(),
+            #[cfg(unix)]
+            directory: (3, file_id),
+            #[cfg(not(unix))]
+            directory: (dir, std::time::UNIX_EPOCH + std::time::Duration::from_secs(file_id)),
+        }
+    }
+
+    fn state(epoch: u64) -> State {
+        State { phase: Phase::LoggedIn, steam_id: 7, launch_epoch: epoch, link: crate::Link::Online, ..Default::default() }
+    }
+    fn begin(s: &mut State, epoch: u64, read: u64) {
+        s.apply(&Event::CloudSyncing { app_id: 42 });
+        s.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch, app_id: 42, read });
+    }
+    fn result(source: &CloudReportSource, read: u64, request: u64, conflict: bool) -> Event {
+        let report = model::CloudReport {
+            app_id: 42, finished: 17,
+            conflicts: if conflict { vec![model::CloudConflict { name: "synthetic".into(),
+                local_size: 4, local_time: 1, cloud_time: 2, cloud_size: 8 }] } else { Vec::new() },
+            ..Default::default()
+        };
+        Event::CloudSourceRead { source: source.clone(), read, request: Some(request), report }
+    }
+    fn finish(s: &mut State, e: &Event) {
+        let Event::CloudSourceRead { report, .. } = e else { unreachable!() };
+        s.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        s.apply(e);
+    }
+
+    #[test]
+    fn old_copy_and_old_selection_turn_never_supply_an_empty_or_conflicting_read() {
+        let a = fixture("A", 10, 3);
+        let b = fixture("B", 11, 3);
+        let replaced_a = fixture("A", 12, 3);
+        let mut s = state(3);
+        begin(&mut s, 3, 1);
+        let conflict_a = result(&a, 1, 101, true);
+        s.apply(&conflict_a);
+        assert!(s.cloud_report_for(&a, 1).is_none(), "not finished");
+        finish(&mut s, &conflict_a);
+        assert_eq!(s.cloud_report_for(&a, 1).unwrap().conflicts.len(), 1);
+        assert!(s.cloud_report_for(&b, 1).is_none(), "B is not read yet");
+        assert!(s.cloud_report_for(&replaced_a, 1).is_none(), "same path, different identity");
+        assert_eq!(s.cloud_read_for_request(&a, 103), None, "A→B→A has its own request");
+
+        begin(&mut s, 3, 2);
+        s.apply(&conflict_a);
+        assert!(s.cloud_report_for(&b, 2).is_none());
+        finish(&mut s, &result(&b, 2, 102, false));
+        s.apply(&conflict_a);
+        assert!(s.cloud_report_for(&a, 1).is_none());
+        let empty = s.cloud_report_for(&b, s.cloud_read_for_request(&b, 102).unwrap()).unwrap();
+        assert!(empty.conflicts.is_empty() && empty.errors.is_empty() && empty.cloud_files == 0);
+    }
+
+    #[test]
+    fn logout_and_rejected_request_cannot_be_recast_as_a_new_read() {
+        let a = fixture("A", 10, 3);
+        let mut s = state(3);
+        s.apply(&Event::CloudSourceReadRejected { source: a.clone(), request: 101, busy: true });
+        assert!(s.cloud_check_rejected(&a, 101) && s.cloud_check_busy(&a, 101));
+        s.apply(&Event::CloudSourceReadRejected { source: a.clone(), request: 99, busy: false });
+        assert!(s.cloud_check_busy(&a, 101));
+        assert!(s.cloud_read_for_request(&a, 101).is_none());
+        begin(&mut s, 3, 2);
+        let good = result(&a, 2, 102, false);
+        finish(&mut s, &good);
+        assert_eq!(s.cloud_read_for_request(&a, 102), Some(2));
+        s.apply(&Event::Link(crate::Link::Offline));
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 4 });
+        begin(&mut s, 4, 3);
+        s.apply(&good);
+        assert!(s.cloud_report_for(&a, 2).is_none());
+        assert!(!s.cloud_check_rejected(&a, 101));
+    }
 }
