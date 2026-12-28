@@ -181,6 +181,10 @@ impl GroupInviteTicket {
             model::GroupInviteRef::Link { code } if !code.is_empty() => {}
             _ => return None,
         }
+        // Group messages have a server ordering key; prepending older pages
+        // must not change a live invitation's identity. Friend rows have no
+        // ordinal, so keep the original conservative index binding there.
+        let index = if matches!(target, ChatTarget::Group(..)) { 0 } else { index };
         Some(Self { login, target, from, time, ordinal, index,
             text_identity: crate::builtin::chat_render::invite_tag(text), reference })
     }
@@ -204,7 +208,12 @@ impl GroupInviteTicket {
             ChatTarget::Group(group, room) => state.chat_groups.get(&group)
                 .filter(|g| g.id == group && g.channel(room).is_some_and(|c| !c.voice_allowed))
                 .and_then(|_| state.group_messages.get(&(group, room)))
-                .and_then(|v| v.get(self.index))
+                .and_then(|v| {
+                    let mut same_key = v.iter().filter(|m| (m.group_id, m.chat_id, m.time, m.ordinal)
+                        == (group, room, self.time, self.ordinal));
+                    let m = same_key.next()?;
+                    same_key.next().is_none().then_some(m)
+                })
                 .and_then(|m| (!m.deleted && m.server_msg.is_none() && m.group_id == group && m.chat_id == room)
                     .then(|| Self::new(login, self.target, m.from, m.time, m.ordinal, self.index, &m.text, m.group_invite.as_ref())))
                 .flatten(),
@@ -275,6 +284,7 @@ pub(super) struct GroupInviteUi {
     // a non-reused actor nonce, including another message with the same ref.
     uncertain: Vec<u64>,
     review: Option<GroupReview>,
+    view: Option<(ChatTarget, bool, u64)>,
     frame: Option<u64>,
     presented: Option<(Id, u64)>,
 }
@@ -303,6 +313,14 @@ impl GroupInviteUi {
         self.presented = None;
     }
 
+    fn bind_view(&mut self, view: (ChatTarget, bool, u64)) {
+        if self.view != Some(view) {
+            self.retire_review();
+            self.frame = None;
+            self.view = Some(view);
+        }
+    }
+
     pub(super) fn begin(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, target: ChatTarget, active: bool) -> Self {
         let login = GroupInviteLogin::from_frame(f);
         let frame = ui.ctx().cumulative_frame_nr();
@@ -311,6 +329,7 @@ impl GroupInviteUi {
             this.retire_review();
             this = Self { login, ..Default::default() };
         }
+        this.bind_view((target, bp.in_game(), bp.page_focus_epoch));
         let active = active && login.is_some();
         let continuous = this.frame.is_some_and(|prev| prev == frame || prev.checked_add(1) == Some(frame));
         if !active || !continuous || this.review.as_ref().is_some_and(|r|
@@ -468,7 +487,29 @@ impl GroupInviteUi {
                 let member = Self::open_member(&f.app.state, &info);
                 if phase == 4 && member {
                     self.review = None;
-                    super::open_chat_reviewed(bp, f, ChatTarget::Group(info.group_id, info.chat_id));
+                    let destination = ChatTarget::Group(info.group_id, info.chat_id);
+                    let origin = ticket.target;
+                    let session = ticket.login;
+                    if destination != origin {
+                        anchor_invite(bp, id);
+                        let follow = bp.chat_follow;
+                        let sc = bp.scroller(&format!("chat-{origin:?}"));
+                        let bookmark = ReaderReturn {
+                            scope: super::chat_history::reader_scope(session.owner, session.login, session.epoch, origin),
+                            through: Some(super::chat_history::reader_scope(session.owner, session.login, session.epoch, destination)),
+                            via: id,
+                            // Returning requires a fresh preview; the old Open
+                            // action is retired, but the same message's row lives.
+                            focus: ticket.widget_id(1),
+                            follow, position: sc.pos, target_position: sc.target,
+                        };
+                        super::open_chat_reviewed(bp, f, destination);
+                        if matches!(bp.page(), Page::Chat(t) if t == destination) {
+                            ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), bookmark));
+                        }
+                    } else {
+                        super::open_chat_reviewed(bp, f, destination);
+                    }
                 } else if phase == 3 && !member && !info.already_member
                     && !f.app.state.chat_groups.contains_key(&info.group_id)
                     && Self::info_is_current(&f.app.state, ticket, &info, super::now_unix())
@@ -669,6 +710,7 @@ pub(super) fn retire_group_surfaces(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>)
             || login != Some(r.ticket.login)) {
             invites.retire_review();
             invites.frame = None;
+            invites.view = None;
             invites.store(bp,ui);
         }
     }
@@ -1104,7 +1146,8 @@ fn raw_tail(state: &client::State, target: ChatTarget) -> Option<(SteamId, u64, 
             let stored = state.chat_groups.get(&group)?;
             if room == 0 || group == 0 || stored.id != group { return None; }
             let channel = stored.channel(room).filter(|c| !c.voice_allowed)?;
-            let m = state.group_messages.get(&(group, room))?.last()?;
+            let m = super::chat_history::newest_room_message(group, room,
+                state.group_messages.get(&(group, room))?)?;
             if !super::chat_history::group_history_current(
                 Some((m.time, m.from)), channel.time_last_message, channel.accountid_last_message,
             ) {
@@ -1167,6 +1210,7 @@ enum InviteDecision {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct InviteGuard {
     scope: Option<Id>,
+    session_scope: Option<Id>,
     retired: Option<Id>,
     last_online: Option<Id>,
     // A re-ordered tail must not re-offer a previously dismissed lobby.
@@ -1179,6 +1223,22 @@ struct InviteGuard {
 }
 
 impl InviteGuard {
+    fn bind_session(&mut self, logical_scope: Id, session_scope: Id) {
+        if self.scope != Some(logical_scope) {
+            *self = Self { scope: Some(logical_scope), ..Self::default() };
+        }
+        if self.session_scope != Some(session_scope) {
+            // A relogin to the same account does not resurrect an old
+            // cached invitation, but all old input/presentation is retired.
+            self.retired = self.last_online.or(self.retired);
+            self.last_online = None;
+            self.presented = None;
+            self.history_focus = None;
+            self.feedback = None;
+            self.session_scope = Some(session_scope);
+        }
+    }
+
     fn allow(&mut self, scope: Id, online: bool, current: Option<Id>) -> bool {
         if self.scope != Some(scope) {
             *self = Self { scope: Some(scope), ..Self::default() };
@@ -1286,6 +1346,9 @@ fn fold_invite_loop(stack: &mut Vec<Page>, from: SteamId) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ReaderReturn {
     scope: Id,
+    // Only the exact reviewed destination may retain a group-navigation
+    // bookmark. Other chat/account/session transitions consume it.
+    through: Option<Id>,
     via: Id,
     focus: Id,
     follow: bool,
@@ -1300,9 +1363,12 @@ fn return_key(in_game: bool) -> Id {
 fn take_reader(ctx: &egui::Context, in_game: bool, scope: Id, current: Option<Id>) -> Option<ReaderReturn> {
     ctx.data_mut(|d| {
         let key = return_key(in_game);
-        let saved = d.get_temp::<ReaderReturn>(key);
+        let saved = d.get_temp::<ReaderReturn>(key)?;
+        if saved.scope != scope && saved.through == Some(scope) {
+            return None;
+        }
         d.remove::<ReaderReturn>(key);
-        saved
+        Some(saved)
     })
         .filter(|saved| saved.scope == scope && Some(saved.via) == current)
 }
@@ -1319,8 +1385,8 @@ fn remember_history_focus(bp: &BigPicture, target: ChatTarget, guard: &mut Invit
     }
 }
 
-pub(super) fn returned_to_history(bp: &mut BigPicture, ui: &Ui, owner: SteamId, target: ChatTarget) {
-    let Some(saved) = take_reader(ui.ctx(), bp.in_game(), Id::unique((owner, target)), bp.focus.current)
+pub(super) fn returned_to_history(bp: &mut BigPicture, ui: &Ui, scope: Id, target: ChatTarget) {
+    let Some(saved) = take_reader(ui.ctx(), bp.in_game(), scope, bp.focus.current)
         else { return };
     restore_reader_state(bp, target, saved);
 }
@@ -1391,10 +1457,12 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         && state.steam_id != 0
         && state.phase == client::state::Phase::LoggedIn
         && state.account != "demo";
-    let scope = Id::unique((state.steam_id, target));
+    let logical_scope = Id::unique((state.steam_id, target));
+    let scope = super::chat_history::reader_scope(state.steam_id, f.app.qam_identity_epochs().0, state.launch_epoch, target);
     let tail_id = invite_id(state, target);
     let mut guard = ui.ctx().data(|d| d.get_temp::<InviteGuard>(guard_key(bp.in_game()))).unwrap_or_default();
-    let allowed = guard.allow(scope, online, tail_id);
+    guard.bind_session(logical_scope, scope);
+    let allowed = guard.allow(logical_scope, online, tail_id);
     if online { remember_history_focus(bp, target, &mut guard); }
     let has_history = area.height() >= 40.0 * s;
     let hide = |bp: &mut BigPicture, guard: &mut InviteGuard| {
@@ -1404,7 +1472,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             restore_focus_after_invite(bp, has_history, guard.history_focus);
         } else {
             guard.focus_keys = None;
-            if !bp.chat_follow && !bp.chat_keys && has_history {
+            if bp.focus.current.is_none() && !bp.chat_follow && !bp.chat_keys && has_history {
                 bp.preferred = Some(super::chat_history_id());
             }
         }
@@ -1443,8 +1511,12 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let access = game_access(state, &f.app.local, card.app);
     let status = invite_status(&card, access);
     let row_rect = Rect::from_min_size(area.left_bottom() - vec2(0.0, 62.0 * s), vec2(area.width(), 62.0 * s));
-    let key = Id::unique(("bp-invite", state.steam_id, target, card));
-    let secondary_key = Id::unique(("bp-invite-dismiss", state.steam_id, target, card));
+    let visit = bp.page_focus_epoch;
+    let key = Id::unique(("bp-invite", scope, visit, card, status as u8, decision as u8));
+    let secondary_key = Id::unique(("bp-invite-dismiss", scope, visit, card, status as u8, decision as u8));
+    if guard.owns_focus(bp.focus.current) && guard.focus_keys != Some((key, secondary_key)) {
+        restore_focus_after_invite(bp, has_history, guard.history_focus);
+    }
     guard.focus_keys = Some((key, secondary_key));
 
     // Both skins draw the same preview string. The open transcript remains readable.
@@ -1512,7 +1584,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         (main_hit, sec_hit)
     };
 
-    if !bp.chat_follow && bp.focus.current != Some(key) && bp.focus.current != Some(secondary_key) && area.height() >= 40.0 * s {
+    if !bp.chat_follow && bp.focus.current.is_none() && area.height() >= 40.0 * s {
         bp.preferred = Some(super::chat_history_id());
     }
     let stable = guard.already_presented(Id::unique((key, status as u8)), ui.ctx().cumulative_frame_nr());
@@ -1521,7 +1593,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         && ui.ctx().current_pass_index() == 0
         && bp.chat_visible(target, ui.ctx())
         && super::super::handoff::focused(ui.ctx());
-    if can_act && secondary_hit.activated {
+    if can_act && stable && secondary_rect.intersect(ui.clip_rect()) == secondary_rect && secondary_hit.activated {
         let next_decision = if status == InviteStatus::Joinable && decision == InviteDecision::Pending {
             InviteDecision::Declined
         } else {
@@ -1535,15 +1607,15 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         ui.ctx().request_repaint();
         return false;
     }
-    if can_act && stable && hit.activated {
+    if can_act && stable && main_rect.intersect(ui.clip_rect()) == main_rect && hit.activated {
         guard.record(id, InviteDecision::Accepted);
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         bp.drafts.cancel_confirmation();
         anchor_invite(bp, key);
         let follow = bp.chat_follow;
-        let focus = guard.history_focus.unwrap_or(if follow { key } else { super::chat_history_id() });
+        let focus = guard.history_focus.unwrap_or(if follow { super::chat_input_id() } else { super::chat_history_id() });
         let sc = bp.scroller(&format!("chat-{target:?}"));
-        let reader = ReaderReturn { scope, via: key, focus, follow, position: sc.pos, target_position: sc.target };
+        let reader = ReaderReturn { scope, through: None, via: key, focus, follow, position: sc.pos, target_position: sc.target };
         ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), reader));
         match invite_destination(&card, status) {
             InviteTarget::Friend(from) => {
@@ -1635,6 +1707,73 @@ mod tests {
         assert!(!b.live(&state, Some(GroupInviteLogin { login: 12, ..login })));
         state.steam_id = 5;
         assert!(!b.live(&state, Some(login)));
+    }
+
+    #[test]
+    fn w36_group_ticket_survives_older_page_but_rejects_ambiguous_server_key() {
+        let (mut state, login, tickets) = group_ticket_fixture();
+        let ticket = &tickets[1];
+        let list = state.group_messages.get_mut(&(3, 4)).unwrap();
+        let older = model::GroupMessage {
+            group_id: 3, chat_id: 4, from: 2, text: String::new(), time: 8, ordinal: 1,
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        };
+        list.insert(0, older);
+        let message = &list[2];
+        let moved = GroupInviteTicket::new(Some(login), ticket.target, message.from,
+            message.time, message.ordinal, 2, &message.text, message.group_invite.as_ref()).unwrap();
+        assert!(moved == *ticket);
+        assert_eq!(moved.widget_id(1), ticket.widget_id(1));
+        assert!(ticket.live(&state, Some(login)));
+        let list = state.group_messages.get_mut(&(3, 4)).unwrap();
+        let duplicate = list[2].clone();
+        list.push(duplicate);
+        assert!(!ticket.live(&state, Some(login)));
+    }
+
+    #[test]
+    fn w36_group_reader_return_and_session_revoke_are_exact() {
+        let ctx = egui::Context::default();
+        let origin = ChatTarget::Friend(7);
+        let destination = ChatTarget::Group(3, 4);
+        let scope = super::super::chat_history::reader_scope(1, 2, 3, origin);
+        let through = super::super::chat_history::reader_scope(1, 2, 3, destination);
+        let next_login = super::super::chat_history::reader_scope(1, 4, 3, origin);
+        let via = Id::unique("fixture-group-open");
+        let row = Id::unique("fixture-group-preview");
+        let saved = ReaderReturn { scope, through: Some(through), via, focus: row,
+            follow: false, position: 93.25, target_position: 100.0 };
+        ctx.data_mut(|d| d.insert_temp(return_key(false), saved));
+        assert!(take_reader(&ctx, false, through, None).is_none());
+        let mut bp = BigPicture::default();
+        restore_reader_state(&mut bp, origin, take_reader(&ctx, false, scope, Some(via)).unwrap());
+        assert_eq!(bp.focus.current, Some(row));
+        assert!(!bp.chat_follow);
+        assert_eq!(bp.scroller(&format!("chat-{origin:?}")).pos, 93.25);
+        assert!(take_reader(&ctx, false, scope, Some(via)).is_none());
+        ctx.data_mut(|d| d.insert_temp(return_key(false), saved));
+        assert!(take_reader(&ctx, false, next_login, Some(via)).is_none());
+        assert!(take_reader(&ctx, false, scope, Some(via)).is_none());
+
+        let mut guard = InviteGuard::default();
+        let logical = Id::unique((1_u64, origin));
+        guard.bind_session(logical, scope);
+        assert!(guard.allow(logical, true, Some(via)));
+        assert!(!guard.already_presented(via, 1));
+        assert!(guard.already_presented(via, 2));
+        guard.bind_session(logical, next_login);
+        assert!(!guard.allow(logical, true, Some(via)));
+        assert!(!guard.already_presented(via, 3));
+
+        let mut group_ui = GroupInviteUi::default();
+        group_ui.bind_view((origin, false, 4));
+        group_ui.presented = Some((via, 1));
+        group_ui.frame = Some(2);
+        group_ui.bind_view((origin, false, 4));
+        assert_eq!(group_ui.presented, Some((via, 1)));
+        group_ui.bind_view((origin, false, 5));
+        assert!(group_ui.presented.is_none() && group_ui.frame.is_none());
     }
 
     #[test]
@@ -1824,7 +1963,7 @@ mod tests {
         let room = Id::unique((1_u64, ChatTarget::Group(3, 7)));
         let wrong_room = Id::unique((1_u64, ChatTarget::Friend(7)));
         let wrong_owner = Id::unique((2_u64, ChatTarget::Group(3, 7)));
-        let saved = ReaderReturn { scope: room, via: old, focus: Id::unique("exact-fixture-row"),
+        let saved = ReaderReturn { scope: room, through: None, via: old, focus: Id::unique("exact-fixture-row"),
             follow: false, position: 152.5, target_position: 160.0 };
         ctx.data_mut(|d| d.insert_temp(return_key(true), saved));
         assert!(take_reader(&ctx, false, room, Some(old)).is_none());
@@ -1842,7 +1981,7 @@ mod tests {
         for target in [ChatTarget::Friend(9), ChatTarget::Group(9, 1)] {
             let mut bp = BigPicture::default();
             let id = Id::unique(("fixture history item", target));
-            let saved = ReaderReturn { scope: Id::unique((7_u64,target)), via: Id::unique("fixture invite"),
+            let saved = ReaderReturn { scope: Id::unique((7_u64,target)), through: None, via: Id::unique("fixture invite"),
                 focus: id, follow: false, position: 217.5, target_position: 240.25 };
             restore_reader_state(&mut bp, target, saved);
             assert_eq!(bp.focus.current, Some(id));
@@ -1943,7 +2082,7 @@ mod tests {
         assert!(!guard.allow(scope, true, Some(first_id)));
         assert_eq!(guard.decision(second_id), InviteDecision::Accepted);
         let origin = Id::unique(("fixture-history-row", target));
-        let saved = ReaderReturn { scope, via: second_id, focus: origin, follow: false,
+        let saved = ReaderReturn { scope, through: None, via: second_id, focus: origin, follow: false,
             position: 60.5, target_position: 90.25 };
         let ctx = egui::Context::default();
         ctx.data_mut(|d| d.insert_temp(return_key(false), saved));
