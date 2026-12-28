@@ -184,6 +184,141 @@ impl VerifyQaRequest {
     pub fn belongs_to(self, epoch: VerifyQaEpoch) -> bool { self.epoch == epoch }
 }
 
+/// One deliberate read-only integrity check of the visible installed copy.
+/// Constructed from a UI-held login epoch and already scanned storage
+/// identity; issuing a request performs no file I/O. No repair authority.
+#[derive(Clone)]
+pub struct IntegrityVerifyRequest {
+    owner: SteamId,
+    login_epoch: u64,
+    attempt: u64,
+    game: model::InstalledGame,
+    steam_root: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    volume: Option<local::odin_storage::LibraryId>,
+}
+impl std::fmt::Debug for IntegrityVerifyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntegrityVerifyRequest").field("app_id", &self.game.app_id)
+            .field("attempt", &self.attempt).finish_non_exhaustive()
+    }
+}
+impl PartialEq for IntegrityVerifyRequest {
+    fn eq(&self, other: &Self) -> bool {
+        let same = self.matches_context(other.owner, other.login_epoch) && self.attempt == other.attempt
+            && self.matches_game(&other.game) && self.steam_root == other.steam_root;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { same && self.volume == other.volume }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { same }
+    }
+}
+impl Eq for IntegrityVerifyRequest {}
+
+impl IntegrityVerifyRequest {
+    pub fn issue(owner: SteamId, login_epoch: u64, game: &model::InstalledGame, steam_root: PathBuf,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume: local::odin_storage::LibraryId,
+    ) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if owner == 0 || login_epoch == 0 || game.app_id == 0
+            || !matches!(game.state, model::InstallState::Installed | model::InstallState::UpdateRequired)
+            || !game.library.is_absolute() || !steam_root.is_absolute()
+            || game.install_dir.file_name().is_none()
+            || game.install_dir.parent() != Some(game.library.join("steamapps/common").as_path())
+            || [&game.library, &game.install_dir, &steam_root].iter().any(|p| p.components()
+                .any(|c| c == std::path::Component::ParentDir))
+        { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if volume.root() != game.library.as_path() { return None; }
+        let attempt = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        Some(Self { owner, login_epoch, attempt, game: game.clone(), steam_root,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume: Some(volume) })
+    }
+    pub fn owner(&self) -> SteamId { self.owner }
+    pub fn login_epoch(&self) -> u64 { self.login_epoch }
+    pub fn attempt(&self) -> u64 { self.attempt }
+    pub fn app_id(&self) -> AppId { self.game.app_id }
+    pub fn matches_context(&self, owner: SteamId, epoch: u64) -> bool {
+        owner != 0 && epoch != 0 && self.owner == owner && self.login_epoch == epoch
+    }
+    pub fn matches_game(&self, game: &model::InstalledGame) -> bool {
+        self.game.app_id == game.app_id && self.game.library == game.library
+            && self.game.install_dir == game.install_dir && self.game.last_updated == game.last_updated
+            && self.game.state == game.state
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn matches_volume(&self, volume: &local::odin_storage::LibraryId) -> bool {
+        self.volume.as_ref() == Some(volume)
+    }
+}
+
+/// Exact actor-issued worker identity, not an AppID or a download job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntegrityVerifyTicket {
+    request: IntegrityVerifyRequest,
+    worker: u64,
+}
+impl IntegrityVerifyTicket {
+    pub fn request(&self) -> &IntegrityVerifyRequest { &self.request }
+    pub fn worker(&self) -> u64 { self.worker }
+    pub fn app_id(&self) -> AppId { self.request.app_id() }
+    pub fn matches_context(&self, owner: SteamId, epoch: u64) -> bool {
+        self.worker != 0 && self.request.matches_context(owner, epoch)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IntegrityVerifyProgress {
+    pub done_bytes: u64,
+    /// None means not yet determined (including a zero counter before enumeration).
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub enum IntegrityVerifyOutcome {
+    Passed { report: local::manage::VerifyReport },
+    NeedsReview { report: local::manage::VerifyReport },
+    Failed { reason: String },
+    Cancelled,
+}
+#[derive(Clone, Debug)]
+pub enum IntegrityVerifyPhase {
+    Running,
+    CancelRequested,
+    Terminal(IntegrityVerifyOutcome),
+}
+impl IntegrityVerifyPhase {
+    pub fn active(&self) -> bool { !matches!(self, Self::Terminal(_)) }
+}
+
+#[derive(Clone, Debug)]
+pub struct IntegrityVerifySnapshot {
+    pub ticket: IntegrityVerifyTicket,
+    pub progress: IntegrityVerifyProgress,
+    pub phase: IntegrityVerifyPhase,
+}
+#[derive(Clone, Debug)]
+pub enum IntegrityVerifyEvent {
+    Accepted(IntegrityVerifySnapshot),
+    Progress(IntegrityVerifySnapshot),
+    Terminal(IntegrityVerifySnapshot),
+    Rejected { request: IntegrityVerifyRequest, reason: String },
+}
+
+#[cfg(test)]
+fn w28_integrity_fixture(owner: SteamId, epoch: u64, app: AppId, attempt: u64, worker: u64) -> IntegrityVerifyTicket {
+    let library = PathBuf::from("fixture/library");
+    let game = model::InstalledGame {
+        app_id: app, name: "fixture".into(), install_dir: library.join("steamapps/common/game"),
+        library, size_on_disk: 100, last_updated: Some(1), last_update_bytes: None,
+        last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+    };
+    IntegrityVerifyTicket { request: IntegrityVerifyRequest { owner, login_epoch: epoch,
+        attempt, game, steam_root: PathBuf::from("fixture/root"),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume: None }, worker }
+}
+
 /// A receipt for a single dispatched local worker. Neither an AppID nor a
 /// cached launch mode can reconstruct it, and it cannot keep a game alive.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -563,6 +698,10 @@ pub enum Command {
         qa_request: Option<VerifyQaRequest>,
     },
     CancelVerify { app_id: AppId },
+    /// Native independent read-only check. It never starts a download/repair.
+    VerifyGameScoped { request: IntegrityVerifyRequest },
+    /// Stop only the exact accepted integrity worker, not a download or newer check.
+    CancelVerifyScoped { ticket: IntegrityVerifyTicket },
     /// Move an installed game (and its manifest / workshop content) to another library folder.
     MoveGame {
         game: model::InstalledGame, dest_library: PathBuf,
@@ -954,6 +1093,8 @@ impl std::fmt::Debug for Command {
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::VerifyGame { game, steam_root, .. } => f.debug_struct("VerifyGame").field("game", game).field("steam_root", steam_root).finish(),
             Command::CancelVerify { app_id } => f.debug_struct("CancelVerify").field("app_id", app_id).finish(),
+            Command::VerifyGameScoped { request } => f.debug_struct("VerifyGameScoped").field("request", request).finish(),
+            Command::CancelVerifyScoped { ticket } => f.debug_struct("CancelVerifyScoped").field("ticket", ticket).finish(),
             Command::MoveGame { game, dest_library, .. } => f.debug_struct("MoveGame").field("app_id", &game.app_id).field("dest_library", dest_library).finish(),
             Command::CancelMove { app_id } => f.debug_struct("CancelMove").field("app_id", app_id).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1676,6 +1817,8 @@ pub enum Event {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         qa_request: Option<VerifyQaRequest>,
     },
+    /// Scoped integrity work is independent of legacy DownloadStatus.
+    IntegrityVerify(IntegrityVerifyEvent),
     MoveProgress { app_id: AppId, done_bytes: u64, total_bytes: u64 },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     MoveAccepted(odin_storage::MoveSnapshot),

@@ -1860,18 +1860,37 @@ fn scoped_native_v2(app:AppId,s:&serde_json::Value)->bool{
         && match (s.get("set"),s.get("index")) {(None,None)=>true,(Some(n),Some(i))=>n.as_str().is_some_and(|s|!s.is_empty()) && i.as_u64().is_some(),_=>false}
 }
 
-/// Desired gain/inversion, independent for the real right stick and right pad.
-/// Values are percent after ordinary calibration; this is not a device ACK.
+/// Explicit behavior for the *physical* D-pad on an independently authorized
+/// native vpad. Old saves leave the original input path untouched.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum NativeDpadMode {
+    #[default]
+    Unchanged,
+    FourWay,
+    Combined,
+}
+impl NativeDpadMode {
+    fn is_unchanged(&self)->bool{*self==Self::Unchanged}
+}
+
+/// Desired gain/inversion, independent for the real right stick and right pad,
+/// plus the optional independent physical D-pad behavior. Saved is not output ACK.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub struct ScopedAxisTuning{
     pub right_stick_gain_pct:u16,pub right_pad_gain_pct:u16,
     pub right_stick_invert_y:bool,pub right_pad_invert_y:bool,
+    #[serde(default,skip_serializing_if="NativeDpadMode::is_unchanged")]
+    pub dpad_mode:NativeDpadMode,
 }
 impl Default for ScopedAxisTuning{
-    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false}}
+    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,dpad_mode:NativeDpadMode::Unchanged}}
 }
 impl ScopedAxisTuning{
     pub fn valid(self)->bool{(25..=200).contains(&self.right_stick_gain_pct) && (25..=200).contains(&self.right_pad_gain_pct)}
+    pub(crate) fn axis_adjusted(self)->bool{
+        self.right_stick_gain_pct!=100 || self.right_pad_gain_pct!=100 || self.right_stick_invert_y || self.right_pad_invert_y
+    }
 }
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub struct NativeAxisGroup{pub scope:serde_json::Value,pub tuning:ScopedAxisTuning}
@@ -2338,6 +2357,34 @@ fn w26_scoped_axes_cas_and_binding_identity_isolate_identical_devices(){
     assert!(!NativeBindingGroup::set(42,&mut bindings,&malformed,NativeSource::RightPadUp,Some(NativeTarget::B)));
 }
 
+#[test]
+fn w28_dpad_mode_old_save_and_scoped_cas(){
+    let old=serde_json::json!({"right_stick_gain_pct":125,"right_pad_gain_pct":100,
+        "right_stick_invert_y":false,"right_pad_invert_y":true});
+    let previous:ScopedAxisTuning=serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(previous.dpad_mode,NativeDpadMode::Unchanged);
+    assert_eq!(serde_json::to_value(previous).unwrap(),old);
+    let device=|generation|serde_json::json!({"id":"sdl-fixture","backend":"SDL3","vendor":1,"product":2,"generation":generation,"epoch":"fixture"});
+    let make=|generation|scoped_native_base(76561197960265729,7,42,&BindingChoice::Auto,&"a".repeat(64),
+        Path::new("copy-a"),&device(generation)).unwrap();
+    let scope=make(1);let other=make(2);
+    let mut groups=vec![];
+    let default=ScopedAxisTuning::default();
+    assert!(NativeAxisGroup::set(42,&mut groups,&scope,default,previous));
+    let four=ScopedAxisTuning{dpad_mode:NativeDpadMode::FourWay,..previous};
+    let combined=ScopedAxisTuning{dpad_mode:NativeDpadMode::Combined,..four};
+    assert!(NativeAxisGroup::set(42,&mut groups,&scope,previous,four));
+    assert!(!NativeAxisGroup::set(42,&mut groups,&scope,previous,combined));
+    assert_eq!(NativeAxisGroup::desired(42,&groups,&other),Some(default));
+    assert!(NativeAxisGroup::set(42,&mut groups,&scope,four,combined));
+    assert_eq!(NativeAxisGroup::desired(42,&groups,&scope),Some(combined));
+    assert_eq!(serde_json::from_value::<ScopedAxisTuning>(serde_json::to_value(combined).unwrap()).unwrap(),combined);
+    let mut invalid=old;invalid["dpad_mode"]="unknown".into();
+    assert!(serde_json::from_value::<ScopedAxisTuning>(invalid).is_err());
+    assert!(NativeAxisGroup::set(42,&mut groups,&scope,combined,previous));
+    assert_eq!(NativeAxisGroup::desired(42,&groups,&scope),Some(previous));
+    assert!(!ScopedAxisTuning{dpad_mode:NativeDpadMode::FourWay,..default}.axis_adjusted());
+}
 
 pub(crate) enum ScopedActionSet {
     Legacy,

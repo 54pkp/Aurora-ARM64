@@ -13,6 +13,7 @@ struct AudioVisitKey {
     page_epoch: u64,
     viewport: egui::ViewportId,
     owner: Option<model::SteamId>,
+    login: u64,
 }
 
 impl AudioVisitKey {
@@ -21,6 +22,7 @@ impl AudioVisitKey {
             page_epoch: bp.page_focus_epoch,
             viewport: ctx.viewport_id(),
             owner: crate::bigpicture::identity::viewer(&f.app.state),
+            login: f.app.qam_identity_epochs().0,
         }
     }
 }
@@ -66,8 +68,177 @@ enum AudioSampleError { Unavailable, ScopeChanged }
 
 #[derive(Debug, PartialEq, Eq)]
 enum AudioEditOutcome {
-    Confirmed { preferred_sink: Option<String> },
+    Confirmed { preferred_sink: Option<String>, dock: Option<AudioDockOrigin> },
     Unconfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AudioDockOrigin {
+    revision: u64,
+    // The native external output generation, or 0 for a verified handheld
+    // topology. Retain the actual loaded profile, not a UI selection.
+    generation: u64,
+    profile: dock_profile::DockStateMachine,
+}
+
+impl AudioDockOrigin {
+    fn same_target(&self, other: &Self) -> bool {
+        let a = self.profile.active_plan();
+        let b = other.profile.active_plan();
+        self.revision == other.revision && self.generation == other.generation
+            && a.mode_state == b.mode_state && a.connector_id == b.connector_id
+            && a.audio_sink == b.audio_sink
+    }
+}
+
+// Do not silently replace an unreadable or malformed store with defaults.
+// Same bounded typed format as the dock profile writer; no user/device
+// operation is performed by this reader.
+fn audio_dock_store() -> Option<dock_profile::DockStateMachine> {
+    use std::io::Read as _;
+    let path = dock_profile::DockStateMachine::default_store_path()?;
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound =>
+            return Some(dock_profile::DockStateMachine::with_defaults()),
+        Err(_) => return None,
+    };
+    const MAX: u64 = 64 * 1024;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX {
+        return None;
+    }
+    let mut raw = Vec::new();
+    std::fs::File::open(path).ok()?.take(MAX + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX { return None; }
+    let typed: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    // Do not rewrite a store with a managed display transaction journal,
+    // even if the native guardian has already stopped previewing.
+    if typed.get("pending_mode_save").is_some_and(|pending| !pending.is_null()) { return None; }
+    serde_json::from_value(typed).ok()
+}
+
+// For the managed native target, a zero guardian generation alone does not
+// establish handheld mode. Require the physical DSI connector and explicit
+// disconnected DP/HDMI statuses. For a dock, require one connected physical
+// head and the same guardian-confirmed connector/generation. No output
+// mutation or new discovery command is issued.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn audio_dock_reconcile(profile: &mut dock_profile::DockStateMachine) -> Option<u64> {
+    use crate::odin_sway::output_mode::{self, Phase};
+    if !dock_profile::live_dock_session() { return None; }
+    let mut panel = false;
+    let mut external = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir("/sys/class/drm").ok()? {
+        let entry = entry.ok()?;
+        let filename = entry.file_name();
+        let name = filename.to_str()?;
+        let connector = dock_profile::parse_drm_connector_name(name);
+        let dsi = name.strip_prefix("card").and_then(|s| s.split_once('-'))
+            .is_some_and(|(card, suffix)| !card.is_empty() && card.bytes().all(|b| b.is_ascii_digit())
+                && suffix == "DSI-1");
+        if connector.is_none() && !dsi { continue; }
+        let raw = std::fs::read_to_string(entry.path().join("status")).ok()?;
+        let connected = match raw.trim() {
+            "connected" => true, "disconnected" => false, _ => return None,
+        };
+        if dsi && connected { panel = true; }
+        if let Some(connector) = connector && connected { external.insert(connector); }
+    }
+    let guard = output_mode::snapshot();
+    if external.is_empty() && panel && guard.generation == 0 {
+        profile.reconcile_hotplug(&[]);
+        return Some(0);
+    }
+    if external.len() != 1 || guard.generation == 0 || !external.contains(&guard.connector)
+        || !matches!(guard.phase, Phase::Idle | Phase::Confirmed | Phase::Reverted)
+        || guard.remaining_ms != 0 { return None; }
+    let mode = guard.current?;
+    let rounded = dock_profile::DisplayMode::new(mode.width, mode.height, mode.mhz.checked_add(500)? / 1000);
+    let probes = [dock_profile::ExternalDisplayProbe {
+        connector_id: guard.connector.clone(), connected: true, mode: Some(rounded), hdr_active: false,
+    }];
+    profile.reconcile_hotplug(&probes);
+    (profile.active_plan().connector_id == guard.connector).then_some(guard.generation)
+}
+
+fn capture_audio_dock(revision: u64) -> Option<AudioDockOrigin> {
+    let mut profile = audio_dock_store()?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let generation = audio_dock_reconcile(&mut profile)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let generation = { let _ = &mut profile; 0 };
+    Some(AudioDockOrigin { revision, generation, profile })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioFeedback { Applied, LiveOnlySaveFailed, LiveOnlyDockChanged, Unconfirmed }
+
+fn audio_edit_feedback(edit: AudioEditOutcome, persist: impl FnOnce(String, Option<AudioDockOrigin>) -> AudioFeedback) -> AudioFeedback {
+    match edit {
+        AudioEditOutcome::Confirmed { preferred_sink: Some(sink), dock } => persist(sink, dock),
+        AudioEditOutcome::Confirmed { preferred_sink: None, .. } => AudioFeedback::Applied,
+        AudioEditOutcome::Unconfirmed => AudioFeedback::Unconfirmed,
+    }
+}
+
+fn audio_feedback_text(feedback: AudioFeedback) -> String {
+    match feedback {
+        AudioFeedback::Applied => t!("Audio settings updated").into(),
+        AudioFeedback::LiveOnlySaveFailed => steam_system_text(
+            "Audio output changed for this session, but the dock preference could not be saved.",
+            "La sortie audio a changé pour cette session, mais la préférence du profil d’accueil n’a pas été enregistrée.",
+            "La salida de audio cambió para esta sesión, pero no se pudo guardar la preferencia de la base.",
+            "Аудиовыход изменён для этого сеанса, но настройку док-станции не удалось сохранить.",
+            "音频输出已在本次会话生效，但底座偏好未能保存。").into(),
+        AudioFeedback::LiveOnlyDockChanged => steam_system_text(
+            "Audio output changed for this session; dock profile changed or is unavailable. Preference not saved.",
+            "La sortie audio a changé pour cette session ; le profil d’accueil a changé ou est indisponible. Préférence non enregistrée.",
+            "La salida de audio cambió para esta sesión; el perfil de la base cambió o no está disponible. Preferencia no guardada.",
+            "Аудиовыход изменён для этого сеанса; профиль док-станции изменился или недоступен. Настройка не сохранена.",
+            "音频输出已在本次会话生效；底座配置已变更或不可用，偏好未保存。").into(),
+        AudioFeedback::Unconfirmed => format!("{}: {}", t!("Action failed"),
+            t!("Audio changed or did not confirm the action. Check the current device and retry.")),
+    }
+}
+
+// Persist the choice only on the original, still verified profile, using a
+// fresh current store rather than an old Settings cache. Do not paint a
+// durable preference if the disk readback failed. The already confirmed
+// *live* device remains the readback receipt and is never rolled back here.
+fn audio_dock_save_candidate(origin: &AudioDockOrigin, current: &AudioDockOrigin,
+    sink: &str) -> Option<dock_profile::DockStateMachine> {
+    if sink.trim().is_empty() || !origin.same_target(current) { return None; }
+    let mut next = current.profile.clone();
+    next.set_preferred_audio_sink(sink);
+    Some(next)
+}
+
+fn persist_confirmed_audio_sink(bp: &mut BigPicture, sink: String, origin: Option<AudioDockOrigin>) -> AudioFeedback {
+    let Some(origin) = origin else { return AudioFeedback::LiveOnlyDockChanged; };
+    let Some(current) = capture_audio_dock(bp.settings.dock_revision) else { return AudioFeedback::LiveOnlyDockChanged; };
+    let Some(next) = audio_dock_save_candidate(&origin, &current, &sink) else { return AudioFeedback::LiveOnlyDockChanged; };
+    // Recheck the exact current profile and actual native identity just before
+    // the existing atomic writer. A newer display preference must not be
+    // replaced by a stale audio completion.
+    if capture_audio_dock(bp.settings.dock_revision).as_ref() != Some(&current) {
+        return AudioFeedback::LiveOnlyDockChanged;
+    }
+    let saved = audio_save_feedback(next.save_to_disk());
+    if saved == AudioFeedback::Applied {
+        bp.settings.dock_machine = Some(next);
+        bp.settings.dock_revision = bp.settings.dock_revision.wrapping_add(1);
+    }
+    saved
+}
+
+fn audio_save_feedback(saved: std::io::Result<()>) -> AudioFeedback {
+    match saved {
+        Ok(()) => AudioFeedback::Applied,
+        Err(err) => {
+            tracing::warn!(area = "audio-route", kind = ?err.kind(), "failed to persist confirmed audio route");
+            AudioFeedback::LiveOnlySaveFailed
+        }
+    }
 }
 
 impl AudioProbeSnapshot {
@@ -1544,21 +1715,10 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         readback.retire();
     }
     if let Some(edit) = readback.poll() {
-        let result = match edit {
-            AudioEditOutcome::Confirmed { preferred_sink } => {
-                if let Some(name) = preferred_sink {
-                    let dock = bp.settings.dock_machine.get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-                    dock.set_preferred_audio_sink(name);
-                    if let Err(err) = dock.save_to_disk() {
-                        report_settings_save("audio-route", Err(err), |action| f.actions.push(action));
-                    }
-                }
-                t!("Audio settings updated").into()
-            }
-            AudioEditOutcome::Unconfirmed => format!("{}: {}", t!("Action failed"),
-                t!("Audio changed or did not confirm the action. Check the current device and retry.")),
-        };
-        f.actions.push(Action::Toast(result));
+        let result = audio_edit_feedback(edit, |sink, dock| persist_confirmed_audio_sink(bp, sink, dock));
+        // Exactly one outcome: a confirmed live route is not proof that its
+        // remembered dock preference also reached disk.
+        f.actions.push(Action::Toast(audio_feedback_text(result)));
     }
     if !bp.settings.audio_prefs_loaded && !f.app.demo {
         bp.settings.audio_prefs_loaded = true;
@@ -1776,6 +1936,144 @@ fn unique_bt_active_profile<T>(profiles: &[T], active: &str, name: impl Fn(&T) -
 
 fn bluetooth_refresh_label() -> &'static str { t!("Refresh Bluetooth devices") }
 fn bluetooth_status_label() -> &'static str { t!("Bluetooth devices") }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BluetoothListState {
+    Visible, Filtered, EmptyPaired, EmptyAll, Starting, Scanning, Stopping,
+    Unknown, AdapterUnavailable, Blocked, Off,
+}
+
+fn bt_device_visible(dev: &bluez_manager::BluetoothDeviceInfo, show_all: bool) -> bool {
+    show_all || dev.paired || dev.connected
+}
+
+// The displayed collection and its empty reason have the same predicate.
+// Unpaired-but-connected is still a real Disconnect row. A missing or stale
+// publication is never proof of an empty available device list.
+fn bluetooth_list_state(snapshot: Option<&BluetoothProbeSnapshot>, show_all: bool,
+    scan: Option<bluez_manager::DiscoveryStatus>) -> BluetoothListState {
+    use bluez_manager::DiscoveryStatus;
+    use BluetoothListState::*;
+    let Some(snap) = snapshot else { return Unknown; };
+    if snap.adapter.hard_blocked || bluez_manager::find_bluetooth_rfkill(&snap.rfkill)
+        .is_some_and(|r| r.hard_blocked || r.soft_blocked) { return Blocked; }
+    if !snap.available { return AdapterUnavailable; }
+    if !snap.adapter.powered { return Off; }
+    if snap.devices.iter().any(|dev| bt_device_visible(dev, show_all)) { return Visible; }
+    if !snap.devices.is_empty() { return Filtered; }
+    match scan {
+        Some(DiscoveryStatus::Starting) => Starting,
+        Some(DiscoveryStatus::Started { .. }) => Scanning,
+        Some(DiscoveryStatus::Stopping) => Stopping,
+        _ if show_all => EmptyAll,
+        _ => EmptyPaired,
+    }
+}
+
+fn bluetooth_empty_text(state: BluetoothListState) -> Option<&'static str> {
+    use BluetoothListState::*;
+    Some(match state {
+        Visible => return None,
+        Filtered => steam_system_text("No paired or connected devices. Turn on Show all devices to see discovered devices.",
+            "Aucun appareil associé ou connecté. Activez Afficher tous les appareils pour voir les appareils détectés.",
+            "No hay dispositivos emparejados ni conectados. Activa mostrar todos los dispositivos para ver los detectados.",
+            "Нет сопряжённых или подключённых устройств. Включите показ всех устройств, чтобы увидеть найденные.",
+            "没有已配对或已连接的设备。开启显示所有设备即可查看已发现的设备。"),
+        EmptyPaired => steam_system_text("No paired or connected devices.",
+            "Aucun appareil associé ou connecté.", "No hay dispositivos emparejados ni conectados.",
+            "Нет сопряжённых или подключённых устройств.", "没有已配对或已连接的设备。"),
+        EmptyAll => steam_system_text("No Bluetooth devices found.",
+            "Aucun appareil Bluetooth détecté.", "No se encontraron dispositivos Bluetooth.",
+            "Устройства Bluetooth не найдены.", "未发现蓝牙设备。"),
+        Starting => steam_system_text("Starting Bluetooth scan…", "Démarrage de la recherche Bluetooth…",
+            "Iniciando búsqueda Bluetooth…", "Запуск поиска Bluetooth…", "正在启动蓝牙扫描…"),
+        Scanning => steam_system_text("Scanning for Bluetooth devices…", "Recherche d’appareils Bluetooth…",
+            "Buscando dispositivos Bluetooth…", "Поиск устройств Bluetooth…", "正在扫描蓝牙设备…"),
+        Stopping => steam_system_text("Stopping Bluetooth scan…", "Arrêt de la recherche Bluetooth…",
+            "Deteniendo la búsqueda Bluetooth…", "Остановка поиска Bluetooth…", "正在停止蓝牙扫描…"),
+        Unknown => steam_system_text("Bluetooth device status unknown. Checking devices…",
+            "État des appareils Bluetooth inconnu. Vérification…", "Estado de dispositivos Bluetooth desconocido. Comprobando…",
+            "Состояние устройств Bluetooth неизвестно. Проверка…", "蓝牙设备状态未知，正在检查…"),
+        AdapterUnavailable => steam_system_text("Bluetooth adapter unavailable.", "Adaptateur Bluetooth indisponible.",
+            "Adaptador Bluetooth no disponible.", "Адаптер Bluetooth недоступен.", "蓝牙适配器不可用。"),
+        Blocked => t!("Bluetooth adapter is blocked"),
+        Off => steam_system_text("Bluetooth is turned off.", "Le Bluetooth est désactivé.",
+            "Bluetooth está desactivado.", "Bluetooth выключен.", "蓝牙已关闭。"),
+    })
+}
+
+fn push_bluetooth_empty(rows: &mut Vec<Row>, state: BluetoothListState) {
+    if let Some(value) = bluetooth_empty_text(state) {
+        rows.push(Row::Info { label: bluetooth_status_label().into(), value: value.into() });
+    }
+}
+
+#[cfg(test)]
+mod w28_bluetooth_list_tests {
+    use super::*;
+    use bluez_manager::{BluetoothAdapterState, BluetoothDeviceInfo, DiscoveryStatus};
+    use BluetoothListState::*;
+
+    fn device(mac: &str, paired: bool, connected: bool) -> BluetoothDeviceInfo {
+        BluetoothDeviceInfo { mac: mac.into(), name: "Synthetic same name".into(),
+            paired, connected, rssi: None, battery_pct: None }
+    }
+
+    fn snapshot(devices: Vec<BluetoothDeviceInfo>) -> BluetoothProbeSnapshot {
+        BluetoothProbeSnapshot { adapter: BluetoothAdapterState { powered: true, ..Default::default() },
+            devices, available: true, ..Default::default() }
+    }
+
+    #[test]
+    fn w28_bluetooth_visible_filter_and_show_all_share_actual_collection() {
+        let discovered = device("02:00:00:00:00:01", false, false);
+        let paired = device("02:00:00:00:00:02", true, false);
+        let temporary = device("02:00:00:00:00:03", false, true);
+        let only_discovered = snapshot(vec![discovered.clone()]);
+        assert_eq!(bluetooth_list_state(Some(&only_discovered), false, None), Filtered);
+        assert!(bluetooth_empty_text(Filtered).is_some());
+        assert_eq!(bluetooth_list_state(Some(&only_discovered), true, None), Visible);
+        assert!(bluetooth_empty_text(Visible).is_none());
+        let mixed = snapshot(vec![temporary.clone(), paired.clone(), discovered.clone()]);
+        let shown: Vec<_> = mixed.devices.iter().filter(|dev| bt_device_visible(dev, false)).map(|dev| dev.mac.as_str()).collect();
+        assert_eq!(shown, [temporary.mac.as_str(), paired.mac.as_str()]);
+        assert_eq!(bluetooth_list_state(Some(&mixed), false, None), Visible);
+        assert_eq!(BtRowAction::for_device(temporary.paired, temporary.connected), BtRowAction::Disconnect);
+        assert_ne!(bt_origin(&paired.mac), bt_origin(&temporary.mac));
+        assert_ne!(bt_origin(&discovered.mac), bt_origin(&temporary.mac));
+        assert_eq!(mixed.devices.iter().filter(|dev| bt_device_visible(dev, true)).count(), 3);
+    }
+
+    #[test]
+    fn w28_bluetooth_empty_scan_unknown_unavailable_and_off_have_distinct_status() {
+        let empty = snapshot(vec![]);
+        assert_eq!(bluetooth_list_state(None, false, None), Unknown);
+        assert_eq!(bluetooth_list_state(Some(&empty), false, None), EmptyPaired);
+        assert_eq!(bluetooth_list_state(Some(&empty), true, None), EmptyAll);
+        assert_eq!(bluetooth_list_state(Some(&empty), false, Some(DiscoveryStatus::Starting)), Starting);
+        let at = Instant::now();
+        assert_eq!(bluetooth_list_state(Some(&empty), false,
+            Some(DiscoveryStatus::Started { at, deadline: at + Duration::from_secs(15) })), Scanning);
+        assert_eq!(bluetooth_list_state(Some(&empty), false, Some(DiscoveryStatus::Stopping)), Stopping);
+        let mut unavailable = empty.clone(); unavailable.available = false;
+        assert_eq!(bluetooth_list_state(Some(&unavailable), true, None), AdapterUnavailable);
+        let mut off = empty.clone(); off.adapter.powered = false;
+        assert_eq!(bluetooth_list_state(Some(&off), true, None), Off);
+        let mut blocked = empty.clone(); blocked.adapter.hard_blocked = true;
+        assert_eq!(bluetooth_list_state(Some(&blocked), true, None), Blocked);
+        // Same rendering helper emits one info row for each nonempty status
+        // and does not register a false device or an extra row if visible.
+        let mut rows = Vec::new();
+        push_bluetooth_empty(&mut rows, EmptyPaired);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], Row::Info { label, value } if label == bluetooth_status_label() && !value.is_empty()));
+        push_bluetooth_empty(&mut rows, Visible);
+        assert_eq!(rows.len(), 1);
+        let labels = [Filtered, EmptyPaired, EmptyAll, Starting, Scanning, Stopping, Unknown, AdapterUnavailable, Blocked, Off]
+            .map(|s| bluetooth_empty_text(s).unwrap());
+        assert_eq!(labels.iter().collect::<std::collections::BTreeSet<_>>().len(), labels.len());
+    }
+}
 
 fn scan_notice(outcome: bluez_manager::DiscoveryOutcome) -> Option<String> {
     use bluez_manager::DiscoveryOutcome::*;
@@ -2127,12 +2425,10 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     {
         bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
     }
-    let snap = bp
-        .settings
-        .bt_cache
-        .as_ref()
-        .map(|(_, s)| s.clone())
-        .unwrap_or_default();
+    let publication = bp.settings.bt_cache.as_ref().filter(|(at, _)|
+        Instant::now().checked_duration_since(*at).is_some_and(|age| age <= poll_ttl));
+    let known_snapshot = publication.is_some();
+    let snap = publication.map(|(_, s)| s.clone()).unwrap_or_default();
     let rfkill_for_toggle = snap.rfkill.clone();
     let adapter = snap.adapter;
     let scan_label = match (scan, scan_remaining) {
@@ -2148,6 +2444,8 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let steam_launcher = bp.is_steam_skin() && !bp.in_game();
     let show_devices = egui::Id::new("bp-show-all-bluetooth-devices");
     let show_all = ctx.data(|d| d.get_temp::<bool>(show_devices)).unwrap_or(false);
+    let actual_show_all = !steam_launcher || show_all;
+    let list_state = bluetooth_list_state(known_snapshot.then_some(&snap), actual_show_all, scan);
     let observed_radio = bluez_manager::find_bluetooth_rfkill(&snap.rfkill);
     let can_power = observed_radio.is_some_and(|r| !r.hard_blocked)
         && (snap.available || observed_radio.is_some_and(|r| r.soft_blocked));
@@ -2155,7 +2453,9 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         toggle_enabled(
             "bt-power",
             t!("Bluetooth"),
-            if adapter.hard_blocked {
+            if !known_snapshot {
+                t!("Unknown")
+            } else if adapter.hard_blocked {
                 t!("Bluetooth adapter is hard-blocked.")
             } else if bluez_manager::find_bluetooth_rfkill(&snap.rfkill).is_some_and(|e| e.soft_blocked) {
                 t!("Bluetooth is soft-blocked; turn it on to unblock this controller.")
@@ -2215,22 +2515,25 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     if steam_launcher {
         out.insert(1, toggle_enabled("bt-show-all", t!("Show all devices"), "", show_all,
             snap.available && adapter.powered && !adapter.hard_blocked, act(move |_, _, ctx| {
-                ctx.data_mut(|d| d.insert_temp(show_devices, !show_all));
+                let current = ctx.data(|d| d.get_temp::<bool>(show_devices)).unwrap_or(false);
+                if current == show_all {
+                    ctx.data_mut(|d| d.insert_temp(show_devices, !show_all));
+                    ctx.request_repaint();
+                }
             })));
-        if !snap.available || !adapter.powered || adapter.hard_blocked {
+        if matches!(list_state, BluetoothListState::Unknown | BluetoothListState::AdapterUnavailable
+            | BluetoothListState::Off | BluetoothListState::Blocked)
+        {
             // The current scan remains cancellable even if a probe temporarily loses the adapter.
             out.truncate(if scan.is_some() { 3 } else { 2 });
+            push_bluetooth_empty(&mut out, list_state);
             return out;
         }
     }
-    if snap.devices.is_empty() {
-        out.push(Row::Info {
-            label: bluetooth_status_label().into(),
-            value: if snap.available { t!("No paired devices") } else { t!("Bluetooth unavailable") }.into(),
-        });
+    if list_state != BluetoothListState::Visible {
+        push_bluetooth_empty(&mut out, list_state);
     } else {
-        for dev in snap.devices {
-            if steam_launcher && !show_all && !dev.paired && !dev.connected { continue; }
+        for dev in snap.devices.into_iter().filter(|dev| bt_device_visible(dev, actual_show_all)) {
             let mac = dev.mac.clone();
             let rfkill_copy = snap.rfkill.clone();
             let pair_name = dev.name.clone();
@@ -3101,6 +3404,10 @@ fn submit_settings_audio(
         let pending = AudioSettingsPending;
         // Starting a write fences an older probe without optimistic UI mutation.
         let Some(ticket) = readback.issue(now) else { return; };
+        let dock = if request.target.kind == SettingsAudioKind::Output
+            && matches!(request.edit, SettingsAudioEdit::Route { .. }) {
+            capture_audio_dock(bp.settings.dock_revision)
+        } else { None };
         let (tx, rx) = std::sync::mpsc::channel();
         readback.rx = Some(rx);
         ctx.request_repaint();
@@ -3110,7 +3417,7 @@ fn submit_settings_audio(
             let edit = if sample.is_ok() {
                 let preferred_sink = (request.target.kind == SettingsAudioKind::Output
                     && matches!(request.edit, SettingsAudioEdit::Route { .. })).then_some(request.target.name);
-                AudioEditOutcome::Confirmed { preferred_sink }
+                AudioEditOutcome::Confirmed { preferred_sink, dock }
             } else {
                 AudioEditOutcome::Unconfirmed
             };
@@ -3144,7 +3451,82 @@ mod w19_audio_freshness_tests {
     use super::*;
 
     fn visit(page_epoch: u64) -> AudioVisitKey {
-        AudioVisitKey { page_epoch, viewport: egui::ViewportId::ROOT, owner: Some(42) }
+        AudioVisitKey { page_epoch, viewport: egui::ViewportId::ROOT, owner: Some(42), login: 1 }
+    }
+
+    fn dock(revision: u64, generation: u64, connector: Option<&str>) -> AudioDockOrigin {
+        let mut profile = dock_profile::DockStateMachine::with_defaults();
+        if let Some(connector) = connector {
+            let _ = profile.reconcile_hotplug(&[dock_profile::ExternalDisplayProbe {
+                connector_id: connector.into(), connected: true,
+                mode: Some(dock_profile::DisplayMode::new(1920, 1080, 60)), hdr_active: false,
+            }]);
+        }
+        AudioDockOrigin { revision, generation, profile }
+    }
+
+    #[test]
+    fn w28_audio_live_success_emits_only_one_distinct_persistence_outcome() {
+        let origin = dock(1, 0, None);
+        let confirmed = || AudioEditOutcome::Confirmed { preferred_sink: Some("fixture-sink".into()), dock: Some(origin.clone()) };
+        let success = audio_edit_feedback(confirmed(), |sink, scope| {
+            assert_eq!(sink, "fixture-sink");
+            assert_eq!(scope, Some(origin.clone()));
+            audio_save_feedback(Ok(()))
+        });
+        assert_eq!(success, AudioFeedback::Applied);
+        let fail = audio_edit_feedback(confirmed(), |_, _| audio_save_feedback(
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "synthetic disk denial"))));
+        assert_eq!(fail, AudioFeedback::LiveOnlySaveFailed);
+        let changed = audio_edit_feedback(confirmed(), |_, _| AudioFeedback::LiveOnlyDockChanged);
+        assert_eq!(changed, AudioFeedback::LiveOnlyDockChanged);
+        let bad = audio_edit_feedback(AudioEditOutcome::Unconfirmed,
+            |_, _| panic!("unconfirmed endpoint must not persist"));
+        assert_eq!(bad, AudioFeedback::Unconfirmed);
+        let non_route = audio_edit_feedback(AudioEditOutcome::Confirmed { preferred_sink: None, dock: None },
+            |_, _| panic!("gain/mute/input does not change dock output preference"));
+        assert_eq!(non_route, AudioFeedback::Applied);
+        let texts = [success, fail, changed, bad].map(audio_feedback_text);
+        assert_eq!(texts.iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+    }
+
+    #[test]
+    fn w28_audio_dock_save_is_bound_to_original_revision_generation_connector_and_preference() {
+        let origin = dock(9, 71, Some("DP-1"));
+        let next = audio_dock_save_candidate(&origin, &origin, "fixture-output").unwrap();
+        assert_eq!(next.active_plan().audio_sink, "fixture-output");
+        assert_eq!(next.active_plan().connector_id, "DP-1");
+        assert_eq!(next.active_plan().display_mode, origin.profile.active_plan().display_mode);
+        assert_eq!(next.active_plan().scaling, origin.profile.active_plan().scaling);
+        assert_ne!(origin.profile.active_plan().audio_sink, "fixture-output");
+        for changed in [dock(10, 71, Some("DP-1")), dock(9, 72, Some("DP-1")),
+            dock(9, 71, Some("HDMI-A-1")), dock(9, 0, None)] {
+            assert!(audio_dock_save_candidate(&origin, &changed, "fixture-output").is_none());
+        }
+        let mut independent = origin.clone();
+        independent.profile.set_preferred_audio_sink("other-output");
+        assert!(audio_dock_save_candidate(&origin, &independent, "fixture-output").is_none());
+        let handheld = dock(9, 0, None);
+        assert_eq!(audio_dock_save_candidate(&handheld, &handheld, "fixture-headphone").unwrap()
+            .active_plan().audio_sink, "fixture-headphone");
+        assert!(audio_dock_save_candidate(&origin, &origin, "").is_none());
+    }
+
+    #[test]
+    fn w28_audio_same_numeric_account_relogin_retires_old_completion() {
+        let t = Instant::now();
+        let mut readback = SettingsAudioReadback::default();
+        let old_key = visit(5);
+        readback.observe_visit(old_key, 10, t);
+        let ticket = readback.issue(t).unwrap();
+        let lease = readback.visit.as_ref().unwrap().live.clone();
+        let current = t + Duration::from_millis(100);
+        readback.observe_visit(AudioVisitKey { login: old_key.login + 1, ..old_key }, 11, current);
+        assert!(!lease.load(std::sync::atomic::Ordering::Acquire));
+        let mut completed = packet(ticket, current, server(5), false);
+        completed.edit = Some(AudioEditOutcome::Confirmed { preferred_sink: Some("old".into()), dock: Some(dock(2, 0, None)) });
+        assert!(readback.accept(current, completed).is_none());
+        assert!(readback.fresh(current).is_none());
     }
 
     fn server(cookie: u32) -> SettingsAudioServer {
@@ -3223,7 +3605,7 @@ mod w19_audio_freshness_tests {
         state.accept(now, packet(b, now, server(2), false));
         let later = now + Duration::from_millis(1);
         let mut stale = packet(a, later, server(1), true);
-        stale.edit = Some(AudioEditOutcome::Confirmed { preferred_sink: Some("obsolete".into()) });
+        stale.edit = Some(AudioEditOutcome::Confirmed { preferred_sink: Some("obsolete".into()), dock: None });
         assert!(state.accept(later, stale).is_none());
         assert!(state.accept(later, AudioProbeSnapshot {
             ticket: a, observed_at: later, graph: None, edit: Some(AudioEditOutcome::Unconfirmed), invalidates: true,
@@ -3248,7 +3630,7 @@ mod w19_audio_freshness_tests {
         assert!(state.needs_probe(expired));
         let backlogged = state.issue(expired).unwrap();
         let mut stale = packet(backlogged, expired, server(1), false);
-        stale.edit = Some(AudioEditOutcome::Confirmed { preferred_sink: Some("obsolete".into()) });
+        stale.edit = Some(AudioEditOutcome::Confirmed { preferred_sink: Some("obsolete".into()), dock: None });
         let arrival = expired + Duration::from_secs(6);
         assert!(state.accept(arrival, stale).is_none());
         assert!(state.fresh(arrival).is_none());

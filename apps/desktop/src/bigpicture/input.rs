@@ -112,9 +112,10 @@ mod pad_voice {
     use model::voice::CallTarget;
     use client::voice::ptt;
     #[derive(Clone,Copy,PartialEq,Eq)]
-    pub(super) struct Scope(ptt::PadCall,&'static str,u16);
+    pub(super) struct Scope(ptt::PadCall,&'static str,u16,u64);
     pub(super) fn scope(state:&client::State)->Option<Scope> {
-        let c=super::live_ptt_call(state)?;
+        let grant=super::live_ptt_call(state)?;
+        let c=grant.call;
         let s=c.session;
         // The voice actor/Engine still require their own positive per-call mic
         // grant. Neither a button nor this projection calls SetMuted/grant.
@@ -122,7 +123,7 @@ mod pad_voice {
             "PadL3"=>("PadL3",BTN_LSTICK),"PadR3"=>("PadR3",BTN_RSTICK),_=>return None,
         }; let target=match c.target{CallTarget::Friend(id)=>ptt::PadTarget::Friend(id),
             CallTarget::Room{group,room}=>ptt::PadTarget::Room{group,room}};
-        Some(Scope(ptt::PadCall{owner:s.account,epoch:s.epoch,generation:c.generation,target},key,bit))
+        Some(Scope(ptt::PadCall{owner:s.account,epoch:s.epoch,generation:c.generation,target},key,bit,grant.capture_revision))
     }
     #[derive(Default)]
     struct Route { scope:Option<Scope>, drained:Option<u64>, edges:PadVoiceEdges, consumed:Vec<(u32,u16)> }
@@ -154,7 +155,7 @@ mod pad_voice {
         if !observing() {return;}
         if !active {arm(None);}
         let mut r=ROUTE.lock().unwrap_or_else(|p|p.into_inner());
-        if let Some(Scope(call,key,bit))=r.scope
+        if let Some(Scope(call,key,bit,_capture_revision))=r.scope
             && let Some(epoch)=r.drained.filter(|e|*e==ptt::pad_generation()) {
             let down=r.edges.update(&frame.pads,frame.connected,bit);
             if ptt::publish_pad(epoch,call,key,down) && down && let Some(owner)=r.edges.owner {
@@ -171,16 +172,102 @@ mod pad_voice {
     }
 }
 
-// A root event can never borrow a call from a different connection or a
-// reconnecting/listen-only call. The actor/engine still own explicit consent.
-#[cfg(target_os="linux")]
-fn live_ptt_call(state:&client::State) -> Option<model::voice::VoiceCallScope> {
+// Both physical adapters use this same authorization projection. The actor's
+// false-muted state is a positive exact-call grant; capture readback gives its
+// current revocation generation (zero is a valid first provider ticket).
+// An old no-mic fault remains visible until the actual opened-stream receipt.
+// It cannot forbid the first fresh PTT edge after a *new* explicit grant,
+// otherwise that receipt can never arrive. This is not a capture permit.
+#[cfg(any(test,target_os="linux"))]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct PttCallScope {
+    pub(crate) call: model::voice::VoiceCallScope,
+    pub(crate) capture_revision: u64,
+}
+
+#[cfg(any(test,target_os="linux"))]
+pub(crate) fn live_ptt_call(state:&client::State) -> Option<PttCallScope> {
     use model::voice::CallPhase;
-    if !state.online() || state.account=="demo" || !state.voice_settings.push_to_talk || state.steam_id==0 {return None;}
-    let session=state.voice_session_scope.filter(|s|s.account==state.steam_id && s.epoch!=0)?;
-    let call=state.voice.call.as_ref()?;
-    state.voice_call_scope.filter(|c|c.session==session && c.generation!=0
-        && c.target==call.target && call.phase==CallPhase::InCall && !call.muted && call.mic_problem.is_none())
+    let settings = &state.voice_settings;
+    if state.phase != client::state::Phase::LoggedIn || !state.online()
+        || state.account == "demo" || !settings.push_to_talk || state.steam_id == 0
+        || !(client::voice::ptt::root_assignable(&settings.push_to_talk_key)
+            || client::voice::ptt::PAD_KEYS.contains(&settings.push_to_talk_key.as_str()))
+    { return None; }
+    let session = state.voice_session_scope.filter(|s| s.account == state.steam_id && s.epoch != 0)?;
+    let call = state.voice.call.as_ref()?;
+    let scope = state.voice_call_scope.filter(|c| c.session == session && c.generation != 0
+        && c.target == call.target && call.phase == CallPhase::InCall && !call.muted)?;
+    if settings.readback.session != Some(session) || settings.readback.input_device.pending.is_some() {
+        return None;
+    }
+    let (capture_call, capture_revision) = settings.readback.capture?;
+    (capture_call == scope).then_some(PttCallScope { call: scope, capture_revision })
+}
+
+// Capture authority, selection and bindings are independent of a route's
+// diagnostic text. Snapshot around each actual client event before applying
+// it so a new fault, permission change or other identity boundary retires both
+// physical routes immediately, even if no fresh frame/input has arrived.
+#[cfg(any(test,target_os="linux"))]
+#[derive(Debug,PartialEq,Eq)]
+struct PttIdentity {
+    owner: model::SteamId,
+    online: bool,
+    logged_in: bool,
+    demo: bool,
+    session: Option<model::voice::VoiceSessionScope>,
+    call_scope: Option<model::voice::VoiceCallScope>,
+    call: Option<(model::voice::CallTarget, model::voice::CallPhase, bool)>,
+    ptt: bool,
+    key: String,
+    readback_session: Option<model::voice::VoiceSessionScope>,
+    capture: Option<(model::voice::VoiceCallScope,u64)>,
+    selection: Option<String>,
+    input_pending: Option<model::voice::VoiceSettingsTicket>,
+}
+
+#[cfg(any(test,target_os="linux"))]
+pub(crate) struct VoicePttFence {
+    identity: PttIdentity,
+    fault: Option<String>,
+    eligible: Option<PttCallScope>,
+    verified: bool,
+}
+
+#[cfg(any(test,target_os="linux"))]
+impl VoicePttFence {
+    pub(crate) fn observe(state:&client::State) -> Self {
+        let settings = &state.voice_settings;
+        let eligible = live_ptt_call(state);
+        let verified = eligible.is_some_and(|scope| settings.readback.input_device.verified_route
+            .as_ref().is_some_and(|(call,id)| *call == scope.call && !id.is_empty()
+                && settings.input.as_ref().is_none_or(|selected| selected == id)));
+        Self {
+            identity: PttIdentity {
+                owner: state.steam_id, online: state.online(),
+                logged_in: state.phase == client::state::Phase::LoggedIn, demo: state.account == "demo",
+                session: state.voice_session_scope, call_scope: state.voice_call_scope,
+                call: state.voice.call.as_ref().map(|c| (c.target,c.phase,c.muted)),
+                ptt: settings.push_to_talk, key: settings.push_to_talk_key.clone(),
+                readback_session: settings.readback.session, capture: settings.readback.capture,
+                selection: settings.input.clone(),
+                input_pending: settings.readback.input_device.pending.as_ref().map(|(ticket,_)| *ticket),
+            },
+            fault: state.voice.call.as_ref().and_then(|c| c.mic_problem.clone()),
+            eligible, verified,
+        }
+    }
+
+    pub(crate) fn retires(&self, next:&Self) -> bool {
+        if self.identity != next.identity { return true; }
+        if self.fault == next.fault { return false; }
+        // W27 publishes the exact opened route first, then clears the old
+        // fault in Call state. Do not cut the very hold that opened it.
+        // A fault clear without same-grant provider proof is not this event.
+        !(self.fault.is_some() && next.fault.is_none() && self.eligible.is_some()
+            && self.eligible == next.eligible && next.verified)
+    }
 }
 
 #[cfg(any(test,target_os="linux"))]
@@ -3332,6 +3419,128 @@ fn button_hint_preference_round_trips_and_auto_is_default() {
 mod w12_pad_voice_tests {
     use super::*;
     fn p(id:u32,buttons:u16)->client::LauncherPadSample{client::LauncherPadSample{id,buttons,..Default::default()}}
+    fn w28_state(key:&str) -> (client::State, model::voice::VoiceCallScope) {
+        use model::voice::{Call,CallPhase,CallTarget,VoiceCallScope,VoiceSessionScope};
+        let session = VoiceSessionScope { account: 7, epoch: 3 };
+        let target = CallTarget::Friend(42);
+        let voice = VoiceCallScope { session, generation: 9, target };
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = session.account;
+        state.account = "fixture".into();
+        state.voice_session_scope = Some(session);
+        state.voice_call_scope = Some(voice);
+        state.voice.call = Some(Call { target, phase: CallPhase::InCall, people: Vec::new(),
+            muted: true, deaf: false, mic_problem: Some("prior fixture fault".into()), speaker_problem: None });
+        state.voice_settings.push_to_talk = true;
+        state.voice_settings.push_to_talk_key = key.into();
+        state.voice_settings.input = Some("fixture-endpoint".into());
+        state.voice_settings.readback.session = Some(session);
+        state.voice_settings.readback.capture = Some((voice, 0));
+        (state,voice)
+    }
+
+    #[test]
+    fn w28_shared_live_scope_requires_positive_grant_and_exact_capture_both_routes() {
+        for key in ["V","PadL3","PadR3"] {
+            let (mut state,call) = w28_state(key);
+            assert!(live_ptt_call(&state).is_none()); // listening, despite capture ticket
+            state.voice.call.as_mut().unwrap().muted = false; // actor's fresh explicit grant
+            assert_eq!(live_ptt_call(&state),Some(PttCallScope{call,capture_revision:0}));
+            assert!(state.voice.call.as_ref().unwrap().mic_problem.is_some()); // no false UI clear
+            state.voice_settings.readback.capture = Some((call,1));
+            assert_eq!(live_ptt_call(&state),Some(PttCallScope{call,capture_revision:1}));
+            let stale = model::voice::VoiceCallScope { generation: 8, ..call };
+            state.voice_settings.readback.capture = Some((stale,1));
+            assert!(live_ptt_call(&state).is_none());
+            state.voice_settings.readback.capture = Some((call,1));
+            state.voice_settings.readback.input_device.pending = Some((model::voice::VoiceSettingsTicket {
+                session: call.session, call: Some(call), revision: 1, request: 4 }, Some("new".into())));
+            assert!(live_ptt_call(&state).is_none());
+            state.voice_settings.readback.input_device.pending = None;
+            state.voice_settings.readback.session = None;
+            assert!(live_ptt_call(&state).is_none());
+            state.voice_settings.readback.session = Some(call.session);
+            state.voice.call.as_mut().unwrap().phase = model::voice::CallPhase::Reconnecting;
+            assert!(live_ptt_call(&state).is_none());
+            state.voice.call.as_mut().unwrap().phase = model::voice::CallPhase::InCall;
+            state.voice_session_scope = Some(model::voice::VoiceSessionScope { epoch: 4, ..call.session });
+            assert!(live_ptt_call(&state).is_none());
+            state.voice_session_scope = Some(call.session);
+            state.voice_settings.push_to_talk_key = "Space".into();
+            assert!(live_ptt_call(&state).is_none());
+        }
+    }
+
+    #[test]
+    fn w28_fault_clear_only_preserves_same_grant_with_opened_route_proof() {
+        let (mut state,call) = w28_state("V");
+        let muted = VoicePttFence::observe(&state);
+        state.voice.call.as_mut().unwrap().muted = false;
+        let grant = VoicePttFence::observe(&state);
+        assert!(muted.retires(&grant)); // requires fresh physical input
+        state.voice_settings.readback.input_device.verified_route = Some((call,"fixture-endpoint".into()));
+        let proof = VoicePttFence::observe(&state);
+        assert!(!grant.retires(&proof)); // provider Settings then State
+        state.voice.call.as_mut().unwrap().mic_problem = None;
+        let recovered = VoicePttFence::observe(&state);
+        assert!(!proof.retires(&recovered)); // don't stop the very stream just opened
+        state.voice_settings.readback.input_device.verified_route = None;
+        let released = VoicePttFence::observe(&state);
+        assert!(!recovered.retires(&released)); // ordinary key release already closes the stream
+        state.voice.call.as_mut().unwrap().mic_problem = Some("new fixture fault".into());
+        let fault = VoicePttFence::observe(&state);
+        assert!(released.retires(&fault));
+        state.voice.call.as_mut().unwrap().mic_problem = Some("changed fault".into());
+        let changed = VoicePttFence::observe(&state);
+        assert!(fault.retires(&changed));
+        state.voice.call.as_mut().unwrap().mic_problem = None;
+        let unproved = VoicePttFence::observe(&state);
+        assert!(changed.retires(&unproved));
+        state.voice.call.as_mut().unwrap().mic_problem = Some("old fault".into());
+        state.voice_settings.readback.input_device.verified_route = Some((call,"other-endpoint".into()));
+        let wrong_route = VoicePttFence::observe(&state);
+        state.voice.call.as_mut().unwrap().mic_problem = None;
+        assert!(wrong_route.retires(&VoicePttFence::observe(&state)));
+        let current = VoicePttFence::observe(&state);
+        state.voice_settings.readback.capture = Some((call,2));
+        assert!(current.retires(&VoicePttFence::observe(&state))); // actual new grant/revoke generation
+        let current = VoicePttFence::observe(&state);
+        state.voice.call.as_mut().unwrap().muted = true;
+        assert!(current.retires(&VoicePttFence::observe(&state)));
+        assert!(live_ptt_call(&state).is_none());
+    }
+
+    #[test]
+    fn w28_pad_regrant_needs_new_neutral_but_proved_recovery_keeps_active_hold() {
+        let (mut state,call) = w28_state("PadL3");
+        let bit = BTN_LSTICK;
+        assert!(live_ptt_call(&state).is_none());
+        state.voice.call.as_mut().unwrap().muted = false;
+        let first = live_ptt_call(&state).unwrap();
+        // Scope arm/rearm clears the sole PadVoiceEdges; old queued levels
+        // cannot count, and the first neutral sample precedes any valid down.
+        let mut edges = PadVoiceEdges::default();
+        assert!(!edges.update(&[p(7,bit)],1,bit));
+        assert!(!edges.update(&[p(7,0)],1,bit));
+        assert!(edges.update(&[p(7,bit)],1,bit));
+        state.voice_settings.readback.input_device.verified_route = Some((call,"fixture-endpoint".into()));
+        let opened = VoicePttFence::observe(&state);
+        state.voice.call.as_mut().unwrap().mic_problem = None;
+        assert!(!opened.retires(&VoicePttFence::observe(&state)));
+        assert_eq!(live_ptt_call(&state),Some(first));
+        assert!(edges.update(&[p(7,bit)],1,bit));
+        state.voice_settings.readback.capture = Some((call,1));
+        assert_ne!(live_ptt_call(&state),Some(first));
+        let mut new_edges = PadVoiceEdges::default();
+        assert!(!new_edges.update(&[p(7,bit)],1,bit));
+        assert!(!new_edges.update(&[p(7,0)],1,bit));
+        assert!(new_edges.update(&[p(7,bit)],1,bit));
+        state.voice.call.as_mut().unwrap().muted = true;
+        assert!(live_ptt_call(&state).is_none());
+    }
+
     #[test] fn w12_ptt_requires_neutral_before_each_owner_epoch(){
         let mut g=PadVoiceEdges::default();
         assert!(!g.update(&[p(7,BTN_LSTICK)],1,BTN_LSTICK)); // entry held

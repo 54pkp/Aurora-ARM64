@@ -1,6 +1,7 @@
 //! Odin system controls. Only the worker is allowed to touch an audio or
 //! backlight backend. Cached requests are explicitly marked as unconfirmed.
 use super::super::quick_access::app_volume_target::{AudioScope, Intent, Publication, StreamBackend, TrackChange};
+use super::super::quick_access::{QamOutputKey, QamOutputOutcome};
 use super::audio_mixer::{
     self, AppAudioStream, AudioDeviceKind, AudioOutputDevice, AudioPrefsCache, AudioUiPrefs,
     BluetoothAudioCardInfo, HeadphoneUnplugGuard, PulseStreamReceipt,
@@ -343,6 +344,43 @@ impl QamMixerTicket {
     }
 }
 
+/// The QAM master route is separate from microphone and app-stream receipts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QamOutputReceipt {
+    key: QamOutputKey,
+    observed_route: u64,
+    outcome: QamOutputOutcome,
+}
+
+#[derive(Clone, Debug)]
+struct QamOutputTicket {
+    key: QamOutputKey,
+    invocation: Arc<std::sync::atomic::AtomicBool>,
+    route: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Instant,
+    before: Option<(u16, bool)>,
+}
+
+impl QamOutputTicket {
+    fn live(&self, now: Instant) -> bool {
+        now < self.deadline && self.invocation.load(Ordering::Acquire)
+            && self.route.load(Ordering::Acquire)
+    }
+
+    fn outcome(&self, now: Instant, ok: bool, readback: Option<&Audio>) -> QamOutputOutcome {
+        if !self.invocation.load(Ordering::Acquire) || !self.route.load(Ordering::Acquire) {
+            QamOutputOutcome::Stale
+        } else if now < self.deadline && ok && readback.is_some_and(|a| {
+            a.current.target == self.key.to.target
+                && (self.key.from == self.key.to || a.outputs.iter().any(|o| o.target == self.key.to.target))
+        }) {
+            QamOutputOutcome::Confirmed
+        } else {
+            QamOutputOutcome::Unconfirmed
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Controls {
     pub current: Option<Output>,
@@ -350,6 +388,7 @@ pub struct Controls {
     pub light: Option<Backlight>,
     pub light_raw: Option<u32>,
     pub raw_volume: Option<u16>,
+    qam_observed_output_muted: Option<bool>,
     pub pending_audio: bool,
     pub pending_light: bool,
     pub switching: bool,
@@ -368,6 +407,8 @@ pub struct Controls {
     pub mic_muted: Option<bool>,
     pub pending_mixer: bool,
     qam_mixer_receipt: Option<QamMixerReceipt>,
+    qam_output_receipt: Option<QamOutputReceipt>,
+    qam_route_generation: u64,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
     pub wifi_networks: Vec<WifiNetwork>,
     pub wifi_scan_epoch: u64,
@@ -388,6 +429,29 @@ impl Controls {
             return None;
         }
         self.current.as_ref().map(|output| &output.target)
+    }
+
+    pub(in crate::bigpicture) fn qam_output_levels(&self) -> Option<(u16, bool)> {
+        self.raw_volume.zip(self.qam_observed_output_muted)
+    }
+
+    pub(in crate::bigpicture) fn qam_output_generation(&self) -> u64 {
+        self.qam_route_generation
+    }
+
+    pub(in crate::bigpicture) fn qam_output_outcome(&self, key: &QamOutputKey) -> Option<QamOutputOutcome> {
+        self.qam_output_receipt.as_ref()
+            .filter(|receipt| &receipt.key == key && receipt.observed_route == self.qam_route_generation)
+            .map(|receipt| receipt.outcome)
+    }
+
+    /// Preserve a still-fresh physical microphone observation through a busy
+    /// frame. This is a display value, not a capability to change that source.
+    pub(in crate::bigpicture) fn qam_observed_microphone_gain(&self) -> Option<u8> {
+        if self.unavailable || self.loading { return None; }
+        self.mic_endpoint.as_ref()?;
+        self.mic_source_id.as_ref().filter(|id| !id.is_empty())?;
+        self.mic_volume_pct.map(|gain| gain.min(100))
     }
 
     /// Gain/mute gestures cannot adopt a default alias or stale source label.
@@ -578,6 +642,7 @@ enum Request {
     Levels { target: Target, volume: Option<u8>, mute: bool },
     Unmute { target: Target, seen: u16 },
     Switch { from: Target, to: Target },
+    QamOutput { ticket: QamOutputTicket, action: Box<Request> },
     SpeakerFallback { from: Target, to: Target, ceiling: u8 },
     // Unlike an explicit slider value this request may only reduce the live level.
     LimitSpeaker { target: Target, ceiling: u8, mute: bool },
@@ -742,6 +807,12 @@ impl Request {
             Self::Switch { from, to } | Self::SpeakerFallback { from, to, .. } => {
                 audio.current.target == *from && audio.outputs.iter().any(|o| o.target == *to)
             }
+            Self::QamOutput { ticket, action } => ticket.key.from.target == audio.current.target
+                && ticket.before.is_none_or(|before| before == (audio.volume, audio.muted))
+                && (ticket.key.from == ticket.key.to
+                    || (audio.outputs.iter().filter(|o| o.target == ticket.key.from.target).count() == 1
+                        && audio.outputs.iter().filter(|o| o.target == ticket.key.to.target).count() == 1))
+                && action.valid_for(audio, require_muted),
             Self::Unmute { target, seen } => audio.current.target == *target && audio.muted && audio.volume == *seen,
             Self::Levels { target, mute, .. } => audio.current.target == *target && (!require_muted || *mute || audio.muted),
         }
@@ -874,7 +945,14 @@ fn adjust_audio_with_standby<B: Backend>(
     if !allowed() || !request.valid_for(&before, require_muted) {
         return (Some(before), false);
     }
+    // The outer scoped request compares the displayed endpoint AND levels
+    // before the write; the inner actuator reuses the existing verified readback.
+    let request = match request {
+        Request::QamOutput { action, .. } => action.as_ref(),
+        ordinary => ordinary,
+    };
     match request {
+        Request::QamOutput { .. } => (Some(before), false),
         Request::SpeakerFallback { to, ceiling, .. } => {
             // Never expose a boosted standby sink and then try to fix it after
             // the speaker is audible. Failure to establish identity/levels is
@@ -1476,7 +1554,11 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     }
     if let Some(req) = &job.audio {
         let queued = job.audio_queued_at.or(job.queued_at).unwrap_or(started);
-        let audio_fresh = || running() && queued.elapsed() < Duration::from_secs(2);
+        let audio_fresh = || running() && queued.elapsed() < Duration::from_secs(2)
+            && match req {
+                Request::QamOutput { ticket, .. } => ticket.live(Instant::now()),
+                _ => true,
+            };
         let (audio, ok) = apply_audio(backend, req, job.require_muted, &audio_fresh);
         report.audio = audio;
         report.audio_error = !ok;
@@ -1605,6 +1687,8 @@ struct State {
     qam_next_request: u64,
     qam_mixer_receipt: Option<QamMixerReceipt>,
     qam_audio_owner: Option<(AudioScope, Arc<std::sync::atomic::AtomicBool>)>,
+    qam_route_generation: u64,
+    qam_output_receipt: Option<QamOutputReceipt>,
     network_details_at: Option<Instant>,
     unplug_guard: HeadphoneUnplugGuard,
     audio_prefs_cache: Option<AudioPrefsCache>,
@@ -1775,7 +1859,16 @@ impl State {
             return;
         }
         let prior_levels = self.level_fields();
-        let stale_audio = started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
+        let obsolete_qam = matches!(&job.audio, Some(Request::QamOutput { ticket, .. })
+            if ticket.key.route != self.qam_route_generation
+                || ticket.key.invocation != self.qam_invocation_generation
+                || self.qam_output_receipt.as_ref().is_none_or(|pending| pending.key != ticket.key));
+        if obsolete_qam {
+            // A new route/invocation already owns the UI. Re-read separately:
+            // this job may also carry independent backlight or mixer evidence.
+            self.queued.read_audio = true;
+        }
+        let stale_audio = obsolete_qam || started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
         let stale_light = started_gens.is_some_and(|(_, lg)| lg != self.light_gen);
         if (job.read_audio || job.read_levels || job.audio.is_some()) && !stale_audio {
             let had_audio = self.report.audio.is_some();
@@ -1792,7 +1885,36 @@ impl State {
                 _ => self.report.audio.as_ref().map(|a| a.muted),
             };
             let raw_audio_present = report.audio.is_some();
-            self.report.audio = reconcile_audio_snapshot(report.audio);
+            let actual = reconcile_audio_snapshot(report.audio);
+            let now = Instant::now();
+            let finished = if let Some(Request::QamOutput { ticket, .. }) = &job.audio {
+                Some((ticket.key.clone(), ticket.outcome(now, !report.audio_error, actual.as_ref())))
+            } else {
+                None
+            };
+            let same_route = self.report.audio.as_ref().zip(actual.as_ref())
+                .is_some_and(|(old, new)| old.current == new.current && old.outputs == new.outputs)
+                || (self.report.audio.is_none() && actual.is_none());
+            if !same_route {
+                self.qam_route_generation = self.qam_route_generation.wrapping_add(1);
+                for pending in [&self.queued, &self.active, &self.active_fast] {
+                    if let Some(Request::QamOutput { ticket, .. }) = &pending.audio {
+                        ticket.route.store(false, Ordering::Release);
+                    }
+                }
+                if let Some(receipt) = &mut self.qam_output_receipt
+                    && receipt.outcome == QamOutputOutcome::Pending
+                {
+                    receipt.outcome = QamOutputOutcome::Stale;
+                    receipt.observed_route = self.qam_route_generation;
+                }
+            }
+            if let Some((key, outcome)) = finished {
+                self.qam_output_receipt = Some(QamOutputReceipt {
+                    key, observed_route: self.qam_route_generation, outcome,
+                });
+            }
+            self.report.audio = actual;
             let inconsistent_audio = raw_audio_present && self.report.audio.is_none();
             // A disappearing route must revoke queued writes now. A later
             // preflight can see the same sink again after a hotplug cycle.
@@ -1814,7 +1936,6 @@ impl State {
                 self.queued.audio_queued_at = None;
             }
             self.report.audio_error = report.audio_error || inconsistent_audio || revoked || discarded;
-            let now = Instant::now();
             self.audio_at = Some(now);
             // Bounded single fast recovery read if audio or its output list vanished mid-hotplug.
             // A first desktop wake can legitimately miss its short deadline. A Wire
@@ -1989,6 +2110,7 @@ impl State {
         }
         self.qam_invocation_generation = self.qam_invocation_generation.wrapping_add(1);
         self.qam_mixer_receipt = None;
+        self.qam_output_receipt = None;
         self.qam_audio_owner = scope;
     }
 
@@ -2056,8 +2178,12 @@ impl State {
 
     fn fresh_mixer_sample(&self, now: Instant) -> Option<(&MixerSnapshot, Instant)> {
         let at = self.mixer_at?;
-        if self.unavailable || self.switching()
-            || now.saturating_duration_since(at) >= MIXER_SAMPLE_VALID
+        if self.switching() { return None; }
+        self.observed_mixer_sample(at, now)
+    }
+
+    fn observed_mixer_sample(&self, at: Instant, now: Instant) -> Option<(&MixerSnapshot, Instant)> {
+        if self.unavailable || now.saturating_duration_since(at) >= MIXER_SAMPLE_VALID
         {
             return None;
         }
@@ -2107,9 +2233,59 @@ impl State {
     }
 
     fn switching(&self) -> bool {
-        [&self.queued, &self.active, &self.active_fast]
-            .iter()
-            .any(|j| matches!(j.audio, Some(Request::Switch { .. } | Request::SpeakerFallback { .. })))
+        [&self.queued, &self.active, &self.active_fast].iter().any(|job| {
+            match &job.audio {
+                Some(Request::Switch { .. } | Request::SpeakerFallback { .. }) => true,
+                Some(Request::QamOutput { ticket, .. }) => ticket.key.from != ticket.key.to,
+                _ => false,
+            }
+        })
+    }
+
+    fn qam_output_busy(&self) -> bool {
+        [&self.queued, &self.active, &self.active_fast].iter()
+            .any(|job| matches!(job.audio, Some(Request::QamOutput { .. })))
+    }
+
+    fn admit_qam_output(
+        &mut self, expect_route: u64, output: &Output, next: &Output,
+        before: Option<(u16, bool)>, action: Request, now: Instant,
+    ) -> Result<QamOutputKey, QamOutputOutcome> {
+        if [&self.queued, &self.active, &self.active_fast].iter().any(|j| j.audio.is_some()) {
+            return Err(QamOutputOutcome::Pending);
+        }
+        let (Some((_, lease)), Some(id), Some(audio)) = (
+            self.qam_audio_owner.as_ref(),
+            self.qam_next_request.checked_add(1),
+            self.report.audio.as_ref(),
+        ) else {
+            return Err(QamOutputOutcome::Stale);
+        };
+        if !lease.load(Ordering::Acquire) || self.qam_route_generation != expect_route
+            || &audio.current != output || before.is_some_and(|seen| seen != (audio.volume, audio.muted))
+            || (output != next && (output.target == next.target || !audio.outputs.contains(next)))
+            || !action.valid_for(audio, before.is_some_and(|(_, muted)| muted))
+        {
+            return Err(QamOutputOutcome::Stale);
+        }
+        let key = QamOutputKey {
+            id, invocation: self.qam_invocation_generation, route: expect_route,
+            from: output.clone(), to: next.clone(),
+        };
+        self.qam_next_request = id;
+        self.qam_output_receipt = Some(QamOutputReceipt {
+            key: key.clone(), observed_route: self.qam_route_generation, outcome: QamOutputOutcome::Pending,
+        });
+        self.queued.require_muted = before.is_some_and(|(_, muted)| muted);
+        self.queued.audio = Some(Request::QamOutput {
+            ticket: QamOutputTicket {
+                key: key.clone(), invocation: Arc::clone(lease),
+                route: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                deadline: now + Duration::from_secs(2), before,
+            },
+            action: Box::new(action),
+        });
+        Ok(key)
     }
 
     fn level_fields(&self) -> (Option<(u32, u32, u8)>, Option<(u16, bool)>) {
@@ -2157,6 +2333,8 @@ impl State {
         state.audio_error = self.report.audio_error || self.report.mixer_error.unwrap_or(false);
         state.light_error = self.report.light_error;
         state.switching = self.switching();
+        state.qam_route_generation = self.qam_route_generation;
+        state.qam_output_receipt = self.qam_output_receipt.clone();
         if let Some(r) = self.report.radios {
             state.radios = r;
         }
@@ -2166,6 +2344,7 @@ impl State {
             state.current = Some(a.current.clone());
             state.outputs = a.outputs.clone();
             state.raw_volume = Some(a.volume);
+            state.qam_observed_output_muted = Some(a.muted);
             status.volume_percent = Some(a.volume.min(100) as u8);
             status.volume_muted = a.muted;
             status.can_set_volume = !state.switching && !self.unavailable;
@@ -2184,6 +2363,16 @@ impl State {
                 status.mic_muted = m.mic_muted.unwrap_or(false);
                 status.can_set_mic = m.mic_volume_pct.is_some();
             }
+        }
+        if !state.loading && state.switching && let Some((m, _)) = self.mixer_at
+            .and_then(|at| self.observed_mixer_sample(at, now))
+            && matches!(&m.mic_target, Some(Target::Wire { .. })) && m.mic_source_id.is_some()
+        {
+            // Display only. qam_microphone_target() still denies writes
+            // throughout the switch, and no app-stream state is republished.
+            state.mic_source_id = m.mic_source_id.clone();
+            state.mic_endpoint = m.mic_target.clone();
+            state.mic_volume_pct = m.mic_volume_pct;
         }
         state.qam_mixer_receipt = self.qam_mixer_receipt.clone();
         if let Some(receipt) = &mut state.qam_mixer_receipt {
@@ -2242,6 +2431,16 @@ impl State {
         // Overlay only requests for the same device. Coalescing can replace
         // a queued step while the previous write is still being verified.
         for job in [&self.active, &self.active_fast, &self.queued] {
+            if let Some(Request::QamOutput { ticket, .. }) = &job.audio {
+                state.pending_audio = true;
+                status.can_set_volume = false;
+                if let Some(receipt) = &mut state.qam_output_receipt
+                    && receipt.key == ticket.key && receipt.outcome == QamOutputOutcome::Pending
+                    && !ticket.live(now)
+                {
+                    receipt.outcome = ticket.outcome(now, false, None);
+                }
+            }
             if matches!(job.audio, Some(Request::Unmute { .. })) {
                 state.pending_audio = true;
                 status.can_set_volume = false;
@@ -3068,7 +3267,7 @@ impl SystemMonitor {
         let shown_muted = self.shown_muted;
         let shown_volume = self.shown_volume;
         self.update(Some(ctx), |s| {
-            if !s.switching()
+            if !s.switching() && !s.qam_output_busy()
                 && !matches!(s.queued.audio, Some(Request::Unmute { .. }))
                 && !matches!(s.active.audio, Some(Request::Unmute { .. }))
                 && !matches!(s.active_fast.audio, Some(Request::Unmute { .. }))
@@ -3094,6 +3293,32 @@ impl SystemMonitor {
                 s.report.audio_error = true;
             }
         });
+    }
+
+    pub(in crate::bigpicture) fn set_qam_output_volume(
+        &mut self, route: u64, output: &Output, seen: u16, muted: bool, volume: u8,
+        ctx: &egui::Context,
+    ) -> Result<QamOutputKey, QamOutputOutcome> {
+        let mut result = Err(QamOutputOutcome::Stale);
+        self.update(Some(ctx), |s| {
+            let ceiling = s.live_audio_prefs().max_safe_volume_pct;
+            let clamped = audio_mixer::clamp_volume_to_ceiling(u16::from(volume), ceiling).min(100);
+            let action = Request::Levels { target: output.target.clone(), volume: Some(clamped), mute: false };
+            result = s.admit_qam_output(route, output, output, Some((seen, muted)), action, Instant::now());
+        });
+        result
+    }
+
+    pub(in crate::bigpicture) fn switch_qam_output(
+        &mut self, route: u64, current: &Output, next: &Output, ctx: &egui::Context,
+    ) -> Result<QamOutputKey, QamOutputOutcome> {
+        if current.target == next.target { return Err(QamOutputOutcome::Stale); }
+        let mut result = Err(QamOutputOutcome::Stale);
+        self.update(Some(ctx), |s| {
+            let action = Request::Switch { from: current.target.clone(), to: next.target.clone() };
+            result = s.admit_qam_output(route, current, next, None, action, Instant::now());
+        });
+        result
     }
 
     pub fn switch_output(&mut self, current: &Output, next: &Output, ctx: &egui::Context) {
@@ -4022,4 +4247,151 @@ fn w14_combo_uses_reachable_raw_step_without_reinterpreting_absolute_touch() {
         assert_eq!(light.step_level_target(Some(100), 1), None);
     }
     assert_eq!(light(0).step_level_target(Some(50), 1), None);
+}
+
+
+#[cfg(test)]
+mod w28_qam_master_output_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake {
+        reads: std::collections::VecDeque<Audio>,
+        selections: Vec<Target>,
+        volumes: Vec<(Target, u8)>,
+        accept: bool,
+    }
+
+    impl Backend for Fake {
+        fn audio(&mut self) -> Option<Audio> { self.reads.pop_front() }
+        fn select(&mut self, target: &Target) -> bool {
+            self.selections.push(target.clone());
+            self.accept
+        }
+        fn set_volume(&mut self, target: &Target, value: u8) -> bool {
+            self.volumes.push((target.clone(), value));
+            self.accept
+        }
+        fn set_mute(&mut self, _: &Target, _: bool) -> bool { panic!("never implicitly mute/unmute") }
+        fn light(&mut self) -> Option<Light> { None }
+        fn set_light(&mut self, _: &Backlight, _: u32) -> bool { panic!("audio fixture never touches backlight") }
+        fn telemetry(&mut self) -> Health { Health::default() }
+    }
+
+    fn output(index: u32) -> Output {
+        Output { target: Target::Pulse { name: format!("fixture-{index}"), index }, label: "same label".into() }
+    }
+
+    fn snapshot(id: u32, volume: u16, muted: bool) -> Audio {
+        Audio { current: output(id), outputs: [1, 2, 3].into_iter().map(output).collect(), volume, muted }
+    }
+
+    fn owner() -> (AudioScope, Arc<std::sync::atomic::AtomicBool>) {
+        (AudioScope { account: 1, login: 2, playing: Some(3), playing_revision: 4 },
+            Arc::new(std::sync::atomic::AtomicBool::new(true)))
+    }
+
+    fn state() -> State {
+        let mut state = State::default();
+        state.replace_qam_audio_invocation(Some(owner()));
+        state.report.audio = Some(snapshot(1, 25, false));
+        state
+    }
+
+    fn admit_switch(state: &mut State, from: u32, to: u32) -> Result<QamOutputKey, QamOutputOutcome> {
+        let old = output(from);
+        let next = output(to);
+        state.admit_qam_output(state.qam_route_generation, &old, &next, None,
+            Request::Switch { from: old.target.clone(), to: next.target.clone() }, Instant::now())
+    }
+
+    #[test]
+    fn w28_qam_output_actual_readback_and_failed_write_are_separate_from_mixer() {
+        for (accepted, final_id, expected) in [
+            (true, 2, QamOutputOutcome::Confirmed),
+            (true, 1, QamOutputOutcome::Unconfirmed),
+            (false, 2, QamOutputOutcome::Unconfirmed),
+        ] {
+            let mut s = state();
+            let k = admit_switch(&mut s, 1, 2).unwrap();
+            assert_eq!(s.cached().controls.qam_output_outcome(&k), Some(QamOutputOutcome::Pending));
+            assert_eq!(admit_switch(&mut s, 1, 3), Err(QamOutputOutcome::Pending));
+            let job = s.next_fast();
+            let after = snapshot(final_id, 12, true);
+            let mut fake = Fake { reads: [snapshot(1, 25, false), after.clone()].into(),
+                accept: accepted, ..Default::default() };
+            let report = super::execute(&mut fake, &job, || true);
+            assert_eq!(fake.selections.as_slice(), &[output(2).target]);
+            assert!(fake.volumes.is_empty());
+            s.complete_fast(report);
+            let c = s.cached().controls;
+            assert_eq!(c.current, Some(after.current));
+            assert_eq!(c.qam_output_levels(), Some((12, true)));
+            assert_eq!(c.qam_output_outcome(&k), Some(expected));
+            assert!(c.qam_mixer_receipt().is_none());
+            let mut other = k.clone();
+            other.to = output(3);
+            assert_eq!(c.qam_output_outcome(&other), None);
+            other = k.clone();
+            other.route = other.route.wrapping_add(1);
+            assert_eq!(c.qam_output_outcome(&other), None);
+            other = k.clone();
+            other.id += 1;
+            assert_eq!(c.qam_output_outcome(&other), None);
+        }
+    }
+
+    #[test]
+    fn w28_qam_output_reordered_hotplug_revokes_old_write_and_reply() {
+        let mut s = state();
+        let k = admit_switch(&mut s, 1, 2).unwrap();
+        let job = s.next_fast();
+        s.complete_job(Job { read_audio: true, ..Job::default() },
+            Report { audio: Some(snapshot(3, 46, false)), ..Report::default() }, None);
+        assert_eq!(s.cached().controls.qam_output_outcome(&k), Some(QamOutputOutcome::Stale));
+        let mut fake = Fake { reads: [snapshot(1, 25, false)].into(), accept: true, ..Default::default() };
+        let report = super::execute(&mut fake, &job, || true);
+        assert!(report.audio_error && fake.selections.is_empty());
+        s.complete_fast(report);
+        assert_eq!(s.cached().controls.current, Some(output(3)));
+        let newer = admit_switch(&mut s, 3, 2).unwrap();
+        assert_ne!(k, newer);
+        assert_eq!(s.cached().controls.qam_output_outcome(&k), None);
+        assert_eq!(s.cached().controls.qam_output_outcome(&newer), Some(QamOutputOutcome::Pending));
+        s.replace_qam_audio_invocation(Some(owner()));
+        assert_eq!(s.cached().controls.qam_output_outcome(&newer), None);
+    }
+
+    #[test]
+    fn w28_qam_output_volume_before_mute_race_writes_nothing_and_reports_observed() {
+        let mut s = state();
+        let out = output(1);
+        let k = s.admit_qam_output(s.qam_route_generation, &out, &out, Some((25, false)),
+            Request::Levels { target: out.target.clone(), volume: Some(35), mute: false }, Instant::now()).unwrap();
+        assert!(s.qam_output_busy(), "legacy coalescing cannot replace a scoped level write");
+        let job = s.next_fast();
+        let mut fake = Fake { reads: [snapshot(1, 25, true)].into(), accept: true, ..Default::default() };
+        let report = super::execute(&mut fake, &job, || true);
+        assert!(fake.volumes.is_empty() && fake.selections.is_empty());
+        s.complete_fast(report);
+        let c = s.cached().controls;
+        assert_eq!(c.qam_output_levels(), Some((25, true)));
+        assert_eq!(c.qam_output_outcome(&k), Some(QamOutputOutcome::Unconfirmed));
+        assert!(!c.pending_audio && !s.qam_output_busy());
+    }
+
+    #[test]
+    fn w28_qam_output_timed_out_lease_cannot_claim_success() {
+        let mut s = state();
+        let key = admit_switch(&mut s, 1, 2).unwrap();
+        let Some(Request::QamOutput { ticket, .. }) = &mut s.queued.audio else { panic!("scoped request") };
+        ticket.deadline = Instant::now() - Duration::from_secs(1);
+        assert_eq!(s.cached().controls.qam_output_outcome(&key), Some(QamOutputOutcome::Unconfirmed));
+        let job = s.next_fast();
+        let mut fake = Fake { reads: [snapshot(1, 25, false)].into(), accept: true, ..Default::default() };
+        let report = super::execute(&mut fake, &job, || true);
+        assert!(fake.selections.is_empty());
+        s.complete_fast(report);
+        assert_eq!(s.cached().controls.qam_output_outcome(&key), Some(QamOutputOutcome::Unconfirmed));
+    }
 }
