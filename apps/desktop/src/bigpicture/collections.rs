@@ -200,6 +200,8 @@ pub(super) struct Local {
     owner: SteamId,
     revision: u64,
     reveal_group: Option<u64>,
+    edit_visit: Option<MembershipVisit>,
+    recovered_group_frame: Option<(u64, Id)>,
     shelf: Option<Shelf>,
     membership_input: MembershipInput,
     preview_input: PreviewInput,
@@ -223,6 +225,7 @@ impl Local {
         // return marker. Any later navigation discards an unconsumed marker.
         self.preview_return = self.preview_visit.take().map(PreviewReturn::from_visit);
         self.reveal_group = None;
+        self.recovered_group_frame = None;
         self.mode = Mode::Browse;
         self.revision = 0; // Re-read once on page transitions, including changes from another process.
     }
@@ -230,6 +233,30 @@ impl Local {
     pub(super) fn deleting(&self) -> bool { matches!(self.mode, Mode::Delete(_)) }
 
     pub(super) const fn revision(&self) -> u64 { self.revision }
+
+    // Reject UI state from the same account's earlier login as well as from
+    // another account, game or page visit. This never writes the shelf.
+    fn bind_edit_visit(&mut self, visit: MembershipVisit) -> bool {
+        let changed = self.edit_visit.replace(visit).is_some_and(|old| old != visit);
+        if changed {
+            self.discard_editor();
+        }
+        changed
+    }
+
+    // Outer Some means the return was consumed. Inner None falls back to
+    // the create tile if the exact group disappeared (never by list index).
+    fn take_group_return(
+        &mut self,
+        ready: bool,
+        keys: impl IntoIterator<Item = u64>,
+    ) -> Option<Option<u64>> {
+        if !ready {
+            return None;
+        }
+        let key = self.reveal_group.take()?;
+        Some(keys.into_iter().any(|id| id == key).then_some(key))
+    }
 
     fn retry(&mut self) {
         self.revision = 0;
@@ -560,6 +587,46 @@ fn steam_collection_grid_cols(width: f32, s: f32) -> usize {
     }
 }
 
+// Share width and clip for both labels; the count always has its own row.
+fn steam_collection_tile_text(
+    p: &egui::Painter,
+    rect: Rect,
+    title: &str,
+    count: &str,
+    count_ink: Color32,
+    s: f32,
+    member: bool,
+    dynamic_badge: bool,
+) -> Option<(Rect, std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>, f32)> {
+    let mut text = rect.shrink2(vec2(10.0 * s, 8.0 * s));
+    if member {
+        text.min.y = rect.top() + 30.0 * s;
+    }
+    if dynamic_badge {
+        text.max.y = rect.bottom() - 26.0 * s;
+    }
+    if !text.is_positive() {
+        return None;
+    }
+    let layout = |label: &str, font, ink, rows| {
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, text.width());
+        job.wrap.max_rows = rows;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        p.layout_job(job)
+    };
+    let count = layout(count, ui::widgets::font(13.5 * s), count_ink, 1);
+    let title_font = ui::widgets::font_bold(15.5 * s);
+    let mut title_galley = layout(title, title_font.clone(), SpPalette::HIGH_EMPHASIS, 2);
+    let gap = 6.0 * s;
+    if title_galley.size().y + gap + count.size().y > text.height() {
+        title_galley = layout(title, title_font, SpPalette::HIGH_EMPHASIS, 1);
+    }
+    let total = title_galley.size().y + gap + count.size().y;
+    let y = (rect.center().y - total * 0.5).clamp(text.top(), (text.bottom() - total).max(text.top()));
+    Some((text, title_galley, count, y))
+}
+
 /// Square `185×185` (`r=0px`) SteamOS `GamepadTabbedPage` collection tile
 /// (matching `tb1d1.library.tab.collections.png`) with optional 2×2 real cover collage.
 #[allow(clippy::too_many_arguments)]
@@ -645,25 +712,17 @@ fn paint_steam_collection_tile(
         p.rect_filled(badge_r, cr, SpPalette::BLUE_8);
         p.text(badge_r.center(), Align2::CENTER_CENTER, icons::CHECK, ui::widgets::font_bold(12.0 * s), SpPalette::HIGH_EMPHASIS);
     }
-    let inner_w = (rect.width() - 20.0 * s).max(1.0);
-    let title_galley = p.layout(
-        title.to_owned(),
-        ui::widgets::font_bold(15.5 * s),
-        SpPalette::HIGH_EMPHASIS,
-        inner_w,
-    );
-    let count_galley = p.layout_no_wrap(
-        count_label.to_owned(),
-        ui::widgets::font(13.5 * s),
-        if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 },
-    );
-    let total_h = title_galley.size().y + 6.0 * s + count_galley.size().y;
-    let ty = (rect.center().y - total_h * 0.5).max(rect.top() + 14.0 * s);
-    let tx = rect.center().x - title_galley.size().x * 0.5;
-    p.galley(pos2(tx, ty), title_galley, SpPalette::HIGH_EMPHASIS);
-    let cy = ty + total_h - count_galley.size().y;
-    let cx = rect.center().x - count_galley.size().x * 0.5;
-    p.galley(pos2(cx, cy), count_galley, SpPalette::GREYNEUTRAL_11);
+    let count_ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 };
+    if let Some((text, title_galley, count_galley, ty)) =
+        steam_collection_tile_text(&p, rect, title, count_label, count_ink, s, member, dynamic_badge)
+    {
+        let text_p = p.with_clip_rect(text.intersect(clip));
+        let cy = ty + title_galley.size().y + 6.0 * s;
+        let tx = rect.center().x - title_galley.size().x * 0.5;
+        let cx = rect.center().x - count_galley.size().x * 0.5;
+        text_p.galley(pos2(tx, ty), title_galley, SpPalette::HIGH_EMPHASIS);
+        text_p.galley(pos2(cx, cy), count_galley, count_ink);
+    }
     if dynamic_badge {
         let icon_pos = pos2(rect.right() - 14.0 * s, rect.bottom() - 14.0 * s);
         p.text(icon_pos, Align2::RIGHT_BOTTOM, icons::FUNNEL, ui::widgets::font(15.0 * s), SpPalette::BLUE_8);
@@ -1028,12 +1087,34 @@ fn membership_surface(bp: &BigPicture, ui: &Ui, f: &Frame, visit: MembershipVisi
         && ui.opacity() >= 0.99 && !ui.ctx().will_discard()
 }
 
+fn reveal_returned_tile(scroll: &mut super::focus::Scroller, tile: Rect, clip: Rect) {
+    if tile.is_positive() && clip.is_positive() && !tile.intersect(clip).is_positive() {
+        let y = tile.top() - clip.top() + scroll.pos;
+        scroll.reveal(y, y + tile.height(), clip.height(), 0.0);
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, app: AppId) -> f32 {
     if f.app.demo || app == 0 || super::identity::viewer(&f.app.state) != Some(owner) {
         reset(bp);
         return 0.0;
     }
+    let visit = membership_visit(bp, f, owner, app);
+    let scope_changed = bp.local_groups.bind_edit_visit(visit);
     bp.local_groups.refresh(owner);
+    // The lazy owner rebind can replace Local on the first paint.
+    bp.local_groups.edit_visit = Some(visit);
+    if scope_changed {
+        bp.library_search_open = false;
+        bp.osk.reset_focus();
+        if preview_ui_active(ui) {
+            bp.focus.pause_frame();
+            bp.focus.suppress_drawer_pointer();
+            bp.focus.current = None;
+            bp.preferred = None;
+        }
+        ui.ctx().request_repaint();
+    }
     let mode = bp.local_groups.mode;
     let s = f.s;
     let steam_skin = f.is_steam_skin();
@@ -1051,10 +1132,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         return 0.0;
     }
     let item = |code: u8, key: u64| Id::unique(("local-membership", owner, app, code, key));
-    if let Some(key) = bp.local_groups.reveal_group.take() {
-        // The editor occupied the first rows. Reassign after rendering so
-        // Focus::end scrolls the actual membership row into view. A vanished
-        // group falls back to Back, not to the same slot in the new list.
+    if !steam_skin && preview_ui_active(ui) && let Some(key) = bp.local_groups.reveal_group.take() {
+        // Legacy layout keeps the standard page focus recovery.
         bp.focus.pause_frame();
         bp.focus.current = None;
         bp.focus.by_pointer = false;
@@ -1078,7 +1157,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             || !bp.local_groups.draft.is_empty()
             || bp.library_search_open;
         let frame = ui.ctx().cumulative_frame_nr();
-        let visit = membership_visit(bp, f, owner, app);
         let (back_key, options_key, manual_scroll, pointer_busy, repeated_confirm) = ui.input(|input| {
             let raw = &input.raw.events;
             (
@@ -1098,16 +1176,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             )
         });
         let first_draw = bp.local_groups.membership_input.begin(frame);
-        let browse = ui.is_enabled() && !modal_open && !back_key;
-        // OSK and options get first refusal before tabs/tiles can consume A.
-        if browse && (f.y || options_key) {
+        let browse = preview_ui_active(ui) && !modal_open && !back_key && !scope_changed;
+        let restoring = bp.local_groups.reveal_group.is_some()
+            || bp.local_groups.recovered_group_frame.is_some_and(|(seen, _)| seen == frame);
+        // OSK, options and a pending return get first refusal before tabs/tiles can consume A.
+        if browse && (f.y || options_key || restoring) {
             bp.focus.take_press();
         }
         if !browse {
             bp.local_groups.membership_input.painted.clear();
         }
         let tab_bottom = super::screens::draw_steam_library_collections_tab_bar(
-            bp, ui, f, top, browse, vs,
+            bp, ui, f, top, browse && !restoring, vs,
         );
         let pad_x = (38.0 * vs).min(f.view.width() * 0.08);
         let left = f.view.left() + pad_x;
@@ -1178,27 +1258,58 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         let cols = steam_collection_grid_cols(width, vs);
         let gap = (28.0 * vs).min(width * 0.03);
         let tile_side = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
-            .min(185.0 * vs)
-            .max(110.0 * vs);
-        let open_opts_key = browse && options_key && !f.y && !bp.focus.moved;
-        let mut grid_open = browse;
-        if browse && f.y && !bp.focus.moved {
+            .clamp(1.0, 185.0 * vs);
+        let open_opts_key = browse && !restoring && options_key && !f.y && !bp.focus.moved;
+        let mut grid_open = browse && !restoring;
+        if grid_open && f.y && !bp.focus.moved {
             bp.osk.caret = draft.chars().count();
             bp.library_search_open = true;
             bp.osk.reset_focus();
             grid_open = false;
             ui.ctx().request_repaint();
         }
-        let sc = bp.scroller("page");
-        let still = !manual_scroll && sc.pos == sc.target;
-        let sample_grid = first_draw && still && !options_key && !f.y && !f.lb && !f.rb
+        let settled = {
+            let sc = bp.scroller("page");
+            !manual_scroll && sc.pos == sc.target
+        };
+        let sample_grid = first_draw && settled && !restoring && !options_key && !f.y && !f.lb && !f.rb
             && membership_surface(bp, ui, f, visit);
         let card_clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+        let restore_ready = browse && settled && !pointer_busy && !bp.focus.moved
+            && !options_key && !f.y && !f.lb && !f.rb && card_clip.is_positive()
+            && membership_surface(bp, ui, f, visit);
+        let recovered = if browse {
+            if let Some((seen, id)) = bp.local_groups.recovered_group_frame.filter(|(seen, _)| *seen == frame) {
+                debug_assert_eq!(seen, frame);
+                Some(id)
+            } else {
+                let id = bp.local_groups.take_group_return(restore_ready, groups.iter().map(|g| g.0))
+                    .map(|key| key.map_or_else(|| item(1, 0), |key| item(4, key)));
+                if let Some(id) = id {
+                    bp.local_groups.recovered_group_frame = Some((frame, id));
+                }
+                id
+            }
+        } else {
+            None
+        };
+        if let Some(id) = recovered {
+            // No trailing A/Back click becomes a membership change. Keep the
+            // selection through repeat layout passes in this same frame.
+            bp.focus.pause_frame();
+            bp.focus.suppress_drawer_pointer();
+            bp.focus.current = Some(id);
+            bp.focus.by_pointer = false;
+            bp.preferred = Some(id);
+            ui.ctx().request_repaint();
+        }
 
         // Slot 0: `+ New collection` square tile (`item(1, 0)`).
         let new_tile_r = Rect::from_min_size(pos2(left, y), vec2(tile_side, tile_side));
         if grid_open {
             bp.preferred = Some(item(1, 0));
+        } else if recovered == Some(item(1, 0)) {
+            reveal_returned_tile(bp.scroller("page"), new_tile_r, card_clip);
         }
         let new_hit = paint_steam_collection_tile(
             bp,
@@ -1210,7 +1321,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             &[],
             false,
             false,
-            grid_open && !options_key,
+            (grid_open && !options_key) || recovered.is_some(),
             vs,
         );
         if grid_open && !options_key && new_hit.activated {
@@ -1233,6 +1344,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let tile_r = Rect::from_min_size(pos2(tx, ty), vec2(tile_side, tile_side));
             let count_text = if facet { t!("Dynamic collections").to_owned() } else if dynamic { format!("{} · {count}", t!("Dynamic collections")) } else { format!("({count})") };
             let id = item(4, *key);
+            if recovered == Some(id) {
+                reveal_returned_tile(bp.scroller("page"), tile_r, card_clip);
+            }
             let controller = grid_open && bp.focus.controller_press_on(id);
             let tile_hit = paint_steam_collection_tile(
                 bp,
@@ -1244,7 +1358,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 collage,
                 *member,
                 false,
-                grid_open,
+                grid_open || recovered.is_some(),
                 vs,
             );
             let right_clicked = tile_hit.response.as_ref().is_some_and(egui::Response::secondary_clicked);
@@ -1422,9 +1536,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     }
                 }
                 if close_opts && bp.local_groups.mode == Mode::Options(key) {
-                    bp.local_groups.mode = Mode::Browse;
-                    bp.focus.current = Some(item(4, key));
-                    bp.focus.by_pointer = false;
+                    bp.local_groups.cancel();
+                    bp.focus.take_press();
                     ui.ctx().request_repaint();
                 }
             } else {
@@ -3235,8 +3348,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         let cols = steam_collection_grid_cols(width, vs);
         let gap = (28.0 * vs).min(width * 0.03);
         let tile_side = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
-            .min(185.0 * vs)
-            .max(110.0 * vs);
+            .clamp(1.0, 185.0 * vs);
         for (i, row) in groups.iter().enumerate() {
             let col = i % cols;
             let r_idx = i / cols;
@@ -3579,6 +3691,48 @@ mod tests {
             local.refresh(0);
             assert!(local.reveal_group.is_none());
         }
+    }
+
+    #[test]
+    fn w38_edit_return_waits_and_never_falls_back_to_a_reused_position() {
+        let mut local = Local { owner: 41, mode: Mode::Delete(73), ..Default::default() };
+        let visit = MembershipVisit { owner: 41, login: 2, app: 7, visit: 3 };
+        assert!(!local.bind_edit_visit(visit));
+        assert!(local.cancel());
+        assert_eq!(local.take_group_return(false, [73, 14]), None);
+        assert_eq!(local.reveal_group, Some(73));
+        // The exact group survives even if its member count reached zero
+        // or its ordered slot moved while the editor was open.
+        assert_eq!(local.take_group_return(true, [14, 73]), Some(Some(73)));
+        assert_eq!(local.take_group_return(true, [14, 73]), None);
+        local.reveal_group = Some(73);
+        assert_eq!(local.take_group_return(true, [14]), Some(None));
+
+        local.mode = Mode::Delete(73);
+        local.reveal_group = Some(73);
+        local.draft = "old".to_owned();
+        assert!(local.bind_edit_visit(MembershipVisit { login: 4, ..visit }));
+        assert_eq!(local.mode, Mode::Browse);
+        assert!(local.draft.is_empty() && local.reveal_group.is_none());
+    }
+
+    #[test]
+    fn w38_collection_title_and_count_stay_inside_real_high_scale_tile() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let long = "收藏超长名字 FavoriteMIXED".repeat(16);
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                let tile = Rect::from_min_size(pos2(50.0, 40.0), vec2(110.0 * s, 110.0 * s));
+                let (area, title, count, y) = steam_collection_tile_text(
+                    &p, tile, &long, "(0)", Color32::WHITE, s, true, false,
+                ).expect("wall-bounded text");
+                assert!(tile.contains_rect(area));
+                assert!(title.rows.len() <= 2 && count.rows.len() == 1);
+                assert!(y >= area.top());
+                assert!(y + title.size().y + 6.0 * s + count.size().y <= area.bottom() + 0.01);
+            }
+        });
     }
 
     #[test]

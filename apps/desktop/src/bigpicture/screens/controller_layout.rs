@@ -501,6 +501,37 @@ impl ActionSetContext {
         id["index"] = serde_json::json!(index);
         Some(id)
     }
+    fn overview_set_proof(&self, visit: Visit, index: usize) -> Option<Id> {
+        let mut identity = self.identity(index)?;
+        // Reordering indexes never retargets a pill; the real name, source
+        // document, scope and generation, not an ordinal or title, identify it.
+        identity.as_object_mut()?.remove("index");
+        Some(Id::unique((
+            "bp-overview-action-set",
+            (visit.owner, visit.game, visit.opened),
+            (self.actor_login, self.ui_login, self.revision, self.preferences),
+            &self.root,
+            self.install.as_ref().map(|entry| &entry.path),
+            identity.to_string(),
+        )))
+    }
+
+    fn overview_set_label(&self, index: usize) -> Option<String> {
+        let set = self.sets.get(index)?;
+        let name = summary_caption(&set.name);
+        let title = summary_caption(&set.title);
+        let label = if title.is_empty() {
+            name
+        } else if title != name && !name.is_empty() &&
+            self.sets.iter().enumerate().any(|(i, other)|
+                i != index && self.selectable(i) && summary_caption(&other.title) == title) {
+            format!("{title} · {name}")
+        } else {
+            title
+        };
+        (!label.is_empty()).then_some(label)
+    }
+
     fn selected(&self, cfg: &GameControllerConfig) -> Option<usize> {
         cfg.action_set_history.iter().rev().chain(cfg.action_set_scope.iter()).find_map(|saved| {
             let index = usize::try_from(saved.get("index")?.as_u64()?).ok()?;
@@ -635,6 +666,13 @@ fn w33_display_scope_changes_never_share_warm_result(){
         DisplayKey{root:PathBuf::from("synthetic-other"),..key.clone()},
     ]{assert!(Some(entry.clone()).filter(|e|e.key==changed).is_none());}
     assert!(DisplayState::Checking.ready().is_none());assert!(DisplayState::Failed.ready().is_none());
+}
+
+fn action_index_for_overview(ctx: &ActionSetContext, visit: Visit, proof: Id) -> Option<usize> {
+    let mut matches = (0..ctx.sets.len()).filter(|&i|
+        ctx.overview_set_proof(visit, i) == Some(proof) && ctx.overview_set_label(i).is_some());
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 fn save_real_action_set(
@@ -1734,13 +1772,21 @@ fn scoped_dpad_saved(cfg:&GameControllerConfig,id:AppId,identity:Option<&serde_j
     NativeAxisGroup::desired(id,&cfg.native_axes,identity?).map(|v|v.dpad_mode)
 }
 #[derive(Clone,Copy)]
-enum ReviewOrigin { Card(usize,&'static str,usize), Row(usize,usize,bool), Stage(&'static str), OverviewAxis(AxisField) }
+enum ReviewOrigin {
+    Card(usize, &'static str, usize),
+    Row(usize, usize, bool),
+    Stage(&'static str),
+    OverviewAxis(AxisField),
+    OverviewActionSet(Id),
+}
 impl ReviewOrigin {
     fn id(self,scope:Visit,epoch:u64)->Id {
         match self {
             Self::Card(tab,tag,idx)=>Id::unique(("bp-steam-cfg-card",scope.owner,scope.game,scope.opened,epoch,tab,tag,idx)),
             Self::Stage(tag)=>Id::unique(("bp-stage2-ctrl",scope.owner,scope.game,scope.opened,epoch,tag)),
             Self::OverviewAxis(field)=>crate::bigpicture::steam_ui::controller::overview_axis_id(scope.game,field),
+            Self::OverviewActionSet(proof) =>
+                crate::bigpicture::steam_ui::controller::overview_action_set_id(scope.game, Some(proof)),
             Self::Row(sec,idx,gear)=>{
                 let id=Id::unique(("bp-steam-ctrl-row",scope.owner,scope.game,scope.opened,epoch,sec,idx));
                 if gear {id.with("gap4-gear")}else{id}
@@ -1987,10 +2033,26 @@ impl ConfigReview {
                     chosen.and_then(|t|NativeTarget::CHOICES.iter().position(|v|v==t)).unwrap_or(usize::MAX))
             }
             ReviewKind::ActionSet=>{
-                let eligible=self.action_indices();
-                let values=eligible.iter().filter_map(|&i| self.sets.as_ref()?.sets.get(i)).map(|set|summary_caption(&set.title)).collect();
-                let selected=self.sets.as_ref().and_then(|ctx|ctx.selected(c)).and_then(|j|eligible.iter().position(|&i|i==j)).unwrap_or(usize::MAX);
-                (t!("Active Action Set"),values,selected)
+                let eligible = self.action_indices();
+                let values = eligible.iter().filter_map(|&i| {
+                    let ctx = self.sets.as_ref()?;
+                    if matches!(self.origin, ReviewOrigin::OverviewActionSet(_)) {
+                        return Some(format!("{}: {}", t!("Confirm"), ctx.overview_set_label(i)?));
+                    }
+                    ctx.sets.get(i).map(|set| summary_caption(&set.title))
+                }).collect();
+                let selected = if matches!(self.origin, ReviewOrigin::OverviewActionSet(_)) {
+                    0
+                } else {
+                    self.sets.as_ref().and_then(|ctx| ctx.selected(c))
+                        .and_then(|j| eligible.iter().position(|&i| i == j)).unwrap_or(usize::MAX)
+                };
+                let title = if matches!(self.origin, ReviewOrigin::OverviewActionSet(_)) {
+                    t!("Select Action Set")
+                } else {
+                    t!("Active Action Set")
+                };
+                (title, values, selected)
             }
             ReviewKind::Target=>{
                 let mut vals=vec![t!("Follow global").into()];vals.extend(client::pads::emulation::EmulatedDevice::ALL.iter().map(|v|v.label().into()));
@@ -2002,8 +2064,13 @@ impl ConfigReview {
                 usize::from(self.virtual_pref.is_some_and(|pref|pref.face_layout()==FaceButtonLayout::NintendoABXY))),
         }
     }
-    fn action_indices(&self)->Vec<usize> {
-        self.sets.as_ref().map(|s|(0..s.sets.len()).filter(|&i|s.selectable(i)).collect()).unwrap_or_default()
+    fn action_indices(&self) -> Vec<usize> {
+        let Some(ctx) = self.sets.as_ref() else { return Vec::new() };
+        match self.origin {
+            ReviewOrigin::OverviewActionSet(proof) => action_index_for_overview(ctx, self.scope, proof)
+                .into_iter().collect(),
+            _ => (0..ctx.sets.len()).filter(|&i| ctx.selectable(i)).collect(),
+        }
     }
     fn apply(&self,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>,index:usize)->bool {
         if self.scope!=scope || visit(bp,f,scope.game)!=Some(scope) || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
@@ -2190,6 +2257,25 @@ impl RearOverviewAnchor {
 }
 
 
+/// A focus/scroll return only; never authorizes a layout save.
+struct CatalogOpener {
+    choice: BindingChoice,
+    visit: Visit,
+    login: (u64, u64),
+    tab: usize,
+    scroll: f32,
+}
+
+impl CatalogOpener {
+    fn current(&self, visit: Visit, login: (u64, u64)) -> bool {
+        self.visit == visit && self.login == login
+    }
+}
+
+fn catalog_login(f: &Frame) -> (u64, u64) {
+    (f.app.state.launch_epoch, f.app.qam_identity_epochs().0)
+}
+
 #[derive(Default)]
 pub(in crate::bigpicture) struct Picker {
     selection: Selection,
@@ -2225,8 +2311,8 @@ pub(in crate::bigpicture) struct Picker {
     choose_tab: usize,
     catalog_search: CatalogSearch,
     community_state: game_input::CommunityCache,
-    return_catalog: Option<BindingChoice>,
-    catalog_opener: Option<BindingChoice>,
+    return_catalog: Option<CatalogOpener>,
+    catalog_opener: Option<CatalogOpener>,
     after_catalog_tab: Option<usize>,
     key_base: Option<LayoutDocument>,
     key_draft: Option<LayoutDocument>,
@@ -2485,6 +2571,22 @@ impl Picker {
         self.key_failed = true;
     }
 
+    fn finish_layout_commit(&mut self, accepted: Option<BindingChoice>) {
+        self.document = None;
+        self.selection.preview = None;
+        if let Some(saved) = accepted {
+            self.notice = Some(Notice::SelectionPendingPersistence);
+            self.catalog_opener = None;
+            self.return_from_undo = false;
+            self.return_choice = Some(saved);
+            self.switch(View::Browse);
+        } else {
+            // No automatic retry or stale confirm: only the navigation origin survives.
+            self.notice = Some(Notice::ControllerSaveFailed);
+            self.switch(View::Failed);
+        }
+    }
+
     fn record_controller_save(&mut self, saved: bool) {
         if !saved {
             self.notice = Some(Notice::ControllerSaveFailed);
@@ -2656,7 +2758,7 @@ impl Picker {
         }
         if self.view==View::ConfigChoice {
             let origin=self.config_review.take().map(|r|r.origin);
-            if matches!(origin,Some(ReviewOrigin::OverviewAxis(_))){
+            if matches!(origin, Some(ReviewOrigin::OverviewAxis(_) | ReviewOrigin::OverviewActionSet(_))) {
                 self.return_to_entry=true;
                 self.switch(View::Closed);
             }else{
@@ -2699,7 +2801,7 @@ impl Picker {
             return true;
         }
         if self.view == View::CachedCommunity ||
-            (self.catalog_opener.is_some() && matches!(self.view, View::Preview | View::Failed | View::Loading)) {
+            (self.catalog_opener.is_some() && matches!(self.view, View::Preview | View::Failed | View::Loading | View::Verified)) {
             self.return_catalog = self.catalog_opener.take();
             self.document = None;
             self.selection.preview = None;
@@ -4500,22 +4602,38 @@ fn draw_steam_choose_config(
     ready: bool,
     saved: &BindingChoice,
 ) -> f32 {
+    let restored = picker.return_catalog.take().filter(|opener| opener.current(scope, catalog_login(f)));
+    let top = if let Some(opener) = &restored {
+        picker.choose_tab = opener.tab;
+        let scroll = bp.scroller("page");
+        let restored_top = top + scroll.pos - opener.scroll;
+        // Cancel any preview inertia; this is the position of the captured chooser.
+        *scroll = Default::default();
+        scroll.pos = opener.scroll;
+        scroll.target = opener.scroll;
+        ui.ctx().request_repaint();
+        restored_top
+    } else {
+        top
+    };
     let cs = calibrated_controller_scale(bp, ui, f);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
     let family = bp.active_glyph_family(bp.pads > 0);
     let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community")];
     let editing = picker.catalog_search.editing();
-    let ready = ready && !editing;
-    let return_catalog = picker.return_catalog.take();
+    let ready = ready && !editing && restored.is_none();
     let return_template = picker.return_template.take();
-    if return_template.is_some() {
-        picker.choose_tab = 0;
-    } else if ready && f.lb {
-        picker.choose_tab = picker.choose_tab.saturating_sub(1);
-        ui.ctx().request_repaint();
-    } else if ready && f.rb {
-        picker.choose_tab = (picker.choose_tab + 1).min(tabs.len() - 1);
-        ui.ctx().request_repaint();
+    // Ignore bumper or release edges belonging to the retired preview.
+    if restored.is_none() {
+        if return_template.is_some() {
+            picker.choose_tab = 0;
+        } else if ready && f.lb {
+            picker.choose_tab = picker.choose_tab.saturating_sub(1);
+            ui.ctx().request_repaint();
+        } else if ready && f.rb {
+            picker.choose_tab = (picker.choose_tab + 1).min(tabs.len() - 1);
+            ui.ctx().request_repaint();
+        }
     }
     let active_tab = picker.choose_tab.min(tabs.len() - 1);
 
@@ -4530,12 +4648,13 @@ fn draw_steam_choose_config(
         family,
     );
     let mut focused_tab = None;
+    if restored.is_some() {
+        // If the exact card is absent or no longer matches the filter, return
+        // to its tab, never to a similarly titled layout.
+        restore_template_focus(bp, Id::unique(("bp-steam-choose-tab", scope.owner, id, picker.epoch, active_tab)));
+    }
     for (idx, &rect) in probe.pill_rects.iter().enumerate() {
         let tab_id = Id::unique(("bp-steam-choose-tab", scope.owner, id, picker.epoch, idx));
-        if idx == active_tab && return_catalog.as_ref().is_some_and(|choice|
-            !picker.selection.items.iter().any(|it| &it.choice == choice)) {
-            restore_template_focus(bp, tab_id);
-        }
         if editing { continue; }
         let hit = bp.focus.item(ui, tab_id, rect, ui.clip_rect(), Place::Page);
         if hit.focused {
@@ -4638,7 +4757,7 @@ fn draw_steam_choose_config(
             if !catalog_matches(query, &[&label, &value]) { continue; }
             let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
             let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, revision, active_tab, idx));
-            if return_catalog.as_ref() == Some(&item.choice) { restore_template_focus(bp, cid); }
+            if restored.as_ref().is_some_and(|opener| opener.choice == item.choice) { restore_template_focus(bp, cid); }
             let focused = if editing || search_transition { false } else {
                 let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
                 if hit.focused { bp.focus.hide_ring(); }
@@ -4763,7 +4882,13 @@ fn draw_steam_choose_config(
     } else if let Some(idx) = activated_catalog {
         picker.return_from_undo = false;
         if picker.selection.select(idx) {
-            picker.catalog_opener = picker.selection.preview.as_ref().map(|v| v.choice.clone());
+            picker.catalog_opener = picker.selection.preview.as_ref().map(|item| CatalogOpener {
+                choice: item.choice.clone(),
+                visit: scope,
+                login: catalog_login(f),
+                tab: active_tab,
+                scroll: bp.scroller("page").pos.max(0.0),
+            });
             if active_tab == 3 {
                 // This tab has no save/apply/import/download controls; resolve the selected
                 // managed record for this exact account and game, never the Workshop network.
@@ -5131,10 +5256,15 @@ pub(super) fn overview_summary_scoped(
             }else{ControllerQuickAxes::blocked(t!("Read only"))});
         }
         if let Some(ctx) = display.ready() {
-            let eligible: Vec<_> = (0..ctx.sets.len()).filter(|&i| ctx.selectable(i)).collect();
-            out.action_sets = eligible.iter().map(|&i| summary_caption(&ctx.sets[i].title)).collect();
-            out.active_action_set = ctx.selected(&controller_config(id))
-                .and_then(|i| eligible.iter().position(|&v| v == i));
+            let selected = ctx.selected(&controller_config(id));
+            for i in 0..ctx.sets.len() {
+                if let (Some(proof), Some(label)) = (ctx.overview_set_proof(scope, i), ctx.overview_set_label(i)) {
+                    if selected == Some(i) {
+                        out.active_action_set = Some(out.action_sets.len());
+                    }
+                    out.action_sets.push(crate::bigpicture::steam_ui::controller::ActionSetPill { proof, label });
+                }
+            }
             out.saved_layout = saved_layout_readback(bp, ui, f, scope, &ctx);
             if client::STANDALONE_ARM{
                 let ep=selected_gyro_endpoint(&client::poll_controllers(),bp.settings.layout.gyro_native_endpoint.as_ref());
@@ -5402,10 +5532,37 @@ pub(super) fn overview_control(
         bp.focus.current=None;bp.focus.moved=true;ui.ctx().request_repaint();return;
     }
     let edit = match action {
-        Action::SelectActionSet(_) => {
-            // Match the visible action-set pill, not the Choose Layout card.
-            let opener = Id::unique(("bp-controller-quick", id, "action-set-pill")).with(0);
-            open_from_overview(bp, ui, f, id, opener, Some(ControllerBindingSection::ActionSets), false);
+        Action::SelectActionSet(proof) => {
+            let opener = controller::overview_action_set_id(id, proof);
+            let Some(proof) = proof else {
+                open_from_overview(bp, ui, f, id, opener, Some(ControllerBindingSection::ActionSets), false);
+                return;
+            };
+            let saved = client::app_binding(id);
+            let selected = bp.settings.layout.native_endpoint.clone();
+            let origin = ReviewOrigin::OverviewActionSet(proof);
+            let Some(review) = ConfigReview::capture(ReviewKind::ActionSet, origin, scope, &saved,
+                bp, f, selected.as_ref()).filter(|review| review.action_indices().len() == 1) else {
+                f.actions.push(extensions::Action::Toast(t!("Saved selection unavailable").into()));
+                return;
+            };
+            let root = f.app.local.steam_root.clone();
+            let picker = &mut bp.settings.layout;
+            if picker.root != root || picker.wake != wake { *picker = Picker::default(); }
+            picker.root = root;
+            picker.seen = ui.ctx().cumulative_frame_nr();
+            picker.wake = wake;
+            picker.pads = Some(bp.pads);
+            picker.native_endpoint = selected;
+            picker.selection.bind(scope, &saved);
+            picker.overview_opener = Some(opener);
+            picker.rear_anchor = None;
+            picker.overview_r5 = false;
+            picker.switch(View::ConfigChoice);
+            picker.config_review = Some(review);
+            bp.focus.current = None;
+            bp.focus.moved = true;
+            ui.ctx().request_repaint();
             return;
         },
         Action::ToggleExtendedButtons(expected) => Some(OverviewEdit::ToggleExtendedButtons(expected)),
@@ -5588,7 +5745,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let saved = client::app_binding(id);
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let wake = input.as_ref().map(Input::stamp);
+    let login = catalog_login(f);
     if picker.selection.bind(scope, &saved)
+        || picker.catalog_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
+        || picker.return_catalog.as_ref().is_some_and(|opener| !opener.current(scope, login))
         || !picker.continuous(&f.app.local.steam_root, ui.ctx().cumulative_frame_nr(), wake)
         || input.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp))
     {
@@ -5672,6 +5832,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     && ticket.stamp==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
                         client::ActionSetSummary::selection_revision(id)));
                 if !current{picker.back();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());}
+            }
+            if matches!(review.origin, ReviewOrigin::OverviewActionSet(_))
+                && (review.native_epochs != (f.app.state.launch_epoch, f.app.qam_identity_epochs().0,
+                        client::preferences_revision())
+                    || client::ActionSetSummary::selection_revision(id) != review.revision
+                    || device_roster().as_ref() != Some(&review.devices)
+                    || overview_busy(f, id)) {
+                picker.back();
+                picker.overview_opener = None;
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+                bp.settings.layout = picker;
+                return Some(f.view.height());
             }
             let (title,mut labels,mut selected)=review.options();
             let is_axis=matches!(review.kind,ReviewKind::Axis(_));
@@ -6317,21 +6490,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
             }
             View::Failed => {
-                note(ui, f, &mut y, t!("Layout unavailable. Reopen the list to refresh."));
-                let refresh = layout_action_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Refresh"), "");
-                y += step;
-                let can_reset = saved != BindingChoice::Auto
-                    && picker.selection.items.iter().any(|item| item.choice == BindingChoice::Auto);
-                let reset = can_reset && {
-                    let hit = layout_action_row(bp, ui, f, key(2), rect(y), icons::RESTORE, t!("Reset to defaults"), "");
+                let rejected = matches!(picker.notice, Some(Notice::ControllerSaveFailed));
+                note(ui, f, &mut y, if rejected {
+                    t!("Could not save controller settings.")
+                } else {
+                    t!("Layout unavailable. Reopen the list to refresh.")
+                });
+                // A post-Verify refusal offers only Back. A fresh activation
+                // from the returned card must load and verify again.
+                if !rejected || picker.catalog_opener.is_none() {
+                    let refresh = layout_action_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Refresh"), "");
                     y += step;
-                    hit.activated
-                };
-                if ready && refresh.activated {
-                    picker.reload_catalog(ui.ctx(), &f.app.local.steam_root, scope);
-                } else if ready && reset && picker.selection.select_default() {
-                    picker.return_from_undo = false;
-                    picker.preview(ui, f, scope);
+                    let can_reset = saved != BindingChoice::Auto
+                        && picker.selection.items.iter().any(|item| item.choice == BindingChoice::Auto);
+                    let reset = can_reset && {
+                        let hit = layout_action_row(bp, ui, f, key(2), rect(y), icons::RESTORE, t!("Reset to defaults"), "");
+                        y += step;
+                        hit.activated
+                    };
+                    if ready && refresh.activated {
+                        picker.reload_catalog(ui.ctx(), &f.app.local.steam_root, scope);
+                    } else if ready && reset && picker.selection.select_default() {
+                        picker.return_from_undo = false;
+                        picker.preview(ui, f, scope);
+                    }
                 }
             }
             View::Keep(request) => {
@@ -7696,7 +7878,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         super::controller_view::remember_parsed_document(bp, origin, &saved, &doc.document);
     }
     if picker.view == View::Verified {
-        picker.catalog_opener = None;
         let mut commit = || picker.selection.commit(scope, &saved, |choice| {
             with_settings(f, scope, |settings| settings.save_controller_layout(scope.owner, id, &saved, choice))
                 .unwrap_or(false)
@@ -7706,13 +7887,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             (None, None) => commit(),
             _ => false,
         };
-        picker.notice = if ok { Some(Notice::SelectionPendingPersistence) } else { Some(Notice::ControllerSaveFailed) };
-        if ok {
-            picker.return_from_undo = false;
-            picker.return_choice = Some(client::app_binding(id));
-        }
-        picker.document = None;
-        picker.switch(if ok { View::Browse } else { View::Failed });
+        picker.finish_layout_commit(ok.then(|| client::app_binding(id)));
     }
     if before != picker.epoch || devices_changed {
         ui.ctx().request_repaint();
@@ -7895,6 +8070,29 @@ mod tests {
         no_device.scope.as_object_mut().unwrap().remove("device");
         assert!(!no_device.has_selectable());
         assert_eq!(no_device.unavailable_reason(&GameControllerConfig::default()),t!("Controller unavailable"));
+
+        let visit = Visit { owner: 1, game: 2, opened: 3 };
+        let mut menu = ctx.clone();
+        menu.sets[0].title = "Shared title".into();
+        menu.sets[1].title = "Shared title".into();
+        let walk = menu.overview_set_proof(visit, 0).unwrap();
+        let pilot = menu.overview_set_proof(visit, 1).unwrap();
+        assert_ne!(walk, pilot);
+        assert_ne!(menu.overview_set_label(0), menu.overview_set_label(1));
+        assert_eq!(action_index_for_overview(&menu, visit, walk), Some(0));
+        assert_eq!(action_index_for_overview(&menu, visit, pilot), Some(1));
+        assert_eq!(menu.overview_set_proof(visit, 2), None); // Layer has no pill.
+        menu.sets.swap(0, 1);
+        assert_eq!(action_index_for_overview(&menu, visit, walk), Some(1));
+        assert_eq!(action_index_for_overview(&menu, Visit { opened: 4, ..visit }, walk), None);
+        assert_eq!(action_index_for_overview(&no_device, visit, pilot), None);
+        let mut expired = menu.clone();
+        expired.ui_login += 1;
+        assert_eq!(action_index_for_overview(&expired, visit, walk), None);
+        expired = menu;
+        expired.scope["device"] = serde_json::json!({"id":"different"});
+        assert_eq!(action_index_for_overview(&expired, visit, walk), None);
+
         let mut cfg = GameControllerConfig::default();
         assert_eq!(ctx.selected(&cfg), None);
         assert_eq!(ctx.cycle(&cfg,1), Some(0));
@@ -8815,12 +9013,56 @@ mod tests {
         assert!(!picker.catalog_search.editing());
         assert!(picker.catalog_search.draft.is_empty());
         assert_eq!(picker.catalog_search.query, committed);
-        picker.catalog_opener = Some(BindingChoice::Community(17));
+        picker.catalog_opener = Some(test_catalog_opener(BindingChoice::Community(17)));
         assert!(picker.back() && picker.view == View::Templates);
         assert_eq!(picker.catalog_search.query, "肩键");
         assert!(picker.back() && picker.view == View::Browse);
         assert!(picker.catalog_search.query.is_empty());
         assert!(Picker::retire_to_entry().catalog_search.query.is_empty());
+    }
+
+    fn test_catalog_opener(choice: BindingChoice) -> CatalogOpener {
+        CatalogOpener { choice, visit: Visit { owner: 7, game: 42, opened: 3 },
+            login: (8, 9), tab: 1, scroll: 240.0 }
+    }
+
+    #[test]
+    fn w38_layout_writer_refusal_retires_verification_but_retains_exact_catalog_return() {
+        let installed = |name: &str| BindingChoice::Template(client::TemplateChoice::Installed(
+            name.to_owned().try_into().unwrap(),
+        ));
+        let chosen = installed("fixture-second.vdf");
+        let saved = BindingChoice::Auto;
+        let anchor = test_catalog_opener(chosen.clone());
+        let visit = anchor.visit;
+        let mut p = Picker { view: View::Verified, catalog_opener: Some(anchor), ..Default::default() };
+        p.selection.bind(visit, &saved);
+        let item = |choice| Item { choice, title: "Same title".into(), kind: "fixture".into() };
+        p.selection.items = vec![item(installed("fixture-first.vdf")), item(chosen.clone())];
+        p.catalog_search.query = "same".into();
+        p.choose_tab = 1;
+        assert!(p.selection.select(1));
+        let mut calls = 0;
+        assert!(!p.selection.commit(visit, &saved, |choice| {
+            calls += 1;
+            assert_eq!(choice, &chosen);
+            false
+        }));
+        p.finish_layout_commit(None);
+        assert_eq!(calls, 1);
+        assert!(p.view == View::Failed && matches!(p.notice, Some(Notice::ControllerSaveFailed)));
+        assert!(p.selection.preview.is_none() && p.selection.undo.is_none());
+        assert!(p.back() && p.view == View::Templates);
+        let opener = p.return_catalog.take().unwrap();
+        assert_eq!(opener.choice, chosen);
+        assert_eq!((opener.tab, opener.scroll), (1, 240.0));
+        assert_eq!(p.catalog_search.query, "same");
+        assert!(opener.current(visit, (8, 9)));
+        assert!(!opener.current(Visit { owner: 9, ..visit }, (8, 9)));
+        assert!(!opener.current(Visit { game: 43, ..visit }, (8, 9)));
+        assert!(!opener.current(Visit { opened: 4, ..visit }, (8, 9)));
+        assert!(!opener.current(visit, (8, 10)));
+        assert!(!p.selection.commit(visit, &saved, |_| panic!("retired confirm must not reissue")));
     }
 
     #[test]
@@ -8829,12 +9071,12 @@ mod tests {
         assert!(p.back() && p.view == View::Browse && p.help_return);
         p.choose_tab = 3;
         p.view = View::CachedCommunity;
-        p.catalog_opener = Some(BindingChoice::Community(41));
+        p.catalog_opener = Some(test_catalog_opener(BindingChoice::Community(41)));
         let (tx, rx) = mpsc::channel();
         p.pending = Some(rx);
         assert!(p.back() && p.view == View::Templates);
         assert_eq!(p.choose_tab, 3);
-        assert_eq!(p.return_catalog, Some(BindingChoice::Community(41)));
+        assert_eq!(p.return_catalog.map(|opener| opener.choice), Some(BindingChoice::Community(41)));
         assert!(tx.send(Reply::Checked(true)).is_err());
     }
 
