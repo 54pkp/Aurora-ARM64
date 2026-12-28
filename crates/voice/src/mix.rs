@@ -195,26 +195,48 @@ impl Speaker {
     }
     fn mix_into(&mut self, out: &mut [f32]) {
         // A malformed or short packet cannot cause unbounded callback work.
+        let mut short_tail = false;
         for _ in 0..MAX_QUEUE {
-            if self.decoded.len() >= FRAME || !self.decode_next() {
+            if self.decoded.len() >= FRAME {
+                break;
+            }
+            // Real short PCM already belongs to this playout tick. An empty
+            // queue here does not prove the next sequence is lost: a whole
+            // PLC frame would advance its cursor early and spill into the
+            // next tick. Leave the cursor and predictor for the next pull.
+            if !self.decoded.is_empty() && self.queue.is_empty() && self.next.is_some() {
+                short_tail = true;
+                break;
+            }
+            if !self.decode_next() {
                 break;
             }
         }
-        if self.decoded.len() < FRAME {
+        let samples = self.decoded.len().min(FRAME);
+        if samples < FRAME && !short_tail {
             if self.next.is_none() {
                 self.decoded.clear();
             }
             self.talking = self.talking.saturating_sub(1);
             return;
         }
+        // The missing tail contributes zero only for this speaker. Ease the
+        // last 1 ms into that silence without touching other contributions.
+        let fade = samples.min(FRAME / 20);
         let mut power = 0.0;
-        for (i, slot) in out.iter_mut().take(FRAME).enumerate() {
+        for (i, slot) in out.iter_mut().take(samples).enumerate() {
             let sample = self.decoded.pop_front().unwrap_or(0.0);
             let s = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+            let tail_gain = if short_tail {
+                (samples - 1 - i).min(fade) as f32 / fade as f32
+            } else {
+                1.0
+            };
+            let s = s * tail_gain;
             power += s * s;
             *slot += s * frame_gain(self.applied_gain, self.gain, i);
         }
-        self.applied_gain = self.gain;
+        self.applied_gain = if short_tail { 0.0 } else { self.gain };
         if (power / FRAME as f32).sqrt() > TALKING_LEVEL {
             self.talking = TALKING_HOLD;
         } else {
@@ -578,6 +600,70 @@ mod tests {
         assert_eq!(fresh.gain, 1.0);
         assert_eq!(fresh.played_through, None);
         assert!(fresh.decoded.is_empty());
+    }
+
+    #[test]
+    fn w43_short_pcm_leaves_next_real_packet_and_other_speaker_intact() {
+        let p = pulse_packet();
+        let mut m = Mixer::new(1.0);
+        m.push(7, 10, &p);
+        m.speakers.insert(8, Speaker::new(1.0).unwrap());
+        let short = FRAME / 2;
+        {
+            let s = m.speakers.get_mut(&7).unwrap();
+            // Exactly the state after an accepted 10 ms Opus decode.
+            assert!(s.queue.remove(&10).is_some());
+            s.advance(10);
+            s.decoded.extend([0.5; FRAME / 2]);
+        }
+        m.speakers.get_mut(&8).unwrap().decoded.extend([-0.125; FRAME]);
+
+        let out = pull(&mut m);
+        assert_eq!(out[0], 0.375);
+        assert!(out[short - FRAME / 20] > out[short - 2]);
+        assert_eq!(out[short - 1], -0.125);
+        assert!(out[short..].iter().all(|&x| x == -0.125));
+        let s = &m.speakers[&7];
+        assert_eq!(s.next, Some(11));
+        assert_eq!(s.played_through, Some(10));
+        assert_eq!(s.concealed, 0);
+        assert!(s.decoded.is_empty());
+        // The real packet arriving in the following tick is not a late replay.
+        m.push(7, 11, &p);
+        assert!(m.speakers[&7].queue.contains_key(&11));
+        pull(&mut m);
+        assert_eq!(m.speakers[&7].played_through, Some(11));
+    }
+
+    #[test]
+    fn w43_short_underrun_cannot_resurrect_after_mute_or_departure() {
+        let p = pulse_packet();
+        let mut m = Mixer::new(1.0);
+        m.push(7, 10, &p);
+        {
+            let s = m.speakers.get_mut(&7).unwrap();
+            assert!(s.queue.remove(&10).is_some());
+            s.advance(10);
+            s.decoded.extend([0.5; FRAME / 2]);
+        }
+        pull(&mut m);
+        m.push(7, 11, &p);
+        m.push(7, 12, &p);
+        m.set_muted(7, true);
+        m.set_muted(7, false);
+        m.push(7, 11, &p);
+        m.push(7, 12, &p);
+        assert_eq!(pull(&mut m), [0.0; FRAME]);
+        assert!(m.speakers[&7].queue.is_empty());
+        assert!(m.talking().is_empty());
+
+        m.retain(&[]);
+        m.push(7, 0, &p);
+        assert_eq!(pull(&mut m), [0.0; FRAME]);
+        let fresh = &m.speakers[&7];
+        assert_eq!(fresh.played_through, None);
+        assert!(fresh.decoded.is_empty());
+        assert_eq!(fresh.queue.len(), 1);
     }
 
     #[test]

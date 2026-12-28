@@ -304,6 +304,9 @@ pub struct Store {
     discovery_wait: bool,
     discovery_late: bool,
     discovery_asked: Option<std::time::Instant>,
+    discovery_request: Option<discovery::QueueRequest>,
+    discovery_cache_scope: Option<(u64,u64)>,
+    discovery_queue_frame: Option<(u64,bool)>,
     /// Local demo toggles so `--demo` interactions stay responsive without Steam.
     demo_followed: HashMap<AppId, bool>,
     demo_ignored: HashMap<AppId, bool>,
@@ -409,6 +412,9 @@ impl Store {
             discovery_wait: false,
             discovery_late: false,
             discovery_asked: None,
+            discovery_request: None,
+            discovery_cache_scope: None,
+            discovery_queue_frame: None,
             demo_followed: HashMap::new(),
             demo_ignored: HashMap::new(),
             demo_wish_removed: HashSet::new(),
@@ -734,9 +740,8 @@ impl Store {
         self.discovery_skip = None;
         self.discovery_bp_pending = None;
         self.discovery_bp_ready = None;
-        self.discovery_wait = false;
-        self.discovery_late = false;
-        self.discovery_asked = None;
+        self.retire_discovery_read();
+        self.discovery_queue_frame=None;
         self.wish.cancel_edit();
         self.suggest.close(&mut self.bar_query);
         self.suggest = Default::default();
@@ -751,9 +756,10 @@ impl Store {
         self.discovery_skip = None;
         self.discovery_bp_pending = None;
         self.discovery_bp_ready = None;
-        self.discovery_wait = false;
-        self.discovery_late = false;
-        self.discovery_asked = None;
+        self.retire_discovery_read();
+        self.discovery_queue_frame = None;
+        self.discovery_cache_scope = None;
+        self.replace_discovery_queue(None);
         self.wish.pending = None;
         self.wish.cancel_edit();
         self.free_pending = None;
@@ -843,9 +849,8 @@ impl Store {
         self.discovery_bp_pending = None;
         self.discovery_bp_ready = None;
         if !matches!(view, View::Discovery(_)) {
-            self.discovery_wait = false;
-            self.discovery_late = false;
-            self.discovery_asked = None;
+            self.retire_discovery_read();
+            self.discovery_queue_frame=None;
         }
         self.wish.cancel_edit();
         self.cart_browser = None;
@@ -1267,6 +1272,7 @@ impl Extension for Store {
             self.cancel_transient_on_offline();
         } else if matches!(event, client::Event::LaunchEpoch { .. }) {
             self.reset_personal_scope(None);
+            self.reconcile_discovery_scope(ctx.state);
         }
         if let Some(r) = &mut self.reviews {
             r.on_event(event, ctx);
@@ -1291,7 +1297,7 @@ impl Extension for Store {
             }
         }
         if matches!(event, client::Event::Link(_) | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
-            | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_) | client::Event::DiscoveryQueue(_)) {
+            | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)) {
             self.discovery_skip = None;
             self.discovery_bp_pending = None;
             self.discovery_bp_ready = None;
@@ -1301,16 +1307,11 @@ impl Extension for Store {
                 self.egui.request_repaint();
             }
         }
-        if let client::Event::DiscoveryQueue(r) = event {
-            if self.discovery_wait && ctx.state.online() && ctx.state.steam_id != 0 {
-                self.discovery_wait = false;
-                self.discovery_late = false;
-                self.discovery_asked = None;
-                // Page content, background, navigation and copied URL share these indices.
-                self.replace_discovery_queue(Some(r.clone()));
-                self.egui.request_repaint();
-            }
+        if let client::Event::DiscoveryQueueScoped { owner, launch_epoch, request, result } = event {
+            self.finish_queue_read(ctx, *owner, *launch_epoch, request, result);
         }
+        // Unticketed legacy receipts remain public for legacy callers, but
+        // never own this Store's native or desktop queue loader.
         if matches!(event, client::Event::Apps(_)) {
             // Equal-size catalog refreshes can still change the app IDs.
             self.owned_source = None;
@@ -1346,9 +1347,9 @@ impl Extension for Store {
             self.reset_personal_scope(None);
             self.replace_discovery_queue(None);
             self.discovery_bp_visit = None;
-            self.discovery_wait = false;
-            self.discovery_late = false;
-            self.discovery_asked = None;
+            self.retire_discovery_read();
+            self.discovery_queue_frame = None;
+            self.discovery_cache_scope = None;
             self.demo_followed.clear();
             self.demo_ignored.clear();
             self.demo_wish_removed.clear();
@@ -1414,6 +1415,7 @@ impl Extension for Store {
         if !std::mem::take(&mut self.trailer_drawn) {
             self.stop_trailer();
         }
+        self.tick_queue_read();
         self.frames += 1;
         // Big Picture and desktop share a worker, but only wishlist draws renew it.
         if self.frames.saturating_sub(self.wishlist_drawn_frame) > 2
@@ -3704,9 +3706,18 @@ mod tests {
         let (_rt, mut store) = offline_store();
         let mut state = client::State::default();
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch{owner:7,epoch:11});
         store.open(View::Discovery(2));
-        store.discovery_wait = true;
-        run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![100, 200, 300])));
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+        with_ctx(&state,&tx,|ctx|store.ask_queue(ctx,false));
+        let request=match rx.try_recv() {
+            Ok(client::Command::LoadDiscoveryQueueScoped{owner:7,launch_epoch:11,request,..})=>request,
+            _=>panic!("expected exact desktop request"),
+        };
+        run_event(&mut store,&state,&client::Event::DiscoveryQueueScoped{owner:7,launch_epoch:11,request,
+            result:Ok(vec![100,200,300])});
+        assert_eq!(with_ctx(&state,&tx,|ctx|store.queue_state_for(ctx,false)),Some(Ok(vec![100,200,300])));
         assert_eq!(store.discovery.as_ref().and_then(|r| r.as_ref().ok()).map(Vec::as_slice), Some(&[100, 200, 300][..]));
 
         store.free_pending = Some(100);
@@ -3900,6 +3911,8 @@ mod tests {
         let (_rt, mut store) = offline_store();
         let mut state = client::State::default();
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch{owner:7,epoch:11});
         state.country = "us".into();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -3911,10 +3924,10 @@ mod tests {
         assert!(store.bp_discovery_enter_visit(10));
         assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
         assert!(store.discovery_wait && store.discovery_asked.is_some());
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(client::Command::LoadDiscoveryQueue { country, rebuild: false }) if country == "us"
-        ));
+        let queue_req=match rx.try_recv(){
+            Ok(client::Command::LoadDiscoveryQueueScoped{country,rebuild:false,owner:7,launch_epoch:11,request}) if country=="us"=>request,
+            _=>panic!("expected scoped LoadDiscoveryQueue"),
+        };
         assert!(rx.try_recv().is_err());
         run_tick(&mut store, &state);
 
@@ -3928,13 +3941,15 @@ mod tests {
             run_tick(&mut store, &state);
         }
 
-        // Steam responds with the queue; Store accepts and sanitizes it.
-        run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![0, 570, 570, 730])));
+        // Legacy response cannot claim this wait. Current receipt is staged
+        // until the next actual discovery draw, then sanitized.
+        run_event(&mut store,&state,&client::Event::DiscoveryQueue(Ok(vec![99])));
+        assert!(store.discovery_wait);
+        run_event(&mut store,&state,&client::Event::DiscoveryQueueScoped{
+            owner:7,launch_epoch:11,request:queue_req,result:Ok(vec![0,570,570,730])});
+        assert!(store.discovery_wait && store.discovery.is_none());
+        assert_eq!(with_ctx(&state,&tx,|ctx|store.bp_discovery_state(ctx)),Some(Ok(vec![570,730])));
         assert!(!store.discovery_wait && store.discovery_asked.is_none());
-        assert_eq!(
-            with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)),
-            Some(Ok(vec![570, 730]))
-        );
 
         // Advance from pos 0 to pos 1 and survive multiple Big Picture ticks before confirmation.
         let card = store.bp_discovery_card(0).expect("loaded first card");
@@ -3975,6 +3990,7 @@ mod tests {
         let mut state = client::State::default();
         state.country = "us".into();
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
         state.apply(&client::Event::Link(client::Link::Online));
         state
     }
@@ -4041,9 +4057,18 @@ mod tests {
         run_event(&mut store, &state, &client::Event::DiscoverySkipped { request: old.clone(), confirmed: true });
 
         with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, true));
-        assert!(matches!(rx.try_recv(), Ok(client::Command::LoadDiscoveryQueue { rebuild: true, .. })));
+        let reload = match rx.try_recv() {
+            Ok(client::Command::LoadDiscoveryQueueScoped { rebuild: true, owner: 7, launch_epoch: 11, request, .. }) => request,
+            _ => panic!("expected scoped reload"),
+        };
         assert!(store.bp_discovery_card(0).is_none());
         run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![91, 92])));
+        assert!(store.discovery_request.as_ref().unwrap().reply.is_none());
+        run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
+            owner: 7, launch_epoch: 11, request: reload, result: Ok(vec![91, 92]),
+        });
+        assert!(store.bp_discovery_card(0).is_none(), "receipt is staged until the queue is drawn");
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![91, 92])));
         let after = store.bp_discovery_card(0).unwrap();
         assert_ne!(before, after);
         assert_ne!(before.focus_id("details"), after.focus_id("details"));
@@ -4103,6 +4128,100 @@ mod tests {
     }
 
     #[test]
+    fn w44_discovery_same_frame_visit_retires_a_staged_native_read() {
+        let (_rt, mut store) = offline_store();
+        let state = w42_live_discovery_fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        assert!(store.bp_discovery_enter_visit(20));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        let old = match rx.try_recv() {
+            Ok(client::Command::LoadDiscoveryQueueScoped { request, .. }) => request,
+            _ => panic!("expected first scoped read"),
+        };
+        run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
+            owner: 7, launch_epoch: 11, request: old.clone(), result: Ok(vec![91]),
+        });
+        assert!(store.discovery_request.as_ref().unwrap().reply.is_some());
+        assert!(store.bp_discovery_enter_visit(21));
+        assert!(old.upgrade().is_none(), "new visit retires the old read even in the same frame");
+
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        let current = match rx.try_recv() {
+            Ok(client::Command::LoadDiscoveryQueueScoped { request, .. }) => request,
+            _ => panic!("expected new-visit scoped read"),
+        };
+        run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
+            owner: 7, launch_epoch: 11, request: old, result: Ok(vec![91]),
+        });
+        assert!(store.discovery_request.as_ref().unwrap().reply.is_none());
+        run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
+            owner: 7, launch_epoch: 11, request: current, result: Ok(vec![92]),
+        });
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![92])));
+        assert!(store.bp_discovery_card(0).is_some());
+    }
+
+    #[test]
+    fn w43_discovery_replacement_cancel_and_login_gate_old_queue_receipts() {
+        let (_rt,mut store)=offline_store();
+        let mut state=client::State::default();
+        state.apply(&client::Event::LoggedIn{steam_id:7,account:"fixture".into()});
+        state.apply(&client::Event::LaunchEpoch{owner:7,epoch:11});
+        state.apply(&client::Event::Link(client::Link::Online));
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+        let pending=|command:client::Command|match command{
+            client::Command::LoadDiscoveryQueueScoped{request,..}=>request,
+            _=>panic!("expected scoped queue"),
+        };
+        let event=|request:std::sync::Weak<()>,epoch:u64,ids:Vec<model::AppId>|
+            client::Event::DiscoveryQueueScoped{owner:7,launch_epoch:epoch,request,result:Ok(ids)};
+        with_ctx(&state,&tx,|ctx|store.bp_discovery_ask(ctx,false));
+        let old=pending(rx.try_recv().unwrap());
+        with_ctx(&state,&tx,|ctx|store.bp_discovery_ask(ctx,true));
+        let rebuilt=pending(rx.try_recv().unwrap());
+        assert!(old.upgrade().is_none());
+        run_event(&mut store,&state,&event(old,11,vec![99]));
+        run_event(&mut store,&state,&event(rebuilt.clone(),10,vec![98]));
+        assert_eq!(with_ctx(&state,&tx,|ctx|store.bp_discovery_state(ctx)),None);
+        run_event(&mut store,&state,&event(rebuilt.clone(),11,vec![42]));
+        // Staged reply during an abandoned visit must never adopt a queue.
+        run_tick(&mut store,&state);
+        store.drawn_frame=store.frames; // another Store page renders, not discovery
+        run_tick(&mut store,&state);
+        assert!(rebuilt.upgrade().is_none());
+        assert!(store.discovery.is_none());
+        assert_eq!(with_ctx(&state,&tx,|ctx|store.bp_discovery_state(ctx)),None);
+        let current=pending(rx.try_recv().unwrap());
+        run_event(&mut store,&state,&event(rebuilt,11,vec![77]));
+        let offline=client::Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        run_event(&mut store,&state,&offline);
+        assert!(current.upgrade().is_none());
+        state.apply(&client::Event::LaunchEpoch{owner:7,epoch:12});
+        state.apply(&client::Event::Link(client::Link::Online));
+        assert_eq!(with_ctx(&state,&tx,|ctx|store.bp_discovery_state(ctx)),None);
+        let fresh=pending(rx.try_recv().unwrap());
+        run_event(&mut store,&state,&event(current,11,vec![88]));
+        run_event(&mut store,&state,&event(fresh.clone(),12,vec![0,5,5,8]));
+        run_event(&mut store,&state,&event(fresh,12,vec![123])); // duplicate cannot replace staged result
+        assert_eq!(with_ctx(&state,&tx,|ctx|store.bp_discovery_state(ctx)),Some(Ok(vec![5,8])));
+        assert!(!store.discovery_wait);
+        with_ctx(&state,&tx,|ctx|store.bp_discovery_ask(ctx,true));
+        let cancelled=pending(rx.try_recv().unwrap());
+        store.bp_discovery_cancel();
+        assert!(cancelled.upgrade().is_none());
+        run_event(&mut store,&state,&event(cancelled,12,vec![99]));
+        assert!(store.discovery.is_none());
+        with_ctx(&state,&tx,|ctx|store.bp_discovery_ask(ctx,true));
+        let expired=pending(rx.try_recv().unwrap());
+        store.discovery_asked=Some(std::time::Instant::now()-std::time::Duration::from_secs(31));
+        run_event(&mut store,&state,&event(expired.clone(),12,vec![99]));
+        assert!(matches!(with_ctx(&state,&tx,|ctx|store.bp_discovery_state(ctx)),Some(Err(_))));
+        assert!(expired.upgrade().is_none() && store.discovery_late);
+    }
+
+    #[test]
     fn discovery_queue_fast_fails_offline_without_waiting_and_recovers_online() {
         let (_rt, mut store) = offline_store();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4127,14 +4246,15 @@ mod tests {
         );
         assert!(!store.discovery_wait && rx.try_recv().is_err());
 
-        // Once back online, retrying dispatches LoadDiscoveryQueue and enters loading state.
+        // Once back online, retrying dispatches a fresh exact request and enters loading state.
         state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch{owner:7,epoch:12});
         state.country = "cn".into();
         with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, false));
         assert!(store.discovery_wait && store.discovery_asked.is_some());
         assert!(matches!(
             rx.try_recv(),
-            Ok(client::Command::LoadDiscoveryQueue { country, rebuild: false }) if country == "cn"
+            Ok(client::Command::LoadDiscoveryQueueScoped { country, rebuild: false, owner:7, launch_epoch:12, .. }) if country == "cn"
         ));
         assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
 

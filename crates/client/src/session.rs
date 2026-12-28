@@ -6128,6 +6128,7 @@ struct Online {
     // Revoke writes on disconnect and older reads when a fresher snapshot is requested.
     profile_events: login_events::LoginEvents,
     profile_read: Option<login_events::LoginEvents>,
+    discovery_reads:crate::discovery::QueueReadLane,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
     family_launch: crate::family::FamilyLaunchSnapshot,
@@ -8577,6 +8578,7 @@ async fn online(
         workshop_since: download_login,
         profile_events: login_events::LoginEvents::new(sink),
         profile_read: None,
+        discovery_reads:Default::default(),
         family_events: login_events::LoginEvents::new(sink),
         family_launch: Default::default(),
         store_recs_attempt: 0,
@@ -11246,6 +11248,9 @@ async fn online(
                 Some(Command::WishlistRemove { app_id, ticket }) => st.start_wishlist(ticket, WishAction::Change(app_id, false), sink),
                 Some(Command::WishlistMove { app_id, to, ticket }) => st.start_wishlist(ticket, WishAction::Move(app_id, to), sink),
                 Some(Command::LoadDiscoveryQueue { country, rebuild }) => st.load_discovery_queue(country, rebuild, sink),
+                Some(Command::LoadDiscoveryQueueScoped { country, rebuild, owner, launch_epoch, request }) => {
+                    st.load_discovery_queue_scoped(country, rebuild, owner, launch_epoch, request);
+                },
                 Some(Command::LoadPointsBalance) => {
                     let conn = conn.clone();
                     let refresh = st.refresh_token.clone();
@@ -13953,11 +13958,43 @@ impl Online {
 
     fn load_discovery_queue(&self, country: String, rebuild: bool, sink: &Sink) {
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
+        let lane=self.discovery_reads.clone();
         tokio::spawn(async move {
+            // Legacy command/result remains public. Share ordering so it
+            // cannot race a newer native rebuild on the same connection.
+            let guard=lane.serial().await;
+            if !lane.is_live(){return;}
             let result = crate::discovery::queue(&conn, &country, rebuild).await;
+            drop(guard);
+            if !lane.is_live(){return;}
             sink(Event::DiscoveryQueue(result));
-            if let Ok(followed) = crate::discovery::followed(&conn, me).await {
+            if let Ok(followed) = crate::discovery::followed(&conn, me).await && lane.is_live() {
                 sink(Event::FollowedApps(followed));
+            }
+        });
+    }
+
+    fn load_discovery_queue_scoped(&self, country:String, rebuild:bool, owner:SteamId, launch_epoch:u64,
+        request:std::sync::Weak<()>) {
+        if !crate::discovery::scoped_queue_current(owner,launch_epoch,self.me,self.launch_epoch,
+            self.link==Link::Online,&request) { return; }
+        let conn=self.conn.clone();
+        // As well as the immutable request epoch, retire this transport's
+        // event path on account/connection replacement.
+        let sink=self.profile_events.events.clone();
+        let lane=self.discovery_reads.clone();
+        tokio::spawn(async move {
+            let current=||lane.is_live() && request.strong_count()!=0;
+            let guard=lane.serial().await;
+            if !current(){return;}
+            let result=crate::discovery::queue(&conn,&country,rebuild).await;
+            drop(guard);
+            if !current(){return;}
+            sink(Event::DiscoveryQueueScoped { owner, launch_epoch, request:request.clone(), result });
+            if !current(){return;}
+            if let Ok(ids)=crate::discovery::followed(&conn,owner).await
+                && current() {
+                sink(Event::DiscoveryQueueFollowedScoped { owner, launch_epoch, request:request.clone(), ids });
             }
         });
     }
@@ -16106,6 +16143,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.discovery_reads.retire();
                 self.family_launch.retire();
                 self.family_launch = Default::default();
                 self.store_recs_attempt = 0;
@@ -16158,6 +16196,7 @@ impl Online {
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
         self.profile_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
+        self.discovery_reads.retire();
         self.family_events = login_events::LoginEvents::new(sink);
         self.family_launch.retire();
         self.family_launch = Default::default();
@@ -16246,6 +16285,7 @@ impl Online {
         // Retire any reads issued while disconnected before announcing the new transport.
         self.profile_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
+        self.discovery_reads.retire();
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }
