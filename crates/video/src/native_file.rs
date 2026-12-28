@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 mod matroska;
 
 pub const LOCAL_MAX_BYTES: u64 = MAX_MEDIA_BYTES as u64;
+/// Logical source/verification work limit, not an allocation allowance.
+/// Managed selection retains at most 96 MiB of packets; legacy image limit
+/// and remote media limits remain unchanged.
+pub const LOCAL_MANAGED_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 const VISIBILITY_LEASE: Duration = Duration::from_millis(900);
 // A dropped view may outlive its UI owner on a worker thread. Retain its
@@ -27,8 +31,38 @@ pub struct LocalFile {
     file: File,
     len: u64,
     ticket: u64,
-    verify: Box<dyn FnOnce(&[u8]) -> bool + Send>,
+    verify: Verification,
     selection: Option<SelectionBounds>,
+}
+
+enum Verification {
+    Image(Box<dyn FnOnce(&[u8]) -> bool + Send>),
+    Managed { seal: FileSeal, verify: Box<dyn FnOnce(&mut dyn Read) -> bool + Send> },
+}
+#[derive(PartialEq, Eq)]
+struct FileSeal {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, u32, u32, u32, i64, i64, i64, i64),
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
+}
+impl FileSeal {
+    fn capture(file: &File) -> Option<Self> {
+        let m = file.metadata().ok()?;
+        if !m.is_file() { return None; }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: m.len(), modified: m.modified().ok()?,
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.uid(), m.gid(), m.mode(),
+                m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: m.created().ok()?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,9 +85,14 @@ impl SelectionBounds {
         let end_us = i64::try_from(end_ms).ok()?.checked_mul(1_000)?;
         Some(Self { start_us, end_us })
     }
-    fn contains_seconds(self, seconds: f64) -> bool {
+    pub(crate) fn contains_seconds(self, seconds: f64) -> bool {
         seconds.is_finite() && seconds >= self.start_us as f64 / 1e6
             && seconds < self.end_us as f64 / 1e6
+    }
+
+    pub(crate) fn target_seconds(self, seconds: f64) -> Option<f64> {
+        seconds.is_finite().then(|| seconds.clamp(self.start_us as f64 / 1e6,
+            (self.end_us - 1) as f64 / 1e6))
     }
 }
 
@@ -103,7 +142,24 @@ impl LocalFile {
         }
         let md = file.metadata().map_err(|_| "Unavailable recording source")?;
         if !md.is_file() || md.len() != len { return Err("Recording source changed"); }
-        Ok(Self { file, len, ticket, verify: Box::new(verify), selection: None })
+        Ok(Self { file, len, ticket, verify: Verification::Image(Box::new(verify)), selection: None })
+    }
+
+    /// Only a caller-owned, already opened regular recording descriptor. The
+    /// verifier must consume the provided forward-only reader through the
+    /// complete original publication digest and revalidate owner/identity.
+    /// No path, secondary source or decoder-visible data before that proof.
+    /// This capability additionally requires an exact finite selection.
+    pub fn new_managed_recording(file: File, len: u64, ticket: u64,
+        verify: impl FnOnce(&mut dyn Read) -> bool + Send + 'static) -> Result<Self, &'static str> {
+        if ticket == 0 || len == 0 || len > LOCAL_MANAGED_MAX_FILE_BYTES
+            || usize::try_from(len).is_err() {
+            return Err("Unsupported managed recording size");
+        }
+        let seal = FileSeal::capture(&file).filter(|m| m.len == len)
+            .ok_or("Recording source changed")?;
+        Ok(Self { file, len, ticket, verify: Verification::Managed { seal, verify: Box::new(verify) },
+            selection: None })
     }
 
     /// Bind immutable selection bounds, not permission to play sound. The
@@ -281,12 +337,22 @@ impl Player {
     {
         if !local_decode_available() { return Err("Managed local decoder unavailable"); }
         if ctx.viewport_id() != egui::ViewportId::ROOT { return Err("Managed media viewport unavailable"); }
+        if matches!(&source.verify, Verification::Managed { .. }) && source.selection.is_none() {
+            return Err("Managed recording requires an exact selection");
+        }
         let control = LocalControl::acquire(source.ticket, source.selection).ok_or("Local player is still stopping")?;
         opts.autoplay = false;
         opts.looping = false;
         // A bounded selection is silent regardless of caller-provided Options.
         if source.selection.is_some() { opts.muted = true; opts.volume = 0.0; }
         let sh = Self::new_shared(ctx, opts, Some(control.clone()));
+        if let Some(bounds) = control.selection_bounds() {
+            // Never initialize a bounded decoder at zero/preroll. Existing
+            // caller seek can still change the target within the selection.
+            let mut state = sh.lock();
+            state.target = bounds.start_us as f64 / 1e6;
+            state.clock = state.target;
+        }
         // Watchdog revokes only this local session even when the UI stops
         // polling. Workers must observe cancellation before publishing.
         let watch = control.clone();
@@ -358,13 +424,17 @@ impl Player {
         { return false; }
         let start = selection.bounds.start_us as f64 / 1e6;
         if !st.duration.is_finite() || selection.bounds.end_us as f64 / 1e6 > st.duration
-            || start >= (st.duration - 0.05).max(0.0)
+            || start >= st.duration
         { return false; }
         st.paused = true;
         st.muted = false;
         st.volume = 0.7;
         st.audio = crate::Audio::Pending;
         st.restart(start);
+        // The generic trailer restart backs off 50ms from the file end;
+        // an authorized millisecond selection must never borrow that earlier time.
+        st.target = start;
+        st.clock = start;
         self.sh.epoch.store(st.epoch, Ordering::Release);
         // The worker cannot observe the permitted epoch until this state is
         // unlocked. Cancellation clears the token independently of the UI.
@@ -391,6 +461,7 @@ impl Player {
         let control = self.sh.local.as_ref()?;
         if self.local_sequence == 0 || self.sh.stopped()
             || self.shown_epoch != self.sh.epoch() || !self.shown_pts.is_finite()
+            || control.selection_bounds().is_some_and(|bounds| !bounds.contains_seconds(self.shown_pts))
         {
             return None;
         }
@@ -405,36 +476,71 @@ impl Player {
 /// Read only a finite exact regular handle. Authorization is over the actual
 /// bytes, not a successful open, format guess, or file name. Parsing/demux
 /// remains confined to these exact bytes for both MP4 and recorder Matroska.
-fn read_verified(mut source: LocalFile, live: impl Fn() -> bool) -> Result<Vec<u8>, String> {
-    source.file.seek(SeekFrom::Start(0)).map_err(|_| "Cannot read recording source")?;
+fn read_verified(mut file: File, len: u64, verify: Box<dyn FnOnce(&[u8]) -> bool + Send>,
+    live: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+    if len == 0 || len > LOCAL_MAX_BYTES { return Err("Unsupported local clip size".into()); }
+    file.seek(SeekFrom::Start(0)).map_err(|_| "Cannot read recording source")?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(source.len as usize).map_err(|_| "Local clip allocation failed")?;
+    bytes.try_reserve_exact(len as usize).map_err(|_| "Local clip allocation failed")?;
     let mut scratch = [0u8; 64 * 1024];
-    while bytes.len() < source.len as usize {
+    while bytes.len() < len as usize {
         if !live() { return Err("Local clip authorization expired".into()); }
-        let room = scratch.len().min(source.len as usize - bytes.len());
-        let n = source.file.read(&mut scratch[..room]).map_err(|_| "Cannot read recording source")?;
+        let room = scratch.len().min(len as usize - bytes.len());
+        let n = file.read(&mut scratch[..room]).map_err(|_| "Cannot read recording source")?;
         if n == 0 { return Err("Recording source truncated".into()); }
         bytes.extend_from_slice(&scratch[..n]);
     }
     let mut extra = [0u8; 1];
-    if source.file.read(&mut extra).map_err(|_| "Cannot check recording length")? != 0
-        || source.file.metadata().ok().is_none_or(|m| !m.is_file() || m.len() != source.len)
-        || !live() || !(source.verify)(&bytes) || !live()
+    if file.read(&mut extra).map_err(|_| "Cannot check recording length")? != 0
+        || file.metadata().ok().is_none_or(|m| !m.is_file() || m.len() != len)
+        || !live() || !verify(&bytes) || !live()
     {
         return Err("Recording source authorization changed".into());
     }
     Ok(bytes)
 }
 
+fn read_verified_managed(mut file: File, len: u64, seal: FileSeal, bounds: SelectionBounds,
+    verify: Box<dyn FnOnce(&mut dyn Read) -> bool + Send>, live: impl Fn() -> bool)
+    -> Result<(mp4::Movie, Vec<u8>), String> {
+    if !live() || FileSeal::capture(&file).as_ref() != Some(&seal) || seal.len != len {
+        return Err("Recording source authorization changed".into());
+    }
+    let len_usize = usize::try_from(len).map_err(|_| "Unsupported managed recording size")?;
+    let (index, proof) = matroska::descriptor_index(&mut file, len_usize, &live)?;
+    if !live() || FileSeal::capture(&file).as_ref() != Some(&seal) {
+        return Err("Recording source changed during indexing".into());
+    }
+    let window = matroska::selection_window(index, bounds, len_usize, &live)?;
+    // The verifier is the existing caller publication check, which must read
+    // the entire stream and compare its true hash and identity. The stream's
+    // finish independently rejects a partial read, mismatch, mutation or EOF.
+    let verified = matroska::verify_window(&mut file, len_usize, proof, window, &live, verify)?;
+    if !live() || FileSeal::capture(&file).as_ref() != Some(&seal) {
+        return Err("Recording source changed during verification".into());
+    }
+    Ok(verified)
+}
+
 fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
     let control = sh.local.as_ref().ok_or("Missing local playback authorization")?;
     if source.ticket != control.ticket() { return Err("Wrong local playback authorization".into()); }
-    let bytes = read_verified(source, || !sh.stopped())?;
-    let movie = if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
-        matroska::parse(&bytes, || !sh.stopped())?
-    } else {
-        mp4::parse_movie(&bytes).map_err(|_| "Unsupported local clip format")?
+    let LocalFile { file, len, verify, selection, .. } = source;
+    let (movie, bytes) = match verify {
+        Verification::Image(verify) => {
+            let bytes = read_verified(file, len, verify, || !sh.stopped())?;
+            let movie = if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+                matroska::parse(&bytes, || !sh.stopped())?
+            } else {
+                mp4::parse_movie(&bytes).map_err(|_| "Unsupported local clip format")?
+            };
+            (movie, bytes)
+        }
+        Verification::Managed { seal, verify } => {
+            let bounds = selection.ok_or("Managed recording requires an exact selection")?;
+            if control.selection_bounds() != Some(bounds) { return Err("Wrong local selection".into()); }
+            read_verified_managed(file, len, seal, bounds, verify, || !sh.stopped())?
+        }
     };
     let track = movie.video().filter(|t|
         !t.samples.is_empty() && t.duration > 0 && t.timescale > 0
@@ -444,6 +550,10 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
         || t.samples.iter().any(|s| s.size == 0 || s.offset.checked_add(s.size).is_none_or(|end| end > bytes.len())
             || s.dts.checked_add(s.cts).and_then(|pts| pts.checked_sub(t.delay)).is_none());
     let selection = control.selection_bounds();
+    if selection.is_some_and(|b| i128::from(b.end_us) * i128::from(track.timescale)
+        > i128::from(track.duration) * 1_000_000) {
+        return Err("Local selection exceeds verified recording duration".into());
+    }
     let audio_tracks = movie.tracks.iter().filter(|t| t.is_audio()).count();
     if movie.tracks.iter().any(|t| (!t.is_video() && !t.is_audio())
         || ((t.is_video() || selection.is_none()) && malformed(t)))
@@ -495,6 +605,9 @@ mod selection_contract {
         assert!(bounds.contains_seconds(3.001_999));
         assert!(!bounds.contains_seconds(3.000_999));
         assert!(!bounds.contains_seconds(3.002));
+        assert_eq!(bounds.target_seconds(0.0), Some(3.001));
+        assert_eq!(bounds.target_seconds(99.0), Some(3.001_999));
+        assert!(bounds.target_seconds(f64::NAN).is_none());
         assert!(!bounds.contains_seconds(f64::INFINITY));
         assert!(!bounds.contains_seconds(f64::NAN));
         assert_eq!(SelectionBounds::new(3, 8), SelectionBounds::new_ms(3_000, 8_000));
