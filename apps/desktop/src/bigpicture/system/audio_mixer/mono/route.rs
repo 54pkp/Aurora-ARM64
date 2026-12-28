@@ -1,0 +1,606 @@
+//! Pure PipeWire graph receipts and a Linux-only, session-owned playback lease.
+//! Never requests a capture device. The loopback inlet is an Audio/Sink
+//! (applications write playback samples to it), not an Audio/Source.
+//! PipeWire's documented common channel position is MONO, between the
+//! stereo inlet and the physical sink's own channel map:
+//! https://docs.pipewire.org/page_module_loopback.html
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+const PREFIX: &str = "aurora.accessibility.mono.";
+const ROUTE_KEY: &str = "default.audio.sink";
+const CONFIGURED_KEY: &str = "default.configured.audio.sink";
+const TYPE_JSON: &str = "Spa:String:JSON";
+
+fn num(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok())
+}
+fn serial(v: &Value) -> Option<u64> {
+    num(v).filter(|s| *s != 0)
+}
+fn integer(v: &Value) -> Option<u32> {
+    u32::try_from(num(v)?).ok().filter(|v| *v != u32::MAX)
+}
+fn flag(v: &Value) -> bool {
+    v.as_bool() == Some(true) || v.as_str() == Some("true")
+}
+fn unique<T>(mut it: impl Iterator<Item = T>) -> Option<T> {
+    let first = it.next()?;
+    it.next().is_none().then_some(first)
+}
+fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.starts_with('-')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+}
+fn name_of(v: &Value) -> Option<String> {
+    let parsed;
+    let obj = if let Some(s) = v.as_str() {
+        parsed = serde_json::from_str::<Value>(s).ok()?;
+        &parsed
+    } else { v };
+    let name = obj.get("name")?.as_str()?;
+    valid_name(name).then(|| name.to_owned())
+}
+fn props(row: &Value) -> &Value {
+    row.get("props").unwrap_or(&row["info"]["props"])
+}
+fn id(row: &Value) -> Option<u32> { integer(&row["id"]) }
+fn interface(row: &Value, kind: &str) -> bool {
+    row["type"].as_str().and_then(|t| t.strip_prefix("PipeWire:Interface:")) == Some(kind)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Authority { core: u64, metadata: u64, manager: u64, pulse: u32 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Node {
+    id: u32,
+    serial: u64,
+    name: String,
+}
+impl Node {
+    fn parse(row: &Value) -> Option<Self> {
+        let p = props(row);
+        let name = p["node.name"].as_str()?;
+        if !valid_name(name) { return None; }
+        Some(Self { id: id(row)?, serial: serial(&p["object.serial"])?, name: name.into() })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Port {
+    id: u32,
+    serial: u64,
+    channel: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    node: Node,
+    device_id: u32,
+    device_serial: u64,
+    ports: Vec<Port>,
+}
+impl Target {
+    fn channels(&self) -> Vec<String> {
+        self.ports.iter().map(|p| p.channel.clone()).collect()
+    }
+}
+
+struct Graph {
+    rows: Vec<Value>,
+    authority: Authority,
+    default: String,
+    configured: Option<String>,
+}
+
+impl Graph {
+    fn parse(raw: &[u8], pulse: u32, pulse_default: &str) -> Option<Self> {
+        if raw.len() > 4 * 1024 * 1024 || pulse == 0 { return None; }
+        let rows: Vec<Value> = serde_json::from_slice(raw).ok()?;
+        let core = unique(rows.iter().filter(|r| interface(r,"Core") && id(r) == Some(0)))?;
+        let meta = unique(rows.iter().filter(|r| interface(r, "Metadata")
+            && props(r)["metadata.name"] == "default"))?;
+        let manager_id = integer(&props(meta)["client.id"])?;
+        let manager = unique(rows.iter().filter(|r| interface(r, "Client") && id(r) == Some(manager_id)
+            && props(r)["application.process.binary"] == "wireplumber"))?;
+        let authority = Authority {
+            core: serial(&core["info"]["cookie"])?,
+            metadata: serial(&props(meta)["object.serial"])?,
+            manager: serial(&props(manager)["object.serial"])?,
+            pulse,
+        };
+        let entries = meta["metadata"].as_array()?;
+        let get = |key: &str| -> Option<Option<String>> {
+            let mut hits = entries.iter().filter(|r| num(&r["subject"]) == Some(0) && r["key"] == key);
+            let Some(v) = hits.next() else { return Some(None); };
+            if hits.next().is_some() || v["type"] != TYPE_JSON { return None; }
+            Some(Some(name_of(&v["value"])?))
+        };
+        let default = get(ROUTE_KEY)??;
+        if default != pulse_default { return None; } // torn graph / Pulse observation
+        let configured = get(CONFIGURED_KEY)?;
+        Some(Self { rows, authority, default, configured })
+    }
+    fn node_row(&self, name: &str) -> Option<&Value> {
+        let row = unique(self.rows.iter().filter(|r| interface(r,"Node") && props(r)["node.name"] == name))?;
+        let n = Node::parse(row)?;
+        // A reused or torn object number/serial is not an identity.
+        if self.rows.iter().filter(|r| id(r) == Some(n.id)).count() != 1
+            || self.rows.iter().filter(|r| serial(&props(r)["object.serial"]) == Some(n.serial)).count() != 1 {
+            return None;
+        }
+        Some(row)
+    }
+    fn ports(&self, node: u32, input: bool) -> Option<Vec<Port>> {
+        let mut result = vec![];
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_channels = BTreeSet::new();
+        for row in self.rows.iter().filter(|r| interface(r,"Port")
+            && integer(&props(r)["node.id"]) == Some(node)) {
+            let p = props(row);
+            let is_input = match p["port.direction"].as_str().or_else(|| row["info"]["direction"].as_str()) {
+                Some("in" | "input") => true,
+                Some("out" | "output") => false,
+                _ => return None,
+            };
+            if is_input != input { continue; }
+            let channel = p["audio.channel"].as_str()?;
+            // Only named PCM speaker layouts that PipeWire can remix. No
+            // arbitrary AUX/raw IEC958 or unidentified hardware positions.
+            if !matches!(channel, "MONO" | "FL" | "FR" | "FC" | "LFE" | "RL" | "RR" | "RC" | "SL" | "SR" | "FLC" | "FRC") {
+                return None;
+            }
+            let port = Port { id: id(row)?, serial: serial(&p["object.serial"])?, channel: channel.into() };
+            if !seen_ids.insert(port.id) || !seen_channels.insert(port.channel.clone())
+                || self.rows.iter().filter(|r| id(r) == Some(port.id)).count() != 1 {
+                return None;
+            }
+            result.push(port);
+        }
+        if result.is_empty() || result.len() > 8 { return None; }
+        result.sort_by_key(|p| p.id);
+        Some(result)
+    }
+    fn physical(&self, name: &str) -> Option<Target> {
+        let row = self.node_row(name)?;
+        let p = props(row);
+        if p["media.class"] != "Audio/Sink" || flag(&p["node.virtual"])
+            || name.starts_with(PREFIX) { return None; }
+        let node = Node::parse(row)?;
+        let device_id = integer(&p["device.id"])?;
+        let dev = unique(self.rows.iter().filter(|r| interface(r,"Device") && id(r) == Some(device_id)))?;
+        // A real ALSA or Bluetooth playback device, not another virtual
+        // sink whose output could lead back to our inlet.
+        if !matches!(props(dev)["device.api"].as_str(), Some("alsa" | "bluez5")) { return None; }
+        let ports = self.ports(node.id, true)?;
+        let channels = ports.iter().map(|p| p.channel.as_str()).collect::<BTreeSet<_>>();
+        if channels != BTreeSet::from(["MONO"]) && !(channels.contains("FL") && channels.contains("FR") && !channels.contains("MONO")) {
+            return None;
+        }
+        Some(Target { node, device_id, device_serial: serial(&props(dev)["object.serial"])?, ports })
+    }
+    fn no_bypass(&self, target: &Target, outlet: &Node) -> bool {
+        // The default may have been selected but an existing playback stream
+        // can still be wired directly to the physical speaker (e.g. an
+        // explicit per-app override). Such a bypass is not mono confirmation.
+        // Never take ownership of those external stream links or migrate them.
+        self.rows.iter().filter(|r| interface(r,"Link")
+            && integer(&r["info"]["input-node-id"]) == Some(target.node.id))
+            .all(|r| integer(&r["info"]["output-node-id"]) == Some(outlet.id))
+    }
+    fn any_mono(&self) -> bool {
+        self.rows.iter().any(|r| interface(r,"Node")
+            && props(r)["node.name"].as_str().is_some_and(|n| n.starts_with(PREFIX)))
+    }
+
+    fn owned(&self, name: &str, class: &str, group: &str, pid: u32) -> Option<Node> {
+        let row = self.node_row(name)?;
+        let p = props(row);
+        if p["media.class"] != class || p["node.group"] != group { return None; }
+        let client = integer(&p["client.id"])?;
+        let owner = unique(self.rows.iter().filter(|r| interface(r,"Client") && id(r) == Some(client)))?;
+        // Secure server-provided PID, never an application-supplied label.
+        if integer(&props(owner)["pipewire.sec.pid"]) != Some(pid) { return None; }
+        serial(&props(owner)["object.serial"])?;
+        Node::parse(row)
+    }
+    fn pair(&self, plan: &Plan, pid: u32, target: &Target) -> Option<(Node,Node)> {
+        let inlet = self.owned(&plan.inlet, "Audio/Sink", &plan.group, pid)?;
+        let outlet = self.owned(&plan.outlet, "Stream/Output/Audio", &plan.group, pid)?;
+        let in_ports = self.ports(inlet.id, true)?;
+        if in_ports.iter().map(|p| p.channel.as_str()).collect::<BTreeSet<_>>() != BTreeSet::from(["FL","FR"]) {
+            return None;
+        }
+        let out_ports = self.ports(outlet.id, false)?;
+        let out_row = self.node_row(&plan.outlet)?;
+        if serial(&props(out_row)["target.object"]) != Some(target.node.serial)
+            || !flag(&props(out_row)["node.dont-reconnect"]) { return None; }
+        // Trust the actual graph edges, not just process exit or desired port
+        // labels. Every physical playback channel gets exactly one matching
+        // outlet, and the loopback outlet links nowhere else.
+        if out_ports.len() != target.ports.len() { return None; }
+        let mut covered = BTreeSet::new();
+        for link in self.rows.iter().filter(|r| interface(r,"Link")
+            && integer(&r["info"]["output-node-id"]) == Some(outlet.id)) {
+            let i = &link["info"];
+            if integer(&i["input-node-id"]) != Some(target.node.id)
+                || !matches!(i["state"].as_str(), Some("active" | "paused")) { return None; }
+            let op = unique(out_ports.iter().filter(|p| Some(p.id) == integer(&i["output-port-id"])))?;
+            let ip = unique(target.ports.iter().filter(|p| Some(p.id) == integer(&i["input-port-id"])))?;
+            if op.channel != ip.channel || !covered.insert(ip.id) { return None; }
+        }
+        (covered.len() == target.ports.len()).then_some((inlet,outlet))
+    }
+}
+
+#[derive(Debug)]
+struct Plan {
+    target: Target,
+    authority: Authority,
+    configured: Option<String>,
+    group: String,
+    inlet: String,
+    outlet: String,
+}
+impl Plan {
+    fn new(graph: &Graph, unique_token: &str) -> Option<Self> {
+        if graph.any_mono() || !valid_name(unique_token) { return None; }
+        let target = graph.physical(&graph.default)?;
+        let group = format!("{PREFIX}{unique_token}");
+        Some(Self {
+            target, authority: graph.authority.clone(), configured: graph.configured.clone(),
+            inlet: format!("{group}.in"), outlet: format!("{group}.out"), group,
+        })
+    }
+    fn same_policy(&self, graph: &Graph) -> bool {
+        graph.authority == self.authority && graph.configured == self.configured
+    }
+    fn same_target(&self, graph: &Graph) -> bool {
+        graph.physical(&self.target.node.name).as_ref() == Some(&self.target)
+    }
+    fn argv(&self) -> Vec<String> {
+        // The loopback common layout is one MONO channel. PipeWire converts
+        // both sides to/from that layout. Normalization avoids summed clipping;
+        // explicit simple upmix copies front signal to rear instead of using
+        // an L-R difference (which would cancel a mono signal). No source or
+        // monitor target is specified. Output targets exact object.serial.
+        let capture = json!({
+            "node.name": self.inlet, "node.group": self.group, "node.link-group": self.group,
+            "node.description": "Aurora Mono Audio", "media.class": "Audio/Sink",
+            "node.virtual": true, "priority.session": 0, "node.autoconnect": false,
+            "audio.channels": 2, "audio.position": ["FL","FR"],
+            "stream.dont-remix": false, "channelmix.disable": false, "channelmix.normalize": true,
+        });
+        let playback = json!({
+            "node.name": self.outlet, "node.group": self.group, "node.link-group": self.group,
+            "media.class": "Stream/Output/Audio", "target.object": self.target.node.serial.to_string(),
+            "node.autoconnect": true, "node.dont-reconnect": true, "node.passive": false,
+            "audio.channels": self.target.ports.len(), "audio.position": self.target.channels(),
+            "stream.dont-remix": true, "channelmix.disable": false, "channelmix.upmix": true,
+            "channelmix.upmix-method": "simple", "channelmix.normalize": true, "channelmix.lfe-cutoff": 150,
+        });
+        vec!["--name".into(), self.group.clone(), "--group".into(), self.group.clone(),
+            "--channels".into(), "1".into(), "--channel-map".into(), "[ MONO ]".into(),
+            "--capture-props".into(), capture.to_string(),
+            "--playback-props".into(), playback.to_string()]
+    }
+    fn route_args(name: &str) -> Option<Vec<String>> {
+        if !valid_name(name) { return None; }
+        // Deliberately write only the effective, transient default sink
+        // metadata, not default.configured.* (WirePlumber persists those).
+        // No wpctl/pactl setting source/volume, no config file or module in
+        // the daemon, no changing policy preferences.
+        Some(vec!["-n".into(),"default".into(),"0".into(), ROUTE_KEY.into(),
+            json!({"name": name}).to_string(), TYPE_JSON.into()])
+    }
+    fn can_restore(&self, graph: &Graph, pid: u32, published: Option<&Node>) -> bool {
+        self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
+            && graph.owned(&self.inlet,"Audio/Sink",&self.group,pid)
+                .is_some_and(|node| published.is_none_or(|p| *p == node))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod runtime {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static EXCLUSIVE: AtomicBool = AtomicBool::new(false);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    struct Exclusive;
+    impl Exclusive {
+        fn take() -> Option<Self> {
+            EXCLUSIVE.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok().map(|_| Self)
+        }
+    }
+    impl Drop for Exclusive { fn drop(&mut self) { EXCLUSIVE.store(false,Ordering::Release); } }
+
+    const DUMP_LIMIT: u64 = 4 * 1024 * 1024;
+    const CMD_LIMIT: Duration = Duration::from_millis(700);
+
+    // Fixed absolute programs. A command is executable only by this worker,
+    // using fixed grammar above (never a shell or external executable value).
+    fn command(path: &'static str) -> Command {
+        let mut cmd = Command::new(path);
+        cmd.env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null());
+        // Runtime client processes must not survive an abrupt Aurora exit.
+        let parent = std::process::id();
+        // SAFETY: pre_exec does only async-signal-safe libc calls, checks the
+        // original parent and does not touch Rust state or any other process.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL,0,0,0) != 0
+                    || libc::getppid() != parent as libc::pid_t {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+        cmd
+    }
+    fn stop(child: &mut Child) -> bool {
+        if matches!(child.try_wait(), Ok(Some(_))) { return true; }
+        let _ = child.kill(); // exclusively our own Child handle
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            if matches!(child.try_wait(), Ok(Some(_))) { return true; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+    fn output(path: &'static str, args: &[String], cap: u64, current: &impl Fn()->bool) -> Option<Vec<u8>> {
+        if !current() { return None; }
+        // Anonymous private temp file (existing tempfile dependency), not a
+        // config or a user file. Avoid an unread stdout pipe blocking child
+        // completion. No logs or graph names are persisted or reported.
+        let mut f = tempfile::tempfile().ok()?;
+        let mut cmd = command(path);
+        let mut child = cmd.args(args).stdout(f.try_clone().ok()?).spawn().ok()?;
+        let until = Instant::now() + CMD_LIMIT;
+        loop {
+            if !current() || Instant::now() >= until || !f.metadata().is_ok_and(|m| m.len() <= cap) {
+                stop(&mut child);
+                return None;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return None,
+                Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {},
+                Err(_) => { stop(&mut child); return None; }
+            }
+        }
+        f.seek(SeekFrom::Start(0)).ok()?;
+        let mut bytes = vec![];
+        f.take(cap + 1).read_to_end(&mut bytes).ok()?;
+        (current() && bytes.len() as u64 <= cap).then_some(bytes)
+    }
+    fn observe(current: &impl Fn()->bool) -> Option<Graph> {
+        let dump = output("/usr/bin/pw-dump",&["-N".into()],DUMP_LIMIT,current)?;
+        let raw = output("/usr/bin/pactl",&["info".into()],65536,current)?;
+        let text = std::str::from_utf8(&raw).ok()?;
+        let (pulse, sink, _) = super::super::super::settings_audio_server_info(text)?;
+        Graph::parse(&dump,pulse,sink?)
+    }
+    fn set_default(name: &str, current: &impl Fn()->bool) -> bool {
+        Plan::route_args(name).is_some_and(|args|
+            output("/usr/bin/pw-metadata",&args,65536,current).is_some())
+    }
+
+    pub(crate) struct Lease {
+        plan: Plan,
+        child: Child,
+        inlet: Option<Node>,
+        outlet: Option<Node>,
+        released: bool,
+        _exclusive: Exclusive,
+    }
+    impl Lease {
+        pub(crate) fn activate(current: &impl Fn()->bool) -> Result<Self, bool> {
+            let exclusive = Exclusive::take().ok_or(false)?;
+            let graph = observe(current).ok_or(false)?;
+            let token = format!("{}-{}", std::process::id(), NEXT.fetch_add(1,Ordering::Relaxed));
+            let plan = Plan::new(&graph,&token).ok_or(false)?;
+            if !current() { return Err(false); }
+            let child = command("/usr/bin/pw-loopback").args(plan.argv()).stdout(Stdio::null()).spawn().map_err(|_| false)?;
+            let mut lease = Self { plan, child, inlet: None, outlet: None, released:false, _exclusive:exclusive };
+            if !lease.start(current) { return Err(!lease.release()); }
+            Ok(lease)
+        }
+        fn alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) }
+        fn start(&mut self, current: &impl Fn()->bool) -> bool {
+            let until = Instant::now() + Duration::from_secs(3);
+            let pid = self.child.id();
+            while current() && Instant::now() < until && self.alive() {
+                if let Some(graph) = observe(current) {
+                    if !self.plan.same_policy(&graph) || !self.plan.same_target(&graph)
+                        || (graph.default != self.plan.target.node.name && graph.default != self.plan.inlet) {
+                        return false;
+                    }
+                    if let Some((inlet,outlet)) = graph.pair(&self.plan,pid,&self.plan.target) {
+                        self.inlet = Some(inlet);
+                        self.outlet = Some(outlet);
+                        if !current() { return false; }
+                        if graph.default != self.plan.inlet && !set_default(&self.plan.inlet,current) { return false; }
+                        // Confirmation is a new observation after the write;
+                        // don't keep reasserting a default if policy chooses another.
+                        let confirm_until = Instant::now() + Duration::from_millis(1800);
+                        while current() && Instant::now() < confirm_until && self.alive() {
+                            if self.confirmed(current) { return true; }
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                        return false;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            false
+        }
+        pub(crate) fn confirmed(&mut self, current: &impl Fn()->bool) -> bool {
+            if !current() || !self.alive() { return false; }
+            let Some(graph) = observe(current) else { return false };
+            self.plan.same_policy(&graph) && self.plan.same_target(&graph) && graph.default == self.plan.inlet
+                && graph.pair(&self.plan,self.child.id(),&self.plan.target).is_some_and(|(i,o)|
+                    self.inlet.as_ref() == Some(&i) && self.outlet.as_ref() == Some(&o) && graph.no_bypass(&self.plan.target,&o))
+        }
+        pub(crate) fn release(&mut self) -> bool {
+            if self.released { return true; }
+            self.released = true;
+            let pid = self.child.id();
+            // The prior target is restored only when the effective default
+            // is still our exact node on the same graph/policy and physical
+            // endpoint. No writes when the user changed output/default policy
+            // or the original endpoint/daemon was replaced.
+            let before = observe(&||true);
+            let restored = if let Some(g) = before.as_ref() {
+                if self.plan.can_restore(g,pid,self.inlet.as_ref()) {
+                    set_default(&self.plan.target.node.name,&||true)
+                } else { true }
+            } else { false };
+            let stopped = stop(&mut self.child);
+            // On physical loss or external change, remove only our node and
+            // let normal session policy decide; never redirect to a new sink.
+            let after = observe(&||true);
+            restored && stopped && after.is_some_and(|g| {
+                g.default != self.plan.inlet && !g.rows.iter().any(|r| interface(r,"Node")
+                    && (props(r)["node.name"] == self.plan.inlet || props(r)["node.name"] == self.plan.outlet))
+            })
+        }
+    }
+    impl Drop for Lease { fn drop(&mut self) { let _ = self.release(); } }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use runtime::Lease;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn graph_rows() -> Vec<Value> {
+        let mut rows = vec![
+            json!({"id":0,"type":"PipeWire:Interface:Core","info":{"cookie":16}}),
+            json!({"id":2,"type":"PipeWire:Interface:Client","info":{"props":{"object.serial":20,"application.process.binary":"wireplumber"}}}),
+            json!({"id":3,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default","object.serial":30,"client.id":2},
+                "metadata":[{"subject":0,"key":ROUTE_KEY,"type":TYPE_JSON,"value":{"name":"alsa_output.card.stereo"}},
+                {"subject":0,"key":CONFIGURED_KEY,"type":TYPE_JSON,"value":{"name":"alsa_output.card.stereo"}},
+                {"subject":0,"key":"default.audio.source","type":TYPE_JSON,"value":{"name":"mic_unused"}}]}),
+            json!({"id":4,"type":"PipeWire:Interface:Device","info":{"props":{"object.serial":40,"device.api":"alsa"}}}),
+            json!({"id":5,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":50,"device.id":4,
+                "node.name":"alsa_output.card.stereo","media.class":"Audio/Sink"}}}),
+        ];
+        for (id,c) in [(6,"FL"),(7,"FR")] {
+            rows.push(port(id,5,c,"in"));
+        }
+        rows
+    }
+    fn port(id:u32,node:u32,channel:&str,direction:&str) -> Value {
+        json!({"id":id,"type":"PipeWire:Interface:Port","info":{"props":{"object.serial":id*10,
+            "node.id":node,"port.direction":direction,"audio.channel":channel}}})
+    }
+    fn graph(rows:&[Value],name:&str) -> Option<Graph> {
+        Graph::parse(&serde_json::to_vec(rows).unwrap(),7,name)
+    }
+    fn create(rows:&mut Vec<Value>,plan:&Plan) {
+        rows.extend([
+            json!({"id":8,"type":"PipeWire:Interface:Client","info":{"props":{"object.serial":80,"pipewire.sec.pid":44}}}),
+            json!({"id":9,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":90,"client.id":8,
+                "node.name":plan.inlet,"node.group":plan.group,"media.class":"Audio/Sink","node.virtual":true}}}),
+            json!({"id":10,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":100,"client.id":8,
+                "node.name":plan.outlet,"node.group":plan.group,"media.class":"Stream/Output/Audio",
+                "target.object":"50","node.dont-reconnect":true}}}),
+            port(11,9,"FL","in"),port(12,9,"FR","in"),port(13,10,"FL","out"),port(14,10,"FR","out"),
+            json!({"id":15,"type":"PipeWire:Interface:Link","info":{"output-node-id":10,"output-port-id":13,"input-node-id":5,"input-port-id":6,"state":"active"}}),
+            json!({"id":16,"type":"PipeWire:Interface:Link","info":{"output-node-id":10,"output-port-id":14,"input-node-id":5,"input-port-id":7,"state":"paused"}}),
+        ]);
+        rows[2]["metadata"][0]["value"]["name"] = json!(plan.inlet);
+    }
+    #[test]
+    fn w50_mono_argv_has_one_common_mono_layout_and_all_physical_output_channels() {
+        let mut rows = graph_rows();
+        rows.push(port(17,5,"FC","in"));
+        rows.push(port(18,5,"RL","in"));
+        rows.push(port(19,5,"RR","in"));
+        let g = graph(&rows,"alsa_output.card.stereo").unwrap();
+        let p = Plan::new(&g,"test").unwrap();
+        let args = p.argv();
+        assert_eq!(&args[4..8], ["--channels","1","--channel-map","[ MONO ]"]);
+        let cap: Value = serde_json::from_str(&args[9]).unwrap();
+        let out: Value = serde_json::from_str(&args[11]).unwrap();
+        assert_eq!(cap["media.class"],"Audio/Sink");
+        assert!(cap.get("target.object").is_none());
+        assert_eq!(cap["audio.position"], json!(["FL","FR"]));
+        assert_eq!(cap["channelmix.normalize"], true);
+        assert_eq!(out["audio.position"], json!(["FL","FR","FC","RL","RR"]));
+        assert_eq!(out["target.object"],"50");
+        assert_eq!(out["node.dont-reconnect"],true);
+        assert_eq!(out["channelmix.upmix-method"],"simple");
+        let route = Plan::route_args(&p.inlet).unwrap();
+        assert_eq!(&route[..4],["-n","default","0","default.audio.sink"]);
+        assert!(!route.iter().any(|s| s.contains("configured") || s.contains("source")));
+        assert!(Plan::route_args("--untrusted").is_none());
+    }
+    #[test]
+    fn w50_mono_requires_owned_sink_and_exact_all_channel_playback_links() {
+        let mut rows = graph_rows();
+        let original = graph(&rows,"alsa_output.card.stereo").unwrap();
+        let p = Plan::new(&original,"test").unwrap();
+        create(&mut rows,&p);
+        let seen = graph(&rows,&p.inlet).unwrap();
+        let (inlet,outlet) = seen.pair(&p,44,&p.target).unwrap();
+        assert!(p.can_restore(&seen,44,Some(&inlet)));
+        assert!(seen.no_bypass(&p.target,&outlet));
+        let mut bypass = rows.clone();
+        bypass.push(json!({"id":17,"type":"PipeWire:Interface:Link","info":{"output-node-id":777,"output-port-id":778,"input-node-id":5,"input-port-id":6,"state":"active"}}));
+        assert!(!graph(&bypass,&p.inlet).unwrap().no_bypass(&p.target,&outlet));
+        assert!(Plan::new(&seen,"second").is_none()); // no stacked loopback
+        assert!(seen.pair(&p,45,&p.target).is_none());
+        let mut broken = rows.clone();
+        broken.pop(); // right channel missing
+        assert!(graph(&broken,&p.inlet).unwrap().pair(&p,44,&p.target).is_none());
+        broken = rows.clone();
+        broken.last_mut().unwrap()["info"]["input-node-id"] = json!(9); // self-routing
+        assert!(graph(&broken,&p.inlet).unwrap().pair(&p,44,&p.target).is_none());
+        broken = rows.clone();
+        broken.last_mut().unwrap()["info"]["input-port-id"] = json!(6); // left channel twice
+        assert!(graph(&broken,&p.inlet).unwrap().pair(&p,44,&p.target).is_none());
+        broken = rows.clone();
+        broken[7]["info"]["props"]["pipewire.sec.pid"] = json!(45);
+        assert!(graph(&broken,&p.inlet).unwrap().pair(&p,44,&p.target).is_none());
+    }
+    #[test]
+    fn w50_mono_rollback_never_overrides_external_choice_replacement_or_torn_default() {
+        let mut rows = graph_rows();
+        let original = graph(&rows,"alsa_output.card.stereo").unwrap();
+        let p = Plan::new(&original,"test").unwrap();
+        create(&mut rows,&p);
+        let active = graph(&rows,&p.inlet).unwrap();
+        let (inlet,_) = active.pair(&p,44,&p.target).unwrap();
+        assert!(p.can_restore(&active,44,Some(&inlet)));
+        let changed = |i: usize, k: &str, value: Value| {
+            let mut r = rows.clone(); r[i]["info"]["props"][k] = value; r
+        };
+        for r in [changed(4,"object.serial",json!(55)), changed(3,"object.serial",json!(99)),
+            changed(8,"object.serial",json!(999)), changed(7,"pipewire.sec.pid",json!(111))] {
+            assert!(!p.can_restore(&graph(&r,&p.inlet).unwrap(),44,Some(&inlet)));
+        }
+        let mut external = rows.clone();
+        external[2]["metadata"][0]["value"]["name"] = json!("new_output");
+        assert!(graph(&external,&p.inlet).is_none()); // Pulse disagrees
+        assert!(!p.can_restore(&graph(&external,"new_output").unwrap(),44,Some(&inlet)));
+        let mut policy = rows.clone();
+        policy[2]["metadata"][1]["value"]["name"] = json!("another_choice");
+        assert!(!p.can_restore(&graph(&policy,&p.inlet).unwrap(),44,Some(&inlet)));
+        let mut reboot = rows.clone();
+        reboot[0]["info"]["cookie"] = json!(17);
+        assert!(!p.can_restore(&graph(&reboot,&p.inlet).unwrap(),44,Some(&inlet)));
+        let mut duplicate = rows.clone();
+        let same = duplicate[2]["metadata"][0].clone();
+        duplicate[2]["metadata"].as_array_mut().unwrap().push(same);
+        assert!(graph(&duplicate,&p.inlet).is_none());
+    }
+}
