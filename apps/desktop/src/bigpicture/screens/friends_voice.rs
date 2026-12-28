@@ -77,13 +77,113 @@ enum Intent {
 
 fn session_scope(state: &State) -> Option<VoiceSessionScope> {
     state.voice_session_scope.filter(|scope|
-        state.online() && state.steam_id != 0 && scope.account == state.steam_id)
+        state.online() && state.steam_id != 0 && scope.account == state.steam_id && scope.epoch != 0)
 }
 
 fn call_scope(state: &State) -> Option<VoiceCallScope> {
     let call = state.voice.call.as_ref()?;
     let session = session_scope(state)?;
-    state.voice_call_scope.filter(|scope| scope.session == session && scope.target == call.target)
+    state.voice_call_scope.filter(|scope|
+        scope.session == session && scope.target == call.target && scope.generation != 0)
+}
+
+fn call_in_view(state: &State, view: View) -> Option<(&Call, VoiceCallScope)> {
+    let scope = call_scope(state).filter(|scope| view.includes(scope.target))?;
+    Some((state.voice.call.as_ref()?, scope))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndNotice { Finished, Declined, NoAnswer, Failed }
+
+impl EndNotice {
+    fn read(state: &State) -> Option<Self> {
+        Some(match state.voice_ended.as_ref()? {
+            CallEnd::Finished => Self::Finished,
+            CallEnd::Declined => Self::Declined,
+            CallEnd::NoAnswer => Self::NoAnswer,
+            CallEnd::Failed(_) => Self::Failed,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Finished => t!("Voice chat ended"),
+            Self::Declined => t!("Voice call declined"),
+            Self::NoAnswer => t!("No answer"),
+            Self::Failed => t!("Voice chat failed. Try again."),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FeedbackPlace {
+    view: View,
+    session: VoiceSessionScope,
+    visit: u64,
+    frame: u64,
+}
+
+impl FeedbackPlace {
+    fn follows(self, old: Self) -> bool {
+        self.view == old.view && self.session == old.session && self.visit == old.visit
+            && (self.frame == old.frame || old.frame.checked_add(1) == Some(self.frame))
+    }
+}
+
+// The legacy Ended/Rejected fields have no target or sequence. Present them
+// only with a contiguous, same-view observation of the exact call (for an
+// end) or an explicit local request. Never carry their text to another room.
+#[derive(Clone, Copy)]
+struct VoiceFeedback {
+    place: FeedbackPlace,
+    target: CallTarget,
+    call: Option<VoiceCallScope>,
+    before_end: Option<EndNotice>,
+    before_problem: bool,
+    requested: bool,
+    reported: bool,
+}
+
+impl VoiceFeedback {
+    fn new(place: FeedbackPlace, target: CallTarget, call: Option<VoiceCallScope>,
+        state: &State, requested: bool) -> Self {
+        Self {
+            place, target, call, before_end: EndNotice::read(state),
+            before_problem: state.voice_problem.is_some(), requested, reported: false,
+        }
+    }
+
+    fn observe(place: FeedbackPlace, previous: Option<Self>, state: &State)
+        -> (Option<Self>, Option<EndNotice>, bool) {
+        if session_scope(state) != Some(place.session) { return (None, None, false); }
+        let previous = previous.filter(|p| place.follows(p.place));
+        let end = EndNotice::read(state);
+        let problem = state.voice_problem.is_some();
+        if let Some(scope) = call_scope(state) {
+            if !place.view.includes(scope.target) { return (None, None, false); }
+            let mut next = previous.filter(|prior| prior.call == Some(scope))
+                .unwrap_or_else(|| Self::new(place, scope.target, Some(scope), state, false));
+            next.place = place;
+            next.before_end = end;
+            next.before_problem &= problem;
+            // An unrelated live call, or merely seeing activity, never arms a rejection.
+            return (Some(next), None, next.requested && problem && !next.before_problem);
+        }
+        let Some(mut next) = previous else { return (None, None, false); };
+        let raw = state.voice.call.as_ref().map(|call| call.target);
+        if raw.is_some_and(|target| target != next.target) { return (None, None, false); }
+        next.place = place;
+        next.before_end = next.before_end.filter(|prior| Some(*prior) == end);
+        next.before_problem &= problem;
+        let ended = end.filter(|_| next.before_end.is_none());
+        let rejected = next.requested && problem && !next.before_problem;
+        let visible = ended.is_some() || rejected;
+        if !visible && (next.reported || next.call.is_some() && raw.is_none()) {
+            return (None, None, false);
+        }
+        next.reported |= visible;
+        (Some(next), ended, rejected)
+    }
 }
 
 fn is_friend(state: &State, id: SteamId) -> bool {
@@ -764,7 +864,7 @@ fn target_name(state: &State, target: CallTarget) -> String {
     match target {
         CallTarget::Friend(id) if is_friend(state, id) => state.persona(id).display_name(),
         CallTarget::Room { group, room } =>
-            state.chat_groups.get(&group).and_then(|g| g.voice_channels().find(|r| r.id == room))
+            super::group_voice::current_room(state, group, room)
                 .map(|r| r.name.clone()).filter(|name| !name.is_empty())
                 .unwrap_or_else(|| t!("Voice channel").to_string()),
         _ => t!("Voice chat").to_string(),
@@ -1025,6 +1125,10 @@ impl Controls {
         }
     }
 
+    fn feedback_place(&self) -> Option<FeedbackPlace> {
+        Some(FeedbackPlace { view: self.view, session: self.session?, visit: self.visit, frame: self.frame })
+    }
+
     fn finish(self, panel: &mut Panel, ui: &Ui, f: &mut Frame) {
         panel.store_paint(ui);
         // No automatic action from rendering, returning focus, or settings readback.
@@ -1048,14 +1152,29 @@ impl Controls {
                 None => { d.remove::<DevicePicker>(key); }
             }
         });
+        let place = self.feedback_place();
         if let (true, Some(session), Some(intent)) = (self.enabled, self.session, self.intent) {
             let dispatch_key = voice_id("last-dispatched-frame");
             let dispatched = ui.ctx().data(|d| d.get_temp::<u64>(dispatch_key));
             if dispatched != Some(self.frame) {
                 let room_intent = matches!(&intent, Intent::Confirmed(Confirm::JoinRoom(_)));
+                let admission = match &intent {
+                    Intent::Confirmed(Confirm::Start(target)) => Some(*target),
+                    Intent::Confirmed(Confirm::JoinRoom(ticket)) => Some(ticket.target()),
+                    Intent::Confirmed(Confirm::Accept(ticket)) => Some(CallTarget::Friend(ticket.peer)),
+                    _ => None,
+                };
                 let feedback = voice_id("room-join-rejected");
                 if let Some(cmd) = route(&f.app.state, session, intent,
                     |ticket| current_room_ticket(&f.app.state, &f.app.client, ticket)) {
+                    let requested = place.and_then(|place| {
+                        let (target, call) = match &cmd {
+                            Command::VoiceScoped(scope, _) => (scope.target, Some(*scope)),
+                            _ => (admission?, None),
+                        };
+                        place.view.includes(target).then(||
+                            VoiceFeedback::new(place, target, call, &f.app.state, true))
+                    });
                     ui.ctx().data_mut(|d| d.insert_temp(dispatch_key, self.frame));
                     // Stop any old held PTT at the actual authorized dispatch,
                     // without waiting for an asynchronous readback. The native
@@ -1076,8 +1195,12 @@ impl Controls {
                             // same ticket; no fallback to bare JoinRoom.
                             let queued = f.app.client.try_join_voice_room(ticket);
                             ui.ctx().data_mut(|d| {
-                                if queued { d.remove::<(View, VoiceSessionScope, u64)>(feedback); }
-                                else { d.insert_temp(feedback, (self.view, session, self.visit)); }
+                                if queued {
+                                    d.remove::<(View, VoiceSessionScope, u64)>(feedback);
+                                    if let Some(requested) = requested {
+                                        d.insert_temp(voice_id("call-feedback"), requested);
+                                    }
+                                } else { d.insert_temp(feedback, (self.view, session, self.visit)); }
                             });
                         }
                         other => {
@@ -1086,6 +1209,9 @@ impl Controls {
                                     (self.view, self.visit, *ticket)));
                             }
                             f.app.client.send(other);
+                            if let Some(requested) = requested {
+                                ui.ctx().data_mut(|d| d.insert_temp(voice_id("call-feedback"), requested));
+                            }
                         }
                     }
                     ui.ctx().request_repaint();
@@ -1097,7 +1223,11 @@ impl Controls {
     }
 }
 
-fn render_call(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls: &mut Controls, call: &Call) {
+// These two scoped safety actions remain available during connection loss,
+// roster removal, and while the ordinary group management editor is expanded.
+// They are still subject to the same full-visibility and UI input gates.
+fn render_call_safety(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel,
+    controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
     panel.text(ui, &target_name(state, call.target), true);
     let phase = match call.phase {
@@ -1109,12 +1239,12 @@ fn render_call(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, contr
     panel.text(ui, phase, false);
     if call.mic_problem.is_some() { panel.text(ui, t!("Microphone unavailable"), false); }
     if call.speaker_problem.is_some() { panel.text(ui, t!("Speakers unavailable"), false); }
-    let Some(scope) = call_scope(state).filter(|s| Some(s.session) == controls.session) else {
-        panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
-        return;
-    };
-    let live = call.phase == CallPhase::InCall;
-    let enabled = controls.pending.is_none() && controls.intent.is_none();
+    // An ordinary group form no longer hides these rows. The actual launcher
+    // keyboard, however, still owns both controller and pointer while visible.
+    let keyboard = egui::LayerId::new(egui::Order::Foreground, Id::unique("bp-osk-overlay"));
+    let keyboard_open = ui.ctx().memory(|memory| memory.areas().is_visible(&keyboard));
+    let enabled = controls.session == Some(scope.session) && controls.pending.is_none()
+        && controls.intent.is_none() && !keyboard_open && !ui.ctx().will_discard();
     let leave_id = voice_id((scope, "leave"));
     if panel.row(bp, ui, leave_id, t!("Leave voice chat"), None, None, true, enabled) {
         controls.choose(Intent::Scoped(scope, VoiceOp::Leave));
@@ -1124,6 +1254,28 @@ fn render_call(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, contr
         None, None, true, enabled) {
         controls.choose(Intent::Scoped(scope, VoiceOp::SetMuted(true)));
     }
+}
+
+fn participant_label(call: &Call, person: &model::voice::Participant, own: bool) -> &'static str {
+    if if own { call.deaf } else { person.deaf } { t!("Sound off") }
+    else if if own { call.muted } else { person.muted || person.no_mic } { t!("Muted") }
+    else if call.phase == CallPhase::InCall && person.talking
+        && if own { call.mic_problem.is_none() } else { person.stream_revision != 0 } { t!("Talking") }
+    else { t!("In voice chat") }
+}
+
+fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel,
+    controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
+    let state = &f.app.state;
+    // Keep the scoped leave/revoke above, but do not present old participant
+    // activity or allow ordinary controls after the roster authority is lost.
+    if !target_allowed(state, scope.target) {
+        panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
+        return;
+    }
+    let live = call.phase == CallPhase::InCall;
+    let enabled = controls.session == Some(scope.session) && controls.pending.is_none()
+        && controls.intent.is_none();
     if call.muted && live {
         let revision = state.voice_settings.readback.capture.filter(|(c, _)| *c == scope).map(|(_, r)| r);
         let mic_id = voice_id((scope, "mic", revision));
@@ -1145,16 +1297,20 @@ fn render_call(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, contr
         if call.deaf { t!("Turn sound back on") } else { t!("Deafen") }, None, None, false, enabled) {
         controls.choose(Intent::Scoped(scope, VoiceOp::SetDeaf(!call.deaf)));
     }
+    if !matches!(call.phase, CallPhase::InCall | CallPhase::Reconnecting) { return; }
     panel.text(ui, t!("People in voice chat"), true);
+    // Ambiguous duplicate IDs are not a member stream; avoid first-row wins.
     let mut seen = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for person in &call.people {
+        if !seen.insert(person.steam_id) { ambiguous.insert(person.steam_id); }
+    }
     for person in &call.people {
         let id = person.steam_id;
-        if id == 0 || !seen.insert(id) { continue; }
+        if id == 0 || ambiguous.contains(&id) { continue; }
         let own = id == state.steam_id;
         let name = if own { t!("You").to_string() } else { state.persona(id).display_name() };
-        let status = if if own { call.deaf } else { person.deaf } { t!("Sound off") }
-            else if if own { call.muted } else { person.muted || person.no_mic } { t!("Muted") }
-            else if person.talking { t!("Talking") } else { t!("In voice chat") };
+        let status = participant_label(call, person, own);
         panel.text(ui, &format!("{name} · {status}"), false);
         if own || !live { continue; }
         let stream_revision = person.stream_revision;
@@ -1534,16 +1690,19 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     if !local_rejected {
         ui.ctx().data_mut(|d| d.remove::<(View, VoiceSessionScope, u64)>(feedback));
     }
-    if state.voice_problem.is_some() || local_rejected {
+    let call_feedback = voice_id("call-feedback");
+    let prior = ui.ctx().data(|d| d.get_temp::<VoiceFeedback>(call_feedback));
+    let (next, ended, rejected) = controls.feedback_place().map_or((None, None, false),
+        |place| VoiceFeedback::observe(place, prior, state));
+    ui.ctx().data_mut(|d| match next {
+        Some(next) => { d.insert_temp(call_feedback, next); }
+        None => { d.remove::<VoiceFeedback>(call_feedback); }
+    });
+    if rejected || local_rejected {
         panel.text(ui, t!("Voice request rejected. Check the current session and retry."), false);
     }
-    if let Some(ended) = state.voice_ended.as_ref() {
-        panel.text(ui, match ended {
-            CallEnd::Finished => t!("Voice chat ended"),
-            CallEnd::Declined => t!("Voice call declined"),
-            CallEnd::NoAnswer => t!("No answer"),
-            CallEnd::Failed(_) => t!("Voice chat failed. Try again."),
-        }, false);
+    if let Some(ended) = ended {
+        panel.text(ui, ended.label(), false);
     }
     if controls.pending.is_some() {
         controls.confirmation(&mut panel, bp, ui, f);
@@ -1551,23 +1710,31 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         return (panel.y - top).max(f.view.height());
     }
 
+    if let Some((call, scope)) = call_in_view(state, view) {
+        render_call_safety(bp, ui, f, &mut panel, &mut controls, call, scope);
+    } else if call_scope(state).is_some() {
+        panel.text(ui, t!("Already in another voice chat"), false);
+    } else if state.voice.call.is_some() && ended.is_none() {
+        // A raw snapshot can survive scope retirement until the next actor
+        // event. Never show its old label, members, or buttons.
+        panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
+    }
+
     if let View::Group(group) = view {
         let (next, expanded) = super::chat_invites::group_management(bp, ui, f,
             super::chat_invites::GroupManagePlace::Voice(group), panel.left, panel.y, panel.width, panel.scale,
-            controls.enabled && !controls.block_panel && ui.is_enabled());
+            controls.enabled && controls.intent.is_none() && !controls.block_panel && ui.is_enabled());
         panel.y=next;
         if expanded {
-            // Management editor is independent of voice consent. Do not
-            // construct a voice join/accept/mic intent while its form is open.
+            // Stay exclusive for admission, microphone grants and edits.
+            // The separately scoped safety actions above never grant access.
             controls.finish(&mut panel, ui, f);
             return (panel.y-top+24.0*panel.scale).max(f.view.height());
         }
     }
     let state = &f.app.state;
-    if let Some(call) = state.voice.call.as_ref().filter(|call| view.includes(call.target)) {
-        render_call(bp, ui, f, &mut panel, &mut controls, call);
-    } else if state.voice.call.is_some() {
-        panel.text(ui, t!("Already in another voice chat"), false);
+    if let Some((call, scope)) = call_in_view(state, view) {
+        render_call_details(bp, ui, f, &mut panel, &mut controls, call, scope);
     }
     match view {
         View::Friend(friend) => {
@@ -1659,6 +1826,146 @@ mod tests {
     fn scope(account: u64, epoch: u64, generation: u64) -> VoiceCallScope {
         VoiceCallScope { session: VoiceSessionScope { account, epoch }, generation, target: CallTarget::Friend(9) }
     }
+    fn w36_room() -> CallTarget { CallTarget::Room { group: 22, room: 8 } }
+
+    fn w36_place(session: VoiceSessionScope) -> FeedbackPlace {
+        FeedbackPlace { view: View::Group(22), session, visit: 11, frame: 50 }
+    }
+
+    #[test]
+    fn ui_w36_voice_ended_feedback_stays_with_original_visit_and_call() {
+        let (mut state, session, original) = w17_state(w36_room());
+        let place = w36_place(session);
+        let (seen, ended, rejected) = VoiceFeedback::observe(place, None, &state);
+        assert_eq!(call_in_view(&state, place.view).unwrap().1, original);
+        assert_eq!(ended, None);
+        assert!(!rejected);
+
+        // The actor can publish Ended/Scope(None) before its empty snapshot.
+        state.voice_call_scope = None;
+        state.voice_ended = Some(CallEnd::Failed("private fixture detail".into()));
+        let next = FeedbackPlace { frame: 51, ..place };
+        let (shown, end, _) = VoiceFeedback::observe(next, seen, &state);
+        assert!(call_in_view(&state, place.view).is_none());
+        assert_eq!(end, Some(EndNotice::Failed));
+        assert_ne!(end.unwrap().label(), "private fixture detail");
+        for interrupted in [
+            FeedbackPlace { view: View::Group(23), ..next },
+            FeedbackPlace { visit: 12, ..next },
+            FeedbackPlace { frame: 52, ..next },
+        ] {
+            let (marker, end, rejection) = VoiceFeedback::observe(interrupted, seen, &state);
+            assert!(marker.is_none() && end.is_none() && !rejection);
+        }
+        state.voice.call = None;
+        assert_eq!(VoiceFeedback::observe(FeedbackPlace { frame: 52, ..next }, shown, &state).1,
+            Some(EndNotice::Failed));
+        // A new generation of the same room ignores an older receipt.
+        let (rejoined, _, _) = w17_state(w36_room());
+        state.voice.call = rejoined.voice.call;
+        state.voice_call_scope = Some(VoiceCallScope { generation: original.generation + 1, ..original });
+        assert_eq!(VoiceFeedback::observe(FeedbackPlace { frame: 52, ..next }, shown, &state).1, None);
+
+        // Without the matching session, even the old owner/target is powerless.
+        state.voice_session_scope = Some(VoiceSessionScope { epoch: session.epoch + 1, ..session });
+        assert!(VoiceFeedback::observe(next, seen, &state).0.is_none());
+    }
+
+    #[test]
+    fn ui_w36_voice_unscoped_rejection_needs_fresh_local_request() {
+        let (mut state, session, _) = w17_state(w36_room());
+        state.voice.call = None;
+        state.voice_call_scope = None;
+        state.voice_ended = Some(CallEnd::Declined);
+        state.voice_problem = Some("previous attempt".into());
+        let place = w36_place(session);
+        assert!(!VoiceFeedback::observe(place, None, &state).2);
+        let attempt = Some(VoiceFeedback::new(place, w36_room(), None, &state, true));
+        let next = FeedbackPlace { frame: 51, ..place };
+        let (attempt, ended, rejected) = VoiceFeedback::observe(next, attempt, &state);
+        assert_eq!(ended, None);
+        assert!(!rejected);
+
+        state.voice_ended = None;
+        state.voice_problem = None;
+        let next = FeedbackPlace { frame: 52, ..place };
+        let (attempt, _, _) = VoiceFeedback::observe(next, attempt, &state);
+        state.voice_problem = Some("new unscoped error".into());
+        let next = FeedbackPlace { frame: 53, ..place };
+        assert!(VoiceFeedback::observe(next, attempt, &state).2);
+        assert!(!VoiceFeedback::observe(
+            FeedbackPlace { view: View::Group(23), ..next }, attempt, &state).2);
+        state.voice_problem = None;
+        state.voice_ended = Some(CallEnd::NoAnswer);
+        assert_eq!(VoiceFeedback::observe(next, attempt, &state).1, Some(EndNotice::NoAnswer));
+    }
+
+    #[test]
+    fn ui_w36_voice_reconnect_kick_and_rejoin_keep_only_current_exit_and_activity() {
+        let target = w36_room();
+        let (mut state, session, old) = w17_state(target);
+        let mut remote = model::voice::Participant { steam_id: 9, talking: true, ..Default::default() };
+        let call = state.voice.call.as_mut().unwrap();
+        assert_eq!(participant_label(call, &remote, false), t!("In voice chat"));
+        remote.stream_revision = 4;
+        assert_eq!(participant_label(call, &remote, false), t!("Talking"));
+        call.phase = CallPhase::Reconnecting;
+        assert_eq!(participant_label(call, &remote, false), t!("In voice chat"));
+
+        let view = View::Group(22);
+        assert!(call_in_view(&state, View::Group(23)).is_none());
+        assert!(call_in_view(&state, View::Friend(None)).is_none());
+        assert!(!target_allowed(&state, target), "simulate losing the group roster while the call is retiring");
+        assert_eq!(call_in_view(&state, view).unwrap().1, old);
+        for op in [VoiceOp::Leave, VoiceOp::SetMuted(true)] {
+            assert!(matches!(route(&state, session, Intent::Scoped(old, op), |_| false),
+                Some(Command::VoiceScoped(scope, _)) if scope == old));
+        }
+        assert!(route(&state, session, Intent::Scoped(old, VoiceOp::SetDeaf(true)), |_| false).is_none());
+        state.voice_call_scope = None;
+        assert!(call_in_view(&state, view).is_none());
+        assert!(route(&state, session, Intent::Scoped(old, VoiceOp::Leave), |_| false).is_none());
+        let next = VoiceCallScope { generation: old.generation + 1, ..old };
+        state.voice_call_scope = Some(next);
+        assert_eq!(call_in_view(&state, view).unwrap().1, next);
+        assert!(route(&state, session, Intent::Scoped(old, VoiceOp::SetMuted(true)), |_| false).is_none());
+        assert!(matches!(route(&state, session, Intent::Scoped(next, VoiceOp::Leave), |_| false),
+            Some(Command::VoiceScoped(scope, VoiceOp::Leave)) if scope == next));
+    }
+
+    #[test]
+    fn ui_w36_voice_same_room_rejoin_requires_new_pad_or_same_touch_exit() {
+        use egui::TouchPhase::{End, Start};
+        let (state, session, old) = w17_state(w36_room());
+        let current = VoiceCallScope { generation: old.generation + 1, ..old };
+        let view = View::Group(22);
+        let old_surface = VoiceSurface { view, visit: 11, session: Some(session), call: Some(old), review: None };
+        let new_surface = VoiceSurface { call: Some(current), ..old_surface };
+        let paint = w26_paint();
+        let old_row = voice_id((old, "leave")).with((t!("Leave voice chat"), None::<&str>));
+        let row = voice_id((current, "leave")).with((t!("Leave voice chat"), None::<&str>));
+        let center = paint.rect.center();
+        let mut painted = VoiceGate::new(None, old_surface, 10, true, false);
+        painted.observe(old_row, paint, &[], false);
+        let mut down = VoiceGate::new(Some(painted.next), old_surface, 11, true, false);
+        assert!(down.observe(old_row, paint, &[w26_touch(1, Start, center)], false).held);
+        let mut replaced = VoiceGate::new(Some(down.next), new_surface, 12, true, false);
+        let stale = replaced.observe(row, paint, &[w26_touch(1, End, center)], false);
+        assert!(!stale.accepts(true, false) && !stale.accepts(false, false));
+        let mut fresh = VoiceGate::new(Some(replaced.next), new_surface, 13, true, false);
+        let witness = fresh.observe(row, paint, &[w26_touch(2, Start, center)], false);
+        assert!(witness.held);
+        let mut released = VoiceGate::new(Some(fresh.next), new_surface, 14, true, false);
+        let witness = released.observe(row, paint, &[w26_touch(2, End, center)], false);
+        assert!(released.permit(&witness, true, false));
+        assert!(!released.permit(&witness, true, false));
+        let mut pad = VoiceGate::new(Some(released.next), new_surface, 15, true, false);
+        let witness = pad.observe(row, paint, &[], false);
+        assert!(pad.permit(&witness, false, false));
+        // Witnesses alone never authorize a command against an old live state.
+        assert!(route(&state, session, Intent::Scoped(current, VoiceOp::Leave), |_| false).is_none());
+    }
+
     fn w26_surface() -> VoiceSurface {
         let c = scope(7, 1, 1);
         VoiceSurface { view: View::Friend(Some(9)), visit: 5, session: Some(c.session),

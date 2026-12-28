@@ -2,9 +2,9 @@
 //! running game's visible Guides row. The host owns the return stack.
 use super::super::{input::Press, menu::RunningGuidesOrigin, nav_sound, osk};
 use super::{BigPicture, Frame, Page, Place};
-use crate::builtin::hub::{self, HubTab, HubView, Io, ReaderUpdate, ReaderVisit, View};
+use crate::builtin::hub::{self, HubTab, HubView, Io, ReaderChoice, ReaderUpdate, ReaderVisit, View};
 use client::{Command, hub::Request};
-use egui::{Id, Ui};
+use egui::{Id, Rect, Ui};
 use i18n::t;
 use model::AppId;
 use std::sync::{
@@ -192,6 +192,37 @@ fn restore_focus(bp: &mut BigPicture, target: Option<Id>) {
     bp.focus.current = target;
     bp.focus.by_pointer = false;
     bp.focus.moved = true;
+}
+
+fn forum_breadcrumb_origin(stack: &[View]) -> Option<&View> {
+    match stack {
+        [.., previous @ (View::Forum { .. } | View::Hub { tab: HubTab::Discussions, .. }), View::Thread(_)] => {
+            Some(previous)
+        }
+        _ => None,
+    }
+}
+
+fn apply_choice(view: &mut HubView, visit: Visit, choice: ReaderChoice) -> ReaderUpdate {
+    let origin = forum_breadcrumb_origin(&view.stack).cloned();
+    let mut go_back = false;
+    let mut update = view.apply_reader_choice(visit.key(), choice, |target| {
+        let allowed = visit.allows(target);
+        go_back = allowed && origin.as_ref() == Some(target);
+        allowed && !go_back
+    });
+    if go_back && let Some(anchor) = view.reader_back() {
+        // The native thread breadcrumb is a return to the actual parent.
+        // Push would lose the topic anchor and make the next Back reopen it.
+        update.focus = Some(anchor);
+        update.retire_requests = true;
+    }
+    update
+}
+
+fn reader_confirm_visible(bounds: Rect, interact: Rect, clip: Rect) -> bool {
+    bounds.is_finite() && bounds.is_positive() && clip.is_finite()
+        && clip.contains_rect(bounds) && interact.contains_rect(bounds)
 }
 
 fn cancel_edge(presses: &[(Press, bool)], escape: bool) -> bool {
@@ -493,7 +524,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             if !response.enabled() || !row_ui.is_enabled() {
                 return false;
             }
-            let clip = row_ui.clip_rect();
+            let clip = row_ui.clip_rect().intersect(area).intersect(ctx.content_rect());
             if desired == Some(response.id) && !recovered {
                 restore_focus(bp, desired);
                 recovered = true;
@@ -504,10 +535,16 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             if hit.focused && bp.focus.moved && !clip.contains_rect(response.rect) {
                 response.scroll_to_me(Some(egui::Align::Center));
             }
-            if confirm == Some(response.id) && clip.intersects(response.rect) {
-                confirm.take();
+            if confirm != Some(response.id) {
+                return false;
+            }
+            confirm.take();
+            if reader_confirm_visible(response.rect, response.interact_rect, clip) {
                 true
             } else {
+                // Reveal without navigating or replaying this A; only a new
+                // confirm on the fully visible row can perform the action.
+                response.scroll_to_me(Some(egui::Align::Center));
                 false
             }
         };
@@ -570,11 +607,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         }
         out
     } else {
-        choice.map_or_else(ReaderUpdate::default, |choice| {
-            reader
-                .view
-                .apply_reader_choice(visit.key(), choice, |view| visit.allows(view))
-        })
+        choice.map_or_else(ReaderUpdate::default, |choice| apply_choice(&mut reader.view, visit, choice))
     };
     if out.show_osk {
         reader.keyboard = Some(osk::OskState::game_draft());
@@ -606,6 +639,30 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w36_forum_breadcrumb_only_uses_immediate_discussion_origin() {
+        let hub = View::Hub { app: 42, tab: HubTab::Discussions };
+        let forum = View::Forum { app: 42, forum: "discussions/7/".into() };
+        let thread = View::Thread("https://steamcommunity.com/app/42/discussions/7/1/".into());
+        assert_eq!(forum_breadcrumb_origin(&[hub.clone(), thread.clone()]), Some(&hub));
+        assert_eq!(forum_breadcrumb_origin(&[hub, forum.clone(), thread.clone()]), Some(&forum));
+        assert!(forum_breadcrumb_origin(&[thread.clone()]).is_none());
+        assert!(forum_breadcrumb_origin(&[View::Guides(42), thread]).is_none());
+        assert!(forum_breadcrumb_origin(&[forum]).is_none());
+    }
+
+    #[test]
+    fn w36_reader_a_reveals_half_clipped_or_clipped_interaction_rect() {
+        let row = Rect::from_min_max(egui::pos2(20.0, 80.0), egui::pos2(100.0, 120.0));
+        let clipped = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 100.0));
+        let shown = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 140.0));
+        assert!(clipped.intersects(row));
+        assert!(!reader_confirm_visible(row, row, clipped));
+        assert!(!reader_confirm_visible(row, row.intersect(clipped), shown));
+        assert!(reader_confirm_visible(row, row, shown));
+        assert!(!reader_confirm_visible(Rect::NOTHING, row, shown));
+    }
 
     #[test]
     fn w14_reader_host_back_restores_exact_game_card_focus() {

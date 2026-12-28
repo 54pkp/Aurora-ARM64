@@ -571,13 +571,18 @@ impl Editor {
         if sw.placement == placement {
             return false;
         }
-        let had_placement = sw.placement.is_some();
         sw.placement = placement;
-        // A press begun on the old dock must not commit a different key after
-        // a resize/focus change. This retires input, not the user's draft.
-        if had_placement {
-            self.release_input();
-        }
+        // The first verified placement can arrive after the fallback dock has
+        // painted. Its held keys are just as stale as those from a moved dock.
+        // The request has not changed: keep the user's draft and preedit.
+        let captured_cancel = self.cancel_touch;
+        self.release_input();
+        self.cancel_touch = captured_cancel.map(|mut touch| {
+            // Consume the rest of an owned touch (including concurrent RT)
+            // without granting Cancel to the predecessor's geometry.
+            touch.valid = false;
+            touch
+        });
         // This avoid rect was painted for the predecessor geometry. Do not
         // advertise its replacement as "used" before a frame accepts it.
         self.osk.avoid_rect = None;
@@ -755,6 +760,42 @@ impl Editor {
         } else {
             s
         }
+    }
+
+    // Give the verified floating game field priority over an enlarged dock.
+    // Measure the real Steam renderer (including candidates/emoji and the
+    // key hit minimum) instead of shrinking its resulting hit rectangles.
+    // The saved keyboard preference and all other OSK surfaces are unchanged.
+    fn fitted_overlay_scale(&self, ctx: &egui::Context, screen: Rect, s: f32, steam_skin: bool) -> f32 {
+        let Some(field) = self.osk.avoid_rect.filter(|_| steam_skin) else {
+            return s;
+        };
+        let clearance = (field.top() - screen.top()).max(screen.bottom() - field.bottom());
+        let fits = |host_scale| {
+            let h = osk::overlay_height_for_ctx(ctx, screen, host_scale, &self.osk);
+            let draft_scale = self.effective_draft_scale(ctx, screen, host_scale, steam_skin);
+            // One readable draft line and the existing four-point field gap.
+            h + 44.0 * draft_scale <= clearance
+        };
+        if fits(s) {
+            return s;
+        }
+        // The renderer's calibrated lower scale still keeps its key hit floor.
+        // If even this cannot make room, draft_band will omit the obscuring bar.
+        let mut lo = s.min(0.5);
+        if !fits(lo) {
+            return lo;
+        }
+        let mut hi = s;
+        for _ in 0..8 {
+            let mid = (lo + hi) * 0.5;
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     fn sync_osk_preferences(&mut self, ctx: &egui::Context) {
@@ -1255,22 +1296,21 @@ impl Editor {
             ui.ctx().input_mut(|i| i.events.retain(|e|
                 !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. })));
         }
-        // This editor can paint in a standalone layer-shell context, outside the
-        // Big Picture frame guard. Use the same live skin as draw_overlay.
-        let osk_h = osk::overlay_height_for_ctx(ui.ctx(), screen, s, &self.osk);
-        let draft_s = self.effective_draft_scale(ui.ctx(), screen, s, steam_skin);
+        self.osk.avoid_rect = self.steamworks.as_ref()
+            .filter(|sw| sw.session.is_floating() && (self.status == Status::Active || self.fallback))
+            .and_then(|sw| floating_field(sw.placement?, sw.rect?, screen, ui.ctx().pixels_per_point()));
+        // This standalone editor must use the same fitted scale, layout and
+        // dock for its draft, painted keyboard and pointer witnesses.
+        let overlay_s = self.fitted_overlay_scale(ui.ctx(), screen, s, steam_skin);
+        let osk_h = osk::overlay_height_for_ctx(ui.ctx(), screen, overlay_s, &self.osk);
+        let draft_s = self.effective_draft_scale(ui.ctx(), screen, overlay_s, steam_skin);
         let multiline = self.is_multiline();
         let box_h = if multiline {
             (168.0 * draft_s).min((screen.height() - osk_h).max(40.0 * draft_s))
         } else {
             92.0 * draft_s
         };
-        self.osk.avoid_rect = self.steamworks.as_ref()
-            .filter(|sw| sw.session.is_floating() && (self.status == Status::Active || self.fallback))
-            .and_then(|sw| floating_field(sw.placement?, sw.rect?, screen, ui.ctx().pixels_per_point()));
-        // If neither side fits (large IME or centered field), choose the
-        // larger free region instead of reverting to a fixed obscuring side.
-        let dock_top = osk::dock_at_top(&self.osk, screen);
+        let dock_top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, overlay_s, &self.osk);
         if let Some(box_) = draft_band(screen, osk_h, box_h, dock_top, self.osk.avoid_rect, draft_s) {
             let clipped = p.with_clip_rect(p.clip_rect().intersect(box_));
             let p = &clipped;
@@ -1389,7 +1429,7 @@ impl Editor {
         if captured_frame {
             input.rt = false;
         }
-        let mut actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
+        let mut actions = osk::draw_overlay(&mut self.osk, ui, t, overlay_s, screen, now, t!("Insert text"), input);
         let cancel_id = Id::unique(("bp-osk-k", 4usize, 6usize));
         let cancel_response = (game_layer && ui.is_enabled() && ui.is_visible()
             && super::super::handoff::focused(ui.ctx()) && self.osk.focus.exists(cancel_id))
@@ -1397,7 +1437,7 @@ impl Editor {
             .filter(|r| r.rect.is_positive() && r.rect.is_finite()
                 && screen.intersect(ui.clip_rect()).expand(0.01).contains_rect(r.rect));
         let current_cap = cancel_response.as_ref().map(|r| GameCancelCap {
-            rect: r.rect, screen, scale: s, pixels_per_point: ui.ctx().pixels_per_point(), steam_skin,
+            rect: r.rect, screen, scale: overlay_s, pixels_per_point: ui.ctx().pixels_per_point(), steam_skin,
         });
         let mut cancel_owned_frame = captured_frame;
         if game_layer {
@@ -1472,7 +1512,7 @@ impl Editor {
         if actions.iter().any(|a| *a != osk::OverlayAction::Submit) {
             actions.retain(|a| *a != osk::OverlayAction::Submit);
         }
-        let osk_h_after = osk::overlay_height_for_ctx(ui.ctx(), screen, s, &self.osk);
+        let osk_h_after = osk::overlay_height_for_ctx(ui.ctx(), screen, overlay_s, &self.osk);
         if self.finish_frame(spelling, &actions) || (osk_h_after - osk_h).abs() > 0.5 {
             ui.ctx().request_repaint();
         }
@@ -2350,6 +2390,146 @@ mod tests {
                 w07_g11_draw(&ctx, &mut ed, screen, 2.4, vec![Press::Rt, Press::B]);
                 assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
             }
+        }
+    }
+
+    fn w36_floating_steam_context(
+        scale_pct: u8,
+        position: crate::bigpicture::osk_prefs::OskPositionMode,
+    ) -> egui::Context {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                enabled_languages: vec![OskInputLanguage::ZhCnPinyin],
+                theme: OskThemePreset::SteamDeckDefault,
+                scale_pct, position, opacity_pct: 100, key_hover_haptics: false,
+                ..Default::default()
+            });
+        });
+        ctx
+    }
+
+    fn w36_begin_floating_preedit(ctx: &egui::Context, ed: &mut Editor, screen: Rect) {
+        ed.osk.instant_menus = true;
+        ed.osk.nav_sounds = false;
+        w07_g11_draw(ctx, ed, screen, 1.0, vec![]);
+        w07_g11_draw(ctx, ed, screen, 1.2, vec![]);
+        ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 6usize)));
+        w07_g11_draw(ctx, ed, screen, 1.4, vec![Press::A]);
+        assert!(ed.osk.composing());
+    }
+
+    #[test]
+    fn w36_first_floating_placement_fences_old_touch_and_preserves_same_owner_preedit() {
+        use crate::bigpicture::osk_prefs::OskPositionMode;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for lose_text_owner in [false, true] {
+            let ctx = w36_floating_steam_context(100, OskPositionMode::DockBottom);
+            let req = SteamworksTextInputRequest {
+                app_id: 42, token: "w36-floating-fixture".into(), pid: 123, request_id: 70,
+                floating: true, password: false, multiline: false, description: String::new(),
+                char_max: 32, existing_text: String::new(), rect: Some((350, 900, 530, 40)),
+            };
+            let key = req.key();
+            let mut ed = Editor::for_steamworks(req);
+            assert!(ed.change(Status::Active));
+            assert!(ed.apply_actions(&[osk::OverlayAction::Char('稿')]));
+            w36_begin_floating_preedit(&ctx, &mut ed, screen);
+            w07_g11_draw(&ctx, &mut ed, screen, 1.6, vec![]);
+            let preedit = ed.osk.demo_composition().unwrap().0.to_owned();
+            let cancel_id = Id::unique(("bp-osk-k", 4usize, 6usize));
+            let old_cancel = ctx.read_response(cancel_id).unwrap().rect.center();
+            assert!(old_cancel.y > screen.center().y);
+            g11_frame_with_events(&ctx, &mut ed, screen, 1.8, vec![], g11_touch(old_cancel, true));
+            assert!(ed.cancel_touch.is_some_and(|touch| touch.valid));
+
+            let placement = FloatingPlacement {
+                output_size_px: [1920, 1080], window_origin_px: [0, 0],
+                window_size_px: [1920, 1080], max_game_pixel_scale: 1,
+            };
+            let wrong_key = TextRequestKey { request_id: 71, ..key.clone() };
+            assert!(!ed.set_floating_placement(&wrong_key, Some(placement)));
+            assert!(ed.cancel_touch.is_some_and(|touch| touch.valid));
+            assert!(ed.set_floating_placement(&key, Some(placement)));
+            assert!(ed.cancel_touch.is_some_and(|touch| !touch.valid));
+
+            g11_frame_with_events(&ctx, &mut ed, screen, 2.0, vec![Press::Rt], g11_touch(old_cancel, false));
+            assert!(ctx.read_response(cancel_id).unwrap().rect.center().y < screen.center().y);
+            assert_eq!(ed.used_floating_placement(), Some(placement));
+            assert_eq!(ed.draft, "稿");
+            assert_eq!(ed.osk.demo_composition().unwrap().0, preedit);
+            assert!(ed.cancel_touch.is_none() && ed.take_submission().is_none());
+
+            if lose_text_owner {
+                // The worker's actual Deactivate -> Lost transition retires
+                // the old spelling and drops any stale local confirmation.
+                assert!(ed.change(Status::Lost));
+                w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::A, Press::Rt]);
+            } else {
+                w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::B, Press::Rt]);
+            }
+            assert!(!ed.osk.composing() && ed.draft.is_empty());
+            let result = ed.take_submission().expect("one cancellation for the original request");
+            assert!(result.wayland_commit.is_none() && result.virtual_keyboard_commit.is_none());
+            let reply = result.steamworks_reply.unwrap();
+            assert_eq!(reply.key, key);
+            assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+            assert!(ed.take_submission().is_none());
+        }
+    }
+
+    #[test]
+    fn w36_enlarged_steam_dock_and_draft_fit_above_and_below_verified_game_field() {
+        use crate::bigpicture::osk_prefs::OskPositionMode;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0 / 1.5, 720.0 / 1.5));
+        for top in [false, true] {
+            let preferred = if top { OskPositionMode::DockBottom } else { OskPositionMode::DockTop };
+            let ctx = w36_floating_steam_context(125, preferred);
+            let req = SteamworksTextInputRequest {
+                app_id: 42, token: "w36-fit-fixture".into(), pid: 123, request_id: 72,
+                floating: true, password: false, multiline: false, description: String::new(),
+                char_max: 32, existing_text: String::new(),
+                rect: Some((300, if top { 450 } else { 210 }, 680, 60)),
+            };
+            let key = req.key();
+            let mut ed = Editor::for_steamworks(req);
+            let placement = FloatingPlacement {
+                output_size_px: [1280, 720], window_origin_px: [0, 0],
+                window_size_px: [1280, 720], max_game_pixel_scale: 1,
+            };
+            assert!(ed.set_floating_placement(&key, Some(placement)));
+            assert!(ed.change(Status::Active));
+            w36_begin_floating_preedit(&ctx, &mut ed, screen);
+            let shown = w07_g11_draw(&ctx, &mut ed, screen, 1.6, vec![]);
+            let field = ed.osk.avoid_rect.unwrap();
+            let clearance = if top { field.top() - screen.top() } else { screen.bottom() - field.bottom() };
+            // Unfitted production renderer would cover the game field at
+            // this supported scale; assert against actual draws below.
+            assert!(osk::overlay_height_for_ctx(&ctx, screen, 1.0, &ed.osk) > clearance);
+            assert_eq!(ed.prefs_cache.last_applied.as_ref().unwrap().scale_pct, 125);
+
+            let fill = OskSkinColors::for_preset(ed.osk.theme_preset).shell_bg;
+            let close = |a: f32, b: f32| (a - b).abs() < 0.05;
+            let shell_fills = || shown.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                _ => None,
+            });
+            let panel = shell_fills().find(|r| r.height() >= 5.0 * paint::MIN_HIT_TARGET_PX
+                && if top { close(r.top(), screen.top()) } else { close(r.bottom(), screen.bottom()) })
+                .expect("a settled keyboard shell on the opposite edge");
+            assert!(!panel.intersect(field).is_positive());
+            let bar = shell_fills().find(|r| close(r.width(), screen.width()) && r.height() >= 20.0
+                && if top { close(r.top(), panel.bottom()) } else { close(r.bottom(), panel.top()) })
+                .expect("readable, separately painted draft band adjacent to the real shell");
+            assert!(!bar.intersect(panel).is_positive() && !bar.intersect(field).is_positive());
+            let cancel = ctx.read_response(Id::unique(("bp-osk-k", 4usize, 6usize))).unwrap().rect;
+            assert!(panel.expand(0.05).contains_rect(cancel) && !cancel.intersect(field).is_positive());
+            assert!(cancel.height() >= paint::MIN_HIT_TARGET_PX - 0.05);
+            assert!(ed.take_submission().is_none());
         }
     }
 

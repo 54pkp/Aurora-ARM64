@@ -24,6 +24,16 @@ pub(super) fn visible_row(row: Rect, viewport: Rect, ui_clip: Rect) -> Option<Re
     clip.is_positive().then_some(clip)
 }
 
+/// Activity cards and controls use the same *complete* rect for painting and
+/// input. A clipped row remains registered for D-pad reveal, not activation.
+pub(super) fn complete_activity_row(row: Rect, viewport: Rect) -> Option<Rect> {
+    (primitives::rect_is_finite(row)
+        && primitives::rect_is_finite(viewport)
+        && row.is_positive()
+        && viewport.contains_rect(row))
+        .then_some(row)
+}
+
 /// Whole-row bottom-clipping guard shared across QAM panes: prevents half-line
 /// text slices (e.g., `刷新设备` cut across the bottom edge above the footer bar).
 pub(crate) fn visible_whole_row(
@@ -682,6 +692,46 @@ mod tests {
                     assert_eq!(g.rail_rect.right(), g.content_pane.left());
                     assert_eq!(g.content_pane.right(), g.panel_rect.right());
                     near(s * ppp, 1.42);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w36_qam_native_width_and_full_slots_are_independent_of_text_scale() {
+        for ppp in [1.0_f32, 1.42, 2.0] {
+            let game = Rect::from_min_size(pos2(23.0, 17.0), vec2(1920.0 / ppp, 1080.0 / ppp));
+            let launcher = Rect::from_min_size(game.min, vec2(1920.0 / ppp, (1080.0 - 41.5 * 1.42) / ppp));
+            for (raw, text) in [(1.42, 100), (1.90, 100), (1.90, 125), (1.90, 150)] {
+                for extent in [0.0_f32, 0.08, 0.5, 1.0] {
+                    let (native, ns) = compute_calibrated_qam_layout(game, raw / ppp, ppp, text, false, extent, true);
+                    let (idle, ls) = compute_calibrated_qam_layout(launcher, raw / ppp, ppp, text, false, extent, false);
+                    let near = |actual: f32, expected: f32| {
+                        assert!((actual - expected).abs() < 0.25, "{actual} != {expected}");
+                    };
+                    near(ns * ppp, 1.42 * f32::from(text) / 100.0);
+                    near(ns * ppp, ls * ppp);
+                    near(native.panel_rect.width() * ppp, 660.0);
+                    near(native.rail_rect.width() * ppp, 90.0);
+                    near(native.content_pane.width() * ppp, 570.0);
+                    near(native.visible_panel().width().max(0.0) * ppp, 660.0 * extent);
+                    near(idle.panel_rect.width() * ppp, super::super::panel_paint::PANEL_DRAWER_WIDTH_CSS * ls * ppp);
+                    near(idle.rail_rect.width() * ppp, super::super::panel_paint::RAIL_DRAWER_WIDTH_CSS * ls * ppp);
+                    let span = super::super::panel_paint::qam_content_span(native.content_pane, ns);
+                    assert!(native.content_pane.left() <= span.min && span.min < span.max);
+                    assert!(span.max <= native.content_pane.right());
+                    assert!(native.viewport.bottom() < native.panel_rect.bottom());
+
+                    for tabs in [&[0, 1, 2, 3, 4, 5][..], &[0, 1, 2, 3, 4, 5, 6][..]] {
+                        let slots = compute_calibrated_rail_slots(native.rail_rect, tabs, ns);
+                        assert_eq!(slots.iter().map(|slot| slot.tab).collect::<Vec<_>>().as_slice(), tabs);
+                        assert!(slots.iter().all(|slot| native.rail_rect.expand(0.001).contains_rect(slot.rect)));
+                        assert!(slots.windows(2).all(|pair| pair[0].rect.bottom() <= pair[1].rect.top() + 0.001));
+                        let point = slots.last().unwrap().rect.center();
+                        assert_eq!(slots.iter().filter(|slot| slot.rect.contains(point)).count(), 1);
+                        near(slots[0].rect.intersect(native.bounds).width().max(0.0) * ppp,
+                            (660.0 * extent).min(90.0));
+                    }
                 }
             }
         }
