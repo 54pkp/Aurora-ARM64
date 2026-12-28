@@ -1793,7 +1793,7 @@ mod w44_held_entry_tests {
 fn download_action(command: &Command) -> bool {
     matches!(command, Command::Install(_) | Command::AutoInstall(_)
         | Command::SubmitFrozenDlc(_) | Command::CancelFrozenDlc { .. }
-        | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
+        | Command::PauseDownload { .. } | Command::ResumeDownload { .. } | Command::ManualDownloadScoped(_)
         | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
         | Command::ReorderDownloadsChecked(_)
         | Command::CancelMove { .. } | Command::CancelMoveScoped { .. } | Command::CancelVerify { .. }
@@ -1803,10 +1803,46 @@ fn download_action(command: &Command) -> bool {
         | Command::RestoreGame { .. } | Command::CancelRestore)
 }
 
+/// Bind precisely this worker, never look up the current ticket when its
+/// asynchronous reply arrives. Unrelated inventory observations stay distinct.
+fn workshop_mutation_sink(ticket: crate::WorkshopMutationTicket, output: &Sink) -> Sink {
+    let output = output.clone();
+    std::sync::Arc::new(move |event| match event {
+        Event::WorkshopSubscribed { file_id, result } if ticket.subscribe && ticket.file_id == file_id =>
+            output(Event::WorkshopMutationResult { ticket, result }),
+        Event::WorkshopUnsubscribed { file_id, result } if !ticket.subscribe && ticket.file_id == file_id =>
+            output(Event::WorkshopMutationResult { ticket, result }),
+        Event::WorkshopSubscribed { .. } | Event::WorkshopUnsubscribed { .. } => {}
+        other => output(other),
+    })
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn workshop_change(command: &Command) -> bool {
-    matches!(command, Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. }
+    matches!(command, Command::WorkshopMutation(_) | Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. }
         | Command::UnsubscribeWorkshopAndDeleteLocal { .. } | Command::SyncWorkshop { .. })
+}
+
+#[cfg(test)]
+#[test]
+fn w40_workshop_mutation_correlates_worker_reply_not_latest_attempt() {
+    use crate::WorkshopMutationTicket as Ticket;
+    let make = || Ticket::new(11, 42, 7, true).unwrap();
+    let (old, retry) = (make(), make());
+    assert_ne!(old, retry);
+    assert!(!old.may_dispatch(12, true));
+    assert!(!old.may_dispatch(11, false));
+    assert!(Ticket::new(0, 42, 7, true).is_none());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out: Sink = std::sync::Arc::new(move |e| tx.send(e).unwrap());
+    let worker = workshop_mutation_sink(old, &out);
+    worker(Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+    worker(Event::WorkshopSubscribed { file_id: 8, result: Ok(()) });
+    assert!(rx.try_recv().is_err());
+    worker(Event::WorkshopSubscribed { file_id: 7, result: Err("unconfirmed".into()) });
+    assert!(matches!(rx.try_recv(), Ok(Event::WorkshopMutationResult {ticket, result:Err(_ )}) if ticket == old && ticket != retry));
+    worker(Event::WorkshopSync { app_id: 42, result: Err("inventory offline".into()) });
+    assert!(matches!(rx.try_recv(), Ok(Event::WorkshopSync {app_id:42,result:Err(_)})));
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
@@ -1814,6 +1850,7 @@ fn workshop_change(command: &Command) -> bool {
 fn workshop_commands_and_replies_are_bound_to_the_connection() {
     let inbox = CloudInbox::default();
     for command in [
+        Command::WorkshopMutation(crate::WorkshopMutationTicket::new(77, 42, 7, true).unwrap()),
         Command::WorkshopSubscribe { app_id: 42, file_id: 7 },
         Command::UnsubscribeWorkshop { app_id: 42, file_id: 7 },
         Command::UnsubscribeWorkshopAndDeleteLocal { owner: 77, app_id: 42, file_id: 7 },
@@ -2108,16 +2145,60 @@ pub(super) struct Queued {
     social_order: Option<u64>,
     community_order: Option<u64>,
     voice_order: Option<u64>,
+    legacy_link: Option<LegacyLinkStamp>,
     pub(super) cloud_review: Option<std::sync::Arc<()>>,
     #[cfg(target_os = "linux")]
     issued: u64,
     #[cfg(target_os = "linux")]
     friend_join: Option<(SteamId, SteamId)>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LegacyLinkStamp { origin: crate::LegacyLinkOrigin, issued: u64 }
+
+fn legacy_link_order() -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    ORDER.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+        |old| old.checked_add(1)).unwrap_or(u64::MAX)
+}
+
+fn admits_legacy_link(stamp: Option<LegacyLinkStamp>, owner: SteamId, transport: u64,
+    link: Link, floor: u64) -> bool
+{
+    use crate::{LegacyLinkKind, LegacyLinkOrigin};
+    owner != 0 && transport != 0 && stamp.is_some_and(|stamp|
+        stamp.issued > floor && stamp.issued != u64::MAX
+            && stamp.origin == (LegacyLinkOrigin { owner, transport, kind: LegacyLinkKind::of(link) }))
+}
+
+#[test]
+fn w39_legacy_mode_queue_never_rebinds_across_login_or_transport() {
+    use crate::{LegacyLinkKind, LegacyLinkOrigin};
+    let base = legacy_link_order();
+    let original = LegacyLinkOrigin { owner: 7, transport: 11, kind: LegacyLinkKind::Reconnecting };
+    let inbox = CloudInbox::default();
+    let mut offline = Queued::new(Command::GoOffline, &inbox);
+    offline.stamp_legacy_link(Some(original));
+    let queued = offline.legacy_link;
+    let link = Link::Reconnecting { attempt: 1, retry_in: 3 };
+    assert!(admits_legacy_link(queued, 7, 11, link, base));
+    assert!(admits_legacy_link(queued, 7, 11, Link::Reconnecting { attempt: 2, retry_in: 0 }, base));
+    assert!(!admits_legacy_link(queued, 8, 11, link, base));
+    assert!(!admits_legacy_link(queued, 7, 12, link, base)); // same username relogin
+    assert!(!admits_legacy_link(queued, 7, 11, Link::Online, base));
+    assert!(!admits_legacy_link(None, 7, 11, link, base));
+    let transport_floor = legacy_link_order();
+    assert!(!admits_legacy_link(queued, 7, 11, link, transport_floor)); // ABA reconnect
+    let mut online = Queued::new(Command::GoOnline, &inbox);
+    online.stamp_legacy_link(Some(LegacyLinkOrigin { transport: 12,
+        kind: LegacyLinkKind::Offline, ..original }));
+    assert!(admits_legacy_link(online.legacy_link, 7, 12, Link::Offline, transport_floor));
+    assert!(!admits_legacy_link(online.legacy_link, 7, 12, Link::Online, transport_floor));
+}
+
 // Requests for public profiles and private community writes must not acquire
 // the viewer/session of a subsequent login while waiting in the command queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CommunityTarget { Viewer, Profile(SteamId) }
+enum CommunityTarget { Viewer, Profile(SteamId), Room(model::GroupChatId, model::ChatRoomId) }
 
 fn community_target(command: &Command) -> Option<CommunityTarget> {
     match command {
@@ -2126,6 +2207,8 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
         | Command::PostComment { steam_id, .. } | Command::DeleteComment { steam_id, .. }
         | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. } =>
             Some(CommunityTarget::Profile(*steam_id)),
+        Command::LoadGroupHistory { group_id, chat_id, .. } =>
+            Some(CommunityTarget::Room(*group_id, *chat_id)),
         Command::ClearAliases | Command::ResolveProfileUrl { .. }
         | Command::LoadFriendsGameplayInfo { .. } | Command::LoadAppUserNews { .. }
         | Command::PostStatusToFriends { .. } | Command::PostStatusScoped(_)
@@ -2288,7 +2371,8 @@ fn community_order() -> u64 {
 }
 
 fn current_community_request(order: u64, floor: u64, live: bool, target: Option<CommunityTarget>) -> bool {
-    live && order > floor && matches!(target, Some(CommunityTarget::Viewer) | Some(CommunityTarget::Profile(1..)))
+    live && order > floor && matches!(target,
+        Some(CommunityTarget::Viewer | CommunityTarget::Profile(1..) | CommunityTarget::Room(1.., 1..)))
 }
 
 // MIT SteamInRust contributors (2026), integration adapted from
@@ -2565,6 +2649,12 @@ fn social_recipient(recipient: crate::ChatRecipient, relationship: Option<Relati
 }
 
 impl Queued {
+    pub(super) fn stamp_legacy_link(&mut self, origin: Option<crate::LegacyLinkOrigin>) {
+        if matches!(&self.command, Command::GoOnline | Command::GoOffline) {
+            self.legacy_link = origin.map(|origin| LegacyLinkStamp { origin, issued: legacy_link_order() });
+        }
+    }
+
     pub(super) fn new(command: Command, inbox: &CloudInbox) -> Self {
         let cloud_revision = match &command {
             Command::CloudPreferences { account, enabled, disabled, steam_root } =>
@@ -2598,6 +2688,7 @@ impl Queued {
             cloud_revision,
             chat: None,
             cloud_review: None,
+            legacy_link: None,
             #[cfg(target_os = "linux")]
             issued,
             #[cfg(target_os = "linux")]
@@ -2957,6 +3048,148 @@ enum LaunchUpdate {
     },
     Exited(Option<std::path::PathBuf>),
 }
+// The observer's Arc identifies a physical waiter, not the current UI turn.
+// Save its original Spawn scope at admission, then consume it only after that
+// same private worker's update was accepted. A reconnect or newer Play cannot
+// turn its eventual exit into feedback for a successor.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct NativePendingLaunches(HashMap<AppId, (crate::LaunchScope, std::sync::Weak<std::sync::atomic::AtomicBool>)>);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NativePendingLaunches {
+    fn bind(&mut self, scope: crate::LaunchScope, worker: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.0.insert(scope.app_id, (scope, std::sync::Arc::downgrade(worker)));
+    }
+
+    fn retire(&mut self, app: AppId) {
+        self.0.remove(&app);
+    }
+
+    fn take_terminal(&mut self, app: AppId, worker: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        live: crate::LaunchScope, preparation: Option<u64>, pending: bool, observed: bool) -> Option<crate::LaunchScope> {
+        let worker = worker?;
+        if !self.0.get(&app).is_some_and(|(_, original)| original.ptr_eq(&std::sync::Arc::downgrade(worker))) {
+            return None; // an old waiter must not consume the newer binding
+        }
+        let (scope, _) = self.0.remove(&app)?;
+        (observed && pending && scope == live && scope.app_id == app
+            && scope.owner != 0 && scope.login_epoch != 0 && scope.turn != 0
+            && scope.phase == crate::LaunchPhase::Spawn && preparation == Some(scope.turn)).then_some(scope)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn native_unverified_terminal(scope: crate::LaunchScope, cancelled: bool, clean: bool, relaunch: bool,
+    failure: Option<std::borrow::Cow<'static, str>>, mut emit: impl FnMut(Event)) {
+    let outcome = if cancelled || clean || relaunch {
+        // A clean launcher exit is not a proved game start or a diagnostic
+        // failure. Retire preparation; preserve the existing DRM prompt.
+        crate::LaunchOutcome::Cancelled
+    } else {
+        // The observer already logged its actual exit evidence. Allow only
+        // fixed recovery hints into UI; no private/raw dynamic error text, and
+        // a numeric shell convention is not proof of a particular root cause.
+        let reason = match failure.as_deref() {
+            Some(reason @ ("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed."
+            | "Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed."
+            | "Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game.")) => reason.to_owned(),
+            _ => "Game launch could not be verified.".into(),
+        };
+        crate::LaunchOutcome::Failed(reason)
+    };
+    emit(Event::LaunchScoped { scope, outcome });
+    if relaunch && !cancelled {
+        emit(Event::RelaunchForSteamDrm { app_id: scope.app_id });
+    }
+}
+
+#[cfg(test)]
+mod w38_native_launch_terminals {
+    use super::*;
+    use crate::{LaunchOutcome as Outcome, LaunchPhase as Phase, LaunchScope};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    fn scope(turn: u64) -> LaunchScope {
+        LaunchScope { owner: 7, login_epoch: 9, app_id: 42, turn, phase: Phase::Spawn }
+    }
+
+    fn begin(state: &mut crate::State, scope: LaunchScope) {
+        state.apply(&Event::LaunchScoped { scope: LaunchScope { phase: Phase::Prepare, ..scope }, outcome: Outcome::Begun });
+        state.apply(&Event::LaunchScoped { scope, outcome: Outcome::Advanced });
+        state.apply(&Event::GameLaunching { app_id: scope.app_id });
+    }
+
+    fn state() -> crate::State {
+        let mut state = crate::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state
+    }
+
+    #[test]
+    fn current_worker_terminal_is_once_and_cancellation_wins() {
+        for (cancelled, clean, drm) in [(false, false, false), (true, false, false),
+            (false, true, false), (false, false, true), (true, true, true)] {
+            let s = scope(11);
+            let run = Arc::new(AtomicBool::new(false));
+            let mut ledger = NativePendingLaunches::default();
+            ledger.bind(s, &run);
+            let mut state = state();
+            begin(&mut state, s);
+            let admitted = ledger.take_terminal(42, Some(&run), s, Some(11), true, true).unwrap();
+            let mut events = Vec::new();
+            native_unverified_terminal(admitted, cancelled, clean, drm,
+                Some("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed.".into()),
+                |event| events.push(event));
+            assert_eq!(events.len(), if drm && !cancelled { 2 } else { 1 });
+            assert!(matches!(&events[0], Event::LaunchScoped { scope, outcome } if *scope == s
+                && if cancelled || clean || drm { *outcome == Outcome::Cancelled }
+                else { matches!(outcome, Outcome::Failed(reason) if reason.contains("exit code 126")) }));
+            if drm && !cancelled { assert!(matches!(events[1], Event::RelaunchForSteamDrm { app_id: 42 })); }
+            for event in events { state.apply(&event); }
+            assert_eq!(state.launching, None);
+            assert_eq!(state.playing, None);
+            assert!(state.last_error.is_none());
+            assert!(ledger.take_terminal(42, Some(&run), s, Some(11), true, true).is_none());
+        }
+    }
+
+    #[test]
+    fn stale_scope_or_worker_cannot_touch_successor_or_issue_drm() {
+        let old = scope(11);
+        let next = scope(12);
+        let run = Arc::new(AtomicBool::new(false));
+        let replacement = Arc::new(AtomicBool::new(false));
+        let mut state = state();
+        begin(&mut state, old);
+        begin(&mut state, next);
+        let mut ledger = NativePendingLaunches::default();
+        ledger.bind(old, &run);
+        assert!(ledger.take_terminal(42, Some(&run), next, Some(12), true, true).is_none());
+        ledger.bind(next, &replacement);
+        assert!(ledger.take_terminal(42, Some(&run), next, Some(12), true, true).is_none());
+        assert_eq!(ledger.take_terminal(42, Some(&replacement), next, Some(12), true, true), Some(next));
+        assert_eq!(state.launch_scope, Some(next));
+        assert_eq!(state.launching, Some(42));
+        for (live, preparation, pending, observed) in [
+            (LaunchScope { login_epoch: 10, ..old }, Some(11), true, true),
+            (LaunchScope { owner: 8, ..old }, Some(11), true, true),
+            (LaunchScope { app_id: 43, ..old }, Some(11), true, true),
+            (old, None, true, true), // ordinary CancelLaunch already published
+            (old, Some(11), false, true), // verified game: not preparation
+            (old, Some(11), true, false), // no validated observer envelope
+        ] {
+            ledger.bind(old, &run);
+            assert!(ledger.take_terminal(42, Some(&run), live, preparation, pending, observed).is_none());
+        }
+        let mut events = Vec::new();
+        native_unverified_terminal(next, false, false, false, Some("fixture private path".into()), |event| events.push(event));
+        assert!(matches!(&events[0], Event::LaunchScoped { outcome: Outcome::Failed(reason), .. }
+            if reason == "Game launch could not be verified."));
+    }
+}
+
 type LaunchTx = mpsc::UnboundedSender<(AppId, LaunchUpdate)>;
 type DownloadTerminal = (AppId, Option<std::sync::Arc<depot::Progress>>, Result<String, crate::download::Failure>);
 
@@ -3198,6 +3431,17 @@ fn current_move_holder(jobs: &StorageJobsInner, ticket: &crate::odin_storage::Mo
         && matches_move_holder(jobs, ticket, progress)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn current_move_terminal(
+    jobs: &StorageJobsInner,
+    ticket: &crate::odin_storage::MoveTicket,
+    progress: &std::sync::Arc<local::manage::Progress>,
+    failure: Option<&crate::odin_storage::MoveFailure>,
+) -> Option<crate::odin_storage::MoveSnapshot> {
+    current_move_holder(jobs, ticket, progress)
+        .then(|| crate::odin_storage::MoveSnapshot::terminal(ticket.clone(), progress, failure))
+}
+
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn ui_w18_move_fixture(job: u64, login_epoch: u64) -> crate::odin_storage::MoveTicket {
     fn volume(root: &str, mount: u64) -> local::odin_storage::LibraryId {
@@ -3239,6 +3483,51 @@ fn ui_w18_scoped_move_actor_rejects_previous_job_login_and_arc() {
     jobs.moving.insert(42, previous.clone());
     assert!(!matches_move_holder(&jobs, &b, &p));
     assert!(current_move_holder(&jobs, &c, &previous));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn ui_w38_accepted_move_prepare_failure_retires_only_current_ticket() {
+    use crate::odin_storage::{MoveFailure, MoveSnapshot};
+    use local::{manage::{MovePhase, Progress}, odin_storage::StorageError};
+    use std::sync::Arc;
+
+    let previous = ui_w18_move_fixture(41, 3);
+    let ticket = ui_w18_move_fixture(42, 3);
+    let retired_login = ui_w18_move_fixture(43, 4);
+    let progress = Arc::new(Progress::default());
+    let stale_progress = Arc::new(Progress::default());
+    let mut jobs = StorageJobsInner::default();
+    jobs.move_scope = Some((10, 3));
+    jobs.moving.insert(42, progress.clone());
+    jobs.move_tickets.insert(42, (ticket.clone(), progress.clone()));
+    let mut state = crate::State::default();
+    state.phase = crate::state::Phase::LoggedIn;
+    state.steam_id = 10;
+    state.launch_epoch = 3;
+
+    state.apply(&Event::MoveAccepted(MoveSnapshot::read(ticket.clone(), &progress)));
+    assert_eq!(state.move_status(42).unwrap().phase, MovePhase::Preparing);
+    assert!(state.moving.contains_key(&42));
+
+    let failure = MoveFailure::from(StorageError::Unavailable);
+    assert!(current_move_terminal(&jobs, &previous, &progress, Some(&failure)).is_none());
+    assert!(current_move_terminal(&jobs, &retired_login, &progress, Some(&failure)).is_none());
+    assert!(current_move_terminal(&jobs, &ticket, &stale_progress, Some(&failure)).is_none());
+    jobs.move_scope = Some((10, 4));
+    assert!(current_move_terminal(&jobs, &ticket, &progress, Some(&failure)).is_none());
+    jobs.move_scope = Some((10, 3));
+
+    let snapshot = current_move_terminal(&jobs, &ticket, &progress, Some(&failure)).unwrap();
+    state.apply(&Event::MoveTerminal { snapshot, result: Err(failure.into_message()) });
+    assert!(!state.moving.contains_key(&42));
+    let current = state.move_status(42).unwrap();
+    assert_eq!(current.phase, MovePhase::Failed);
+    assert_eq!(current.storage_failure(), Some(StorageError::Unavailable));
+    assert_eq!(current.ticket, ticket);
+    // A queued stale progress receipt cannot reopen the failed card.
+    state.apply(&Event::MoveProgressScoped(MoveSnapshot::read(ticket, &progress)));
+    assert_eq!(state.move_status(42).unwrap().phase, MovePhase::Failed);
 }
 
 fn storage_busy(jobs: &SharedStorageJobs, app_id: AppId) -> bool {
@@ -3370,11 +3659,8 @@ fn handle_storage_command(
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
             tokio::task::spawn_blocking(move || {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let mut entered_move = false;
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let result = (|| {
                     let _cloud = storage_permit(owner, app_id, Some(&game.install_dir))?;
-                    entered_move = true;
                     crate::odin_storage::run(selection, &game, &dest_library, &progress)
                 })();
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -3389,13 +3675,10 @@ fn handle_storage_command(
                 {
                     let mut held = jobs2.lock().unwrap();
                     if matches_move_holder(&held, &ticket, &progress) {
-                        if current_move_holder(&held, &ticket, &progress) {
-                            let mut snapshot = crate::odin_storage::MoveSnapshot::read(ticket.clone(), &progress);
-                            // A pre-worker denial may not have set a phase:
-                            // a returned Err is a failure, never evidence of rollback.
-                            if !entered_move && result.is_err() && !snapshot.phase.is_terminal() {
-                                snapshot.phase = local::manage::MovePhase::Failed;
-                            }
+                        if let Some(snapshot) =
+                            current_move_terminal(&held, &ticket, &progress, result.as_ref().err())
+                        {
+                            let result = result.map_err(crate::odin_storage::MoveFailure::into_message);
                             sink2(Event::MoveTerminal { snapshot, result: result.clone() });
                             // Retain the existing completion/rescan path, but
                             // only for the originating authenticated holder.
@@ -3687,6 +3970,11 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Login::Saved { account, .. } => Some(account.clone()),
             _ => None,
         };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let login_attempt = next_launch_epoch();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        sink(Event::ConnectingScoped { attempt: login_attempt });
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         sink(Event::Connecting);
         let outcome = session(login, &mut cmds, &sink, &mut next, &storage).await;
         cmds.deferred.clear();
@@ -3710,6 +3998,14 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 let Some(a) = saved else { continue };
                 tracing::warn!("saved sign-in could not reach Steam");
                 let offline_ready = offline::load_account_for(a.steam_id, &a.account_name).is_some();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                sink(Event::ConnectionErrorScoped {
+                    attempt: login_attempt,
+                    account: a.account_name,
+                    message: format_connection_error(&e),
+                    offline_ready,
+                });
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 sink(Event::ConnectionError {
                     account: a.account_name,
                     message: format_connection_error(&e),
@@ -5639,6 +5935,7 @@ fn ui_w18_inspection_scope_retirement_rejects_old_worker_after_same_owner_relogi
 struct Online {
     osk_read: OskListRead,
     launch_epoch: u64,
+    legacy_link_floor: u64,
     inspection_epoch: InspectionEpoch,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     move_scope: StorageMoveScope,
@@ -5659,6 +5956,8 @@ struct Online {
     running: HashMap<AppId, u32>,
     /// Reserve the slot, input and IPC before the first verified game window.
     pending_play: HashSet<AppId>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    native_pending_launches: NativePendingLaunches,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     stop_routes: HashMap<AppId, odin_stop::Gate<StopScope>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8122,6 +8421,8 @@ async fn online(
         running: HashMap::new(),
         pending_play: HashSet::new(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        native_pending_launches: Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         stop_routes: HashMap::new(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         stop_reviews: Default::default(),
@@ -8147,6 +8448,7 @@ async fn online(
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
         launch_epoch: next_launch_epoch(),
+        legacy_link_floor: legacy_link_order(),
         inspection_epoch: InspectionEpoch::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         move_scope: StorageMoveScope::new(storage.clone()),
@@ -8831,6 +9133,7 @@ async fn online(
         let mut sleep_grant = None;
         let mut social_order = None;
         let mut community_stamp = None;
+        let mut legacy_link = None;
         let mut voice_stamp = None;
         // drop_connection / reconnected retire these sinks. Late HTTP or chat
         // replies cannot repopulate the next transport's private caches.
@@ -8869,6 +9172,7 @@ async fn online(
                 chat_attempt = item.chat;
                 social_order = item.social_order;
                 community_stamp = item.community_order;
+                legacy_link = item.legacy_link;
                 voice_stamp = item.voice_order;
                 cloud_review = item.cloud_review;
                 #[cfg(target_os = "linux")]
@@ -8975,6 +9279,7 @@ async fn online(
                     match result {
                         Ok(()) => {
                             scoped_reconnect = Some(ScopedReconnect { request, generation: st.generation });
+                            st.legacy_link_floor = legacy_link_order();
                             st.from_offline = true;
                             retry_at = Some(reconnect_backoff.manual_retry_at(tokio::time::Instant::now()));
                         }
@@ -8982,17 +9287,27 @@ async fn online(
                     }
                 }
                 Some(Command::GoOnline) => {
+                    if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                        && !admits_legacy_link(legacy_link, st.me, st.launch_epoch, st.link, st.legacy_link_floor) {
+                        continue;
+                    }
                     if st.link != Link::Online && reconnecting.is_none() && scoped_reconnect.is_none() {
                         // Do not send an empty or already denied token; keep the local library.
                         if offline_needs_sign_in || account.refresh_token.is_empty() {
                             sink(Event::Error("No saved sign-in is available. Sign out and sign in again to go online.".into()));
                             continue;
                         }
+                        st.legacy_link_floor = legacy_link_order();
                         st.from_offline = st.link == Link::Offline;
                         retry_at = Some(reconnect_backoff.manual_retry_at(tokio::time::Instant::now()));
                     }
                 }
                 Some(Command::GoOffline) => {
+                    if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                        && !admits_legacy_link(legacy_link, st.me, st.launch_epoch, st.link, st.legacy_link_floor) {
+                        continue;
+                    }
+                    st.legacy_link_floor = legacy_link_order();
                     finish_scoped_reconnect(&mut scoped_reconnect, st.me, st.launch_epoch, st.generation, crate::GoOnlineResult::Replaced);
                     status_posts.retire();
                     group_requests.retire();
@@ -9882,17 +10197,13 @@ async fn online(
                         // Observation only: never signal an unconfirmed child.
                         flag.store(true, std::sync::atomic::Ordering::Release);
                     }
-                    // The preparation was consumed above. A duplicate cannot
-                    // emit another terminal receipt or revoke the next turn.
+                    // The preparation was consumed above. The exact terminal
+                    // itself retires the actor/UI launch, including its window
+                    // witness; an AppID-only or generic cancellation suffix
+                    // could otherwise clear the next Play of the same title.
+                    st.native_pending_launches.retire(app_id);
                     sink(Event::LaunchScoped { scope: current, outcome: crate::LaunchOutcome::Cancelled });
-                    sink(Event::LaunchCancelled { app_id });
                     st.cloud_turn = st.cloud_turn.wrapping_add(1);
-                    let message = if pending {
-                        "Launch cancelled. Close any open game window before trying again."
-                    } else {
-                        "Game launch cancelled."
-                    };
-                    sink(Event::Error(message.into()));
                 }
                 Some(Command::StopGame { app_id }) => {
                     // ARM64 managed routes require the reviewed exact instance.
@@ -9936,7 +10247,16 @@ async fn online(
                 Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, chat_sink),
                 Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::OpenChatGroup { group_id }) => crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone()),
-                Some(Command::LoadGroupHistory { group_id, chat_id, before }) => crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, chat_sink.clone()),
+                Some(Command::LoadGroupHistory { group_id, chat_id, before }) => {
+                    if let Some(order) = community_stamp
+                        && current_community_request(order, community_floor, st.live_social(),
+                            Some(CommunityTarget::Room(group_id, chat_id)))
+                        && let Some(page) = st.profile_events.group_history(
+                            st.me, st.launch_epoch, group_id, chat_id, before, order)
+                    {
+                        crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, page);
+                    }
+                }
                 Some(Command::SendGroupMessage { group_id, chat_id, text }) => {
                     if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.live_social(), chat_sink) {
                         if st.may_deliver(crate::ChatRecipient::Group { group_id, chat_id }) {
@@ -10683,6 +11003,12 @@ async fn online(
                         st.refresh_active_throttle(sink);
                     }
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::ManualDownloadScoped(request)) => {
+                    if controls_current_worker(issued, request.intent.app, st.held.worker()) {
+                        st.apply_manual_download(&request, sink);
+                    }
+                }
                 Some(Command::PauseDownload { app_id }) => {
                     if !st.active.as_ref().is_some_and(|(id, _)| *id == app_id) { continue; }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10779,6 +11105,24 @@ async fn online(
                     st.concurrency = concurrency.clamp(1, 64);
                     if let Some((_, p)) = &st.active {
                         p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+                    }
+                }
+                Some(Command::WorkshopMutation(ticket)) => {
+                    if !ticket.may_dispatch(st.me, st.link == Link::Online) {
+                        // A queued command may arrive after switching accounts. Never
+                        // issue the write and never acknowledge it as successful.
+                        (st.workshop_events.chat)(Event::WorkshopMutationResult {
+                            ticket, result: Err("Workshop change not confirmed".into()),
+                        });
+                        continue;
+                    }
+                    // This is LoginEvents' unconditional source-gated sink (also
+                    // used by chat), not a fresh lease on the current account.
+                    let output = workshop_mutation_sink(ticket, &st.workshop_events.chat);
+                    if ticket.subscribe {
+                        st.workshop_subscribe(ticket.app_id, ticket.file_id, &output);
+                    } else {
+                        st.unsubscribe(ticket.app_id, ticket.file_id, crate::workshop::LocalDeleteConfirmation::KeepLocalFiles, &output);
                     }
                 }
                 Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(
@@ -11465,6 +11809,8 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut hdr = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut scoped_observer = false;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let update = match update {
                     LaunchUpdate::Scoped(mut receipt) => {
                         let pending = st.pending_play.contains(&app_id) && st.running.contains_key(&app_id);
@@ -11479,6 +11825,7 @@ async fn online(
                             hdr = receipt.take_hdr();
                         }
                         let Some(update) = receipt.take_for(app_id, st.stop_flags.get(&app_id), pending, st.playing) else { continue };
+                        scoped_observer = true;
                         update
                     }
                     other => other,
@@ -11539,6 +11886,7 @@ async fn online(
                         if st.pending_play.remove(&app_id) && st.running.contains_key(&app_id) {
                             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                             {
+                                st.native_pending_launches.retire(app_id);
                                 preparations.finish(app_id);
                                 if let Some(worker) = st.stop_flags.get(&app_id).cloned() {
                                     st.install_stop_route(app_id, odin_stop::Gate::game(target), &worker, sink);
@@ -11607,6 +11955,12 @@ async fn online(
                     continue;
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let native_pending_scope = {
+                    let live = st.launch_scope(app_id, crate::LaunchPhase::Spawn);
+                    st.native_pending_launches.take_terminal(app_id, st.stop_flags.get(&app_id), live,
+                        preparations.turn(app_id), st.pending_play.contains(&app_id), scoped_observer)
+                };
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     let requested = abort.take_if(|a| a.app == app_id)
                         .filter(|a| a.current(app_id, st.me, st.cloud_turn, st.stop_flags.get(&app_id)));
@@ -11618,7 +11972,9 @@ async fn online(
                         .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
                         native_exit = None;
                     }
-                    if observed || requested.is_some() {
+                    if (observed || requested.is_some()) && !st.pending_play.contains(&app_id) {
+                        // Existing, verified game Stop receipt. A pre-window
+                        // abort is settled only by the exact preparation terminal.
                         sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Stopped });
                     }
                     if requested.is_some() && st.pending_play.contains(&app_id) {
@@ -11626,7 +11982,6 @@ async fn online(
                         if let Some(flag) = st.stop_flags.get(&app_id) {
                             flag.store(true, std::sync::atomic::Ordering::Release);
                         }
-                        sink(Event::LaunchCancelled { app_id });
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11648,8 +12003,6 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let cancelled = st.pending_play.contains(&app_id) && st.stop_flags.get(&app_id)
                     .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let superseded = preparations.turn(app_id).is_some_and(|turn| turn != st.cloud_turn);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.finish(app_id);
                 let stop_flag = st.stop_flags.remove(&app_id);
@@ -11686,15 +12039,14 @@ async fn online(
                         continue;
                     }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if cancelled {
-                        st.drm_relaunch.remove(&app_id);
-                        continue;
-                    }
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if clean_exit {
-                        odin_observer::report_clean_unverified(app_id, st.drm_relaunch.remove(&app_id), superseded, |event| sink(event));
-                    } else {
-                        odin_observer::report_unverified(app_id, st.drm_relaunch.remove(&app_id), superseded, failure, |event| sink(event));
+                    {
+                        let relaunch = st.drm_relaunch.remove(&app_id);
+                        if let Some(scope) = native_pending_scope {
+                            native_unverified_terminal(scope, cancelled, clean_exit, relaunch, failure, |event| sink(event));
+                        }
+                        // The old worker is cleaned up above even when its
+                        // context has retired. Do not publish an AppID-only
+                        // cancellation, generic error, or DRM prompt for it.
                     }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     if st.drm_relaunch.remove(&app_id) {
@@ -12565,6 +12917,43 @@ impl Online {
         { self.held.worker() }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { None }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn apply_manual_download(&mut self, request: &crate::ManualDownloadRequest, sink: &Sink) {
+        use std::sync::atomic::Ordering::Release;
+        let Some((app, progress)) = &self.active else { return; };
+        let Some(req) = &self.active_req else { return; };
+        let app = *app;
+        let progress = progress.clone();
+        let resume = request.intent.direction == crate::ManualDownloadDirection::Resume;
+        let online = self.link == Link::Online;
+        let playing = self.download_gameplay();
+        let req_app = req.app_id;
+        let target = req.target.as_ref();
+        let changed = request.consume(self.me, self.launch_epoch, self.held.worker(),
+            app, req_app, &progress, || {
+                // Never probe storage for a mismatched owner/job or a manual pause.
+                (resume && online).then(|| target.ok_or(local::odin_storage::StorageError::ConfirmationRequired)
+                    .and_then(|t| t.check(app)))
+            }, |storage, paused| {
+                self.held.manual_control(app, true);
+                self.throttle.manual(resume, playing);
+                if !resume {
+                    self.auto_paused = false;
+                    paused.store(true, Release);
+                } else if let Some(result) = storage {
+                    self.held.paused = result.err().map(|e| (app, e));
+                    if self.held.paused.is_none() {
+                        self.held.manual_control(app, false);
+                        paused.store(false, Release);
+                    }
+                } else {
+                    // The user's resume is pending connectivity, not a false unpause.
+                    self.auto_paused = true;
+                }
+            });
+        if changed { self.save_downloads(sink); }
     }
 
     fn apply_sleep_transfer(&mut self, grant: &crate::SleepGrant, sink: &Sink) {
@@ -14536,6 +14925,8 @@ impl Online {
         let tx = exit_tx.clone();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(probe) = probe {
+            let scope = self.launch_scope(app_id, crate::LaunchPhase::Spawn);
+            self.native_pending_launches.bind(scope, &stop_flag);
             self.pending_play.insert(app_id);
             sink(Event::LaunchAbortReady(crate::LaunchAbortTicket {
                 app: app_id, owner: self.me, run: std::sync::Arc::downgrade(&stop_flag),
@@ -15591,6 +15982,9 @@ impl Online {
 
     fn set_link(&mut self, link: Link, sink: &Sink) {
         if self.link != link {
+            if crate::LegacyLinkKind::of(self.link) != crate::LegacyLinkKind::of(link) {
+                self.legacy_link_floor = legacy_link_order();
+            }
             if link!=Link::Online {
                 self.family_launch.retire();
                 self.family_launch = Default::default();
@@ -15679,6 +16073,7 @@ impl Online {
         self.conn = Connection::closed();
         let _ = self.conn_tx.send(self.conn.clone());
         self.generation += 1;
+        self.legacy_link_floor = legacy_link_order();
         self.handoffs.invalidate();
         self.join_epoch.invalidate();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -15740,6 +16135,7 @@ impl Online {
         self.inspection_epoch.retire();
         for work in self.integrity_verifies.values() { work.cancel(); }
         self.launch_epoch = next_launch_epoch();
+        self.legacy_link_floor = legacy_link_order();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.bind(self.me, self.launch_epoch);
         self.download_settings_seen = [0; 2];
@@ -15856,6 +16252,7 @@ impl Online {
         self.inspection_epoch.retire();
         for work in self.integrity_verifies.values() { work.cancel(); }
         self.launch_epoch = next_launch_epoch();
+        self.legacy_link_floor = legacy_link_order();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.bind(self.me, self.launch_epoch);
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
@@ -16889,6 +17286,14 @@ mod tests {
         assert!(!current_community_request(previous, floor, true, clear));
         assert!(!current_community_request(fresh, floor, false, clear));
         assert!(!current_community_request(fresh, floor, true, Some(CommunityTarget::Profile(0))));
+        let history = community_target(&crate::Command::LoadGroupHistory {
+            group_id: 8, chat_id: 9, before: Some((40, 3)),
+        });
+        assert!(matches!(history, Some(CommunityTarget::Room(8, 9))));
+        assert!(!current_community_request(previous, floor, true, history));
+        assert!(!current_community_request(fresh, floor, false, history));
+        assert!(!current_community_request(fresh, floor, true, Some(CommunityTarget::Room(8, 0))));
+        assert!(current_community_request(fresh, floor, true, history));
     }
 
     #[test]

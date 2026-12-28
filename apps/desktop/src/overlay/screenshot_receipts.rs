@@ -26,6 +26,35 @@ impl CaptureKey {
             || active.map_or(0, |(id, _)| id) != game { return None; }
         Some(Self { game, owner, launch: active.map(|(_, t)| t) })
     }
+
+    /// A staged or queued connection was never admitted to the active overlay.
+    /// Its AppID alone cannot establish original account or launch ownership.
+    pub(super) fn for_admitted_renderer(
+        game: AppId, owner: u32, active: Option<(AppId, std::time::Instant)>,
+        account_ready: bool, admitted: bool,
+    ) -> Option<Self> {
+        if game == 0 || !account_ready || !admitted {
+            return None;
+        }
+        Self::for_game(game, owner, active)
+    }
+
+    // Each admitted renderer has its own egui Context for its lifetime.
+    // A second binding is permitted only for the very same original key.
+    pub(super) fn bind_renderer(self, ctx: &egui::Context) -> Option<Self> {
+        let id = egui::Id::new("aurora-runtime-screenshot-original-key");
+        ctx.data_mut(|data| {
+            if let Some(bound) = data.get_temp::<Self>(id) {
+                return (bound == self).then_some(bound);
+            }
+            data.insert_temp(id, self);
+            Some(self)
+        })
+    }
+
+    pub(super) fn bound_renderer(ctx: &egui::Context) -> Option<Self> {
+        ctx.data(|data| data.get_temp(egui::Id::new("aurora-runtime-screenshot-original-key")))
+    }
 }
 
 #[derive(Default)]
@@ -50,7 +79,17 @@ impl CaptureGate {
     }
 
     pub(super) fn settled(&mut self, key: CaptureKey, now: std::time::Instant) {
-        if client::ingame::parent_screenshot_allowed() { self.recent = Some((key, now)); }
+        self.settled_allowed(client::ingame::parent_screenshot_allowed(),key,now);
+    }
+
+    fn settled_allowed(&mut self,allowed:bool,key:CaptureKey,now:std::time::Instant) {
+        // Completion is not a new input edge. A real second capture after
+        // the original debounce interval must not wait another 300 ms.
+        // A stale worker never overwrites a new launch's claim.
+        if allowed&&self.recent.is_some_and(|(current,at)|current==key
+            &&now.checked_duration_since(at).is_some_and(|age|age>=CAPTURE_DEBOUNCE)) {
+            self.recent=None;
+        }
     }
 }
 
@@ -59,12 +98,13 @@ pub(super) struct CaptureWorker {
     pub(super) key: CaptureKey,
     pub(super) deadline: std::time::Instant,
     rx: tokio::sync::oneshot::Receiver<SaveResult>,
+    terminal: bool,
 }
 
 impl CaptureWorker {
     pub(super) fn new(key: CaptureKey, now: std::time::Instant) -> (Self, tokio::sync::oneshot::Sender<SaveResult>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        (Self { key, deadline: now + WORKER_TIMEOUT, rx }, tx)
+        (Self { key, deadline: now + WORKER_TIMEOUT, rx, terminal:false }, tx)
     }
 
     pub(super) fn poll(&mut self, now: std::time::Instant) -> Option<SaveResult> {
@@ -72,7 +112,9 @@ impl CaptureWorker {
     }
 
     fn poll_allowed(&mut self, allowed: bool, now: std::time::Instant) -> Option<SaveResult> {
+        if self.terminal {return None;}
         if !allowed {
+            self.terminal=true;
             // Retire both a live worker and a queued completion. No success,
             // failure, path or late gallery open can escape QA via a receipt.
             self.rx.close();
@@ -81,18 +123,54 @@ impl CaptureWorker {
         }
         // Even a delivered result is no longer allowed to refresh after expiry.
         if now >= self.deadline {
+            self.terminal=true;
             self.rx.close();
             return Some(Err(t!("Screenshot save worker stopped.").into()));
         }
-        match self.rx.try_recv() {
+        let result=match self.rx.try_recv() {
             Ok(result) => Some(result),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) =>
                 Some(Err(t!("Screenshot save worker stopped.").into())),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-        }
+        };
+        self.terminal=result.is_some();
+        result
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn w39_retired_renderer_must_have_original_admitted_scope() {
+    use std::time::{Duration, Instant};
+    let time = Instant::now();
+    let active = Some((7, time));
+    // Admission follows the active overlay, not a queued same-AppId handshake.
+    assert!(CaptureKey::for_admitted_renderer(7, 11, active, true, false).is_none());
+    assert!(CaptureKey::for_admitted_renderer(7, 11, active, false, true).is_none());
+    assert!(CaptureKey::for_admitted_renderer(0, 11, None, true, true).is_none());
+    assert!(CaptureKey::for_admitted_renderer(8, 11, active, true, true).is_none());
+    let original = CaptureKey::for_admitted_renderer(7, 11, active, true, true).unwrap();
+    let old_ctx = egui::Context::default();
+    assert!(CaptureKey::bound_renderer(&old_ctx).is_none());
+    assert_eq!(original.bind_renderer(&old_ctx), Some(original));
+    assert_eq!(original.bind_renderer(&old_ctx), Some(original));
+    assert!(original.is_current(11, active));
+    // The originally admitted connection can finish before the old scope is
+    // retired, but its key must never be restamped with the next owner/launch.
+    assert!(!original.is_current(12, active));
+    assert!(!original.is_current(11, None));
+    let next = CaptureKey::for_admitted_renderer(
+        7, 11, Some((7, time + Duration::from_millis(1))), true, true,
+    ).unwrap();
+    let other_owner = CaptureKey::for_admitted_renderer(7, 12, active, true, true).unwrap();
+    assert!(next.bind_renderer(&old_ctx).is_none());
+    assert!(other_owner.bind_renderer(&old_ctx).is_none());
+    assert_eq!(CaptureKey::bound_renderer(&old_ctx), Some(original));
+    assert!(!original.is_current(11, next.launch.map(|start| (7, start))));
+    let new_ctx = egui::Context::default();
+    assert_eq!(next.bind_renderer(&new_ctx), Some(next));
+}
 
 #[cfg(test)]
 #[test]
@@ -310,19 +388,63 @@ pub(super) struct ScreenshotReceipt {
     pub(super) upload: UploadDisposition,
 }
 
+// The writer reserves a name with create_new, not a lifetime-unique name.
+// A subsequent capture can legitimately reuse that exact path after the old
+// file is removed. Retain a bounded identity witness beside the receipt, not
+// image data. This observation is made only for a successful local writer
+// completion; it is not an authorization to read or decode gallery contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedFileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    native: (u64, u64, i64, i64), // dev, inode, ctime seconds and nanoseconds
+}
+
+impl SavedFileStamp {
+    fn observe(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() || meta.len() == 0 {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let created = meta.created().ok();
+        // Without a creation witness outside Unix, no positive replacement
+        // claim can be made from just length and modification time.
+        #[cfg(not(unix))]
+        if created.is_none() {
+            return None;
+        }
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            created,
+            #[cfg(unix)]
+            native: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ReceiptLog {
     entries: VecDeque<ScreenshotReceipt>,
+    // Kept in lockstep with entries; never retained across session retirement.
+    saved_stamps: VecDeque<Option<SavedFileStamp>>,
 }
 
 impl ReceiptLog {
-    pub(super) fn record_saved(&mut self, app_id: AppId, account_id: u32, path: Option<PathBuf>) {
+    /// True only for a newly admitted saved receipt. Unknown-path renderer
+    /// acknowledgements have no stable receipt identity and must retain the
+    /// existing capture-edge gate, rather than inventing a pathname or ID.
+    pub(super) fn record_saved(&mut self, app_id: AppId, account_id: u32, path: Option<PathBuf>) -> bool {
         self.push(ScreenshotReceipt {
             app_id,
             account_id,
             outcome: ReceiptOutcome::Saved { path },
             upload: UploadDisposition::LocalOnly,
-        });
+        })
     }
 
     pub(super) fn record_failed(&mut self, app_id: AppId, account_id: u32, reason: impl Into<String>) {
@@ -334,18 +456,52 @@ impl ReceiptLog {
         });
     }
 
-    fn push(&mut self, receipt: ScreenshotReceipt) {
-        self.push_allowed(client::ingame::parent_screenshot_allowed(),receipt);
+    fn push(&mut self, receipt: ScreenshotReceipt) -> bool {
+        let allowed = client::ingame::parent_screenshot_allowed();
+        if !allowed || receipt.account_id == 0 {
+            return false;
+        }
+        let stamp = match &receipt.outcome {
+            ReceiptOutcome::Saved { path: Some(path) } => SavedFileStamp::observe(path),
+            _ => None,
+        };
+        self.push_scoped(allowed, receipt, stamp)
     }
 
-    fn push_allowed(&mut self, allowed: bool, receipt: ScreenshotReceipt) {
-        if !allowed { return; }
-        // An anonymous receipt has no session owner. The caller can still show an immediate error.
-        if receipt.account_id == 0 { return; }
+    #[cfg(test)]
+    fn push_allowed(&mut self, allowed: bool, receipt: ScreenshotReceipt) -> bool {
+        self.push_scoped(allowed, receipt, None)
+    }
+
+    fn push_scoped(
+        &mut self,
+        allowed: bool,
+        receipt: ScreenshotReceipt,
+        stamp: Option<SavedFileStamp>,
+    ) -> bool {
+        if !allowed || receipt.account_id == 0 { return false; }
+        if let ReceiptOutcome::Saved { path: Some(path) } = &receipt.outcome
+            && self.entries.iter().zip(&self.saved_stamps).any(|(old, old_stamp)| {
+                old.account_id == receipt.account_id
+                    && old.app_id == receipt.app_id
+                    && matches!(&old.outcome, ReceiptOutcome::Saved { path: Some(previous) } if previous == path)
+                    // An exact replay or uncertain identity is still suppressed.
+                    // Admit reuse only with two positively different witnesses.
+                    && match (*old_stamp, stamp) {
+                        (Some(previous), Some(current)) => previous == current,
+                        _ => true,
+                    }
+            })
+        {
+            return false;
+        }
         if self.entries.len() >= MAX_RECEIPTS {
             self.entries.pop_front();
+            self.saved_stamps.pop_front();
         }
         self.entries.push_back(receipt);
+        self.saved_stamps.push_back(stamp);
+        true
     }
 
     pub(super) fn latest_for(&self, app_id: AppId, account_id: u32) -> Option<&ScreenshotReceipt> {
@@ -358,6 +514,7 @@ impl ReceiptLog {
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.saved_stamps.clear();
     }
 }
 
@@ -1283,9 +1440,9 @@ mod tests {
         let (mut late, tx)=CaptureWorker::new(key,t);
         tx.send(Ok(PathBuf::from("synthetic-ready"))).unwrap();
         assert!(late.poll_allowed(false,t).is_none());
-        // No delivered success survives even if a caller accidentally polls
-        // the retired worker again; it can only observe a closed channel.
-        assert!(!late.poll_allowed(true,t).unwrap().is_ok());
+        // Retirement is terminal. An accidentally repeated poll must not emit
+        // a success OR a second failure after QA denied the first poll.
+        assert!(late.poll_allowed(true,t).is_none());
         let (mut pending, sender)=CaptureWorker::new(key,t);
         assert!(pending.poll_allowed(false,t).is_none());
         assert!(sender.send(Ok(PathBuf::from("synthetic-late"))).is_err());
@@ -1302,10 +1459,113 @@ mod tests {
     }
 
     #[test]
+    fn w37_named_screenshot_receipt_once_and_distinct_same_second_paths() {
+        let mut log=ReceiptLog::default();
+        let saved=|app,account,path:&str|ScreenshotReceipt{app_id:app,account_id:account,
+            outcome:ReceiptOutcome::Saved{path:Some(PathBuf::from(path))},upload:UploadDisposition::LocalOnly};
+        let one=saved(7,11,"fixture/one.png");
+        assert!(log.push_allowed(true,one.clone()));
+        assert!(!log.push_allowed(true,one.clone()));
+        assert!(log.push_allowed(true,saved(7,11,"fixture/two.png")));
+        let failure=ScreenshotReceipt{app_id:7,account_id:11,outcome:ReceiptOutcome::Failed{reason:"fixture error".into()},upload:UploadDisposition::LocalOnly};
+        assert!(log.push_allowed(true,failure.clone()));
+        assert!(!log.push_allowed(true,one.clone()));
+        assert_eq!(log.entries.back(),Some(&failure),"old success cannot overwrite newer failure");
+        assert!(log.push_allowed(true,saved(7,12,"fixture/one.png")));
+        assert!(log.push_allowed(true,saved(8,11,"fixture/one.png")));
+        log.clear();
+        assert!(log.entries.is_empty());
+        assert!(!log.push_allowed(false,one));
+    }
+
+    #[test]
+    fn w39_same_named_local_receipt_reuse_requires_distinct_file_witness() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let stamp = |generation: u64| SavedFileStamp {
+            len: 32,
+            // Same displayed time and length, distinct creation identity.
+            modified: UNIX_EPOCH + Duration::from_secs(123),
+            created: Some(UNIX_EPOCH + Duration::from_nanos(generation)),
+            #[cfg(unix)]
+            native: (1, generation, 123, generation as i64),
+        };
+        let saved = |app, owner| ScreenshotReceipt {
+            app_id: app,
+            account_id: owner,
+            outcome: ReceiptOutcome::Saved { path: Some(PathBuf::from("fixture/same.png")) },
+            upload: UploadDisposition::LocalOnly,
+        };
+        let first = stamp(1);
+        let second = stamp(2);
+        let receipt = saved(7, 11);
+        let failure = ScreenshotReceipt {
+            app_id: 7,
+            account_id: 11,
+            outcome: ReceiptOutcome::Failed { reason: "fixture retry".into() },
+            upload: UploadDisposition::LocalOnly,
+        };
+        let mut log = ReceiptLog::default();
+        assert!(!log.push_scoped(false, receipt.clone(), Some(first)));
+        assert!(log.push_scoped(true, receipt.clone(), Some(first)));
+        assert!(log.push_scoped(true, failure.clone(), None));
+        assert!(!log.push_scoped(true, receipt.clone(), Some(first)));
+        assert!(!log.push_scoped(true, receipt.clone(), None));
+        assert_eq!(log.entries.back(), Some(&failure));
+        assert!(log.push_scoped(true, receipt.clone(), Some(second)));
+        assert!(!log.push_scoped(true, receipt.clone(), Some(second)));
+        assert!(!log.push_scoped(true, receipt.clone(), Some(first)));
+        assert!(log.push_scoped(true, saved(8, 11), Some(first)));
+        assert!(log.push_scoped(true, saved(7, 12), Some(first)));
+        // The bound and retirement apply to both parts of the log.
+        for _ in 0..MAX_RECEIPTS {
+            assert!(log.push_scoped(true, failure.clone(), None));
+        }
+        assert_eq!(log.entries.len(), MAX_RECEIPTS);
+        assert_eq!(log.saved_stamps.len(), MAX_RECEIPTS);
+        assert!(log.saved_stamps.iter().all(Option::is_none));
+        assert!(log.push_scoped(true, receipt.clone(), Some(second)));
+        log.clear();
+        assert!(log.entries.is_empty() && log.saved_stamps.is_empty());
+        assert!(log.push_scoped(true, receipt, Some(first)));
+    }
+
+    #[test]
+    fn w37_capture_completion_does_not_extend_edge_and_terminal_never_replays(){
+        use std::time::{Duration,Instant};
+        let t=Instant::now();
+        let key=CaptureKey::for_game(7,11,Some((7,t))).unwrap();
+        let next=CaptureKey::for_game(8,11,Some((8,t))).unwrap();
+        let mut gate=CaptureGate::default();
+        assert!(gate.claim_allowed(true,key,false,t));
+        assert!(!gate.claim_allowed(true,key,false,t+Duration::from_millis(100)));
+        gate.settled_allowed(true,key,t+Duration::from_millis(400));
+        assert!(gate.claim_allowed(true,key,false,t+Duration::from_millis(401)));
+        assert!(gate.claim_allowed(true,next,false,t+Duration::from_millis(402)));
+        gate.settled_allowed(true,key,t+Duration::from_millis(500));
+        assert!(!gate.claim_allowed(true,next,false,t+Duration::from_millis(510)));
+        let (mut worker,tx)=CaptureWorker::new(key,t);
+        tx.send(Ok(PathBuf::from("fixture/one.png"))).unwrap();
+        assert!(worker.poll_allowed(true,t).unwrap().is_ok());
+        assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).is_none());
+        let (mut worker,tx)=CaptureWorker::new(key,t);
+        tx.send(Ok(PathBuf::from("fixture/cancelled.png"))).unwrap();
+        assert!(worker.poll_allowed(false,t).is_none());
+        assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).is_none());
+        let (mut worker,tx)=CaptureWorker::new(key,t);
+        assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).unwrap().is_err());
+        assert!(tx.send(Ok(PathBuf::from("fixture/late.png"))).is_err());
+        assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).is_none());
+    }
+
+    #[test]
     fn receipt_log_is_strictly_local_scoped_and_bounded() {
         let mut log = ReceiptLog::default();
         for i in 0..(MAX_RECEIPTS + 5) {
-            log.record_saved(440, 1001, Some(PathBuf::from(format!("/tmp/shot_{i}.jpg"))));
+            log.push_allowed(true, ScreenshotReceipt {
+                app_id: 440, account_id: 1001,
+                outcome: ReceiptOutcome::Saved { path: Some(PathBuf::from(format!("fixture/shot_{i}.jpg"))) },
+                upload: UploadDisposition::LocalOnly,
+            });
         }
         assert_eq!(log.entries.len(), MAX_RECEIPTS);
         assert!(log.entries.iter().all(|r| r.upload == UploadDisposition::LocalOnly));
@@ -1550,16 +1810,18 @@ mod tests {
     #[test]
     fn receipt_formatting_redacts_host_paths_and_uses_basenames_only() {
         let mut log = ReceiptLog::default();
-        log.record_saved(
-            440,
-            1001,
-            Some(PathBuf::from("/home/deck/.local/share/Steam/userdata/1001/760/remote/440/screenshots/shot_01.png")),
-        );
+        log.push_allowed(true, ScreenshotReceipt {
+            app_id: 440, account_id: 1001,
+            outcome: ReceiptOutcome::Saved {
+                path: Some(PathBuf::from("/fixture/home/account/Steam/userdata/1001/760/remote/440/screenshots/shot_01.png")),
+            },
+            upload: UploadDisposition::LocalOnly,
+        });
         let saved = log.latest_for(440, 1001).unwrap();
         let (saved_text, is_err) = format_receipt_summary(saved).unwrap();
         assert!(!is_err);
         assert!(saved_text.contains("shot_01.png"));
-        assert!(!saved_text.contains("/home/deck"));
+        assert!(!saved_text.contains("/fixture/home"));
         assert!(!saved_text.contains("userdata"));
 
         log.record_failed(
