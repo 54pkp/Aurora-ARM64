@@ -860,7 +860,9 @@ mod tests {
         let mut s = logged_in_state(7, status);
         assert_eq!(inspect(&s, 100).availability, Availability::Unknown);
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![] });
-        assert_eq!(inspect(&s, 100).copy_counts(), None);
+        for app_id in 100..=104 {
+            assert_eq!(inspect(&s, app_id).copy_counts(), None);
+        }
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42,
             apps: (100..=104).map(|app_id| FamilyRunningApp { app_id, playing_members: vec![] }).collect(),
         });
@@ -869,13 +871,13 @@ mod tests {
         assert!(borrowed_sole.is_borrowed());
         assert!(!borrowed_sole.is_owned_by_viewer());
         assert_eq!(borrowed_sole.active_lender(), Some(8));
-        assert_eq!(borrowed_sole.copy_counts(), None);
+        assert_eq!(borrowed_sole.copy_counts(), Some((1, 1)));
         assert_eq!(borrowed_sole.conflict(), None);
 
         let owned_sole = inspect(&s, 101);
         assert!(!owned_sole.is_borrowed());
         assert!(owned_sole.is_owned_by_viewer());
-        assert_eq!(owned_sole.copy_counts(), None);
+        assert_eq!(owned_sole.copy_counts(), Some((1, 1)));
 
         let borrowed_multi = inspect(&s, 102);
         assert!(borrowed_multi.is_borrowed());
@@ -884,7 +886,7 @@ mod tests {
             borrowed_multi.ownership,
             Ownership::Borrowed { lender: None, owners: vec![8, 9], preferred_selected: false }
         );
-        assert_eq!(borrowed_multi.copy_counts(), None);
+        assert_eq!(borrowed_multi.copy_counts(), Some((2, 2)));
 
         let borrowed_pref = inspect(&s, 103);
         assert!(borrowed_pref.is_borrowed());
@@ -1363,9 +1365,17 @@ mod tests {
             assert_eq!(st.copy_counts(), None);
             assert_eq!(inspect(&s, 601).copy_counts(), Some((1, 1)));
         }
-        // An identical repeat is one member, not two occupied copies.
+        // A duplicate member row, even with an identical owner, must not
+        // manufacture free or occupied-copy evidence. A fresh exact report
+        // containing one member restores the genuine occupied copy only.
         s.apply(&report(vec![FamilyRunningApp { app_id: 600, playing_members: vec![
             FamilyPlayingMember { member: 9, owner: 8 },
+            FamilyPlayingMember { member: 9, owner: 8 },
+        ] }]));
+        assert_eq!(inspect(&s, 600).availability, Availability::Unknown);
+        assert_eq!(inspect(&s, 600).copy_counts(), None);
+        assert_eq!(inspect(&s, 601).copy_counts(), Some((1, 1)));
+        s.apply(&report(vec![FamilyRunningApp { app_id: 600, playing_members: vec![
             FamilyPlayingMember { member: 9, owner: 8 },
         ] }]));
         assert_eq!(inspect(&s, 600).copy_counts(), Some((0, 1)));

@@ -2703,6 +2703,12 @@ mod family_tests {
             state.apply(&login(20));
             state.apply(&Event::Link(crate::Link::Online));
             state.apply(&roster);
+            state.apply(&running);
+            assert!(state.family_running.is_none());
+            state.apply(&Event::InventoryAccess { owner: 30, key: std::sync::Arc::new(()) });
+            state.apply(&running);
+            assert!(state.family_running.is_none());
+            state.apply(&Event::InventoryAccess { owner: 20, key: std::sync::Arc::new(()) });
             state.apply(&Event::FamilyAction(Err("fixture".into())));
             state.apply(&running);
             assert_eq!(state.family_running.as_ref().map(|r| r.family_id), Some(5));
@@ -3509,12 +3515,18 @@ mod group_tests {
         s.apply(&running); // No signed family catalogue, not a valid observation.
         assert!(s.family_running.is_none());
         s.apply(&roster);
+        s.apply(&running); // Catalogue alone is not a connection credential.
+        assert!(s.family_running.is_none());
+        s.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
         s.apply(&running);
         assert_eq!(s.family_running.as_ref().map(|r| r.family_id), Some(11));
         s.apply(&login);
         s.apply(&running);
         assert!(s.family_running.is_none());
         s.apply(&roster);
+        s.apply(&running);
+        assert!(s.family_running.is_none()); // Same login still needs a fresh credential.
+        s.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
         s.apply(&running);
         assert!(s.family_running.is_some());
         s.apply(&Event::Link(crate::Link::Offline));
@@ -3524,6 +3536,9 @@ mod group_tests {
         s.apply(&running);
         assert!(s.family_running.is_none());
         s.apply(&roster);
+        s.apply(&running);
+        assert!(s.family_running.is_none());
+        s.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
         s.apply(&running);
         assert!(s.family_running.is_some());
         s.apply(&Event::Family { steam_id: 7, result: Err("timeout".into()) });
