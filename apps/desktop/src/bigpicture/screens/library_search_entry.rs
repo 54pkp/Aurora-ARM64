@@ -298,15 +298,50 @@ fn settle_switched_tab_focus(bp: &mut BigPicture, next: SearchTab, by_shoulder: 
     }
 }
 
-fn friend_focus_id(steam_id: SteamId) -> Id {
-    Id::unique(("bp-search-friend-row", steam_id))
-}
-
 fn focus_id(anchor: FocusAnchor) -> Id {
     match anchor {
         FocusAnchor::Row(key) => Id::unique(("bp-search-row", key)),
+        FocusAnchor::Friend { key, .. } => Id::unique(("bp-search-friend-row", key)),
         FocusAnchor::Retry(key) => Id::unique(("bp-search-store-retry", key)),
         FocusAnchor::StoreMore(key) => Id::unique(("bp-search-store-more", key)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FriendGridUpdate {
+    Unchanged,
+    Reveal,
+    Replaced,
+}
+
+/// Do not take focus back after the user has moved it. When the selected
+/// friend disappears, the nearest current friend is a focus-only fallback.
+fn reconcile_friend_grid(
+    bp: &mut BigPicture, visit: &Visit, cards: &[UnifiedCard<'_>],
+) -> FriendGridUpdate {
+    let Some(prior @ FocusAnchor::Friend { key: prior_key, slot }) = visit.focus_anchor()
+    else { return FriendGridUpdate::Unchanged };
+    if bp.focus.current != Some(focus_id(prior))
+        || matches!(cards.get(slot), Some(UnifiedCard::Friend(friend)) if friend.steam_id == prior_key.steam_id)
+    {
+        return FriendGridUpdate::Unchanged;
+    }
+    let rows = cards.iter().enumerate().filter_map(|(slot, item)| match item {
+        UnifiedCard::Friend(friend) => Some((slot, friend.steam_id)),
+        _ => None,
+    });
+    match visit.restore_friend_focus(prior, rows, SEARCH_GRID_COLUMNS) {
+        Some(next @ FocusAnchor::Friend { key, .. }) if key != prior_key => {
+            let _ = bp.focus.take_press();
+            bp.focus.redirect_direction(focus_id(next));
+            FriendGridUpdate::Replaced
+        }
+        Some(next) if next != prior => {
+            // The host reveals the registered Page rect in the new ordering.
+            bp.focus.moved = true;
+            FriendGridUpdate::Reveal
+        }
+        _ => FriendGridUpdate::Unchanged,
     }
 }
 
@@ -720,8 +755,15 @@ impl Entry {
                 tab_focus_id(ext.tab)
             });
             bp.focus.moved = true;
-        } else if return_from_result && bp.focus.current.is_some() {
+        } else if return_from_result {
             bp.search_osk_open = false;
+            if bp.focus.current.is_none()
+                && let Some(anchor @ FocusAnchor::Friend { .. }) = visit.focus_anchor()
+            {
+                // The current grid will revalidate this semantic ID, even
+                // when the page stack had no pointer focus to restore.
+                bp.focus.current = Some(focus_id(anchor));
+            }
             // Focus::begin_frame runs after arrive and clears moved. Reveal
             // the surviving semantic row in its *current* shelf ordering.
             if visit
@@ -904,7 +946,7 @@ impl Entry {
         let browse = browse && !switched && !block_pointer;
         let activate = browse && self.accepts_inputs();
         let previous_anchor = self.visit.focus_anchor();
-        let mut focus_candidates: [Option<FocusAnchor>; 2] = [None, None];
+        let mut focus_candidates: [Option<FocusAnchor>; 3] = [None, None, None];
         let mut counts_changed = false;
         let mut y = origin_y + 104.0 * s;
 
@@ -1089,11 +1131,24 @@ impl Entry {
 
             append_store_more(&mut cards, self.ext.tab, &self.visit);
 
+            let friend_update = if browse {
+                reconcile_friend_grid(bp, &self.visit, &cards)
+            } else {
+                FriendGridUpdate::Unchanged
+            };
+            if friend_update != FriendGridUpdate::Unchanged {
+                ui.ctx().request_repaint();
+            }
+
+            // Snapshot the directional input owner before in-loop pointer
+            // hover can change focus. A simultaneous hover must not reroute Y.
+            let friend_y_owner = bp.focus.current;
+
             // 5. Paint continuous 7-column `172×80.5` horizontal card grid.
             if !cards.is_empty() {
                 let grid = re5_grid_layout(left, y, cards.len(), s);
                 let clip = ui.clip_rect();
-                for (item, card) in cards.iter().zip(grid.cards.iter()) {
+                for (slot, (item, card)) in cards.iter().zip(grid.cards.iter()).enumerate() {
                     match *item {
                         UnifiedCard::Library { id, title, source } => {
                             let identity = self.visit.key(source, id);
@@ -1152,10 +1207,15 @@ impl Entry {
                             }
                         }
                         UnifiedCard::Friend(fr) => {
-                            let fid = friend_focus_id(fr.steam_id);
+                            let Some(key) = self.visit.friend_key(fr.steam_id) else { continue };
+                            let anchor = FocusAnchor::Friend { key, slot };
+                            let fid = focus_id(anchor);
                             let hit = shelf_hit(browse, || {
                                 bp.focus.item(ui, fid, card.container, clip, Place::Page)
                             });
+                            if browse && bp.focus.current == Some(fid) {
+                                focus_candidates[2] = Some(anchor);
+                            }
                             if hit.focused {
                                 bp.focus.hide_ring();
                             }
@@ -1202,13 +1262,22 @@ impl Entry {
                                     s,
                                 );
                             }
-                            if activate && hit.activated {
-                                bp.open(Page::Friend(fr.steam_id), f.now);
-                                self.save(ui);
-                                return grid.bottom - top + 24.0 * s;
-                            }
-                            if activate && hit.focused && f.y {
-                                bp.open(Page::Chat(ChatTarget::Friend(fr.steam_id)), f.now);
+                            let chat = f.y && friend_y_owner == Some(fid);
+                            if activate && friend_update != FriendGridUpdate::Replaced
+                                && ui.ctx().current_pass_index() == 0
+                                && (hit.activated || (hit.focused && chat))
+                                && self.friend_allowed(bp, f, key, epoch, &hit,
+                                    card.container.intersect(clip).is_positive())
+                            {
+                                // Both pointer and controller opens store the
+                                // same scoped source before the stack saves it.
+                                self.visit.remember_focus(anchor);
+                                let page = if hit.activated {
+                                    Page::Friend(key.steam_id)
+                                } else {
+                                    Page::Chat(ChatTarget::Friend(key.steam_id))
+                                };
+                                bp.open(page, f.now);
                                 self.save(ui);
                                 return grid.bottom - top + 24.0 * s;
                             }
@@ -1472,6 +1541,16 @@ impl Entry {
         });
     }
 
+    fn friend_allowed(
+        &self, bp: &BigPicture, f: &Frame, key: projection::FriendKey, epoch: u64,
+        hit: &crate::bigpicture::focus::Hit, visible: bool,
+    ) -> bool {
+        visible && hit.focused && bp.page() == Page::Search
+            && !bp.search_osk_open && bp.query_changed.to_bits() == epoch
+            && self.visit.friend_current(key, &owner(bp, f), bp.query.trim(), epoch)
+            && f.app.state.friends.get(&key.steam_id) == Some(&model::Relationship::Friend)
+    }
+
     fn allowed(&self, bp: &BigPicture, f: &Frame, key: projection::RowKey, epoch: u64) -> bool {
         bp.page() == Page::Search
             && !bp.search_osk_open
@@ -1523,10 +1602,13 @@ fn re5_paint_pill(p: &egui::Painter, rect: Rect, label: &str, count: &str, activ
     paint::line(p, pos2(x + lw + gap, rect.center().y), Align2::LEFT_CENTER, count, font, RE5_STATUS_INK, cw + 2.0);
 }
 
+const SEARCH_GRID_COLUMNS: usize = 7;
+
 fn re5_grid_layout(left: f32, top: f32, count: usize, s: f32) -> ssv::SearchGridLayout {
-    const X: [f32; 7] = [0.0, 184.0, 368.5, 552.5, 737.0, 921.0, 1105.5];
+    const X: [f32; SEARCH_GRID_COLUMNS] = [0.0, 184.0, 368.5, 552.5, 737.0, 921.0, 1105.5];
     let cards: Vec<_> = (0..count).map(|i| {
-        let pos = pos2(left + X[i % 7] * s, top + (i / 7) as f32 * 140.0 * s);
+        let pos = pos2(left + X[i % SEARCH_GRID_COLUMNS] * s,
+            top + (i / SEARCH_GRID_COLUMNS) as f32 * 140.0 * s);
         let art_rect = Rect::from_min_size(pos, vec2(172.0 * s, 80.5 * s));
         let caption_rect = Rect::from_min_size(pos + vec2(0.0, 86.5 * s), vec2(172.0 * s, 22.0 * s));
         ssv::SearchCardLayout { container: art_rect.union(caption_rect), art_rect, caption_rect }
@@ -1832,6 +1914,128 @@ mod tests {
         assert!(!is_tool_app_parts(Some("game"), "Portal 2"));
         assert!(!is_tool_app_parts(Some("music"), "Half-Life 2 Soundtrack"));
         assert!(!is_tool_app_parts(None, "Hades"));
+    }
+
+    fn w19_friend(id: u64) -> FriendSearchHit {
+        FriendSearchHit {
+            steam_id: id, name: "Same Name".into(), status: String::new(),
+            avatar_url: String::new(), accent: Color32::GRAY,
+        }
+    }
+
+    fn w19_friend_visit(account: u64) -> (Visit, Owner) {
+        let owner = Owner {
+            account, language: "english", country: None, online: true,
+            demo: false, store_allowed: true,
+        };
+        let mut visit = Visit::default();
+        visit.sync(owner.clone(), "same", 1, 1, false);
+        (visit, owner)
+    }
+
+    #[test]
+    fn w19_friend_search_back_reveals_exact_cross_row_target_not_equal_name() {
+        let id = 0x1_0000_0123_u64;
+        let (mut visit, owner) = w19_friend_visit(42);
+        let target = w19_friend(id);
+        let namesake = w19_friend(0x2_0000_0123);
+        let prior = FocusAnchor::Friend { key: visit.friend_key(id).unwrap(), slot: 1 };
+        let target_id = focus_id(prior);
+        visit.remember_focus(prior);
+        let mut bp = BigPicture::default();
+        bp.open(Page::Search, 1.0);
+        bp.focus.current = Some(target_id);
+        bp.open(Page::Chat(ChatTarget::Friend(id)), 2.0);
+        bp.back(3.0);
+        assert!(bp.page() == Page::Search);
+        assert_eq!(bp.focus.current, Some(target_id));
+        assert_eq!(visit.sync(owner, "same", 1, 3, true), (false, true));
+
+        let mut cards = vec![UnifiedCard::Friend(&namesake)];
+        cards.extend((1..15).map(|id| UnifiedCard::Library {
+            id, title: "synthetic", source: Source::Library,
+        }));
+        cards.push(UnifiedCard::Friend(&target));
+        let grid = re5_grid_layout(0.0, 0.0, cards.len(), 1.0);
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 190.0));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            assert_eq!(reconcile_friend_grid(&mut bp, &visit, &cards), FriendGridUpdate::Reveal);
+            let rect = grid.cards[15].container;
+            let hit = bp.focus.item(ui, target_id, rect, clip, Place::Page);
+            assert!(hit.focused && !hit.activated && bp.focus.moved);
+            let (primed, _) = bp.focus.focused().unwrap();
+            assert_eq!(primed, rect);
+            let sc = bp.scroller("page");
+            sc.reveal(primed.top(), primed.bottom(), clip.height(), 20.0);
+            assert!(sc.target > 0.0);
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w19_friend_search_removed_anchor_falls_back_without_consuming_a_as_open() {
+        let (mut visit, _) = w19_friend_visit(42);
+        let old = FocusAnchor::Friend { key: visit.friend_key(70).unwrap(), slot: 7 };
+        let near = w19_friend(80);
+        let far = w19_friend(90);
+        visit.remember_focus(old);
+        let mut cards = vec![UnifiedCard::Friend(&far)];
+        cards.extend((1..8).map(|id| UnifiedCard::Library {
+            id, title: "synthetic", source: Source::Library,
+        }));
+        cards.push(UnifiedCard::Friend(&near));
+        let target = FocusAnchor::Friend { key: visit.friend_key(near.steam_id).unwrap(), slot: 8 };
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| {
+            bp.focus.current = Some(focus_id(old));
+            bp.focus.begin(ui, None, true);
+            assert_eq!(reconcile_friend_grid(&mut bp, &visit, &cards), FriendGridUpdate::Replaced);
+            assert_eq!(bp.focus.current, Some(focus_id(target)));
+            let rect = Rect::from_min_size(ui.min_rect().min, vec2(20.0, 20.0));
+            assert!(!bp.focus.item(ui, focus_id(target), rect, rect, Place::Page).activated);
+            bp.focus.current = Some(tab_focus_id(SearchTab::Friends));
+            assert_eq!(reconcile_friend_grid(&mut bp, &visit, &cards), FriendGridUpdate::Unchanged);
+            assert_eq!(bp.focus.current, Some(tab_focus_id(SearchTab::Friends)));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w19_friend_search_pointer_release_from_previous_owner_cannot_open_same_id() {
+        let (mut visit, owner) = w19_friend_visit(42);
+        let id = 0x1_0000_0123;
+        let prior = FocusAnchor::Friend { key: visit.friend_key(id).unwrap(), slot: 7 };
+        let initial = focus_id(prior);
+        let switched = Owner { account: 43, ..owner };
+        let mut focus = BigPicture::default().focus;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 300.0));
+        let rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(100.0, 70.0));
+        let at = rect.center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        for (tick, events) in [vec![], vec![egui::Event::PointerMoved(at), click(true)],
+            vec![click(false)], vec![click(true)], vec![click(false)]].into_iter().enumerate()
+        {
+            if tick == 2 {
+                visit.sync(switched.clone(), "same", 1, 1, false);
+            }
+            let anchor = FocusAnchor::Friend { key: visit.friend_key(id).unwrap(), slot: 7 };
+            assert_eq!(focus_id(anchor) == initial, tick < 2);
+            let input = egui::RawInput {
+                events, screen_rect: Some(screen), time: Some(1.0 + tick as f64 * 0.025),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                focus.begin(ui, None, false);
+                let hit = focus.item(ui, focus_id(anchor), rect, rect, Place::Page);
+                assert_eq!(hit.activated, tick == 4,
+                    "only a new scoped press/release may activate the current contact");
+            }).textures_delta.clear();
+        }
     }
 
     #[test]
