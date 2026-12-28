@@ -1174,36 +1174,13 @@ mod tests {
 }
 
 
-/// Local-only collections. These never enter the Steam three-way merge.
-/// The private envelope deliberately cannot be passed to save() or diff().
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub mod local {
-    use super::{AppId, Entry};
-    use std::collections::{BTreeMap, BTreeSet};
+/// Pure collection member identity shared with managed desktop tests.
+/// This exposes no local shelf persistence, account storage or mutation APIs.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "windows", debug_assertions, feature = "windows-test-profile")))]
+pub mod member_identity {
+    use super::AppId;
     use serde::{Deserialize, Serialize};
-    use std::io;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static REVISION: AtomicU64 = AtomicU64::new(1);
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct Shelf {
-        owner: u64,
-        groups: Vec<Entry>,
-        // Old snapshots used the original slot as the key. Assign it once on load.
-        #[serde(default)]
-        ids: Vec<u64>,
-        #[serde(default)]
-        generation: u64,
-        /// Optional backward-compatible local-only rule registry, keyed by
-        /// stable Shelf ID (not display name, ordinal or Steam collection key).
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        title_rules: BTreeMap<u64, TitleRule>,
-        // Atomic alongside stable group ID, name, generation and rule. The
-        // numeric Entry.games projection contains native-only compatibility IDs.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        typed_members: BTreeMap<u64, BTreeSet<Member>>,
-    }
 
     /// Aurora-only resolved identity. A shortcut ID is not a Steam AppID;
     /// its source namespace and stable entity are part of equality.
@@ -1248,6 +1225,39 @@ pub mod local {
                 _ => Some(self.clone()),
             }
         }
+    }
+}
+
+/// Local-only collections. These never enter the Steam three-way merge.
+/// The private envelope deliberately cannot be passed to save() or diff().
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub mod local {
+    use super::{AppId, Entry};
+    pub use super::member_identity::{Member, ShortcutSource};
+    use std::collections::{BTreeMap, BTreeSet};
+    use serde::{Deserialize, Serialize};
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static REVISION: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Shelf {
+        owner: u64,
+        groups: Vec<Entry>,
+        // Old snapshots used the original slot as the key. Assign it once on load.
+        #[serde(default)]
+        ids: Vec<u64>,
+        #[serde(default)]
+        generation: u64,
+        /// Optional backward-compatible local-only rule registry, keyed by
+        /// stable Shelf ID (not display name, ordinal or Steam collection key).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        title_rules: BTreeMap<u64, TitleRule>,
+        // Atomic alongside stable group ID, name, generation and rule. The
+        // numeric Entry.games projection contains native-only compatibility IDs.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        typed_members: BTreeMap<u64, BTreeSet<Member>>,
     }
 
     fn native_projection(members: &BTreeSet<Member>) -> BTreeSet<AppId> {

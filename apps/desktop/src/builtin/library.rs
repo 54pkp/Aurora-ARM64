@@ -1079,7 +1079,7 @@ fn w127_shortcut_exit_receipt_only_for_confirmed_last_matching_serial() {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CollectionShortcutRow {
-    pub(crate) member: client::collections::local::Member,
+    pub(crate) member: client::collections::member_identity::Member,
     pub(crate) key: egui::Id,
     pub(crate) title: String,
 }
@@ -5985,7 +5985,7 @@ impl Library {
     /// metadata view and never a source of Steam/cloud AppIDs.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn collection_shortcut_members(&self, owner: SteamId) -> Vec<CollectionShortcutRow> {
-        use client::collections::local::{Member, ShortcutSource};
+        use client::collections::member_identity::{Member, ShortcutSource};
         if owner == 0 || self.account != Some(owner) { return Vec::new(); }
         let users = self.custom.iter().filter_map(|game| {
             let app_id = game.steam_app_id?;
@@ -11711,7 +11711,7 @@ mod themed_library_tests {
 
     #[test]
     fn w29_collection_shortcut_identity_keeps_owner_source_and_import_generation() {
-        use client::collections::local::{Member, ShortcutSource};
+        use client::collections::member_identity::{Member, ShortcutSource};
         let mut lib = Library::default();
         lib.account = Some(41);
         let input = local::shortcuts::Shortcut { app_id: 0x8000_0011, name: "Same".into(),

@@ -2217,6 +2217,15 @@ impl BtForgetConfirm {
     }
 }
 
+// Only Linux has the native Bluetooth writer. The confirmation frontend
+// and its pure state tests are shared, but no writer must mean no admission.
+fn bt_forget_writer_available() -> bool {
+    #[cfg(target_os = "linux")]
+    { BT_JOB.try_lock().is_ok() }
+    #[cfg(not(target_os = "linux"))]
+    { false }
+}
+
 fn bt_forget_scope_open(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
     matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH
         && bp.settings.bluetooth_overview_parent.is_none() && !bp.osk_open()
@@ -2224,7 +2233,7 @@ fn bt_forget_scope_open(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool
         && ctx.viewport_id() == egui::ViewportId::ROOT
         && bp.settings.bt_rx.is_none() && bp.settings.bt_scan.is_none()
         && !bp.settings.bt_pair_session.as_ref().is_some_and(|s| s.active())
-        && BT_JOB.try_lock().is_ok()
+        && bt_forget_writer_available()
 }
 
 fn bt_forget_refresh_origin() -> Id { Id::unique(("bp-set-row", BLUETOOTH, "bt-refresh")) }
@@ -2324,6 +2333,13 @@ fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool
 #[cfg(test)]
 mod w25_bt_forget_tests {
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn w33_bt_forget_without_native_writer_cannot_open() {
+        assert!(!bt_forget_writer_available());
+    }
+
     fn fixture() -> BluetoothProbeSnapshot {
         BluetoothProbeSnapshot { available: true,
             adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },

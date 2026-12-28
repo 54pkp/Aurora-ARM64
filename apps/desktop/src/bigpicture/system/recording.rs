@@ -1309,7 +1309,6 @@ fn unavailable_reason() -> &'static str {
     i18n::t!("Recording backend unavailable on this device")
 }
 
-#[cfg(target_os = "linux")]
 fn capture_exited_reason() -> &'static str {
     i18n::t!("Recording process exited unexpectedly")
 }

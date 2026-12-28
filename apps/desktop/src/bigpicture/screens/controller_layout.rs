@@ -2,7 +2,7 @@
 mod gap10_press;
 #[path = "gap11_r5.rs"]
 mod gap11;
-use super::{BigPicture, Frame, Page, heading, paint};
+use super::{BigPicture, Frame, Page, heading, paint, template_mode_label};
 use crate::odin_resume::{Input, InputStamp};
 use std::path::{Path, PathBuf};
 use crate::bigpicture::{
@@ -1129,33 +1129,6 @@ fn build_action_layer_engine(layout: &GameControllerLayout) -> ActionLayerEngine
         let _ = engine.push_layer("NintendoABXY");
     }
     engine
-}
-
-pub(super) fn template_mode_label(mode: templates::BindingMode) -> &'static str {
-    use templates::BindingMode;
-    match mode {
-        BindingMode::JoystickMove => t!("Movement"),
-        BindingMode::JoystickCamera => t!("Camera"),
-        BindingMode::AsMouse => t!("Mouse"),
-        BindingMode::DirectionalPad => t!("D-Pad"),
-        BindingMode::WasdKeys => "WASD",
-        BindingMode::ArrowKeys => t!("Arrow keys"),
-        BindingMode::StandardFaceButtons => t!("Xbox (ABXY)"),
-        BindingMode::NintendoSwappedFaceButtons => t!("Nintendo (BAYX)"),
-        BindingMode::KeyboardActions => t!("Keyboard"),
-        BindingMode::BrowserShortcuts => t!("Browser shortcuts"),
-        BindingMode::BrowserNavigation => t!("Browser navigation"),
-        BindingMode::MouseClicks => t!("Mouse buttons"),
-        BindingMode::ScrollWheel => t!("Scroll wheel"),
-        BindingMode::AnalogTriggers => t!("Triggers"),
-        BindingMode::ShoulderButtons => t!("Bumpers"),
-        BindingMode::GripModifiers => t!("Grip modifiers"),
-        BindingMode::GyroAsMouse => t!("Gyro as mouse"),
-        BindingMode::GyroAsJoystick => t!("Gyro as joystick"),
-        BindingMode::SystemMenu => t!("System menu"),
-        BindingMode::GameNativeDefault => t!("Game actions"),
-        BindingMode::Disabled => t!("Disabled"),
-    }
 }
 
 fn action_layers_summary(layout: &GameControllerLayout) -> String {

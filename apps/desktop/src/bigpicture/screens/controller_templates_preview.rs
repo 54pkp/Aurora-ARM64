@@ -280,7 +280,7 @@ fn click_action_label(action: &str) -> &str {
 }
 fn binding_detail(binding: &InputBinding) -> String {
     let mut fields = vec![source_label(binding.source).to_owned(),
-        super::controller_layout::template_mode_label(binding.mode).to_owned()];
+        super::template_mode_label(binding.mode).to_owned()];
     if let Some(action) = binding.click_action.as_deref().filter(|action| !action.trim().is_empty()) {
         fields.push(t!("Click action: {action}", action = click_action_label(action)));
     }
@@ -444,8 +444,9 @@ mod tests {
         assert_eq!((click.as_deref(),percent),(Some("right_stick_click"),Some(100)));
         assert!(line.contains(t!("Right Stick Click")) && line.contains("100"));
         let simple=InputBinding::simple(InputSource::Dpad,BindingMode::DirectionalPad);
+        assert_eq!(super::super::template_mode_label(BindingMode::DirectionalPad), t!("D-Pad"));
         assert_eq!(binding_detail(&simple),format!("{} · {}",source_label(InputSource::Dpad),
-            super::super::controller_layout::template_mode_label(BindingMode::DirectionalPad)));
+            super::super::template_mode_label(BindingMode::DirectionalPad)));
     }
 
     #[test]

@@ -24,6 +24,36 @@ pub(super) mod controller_layout;
 pub(super) mod controller_view;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) mod controller_templates_preview;
+// The editor is ARM-only, but its built-in preview and pure tests share this
+// exhaustive label mapping on every platform that builds the preview.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn template_mode_label(mode: client::pads::templates::BindingMode) -> &'static str {
+    use client::pads::templates::BindingMode;
+    match mode {
+        BindingMode::JoystickMove => t!("Movement"),
+        BindingMode::JoystickCamera => t!("Camera"),
+        BindingMode::AsMouse => t!("Mouse"),
+        BindingMode::DirectionalPad => t!("D-Pad"),
+        BindingMode::WasdKeys => "WASD",
+        BindingMode::ArrowKeys => t!("Arrow keys"),
+        BindingMode::StandardFaceButtons => t!("Xbox (ABXY)"),
+        BindingMode::NintendoSwappedFaceButtons => t!("Nintendo (BAYX)"),
+        BindingMode::KeyboardActions => t!("Keyboard"),
+        BindingMode::BrowserShortcuts => t!("Browser shortcuts"),
+        BindingMode::BrowserNavigation => t!("Browser navigation"),
+        BindingMode::MouseClicks => t!("Mouse buttons"),
+        BindingMode::ScrollWheel => t!("Scroll wheel"),
+        BindingMode::AnalogTriggers => t!("Triggers"),
+        BindingMode::ShoulderButtons => t!("Bumpers"),
+        BindingMode::GripModifiers => t!("Grip modifiers"),
+        BindingMode::GyroAsMouse => t!("Gyro as mouse"),
+        BindingMode::GyroAsJoystick => t!("Gyro as joystick"),
+        BindingMode::SystemMenu => t!("System menu"),
+        BindingMode::GameNativeDefault => t!("Game actions"),
+        BindingMode::Disabled => t!("Disabled"),
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) mod media;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
