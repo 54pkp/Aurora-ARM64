@@ -1,12 +1,104 @@
 //! Snapshot a move at selection time. Never substitute another mount while waiting.
-use local::manage::MoveStep;
+use local::manage::{MovePhase, MoveStep, Progress};
 use local::odin_storage::{self, GameTarget, LibraryId, StorageError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
     from: LibraryId,
     to: LibraryId,
+}
+
+/// Accepted, in-memory Move identity; never reuse an AppID as a command ticket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveTicket {
+    owner: model::SteamId,
+    login_epoch: u64,
+    app: model::AppId,
+    job: u64,
+    selection: Selection,
+    source: MoveSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MoveSource {
+    app: model::AppId,
+    library: PathBuf,
+    folder: PathBuf,
+    updated: Option<u64>,
+    bytes: u64,
+    state: model::InstallState,
+}
+
+impl MoveSource {
+    fn from_game(g: &model::InstalledGame) -> Self {
+        Self {
+            app: g.app_id,
+            library: g.library.clone(),
+            folder: g.install_dir.clone(),
+            updated: g.last_updated,
+            bytes: g.size_on_disk,
+            state: g.state,
+        }
+    }
+}
+
+impl MoveTicket {
+    pub fn new(
+        owner: model::SteamId,
+        login_epoch: u64,
+        app: model::AppId,
+        job: u64,
+        selection: Selection,
+        source: &model::InstalledGame,
+    ) -> Self {
+        Self { owner, login_epoch, app, job, selection, source: MoveSource::from_game(source) }
+    }
+
+    pub fn owner(&self) -> model::SteamId { self.owner }
+    pub fn login_epoch(&self) -> u64 { self.login_epoch }
+    pub fn app(&self) -> model::AppId { self.app }
+    pub fn job(&self) -> u64 { self.job }
+    pub fn selection(&self) -> &Selection { &self.selection }
+    pub fn source_path(&self) -> &Path { &self.source.folder }
+    pub fn source_library(&self) -> &Path { &self.source.library }
+
+    pub fn matches_session(&self, owner: model::SteamId, login_epoch: u64) -> bool {
+        self.owner != 0 && self.login_epoch != 0 && self.job != 0 && self.app != 0
+            && self.source.app == self.app
+            && self.owner == owner && self.login_epoch == login_epoch
+    }
+
+    pub fn matches_source(&self, source: &model::InstalledGame) -> bool {
+        self.app == source.app_id && self.source == MoveSource::from_game(source)
+    }
+
+    /// Snapshot check for UI and actor only. The worker must retain both original
+    /// volume locks and perform live mount checks before publishing or retiring files.
+    pub fn mounts_current(&self) -> bool {
+        self.source.library == self.selection.from.root()
+            && self.selection.matches_discovery(odin_storage::scanned_library)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveSnapshot {
+    pub ticket: MoveTicket,
+    pub phase: MovePhase,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl MoveSnapshot {
+    pub fn read(ticket: MoveTicket, progress: &Progress) -> Self {
+        use std::sync::atomic::Ordering;
+        Self {
+            ticket,
+            done_bytes: progress.done_bytes.load(Ordering::Relaxed),
+            total_bytes: progress.total_bytes.load(Ordering::Relaxed),
+            phase: progress.move_phase(),
+        }
+    }
 }
 
 fn distinct(from: &Path, to: &Path) -> Result<(), StorageError> {
@@ -40,6 +132,21 @@ impl Selection {
 
     pub fn destination(&self) -> &Path {
         self.to.canonical_root()
+    }
+
+    pub fn destination_requested(&self) -> &Path {
+        self.to.root()
+    }
+
+    fn matches_discovery(
+        &self,
+        lookup: impl Fn(&Path) -> Result<LibraryId, StorageError>,
+    ) -> bool {
+        [&self.from, &self.to].into_iter().all(|selected| {
+            lookup(selected.root()).is_ok_and(|current| {
+                selected.check(selected.root(), &current).is_ok()
+            })
+        })
     }
 
     pub fn available(&self, game: &model::InstalledGame, dest: &Path) -> Result<u64, StorageError> {
@@ -265,4 +372,60 @@ fn overlapping_and_invalid_move_targets_are_rejected() {
         distinct(Path::new("/mnt/internal/Steam"), Path::new("/mnt/sd/Steam")),
         Ok(())
     );
+}
+
+#[cfg(test)]
+mod move_stop_ticket_tests {
+    use super::*;
+
+    fn volume(root: &str, mount: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": root, "canonical": root, "boot": "fixture-boot",
+            "mount": mount, "unique_mount": mount, "mount_point": "/fixture",
+            "device": mount, "root_inode": 1, "apps_inode": 2, "apps_device": mount
+        })).unwrap()
+    }
+
+    #[test]
+    fn same_path_remount_on_either_side_or_unknown_volume_rejects_stop() {
+        let from = "/fixture/source";
+        let to = "/fixture/target";
+        let selection = Selection::selected(volume(from, 10), volume(to, 20)).unwrap();
+        let observed = |path: &Path, a, b| {
+            if path == Path::new(from) { Ok(volume(from, a)) }
+            else if path == Path::new(to) { Ok(volume(to, b)) }
+            else { Err(StorageError::Unavailable) }
+        };
+        assert!(selection.matches_discovery(|p| observed(p, 10, 20)));
+        assert!(!selection.matches_discovery(|p| observed(p, 11, 20)));
+        assert!(!selection.matches_discovery(|p| observed(p, 10, 21)));
+        assert!(!selection.matches_discovery(|_| Err(StorageError::Unavailable)));
+    }
+
+    #[test]
+    fn replacement_job_relogin_and_changed_source_are_not_the_reviewed_ticket() {
+        let from = "/fixture/source";
+        let to = "/fixture/target";
+        let mut source = model::InstalledGame {
+            app_id: 42,
+            name: "Fixture".into(),
+            install_dir: "/fixture/source/steamapps/common/fixture".into(),
+            library: from.into(),
+            size_on_disk: 32,
+            last_updated: Some(1),
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let selection = Selection::selected(volume(from, 10), volume(to, 20)).unwrap();
+        let ticket = MoveTicket::new(10, 3, 42, 9, selection.clone(), &source);
+        assert!(ticket.matches_session(10, 3));
+        assert!(!ticket.matches_session(10, 4));
+        assert!(!ticket.matches_session(11, 3));
+        assert!(ticket.matches_source(&source));
+        assert_ne!(MoveTicket::new(10, 3, 42, 10, selection, &source), ticket);
+        source.last_updated = Some(2);
+        assert!(!ticket.matches_source(&source));
+    }
 }

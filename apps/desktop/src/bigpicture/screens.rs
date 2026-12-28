@@ -37,7 +37,7 @@ use crate::builtin::{is_soundtrack_app, music_copy};
 #[cfg(test)]
 use crate::builtin::is_soundtrack_entry;
 use crate::builtin::library::{Library, MainAction};
-use crate::builtin::store::Store;
+use crate::builtin::store::{Store, StoreShot, StoreShotFeed, StoreShotKey, StoreShotScope};
 use crate::builtin::inventory::{Inventory, InventoryTab, StripSale, StripSaleKind, inventory_tabs};
 use client::Command;
 use egui::{Align2, Color32, Id, Rect, Ui, Vec2, pos2, vec2};
@@ -3666,7 +3666,8 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
     let visible = !f.app.demo && super::identity::viewer(&f.app.state).is_some();
     let (favorites, hidden, collections, collection_rev, imported) =
         with_library(f.app, f.actions, |lib, ctx| (lib.favorites_set(), lib.hidden_set(),
-            lib.bp_account_collection_rows(ctx.state), lib.collections_rev(),
+            if visible { lib.bp_account_collection_rows(ctx.state) } else { Vec::new() },
+            lib.collections_rev(),
             if visible { lib.bp_shortcut_count_for(owner) } else { None })).unwrap_or_default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let dynamic = if !f.app.demo && owner != 0 {
@@ -3920,6 +3921,55 @@ fn library_filter_scope(bp:&BigPicture,f:&Frame)->Option<super::steam_ui::librar
     Some(super::steam_ui::library::FilterScope{owner,visit:bp.page_since.to_bits(),epoch:bp.page_focus_epoch})
 }
 
+// The provider admits only the active account's authorized static rows.
+// Empty membership is valid: the owner's source key, not a member, owns the drill-in.
+fn insert_authorized_static_collections(
+    index: &mut super::steam_ui::library::CollectionIndex,
+    owner: model::SteamId,
+    rows: Vec<(String, String, std::collections::BTreeSet<AppId>, bool)>,
+    hidden: &std::collections::BTreeSet<AppId>,
+) {
+    use super::steam_ui::library::CollectionKey;
+    if owner == 0 { return; }
+    for (id, name, mut members, confirmed) in rows {
+        if id.trim().is_empty() { continue; }
+        members.retain(|app| !hidden.contains(app));
+        let key = if confirmed {
+            CollectionKey::AccountStatic { owner, id }
+        } else {
+            CollectionKey::LocalStaticSnapshot { owner, id }
+        };
+        index.insert(key, name, members, false);
+    }
+}
+
+#[test]
+fn authorized_static_empty_cards_keep_exact_source_and_obey_filter() {
+    use super::steam_ui::library::{CollectionIndex, CollectionKey};
+    let key = CollectionKey::AccountStatic { owner: 41, id: "uc-1".into() };
+    let local = CollectionKey::LocalStaticSnapshot { owner: 41, id: "1".into() };
+    let selected = Some((key.clone(), "Before removal".into()));
+    let mut current = CollectionIndex::default();
+    insert_authorized_static_collections(
+        &mut current,
+        41,
+        vec![
+            ("uc-1".into(), "Same name".into(), Default::default(), true),
+            ("1".into(), "Same name".into(), [42].into_iter().collect(), false),
+        ],
+        &[42].into_iter().collect(),
+    );
+    assert_eq!(current.cards.len(), 2);
+    assert!(current.members[&key].is_empty());
+    assert!(current.members[&local].is_empty());
+    assert_eq!(current.resolve(selected.as_ref(), 41), Some((key, "Same name".into())));
+    assert!(current.resolve(selected.as_ref(), 42).is_none());
+    project_collection_cards(&mut current.cards, &current.members, &[42].into_iter().collect());
+    assert!(current.cards.is_empty());
+    let removed = CollectionIndex::default();
+    assert!(removed.resolve(selected.as_ref(), 41).is_none());
+}
+
 fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
     -> super::steam_ui::library::LibraryModel {
     use super::steam_ui::library::{
@@ -3935,13 +3985,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
         discovered, shortcut_rows, shortcut_stops, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
         collection_rev: _ } = sources;
     let mut collection_index = CollectionIndex::default();
-    for (id, name, members, confirmed) in steam_collections {
-        if members.is_empty() { continue; }
-        let filtered = members.into_iter().filter(|id| !hidden.contains(id)).collect();
-        let key = if confirmed { CollectionKey::AccountStatic { owner, id } }
-                  else { CollectionKey::LocalStaticSnapshot { owner, id } };
-        collection_index.insert(key, name, filtered, false);
-    }
+    insert_authorized_static_collections(&mut collection_index, owner, steam_collections, &hidden);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo && owner != 0 {
         let mut local_sets: Vec<(String, BTreeSet<AppId>)> = Vec::new();
@@ -4403,7 +4447,9 @@ pub(crate) fn apply_library_action(
             bp.open(Page::Game(id), f.now);
         }
         LibraryAction::OpenCollection(key, name) => {
-            if key.owner() != owner { return; }
+            if key.owner() != owner || super::identity::viewer(&f.app.state) != Some(owner) {
+                return;
+            }
             remember_collection_return(bp, ui.ctx(), &key);
             bp.steam_library_collection = Some((key, name));
             let sc = bp.scroller("page");
@@ -6015,9 +6061,9 @@ fn dispatch_game_detail_action(
                 bp.open(Page::Support(f.app.state.steam_id, Some(id)), f.now);
             }
         }
-        GameDetailAction::OpenStoreShot(index) => {
-            if !soundtrack && !f.app.demo && id != 0 && index < shot_count(f.app, f.actions, id) {
-                bp.open(Page::Shots(id, index), f.now);
+        GameDetailAction::OpenStoreShot(shot) => {
+            if !soundtrack {
+                open_store_shot(bp, f, id, shot);
             }
         }
         GameDetailAction::OpenMedia => {
@@ -10072,35 +10118,34 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
 
     // Screenshots.
-    if let Some(d) = &details {
-        if !d.screenshots.is_empty() {
-            heading(ui, f, &mut y, t!("Screenshots"));
-            let shots = d.screenshots.clone();
-            let tiles = shelf(bp, ui, f, &mut y, "shots", shots.len(), vec2(480.0 * s, 270.0 * s), |i| Id::unique(("bp-shot", i)));
-            for (i, r, hit) in tiles {
-                let (k, dy) = appear_motion(ui, bp, i + 1, f.app.prefs.bigpicture_instant_menus);
-                let mut c = paint::faded(ui, r.expand(40.0 * s), k);
-                let sheen = (f.now - bp.focus.changed_at) as f32 / 0.7;
-                let shown = paint::art_tile(&mut c, &f.t, r.translate(vec2(0.0, dy * s)), &[&shots[i].thumb], "", &hit, s, sheen);
-                if hit.focused {
-                    if is_steam_skin(ui.ctx()) {
-                        bp.focus.hide_ring();
-                        c.painter().rect_stroke(
-                            shown,
-                            paint::radius(2.0 * s),
-                            egui::Stroke::new((2.0 * s).max(1.5), super::steam_skin::SpPalette::FOCUS_BG),
-                            egui::StrokeKind::Inside,
-                        );
-                    } else {
-                        bp.focus.ring_around(shown, 10.0 * s);
-                    }
-                }
-                if hit.activated {
-                    bp.open(Page::Shots(id, i), f.now);
+    if let StoreShotFeed::Ready(shots) = store_shot_feed(bp, f, id) {
+        heading(ui, f, &mut y, t!("Screenshots"));
+        let tiles = shelf(bp, ui, f, &mut y, "shots", shots.len(), vec2(480.0 * s, 270.0 * s),
+            |i| Id::unique(("bp-shot", id, &shots[i].key)));
+        for (i, r, hit) in tiles {
+            let (k, dy) = appear_motion(ui, bp, i + 1, f.app.prefs.bigpicture_instant_menus);
+            let mut c = paint::faded(ui, r.expand(40.0 * s), k);
+            let sheen = (f.now - bp.focus.changed_at) as f32 / 0.7;
+            let shown = paint::art_tile(&mut c, &f.t, r.translate(vec2(0.0, dy * s)), &[&shots[i].key.thumb], "", &hit, s, sheen);
+            if hit.focused {
+                if is_steam_skin(ui.ctx()) {
+                    bp.focus.hide_ring();
+                    c.painter().rect_stroke(
+                        shown,
+                        paint::radius(2.0 * s),
+                        egui::Stroke::new((2.0 * s).max(1.5), super::steam_skin::SpPalette::FOCUS_BG),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    bp.focus.ring_around(shown, 10.0 * s);
                 }
             }
-            y += 60.0 * s;
+            if hit.activated {
+                open_store_shot(bp, f, id, shots[i].clone());
+                break;
+            }
         }
+        y += 60.0 * s;
     }
 
     store_reviews(bp, ui, f, id, &mut y);
@@ -10814,72 +10859,209 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     y - top + 40.0 * s
 }
 
-pub fn shot_count(app: &mut SteamApp, actions: &mut Vec<Action>, id: AppId) -> usize {
-    with_store(app, actions, |st, cx| st.details_for(cx, id).map(|d| d.screenshots.len())).flatten().unwrap_or(0)
+#[derive(Debug)]
+pub(super) struct StoreShotView {
+    visit: u64,
+    app: AppId,
+    account: Option<(model::SteamId, u64)>,
+    retired: bool,
+    initial_first: bool,
+    key: Option<StoreShotKey>,
+    request: Option<StoreShotScope>,
+    input_frame: Option<u64>,
+}
+
+impl StoreShotView {
+    fn bind(&mut self, visit: u64, app: AppId, account: Option<(model::SteamId, u64)>) -> bool {
+        if self.visit != visit || self.app != app || (self.account.is_some() && self.account != account) {
+            self.retired = true;
+            self.key = None;
+            self.request = None;
+        }
+        if self.retired { return false; }
+        self.account = account;
+        true
+    }
+}
+
+fn store_shot_account(f: &Frame) -> Option<(model::SteamId, u64)> {
+    if f.app.demo || f.app.exiting { return None; }
+    Some((super::identity::viewer(&f.app.state)?, f.app.qam_identity_epochs().0))
+}
+
+pub(super) fn store_shot_feed(bp: &BigPicture, f: &mut Frame, id: AppId) -> StoreShotFeed {
+    if bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store) {
+        return StoreShotFeed::Unavailable;
+    }
+    let Some(account) = store_shot_account(f) else { return StoreShotFeed::Unavailable; };
+    with_store(f.app, f.actions, |st, cx| st.big_picture_screenshots(cx, id, account))
+        .unwrap_or(StoreShotFeed::Unavailable)
+}
+
+fn open_store_shot(bp: &mut BigPicture, f: &mut Frame, id: AppId, chosen: StoreShot) {
+    let StoreShotFeed::Ready(shots) = store_shot_feed(bp, f, id) else { return; };
+    if !shots.iter().any(|s| s.scope == chosen.scope && s.key == chosen.key) {
+        return;
+    }
+    let source = bp.page_focus_epoch;
+    bp.open(Page::Shots(id, 0), f.now);
+    if bp.page_focus_epoch != source && bp.page() == Page::Shots(id, 0) {
+        bp.store_shot_view = Some(StoreShotView {
+            visit: bp.page_focus_epoch, app: id, account: Some(chosen.scope.account),
+            retired: false, initial_first: false, key: Some(chosen.key),
+            request: Some(chosen.scope), input_frame: None,
+        });
+    }
+}
+
+fn store_shot_index(shots: &[StoreShot], key: &StoreShotKey) -> Option<usize> {
+    shots.iter().position(|s| &s.key == key)
+}
+
+fn store_shot_step(
+    frame_seen: &mut Option<u64>, frame: u64, inputs: [Option<i32>; 4],
+) -> Option<i32> {
+    if *frame_seen == Some(frame) { return None; }
+    *frame_seen = Some(frame);
+    inputs.into_iter().flatten().next()
+}
+
+fn store_shot_message(ui: &Ui, f: &Frame, area: Rect, message: &str) {
+    ui.painter().text(area.center(), Align2::CENTER_CENTER, message,
+        w::font_semibold(20.0 * f.s), f.t.text_dim);
 }
 
 /// One screenshot over the whole page; left/right flip through them.
-fn shots(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usize) -> f32 {
+fn shots(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, deep_link: usize) -> f32 {
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
-    let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+    let reduced_motion = super::is_reduced_motion_ctx(ui.ctx());
     if steam_skin {
         ui.painter().rect_filled(f.view, egui::CornerRadius::ZERO, super::steam_skin_views::STEAM_BG_DEEP);
     }
-    bp.bg_want = Some(id);
-    let list = with_store(f.app, f.actions, |st, cx| st.details_for(cx, id).map(|d| d.screenshots.clone())).flatten().unwrap_or_default();
     let area = f.view.shrink2(vec2(f.pad, 20.0 * s));
-    let hit = bp.focus.item(ui, Id::unique("bp-shot-view"), area, ui.clip_rect(), Place::Page);
-    // The whole page is the viewer: a focus box around it only gets in the way.
-    bp.focus.hide_ring();
-    let n = list.len();
-    // The mouse flips too: the wheel (either way), the arrows, or a click
-    // on the picture (like A) for the next one.
-    let mut step = 0i32;
-    if hit.activated {
-        step = 1;
-    }
-    if ui.rect_contains_pointer(area) {
-        let d = ui.input(|i| i.smooth_scroll_delta);
-        bp.shot_wheel += d.y + d.x;
-    }
-    if f.now - bp.shot_since.0 < 0.3 {
+    let account = store_shot_account(f);
+    let visit = bp.page_focus_epoch;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let direction = bp.shot_step.take();
+    let input_open = bp.shot_input_open && ui.is_enabled();
+    let view = bp.store_shot_view.get_or_insert(StoreShotView {
+        visit, app: id, account, retired: false,
+        // The explicit unselected Deep Link is allowed to choose the first
+        // valid shot. An old numbered action is never reinterpreted.
+        initial_first: deep_link == 0, key: None, request: None, input_frame: None,
+    });
+    if !view.bind(visit, id, account) {
         bp.shot_wheel = 0.0;
-    } else if bp.shot_wheel.abs() > 30.0 {
-        step = if bp.shot_wheel < 0.0 { 1 } else { -1 };
-        bp.shot_wheel = 0.0;
+        store_shot_message(ui, f, area, t!("Unavailable"));
+        return f.view.height();
     }
-    for (way, icon) in [(-1i32, icons::CARET_LEFT), (1, icons::CARET_RIGHT)] {
-        let c = pos2(area.center().x + way as f32 * (area.width() / 2.0 - 30.0 * s), area.center().y);
-        let r = Rect::from_center_size(c, vec2(60.0 * s, 60.0 * s));
-        let resp = ui.interact(r, Id::unique(("bp-shot-arrow", way)), egui::Sense::click());
-        let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-        ui.painter().circle_filled(c, 30.0 * s * (1.0 + 0.12 * hover), Color32::from_black_alpha((140.0 + 80.0 * hover) as u8));
-        ui.painter().text(c, Align2::CENTER_CENTER, icon, w::font(30.0 * s), f.t.text);
-        if resp.clicked() {
-            step = way;
+    let list = match store_shot_feed(bp, f, id) {
+        StoreShotFeed::Ready(list) => list,
+        other => {
+            bp.shot_wheel = 0.0;
+            let view = bp.store_shot_view.as_mut().unwrap();
+            let first_in_frame = view.input_frame.replace(frame) != Some(frame);
+            view.request = None;
+            match other {
+                StoreShotFeed::Waiting => {
+                    paint::skeleton(ui, &f.t, area, paint::radius(12.0 * s));
+                }
+                StoreShotFeed::Empty => store_shot_message(ui, f, area, t!("No screenshots")),
+                StoreShotFeed::Failed => {
+                    store_shot_message(ui, f, area, t!("Unavailable"));
+                    let r = Rect::from_center_size(area.center() + vec2(0.0, 58.0 * s), vec2(170.0 * s, 46.0 * s));
+                    let hit = bp.focus.item(ui, Id::unique(("bp-shot-retry", id, visit)), r, ui.clip_rect(), Place::Page);
+                    ui.painter().rect_filled(r, paint::radius(4.0 * s), if hit.focused { super::steam_skin::SpPalette::FOCUS_BG }
+                        else { super::steam_skin_views::STEAM_SURFACE_ELEVATED });
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("Retry"), w::font_semibold(18.0 * s), f.t.text);
+                    if input_open && first_in_frame && hit.activated && let Some(account) = account
+                    {
+                        with_store(f.app, f.actions, |st, cx| st.retry_big_picture_screenshots(cx, id, account));
+                    }
+                }
+                _ => store_shot_message(ui, f, area, t!("Unavailable")),
+            }
+            return f.view.height();
         }
+    };
+    let view = bp.store_shot_view.as_mut().unwrap();
+    if view.initial_first {
+        view.key = Some(list[0].key.clone());
+        view.initial_first = false;
     }
-    if step != 0 && n > 0 {
-        let next = (i as i32 + step).rem_euclid(n as i32) as usize;
-        if let Some(Page::Shots(_, at)) = bp.stack.last_mut() {
-            *at = next;
-        }
-        bp.shot_since = (f.now, step as f32);
+    let Some(mut i) = view.key.as_ref().and_then(|key| store_shot_index(&list, key)) else {
         bp.shot_wheel = 0.0;
-    }
-    let Some(shot) = list.get(i) else {
-        paint::skeleton(ui, &f.t, area, paint::radius(12.0 * s));
+        store_shot_message(ui, f, area, t!("Unavailable"));
         return f.view.height();
     };
+    if view.request.as_ref() != Some(&list[i].scope) {
+        view.request = Some(list[i].scope.clone());
+        bp.shot_wheel = 0.0;
+        bp.shot_since = (f.now, 0.0);
+    }
+    bp.bg_want = Some(id);
+    let hit = bp.focus.item(ui, Id::unique(("bp-shot-view", id)), area, ui.clip_rect(), Place::Page);
+    bp.focus.hide_ring();
+
+    let n = list.len();
+    let mut arrow = None;
+    let mut controls = Vec::new();
+    if n > 1 {
+        for (way, icon) in [(-1i32, icons::CARET_LEFT), (1, icons::CARET_RIGHT)] {
+            let c = pos2(area.center().x + way as f32 * (area.width() / 2.0 - 30.0 * s), area.center().y);
+            let r = Rect::from_center_size(c, vec2(60.0 * s, 60.0 * s));
+            let resp = ui.interact(r, Id::unique(("bp-shot-arrow", id, way)), egui::Sense::click());
+            let hover = if reduced_motion { if resp.hovered() { 1.0 } else { 0.0 } }
+                else { ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12) };
+            controls.push((c, icon, hover));
+            if resp.clicked() { arrow = Some(way); }
+        }
+    }
+    let view = bp.store_shot_view.as_mut().unwrap();
+    if input_open && n > 1 && view.input_frame != Some(frame) {
+        if f.now - bp.shot_since.0 < 0.3 {
+            bp.shot_wheel = 0.0;
+        } else if ui.rect_contains_pointer(area) {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            bp.shot_wheel += d.y + d.x;
+        }
+        let wheel = if bp.shot_wheel.abs() > 30.0 {
+            Some(if bp.shot_wheel < 0.0 { 1 } else { -1 })
+        } else { None };
+        if let Some(step) = store_shot_step(
+            &mut view.input_frame, frame, [direction, arrow, hit.activated.then_some(1), wheel],
+        ) {
+            i = if step < 0 { i.checked_sub(1).unwrap_or(n - 1) } else { (i + 1) % n };
+            view.key = Some(list[i].key.clone());
+            bp.shot_since = (f.now, step as f32);
+            bp.shot_wheel = 0.0;
+        }
+    } else if !input_open || n < 2 {
+        bp.shot_wheel = 0.0;
+    }
+
+    let shot = &list[i].key;
     let (at, way) = bp.shot_since;
-    let k = if reduced_motion { 1.0 } else { since(ui, at, 0.3) };
+    let k = if reduced_motion || way == 0.0 { 1.0 } else { since(ui, at, 0.3) };
     let r = area.translate(vec2((1.0 - k) * 120.0 * s * way, 0.0));
     let c = paint::faded(ui, area.expand(200.0 * s), k);
-    // The thumbnail first (it's already loaded), then the full picture over it.
     let fit = |c: &Ui, url: &str| w::paint_contain(c, r, url, Align2::CENTER_CENTER);
     if !fit(&c, &shot.full) && !fit(&c, &shot.thumb) {
-        paint::skeleton(ui, &f.t, area, paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s }));
+        let is_pending = |uri: &str| matches!(
+            egui::Image::new(uri).load_for_size(c.ctx(), r.size()),
+            Ok(egui::load::TexturePoll::Pending { .. })
+        );
+        if is_pending(&shot.full) || is_pending(&shot.thumb) {
+            paint::skeleton(ui, &f.t, area, paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s }));
+        } else {
+            store_shot_message(ui, f, area, t!("Unavailable"));
+        }
+    }
+    for (c, icon, hover) in controls {
+        ui.painter().circle_filled(c, 30.0 * s * (1.0 + 0.12 * hover),
+            Color32::from_black_alpha((140.0 + 80.0 * hover) as u8));
+        ui.painter().text(c, Align2::CENTER_CENTER, icon, w::font(30.0 * s), f.t.text);
     }
     let label = format!("{} / {}", i + 1, list.len());
     let pill = Rect::from_center_size(pos2(area.center().x, area.bottom() - 24.0 * s), vec2(130.0 * s, 44.0 * s));
@@ -10891,6 +11073,45 @@ fn shots(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usize) -
     }
     ui.painter().text(pill.center(), Align2::CENTER_CENTER, label, w::font_semibold(20.0 * s), f.t.text);
     f.view.height()
+}
+
+#[test]
+fn store_gallery_relocates_exact_pair_and_consumes_one_flip_per_frame() {
+    let shots = [("a", "a-small"), ("b", "b-small")].map(|(full, thumb)| StoreShot::fixture(
+        7, 0, StoreShotKey { full: full.into(), thumb: thumb.into() },
+    ));
+    assert_eq!(store_shot_index(&shots, &shots[1].key), Some(1));
+    let reordered = [shots[1].clone(), shots[0].clone()];
+    assert_eq!(store_shot_index(&reordered, &shots[1].key), Some(0));
+    let changed = StoreShotKey { thumb: "b-new-thumb".into(), ..shots[1].key.clone() };
+    assert_eq!(store_shot_index(&reordered, &changed), None);
+    assert_eq!(store_shot_index(&shots[..1], &shots[1].key), None);
+
+    let mut frame = None;
+    assert_eq!(store_shot_step(&mut frame, 10, [Some(-1), Some(1), Some(1), Some(1)]), Some(-1));
+    assert_eq!(store_shot_step(&mut frame, 10, [None, Some(1), None, None]), None);
+    assert_eq!(store_shot_step(&mut frame, 11, [None, Some(1), None, None]), Some(1));
+}
+
+#[test]
+fn store_gallery_never_revives_a_previous_account_login_or_visit() {
+    fn visit() -> StoreShotView {
+        StoreShotView {
+            visit: 3, app: 7, account: Some((41, 12)),
+            retired: false, initial_first: false,
+            key: Some(StoreShotKey { full: "a".into(), thumb: "a-small".into() }),
+            request: None, input_frame: None,
+        }
+    }
+    let mut w = visit();
+    assert!(w.bind(3, 7, Some((41, 12))));
+    assert!(!w.bind(3, 7, None));
+    assert!(!w.bind(3, 7, Some((41, 12))));
+    assert!(w.key.is_none());
+    assert!(!visit().bind(3, 7, Some((41, 13))));
+    assert!(!visit().bind(3, 7, Some((42, 12))));
+    assert!(!visit().bind(4, 7, Some((41, 12))));
+    assert!(!visit().bind(3, 8, Some((41, 12))));
 }
 
 // ---------- Search with the shared on-screen keyboard ----------

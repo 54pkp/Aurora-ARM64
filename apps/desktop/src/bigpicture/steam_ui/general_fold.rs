@@ -228,6 +228,75 @@ pub(super) fn toggle(
     hit.activated
 }
 
+// The field's label, current value and drop arrow all have distinct measured
+// lanes. Keep the reference width for short values, but allow longer locale
+// strings to take spare row width before wrapping; the whole row still owns input.
+struct ResolutionField {
+    well: Rect,
+    label: Rect,
+    value: Rect,
+    arrow: Pos2,
+    arrow_half: f32,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+fn resolution_field(
+    p: &egui::Painter, r: Rect, label: &str, hint: Option<&str>, value: &str,
+    ink: Color32, s: f32,
+) -> ResolutionField {
+    let edge = (12.0 * s).min(r.width() * 0.06);
+    let gap = (10.0 * s).min(r.width() * 0.05);
+    let room = (r.width() - 2.0 * edge - gap).max(1.0);
+    let label_need = paint::text_width(p, label, w::font(16.0 * s))
+        .max(hint.map_or(0.0, |hint| paint::text_width(p, hint, w::font(12.0 * s))));
+    let label_reserve = label_need.max((96.0 * s).min(room * 0.35)).min(room * 0.58);
+    let max_well = (room - label_reserve).max(1.0);
+    let ordinary = (r.width() * 0.35).min(268.0 * s);
+    let unwrapped = p.layout_no_wrap(value.to_owned(), w::font(16.0 * s), ink);
+    let natural = unwrapped.size().x + 48.0 * s;
+    let width = ordinary.max(natural).min(max_well).max(1.0);
+    let pad = (14.0 * s).min(width * 0.12);
+    let arrow_slot = (34.0 * s).min(width * 0.30);
+    let text_width = (width - pad - arrow_slot).max(1.0);
+    let max_well_height = (r.height() - 6.0 * s).max(1.0);
+    let text_height = (max_well_height - 8.0 * s).max(1.0);
+    let layout = |size| p.layout_job(egui::text::LayoutJob::simple(
+        value.to_owned(), w::font(size * s), ink, text_width,
+    ));
+    // Natural wrapping preserves the entire value. Only if the available
+    // height is unusually small, adapt the value font to the measured galley.
+    let mut size = 16.0_f32;
+    let mut galley = if unwrapped.size().x <= text_width { unwrapped } else { layout(size) };
+    for _ in 0..4 {
+        let extent = galley.size();
+        if extent.x <= text_width && extent.y <= text_height { break; }
+        let ratio = (text_width / extent.x.max(1.0))
+            .min(text_height / extent.y.max(1.0)).min(0.96);
+        let next = (size * ratio).max(10.0);
+        if next >= size { break; }
+        size = next;
+        galley = layout(size);
+    }
+    let height = (galley.size().y + 8.0 * s).max(40.0 * s).min(max_well_height);
+    let well = Rect::from_center_size(
+        pos2(r.right() - edge - width * 0.5, r.center().y),
+        vec2(width, height),
+    );
+    let label = Rect::from_min_max(
+        pos2(r.left() + edge, r.top()), pos2(well.left() - gap, r.bottom()),
+    );
+    let value = Rect::from_min_max(
+        well.left_top() + vec2(pad, 4.0 * s),
+        well.right_bottom() - vec2(arrow_slot, 4.0 * s),
+    );
+    ResolutionField {
+        well, label, value,
+        arrow: well.right_center() - vec2((22.0 * s).min(arrow_slot * 0.65), 0.0),
+        arrow_half: (6.0 * s).min(arrow_slot * 0.18),
+        galley,
+    }
+}
+
 pub(super) fn resolution(
     ui: &Ui,
     focus: &mut Focus,
@@ -239,18 +308,15 @@ pub(super) fn resolution(
 ) -> bool {
     let hit = body(ui, focus, id, r, clip);
     let p = ui.painter().with_clip_rect(clip.intersect(r));
-    let width = (r.width() * 0.35).min(268.0 * s);
-    let well = Rect::from_center_size(
-        pos2(r.right() - 12.0 * s - width * 0.5, r.center().y),
-        vec2(width, 40.0 * s),
-    );
     let color = if hit.focused {
         Color32::BLACK
     } else {
         SpPalette::FIELD_LABEL
     };
+    let label = t!("Maximum game resolution");
+    let field = resolution_field(&p, r, label, hint, value, color, s);
     p.rect_filled(
-        well,
+        field.well,
         CornerRadius::ZERO,
         if hit.focused {
             Color32::WHITE
@@ -258,42 +324,37 @@ pub(super) fn resolution(
             IDLE_CHOICE_WELL
         },
     );
-    let x = r.left() + 12.0 * s;
-    let label_w = (well.left() - x - 10.0 * s).max(1.0);
+    let label_p = p.with_clip_rect(p.clip_rect().intersect(field.label));
+    let x = field.label.left();
     paint::line(
-        &p,
+        &label_p,
         pos2(x, if hint.is_some() { r.center().y - 10.0 * s } else { r.center().y }),
         Align2::LEFT_CENTER,
-        t!("Maximum game resolution"),
+        label,
         w::font(16.0 * s),
         SpPalette::FIELD_LABEL,
-        label_w,
+        field.label.width(),
     );
     if let Some(hint) = hint {
         paint::line(
-            &p,
+            &label_p,
             pos2(x, r.center().y + 12.0 * s),
             Align2::LEFT_CENTER,
             hint,
             w::font(12.0 * s),
             SpPalette::GREYNEUTRAL_11,
-            label_w,
+            field.label.width(),
         );
     }
-    paint::line(
-        &p,
-        well.left_center() + vec2(14.0 * s, 0.0),
-        Align2::LEFT_CENTER,
-        value,
-        w::font(16.0 * s),
-        color,
-        (width - 48.0 * s).max(1.0),
+    let value_p = p.with_clip_rect(p.clip_rect().intersect(field.value));
+    paint::line_galley(
+        &value_p, field.value.left_center(), Align2::LEFT_CENTER, value, field.galley, color,
     );
-    let c = well.right_center() - vec2(22.0 * s, 0.0);
+    let c = field.arrow;
     p.add(egui::Shape::convex_polygon(
         vec![
-            c + vec2(-6.0 * s, -3.0 * s),
-            c + vec2(6.0 * s, -3.0 * s),
+            c + vec2(-field.arrow_half, -3.0 * s),
+            c + vec2(field.arrow_half, -3.0 * s),
             c + vec2(0.0, 4.0 * s),
         ],
         color,
@@ -427,6 +488,54 @@ mod tests {
             assert!((actual - expected).abs() < 2.0, "{actual} != {expected}");
         }
     }
+    #[test]
+    fn m12_general_resolution_keeps_full_localized_value_and_one_real_hit() {
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            for width in [480.0, 760.0] {
+                for (label, hint, value) in [
+                    ("最大游戏分辨率", "按 Y 或 F4 了解更多", "全局设置（1080×1920）"),
+                    ("Maximum game resolution", "Press Y or F4 to learn more", "Use global display setting (12345×67890)"),
+                    ("Максимальное разрешение игры", "Узнать больше", "Использовать глобальные настройки дисплея (12345×67890)"),
+                ] {
+                    let ctx = egui::Context::default();
+                    let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, 65.0) * s);
+                    let screen = r.expand(20.0);
+                    let id = Id::unique("resolution-fixture");
+                    let mut focus = Focus::default();
+                    focus.current = Some(id);
+                    let at = r.center();
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos: at, pressed, button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    for (frame, events) in [vec![], vec![egui::Event::PointerMoved(at), button(true)], vec![button(false)]]
+                        .into_iter().enumerate()
+                    {
+                        let mut output = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), time: Some(frame as f64 / 60.0), events,
+                            ..Default::default()
+                        }, |ui| {
+                            let field = resolution_field(ui.painter(), r, label, Some(hint), value, Color32::WHITE, s);
+                            assert!(r.contains_rect(field.well) && r.contains_rect(field.label));
+                            assert!(field.well.contains_rect(field.value) && field.label.right() < field.well.left());
+                            assert!(field.value.right() < field.arrow.x - field.arrow_half);
+                            assert!(!field.galley.elided && field.galley.job.text == value);
+                            assert!(field.galley.size().x <= field.value.width() + 0.5
+                                && field.galley.size().y <= field.value.height() + 0.5, "{value} {s} {width}");
+                            focus.begin(ui, None, false);
+                            assert_eq!(resolution(ui, &mut focus, id, r, screen, (value, Some(hint)), s), frame == 2);
+                            assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, r);
+                        });
+                        output.textures_delta.clear();
+                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                            if t.galley.job.text == value && !t.galley.elided
+                                && shape.clip_rect.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2())))));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn w194_general_launch_keeps_a_single_clipped_real_click_target() {
         let ctx = egui::Context::default();

@@ -1237,19 +1237,23 @@ mod tests {
 
     #[test]
     fn expands_and_maps_install_dir() {
-        let dir = std::env::temp_dir().join(format!("aurora-inst-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let profile = crate::store::test_profile_root();
+        let fixture = tempfile::Builder::new()
+            .prefix("installscript-paths-")
+            .tempdir_in(profile)
+            .unwrap();
+        let dir = fixture.path();
+        assert_eq!(dir.parent(), Some(profile));
         let eac = dir.join("EasyAntiCheat").join("EasyAntiCheat_EOS_Setup.exe");
         std::fs::create_dir_all(eac.parent().unwrap()).unwrap();
         std::fs::write(&eac, b"ok").unwrap();
-        let v = Vars::new(&dir);
+        let v = Vars::new(dir);
         let win = v.expand("%INSTALLDIR%\\EasyAntiCheat\\EasyAntiCheat_EOS_Setup.exe");
         assert_eq!(v.real_path(&win), Some(std::fs::canonicalize(&eac).unwrap()));
-        assert_eq!(v.expand("%installdir%"), Vars::win_path(&dir));
+        assert_eq!(v.expand("%installdir%"), Vars::win_path(dir));
         // Reject traversal and arbitrary external executables.
         assert_eq!(v.real_path(&v.expand("%INSTALLDIR%\\..\\escape.exe")), None);
         assert_eq!(v.real_path("C:\\Windows\\System32\\cmd.exe"), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
