@@ -2322,6 +2322,8 @@ impl Panel {
             use crate::overlay::TearingView;
             let context = client::perf_profile::NativePerfContext { owner: f.app.state.steam_id, app, playing_revision };
             let hint = match crate::overlay::wayland_tearing_view(rows.ui.ctx(), context, f.app.state.launch_epoch) {
+                TearingView::EnableSent => t!("Enable hint sent to game surface"),
+                TearingView::RestoreSent => t!("Restore hint sent to game surface"),
                 TearingView::Pending => t!("Pending"),
                 TearingView::Rejected => t!("Rejected"),
                 TearingView::Unconfirmed => t!("Not confirmed"),

@@ -906,6 +906,9 @@ type TearingSource = (u64, ManagedRenderScope, bool);
 struct TearingHost {
     source: Option<(Instant, TearingSource)>,
     sample: Option<RenderLaneSample>,
+    // Keep one watermark for the authenticated live stream, across repeated
+    // polls, QAM remounts, and withdrawal/reselection of the same target.
+    last_receipt: Option<(TearingSource, RenderLaneSample)>,
 }
 type TearingFeed = std::sync::Arc<std::sync::Mutex<TearingHost>>;
 #[derive(Clone)]
@@ -935,7 +938,24 @@ impl TearingHost {
     fn record(&mut self, source: Option<TearingSource>, lane: Option<ManagedRenderLane>, now: Instant) {
         // A late poll after capability/session withdrawal cannot repopulate it.
         if self.live(now) != source || source.is_none() { self.sample = None; return; }
-        self.sample = lane.map(|l| RenderLaneSample::observe(self.sample, l, now));
+        let Some((source, lane)) = source.zip(lane) else { self.sample = None; return; };
+        let fresh = RenderLaneSample { lane, observed_at: now };
+        if matches!(tearing_view_for(source.2, fresh, now), TearingView::EnableSent | TearingView::RestoreSent) {
+            if let Some((old_source, old)) = self.last_receipt
+                && old_source.0 == source.0 && old_source.1 == source.1
+                && (old.lane.connection_generation, old.lane.resource_generation)
+                    == (lane.connection_generation, lane.resource_generation)
+                && lane.sequence <= old.lane.sequence
+            {
+                // Duplicates can remain visible only without a break in
+                // authority and only until their original sample clock expires.
+                self.sample = (old_source == source && old.lane == lane
+                    && self.sample.is_some_and(|s| s.lane == lane)).then_some(old);
+                return;
+            }
+            self.last_receipt = Some((source, fresh));
+        }
+        self.sample = Some(fresh);
     }
 }
 
@@ -981,7 +1001,7 @@ pub(crate) fn unbind_wayland_tearing_drawer(panel: &egui::Context, visit: u64) {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TearingView { Unconfirmed, Pending, Rejected }
+pub(crate) enum TearingView { Unconfirmed, Pending, Rejected, EnableSent, RestoreSent }
 
 /// Non-scanout QAM readback, independently bound to the current login, game
 /// and (for the native drawer) the current visit and effective profile value.
@@ -1014,11 +1034,17 @@ fn tearing_view_for(desired: bool, sample: RenderLaneSample, now: Instant) -> Te
         || !now.checked_duration_since(sample.observed_at).is_some_and(|age| age < NATIVE_RENDER_FRESH) {
         return TearingView::Unconfirmed;
     }
-    match lane.phase {
-        P::Requested | P::Armed => TearingView::Pending,
-        P::Rejected => TearingView::Rejected,
-        // A generic Observed/Released phase is not a submitted or restored
-        // Wayland hint. Fail closed until the feature-specific receipt is sealed.
+    use client::ingame::wire::RenderReply::TearingHintSent;
+    match (lane.phase, desired, lane.evidence) {
+        // The dedicated C30 setter authenticates the full ticket before
+        // exposing this reply. It proves a hint was SENT on its owned surface,
+        // never physical tearing, display timing, or a direct-scanout outcome.
+        (P::Observed, true, Some(TearingHintSent { submit_sequence, allow: true }))
+            if submit_sequence != 0 && submit_sequence == lane.sequence => TearingView::EnableSent,
+        (P::Released, false, Some(TearingHintSent { submit_sequence, allow: false }))
+            if submit_sequence != 0 && submit_sequence == lane.sequence => TearingView::RestoreSent,
+        (P::Requested | P::Armed, _, _) => TearingView::Pending,
+        (P::Rejected, _, _) => TearingView::Rejected,
         _ => TearingView::Unconfirmed,
     }
 }
@@ -1067,6 +1093,59 @@ mod w36_tearing_host_tests {
             ManagedRenderScope { peer_start_ticks: 4, ..s }] {
             assert!(after_render_proof(want, s.app_id, true, Some(bad)).is_none());
         }
+    }
+
+    fn sent(allow: bool, seq: u64) -> ManagedRenderLane {
+        ManagedRenderLane { phase: if allow { ManagedRenderPhase::Observed } else { ManagedRenderPhase::Released },
+            connection_generation: 5, resource_generation: 9, request_id: if allow { 12 } else { 13 },
+            target: u32::from(allow), sequence: seq,
+            evidence: Some(client::ingame::wire::RenderReply::TearingHintSent { submit_sequence: seq, allow }) }
+    }
+
+    #[test]
+    fn only_signed_enable_or_restore_receipt_for_nonzero_same_submit_and_target_is_visible() {
+        let now = Instant::now();
+        let classify = |want, lane| tearing_view_for(want, RenderLaneSample { lane, observed_at: now }, now);
+        for (want, good) in [(true, TearingView::EnableSent), (false, TearingView::RestoreSent)] {
+            let lane = sent(want, 7);
+            assert_eq!(classify(want, lane), good);
+            for bad in [ManagedRenderLane { target: u32::from(!want), ..lane },
+                ManagedRenderLane { request_id: 0, ..lane }, ManagedRenderLane { connection_generation: 0, ..lane },
+                ManagedRenderLane { resource_generation: 0, ..lane }, ManagedRenderLane { sequence: 8, ..lane },
+                ManagedRenderLane { evidence: sent(!want, 7).evidence, ..lane },
+                ManagedRenderLane { phase: sent(!want, 7).phase, ..lane }, sent(want, 0)] {
+                assert_eq!(classify(want, bad), TearingView::Unconfirmed);
+            }
+            let unrelated = client::ingame::wire::RenderReply::Shaded {
+                submit_sequence: 7, image_index: 0, fragment_width: 1, fragment_height: 2, covered_draws: 2 };
+            assert_eq!(classify(want, ManagedRenderLane { evidence: Some(unrelated), ..lane }), TearingView::Unconfirmed);
+            assert_eq!(classify(want, ManagedRenderLane { phase: ManagedRenderPhase::Armed, ..lane }), TearingView::Pending);
+        }
+    }
+
+    #[test]
+    fn duplicate_does_not_refresh_and_rollback_needs_a_strictly_newer_submit_on_same_chain() {
+        let start = Instant::now();
+        let source = (1, scope(), true);
+        let restore = (1, scope(), false);
+        let mut h = TearingHost::default();
+        h.select(Some(source), start);
+        h.record(Some(source), Some(sent(true, 20)), start);
+        assert_eq!(tearing_view_for(true, h.sample.unwrap(), start), TearingView::EnableSent);
+        let later = start + NATIVE_RENDER_FRESH;
+        h.select(Some(source), later);
+        h.record(Some(source), Some(sent(true, 20)), later);
+        assert!(h.sample.is_none()); // no fresh proof after the lapsed source
+        h.select(Some(restore), later);
+        for old in [19, 20] {
+            h.record(Some(restore), Some(sent(false, old)), later);
+            assert!(h.sample.is_none());
+        }
+        h.record(Some(restore), Some(sent(false, 21)), later);
+        assert_eq!(tearing_view_for(false, h.sample.unwrap(), later), TearingView::RestoreSent);
+        let repeat = later + std::time::Duration::from_millis(1);
+        h.record(Some(restore), Some(sent(false, 21)), repeat);
+        assert_eq!(h.sample.unwrap().observed_at, later);
     }
 
     #[test]
