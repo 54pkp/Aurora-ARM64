@@ -1226,19 +1226,21 @@ enum NotificationEffect {
 // Reuse the actual client state's accepted insertion, not a second chat
 // payload cache/heuristic: an echo, history load or inbox notification is
 // never a new direct-message delivery. No message contents retained here.
-fn direct_message_count(state: &client::State, event: &Event) -> Option<usize> {
+fn direct_message_count(state: &client::State, event: &Event) -> Option<(model::SteamId, usize)> {
+    let owner = notification_owner(state)?;
     match event {
-        Event::Message(m) => Some(state.chats.get(&m.friend).map_or(0, |chat| chat.len())),
+        Event::Message(m) => Some((owner, state.chats.get(&m.friend).map_or(0, |chat| chat.len()))),
         _ => None,
     }
 }
 
 fn new_direct_message(
-    state: &client::State, event: &Event, before: Option<usize>, open: bool,
+    state: &client::State, event: &Event, before: Option<(model::SteamId, usize)>, open: bool,
 ) -> bool {
     if let Event::Message(m) = event {
-        state.steam_id != 0 && m.from != state.steam_id && !open
-            && before.is_some_and(|n| direct_message_count(state, event).is_some_and(|after| after > n))
+        m.from != 0 && m.from != state.steam_id && !open
+            && before.is_some_and(|(owner, n)| direct_message_count(state, event)
+                .is_some_and(|(after_owner, after)| owner == after_owner && after > n))
     } else {
         false
     }
@@ -1334,6 +1336,29 @@ impl Toast {
     #[cfg(test)]
     pub(crate) fn feedback_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
         Self { kind: ToastKind::Feedback, title: title.into(), body: body.into(), until }
+    }
+}
+
+// The event FIFO may cross a login boundary before either renderer paints.
+// Pending account actions and notices must not survive that boundary, even
+// when the next authenticated account has the same numeric SteamId.
+fn retire_account_actions(actions: &mut Vec<Action>) {
+    actions.retain(|action| !matches!(action,
+        Action::OpenChat(_) | Action::OpenGroupChat { .. } | Action::MarkRead(_)
+        | Action::MarkGroupRead { .. } | Action::JoinGroupInvite { .. }
+        | Action::JoinGame { .. } | Action::Navigate { .. } | Action::Toast(_)
+        | Action::DownloadCompleteToast(_) | Action::LibraryLaunchSent(_)
+    ));
+}
+
+fn retire_login_notices(toasts: &mut Vec<Toast>, actions: &mut Vec<Action>, event: &Event) {
+    if matches!(event, Event::LoggedIn { .. } | Event::LoginCancelled) {
+        toasts.clear();
+        retire_account_actions(actions);
+    } else if matches!(event, Event::Link(link) if *link != client::Link::Online) {
+        // Preserve local feedback (e.g. a recording save receipt) during
+        // transport loss. The next login/cancel still retires the old epoch.
+        toasts.retain(|toast| !matches!(toast.kind, ToastKind::Steam(..)));
     }
 }
 
@@ -1530,7 +1555,7 @@ mod popup_policy_tests {
         rules.rules.insert(ChatMessage, CategoryNotifRule { show_toast: false, play_sound: true, show_in_game: true });
         let policy = PopupPolicy::from_flags_and_rules(false, true, true, true, false, &rules);
         let mut state = client::State::default();
-        state.steam_id = 11;
+        state.apply(&Event::LoggedIn { steam_id: 11, account: "synthetic".into() });
         let msg = |from, time, label: &str| model::ChatMessage {
             friend: 12, from, time, text: label.into(), invite: None, group_invite: None, media: vec![],
         };
@@ -1799,6 +1824,49 @@ mod popup_policy_tests {
             assert!(!hidden.keep(PopupPolicy::new(true, true, true), false));
             assert_eq!(hidden.keep(PopupPolicy::new(false, true, false), false), matches!(kind, ToastKind::Chat));
         }
+    }
+
+    #[test]
+    fn w37_login_epoch_retires_old_toasts_and_queued_notification_navigation() {
+        use crate::bigpicture::steam_ui::VoiceNoticeKey;
+        use extensions::Action;
+        let kinds = [ToastKind::Feedback, ToastKind::Chat, ToastKind::Steam(13, 17),
+            ToastKind::Voice(VoiceNoticeKey::Incoming(model::voice::VoiceSessionScope { account: 7, epoch: 1 }))];
+        let mut local_feedback = kinds.map(|kind| Toast::preview(kind, 0.0, false,
+            || ("synthetic receipt".into(), String::new()))).into_iter().collect();
+        super::retire_login_notices(&mut local_feedback, &mut Vec::new(),
+            &client::Event::Link(client::Link::Offline));
+        assert!(local_feedback.iter().any(Toast::is_feedback));
+        assert!(!local_feedback.iter().any(|toast| matches!(toast.kind, ToastKind::Steam(..))));
+        for event in [client::Event::LoggedIn { steam_id: 7, account: "synthetic".into() },
+                      client::Event::LoginCancelled] {
+            let mut toasts = kinds.map(|kind| Toast::preview(kind, 0.0, false,
+                || ("old epoch".into(), "synthetic private detail".into()))).into_iter().collect();
+            let mut actions = vec![Action::Toast("old receipt".into()),
+                Action::Navigate { page: "notifications".into(), arg: None }, Action::OpenChat(7),
+                Action::ReloadLocal];
+            super::retire_login_notices(&mut toasts, &mut actions, &event);
+            assert!(toasts.is_empty());
+            assert_eq!(actions.len(), 1);
+            assert!(matches!(actions.first(), Some(Action::ReloadLocal)));
+        }
+    }
+
+    #[test]
+    fn w37_direct_preview_needs_authenticated_matching_owner() {
+        use client::Event;
+        let mut state = client::State::default();
+        state.steam_id = 7; // retained numeric ID alone is not authentication
+        let msg = Event::Message(model::ChatMessage {
+            friend: 12, from: 12, time: 1, text: "synthetic".into(),
+            invite: None, group_invite: None, media: vec![],
+        });
+        assert!(super::direct_message_count(&state, &msg).is_none());
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "synthetic".into() });
+        let before = super::direct_message_count(&state, &msg);
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "second synthetic".into() });
+        state.apply(&msg);
+        assert!(!super::new_direct_message(&state, &msg, before, false));
     }
 
     #[test]
@@ -3954,12 +4022,7 @@ impl SteamApp {
             self.resume_recovery.sleep_downloads = Default::default();
         }
         // Already queued UI actions may refer to the old account or its dialogs.
-        actions.retain(|action| !matches!(action,
-            Action::OpenChat(_) | Action::OpenGroupChat { .. } | Action::MarkRead(_)
-            | Action::MarkGroupRead { .. } | Action::JoinGroupInvite { .. }
-            | Action::JoinGame { .. } | Action::Navigate { .. } | Action::Toast(_)
-            | Action::DownloadCompleteToast(_) | Action::LibraryLaunchSent(_)
-        ));
+        retire_account_actions(actions);
         self.friends_window = Default::default();
         self.friend_filter.clear();
         self.friend_dialog = None;
@@ -4072,12 +4135,9 @@ impl SteamApp {
             if switched || matches!(&e, Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. }) {
                 self.reset_account_ui(ctx, actions);
             }
-            // Even a same-account reconnect retires previews from the previous inbox.
-            if matches!(&e, Event::Link(link) if *link != client::Link::Online)
-                || matches!(&e, Event::LoggedIn { .. } | Event::LoginCancelled)
-            {
-                self.toasts.retain(|toast| !matches!(toast.kind, ToastKind::Steam(..)));
-            }
+            // A fresh login/cancel retires the old visible notices and any
+            // already queued account action, including a stale notification click.
+            retire_login_notices(&mut self.toasts, actions, &e);
             // Inbox's unseen check belongs to the pre-apply current
             // account. Recompute at this event, after earlier FIFO game/overlay
             // and account transitions, never against the pre-drain snapshot.
@@ -4219,10 +4279,10 @@ impl SteamApp {
             // QAM's account/login and game identities are independent of the
             // supervised client-lifecycle fence. A same-account LoggedIn is a
             // new authenticated login even if the numeric account is unchanged.
-            if prev_steam_id != self.state.steam_id
+            let login_changed = prev_steam_id != self.state.steam_id
                 || prior_login != (self.state.phase == client::state::Phase::LoggedIn)
-                || matches!(&e, Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_))
-            {
+                || matches!(&e, Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_));
+            if login_changed {
                 self.qam_login_generation = self.qam_login_generation.wrapping_add(1).max(1);
                 self.qam_report_draft = None;
             }
@@ -4237,7 +4297,7 @@ impl SteamApp {
                 self.revoke_stale_voice_ptt();
             }
             #[cfg(target_os = "linux")]
-            if prev_steam_id != self.state.steam_id || matches!(&e, Event::LoggedOut { .. } | Event::LoginCancelled) {
+            if login_changed {
                 self.recording_trim.invalidate();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4248,7 +4308,7 @@ impl SteamApp {
             {
                 crate::odin_sway::nested::invalidate(true);
             }
-            if prior_play_revision != self.state.playing_revision || prev_steam_id != self.state.steam_id {
+            if prior_play_revision != self.state.playing_revision || login_changed {
                 if !self.demo { crate::bigpicture::revoke_recording_ui(self); }
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4393,10 +4453,38 @@ impl SteamApp {
                     }
                 }
                 Event::LaunchScoped { scope, outcome } => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let cancelled_ui = self.launch_progress.scoped_cancel_ui(
+                        self.launch_popup.as_ref(), &self.state, scope,
+                    );
                     if let Some(cancelled) = self.launch_progress.observe_scoped(
                         &mut self.launch_popup, &self.state, scope, outcome, now,
                     ) {
                         if cancelled {
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            if let Some((notice, owned_modal)) = cancelled_ui {
+                                if let Some(notice) = notice {
+                                    self.toast(now, notice.title(), String::new());
+                                }
+                                if owned_modal && private_odin_launch_ui && self.launch_popup.is_none() {
+                                    let env = Env {
+                                        state: &self.state, local: &self.local, theme: &self.prefs.theme,
+                                        zoom: self.prefs.zoom, client: &self.client, actions: &mut *actions,
+                                    };
+                                    let other_library_dialog = self.registry
+                                        .with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| {
+                                            lib.launch_dialog_pending_for(true) || lib.has_cloud_hold()
+                                        }).unwrap_or(true);
+                                    if self.bigpicture.launch_dialog && !other_library_dialog
+                                        && !self.bigpicture.cloud_conflict.is_open()
+                                        && !self.exiting && !self.confirm_exit
+                                        && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty()
+                                    {
+                                        self.bigpicture.launch_dialog = false;
+                                    }
+                                }
+                            }
+                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                             self.toast(now, i18n::t!("Game launch cancelled."), String::new());
                         }
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -4644,7 +4732,12 @@ impl SteamApp {
                 }
                 Event::Error(msg) => {
                     if let Some((app_id, kind)) = self.steam_handoff_tracker.on_error(self.state.steam_id, now, msg) {
-                        if self.launch_popup.as_ref().is_some_and(|p| p.app_id == app_id) {
+                        // A legacy handoff error may describe an older request
+                        // of this AppID. It cannot own an exact native launch
+                        // card (including a replacement awaiting Begun).
+                        if !private_odin_launch_ui
+                            && !self.launch_progress.owns_scoped_popup(self.launch_popup.as_ref())
+                            && self.launch_popup.as_ref().is_some_and(|p| p.app_id == app_id) {
                             self.launch_popup = None;
                         }
                         let game = self.state.app_name(app_id)
